@@ -198,7 +198,7 @@ func pollLoop(ctx context.Context) {
 			continue
 		}
 		if len(cmds) == 0 {
-			time.Sleep(500 * time.Millisecond)
+			time.Sleep(25 * time.Millisecond)
 			continue
 		}
 		for _, c := range cmds {
@@ -216,6 +216,7 @@ type hostCommand struct {
 }
 
 func handle(ctx context.Context, c hostCommand) {
+	t0 := time.Now()
 	log.Printf("[host-agent] cmd %s op=%s sbx=%v", c.ID, c.Op, c.SandboxID)
 	var (
 		result      any
@@ -244,11 +245,14 @@ func handle(ctx context.Context, c hostCommand) {
 			vols = append(vols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
 		}
 		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
+		log.Printf("[perf] %s startVM=%dms", p.SandboxID, time.Since(t0).Milliseconds())
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
+			tReady := time.Now()
 			ready := waitForGuestReady(p.SandboxID, 15*time.Second)
+			log.Printf("[perf] %s waitGuestReady=%dms total=%dms", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds())
 			if ready {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			} else {
@@ -378,6 +382,7 @@ type volumeAttach struct {
 
 // startVM returns (internalIP, error).
 func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach) (string, error) {
+	tSV := time.Now()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
 	apiSock := filepath.Join(jailDir, "api.sock")
@@ -389,6 +394,8 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 	if out, err := clone.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
 	}
+	log.Printf("[perf] %s cloneRootfs=%dms", sandboxID, time.Since(tSV).Milliseconds())
+	tClone := time.Now()
 
 	// Network: allocate IP + create TAP attached to dnah-br0
 	ipOct, ip, mac, err := allocIP()
@@ -397,6 +404,8 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 	if err := setupTAP(tapName, mac); err != nil {
 		releaseIP(ipOct); return "", fmt.Errorf("setupTAP: %w", err)
 	}
+	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
+	tTap := time.Now()
 
 	// Network config passed via custom kernel cmdline tokens — dnah-init parses these.
 	netCmdline := fmt.Sprintf("dnah_ip=%s dnah_gw=%s dnah_mask=24", ip, hostGwIP)
@@ -436,6 +445,7 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 		teardownTAP(tapName); releaseIP(ipOct)
 		return "", fmt.Errorf("ch start: %w", err)
 	}
+	log.Printf("[perf] %s chStart=%dms", sandboxID, time.Since(tTap).Milliseconds())
 
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
@@ -649,7 +659,7 @@ func dialGuestTCP(ip string, port int, timeout time.Duration) (net.Conn, error) 
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", ip, port), 1*time.Second)
 		if err == nil { return conn, nil }
 		lastErr = err
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	return nil, fmt.Errorf("guest %s:%d unreachable after %s: %v", ip, port, timeout, lastErr)
 }

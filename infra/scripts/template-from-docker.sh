@@ -49,6 +49,24 @@ else
 fi
 log "  → $FAMILY"
 
+# Install minimal runtime tools required by dnah-init (ip, mount, insmod).
+# Slim base images often strip these — we bring them in.
+log "Ensuring runtime deps (iproute2, kmod, mount) are present"
+case "$FAMILY" in
+  alpine)
+    chroot "$WORK/rfs" /sbin/apk add --no-cache iproute2 kmod util-linux 2>&1 | tail -3 || true
+    ;;
+  debian)
+    # Use chroot + apt-get; need /etc/resolv.conf already in place
+    chroot "$WORK/rfs" /bin/sh -c "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends iproute2 kmod mount procps" 2>&1 | tail -5 || true
+    # Clean apt caches to keep image small
+    chroot "$WORK/rfs" /bin/sh -c "rm -rf /var/lib/apt/lists/* /var/cache/apt/* 2>/dev/null" || true
+    ;;
+  rhel)
+    chroot "$WORK/rfs" /bin/sh -c "(microdnf install -y iproute kmod util-linux 2>&1 || dnf install -y iproute kmod util-linux 2>&1) | tail -5" || true
+    ;;
+esac
+
 # Nameserver + hostname
 cat > "$WORK/rfs/etc/resolv.conf" << 'EOF'
 nameserver 1.1.1.1
@@ -81,25 +99,23 @@ done
 log "Installing /sbin/dnah-init + /usr/local/bin/invm-agent"
 cat > "$WORK/rfs/sbin/dnah-init" << 'EOF'
 #!/bin/sh
-mountpoint -q /proc || mount -t proc  proc  /proc 2>/dev/null
-mountpoint -q /sys  || mount -t sysfs sysfs /sys 2>/dev/null
-mountpoint -q /dev  || mount -t devtmpfs devtmpfs /dev 2>/dev/null
-mkdir -p /dev/pts
-mountpoint -q /dev/pts || mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
-ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
+# Slim dnah-init — boot path optimization (no vsock, no waits, single cmdline parse).
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
 ip link set lo up 2>/dev/null
 
+# Load virtio_net + virtio_blk directly (skip modprobe to avoid modules.dep parse).
 KVER=$(uname -r)
-MOD_DIR=/lib/modules/$KVER/kernel
-load_mod() {
-  modprobe "$1" 2>/dev/null && return 0
-  for f in $(find $MOD_DIR -name "$1.ko*" 2>/dev/null); do insmod "$f" 2>/dev/null; done
-}
-load_mod vsock; load_mod vmw_vsock_virtio_transport_common; load_mod vmw_vsock_virtio_transport
-load_mod virtio_net; load_mod virtio_blk
+for f in /lib/modules/$KVER/kernel/drivers/net/virtio_net.ko* \
+         /lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko*; do
+  insmod "$f" 2>/dev/null
+done
 
-for tok in $(cat /proc/cmdline); do
+CMDLINE=$(cat /proc/cmdline)
+DNAH_IP=""; DNAH_GW=""; DNAH_MASK="24"
+for tok in $CMDLINE; do
   case "$tok" in
     dnah_ip=*)   DNAH_IP="${tok#dnah_ip=}";;
     dnah_gw=*)   DNAH_GW="${tok#dnah_gw=}";;
@@ -107,28 +123,37 @@ for tok in $(cat /proc/cmdline); do
   esac
 done
 if [ -n "$DNAH_IP" ]; then
-  for _ in 1 2 3 4 5; do [ -e /sys/class/net/eth0 ] && break; sleep 0.1; done
-  ip link set eth0 up 2>/dev/null
-  ip addr add "${DNAH_IP}/${DNAH_MASK:-24}" dev eth0 2>/dev/null
-  [ -n "$DNAH_GW" ] && ip route add default via "$DNAH_GW" 2>/dev/null
+  for _ in 1 2 3 4 5; do
+    if [ -e /sys/class/net/eth0 ]; then
+      ip link set eth0 up
+      ip addr add "${DNAH_IP}/${DNAH_MASK}" dev eth0
+      [ -n "$DNAH_GW" ] && ip route add default via "$DNAH_GW"
+      break
+    fi
+    sleep 0.02
+  done
 fi
 
-for tok in $(cat /proc/cmdline); do
-  case "$tok" in
-    dnah_vol*=*)
-      spec="${tok#dnah_vol[0-9]*=}"; dev="${spec%%:*}"; mnt="${spec#*:}"
-      for i in 1 2 3 4 5 6 7 8 9 10; do [ -e "$dev" ] && break; sleep 0.5; done
-      mkdir -p "$mnt"; mount -t ext4 "$dev" "$mnt" 2>/dev/null
-      ;;
-  esac
-done
+case "$CMDLINE" in
+  *dnah_vol*)
+    for tok in $CMDLINE; do
+      case "$tok" in
+        dnah_vol*=*)
+          spec="${tok#dnah_vol[0-9]*=}"; dev="${spec%%:*}"; mnt="${spec#*:}"
+          for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$dev" ] && break; sleep 0.05; done
+          mkdir -p "$mnt"; mount -t ext4 "$dev" "$mnt" 2>/dev/null
+          ;;
+      esac
+    done
+    ;;
+esac
 
-echo "[dnah-init] PID 1 ready (template=$NAME), launching invm-agent"
-/usr/local/bin/invm-agent 2>&1 | tee -a /var/log/invm-agent.log
-echo "[dnah-init] invm-agent exited; dropping to shell"
-exec /bin/sh
+mkdir -p /dev/pts
+mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
+ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
+
+exec /usr/local/bin/invm-agent
 EOF
-sed -i "s/template=\$NAME/template=$NAME/" "$WORK/rfs/sbin/dnah-init"
 chmod +x "$WORK/rfs/sbin/dnah-init"
 
 # in-VM agent (musl-static Go binary — works on any libc)

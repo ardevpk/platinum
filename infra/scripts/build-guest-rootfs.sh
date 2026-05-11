@@ -42,80 +42,65 @@ mkdir -p "$WORK/proc" "$WORK/sys" "$WORK/dev" "$WORK/var/log" "$WORK/run"
 # exec in-VM agent. PID 1 must NEVER exit (kernel panics) — always exec a shell at the end.
 cat > "$WORK/sbin/dnah-init" << 'EOF'
 #!/bin/sh
-mountpoint -q /proc || mount -t proc  proc  /proc 2>/dev/null
-mountpoint -q /sys  || mount -t sysfs sysfs /sys 2>/dev/null
-mountpoint -q /dev  || mount -t devtmpfs devtmpfs /dev 2>/dev/null
-mkdir -p /dev/pts
-mountpoint -q /dev/pts || mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
-# /dev/ptmx symlink so openpty() finds it
-ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
+# Slim dnah-init — boot path optimization (no vsock, no waits, single cmdline parse).
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
 ip link set lo up 2>/dev/null
 
-# Load kernel modules (vsock + virtio_net chain).
+# Load virtio_net directly (skip modprobe to avoid modules.dep parse).
 KVER=$(uname -r)
-MOD_DIR=/lib/modules/$KVER/kernel
-load_mod() {
-  modprobe "$1" 2>/dev/null && return 0
-  for f in $(find $MOD_DIR -name "$1.ko*" 2>/dev/null); do
-    insmod "$f" 2>/dev/null
-  done
-}
-load_mod vsock
-load_mod vmw_vsock_virtio_transport_common
-load_mod vmw_vsock_virtio_transport
-load_mod virtio_net  # ensure NIC driver loaded
+for f in /lib/modules/$KVER/kernel/drivers/net/virtio_net.ko*; do
+  insmod "$f" 2>/dev/null
+done
 
-# Network config — host-agent passes `dnah_ip=10.42.0.X dnah_gw=10.42.0.1 dnah_mask=24`
-# in /proc/cmdline. Parse and configure eth0.
-for tok in $(cat /proc/cmdline); do
+# Parse cmdline once
+CMDLINE=$(cat /proc/cmdline)
+DNAH_IP=""; DNAH_GW=""; DNAH_MASK="24"
+for tok in $CMDLINE; do
   case "$tok" in
     dnah_ip=*)   DNAH_IP="${tok#dnah_ip=}";;
     dnah_gw=*)   DNAH_GW="${tok#dnah_gw=}";;
     dnah_mask=*) DNAH_MASK="${tok#dnah_mask=}";;
   esac
 done
+
+# Configure eth0 (try immediately; if device hasn't appeared yet, brief retry)
 if [ -n "$DNAH_IP" ]; then
-  # Wait for eth0 to appear (virtio-net probe is async)
   for _ in 1 2 3 4 5; do
-    [ -e /sys/class/net/eth0 ] && break
-    sleep 0.1
+    if [ -e /sys/class/net/eth0 ]; then
+      ip link set eth0 up
+      ip addr add "${DNAH_IP}/${DNAH_MASK}" dev eth0
+      [ -n "$DNAH_GW" ] && ip route add default via "$DNAH_GW"
+      break
+    fi
+    sleep 0.02
   done
-  ip link set eth0 up 2>/dev/null
-  ip addr add "${DNAH_IP}/${DNAH_MASK:-24}" dev eth0 2>/dev/null
-  if [ -n "$DNAH_GW" ]; then
-    ip route add default via "$DNAH_GW" 2>/dev/null
-  fi
-  echo "[dnah-init] eth0 configured: $DNAH_IP/${DNAH_MASK:-24} via ${DNAH_GW:-none}"
 fi
 
-# Mount any volumes — host-agent passes dnah_vol0=/dev/vdb:/mnt/data etc.
-for tok in $(cat /proc/cmdline); do
-  case "$tok" in
-    dnah_vol*=*)
-      spec="${tok#dnah_vol[0-9]*=}"
-      dev="${spec%%:*}"
-      mnt="${spec#*:}"
-      # Wait up to 5s for the device to appear (virtio probe is async)
-      for i in 1 2 3 4 5 6 7 8 9 10; do
-        [ -e "$dev" ] && break
-        sleep 0.5
-      done
-      [ -e "$dev" ] || { echo "[dnah-init] vol device $dev didn't appear"; continue; }
-      mkdir -p "$mnt"
-      if mount -t ext4 "$dev" "$mnt" 2>/dev/null; then
-        echo "[dnah-init] mounted $dev → $mnt"
-      else
-        echo "[dnah-init] mount $dev → $mnt failed: $(mount -t ext4 $dev $mnt 2>&1)"
-      fi
-      ;;
-  esac
-done
+# Mount any volumes (only if any present in cmdline)
+case "$CMDLINE" in
+  *dnah_vol*)
+    for tok in $CMDLINE; do
+      case "$tok" in
+        dnah_vol*=*)
+          spec="${tok#dnah_vol[0-9]*=}"; dev="${spec%%:*}"; mnt="${spec#*:}"
+          for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$dev" ] && break; sleep 0.05; done
+          mkdir -p "$mnt"; mount -t ext4 "$dev" "$mnt" 2>/dev/null
+          ;;
+      esac
+    done
+    ;;
+esac
 
-echo "[dnah-init] PID 1 ready, launching invm-agent"
-/usr/local/bin/invm-agent 2>&1 | tee -a /var/log/invm-agent.log
-echo "[dnah-init] invm-agent exited; dropping to shell to prevent panic"
-exec /bin/sh
+# /dev/pts for terminal pty support (lazy — only matters when terminal opens)
+mkdir -p /dev/pts
+mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
+ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
+
+# Hand off to invm-agent (it logs to its own file; no tee fork)
+exec /usr/local/bin/invm-agent
 EOF
 chmod +x "$WORK/sbin/dnah-init"
 

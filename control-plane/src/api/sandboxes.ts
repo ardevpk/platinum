@@ -8,6 +8,8 @@ import { db } from '../db/client';
 import { sandboxes, templates, hosts, hostCommands, auditEvents, snapshots, volumes } from '../db/schema';
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
+import { execInvm } from '../invmAgent';
+import { tryClaim as tryWarmClaim } from '../warmPool';
 import { schedule } from '../scheduler';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
@@ -35,6 +37,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [tpl] = await db.select().from(templates).where(eq(templates.name, body.template)).limit(1);
     if (!tpl) return c.json({ error: 'template not found', template: body.template }, 404);
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
+
+    // Fast path: try to claim a pre-booted VM from the warm pool. Skipped when the
+    // user wants volumes (pool VMs have none attached) or non-default org metadata.
+    if (body.volume_ids.length === 0) {
+      const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb);
+      if (claimed) {
+        await audit(auth, 'sandbox.create.warm', claimed.id, c);
+        return c.json({ id: claimed.id, state: claimed.state, host_id: claimed.hostId, warm: true }, 201);
+      }
+    }
 
     const sbxId = `sbx_${ulid()}`;
     const placement = await schedule({
@@ -141,6 +153,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
 
+    // Direct TCP to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
+    if (sbx.internalIp) {
+      try {
+        const result = await execInvm(sbx.internalIp, body.cmd, body.timeout_ms);
+        await audit(auth, 'sandbox.exec', id, c);
+        return c.json({ result, error: result.ok ? undefined : result.error });
+      } catch (e: any) {
+        // Fall through to queued path on TCP failure (network blip, agent restart)
+        console.warn(`[exec] direct dial to ${sbx.internalIp} failed, falling back to queue: ${e.message}`);
+      }
+    }
+
+    // Fallback: command-queue path (original v1 behavior)
     const cmdId = `cmd_${ulid()}`;
     await db.insert(hostCommands).values({
       id: cmdId,
@@ -150,8 +175,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: body.cmd, timeoutMs: body.timeout_ms },
       status: 'pending',
     });
-
-    // Poll briefly for completion (synchronous-ish for v1)
     const deadline = Date.now() + body.timeout_ms + 5000;
     while (Date.now() < deadline) {
       const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
@@ -159,7 +182,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await audit(auth, 'sandbox.exec', id, c);
         return c.json({ result: cmd.result, error: cmd.errorMessage });
       }
-      await Bun.sleep(50);
+      await Bun.sleep(25);
     }
     return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
   })

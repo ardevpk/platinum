@@ -9,6 +9,7 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { volumesRoute } from './api/volumes';
+import { startPoolMaintenance } from './warmPool';
 import { ulid } from 'ulid';
 
 type Variables = { auth: AuthCtx };
@@ -55,6 +56,9 @@ app.get('/_admin/*', async (c) => {
 const port = parseInt(process.env.PORT ?? '3000');
 console.log(`[control-plane] starting on :${port}`);
 console.log(`[control-plane] ADMIN_TOKEN = ${process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me'}`);
+
+// Kick off background warm-pool maintenance — keeps N pre-booted VMs ready to claim.
+startPoolMaintenance();
 
 const server = Bun.serve({
   port,

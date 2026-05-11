@@ -35,25 +35,24 @@ type resp struct {
 }
 
 func main() {
-	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
 	addr := fmt.Sprintf("0.0.0.0:%d", guestPort)
-	log.Printf("[invm-agent] starting, listening on tcp %s (PATH=%s)", addr, os.Getenv("PATH"))
 
-	// Retry listen until eth0 is up (dnah-init may still be configuring it)
+	// Listen FIRST (0.0.0.0 binds without any NIC). Network setup runs in parallel.
+	// Tight retry — if Listen fails (rare, port collision) we abort hard.
 	var l net.Listener
-	for tries := 0; tries < 40; tries++ {
+	for tries := 0; tries < 50; tries++ {
 		var err error
 		l, err = net.Listen("tcp", addr)
 		if err == nil { break }
-		log.Printf("[invm-agent] listen retry %d: %v", tries, err)
-		time.Sleep(250 * time.Millisecond)
-		if tries == 39 { log.Fatalf("listen: %v", err) }
+		time.Sleep(10 * time.Millisecond)
+		if tries == 49 { log.Fatalf("listen %s: %v", addr, err) }
 	}
 	defer l.Close()
-	log.Printf("[invm-agent] ready")
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.Printf("[invm-agent] ready on %s", addr)
 
 	for {
 		c, err := l.Accept()
