@@ -53,11 +53,67 @@ type vmEntry struct {
 	jailDir  string
 	apiSock  string
 	vsockCid uint32
+	tapName  string
+	ip       string  // 10.42.0.X
+	mac      string
 }
 var (
 	vmsMu sync.Mutex
 	vms   = map[string]*vmEntry{}
+
+	// Per-host IP allocator: 10.42.0.10 .. 10.42.0.250
+	ipMu      sync.Mutex
+	nextIPOct = 10
+	usedIPs   = map[int]bool{}
 )
+
+const (
+	bridgeName = "dnah-br0"
+	hostGwIP   = "10.42.0.1"
+	netmask    = "255.255.255.0"
+)
+
+func allocIP() (int, string, string, error) {
+	ipMu.Lock()
+	defer ipMu.Unlock()
+	for tries := 0; tries < 250; tries++ {
+		o := nextIPOct
+		nextIPOct++
+		if nextIPOct > 250 { nextIPOct = 10 }
+		if usedIPs[o] { continue }
+		usedIPs[o] = true
+		ip := fmt.Sprintf("10.42.0.%d", o)
+		// MAC: 02:dn:00:00:00:XX  (locally administered)
+		mac := fmt.Sprintf("02:dn:42:00:00:%02x", o)
+		// Note: 'dn' is invalid hex — fix
+		mac = fmt.Sprintf("02:42:00:00:00:%02x", o)
+		return o, ip, mac, nil
+	}
+	return 0, "", "", fmt.Errorf("no free IPs in pool")
+}
+
+func releaseIP(o int) {
+	ipMu.Lock(); delete(usedIPs, o); ipMu.Unlock()
+}
+
+func setupTAP(tapName, mac string) error {
+	// ip tuntap add dev tapNN mode tap; ip link set tapNN master dnah-br0; ip link set tapNN up
+	cmds := [][]string{
+		{"ip", "tuntap", "add", "dev", tapName, "mode", "tap"},
+		{"ip", "link", "set", "dev", tapName, "master", bridgeName},
+		{"ip", "link", "set", "dev", tapName, "up"},
+	}
+	for _, c := range cmds {
+		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%v: %w: %s", c, err, out)
+		}
+	}
+	return nil
+}
+
+func teardownTAP(tapName string) {
+	exec.Command("ip", "link", "del", "dev", tapName).Run()
+}
 
 func main() {
 	if publicIP == "" {
@@ -163,16 +219,17 @@ func handle(ctx context.Context, c hostCommand) {
 			RootfsPath string `json:"rootfsPath"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if err := startVM(p.SandboxID, p.CPU, p.RamMb, p.KernelPath, p.RootfsPath, p.VsockCid); err != nil {
+		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.KernelPath, p.RootfsPath, p.VsockCid)
+		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
 			ready := waitForGuestReady(p.SandboxID, 15*time.Second)
 			if ready {
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running"}
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			} else {
 				errMsg = "in-VM agent didn't respond within 15s"
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 			}
 		}
 
@@ -217,9 +274,10 @@ func handle(ctx context.Context, c hostCommand) {
 
 // ───────────────────────── Cloud Hypervisor ─────────────────────────
 
-func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vsockCid uint32) error {
+// startVM returns (internalIP, error).
+func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vsockCid uint32) (string, error) {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-	if err := os.MkdirAll(jailDir, 0755); err != nil { return err }
+	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
 	apiSock := filepath.Join(jailDir, "api.sock")
 	vsockSock := filepath.Join(jailDir, "vsock.sock")
 	overlayPath := filepath.Join(jailDir, "rootfs.ext4")
@@ -227,16 +285,28 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1))
 	clone := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
 	if out, err := clone.CombinedOutput(); err != nil {
-		return fmt.Errorf("clone rootfs: %w: %s", err, out)
+		return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
 	}
+
+	// Network: allocate IP + create TAP attached to dnah-br0
+	ipOct, ip, mac, err := allocIP()
+	if err != nil { return "", err }
+	tapName := fmt.Sprintf("dnah-tap-%d", vsockCid&0xffff) // fits in 15-char IFNAMSIZ
+	if err := setupTAP(tapName, mac); err != nil {
+		releaseIP(ipOct); return "", fmt.Errorf("setupTAP: %w", err)
+	}
+
+	// Network config passed via custom kernel cmdline tokens — dnah-init parses these.
+	netCmdline := fmt.Sprintf("dnah_ip=%s dnah_gw=%s dnah_mask=24", ip, hostGwIP)
 
 	args := []string{
 		"--api-socket", apiSock,
 		"--kernel", kernelPath,
 		"--disk", fmt.Sprintf("path=%s,readonly=off,image_type=raw", overlayPath),
-		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init quiet",
+		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init quiet " + netCmdline,
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
 		"--memory", fmt.Sprintf("size=%dM,thp=on", ramMb),
+		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
 		"--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, vsockSock),
 		"--serial", "off", "--console", "off",
 		"--seccomp", "true",
@@ -244,14 +314,21 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 	cmd := exec.Command(chBinary, args...)
 	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil { return fmt.Errorf("ch start: %w", err) }
+	if err := cmd.Start(); err != nil {
+		teardownTAP(tapName); releaseIP(ipOct)
+		return "", fmt.Errorf("ch start: %w", err)
+	}
 
 	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, vsockCid: vsockCid}
+	vms[sandboxID] = &vmEntry{
+		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
+		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
+	}
 	vmsMu.Unlock()
 
-	log.Printf("[host-agent] sandbox %s started (pid=%d cid=%d)", sandboxID, cmd.Process.Pid, vsockCid)
-	return nil
+	log.Printf("[host-agent] sandbox %s started (pid=%d cid=%d ip=%s tap=%s)",
+		sandboxID, cmd.Process.Pid, vsockCid, ip, tapName)
+	return ip, nil
 }
 
 func stopVM(sandboxID string) {
@@ -270,8 +347,13 @@ func stopVM(sandboxID string) {
 			_ = syscall.Kill(-v.cmd.Process.Pid, syscall.SIGKILL)
 		}
 	}
+	if v.tapName != "" { teardownTAP(v.tapName) }
+	if v.ip != "" {
+		var oct int; fmt.Sscanf(v.ip, "10.42.0.%d", &oct)
+		if oct > 0 { releaseIP(oct) }
+	}
 	_ = os.RemoveAll(v.jailDir)
-	log.Printf("[host-agent] sandbox %s stopped", sandboxID)
+	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 }
 
 // ───────────────────────── vsock to in-VM agent ─────────────────────────

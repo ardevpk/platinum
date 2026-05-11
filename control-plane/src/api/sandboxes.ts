@@ -117,6 +117,39 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
   })
 
+  .post('/:id/expose', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = z.object({
+      port: z.number().int().min(1).max(65535),
+      // Future: requires_token for HMAC-gated public links
+    }).parse(await c.req.json());
+
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
+
+    // Add port to exposed_ports if not already present
+    const ports = sbx.exposedPorts ?? [];
+    if (!ports.includes(body.port)) {
+      ports.push(body.port);
+      await db.update(sandboxes).set({ exposedPorts: ports }).where(eq(sandboxes.id, id));
+    }
+
+    // URL: <port>-<short_id>.<HOST_PUBLIC_IP>.nip.io  (no DNS setup needed)
+    const shortId = id.replace(/^sbx_/, '').toLowerCase();
+    const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
+    const edgePort = parseInt(process.env.EDGE_PORT ?? '80');
+    const portSuffix = edgePort === 80 ? '' : `:${edgePort}`;
+    const url = `http://${body.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
+
+    await audit(auth, 'sandbox.expose', id, c);
+    return c.json({ url, port: body.port, sandbox_id: id });
+  })
+
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');

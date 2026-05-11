@@ -11,6 +11,8 @@ WorkingDirectory=/home/ubuntu/daytonah/control-plane
 Environment=DATABASE_URL=postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah
 Environment=ADMIN_TOKEN=dev_admin_token_change_me
 Environment=PORT=3000
+Environment=PUBLIC_HOST_IP=51.159.202.231
+Environment=EDGE_PORT=80
 ExecStart=/home/ubuntu/.bun/bin/bun run src/server.ts
 Restart=always
 RestartSec=2

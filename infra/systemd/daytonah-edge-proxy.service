@@ -1,0 +1,20 @@
+[Unit]
+Description=DaytoNah edge proxy (Bun)
+After=network-online.target daytonah-control-plane.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/daytonah/edge-proxy
+Environment=DATABASE_URL=postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah
+Environment=EDGE_PORT=80
+ExecStart=/home/ubuntu/.bun/bin/bun run src/server.ts
+Restart=always
+RestartSec=2
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

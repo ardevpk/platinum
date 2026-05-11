@@ -1,0 +1,15 @@
+{
+  "name": "@daytonah/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": { "dnah": "./dist/dnah.js" },
+  "scripts": {
+    "dev": "bun src/index.ts",
+    "build": "bun build --compile --target=bun-linux-x64 src/index.ts --outfile=dist/dnah-linux-x64 && bun build --compile --target=bun-darwin-arm64 src/index.ts --outfile=dist/dnah-darwin-arm64",
+    "start": "bun src/index.ts"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}

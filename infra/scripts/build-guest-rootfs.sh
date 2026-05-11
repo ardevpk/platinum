@@ -38,8 +38,8 @@ hvc0::respawn:/sbin/getty -L 0 hvc0 vt100
 EOF
 mkdir -p "$WORK/proc" "$WORK/sys" "$WORK/dev" "$WORK/var/log" "$WORK/run"
 
-# Tiny init: mount essentials (tolerant), load vsock modules, exec in-VM agent.
-# PID 1 must NEVER exit (kernel panics) — we always exec a shell at the end.
+# Tiny init: mount essentials (tolerant), load modules, configure network from cmdline,
+# exec in-VM agent. PID 1 must NEVER exit (kernel panics) — always exec a shell at the end.
 cat > "$WORK/sbin/dnah-init" << 'EOF'
 #!/bin/sh
 mountpoint -q /proc || mount -t proc  proc  /proc 2>/dev/null
@@ -49,7 +49,7 @@ mkdir -p /dev/pts && mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts 2
 mkdir -p /tmp /run /var/log
 ip link set lo up 2>/dev/null
 
-# Load kernel modules (vsock chain). Try modprobe first, fall back to insmod by path.
+# Load kernel modules (vsock + virtio_net chain).
 KVER=$(uname -r)
 MOD_DIR=/lib/modules/$KVER/kernel
 load_mod() {
@@ -58,12 +58,35 @@ load_mod() {
     insmod "$f" 2>/dev/null
   done
 }
-# Chain: vsock → virtio_vsock_common → virtio_vsock_transport
 load_mod vsock
 load_mod vmw_vsock_virtio_transport_common
 load_mod vmw_vsock_virtio_transport
+load_mod virtio_net  # ensure NIC driver loaded
 
-echo "[dnah-init] PID 1 ready (modules loaded), launching invm-agent"
+# Network config — host-agent passes `dnah_ip=10.42.0.X dnah_gw=10.42.0.1 dnah_mask=24`
+# in /proc/cmdline. Parse and configure eth0.
+for tok in $(cat /proc/cmdline); do
+  case "$tok" in
+    dnah_ip=*)   DNAH_IP="${tok#dnah_ip=}";;
+    dnah_gw=*)   DNAH_GW="${tok#dnah_gw=}";;
+    dnah_mask=*) DNAH_MASK="${tok#dnah_mask=}";;
+  esac
+done
+if [ -n "$DNAH_IP" ]; then
+  # Wait for eth0 to appear (virtio-net probe is async)
+  for _ in 1 2 3 4 5; do
+    [ -e /sys/class/net/eth0 ] && break
+    sleep 0.1
+  done
+  ip link set eth0 up 2>/dev/null
+  ip addr add "${DNAH_IP}/${DNAH_MASK:-24}" dev eth0 2>/dev/null
+  if [ -n "$DNAH_GW" ]; then
+    ip route add default via "$DNAH_GW" 2>/dev/null
+  fi
+  echo "[dnah-init] eth0 configured: $DNAH_IP/${DNAH_MASK:-24} via ${DNAH_GW:-none}"
+fi
+
+echo "[dnah-init] PID 1 ready, launching invm-agent"
 /usr/local/bin/invm-agent 2>&1 | tee -a /var/log/invm-agent.log
 echo "[dnah-init] invm-agent exited; dropping to shell to prevent panic"
 exec /bin/sh
@@ -115,10 +138,10 @@ for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
   install -D -m 0644 "/lib/modules/$HOST_KVER/$f" "$WORK/lib/modules/$HOST_KVER/$f" 2>/dev/null || true
 done
 
-# Add kmod (modprobe) — Alpine package
-chroot "$WORK" /sbin/apk add --no-cache kmod 2>/dev/null || {
-  # Fallback: use busybox insmod manually in init
-  log "kmod not added via apk; will use busybox insmod"
+# Add useful packages — kmod for modprobe, python3 for http.server, curl, openssh-client
+log "Installing apk packages"
+chroot "$WORK" /sbin/apk add --no-cache kmod python3 curl 2>/dev/null || {
+  log "apk install partial; will use fallbacks"
 }
 
 # Build the ext4 image
