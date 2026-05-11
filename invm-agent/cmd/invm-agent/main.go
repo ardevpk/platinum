@@ -13,11 +13,11 @@ import (
 	"os"
 	"os/exec"
 	"time"
-
-	vsock "github.com/mdlayher/vsock"
 )
 
-const guestPort = 8000
+// Reserved high port for the in-VM agent control channel.
+// Docs: customer code MUST NOT bind to this port (will collide with the agent).
+const guestPort = 18047
 
 type req struct {
 	Op        string   `json:"op"`
@@ -34,16 +34,21 @@ type resp struct {
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	// PID 1 has no env; set a sane default PATH so exec lookups work.
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
-	log.Printf("[invm-agent] starting, listening on vsock:%d (PATH=%s)", guestPort, os.Getenv("PATH"))
+	addr := fmt.Sprintf("0.0.0.0:%d", guestPort)
+	log.Printf("[invm-agent] starting, listening on tcp %s (PATH=%s)", addr, os.Getenv("PATH"))
 
-	// Listen on VMADDR_CID_ANY for the configured port; host dials via guest's CID.
-	l, err := vsock.Listen(guestPort, nil)
-	if err != nil {
-		log.Fatalf("vsock listen: %v", err)
+	// Retry listen until eth0 is up (dnah-init may still be configuring it)
+	var l net.Listener
+	for tries := 0; tries < 40; tries++ {
+		var err error
+		l, err = net.Listen("tcp", addr)
+		if err == nil { break }
+		log.Printf("[invm-agent] listen retry %d: %v", tries, err)
+		time.Sleep(250 * time.Millisecond)
+		if tries == 39 { log.Fatalf("listen: %v", err) }
 	}
 	defer l.Close()
 	log.Printf("[invm-agent] ready")

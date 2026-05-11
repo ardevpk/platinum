@@ -254,6 +254,56 @@ func handle(ctx context.Context, c hostCommand) {
 		stopVM(p.SandboxID)
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
+	case "sandbox.snapshot":
+		var p struct {
+			SandboxID  string `json:"sandboxId"`
+			SnapshotID string `json:"snapshotId"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		res, err := snapshotVM(p.SandboxID, p.SnapshotID)
+		if err != nil { errMsg = err.Error() } else { result = res }
+
+	case "sandbox.restore":
+		var p struct {
+			SandboxID  string `json:"sandboxId"`
+			SnapshotID string `json:"snapshotId"`
+			VsockCid   uint32 `json:"vsockCid"`
+			KernelPath string `json:"kernelPath"`
+			RootfsPath string `json:"rootfsPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, false, "", p.KernelPath, p.RootfsPath)
+		if err != nil {
+			errMsg = err.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else if waitForGuestReady(p.SandboxID, 15*time.Second) {
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+		} else {
+			errMsg = "in-VM agent didn't respond within 15s after restore"
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		}
+
+	case "sandbox.clone":
+		var p struct {
+			SourceSandboxID string `json:"sourceSandboxId"`
+			SandboxID       string `json:"sandboxId"`
+			SnapshotID      string `json:"snapshotId"`
+			VsockCid        uint32 `json:"vsockCid"`
+			KernelPath      string `json:"kernelPath"`
+			RootfsPath      string `json:"rootfsPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		ip, err := restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath)
+		if err != nil {
+			errMsg = err.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else if waitForGuestReady(p.SandboxID, 15*time.Second) {
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+		} else {
+			errMsg = "in-VM agent didn't respond within 15s after clone"
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		}
+
 	default:
 		errMsg = "unknown op: " + c.Op
 	}
@@ -279,8 +329,8 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
 	apiSock := filepath.Join(jailDir, "api.sock")
-	vsockSock := filepath.Join(jailDir, "vsock.sock")
 	overlayPath := filepath.Join(jailDir, "rootfs.ext4")
+	_ = vsockCid // unused now — we removed --vsock; keep param for compat
 
 	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1))
 	clone := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
@@ -307,7 +357,6 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
 		"--memory", fmt.Sprintf("size=%dM,thp=on", ramMb),
 		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
-		"--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, vsockSock),
 		"--serial", "off", "--console", "off",
 		"--seccomp", "true",
 	}
@@ -328,6 +377,131 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 
 	log.Printf("[host-agent] sandbox %s started (pid=%d cid=%d ip=%s tap=%s)",
 		sandboxID, cmd.Process.Pid, vsockCid, ip, tapName)
+	return ip, nil
+}
+
+// snapshotVM pauses the VM, takes a CH snapshot directory, then resumes it.
+// v1: snapshots stay on local disk under /var/dnah/data/snapshots/<sandboxID>/<snapshotID>/.
+// v2: chunk + upload to object storage for cross-host portability.
+func snapshotVM(sandboxID, snapshotID string) (any, error) {
+	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
+	if !ok { return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID) }
+
+	snapDir := filepath.Join(dataRoot, "snapshots", sandboxID, snapshotID)
+	if err := os.MkdirAll(snapDir, 0755); err != nil { return nil, err }
+
+	start := time.Now()
+	// 1. Pause
+	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("pause: %w: %s", err, out)
+	}
+	// 2. Snapshot
+	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "snapshot", "file://"+snapDir).CombinedOutput(); err != nil {
+		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run() // best-effort resume
+		return nil, fmt.Errorf("snapshot: %w: %s", err, out)
+	}
+	// 3. Resume
+	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("resume after snapshot: %w: %s", err, out)
+	}
+	// Compute snapshot size
+	var size int64
+	filepath.Walk(snapDir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() { size += info.Size() }
+		return nil
+	})
+	took := time.Since(start)
+	log.Printf("[host-agent] sandbox %s snapshot %s done in %s (size=%d)", sandboxID, snapshotID, took, size)
+	return map[string]any{"path": snapDir, "sizeBytes": size, "tookMs": took.Milliseconds()}, nil
+}
+
+// restoreVM stops any current VM for sandboxID, then starts a fresh CH from the snapshot.
+// If clone=true, snapshot belongs to sourceSandboxID — we read from there but write into our own jail.
+//
+// CH 51 quirks (verified in vivo):
+//   - --kernel REQUIRED even with --restore
+//   - VM comes up Running (not Paused) — DO NOT call resume
+//   - --net/--vsock overrides ADD a NEW device on top of the restored one (causing 2 vsocks)
+//   - Best path: pass ONLY --kernel --restore --seccomp; let snapshot's config restore.
+//   - Pre-conditions before restore:
+//       1) The snapshot's disk path must exist (we re-create it under the same path)
+//       2) The TAP from the snapshot's net config must exist (we re-create with same name+MAC)
+//   - For SAME-sandbox restore, the snapshot's paths are exactly what we'd use anyway.
+//   - For clone (different sandbox id), this approach won't work — needs separate handling.
+func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string) (string, error) {
+	stopVM(sandboxID) // safe even if not running
+
+	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
+	apiSock := filepath.Join(jailDir, "api.sock")
+
+	srcSandbox := sandboxID
+	if clone { srcSandbox = sourceSandboxID }
+	snapDir := filepath.Join(dataRoot, "snapshots", srcSandbox, snapshotID)
+
+	// Read the snapshot's config so we can re-create matching pre-conditions
+	cfgBytes, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
+	if err != nil { return "", fmt.Errorf("read snapshot config: %w", err) }
+	var cfg struct {
+		Disks []struct{ Path string `json:"path"` } `json:"disks"`
+		Net   []struct{ Tap, Mac string }            `json:"net"`
+	}
+	_ = json.Unmarshal(cfgBytes, &cfg)
+
+	// 1) Re-create disk file at expected path (reflink-clone from template — fast)
+	if len(cfg.Disks) > 0 {
+		dst := cfg.Disks[0].Path
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil { return "", err }
+		if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, dst).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("clone rootfs to %s: %w: %s", dst, err, out)
+		}
+	}
+
+	// 2) Re-create TAP with the same name + MAC as the snapshot
+	var tapName, mac string
+	var ip string
+	var ipOct int
+	if len(cfg.Net) > 0 {
+		tapName, mac = cfg.Net[0].Tap, cfg.Net[0].Mac
+		// Tear down any stale TAP first (best-effort)
+		teardownTAP(tapName)
+		if err := setupTAP(tapName, mac); err != nil {
+			return "", fmt.Errorf("setupTAP %s: %w", tapName, err)
+		}
+		// Derive the IP from the MAC's last octet (we set them correlated in allocIP)
+		var lastByte int
+		fmt.Sscanf(mac[len(mac)-2:], "%x", &lastByte)
+		ip = fmt.Sprintf("10.42.0.%d", lastByte)
+		ipOct = lastByte
+		// mark this IP as in-use
+		ipMu.Lock(); usedIPs[ipOct] = true; ipMu.Unlock()
+	}
+
+	args := []string{
+		"--api-socket", apiSock,
+		"--kernel", kernelPath,
+		"--restore", fmt.Sprintf("source_url=file://%s", snapDir),
+		"--seccomp", "true",
+	}
+	// Re-attach net device with SAME tap+MAC as the snapshot (CH drops devices on restore in 51.1).
+	if tapName != "" && mac != "" {
+		args = append(args, "--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac))
+	}
+	cmd := exec.Command(chBinary, args...)
+	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		if tapName != "" { teardownTAP(tapName); releaseIP(ipOct) }
+		return "", fmt.Errorf("ch restore start: %w", err)
+	}
+
+	vmsMu.Lock()
+	vms[sandboxID] = &vmEntry{
+		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
+		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
+	}
+	vmsMu.Unlock()
+	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac)
 	return ip, nil
 }
 
@@ -365,7 +539,7 @@ func stopVM(sandboxID string) {
 //   3. Read "OK <local-port>\n" reply line
 //   4. Then it's a raw byte stream to the guest agent
 
-const guestPort = 8000
+const guestPort = 18047 // matches invm-agent control port
 
 type guestReq struct {
 	Op        string   `json:"op"`
@@ -380,47 +554,33 @@ type guestResp struct {
 	Error    string `json:"error,omitempty"`
 }
 
-// dialGuest connects to the guest agent via CH's unix-socket vsock bridge.
-// vmJailDir contains vsock.sock; ignored cid (kept for API symmetry).
-func dialGuestUnix(vsockSock string, port int, timeout time.Duration) (net.Conn, error) {
+// dialGuestTCP connects to the guest agent over TCP via the bridge.
+// Survives snapshot/restore (eth0 state is preserved with disk).
+func dialGuestTCP(ip string, port int, timeout time.Duration) (net.Conn, error) {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		conn, err := net.Dial("unix", vsockSock)
-		if err != nil { lastErr = err; time.Sleep(100 * time.Millisecond); continue }
-		// Send CONNECT line
-		conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		if _, err := conn.Write([]byte(fmt.Sprintf("CONNECT %d\n", port))); err != nil {
-			conn.Close(); lastErr = err; time.Sleep(100 * time.Millisecond); continue
-		}
-		// Read reply line "OK <port>\n" or "ERR\n"
-		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		buf := make([]byte, 64)
-		n, err := conn.Read(buf)
-		if err != nil { conn.Close(); lastErr = err; time.Sleep(100 * time.Millisecond); continue }
-		reply := string(buf[:n])
-		if !strings.HasPrefix(reply, "OK ") {
-			conn.Close()
-			lastErr = fmt.Errorf("CONNECT reply: %q", reply)
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		// Clear deadlines for app-level use
-		conn.SetReadDeadline(time.Time{}); conn.SetWriteDeadline(time.Time{})
-		return conn, nil
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", ip, port), 1*time.Second)
+		if err == nil { return conn, nil }
+		lastErr = err
+		time.Sleep(150 * time.Millisecond)
 	}
-	return nil, fmt.Errorf("guest unix=%s port=%d unreachable after %s: %v", vsockSock, port, timeout, lastErr)
+	return nil, fmt.Errorf("guest %s:%d unreachable after %s: %v", ip, port, timeout, lastErr)
 }
 
-// jailDirFor returns the per-VM directory.
-func vsockSockFor(sandboxID string) string {
-	return filepath.Join(dataRoot, "vms", sandboxID, "vsock.sock")
+// vmIPFor returns the current internal IP we have for the sandbox (in-memory).
+func vmIPFor(sandboxID string) string {
+	vmsMu.Lock(); defer vmsMu.Unlock()
+	if v, ok := vms[sandboxID]; ok { return v.ip }
+	return ""
 }
 
 func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
-	conn, err := dialGuestUnix(vsockSockFor(sandboxID), guestPort, timeout)
+	ip := vmIPFor(sandboxID)
+	if ip == "" { return false }
+	conn, err := dialGuestTCP(ip, guestPort, timeout)
 	if err != nil {
-		log.Printf("[host-agent] dial guest %s failed: %v", sandboxID, err)
+		log.Printf("[host-agent] dial guest %s (%s:%d) failed: %v", sandboxID, ip, guestPort, err)
 		return false
 	}
 	defer conn.Close()
@@ -431,7 +591,9 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 }
 
 func guestExec(sandboxID string, cmd []string, timeout time.Duration) (any, error) {
-	conn, err := dialGuestUnix(vsockSockFor(sandboxID), guestPort, 5*time.Second)
+	ip := vmIPFor(sandboxID)
+	if ip == "" { return nil, fmt.Errorf("no IP for sandbox %s", sandboxID) }
+	conn, err := dialGuestTCP(ip, guestPort, 5*time.Second)
 	if err != nil { return nil, err }
 	defer conn.Close()
 	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: cmd, TimeoutMs: int(timeout.Milliseconds())}); err != nil { return nil, err }

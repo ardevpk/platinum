@@ -5,7 +5,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { sandboxes, templates, hosts, hostCommands, auditEvents } from '../db/schema';
+import { sandboxes, templates, hosts, hostCommands, auditEvents, snapshots } from '../db/schema';
+import { desc } from 'drizzle-orm';
 import { schedule } from '../scheduler';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
@@ -115,6 +116,144 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await Bun.sleep(50);
     }
     return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
+  })
+
+  // ── snapshots ──
+  .post('/:id/snapshot', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+
+    const snapId = `snap_${ulid()}`;
+    const cmdId = `cmd_${ulid()}`;
+    await db.insert(hostCommands).values({
+      id: cmdId,
+      hostId: sbx.hostId!,
+      sandboxId: id,
+      op: 'sandbox.snapshot',
+      payload: { sandboxId: id, snapshotId: snapId },
+      status: 'pending',
+    });
+
+    // Synchronous-ish: poll for completion (max 60s for memory snapshot)
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline) {
+      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+      if (cmd?.status === 'done') {
+        const r = (cmd.result ?? {}) as any;
+        await db.insert(snapshots).values({
+          id: snapId,
+          sandboxId: id,
+          manifestKey: r.path ?? `local://${id}/${snapId}`,
+          manifestSignature: 'unsigned-v1', // TODO Ed25519 sign per 08b §6.5
+          sizeBytes: r.sizeBytes ?? 0,
+          uniqueBytes: r.sizeBytes ?? 0,
+        });
+        await audit(auth, 'sandbox.snapshot', id, c);
+        return c.json({ id: snapId, sandbox_id: id, size_bytes: r.sizeBytes ?? 0, took_ms: r.tookMs ?? 0 });
+      }
+      if (cmd?.status === 'failed') return c.json({ error: 'snapshot failed', detail: cmd.errorMessage }, 500);
+      await Bun.sleep(50);
+    }
+    return c.json({ error: 'snapshot timed out' }, 504);
+  })
+
+  .get('/:id/snapshots', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx) return c.json({ error: 'not found' }, 404);
+    const rows = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt));
+    return c.json(rows);
+  })
+
+  .post('/:id/restore', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx) return c.json({ error: 'not found' }, 404);
+
+    // Find target snapshot: latest if not specified
+    let snapId = body.snapshot_id;
+    if (!snapId) {
+      const [latest] = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1);
+      if (!latest) return c.json({ error: 'no snapshot to restore' }, 404);
+      snapId = latest.id;
+    }
+
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+    if (!tpl) return c.json({ error: 'template missing' }, 500);
+
+    await db.update(sandboxes).set({ state: 'resuming' }).where(eq(sandboxes.id, id));
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`,
+      hostId: sbx.hostId!,
+      sandboxId: id,
+      op: 'sandbox.restore',
+      payload: { sandboxId: id, snapshotId: snapId, vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath },
+      status: 'pending',
+    });
+    await audit(auth, 'sandbox.restore', id, c);
+    return c.json({ id, snapshot_id: snapId, state: 'resuming' });
+  })
+
+  .post('/:id/clone', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx) return c.json({ error: 'not found' }, 404);
+
+    let snapId = body.snapshot_id;
+    if (!snapId) {
+      const [latest] = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1);
+      if (!latest) return c.json({ error: 'no snapshot to clone from' }, 404);
+      snapId = latest.id;
+    }
+
+    // Schedule new sandbox with same shape on same host (later: any host)
+    const newId = `sbx_${ulid()}`;
+    const newCid = 100 + Math.floor(Math.random() * 100000);
+    await db.insert(sandboxes).values({
+      id: newId,
+      orgId: auth.orgId,
+      templateId: sbx.templateId,
+      hostId: sbx.hostId,
+      state: 'resuming',
+      cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
+      vsockCid: newCid,
+      metadata: { clonedFrom: id, snapshotId: snapId },
+    });
+    // Bump capacity on the host
+    await db.execute(sqlExpr`UPDATE ${hosts} SET cpu_allocated = cpu_allocated + ${sbx.cpu}, ram_allocated_mb = ram_allocated_mb + ${sbx.ramMb}, disk_allocated_gb = disk_allocated_gb + ${sbx.diskGb} WHERE id = ${sbx.hostId!}`);
+
+    const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`,
+      hostId: sbx.hostId!,
+      sandboxId: newId,
+      op: 'sandbox.clone',
+      payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: newCid,
+                 kernelPath: tpl2?.kernelPath, rootfsPath: tpl2?.rootfsPath },
+      status: 'pending',
+    });
+    await audit(auth, 'sandbox.clone', newId, c);
+    return c.json({ id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming' }, 201);
   })
 
   .post('/:id/expose', async (c) => {

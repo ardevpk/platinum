@@ -96,6 +96,18 @@ export const hostCommands = pgTable('host_commands', {
   hostStatusIdx: index('cmd_host_status_idx').on(t.hostId, t.status, t.createdAt),
 }));
 
+export const snapshots = pgTable('snapshots', {
+  id: text('id').primaryKey(),
+  sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id),
+  manifestKey: text('manifest_key').notNull(),
+  manifestSignature: text('manifest_signature').notNull(),
+  sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
+  uniqueBytes: bigint('unique_bytes', { mode: 'number' }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  sbxIdx: index('snapshots_sandbox_idx').on(t.sandboxId, t.createdAt),
+}));
+
 export const auditEvents = pgTable('audit_events', {
   id: text('id').primaryKey(),
   orgId: text('org_id').references(() => orgs.id),
