@@ -1,0 +1,47 @@
+# Secrets — never commit
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*_rsa
+*_ed25519
+*_ecdsa
+secrets/
+**/credentials.json
+**/service-account*.json
+
+# Dependencies
+node_modules/
+.bun/
+target/        # Rust
+dist/
+build/
+*.egg-info/
+__pycache__/
+.venv/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Logs / runtime
+*.log
+logs/
+tmp/
+.cache/
+
+# Build / artifacts
+*.tar.gz
+*.tar.zst
+*.iso
+*.img
+*.qcow2
+*.raw
+*.snap
+vmlinux
+initramfs.cpio*

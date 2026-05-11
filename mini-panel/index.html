@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DaytoNah Admin</title>
+<script src="https://unpkg.com/htmx.org@1.9.12"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: ui-monospace, "JetBrains Mono", "Menlo", monospace; }
+  .ok { color: #10b981 } .warn { color: #f59e0b } .err { color: #ef4444 }
+  .tab { cursor: pointer; }
+  .tab.active { background: #6d28d9; color: white; }
+</style>
+</head>
+<body class="bg-zinc-950 text-zinc-100 min-h-screen">
+<header class="border-b border-zinc-800 px-4 py-2 flex justify-between items-center">
+  <div class="flex items-center gap-3">
+    <span class="text-purple-400 font-bold">⬢ DaytoNah</span>
+    <span class="text-xs text-zinc-500">PAR2 · dev</span>
+  </div>
+  <nav class="flex gap-1 text-sm">
+    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="hosts">Hosts</button>
+    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="sandboxes">Sandboxes</button>
+    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="templates">Templates</button>
+    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="commands">Commands</button>
+    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="audit">Audit</button>
+  </nav>
+</header>
+<main class="p-4">
+  <section id="hosts" class="tab-pane"
+    hx-get="/internal/admin/hosts" hx-trigger="load, every 5s"
+    hx-headers='js:authHeaders()'>Loading…</section>
+  <section id="sandboxes" class="tab-pane hidden"
+    hx-get="/internal/admin/sandboxes" hx-trigger="load, every 3s"
+    hx-headers='js:authHeaders()'>Loading…</section>
+  <section id="templates" class="tab-pane hidden"
+    hx-get="/internal/admin/templates" hx-trigger="load, every 10s"
+    hx-headers='js:authHeaders()'>Loading…</section>
+  <section id="commands" class="tab-pane hidden"
+    hx-get="/internal/admin/commands" hx-trigger="load, every 2s"
+    hx-headers='js:authHeaders()'>Loading…</section>
+  <section id="audit" class="tab-pane hidden"
+    hx-get="/internal/admin/audit" hx-trigger="load, every 5s"
+    hx-headers='js:authHeaders()'>Loading…</section>
+</main>
+<script>
+let token = localStorage.getItem('dnah_admin_token');
+if (!token) {
+  token = prompt('Admin token (default: dev_admin_token_change_me):') || 'dev_admin_token_change_me';
+  localStorage.setItem('dnah_admin_token', token);
+}
+window.authHeaders = () => ({ 'Authorization': 'Bearer ' + token });
+
+document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.add('hidden'));
+  b.classList.add('active');
+  document.getElementById(b.dataset.pane).classList.remove('hidden');
+}));
+document.querySelector('.tab').click();
+
+window.dnahAction = async (op, id) => {
+  if (!confirm(`${op} on ${id}?`)) return;
+  let path, body, method = 'POST';
+  if (op === 'sandbox-delete') {
+    path = '/v1/sandboxes/' + id;
+    method = 'DELETE';
+  }
+  const r = await fetch(path, {
+    method, headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!r.ok) alert('Failed: ' + r.status + ' ' + await r.text());
+  htmx.trigger(document.body, 'refresh');
+};
+</script>
+</body>
+</html>

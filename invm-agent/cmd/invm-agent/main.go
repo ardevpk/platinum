@@ -1,0 +1,128 @@
+// In-VM agent — runs as PID 1 (or invoked by /sbin/dnah-init) inside the guest.
+// Listens on AF_VSOCK port 8000, handles ping/exec/file ops from the host agent.
+
+package main
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"time"
+
+	vsock "github.com/mdlayher/vsock"
+)
+
+const guestPort = 8000
+
+type req struct {
+	Op        string   `json:"op"`
+	Cmd       []string `json:"cmd,omitempty"`
+	TimeoutMs int      `json:"timeout_ms,omitempty"`
+}
+type resp struct {
+	OK       bool   `json:"ok"`
+	Stdout   string `json:"stdout,omitempty"`
+	Stderr   string `json:"stderr,omitempty"`
+	ExitCode int    `json:"exit_code"`
+	Error    string `json:"error,omitempty"`
+}
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	// PID 1 has no env; set a sane default PATH so exec lookups work.
+	if os.Getenv("PATH") == "" {
+		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	}
+	log.Printf("[invm-agent] starting, listening on vsock:%d (PATH=%s)", guestPort, os.Getenv("PATH"))
+
+	// Listen on VMADDR_CID_ANY for the configured port; host dials via guest's CID.
+	l, err := vsock.Listen(guestPort, nil)
+	if err != nil {
+		log.Fatalf("vsock listen: %v", err)
+	}
+	defer l.Close()
+	log.Printf("[invm-agent] ready")
+
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			log.Printf("[invm-agent] accept: %v", err)
+			continue
+		}
+		go handle(c)
+	}
+}
+
+func handle(c net.Conn) {
+	defer c.Close()
+	for {
+		var r req
+		if err := readJSON(c, &r, 0); err != nil {
+			if err != io.EOF { log.Printf("[invm-agent] read: %v", err) }
+			return
+		}
+		var out resp
+		switch r.Op {
+		case "ping":
+			out = resp{OK: true}
+		case "exec":
+			out = doExec(r.Cmd, r.TimeoutMs)
+		default:
+			out = resp{OK: false, Error: "unknown op: " + r.Op}
+		}
+		if err := writeJSON(c, out); err != nil {
+			log.Printf("[invm-agent] write: %v", err)
+			return
+		}
+	}
+}
+
+func doExec(args []string, timeoutMs int) resp {
+	if len(args) == 0 { return resp{OK: false, Error: "empty cmd"} }
+	if timeoutMs == 0 { timeoutMs = 30000 }
+	cmd := exec.Command(args[0], args[1:]...)
+	type capture struct{ b []byte }
+	var so, se capture
+	cmd.Stdout = writerFunc(func(p []byte) (int, error) { so.b = append(so.b, p...); return len(p), nil })
+	cmd.Stderr = writerFunc(func(p []byte) (int, error) { se.b = append(se.b, p...); return len(p), nil })
+	done := make(chan error, 1)
+	if err := cmd.Start(); err != nil { return resp{OK: false, Error: err.Error()} }
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		exit := 0
+		if ee, ok := err.(*exec.ExitError); ok { exit = ee.ExitCode() } else if err != nil { exit = -1 }
+		return resp{OK: true, Stdout: string(so.b), Stderr: string(se.b), ExitCode: exit}
+	case <-time.After(time.Duration(timeoutMs) * time.Millisecond):
+		_ = cmd.Process.Kill()
+		return resp{OK: false, Error: "timeout", Stdout: string(so.b), Stderr: string(se.b)}
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
+
+func writeJSON(c net.Conn, v any) error {
+	b, _ := json.Marshal(v)
+	hdr := make([]byte, 4)
+	binary.BigEndian.PutUint32(hdr, uint32(len(b)))
+	if _, err := c.Write(hdr); err != nil { return err }
+	_, err := c.Write(b)
+	return err
+}
+
+func readJSON(c net.Conn, v any, deadline time.Duration) error {
+	if deadline > 0 { c.SetReadDeadline(time.Now().Add(deadline)) } else { c.SetReadDeadline(time.Time{}) }
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(c, hdr); err != nil { return err }
+	n := binary.BigEndian.Uint32(hdr)
+	if n > 16*1024*1024 { return fmt.Errorf("too large: %d", n) }
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(c, buf); err != nil { return err }
+	return json.Unmarshal(buf, v)
+}

@@ -1,0 +1,17 @@
+[Unit]
+Description=DaytoNah host agent
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=CONTROL_PLANE_URL=http://127.0.0.1:3000
+Environment=ADMIN_TOKEN=dev_admin_token_change_me
+ExecStart=/usr/local/bin/host-agent
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

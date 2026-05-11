@@ -1,0 +1,128 @@
+// Internal host-agent endpoints.
+// The host agent uses these to register, heartbeat, and poll/complete commands.
+
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { db } from '../db/client';
+import { hosts, hostCommands, sandboxes } from '../db/schema';
+import { eq, and, sql } from 'drizzle-orm';
+import { ulid } from 'ulid';
+import { releaseCapacity } from '../scheduler';
+import type { AuthCtx } from '../auth';
+
+const RegisterBody = z.object({
+  id: z.string().optional(),
+  region: z.string(),
+  zone: z.string(),
+  publicIp: z.string(),
+  internalIp: z.string().optional(),
+  cpuTotal: z.number().int(),
+  ramTotalMb: z.number().int(),
+  diskTotalGb: z.number().int(),
+  agentVersion: z.string(),
+});
+
+const HeartbeatBody = z.object({
+  cpuAllocated: z.number().int().optional(),
+  ramAllocatedMb: z.number().int().optional(),
+  diskAllocatedGb: z.number().int().optional(),
+});
+
+const CompleteBody = z.object({
+  commandId: z.string(),
+  status: z.enum(['done', 'failed']),
+  result: z.any().optional(),
+  errorMessage: z.string().optional(),
+  // Optional state changes the host agent reports back about a sandbox
+  sandboxStateUpdate: z.object({
+    sandboxId: z.string(),
+    state: z.string(),
+    internalIp: z.string().optional(),
+    errorMessage: z.string().optional(),
+  }).optional(),
+});
+
+export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  .post('/register', async (c) => {
+    const body = RegisterBody.parse(await c.req.json());
+    const id = body.id ?? `host_${ulid()}`;
+    await db.insert(hosts).values({
+      id,
+      region: body.region, zone: body.zone,
+      publicIp: body.publicIp, internalIp: body.internalIp,
+      state: 'ready',
+      cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
+      lastHeartbeat: new Date(),
+      agentVersion: body.agentVersion,
+    }).onConflictDoUpdate({
+      target: hosts.id,
+      set: {
+        publicIp: body.publicIp, internalIp: body.internalIp,
+        cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
+        state: 'ready', agentVersion: body.agentVersion,
+        lastHeartbeat: new Date(),
+      },
+    });
+    return c.json({ id });
+  })
+
+  .post('/:id/heartbeat', async (c) => {
+    const id = c.req.param('id');
+    const body = HeartbeatBody.parse(await c.req.json());
+    const upd: any = { lastHeartbeat: new Date() };
+    if (body.cpuAllocated !== undefined) upd.cpuAllocated = body.cpuAllocated;
+    if (body.ramAllocatedMb !== undefined) upd.ramAllocatedMb = body.ramAllocatedMb;
+    if (body.diskAllocatedGb !== undefined) upd.diskAllocatedGb = body.diskAllocatedGb;
+    await db.update(hosts).set(upd).where(eq(hosts.id, id));
+    return c.json({ ok: true });
+  })
+
+  // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.
+  .post('/:id/commands/poll', async (c) => {
+    const id = c.req.param('id');
+    const max = parseInt(c.req.query('max') ?? '8');
+    const rows = await db.execute(sql`
+      WITH picked AS (
+        SELECT id FROM ${hostCommands}
+         WHERE host_id = ${id} AND status = 'pending'
+         ORDER BY created_at ASC
+         LIMIT ${max}
+         FOR UPDATE SKIP LOCKED
+      )
+      UPDATE ${hostCommands}
+         SET status = 'in_progress', picked_at = now()
+       WHERE id IN (SELECT id FROM picked)
+       RETURNING *
+    `);
+    return c.json(rows);
+  })
+
+  .post('/:id/commands/complete', async (c) => {
+    const hostId = c.req.param('id');
+    const body = CompleteBody.parse(await c.req.json());
+    await db.update(hostCommands).set({
+      status: body.status,
+      result: body.result,
+      errorMessage: body.errorMessage,
+      finishedAt: new Date(),
+    }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
+
+    // Apply optional sandbox state update reported by host
+    if (body.sandboxStateUpdate) {
+      const u = body.sandboxStateUpdate;
+      const upd: any = { state: u.state };
+      if (u.internalIp) upd.internalIp = u.internalIp;
+      if (u.errorMessage) upd.errorMessage = u.errorMessage;
+      if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
+      if (u.state === 'stopped' || u.state === 'deleted') {
+        upd.stoppedAt = new Date();
+        // Release capacity
+        const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+        if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb);
+      }
+      if (u.state === 'deleted') upd.deletedAt = new Date();
+      await db.update(sandboxes).set(upd).where(eq(sandboxes.id, u.sandboxId));
+    }
+    return c.json({ ok: true });
+  });

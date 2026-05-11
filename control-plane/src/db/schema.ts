@@ -1,0 +1,125 @@
+// DaytoNah — control plane Postgres schema (Drizzle).
+// Reference: BUILD.md §7.3, research/07 §17-§19.
+
+import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index } from 'drizzle-orm/pg-core';
+
+export const orgs = pgTable('orgs', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const apiKeys = pgTable('api_keys', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => orgs.id),
+  prefix: text('prefix').notNull().unique(),
+  hash: text('hash').notNull(),
+  scopes: jsonb('scopes').notNull().$type<string[]>(),
+  name: text('name'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  lastUsedAt: timestamp('last_used_at', { withTimezone: true }),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+});
+
+export const hosts = pgTable('hosts', {
+  id: text('id').primaryKey(),
+  region: text('region').notNull(),
+  zone: text('zone').notNull(),
+  publicIp: text('public_ip').notNull(),
+  internalIp: text('internal_ip'),
+  state: text('state').notNull(), // registering | ready | draining | quarantined | gone
+  cpuTotal: integer('cpu_total').notNull(),
+  ramTotalMb: integer('ram_total_mb').notNull(),
+  diskTotalGb: integer('disk_total_gb').notNull(),
+  cpuAllocated: integer('cpu_allocated').notNull().default(0),
+  ramAllocatedMb: integer('ram_allocated_mb').notNull().default(0),
+  diskAllocatedGb: integer('disk_allocated_gb').notNull().default(0),
+  lastHeartbeat: timestamp('last_heartbeat', { withTimezone: true }).notNull(),
+  agentVersion: text('agent_version'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  stateIdx: index('hosts_state_idx').on(t.state, t.region),
+}));
+
+export const templates = pgTable('templates', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').references(() => orgs.id), // null = global
+  name: text('name').notNull(),
+  version: text('version').notNull(),
+  kernelPath: text('kernel_path').notNull(),    // path on host filesystem (v1)
+  rootfsPath: text('rootfs_path').notNull(),
+  defaultCpu: integer('default_cpu').notNull(),
+  defaultRamMb: integer('default_ram_mb').notNull(),
+  defaultDiskGb: integer('default_disk_gb').notNull(),
+  state: text('state').notNull(), // building | ready | failed | deprecated
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const sandboxes = pgTable('sandboxes', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => orgs.id),
+  templateId: text('template_id').notNull().references(() => templates.id),
+  hostId: text('host_id').references(() => hosts.id),
+  state: text('state').notNull(),
+  cpu: integer('cpu').notNull(),
+  ramMb: integer('ram_mb').notNull(),
+  diskGb: integer('disk_gb').notNull(),
+  vsockCid: integer('vsock_cid'),
+  internalIp: text('internal_ip'),
+  exposedPorts: jsonb('exposed_ports').$type<number[]>().default([]),
+  metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}),
+  errorMessage: text('error_message'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  stoppedAt: timestamp('stopped_at', { withTimezone: true }),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  orgStateIdx: index('sbx_org_state_idx').on(t.orgId, t.state),
+  hostStateIdx: index('sbx_host_state_idx').on(t.hostId, t.state),
+}));
+
+// Pending commands the host agent should execute. Host agent polls for new rows.
+// Simple queue: one row per command, status transitions: pending → in_progress → done|failed
+export const hostCommands = pgTable('host_commands', {
+  id: text('id').primaryKey(),
+  hostId: text('host_id').notNull().references(() => hosts.id),
+  sandboxId: text('sandbox_id'),
+  op: text('op').notNull(), // 'sandbox.create' | 'sandbox.exec' | 'sandbox.stop' | 'sandbox.delete'
+  payload: jsonb('payload').notNull(),
+  status: text('status').notNull().default('pending'),
+  result: jsonb('result'),
+  errorMessage: text('error_message'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  pickedAt: timestamp('picked_at', { withTimezone: true }),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+}, (t) => ({
+  hostStatusIdx: index('cmd_host_status_idx').on(t.hostId, t.status, t.createdAt),
+}));
+
+export const auditEvents = pgTable('audit_events', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').references(() => orgs.id),
+  apiKeyId: text('api_key_id'),
+  action: text('action').notNull(),
+  resourceType: text('resource_type'),
+  resourceId: text('resource_id'),
+  metadata: jsonb('metadata').default({}),
+  ip: text('ip'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgTimeIdx: index('audit_org_time_idx').on(t.orgId, t.createdAt),
+}));
+
+export const billingEvents = pgTable('billing_events', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => orgs.id),
+  sandboxId: text('sandbox_id'),
+  eventType: text('event_type').notNull(),
+  sizeClass: text('size_class'),
+  storageTier: text('storage_tier'),
+  quantity: bigint('quantity', { mode: 'number' }).notNull(),
+  unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
+  ts: timestamp('ts', { withTimezone: true }).notNull(),
+}, (t) => ({
+  orgTsIdx: index('bill_org_ts_idx').on(t.orgId, t.ts),
+}));
