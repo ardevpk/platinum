@@ -39,13 +39,26 @@ const (
 )
 
 var (
-	cpURL      = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
-	adminToken = envOr("ADMIN_TOKEN", "dev_admin_token_change_me")
-	hostID     = envOr("HOST_ID", "")
-	region     = envOr("REGION", "fr-par")
-	zone       = envOr("ZONE", "fr-par-2")
-	publicIP   = envOr("PUBLIC_IP", "")
+	cpURL       = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
+	adminToken  = envOr("ADMIN_TOKEN", "dev_admin_token_change_me")
+	hostID      = envOr("HOST_ID", "")
+	region      = envOr("REGION", "fr-par")
+	zone        = envOr("ZONE", "fr-par-2")
+	publicIP    = envOr("PUBLIC_IP", "")
+	hostIDFile  = "/var/lib/daytonah/host-id"
 )
+
+// loadOrInitHostID reads /var/lib/daytonah/host-id (persisted across restarts)
+// or returns "" so register() will create a new one.
+func loadHostID() string {
+	if hostID != "" { return hostID }
+	if b, err := os.ReadFile(hostIDFile); err == nil { return strings.TrimSpace(string(b)) }
+	return ""
+}
+func saveHostID(id string) {
+	_ = os.MkdirAll(filepath.Dir(hostIDFile), 0755)
+	_ = os.WriteFile(hostIDFile, []byte(id), 0644)
+}
 
 // In-memory registry of running VM processes (by sandbox id).
 type vmEntry struct {
@@ -124,10 +137,12 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	// 1. Register
+	// 1. Register (reuse persisted host id if any)
+	hostID = loadHostID()
 	id, err := register()
 	if err != nil { log.Fatalf("register: %v", err) }
 	hostID = id
+	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
 
 	// 2. Heartbeat loop
@@ -217,9 +232,18 @@ func handle(ctx context.Context, c hostCommand) {
 			VsockCid   uint32 `json:"vsockCid"`
 			KernelPath string `json:"kernelPath"`
 			RootfsPath string `json:"rootfsPath"`
+			Volumes    []struct {
+				ID          string `json:"id"`
+				BackingPath string `json:"backingPath"`
+				MountPath   string `json:"mountPath"`
+			} `json:"volumes"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.KernelPath, p.RootfsPath, p.VsockCid)
+		vols := make([]volumeAttach, 0, len(p.Volumes))
+		for _, v := range p.Volumes {
+			vols = append(vols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
+		}
+		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
@@ -304,6 +328,28 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
+	case "volume.create":
+		var p struct {
+			VolumeID string `json:"volumeId"`
+			SizeGb   int    `json:"sizeGb"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		path, err := createVolume(p.VolumeID, p.SizeGb)
+		if err != nil { errMsg = err.Error() } else {
+			result = map[string]any{"path": path, "size_gb": p.SizeGb}
+		}
+
+	case "volume.delete":
+		var p struct {
+			VolumeID    string `json:"volumeId"`
+			BackingPath string `json:"backingPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if p.BackingPath != "" {
+			_ = os.Remove(p.BackingPath)
+			log.Printf("[host-agent] volume %s deleted (%s)", p.VolumeID, p.BackingPath)
+		}
+
 	default:
 		errMsg = "unknown op: " + c.Op
 	}
@@ -324,8 +370,14 @@ func handle(ctx context.Context, c hostCommand) {
 
 // ───────────────────────── Cloud Hypervisor ─────────────────────────
 
+type volumeAttach struct {
+	ID          string
+	BackingPath string
+	MountPath   string
+}
+
 // startVM returns (internalIP, error).
-func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vsockCid uint32) (string, error) {
+func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach) (string, error) {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
 	apiSock := filepath.Join(jailDir, "api.sock")
@@ -349,17 +401,34 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 	// Network config passed via custom kernel cmdline tokens — dnah-init parses these.
 	netCmdline := fmt.Sprintf("dnah_ip=%s dnah_gw=%s dnah_mask=24", ip, hostGwIP)
 
+	// Build cmdline with volume hints so dnah-init can mount each disk
+	volCmdline := ""
+	for i, v := range vols {
+		// volume_N=<mountPath>:<dev>  where dev follows ordering vda(rootfs), vdb, vdc, ...
+		devLetter := string('b' + byte(i))
+		volCmdline += fmt.Sprintf(" dnah_vol%d=/dev/vd%s:%s", i, devLetter, v.MountPath)
+	}
+
 	args := []string{
 		"--api-socket", apiSock,
 		"--kernel", kernelPath,
-		"--disk", fmt.Sprintf("path=%s,readonly=off,image_type=raw", overlayPath),
-		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init quiet " + netCmdline,
+	}
+	// Disks: CH takes ONE --disk flag with multiple space-separated specs.
+	// CH maps them to vda, vdb, vdc, ... in order.
+	diskArgs := []string{fmt.Sprintf("path=%s,readonly=off,image_type=raw", overlayPath)}
+	for _, v := range vols {
+		diskArgs = append(diskArgs, fmt.Sprintf("path=%s,readonly=off,image_type=raw", v.BackingPath))
+	}
+	args = append(args, "--disk")
+	args = append(args, diskArgs...)
+	args = append(args,
+		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init quiet "+netCmdline+volCmdline,
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
 		"--memory", fmt.Sprintf("size=%dM,thp=on", ramMb),
 		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
 		"--serial", "off", "--console", "off",
 		"--seccomp", "true",
-	}
+	)
 	cmd := exec.Command(chBinary, args...)
 	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -378,6 +447,23 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 	log.Printf("[host-agent] sandbox %s started (pid=%d cid=%d ip=%s tap=%s)",
 		sandboxID, cmd.Process.Pid, vsockCid, ip, tapName)
 	return ip, nil
+}
+
+// createVolume allocates a sparse ext4 file at /var/dnah/data/volumes/<id>.ext4.
+// Returns its full path.
+func createVolume(volumeID string, sizeGb int) (string, error) {
+	dir := filepath.Join(dataRoot, "volumes")
+	if err := os.MkdirAll(dir, 0755); err != nil { return "", err }
+	path := filepath.Join(dir, volumeID+".ext4")
+	// truncate (sparse) — only consumes actual bytes written
+	if out, err := exec.Command("truncate", "-s", fmt.Sprintf("%dG", sizeGb), path).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("truncate: %w: %s", err, out)
+	}
+	if out, err := exec.Command("mkfs.ext4", "-F", "-L", "dnah-vol", path).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("mkfs.ext4: %w: %s", err, out)
+	}
+	log.Printf("[host-agent] volume %s allocated at %s (%d GB sparse)", volumeID, path, sizeGb)
+	return path, nil
 }
 
 // snapshotVM pauses the VM, takes a CH snapshot directory, then resumes it.

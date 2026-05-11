@@ -8,6 +8,7 @@ import { sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
+import { volumesRoute } from './api/volumes';
 import { ulid } from 'ulid';
 
 type Variables = { auth: AuthCtx };
@@ -37,6 +38,7 @@ app.use('/internal/*', authMiddleware);
 
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/templates', templatesRoute);
+app.route('/v1/volumes', volumesRoute);
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
 
@@ -48,9 +50,80 @@ app.get('/_admin/*', async (c) => {
   return new Response(file);
 });
 
-// Auto-bootstrap: ensure at least one org + admin api key exists for dev.
+// WebSocket bridge for /v1/sandboxes/:id/terminal — connects to in-VM agent on :18047,
+// sends {"op":"pty"} handshake then pipes raw bytes both ways.
 const port = parseInt(process.env.PORT ?? '3000');
 console.log(`[control-plane] starting on :${port}`);
 console.log(`[control-plane] ADMIN_TOKEN = ${process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me'}`);
 
-export default { port, fetch: app.fetch };
+const server = Bun.serve({
+  port,
+  fetch(req, srv) {
+    // For WS upgrades on terminal, handle here (Hono passthrough doesn't support upgrade well).
+    const url = new URL(req.url);
+    if (url.pathname.endsWith('/terminal') && url.pathname.startsWith('/v1/sandboxes/')) {
+      const sandboxId = url.pathname.split('/')[3];
+      const token = url.searchParams.get('token') ?? req.headers.get('authorization')?.replace(/^Bearer\s+/i, '');
+      if (token !== (process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me')) {
+        return new Response('unauthorized', { status: 401 });
+      }
+      const success = srv.upgrade(req, { data: { sandboxId } });
+      if (success) return undefined as any;
+      return new Response('upgrade failed', { status: 500 });
+    }
+    return app.fetch(req, srv);
+  },
+  websocket: {
+    async open(ws) {
+      const { sandboxId } = (ws.data as any);
+      console.log(`[ws] open sandbox=${sandboxId}`);
+      try {
+        const { db } = await import('./db/client');
+        const { sandboxes } = await import('./db/schema');
+        const { eq } = await import('drizzle-orm');
+        const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+        if (!sbx?.internalIp) { console.log(`[ws] no ip for ${sandboxId}`); ws.close(1011, 'no sandbox or no ip'); return; }
+        console.log(`[ws] connecting to ${sbx.internalIp}:18047`);
+        const wsRef = ws;
+        const sock = await Bun.connect({
+          hostname: sbx.internalIp,
+          port: 18047,
+          socket: {
+            data(_sock, data) { try { wsRef.send(data); } catch (e) { console.log(`[ws] send err: ${e}`); } },
+            close() { console.log(`[ws] tcp close`); try { wsRef.close(1000, 'remote closed'); } catch {} },
+            error(_sock, err) { console.log(`[ws] tcp err: ${err}`); try { wsRef.close(1011, String(err)); } catch {} },
+            open() { console.log(`[ws] tcp open`); },
+          },
+        });
+        // Send handshake { op: 'pty' } in our 4-byte-len-prefixed framing
+        const handshake = JSON.stringify({ op: 'pty' });
+        const hb = new TextEncoder().encode(handshake);
+        const hdr = new Uint8Array(4);
+        new DataView(hdr.buffer).setUint32(0, hb.length, false);
+        sock.write(hdr);
+        sock.write(hb);
+        (ws.data as any).sock = sock;
+        console.log(`[ws] handshake sent`);
+      } catch (e) {
+        console.log(`[ws] open error: ${e}`);
+        try { ws.close(1011, String(e)); } catch {}
+      }
+    },
+    message(ws, message) {
+      const sock = (ws.data as any).sock;
+      if (!sock) { console.log(`[ws] msg before sock ready`); return; }
+      // In PTY mode the in-VM agent expects raw bytes (after handshake reply).
+      // The handshake reply is also length-prefixed JSON which we forward as-is to client.
+      try {
+        if (typeof message === 'string') sock.write(new TextEncoder().encode(message));
+        else sock.write(message);
+      } catch (e) { console.log(`[ws] write err: ${e}`); }
+    },
+    close(ws) {
+      const sock = (ws.data as any).sock;
+      try { sock?.end(); } catch {}
+    },
+  },
+});
+
+export default server;

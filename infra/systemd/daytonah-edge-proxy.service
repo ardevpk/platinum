@@ -10,6 +10,7 @@ Group=ubuntu
 WorkingDirectory=/home/ubuntu/daytonah/edge-proxy
 Environment=DATABASE_URL=postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah
 Environment=EDGE_PORT=80
+Environment=EDGE_HMAC_SECRET=daytonah-prod-hmac-secret-31416
 ExecStart=/home/ubuntu/.bun/bin/bun run src/server.ts
 Restart=always
 RestartSec=2

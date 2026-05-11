@@ -45,7 +45,10 @@ cat > "$WORK/sbin/dnah-init" << 'EOF'
 mountpoint -q /proc || mount -t proc  proc  /proc 2>/dev/null
 mountpoint -q /sys  || mount -t sysfs sysfs /sys 2>/dev/null
 mountpoint -q /dev  || mount -t devtmpfs devtmpfs /dev 2>/dev/null
-mkdir -p /dev/pts && mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts 2>/dev/null
+mkdir -p /dev/pts
+mountpoint -q /dev/pts || mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
+# /dev/ptmx symlink so openpty() finds it
+ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 mkdir -p /tmp /run /var/log
 ip link set lo up 2>/dev/null
 
@@ -85,6 +88,29 @@ if [ -n "$DNAH_IP" ]; then
   fi
   echo "[dnah-init] eth0 configured: $DNAH_IP/${DNAH_MASK:-24} via ${DNAH_GW:-none}"
 fi
+
+# Mount any volumes — host-agent passes dnah_vol0=/dev/vdb:/mnt/data etc.
+for tok in $(cat /proc/cmdline); do
+  case "$tok" in
+    dnah_vol*=*)
+      spec="${tok#dnah_vol[0-9]*=}"
+      dev="${spec%%:*}"
+      mnt="${spec#*:}"
+      # Wait up to 5s for the device to appear (virtio probe is async)
+      for i in 1 2 3 4 5 6 7 8 9 10; do
+        [ -e "$dev" ] && break
+        sleep 0.5
+      done
+      [ -e "$dev" ] || { echo "[dnah-init] vol device $dev didn't appear"; continue; }
+      mkdir -p "$mnt"
+      if mount -t ext4 "$dev" "$mnt" 2>/dev/null; then
+        echo "[dnah-init] mounted $dev → $mnt"
+      else
+        echo "[dnah-init] mount $dev → $mnt failed: $(mount -t ext4 $dev $mnt 2>&1)"
+      fi
+      ;;
+  esac
+done
 
 echo "[dnah-init] PID 1 ready, launching invm-agent"
 /usr/local/bin/invm-agent 2>&1 | tee -a /var/log/invm-agent.log
@@ -138,9 +164,9 @@ for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
   install -D -m 0644 "/lib/modules/$HOST_KVER/$f" "$WORK/lib/modules/$HOST_KVER/$f" 2>/dev/null || true
 done
 
-# Add useful packages — kmod for modprobe, python3 for http.server, curl, openssh-client
+# Add useful packages — kmod, python3 for http.server, curl, bash for terminal
 log "Installing apk packages"
-chroot "$WORK" /sbin/apk add --no-cache kmod python3 curl 2>/dev/null || {
+chroot "$WORK" /sbin/apk add --no-cache kmod python3 curl bash 2>/dev/null || {
   log "apk install partial; will use fallbacks"
 }
 

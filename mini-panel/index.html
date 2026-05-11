@@ -5,11 +5,16 @@
 <title>DaytoNah Admin</title>
 <script src="https://unpkg.com/htmx.org@1.9.12"></script>
 <script src="https://cdn.tailwindcss.com"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
+<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xterm-addon-attach@0.9.0/lib/xterm-addon-attach.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
 <style>
   body { font-family: ui-monospace, "JetBrains Mono", "Menlo", monospace; }
   .ok { color: #10b981 } .warn { color: #f59e0b } .err { color: #ef4444 }
   .tab { cursor: pointer; }
   .tab.active { background: #6d28d9; color: white; }
+  #term-container { background: #000; padding: 8px; border-radius: 6px; min-height: 480px; }
 </style>
 </head>
 <body class="bg-zinc-950 text-zinc-100 min-h-screen">
@@ -24,6 +29,7 @@
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="templates">Templates</button>
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="commands">Commands</button>
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="audit">Audit</button>
+    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="terminal">Terminal</button>
   </nav>
 </header>
 <main class="p-4">
@@ -42,6 +48,18 @@
   <section id="audit" class="tab-pane hidden"
     hx-get="/internal/admin/audit" hx-trigger="load, every 5s"
     hx-headers='js:authHeaders()'>Loading…</section>
+
+  <section id="terminal" class="tab-pane hidden">
+    <div class="flex gap-2 mb-2 items-center">
+      <select id="term-sbx" class="bg-zinc-900 border border-zinc-700 px-2 py-1 text-sm">
+        <option value="">— select a running sandbox —</option>
+      </select>
+      <button onclick="connectTerminal()" class="px-3 py-1 bg-purple-700 hover:bg-purple-600 rounded text-sm">Connect</button>
+      <button onclick="disconnectTerminal()" class="px-3 py-1 bg-red-800 hover:bg-red-700 rounded text-sm">Disconnect</button>
+      <span id="term-status" class="text-xs text-zinc-500"></span>
+    </div>
+    <div id="term-container"></div>
+  </section>
 </main>
 <script>
 let token = localStorage.getItem('dnah_admin_token');
@@ -73,6 +91,63 @@ window.dnahAction = async (op, id) => {
   if (!r.ok) alert('Failed: ' + r.status + ' ' + await r.text());
   htmx.trigger(document.body, 'refresh');
 };
+
+// ─── Terminal (xterm.js + WS) ────────────────────────────────────────────
+let term = null, fitAddon = null, ws = null;
+async function refreshTerminalSandboxes() {
+  const r = await fetch('/internal/admin/sandboxes', { headers: { 'Authorization': 'Bearer ' + token } });
+  const html = await r.text();
+  // Extract sandbox IDs from the HTML (rendered table)
+  const ids = Array.from(html.matchAll(/font-mono text-xs">(sbx_[A-Z0-9]+)/g)).map(m => m[1]);
+  const sel = document.getElementById('term-sbx');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">— select a running sandbox —</option>' +
+    ids.map(id => `<option value="${id}" ${id===cur?'selected':''}>${id}</option>`).join('');
+}
+function ensureTerm() {
+  if (term) return;
+  term = new Terminal({ cursorBlink: true, fontSize: 13, fontFamily: 'ui-monospace,Menlo,monospace', theme: { background: '#000', foreground: '#cfd' } });
+  fitAddon = new FitAddon.FitAddon();
+  term.loadAddon(fitAddon);
+  term.open(document.getElementById('term-container'));
+  fitAddon.fit();
+  window.addEventListener('resize', () => fitAddon.fit());
+}
+function setStatus(s) { document.getElementById('term-status').textContent = s; }
+function disconnectTerminal() { if (ws) { try { ws.close(); } catch {} ws = null; } setStatus('disconnected'); }
+async function connectTerminal() {
+  const id = document.getElementById('term-sbx').value;
+  if (!id) { alert('pick a sandbox'); return; }
+  ensureTerm();
+  disconnectTerminal();
+  term.clear();
+  // Skip first 22 bytes of inbound (initial JSON ack frame from in-VM agent) — easier: just echo
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${wsProto}//${location.host}/v1/sandboxes/${id}/terminal?token=${encodeURIComponent(token)}`;
+  ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  let firstFrame = true;
+  ws.onopen = () => { setStatus('connected · type to interact'); term.focus(); };
+  ws.onmessage = (e) => {
+    let buf = typeof e.data === 'string' ? e.data : new Uint8Array(e.data);
+    if (firstFrame) {
+      // Strip the 4-byte length-prefixed JSON ack ({"ok":true,"exit_code":0} = 25 bytes + 4 hdr = 29)
+      if (buf instanceof Uint8Array && buf.length >= 4) {
+        const len = new DataView(buf.buffer).getUint32(0);
+        if (len < 256 && buf.length >= 4 + len) {
+          buf = buf.slice(4 + len);
+        }
+      }
+      firstFrame = false;
+    }
+    term.write(buf instanceof Uint8Array ? buf : new TextEncoder().encode(String(buf)));
+  };
+  ws.onclose = (e) => setStatus(`closed: ${e.code} ${e.reason || ''}`);
+  ws.onerror = () => setStatus('error');
+  term.onData((d) => { if (ws && ws.readyState === 1) ws.send(d); });
+}
+// Refresh sandbox list when terminal tab opens
+document.querySelector('[data-pane="terminal"]')?.addEventListener('click', refreshTerminalSandboxes);
 </script>
 </body>
 </html>

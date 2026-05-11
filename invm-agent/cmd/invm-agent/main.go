@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	"github.com/creack/pty"
 )
 
 // Reserved high port for the in-VM agent control channel.
@@ -71,20 +73,46 @@ func handle(c net.Conn) {
 			if err != io.EOF { log.Printf("[invm-agent] read: %v", err) }
 			return
 		}
+		// pty mode hijacks the connection — after handshake reply, raw bytes flow.
+		if r.Op == "pty" {
+			handlePTY(c, r)
+			return
+		}
 		var out resp
 		switch r.Op {
-		case "ping":
-			out = resp{OK: true}
-		case "exec":
-			out = doExec(r.Cmd, r.TimeoutMs)
-		default:
-			out = resp{OK: false, Error: "unknown op: " + r.Op}
+		case "ping": out = resp{OK: true}
+		case "exec": out = doExec(r.Cmd, r.TimeoutMs)
+		default:    out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
 		if err := writeJSON(c, out); err != nil {
 			log.Printf("[invm-agent] write: %v", err)
 			return
 		}
 	}
+}
+
+// handlePTY: after sending one ack JSON, the connection becomes a raw bidirectional
+// byte stream between the user (caller's WS / TTY) and a bash PTY.
+// Caller writes keystrokes; we write PTY output.
+func handlePTY(c net.Conn, r req) {
+	// Prefer bash if present, fall back to sh.
+	shell := "/bin/sh"
+	if _, err := os.Stat("/bin/bash"); err == nil { shell = "/bin/bash" }
+	cmd := exec.Command(shell, "-l")
+	if len(r.Cmd) > 0 { cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...) }
+	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	ptmx, err := pty.Start(cmd)
+	if err != nil { writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	defer func() { _ = ptmx.Close(); _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() }()
+	// Initial 80x24 — caller can resend later if desired (out of v1 scope).
+	_ = pty.Setsize(ptmx, &pty.Winsize{Rows: 24, Cols: 80})
+	_ = writeJSON(c, resp{OK: true})
+
+	// Pipe both directions.
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(ptmx, c); done <- struct{}{} }() // user → pty
+	go func() { _, _ = io.Copy(c, ptmx); done <- struct{}{} }() // pty → user
+	<-done
 }
 
 func doExec(args []string, timeoutMs int) resp {

@@ -96,6 +96,20 @@ export const hostCommands = pgTable('host_commands', {
   hostStatusIdx: index('cmd_host_status_idx').on(t.hostId, t.status, t.createdAt),
 }));
 
+export const volumes = pgTable('volumes', {
+  id: text('id').primaryKey(),
+  orgId: text('org_id').notNull().references(() => orgs.id),
+  hostId: text('host_id').references(() => hosts.id),  // null until first attach
+  sizeGb: integer('size_gb').notNull(),
+  backingType: text('backing_type').notNull().default('local_nvme'), // 'local_nvme' | 'scaleway_sbs'
+  backingPath: text('backing_path'),                                   // /var/dnah/data/volumes/<id>.ext4 once allocated
+  state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
+  attachedTo: text('attached_to').references(() => sandboxes.id),
+  mountPath: text('mount_path').default('/mnt/data'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+});
+
 export const snapshots = pgTable('snapshots', {
   id: text('id').primaryKey(),
   sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id),

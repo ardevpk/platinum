@@ -5,8 +5,9 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { sandboxes, templates, hosts, hostCommands, auditEvents, snapshots } from '../db/schema';
-import { desc } from 'drizzle-orm';
+import { sandboxes, templates, hosts, hostCommands, auditEvents, snapshots, volumes } from '../db/schema';
+import { desc, inArray } from 'drizzle-orm';
+import { mintHmacToken } from '../hmac';
 import { schedule } from '../scheduler';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
@@ -17,6 +18,7 @@ const CreateBody = z.object({
   ram_mb: z.number().int().min(128).max(32768).default(512),
   disk_gb: z.number().int().min(1).max(100).default(2),
   metadata: z.record(z.unknown()).default({}),
+  volume_ids: z.array(z.string()).default([]),
 });
 
 const ExecBody = z.object({
@@ -40,6 +42,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     if (!placement) return c.json({ error: 'no capacity' }, 503);
 
+    // Resolve volumes (must belong to org, be available, on same host)
+    let vols: { id: string; backingPath: string; mountPath: string }[] = [];
+    if (body.volume_ids.length > 0) {
+      const rows = await db.select().from(volumes).where(
+        and(
+          inArray(volumes.id, body.volume_ids),
+          auth.role === 'admin' ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+        )
+      );
+      for (const v of rows) {
+        if (v.state !== 'available') return c.json({ error: 'volume not available', volume_id: v.id, state: v.state }, 409);
+        if (v.hostId !== placement.hostId) return c.json({ error: 'volume on different host', volume_id: v.id }, 409);
+        vols.push({ id: v.id, backingPath: v.backingPath!, mountPath: v.mountPath ?? '/mnt/data' });
+      }
+    }
+
     await db.insert(sandboxes).values({
       id: sbxId,
       orgId: auth.orgId,
@@ -53,7 +71,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: body.metadata,
     });
 
-    // Enqueue command for host agent to pick up
+    // Now that sandbox row exists, attach volumes
+    if (body.volume_ids.length > 0) {
+      await db.update(volumes).set({ attachedTo: sbxId, state: 'attached' })
+        .where(inArray(volumes.id, body.volume_ids));
+    }
+
     await db.insert(hostCommands).values({
       id: `cmd_${ulid()}`,
       hostId: placement.hostId,
@@ -65,6 +88,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         vsockCid: placement.vsockCid,
         kernelPath: tpl.kernelPath,
         rootfsPath: tpl.rootfsPath,
+        volumes: vols,
       },
       status: 'pending',
     });
@@ -82,6 +106,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     return c.json(sbx);
+  })
+
+  // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
+  .get('/:id/terminal', async (c) => {
+    // Accept token via Authorization header OR ?token= query (browsers can't set headers on WS).
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
+    if (!sbx.internalIp) return c.json({ error: 'sandbox no ip' }, 503);
+
+    const upgrade = c.req.header('upgrade')?.toLowerCase();
+    if (upgrade !== 'websocket') return c.json({ error: 'use websocket upgrade' }, 426);
+
+    // @ts-ignore Bun-specific upgrade
+    const upgraded = (c.env as any)?.upgrade?.(c.req.raw, { data: { sandboxId: id, ip: sbx.internalIp } });
+    if (!upgraded) return c.json({ error: 'upgrade failed' }, 500);
+    return upgraded;
   })
 
   .post('/:id/exec', async (c) => {
@@ -261,7 +307,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const body = z.object({
       port: z.number().int().min(1).max(65535),
-      // Future: requires_token for HMAC-gated public links
+      // Default: HMAC-gated public link. public:true → no token required.
+      public: z.boolean().default(false),
+      ttl_seconds: z.number().int().positive().max(31536000).optional(),
     }).parse(await c.req.json());
 
     const [sbx] = await db.select().from(sandboxes).where(and(
@@ -271,22 +319,34 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
 
-    // Add port to exposed_ports if not already present
+    // Add port to exposed_ports
     const ports = sbx.exposedPorts ?? [];
     if (!ports.includes(body.port)) {
       ports.push(body.port);
       await db.update(sandboxes).set({ exposedPorts: ports }).where(eq(sandboxes.id, id));
     }
 
-    // URL: <port>-<short_id>.<HOST_PUBLIC_IP>.nip.io  (no DNS setup needed)
     const shortId = id.replace(/^sbx_/, '').toLowerCase();
     const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
     const edgePort = parseInt(process.env.EDGE_PORT ?? '80');
     const portSuffix = edgePort === 80 ? '' : `:${edgePort}`;
-    const url = `http://${body.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
+
+    let token: string | undefined;
+    let url = `http://${body.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
+    if (!body.public) {
+      // Default-private per 08b §6.4 — HMAC token required.
+      token = await mintHmacToken(id, body.port, body.ttl_seconds ?? 86400);
+      url = `${url}?t=${token}`;
+    }
+
+    // Persist exposure config for the edge proxy. Stored in metadata for now.
+    const meta = (sbx.metadata ?? {}) as any;
+    meta.exposures = meta.exposures ?? {};
+    meta.exposures[String(body.port)] = { public: body.public, has_token: !body.public };
+    await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
 
     await audit(auth, 'sandbox.expose', id, c);
-    return c.json({ url, port: body.port, sandbox_id: id });
+    return c.json({ url, port: body.port, sandbox_id: id, token, public: body.public });
   })
 
   .delete('/:id', async (c) => {

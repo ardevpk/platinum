@@ -9,9 +9,16 @@ import postgres from 'postgres';
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 const DB = postgres(process.env.DATABASE_URL ?? 'postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah');
-const CACHE_TTL_MS = 1000;
+const CACHE_TTL_MS = 200;  // tight cache so expose changes propagate quickly
 
-type Route = { internalIp: string; ports: number[]; orgId: string; deleted: boolean };
+type Route = {
+  fullId: string;
+  internalIp: string;
+  ports: number[];
+  orgId: string;
+  deleted: boolean;
+  exposures: Record<string, { public: boolean; has_token: boolean }>;
+};
 const cache = new Map<string, { route: Route | null; until: number }>();
 
 async function lookup(shortId: string): Promise<Route | null> {
@@ -19,10 +26,9 @@ async function lookup(shortId: string): Promise<Route | null> {
   const c = cache.get(shortId);
   if (c && c.until > now) return c.route;
 
-  // Match: sbx_<SHORTID> case-insensitive
   const fullPattern = `sbx_${shortId}`;
   const rows = await DB`
-    SELECT internal_ip, exposed_ports, org_id, deleted_at
+    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, metadata
       FROM sandboxes
      WHERE lower(id) = lower(${fullPattern})
      LIMIT 1
@@ -30,14 +36,39 @@ async function lookup(shortId: string): Promise<Route | null> {
   let route: Route | null = null;
   if (rows[0]) {
     route = {
+      fullId: rows[0].id,
       internalIp: rows[0].internal_ip,
       ports: rows[0].exposed_ports ?? [],
       orgId: rows[0].org_id,
       deleted: !!rows[0].deleted_at,
+      exposures: rows[0].metadata?.exposures ?? {},
     };
   }
   cache.set(shortId, { route, until: now + CACHE_TTL_MS });
   return route;
+}
+
+const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? 'dev-hmac-secret-change-in-production-please';
+async function verifyHmac(token: string, sandboxId: string, port: number): Promise<boolean> {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const fromB64u = (s: string) => {
+    s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '=';
+    const raw = atob(s); const u = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
+  };
+  try {
+    const payloadBytes = fromB64u(parts[0]);
+    const sigBytes = fromB64u(parts[1]);
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(HMAC_SECRET),
+      { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    if (!(await crypto.subtle.verify('HMAC', key, sigBytes, payloadBytes))) return false;
+    const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
+    if (payload.s !== sandboxId) return false;
+    if (payload.p !== port) return false;
+    if (payload.x < Math.floor(Date.now() / 1000)) return false;
+    return true;
+  } catch { return false; }
 }
 
 function parseHost(host: string): { port: number; shortId: string } | null {
@@ -78,7 +109,22 @@ const server = Bun.serve({
     if (!route.internalIp) return notFound('not-running');
     if (!route.ports.includes(parsed.port)) return notFound('port-not-exposed');
 
-    const upstream = `http://${route.internalIp}:${parsed.port}${url.pathname}${url.search}`;
+    // HMAC token check (default-private). Public exposures skip this.
+    const portCfg = route.exposures[String(parsed.port)] ?? { public: false, has_token: true };
+    if (!portCfg.public) {
+      const token = url.searchParams.get('t') ?? req.headers.get('x-dnah-token');
+      if (!token) return notFound('token-required');
+      if (!(await verifyHmac(token, route.fullId, parsed.port))) {
+        // 50ms delay then 404 to defeat timing-based enumeration
+        await new Promise(r => setTimeout(r, 50));
+        return notFound('bad-token');
+      }
+    }
+
+    // Strip our `?t=` token before forwarding upstream
+    url.searchParams.delete('t');
+    const cleanQs = url.searchParams.toString();
+    const upstream = `http://${route.internalIp}:${parsed.port}${url.pathname}${cleanQs ? '?' + cleanQs : ''}`;
 
     // WebSocket upgrade?
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {

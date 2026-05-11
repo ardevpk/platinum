@@ -108,7 +108,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       finishedAt: new Date(),
     }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
 
-    // Apply optional sandbox state update reported by host
     if (body.sandboxStateUpdate) {
       const u = body.sandboxStateUpdate;
       const upd: any = { state: u.state };
@@ -117,9 +116,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
       if (u.state === 'stopped' || u.state === 'deleted') {
         upd.stoppedAt = new Date();
-        // Release capacity
         const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
         if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb);
+        // On delete: detach any attached volumes (return to 'available')
+        if (u.state === 'deleted') {
+          const { volumes } = await import('../db/schema');
+          await db.update(volumes).set({ attachedTo: null, state: 'available' })
+            .where(eq(volumes.attachedTo, u.sandboxId));
+        }
       }
       if (u.state === 'deleted') upd.deletedAt = new Date();
       await db.update(sandboxes).set(upd).where(eq(sandboxes.id, u.sandboxId));
