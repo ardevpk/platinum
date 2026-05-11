@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/creack/pty"
@@ -25,6 +26,11 @@ type req struct {
 	Op        string   `json:"op"`
 	Cmd       []string `json:"cmd,omitempty"`
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
+	// reconfigure_net params:
+	IP        string   `json:"ip,omitempty"`
+	Mask      int      `json:"mask,omitempty"`
+	Gateway   string   `json:"gateway,omitempty"`
+	Iface     string   `json:"iface,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -81,6 +87,7 @@ func handle(c net.Conn) {
 		switch r.Op {
 		case "ping": out = resp{OK: true}
 		case "exec": out = doExec(r.Cmd, r.TimeoutMs)
+		case "reconfigure_net": out = doReconfigureNet(r)
 		default:    out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
 		if err := writeJSON(c, out); err != nil {
@@ -138,6 +145,43 @@ func doExec(args []string, timeoutMs int) resp {
 
 type writerFunc func([]byte) (int, error)
 func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
+
+// doReconfigureNet swaps the guest's network identity after a snapshot restore.
+//
+// CRITICAL: we run the ip commands in a goroutine AFTER the handler returns,
+// because `ip addr flush` immediately tears down the TCP connection the host
+// is reading the response on. So we MUST reply before changing the IP. The
+// host serializes restores per snapshot (mutex), then verifies the new IP by
+// dialing it — that's the actual confirmation, not the OK we return here.
+func doReconfigureNet(r req) resp {
+	iface := r.Iface
+	if iface == "" { iface = "eth0" }
+	mask := r.Mask
+	if mask == 0 { mask = 24 }
+	if r.IP == "" { return resp{OK: false, Error: "ip required"} }
+
+	steps := [][]string{
+		{"ip", "addr", "flush", "dev", iface},
+		{"ip", "addr", "add", fmt.Sprintf("%s/%d", r.IP, mask), "dev", iface},
+		{"ip", "link", "set", iface, "up"},
+	}
+	if r.Gateway != "" {
+		steps = append(steps, []string{"ip", "route", "replace", "default", "via", r.Gateway, "dev", iface})
+	}
+	go func() {
+		// brief delay so the OK response makes it back over the now-doomed connection
+		time.Sleep(20 * time.Millisecond)
+		for _, s := range steps {
+			out, err := exec.Command(s[0], s[1:]...).CombinedOutput()
+			if err != nil {
+				log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
+			}
+		}
+		// Provoke a gratuitous ARP so the host bridge learns the new IP→MAC binding immediately.
+		_ = exec.Command("arping", "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
+	}()
+	return resp{OK: true}
+}
 
 func writeJSON(c net.Conn, v any) error {
 	b, _ := json.Marshal(v)

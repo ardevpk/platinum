@@ -332,6 +332,32 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
+	case "template.snapshot":
+		var p struct {
+			SandboxID    string `json:"sandboxId"`
+			TemplateName string `json:"templateName"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		res, err := snapshotTemplate(p.SandboxID, p.TemplateName)
+		if err != nil { errMsg = err.Error() } else { result = res }
+		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
+
+	case "sandbox.restore_clone":
+		var p struct {
+			SandboxID    string `json:"sandboxId"`
+			TemplateName string `json:"templateName"`
+			Cpu          int    `json:"cpu"`
+			RamMb        int    `json:"ramMb"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb)
+		if err != nil {
+			errMsg = err.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else {
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+		}
+
 	case "volume.create":
 		var p struct {
 			VolumeID string `json:"volumeId"`
@@ -433,7 +459,7 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 	args = append(args,
 		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init quiet "+netCmdline+volCmdline,
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
-		"--memory", fmt.Sprintf("size=%dM,thp=on", ramMb),
+		"--memory", fmt.Sprintf("size=%dM,thp=on,mergeable=on", ramMb),
 		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
 		"--serial", "off", "--console", "off",
 		"--seccomp", "true",
@@ -599,6 +625,294 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	vmsMu.Unlock()
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac)
 	return ip, nil
+}
+
+// ─────────────── snapshot template + restore-clone ───────────────
+//
+// Strategy (matches CubeSandbox's `fast_restore` pattern):
+//
+//   - Snapshot template = a paused-then-snapshotted reference VM stored under
+//     /var/dnah/data/snapshot-templates/<name>/{config.json,state.json,memory-ranges,
+//     rootfs-template.ext4, meta.json}.
+//   - Each restore creates a per-clone dir with a reflinked rootfs and a patched
+//     config.json (new TAP, new MAC, clone-specific rootfs path). The shared
+//     `memory-ranges` and `state.json` are symlinked, so CH's restore opens the
+//     memory file with MAP_PRIVATE and every clone CoW-shares physical pages
+//     via the host page cache. Plus host-wide KSM dedupes pages further.
+//   - The guest still believes its IP is the snapshot's IP. The host calls
+//     reconfigure_net via invm-agent immediately after resume to swap to a unique
+//     per-clone IP. A per-template mutex serializes this brief window so only
+//     one clone is at the snapshot-time IP at a time.
+
+var snapshotTemplateMu sync.Mutex                      // protects per-template mutex map
+var snapshotTemplateLocks = map[string]*sync.Mutex{}   // serializes reconfigure per snap-template
+
+func snapTemplateLock(name string) *sync.Mutex {
+	snapshotTemplateMu.Lock()
+	defer snapshotTemplateMu.Unlock()
+	m, ok := snapshotTemplateLocks[name]
+	if !ok { m = &sync.Mutex{}; snapshotTemplateLocks[name] = m }
+	return m
+}
+
+type snapshotMeta struct {
+	Name     string `json:"name"`     // template name
+	GuestIP  string `json:"guestIp"`  // IP the guest believes it has
+	GuestMac string `json:"guestMac"` // MAC the guest believes it has
+	RamMb    int    `json:"ramMb"`
+	Cpu      int    `json:"cpu"`
+	BuiltAt  string `json:"builtAt"`
+}
+
+// snapshotTemplate pauses a running pool VM, takes a CH snapshot under
+// /var/dnah/data/snapshot-templates/<name>/, and copies the live rootfs into
+// the template dir as rootfs-template.ext4 (so reflink-clones can survive after
+// the source sandbox is deleted). Source VM is killed afterwards.
+func snapshotTemplate(sandboxID, templateName string) (any, error) {
+	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
+	if !ok { return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID) }
+
+	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
+	if err := os.RemoveAll(snapDir); err != nil { return nil, err }
+	if err := os.MkdirAll(snapDir, 0755); err != nil { return nil, err }
+
+	start := time.Now()
+	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("pause: %w: %s", err, out)
+	}
+	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "snapshot", "file://"+snapDir).CombinedOutput(); err != nil {
+		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run() // best-effort
+		return nil, fmt.Errorf("snapshot: %w: %s", err, out)
+	}
+	snapMs := time.Since(start).Milliseconds()
+
+	// Copy live rootfs into the template (reflink, ~0ms on XFS).
+	srcRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
+	tplRootfs := filepath.Join(snapDir, "rootfs-template.ext4")
+	if out, err := exec.Command("cp", "--reflink=auto", srcRootfs, tplRootfs).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("copy rootfs to template: %w: %s", err, out)
+	}
+
+	// Write meta so future restores know the snapshot's guest IP/MAC.
+	meta := snapshotMeta{
+		Name: templateName, GuestIP: v.ip, GuestMac: v.mac,
+		RamMb: 0, Cpu: 0, // filled if caller passes them via cmd payload
+		BuiltAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	mb, _ := json.Marshal(meta)
+	_ = os.WriteFile(filepath.Join(snapDir, "meta.json"), mb, 0644)
+
+	// Source no longer needed — kill it so its IP/TAP get released.
+	stopVM(sandboxID)
+
+	totalMs := time.Since(start).Milliseconds()
+	var size int64
+	filepath.Walk(snapDir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() { size += info.Size() }
+		return nil
+	})
+	log.Printf("[host-agent] snapshot-template %s built in %dms (snap=%dms size=%dMB guestIp=%s)",
+		templateName, totalMs, snapMs, size/1024/1024, meta.GuestIP)
+	return map[string]any{
+		"path":      snapDir,
+		"guestIp":   meta.GuestIP,
+		"guestMac":  meta.GuestMac,
+		"sizeBytes": size,
+		"snapMs":    snapMs,
+		"totalMs":   totalMs,
+	}, nil
+}
+
+// restoreClone restores a fresh sandbox from a snapshot-template.
+// Allocates new IP/TAP/MAC, patches the snapshot config to use them, runs
+// CH --restore (memory-ranges opens MAP_PRIVATE → CoW-shared across clones),
+// resumes, then sends reconfigure_net to give the guest its new IP.
+//
+// Returns the new IP. Hot-path latency target: <100ms.
+func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error) {
+	tStart := time.Now()
+	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
+	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
+	if err != nil { return "", fmt.Errorf("snapshot-template %s missing meta: %w", templateName, err) }
+	var meta snapshotMeta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil { return "", fmt.Errorf("snap meta: %w", err) }
+	cfgBytes, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
+	if err != nil { return "", fmt.Errorf("read snap config: %w", err) }
+
+	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
+	apiSock := filepath.Join(jailDir, "api.sock")
+	cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
+	cloneSnapDir := filepath.Join(jailDir, "snap")
+	if err := os.MkdirAll(cloneSnapDir, 0755); err != nil { return "", err }
+
+	// reflink the template rootfs (CoW — instant on XFS reflink=1)
+	if out, err := exec.Command("cp", "--reflink=auto",
+		filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("reflink rootfs: %w: %s", err, out)
+	}
+
+	// Allocate fresh IP/TAP/MAC for this clone.
+	ipOct, newIP, newMac, err := allocIP()
+	if err != nil { return "", err }
+	tapName := fmt.Sprintf("dnah-clo-%d", ipOct)
+	if err := setupTAP(tapName, newMac); err != nil {
+		releaseIP(ipOct); return "", fmt.Errorf("setupTAP: %w", err)
+	}
+
+	// Patch the snapshot's config.json: rewrite TAP, MAC, rootfs path → clone-specific.
+	// CH reads the config inside the snap dir at restore time.
+	patched, err := patchSnapshotConfig(cfgBytes, meta.GuestMac, newMac, tapName, cloneRootfs)
+	if err != nil { teardownTAP(tapName); releaseIP(ipOct); return "", err }
+	if err := os.WriteFile(filepath.Join(cloneSnapDir, "config.json"), patched, 0644); err != nil {
+		teardownTAP(tapName); releaseIP(ipOct); return "", err
+	}
+	// Symlink the heavy shared files — memory-ranges is what gives us page-sharing across clones.
+	for _, f := range []string{"state.json", "memory-ranges"} {
+		_ = os.Remove(filepath.Join(cloneSnapDir, f))
+		if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f)); err != nil {
+			teardownTAP(tapName); releaseIP(ipOct); return "", fmt.Errorf("symlink %s: %w", f, err)
+		}
+	}
+
+	// Spawn CH with --restore. Bare flags only: memory/cpu/disk/net all come from the
+	// patched config.json that CH loads via source_url=file://...
+	// CH process spawn itself does NOT need the snapshot mutex — only the brief window
+	// where the guest is alive at the snapshot's original IP needs serialization.
+	args := []string{
+		"--api-socket", apiSock,
+		"--restore", "source_url=file://" + cloneSnapDir + ",prefault=off",
+		"--seccomp", "true",
+	}
+	cmd := exec.Command(chBinary, args...)
+	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		teardownTAP(tapName); releaseIP(ipOct); return "", fmt.Errorf("ch restore start: %w", err)
+	}
+	tCh := time.Now()
+
+	// Wait for api.sock to exist (CH writes it once it's ready).
+	for i := 0; i < 200; i++ {
+		if _, err := os.Stat(apiSock); err == nil { break }
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// ── critical section: only one clone may be at snapshot.GuestIP at a time ──
+	// We hold the per-template mutex from JUST BEFORE resume to JUST AFTER reconfigure_net
+	// returns. Outside this window, multiple restores can run in parallel.
+	mu := snapTemplateLock(templateName)
+	mu.Lock()
+
+	// Resume: CH 51 restore comes up Paused (verified empirically).
+	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
+		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
+			log.Printf("[host-agent] resume warn: %s", out)
+		}
+	}
+	tResume := time.Now()
+
+	vmsMu.Lock()
+	vms[sandboxID] = &vmEntry{
+		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
+		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
+	}
+	vmsMu.Unlock()
+
+	// Wait for invm-agent to be reachable AT THE SNAPSHOT'S ORIGINAL IP.
+	conn, err := dialGuestTCP(meta.GuestIP, guestPort, 5*time.Second)
+	if err != nil {
+		mu.Unlock()
+		stopVM(sandboxID); return "", fmt.Errorf("guest unreachable post-restore at %s: %w", meta.GuestIP, err)
+	}
+	conn.Close()
+	tReady := time.Now()
+
+	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
+	// runs in a goroutine on the guest side AFTER the reply is sent).
+	cfg := map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": 24, "gateway": hostGwIP, "iface": "eth0"}
+	if err := guestSendRaw(meta.GuestIP, cfg, 2*time.Second); err != nil {
+		mu.Unlock()
+		stopVM(sandboxID); return "", fmt.Errorf("reconfigure_net at %s: %w", meta.GuestIP, err)
+	}
+	tReconf := time.Now()
+	mu.Unlock()
+	// ── end critical section ──
+
+	// Update the in-memory IP to the new one. Routing-wise, the guest still answers on the old
+	// IP momentarily until its `ip addr flush` completes (microseconds).
+	vmsMu.Lock()
+	vms[sandboxID].ip = newIP
+	vmsMu.Unlock()
+
+	// Quick reachability check on the new IP.
+	if c, err := dialGuestTCP(newIP, guestPort, 1*time.Second); err == nil { c.Close() }
+
+	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
+		sandboxID,
+		time.Since(tStart).Milliseconds(),
+		tCh.Sub(tStart).Milliseconds(),
+		tResume.Sub(tCh).Milliseconds(),
+		tReady.Sub(tResume).Milliseconds(),
+		tReconf.Sub(tReady).Milliseconds(),
+		meta.GuestIP, newIP, tapName,
+	)
+	return newIP, nil
+}
+
+// patchSnapshotConfig rewrites the net device's tap+mac and the disk path in a CH config.json.
+// Also forces memory.mergeable=true so KSM dedupes pages across all clones of this snapshot.
+func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath string) ([]byte, error) {
+	var c map[string]any
+	if err := json.Unmarshal(cfg, &c); err != nil { return nil, fmt.Errorf("config json: %w", err) }
+	// memory.mergeable=true → CH calls madvise(MADV_MERGEABLE) on guest RAM,
+	// host KSM daemon then dedupes identical pages across all clones (10× → 1×).
+	if mem, ok := c["memory"].(map[string]any); ok {
+		mem["mergeable"] = true
+	}
+	if nets, ok := c["net"].([]any); ok {
+		for _, n := range nets {
+			nm, _ := n.(map[string]any)
+			if nm == nil { continue }
+			nm["tap"] = newTap
+			nm["mac"] = newMac
+			delete(nm, "host_mac")
+		}
+	}
+	if disks, ok := c["disks"].([]any); ok && len(disks) > 0 {
+		if d, ok := disks[0].(map[string]any); ok { d["path"] = newDiskPath }
+	}
+	out, err := json.Marshal(c)
+	if err != nil { return nil, err }
+	return out, nil
+}
+
+// guestSendRaw opens a TCP connection to invm-agent, writes one length-prefixed JSON request,
+// reads the length-prefixed JSON reply and returns nil on OK=true. Used for reconfigure_net.
+func guestSendRaw(ip string, payload map[string]any, timeout time.Duration) error {
+	conn, err := dialGuestTCP(ip, guestPort, timeout)
+	if err != nil { return err }
+	defer conn.Close()
+	body, _ := json.Marshal(payload)
+	hdr := make([]byte, 4)
+	binary.BigEndian.PutUint32(hdr, uint32(len(body)))
+	conn.SetWriteDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write(hdr); err != nil { return err }
+	if _, err := conn.Write(body); err != nil { return err }
+	conn.SetReadDeadline(time.Now().Add(timeout))
+	rh := make([]byte, 4)
+	if _, err := io.ReadFull(conn, rh); err != nil { return err }
+	n := binary.BigEndian.Uint32(rh)
+	if n > 1<<20 { return fmt.Errorf("oversized reply %d", n) }
+	rb := make([]byte, n)
+	if _, err := io.ReadFull(conn, rb); err != nil { return err }
+	var r map[string]any
+	if err := json.Unmarshal(rb, &r); err != nil { return err }
+	if ok, _ := r["ok"].(bool); !ok {
+		errStr, _ := r["error"].(string)
+		return fmt.Errorf("guest err: %s", errStr)
+	}
+	return nil
 }
 
 func stopVM(sandboxID string) {

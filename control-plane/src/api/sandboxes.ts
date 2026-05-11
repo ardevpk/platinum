@@ -9,7 +9,7 @@ import { sandboxes, templates, hosts, hostCommands, auditEvents, snapshots, volu
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm } from '../invmAgent';
-import { tryClaim as tryWarmClaim } from '../warmPool';
+import { tryClaim as tryWarmClaim, POOL_CONFIGS } from '../warmPool';
 import { schedule } from '../scheduler';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
@@ -89,24 +89,47 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .where(inArray(volumes.id, body.volume_ids));
     }
 
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`,
-      hostId: placement.hostId,
-      sandboxId: sbxId,
-      op: 'sandbox.create',
-      payload: {
+    // Choose op: if a snapshot template exists for this exact config, use restore_clone
+    // (~50-150ms with KSM-shared memory); else fall back to cold-boot create (~1.1s).
+    // Restore-clone is skipped when the user wants volumes attached, since the snapshot
+    // template doesn't carry user volumes.
+    const cfg = POOL_CONFIGS.find((c) =>
+      c.template === tpl.name && c.cpu === body.cpu && c.ramMb === body.ram_mb && c.diskGb === body.disk_gb
+    );
+    const useRestore = cfg && body.volume_ids.length === 0;
+    if (useRestore) {
+      await db.insert(hostCommands).values({
+        id: `cmd_${ulid()}`,
+        hostId: placement.hostId,
         sandboxId: sbxId,
-        cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
-        vsockCid: placement.vsockCid,
-        kernelPath: tpl.kernelPath,
-        rootfsPath: tpl.rootfsPath,
-        volumes: vols,
-      },
-      status: 'pending',
-    });
+        op: 'sandbox.restore_clone',
+        payload: {
+          sandboxId: sbxId,
+          templateName: cfg!.snapshotName,
+          cpu: body.cpu, ramMb: body.ram_mb,
+        },
+        status: 'pending',
+      });
+    } else {
+      await db.insert(hostCommands).values({
+        id: `cmd_${ulid()}`,
+        hostId: placement.hostId,
+        sandboxId: sbxId,
+        op: 'sandbox.create',
+        payload: {
+          sandboxId: sbxId,
+          cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+          vsockCid: placement.vsockCid,
+          kernelPath: tpl.kernelPath,
+          rootfsPath: tpl.rootfsPath,
+          volumes: vols,
+        },
+        status: 'pending',
+      });
+    }
 
     await audit(auth, 'sandbox.create', sbxId, c);
-    return c.json({ id: sbxId, state: 'provisioning', host_id: placement.hostId }, 201);
+    return c.json({ id: sbxId, state: 'provisioning', host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' }, 201);
   })
 
   .get('/:id', async (c) => {
