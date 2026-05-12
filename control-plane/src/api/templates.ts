@@ -5,6 +5,8 @@ import { templates, sandboxes, hostCommands, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
+import { createHash } from 'node:crypto';
+import { open } from 'node:fs/promises';
 
 const CreateBody = z.object({
   name: z.string(),
@@ -14,7 +16,27 @@ const CreateBody = z.object({
   defaultCpu: z.number().int().default(1),
   defaultRamMb: z.number().int().default(512),
   defaultDiskGb: z.number().int().default(2),
+  // Optional — auto-computed from rootfsPath if absent. Letting callers supply it
+  // lets them assert "I know exactly what rootfs you should be registering".
+  contentHash: z.string().optional(),
 });
+
+// Compute SHA-256 of a file by streaming chunks. Used to fingerprint rootfs
+// images so callers can verify a template is byte-identical to what they expect.
+async function fileSha256(path: string): Promise<string | null> {
+  try {
+    const fh = await open(path, 'r');
+    const hasher = createHash('sha256');
+    const buf = new Uint8Array(1024 * 1024);   // 1 MiB chunks
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      hasher.update(buf.subarray(0, bytesRead));
+    }
+    await fh.close();
+    return hasher.digest('hex');
+  } catch { return null; }   // file missing / unreadable — leave content_hash null
+}
 
 export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
@@ -25,13 +47,21 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const body = CreateBody.parse(await c.req.json());
     const id = `tpl_${ulid()}`;
+    // Auto-compute content_hash if caller didn't supply one. If they did, verify it
+    // matches the actual file — protects against accidentally registering a different
+    // rootfs under the same hash.
+    const actualHash = await fileSha256(body.rootfsPath);
+    if (body.contentHash && actualHash && body.contentHash !== actualHash) {
+      return c.json({ error: 'contentHash mismatch', expected: body.contentHash, actual: actualHash }, 400);
+    }
     await db.insert(templates).values({
       id, name: body.name, version: body.version,
       kernelPath: body.kernelPath, rootfsPath: body.rootfsPath,
       defaultCpu: body.defaultCpu, defaultRamMb: body.defaultRamMb, defaultDiskGb: body.defaultDiskGb,
       state: 'ready',
+      contentHash: body.contentHash ?? actualHash ?? null,
     }).onConflictDoUpdate({ target: templates.id, set: { state: 'ready' } });
-    return c.json({ id, name: body.name }, 201);
+    return c.json({ id, name: body.name, content_hash: body.contentHash ?? actualHash }, 201);
   })
   // Promote a snapshot into a reusable template.
   // POST /v1/templates/from-snapshot { snapshot_id, name, version }

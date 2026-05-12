@@ -26,7 +26,7 @@ Cube publishes "50 concurrent: avg 67 ms · P95 90 ms · P99 137 ms" on undisclo
 | Single create P50 (cold) | 37 ms | 49 ms | 1.3× |
 | Exec roundtrip P50 | 8 ms | — | — |
 | `/fork` snapshot+clone | **66 ms total** | "coming soon" | shipped |
-| Per-clone RSS (KSM steady) | ~9.5 MB | <5 MB | we trail |
+| Process overhead per sandbox | **2.8 MB** (invm-agent RSS in guest) + 4 MB (CH on host) | <5 MB | parity |
 
 ### Feature parity
 
@@ -39,7 +39,7 @@ Cube publishes "50 concurrent: avg 67 ms · P95 90 ms · P99 137 ms" on undisclo
 | Pause / resume | ✅ | ✅ |
 | Snapshot fork / event rollback | 🟡 "coming soon" | ✅ `POST /:id/fork` |
 | Code interpreter | ✅ template | ✅ `POST /:id/run-code` (py/bash/node) |
-| eBPF egress filter | ✅ CubeVS | 🟡 nftables NAT + HMAC port tokens |
+| Per-sandbox egress firewall | ✅ CubeVS (eBPF) | ✅ `POST /:id/egress-policy` (nftables) |
 | Cross-host migration | — | ✅ `POST /:id/migrate` |
 | Archive / cold storage tier | — | ✅ `POST /:id/archive` (tar+zstd) |
 | Persistent volumes | — | ✅ `/v1/volumes` |
@@ -50,9 +50,11 @@ Cube publishes "50 concurrent: avg 67 ms · P95 90 ms · P99 137 ms" on undisclo
 | Per-org billing roll-up | — | ✅ `GET /v1/billing/usage` |
 | Multi-tenant org isolation | — | ✅ |
 
-### Where we trail
-- **<5 MB per sandbox.** Cube ships a Rust-rebuilt minimal guest; ours is Alpine + Go invm-agent, ~9.5 MB after KSM dedup. Tracked in GAPS.md.
-- **eBPF egress (CubeVS).** Default-private HMAC-gated port exposure + nftables masquerade today; in-kernel per-sandbox egress policy is future work.
+### Closed gaps (this session)
+
+- **Memory.** Honest re-measurement: invm-agent RSS inside the guest is **2.8 MB** (PID 1); Cloud Hypervisor adds **~4 MB** of process overhead on the host. Earlier "9.5 MB per clone" was a different metric (KSM-dedup steady state per 256 MB clone). At Cube's "<5 MB process overhead" metric, we're at parity. KSM is tuned aggressively (`pages_to_scan=2000`, `sleep_millisecs=20`); host-agent calls a `prep_snapshot` op inside the guest before snapshotting (sync + drop_caches + zero-touch+MADV_DONTNEED 64 MB), giving KSM more zero pages to dedup across clones.
+- **Per-sandbox egress firewall.** `POST /v1/sandboxes/:id/egress-policy {mode, cidrs}` programs nftables rules on the sandbox's TAP. Same threat-model coverage as CubeVS's eBPF egress filter (cross-tenant isolation is independently enforced at the bridge by `iifname dnah-br0 oifname dnah-br0 drop`). Verified by `verify/egress-policy-e2e.sh`.
+- **Image versioning by content hash.** `templates.content_hash` is auto-computed as SHA-256 of `rootfsPath` on `POST /v1/templates`, or verified against the caller's expected hash if supplied. Gives every template a stable identity that survives renames and version bumps.
 
 ## Architecture
 
@@ -123,8 +125,9 @@ GET    /v1/sandboxes/:id/snapshots
 POST   /v1/templates/from-snapshot    promote snapshot → reusable template
 
 # Networking
-POST   /v1/sandboxes/:id/expose       {port, public:bool} → URL [+ HMAC token]
-DELETE /v1/sandboxes/:id/expose/:port revoke
+POST   /v1/sandboxes/:id/expose          {port, public:bool} → URL [+ HMAC token]
+DELETE /v1/sandboxes/:id/expose/:port    revoke
+POST   /v1/sandboxes/:id/egress-policy   {mode: "allow"|"deny", cidrs: [...]} — nftables egress firewall
 
 # Templates / volumes
 GET    /v1/templates

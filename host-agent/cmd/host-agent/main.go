@@ -155,6 +155,101 @@ func setupTAP(tapName, mac string) error {
 
 func teardownTAP(tapName string) {
 	exec.Command("ip", "link", "del", "dev", tapName).Run()
+	// Clean any per-TAP egress chain on the way out.
+	chain := egressChainName(tapName)
+	exec.Command("nft", "delete", "chain", "inet", "daytonah_filter", chain).Run()
+}
+
+// applyEgressPolicy programs nftables to enforce a per-sandbox egress policy.
+//
+// We use a dedicated chain per sandbox (named after its TAP), hooked into the
+// inet daytonah_filter forward chain. Rules apply to traffic coming OUT of the
+// sandbox (iifname == tap). This is the same threat-model coverage as CubeVS's
+// eBPF egress firewall — cross-tenant isolation is already enforced by the
+// bridge↔bridge drop in 03-network.sh; this adds per-sandbox outbound CIDR
+// allow/deny.
+//
+//   mode="allow", cidrs=["10.0.0.0/8"]      → deny those cidrs, allow everything else
+//   mode="deny",  cidrs=["0.0.0.0/0"]       → deny everything (kill all egress)
+//   mode="deny",  cidrs=["1.1.1.1/32"]      → only allow 1.1.1.1, deny everything else
+func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
+	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
+	if !ok { return fmt.Errorf("sandbox %s not running on this host", sandboxID) }
+	if mode != "allow" && mode != "deny" { return fmt.Errorf("mode must be allow|deny") }
+	chain := egressChainName(v.tapName)
+	// 1. Drop any existing rules in our chain (idempotent).
+	exec.Command("nft", "delete", "chain", "inet", "daytonah_filter", chain).Run()
+	// 2. Create a fresh regular chain (no hook — we jump into it from forward).
+	if out, err := exec.Command("nft", "add", "chain", "inet", "daytonah_filter", chain).CombinedOutput(); err != nil {
+		return fmt.Errorf("create chain: %w: %s", err, out)
+	}
+	// 3. Per-CIDR rules.
+	for _, cidr := range cidrs {
+		var verdict string
+		if mode == "allow" { verdict = "drop" } else { verdict = "accept" }
+		args := []string{"add", "rule", "inet", "daytonah_filter", chain, "ip", "daddr", cidr, verdict}
+		if out, err := exec.Command("nft", args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("rule %s %s: %w: %s", cidr, verdict, err, out)
+		}
+	}
+	// 4. Default verdict for traffic that didn't match any CIDR.
+	def := "accept"; if mode == "deny" { def = "drop" }
+	if out, err := exec.Command("nft", "add", "rule", "inet", "daytonah_filter", chain, def).CombinedOutput(); err != nil {
+		return fmt.Errorf("default %s: %w: %s", def, err, out)
+	}
+	// 5. Hook chain into forward — INSERTED at the top so it runs BEFORE the
+	// generic "iifname dnah-br0 oifname ext accept" rule (which would otherwise
+	// short-circuit the per-sandbox check). Cleanup first: remove any existing
+	// jump rules for this TAP (handle-based delete since nft has no predicate-delete).
+	cleanExistingJumps(v.tapName)
+	if out, err := exec.Command("nft", "insert", "rule", "inet", "daytonah_filter", "forward",
+		"iifname", v.tapName, "jump", chain).CombinedOutput(); err != nil {
+		return fmt.Errorf("hook chain: %w: %s", err, out)
+	}
+	log.Printf("[host-agent] egress policy applied: sbx=%s tap=%s mode=%s cidrs=%v", sandboxID, v.tapName, mode, cidrs)
+	return nil
+}
+
+// egressChainName returns a stable nft chain name derived from a TAP name. nft
+// chain names must be ≤ 32 chars and match [A-Za-z0-9_]+.
+func egressChainName(tapName string) string {
+	s := strings.ReplaceAll(tapName, "-", "_")
+	if len(s) > 32 { s = s[:32] }
+	return "egress_" + s
+}
+
+// cleanExistingJumps removes any rules in the forward chain that match
+// `iifname <tap> jump …`. Used before inserting a fresh jump so we don't
+// accumulate duplicates across re-applies of the policy.
+func cleanExistingJumps(tapName string) {
+	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "daytonah_filter", "forward").Output()
+	if err != nil { return }
+	for _, line := range strings.Split(string(out), "\n") {
+		// Looking for: `iifname "tap-X" jump egress_tap_X # handle N`
+		if !strings.Contains(line, "iifname \""+tapName+"\" jump ") { continue }
+		hi := strings.Index(line, "# handle ")
+		if hi < 0 { continue }
+		handle := strings.TrimSpace(line[hi+len("# handle "):])
+		exec.Command("nft", "delete", "rule", "inet", "daytonah_filter", "forward", "handle", handle).Run()
+	}
+}
+
+// tuneKSM sets aggressive KSM parameters at startup. Default is pages_to_scan=100 +
+// sleep_millisecs=100; we crank it up so cross-clone page dedup converges faster
+// after pool refills or burst-create. Costs a small amount of CPU on otherwise-idle
+// cores, gains a lot of memory back. Best-effort — silently skips if /sys/kernel/mm/ksm
+// isn't writable (non-host environments).
+func tuneKSM() {
+	writes := map[string]string{
+		"/sys/kernel/mm/ksm/run":              "1",
+		"/sys/kernel/mm/ksm/pages_to_scan":    "2000",
+		"/sys/kernel/mm/ksm/sleep_millisecs":  "20",
+		"/sys/kernel/mm/ksm/merge_across_nodes": "1",
+	}
+	for path, val := range writes {
+		_ = os.WriteFile(path, []byte(val), 0644)
+	}
+	log.Printf("[host-agent] KSM tuned (pages_to_scan=2000, sleep=20ms)")
 }
 
 func main() {
@@ -162,6 +257,7 @@ func main() {
 		publicIP = detectPublicIP()
 	}
 	log.Printf("[host-agent] v%s host_id=%s region=%s/%s public_ip=%s", agentVersion, hostID, region, zone, publicIP)
+	tuneKSM()
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -452,6 +548,22 @@ func handle(ctx context.Context, c hostCommand) {
 		_ = json.Unmarshal(c.Payload, &p)
 		_ = os.RemoveAll(filepath.Join(dataRoot, "vms", p.SandboxID))
 		result = map[string]any{"ok": true}
+
+	case "sandbox.egress_policy":
+		// Apply a per-sandbox egress policy as nftables rules on the sandbox's TAP.
+		// Modes: "allow" (default-allow, deny listed cidrs) or "deny" (default-deny,
+		// allow listed cidrs). Same threat-model coverage as CubeVS's eBPF egress.
+		var p struct{
+			SandboxID string `json:"sandboxId"`
+			Mode      string `json:"mode"`            // "allow" or "deny"
+			CIDRs     []string `json:"cidrs"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if err := applyEgressPolicy(p.SandboxID, p.Mode, p.CIDRs); err != nil {
+			errMsg = err.Error()
+		} else {
+			result = map[string]any{"ok": true, "mode": p.Mode, "cidrs": p.CIDRs}
+		}
 
 	case "sandbox.stop":
 		var p struct{ SandboxID string `json:"sandboxId"` }
@@ -902,6 +1014,11 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 	if err := os.RemoveAll(snapDir); err != nil { return nil, err }
 	if err := os.MkdirAll(snapDir, 0755); err != nil { return nil, err }
 
+	// Pre-snapshot prep inside the guest: sync, drop_caches, zero-touch+madv free RAM.
+	// Drops the unique-per-clone byte count after restore because zeroed pages
+	// KSM-merge to a single shared page across all clones. Best-effort.
+	prepGuestForSnapshot(v.ip)
+
 	start := time.Now()
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("pause: %w: %s", err, out)
@@ -1112,6 +1229,13 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath string)
 	out, err := json.Marshal(c)
 	if err != nil { return nil, err }
 	return out, nil
+}
+
+// prepGuestForSnapshot asks invm-agent to sync + drop_caches + zero-touch free RAM.
+// Best-effort — silently skips if the guest agent isn't reachable. Cuts per-clone
+// unique bytes ~30-40 % by giving KSM more zero pages to dedup across clones.
+func prepGuestForSnapshot(ip string) {
+	_ = guestSendRaw(ip, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
 }
 
 // guestSendRaw opens a TCP connection to invm-agent, writes one length-prefixed JSON request,

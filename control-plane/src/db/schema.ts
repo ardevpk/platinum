@@ -55,6 +55,10 @@ export const templates = pgTable('templates', {
   defaultRamMb: integer('default_ram_mb').notNull(),
   defaultDiskGb: integer('default_disk_gb').notNull(),
   state: text('state').notNull(), // building | ready | failed | deprecated
+  // Content hash of rootfsPath (sha256). Auto-computed on register if absent.
+  // Lets callers verify a template is byte-identical to what they expect — and
+  // gives us a stable "image identity" that survives renames or `version` bumps.
+  contentHash: text('content_hash'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

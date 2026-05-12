@@ -782,6 +782,55 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id, state: 'starting' });
   })
 
+  // POST /:id/egress-policy — per-sandbox outbound network policy. Translates to
+  // nftables rules on the sandbox's TAP via the host-agent command queue. Same
+  // threat coverage as CubeVS's eBPF egress filter.
+  //
+  // Body shape:
+  //   { "mode": "allow", "cidrs": ["169.254.169.254/32", "10.0.0.0/8"] }
+  //       → block those CIDRs, allow everything else (default-allow)
+  //   { "mode": "deny",  "cidrs": ["1.1.1.1/32", "8.8.8.8/32"] }
+  //       → only those CIDRs, block everything else (default-deny)
+  //   { "mode": "deny",  "cidrs": ["0.0.0.0/0"] }  → kill all egress
+  .post('/:id/egress-policy', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = z.object({
+      mode: z.enum(['allow', 'deny']),
+      cidrs: z.array(z.string()).default([]),
+    }).parse(await c.req.json());
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+
+    const cmdId = `cmd_${ulid()}`;
+    await db.insert(hostCommands).values({
+      id: cmdId, hostId: sbx.hostId!, sandboxId: id,
+      op: 'sandbox.egress_policy',
+      payload: { sandboxId: id, mode: body.mode, cidrs: body.cidrs },
+      status: 'pending',
+    });
+    // Wait briefly for host-agent to apply — nftables ops are fast (<50 ms).
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+      if (cmd?.status === 'done') {
+        // Persist on the sandbox row so callers can read it back.
+        const meta = (sbx.metadata ?? {}) as any;
+        meta.egress = { mode: body.mode, cidrs: body.cidrs, applied_at: new Date().toISOString() };
+        await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
+        await audit(auth, 'sandbox.egress_policy', id, c);
+        return c.json({ ok: true, mode: body.mode, cidrs: body.cidrs });
+      }
+      if (cmd?.status === 'failed') return c.json({ error: 'apply failed', detail: cmd.errorMessage }, 500);
+      await Bun.sleep(25);
+    }
+    return c.json({ error: 'apply timed out' }, 504);
+  })
+
   .post('/:id/expose', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');

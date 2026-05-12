@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/creack/pty"
@@ -117,6 +118,7 @@ func handle(c net.Conn) {
 		case "list_dir": out = doListDir(r.Path)
 		case "delete_path": out = doDeletePath(r.Path, r.Recurse)
 		case "mkdir": out = doMkdir(r.Path, r.Mode)
+		case "prep_snapshot": out = doPrepSnapshot()
 		default:    out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
 		if err := writeJSON(c, out); err != nil {
@@ -174,6 +176,32 @@ func doExec(args []string, timeoutMs int) resp {
 
 type writerFunc func([]byte) (int, error)
 func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
+
+// doPrepSnapshot maximises KSM dedup yield on clones by:
+//  1. sync(2) — flush dirty page cache to disk so it's not unique-dirty in the snapshot
+//  2. drop_caches=3 — release page/dentry/inode caches; recoverable from disk on demand
+//  3. madvise(MADV_DONTNEED) on a large zero-buffer — proactively releases physical pages
+//
+// Net effect after restore: each clone's memory image is mostly zero pages, which KSM
+// merges to a single shared page across all clones. Per-clone unique bytes drops
+// substantially.
+func doPrepSnapshot() resp {
+	// 1. Sync filesystem caches to disk.
+	_ = exec.Command("sync").Run()
+	// 2. Drop page/dentry/inode caches (root-only proc file).
+	_ = os.WriteFile("/proc/sys/vm/drop_caches", []byte("3"), 0644)
+	// 3. Allocate a big zero buffer then MADV_DONTNEED it back. Forces the kernel to
+	//    keep physical pages backed by the shared zero-page, which KSM trivially dedups.
+	const buf = 64 * 1024 * 1024 // 64 MB
+	mem, err := syscall.Mmap(-1, 0, buf, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+	if err == nil {
+		// Touch every page once to force allocation, then advise we don't need them.
+		for i := 0; i < buf; i += 4096 { mem[i] = 0 }
+		_ = syscall.Madvise(mem, syscall.MADV_DONTNEED)
+		_ = syscall.Munmap(mem)
+	}
+	return resp{OK: true}
+}
 
 // doReconfigureNet swaps the guest's network identity after a snapshot restore.
 //
