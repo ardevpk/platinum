@@ -19,14 +19,20 @@ API=http://127.0.0.1:3000
 TOKEN=dev_admin_token_change_me
 H="Authorization: Bearer $TOKEN"; J="Content-Type: application/json"
 
-# Cleanup any prior simulated second host
-sudo pkill -f 'HOST_ID_FILE='"$HOSTID_FILE_2" 2>/dev/null || true
+# Cleanup any prior simulated second host (including stale ones from previous runs).
+# pkill -x host-agent kills ALL host-agents incl. the systemd-managed one; restart that one.
+sudo pkill -x host-agent 2>/dev/null || true
+sleep 2
+sudo systemctl restart daytonah-host-agent
+sleep 3
 sudo rm -f "$HOSTID_FILE_2"
 sudo mkdir -p "$DATA_ROOT_2/vms" "$DATA_ROOT_2/snapshot-templates" /var/lib/daytonah
 
 echo "=== launching second host-agent (sim) ==="
-# Use the same Postgres + control plane. Different data root + persistent id file.
-sudo bash -c "DATA_ROOT='$DATA_ROOT_2' HOST_ID_FILE='$HOSTID_FILE_2' nohup /usr/local/bin/host-agent >$LOG_2 2>&1 &"
+# Same Postgres + control plane. Different data root + persistent id file. IP_OFFSET
+# shifts the IP allocator so the two hosts don't collide on the shared dnah-br0.
+# Offset of 32768 = +128 in the second IP octet, so sim host hands out 10.42.128.x+.
+sudo bash -c "DATA_ROOT='$DATA_ROOT_2' HOST_ID_FILE='$HOSTID_FILE_2' IP_OFFSET=32768 nohup /usr/local/bin/host-agent >$LOG_2 2>&1 &"
 sleep 3
 
 echo "=== both hosts visible to control plane ==="

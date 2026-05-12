@@ -20,6 +20,8 @@ const RegisterBody = z.object({
   ramTotalMb: z.number().int(),
   diskTotalGb: z.number().int(),
   agentVersion: z.string(),
+  metadata: z.record(z.unknown()).default({}),
+  gpuTotal: z.number().int().default(0),
 });
 
 const HeartbeatBody = z.object({
@@ -53,15 +55,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       publicIp: body.publicIp, internalIp: body.internalIp,
       state: 'ready',
       cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
+      gpuTotal: body.gpuTotal,
       lastHeartbeat: new Date(),
       agentVersion: body.agentVersion,
+      metadata: body.metadata as any,
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
         publicIp: body.publicIp, internalIp: body.internalIp,
         cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
+        gpuTotal: body.gpuTotal,
         state: 'ready', agentVersion: body.agentVersion,
         lastHeartbeat: new Date(),
+        metadata: body.metadata as any,
       },
     });
     return c.json({ id });

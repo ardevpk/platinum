@@ -36,6 +36,9 @@ export const hosts = pgTable('hosts', {
   diskAllocatedGb: integer('disk_allocated_gb').notNull().default(0),
   lastHeartbeat: timestamp('last_heartbeat', { withTimezone: true }).notNull(),
   agentVersion: text('agent_version'),
+  metadata: jsonb('metadata').$type<{ dataRoot?: string; gpuTotal?: number }>().default({}),
+  gpuTotal: integer('gpu_total').notNull().default(0),
+  gpuAllocated: integer('gpu_allocated').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),
@@ -64,6 +67,7 @@ export const sandboxes = pgTable('sandboxes', {
   cpu: integer('cpu').notNull(),
   ramMb: integer('ram_mb').notNull(),
   diskGb: integer('disk_gb').notNull(),
+  gpus: integer('gpus').notNull().default(0),
   vsockCid: integer('vsock_cid'),
   internalIp: text('internal_ip'),
   exposedPorts: jsonb('exposed_ports').$type<number[]>().default([]),

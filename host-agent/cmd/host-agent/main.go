@@ -77,10 +77,21 @@ var (
 	// Per-host IP allocator over the full /16: 10.42.[1..254].[1..254].
 	// We reserve 10.42.0.0/24 for the host (gateway, infra) and skip .0/.255 octets.
 	// nextIPNum advances through the /16; usedIPs tracks the encoded number.
+	// IP_OFFSET env shifts the start (multi-host on shared bridge: each host gets a
+	// disjoint range via different IP_OFFSET values).
 	ipMu       sync.Mutex
-	nextIPNum  = (1 << 8) | 1 // start at 10.42.1.1
+	ipOffset   = parseEnvInt("IP_OFFSET", 0)
+	nextIPNum  = ((1 << 8) | 1) + ipOffset
 	usedIPs    = map[int]bool{}
 )
+
+func parseEnvInt(k string, dflt int) int {
+	v := os.Getenv(k)
+	if v == "" { return dflt }
+	n := 0
+	fmt.Sscanf(v, "%d", &n)
+	return n
+}
 
 const (
 	bridgeName = "dnah-br0"
@@ -184,6 +195,7 @@ func register() (string, error) {
 		"ramTotalMb":   ram,
 		"diskTotalGb":  disk,
 		"agentVersion": agentVersion,
+		"metadata":     map[string]any{"dataRoot": dataRoot},
 	}
 	if hostID == "" { delete(body, "id") }
 	var resp struct{ ID string `json:"id"` }
@@ -350,6 +362,40 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = "in-VM agent didn't respond within 15s after clone"
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
+
+	case "sandbox.transfer":
+		// Copy /var/dnah/data/vms/<id>/ to a given target path (used for cross-host
+		// migration). Source host-agent does the copy because it runs as root and
+		// has read access to /var/dnah/data/.
+		var p struct {
+			SandboxID  string `json:"sandboxId"`
+			TargetPath string `json:"targetPath"`
+			TargetHost string `json:"targetHost"` // optional: ssh+rsync if non-empty
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		src := filepath.Join(dataRoot, "vms", p.SandboxID)
+		var out []byte
+		var err error
+		if p.TargetHost == "" || p.TargetHost == publicIP {
+			// Same physical box: cp -a --reflink
+			if err := os.MkdirAll(p.TargetPath, 0755); err != nil {
+				errMsg = err.Error()
+				break
+			}
+			out, err = exec.Command("cp", "-a", "--reflink=auto", src, p.TargetPath).CombinedOutput()
+		} else {
+			// Remote: rsync over ssh
+			dst := fmt.Sprintf("%s:%s/", p.TargetHost, p.TargetPath)
+			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new", src+"/", dst).CombinedOutput()
+		}
+		if err != nil { errMsg = fmt.Sprintf("transfer: %v: %s", err, string(out)) } else { result = map[string]any{"ok": true} }
+
+	case "sandbox.delete_dir":
+		// Remove a sandbox's jail dir on this host. Used for cleanup after migration.
+		var p struct{ SandboxID string `json:"sandboxId"` }
+		_ = json.Unmarshal(c.Payload, &p)
+		_ = os.RemoveAll(filepath.Join(dataRoot, "vms", p.SandboxID))
+		result = map[string]any{"ok": true}
 
 	case "sandbox.stop":
 		var p struct{ SandboxID string `json:"sandboxId"` }

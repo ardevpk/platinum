@@ -11,6 +11,7 @@ import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile } from '../invmAgent';
 import { tryClaim as tryWarmClaim, POOL_CONFIGS } from '../warmPool';
 import { emitCreate, emitDelete } from '../billing';
+import { migrateSandbox } from '../migration';
 import { schedule } from '../scheduler';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
@@ -344,6 +345,26 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await writeFile(sbx.internalIp!, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600);
       return c.json({ ok: true, count: body.keys.length });
     } catch (e: any) { return c.json({ error: e.message }, 500); }
+  })
+
+  // ── migration (cross-host) ──
+  .post('/:id/migrate', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as { target_host_id?: string; keep_stopped?: boolean } | null;
+    if (!body?.target_host_id) return c.json({ error: 'target_host_id required' }, 400);
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    try {
+      const r = await migrateSandbox(id, { targetHostId: body.target_host_id, keepStopped: body.keep_stopped });
+      await audit(auth, 'sandbox.migrate', id, c);
+      return c.json(r);
+    } catch (e: any) {
+      return c.json({ error: e.message }, 409);
+    }
   })
 
   // ── stop / start lifecycle (identity preserved) ──
