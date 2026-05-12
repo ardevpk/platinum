@@ -157,6 +157,18 @@ app.get('/llms.txt', async (c) => {
   return c.notFound();
 });
 
+// OpenAPI 3.1 spec — let users generate clients with openapi-generator, Postman,
+// curl-vsplugin, etc. Same place Daytona puts theirs (/docs/openapi.json).
+app.get('/openapi.json', async (c) => {
+  for (const base of ['./', '../control-plane/']) {
+    const file = Bun.file(`${base}openapi.json`);
+    if (await file.exists()) return new Response(file, {
+      headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' },
+    });
+  }
+  return c.notFound();
+});
+
 if (PANEL_ENABLED) {
   app.get('/_admin/*', async (c) => {
     if (!ipAllowed(clientIp(c))) return c.notFound();   // pretend the route doesn't exist

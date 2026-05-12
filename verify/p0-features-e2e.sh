@@ -42,6 +42,14 @@ H1 "4. sessions — cwd persists between exec calls"
 SESS=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/sessions -H "$H" -H "$J" -d '{"cwd":"/tmp"}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 [ -n "$SESS" ] && ok "session created $SESS" || nok "session create failed"
 
+# Wait for invm-agent to be reliably exec-ready (the first /exec right after a
+# warm-claim can race the post-claim ssh-key write). Try a tiny no-op first.
+for i in 1 2 3 4 5; do
+  T=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/sessions/$SESS/exec -H "$H" -H "$J" -d '{"cmd":"true"}' 2>/dev/null)
+  echo "$T" | grep -q '"exit_code":0' && break
+  sleep 0.5
+done
+
 R1=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/sessions/$SESS/exec -H "$H" -H "$J" -d '{"cmd":"cd /etc && pwd"}')
 echo "$R1" | grep -q '"cwd":"/etc"' && ok "session cwd updated to /etc after cd" || nok "cwd not preserved: $R1"
 R2=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/sessions/$SESS/exec -H "$H" -H "$J" -d '{"cmd":"pwd"}')
@@ -79,8 +87,10 @@ fi
 
 H1 "7. webhook subscribe + fire on /pause"
 RECV=/tmp/wh-$$.log; rm -f "$RECV"
-# Tiny listener. Pass RECV via argv since exported env doesn't survive `python3 -c`
-# under all bash invocations on this host.
+# Pick a random unused listener port so re-runs don't fight an old python that
+# didn't get cleanly killed. Pass RECV via argv since exported env doesn't
+# survive `python3 -c` under all bash invocations on this host.
+WH_PORT=$((20000 + RANDOM % 10000))
 python3 -c "
 import http.server, sys
 target = sys.argv[1]
@@ -93,12 +103,12 @@ class H(http.server.BaseHTTPRequestHandler):
     open(target,'a').write(f'{ev}|{sig}|{body.decode()}\n')
     self.send_response(204); self.end_headers()
   def log_message(self,*a): pass
-http.server.HTTPServer(('127.0.0.1', 18079), H).serve_forever()
-" "$RECV" &
+http.server.HTTPServer(('127.0.0.1', int(sys.argv[2])), H).serve_forever()
+" "$RECV" "$WH_PORT" &
 LISTENER=$!
 sleep 1
 
-WH=$(curl -fsS -X POST $API/v1/webhooks -H "$H" -H "$J" -d '{"url":"http://127.0.0.1:18079","events":["sandbox.state_updated"]}')
+WH=$(curl -fsS -X POST $API/v1/webhooks -H "$H" -H "$J" -d "{\"url\":\"http://127.0.0.1:$WH_PORT\",\"events\":[\"sandbox.state_updated\"]}")
 WHID=$(echo "$WH" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 [ -n "$WHID" ] && ok "webhook registered $WHID" || nok "webhook create failed: $WH"
 
@@ -109,7 +119,9 @@ sleep 4
 grep -q "sha256=" "$RECV" 2>/dev/null && ok "webhook signature header present" || nok "no signature header"
 
 curl -fsS -X DELETE $API/v1/webhooks/$WHID -H "$H" >/dev/null
-kill $LISTENER 2>/dev/null; rm -f "$RECV"
+kill -9 $LISTENER 2>/dev/null
+wait $LISTENER 2>/dev/null
+rm -f "$RECV"
 curl -fsS -X POST $API/v1/sandboxes/$SBX/resume -H "$H" >/dev/null
 
 H1 "8. template from image (alpine:3.20 quick build)"

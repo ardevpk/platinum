@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "dnah": {
+      "command": "bun",
+      "args": ["/ABSOLUTE/PATH/TO/daytonah/mcp-server/index.ts"],
+      "env": {
+        "DNAH_API_URL": "http://51.159.202.231:3000",
+        "DNAH_TOKEN":   "REPLACE_WITH_YOUR_TOKEN"
+      }
+    }
+  }
+}

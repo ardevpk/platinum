@@ -16,6 +16,7 @@ type Route = {
   internalIp: string;
   ports: number[];
   orgId: string;
+  state: string;
   deleted: boolean;
   exposures: Record<string, { public: boolean; has_token: boolean }>;
 };
@@ -28,7 +29,7 @@ async function lookup(shortId: string): Promise<Route | null> {
 
   const fullPattern = `sbx_${shortId}`;
   const rows = await DB`
-    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, metadata
+    SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata
       FROM sandboxes
      WHERE lower(id) = lower(${fullPattern})
      LIMIT 1
@@ -40,12 +41,51 @@ async function lookup(shortId: string): Promise<Route | null> {
       internalIp: rows[0].internal_ip,
       ports: rows[0].exposed_ports ?? [],
       orgId: rows[0].org_id,
+      state: rows[0].state,
       deleted: !!rows[0].deleted_at,
       exposures: rows[0].metadata?.exposures ?? {},
     };
   }
   cache.set(shortId, { route, until: now + CACHE_TTL_MS });
   return route;
+}
+
+// Auto-resume on inbound HTTP — E2B parity. If a sandbox has an exposed port
+// but is stopped or archived, fire a /resume against the control plane, poll
+// until it's running, then carry on. The request waits up to AUTO_RESUME_MS;
+// 30 s is generous for archive-rehydrate, fine for a normal pause-resume cycle.
+const CP_BASE   = process.env.CONTROL_PLANE_URL ?? 'http://127.0.0.1:3000';
+const CP_TOKEN  = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
+const AUTO_RESUME_MS = parseInt(process.env.AUTO_RESUME_MS ?? '30000');
+const wakingNow = new Map<string, Promise<Route | null>>(); // dedup concurrent wakeups
+
+async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null> {
+  if (route.state === 'running' && route.internalIp) return route;
+  // Only auto-resume from explicitly-stopped states. failed-start / provisioning
+  // shouldn't trigger a resume.
+  if (!['stopped', 'archived'].includes(route.state)) return route;
+
+  if (wakingNow.has(shortId)) return wakingNow.get(shortId)!;
+  const p = (async () => {
+    try {
+      await fetch(`${CP_BASE}/v1/sandboxes/${route.fullId}/resume`, {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + CP_TOKEN, 'Content-Type': 'application/json' },
+      });
+    } catch {}
+    // Poll fresh state every 250 ms.
+    const deadline = Date.now() + AUTO_RESUME_MS;
+    while (Date.now() < deadline) {
+      cache.delete(shortId);
+      const r = await lookup(shortId);
+      if (r && r.state === 'running' && r.internalIp) return r;
+      if (!r || r.deleted) return r;
+      await new Promise(res => setTimeout(res, 250));
+    }
+    return null;
+  })().finally(() => wakingNow.delete(shortId));
+  wakingNow.set(shortId, p);
+  return p;
 }
 
 const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? 'dev-hmac-secret-change-in-production-please';
@@ -102,6 +142,10 @@ type WSData = {
 
 const server = Bun.serve<WSData>({
   port: PORT,
+  // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
+  // sandbox to come back. Default Bun idleTimeout is 10 s, which closes the
+  // connection mid-resume. Lift it generously.
+  idleTimeout: Math.max(30, Math.ceil(AUTO_RESUME_MS / 1000) + 5),
   async fetch(req, srv) {
     const start = performance.now();
     const url = new URL(req.url);
@@ -109,10 +153,20 @@ const server = Bun.serve<WSData>({
     const parsed = parseHost(host);
     if (!parsed) return notFound('host-format');
 
-    const route = await lookup(parsed.shortId);
+    let route = await lookup(parsed.shortId);
     if (!route || route.deleted) return notFound('no-such-sandbox');
-    if (!route.internalIp) return notFound('not-running');
     if (!route.ports.includes(parsed.port)) return notFound('port-not-exposed');
+    // Auto-resume: if the sandbox is stopped/archived but a port is exposed,
+    // wake it up on the first inbound HTTP and let the request through. E2B
+    // calls this "auto-resume on tunneled port". Bounded by AUTO_RESUME_MS.
+    if (route.state !== 'running' || !route.internalIp) {
+      const woke = await wakeIfNeeded(parsed.shortId, route);
+      if (woke && woke.state === 'running' && woke.internalIp) {
+        route = woke;
+      } else {
+        return notFound('not-running');
+      }
+    }
 
     // HMAC token check (default-private). Public exposures skip this.
     const portCfg = route.exposures[String(parsed.port)] ?? { public: false, has_token: true };
