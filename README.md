@@ -116,10 +116,13 @@ Full breakdown + reproducer in [`verify/PERF.md`](./verify/PERF.md).
 
 **Sandbox lifecycle**
 - ✅ Create, get, exec, expose, snapshot, clone, delete
+- ✅ **Stop / start (identity preserved)** — same IP, same disk, marker files survive (verify/stop-start-e2e.sh)
 - ✅ Persistent volumes (survive sandbox replacement)
 - ✅ Templates from any Docker image (`infra/scripts/template-from-docker.sh`)
 - ✅ Multi-port exposure on one sandbox (each gets its own HMAC-protected public URL)
 - ✅ Browser PTY terminal (xterm.js + WebSocket → in-VM bash)
+- ✅ **SSH** — ssh_keys[] injection at create + `POST /:id/ssh-keys` rotation; sshd in template
+- ✅ **File API** — PUT/GET/stat/list/mkdir/delete (verify/snap-restore-e2e.sh; 25MB roundtrip in ~100ms)
 
 **Fast path (this is the hard part)**
 - ✅ Warm pool of pre-restored sandboxes — claim is atomic SQL UPDATE, sub-10 ms
@@ -129,8 +132,8 @@ Full breakdown + reproducer in [`verify/PERF.md`](./verify/PERF.md).
 - ✅ Direct TCP exec (control-plane → invm-agent on :18047, bypasses command queue)
 
 **Networking**
-- ✅ `dnah-br0` bridge + per-VM TAP + nftables masquerade NAT
-- ✅ Edge proxy with default-private exposure + HMAC token auth
+- ✅ `dnah-br0` bridge over **/16 (~65k IPs)** + per-VM TAP + nftables masquerade NAT
+- ✅ Edge proxy with default-private exposure + HMAC token auth (HTTP + **WebSocket** reverse proxy)
 - ✅ nip.io wildcard DNS (no DNS setup needed)
 - ✅ Each VM gets a working internet egress (verified via api.ipify.org)
 
@@ -138,27 +141,25 @@ Full breakdown + reproducer in [`verify/PERF.md`](./verify/PERF.md).
 - ✅ All services run under systemd, auto-restart on failure
 - ✅ Postgres-backed state, audit_events table, host_commands queue
 - ✅ Tenant capacity tracking with FOR UPDATE row locking (correct under concurrency)
+- ✅ **Reconciliation worker** — auto-heals stuck-provisioning, phantom-running, orphan host_commands every 30s
+- ✅ **Billing** — uptime sampler + `GET /v1/billing/usage` rolled up by event_type+size_class
+- ✅ **Multi-host cluster proven** (verify/multi-host-sim.sh) — sandboxes spread 3-3 across two host-agents
 - ✅ Mini panel for ops visibility
+- ✅ host-agent restart-safe — recovers in-memory vmEntry from disk on startup
 
 **SDKs / DX**
 - ✅ TypeScript SDK with `Sandbox.exec()`, `.expose()`, `.delete()`, etc.
 - ✅ Python SDK with same shape
 - ✅ `dnah` CLI compiled to single binary
 
-## Known gaps (honest list)
+## Documentation
 
-| Gap | Impact | Fix effort |
-|---|---|---|
-| **SSH (real sshd) not exposed** | exec works, but no real ssh key flow | ~4h: inject pubkey into snapshot template, run sshd, port-forward 22 via edge proxy |
-| **No file upload/download API** | can `exec cat` but no `PUT /files/<path>` | ~4h: invm-agent handlers + control-plane streaming endpoint |
-| **No `stop/start` lifecycle** | only `create + delete`, identity doesn't survive | ~1d: pause-to-disk via CH snapshot, hibernate state, resume on start |
-| **Single-host deployment** | architecture supports cluster, only proven on 1 host | ~half-day: provision 2nd Scaleway, register, demo placement |
-| **Migration not implemented** | snapshot+restore on different host technically works | ~1d: cross-host snapshot transfer + scheduler hint |
-| **Archive / cold storage** | no S3 offload of stopped sandboxes | ~1d: chunk snapshot dirs to object storage, lazy fetch on restore |
-| **Sustained throughput bottleneck** | snapshot mutex caps at ~10 restores/sec | ~1d: per-VM netns kills the mutex |
-| **/24 IP pool exhausts at 240 sandboxes** | burst limit | ~30 min: switch allocator to /16 |
-| **WebSocket proxy not implemented** | edge proxy returns 501 for WS upgrades | ~half-day: Bun.connect TCP tunnel through Bun.serve upgrade |
-| **Billing/usage tracking** | `billing_events` table exists, not populated | ~half-day: hook into create/delete + uptime sampler |
+- [`GAPS.md`](./GAPS.md) — what's done, what's partial, what's not, with concrete fix-effort estimates
+- [`SECURITY.md`](./SECURITY.md) — threat model + posture + gaps per attack class
+- [`DEPLOY.md`](./DEPLOY.md) — end-to-end provisioning guide for a fresh host
+- [`verify/PERF.md`](./verify/PERF.md) — full benchmark methodology + numbers vs CubeSandbox
+- `BUILD.md` — original day-by-day build playbook
+- `research/` — 15 deep-research files (~100k words) on the architecture decisions
 
 ## Quick start
 
@@ -184,11 +185,24 @@ open http://51.159.202.231:3000/_admin/
 import { DaytoNah } from "@daytonah/sdk";
 
 const dn = new DaytoNah({ url: "http://51.159.202.231:3000", token: "dev_admin_token_change_me" });
-const sbx = await dn.sandboxes.create({ template: "dnah-base", ram_mb: 256 });
+const sbx = await dn.sandboxes.create({
+  template: "dnah-base", ram_mb: 256,
+  ssh_keys: [process.env.MY_PUBKEY!],   // sshd in template, key auto-injected
+});
 await sbx.waitRunning();
 const r = await sbx.exec(["uname", "-a"]);
-console.log(r.stdout);
-const url = await sbx.expose(8000, { public: true });
+console.log(r.stdout);                  // 5ms p50
+
+const url = await sbx.expose(8000, { public: true });   // HMAC-protected nip.io URL
+
+// raw HTTP for file + lifecycle ops
+await fetch(`${dn.url}/v1/sandboxes/${sbx.id}/files?path=/root/notes.txt`, {
+  method: "PUT", headers: dn.authHeaders(), body: "hello world\n",
+});
+await fetch(`${dn.url}/v1/sandboxes/${sbx.id}/stop`, { method: "POST", headers: dn.authHeaders() });
+await fetch(`${dn.url}/v1/sandboxes/${sbx.id}/start`, { method: "POST", headers: dn.authHeaders() });
+// notes.txt is still there. Same internal IP. Same disk.
+
 await sbx.delete();
 ```
 
