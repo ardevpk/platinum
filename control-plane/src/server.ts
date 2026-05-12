@@ -10,6 +10,7 @@ import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { volumesRoute } from './api/volumes';
 import { startPoolMaintenance } from './warmPool';
+import { startReconciler } from './reconciler';
 import { ulid } from 'ulid';
 
 type Variables = { auth: AuthCtx };
@@ -59,6 +60,9 @@ console.log(`[control-plane] ADMIN_TOKEN = ${process.env.ADMIN_TOKEN ?? 'dev_adm
 
 // Kick off background warm-pool maintenance — keeps N pre-booted VMs ready to claim.
 startPoolMaintenance();
+
+// Kick off background reconciler — heals drift (stuck provisioning, phantom running, orphan commands).
+startReconciler();
 
 const server = Bun.serve({
   port,

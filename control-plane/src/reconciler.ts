@@ -1,0 +1,112 @@
+// Reconciliation worker — runs in the control plane every 30s.
+//
+// Reconciles drift between DB state and the world. Three concrete checks:
+//
+//   1) Stuck provisioning: a sandbox sits in state='provisioning' for >5min
+//      means the host-agent never reported back. Mark as failed-start so the
+//      slot gets freed and the user doesn't wait forever.
+//
+//   2) Phantom running: a sandbox is state='running' but invm-agent doesn't
+//      answer ping on the recorded internal_ip for >2 consecutive probes
+//      (each probe spaced by one reconcile cycle). Mark as failed-start and
+//      release capacity.
+//
+//   3) Orphan host_commands: pending commands older than 10 minutes whose
+//      target sandbox is already deleted/failed. Mark them failed.
+//
+// Each pass is idempotent and logs what it changed.
+
+import { db } from './db/client';
+import { sandboxes, hostCommands } from './db/schema';
+import { sql } from 'drizzle-orm';
+import { pingInvm } from './invmAgent';
+import { releaseCapacity } from './scheduler';
+
+const CYCLE_MS = 30_000;
+const PROVISIONING_STUCK_MS = 5 * 60 * 1000;
+const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
+
+// Per-sandbox consecutive-failure counter so a single transient ping miss
+// doesn't trip a reconcile.
+const phantomMisses = new Map<string, number>();
+
+let started = false;
+
+export function startReconciler(): void {
+  if (started) return;
+  started = true;
+  console.log('[reconciler] starting (cycle=' + CYCLE_MS + 'ms)');
+  (async () => {
+    while (true) {
+      try { await cycle(); } catch (e: any) { console.warn(`[reconciler] cycle err: ${e.message}`); }
+      await Bun.sleep(CYCLE_MS);
+    }
+  })();
+}
+
+async function cycle(): Promise<void> {
+  // 1) Stuck provisioning → failed-start.
+  const stuck = await db.execute(sql`
+    UPDATE ${sandboxes}
+       SET state = 'failed-start',
+           error_message = COALESCE(error_message, 'reconcile: stuck in provisioning >5min'),
+           deleted_at = NOW()
+     WHERE state = 'provisioning'
+       AND created_at < NOW() - (${PROVISIONING_STUCK_MS / 1000} || ' seconds')::INTERVAL
+       AND deleted_at IS NULL
+     RETURNING id, cpu, ram_mb, disk_gb, host_id
+  `);
+  for (const row of (stuck as any[])) {
+    if (row.host_id) {
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb).catch(() => {});
+    }
+    console.log(`[reconciler] stuck provisioning → failed-start: ${row.id}`);
+  }
+
+  // 2) Phantom running → ping the recorded IP. Two consecutive misses = mark failed.
+  const candidates = await db.execute(sql`
+    SELECT id, internal_ip, host_id, cpu, ram_mb, disk_gb FROM ${sandboxes}
+     WHERE state = 'running'
+       AND internal_ip IS NOT NULL
+       AND deleted_at IS NULL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+     LIMIT 100
+  `);
+  for (const row of (candidates as any[])) {
+    const id: string = row.id;
+    const ip: string = row.internal_ip;
+    const ok = await pingInvm(ip, 1500).catch(() => false);
+    if (ok) { phantomMisses.delete(id); continue; }
+    const misses = (phantomMisses.get(id) ?? 0) + 1;
+    phantomMisses.set(id, misses);
+    if (misses >= 2) {
+      await db.execute(sql`
+        UPDATE ${sandboxes}
+           SET state = 'failed-start',
+               error_message = 'reconcile: invm-agent unreachable',
+               deleted_at = NOW()
+         WHERE id = ${id} AND deleted_at IS NULL
+      `);
+      if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb).catch(() => {});
+      phantomMisses.delete(id);
+      console.log(`[reconciler] phantom running → failed-start: ${id} (${ip})`);
+    }
+  }
+
+  // 3) Orphan host_commands: pending >10min and sandbox already deleted.
+  const orphans = await db.execute(sql`
+    UPDATE ${hostCommands} hc
+       SET status = 'failed',
+           error_message = 'reconcile: orphan (target sandbox deleted)',
+           finished_at = NOW()
+      FROM ${sandboxes} s
+     WHERE hc.sandbox_id = s.id
+       AND hc.status = 'pending'
+       AND hc.created_at < NOW() - (${ORPHAN_CMD_AGE_MS / 1000} || ' seconds')::INTERVAL
+       AND s.deleted_at IS NOT NULL
+     RETURNING hc.id
+  `);
+  for (const row of (orphans as any[])) {
+    console.log(`[reconciler] orphan cmd → failed: ${row.id}`);
+  }
+}
