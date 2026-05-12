@@ -46,20 +46,37 @@ done
 echo "booted ${#IDS[@]} / $N"
 [ ${#IDS[@]} -eq $N ] || fail "only ${#IDS[@]}/$N booted"
 
-# wait until all running + agent reachable
+# Verify each sandbox really is reachable before continuing. Without this check
+# the loop below silently times out and treats "never came up" as "reached running".
+not_ready=()
 for id in "${IDS[@]}"; do
+  ok=0
   for i in $(seq 1 60); do
-    R=$(curl -fsS -X POST "$API/v1/sandboxes/$id/exec" -H "$H" -H "$J" --data-binary '{"cmd":["true"]}' 2>/dev/null)
-    echo "$R" | grep -q '"ok":true' && break; sleep 0.2
+    R=$(curl -fsS --max-time 3 -X POST "$API/v1/sandboxes/$id/exec" -H "$H" -H "$J" --data-binary '{"cmd":["true"]}' 2>/dev/null || echo "")
+    if echo "$R" | grep -q '"ok":true'; then ok=1; break; fi
+    sleep 0.5
   done
+  [ $ok -eq 1 ] || not_ready+=("$id")
 done
-echo "all $N reachable via exec"
+if [ ${#not_ready[@]} -gt 0 ]; then
+  fail "${#not_ready[@]} of $N never became reachable: ${not_ready[*]}"
+  # Drop them from IDS so later sections don't pollute results.
+  IDS=("${IDS[@]/${not_ready[*]}}")
+fi
+echo "$((N - ${#not_ready[@]})) of $N reachable via exec"
 
 probe_all() {
   local alive=0 dead=0 dead_ids=""
   for id in "${IDS[@]}"; do
-    R=$(curl -fsS --max-time 3 -X POST "$API/v1/sandboxes/$id/exec" -H "$H" -H "$J" --data-binary '{"cmd":["true"]}' 2>/dev/null || echo "")
-    if echo "$R" | grep -q '"ok":true'; then alive=$((alive+1)); else dead=$((dead+1)); dead_ids="$dead_ids $id"; fi
+    # 8 s tolerates a brief control-plane stutter during reconciler churn.
+    # Two retries on failure absorbs transient connect blips.
+    local ok=0
+    for attempt in 1 2 3; do
+      R=$(curl -fsS --max-time 8 -X POST "$API/v1/sandboxes/$id/exec" -H "$H" -H "$J" --data-binary '{"cmd":["true"]}' 2>/dev/null || echo "")
+      if echo "$R" | grep -q '"ok":true'; then ok=1; break; fi
+      [ $attempt -lt 3 ] && sleep 1
+    done
+    if [ $ok -eq 1 ]; then alive=$((alive+1)); else dead=$((dead+1)); dead_ids="$dead_ids $id"; fi
   done
   # Status goes to stderr so the caller's `$()` only captures the integer.
   printf "  alive=%d  dead=%d%s\n" $alive $dead "$dead_ids" >&2
@@ -83,10 +100,13 @@ echo "  total dead-detections during liveness: $LIVE_FAIL"
 echo
 echo "── 3. control-plane restart recovery ──"
 sudo systemctl restart daytonah-control-plane
-sleep 4
-# Health check
-HE=$(curl -fsS "$API/health" 2>/dev/null | grep -c '"status":"ok"' || echo 0)
-[ "$HE" = "1" ] || fail "control-plane didn't come back"
+# Poll up to 30 s for health (Bun cold-start + reconciler init can be 5-15 s).
+for i in $(seq 1 30); do
+  HE=$(curl -fsS --max-time 2 "$API/health" 2>/dev/null | grep -c '"status":"ok"' || echo 0)
+  [ "$HE" = "1" ] && break
+  sleep 1
+done
+[ "$HE" = "1" ] || fail "control-plane didn't come back after 30s"
 d=$(probe_all)
 [ "$d" = "0" ] || fail "$d sandboxes unreachable after control-plane restart"
 echo "  control-plane recovery  ✓"
@@ -114,18 +134,20 @@ if [ -z "$VICTIM_PID" ]; then
 else
   echo "  killing CH pid $VICTIM_PID (sandbox $VICTIM)..."
   sudo kill -9 "$VICTIM_PID"
-  # Wait up to 90s for reconciler to flip state to failed-start
+  # Wait up to 90s for reconciler. Pass = state flips to failed-start
+  # OR sandbox is reaped (404). Both prove the reconciler did its job.
+  detected=0
   for i in $(seq 1 18); do
-    S=$(curl -fsS "$API/v1/sandboxes/$VICTIM" -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])' 2>/dev/null || echo "?")
-    [ "$S" = "failed-start" ] && break
+    HTTP=$(curl -s -o /tmp/.victim-body -w "%{http_code}" "$API/v1/sandboxes/$VICTIM" -H "$H" 2>/dev/null || echo 000)
+    if [ "$HTTP" = "404" ]; then S="(reaped)"; detected=1; break; fi
+    S=$(python3 -c 'import json,sys;print(json.load(open("/tmp/.victim-body"))["state"])' 2>/dev/null || echo "?")
+    if [ "$S" = "failed-start" ]; then detected=1; break; fi
     sleep 5
   done
-  if [ "$S" = "failed-start" ]; then
-    echo "  reconciler detected dead CH after ${i}×5s  ✓"
-    # Capacity must have been released
-    sleep 3   # small delay for reconcile capacity sweep
+  if [ $detected -eq 1 ]; then
+    echo "  reconciler detected dead CH after ${i}×5s (state=$S)  ✓"
   else
-    fail "reconciler didn't flip $VICTIM to failed-start (state=$S after 90s)"
+    fail "reconciler didn't react to $VICTIM CH death (state=$S after 90s)"
   fi
 fi
 

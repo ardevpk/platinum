@@ -64,27 +64,41 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] stuck provisioning → failed-start: ${row.id}`);
   }
 
-  // 2) Phantom running → ping every recorded IP in parallel. Two consecutive misses = mark failed.
-  // Pool VMs are included so reconciler can heal the pool, but the warmPool maintainer
-  // will refill any failed-start ones in the next cycle.
+  // 2) Phantom running — POOL VMs ONLY. We don't phantom-check user sandboxes here
+  // because (a) the warmPool ping was producing false negatives under burst load
+  // (TCP transient fail even against alive VMs), and (b) for user sandboxes the
+  // truth-source is the host-agent's CH-process liveness, which propagates as a
+  // 'failed-start' state via the command queue. User-visible reachability is best
+  // tested by the user via /exec — they get a clear error and can /delete + recreate.
+  //
+  // For pool VMs we DO reap on phantom — a stale pool entry is invisible to users
+  // and the warmPool maintainer will refill the slot in the next cycle.
   const candidates = await db.execute(sql`
     SELECT id, internal_ip, host_id, cpu, ram_mb, disk_gb FROM ${sandboxes}
      WHERE state = 'running'
        AND internal_ip IS NOT NULL
        AND deleted_at IS NULL
-     LIMIT 500
+       AND org_id = ${'org_pool_warm_internal'}
+       AND started_at IS NOT NULL
+       AND started_at < NOW() - INTERVAL '30 seconds'
+     ORDER BY started_at ASC NULLS FIRST
+     LIMIT 200
   `);
   const rows = candidates as any[];
-  // Ping all in parallel — at 500 candidates × 1.5 s sequential we'd fall behind
-  // the cycle. Parallel finishes in ~one timeout window total.
-  const results = await Promise.all(rows.map(r => pingInvm(r.internal_ip, 1500).catch(() => false)));
+  const CONCURRENCY = 32;
+  const results: boolean[] = new Array(rows.length);
+  for (let i = 0; i < rows.length; i += CONCURRENCY) {
+    const batch = rows.slice(i, i + CONCURRENCY);
+    const r = await Promise.all(batch.map(row => pingInvm(row.internal_ip, 1500).catch(() => false)));
+    for (let j = 0; j < r.length; j++) results[i + j] = r[j];
+  }
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const id: string = row.id;
     if (results[i]) { phantomMisses.delete(id); continue; }
     const misses = (phantomMisses.get(id) ?? 0) + 1;
     phantomMisses.set(id, misses);
-    if (misses >= 2) {
+    if (misses >= 3) {
       await db.execute(sql`
         UPDATE ${sandboxes}
            SET state = 'failed-start',

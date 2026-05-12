@@ -63,7 +63,8 @@ export async function tryClaim(
     UPDATE ${sandboxes}
        SET org_id = ${orgId},
            metadata = metadata - 'pool',
-           created_at = NOW()
+           created_at = NOW(),
+           started_at = NOW()   -- reset so reconciler grace period applies for the new owner
      WHERE id IN (SELECT id FROM claim)
      RETURNING id, host_id, internal_ip, state
   `);

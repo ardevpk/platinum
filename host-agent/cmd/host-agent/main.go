@@ -177,6 +177,10 @@ func main() {
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
+	// 1.6. Sweep orphaned CH processes — any cloud-hypervisor not matching a
+	// vmEntry we recovered above is leftover from prior runs and would slowly
+	// OOM the host. Reap them here.
+	sweepOrphanCH()
 	initGPUPool()
 
 	// 2. Heartbeat loop
@@ -635,9 +639,75 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	}
 	vmsMu.Unlock()
 
+	// Watch for CH death (kill -9, panic, OOM) and publish failed-start so the
+	// control plane releases capacity + the user sees the truth on /sandboxes/:id.
+	go watchCHExit(sandboxID, cmd)
+
 	log.Printf("[host-agent] sandbox %s started (pid=%d cid=%d ip=%s tap=%s)",
 		sandboxID, cmd.Process.Pid, vsockCid, ip, tapName)
 	return ip, nil
+}
+
+// sweepOrphanCH kills any cloud-hypervisor process whose vmdir isn't tracked in vms[].
+// Prevents leaked CH processes (from previous unclean shutdowns) from OOMing the host.
+// Called at startup, after recoverRunningVMs has populated vms[].
+func sweepOrphanCH() {
+	out, err := exec.Command("pgrep", "-af", "cloud-hypervisor").Output()
+	if err != nil { return }
+	reaped := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" || !strings.Contains(line, "/usr/local/bin/cloud-hypervisor") { continue }
+		fields := strings.Fields(line)
+		pid := fields[0]
+		// Pull --api-socket path from cmdline
+		var apiSock string
+		for i, f := range fields {
+			if f == "--api-socket" && i+1 < len(fields) { apiSock = fields[i+1]; break }
+		}
+		if apiSock == "" { continue }
+		// Map socket back to sandboxID: /var/dnah/data/vms/<sandboxID>/api.sock
+		parts := strings.Split(apiSock, "/")
+		if len(parts) < 2 { continue }
+		sandboxID := parts[len(parts)-2]
+		vmsMu.Lock(); _, tracked := vms[sandboxID]; vmsMu.Unlock()
+		if tracked { continue }
+		// Not in DB / not recovered — reap it.
+		log.Printf("[host-agent] sweepOrphanCH: killing pid=%s sbx=%s (not tracked)", pid, sandboxID)
+		if p, err := strconv.Atoi(pid); err == nil {
+			syscall.Kill(p, syscall.SIGKILL)
+			reaped++
+		}
+	}
+	if reaped > 0 { log.Printf("[host-agent] sweepOrphanCH reaped %d orphan CH processes", reaped) }
+}
+
+// watchCHExit blocks on cmd.Wait() and notifies the control plane when CH exits
+// unexpectedly. If the vm has been intentionally removed from `vms` (normal stop /
+// delete path), we skip the notification — the deliberate cleanup already handled state.
+func watchCHExit(sandboxID string, cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil { return }
+	_ = cmd.Wait()
+	vmsMu.Lock()
+	_, stillTracked := vms[sandboxID]
+	vmsMu.Unlock()
+	if !stillTracked { return }   // intentional stop/delete already cleaned up
+	// VM entry was still tracked → CH died unexpectedly.
+	log.Printf("[host-agent] CH for %s died unexpectedly (pid=%d) → publishing failed-start", sandboxID, cmd.Process.Pid)
+	vmsMu.Lock(); delete(vms, sandboxID); vmsMu.Unlock()
+	// Best-effort capacity release notification via the commands/complete endpoint.
+	// We don't have a commandId to attribute it to, so use a synthetic one. The
+	// control plane releases capacity when sandboxStateUpdate.state == 'failed-start'.
+	body := map[string]any{
+		"commandId":   fmt.Sprintf("synthetic-death-%s", sandboxID),
+		"status":      "failed",
+		"errorMessage": "CH process exited unexpectedly",
+		"sandboxStateUpdate": map[string]any{
+			"sandboxId":    sandboxID,
+			"state":        "failed-start",
+			"errorMessage": "host-agent: CH process exited",
+		},
+	}
+	_ = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 }
 
 // createVolume allocates a sparse ext4 file at /var/dnah/data/volumes/<id>.ext4.
@@ -778,6 +848,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 	}
 	vmsMu.Unlock()
+	go watchCHExit(sandboxID, cmd)
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac)
 	return ip, nil
 }
@@ -973,6 +1044,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
 	}
 	vmsMu.Unlock()
+	go watchCHExit(sandboxID, cmd)
 
 	// Wait for invm-agent to be reachable AT THE SNAPSHOT'S ORIGINAL IP.
 	conn, err := dialGuestTCP(meta.GuestIP, guestPort, 5*time.Second)
