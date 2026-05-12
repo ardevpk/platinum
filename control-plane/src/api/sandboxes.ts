@@ -347,6 +347,26 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (e: any) { return c.json({ error: e.message }, 500); }
   })
 
+  // ── archive / unarchive (cheap-tier storage for stopped sandboxes) ──
+  .post('/:id/archive', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
+    await db.update(sandboxes).set({ state: 'archiving' }).where(eq(sandboxes.id, id));
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.archive',
+      payload: { sandboxId: id }, status: 'pending',
+    });
+    await audit(auth, 'sandbox.archive', id, c);
+    return c.json({ id, state: 'archiving' });
+  })
+  // Note: unarchive is implicit on POST /:id/start when state=archived (below).
+
   // ── migration (cross-host) ──
   .post('/:id/migrate', async (c) => {
     const auth = c.get('auth');
@@ -399,7 +419,29 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'stopped') return c.json({ error: 'sandbox not stopped', state: sbx.state }, 409);
+    if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
+      return c.json({ error: 'sandbox not stopped/archived', state: sbx.state }, 409);
+    }
+
+    // If archived, queue an unarchive first; chain start after.
+    if (sbx.state === 'archived') {
+      await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+      const unCmd = `cmd_${ulid()}`;
+      await db.insert(hostCommands).values({
+        id: unCmd, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.unarchive',
+        payload: { sandboxId: id }, status: 'pending',
+      });
+      // Wait for the unarchive to complete before queuing the start (host-agent is single-threaded
+      // per command op anyway, but we want a clean state transition).
+      const deadline = Date.now() + 60_000;
+      while (Date.now() < deadline) {
+        const r = await db.execute(sqlExpr`SELECT status FROM ${hostCommands} WHERE id = ${unCmd} LIMIT 1`);
+        const row = (r as any[])[0];
+        if (row?.status === 'done') break;
+        if (row?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
+        await Bun.sleep(50);
+      }
+    }
 
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
     await db.insert(hostCommands).values({

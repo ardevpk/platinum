@@ -363,6 +363,51 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
+	case "sandbox.archive":
+		// Tar+zstd the sandbox's vms/<id>/ dir → archive/<id>.tar.zst, then remove
+		// the hot dir. Sandbox must already be stopped (no live CH).
+		var p struct{ SandboxID string `json:"sandboxId"` }
+		_ = json.Unmarshal(c.Payload, &p)
+		src := filepath.Join(dataRoot, "vms", p.SandboxID)
+		archDir := filepath.Join(dataRoot, "archive")
+		_ = os.MkdirAll(archDir, 0755)
+		archPath := filepath.Join(archDir, p.SandboxID+".tar.zst")
+		// Use tar+zstd. zstd flag in tar gives ~3-5x compression on snap dirs.
+		out, err := exec.Command("tar", "-I", "zstd -T0", "-cf", archPath, "-C", filepath.Join(dataRoot, "vms"), p.SandboxID).CombinedOutput()
+		if err != nil {
+			errMsg = fmt.Sprintf("archive tar: %v: %s", err, string(out))
+			break
+		}
+		fi, statErr := os.Stat(archPath)
+		if statErr == nil {
+			result = map[string]any{"ok": true, "path": archPath, "sizeBytes": fi.Size()}
+		} else {
+			result = map[string]any{"ok": true, "path": archPath}
+		}
+		// Now safe to remove hot dir.
+		_ = os.RemoveAll(src)
+		log.Printf("[host-agent] sandbox %s archived to %s", p.SandboxID, archPath)
+		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "archived"}
+
+	case "sandbox.unarchive":
+		// Reverse: extract archive/<id>.tar.zst back into vms/<id>/.
+		var p struct{ SandboxID string `json:"sandboxId"` }
+		_ = json.Unmarshal(c.Payload, &p)
+		archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
+		if _, err := os.Stat(archPath); err != nil {
+			errMsg = fmt.Sprintf("archive not found: %s", archPath)
+			break
+		}
+		_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
+		out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
+		if err != nil {
+			errMsg = fmt.Sprintf("unarchive tar: %v: %s", err, string(out))
+			break
+		}
+		// Keep the archive on disk — it's effectively a backup. Caller can delete via sandbox.delete_dir if desired.
+		result = map[string]any{"ok": true}
+		log.Printf("[host-agent] sandbox %s unarchived from %s", p.SandboxID, archPath)
+
 	case "sandbox.transfer":
 		// Copy /var/dnah/data/vms/<id>/ to a given target path (used for cross-host
 		// migration). Source host-agent does the copy because it runs as root and
@@ -1049,6 +1094,35 @@ func recoverRunningVMs() {
 	log.Printf("[host-agent] recovered %d in-flight VMs from disk", recovered)
 }
 
+// recoverOneFromDisk reconstructs a single sandbox's vmEntry from disk + ch-remote info.
+// Useful when an op (stop/exec/etc) hits an entry missing from vms because of a
+// host-agent restart that happened mid-flight.
+func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
+	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	apiSock := filepath.Join(jailDir, "api.sock")
+	if _, err := os.Stat(apiSock); err != nil { return nil, fmt.Errorf("no api.sock at %s", apiSock) }
+	out, err := exec.Command("ch-remote", "--api-socket", apiSock, "info").Output()
+	if err != nil { return nil, fmt.Errorf("ch-remote info: %w", err) }
+	var info struct {
+		Config struct {
+			Net []struct{ Tap, Mac string } `json:"net"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil { return nil, fmt.Errorf("info parse: %w", err) }
+	if len(info.Config.Net) == 0 { return nil, fmt.Errorf("no net device in CH info") }
+	tap := info.Config.Net[0].Tap
+	mac := info.Config.Net[0].Mac
+	var hi, lo int
+	fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi)
+	fmt.Sscanf(mac[len(mac)-2:], "%x", &lo)
+	ip := fmt.Sprintf("10.42.%d.%d", hi, lo)
+	v := &vmEntry{cmd: nil, jailDir: jailDir, apiSock: apiSock, tapName: tap, ip: ip, mac: mac}
+	vmsMu.Lock(); vms[sandboxID] = v; vmsMu.Unlock()
+	ipMu.Lock(); usedIPs[(hi<<8)|lo] = true; ipMu.Unlock()
+	log.Printf("[recover-on-demand] %s reconstructed from disk (ip=%s tap=%s)", sandboxID, ip, tap)
+	return v, nil
+}
+
 // ─────────────── stop / start lifecycle (identity preserved) ───────────────
 //
 // pauseAndSave snapshots a running sandbox to /var/dnah/data/vms/<id>/stop-snap/,
@@ -1065,7 +1139,14 @@ type stopSnapMeta struct {
 
 func pauseAndSave(sandboxID string) error {
 	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
-	if !ok { return fmt.Errorf("sandbox %s not running on this host", sandboxID) }
+	if !ok {
+		// vms map lost the entry across a host-agent restart and recoverRunningVMs
+		// missed it. Try to recover-on-demand from disk: if the sandbox dir + a live
+		// api.sock are present, reconstruct the vmEntry from CH info and proceed.
+		recovered, err := recoverOneFromDisk(sandboxID)
+		if err != nil { return fmt.Errorf("sandbox %s not running on this host: %w", sandboxID, err) }
+		v = recovered
+	}
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	if err := os.RemoveAll(snapDir); err != nil { return err }
@@ -1137,7 +1218,7 @@ func loadAndResume(sandboxID string) (string, error) {
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac}
 	vmsMu.Unlock()
-	if !waitForGuestReady(sandboxID, 10*time.Second) {
+	if !waitForGuestReady(sandboxID, 30*time.Second) {
 		return "", fmt.Errorf("guest not ready post-resume")
 	}
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
