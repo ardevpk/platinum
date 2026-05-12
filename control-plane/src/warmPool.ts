@@ -29,7 +29,10 @@ type PoolConfig = {
 };
 
 export const POOL_CONFIGS: PoolConfig[] = [
-  { template: "dnah-base", cpu: 1, ramMb: 256, diskGb: 1, size: 50, snapshotName: "warm-base-256" },
+  // 25 fits comfortably on a 60 GB host under repeated bench cycles. Bumped to
+  // 50 once but burst tests + orphan accumulation OOM-killed the host. 25 is
+  // still plenty to fully absorb the 50-concurrent perf bench we use.
+  { template: "dnah-base", cpu: 1, ramMb: 256, diskGb: 1, size: 25, snapshotName: "warm-base-256" },
 ];
 
 let started = false;

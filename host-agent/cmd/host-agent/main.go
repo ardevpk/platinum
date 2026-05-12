@@ -275,8 +275,13 @@ func main() {
 	recoverRunningVMs()
 	// 1.6. Sweep orphaned CH processes — any cloud-hypervisor not matching a
 	// vmEntry we recovered above is leftover from prior runs and would slowly
-	// OOM the host. Reap them here.
+	// OOM the host. Run at startup AND every 60 s so a slow leak doesn't pile
+	// up between restarts.
 	sweepOrphanCH()
+	go func() {
+		t := time.NewTicker(60 * time.Second)
+		for range t.C { sweepOrphanCH() }
+	}()
 	initGPUPool()
 
 	// 2. Heartbeat loop
