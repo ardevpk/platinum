@@ -43,12 +43,49 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         <td class="text-xs">${s.templateId.slice(0,10)}</td>
         <td class="text-xs">${s.hostId?.slice(0,10) ?? '—'}</td>
         <td class="${stateColor(s.state)}">${s.state}</td>
-        <td>${s.cpu}c/${(s.ramMb/1024).toFixed(1)}G</td>
+        <td>${s.cpu}c/${(s.ramMb/1024).toFixed(1)}G${s.gpus ? `/${s.gpus}gpu` : ''}</td>
         <td class="font-mono text-xs">${s.internalIp ?? ''}</td>
         <td>${ageOf(s.createdAt)}s</td>
-        <td><button class="text-xs px-1 bg-red-800 hover:bg-red-700 rounded"
-          onclick="dnahAction('sandbox-delete', '${s.id}')">del</button></td>
+        <td class="space-x-1">
+          ${s.state === 'running' ? html`
+            <button class="text-xs px-1 bg-amber-700 hover:bg-amber-600 rounded" onclick="dnahAction('sandbox-stop','${s.id}')">stop</button>
+            <button class="text-xs px-1 bg-blue-700 hover:bg-blue-600 rounded" onclick="dnahAction('sandbox-snapshot','${s.id}')">snap</button>
+            <button class="text-xs px-1 bg-cyan-700 hover:bg-cyan-600 rounded" onclick="dnahMigrate('${s.id}','${s.hostId ?? ''}')">migr</button>
+          ` : ''}
+          ${s.state === 'stopped' ? html`
+            <button class="text-xs px-1 bg-green-700 hover:bg-green-600 rounded" onclick="dnahAction('sandbox-start','${s.id}')">start</button>
+            <button class="text-xs px-1 bg-purple-700 hover:bg-purple-600 rounded" onclick="dnahAction('sandbox-archive','${s.id}')">arch</button>
+          ` : ''}
+          ${s.state === 'archived' ? html`
+            <button class="text-xs px-1 bg-green-700 hover:bg-green-600 rounded" onclick="dnahAction('sandbox-start','${s.id}')">unarch+start</button>
+          ` : ''}
+          <button class="text-xs px-1 bg-red-800 hover:bg-red-700 rounded" onclick="dnahAction('sandbox-delete','${s.id}')">del</button>
+        </td>
       </tr>`)}</tbody></table>`);
+  })
+
+  .get('/billing', async (c) => {
+    const r = await db.execute(sql`
+      SELECT org_id,
+             SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
+             SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb' THEN quantity ELSE 0 END)::bigint AS ram_mb_seconds,
+             SUM(quantity * unit_price_micros)::bigint AS micros_total
+      FROM billing_events
+      WHERE ts > NOW() - INTERVAL '24 hours'
+      GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
+    `);
+    const rows = r as any[];
+    return c.html(html`
+      <h2 class="text-sm text-zinc-500 mb-2">Last 24h, all orgs</h2>
+      <table class="w-full text-sm">
+      <thead><tr class="text-left text-zinc-500"><th>Org</th><th>CPU·sec</th><th>RAM·MB·sec</th><th>USD</th></tr></thead>
+      <tbody>${rows.map((b: any) => html`<tr class="border-t border-zinc-800">
+        <td class="font-mono text-xs">${b.org_id?.slice(0,18) ?? ''}</td>
+        <td>${Number(b.cpu_seconds ?? 0).toLocaleString()}</td>
+        <td>${Number(b.ram_mb_seconds ?? 0).toLocaleString()}</td>
+        <td>$${(Number(b.micros_total ?? 0) / 1_000_000).toFixed(6)}</td>
+      </tr>`)}</tbody></table>
+    `);
   })
 
   .get('/templates', async (c) => {

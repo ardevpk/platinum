@@ -29,6 +29,7 @@
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="templates">Templates</button>
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="commands">Commands</button>
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="audit">Audit</button>
+    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="billing">Billing</button>
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="terminal">Terminal</button>
   </nav>
 </header>
@@ -47,6 +48,9 @@
     hx-headers='js:authHeaders()'>Loading…</section>
   <section id="audit" class="tab-pane hidden"
     hx-get="/internal/admin/audit" hx-trigger="load, every 5s"
+    hx-headers='js:authHeaders()'>Loading…</section>
+  <section id="billing" class="tab-pane hidden"
+    hx-get="/internal/admin/billing" hx-trigger="load, every 30s"
     hx-headers='js:authHeaders()'>Loading…</section>
 
   <section id="terminal" class="tab-pane hidden">
@@ -80,16 +84,42 @@ document.querySelector('.tab').click();
 window.dnahAction = async (op, id) => {
   if (!confirm(`${op} on ${id}?`)) return;
   let path, body, method = 'POST';
-  if (op === 'sandbox-delete') {
-    path = '/v1/sandboxes/' + id;
-    method = 'DELETE';
+  switch (op) {
+    case 'sandbox-delete':   path = `/v1/sandboxes/${id}`; method = 'DELETE'; break;
+    case 'sandbox-stop':     path = `/v1/sandboxes/${id}/stop`; break;
+    case 'sandbox-start':    path = `/v1/sandboxes/${id}/start`; break;
+    case 'sandbox-archive':  path = `/v1/sandboxes/${id}/archive`; break;
+    case 'sandbox-snapshot': path = `/v1/sandboxes/${id}/snapshot`; break;
+    default: alert('unknown op: ' + op); return;
   }
   const r = await fetch(path, {
     method, headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!r.ok) alert('Failed: ' + r.status + ' ' + await r.text());
-  htmx.trigger(document.body, 'refresh');
+  document.querySelectorAll('.tab-pane:not(.hidden)').forEach(p => htmx.trigger(p, 'refresh'));
+};
+
+window.dnahMigrate = async (id, currentHostId) => {
+  // Fetch healthy hosts; let user pick one different from current.
+  const r = await fetch('/internal/admin/hosts', { headers: { 'Authorization': 'Bearer ' + token } });
+  const html = await r.text();
+  const ids = Array.from(html.matchAll(/font-mono text-xs">([a-z_0-9]{8,})/g)).map(m => m[1]).filter(h => !currentHostId.startsWith(h));
+  if (!ids.length) { alert('no other healthy host'); return; }
+  const target = prompt(`Migrate ${id} to which host?\n\n${ids.join('\n')}`, ids[0]);
+  if (!target) return;
+  // Need full host id, not the truncated form — match against admin /hosts
+  const fullR = await fetch('/internal/admin/hosts', { headers: { 'Authorization': 'Bearer ' + token } });
+  const fullHtml = await fullR.text();
+  const full = Array.from(fullHtml.matchAll(/(host_[A-Z0-9]+)/g)).map(m => m[1]).find(h => h.startsWith(target)) || target;
+  const resp = await fetch(`/v1/sandboxes/${id}/migrate`, {
+    method: 'POST',
+    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target_host_id: full }),
+  });
+  const j = await resp.json();
+  alert(JSON.stringify(j, null, 2));
+  document.querySelectorAll('.tab-pane:not(.hidden)').forEach(p => htmx.trigger(p, 'refresh'));
 };
 
 // ─── Terminal (xterm.js + WS) ────────────────────────────────────────────
