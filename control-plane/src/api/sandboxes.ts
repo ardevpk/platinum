@@ -21,6 +21,7 @@ const CreateBody = z.object({
   cpu: z.number().int().min(1).max(16).default(1),
   ram_mb: z.number().int().min(128).max(32768).default(512),
   disk_gb: z.number().int().min(1).max(100).default(2),
+  gpus: z.number().int().min(0).max(8).default(0),
   metadata: z.record(z.unknown()).default({}),
   volume_ids: z.array(z.string()).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
@@ -57,8 +58,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
 
     // Fast path: try to claim a pre-booted VM from the warm pool. Skipped when the
-    // user wants volumes (pool VMs have none attached) or non-default org metadata.
-    if (body.volume_ids.length === 0) {
+    // user wants volumes (pool VMs have none attached), GPUs (pool VMs have none
+    // attached), or non-default org metadata.
+    if (body.volume_ids.length === 0 && body.gpus === 0) {
       const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb);
       if (claimed) {
         // Inject SSH keys synchronously (small payload, ~5 ms over the local network).
@@ -74,7 +76,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const sbxId = `sbx_${ulid()}`;
     const placement = await schedule({
-      cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+      cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
     });
     if (!placement) return c.json({ error: 'no capacity' }, 503);
 
@@ -103,6 +105,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       cpu: body.cpu,
       ramMb: body.ram_mb,
       diskGb: body.disk_gb,
+      gpus: body.gpus,
       vsockCid: placement.vsockCid,
       // Stash ssh_keys in metadata so the host-agent (or our post-running poller below)
       // can inject them once the VM reaches running.
@@ -165,6 +168,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         payload: {
           sandboxId: sbxId,
           cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
+          gpus: body.gpus,
           vsockCid: placement.vsockCid,
           kernelPath: tpl.kernelPath,
           rootfsPath: tpl.rootfsPath,

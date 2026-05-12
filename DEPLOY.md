@@ -135,6 +135,45 @@ bash verify/ws-proxy-e2e.sh
 
 Same steps 1-3 + 6 on the new host. For step 4-5, configure the host agent to point at the existing control plane's DATABASE_URL and the same `dnah-br0` subnet (different IP range allocated by your scheduler). The new host registers itself into the `hosts` table on first heartbeat; the scheduler picks it up automatically.
 
+## GPU support (VFIO passthrough)
+
+DaytoNah supports per-sandbox GPU passthrough via Cloud Hypervisor's `--device` flag.
+Mechanism is wired (scheduler accounts for `gpu_total/gpu_allocated`, `host-agent`
+detects + assigns), but requires host prep.
+
+### Host prep
+
+1. Enable IOMMU in the kernel cmdline (already on for Intel: `intel_iommu=on iommu=pt`;
+   AMD: `amd_iommu=on iommu=pt`).
+2. Identify GPU PCI BDFs:
+   ```
+   lspci -nn | grep -E 'VGA|3D|NVIDIA'
+   # e.g. 0000:01:00.0 NVIDIA Corporation
+   ```
+3. Bind to vfio-pci (replace `10de:2230` with your vendor:device):
+   ```
+   echo "vfio-pci" | sudo tee /sys/bus/pci/drivers_probe
+   echo "10de 2230" | sudo tee /sys/bus/pci/drivers/vfio-pci/new_id
+   echo "0000:01:00.0" | sudo tee /sys/bus/pci/drivers/vfio-pci/bind
+   ```
+4. host-agent auto-detects vfio-bound GPUs at register. Override with env if needed:
+   ```
+   GPU_PCIS=0000:01:00.0,0000:02:00.0
+   ```
+
+### Usage
+
+```sh
+curl -X POST $API/v1/sandboxes \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"template":"dnah-cuda","ram_mb":8192,"cpu":4,"gpus":1}'
+```
+
+Scheduler picks a host with `gpu_total - gpu_allocated >= gpus`. host-agent claims
+specific BDFs from its pool, passes them to CH as `--device path=/sys/bus/pci/devices/<bdf>,iommu=on`,
+and releases on stopVM/delete.
+
 ## Production hardening checklist
 
 - [ ] Rotate `ADMIN_TOKEN` from `dev_admin_token_change_me` to a secret-manager value.

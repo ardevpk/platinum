@@ -174,6 +174,7 @@ func main() {
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
+	initGPUPool()
 
 	// 2. Heartbeat loop
 	go heartbeatLoop(ctx)
@@ -186,6 +187,7 @@ func main() {
 
 func register() (string, error) {
 	cpu, ram, disk := hostCapacity()
+	gpuPCIs := detectGPUs()
 	body := map[string]any{
 		"id":           hostID,
 		"region":       region,
@@ -194,8 +196,9 @@ func register() (string, error) {
 		"cpuTotal":     cpu,
 		"ramTotalMb":   ram,
 		"diskTotalGb":  disk,
+		"gpuTotal":     len(gpuPCIs),
 		"agentVersion": agentVersion,
-		"metadata":     map[string]any{"dataRoot": dataRoot},
+		"metadata":     map[string]any{"dataRoot": dataRoot, "gpuPCIs": gpuPCIs},
 	}
 	if hostID == "" { delete(body, "id") }
 	var resp struct{ ID string `json:"id"` }
@@ -261,6 +264,7 @@ func handle(ctx context.Context, c hostCommand) {
 			CPU        int    `json:"cpu"`
 			RamMb      int    `json:"ramMb"`
 			DiskGb     int    `json:"diskGb"`
+			Gpus       int    `json:"gpus"`
 			VsockCid   uint32 `json:"vsockCid"`
 			KernelPath string `json:"kernelPath"`
 			RootfsPath string `json:"rootfsPath"`
@@ -275,7 +279,7 @@ func handle(ctx context.Context, c hostCommand) {
 		for _, v := range p.Volumes {
 			vols = append(vols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
 		}
-		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
+		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
 		log.Printf("[perf] %s startVM=%dms", p.SandboxID, time.Since(t0).Milliseconds())
 		if err != nil {
 			errMsg = err.Error()
@@ -538,7 +542,7 @@ type volumeAttach struct {
 }
 
 // startVM returns (internalIP, error).
-func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach) (string, error) {
+func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach) (string, error) {
 	tSV := time.Now()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
@@ -595,6 +599,23 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 		"--serial", "off", "--console", "off",
 		"--seccomp", "true",
 	)
+	// VFIO GPU passthrough: pass `gpus` PCI devices from the host's vfio-pci
+	// bound pool (detectGPUs() at register time). CH gets `--device path=/sys/bus/...`.
+	if gpus > 0 {
+		assigned := claimGPUs(gpus)
+		if len(assigned) < gpus {
+			releaseGPUs(assigned)
+			teardownTAP(tapName); releaseIP(ipOct)
+			return "", fmt.Errorf("requested %d GPUs but only %d free", gpus, len(assigned))
+		}
+		for _, bdf := range assigned {
+			args = append(args, "--device", fmt.Sprintf("path=/sys/bus/pci/devices/%s,iommu=on", bdf))
+		}
+		// Track per-VM so we can release on stopVM (best-effort).
+		vmGpuAssignmentsMu.Lock()
+		vmGpuAssignments[sandboxID] = assigned
+		vmGpuAssignmentsMu.Unlock()
+	}
 	cmd := exec.Command(chBinary, args...)
 	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -1276,6 +1297,13 @@ func stopVM(sandboxID string) {
 			releaseIP((hi << 8) | lo)
 		}
 	}
+	// Release GPUs back to the pool.
+	vmGpuAssignmentsMu.Lock()
+	if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
+		releaseGPUs(bdfs)
+		delete(vmGpuAssignments, sandboxID)
+	}
+	vmGpuAssignmentsMu.Unlock()
 	_ = os.RemoveAll(v.jailDir)
 	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 }
@@ -1422,6 +1450,62 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 	out, _ := exec.Command("sh", "-c", "df -BG --output=avail /var/dnah/data 2>/dev/null | tail -1 | tr -d 'G '").Output()
 	fmt.Sscanf(string(bytes.TrimSpace(out)), "%d", &diskGb)
 	return
+}
+
+// ─────────────── GPU pool ───────────────
+//
+// At register() we enumerate VFIO-bound GPUs (or read the GPU_PCIS env override).
+// startVM with gpus > 0 claims that many free BDFs from the pool; stopVM returns them.
+
+var (
+	gpuPoolMu     sync.Mutex
+	gpuPool       []string         // detected at startup, set in main via initGPUPool
+	gpuInUse      = map[string]string{} // BDF -> sandboxID
+	vmGpuAssignmentsMu sync.Mutex
+	vmGpuAssignments   = map[string][]string{} // sandboxID -> []BDF
+)
+
+func initGPUPool() { gpuPoolMu.Lock(); gpuPool = detectGPUs(); gpuPoolMu.Unlock() }
+
+func claimGPUs(n int) []string {
+	gpuPoolMu.Lock(); defer gpuPoolMu.Unlock()
+	out := []string{}
+	for _, bdf := range gpuPool {
+		if _, used := gpuInUse[bdf]; used { continue }
+		out = append(out, bdf)
+		if len(out) == n { break }
+	}
+	for _, bdf := range out { gpuInUse[bdf] = "<reserving>" }
+	return out
+}
+
+func releaseGPUs(bdfs []string) {
+	gpuPoolMu.Lock(); defer gpuPoolMu.Unlock()
+	for _, bdf := range bdfs { delete(gpuInUse, bdf) }
+}
+
+// detectGPUs returns a list of PCI BDFs (e.g. "0000:01:00.0") for VFIO-bound GPUs.
+// Set GPU_PCIS env to a comma-separated list to override (e.g. "0000:01:00.0,0000:02:00.0").
+// Otherwise scans /sys/bus/pci/drivers/vfio-pci/ for devices already bound to VFIO.
+func detectGPUs() []string {
+	if v := os.Getenv("GPU_PCIS"); v != "" {
+		out := []string{}
+		for _, p := range strings.Split(v, ",") {
+			p = strings.TrimSpace(p); if p != "" { out = append(out, p) }
+		}
+		return out
+	}
+	entries, err := os.ReadDir("/sys/bus/pci/drivers/vfio-pci")
+	if err != nil { return nil }
+	out := []string{}
+	for _, e := range entries {
+		name := e.Name()
+		// VFIO bind dirs look like "0000:01:00.0" — 4-2-2.1 BDF format.
+		if len(name) == 12 && name[4] == ':' && name[7] == ':' && name[10] == '.' {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func detectPublicIP() string {
