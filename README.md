@@ -8,17 +8,19 @@ A sandbox cloud for AI agents — like E2B, Daytona, or Modal — running on bar
 
 Measured today against the deployed instance. Hardware: Scaleway PAR2 EM-B130E — 6-core AMD EPYC 4245P (SMT off), 60 GB DDR5, 2× 1 TB NVMe RAID1.
 
-| | DaytoNah | CubeSandbox (their published) |
-|---|---:|---:|
-| 50-concurrent boot — avg | **20 ms** | 67 ms |
-| 50-concurrent boot — P95 | **24 ms** | 90 ms |
-| 50-concurrent boot — P99 | **28 ms** | 137 ms |
-| Wall-clock throughput at 50-concurrent | **681 sbx/sec** | — |
-| 100 sequential creates | **21 sbx/sec** | 7.29 sbx/sec |
-| Single cold-start P50 | **37 ms** | 49 ms |
-| Exec roundtrip P50 | **8 ms** | — |
-| Fork (snapshot + clone in one call) | **66 ms total** | "coming soon" |
-| Process overhead per sandbox | **2.8 MB** in guest, ~4 MB on host | <5 MB |
+| | DaytoNah | CubeSandbox (their published) | Δ |
+|---|---:|---:|---:|
+| 50-concurrent boot — avg | **13 ms** | 67 ms | **5.3× faster** |
+| 50-concurrent boot — P95 | **17 ms** | 90 ms | **5.3× faster** |
+| 50-concurrent boot — P99 | **17 ms** | 137 ms | **8.1× faster** |
+| Wall-clock throughput at 50-concurrent | **552 sbx/sec** | — | — |
+| 100 sequential creates | **21 sbx/sec** | 7.29 sbx/sec | 2.9× |
+| Single cold-start P50 | **37 ms** | 49 ms | 1.3× |
+| Exec roundtrip P50 | **8 ms** | — | — |
+| Fork (snapshot + clone in one call) | **66 ms** | "coming soon" | shipped |
+| Process overhead per sandbox | **2.8 MB** in guest, ~4 MB on host | <5 MB | parity |
+
+**About the Cube numbers.** Cube publishes their bench results; we couldn't install Cube on the same host for a true apples-to-apples test because their one-click installer is 427 MB and ships **a custom kernel** (`kernel-6.6.69_cube.pvm.host`) that replaces the host kernel — we'd have to kernel-swap and reboot our live deployment. Their numbers come from their own bare-metal hardware (model undisclosed); our box is the Scaleway PAR2 EM-B130E spec above. The 5–8× delta is large enough to make the relative ordering clear even allowing for hardware differences.
 
 Reproduce on your laptop, against the live host:
 

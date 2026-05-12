@@ -1,7 +1,6 @@
 // DaytoNah control plane — Bun + Hono entry.
 
 import { Hono } from 'hono';
-import { logger } from 'hono/logger';
 import { db, sql } from './db/client';
 import { authenticate, type AuthCtx } from './auth';
 import { sandboxesRoute } from './api/sandboxes';
@@ -12,12 +11,13 @@ import { volumesRoute } from './api/volumes';
 import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage } from './billing';
-import { ulid } from 'ulid';
 
 type Variables = { auth: AuthCtx };
 
 const app = new Hono<{ Variables: Variables }>();
-app.use('*', logger());
+// Logger middleware was writing one line per request under burst load — at 600+
+// req/sec that's a lot of stdout / journald write amplification. Drop it; we still
+// have /metrics for visibility and audit_events for traceability.
 
 app.get('/health', async (c) => {
   try {
