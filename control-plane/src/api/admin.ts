@@ -1,10 +1,12 @@
-// Mini-panel admin endpoints — return HTML fragments for htmx swap.
+// Mini-panel admin endpoints.
+//   /internal/admin/<entity>       returns an HTML fragment (legacy htmx callers)
+//   /internal/admin/<entity>.json  returns JSON (the React panel uses these)
 
 import { Hono } from 'hono';
 import { html } from 'hono/html';
 import { db } from '../db/client';
 import { hosts, sandboxes, templates, auditEvents, hostCommands } from '../db/schema';
-import { desc, sql } from 'drizzle-orm';
+import { desc, sql, and, isNull } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 
 const ageOf = (d: Date | null) => d ? Math.round((Date.now() - new Date(d).getTime()) / 1000) : -1;
@@ -126,4 +128,71 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         <td class="${stateColor(r.status)}">${r.status}</td>
         <td class="text-red-400">${r.errorMessage ?? ''}</td>
       </tr>`)}</tbody></table>`);
+  })
+
+  // ── JSON endpoints — what the React panel consumes ─────────────────────────
+
+  .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
+
+  .get('/sandboxes.json', async (c) => {
+    // Exclude warm-pool internal VMs by default — they're noisy and not actionable
+    // from the panel. Add ?include_pool=true to see them.
+    const includePool = c.req.query('include_pool') === 'true';
+    const rows = await db.execute(sql`
+      SELECT * FROM sandboxes
+       WHERE deleted_at IS NULL
+         ${includePool ? sql`` : sql`AND org_id != 'org_pool_warm_internal'`}
+       ORDER BY created_at DESC
+       LIMIT 200
+    `);
+    return c.json(rows as any[]);
+  })
+
+  .get('/templates.json', async (c) => c.json(await db.select().from(templates).orderBy(desc(templates.createdAt))))
+
+  .get('/audit.json', async (c) => c.json(await db.select().from(auditEvents).orderBy(desc(auditEvents.createdAt)).limit(200)))
+
+  .get('/commands.json', async (c) => c.json(await db.select().from(hostCommands).orderBy(desc(hostCommands.createdAt)).limit(100)))
+
+  .get('/billing.json', async (c) => {
+    const r = await db.execute(sql`
+      SELECT org_id,
+             SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
+             SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb' THEN quantity ELSE 0 END)::bigint AS ram_mb_seconds,
+             SUM(quantity * unit_price_micros)::bigint AS micros_total
+      FROM billing_events
+      WHERE ts > NOW() - INTERVAL '24 hours'
+      GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
+    `);
+    return c.json(r as any[]);
+  })
+
+  // Cluster overview — one fetch returns everything the dashboard needs.
+  // Sandbox list excludes warm-pool VMs (they're not actionable from the panel).
+  // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.
+  .get('/overview.json', async (c) => {
+    const [hostRows, sbxRows, statsRows, tplRows, cmdRows] = await Promise.all([
+      db.execute(sql`SELECT * FROM hosts ORDER BY region, zone`),
+      db.execute(sql`
+        SELECT * FROM sandboxes
+         WHERE deleted_at IS NULL
+           AND org_id != 'org_pool_warm_internal'
+         ORDER BY created_at DESC LIMIT 200`),
+      db.execute(sql`
+        SELECT state, count(*)::int AS n FROM sandboxes
+         WHERE deleted_at IS NULL
+         GROUP BY state`),
+      db.execute(sql`SELECT * FROM templates ORDER BY created_at DESC LIMIT 50`),
+      db.execute(sql`SELECT * FROM host_commands ORDER BY created_at DESC LIMIT 50`),
+    ]);
+    const stats: Record<string, number> = {};
+    for (const r of statsRows as any[]) stats[r.state] = r.n;
+    return c.json({
+      hosts: hostRows,
+      sandboxes: sbxRows,
+      templates: tplRows,
+      commands: cmdRows,
+      stats,
+      now: new Date().toISOString(),
+    });
   });

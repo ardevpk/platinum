@@ -2,270 +2,550 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>DaytoNah Admin</title>
-<script src="https://unpkg.com/htmx.org@1.9.12"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DaytoNah · Admin</title>
 <script src="https://cdn.tailwindcss.com"></script>
+<script>
+  tailwind.config = {
+    theme: { extend: { fontFamily: { mono: ['ui-monospace', 'JetBrains Mono', 'Menlo', 'monospace'] } } },
+  };
+</script>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
-<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/xterm-addon-attach@0.9.0/lib/xterm-addon-attach.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
 <style>
-  body { font-family: ui-monospace, "JetBrains Mono", "Menlo", monospace; }
-  .ok { color: #10b981 } .warn { color: #f59e0b } .err { color: #ef4444 }
-  .tab { cursor: pointer; }
-  .tab.active { background: #6d28d9; color: white; }
-  #term-container { background: #000; padding: 8px; border-radius: 6px; min-height: 480px; }
+  body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  .mono { font-family: ui-monospace, "JetBrains Mono", "Menlo", monospace; }
+  /* Subtle row hover */
+  tbody tr:hover { background: rgba(255,255,255,0.02); }
+  /* xterm container */
+  #term-container .xterm { padding: 8px; }
+  /* Hide scrollbars on tables */
+  .scroll-x::-webkit-scrollbar { height: 6px; }
+  .scroll-x::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 3px; }
 </style>
 </head>
 <body class="bg-zinc-950 text-zinc-100 min-h-screen">
 
-<!-- Login screen — shown until the token is validated against the API. -->
-<div id="login" class="min-h-screen flex items-center justify-center">
-  <div class="w-full max-w-sm bg-zinc-900 border border-zinc-800 rounded-lg p-6 shadow-2xl">
-    <div class="flex items-center gap-2 mb-1">
-      <span class="text-purple-400 font-bold text-lg">⬢ DaytoNah</span>
-      <span class="text-xs text-zinc-500 mt-1">Admin</span>
-    </div>
-    <p class="text-xs text-zinc-500 mb-6">Sign in to manage hosts, sandboxes and templates.</p>
-    <form id="login-form" onsubmit="event.preventDefault(); doLogin();">
-      <label class="block text-xs text-zinc-400 mb-1">API token</label>
-      <input id="login-token" type="password" autocomplete="off" autofocus
-        class="w-full bg-zinc-950 border border-zinc-700 rounded px-3 py-2 mb-3 text-sm focus:outline-none focus:ring-2 focus:ring-purple-600"
-        placeholder="dnah_…">
-      <label class="flex items-center gap-2 mb-4 text-xs text-zinc-400">
-        <input id="login-remember" type="checkbox" checked class="rounded border-zinc-700 bg-zinc-950">
-        Remember on this device
-      </label>
-      <button class="w-full bg-purple-700 hover:bg-purple-600 rounded py-2 text-sm font-semibold transition">Sign in</button>
-      <p id="login-error" class="hidden text-red-400 text-xs mt-3 text-center"></p>
-    </form>
-    <p class="text-[10px] text-zinc-600 mt-6 text-center">DaytoNah · PAR2 · dev · panel build 2026-05-12</p>
-  </div>
-</div>
+<div id="root"></div>
 
-<!-- App shell — hidden until login succeeds. -->
-<div id="app" class="hidden">
-<header class="border-b border-zinc-800 px-4 py-2 flex justify-between items-center">
-  <div class="flex items-center gap-3">
-    <span class="text-purple-400 font-bold">⬢ DaytoNah</span>
-    <span class="text-xs text-zinc-500">PAR2 · dev</span>
-  </div>
-  <nav class="flex gap-1 text-sm items-center">
-    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="hosts">Hosts</button>
-    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="sandboxes">Sandboxes</button>
-    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="templates">Templates</button>
-    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="commands">Commands</button>
-    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="audit">Audit</button>
-    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="billing">Billing</button>
-    <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="terminal">Terminal</button>
-    <span class="mx-2 text-zinc-700">|</span>
-    <button onclick="doLogout()" class="px-3 py-1 rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200" title="Sign out">Sign out</button>
-  </nav>
-</header>
-<main class="p-4">
-  <section id="hosts" class="tab-pane"
-    hx-get="/internal/admin/hosts" hx-trigger="load, every 5s"
-    hx-headers='js:authHeaders()'>Loading…</section>
-  <section id="sandboxes" class="tab-pane hidden"
-    hx-get="/internal/admin/sandboxes" hx-trigger="load, every 3s"
-    hx-headers='js:authHeaders()'>Loading…</section>
-  <section id="templates" class="tab-pane hidden"
-    hx-get="/internal/admin/templates" hx-trigger="load, every 10s"
-    hx-headers='js:authHeaders()'>Loading…</section>
-  <section id="commands" class="tab-pane hidden"
-    hx-get="/internal/admin/commands" hx-trigger="load, every 2s"
-    hx-headers='js:authHeaders()'>Loading…</section>
-  <section id="audit" class="tab-pane hidden"
-    hx-get="/internal/admin/audit" hx-trigger="load, every 5s"
-    hx-headers='js:authHeaders()'>Loading…</section>
-  <section id="billing" class="tab-pane hidden"
-    hx-get="/internal/admin/billing" hx-trigger="load, every 30s"
-    hx-headers='js:authHeaders()'>Loading…</section>
+<!-- xterm.js loaded eagerly so the Terminal view doesn't lag on first open -->
+<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
 
-  <section id="terminal" class="tab-pane hidden">
-    <div class="flex gap-2 mb-2 items-center">
-      <select id="term-sbx" class="bg-zinc-900 border border-zinc-700 px-2 py-1 text-sm">
-        <option value="">— select a running sandbox —</option>
-      </select>
-      <button onclick="connectTerminal()" class="px-3 py-1 bg-purple-700 hover:bg-purple-600 rounded text-sm">Connect</button>
-      <button onclick="disconnectTerminal()" class="px-3 py-1 bg-red-800 hover:bg-red-700 rounded text-sm">Disconnect</button>
-      <span id="term-status" class="text-xs text-zinc-500"></span>
-    </div>
-    <div id="term-container"></div>
-  </section>
-</main>
-</div><!-- /#app -->
+<script type="module">
+import React, { useEffect, useState, useRef, useCallback, useMemo } from 'https://esm.sh/react@18.3.1';
+import { createRoot } from 'https://esm.sh/react-dom@18.3.1/client';
+import htm from 'https://esm.sh/htm@3.1.1';
 
-<script>
-// ── Auth ───────────────────────────────────────────────────────────────────
-let token = null;
-window.authHeaders = () => ({ 'Authorization': 'Bearer ' + token });
+const html = htm.bind(React.createElement);
+const BUILD = '2026-05-12 · v2 react';
 
-// Validate a token by hitting an authed endpoint. Returns true iff the API accepts it.
-async function validateToken(t) {
-  try {
-    const r = await fetch('/internal/admin/hosts', { headers: { 'Authorization': 'Bearer ' + t } });
-    return r.ok;
-  } catch { return false; }
-}
+// ─── Token management ─────────────────────────────────────────────────────
+const tokenStore = {
+  get:     () => localStorage.getItem('dnah_admin_token') || sessionStorage.getItem('dnah_admin_token') || '',
+  set:     (t, remember) => { (remember ? localStorage : sessionStorage).setItem('dnah_admin_token', t); },
+  clear:   () => { localStorage.removeItem('dnah_admin_token'); sessionStorage.removeItem('dnah_admin_token'); },
+};
 
-async function tryAutoLogin() {
-  const saved = localStorage.getItem('dnah_admin_token') || sessionStorage.getItem('dnah_admin_token');
-  if (!saved) return false;
-  if (!(await validateToken(saved))) return false;
-  token = saved;
-  return true;
-}
-
-async function doLogin() {
-  const input = document.getElementById('login-token');
-  const remember = document.getElementById('login-remember').checked;
-  const err = document.getElementById('login-error');
-  const candidate = input.value.trim();
-  if (!candidate) { err.textContent = 'Token required.'; err.classList.remove('hidden'); return; }
-  err.classList.add('hidden');
-  // Lock the button while we check.
-  const btn = document.querySelector('#login-form button');
-  btn.disabled = true; btn.textContent = 'Verifying…';
-  if (!(await validateToken(candidate))) {
-    err.textContent = 'Invalid token. Try again.'; err.classList.remove('hidden');
-    btn.disabled = false; btn.textContent = 'Sign in';
-    input.select();
-    return;
-  }
-  token = candidate;
-  (remember ? localStorage : sessionStorage).setItem('dnah_admin_token', candidate);
-  showApp();
-}
-
-function doLogout() {
-  localStorage.removeItem('dnah_admin_token');
-  sessionStorage.removeItem('dnah_admin_token');
-  token = null;
-  document.getElementById('app').classList.add('hidden');
-  document.getElementById('login').classList.remove('hidden');
-  document.getElementById('login-token').value = '';
-  document.getElementById('login-token').focus();
-}
-
-function showApp() {
-  document.getElementById('login').classList.add('hidden');
-  document.getElementById('app').classList.remove('hidden');
-  // Click the first tab so htmx fires its hx-trigger="load" against an authed page.
-  document.querySelector('.tab').click();
-}
-
-// Boot: silently try the saved token; otherwise show the login screen.
-(async () => {
-  if (await tryAutoLogin()) showApp();
-  // else: login form is already visible (default state).
-})();
-
-// ── Tabs ───────────────────────────────────────────────────────────────────
-document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
-  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  document.querySelectorAll('.tab-pane').forEach(p => p.classList.add('hidden'));
-  b.classList.add('active');
-  document.getElementById(b.dataset.pane).classList.remove('hidden');
-}));
-
-// ── Sandbox actions ─────────────────────────────────────────────────────────
-window.dnahAction = async (op, id) => {
-  if (!confirm(`${op} on ${id}?`)) return;
-  let path, body, method = 'POST';
-  switch (op) {
-    case 'sandbox-delete':   path = `/v1/sandboxes/${id}`; method = 'DELETE'; break;
-    case 'sandbox-stop':     path = `/v1/sandboxes/${id}/stop`; break;
-    case 'sandbox-start':    path = `/v1/sandboxes/${id}/start`; break;
-    case 'sandbox-archive':  path = `/v1/sandboxes/${id}/archive`; break;
-    case 'sandbox-snapshot': path = `/v1/sandboxes/${id}/snapshot`; break;
-    default: alert('unknown op: ' + op); return;
-  }
+async function apiFetch(path, token, opts = {}) {
   const r = await fetch(path, {
-    method, headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
+    ...opts,
+    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', ...(opts.headers || {}) },
   });
-  if (!r.ok) alert('Failed: ' + r.status + ' ' + await r.text());
-  document.querySelectorAll('.tab-pane:not(.hidden)').forEach(p => htmx.trigger(p, 'refresh'));
+  return r;
+}
+
+async function apiJSON(path, token, opts = {}) {
+  const r = await apiFetch(path, token, opts);
+  if (r.status === 401) { tokenStore.clear(); throw new Error('401'); }
+  if (!r.ok) throw new Error(`${r.status} ${await r.text().catch(() => '')}`);
+  return r.json();
+}
+
+// ─── UI primitives (Tailwind only, no shadcn build step) ──────────────────
+const Button = ({ variant = 'default', size = 'md', className = '', ...p }) => {
+  const v = {
+    default: 'bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-700',
+    primary: 'bg-purple-600 hover:bg-purple-500 text-white',
+    danger:  'bg-red-700 hover:bg-red-600 text-white',
+    ghost:   'bg-transparent hover:bg-zinc-800 text-zinc-300',
+    subtle:  'bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800',
+  }[variant];
+  const s = { sm: 'px-2 py-1 text-xs', md: 'px-3 py-1.5 text-sm', lg: 'px-4 py-2 text-base' }[size];
+  return html`<button class=${`${v} ${s} rounded transition disabled:opacity-50 disabled:cursor-not-allowed ${className}`} ...${p} />`;
 };
 
-window.dnahMigrate = async (id, currentHostId) => {
-  const r = await fetch('/internal/admin/hosts', { headers: { 'Authorization': 'Bearer ' + token } });
-  const html = await r.text();
-  const ids = Array.from(html.matchAll(/font-mono text-xs">([a-z_0-9]{8,})/g)).map(m => m[1]).filter(h => !currentHostId.startsWith(h));
-  if (!ids.length) { alert('no other healthy host'); return; }
-  const target = prompt(`Migrate ${id} to which host?\n\n${ids.join('\n')}`, ids[0]);
-  if (!target) return;
-  const fullR = await fetch('/internal/admin/hosts', { headers: { 'Authorization': 'Bearer ' + token } });
-  const fullHtml = await fullR.text();
-  const full = Array.from(fullHtml.matchAll(/(host_[A-Z0-9]+)/g)).map(m => m[1]).find(h => h.startsWith(target)) || target;
-  const resp = await fetch(`/v1/sandboxes/${id}/migrate`, {
-    method: 'POST',
-    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target_host_id: full }),
-  });
-  const j = await resp.json();
-  alert(JSON.stringify(j, null, 2));
-  document.querySelectorAll('.tab-pane:not(.hidden)').forEach(p => htmx.trigger(p, 'refresh'));
+const Card = ({ className = '', ...p }) => html`<div class=${`bg-zinc-900/60 border border-zinc-800 rounded-lg ${className}`} ...${p} />`;
+const Spinner = () => html`<svg class="animate-spin h-4 w-4 text-zinc-400 inline-block" viewBox="0 0 24 24" fill="none">
+  <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/>
+  <path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" class="opacity-75"/></svg>`;
+
+const Badge = ({ state, children }) => {
+  const c = {
+    running: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+    ready:   'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+    stopped: 'bg-zinc-700/40 text-zinc-300 border-zinc-600',
+    archived:'bg-blue-500/15 text-blue-300 border-blue-500/30',
+    provisioning: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+    starting: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+    stopping: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+    resuming: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+    unarchiving: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+    'failed-start': 'bg-red-500/15 text-red-400 border-red-500/30',
+    done:    'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+    pending: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+    failed:  'bg-red-500/15 text-red-400 border-red-500/30',
+  }[state] || 'bg-zinc-700/40 text-zinc-300 border-zinc-600';
+  return html`<span class=${`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium uppercase tracking-wider border ${c}`}>${children ?? state}</span>`;
 };
 
-// ── Auto-logout on 401 — if the token gets revoked while a tab is open. ──
-document.body.addEventListener('htmx:responseError', (e) => {
-  if (e.detail.xhr.status === 401) doLogout();
-});
+const useInterval = (fn, ms) => {
+  const ref = useRef(fn); ref.current = fn;
+  useEffect(() => { const id = setInterval(() => ref.current(), ms); return () => clearInterval(id); }, [ms]);
+};
 
-// ── Terminal (xterm.js + WS) ────────────────────────────────────────────────
-let term = null, fitAddon = null, ws = null;
-async function refreshTerminalSandboxes() {
-  const r = await fetch('/internal/admin/sandboxes', { headers: { 'Authorization': 'Bearer ' + token } });
-  const html = await r.text();
-  const ids = Array.from(html.matchAll(/font-mono text-xs">(sbx_[A-Z0-9]+)/g)).map(m => m[1]);
-  const sel = document.getElementById('term-sbx');
-  const cur = sel.value;
-  sel.innerHTML = '<option value="">— select a running sandbox —</option>' +
-    ids.map(id => `<option value="${id}" ${id===cur?'selected':''}>${id}</option>`).join('');
-}
-function ensureTerm() {
-  if (term) return;
-  term = new Terminal({ cursorBlink: true, fontSize: 13, fontFamily: 'ui-monospace,Menlo,monospace', theme: { background: '#000', foreground: '#cfd' } });
-  fitAddon = new FitAddon.FitAddon();
-  term.loadAddon(fitAddon);
-  term.open(document.getElementById('term-container'));
-  fitAddon.fit();
-  window.addEventListener('resize', () => fitAddon.fit());
-}
-function setStatus(s) { document.getElementById('term-status').textContent = s; }
-function disconnectTerminal() { if (ws) { try { ws.close(); } catch {} ws = null; } setStatus('disconnected'); }
-async function connectTerminal() {
-  const id = document.getElementById('term-sbx').value;
-  if (!id) { alert('pick a sandbox'); return; }
-  ensureTerm();
-  disconnectTerminal();
-  term.clear();
-  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = `${wsProto}//${location.host}/v1/sandboxes/${id}/terminal?token=${encodeURIComponent(token)}`;
-  ws = new WebSocket(url);
-  ws.binaryType = 'arraybuffer';
-  let firstFrame = true;
-  ws.onopen = () => { setStatus('connected · type to interact'); term.focus(); };
-  ws.onmessage = (e) => {
-    let buf = typeof e.data === 'string' ? e.data : new Uint8Array(e.data);
-    if (firstFrame) {
-      if (buf instanceof Uint8Array && buf.length >= 4) {
-        const len = new DataView(buf.buffer).getUint32(0);
-        if (len < 256 && buf.length >= 4 + len) {
-          buf = buf.slice(4 + len);
-        }
-      }
-      firstFrame = false;
-    }
-    term.write(buf instanceof Uint8Array ? buf : new TextEncoder().encode(String(buf)));
+const useFetch = (path, token, ms) => {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const load = useCallback(async () => {
+    try { setData(await apiJSON(path, token)); setErr(null); }
+    catch (e) { setErr(e.message); }
+    finally { setLoading(false); }
+  }, [path, token]);
+  useEffect(() => { load(); }, [load]);
+  useInterval(load, ms);
+  return { data, err, loading, reload: load };
+};
+
+// ─── Login ────────────────────────────────────────────────────────────────
+const Login = ({ onLogin }) => {
+  const [t, setT] = useState('');
+  const [remember, setRemember] = useState(true);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+  const submit = async (e) => {
+    e.preventDefault();
+    if (!t.trim()) { setErr('Token required.'); return; }
+    setBusy(true); setErr('');
+    try {
+      const r = await apiFetch('/internal/admin/overview.json', t.trim());
+      if (!r.ok) { setErr('Invalid token.'); setBusy(false); return; }
+      tokenStore.set(t.trim(), remember);
+      onLogin(t.trim());
+    } catch (e) { setErr(e.message); setBusy(false); }
   };
-  ws.onclose = (e) => setStatus(`closed: ${e.code} ${e.reason || ''}`);
-  ws.onerror = () => setStatus('error');
-  term.onData((d) => { if (ws && ws.readyState === 1) ws.send(d); });
-}
-document.querySelector('[data-pane="terminal"]')?.addEventListener('click', refreshTerminalSandboxes);
+  return html`
+    <div class="min-h-screen flex items-center justify-center px-4">
+      <${Card} className="w-full max-w-sm p-8 shadow-2xl">
+        <div class="flex items-center gap-2 mb-1">
+          <span class="text-purple-400 font-semibold text-lg tracking-tight">⬢ DaytoNah</span>
+          <span class="text-xs text-zinc-500 mt-1">Admin</span>
+        </div>
+        <p class="text-sm text-zinc-400 mb-6">Sign in to manage hosts, sandboxes, and templates.</p>
+        <form onSubmit=${submit} class="space-y-4">
+          <div>
+            <label class="block text-xs text-zinc-400 mb-1.5">API token</label>
+            <input type="password" autocomplete="off" autoFocus value=${t} onChange=${(e) => setT(e.target.value)}
+              class="w-full bg-zinc-950 border border-zinc-800 hover:border-zinc-700 focus:border-purple-500 rounded px-3 py-2 text-sm mono outline-none focus:ring-2 focus:ring-purple-600/40 transition"
+              placeholder="dev_admin_token_change_me" />
+          </div>
+          <label class="flex items-center gap-2 text-xs text-zinc-400 select-none cursor-pointer">
+            <input type="checkbox" checked=${remember} onChange=${(e) => setRemember(e.target.checked)}
+              class="rounded border-zinc-700 bg-zinc-950 accent-purple-500" />
+            Remember on this device
+          </label>
+          <${Button} variant="primary" size="lg" className="w-full font-semibold" disabled=${busy} type="submit">
+            ${busy ? html`<${Spinner} /> <span class="ml-2">Verifying…</span>` : 'Sign in'}
+          <//>
+          ${err && html`<p class="text-red-400 text-xs text-center">${err}</p>`}
+        </form>
+        <p class="text-[10px] text-zinc-600 mt-6 text-center">${BUILD}</p>
+      <//>
+    </div>`;
+};
+
+// ─── Cluster overview header ──────────────────────────────────────────────
+const OverviewBar = ({ data }) => {
+  const stats = data?.stats || {};
+  const running = stats.running || 0;
+  const items = [
+    { label: 'Hosts', value: (data?.hosts || []).length, sub: `${(data?.hosts || []).filter(h => h.state === 'ready').length} ready` },
+    { label: 'Running', value: running, sub: 'sandboxes' },
+    { label: 'Provisioning', value: (stats.provisioning || 0) + (stats.starting || 0) + (stats.resuming || 0) + (stats.unarchiving || 0), sub: 'in-flight' },
+    { label: 'Templates', value: (data?.templates || []).length, sub: 'available' },
+  ];
+  return html`
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+      ${items.map((i, k) => html`
+        <${Card} key=${k} className="px-4 py-3">
+          <div class="text-[10px] uppercase tracking-wider text-zinc-500">${i.label}</div>
+          <div class="text-2xl font-semibold mt-1 tabular-nums">${i.value}</div>
+          <div class="text-xs text-zinc-500 mt-0.5">${i.sub}</div>
+        <//>`)}
+    </div>`;
+};
+
+// ─── Tables ───────────────────────────────────────────────────────────────
+const ageStr = (ts) => {
+  if (!ts) return '—';
+  const s = Math.round((Date.now() - new Date(ts).getTime()) / 1000);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  if (s < 86400) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 86400)}d`;
+};
+
+const HostsTable = ({ hosts }) => html`
+  <div class="scroll-x overflow-x-auto">
+    <table class="w-full text-sm">
+      <thead><tr class="text-left text-xs text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 pl-3 pr-2">ID</th><th>Region/Zone</th><th>State</th>
+        <th>CPU</th><th>RAM</th><th>Disk</th><th>Heartbeat</th><th class="pr-3">Agent</th>
+      </tr></thead>
+      <tbody>${hosts.map(h => html`
+        <tr class="border-b border-zinc-800/50">
+          <td class="py-2 pl-3 pr-2 mono text-xs text-zinc-300">${h.id.slice(0, 24)}</td>
+          <td class="text-zinc-400">${h.region}/${h.zone}</td>
+          <td><${Badge} state=${h.state} /></td>
+          <td class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</td>
+          <td class="tabular-nums">${(h.ramAllocatedMb / 1024).toFixed(1)}/${(h.ramTotalMb / 1024).toFixed(1)}G</td>
+          <td class="tabular-nums">${h.diskAllocatedGb}/${h.diskTotalGb}G</td>
+          <td class="text-zinc-400 text-xs">${ageStr(h.lastHeartbeat)} ago</td>
+          <td class="pr-3 text-zinc-500 text-xs mono">${h.agentVersion || ''}</td>
+        </tr>`)}
+      </tbody>
+    </table>
+  </div>`;
+
+const SandboxRow = ({ s, token, onAction }) => {
+  const [busy, setBusy] = useState(null);
+  const do_ = async (op, body) => {
+    if (!confirm(`${op} on ${s.id.slice(0, 24)}?`)) return;
+    setBusy(op);
+    let path = `/v1/sandboxes/${s.id}`, method = 'POST';
+    if (op === 'delete') method = 'DELETE';
+    else if (op !== 'snapshot') path += '/' + op;
+    else path += '/snapshot';
+    try {
+      const r = await apiFetch(path, token, { method, body: body ? JSON.stringify(body) : undefined });
+      if (!r.ok) alert(`Failed: ${r.status} ${await r.text()}`);
+    } finally { setBusy(null); onAction?.(); }
+  };
+  return html`
+    <tr class="border-b border-zinc-800/50">
+      <td class="py-2 pl-3 pr-2 mono text-xs text-zinc-300">${s.id.slice(0, 28)}</td>
+      <td class="text-xs text-zinc-400 mono">${s.orgId.slice(0, 14)}</td>
+      <td class="text-xs text-zinc-400 mono">${s.hostId?.slice(0, 14) || '—'}</td>
+      <td><${Badge} state=${s.state} /></td>
+      <td class="text-zinc-300 tabular-nums">${s.cpu}c · ${(s.ramMb / 1024).toFixed(1)}G${s.gpus ? ` · ${s.gpus}gpu` : ''}</td>
+      <td class="mono text-xs text-zinc-300">${s.internalIp || '—'}</td>
+      <td class="text-zinc-400 text-xs">${ageStr(s.createdAt)}</td>
+      <td class="pr-3">
+        <div class="flex gap-1 flex-wrap">
+          ${s.state === 'running' && html`
+            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('pause')}>Pause<//>
+            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('snapshot')}>Snap<//>
+            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('fork')}>Fork<//>
+          `}
+          ${s.state === 'stopped' && html`
+            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('resume')}>Resume<//>
+            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('archive')}>Archive<//>
+          `}
+          ${s.state === 'archived' && html`
+            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('start')}>Unarchive<//>
+          `}
+          <${Button} size="sm" variant="danger" disabled=${!!busy} onClick=${() => do_('delete')}>${busy === 'delete' ? html`<${Spinner} />` : 'Delete'}<//>
+        </div>
+      </td>
+    </tr>`;
+};
+
+const SandboxesTable = ({ sandboxes, token, onAction }) => {
+  const [filter, setFilter] = useState('all');
+  const filtered = filter === 'all' ? sandboxes : sandboxes.filter(s => s.state === filter);
+  const counts = useMemo(() => sandboxes.reduce((a, s) => { a[s.state] = (a[s.state] || 0) + 1; return a; }, {}), [sandboxes]);
+  return html`
+    <div class="space-y-3">
+      <div class="flex gap-2 items-center flex-wrap">
+        ${['all', 'running', 'stopped', 'archived', 'provisioning', 'failed-start'].map(f => html`
+          <${Button} key=${f} size="sm" variant=${filter === f ? 'primary' : 'subtle'} onClick=${() => setFilter(f)}>
+            ${f} ${f !== 'all' && counts[f] !== undefined ? html`<span class="ml-1 opacity-60">${counts[f]}</span>` : ''}
+          <//>`)}
+      </div>
+      <div class="scroll-x overflow-x-auto">
+        <table class="w-full text-sm">
+          <thead><tr class="text-left text-xs text-zinc-500 border-b border-zinc-800">
+            <th class="py-2 pl-3 pr-2">ID</th><th>Org</th><th>Host</th><th>State</th>
+            <th>Spec</th><th>IP</th><th>Age</th><th class="pr-3">Actions</th>
+          </tr></thead>
+          <tbody>${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} />`)}</tbody>
+        </table>
+        ${filtered.length === 0 && html`<div class="py-12 text-center text-sm text-zinc-500">No sandboxes in this view.</div>`}
+      </div>
+    </div>`;
+};
+
+const TemplatesTable = ({ templates }) => html`
+  <div class="scroll-x overflow-x-auto">
+    <table class="w-full text-sm">
+      <thead><tr class="text-left text-xs text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 pl-3 pr-2">ID</th><th>Name</th><th>Version</th><th>State</th><th>Defaults</th><th class="pr-3">Content hash</th>
+      </tr></thead>
+      <tbody>${templates.map(t => html`
+        <tr key=${t.id} class="border-b border-zinc-800/50">
+          <td class="py-2 pl-3 pr-2 mono text-xs text-zinc-300">${t.id.slice(0, 20)}</td>
+          <td class="text-zinc-200">${t.name}</td>
+          <td class="text-zinc-400">${t.version}</td>
+          <td><${Badge} state=${t.state} /></td>
+          <td class="text-zinc-300">${t.defaultCpu}c · ${(t.defaultRamMb / 1024).toFixed(1)}G · ${t.defaultDiskGb}G</td>
+          <td class="pr-3 mono text-xs text-zinc-500">${(t.contentHash || '').slice(0, 16) || '—'}</td>
+        </tr>`)}</tbody>
+    </table>
+  </div>`;
+
+const CommandsTable = ({ commands }) => html`
+  <div class="scroll-x overflow-x-auto">
+    <table class="w-full text-xs">
+      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 pl-3 pr-2">When</th><th>Op</th><th>Sandbox</th><th>Host</th><th>Status</th><th class="pr-3">Error</th>
+      </tr></thead>
+      <tbody>${commands.map(c => html`
+        <tr key=${c.id} class="border-b border-zinc-800/50">
+          <td class="py-2 pl-3 pr-2 text-zinc-400">${new Date(c.createdAt).toISOString().slice(11, 19)}</td>
+          <td class="mono text-zinc-200">${c.op}</td>
+          <td class="mono text-zinc-400">${c.sandboxId?.slice(0, 20) || '—'}</td>
+          <td class="mono text-zinc-400">${c.hostId.slice(0, 14)}</td>
+          <td><${Badge} state=${c.status} /></td>
+          <td class="pr-3 text-red-400 text-xs">${c.errorMessage || ''}</td>
+        </tr>`)}</tbody>
+    </table>
+  </div>`;
+
+const AuditTable = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/audit.json', token, 5000);
+  if (loading) return html`<div class="py-12 text-center"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-4 text-red-400 text-sm">${err}</div>`;
+  return html`
+    <div class="scroll-x overflow-x-auto">
+      <table class="w-full text-xs">
+        <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+          <th class="py-2 pl-3 pr-2">Time</th><th>Action</th><th>Resource</th><th>Org</th><th class="pr-3">IP</th>
+        </tr></thead>
+        <tbody>${(data || []).map((e, i) => html`
+          <tr key=${i} class="border-b border-zinc-800/50">
+            <td class="py-2 pl-3 pr-2 text-zinc-400">${new Date(e.createdAt).toISOString().slice(11, 19)}</td>
+            <td class="mono text-zinc-200">${e.action}</td>
+            <td class="mono text-zinc-400">${e.resourceId || ''}</td>
+            <td class="mono text-zinc-400">${e.orgId?.slice(0, 14) || ''}</td>
+            <td class="pr-3 text-zinc-500">${e.ip || ''}</td>
+          </tr>`)}</tbody>
+      </table>
+    </div>`;
+};
+
+const BillingTable = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/billing.json', token, 30000);
+  if (loading) return html`<div class="py-12 text-center"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-4 text-red-400 text-sm">${err}</div>`;
+  return html`
+    <div>
+      <div class="text-xs text-zinc-500 mb-3">Last 24 h, all orgs.</div>
+      <div class="scroll-x overflow-x-auto">
+        <table class="w-full text-sm">
+          <thead><tr class="text-left text-xs text-zinc-500 border-b border-zinc-800">
+            <th class="py-2 pl-3 pr-2">Org</th><th>CPU·sec</th><th>RAM·MB·sec</th><th class="pr-3">USD</th>
+          </tr></thead>
+          <tbody>${(data || []).map((b, i) => html`
+            <tr key=${i} class="border-b border-zinc-800/50">
+              <td class="py-2 pl-3 pr-2 mono text-xs text-zinc-300">${(b.org_id || '').slice(0, 24)}</td>
+              <td class="tabular-nums">${Number(b.cpu_seconds || 0).toLocaleString()}</td>
+              <td class="tabular-nums">${Number(b.ram_mb_seconds || 0).toLocaleString()}</td>
+              <td class="pr-3 tabular-nums mono">${(Number(b.micros_total || 0) / 1_000_000).toFixed(6)}</td>
+            </tr>`)}</tbody>
+        </table>
+      </div>
+    </div>`;
+};
+
+// ─── Terminal ─────────────────────────────────────────────────────────────
+const TerminalView = ({ sandboxes, token }) => {
+  const [selected, setSelected] = useState('');
+  const [status, setStatus] = useState('idle');
+  const termRef = useRef(null);
+  const fitRef = useRef(null);
+  const wsRef = useRef(null);
+
+  // Only running sandboxes with an internal IP can host a usable PTY.
+  const candidates = useMemo(
+    () => (sandboxes || []).filter(s => s.state === 'running' && s.internalIp),
+    [sandboxes],
+  );
+
+  useEffect(() => {
+    if (termRef.current) return;
+    const term = new Terminal({
+      cursorBlink: true, fontSize: 13, fontFamily: 'ui-monospace,Menlo,monospace',
+      theme: { background: '#000', foreground: '#e4e4e7', cursor: '#a78bfa' },
+    });
+    const fit = new FitAddon.FitAddon();
+    term.loadAddon(fit);
+    term.open(document.getElementById('term-container'));
+    fit.fit();
+    termRef.current = term; fitRef.current = fit;
+    const onResize = () => fit.fit();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const disconnect = useCallback(() => {
+    if (wsRef.current) { try { wsRef.current.close(); } catch {} wsRef.current = null; }
+    setStatus('disconnected');
+  }, []);
+
+  const connect = useCallback(() => {
+    if (!selected) { alert('Pick a running sandbox.'); return; }
+    disconnect();
+    const term = termRef.current; term.clear();
+    setStatus('connecting…');
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${location.host}/v1/sandboxes/${selected}/terminal?token=${encodeURIComponent(token)}`;
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    let firstFrame = true;
+    ws.onopen = () => { setStatus('connected — type to interact'); term.focus(); };
+    ws.onmessage = (e) => {
+      let buf = typeof e.data === 'string' ? e.data : new Uint8Array(e.data);
+      if (firstFrame && buf instanceof Uint8Array && buf.length >= 4) {
+        const len = new DataView(buf.buffer).getUint32(0);
+        if (len < 256 && buf.length >= 4 + len) buf = buf.slice(4 + len);
+        firstFrame = false;
+      }
+      term.write(buf instanceof Uint8Array ? buf : new TextEncoder().encode(String(buf)));
+    };
+    ws.onclose = (e) => setStatus(`closed (${e.code}${e.reason ? `: ${e.reason}` : ''})`);
+    ws.onerror = () => setStatus('error');
+    term.onData((d) => { if (ws.readyState === 1) ws.send(d); });
+    wsRef.current = ws;
+  }, [selected, token, disconnect]);
+
+  return html`
+    <div class="space-y-3">
+      <${Card} className="p-3 flex flex-wrap items-center gap-2">
+        <span class="text-xs text-zinc-500">Sandbox</span>
+        <select value=${selected} onChange=${(e) => setSelected(e.target.value)}
+          class="bg-zinc-950 border border-zinc-800 hover:border-zinc-700 focus:border-purple-500 px-2 py-1.5 text-sm rounded mono min-w-[300px] outline-none">
+          <option value="">— pick a running sandbox —</option>
+          ${candidates.map(s => html`<option key=${s.id} value=${s.id}>${s.id.slice(0, 24)} · ${s.internalIp}</option>`)}
+        </select>
+        <${Button} variant="primary" size="sm" onClick=${connect} disabled=${!selected}>Connect<//>
+        <${Button} variant="subtle" size="sm" onClick=${disconnect}>Disconnect<//>
+        <span class="text-xs text-zinc-500 ml-auto">${status}</span>
+        ${candidates.length === 0 && html`
+          <div class="w-full text-xs text-amber-400 mt-1">
+            No running sandboxes with an IP. Boot one in the Sandboxes tab first.
+          </div>`}
+      <//>
+      <${Card} className="p-2 bg-black"><div id="term-container" style=${{ height: '480px' }}></div><//>
+    </div>`;
+};
+
+// ─── App shell ────────────────────────────────────────────────────────────
+const TABS = [
+  { id: 'dashboard', label: 'Dashboard' },
+  { id: 'sandboxes', label: 'Sandboxes' },
+  { id: 'hosts',     label: 'Hosts' },
+  { id: 'templates', label: 'Templates' },
+  { id: 'commands',  label: 'Commands' },
+  { id: 'terminal',  label: 'Terminal' },
+  { id: 'audit',     label: 'Audit log' },
+  { id: 'billing',   label: 'Billing' },
+];
+
+const Shell = ({ token, onLogout }) => {
+  const [tab, setTab] = useState('dashboard');
+  const { data, err, loading, reload } = useFetch('/internal/admin/overview.json', token, 3000);
+
+  useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
+
+  if (loading && !data) {
+    return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-sm">Loading cluster…</span></div>`;
+  }
+  if (err && !data) {
+    return html`<div class="min-h-screen flex items-center justify-center text-red-400">${err}</div>`;
+  }
+
+  const Body = () => {
+    switch (tab) {
+      case 'dashboard': return html`
+        <div class="space-y-4">
+          <${OverviewBar} data=${data} />
+          <${Card} className="p-4">
+            <div class="text-sm text-zinc-400 mb-2">Recent commands</div>
+            <${CommandsTable} commands=${(data?.commands || []).slice(0, 10)} />
+          <//>
+          <${Card} className="p-4">
+            <div class="text-sm text-zinc-400 mb-2">Hosts</div>
+            <${HostsTable} hosts=${data?.hosts || []} />
+          <//>
+        </div>`;
+      case 'sandboxes': return html`<${Card} className="p-4"><${SandboxesTable} sandboxes=${data?.sandboxes || []} token=${token} onAction=${reload} /><//>`;
+      case 'hosts':     return html`<${Card} className="p-4"><${HostsTable} hosts=${data?.hosts || []} /><//>`;
+      case 'templates': return html`<${Card} className="p-4"><${TemplatesTable} templates=${data?.templates || []} /><//>`;
+      case 'commands':  return html`<${Card} className="p-4"><${CommandsTable} commands=${data?.commands || []} /><//>`;
+      case 'terminal':  return html`<${TerminalView} sandboxes=${data?.sandboxes || []} token=${token} />`;
+      case 'audit':     return html`<${Card} className="p-4"><${AuditTable} token=${token} /><//>`;
+      case 'billing':   return html`<${Card} className="p-4"><${BillingTable} token=${token} /><//>`;
+    }
+  };
+
+  return html`
+    <div class="min-h-screen">
+      <header class="border-b border-zinc-800 bg-zinc-950 sticky top-0 z-10 backdrop-blur">
+        <div class="max-w-7xl mx-auto px-4 py-3 flex items-center gap-6">
+          <div class="flex items-center gap-2">
+            <span class="text-purple-400 font-semibold tracking-tight">⬢ DaytoNah</span>
+            <span class="text-xs text-zinc-500">Admin · PAR2</span>
+          </div>
+          <nav class="flex items-center gap-1 text-sm flex-1">
+            ${TABS.map(t => html`
+              <button key=${t.id} onClick=${() => setTab(t.id)}
+                class=${`px-3 py-1.5 rounded transition ${tab === t.id ? 'bg-purple-600 text-white' : 'text-zinc-300 hover:bg-zinc-900'}`}>
+                ${t.label}
+              </button>`)}
+          </nav>
+          <div class="flex items-center gap-3 text-xs text-zinc-500">
+            <span class="hidden md:inline">${data?.now?.slice(11, 19) || ''}</span>
+            <button onClick=${onLogout} class="text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900 px-3 py-1.5 rounded transition" title="Sign out">Sign out</button>
+          </div>
+        </div>
+      </header>
+      <main class="max-w-7xl mx-auto px-4 py-6">${Body()}</main>
+      <footer class="max-w-7xl mx-auto px-4 py-6 text-[10px] text-zinc-600 text-center">${BUILD}</footer>
+    </div>`;
+};
+
+// ─── Root ─────────────────────────────────────────────────────────────────
+const App = () => {
+  const [token, setToken] = useState(tokenStore.get());
+  const [validating, setValidating] = useState(!!tokenStore.get());
+
+  useEffect(() => {
+    if (!token) { setValidating(false); return; }
+    (async () => {
+      try {
+        const r = await apiFetch('/internal/admin/overview.json', token);
+        if (!r.ok) { tokenStore.clear(); setToken(''); }
+      } catch { tokenStore.clear(); setToken(''); }
+      finally { setValidating(false); }
+    })();
+  }, []);   // run once on boot
+
+  if (validating) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /></div>`;
+  if (!token) return html`<${Login} onLogin=${setToken} />`;
+  return html`<${Shell} token=${token} onLogout=${() => { tokenStore.clear(); setToken(''); }} />`;
+};
+
+createRoot(document.getElementById('root')).render(html`<${App} />`);
 </script>
 </body>
 </html>
