@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # DaytoNah host networking: bridge + NAT for sandbox VMs.
-# Each sandbox gets a TAP attached to dnah-br0 (10.42.0.1/24).
+# Each sandbox gets a TAP attached to dnah-br0 (10.42.0.1/16, ~65k usable IPs).
 # Outbound NAT via masquerade. IP forwarding already on (sysctl).
 # Idempotent — safe to re-run.
 
@@ -8,9 +8,9 @@ set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
 BRIDGE=dnah-br0
-SUBNET=10.42.0.0/24
+SUBNET=10.42.0.0/16
 HOST_IP=10.42.0.1
-NETMASK=255.255.255.0
+NETMASK=255.255.0.0
 
 EXT_IF=$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
 echo "external interface: $EXT_IF"
@@ -26,7 +26,7 @@ if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
 else
   ok "$BRIDGE already exists"
 fi
-ip addr show dev "$BRIDGE" | grep -q "$HOST_IP/24" || ip addr add "$HOST_IP/24" dev "$BRIDGE"
+ip addr show dev "$BRIDGE" | grep -q "$HOST_IP/16" || ip addr add "$HOST_IP/16" dev "$BRIDGE"
 ip link set "$BRIDGE" up
 
 log "2/4 enable IPv4 forwarding"
@@ -44,7 +44,7 @@ ok "nftables NAT installed"
 
 log "4/4 forward+filter chain (allow established + sandbox→outbound; block sandbox→sandbox cross-talk later)"
 # Add forward chain into existing daytonah_filter table (if missing)
-if ! nft list chain inet daytonah_filter forward 2>/dev/null | grep -q '10.42.0.0/24'; then
+if ! nft list chain inet daytonah_filter forward 2>/dev/null | grep -q '10.42.0.0/16'; then
   nft 'flush chain inet daytonah_filter forward' 2>/dev/null || true
   nft add rule inet daytonah_filter forward ct state '{established, related}' accept
   nft add rule inet daytonah_filter forward iifname "$BRIDGE" oifname "$EXT_IF" accept
@@ -88,7 +88,7 @@ chmod +x /usr/local/bin/dnah-network-down
 systemctl daemon-reload
 systemctl enable daytonah-network.service >/dev/null 2>&1
 
-ok "Done. Bridge: $BRIDGE ($HOST_IP/24), NAT via $EXT_IF, persistent across reboots."
+ok "Done. Bridge: $BRIDGE ($HOST_IP/16), NAT via $EXT_IF, persistent across reboots."
 echo ""
 ip a show "$BRIDGE"
 echo ""

@@ -74,35 +74,50 @@ var (
 	vmsMu sync.Mutex
 	vms   = map[string]*vmEntry{}
 
-	// Per-host IP allocator: 10.42.0.10 .. 10.42.0.250
-	ipMu      sync.Mutex
-	nextIPOct = 10
-	usedIPs   = map[int]bool{}
+	// Per-host IP allocator over the full /16: 10.42.[1..254].[1..254].
+	// We reserve 10.42.0.0/24 for the host (gateway, infra) and skip .0/.255 octets.
+	// nextIPNum advances through the /16; usedIPs tracks the encoded number.
+	ipMu       sync.Mutex
+	nextIPNum  = (1 << 8) | 1 // start at 10.42.1.1
+	usedIPs    = map[int]bool{}
 )
 
 const (
 	bridgeName = "dnah-br0"
 	hostGwIP   = "10.42.0.1"
-	netmask    = "255.255.255.0"
+	netmask    = "255.255.0.0" // /16
+	netmaskBits = 16
+	ipMaxNum    = (255 << 8) | 254
+	ipMinNum    = (1 << 8) | 1
 )
 
+// encodeIP returns the dotted-quad for a numeric position in 10.42.X.Y.
+func encodeIP(n int) string {
+	return fmt.Sprintf("10.42.%d.%d", (n>>8)&0xff, n&0xff)
+}
+
+// allocIP returns (ipNum, ip, mac, error). The returned ipNum is the encoded
+// position used for releaseIP. MAC encodes the last two octets of the IP so
+// that mac↔ip is recoverable on snapshot restore: 02:42:00:00:HI:LO.
 func allocIP() (int, string, string, error) {
 	ipMu.Lock()
 	defer ipMu.Unlock()
-	for tries := 0; tries < 250; tries++ {
-		o := nextIPOct
-		nextIPOct++
-		if nextIPOct > 250 { nextIPOct = 10 }
-		if usedIPs[o] { continue }
-		usedIPs[o] = true
-		ip := fmt.Sprintf("10.42.0.%d", o)
-		// MAC: 02:dn:00:00:00:XX  (locally administered)
-		mac := fmt.Sprintf("02:dn:42:00:00:%02x", o)
-		// Note: 'dn' is invalid hex — fix
-		mac = fmt.Sprintf("02:42:00:00:00:%02x", o)
-		return o, ip, mac, nil
+	// Try up to a wide window so we don't loop forever on a near-full pool.
+	for tries := 0; tries < (ipMaxNum - ipMinNum + 1); tries++ {
+		n := nextIPNum
+		nextIPNum++
+		if nextIPNum > ipMaxNum { nextIPNum = ipMinNum }
+		// Skip .0 and .255 host octets (broadcast/network addresses).
+		lo := n & 0xff
+		if lo == 0 || lo == 255 { continue }
+		if usedIPs[n] { continue }
+		usedIPs[n] = true
+		ip := encodeIP(n)
+		hi := (n >> 8) & 0xff
+		mac := fmt.Sprintf("02:42:00:00:%02x:%02x", hi, lo)
+		return n, ip, mac, nil
 	}
-	return 0, "", "", fmt.Errorf("no free IPs in pool")
+	return 0, "", "", fmt.Errorf("no free IPs in pool (/16 exhausted)")
 }
 
 func releaseIP(o int) {
@@ -434,7 +449,7 @@ func startVM(sandboxID string, cpu, ramMb int, kernelPath, rootfsPath string, vs
 	tTap := time.Now()
 
 	// Network config passed via custom kernel cmdline tokens — dnah-init parses these.
-	netCmdline := fmt.Sprintf("dnah_ip=%s dnah_gw=%s dnah_mask=24", ip, hostGwIP)
+	netCmdline := fmt.Sprintf("dnah_ip=%s dnah_gw=%s dnah_mask=%d", ip, hostGwIP, netmaskBits)
 
 	// Build cmdline with volume hints so dnah-init can mount each disk
 	volCmdline := ""
@@ -590,12 +605,12 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		if err := setupTAP(tapName, mac); err != nil {
 			return "", fmt.Errorf("setupTAP %s: %w", tapName, err)
 		}
-		// Derive the IP from the MAC's last octet (we set them correlated in allocIP)
-		var lastByte int
-		fmt.Sscanf(mac[len(mac)-2:], "%x", &lastByte)
-		ip = fmt.Sprintf("10.42.0.%d", lastByte)
-		ipOct = lastByte
-		// mark this IP as in-use
+		// Derive the IP from the MAC's last TWO octets (allocIP encodes 02:42:00:00:HI:LO).
+		var hi, lo int
+		fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi)
+		fmt.Sscanf(mac[len(mac)-2:], "%x", &lo)
+		ip = fmt.Sprintf("10.42.%d.%d", hi, lo)
+		ipOct = (hi << 8) | lo
 		ipMu.Lock(); usedIPs[ipOct] = true; ipMu.Unlock()
 	}
 
@@ -830,7 +845,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).
-	cfg := map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": 24, "gateway": hostGwIP, "iface": "eth0"}
+	cfg := map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0"}
 	if err := guestSendRaw(meta.GuestIP, cfg, 2*time.Second); err != nil {
 		mu.Unlock()
 		stopVM(sandboxID); return "", fmt.Errorf("reconfigure_net at %s: %w", meta.GuestIP, err)
@@ -933,8 +948,10 @@ func stopVM(sandboxID string) {
 	}
 	if v.tapName != "" { teardownTAP(v.tapName) }
 	if v.ip != "" {
-		var oct int; fmt.Sscanf(v.ip, "10.42.0.%d", &oct)
-		if oct > 0 { releaseIP(oct) }
+		var hi, lo int
+		if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
+			releaseIP((hi << 8) | lo)
+		}
 	}
 	_ = os.RemoveAll(v.jailDir)
 	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
