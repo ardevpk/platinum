@@ -89,7 +89,25 @@ async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null
 }
 
 const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? 'dev-hmac-secret-change-in-production-please';
+
+// In-memory revocation set. Refreshed every 5 s from token_revocations.
+// 5 s is the soft-revoke window — well below most operational SLAs and small
+// enough that we don't keep stale tokens valid after a leak.
+const revokedTokens = new Set<string>();
+async function refreshRevoked() {
+  try {
+    const rows = await DB`SELECT token FROM token_revocations`;
+    const next = new Set<string>();
+    for (const r of rows) next.add(r.token as string);
+    revokedTokens.clear();
+    for (const t of next) revokedTokens.add(t);
+  } catch {}
+}
+refreshRevoked();
+setInterval(refreshRevoked, 5000);
+
 async function verifyHmac(token: string, sandboxId: string, port: number): Promise<boolean> {
+  if (revokedTokens.has(token)) return false;
   const parts = token.split('.');
   if (parts.length !== 2) return false;
   const fromB64u = (s: string) => {

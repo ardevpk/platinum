@@ -500,6 +500,66 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
   })
 
+  // GET /:id/files/watch?path=&interval_ms=&max_seconds=  — Server-Sent Events
+  // stream of file change events under `path`. Polled (no inotify in the guest
+  // by default): every interval_ms we exec `find -newer <ref>` against a stamp
+  // file and emit one SSE message per modified path. E2B parity (watchDir).
+  .get('/:id/files/watch', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const path = c.req.query('path') ?? '/workspace';
+    const intervalMs = Math.max(500, Math.min(parseInt(c.req.query('interval_ms') ?? '1000') || 1000, 10000));
+    const maxSeconds = Math.max(5, Math.min(parseInt(c.req.query('max_seconds') ?? '300') || 300, 3600));
+    const ref = `/tmp/.dnah-watch-${Math.random().toString(36).slice(2, 10)}`;
+    const { streamSSE } = await import('hono/streaming');
+    return streamSSE(c, async (stream) => {
+      // Touch the baseline timestamp file so subsequent -newer compares are
+      // bounded to events that happen during this watch session. Use the
+      // retry helper because watch is one of the first ops a fresh sandbox
+      // sees and the invm-agent can be cold on the first call.
+      const initialTouch = await execInvmRetry(sbx.internalIp!, ['touch', ref], 5000);
+      if (!initialTouch || initialTouch.exit_code !== 0) {
+        await stream.writeSSE({ event: 'error', data: `failed to init watch ref: ${initialTouch?.error ?? 'unknown'}` });
+        return;
+      }
+      const deadline = Date.now() + maxSeconds * 1000;
+      let aborted = false;
+      stream.onAbort(() => { aborted = true; });
+      let id = 0;
+      while (!aborted && Date.now() < deadline) {
+        // `-printf` is GNU-only; busybox `find` (Alpine) drops the line so we
+        // get nothing. Emit one path per line and use `stat -c` for type/mtime
+        // separately — works on busybox AND coreutils.
+        // Pipe-delimit so we don't have to count the variable-word %F output
+        // ('regular file', 'directory', 'symbolic link', 'regular empty file').
+        // `! -path` (instead of `-not -path`) for older busybox compatibility.
+        // CAUTION: do NOT add an idempotency retry around this exec — each
+        // attempt also touches ref to roll the watermark forward; a retry
+        // would skip change events that landed between attempts. Single try.
+        const r = await execInvm(sbx.internalIp!,
+          ['sh', '-c', `find ${shellq(path)} -newer ${shellq(ref)} ! -path ${shellq(ref)} 2>/dev/null | head -500 | while IFS= read -r p; do stat -c '%Y|%F|%n' "$p" 2>/dev/null; done; touch ${shellq(ref)}`],
+          Math.max(intervalMs, 5000)).catch(() => null);
+        if (r?.stdout) {
+          for (const line of r.stdout.split('\n')) {
+            if (!line.trim()) continue;
+            const [tsRaw, fileType = '', ...pathParts] = line.split('|');
+            const ft = fileType.toLowerCase();
+            const type = ft.includes('director') ? 'dir' : ft.includes('file') ? 'file' : ft.includes('link') ? 'link' : 'other';
+            await stream.writeSSE({
+              event: 'change',
+              id: String(++id),
+              data: JSON.stringify({ ts: parseInt(tsRaw, 10), type, path: pathParts.join('|') }),
+            });
+          }
+        }
+        await stream.writeSSE({ event: 'heartbeat', id: String(++id), data: 'ok' });
+        await new Promise(res => setTimeout(res, intervalMs));
+      }
+      // Clean up the marker
+      execInvm(sbx.internalIp!, ['rm', '-f', ref], 2000).catch(() => {});
+    });
+  })
+
   // GET /:id/metrics  — per-sandbox stats. Returns allocated resources, age,
   // state, last_activity. We read live in-guest usage (CPU/RAM/disk) by exec'ing
   // a tiny script inside the sandbox via invm-agent so we don't need an extra
@@ -1107,6 +1167,36 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.update(sandboxes).set({ exposedPorts: ports, metadata: meta }).where(eq(sandboxes.id, id));
     await audit(auth, 'sandbox.unexpose', id, c);
     return c.json({ ok: true, id, port, remaining: ports });
+  })
+
+  // POST /:id/expose/revoke  { token }
+  // Mark a specific HMAC token as revoked without tearing down the whole port
+  // exposure. Useful when a token leaks but other clients are still using
+  // their own valid tokens against the same port. Edge proxy checks the
+  // token_revocations table on every request and 404s revoked ones.
+  .post('/:id/expose/revoke', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = z.object({ token: z.string().min(8), reason: z.string().max(200).optional() }).parse(await c.req.json());
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    // The token's payload includes the sandbox id — verify the caller is
+    // authorised to revoke a token bound to this sandbox.
+    try {
+      const parts = body.token.split('.');
+      if (parts.length !== 2) return c.json({ error: 'malformed token' }, 400);
+      const payload = JSON.parse(atob(parts[0].replace(/-/g, '+').replace(/_/g, '/').padEnd(parts[0].length + (4 - parts[0].length % 4) % 4, '=')));
+      if (payload.s !== id) return c.json({ error: 'token does not belong to sandbox' }, 403);
+    } catch { return c.json({ error: 'malformed token' }, 400); }
+    const { tokenRevocations } = await import('../db/schema');
+    await db.insert(tokenRevocations)
+      .values({ token: body.token, reason: body.reason ?? null })
+      .onConflictDoNothing();
+    await audit(auth, 'sandbox.revoke_token', id, c);
+    return c.json({ ok: true });
   })
 
   .delete('/:id', async (c) => {

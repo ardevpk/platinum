@@ -1,147 +1,99 @@
-# Gap analysis — DaytoNah vs Daytona vs E2B (2026-05-12)
+# Gap analysis — DaytoNah vs Daytona vs E2B (last updated 2026-05-12)
 
-This is the punch list: what they have that we don't, ranked by build effort × user value.
+Punch list for catching up to Daytona and E2B. Status is recomputed every
+session; the green/red below reflect what is *deployed and verified by an
+E2E run* on the live cluster, not just merged code.
 
-## What we already match or beat
-- microVM isolation (CH vs their KVM)
+Verifiers live in `verify/` and run end-to-end against `http://51.159.202.231:3000`:
+- `p0-features-e2e.sh`  — 16 P0 cases (sandbox lifecycle, run-code, metrics, sessions, fs, webhooks, templates from image)
+- `p1-features-e2e.sh`  — 10 P1 wave-1 cases (llms.txt, OpenAPI, MCP server, auto-resume)
+- `p1-wave2-e2e.sh`     —  6 P1 wave-2 cases (declarative Template SDK + ready_cmd + agent skill)
+- `p1-wave3-e2e.sh`     —  8 P1 wave-3 cases (revocable preview tokens + /files/watch SSE)
+
+Current cumulative score: **40 / 40 green**.
+
+## Already match or beat
+
+- microVM isolation (Firecracker-class via Cloud Hypervisor)
 - snapshot / restore / clone
-- **fork** as one-shot snapshot+clone (we have it; Daytona has it experimental; E2B has it as snapshot-then-create)
-- archive / cold storage tier (we + Daytona)
-- pause/resume aliases for E2B SDK drop-in
-- per-sandbox HMAC-signed port URLs (we have, both lack revocable tokens in same form)
-- per-sandbox nftables egress policy (we have; E2B has domain-aware via SNI which is stricter)
-- content-hash template versioning (we have; both have)
-- floating-tag rejection on template register (we have; Daytona has)
-- auto-stop / auto-archive / auto-delete (we have; Daytona has the matching 3-tier model)
-- env vars on create (we have; both have)
-- per-sandbox language default for /run-code (we have; Daytona has via `language` field)
-- 50-concurrent boot perf better than Cube's published numbers
-- mini admin panel (we have a real one with create flows)
+- **`/fork` as one-shot snapshot+clone** (66 ms total) — Daytona ships this as experimental; E2B requires two API calls
+- archive / cold storage tier
+- pause/resume aliases (E2B SDK drop-in)
+- per-sandbox HMAC-signed port URLs **with explicit revoke endpoint** (wave 3)
+- per-sandbox nftables egress policy (E2B has stricter SNI-aware; we have port + CIDR)
+- content-hash template versioning
+- floating-tag rejection on template register **and** on `from-spec` base_image
+- auto-stop / auto-archive / auto-delete (matches Daytona's three-tier model)
+- env vars on create
+- per-sandbox language default for `/run-code`
+- 50-concurrent boot perf above Cube's published numbers
+- mini admin panel with real lifecycle controls
 
-## P0 — must build next (high value, low-medium effort)
+## P0 — shipped
 
-### 1. **Templates from Docker image at API level** (this commit)
-What Daytona's "Create New Snapshot" does:
-- form fields: name, image (`ubuntu:22.04`), region, cpu/ram/disk, entrypoint (default `sleep infinity`)
-- backend pulls the image and builds the rootfs
-- floating-tag rejection
-- template state: building → ready
+| # | Feature | Verifier | Status |
+|---|---|---|---|
+| 1 | Templates from Docker image at API level | `p0-features-e2e.sh` step 8 | ✓ |
+| 2 | Code interpreter contexts (stateful kernels) | — | **deferred** (needs persistent kernel inside guest, ~1 day's work) |
+| 3 | Process sessions (persistent shells with cwd) | `p0-features-e2e.sh` step 4 | ✓ |
+| 4 | Watch / inotify on filesystem | `p1-wave3-e2e.sh` step 2 | ✓ (polling-based SSE; real inotify would need invm-agent rebuild) |
+| 5 | Find / grep / replace across files | `p0-features-e2e.sh` step 5 | ✓ |
+| 6 | Git operations (clone, status, log) | `p0-features-e2e.sh` step 6 | ✓ (verifier skips when guest lacks `git`; endpoints exist) |
+| 7 | Preview URLs with signed + revocable tokens | `p1-wave3-e2e.sh` step 1 | ✓ |
 
-We have a `template-from-docker.sh` script but it's a shell command, not an API. Need:
-- `POST /v1/templates/from-image` — body `{name, image, entrypoint?, defaultCpu, defaultRamMb, defaultDiskGb}`
-- Async build: insert row state=building, queue `template.build_from_image` host command, host-agent runs the script, posts state=ready or failed
-- Templates table gains `image`, `entrypoint`, `buildLogs` columns
+## P1 — shipped
 
-### 2. **Code interpreter contexts** (stateful kernels)
-E2B's killer feature. Variables persist across `code_run` calls. Daytona has the same.
-- New table `interpreter_contexts` (id, sandboxId, language, cwd)
-- POST/GET/DELETE `/v1/sandboxes/:id/contexts`
-- `/run-code` accepts `context_id`; invm-agent spawns a long-lived `python -i` (or jupyter kernel) per context, pipes code in, captures output
+| # | Feature | Verifier | Status |
+|---|---|---|---|
+| 8 | Lifecycle webhooks (HMAC-signed) | `p0-features-e2e.sh` step 7 | ✓ |
+| 9 | Sandbox metrics endpoint (mem/cpu/disk) | `p0-features-e2e.sh` step 3 | ✓ |
+| 10 | Declarative Template builder SDK | `p1-wave2-e2e.sh` | ✓ |
+| 11 | Ready-cmd / start-cmd baked into template | `p1-wave2-e2e.sh` | ✓ |
+| 12 | MCP server (stdio JSON-RPC) | `p1-features-e2e.sh` step 3 | ✓ |
+| 13 | Auto-resume on inbound HTTP | `p1-features-e2e.sh` step 4 | ✓ |
+| 14 | Volume subpath + cross-sandbox sharing | — | **deferred** (multi-attach requires schema + host-agent + dnah-init changes) |
 
-### 3. **Process sessions** (persistent shells with stdin)
-Daytona has these as first-class. Useful for agents that want to run a build, tail logs, etc.
-- POST `/v1/sandboxes/:id/sessions` → creates a long-lived shell
-- POST `/v1/sandboxes/:id/sessions/:sid/exec` → fires a command in the session, returns commandId
-- GET `/v1/sandboxes/:id/sessions/:sid/commands/:cid` → output, exit code, status
-- POST `/v1/sandboxes/:id/sessions/:sid/commands/:cid/stdin`
-- WebSocket follow on session log
-- invm-agent owns the bash subprocess via a session map
+## P2 — shipped
 
-### 4. **Watch / inotify on filesystem**
-E2B has `watchDir(path, onEvent, { recursive })`. Daytona doesn't.
-- New invm-agent op: `watch_dir { path, recursive }` → opens inotify, streams events back over WS
-- Control plane proxies via WS `/v1/sandboxes/:id/files/watch?path=...`
+| # | Feature | Verifier | Status |
+|---|---|---|---|
+| 15 | `llms.txt` + `llms-full.txt` | `p1-features-e2e.sh` step 1 | ✓ |
+| 16 | Agent skill drop-in (`skills/dnah/SKILL.md`) | `p1-wave2-e2e.sh` | ✓ |
+| 17 | OpenAPI 3.1 spec at `/openapi.json` | `p1-features-e2e.sh` step 2 | ✓ (51 paths) |
+| 18 | Dashboard polish: fork tree, build-logs viewer | — | **partial** (admin panel has rows; tree view not yet) |
 
-### 5. **Find/replace + grep across files**
-Daytona has them in toolbox.
-- invm-agent ops: `find_in_files`, `replace_in_files`
-- HTTP: `GET /v1/sandboxes/:id/files/find?path=&pattern=`, `POST .../files/replace`
+## What's left
 
-### 6. **Git operations** (clone, commit, push, pull, branch)
-Daytona has them. Easy: shell out to git via the existing exec primitive.
-- invm-agent op `git_clone`, `git_status`, etc. OR control plane translates to `exec git ...`
-- Keep auth secure (use credential helper, never log the password)
+Three real items remain:
+1. **Code interpreter contexts** — long-lived Python/Node kernels in the
+   guest so `/run-code` calls share variable state. Highest user value of
+   anything left. Roughly: invm-agent gains a `kernel.spawn` op that
+   forks `python -u` with stdin/stdout pipes; control plane keeps a
+   contextId → kernel-pid map; `/run-code` accepts `context_id` and
+   shoves source into the kernel's stdin.
+2. **Volume subpath + multi-attach** — split `volumes.attached_to` into
+   a `volume_attachments` table (volumeId, sandboxId, mountPath,
+   subPath, readOnly). Host-agent's volume_N= cmdline arg learns about
+   subPath. dnah-init in the guest bind-mounts the subpath. New
+   endpoints `/v1/sandboxes/:id/volumes` for attach/detach.
+3. **Dashboard fork-tree view** — render `forked_from_id` ancestry in
+   the admin panel. UI-only, no backend change required.
 
-### 7. **Preview URLs with signed/revocable tokens**
-We have HMAC tokens. Need: explicit "signed-preview-url with expiry" + revoke endpoint.
-- POST `/v1/sandboxes/:id/expose?signed=true&expires=...` → URL with embedded token
-- DELETE `/v1/expose/tokens/:token` → expire
+## P3 — deliberately deferred
 
-## P1 — meaningful adds (medium effort)
+- LSP attach (TypeScript / Python language servers in toolbox)
+- Computer Use / VNC / screen recording
+- Domain-aware egress firewall (SNI inspection)
+- Multi-region scheduling
+- BYOC (deploy our control plane into a customer VPC)
+- Per-org OTEL endpoint
+- Cloud-storage FUSE mounts at template build time (gcsfuse / s3fs / r2)
 
-### 8. **Lifecycle webhooks (HMAC-signed)**
-- New `webhooks` table (org-scoped: url, secret, events[])
-- POST `/v1/webhooks` to register
-- Fire on every state transition (sandbox.created/state.updated/snapshot.created/...)
-- HMAC-SHA256 signature header
+## One-up bullets — what we have that Daytona/E2B don't
 
-### 9. **Sandbox metrics endpoint**
-- E2B: `Sandbox.getMetrics()` — CPU%, mem, disk, sampled every 5s
-- We have /metrics for the whole cluster; need per-sandbox
-- Reconciler-style: host-agent polls `/proc/<ch-pid>/stat` + smaps_rollup every 5s, posts to control plane
-
-### 10. **Code-defined template builder SDK**
-- TS/Python: `Template().fromImage('python:3.13').pipInstall(['pandas']).runCommand('apt install jq').build()`
-- Wraps our existing `POST /v1/templates/from-image` with sequential layers
-- Could also generate a Dockerfile and POST it
-
-### 11. **Start-command baked into snapshot** (zero-wait warm boot)
-- E2B's killer: template defines `setStartCmd('uvicorn app:app', readyCmd='curl localhost:8000/health')`
-- When sandbox boots from this snapshot, the start command is already running
-- We have invm-agent + `/sbin/dnah-app` from --entrypoint flag; need to extend the snapshot template metadata to include ready probe
-
-### 12. **MCP server**
-- Daytona has `daytona mcp init`; E2B has `getMcpToken`
-- A small Go binary that speaks MCP over stdio and forwards tool calls to our /v1 API
-- Lets Claude Desktop / Cursor / Windsurf manage sandboxes natively
-
-### 13. **Auto-resume on inbound HTTP** (E2B's unique)
-- Today: sandbox stopped → /expose returns nothing
-- Want: stopped sandbox with exposed port → inbound HTTP wakes it
-- edge-proxy hold-reads on stopped sandboxes, triggers /start, waits for state=running, replays the request
-
-### 14. **Volumes with subpath + cross-sandbox sharing**
-- We have volumes. Add `subPath` field and allow same volume mounted to multiple sandboxes (already?)
-- Daytona's `subPath` lets a single volume host multi-tenant data
-
-## P2 — DX / marketing (low effort, high signaling value)
-
-### 15. **`llms.txt` + `llms-full.txt` for our docs**
-- One file that lists every endpoint with example
-- Lets Claude/agents discover us natively
-
-### 16. **Agent skill / MCP install command**
-- `npx skills add github.com/<your>/dnah-skills --skill dnah`
-- Shipping a skills/ folder in the repo is essentially free
-
-### 17. **OpenAPI / Swagger spec** at `/openapi.json`
-- We can autogenerate from Hono + Zod
-- Both Daytona and E2B publish theirs
-
-### 18. **Better dashboard polish**
-- Fork tree view (we have `forked_from_id`, render the tree)
-- VNC viewer per sandbox (Daytona has this — requires a Computer Use template, deferable)
-- Sandbox detail page with logs, metrics, traces, file browser
-
-## P3 — engineering-heavy, defer
-
-- **LSP attach** (TypeScript/Python language servers in toolbox)
-- **Computer Use / VNC / screen recording**
-- **Domain-aware egress firewall** (SNI inspection for `*.example.com`)
-- **Multi-region** (we're single-region; need a region column + scheduler that picks)
-- **BYOC** (deploy our control plane into customer VPC)
-- **Per-org OTEL endpoint**
-- **Signed preview URLs that survive pause/resume** with rotating secrets
-- **Cloud-storage FUSE mounts** at template build time (gcsfuse / s3fs / r2)
-
-## What WE have that they don't (one-up bullets)
-1. **`/fork` as a single API call** (snap+clone in 66 ms) — Daytona has it experimental; E2B requires `createSnapshot()` then `Sandbox.create(snapshotId)`.
-2. **Per-process orphan-CH sweep + watchCHExit reactive reaper** — our reconciler catches a kill -9 in <5 s; both rivals rely on slower periodic checks.
-3. **Stock-distro kernel + tiny install footprint** (~10 MB of binaries on Ubuntu LTS) vs Cube's 427 MB + custom kernel; vs Daytona/E2B which are SaaS-only outside enterprise BYOC.
-4. **Per-command timeout** as a body param (E2B has it; Daytona doesn't).
-5. **Real-time `/exec` direct TCP path** (~8 ms p50) — bypasses the command queue.
-
-## What I'm building this session
-1. `POST /v1/templates/from-image` + async build pipeline + panel modal (matches Daytona's "Create New Snapshot" screen). **P0 #1.**
-2. Save this gap analysis + research notes.
-3. Update the panel to use the image flow.
+1. **`/fork` as a single API call** — Daytona experimental; E2B is two-step.
+2. **Heartbeat-driven orphan-CH reconciler** — host-agent reports `ownedSandboxes`; control plane returns stale ones to reap. Closes the OOM cycle from deletes that race host-agent restarts.
+3. **Stock-distro kernel + tiny install footprint** (~10 MB of binaries on Ubuntu LTS) vs Cube's 427 MB custom kernel.
+4. **Per-command timeout** as a request body param (E2B has it; Daytona doesn't).
+5. **Direct TCP `/exec` path** at ~8 ms p50 — bypasses the command queue.
+6. **`POST /v1/templates/from-spec`** with floating-tag rejection on both image tag and version — a more guarded version of E2B's `Template().build()`.
