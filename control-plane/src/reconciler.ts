@@ -21,6 +21,7 @@ import { sandboxes, hostCommands } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { pingInvm } from './invmAgent';
 import { releaseCapacity } from './scheduler';
+import { ulid } from 'ulid';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -135,6 +136,58 @@ async function cycle(): Promise<void> {
   `);
   for (const row of (orphans as any[])) {
     console.log(`[reconciler] orphan cmd → failed: ${row.id}`);
+  }
+
+  // 3.5) Auto-lifecycle enforcement (Daytona parity).
+  //   auto_stop_minutes:   running, no activity for N min  →  queue sandbox.stop
+  //   auto_archive_days:   stopped for N days              →  queue sandbox.archive
+  //   auto_delete_days:    archived for N days             →  set deleted_at
+  // 0 disables a given step.
+  const stopRows = await db.execute(sql`
+    UPDATE ${sandboxes}
+       SET state = 'stopping'
+     WHERE state = 'running'
+       AND auto_stop_minutes > 0
+       AND COALESCE(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+     RETURNING id, host_id
+  `);
+  for (const row of (stopRows as any[])) {
+    if (!row.host_id) continue;
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`, hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
+      payload: { sandboxId: row.id }, status: 'pending',
+    });
+    console.log(`[reconciler] auto-stop: ${row.id}`);
+  }
+
+  const archRows = await db.execute(sql`
+    UPDATE ${sandboxes}
+       SET state = 'archiving'
+     WHERE state = 'stopped'
+       AND auto_archive_days > 0
+       AND COALESCE(stopped_at, created_at) < NOW() - (auto_archive_days || ' days')::INTERVAL
+     RETURNING id, host_id
+  `);
+  for (const row of (archRows as any[])) {
+    if (!row.host_id) continue;
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`, hostId: row.host_id, sandboxId: row.id, op: 'sandbox.archive',
+      payload: { sandboxId: row.id }, status: 'pending',
+    });
+    console.log(`[reconciler] auto-archive: ${row.id}`);
+  }
+
+  const delRows = await db.execute(sql`
+    UPDATE ${sandboxes}
+       SET deleted_at = NOW(), state = 'deleted'
+     WHERE state = 'archived'
+       AND auto_delete_days > 0
+       AND COALESCE(stopped_at, created_at) < NOW() - (auto_delete_days || ' days')::INTERVAL
+     RETURNING id
+  `);
+  for (const row of (delRows as any[])) {
+    console.log(`[reconciler] auto-delete: ${row.id}`);
   }
 
   // 4) Capacity reconciliation — recompute hosts.cpu_allocated/ram_allocated/disk_allocated

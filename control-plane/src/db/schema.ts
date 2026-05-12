@@ -77,13 +77,26 @@ export const sandboxes = pgTable('sandboxes', {
   exposedPorts: jsonb('exposed_ports').$type<number[]>().default([]),
   metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}),
   errorMessage: text('error_message'),
+  // Auto-lifecycle (Daytona-style cost model). 0 = disabled, -1 = "never".
+  autoStopMinutes:   integer('auto_stop_minutes').default(0),   // idle → stopped
+  autoArchiveDays:   integer('auto_archive_days').default(0),   // stopped → archived
+  autoDeleteDays:    integer('auto_delete_days').default(0),    // archived → deleted
+  lastActivityAt:    timestamp('last_activity_at', { withTimezone: true }),
+  // Default language for /run-code (python | bash | node). Falls back to "python".
+  language:          text('language'),
+  // Per-sandbox env vars exported to /etc/environment in the guest at boot.
+  envVars:           jsonb('env_vars').$type<Record<string, string>>().default({}),
+  // Lineage. Set at fork/clone time so the panel can render a tree and we can
+  // refuse to delete a parent while live forks reference it.
+  forkedFromId:      text('forked_from_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }),
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),
 }, (t) => ({
-  orgStateIdx: index('sbx_org_state_idx').on(t.orgId, t.state),
-  hostStateIdx: index('sbx_host_state_idx').on(t.hostId, t.state),
+  orgStateIdx:    index('sbx_org_state_idx').on(t.orgId, t.state),
+  hostStateIdx:   index('sbx_host_state_idx').on(t.hostId, t.state),
+  forkedFromIdx:  index('sbx_forked_from_idx').on(t.forkedFromId),
 }));
 
 // Pending commands the host agent should execute. Host agent polls for new rows.

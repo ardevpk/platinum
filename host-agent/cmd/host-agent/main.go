@@ -12,6 +12,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -132,6 +133,29 @@ func allocIP() (int, string, string, error) {
 
 func releaseIP(o int) {
 	ipMu.Lock(); delete(usedIPs, o); ipMu.Unlock()
+}
+
+// Env vars stashed per-sandbox between the sandbox.create command arriving and
+// startVM running. Drained on use. dnah-init in the guest decodes them and
+// writes to /etc/environment.
+var (
+	envVarsMu       sync.Mutex
+	pendingEnvVars  = map[string]map[string]string{}
+)
+
+func consumePendingEnv(sandboxID string) string {
+	envVarsMu.Lock(); defer envVarsMu.Unlock()
+	m, ok := pendingEnvVars[sandboxID]
+	if !ok || len(m) == 0 { return "" }
+	delete(pendingEnvVars, sandboxID)
+	pairs := make([]string, 0, len(m))
+	for k, v := range m {
+		// Skip anything with '&' or NUL that would corrupt the encoding.
+		if strings.ContainsAny(k+v, "&\x00") { continue }
+		pairs = append(pairs, k+"="+v)
+	}
+	if len(pairs) == 0 { return "" }
+	return base64.StdEncoding.EncodeToString([]byte(strings.Join(pairs, "&")))
 }
 
 func setupTAP(tapName, mac string) error {
@@ -376,6 +400,7 @@ func handle(ctx context.Context, c hostCommand) {
 			VsockCid   uint32 `json:"vsockCid"`
 			KernelPath string `json:"kernelPath"`
 			RootfsPath string `json:"rootfsPath"`
+			EnvVars    map[string]string `json:"envVars"`
 			Volumes    []struct {
 				ID          string `json:"id"`
 				BackingPath string `json:"backingPath"`
@@ -386,6 +411,10 @@ func handle(ctx context.Context, c hostCommand) {
 		vols := make([]volumeAttach, 0, len(p.Volumes))
 		for _, v := range p.Volumes {
 			vols = append(vols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
+		}
+		// Stash envVars for startVM to fold into the kernel cmdline.
+		if p.EnvVars != nil {
+			envVarsMu.Lock(); pendingEnvVars[p.SandboxID] = p.EnvVars; envVarsMu.Unlock()
 		}
 		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
 		log.Printf("[perf] %s startVM=%dms", p.SandboxID, time.Since(t0).Milliseconds())
@@ -703,6 +732,14 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 		volCmdline += fmt.Sprintf(" dnah_vol%d=/dev/vd%s:%s", i, devLetter, v.MountPath)
 	}
 
+	// User-supplied env vars from the create body — base64-encoded so we don't
+	// have to escape & or spaces on the cmdline. dnah-init decodes them into
+	// /etc/environment before launching the image's app.
+	envCmdline := ""
+	if enc := consumePendingEnv(sandboxID); enc != "" {
+		envCmdline = " dnah_env=" + enc
+	}
+
 	args := []string{
 		"--api-socket", apiSock,
 		"--kernel", kernelPath,
@@ -716,7 +753,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)
 	args = append(args,
-		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init quiet "+netCmdline+volCmdline,
+		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init quiet "+netCmdline+volCmdline+envCmdline,
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
 		"--memory", fmt.Sprintf("size=%dM,thp=on,mergeable=on", ramMb),
 		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),

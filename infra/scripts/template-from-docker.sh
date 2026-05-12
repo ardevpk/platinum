@@ -3,18 +3,40 @@
 # Pulls the image with podman, extracts the rootfs, injects our in-VM agent +
 # dnah-init + kernel modules, mkfs.ext4, returns path that can be registered as a template.
 #
-# Usage: sudo template-from-docker.sh <image:tag> <template_name> [--size-mb 1024]
-#  e.g.: sudo template-from-docker.sh python:3.13-slim dnah-python --size-mb 768
+# Usage:
+#   sudo template-from-docker.sh <image:tag> <template_name> \
+#         [--size-mb 1024] [--entrypoint auto|none|"cmd args..."]
+#
+#   --entrypoint auto       (default) inspect the image's CMD/ENTRYPOINT and
+#                           launch it as a child of invm-agent. Daemonised
+#                           images (postgres, redis, mysql, ...) keep working.
+#   --entrypoint none       don't run the image's CMD. Pure code-runner mode
+#                           (current behaviour pre-this-flag).
+#   --entrypoint "<cmd>"    explicit override. The string is wrapped in
+#                           `sh -c '<cmd>'` and runs as PID-2.
+#
+# Examples:
+#   sudo template-from-docker.sh python:3.13-slim    dnah-python --size-mb 768
+#   sudo template-from-docker.sh postgres:16-alpine  dnah-pg     --size-mb 1024
+#   sudo template-from-docker.sh redis:7-alpine      dnah-redis  --size-mb 384 --entrypoint auto
 #
 # Reference: BUILD.md §8.1, research/09 §15.3 (Buildkit pattern).
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
-IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N]}"
-NAME="${2:?usage: $0 <image:tag> <template_name> [--size-mb N]}"
+IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
+NAME="${2:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
+shift 2
 SIZE_MB=1024
-[ "${3:-}" = "--size-mb" ] && SIZE_MB="${4:-1024}"
+ENTRYPOINT_MODE="auto"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --size-mb)     SIZE_MB="$2"; shift 2;;
+    --entrypoint)  ENTRYPOINT_MODE="$2"; shift 2;;
+    *)             echo "unknown flag: $1"; exit 1;;
+  esac
+done
 
 INVM_AGENT="${INVM_AGENT:-/var/dnah/data/builds/invm-agent}"
 TEMPLATE_DIR="/var/dnah/data/templates/${NAME}"
@@ -152,6 +174,31 @@ mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
 ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 
+# Sandbox env vars passed via dnah_env=<base64-of-K=V&K2=V2> in cmdline.
+# Decode into /etc/environment so child processes (and /bin/sh -l) see them.
+for tok in $CMDLINE; do
+  case "$tok" in
+    dnah_env=*)
+      enc="${tok#dnah_env=}"
+      # base64 -d on busybox accepts -d; coreutils uses --decode. Try both.
+      decoded=$(echo "$enc" | base64 -d 2>/dev/null || echo "$enc" | base64 --decode 2>/dev/null)
+      if [ -n "$decoded" ]; then
+        : > /etc/environment
+        IFS='&'
+        for pair in $decoded; do echo "$pair" >> /etc/environment; done
+        unset IFS
+      fi
+      ;;
+  esac
+done
+
+# Image's intended CMD/ENTRYPOINT, if the template builder baked it.
+# Runs in the background as a child of invm-agent. dnah-init stays PID 1
+# (so vm reapt the zombies); invm-agent takes over after this fires.
+if [ -x /sbin/dnah-app ]; then
+  (/sbin/dnah-app >/var/log/dnah-app.log 2>&1 &)
+fi
+
 exec /usr/local/bin/invm-agent
 EOF
 chmod +x "$WORK/rfs/sbin/dnah-init"
@@ -159,6 +206,42 @@ chmod +x "$WORK/rfs/sbin/dnah-init"
 # in-VM agent (musl-static Go binary — works on any libc)
 [ -f "$INVM_AGENT" ] || { echo "missing $INVM_AGENT — build invm-agent first"; exit 2; }
 install -D -m 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
+
+# Resolve the image's intended ENTRYPOINT + CMD (Docker-style), then bake a
+# /sbin/dnah-app script that re-runs it. invm-agent starts this in the background
+# at boot so the image's daemon (postgres, redis, python app, ...) is up by the
+# time a user opens a shell. Set DNAH_APP_CMD env in the guest to override.
+case "$ENTRYPOINT_MODE" in
+  none)
+    log "Entrypoint: NONE (pure code-runner mode)"
+    ;;
+  auto)
+    log "Inspecting image ENTRYPOINT + CMD"
+    INSPECT_JSON=$(podman image inspect "$IMAGE")
+    EP=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; c=d.get("Config",{}); ep=c.get("Entrypoint") or []; cmd=c.get("Cmd") or []; print(" ".join(ep+cmd) if (ep+cmd) else "")')
+    WORKDIR=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print((d.get("Config",{}) or {}).get("WorkingDir","") or "/")')
+    if [ -n "$EP" ]; then
+      log "Entrypoint: $EP   (workdir: $WORKDIR)"
+      cat > "$WORK/rfs/sbin/dnah-app" << EOF
+#!/bin/sh
+# Auto-generated from the OCI image's ENTRYPOINT + CMD.
+cd "$WORKDIR" 2>/dev/null || true
+exec \${DNAH_APP_CMD:-$EP}
+EOF
+      chmod +x "$WORK/rfs/sbin/dnah-app"
+    else
+      log "Entrypoint: image has no CMD/ENTRYPOINT — skipping"
+    fi
+    ;;
+  *)
+    log "Entrypoint: explicit — '$ENTRYPOINT_MODE'"
+    cat > "$WORK/rfs/sbin/dnah-app" << EOF
+#!/bin/sh
+exec sh -c "$ENTRYPOINT_MODE"
+EOF
+    chmod +x "$WORK/rfs/sbin/dnah-app"
+    ;;
+esac
 
 # Build ext4
 log "Building ${SIZE_MB} MB ext4 image"

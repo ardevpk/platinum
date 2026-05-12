@@ -29,9 +29,20 @@ const CreateBody = z.object({
   gpus: z.number().int().min(0).max(8).default(0),
   metadata: z.record(z.unknown()).default({}),
   envVars: z.record(z.string()).default({}),
+  env: z.record(z.string()).optional(),   // E2B-style key
   volume_ids: z.array(z.string()).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
-}).transform((b) => ({ ...b, template: b.template ?? b.templateID ?? 'dnah-base' }));
+  // Daytona-parity cost-model knobs. 0 = disabled.
+  auto_stop_minutes:  z.number().int().min(0).max(43200).default(0),
+  auto_archive_days:  z.number().int().min(0).max(365).default(0),
+  auto_delete_days:   z.number().int().min(0).max(365).default(0),
+  // Default language for /run-code. Falls back to 'python' if unset.
+  language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
+}).transform((b) => ({
+  ...b,
+  template: b.template ?? b.templateID ?? 'dnah-base',
+  envVars: { ...(b.env || {}), ...b.envVars },   // E2B-style env merged with native envVars
+}));
 
 const ExecBody = z.object({
   cmd: z.array(z.string()).min(1),
@@ -113,13 +124,35 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.volume_ids.length === 0 && body.gpus === 0) {
       const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb);
       if (claimed) {
+        // Propagate user-supplied lifecycle / language / env to the warm-claimed row.
+        // tryWarmClaim doesn't know about these — the pool VM doesn't have them
+        // until we set them here. Raw SQL because drizzle was producing an empty
+        // SET clause for these defaulted fields.
+        await db.execute(sqlExpr`
+          UPDATE ${sandboxes}
+             SET auto_stop_minutes  = ${body.auto_stop_minutes},
+                 auto_archive_days  = ${body.auto_archive_days},
+                 auto_delete_days   = ${body.auto_delete_days},
+                 last_activity_at   = NOW(),
+                 language           = ${body.language ?? null},
+                 env_vars           = ${JSON.stringify(body.envVars)}::jsonb
+           WHERE id = ${claimed.id}
+        `);
+
+        // Push env vars into the running guest so child processes see them now.
+        // Best-effort — these are also set on /etc/environment at boot for fresh boots.
+        if (Object.keys(body.envVars).length && claimed.internalIp) {
+          const lines = Object.entries(body.envVars)
+            .filter(([k, v]) => !/[&\x00]/.test(k + v))
+            .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+          await writeFile(claimed.internalIp, '/etc/environment', new TextEncoder().encode(lines), 0o644).catch(() => {});
+        }
+
         // Inject SSH keys synchronously (small payload, ~5 ms over the local network).
         if (body.ssh_keys.length && claimed.internalIp) {
           const keys = body.ssh_keys.join('\n') + '\n';
           await writeFile(claimed.internalIp, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch(() => {});
         }
-        // Fire-and-forget audit + billing — neither blocks the response. Cuts ~3-8ms off
-        // the warm-path P95 under 50-concurrent load.
         audit(auth, 'sandbox.create.warm', claimed.id, c).catch(() => {});
         emitCreate(auth.orgId, claimed.id, body.cpu, body.ram_mb, body.disk_gb).catch(() => {});
         return c.json({ id: claimed.id, state: claimed.state, host_id: claimed.hostId, warm: true }, 201);
@@ -159,6 +192,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       diskGb: body.disk_gb,
       gpus: body.gpus,
       vsockCid: placement.vsockCid,
+      autoStopMinutes:  body.auto_stop_minutes,
+      autoArchiveDays:  body.auto_archive_days,
+      autoDeleteDays:   body.auto_delete_days,
+      lastActivityAt:   new Date(),
+      language:         body.language ?? null,
+      envVars:          body.envVars,
       // Stash ssh_keys in metadata so the host-agent (or our post-running poller below)
       // can inject them once the VM reaches running.
       metadata: body.ssh_keys.length ? { ...body.metadata, ssh_keys: body.ssh_keys } : body.metadata,
@@ -224,6 +263,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           vsockCid: placement.vsockCid,
           kernelPath: tpl.kernelPath,
           rootfsPath: tpl.rootfsPath,
+          envVars: body.envVars,
           volumes: vols,
         },
         status: 'pending',
@@ -296,9 +336,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.internalIp) {
       try {
         const result = await execInvm(sbx.internalIp, body.cmd, body.timeout_ms);
-        // Fire-and-forget audit — not on the response hot path. /exec at 681 sbx/s under
-        // burst was the main consumer of DB write capacity; this drops ~4 ms off P95.
+        // Fire-and-forget audit + activity touch — neither blocks the response.
         audit(auth, 'sandbox.exec', id, c).catch(() => {});
+        db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
         return c.json({ result, error: result.ok ? undefined : result.error });
       } catch (e: any) {
         // Fall through to queued path on TCP failure (network blip, agent restart).
@@ -708,6 +748,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.insert(sandboxes).values({
       id: newId, orgId: auth.orgId, templateId: sbx.templateId, hostId: sbx.hostId,
       state: 'resuming', cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: newCid,
+      // Lineage as a first-class column so the panel can render the tree
+      // without having to grep through metadata blobs.
+      forkedFromId: id,
+      language: sbx.language ?? null,
+      envVars: (sbx as any).envVars ?? {},
+      lastActivityAt: new Date(),
       metadata: { forkedFrom: id, snapshotId: snapId },
     });
     await db.execute(sqlExpr`UPDATE ${hosts} SET cpu_allocated = cpu_allocated + ${sbx.cpu}, ram_allocated_mb = ram_allocated_mb + ${sbx.ramMb}, disk_allocated_gb = disk_allocated_gb + ${sbx.diskGb} WHERE id = ${sbx.hostId!}`);
@@ -732,7 +778,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const body = z.object({
       code: z.string().min(1).max(1024 * 1024), // up to 1 MiB inline
-      lang: z.enum(['python', 'bash', 'node', 'sh']).default('python'),
+      // `lang` is optional — if omitted, we use whatever the sandbox was
+      // created with (Daytona parity). Default fallback is python.
+      lang: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       timeout_ms: z.number().int().min(100).max(300000).default(30000),
     }).parse(await c.req.json());
     const [sbx] = await db.select().from(sandboxes).where(and(
@@ -743,19 +791,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
 
-    const cmd = body.lang === 'python' ? ['python3', '-c', body.code]
-              : body.lang === 'node'   ? ['node', '-e', body.code]
-              :                          ['bash', '-c', body.code];
+    const lang = body.lang ?? (sbx as any).language ?? 'python';
+    const cmd = lang === 'python' ? ['python3', '-c', body.code]
+              : lang === 'node'   ? ['node', '-e', body.code]
+              :                     ['bash', '-c', body.code];
     const t0 = Date.now();
     const result = await execInvm(sbx.internalIp, cmd, body.timeout_ms);
     const duration_ms = Date.now() - t0;
-    await audit(auth, 'sandbox.run_code', id, c);
+    // Bump last_activity_at — feeds the autostop reaper. Daytona's autostop
+    // ignores background traffic; we count any user-driven exec / run-code.
+    db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
+    audit(auth, 'sandbox.run_code', id, c).catch(() => {});
     return c.json({
       stdout: result.stdout ?? '',
       stderr: result.stderr ?? '',
       exit_code: result.exit_code ?? (result.ok ? 0 : 1),
       duration_ms,
-      lang: body.lang,
+      lang,
     });
   })
 
