@@ -20,7 +20,20 @@ Measured today against the deployed instance. Hardware: Scaleway PAR2 EM-B130E �
 | Fork (snapshot + clone in one call) | **66 ms** | "coming soon" | shipped |
 | Process overhead per sandbox | **2.8 MB** in guest, ~4 MB on host | <5 MB | parity |
 
-**About the Cube numbers.** Cube publishes their bench results; we couldn't install Cube on the same host for a true apples-to-apples test because their one-click installer is 427 MB and ships **a custom kernel** (`kernel-6.6.69_cube.pvm.host`) that replaces the host kernel — we'd have to kernel-swap and reboot our live deployment. Their numbers come from their own bare-metal hardware (model undisclosed); our box is the Scaleway PAR2 EM-B130E spec above. The 5–8× delta is large enough to make the relative ordering clear even allowing for hardware differences.
+**About the Cube numbers.** Cube publishes their bench results; we couldn't install Cube on the same host for a true apples-to-apples test because their one-click installer is **427 MB and ships a custom kernel** (`kernel-6.6.69_cube.pvm.host`) that replaces the host kernel — we'd have to kernel-swap and reboot our live deployment. Their numbers come from their own bare-metal hardware (model undisclosed); our box is the Scaleway PAR2 EM-B130E spec above. The 5–8× delta is large enough to make the relative ordering clear even allowing for hardware differences.
+
+### Install footprint vs Cube
+
+|  | Cube | DaytoNah |
+|---|---|---|
+| Host kernel | Custom `kernel-6.6.69_cube.pvm.host` (out-of-tree PVM patches) | Stock Ubuntu `linux-image-generic` — verified: `uname -r` → `6.8.0-88-generic` |
+| Install action | Kernel-swap + reboot + .rpm/.deb packages | Drop 3 binaries + 3 systemd units + 1 nftables config |
+| Bundle size | 427 MB | ~10 MB of binaries + Cloud Hypervisor (~5 MB) |
+| Why custom kernel | PVM lets them run KVM inside a regular cloud VM | We assume bare metal — same as anyone doing this seriously |
+| Security updates | Wait for Cube to rebase | `unattended-upgrades`; kernel CVEs land via the normal Ubuntu channel |
+| Audit / signing | Their kernel RPM is unsigned vendor-built | Distro-signed kernel, full provenance |
+
+The trade-off: Cube can run on a non-bare-metal cloud VM via PVM; we can't (no nested KVM). For real workloads on real hardware — which is what serious sandbox infra runs on — the simpler install wins.
 
 Reproduce on your laptop, against the live host:
 
