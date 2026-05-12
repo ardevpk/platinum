@@ -18,12 +18,39 @@
 </style>
 </head>
 <body class="bg-zinc-950 text-zinc-100 min-h-screen">
+
+<!-- Login screen — shown until the token is validated against the API. -->
+<div id="login" class="min-h-screen flex items-center justify-center">
+  <div class="w-full max-w-sm bg-zinc-900 border border-zinc-800 rounded-lg p-6 shadow-2xl">
+    <div class="flex items-center gap-2 mb-1">
+      <span class="text-purple-400 font-bold text-lg">⬢ DaytoNah</span>
+      <span class="text-xs text-zinc-500 mt-1">Admin</span>
+    </div>
+    <p class="text-xs text-zinc-500 mb-6">Sign in to manage hosts, sandboxes and templates.</p>
+    <form id="login-form" onsubmit="event.preventDefault(); doLogin();">
+      <label class="block text-xs text-zinc-400 mb-1">API token</label>
+      <input id="login-token" type="password" autocomplete="off" autofocus
+        class="w-full bg-zinc-950 border border-zinc-700 rounded px-3 py-2 mb-3 text-sm focus:outline-none focus:ring-2 focus:ring-purple-600"
+        placeholder="dnah_…">
+      <label class="flex items-center gap-2 mb-4 text-xs text-zinc-400">
+        <input id="login-remember" type="checkbox" checked class="rounded border-zinc-700 bg-zinc-950">
+        Remember on this device
+      </label>
+      <button class="w-full bg-purple-700 hover:bg-purple-600 rounded py-2 text-sm font-semibold transition">Sign in</button>
+      <p id="login-error" class="hidden text-red-400 text-xs mt-3 text-center"></p>
+    </form>
+    <p class="text-[10px] text-zinc-600 mt-6 text-center">DaytoNah · PAR2 · dev</p>
+  </div>
+</div>
+
+<!-- App shell — hidden until login succeeds. -->
+<div id="app" class="hidden">
 <header class="border-b border-zinc-800 px-4 py-2 flex justify-between items-center">
   <div class="flex items-center gap-3">
     <span class="text-purple-400 font-bold">⬢ DaytoNah</span>
     <span class="text-xs text-zinc-500">PAR2 · dev</span>
   </div>
-  <nav class="flex gap-1 text-sm">
+  <nav class="flex gap-1 text-sm items-center">
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="hosts">Hosts</button>
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="sandboxes">Sandboxes</button>
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="templates">Templates</button>
@@ -31,6 +58,8 @@
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="audit">Audit</button>
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="billing">Billing</button>
     <button class="tab px-3 py-1 rounded hover:bg-zinc-800" data-pane="terminal">Terminal</button>
+    <span class="mx-2 text-zinc-700">|</span>
+    <button onclick="doLogout()" class="px-3 py-1 rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200" title="Sign out">Sign out</button>
   </nav>
 </header>
 <main class="p-4">
@@ -65,22 +94,82 @@
     <div id="term-container"></div>
   </section>
 </main>
+</div><!-- /#app -->
+
 <script>
-let token = localStorage.getItem('dnah_admin_token');
-if (!token) {
-  token = prompt('Admin token (default: dev_admin_token_change_me):') || 'dev_admin_token_change_me';
-  localStorage.setItem('dnah_admin_token', token);
-}
+// ── Auth ───────────────────────────────────────────────────────────────────
+let token = null;
 window.authHeaders = () => ({ 'Authorization': 'Bearer ' + token });
 
+// Validate a token by hitting an authed endpoint. Returns true iff the API accepts it.
+async function validateToken(t) {
+  try {
+    const r = await fetch('/internal/admin/hosts', { headers: { 'Authorization': 'Bearer ' + t } });
+    return r.ok;
+  } catch { return false; }
+}
+
+async function tryAutoLogin() {
+  const saved = localStorage.getItem('dnah_admin_token') || sessionStorage.getItem('dnah_admin_token');
+  if (!saved) return false;
+  if (!(await validateToken(saved))) return false;
+  token = saved;
+  return true;
+}
+
+async function doLogin() {
+  const input = document.getElementById('login-token');
+  const remember = document.getElementById('login-remember').checked;
+  const err = document.getElementById('login-error');
+  const candidate = input.value.trim();
+  if (!candidate) { err.textContent = 'Token required.'; err.classList.remove('hidden'); return; }
+  err.classList.add('hidden');
+  // Lock the button while we check.
+  const btn = document.querySelector('#login-form button');
+  btn.disabled = true; btn.textContent = 'Verifying…';
+  if (!(await validateToken(candidate))) {
+    err.textContent = 'Invalid token. Try again.'; err.classList.remove('hidden');
+    btn.disabled = false; btn.textContent = 'Sign in';
+    input.select();
+    return;
+  }
+  token = candidate;
+  (remember ? localStorage : sessionStorage).setItem('dnah_admin_token', candidate);
+  showApp();
+}
+
+function doLogout() {
+  localStorage.removeItem('dnah_admin_token');
+  sessionStorage.removeItem('dnah_admin_token');
+  token = null;
+  document.getElementById('app').classList.add('hidden');
+  document.getElementById('login').classList.remove('hidden');
+  document.getElementById('login-token').value = '';
+  document.getElementById('login-token').focus();
+}
+
+function showApp() {
+  document.getElementById('login').classList.add('hidden');
+  document.getElementById('app').classList.remove('hidden');
+  // Click the first tab so htmx fires its hx-trigger="load" against an authed page.
+  document.querySelector('.tab').click();
+}
+
+// Boot: silently try the saved token; otherwise show the login screen.
+(async () => {
+  if (await tryAutoLogin()) showApp();
+  // else: login form is already visible (default state).
+})();
+
+// ── Tabs ───────────────────────────────────────────────────────────────────
 document.querySelectorAll('.tab').forEach(b => b.addEventListener('click', () => {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.add('hidden'));
   b.classList.add('active');
   document.getElementById(b.dataset.pane).classList.remove('hidden');
 }));
-document.querySelector('.tab').click();
 
+// ── Sandbox actions ─────────────────────────────────────────────────────────
 window.dnahAction = async (op, id) => {
   if (!confirm(`${op} on ${id}?`)) return;
   let path, body, method = 'POST';
@@ -101,14 +190,12 @@ window.dnahAction = async (op, id) => {
 };
 
 window.dnahMigrate = async (id, currentHostId) => {
-  // Fetch healthy hosts; let user pick one different from current.
   const r = await fetch('/internal/admin/hosts', { headers: { 'Authorization': 'Bearer ' + token } });
   const html = await r.text();
   const ids = Array.from(html.matchAll(/font-mono text-xs">([a-z_0-9]{8,})/g)).map(m => m[1]).filter(h => !currentHostId.startsWith(h));
   if (!ids.length) { alert('no other healthy host'); return; }
   const target = prompt(`Migrate ${id} to which host?\n\n${ids.join('\n')}`, ids[0]);
   if (!target) return;
-  // Need full host id, not the truncated form — match against admin /hosts
   const fullR = await fetch('/internal/admin/hosts', { headers: { 'Authorization': 'Bearer ' + token } });
   const fullHtml = await fullR.text();
   const full = Array.from(fullHtml.matchAll(/(host_[A-Z0-9]+)/g)).map(m => m[1]).find(h => h.startsWith(target)) || target;
@@ -122,12 +209,16 @@ window.dnahMigrate = async (id, currentHostId) => {
   document.querySelectorAll('.tab-pane:not(.hidden)').forEach(p => htmx.trigger(p, 'refresh'));
 };
 
-// ─── Terminal (xterm.js + WS) ────────────────────────────────────────────
+// ── Auto-logout on 401 — if the token gets revoked while a tab is open. ──
+document.body.addEventListener('htmx:responseError', (e) => {
+  if (e.detail.xhr.status === 401) doLogout();
+});
+
+// ── Terminal (xterm.js + WS) ────────────────────────────────────────────────
 let term = null, fitAddon = null, ws = null;
 async function refreshTerminalSandboxes() {
   const r = await fetch('/internal/admin/sandboxes', { headers: { 'Authorization': 'Bearer ' + token } });
   const html = await r.text();
-  // Extract sandbox IDs from the HTML (rendered table)
   const ids = Array.from(html.matchAll(/font-mono text-xs">(sbx_[A-Z0-9]+)/g)).map(m => m[1]);
   const sel = document.getElementById('term-sbx');
   const cur = sel.value;
@@ -151,7 +242,6 @@ async function connectTerminal() {
   ensureTerm();
   disconnectTerminal();
   term.clear();
-  // Skip first 22 bytes of inbound (initial JSON ack frame from in-VM agent) — easier: just echo
   const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const url = `${wsProto}//${location.host}/v1/sandboxes/${id}/terminal?token=${encodeURIComponent(token)}`;
   ws = new WebSocket(url);
@@ -161,7 +251,6 @@ async function connectTerminal() {
   ws.onmessage = (e) => {
     let buf = typeof e.data === 'string' ? e.data : new Uint8Array(e.data);
     if (firstFrame) {
-      // Strip the 4-byte length-prefixed JSON ack ({"ok":true,"exit_code":0} = 25 bytes + 4 hdr = 29)
       if (buf instanceof Uint8Array && buf.length >= 4) {
         const len = new DataView(buf.buffer).getUint32(0);
         if (len < 256 && buf.length >= 4 + len) {
@@ -176,7 +265,6 @@ async function connectTerminal() {
   ws.onerror = () => setStatus('error');
   term.onData((d) => { if (ws && ws.readyState === 1) ws.send(d); });
 }
-// Refresh sandbox list when terminal tab opens
 document.querySelector('[data-pane="terminal"]')?.addEventListener('click', refreshTerminalSandboxes);
 </script>
 </body>
