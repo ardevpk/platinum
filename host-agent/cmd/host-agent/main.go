@@ -34,7 +34,6 @@ var _ = strings.HasPrefix
 
 const (
 	agentVersion = "0.1.0"
-	dataRoot     = "/var/dnah/data"
 	chBinary     = "/usr/local/bin/cloud-hypervisor"
 )
 
@@ -45,7 +44,8 @@ var (
 	region      = envOr("REGION", "fr-par")
 	zone        = envOr("ZONE", "fr-par-2")
 	publicIP    = envOr("PUBLIC_IP", "")
-	hostIDFile  = "/var/lib/daytonah/host-id"
+	dataRoot    = envOr("DATA_ROOT", "/var/dnah/data")
+	hostIDFile  = envOr("HOST_ID_FILE", "/var/lib/daytonah/host-id")
 )
 
 // loadOrInitHostID reads /var/lib/daytonah/host-id (persisted across restarts)
