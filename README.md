@@ -26,7 +26,7 @@ DaytoNah doesn't do that. We run on the stock Ubuntu kernel (`6.8.0-88-generic`,
 
 Cube's bench numbers come from their own bare-metal hardware (model undisclosed); ours come from the Scaleway PAR2 EM-B130E spec above. The 5–8× delta is wide enough to make the relative ordering clear even allowing for hardware differences.
 
-### Daytona / E2B parity (P0 — shipped)
+### Daytona / E2B parity (P0 + P1 — shipped)
 
 Researched full Daytona + E2B feature surface (see [`research/daytona-features.md`](./research/daytona-features.md), [`research/e2b-features.md`](./research/e2b-features.md), [`research/gap-analysis.md`](./research/gap-analysis.md)). Shipped the highest-leverage gaps:
 
@@ -46,6 +46,13 @@ Researched full Daytona + E2B feature surface (see [`research/daytona-features.m
 | Fork as single API call | 🟡 experimental | 🟡 snapshot+create | ✅ `/:id/fork` (66 ms total) |
 | Per-sandbox egress firewall | ✅ CubeVS | ✅ domain-aware | ✅ `/:id/egress-policy` (nftables) |
 | OCI ENTRYPOINT support | ✅ | ✅ | ✅ auto-discover or override via `template-from-docker.sh --entrypoint` |
+| **MCP server** (20 tools, stdio JSON-RPC) | ✅ `daytona mcp init` | ✅ `getMcpToken()` | ✅ `mcp-server/` — drop into Claude / Cursor / Windsurf |
+| **OpenAPI 3.1 spec** | ✅ `/docs/openapi.json` | partial | ✅ `GET /openapi.json` — 51 paths |
+| **Auto-resume on inbound HTTP** | — | ✅ (`autoResume`) | ✅ edge-proxy wakes paused sandboxes on first request |
+| **Declarative Template SDK** (`Template().pipInstall().build()`) | ✅ in-SDK Image builder | ✅ `Template()` V2 builder | ✅ `Template.fromPythonImage().pipInstall().build()` + `POST /v1/templates/from-spec` |
+| **Ready-cmd / start-cmd** baked into snapshot | partial | ✅ `setReadyCmd` | ✅ `ready_cmd` column + template field |
+| **`llms.txt`** for LLM context | ✅ | — | ✅ `GET /llms.txt` |
+| **Agent skill** (`npx skills add`) | ✅ | partial | ✅ `skills/dnah/SKILL.md` |
 
 E2E: `bash verify/p0-features-e2e.sh` — **16/16 green**.
 

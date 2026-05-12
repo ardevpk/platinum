@@ -30,10 +30,12 @@ NAME="${2:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint aut
 shift 2
 SIZE_MB=1024
 ENTRYPOINT_MODE="auto"
+SKIP_PULL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb)     SIZE_MB="$2"; shift 2;;
     --entrypoint)  ENTRYPOINT_MODE="$2"; shift 2;;
+    --skip-pull)   SKIP_PULL=1;   shift;;
     *)             echo "unknown flag: $1"; exit 1;;
   esac
 done
@@ -47,8 +49,12 @@ WORK=$(mktemp -d)
 trap "rm -rf $WORK" EXIT
 log() { printf "\n\033[36m▶\033[0m %s\n" "$*"; }
 
-log "Pulling image $IMAGE via podman"
-podman pull "$IMAGE"
+if [ "$SKIP_PULL" -eq 0 ]; then
+  log "Pulling image $IMAGE via podman"
+  podman pull "$IMAGE"
+else
+  log "Using local image $IMAGE (--skip-pull set)"
+fi
 
 log "Exporting image rootfs"
 CTID=$(podman create "$IMAGE")

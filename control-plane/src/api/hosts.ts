@@ -28,6 +28,12 @@ const HeartbeatBody = z.object({
   cpuAllocated: z.number().int().optional(),
   ramAllocatedMb: z.number().int().optional(),
   diskAllocatedGb: z.number().int().optional(),
+  // Host-agent reports the sandbox IDs it currently has CH processes for.
+  // The control plane replies with the subset that should be killed off
+  // (DB says the row is deleted or moved to another host). Belt-and-braces
+  // for the orphan-CH leak that drives the host OOM cycle when a sandbox
+  // delete races a host-agent restart.
+  ownedSandboxes: z.array(z.string()).optional(),
 });
 
 const CompleteBody = z.object({
@@ -94,7 +100,31 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.ramAllocatedMb !== undefined) upd.ramAllocatedMb = body.ramAllocatedMb;
     if (body.diskAllocatedGb !== undefined) upd.diskAllocatedGb = body.diskAllocatedGb;
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
-    return c.json({ ok: true });
+
+    // Reconcile reported CHs against the DB. Any sandbox the host says it owns
+    // but the DB no longer has (or has reassigned) is "stale" — host-agent
+    // should kill its CH and prune the in-memory map. Build the array as a
+    // Postgres literal in-band so drizzle's sql template doesn't try to bind
+    // it as a record (which fails with "cannot cast type record to text[]").
+    let stale: string[] = [];
+    if (body.ownedSandboxes && body.ownedSandboxes.length) {
+      // Sanity-bound the input so a misbehaving agent can't pin the DB.
+      const owned = body.ownedSandboxes.slice(0, 2000)
+        .filter(s => /^sbx_[A-Z0-9]+$/.test(s));
+      if (owned.length) {
+        const arrLit = `{${owned.join(',')}}`;
+        const rows = await db.execute(sql`
+          SELECT id FROM ${sandboxes}
+           WHERE id = ANY(${arrLit}::text[])
+             AND host_id = ${id}
+             AND deleted_at IS NULL
+             AND state <> 'deleted'
+        `);
+        const live = new Set((rows as any[]).map(r => r.id));
+        stale = owned.filter(sid => !live.has(sid));
+      }
+    }
+    return c.json({ ok: true, stale });
   })
 
   // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.

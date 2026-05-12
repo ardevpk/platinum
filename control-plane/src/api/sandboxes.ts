@@ -53,6 +53,19 @@ const ExecBody = z.object({
 // /files/grep, /files/replace to safely interpolate user-supplied paths/patterns.
 function shellq(s: string): string { return "'" + s.replace(/'/g, "'\\''") + "'"; }
 
+// Wrap execInvm with one retry on TCP failure. The first call into a freshly-
+// warm-claimed sandbox can race the invm-agent rebinding after a pause/resume
+// or a host-agent restart. Returns null when both attempts fail so the caller
+// can return a structured 5xx instead of letting the handler throw.
+async function execInvmRetry(ip: string, cmd: string[], timeoutMs: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
+  try { return await execInvm(ip, cmd, timeoutMs); }
+  catch {
+    await new Promise(r => setTimeout(r, 250));
+    try { return await execInvm(ip, cmd, timeoutMs); }
+    catch { return null; }
+  }
+}
+
 // Owner-scoped fetch — admins see everything, normal callers see only their org.
 async function loadSbx(c: any) {
   const auth = c.get('auth');
@@ -446,7 +459,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const path = c.req.query('path') ?? '/';
     const pattern = c.req.query('pattern') ?? '*';
     const max = Math.max(1, Math.min(parseInt(c.req.query('max') ?? '500') || 500, 5000));
-    const r = await execInvm(sbx.internalIp!, ['sh', '-c', `find ${shellq(path)} -name ${shellq(pattern)} 2>/dev/null | head -${max}`], 15000);
+    const r = await execInvmRetry(sbx.internalIp!, ['sh', '-c', `find ${shellq(path)} -name ${shellq(pattern)} 2>/dev/null | head -${max}`], 15000);
+    if (!r) return c.json({ ok: false, matches: [], error: 'exec failed' }, 502);
     return c.json({ ok: r.ok, matches: (r.stdout ?? '').split('\n').filter(Boolean) });
   })
 
@@ -460,7 +474,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const pattern = c.req.query('pattern');
     if (!pattern) return c.json({ error: 'pattern required' }, 400);
     const max = Math.max(1, Math.min(parseInt(c.req.query('max') ?? '500') || 500, 5000));
-    const r = await execInvm(sbx.internalIp!, ['sh', '-c', `grep -RHn -- ${shellq(pattern)} ${shellq(path)} 2>/dev/null | head -${max}`], 30000);
+    const r = await execInvmRetry(sbx.internalIp!, ['sh', '-c', `grep -RHn -- ${shellq(pattern)} ${shellq(path)} 2>/dev/null | head -${max}`], 30000);
+    if (!r) return c.json({ ok: false, lines: [], error: 'exec failed' }, 502);
     return c.json({ ok: r.ok, lines: (r.stdout ?? '').split('\n').filter(Boolean) });
   })
 
@@ -478,9 +493,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // operand. Falls back to `|`.
     const delim = ['/', '#', '|', '!', '@', '%'].find(d => !b.find.includes(d) && !b.replace.includes(d)) ?? '|';
     const expr = `s${delim}${b.find}${delim}${b.replace}${delim}g`;
-    const r = await execInvm(sbx.internalIp!, ['sh', '-c',
+    const r = await execInvmRetry(sbx.internalIp!, ['sh', '-c',
       `find ${shellq(b.path)} -type f -name ${shellq(b.glob)} -print0 2>/dev/null | xargs -0 -r sed -i -E ${shellq(expr)} 2>&1`,
     ], 60000);
+    if (!r) return c.json({ ok: false, stdout: '', stderr: '', error: 'exec failed' }, 502);
     return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
   })
 
@@ -514,7 +530,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       const r = await execInvm(sbx.internalIp,
         ['sh', '-c', `awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{printf "%d %d", (t-a)/1024, t/1024}' /proc/meminfo; printf "|"; awk '{print $1}' /proc/loadavg; printf "|"; df -m / 2>/dev/null | awk 'NR==2{print $3}'`],
-        2000);
+        5000);
       const [memPart = '', loadPart = '', diskPart = ''] = (r.stdout ?? '').split('|');
       const [memUsedMb, memTotalMb] = memPart.trim().split(/\s+/).map(Number);
       return c.json({
@@ -898,7 +914,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               : lang === 'node'   ? [...envArgs, 'node', '-e', body.code]
               :                     [...envArgs, 'bash', '-c', body.code];
     const t0 = Date.now();
-    const result = await execInvm(sbx.internalIp, cmd, body.timeout_ms);
+    const result = await execInvmRetry(sbx.internalIp, cmd, body.timeout_ms);
+    if (!result) {
+      const duration_ms = Date.now() - t0;
+      return c.json({
+        stdout: '', stderr: '', exit_code: -1, duration_ms, lang,
+        error: 'exec failed',
+      }, 502);
+    }
     const duration_ms = Date.now() - t0;
     // Bump last_activity_at — feeds the autostop reaper. Daytona's autostop
     // ignores background traffic; we count any user-driven exec / run-code.

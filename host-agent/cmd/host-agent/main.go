@@ -345,10 +345,39 @@ func heartbeatLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done(): return
 		case <-t.C:
-			body := map[string]any{}
-			_ = postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, nil)
+			vmsMu.Lock()
+			owned := make([]string, 0, len(vms))
+			for id := range vms { owned = append(owned, id) }
+			vmsMu.Unlock()
+			var resp struct{ Stale []string `json:"stale"` }
+			body := map[string]any{ "ownedSandboxes": owned }
+			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil { continue }
+			for _, sid := range resp.Stale {
+				log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
+				reapStaleVM(sid)
+			}
 		}
 	}
+}
+
+// reapStaleVM kills the CH for a sandbox the control plane no longer claims,
+// removes the vmEntry, and best-effort-cleans the on-disk vmdir. Used by the
+// heartbeat reconciliation path to drain orphans left over from races between
+// host-agent restarts and sandbox deletes.
+func reapStaleVM(sandboxID string) {
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	if ok { delete(vms, sandboxID) }
+	vmsMu.Unlock()
+	if !ok { return }
+	// Kill the CH process associated with this api.sock
+	if out, err := exec.Command("pgrep", "-f", v.apiSock).Output(); err == nil {
+		for _, pid := range strings.Fields(string(out)) {
+			if p, err := strconv.Atoi(pid); err == nil { syscall.Kill(p, syscall.SIGKILL) }
+		}
+	}
+	if v.tapName != "" { _ = exec.Command("sudo", "ip", "link", "del", v.tapName).Run() }
+	_ = os.RemoveAll(v.jailDir)
 }
 
 func pollLoop(ctx context.Context) {
@@ -629,6 +658,26 @@ func handle(ctx context.Context, c hostCommand) {
 		res, err := snapshotTemplate(p.SandboxID, p.TemplateName)
 		if err != nil { errMsg = err.Error() } else { result = res }
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
+
+	case "template.build_from_spec":
+		var p struct {
+			TemplateID   string            `json:"templateId"`
+			TemplateName string            `json:"templateName"`
+			BaseImage    string            `json:"baseImage"`
+			Steps        []map[string]any  `json:"steps"`
+			Entrypoint   string            `json:"entrypoint"`
+			ReadyCmd     string            `json:"readyCmd"`
+			SizeMb       int               `json:"sizeMb"`
+			RootfsPath   string            `json:"rootfsPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		res, err := buildTemplateFromSpec(p.TemplateID, p.TemplateName, p.BaseImage, p.Steps, p.Entrypoint, p.SizeMb, p.RootfsPath)
+		if err != nil {
+			errMsg = err.Error()
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else {
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+		}
 
 	case "template.build_from_image":
 		var p struct {
@@ -949,6 +998,129 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	log.Printf("[host-agent] template-build done: %s", templateName)
 	return logs, nil
+}
+
+// buildTemplateFromSpec writes a Dockerfile from a declarative step list, runs
+// `podman build`, then hands the resulting local image to template-from-docker.sh
+// (with --skip-pull so it uses our just-built tag instead of trying to pull).
+//
+// Step ops: env / workdir / user / run / pip / npm / apt / copy.
+// Anything unknown is silently skipped — callers should send valid ops.
+func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
+	work, err := os.MkdirTemp("", "dnah-build-*")
+	if err != nil { return "", err }
+	defer os.RemoveAll(work)
+
+	var df strings.Builder
+	df.WriteString("FROM " + baseImage + "\n")
+	for i, st := range steps {
+		op, _ := st["op"].(string)
+		switch op {
+		case "env":
+			df.WriteString(fmt.Sprintf("ENV %s=%q\n", str(st["key"]), str(st["value"])))
+		case "workdir":
+			df.WriteString("WORKDIR " + str(st["path"]) + "\n")
+		case "user":
+			df.WriteString("USER " + str(st["user"]) + "\n")
+		case "run":
+			df.WriteString("RUN " + str(st["cmd"]) + "\n")
+		case "pip":
+			pkgs := asStringSlice(st["packages"])
+			if len(pkgs) > 0 {
+				df.WriteString("RUN pip install --no-cache-dir " + shellArgs(pkgs) + "\n")
+			}
+		case "npm":
+			pkgs := asStringSlice(st["packages"])
+			if len(pkgs) > 0 {
+				df.WriteString("RUN npm install -g " + shellArgs(pkgs) + "\n")
+			}
+		case "apt":
+			pkgs := asStringSlice(st["packages"])
+			if len(pkgs) > 0 {
+				df.WriteString("RUN apt-get update && apt-get install -y --no-install-recommends " +
+					shellArgs(pkgs) + " && rm -rf /var/lib/apt/lists/*\n")
+			}
+		case "copy":
+			b64, _ := st["content_b64"].(string)
+			dst    := str(st["dst"])
+			if b64 == "" || dst == "" { continue }
+			raw, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil { return df.String(), fmt.Errorf("step %d copy: bad base64: %w", i, err) }
+			fname := fmt.Sprintf("inline-%d", i)
+			if err := os.WriteFile(filepath.Join(work, fname), raw, 0644); err != nil { return df.String(), err }
+			df.WriteString(fmt.Sprintf("COPY %s %s\n", fname, dst))
+			if mode, ok := st["mode"].(string); ok && mode != "" {
+				df.WriteString(fmt.Sprintf("RUN chmod %s %s\n", mode, dst))
+			}
+		}
+	}
+	if entrypoint != "" {
+		df.WriteString("CMD [\"sh\", \"-c\", " + jsonStr(entrypoint) + "]\n")
+	}
+
+	dockerfile := df.String()
+	if err := os.WriteFile(filepath.Join(work, "Dockerfile"), []byte(dockerfile), 0644); err != nil {
+		return dockerfile, err
+	}
+
+	localTag := "dnah-build/" + name + ":" + ulidShort()
+	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
+	args := []string{"podman", "build", "-t", localTag, "--no-cache=false", work}
+	if os.Geteuid() != 0 { args = append([]string{"sudo"}, args...) }
+	bcmd := exec.Command(args[0], args[1:]...)
+	bout, berr := bcmd.CombinedOutput()
+	logs := dockerfile + "\n\n---- podman build ----\n" + string(bout)
+	if berr != nil {
+		if len(logs) > 32*1024 { logs = logs[len(logs)-32*1024:] }
+		return logs, fmt.Errorf("podman build: %w", berr)
+	}
+
+	// Hand off to template-from-docker.sh. Re-uses every code path: extract,
+	// inject invm-agent, mkfs.ext4, install at rootfsPath.
+	scriptCandidates := []string{
+		os.Getenv("DNAH_TEMPLATE_BUILDER"),
+		"/home/ubuntu/daytonah/infra/scripts/template-from-docker.sh",
+	}
+	var script string
+	for _, p := range scriptCandidates { if p == "" { continue }; if _, err := os.Stat(p); err == nil { script = p; break } }
+	if script == "" { return logs, fmt.Errorf("template-from-docker.sh not found") }
+	sargs := []string{"bash", script, localTag, name, "--size-mb", strconv.Itoa(sizeMb), "--skip-pull"}
+	if entrypoint != "" { sargs = append(sargs, "--entrypoint", entrypoint) }
+	if os.Geteuid() != 0 { sargs = append([]string{"sudo"}, sargs...) }
+	scmd := exec.Command(sargs[0], sargs[1:]...)
+	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
+	sout, serr := scmd.CombinedOutput()
+	logs += "\n---- template-from-docker.sh ----\n" + string(sout)
+	if len(logs) > 32*1024 { logs = "…(truncated)…\n" + logs[len(logs)-32*1024:] }
+	if serr != nil { return logs, fmt.Errorf("rootfs build: %w", serr) }
+
+	if _, statErr := os.Stat(rootfsPath); statErr != nil {
+		return logs, fmt.Errorf("rootfs missing at %s: %w", rootfsPath, statErr)
+	}
+	return logs, nil
+}
+
+func str(v any) string { s, _ := v.(string); return s }
+func asStringSlice(v any) []string {
+	out := []string{}
+	if arr, ok := v.([]any); ok {
+		for _, x := range arr { if s, ok := x.(string); ok { out = append(out, s) } }
+	}
+	return out
+}
+func shellArgs(args []string) string {
+	out := ""
+	for i, a := range args {
+		if i > 0 { out += " " }
+		out += "'" + strings.ReplaceAll(a, "'", "'\\''") + "'"
+	}
+	return out
+}
+func jsonStr(s string) string {
+	b, _ := json.Marshal(s); return string(b)
+}
+func ulidShort() string {
+	return fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000_000)
 }
 
 func snapshotVM(sandboxID, snapshotID string) (any, error) {

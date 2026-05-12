@@ -174,3 +174,7 @@ export class Sandbox {
 // helpers
 function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
 function safeParse(s: string) { try { return JSON.parse(s); } catch { return undefined; } }
+
+// Declarative image / template builder (E2B Template / Daytona Image parity).
+export { Template } from './template';
+export type { BuildStep, BuildOpts, BuildResult } from './template';

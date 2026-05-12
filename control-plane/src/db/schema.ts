@@ -61,7 +61,15 @@ export const templates = pgTable('templates', {
   contentHash: text('content_hash'),
   image: text('image'),
   entrypoint: text('entrypoint'),
+  // Optional readiness probe baked into the template — e.g. "curl -fsS localhost:8000/health".
+  // /sbin/dnah-app waits for this command to exit 0 before invm-agent reports the sandbox
+  // ready. Lets users skip wait-for-app-startup in their client code (E2B's setStartCmd
+  // + readyCmd parity).
+  readyCmd: text('ready_cmd'),
   buildLogs: text('build_logs'),
+  // Declarative build spec (steps[]) if this template was produced via /from-spec.
+  // Stored so we can rebuild deterministically + show the recipe in the panel.
+  buildSpec: jsonb('build_spec').$type<unknown>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

@@ -167,6 +167,85 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, 202);
   })
 
+  // POST /v1/templates/from-spec — declarative build, Daytona / E2B parity.
+  //
+  // Body:
+  //   {
+  //     name, version?, base_image,
+  //     steps: [
+  //       { op: "env",      key, value },
+  //       { op: "workdir",  path },
+  //       { op: "user",     user },
+  //       { op: "run",      cmd },                // RUN <cmd>
+  //       { op: "pip",      packages: [...] },    // RUN pip install --no-cache-dir ...
+  //       { op: "npm",      packages: [...] },    // RUN npm install -g ...
+  //       { op: "apt",      packages: [...] },    // RUN apt-get update && apt-get install -y ...
+  //       { op: "copy",     content_b64, dst, mode? }, // small inline files; large copies → use file upload
+  //     ],
+  //     entrypoint?, ready_cmd?,
+  //     default_cpu?, default_ram_mb?, default_disk_gb?, size_mb?
+  //   }
+  //
+  // host-agent picks up op = "template.build_from_spec", writes the Dockerfile,
+  // runs `podman build`, then funnels the resulting local image through the
+  // existing template-from-docker.sh script.
+  .post('/from-spec', async (c) => {
+    const auth = c.get('auth');
+    if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const body = z.object({
+      name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
+      version:        z.string().default('1.0.0'),
+      base_image:     z.string().min(1).max(256),
+      steps:          z.array(z.record(z.unknown())).default([]),
+      entrypoint:     z.string().optional(),
+      ready_cmd:      z.string().optional(),
+      default_cpu:    z.number().int().min(1).max(16).default(1),
+      default_ram_mb: z.number().int().min(128).max(32768).default(512),
+      default_disk_gb:z.number().int().min(1).max(100).default(2),
+      size_mb:        z.number().int().min(128).max(20480).default(1024),
+    }).parse(await c.req.json());
+
+    const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+    if (FLOATING.has(body.version.toLowerCase())) return c.json({ error: 'pin a version' }, 400);
+    const tagPart = body.base_image.includes('@sha256:') ? null : body.base_image.split(':')[1];
+    if (tagPart && FLOATING.has(tagPart.toLowerCase())) return c.json({ error: 'pin base_image tag' }, 400);
+
+    const [host] = await db.execute(sqlExpr`
+      SELECT id FROM hosts WHERE state='ready' AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+       ORDER BY last_heartbeat DESC LIMIT 1`) as any[];
+    if (!host) return c.json({ error: 'no healthy host' }, 503);
+
+    const tplId = `tpl_${ulid()}`;
+    const rootfsPath = `/var/dnah/data/templates/${body.name}/rootfs.ext4`;
+    await db.insert(templates).values({
+      id: tplId, name: body.name, version: body.version,
+      kernelPath: '/var/dnah/data/templates/_kernel/vmlinux',
+      rootfsPath,
+      defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
+      state: 'building',
+      image: body.base_image,
+      entrypoint: body.entrypoint ?? null,
+      readyCmd: body.ready_cmd ?? null,
+      buildSpec: body as unknown,
+      buildLogs: '',
+    });
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`, hostId: host.id, sandboxId: null,
+      op: 'template.build_from_spec',
+      payload: {
+        templateId: tplId, templateName: body.name,
+        baseImage: body.base_image, steps: body.steps,
+        entrypoint: body.entrypoint ?? null, readyCmd: body.ready_cmd ?? null,
+        sizeMb: body.size_mb, rootfsPath,
+      },
+      status: 'pending',
+    });
+    return c.json({
+      id: tplId, name: body.name, base_image: body.base_image, steps: body.steps.length, state: 'building',
+      message: 'build queued — poll GET /v1/templates for state=ready/failed',
+    }, 202);
+  })
+
   // Promote a snapshot into a reusable template.
   // POST /v1/templates/from-snapshot { snapshot_id, name, version }
   .post('/from-snapshot', async (c) => {

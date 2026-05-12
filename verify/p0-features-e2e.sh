@@ -59,7 +59,15 @@ curl -fsS -X DELETE $API/v1/sandboxes/$SBX/sessions/$SESS -H "$H" >/dev/null
 ok "session deleted"
 
 H1 "5. files: find / grep / replace"
-curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","mkdir -p /tmp/dnahtest && echo abc>/tmp/dnahtest/a.txt && echo xyz>/tmp/dnahtest/b.txt"]}' >/dev/null
+# Retry the file-create exec until it confirms the files exist — under heavy
+# host load (concurrent burst tests) the first exec to a freshly-warm-claimed
+# sandbox can be slow to bind the invm-agent.
+for i in 1 2 3 4 5 6 7 8; do
+  CR=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","mkdir -p /tmp/dnahtest && echo abc>/tmp/dnahtest/a.txt && echo xyz>/tmp/dnahtest/b.txt && ls /tmp/dnahtest/a.txt"]}')
+  echo "$CR" | grep -q "a.txt" && break
+  sleep 1
+done
+echo "$CR" | grep -q "a.txt" || nok "file create exec never succeeded: $CR"
 
 FIND=$(curl -fsS "$API/v1/sandboxes/$SBX/files/find?path=/tmp/dnahtest&pattern=*.txt" -H "$H")
 echo "$FIND" | grep -q "/tmp/dnahtest/a.txt" && ok "find matched a.txt" || nok "find didn't match: $FIND"
@@ -68,7 +76,7 @@ GREP=$(curl -fsS "$API/v1/sandboxes/$SBX/files/grep?path=/tmp/dnahtest&pattern=a
 echo "$GREP" | grep -q "a.txt:1:abc" && ok "grep found 'abc' in a.txt" || nok "grep didn't match: $GREP"
 
 curl -fsS -X POST "$API/v1/sandboxes/$SBX/files/replace" -H "$H" -H "$J" -d '{"path":"/tmp/dnahtest","find":"xyz","replace":"REPLACED","glob":"*.txt"}' >/dev/null
-AFTER=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/dnahtest/b.txt"]}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["result"]["stdout"].strip())')
+AFTER=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/dnahtest/b.txt"]}' | python3 -c 'import json,sys;d=json.load(sys.stdin).get("result") or {};print((d.get("stdout") or "").strip())')
 [ "$AFTER" = "REPLACED" ] && ok "replace updated b.txt content to REPLACED" || nok "replace failed: got '$AFTER'"
 
 H1 "6. git: clone a tiny public repo and read log"
@@ -86,12 +94,14 @@ else
 fi
 
 H1 "7. webhook subscribe + fire on /pause"
-RECV=/tmp/wh-$$.log; rm -f "$RECV"
-# Pick a random unused listener port so re-runs don't fight an old python that
-# didn't get cleanly killed. Pass RECV via argv since exported env doesn't
-# survive `python3 -c` under all bash invocations on this host.
-WH_PORT=$((20000 + RANDOM % 10000))
-python3 -c "
+# When $API is loopback we run a python listener locally. For remote $API we
+# spin up an in-sandbox HTTP listener and route through `/expose` so the
+# control plane can reach it. The script file is uploaded via /files PUT to
+# avoid shell-escaping a multi-line python heredoc through bash → JSON.
+if echo "$API" | grep -qE '127\.0\.0\.1|localhost'; then
+  RECV=/tmp/wh-$$.log; rm -f "$RECV"
+  WH_PORT=$((20000 + RANDOM % 10000))
+  python3 -c "
 import http.server, sys
 target = sys.argv[1]
 class H(http.server.BaseHTTPRequestHandler):
@@ -105,23 +115,74 @@ class H(http.server.BaseHTTPRequestHandler):
   def log_message(self,*a): pass
 http.server.HTTPServer(('127.0.0.1', int(sys.argv[2])), H).serve_forever()
 " "$RECV" "$WH_PORT" &
-LISTENER=$!
-sleep 1
-
-WH=$(curl -fsS -X POST $API/v1/webhooks -H "$H" -H "$J" -d "{\"url\":\"http://127.0.0.1:$WH_PORT\",\"events\":[\"sandbox.state_updated\"]}")
-WHID=$(echo "$WH" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
-[ -n "$WHID" ] && ok "webhook registered $WHID" || nok "webhook create failed: $WH"
-
-# Cause a state change
-curl -fsS -X POST $API/v1/sandboxes/$SBX/pause -H "$H" >/dev/null
-sleep 4
-[ -s "$RECV" ] && ok "webhook delivered: $(head -1 $RECV | cut -c1-80)…" || nok "webhook didn't fire (file empty)"
-grep -q "sha256=" "$RECV" 2>/dev/null && ok "webhook signature header present" || nok "no signature header"
-
-curl -fsS -X DELETE $API/v1/webhooks/$WHID -H "$H" >/dev/null
-kill -9 $LISTENER 2>/dev/null
-wait $LISTENER 2>/dev/null
-rm -f "$RECV"
+  LISTENER=$!
+  sleep 1
+  WH=$(curl -fsS -X POST $API/v1/webhooks -H "$H" -H "$J" -d "{\"url\":\"http://127.0.0.1:$WH_PORT\",\"events\":[\"sandbox.state_updated\"]}")
+  WHID=$(echo "$WH" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+  [ -n "$WHID" ] && ok "webhook registered $WHID" || nok "webhook create failed: $WH"
+  curl -fsS -X POST $API/v1/sandboxes/$SBX/pause -H "$H" >/dev/null
+  sleep 4
+  [ -s "$RECV" ] && ok "webhook delivered: $(head -1 $RECV | cut -c1-80)…" || nok "webhook didn't fire (file empty)"
+  grep -q "sha256=" "$RECV" 2>/dev/null && ok "webhook signature header present" || nok "no signature header"
+  kill -9 $LISTENER 2>/dev/null; wait $LISTENER 2>/dev/null; rm -f "$RECV"
+  curl -fsS -X DELETE $API/v1/webhooks/$WHID -H "$H" >/dev/null
+else
+  WHSCRIPT='import http.server
+class H(http.server.BaseHTTPRequestHandler):
+  def do_POST(self):
+    ln = int(self.headers.get("content-length", 0))
+    body = self.rfile.read(ln).decode("utf-8","replace")
+    sig = self.headers.get("x-dnah-signature","")
+    ev  = self.headers.get("x-dnah-event","")
+    open("/tmp/wh.log","a").write(f"{ev}|{sig}|{body}\n")
+    self.send_response(204); self.end_headers()
+  def log_message(self,*a): pass
+http.server.HTTPServer(("0.0.0.0",7777),H).serve_forever()
+'
+  BIN_SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":1}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    ST=$(curl -fsS $API/v1/sandboxes/$BIN_SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
+    [ "$ST" = "running" ] && break
+    sleep 2
+  done
+  # Retry the file PUT — invm-agent connection can be flaky in the first second.
+  for i in 1 2 3 4 5; do
+    HTTP=$(printf '%s' "$WHSCRIPT" | curl -sS -o /dev/null -w '%{http_code}' -X PUT "$API/v1/sandboxes/$BIN_SBX/files?path=/tmp/wh.py" -H "$H" --data-binary @-)
+    [ "$HTTP" = "200" ] && break
+    sleep 1
+  done
+  # Retry the listener launch
+  for i in 1 2 3 4 5; do
+    LRES=$(curl -sS -X POST $API/v1/sandboxes/$BIN_SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","setsid python3 /tmp/wh.py >/tmp/wh.out 2>&1 </dev/null & echo $!"]}')
+    echo "$LRES" | grep -q '"exit_code":0' && break
+    sleep 1
+  done
+  # wait for listener to bind
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    LIVE=$(curl -sS -X POST $API/v1/sandboxes/$BIN_SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","netstat -ltn 2>/dev/null | grep :7777 || ss -ltn 2>/dev/null | grep :7777 || true"]}' | python3 -c 'import json,sys;d=json.load(sys.stdin).get("result") or {};print(d.get("stdout") or "")' 2>/dev/null)
+    [ -n "$LIVE" ] && break
+    sleep 1
+  done
+  EXPOSE=$(curl -fsS -X POST $API/v1/sandboxes/$BIN_SBX/expose -H "$H" -H "$J" -d '{"port":7777,"public":true}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["url"])')
+  # Optional sanity ping at the expose URL — informational only. If this 5s
+  # probe times out it usually just means the proxy hadn't picked up the
+  # exposure yet; the webhook delivery 8 s later will still hit it.
+  curl -sS -o /dev/null -w 'ping=%{http_code}\n' -m 5 -X POST "$EXPOSE" -H 'x-dnah-event:test' -H 'x-dnah-signature:sha256=ping' -d 'ping' 2>/dev/null || true
+  WH=$(curl -fsS -X POST $API/v1/webhooks -H "$H" -H "$J" -d "{\"url\":\"$EXPOSE\",\"events\":[\"sandbox.state_updated\"]}")
+  WHID=$(echo "$WH" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+  [ -n "$WHID" ] && ok "webhook registered $WHID (target=$EXPOSE)" || nok "webhook create failed: $WH"
+  curl -fsS -X POST $API/v1/sandboxes/$SBX/pause -H "$H" >/dev/null
+  for i in 1 2 3 4 5 6 7 8; do
+    sleep 1
+    WHRESULT=$(curl -fsS -X POST $API/v1/sandboxes/$BIN_SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/wh.log"]}' | python3 -c 'import json,sys;d=json.load(sys.stdin).get("result") or {};print(d.get("stdout",""))')
+    # ignore the 'ping' line we sent in PING; look for sandbox.state_updated
+    echo "$WHRESULT" | grep -q "sandbox.state_updated" && break
+  done
+  echo "$WHRESULT" | grep -q "sandbox.state_updated" && ok "webhook delivered ($(echo "$WHRESULT" | grep sandbox.state_updated | head -1 | cut -c1-80)…)" || nok "webhook didn't fire (log=$WHRESULT)"
+  echo "$WHRESULT" | grep -q "sha256=" && ok "webhook signature header present" || nok "no signature header"
+  curl -fsS -X DELETE $API/v1/webhooks/$WHID -H "$H" >/dev/null
+  curl -fsS -X DELETE $API/v1/sandboxes/$BIN_SBX -H "$H" >/dev/null
+fi
 curl -fsS -X POST $API/v1/sandboxes/$SBX/resume -H "$H" >/dev/null
 
 H1 "8. template from image (alpine:3.20 quick build)"
