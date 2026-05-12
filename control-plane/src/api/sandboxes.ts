@@ -10,6 +10,7 @@ import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile } from '../invmAgent';
 import { tryClaim as tryWarmClaim, POOL_CONFIGS } from '../warmPool';
+import { emitCreate, emitDelete } from '../billing';
 import { schedule } from '../scheduler';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
@@ -65,6 +66,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await writeFile(claimed.internalIp, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch(() => {});
         }
         await audit(auth, 'sandbox.create.warm', claimed.id, c);
+        await emitCreate(auth.orgId, claimed.id, body.cpu, body.ram_mb, body.disk_gb).catch(() => {});
         return c.json({ id: claimed.id, state: claimed.state, host_id: claimed.hostId, warm: true }, 201);
       }
     }
@@ -172,6 +174,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     await audit(auth, 'sandbox.create', sbxId, c);
+    await emitCreate(auth.orgId, sbxId, body.cpu, body.ram_mb, body.disk_gb).catch(() => {});
     return c.json({ id: sbxId, state: 'provisioning', host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' }, 201);
   })
 
@@ -594,6 +597,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, id));
     await audit(auth, 'sandbox.delete', id, c);
+    await emitDelete(sbx.orgId, id, sbx.cpu, sbx.ramMb).catch(() => {});
     return c.json({ id, state: 'stopping' });
   });
 

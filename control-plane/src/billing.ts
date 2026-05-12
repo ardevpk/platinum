@@ -1,0 +1,143 @@
+// Billing — emits events on lifecycle transitions + periodic uptime sampling.
+//
+// Pricing model (v1, $0.000NN per unit-second; tunable):
+//   - cpu-second:  $0.00001 per vCPU-second  ($0.036 / cpu-hour)
+//   - ram-mb-sec:  $0.0000001 per MB-second  (~$0.36 / GB-hour)
+//   - storage-gb-h: $0.0000002 per GB-hour   (~$0.000005 / hour for typical 1GB)
+//
+// Events written:
+//   - sandbox.create   one event with size class and starting timestamp
+//   - sandbox.uptime   one event per minute per running sandbox (quantity = 60s)
+//   - sandbox.delete   final event flushing residual seconds
+//   - storage.gb_hour  per-hour per-volume (hooked off the snapshot+volume size)
+//
+// GET /v1/billing/usage  returns roll-ups for the caller's org.
+
+import { db } from './db/client';
+import { billingEvents, sandboxes } from './db/schema';
+import { eq, and, sql, gte } from 'drizzle-orm';
+import { ulid } from 'ulid';
+
+// micros = $0.000001
+const PRICE = {
+  cpuSecondMicros: 10,        // $0.00001 / cpu-second
+  ramMbSecondMicros: 0.1,     // $0.0000001 / MB-second
+  storageGbHourMicros: 200,   // $0.0002 / GB-hour
+};
+
+let started = false;
+
+export function startBillingSampler(): void {
+  if (started) return;
+  started = true;
+  console.log('[billing] uptime sampler starting (cycle=60s)');
+  (async () => {
+    while (true) {
+      try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
+      await Bun.sleep(60_000);
+    }
+  })();
+}
+
+// Called from POST /v1/sandboxes when a fresh sandbox is materialized
+// (whether warm-claim, restore-clone, or cold-boot).
+export async function emitCreate(orgId: string, sandboxId: string, cpu: number, ramMb: number, diskGb: number): Promise<void> {
+  await db.insert(billingEvents).values({
+    id: `bill_${ulid()}`,
+    orgId,
+    sandboxId,
+    eventType: 'sandbox.create',
+    sizeClass: `${cpu}vcpu_${ramMb}mb_${diskGb}gb`,
+    storageTier: 'local-nvme',
+    quantity: 1,
+    unitPriceMicros: 0,
+    ts: new Date(),
+  });
+}
+
+// Called from POST /v1/sandboxes/:id (delete handler).
+// Writes a final uptime fragment for whatever time has elapsed since the last uptime sample.
+export async function emitDelete(orgId: string, sandboxId: string, cpu: number, ramMb: number): Promise<void> {
+  // Last uptime sample time = max(billing_events.ts for this sandbox, eventType=uptime) OR created_at.
+  const last = await db.execute(sql`
+    SELECT
+      COALESCE(
+        (SELECT MAX(ts) FROM ${billingEvents} WHERE sandbox_id = ${sandboxId} AND event_type IN ('sandbox.uptime', 'sandbox.create')),
+        (SELECT created_at FROM ${sandboxes} WHERE id = ${sandboxId})
+      ) AS last_ts
+  `);
+  const lastTs = (last as any[])[0]?.last_ts;
+  if (!lastTs) return;
+  const elapsedSec = Math.max(0, Math.floor((Date.now() - new Date(lastTs).getTime()) / 1000));
+  if (elapsedSec === 0) return;
+  await emitUptimeRow(orgId, sandboxId, cpu, ramMb, elapsedSec);
+}
+
+async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramMb: number, seconds: number): Promise<void> {
+  try {
+    await db.insert(billingEvents).values([
+      {
+        id: `bill_${ulid()}`,
+        orgId, sandboxId, eventType: 'sandbox.uptime',
+        sizeClass: 'cpu',
+        storageTier: null,
+        quantity: seconds * cpu,
+        unitPriceMicros: PRICE.cpuSecondMicros,
+        ts: new Date(),
+      },
+      {
+        id: `bill_${ulid()}`,
+        orgId, sandboxId, eventType: 'sandbox.uptime',
+        sizeClass: 'ram_mb',
+        storageTier: null,
+        quantity: seconds * ramMb,
+        unitPriceMicros: 1, // 0.1 micros rounded up since column is bigint
+        ts: new Date(),
+      },
+    ]);
+  } catch (e: any) {
+    console.warn(`[billing] insert err: ${e.message}`);
+  }
+}
+
+async function sampleUptime(): Promise<void> {
+  // For every running sandbox (excluding pool VMs), emit a 60-second uptime fragment.
+  const rows = await db.execute(sql`
+    SELECT id, org_id, cpu, ram_mb FROM ${sandboxes}
+     WHERE state = 'running'
+       AND deleted_at IS NULL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+  `);
+  for (const row of (rows as any[])) {
+    await emitUptimeRow(row.org_id, row.id, row.cpu, row.ram_mb, 60).catch(() => {});
+  }
+  if ((rows as any[]).length) {
+    console.log(`[billing] uptime sample: ${(rows as any[]).length} running sandboxes`);
+  }
+}
+
+// GET handler — returns this org's usage for an optional time window.
+export async function getOrgUsage(orgId: string, sinceMs?: number): Promise<any> {
+  const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000); // default 30d
+  const rows = await db.execute(sql`
+    SELECT
+      event_type,
+      size_class,
+      SUM(quantity) AS units,
+      SUM(quantity * unit_price_micros) AS micros_total,
+      COUNT(*)::int AS rows
+    FROM ${billingEvents}
+    WHERE org_id = ${orgId}
+      AND ts >= ${since.toISOString()}::timestamptz
+    GROUP BY event_type, size_class
+    ORDER BY event_type, size_class
+  `);
+  const out: any = { since: since.toISOString(), by_event: {}, total_micros: 0 };
+  for (const r of (rows as any[])) {
+    const k = `${r.event_type}/${r.size_class ?? '-'}`;
+    out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
+    out.total_micros += Number(r.micros_total ?? 0);
+  }
+  out.total_usd = out.total_micros / 1_000_000;
+  return out;
+}

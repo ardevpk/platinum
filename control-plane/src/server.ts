@@ -11,6 +11,7 @@ import { adminRoute } from './api/admin';
 import { volumesRoute } from './api/volumes';
 import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
+import { startBillingSampler, getOrgUsage } from './billing';
 import { ulid } from 'ulid';
 
 type Variables = { auth: AuthCtx };
@@ -41,6 +42,14 @@ app.use('/internal/*', authMiddleware);
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/templates', templatesRoute);
 app.route('/v1/volumes', volumesRoute);
+
+// Billing roll-up. Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
+app.get('/v1/billing/usage', async (c) => {
+  const auth = c.get('auth');
+  const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
+  const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
+  return c.json(await getOrgUsage(orgId, since));
+});
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
 
@@ -63,6 +72,9 @@ startPoolMaintenance();
 
 // Kick off background reconciler — heals drift (stuck provisioning, phantom running, orphan commands).
 startReconciler();
+
+// Kick off billing uptime sampler — writes 60-second uptime rows for every running non-pool sandbox.
+startBillingSampler();
 
 const server = Bun.serve({
   port,
