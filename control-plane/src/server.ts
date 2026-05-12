@@ -50,15 +50,61 @@ app.get('/v1/billing/usage', async (c) => {
   const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
   return c.json(await getOrgUsage(orgId, since));
 });
+
+// Prometheus exposition format. No auth (typical for scrape endpoints behind a private net).
+app.get('/metrics', async (c) => {
+  const { hosts: hostsT, sandboxes: sbxT, hostCommands: hcT, billingEvents } = await import('./db/schema');
+  const { sql: sqlExpr } = await import('drizzle-orm');
+  const hRows = await db.execute(sqlExpr`
+    SELECT
+      (SELECT count(*)::int FROM ${hostsT} WHERE last_heartbeat > NOW() - INTERVAL '60 seconds') AS hosts_healthy,
+      (SELECT count(*)::int FROM ${hostsT}) AS hosts_total,
+      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'running' AND deleted_at IS NULL) AS sandboxes_running,
+      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'stopped' AND deleted_at IS NULL) AS sandboxes_stopped,
+      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'archived' AND deleted_at IS NULL) AS sandboxes_archived,
+      (SELECT count(*)::int FROM ${sbxT} WHERE state = 'failed-start' AND deleted_at IS NULL) AS sandboxes_failed,
+      (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending,
+      (SELECT count(*)::int FROM ${hcT} WHERE status = 'failed') AS commands_failed,
+      (SELECT COALESCE(SUM(quantity * unit_price_micros), 0)::bigint FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour
+  `);
+  const m = (hRows as any[])[0] ?? {};
+  const lines = [
+    `# HELP dnah_hosts_healthy Number of hosts heartbeating in the last 60s`,
+    `# TYPE dnah_hosts_healthy gauge`,
+    `dnah_hosts_healthy ${m.hosts_healthy ?? 0}`,
+    `# HELP dnah_hosts_total Number of hosts ever registered`,
+    `# TYPE dnah_hosts_total gauge`,
+    `dnah_hosts_total ${m.hosts_total ?? 0}`,
+    `# HELP dnah_sandboxes Sandbox count by state`,
+    `# TYPE dnah_sandboxes gauge`,
+    `dnah_sandboxes{state="running"} ${m.sandboxes_running ?? 0}`,
+    `dnah_sandboxes{state="stopped"} ${m.sandboxes_stopped ?? 0}`,
+    `dnah_sandboxes{state="archived"} ${m.sandboxes_archived ?? 0}`,
+    `dnah_sandboxes{state="failed-start"} ${m.sandboxes_failed ?? 0}`,
+    `# HELP dnah_commands Host commands by status`,
+    `# TYPE dnah_commands gauge`,
+    `dnah_commands{status="pending"} ${m.commands_pending ?? 0}`,
+    `dnah_commands{status="failed"} ${m.commands_failed ?? 0}`,
+    `# HELP dnah_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
+    `# TYPE dnah_billing_micros_last_hour counter`,
+    `dnah_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
+    ``,
+  ];
+  return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });
+});
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
 
 // Mini panel static files
 app.get('/_admin/*', async (c) => {
   const p = c.req.path.replace('/_admin/', '') || 'index.html';
-  const file = Bun.file(`./mini-panel/${p}`);
-  if (!(await file.exists())) return c.notFound();
-  return new Response(file);
+  // Look in both ./mini-panel and ../mini-panel — control-plane systemd unit's
+  // WorkingDirectory is control-plane/, so ../mini-panel resolves to repo root.
+  for (const base of ['./mini-panel/', '../mini-panel/']) {
+    const file = Bun.file(`${base}${p}`);
+    if (await file.exists()) return new Response(file);
+  }
+  return c.notFound();
 });
 
 // WebSocket bridge for /v1/sandboxes/:id/terminal — connects to in-VM agent on :18047,

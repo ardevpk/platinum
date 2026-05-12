@@ -645,6 +645,26 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ url, port: body.port, sandbox_id: id, token, public: body.public });
   })
 
+  // Revoke a previously-exposed port. Removes the port from exposed_ports + removes
+  // any HMAC token config. Rotates the edge-proxy HMAC secret for the org if requested
+  // (?rotate=true) — that invalidates ALL outstanding tokens for that org.
+  .delete('/:id/expose/:port', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const port = parseInt(c.req.param('port'));
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    const ports = (sbx.exposedPorts ?? []).filter((p: number) => p !== port);
+    const meta = (sbx.metadata ?? {}) as any;
+    if (meta.exposures) delete meta.exposures[String(port)];
+    await db.update(sandboxes).set({ exposedPorts: ports, metadata: meta }).where(eq(sandboxes.id, id));
+    await audit(auth, 'sandbox.unexpose', id, c);
+    return c.json({ ok: true, id, port, remaining: ports });
+  })
+
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');

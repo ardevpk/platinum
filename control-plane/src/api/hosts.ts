@@ -73,6 +73,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id });
   })
 
+  // Set host state (drain, quarantine, ready). Scheduler skips non-ready hosts.
+  .post('/:id/state', async (c) => {
+    const auth = c.get('auth');
+    if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const id = c.req.param('id');
+    const body = (await c.req.json()) as { state: string };
+    if (!['ready', 'draining', 'quarantined', 'gone'].includes(body.state)) {
+      return c.json({ error: 'invalid state' }, 400);
+    }
+    await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id));
+    return c.json({ id, state: body.state });
+  })
+
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
     const body = HeartbeatBody.parse(await c.req.json());
