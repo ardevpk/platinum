@@ -9,6 +9,17 @@ import { hosts, sandboxes, templates, auditEvents, hostCommands } from '../db/sc
 import { desc, sql, and, isNull } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 
+// db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
+// React panel expects camelCase (matches drizzle's .select() shape). camelize
+// any rows that came from raw execute() before we json() them.
+function toCamel(s: string): string { return s.replace(/_([a-z])/g, (_, c) => c.toUpperCase()); }
+function camelize<T extends Record<string, any>>(row: T): any {
+  const out: any = {};
+  for (const k of Object.keys(row)) out[toCamel(k)] = row[k];
+  return out;
+}
+function camelizeAll(rows: any[]): any[] { return rows.map(camelize); }
+
 const ageOf = (d: Date | null) => d ? Math.round((Date.now() - new Date(d).getTime()) / 1000) : -1;
 const stateColor = (s: string) => {
   if (s === 'running' || s === 'ready') return 'ok';
@@ -145,7 +156,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ORDER BY created_at DESC
        LIMIT 200
     `);
-    return c.json(rows as any[]);
+    return c.json(camelizeAll(rows as any[]));
   })
 
   .get('/templates.json', async (c) => c.json(await db.select().from(templates).orderBy(desc(templates.createdAt))))
@@ -172,7 +183,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.
   .get('/overview.json', async (c) => {
     const [hostRows, sbxRows, statsRows, tplRows, cmdRows] = await Promise.all([
-      db.execute(sql`SELECT * FROM hosts ORDER BY region, zone`),
+      // Sort live hosts (heartbeat in the last 60 s) first so the React panel's
+      // dashboard shows the cluster's actual capacity, not 26 stale dev rows.
+      db.execute(sql`
+        SELECT * FROM hosts
+         ORDER BY (last_heartbeat > NOW() - INTERVAL '60 seconds') DESC,
+                  last_heartbeat DESC NULLS LAST, region, zone`),
       db.execute(sql`
         SELECT * FROM sandboxes
          WHERE deleted_at IS NULL
@@ -188,10 +204,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const stats: Record<string, number> = {};
     for (const r of statsRows as any[]) stats[r.state] = r.n;
     return c.json({
-      hosts: hostRows,
-      sandboxes: sbxRows,
-      templates: tplRows,
-      commands: cmdRows,
+      hosts:     camelizeAll(hostRows as any[]),
+      sandboxes: camelizeAll(sbxRows as any[]),
+      templates: camelizeAll(tplRows as any[]),
+      commands:  camelizeAll(cmdRows as any[]),
       stats,
       now: new Date().toISOString(),
     });
