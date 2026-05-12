@@ -101,7 +101,15 @@ dnah sandbox expose sbx_xxx --port 8000
 
 ## How it works
 
-Three processes per host. The **control plane** (Bun + Hono + Postgres) handles API requests, schedules sandboxes onto hosts, maintains the warm pool, reconciles state every 10 s, and samples billing every 60 s. The **host agent** (Go) spawns Cloud Hypervisor children, manages TAPs and IPs, takes snapshots, and watches each CH for unexpected exits so capacity is released within milliseconds of a crash. Inside every sandbox a tiny **invm-agent** (Go, 2.8 MB RSS) listens on TCP `:18047` for exec / file / PTY ops.
+Two roles, three binaries.
+
+The **control plane** (Bun + Hono + Postgres) is a single deployment — one process, or a small HA cluster of them sharing the database — that handles API requests, schedules sandboxes onto hosts, maintains the warm pool, reconciles state every 10 s, samples billing every 60 s, and **also serves the admin panel at `/_admin/`**. The panel is *not* per-host; you have N hosts but exactly one panel.
+
+A **host agent** (Go) runs on every sandbox host. It spawns Cloud Hypervisor children, manages TAPs and IPs, takes snapshots, and watches each CH for unexpected exits so capacity is released within milliseconds of a crash. That's all it does — no web UI, no public surface, just a polling client to the control plane.
+
+Inside every sandbox a tiny **invm-agent** (Go, 2.8 MB RSS) listens on TCP `:18047` for exec / file / PTY ops.
+
+Today's trial deployment runs the control plane and a host agent on the same physical box because we only deployed one server. In a multi-host cluster, the control plane lives on its own machine (or a small HA set) and the sandbox hosts run agent-only — no panel exists on the sandbox hosts.
 
 Storage is XFS with reflink — per-VM rootfs is `cp --reflink=auto` of the template (O(1)). Across clones, KSM dedups identical guest pages so density scales with how much sandboxes share, not how many sandboxes you run.
 
@@ -183,6 +191,15 @@ bash verify/ws-proxy-e2e.sh
 bash verify/multiport.sh
 bash verify/full-e2e.sh            # 19 checks across every shipped feature
 ```
+
+## Admin panel — production posture
+
+The panel is dev-convenient by default: served on `:3000/_admin/`, gated by a bearer token. For anything beyond a trial deployment, lock it down with one of:
+
+- `ENABLE_ADMIN_PANEL=false` — kill the route entirely. Operators talk to the control plane through the `dnah` CLI and the API. This is the right default for a production control plane on the open internet.
+- `ADMIN_PANEL_ALLOW=127.0.0.1,10.0.0.0/8` — IP-allowlist the route. Anything outside the CIDRs gets a 404 (we don't even leak the route's existence). Operators reach it via `ssh -L 3000:127.0.0.1:3000 cp-host` or a VPN.
+
+Both env vars are read by the control plane at boot; flip them in `infra/systemd/daytonah-control-plane.service` or via `systemctl edit`. The token gate stays on top of either of these — the IP allowlist is defense-in-depth, not a replacement for the token.
 
 ## Operations
 

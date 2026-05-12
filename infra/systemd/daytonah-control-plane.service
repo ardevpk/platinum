@@ -14,6 +14,12 @@ Environment=PORT=3000
 Environment=PUBLIC_HOST_IP=51.159.202.231
 Environment=EDGE_PORT=80
 Environment=EDGE_HMAC_SECRET=daytonah-prod-hmac-secret-31416
+# Admin panel posture. Defaults below are DEV-CONVENIENT, NOT PRODUCTION-SAFE.
+# For prod: either ENABLE_ADMIN_PANEL=false (operators use the CLI + API), or
+# ADMIN_PANEL_ALLOW=127.0.0.1,<your-VPN-CIDR> so the panel only answers behind
+# an SSH tunnel or VPN. Both gates deny BEFORE serving any HTML.
+Environment=ENABLE_ADMIN_PANEL=true
+Environment=ADMIN_PANEL_ALLOW=
 ExecStart=/home/ubuntu/.bun/bin/bun run src/server.ts
 Restart=always
 RestartSec=2

@@ -95,17 +95,69 @@ app.get('/metrics', async (c) => {
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
 
-// Mini panel static files
-app.get('/_admin/*', async (c) => {
-  const p = c.req.path.replace('/_admin/', '') || 'index.html';
-  // Look in both ./mini-panel and ../mini-panel — control-plane systemd unit's
-  // WorkingDirectory is control-plane/, so ../mini-panel resolves to repo root.
-  for (const base of ['./mini-panel/', '../mini-panel/']) {
-    const file = Bun.file(`${base}${p}`);
-    if (await file.exists()) return new Response(file);
+// Mini panel static files. Two layers of admin posture here:
+//
+//   1. ENABLE_ADMIN_PANEL=false turns the panel route off entirely. Production
+//      hosts should set this — operators connect via the API + the dnah CLI,
+//      not via a browser UI on a public host.
+//
+//   2. ADMIN_PANEL_ALLOW is a comma-separated list of CIDRs / IPs allowed to
+//      reach /_admin/. Default empty = allow any (dev convenience). Setting it
+//      to e.g. "127.0.0.1,10.0.0.0/8" forces operators to SSH-tunnel or VPN in.
+//
+// Either gate denies BEFORE any HTML is served so we don't leak the panel's
+// existence to drive-by scans.
+const PANEL_ENABLED = process.env.ENABLE_ADMIN_PANEL !== 'false';
+const PANEL_ALLOW = (process.env.ADMIN_PANEL_ALLOW ?? '').split(',').map(s => s.trim()).filter(Boolean);
+
+function clientIp(c: any): string {
+  return (c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0] ?? '').trim()
+      || '127.0.0.1';
+}
+
+function ipAllowed(ip: string): boolean {
+  if (PANEL_ALLOW.length === 0) return true;
+  if (PANEL_ALLOW.includes(ip)) return true;
+  // Very small CIDR matcher — only IPv4, enough for the common allowlist shapes.
+  for (const e of PANEL_ALLOW) {
+    if (!e.includes('/')) continue;
+    const [base, bitsStr] = e.split('/');
+    const bits = parseInt(bitsStr, 10);
+    if (!Number.isFinite(bits) || bits < 0 || bits > 32) continue;
+    const ipN = ipToInt(ip), baseN = ipToInt(base);
+    if (ipN === null || baseN === null) continue;
+    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+    if ((ipN & mask) === (baseN & mask)) return true;
   }
-  return c.notFound();
-});
+  return false;
+}
+function ipToInt(ip: string): number | null {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some(n => !Number.isFinite(n) || n < 0 || n > 255)) return null;
+  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+if (PANEL_ENABLED) {
+  app.get('/_admin/*', async (c) => {
+    if (!ipAllowed(clientIp(c))) return c.notFound();   // pretend the route doesn't exist
+    const p = c.req.path.replace('/_admin/', '') || 'index.html';
+    for (const base of ['./mini-panel/', '../mini-panel/']) {
+      const file = Bun.file(`${base}${p}`);
+      if (await file.exists()) {
+        const isHtml = p.endsWith('.html') || p === '' || !p.includes('.');
+        return new Response(file, {
+          headers: isHtml ? {
+            // Force browsers to revalidate every time so a panel update isn't masked
+            // by a stale cached HTML/JS sitting in the user's tab.
+            'cache-control': 'no-store, no-cache, must-revalidate',
+            'pragma': 'no-cache',
+          } : {},
+        });
+      }
+    }
+    return c.notFound();
+  });
+}
 
 // WebSocket bridge for /v1/sandboxes/:id/terminal — connects to in-VM agent on :18047,
 // sends {"op":"pty"} handshake then pipes raw bytes both ways.
