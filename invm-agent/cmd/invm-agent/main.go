@@ -31,6 +31,11 @@ type req struct {
 	Mask      int      `json:"mask,omitempty"`
 	Gateway   string   `json:"gateway,omitempty"`
 	Iface     string   `json:"iface,omitempty"`
+	// file ops
+	Path     string `json:"path,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	Mode     uint32 `json:"mode,omitempty"`
+	Recurse  bool   `json:"recurse,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -38,6 +43,18 @@ type resp struct {
 	Stderr   string `json:"stderr,omitempty"`
 	ExitCode int    `json:"exit_code"`
 	Error    string `json:"error,omitempty"`
+	// file ops
+	Size     int64       `json:"size,omitempty"`
+	Mode     uint32      `json:"mode,omitempty"`
+	IsDir    bool        `json:"is_dir,omitempty"`
+	Mtime    int64       `json:"mtime,omitempty"`
+	Entries  []fileEntry `json:"entries,omitempty"`
+}
+type fileEntry struct {
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+	Mode  uint32 `json:"mode"`
+	IsDir bool   `json:"is_dir"`
 }
 
 func main() {
@@ -78,9 +95,17 @@ func handle(c net.Conn) {
 			if err != io.EOF { log.Printf("[invm-agent] read: %v", err) }
 			return
 		}
-		// pty mode hijacks the connection — after handshake reply, raw bytes flow.
+		// pty + file modes hijack the connection — after handshake reply, raw bytes flow.
 		if r.Op == "pty" {
 			handlePTY(c, r)
+			return
+		}
+		if r.Op == "read_file" {
+			handleReadFile(c, r)
+			return
+		}
+		if r.Op == "write_file" {
+			handleWriteFile(c, r)
 			return
 		}
 		var out resp
@@ -88,6 +113,10 @@ func handle(c net.Conn) {
 		case "ping": out = resp{OK: true}
 		case "exec": out = doExec(r.Cmd, r.TimeoutMs)
 		case "reconfigure_net": out = doReconfigureNet(r)
+		case "stat_file": out = doStatFile(r.Path)
+		case "list_dir": out = doListDir(r.Path)
+		case "delete_path": out = doDeletePath(r.Path, r.Recurse)
+		case "mkdir": out = doMkdir(r.Path, r.Mode)
 		default:    out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
 		if err := writeJSON(c, out); err != nil {
@@ -201,4 +230,101 @@ func readJSON(c net.Conn, v any, deadline time.Duration) error {
 	buf := make([]byte, n)
 	if _, err := io.ReadFull(c, buf); err != nil { return err }
 	return json.Unmarshal(buf, v)
+}
+
+// ───────────────────── file ops ─────────────────────
+//
+// Wire protocol for streaming reads/writes:
+//   read_file:  client sends JSON req → server replies JSON {ok,size}; if ok, server
+//               then writes `size` raw bytes followed by EOF (closes conn).
+//   write_file: client sends JSON req {path,size,mode} → server reads `size` raw bytes
+//               from the conn → server replies JSON {ok}.
+// stat/list/delete/mkdir are plain JSON request/response (no streaming).
+
+func handleReadFile(c net.Conn, r req) {
+	defer c.Close()
+	if r.Path == "" { _ = writeJSON(c, resp{OK: false, Error: "path required"}); return }
+	f, err := os.Open(r.Path)
+	if err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	if st.IsDir() { _ = writeJSON(c, resp{OK: false, Error: "is a directory"}); return }
+	if err := writeJSON(c, resp{OK: true, Size: st.Size(), Mode: uint32(st.Mode().Perm())}); err != nil { return }
+	// Stream raw bytes after the JSON ack.
+	_, _ = io.Copy(c, f)
+}
+
+func handleWriteFile(c net.Conn, r req) {
+	defer c.Close()
+	if r.Path == "" { _ = writeJSON(c, resp{OK: false, Error: "path required"}); return }
+	if r.Size < 0 { _ = writeJSON(c, resp{OK: false, Error: "negative size"}); return }
+	if err := os.MkdirAll(filepathDir(r.Path), 0755); err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	mode := os.FileMode(r.Mode)
+	if mode == 0 { mode = 0644 }
+	f, err := os.OpenFile(r.Path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	// Read exactly r.Size bytes from the conn into the file.
+	if r.Size > 0 {
+		if _, err := io.CopyN(f, c, r.Size); err != nil { f.Close(); _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	}
+	if err := f.Close(); err != nil { _ = writeJSON(c, resp{OK: false, Error: err.Error()}); return }
+	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode)})
+}
+
+func doStatFile(path string) resp {
+	if path == "" { return resp{OK: false, Error: "path required"} }
+	st, err := os.Stat(path)
+	if err != nil { return resp{OK: false, Error: err.Error()} }
+	return resp{OK: true, Size: st.Size(), Mode: uint32(st.Mode().Perm()), IsDir: st.IsDir(), Mtime: st.ModTime().UnixMilli()}
+}
+
+func doListDir(path string) resp {
+	if path == "" { return resp{OK: false, Error: "path required"} }
+	entries, err := os.ReadDir(path)
+	if err != nil { return resp{OK: false, Error: err.Error()} }
+	out := make([]fileEntry, 0, len(entries))
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil { continue }
+		out = append(out, fileEntry{
+			Name:  e.Name(),
+			Size:  info.Size(),
+			Mode:  uint32(info.Mode().Perm()),
+			IsDir: info.IsDir(),
+		})
+	}
+	return resp{OK: true, Entries: out}
+}
+
+func doDeletePath(path string, recurse bool) resp {
+	if path == "" || path == "/" { return resp{OK: false, Error: "refusing"} }
+	var err error
+	if recurse {
+		err = os.RemoveAll(path)
+	} else {
+		err = os.Remove(path)
+	}
+	if err != nil { return resp{OK: false, Error: err.Error()} }
+	return resp{OK: true}
+}
+
+func doMkdir(path string, mode uint32) resp {
+	if path == "" { return resp{OK: false, Error: "path required"} }
+	m := os.FileMode(mode)
+	if m == 0 { m = 0755 }
+	if err := os.MkdirAll(path, m); err != nil { return resp{OK: false, Error: err.Error()} }
+	return resp{OK: true}
+}
+
+// filepathDir returns the directory portion of a path without importing path/filepath
+// (kept tiny on purpose; in-VM agent is meant to be small).
+func filepathDir(p string) string {
+	for i := len(p) - 1; i >= 0; i-- {
+		if p[i] == '/' {
+			if i == 0 { return "/" }
+			return p[:i]
+		}
+	}
+	return "."
 }

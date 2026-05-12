@@ -8,7 +8,7 @@ import { db } from '../db/client';
 import { sandboxes, templates, hosts, hostCommands, auditEvents, snapshots, volumes } from '../db/schema';
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
-import { execInvm } from '../invmAgent';
+import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile } from '../invmAgent';
 import { tryClaim as tryWarmClaim, POOL_CONFIGS } from '../warmPool';
 import { schedule } from '../scheduler';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
@@ -27,6 +27,21 @@ const ExecBody = z.object({
   cmd: z.array(z.string()).min(1),
   timeout_ms: z.number().int().min(100).max(300000).default(30000),
 });
+
+// loadRunning fetches a running, owner-checked sandbox or returns a Response (404/409).
+// Used by the file/proxy endpoints that need a live internalIp.
+async function loadRunning(c: any): Promise<any> {
+  const auth = c.get('auth');
+  const id = c.req.param('id');
+  const [sbx] = await db.select().from(sandboxes).where(and(
+    eq(sandboxes.id, id),
+    auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+  )).limit(1);
+  if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+  if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+  if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);
+  return sbx;
+}
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -208,6 +223,83 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await Bun.sleep(25);
     }
     return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
+  })
+
+  // ── file ops (streaming via invm-agent) ──
+  // GET   /v1/sandboxes/:id/files?path=/etc/hostname        → download file
+  // PUT   /v1/sandboxes/:id/files?path=/tmp/x.txt           → upload file (raw body)
+  // GET   /v1/sandboxes/:id/files/stat?path=/etc/hostname   → JSON stat
+  // GET   /v1/sandboxes/:id/files/list?path=/tmp            → JSON dir listing
+  // DELETE /v1/sandboxes/:id/files?path=/tmp/x&recurse=true → delete
+  // POST  /v1/sandboxes/:id/files/mkdir?path=/tmp/y         → mkdir -p
+  .get('/:id/files', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const path = c.req.query('path');
+    if (!path) return c.json({ error: 'path required' }, 400);
+    try {
+      const { size, mode, data } = await readFile(sbx.internalIp!, path);
+      return new Response(data, {
+        status: 200,
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': String(size),
+          'x-dnah-mode': (mode ?? 0o644).toString(8),
+        },
+      });
+    } catch (e: any) { return c.json({ error: e.message }, 404); }
+  })
+  .put('/:id/files', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const path = c.req.query('path');
+    if (!path) return c.json({ error: 'path required' }, 400);
+    const mode = parseInt(c.req.query('mode') ?? '0644', 8);
+    try {
+      // Buffer the full body — simplest correct path for files up to a few hundred MB.
+      // For multi-GB transfers the right path is chunked + shared host-disk staging,
+      // tracked in GAPS.md.
+      const buf = new Uint8Array(await c.req.arrayBuffer());
+      await writeFile(sbx.internalIp!, path, buf, mode);
+      return c.json({ ok: true, size: buf.length, mode: mode.toString(8) });
+    } catch (e: any) { return c.json({ error: e.message }, 500); }
+  })
+  .get('/:id/files/stat', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const path = c.req.query('path');
+    if (!path) return c.json({ error: 'path required' }, 400);
+    const r = await statFile(sbx.internalIp!, path);
+    if (!r.ok) return c.json({ error: r.error }, 404);
+    return c.json(r);
+  })
+  .get('/:id/files/list', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const path = c.req.query('path') ?? '/';
+    const r = await listDir(sbx.internalIp!, path);
+    if (!r.ok) return c.json({ error: r.error }, 404);
+    return c.json(r);
+  })
+  .delete('/:id/files', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const path = c.req.query('path');
+    if (!path) return c.json({ error: 'path required' }, 400);
+    const recurse = c.req.query('recurse') === 'true';
+    const r = await deletePath(sbx.internalIp!, path, recurse);
+    if (!r.ok) return c.json({ error: r.error }, 500);
+    return c.json({ ok: true });
+  })
+  .post('/:id/files/mkdir', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const path = c.req.query('path');
+    if (!path) return c.json({ error: 'path required' }, 400);
+    const mode = parseInt(c.req.query('mode') ?? '0755', 8);
+    const r = await mkdir(sbx.internalIp!, path, mode);
+    if (!r.ok) return c.json({ error: r.error }, 500);
+    return c.json({ ok: true });
   })
 
   // ── snapshots ──
