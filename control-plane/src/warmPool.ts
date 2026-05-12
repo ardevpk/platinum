@@ -29,7 +29,7 @@ type PoolConfig = {
 };
 
 export const POOL_CONFIGS: PoolConfig[] = [
-  { template: "dnah-base", cpu: 1, ramMb: 256, diskGb: 1, size: 20, snapshotName: "warm-base-256" },
+  { template: "dnah-base", cpu: 1, ramMb: 256, diskGb: 1, size: 30, snapshotName: "warm-base-256" },
 ];
 
 let started = false;

@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1438,6 +1439,12 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 		b, _ := os.ReadFile("/proc/cpuinfo")
 		return strings.Count(string(b), "processor\t:")
 	}()
+	// Honor a CPU overcommit factor. Idle sandbox VMs barely touch their vCPU; on a 6c box
+	// you can safely run dozens of agentic sandboxes per core. Set DNAH_CPU_OVERCOMMIT=N
+	// (default 1 = no overcommit) to raise the reported cpu_total.
+	if oc := os.Getenv("DNAH_CPU_OVERCOMMIT"); oc != "" {
+		if n, err := strconv.Atoi(oc); err == nil && n > 1 { cpu *= n }
+	}
 	ramMb = func() int {
 		b, _ := os.ReadFile("/proc/meminfo")
 		for _, line := range strings.Split(string(b), "\n") {

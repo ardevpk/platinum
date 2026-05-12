@@ -4,5 +4,8 @@ import * as schema from './schema';
 
 const url = process.env.DATABASE_URL ?? 'postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah';
 
-export const sql = postgres(url, { max: 20, idle_timeout: 30 });
+// max=64 — at 50-concurrent /sandboxes load each in-flight request needs ~2 connections
+// (warm-claim SELECT FOR UPDATE + INSERT + capacity UPDATE). 20 was too tight under
+// burst load. 64 gives headroom on a 60GB box.
+export const sql = postgres(url, { max: 64, idle_timeout: 30 });
 export const db = drizzle(sql, { schema });
