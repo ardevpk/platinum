@@ -26,6 +26,29 @@ DaytoNah doesn't do that. We run on the stock Ubuntu kernel (`6.8.0-88-generic`,
 
 Cube's bench numbers come from their own bare-metal hardware (model undisclosed); ours come from the Scaleway PAR2 EM-B130E spec above. The 5–8× delta is wide enough to make the relative ordering clear even allowing for hardware differences.
 
+### Daytona / E2B parity (P0 — shipped)
+
+Researched full Daytona + E2B feature surface (see [`research/daytona-features.md`](./research/daytona-features.md), [`research/e2b-features.md`](./research/e2b-features.md), [`research/gap-analysis.md`](./research/gap-analysis.md)). Shipped the highest-leverage gaps:
+
+| Capability | Daytona | E2B | DaytoNah |
+|---|:-:|:-:|:-:|
+| Template from Docker image (`ubuntu:22.04` etc.) | ✅ | ✅ | ✅ `POST /v1/templates/from-image` (async, `build_logs` streamed back) |
+| Persistent shell sessions w/ sticky `cwd` | ✅ `/process/session` | — | ✅ `/v1/sandboxes/:id/sessions[/:sid/exec]` |
+| In-sandbox git ops | ✅ toolbox `/git/*` | ✅ `sandbox.git.*` | ✅ `clone, add, commit, push, pull, checkout, status, branches, log` |
+| FS find / grep / replace | ✅ | partial | ✅ `/files/{find,grep,replace}` |
+| Per-sandbox metrics | partial (telemetry) | ✅ `getMetrics()` | ✅ `GET /:id/metrics` (cpu/mem/disk/load) |
+| Lifecycle webhooks (HMAC-signed) | ✅ Svix portal | ✅ HMAC-SHA256 | ✅ `POST /v1/webhooks` — `x-dnah-signature: sha256=…` |
+| `llms.txt` for LLM context | ✅ | — | ✅ `GET /llms.txt` |
+| Auto-stop / archive / delete | ✅ | ✅ (`onTimeout: 'pause'`) | ✅ `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days` |
+| Env vars on create | ✅ | ✅ | ✅ `env:` (E2B shape) or `envVars:` (native) |
+| Per-sandbox `language` | ✅ | per-template | ✅ |
+| Floating-tag rejection | ✅ | — | ✅ |
+| Fork as single API call | 🟡 experimental | 🟡 snapshot+create | ✅ `/:id/fork` (66 ms total) |
+| Per-sandbox egress firewall | ✅ CubeVS | ✅ domain-aware | ✅ `/:id/egress-policy` (nftables) |
+| OCI ENTRYPOINT support | ✅ | ✅ | ✅ auto-discover or override via `template-from-docker.sh --entrypoint` |
+
+E2E: `bash verify/p0-features-e2e.sh` — **16/16 green**.
+
 ### Install footprint vs Cube
 
 |  | Cube | DaytoNah |
@@ -131,15 +154,30 @@ POST   /v1/sandboxes/:id/archive        tar+zstd to cold storage
 POST   /v1/sandboxes/:id/migrate        cross-host move
 
 # Code & I/O
-POST   /v1/sandboxes/:id/exec           direct TCP exec
-POST   /v1/sandboxes/:id/run-code       Python / Bash / Node inline
+POST   /v1/sandboxes/:id/exec           direct TCP exec (P50 8 ms)
+POST   /v1/sandboxes/:id/run-code       Python / Bash / Node — lang falls back to sandbox.language
 GET    /v1/sandboxes/:id/terminal       WebSocket → in-VM PTY (xterm.js)
 POST   /v1/sandboxes/:id/ssh-keys       rotate authorized_keys
+GET    /v1/sandboxes/:id/metrics        per-sandbox cpu/ram/disk/load (E2B parity)
+
+# Persistent shell sessions (Daytona-style — cwd survives between execs)
+POST   /v1/sandboxes/:id/sessions       create  (body: {cwd})
+GET    /v1/sandboxes/:id/sessions       list
+DELETE /v1/sandboxes/:id/sessions/:sid
+POST   /v1/sandboxes/:id/sessions/:sid/exec    {cmd, timeout_ms}
+GET    /v1/sandboxes/:id/sessions/:sid/commands  history
+
+# Git ops in-sandbox (Daytona toolbox parity — shells out to git in the guest)
+POST   /v1/sandboxes/:id/git/clone | add | commit | push | pull | checkout
+GET    /v1/sandboxes/:id/git/status | branches | log
 
 # Files (streamed via invm-agent)
 PUT|GET|DELETE  /v1/sandboxes/:id/files?path=
 GET    /v1/sandboxes/:id/files/stat | list
 POST   /v1/sandboxes/:id/files/mkdir
+GET    /v1/sandboxes/:id/files/find?path=&pattern=    find by glob
+GET    /v1/sandboxes/:id/files/grep?path=&pattern=    recursive grep
+POST   /v1/sandboxes/:id/files/replace                {path, find, replace, glob}
 
 # Snapshot / clone / fork
 POST   /v1/sandboxes/:id/snapshot       ~25 ms
@@ -155,10 +193,13 @@ DELETE /v1/sandboxes/:id/expose/:port
 POST   /v1/sandboxes/:id/egress-policy  {mode: "allow"|"deny", cidrs: [...]}
 
 # Templates / volumes / ops
-GET|POST                /v1/templates                       (templates.content_hash auto-computed)
+GET|POST                /v1/templates                       (content_hash auto-computed)
+POST                    /v1/templates/from-image            ★ build from a Docker image (ubuntu:22.04 etc.) — async
 GET|POST|DELETE         /v1/volumes
+GET|POST|DELETE         /v1/webhooks                         lifecycle subscriptions, HMAC-SHA256 signed
 GET                     /v1/billing/usage                    org roll-up: units, micros, USD
 GET                     /metrics                             Prometheus
+GET                     /llms.txt                            LLM/agent context file (single-file API ref)
 GET                     /_admin/                             web dashboard
 POST                    /internal/hosts/:id/state            drain | quarantined | ready (admin)
 ```

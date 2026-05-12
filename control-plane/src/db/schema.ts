@@ -59,16 +59,54 @@ export const templates = pgTable('templates', {
   // Lets callers verify a template is byte-identical to what they expect — and
   // gives us a stable "image identity" that survives renames or `version` bumps.
   contentHash: text('content_hash'),
-  // Source image (e.g. "python:3.13-slim" or "ubuntu:22.04@sha256:..."). Set when
-  // the template was built from a Docker/OCI image via POST /v1/templates/from-image.
-  // Null for templates registered with an explicit rootfsPath.
   image: text('image'),
-  // Entrypoint baked into /sbin/dnah-app at template-build time. Null falls back
-  // to "sleep infinity" — matches Daytona's snapshot model.
   entrypoint: text('entrypoint'),
-  // Build progress visible to the panel + clients.
   buildLogs: text('build_logs'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// Persistent shell sessions — like Daytona's `POST /process/session`. Each session
+// has a stable cwd that survives between exec calls. We don't yet keep a long-lived
+// shell process; instead the cwd is captured/replayed on each /exec to keep the
+// implementation small. Env vars are taken from the parent sandbox's envVars.
+export const sessions = pgTable('sessions', {
+  id:        text('id').primaryKey(),
+  sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id),
+  cwd:       text('cwd').notNull().default('/root'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({ sbxIdx: index('sess_sbx_idx').on(t.sandboxId) }));
+
+export const sessionCommands = pgTable('session_commands', {
+  id:         text('id').primaryKey(),
+  sessionId:  text('session_id').notNull().references(() => sessions.id),
+  cmd:        text('cmd').notNull(),
+  stdout:     text('stdout').default(''),
+  stderr:     text('stderr').default(''),
+  exitCode:   integer('exit_code'),
+  cwd:        text('cwd'),
+  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+});
+
+// Outbound webhooks per org — same shape Daytona / E2B publish. Events fire on
+// every sandbox state transition + template/volume lifecycle. HMAC-SHA256 over
+// the JSON body with `secret`, header `x-dnah-signature: sha256=<hex>`.
+export const webhooks = pgTable('webhooks', {
+  id:        text('id').primaryKey(),
+  orgId:     text('org_id').notNull().references(() => orgs.id),
+  url:       text('url').notNull(),
+  secret:    text('secret').notNull(),
+  events:    jsonb('events').$type<string[]>().notNull().default([]),
+  enabled:   text('enabled').notNull().default('true'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// Revoked HMAC port-exposure tokens. The edge proxy checks here before letting a
+// signed URL through; tokens with future-expiry are kept until their natural ttl.
+export const tokenRevocations = pgTable('token_revocations', {
+  token:     text('token').primaryKey(),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }).defaultNow().notNull(),
+  reason:    text('reason'),
 });
 
 export const sandboxes = pgTable('sandboxes', {

@@ -149,6 +149,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       if (u.state === 'deleted') upd.deletedAt = new Date();
       await db.update(sandboxes).set(upd).where(eq(sandboxes.id, u.sandboxId));
+
+      // Fire webhooks for every state transition. Best-effort, doesn't block.
+      try {
+        const { fireWebhook } = await import('../webhookEmitter');
+        const [sbxRow] = await db.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+        if (sbxRow && sbxRow.orgId !== 'org_pool_warm_internal') {
+          fireWebhook(sbxRow.orgId, 'sandbox.state_updated', {
+            sandbox_id: u.sandboxId, state: u.state, internal_ip: u.internalIp,
+          });
+        }
+      } catch {}
     }
 
     // Template build completion: ratify state + persist buildLogs + content_hash.
@@ -178,6 +189,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         buildLogs: (r.buildLogs as string) ?? body.errorMessage ?? null,
         contentHash: contentHash ?? null,
       }).where(eq(templates.id, r.templateId));
+      try {
+        const { fireWebhook } = await import('../webhookEmitter');
+        const [t] = await db.select().from(templates).where(eq(templates.id, r.templateId)).limit(1);
+        if (t?.orgId) fireWebhook(t.orgId, 'template.state_updated', {
+          template_id: r.templateId, state: isDone ? 'ready' : 'failed', image: t.image,
+        });
+      } catch {}
     }
 
     return c.json({ ok: true });

@@ -49,6 +49,10 @@ const ExecBody = z.object({
   timeout_ms: z.number().int().min(100).max(300000).default(30000),
 });
 
+// Shell-escape a string into single-quoted bash form. Used by /files/find,
+// /files/grep, /files/replace to safely interpolate user-supplied paths/patterns.
+function shellq(s: string): string { return "'" + s.replace(/'/g, "'\\''") + "'"; }
+
 // Owner-scoped fetch — admins see everything, normal callers see only their org.
 async function loadSbx(c: any) {
   const auth = c.get('auth');
@@ -433,6 +437,96 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!r.ok) return c.json({ error: r.error }, 500);
     return c.json({ ok: true });
   })
+  // GET /:id/files/find?path=&pattern=&max=  — find filenames matching a glob.
+  // Equivalent to Daytona's toolbox /files/search. Shell-wraps `find`; the
+  // pattern is whatever `find -name` accepts.
+  .get('/:id/files/find', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const path = c.req.query('path') ?? '/';
+    const pattern = c.req.query('pattern') ?? '*';
+    const max = Math.max(1, Math.min(parseInt(c.req.query('max') ?? '500') || 500, 5000));
+    const r = await execInvm(sbx.internalIp!, ['sh', '-c', `find ${shellq(path)} -name ${shellq(pattern)} 2>/dev/null | head -${max}`], 15000);
+    return c.json({ ok: r.ok, matches: (r.stdout ?? '').split('\n').filter(Boolean) });
+  })
+
+  // GET /:id/files/grep?path=&pattern=&max=  — recursive grep across files.
+  // Daytona's /files/find (their grep variant). Returns one line per match
+  // with file:line:content.
+  .get('/:id/files/grep', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const path = c.req.query('path') ?? '/';
+    const pattern = c.req.query('pattern');
+    if (!pattern) return c.json({ error: 'pattern required' }, 400);
+    const max = Math.max(1, Math.min(parseInt(c.req.query('max') ?? '500') || 500, 5000));
+    const r = await execInvm(sbx.internalIp!, ['sh', '-c', `grep -RHn -- ${shellq(pattern)} ${shellq(path)} 2>/dev/null | head -${max}`], 30000);
+    return c.json({ ok: r.ok, lines: (r.stdout ?? '').split('\n').filter(Boolean) });
+  })
+
+  // POST /:id/files/replace  { path, find, replace, glob? }  — sed -i across files.
+  // Matches Daytona's /files/replace. `find`/`replace` are passed verbatim as
+  // ERE patterns to `sed -E`. `glob` (default "*") restricts which files.
+  .post('/:id/files/replace', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const b = z.object({
+      path: z.string(), find: z.string().min(1), replace: z.string(),
+      glob: z.string().default('*'),
+    }).parse(await c.req.json());
+    // Build a sed-safe expression: pick a delimiter unlikely to be in either
+    // operand. Falls back to `|`.
+    const delim = ['/', '#', '|', '!', '@', '%'].find(d => !b.find.includes(d) && !b.replace.includes(d)) ?? '|';
+    const expr = `s${delim}${b.find}${delim}${b.replace}${delim}g`;
+    const r = await execInvm(sbx.internalIp!, ['sh', '-c',
+      `find ${shellq(b.path)} -type f -name ${shellq(b.glob)} -print0 2>/dev/null | xargs -0 -r sed -i -E ${shellq(expr)} 2>&1`,
+    ], 60000);
+    return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
+  })
+
+  // GET /:id/metrics  — per-sandbox stats. Returns allocated resources, age,
+  // state, last_activity. We read live in-guest usage (CPU/RAM/disk) by exec'ing
+  // a tiny script inside the sandbox via invm-agent so we don't need an extra
+  // out-of-band host-agent HTTP server. Roughly matches E2B's Sandbox.getMetrics()
+  // shape — { ts, cpu_count, mem_total_mb, mem_used_mb, disk_used_mb, age_s, ... }.
+  .get('/:id/metrics', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+
+    const base = {
+      ts: new Date().toISOString(),
+      state: sbx.state,
+      cpu_count: sbx.cpu,
+      mem_total_mb: sbx.ramMb,
+      disk_total_gb: sbx.diskGb,
+      gpus: sbx.gpus,
+      created_at: sbx.createdAt,
+      started_at: sbx.startedAt,
+      last_activity_at: (sbx as any).lastActivityAt,
+      age_seconds: Math.round((Date.now() - new Date(sbx.createdAt).getTime()) / 1000),
+    };
+    if (sbx.state !== 'running' || !sbx.internalIp) return c.json(base);
+    try {
+      const r = await execInvm(sbx.internalIp,
+        ['sh', '-c', `awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{printf "%d %d", (t-a)/1024, t/1024}' /proc/meminfo; printf "|"; awk '{print $1}' /proc/loadavg; printf "|"; df -m / 2>/dev/null | awk 'NR==2{print $3}'`],
+        2000);
+      const [memPart = '', loadPart = '', diskPart = ''] = (r.stdout ?? '').split('|');
+      const [memUsedMb, memTotalMb] = memPart.trim().split(/\s+/).map(Number);
+      return c.json({
+        ...base,
+        mem_used_mb:  Number.isFinite(memUsedMb)  ? memUsedMb  : undefined,
+        mem_guest_total_mb: Number.isFinite(memTotalMb) ? memTotalMb : undefined,
+        load_1m:      parseFloat(loadPart.trim()) || 0,
+        disk_used_mb: parseInt(diskPart.trim(), 10) || 0,
+      });
+    } catch { return c.json(base); }
+  })
+
   .post('/:id/files/mkdir', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
@@ -792,9 +886,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
 
     const lang = body.lang ?? (sbx as any).language ?? 'python';
-    const cmd = lang === 'python' ? ['python3', '-c', body.code]
-              : lang === 'node'   ? ['node', '-e', body.code]
-              :                     ['bash', '-c', body.code];
+    // Inject sandbox.envVars via `env K=V ...` regardless of language so we
+    // don't depend on the guest's shell sourcing /etc/environment.
+    const envArgs: string[] = [];
+    const ev = (sbx as any).envVars as Record<string, string> | undefined;
+    if (ev && Object.keys(ev).length) {
+      envArgs.push('env');
+      for (const [k, v] of Object.entries(ev)) envArgs.push(`${k}=${v}`);
+    }
+    const cmd = lang === 'python' ? [...envArgs, 'python3', '-c', body.code]
+              : lang === 'node'   ? [...envArgs, 'node', '-e', body.code]
+              :                     [...envArgs, 'bash', '-c', body.code];
     const t0 = Date.now();
     const result = await execInvm(sbx.internalIp, cmd, body.timeout_ms);
     const duration_ms = Date.now() - t0;

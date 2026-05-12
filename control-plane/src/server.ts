@@ -8,6 +8,9 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { volumesRoute } from './api/volumes';
+import { sessionsRoute } from './api/sessions';
+import { gitRoute } from './api/git';
+import { webhooksRoute } from './api/webhooks';
 import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage } from './billing';
@@ -40,8 +43,11 @@ app.use('/v1/*', authMiddleware);
 app.use('/internal/*', authMiddleware);
 
 app.route('/v1/sandboxes', sandboxesRoute);
+app.route('/v1/sandboxes/:id/sessions', sessionsRoute);
+app.route('/v1/sandboxes/:id/git', gitRoute);
 app.route('/v1/templates', templatesRoute);
 app.route('/v1/volumes', volumesRoute);
+app.route('/v1/webhooks', webhooksRoute);
 
 // Billing roll-up. Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
 app.get('/v1/billing/usage', async (c) => {
@@ -136,6 +142,20 @@ function ipToInt(ip: string): number | null {
   if (parts.length !== 4 || parts.some(n => !Number.isFinite(n) || n < 0 || n > 255)) return null;
   return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
 }
+
+// LLM context — single file with every endpoint + example. Inspired by
+// Daytona's llms.txt + Anthropic's llms.txt convention. No auth — the file
+// describes the API surface, not secrets. Cached by clients normally; we let
+// the browser cache it for 5 min.
+app.get('/llms.txt', async (c) => {
+  for (const base of ['./mini-panel/', '../mini-panel/']) {
+    const file = Bun.file(`${base}llms.txt`);
+    if (await file.exists()) return new Response(file, {
+      headers: { 'cache-control': 'public, max-age=300', 'content-type': 'text/plain; charset=utf-8' },
+    });
+  }
+  return c.notFound();
+});
 
 if (PANEL_ENABLED) {
   app.get('/_admin/*', async (c) => {
