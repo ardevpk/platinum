@@ -2,14 +2,14 @@
 // Routes  http(s)://<port>-<sbx_short_id>.<host_ip>.nip.io  →  internal VM ip:port
 // Source of truth: Postgres `sandboxes` table (internalIp + exposedPorts).
 //
-// Hot path: parse Host → cache lookup (1s TTL) → fetch upstream → stream response.
-// WebSocket upgrade: forward to upstream as plain HTTP upgrade.
+// Hot path: parse Host → cache lookup (200ms TTL) → fetch upstream → stream response.
+// WebSocket upgrade: open client WS to upstream, forward messages bidirectionally.
 
 import postgres from 'postgres';
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 const DB = postgres(process.env.DATABASE_URL ?? 'postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah');
-const CACHE_TTL_MS = 200;  // tight cache so expose changes propagate quickly
+const CACHE_TTL_MS = 200;
 
 type Route = {
   fullId: string;
@@ -72,8 +72,6 @@ async function verifyHmac(token: string, sandboxId: string, port: number): Promi
 }
 
 function parseHost(host: string): { port: number; shortId: string } | null {
-  // Expected: `<port>-<shortid>.<rest>` where rest contains the IP+nip.io OR a real domain.
-  // Accept also CamelCase by lowercasing.
   const first = host.toLowerCase().split('.')[0] ?? '';
   const m = first.match(/^(\d+)-([a-z0-9]+)$/);
   if (!m) return null;
@@ -83,7 +81,6 @@ function parseHost(host: string): { port: number; shortId: string } | null {
 }
 
 async function notFound(reason: string): Promise<Response> {
-  // Constant-time-ish; same body, same headers.
   return new Response(`<!doctype html><meta charset=utf-8><title>404</title>
 <body style="font-family:ui-monospace,monospace;background:#0a0a0a;color:#999;padding:40px">
   <h1 style="color:#fff">404</h1>
@@ -95,7 +92,15 @@ async function notFound(reason: string): Promise<Response> {
   });
 }
 
-const server = Bun.serve({
+// Upgrade-data shape attached when the proxy accepts a WebSocket from the client.
+type WSData = {
+  upstreamUrl: string;       // ws://<internalIp>:<port><pathAndQuery>
+  upstreamHeaders: Record<string, string>;
+  upstream?: WebSocket;      // populated in open()
+  pendingFromClient: (string | Uint8Array)[]; // buffered before upstream opens
+};
+
+const server = Bun.serve<WSData>({
   port: PORT,
   async fetch(req, srv) {
     const start = performance.now();
@@ -115,25 +120,36 @@ const server = Bun.serve({
       const token = url.searchParams.get('t') ?? req.headers.get('x-dnah-token');
       if (!token) return notFound('token-required');
       if (!(await verifyHmac(token, route.fullId, parsed.port))) {
-        // 50ms delay then 404 to defeat timing-based enumeration
         await new Promise(r => setTimeout(r, 50));
         return notFound('bad-token');
       }
     }
 
-    // Strip our `?t=` token before forwarding upstream
     url.searchParams.delete('t');
     const cleanQs = url.searchParams.toString();
-    const upstream = `http://${route.internalIp}:${parsed.port}${url.pathname}${cleanQs ? '?' + cleanQs : ''}`;
+    const pathAndQs = url.pathname + (cleanQs ? '?' + cleanQs : '');
 
-    // WebSocket upgrade?
+    // ── WebSocket upgrade ──
     if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-      // Bun.serve doesn't yet support transparent WS reverse-proxy out of the box;
-      // do a TCP-tunnel via HTTP CONNECT-style is complex. For v1, return 501 and TODO.
-      return new Response('WebSocket proxy not yet implemented', { status: 501 });
+      const upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
+      const fwHeaders: Record<string, string> = {};
+      // Carry over a small set of headers the upstream might care about.
+      for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent']) {
+        const v = req.headers.get(h);
+        if (v) fwHeaders[h] = v;
+      }
+      fwHeaders['x-forwarded-for'] = srv.requestIP(req)?.address ?? '';
+      fwHeaders['x-forwarded-host'] = host;
+
+      const ok = srv.upgrade<WSData>(req, {
+        data: { upstreamUrl, upstreamHeaders: fwHeaders, pendingFromClient: [] },
+      });
+      if (!ok) return new Response('upgrade failed', { status: 500 });
+      return undefined as any;
     }
 
-    // Forward HTTP request
+    // ── HTTP forward ──
+    const upstream = `http://${route.internalIp}:${parsed.port}${pathAndQs}`;
     const fwHeaders = new Headers(req.headers);
     fwHeaders.set('host', `${parsed.port}-${parsed.shortId}.dnah.local`);
     fwHeaders.set('x-forwarded-for', srv.requestIP(req)?.address ?? '');
@@ -150,12 +166,64 @@ const server = Bun.serve({
       });
       const dur = (performance.now() - start).toFixed(1);
       console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);
-      // Pass through response headers + body (streaming)
       return new Response(resp.body, { status: resp.status, headers: resp.headers });
     } catch (e: any) {
       console.log(`[edge] ${req.method} ${host} ERR ${e.message}`);
       return new Response(`Upstream error: ${e.message}`, { status: 502 });
     }
+  },
+
+  websocket: {
+    open(ws) {
+      const data = ws.data;
+      console.log(`[edge-ws] open → ${data.upstreamUrl}`);
+      // Open client WebSocket to upstream. Bun's WebSocket constructor accepts an
+      // options object with `headers` for forwarding the original auth/cookie.
+      const upstream = new WebSocket(data.upstreamUrl, {
+        // @ts-ignore — Bun-specific extension
+        headers: data.upstreamHeaders,
+      });
+      data.upstream = upstream;
+      upstream.binaryType = 'arraybuffer';
+
+      upstream.addEventListener('open', () => {
+        // Drain any pending client messages that arrived before upstream connected.
+        for (const m of data.pendingFromClient) upstream.send(m as any);
+        data.pendingFromClient = [];
+      });
+      upstream.addEventListener('message', (ev) => {
+        try {
+          if (typeof ev.data === 'string') ws.send(ev.data);
+          else ws.send(new Uint8Array(ev.data as ArrayBuffer));
+        } catch (e: any) { console.log(`[edge-ws] client send err: ${e.message}`); }
+      });
+      upstream.addEventListener('close', (ev) => {
+        try { ws.close(ev.code || 1000, ev.reason || 'upstream closed'); } catch {}
+      });
+      upstream.addEventListener('error', (ev: any) => {
+        console.log(`[edge-ws] upstream err: ${ev?.message ?? 'unknown'}`);
+        try { ws.close(1011, 'upstream error'); } catch {}
+      });
+    },
+    message(ws, message) {
+      const u = ws.data.upstream;
+      if (u && u.readyState === WebSocket.OPEN) {
+        try {
+          if (typeof message === 'string') u.send(message);
+          else u.send(message);
+        } catch (e: any) { console.log(`[edge-ws] upstream send err: ${e.message}`); }
+      } else {
+        // Buffer until open
+        ws.data.pendingFromClient.push(message);
+      }
+    },
+    close(ws, code, reason) {
+      const u = ws.data.upstream;
+      if (u && u.readyState <= WebSocket.OPEN) {
+        try { u.close(code || 1000, reason || 'client closed'); } catch {}
+      }
+      console.log(`[edge-ws] close ${code} ${reason}`);
+    },
   },
 });
 
