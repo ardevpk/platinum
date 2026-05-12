@@ -30,8 +30,6 @@ import (
 	"time"
 )
 
-// vsock package no longer needed on host side — we use unix socket bridge
-var _ = strings.HasPrefix
 
 const (
 	agentVersion = "0.1.0"
@@ -137,7 +135,11 @@ func releaseIP(o int) {
 }
 
 func setupTAP(tapName, mac string) error {
-	// ip tuntap add dev tapNN mode tap; ip link set tapNN master dnah-br0; ip link set tapNN up
+	// Idempotent: if a TAP with this name exists (orphan from a previous failed
+	// create whose cleanup didn't run), delete it first. Avoids EBUSY collisions
+	// under burst load. Anything actively using a TAP with this exact name was
+	// already broken — its CH process needs cleanup anyway.
+	exec.Command("ip", "link", "del", "dev", tapName).Run()
 	cmds := [][]string{
 		{"ip", "tuntap", "add", "dev", tapName, "mode", "tap"},
 		{"ip", "link", "set", "dev", tapName, "master", bridgeName},
@@ -1439,12 +1441,13 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 		b, _ := os.ReadFile("/proc/cpuinfo")
 		return strings.Count(string(b), "processor\t:")
 	}()
-	// Honor a CPU overcommit factor. Idle sandbox VMs barely touch their vCPU; on a 6c box
-	// you can safely run dozens of agentic sandboxes per core. Set DNAH_CPU_OVERCOMMIT=N
-	// (default 1 = no overcommit) to raise the reported cpu_total.
-	if oc := os.Getenv("DNAH_CPU_OVERCOMMIT"); oc != "" {
-		if n, err := strconv.Atoi(oc); err == nil && n > 1 { cpu *= n }
-	}
+	// Idle sandbox VMs barely touch their vCPU. Default to a 20× overcommit so that
+	// burst load (50+ concurrent /sandboxes) doesn't hit "no capacity" 503s on a small
+	// host. Override with DNAH_CPU_OVERCOMMIT=N — 1 disables.
+	oc := os.Getenv("DNAH_CPU_OVERCOMMIT")
+	overcommit := 20
+	if oc != "" { if n, err := strconv.Atoi(oc); err == nil && n >= 1 { overcommit = n } }
+	cpu *= overcommit
 	ramMb = func() int {
 		b, _ := os.ReadFile("/proc/meminfo")
 		for _, line := range strings.Split(string(b), "\n") {

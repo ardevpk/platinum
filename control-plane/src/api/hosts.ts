@@ -133,10 +133,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (u.internalIp) upd.internalIp = u.internalIp;
       if (u.errorMessage) upd.errorMessage = u.errorMessage;
       if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
-      if (u.state === 'stopped' || u.state === 'deleted') {
+      // Any terminal state must release capacity. Missing 'failed-start' here was the
+      // root cause of the 503 "no capacity" errors under burst load — failed creates
+      // kept their cpu/ram allocation forever.
+      if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
         upd.stoppedAt = new Date();
         const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
-        if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb);
+        if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0);
         // On delete: detach any attached volumes (return to 'available')
         if (u.state === 'deleted') {
           const { volumes } = await import('../db/schema');

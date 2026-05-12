@@ -111,9 +111,6 @@ async function sampleUptime(): Promise<void> {
   for (const row of (rows as any[])) {
     await emitUptimeRow(row.org_id, row.id, row.cpu, row.ram_mb, 60).catch(() => {});
   }
-  if ((rows as any[]).length) {
-    console.log(`[billing] uptime sample: ${(rows as any[]).length} running sandboxes`);
-  }
 }
 
 // GET handler — returns this org's usage for an optional time window.

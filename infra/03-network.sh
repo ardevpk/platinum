@@ -26,6 +26,11 @@ if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
 else
   ok "$BRIDGE already exists"
 fi
+# Strip any stale addresses (e.g. /24 from an older revision of this script) — VMs
+# boot with dnah_mask=16, so anything else makes them unreachable until reconciled.
+for stale in $(ip -o -4 addr show dev "$BRIDGE" | awk '{print $4}' | grep -v "^${HOST_IP}/16$" || true); do
+  ip addr del "$stale" dev "$BRIDGE" 2>/dev/null || true
+done
 ip addr show dev "$BRIDGE" | grep -q "$HOST_IP/16" || ip addr add "$HOST_IP/16" dev "$BRIDGE"
 ip link set "$BRIDGE" up
 

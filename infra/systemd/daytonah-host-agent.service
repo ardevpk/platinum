@@ -5,6 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# KillMode=process so a host-agent restart doesn't take down the cloud-hypervisor
+# child processes (each sandbox VM). recoverRunningVMs() on startup rediscovers
+# any CH that survived.
+KillMode=process
 Environment=CONTROL_PLANE_URL=http://127.0.0.1:3000
 Environment=ADMIN_TOKEN=dev_admin_token_change_me
 ExecStart=/usr/local/bin/host-agent

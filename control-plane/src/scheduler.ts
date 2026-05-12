@@ -2,10 +2,46 @@
 // Reference: research/07 §5, BUILD.md §10.1.
 
 import { db } from './db/client';
-import { hosts } from './db/schema';
+import { hosts, sandboxes } from './db/schema';
 import { sql } from 'drizzle-orm';
 
 export type Placement = { hostId: string; vsockCid: number };
+
+// Inline capacity recompute — when the scheduler is about to 503, run this first to
+// drop any leaked allocations from the host row, then retry. The reconciler does the
+// same job on a 10 s cycle, but we want zero recovery window for user-visible 503s.
+async function reconcileHostCapacity(): Promise<void> {
+  await db.execute(sql`
+    WITH live AS (
+      SELECT host_id,
+             COALESCE(SUM(cpu), 0)::int      AS cpu,
+             COALESCE(SUM(ram_mb), 0)::int   AS ram_mb,
+             COALESCE(SUM(disk_gb), 0)::int  AS disk_gb,
+             COALESCE(SUM(gpus), 0)::int     AS gpus
+        FROM ${sandboxes}
+       WHERE deleted_at IS NULL
+         AND state NOT IN ('failed-start', 'archived')
+       GROUP BY host_id
+    )
+    UPDATE hosts h
+       SET cpu_allocated     = COALESCE(l.cpu, 0),
+           ram_allocated_mb  = COALESCE(l.ram_mb, 0),
+           disk_allocated_gb = COALESCE(l.disk_gb, 0),
+           gpu_allocated     = COALESCE(l.gpus, 0)
+      FROM live l
+     WHERE h.id = l.host_id
+  `);
+  await db.execute(sql`
+    UPDATE hosts h
+       SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0
+     WHERE NOT EXISTS (
+       SELECT 1 FROM ${sandboxes} s
+        WHERE s.host_id = h.id AND s.deleted_at IS NULL
+          AND s.state NOT IN ('failed-start', 'archived')
+     )
+       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
+  `);
+}
 
 export async function schedule(req: { cpu: number; ramMb: number; diskGb: number; gpus?: number }): Promise<Placement | null> {
   const gpus = req.gpus ?? 0;
@@ -36,8 +72,39 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
        AND (gpu_total - gpu_allocated) >= ${gpus}
      RETURNING id
   `);
-  const row = (result as any[])[0];
-  if (!row) return null;
+  let row = (result as any[])[0];
+  if (!row) {
+    // Try once more after reconciling live capacity. Catches the burst case where
+    // capacity was just released but `cpu_allocated` hadn't been zeroed yet.
+    await reconcileHostCapacity().catch(() => {});
+    const retry = await db.execute(sql`
+      WITH cand AS (
+        SELECT id FROM ${hosts}
+        WHERE state = 'ready'
+          AND (cpu_total - cpu_allocated) >= ${req.cpu}
+          AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+          AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
+          AND (gpu_total - gpu_allocated) >= ${gpus}
+          AND extract(epoch from now() - last_heartbeat) < 30
+        ORDER BY (cpu_total - cpu_allocated) DESC
+        LIMIT 1
+        FOR UPDATE
+      )
+      UPDATE ${hosts}
+         SET cpu_allocated      = cpu_allocated + ${req.cpu},
+             ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
+             disk_allocated_gb  = disk_allocated_gb + ${req.diskGb},
+             gpu_allocated      = gpu_allocated + ${gpus}
+       WHERE id IN (SELECT id FROM cand)
+         AND (cpu_total - cpu_allocated) >= ${req.cpu}
+         AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
+         AND (gpu_total - gpu_allocated) >= ${gpus}
+       RETURNING id
+    `);
+    row = (retry as any[])[0];
+    if (!row) return null;
+  }
   const vsockCid = 100 + Math.floor(Math.random() * 100000);
   return { hostId: row.id, vsockCid };
 }

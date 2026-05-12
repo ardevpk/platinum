@@ -38,15 +38,20 @@ const ExecBody = z.object({
   timeout_ms: z.number().int().min(100).max(300000).default(30000),
 });
 
-// loadRunning fetches a running, owner-checked sandbox or returns a Response (404/409).
-// Used by the file/proxy endpoints that need a live internalIp.
-async function loadRunning(c: any): Promise<any> {
+// Owner-scoped fetch — admins see everything, normal callers see only their org.
+async function loadSbx(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
   const [sbx] = await db.select().from(sandboxes).where(and(
     eq(sandboxes.id, id),
     auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
   )).limit(1);
+  return { sbx, auth, id };
+}
+
+// loadRunning fetches a running, owner-checked sandbox or returns a Response (404/409).
+async function loadRunning(c: any): Promise<any> {
+  const { sbx } = await loadSbx(c);
   if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
   if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);

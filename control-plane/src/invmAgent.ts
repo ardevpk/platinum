@@ -81,11 +81,15 @@ function jsonHeader(obj: any): Uint8Array {
 }
 
 async function openSession(ip: string, timeoutMs: number): Promise<Session> {
+  // Bound the connect phase by timeoutMs — without this, a dead IP waits for the
+  // kernel's tcp_syn_retries (~63 s default), which serialised the reconciler under
+  // load and stalled phantom-running detection.
   const sock: Socket = await new Promise((resolve, reject) => {
     const s = connect({ host: ip, port: GUEST_PORT });
-    const onErr = (e: Error) => { s.removeAllListeners(); reject(e); };
+    const cancel = setTimeout(() => { s.destroy(new Error(`connect timeout ${timeoutMs}ms to ${ip}:${GUEST_PORT}`)); }, timeoutMs);
+    const onErr = (e: Error) => { clearTimeout(cancel); s.removeAllListeners(); reject(e); };
     s.once("error", onErr);
-    s.once("connect", () => { s.removeListener("error", onErr); resolve(s); });
+    s.once("connect", () => { clearTimeout(cancel); s.removeListener("error", onErr); resolve(s); });
   });
 
   // Pull-style buffer: collect incoming data, hand out bytes on demand.

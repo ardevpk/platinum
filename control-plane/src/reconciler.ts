@@ -22,7 +22,8 @@ import { sql } from 'drizzle-orm';
 import { pingInvm } from './invmAgent';
 import { releaseCapacity } from './scheduler';
 
-const CYCLE_MS = 30_000;
+const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
+                            // 30s left a 503 window between bursts in the burst-e2e test.
 const PROVISIONING_STUCK_MS = 5 * 60 * 1000;
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 
@@ -63,20 +64,24 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] stuck provisioning → failed-start: ${row.id}`);
   }
 
-  // 2) Phantom running → ping the recorded IP. Two consecutive misses = mark failed.
+  // 2) Phantom running → ping every recorded IP in parallel. Two consecutive misses = mark failed.
+  // Pool VMs are included so reconciler can heal the pool, but the warmPool maintainer
+  // will refill any failed-start ones in the next cycle.
   const candidates = await db.execute(sql`
     SELECT id, internal_ip, host_id, cpu, ram_mb, disk_gb FROM ${sandboxes}
      WHERE state = 'running'
        AND internal_ip IS NOT NULL
        AND deleted_at IS NULL
-       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-     LIMIT 100
+     LIMIT 500
   `);
-  for (const row of (candidates as any[])) {
+  const rows = candidates as any[];
+  // Ping all in parallel — at 500 candidates × 1.5 s sequential we'd fall behind
+  // the cycle. Parallel finishes in ~one timeout window total.
+  const results = await Promise.all(rows.map(r => pingInvm(r.internal_ip, 1500).catch(() => false)));
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
     const id: string = row.id;
-    const ip: string = row.internal_ip;
-    const ok = await pingInvm(ip, 1500).catch(() => false);
-    if (ok) { phantomMisses.delete(id); continue; }
+    if (results[i]) { phantomMisses.delete(id); continue; }
     const misses = (phantomMisses.get(id) ?? 0) + 1;
     phantomMisses.set(id, misses);
     if (misses >= 2) {
@@ -89,7 +94,7 @@ async function cycle(): Promise<void> {
       `);
       if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb).catch(() => {});
       phantomMisses.delete(id);
-      console.log(`[reconciler] phantom running → failed-start: ${id} (${ip})`);
+      console.log(`[reconciler] phantom running → failed-start: ${id} (${row.internal_ip})`);
     }
   }
 
@@ -109,4 +114,41 @@ async function cycle(): Promise<void> {
   for (const row of (orphans as any[])) {
     console.log(`[reconciler] orphan cmd → failed: ${row.id}`);
   }
+
+  // 4) Capacity reconciliation — recompute hosts.cpu_allocated/ram_allocated/disk_allocated
+  // from the truth (sum of active sandboxes) every cycle. Any drift from leaked
+  // allocations gets healed here, so a buggy code path can't poison the host's
+  // free-capacity calculation for more than 30 s.
+  await db.execute(sql`
+    WITH live AS (
+      SELECT host_id,
+             COALESCE(SUM(cpu), 0)::int      AS cpu,
+             COALESCE(SUM(ram_mb), 0)::int   AS ram_mb,
+             COALESCE(SUM(disk_gb), 0)::int  AS disk_gb,
+             COALESCE(SUM(gpus), 0)::int     AS gpus
+        FROM ${sandboxes}
+       WHERE deleted_at IS NULL
+         AND state NOT IN ('failed-start', 'archived')
+       GROUP BY host_id
+    )
+    UPDATE hosts h
+       SET cpu_allocated      = COALESCE(l.cpu, 0),
+           ram_allocated_mb   = COALESCE(l.ram_mb, 0),
+           disk_allocated_gb  = COALESCE(l.disk_gb, 0),
+           gpu_allocated      = COALESCE(l.gpus, 0)
+      FROM live l
+     WHERE h.id = l.host_id
+  `);
+  // Hosts with zero live sandboxes need to be zeroed too.
+  await db.execute(sql`
+    UPDATE hosts h
+       SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0
+     WHERE NOT EXISTS (
+       SELECT 1 FROM ${sandboxes} s
+        WHERE s.host_id = h.id
+          AND s.deleted_at IS NULL
+          AND s.state NOT IN ('failed-start', 'archived')
+     )
+       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
+  `);
 }
