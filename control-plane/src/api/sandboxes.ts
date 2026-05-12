@@ -343,6 +343,53 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (e: any) { return c.json({ error: e.message }, 500); }
   })
 
+  // ── stop / start lifecycle (identity preserved) ──
+  .post('/:id/stop', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
+
+    await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, id));
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`,
+      hostId: sbx.hostId!,
+      sandboxId: id,
+      op: 'sandbox.stop',
+      payload: { sandboxId: id },
+      status: 'pending',
+    });
+    await audit(auth, 'sandbox.stop', id, c);
+    return c.json({ id, state: 'stopping' });
+  })
+  .post('/:id/start', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (sbx.state !== 'stopped') return c.json({ error: 'sandbox not stopped', state: sbx.state }, 409);
+
+    await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`,
+      hostId: sbx.hostId!,
+      sandboxId: id,
+      op: 'sandbox.start',
+      payload: { sandboxId: id },
+      status: 'pending',
+    });
+    await audit(auth, 'sandbox.start', id, c);
+    return c.json({ id, state: 'starting' });
+  })
+
   // ── snapshots ──
   .post('/:id/snapshot', async (c) => {
     const auth = c.get('auth');

@@ -160,6 +160,10 @@ func main() {
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
 
+	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
+	// Lets stop/exec/file ops keep working across host-agent restarts.
+	recoverRunningVMs()
+
 	// 2. Heartbeat loop
 	go heartbeatLoop(ctx)
 
@@ -345,6 +349,27 @@ func handle(ctx context.Context, c hostCommand) {
 		} else {
 			errMsg = "in-VM agent didn't respond within 15s after clone"
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		}
+
+	case "sandbox.stop":
+		var p struct{ SandboxID string `json:"sandboxId"` }
+		_ = json.Unmarshal(c.Payload, &p)
+		if err := pauseAndSave(p.SandboxID); err != nil {
+			errMsg = err.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "errorMessage": errMsg}
+		} else {
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "stopped"}
+		}
+
+	case "sandbox.start":
+		var p struct{ SandboxID string `json:"sandboxId"` }
+		_ = json.Unmarshal(c.Payload, &p)
+		ip, err := loadAndResume(p.SandboxID)
+		if err != nil {
+			errMsg = err.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else {
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
 	case "template.snapshot":
@@ -928,6 +953,177 @@ func guestSendRaw(ip string, payload map[string]any, timeout time.Duration) erro
 		return fmt.Errorf("guest err: %s", errStr)
 	}
 	return nil
+}
+
+// recoverRunningVMs scans /var/dnah/data/vms/* for CH processes that survived
+// a host-agent restart. For each one with a live api.sock that responds to
+// `ch-remote info`, it reconstructs the in-memory vmEntry so subsequent ops
+// (stop, exec via direct TCP fallback, file ops) keep working.
+func recoverRunningVMs() {
+	root := filepath.Join(dataRoot, "vms")
+	entries, err := os.ReadDir(root)
+	if err != nil { return }
+	recovered := 0
+	for _, e := range entries {
+		if !e.IsDir() { continue }
+		sandboxID := e.Name()
+		if !strings.HasPrefix(sandboxID, "sbx_") { continue }
+		jailDir := filepath.Join(root, sandboxID)
+		apiSock := filepath.Join(jailDir, "api.sock")
+		if _, err := os.Stat(apiSock); err != nil { continue }
+		out, err := exec.Command("ch-remote", "--api-socket", apiSock, "info").Output()
+		if err != nil {
+			// dead socket — clean up so it doesn't confuse future spawns
+			_ = os.Remove(apiSock)
+			continue
+		}
+		var info struct {
+			Config struct {
+				Net []struct{ Tap, Mac string } `json:"net"`
+			} `json:"config"`
+		}
+		if err := json.Unmarshal(out, &info); err != nil { continue }
+		if len(info.Config.Net) == 0 { continue }
+		tap := info.Config.Net[0].Tap
+		mac := info.Config.Net[0].Mac
+		// IP recovered from MAC last two octets (allocIP encodes 02:42:00:00:HI:LO).
+		var hi, lo int
+		if n, _ := fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi); n == 0 { continue }
+		if n, _ := fmt.Sscanf(mac[len(mac)-2:], "%x", &lo); n == 0 { continue }
+		ip := fmt.Sprintf("10.42.%d.%d", hi, lo)
+		ipMu.Lock(); usedIPs[(hi<<8)|lo] = true; ipMu.Unlock()
+		vmsMu.Lock()
+		vms[sandboxID] = &vmEntry{
+			cmd: nil, // can't recover process handle, but we don't need it for normal ops
+			jailDir: jailDir, apiSock: apiSock, tapName: tap, ip: ip, mac: mac,
+		}
+		vmsMu.Unlock()
+		recovered++
+	}
+	log.Printf("[host-agent] recovered %d in-flight VMs from disk", recovered)
+}
+
+// ─────────────── stop / start lifecycle (identity preserved) ───────────────
+//
+// pauseAndSave snapshots a running sandbox to /var/dnah/data/vms/<id>/stop-snap/,
+// kills the CH process, releases TAP/IP. The sandbox row stays in the DB; only
+// state moves to 'stopped'. loadAndResume reverses this: recreates the SAME tap
+// + IP, restores from the snap dir, resumes. Internal IP and identity preserved.
+
+type stopSnapMeta struct {
+	IP     string `json:"ip"`
+	Mac    string `json:"mac"`
+	Tap    string `json:"tap"`
+	Rootfs string `json:"rootfs"`
+}
+
+func pauseAndSave(sandboxID string) error {
+	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
+	if !ok { return fmt.Errorf("sandbox %s not running on this host", sandboxID) }
+
+	snapDir := filepath.Join(v.jailDir, "stop-snap")
+	if err := os.RemoveAll(snapDir); err != nil { return err }
+	if err := os.MkdirAll(snapDir, 0755); err != nil { return err }
+
+	t := time.Now()
+	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
+		return fmt.Errorf("pause: %w: %s", err, out)
+	}
+	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "snapshot", "file://"+snapDir).CombinedOutput(); err != nil {
+		// best-effort resume; caller's row will stay 'running' since we returned error
+		_ = exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run()
+		return fmt.Errorf("snapshot: %w: %s", err, out)
+	}
+
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4")}
+	mb, _ := json.Marshal(meta)
+	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
+
+	// Tear down the CH process and TAP. The rootfs file stays where it is so
+	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
+	stopVMKeepDisk(sandboxID)
+	log.Printf("[host-agent] sandbox %s paused+saved in %dms (snap=%s)", sandboxID, time.Since(t).Milliseconds(), snapDir)
+	return nil
+}
+
+func loadAndResume(sandboxID string) (string, error) {
+	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	snapDir := filepath.Join(jailDir, "stop-snap")
+	mb, err := os.ReadFile(filepath.Join(snapDir, "stop-meta.json"))
+	if err != nil { return "", fmt.Errorf("read stop-meta: %w", err) }
+	var meta stopSnapMeta
+	if err := json.Unmarshal(mb, &meta); err != nil { return "", err }
+
+	t := time.Now()
+	// Reserve the IP slot (it was released on stop).
+	var hi, lo int
+	if n, _ := fmt.Sscanf(meta.IP, "10.42.%d.%d", &hi, &lo); n == 2 {
+		ipMu.Lock(); usedIPs[(hi<<8)|lo] = true; ipMu.Unlock()
+	}
+	// Recreate TAP with the same name+MAC so the snapshot's net config matches.
+	teardownTAP(meta.Tap) // best-effort cleanup of any zombie
+	if err := setupTAP(meta.Tap, meta.Mac); err != nil {
+		return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, err)
+	}
+
+	apiSock := filepath.Join(jailDir, "api.sock")
+	args := []string{
+		"--api-socket", apiSock,
+		"--restore", "source_url=file://" + snapDir + ",prefault=off",
+		"--seccomp", "true",
+	}
+	cmd := exec.Command(chBinary, args...)
+	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		teardownTAP(meta.Tap)
+		return "", fmt.Errorf("ch start: %w", err)
+	}
+	for i := 0; i < 200; i++ {
+		if _, err := os.Stat(apiSock); err == nil { break }
+		time.Sleep(2 * time.Millisecond)
+	}
+	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
+		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
+			log.Printf("[host-agent] resume warn: %s", out)
+		}
+	}
+	vmsMu.Lock()
+	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac}
+	vmsMu.Unlock()
+	if !waitForGuestReady(sandboxID, 10*time.Second) {
+		return "", fmt.Errorf("guest not ready post-resume")
+	}
+	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
+	return meta.IP, nil
+}
+
+// stopVMKeepDisk: like stopVM but does NOT remove the jail dir (rootfs + stop-snap stay).
+func stopVMKeepDisk(sandboxID string) {
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	delete(vms, sandboxID)
+	vmsMu.Unlock()
+	if !ok { return }
+	if v.cmd != nil && v.cmd.Process != nil {
+		_ = syscall.Kill(-v.cmd.Process.Pid, syscall.SIGTERM)
+		done := make(chan struct{})
+		go func() { _, _ = v.cmd.Process.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			_ = syscall.Kill(-v.cmd.Process.Pid, syscall.SIGKILL)
+		}
+	}
+	if v.tapName != "" { teardownTAP(v.tapName) }
+	if v.ip != "" {
+		var hi, lo int
+		if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
+			releaseIP((hi << 8) | lo)
+		}
+	}
+	// jailDir kept on disk so resume can find rootfs + stop-snap
+	log.Printf("[host-agent] sandbox %s paused (kept disk, released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 }
 
 func stopVM(sandboxID string) {
