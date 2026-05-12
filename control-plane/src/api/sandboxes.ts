@@ -21,6 +21,7 @@ const CreateBody = z.object({
   disk_gb: z.number().int().min(1).max(100).default(2),
   metadata: z.record(z.unknown()).default({}),
   volume_ids: z.array(z.string()).default([]),
+  ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
 });
 
 const ExecBody = z.object({
@@ -58,6 +59,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.volume_ids.length === 0) {
       const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb);
       if (claimed) {
+        // Inject SSH keys synchronously (small payload, ~5 ms over the local network).
+        if (body.ssh_keys.length && claimed.internalIp) {
+          const keys = body.ssh_keys.join('\n') + '\n';
+          await writeFile(claimed.internalIp, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch(() => {});
+        }
         await audit(auth, 'sandbox.create.warm', claimed.id, c);
         return c.json({ id: claimed.id, state: claimed.state, host_id: claimed.hostId, warm: true }, 201);
       }
@@ -95,8 +101,30 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ramMb: body.ram_mb,
       diskGb: body.disk_gb,
       vsockCid: placement.vsockCid,
-      metadata: body.metadata,
+      // Stash ssh_keys in metadata so the host-agent (or our post-running poller below)
+      // can inject them once the VM reaches running.
+      metadata: body.ssh_keys.length ? { ...body.metadata, ssh_keys: body.ssh_keys } : body.metadata,
     });
+
+    // Post-running poller: when the sandbox reaches running, push SSH keys via invm-agent.
+    // Runs out-of-band; we still return immediately to the caller.
+    if (body.ssh_keys.length > 0) {
+      (async () => {
+        const deadline = Date.now() + 30000;
+        while (Date.now() < deadline) {
+          const [s] = await db.select().from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+          if (s?.state === 'running' && s.internalIp) {
+            const keys = body.ssh_keys.join('\n') + '\n';
+            await writeFile(s.internalIp, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) =>
+              console.warn(`[ssh] inject failed for ${sbxId}: ${e.message}`));
+            return;
+          }
+          if (s?.state === 'failed-start' || s?.deletedAt) return;
+          await Bun.sleep(50);
+        }
+        console.warn(`[ssh] timeout waiting for ${sbxId} to be ready for key inject`);
+      })().catch(() => {});
+    }
 
     // Now that sandbox row exists, attach volumes
     if (body.volume_ids.length > 0) {
@@ -300,6 +328,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await mkdir(sbx.internalIp!, path, mode);
     if (!r.ok) return c.json({ error: r.error }, 500);
     return c.json({ ok: true });
+  })
+
+  // ── SSH key management ──
+  .post('/:id/ssh-keys', async (c) => {
+    const sbx = await loadRunning(c);
+    if (sbx instanceof Response) return sbx;
+    const body = await c.req.json().catch(() => null) as { keys?: string[] } | null;
+    if (!body?.keys || !Array.isArray(body.keys) || body.keys.length === 0) return c.json({ error: 'keys[] required' }, 400);
+    const keys = body.keys.join('\n') + '\n';
+    try {
+      await writeFile(sbx.internalIp!, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600);
+      return c.json({ ok: true, count: body.keys.length });
+    } catch (e: any) { return c.json({ error: e.message }, 500); }
   })
 
   // ── snapshots ──
