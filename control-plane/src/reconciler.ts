@@ -46,6 +46,14 @@ export function startReconciler(): void {
 }
 
 async function cycle(): Promise<void> {
+  // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
+  // hide them and the scheduler skip them.
+  await db.execute(sql`
+    UPDATE hosts SET state = 'lost'
+     WHERE state != 'lost'
+       AND (last_heartbeat IS NULL OR last_heartbeat < NOW() - INTERVAL '5 minutes')
+  `);
+
   // 1) Stuck provisioning → failed-start.
   const stuck = await db.execute(sql`
     UPDATE ${sandboxes}

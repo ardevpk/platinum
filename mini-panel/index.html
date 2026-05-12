@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DaytoNah · Admin</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ctext y='20' font-size='20'%3E%E2%AC%A2%3C/text%3E%3C/svg%3E">
 <script src="https://cdn.tailwindcss.com"></script>
 <script>
   tailwind.config = {
@@ -35,6 +36,10 @@
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'https://esm.sh/react@18.3.1';
 import { createRoot } from 'https://esm.sh/react-dom@18.3.1/client';
 import htm from 'https://esm.sh/htm@3.1.1';
+import {
+  Play, Pause, Square, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
+  Server, Box, FileBox, Activity, ClipboardList, DollarSign, LogOut, RefreshCw, Copy,
+} from 'https://esm.sh/lucide-react@0.395.0?deps=react@18.3.1';
 
 const html = htm.bind(React.createElement);
 const BUILD = '2026-05-12 · v2 react';
@@ -78,6 +83,21 @@ const Card = ({ className = '', ...p }) => html`<div class=${`bg-zinc-900/60 bor
 const Spinner = () => html`<svg class="animate-spin h-4 w-4 text-zinc-400 inline-block" viewBox="0 0 24 24" fill="none">
   <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/>
   <path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" class="opacity-75"/></svg>`;
+
+// Compact icon button with tooltip. Tone maps to the kind of action.
+const IconBtn = ({ icon: Icon, label, onClick, tone = 'default', disabled, loading }) => {
+  const tones = {
+    default: 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800',
+    primary: 'text-purple-300 hover:text-purple-100 hover:bg-purple-900/30',
+    danger:  'text-red-300  hover:text-red-100  hover:bg-red-900/30',
+    success: 'text-emerald-300 hover:text-emerald-100 hover:bg-emerald-900/30',
+  };
+  return html`
+    <button title=${label} aria-label=${label} disabled=${disabled || loading} onClick=${onClick}
+      class=${`relative inline-flex items-center justify-center w-8 h-8 rounded-md transition disabled:opacity-40 disabled:cursor-not-allowed ${tones[tone] || tones.default}`}>
+      ${loading ? html`<${Spinner} />` : html`<${Icon} className="w-4 h-4" strokeWidth=${1.75} />`}
+    </button>`;
+};
 
 const Badge = ({ state, children }) => {
   const c = {
@@ -147,7 +167,7 @@ const Login = ({ onLogin }) => {
             <label class="block text-xs text-zinc-400 mb-1.5">API token</label>
             <input type="password" autocomplete="off" autoFocus value=${t} onChange=${(e) => setT(e.target.value)}
               class="w-full bg-zinc-950 border border-zinc-800 hover:border-zinc-700 focus:border-purple-500 rounded px-3 py-2 text-sm mono outline-none focus:ring-2 focus:ring-purple-600/40 transition"
-              placeholder="dev_admin_token_change_me" />
+              placeholder="••••••••••••••••" />
           </div>
           <label class="flex items-center gap-2 text-xs text-zinc-400 select-none cursor-pointer">
             <input type="checkbox" checked=${remember} onChange=${(e) => setRemember(e.target.checked)}
@@ -269,20 +289,21 @@ const HostsTable = ({ hosts }) => {
     </div>`;
 };
 
-const SandboxRow = ({ s, token, onAction }) => {
+const SandboxRow = ({ s, token, onAction, onShell }) => {
   const [busy, setBusy] = useState(null);
-  const do_ = async (op, body) => {
-    if (!confirm(`${op} on ${s.id.slice(0, 24)}?`)) return;
+  const do_ = async (op, opts = {}) => {
+    if (opts.confirm && !confirm(`${op} on ${s.id.slice(0, 24)}?`)) return;
     setBusy(op);
     let path = `/v1/sandboxes/${s.id}`, method = 'POST';
     if (op === 'delete') method = 'DELETE';
     else if (op !== 'snapshot') path += '/' + op;
     else path += '/snapshot';
     try {
-      const r = await apiFetch(path, token, { method, body: body ? JSON.stringify(body) : undefined });
-      if (!r.ok) alert(`Failed: ${r.status} ${await r.text()}`);
+      const r = await apiFetch(path, token, { method });
+      if (!r.ok) alert(`${op} failed: ${r.status} ${await r.text()}`);
     } finally { setBusy(null); onAction?.(); }
   };
+  const canShell = s.state === 'running' && s.internalIp;
   return html`
     <tr class="border-b border-zinc-800/50">
       <td class="py-2 pl-3 pr-2 mono text-xs text-zinc-300">${s.id.slice(0, 28)}</td>
@@ -293,26 +314,28 @@ const SandboxRow = ({ s, token, onAction }) => {
       <td class="mono text-xs text-zinc-300">${s.internalIp || '—'}</td>
       <td class="text-zinc-400 text-xs">${ageStr(s.createdAt)}</td>
       <td class="pr-3">
-        <div class="flex gap-1 flex-wrap">
+        <div class="flex items-center gap-0.5">
+          <${IconBtn} icon=${TerminalIcon} label=${canShell ? 'Open shell' : 'Shell needs a running sandbox with an IP'}
+            disabled=${!canShell} tone="primary" onClick=${() => onShell?.(s)} />
           ${s.state === 'running' && html`
-            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('pause')}>Pause<//>
-            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('snapshot')}>Snap<//>
-            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('fork')}>Fork<//>
+            <${IconBtn} icon=${Pause}  label="Pause"   loading=${busy === 'pause'}    onClick=${() => do_('pause')} />
+            <${IconBtn} icon=${Camera} label="Snapshot" loading=${busy === 'snapshot'} onClick=${() => do_('snapshot')} />
+            <${IconBtn} icon=${GitFork} label="Fork"   loading=${busy === 'fork'}     tone="primary" onClick=${() => do_('fork')} />
           `}
           ${s.state === 'stopped' && html`
-            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('resume')}>Resume<//>
-            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('archive')}>Archive<//>
+            <${IconBtn} icon=${Play}    label="Resume"  loading=${busy === 'resume'}  tone="success" onClick=${() => do_('resume')} />
+            <${IconBtn} icon=${Archive} label="Archive" loading=${busy === 'archive'} onClick=${() => do_('archive')} />
           `}
           ${s.state === 'archived' && html`
-            <${Button} size="sm" variant="subtle" disabled=${!!busy} onClick=${() => do_('start')}>Unarchive<//>
+            <${IconBtn} icon=${Play} label="Unarchive + start" loading=${busy === 'start'} tone="success" onClick=${() => do_('start')} />
           `}
-          <${Button} size="sm" variant="danger" disabled=${!!busy} onClick=${() => do_('delete')}>${busy === 'delete' ? html`<${Spinner} />` : 'Delete'}<//>
+          <${IconBtn} icon=${Trash2} label="Delete" tone="danger" loading=${busy === 'delete'} onClick=${() => do_('delete', { confirm: true })} />
         </div>
       </td>
     </tr>`;
 };
 
-const SandboxesTable = ({ sandboxes, token, onAction }) => {
+const SandboxesTable = ({ sandboxes, token, onAction, onShell }) => {
   const [filter, setFilter] = useState('all');
   const sbxList = sandboxes || [];
   const filtered = filter === 'all' ? sbxList : sbxList.filter(s => s.state === filter);
@@ -344,7 +367,7 @@ const SandboxesTable = ({ sandboxes, token, onAction }) => {
                 <th class="py-2 pl-3 pr-2">ID</th><th>Org</th><th>Host</th><th>State</th>
                 <th>Spec</th><th>IP</th><th>Age</th><th class="pr-3">Actions</th>
               </tr></thead>
-              <tbody>${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} />`)}</tbody>
+              <tbody>${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} onShell=${onShell} />`)}</tbody>
             </table>
           </div>`}
     </div>`;
@@ -469,102 +492,113 @@ const BillingTable = ({ token }) => {
     </div>`;
 };
 
-// ─── Terminal ─────────────────────────────────────────────────────────────
-const TerminalView = ({ sandboxes, token }) => {
-  const [selected, setSelected] = useState('');
-  const [status, setStatus] = useState('idle');
+// ─── Terminal modal — opened directly from a sandbox row ──────────────────
+const TerminalModal = ({ sandbox, token, onClose }) => {
+  const [status, setStatus] = useState('connecting…');
+  const containerRef = useRef(null);
   const termRef = useRef(null);
-  const fitRef = useRef(null);
   const wsRef = useRef(null);
-
-  // Only running sandboxes with an internal IP can host a usable PTY.
-  const candidates = useMemo(
-    () => (sandboxes || []).filter(s => s.state === 'running' && s.internalIp),
-    [sandboxes],
-  );
+  const dataDisposableRef = useRef(null);
 
   useEffect(() => {
-    if (termRef.current) return;
+    // Build the terminal once when the modal opens.
     const term = new Terminal({
       cursorBlink: true, fontSize: 13, fontFamily: 'ui-monospace,Menlo,monospace',
       theme: { background: '#000', foreground: '#e4e4e7', cursor: '#a78bfa' },
+      convertEol: true,
     });
     const fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
-    term.open(document.getElementById('term-container'));
+    term.open(containerRef.current);
     fit.fit();
-    termRef.current = term; fitRef.current = fit;
-    const onResize = () => fit.fit();
+    termRef.current = term;
+    const onResize = () => { try { fit.fit(); } catch {} };
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
 
-  const disconnect = useCallback(() => {
-    if (wsRef.current) { try { wsRef.current.close(); } catch {} wsRef.current = null; }
-    setStatus('disconnected');
-  }, []);
-
-  const connect = useCallback(() => {
-    if (!selected) { alert('Pick a running sandbox.'); return; }
-    disconnect();
-    const term = termRef.current; term.clear();
-    setStatus('connecting…');
+    // Open the WS to the in-VM PTY.
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${location.host}/v1/sandboxes/${selected}/terminal?token=${encodeURIComponent(token)}`;
+    const url = `${proto}//${location.host}/v1/sandboxes/${sandbox.id}/terminal?token=${encodeURIComponent(token)}`;
     const ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     let firstFrame = true;
-    ws.onopen = () => { setStatus('connected — type to interact'); term.focus(); };
+
+    ws.onopen = () => { setStatus(`connected · ${sandbox.id.slice(0, 24)} · ${sandbox.internalIp}`); term.focus(); };
     ws.onmessage = (e) => {
-      let buf = typeof e.data === 'string' ? e.data : new Uint8Array(e.data);
-      if (firstFrame && buf instanceof Uint8Array && buf.length >= 4) {
-        const len = new DataView(buf.buffer).getUint32(0);
-        if (len < 256 && buf.length >= 4 + len) buf = buf.slice(4 + len);
+      let buf = typeof e.data === 'string' ? new TextEncoder().encode(e.data) : new Uint8Array(e.data);
+      if (firstFrame && buf.length >= 4) {
+        // invm-agent sends a 4-byte-len-prefixed JSON ack ({"ok":true} = 12 bytes →
+        // total 16). Strip iff the first 4 bytes look like a short positive length.
+        const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0);
+        if (len > 0 && len < 256 && buf.length >= 4 + len) buf = buf.subarray(4 + len);
         firstFrame = false;
       }
-      term.write(buf instanceof Uint8Array ? buf : new TextEncoder().encode(String(buf)));
+      if (buf.length) term.write(buf);
     };
-    ws.onclose = (e) => setStatus(`closed (${e.code}${e.reason ? `: ${e.reason}` : ''})`);
+    ws.onclose = (e) => setStatus(`closed · code ${e.code}${e.reason ? ` · ${e.reason}` : ''}`);
     ws.onerror = () => setStatus('error');
-    term.onData((d) => { if (ws.readyState === 1) ws.send(d); });
     wsRef.current = ws;
-  }, [selected, token, disconnect]);
+
+    // Pipe keystrokes → WS. Stash the disposable so we can detach on unmount;
+    // without that, opening the terminal twice would leak listeners that send
+    // to closed sockets.
+    dataDisposableRef.current = term.onData((d) => {
+      if (ws.readyState === 1) ws.send(d);
+    });
+
+    return () => {
+      window.removeEventListener('resize', onResize);
+      try { dataDisposableRef.current?.dispose(); } catch {}
+      try { ws.close(); } catch {}
+      try { term.dispose(); } catch {}
+    };
+  }, [sandbox.id, token]);
+
+  // Escape closes.
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   return html`
-    <div class="space-y-3">
-      <${Card} className="p-3 flex flex-wrap items-center gap-2">
-        <span class="text-xs text-zinc-500">Sandbox</span>
-        <select value=${selected} onChange=${(e) => setSelected(e.target.value)}
-          class="bg-zinc-950 border border-zinc-800 hover:border-zinc-700 focus:border-purple-500 px-2 py-1.5 text-sm rounded mono min-w-[300px] outline-none">
-          <option value="">— pick a running sandbox —</option>
-          ${candidates.map(s => html`<option key=${s.id} value=${s.id}>${s.id.slice(0, 24)} · ${s.internalIp}</option>`)}
-        </select>
-        <${Button} variant="primary" size="sm" onClick=${connect} disabled=${!selected}>Connect<//>
-        <${Button} variant="subtle" size="sm" onClick=${disconnect}>Disconnect<//>
-        <span class="text-xs text-zinc-500 ml-auto">${status}</span>
-        ${candidates.length === 0 && html`
-          <div class="w-full text-xs text-amber-400 mt-1">
-            No running sandboxes with an IP. Boot one in the Sandboxes tab first.
-          </div>`}
-      <//>
-      <${Card} className="p-2 bg-black"><div id="term-container" style=${{ height: '480px' }}></div><//>
+    <div class="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="w-full max-w-4xl bg-zinc-950 border border-zinc-800 rounded-lg shadow-2xl flex flex-col overflow-hidden">
+        <div class="flex items-center justify-between px-4 py-2 border-b border-zinc-800 bg-zinc-900">
+          <div class="flex items-center gap-3 min-w-0">
+            <${TerminalIcon} className="w-4 h-4 text-purple-400 flex-shrink-0" strokeWidth=${1.75} />
+            <div class="min-w-0">
+              <div class="text-sm font-medium mono text-zinc-200 truncate">${sandbox.id}</div>
+              <div class="text-[11px] text-zinc-500 truncate">${status}</div>
+            </div>
+          </div>
+          <button onClick=${onClose} aria-label="Close" class="w-8 h-8 inline-flex items-center justify-center rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800">
+            <${X} className="w-4 h-4" strokeWidth=${1.75} />
+          </button>
+        </div>
+        <div class="bg-black p-2"><div ref=${containerRef} style=${{ height: '60vh', minHeight: '420px' }}></div></div>
+        <div class="px-4 py-2 border-t border-zinc-800 bg-zinc-900 text-[11px] text-zinc-500 flex items-center justify-between">
+          <span>Type to interact · resize to fit · <kbd class="px-1 py-0.5 bg-zinc-800 rounded border border-zinc-700">Esc</kbd> to close</span>
+          <span class="mono">${sandbox.cpu}c · ${(sandbox.ramMb / 1024).toFixed(1)} GB</span>
+        </div>
+      </div>
     </div>`;
 };
 
 // ─── App shell ────────────────────────────────────────────────────────────
 const TABS = [
-  { id: 'dashboard', label: 'Dashboard' },
-  { id: 'sandboxes', label: 'Sandboxes' },
-  { id: 'hosts',     label: 'Hosts' },
-  { id: 'templates', label: 'Templates' },
-  { id: 'commands',  label: 'Commands' },
-  { id: 'terminal',  label: 'Terminal' },
-  { id: 'audit',     label: 'Audit log' },
-  { id: 'billing',   label: 'Billing' },
+  { id: 'dashboard', label: 'Dashboard', icon: Activity },
+  { id: 'sandboxes', label: 'Sandboxes', icon: Box },
+  { id: 'hosts',     label: 'Hosts',     icon: Server },
+  { id: 'templates', label: 'Templates', icon: FileBox },
+  { id: 'commands',  label: 'Commands',  icon: ClipboardList },
+  { id: 'audit',     label: 'Audit',     icon: ClipboardList },
+  { id: 'billing',   label: 'Billing',   icon: DollarSign },
 ];
 
 const Shell = ({ token, onLogout }) => {
   const [tab, setTab] = useState('dashboard');
+  const [shellTarget, setShellTarget] = useState(null);  // sandbox row, opens TerminalModal
   const { data, err, loading, reload } = useFetch('/internal/admin/overview.json', token, 3000);
 
   useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
@@ -575,6 +609,8 @@ const Shell = ({ token, onLogout }) => {
   if (err && !data) {
     return html`<div class="min-h-screen flex items-center justify-center text-red-400">${err}</div>`;
   }
+
+  const openShell = (s) => setShellTarget(s);
 
   const Body = () => {
     switch (tab) {
@@ -590,11 +626,10 @@ const Shell = ({ token, onLogout }) => {
             <${HostsTable} hosts=${data?.hosts || []} />
           <//>
         </div>`;
-      case 'sandboxes': return html`<${Card} className="p-4"><${SandboxesTable} sandboxes=${data?.sandboxes || []} token=${token} onAction=${reload} /><//>`;
+      case 'sandboxes': return html`<${Card} className="p-4"><${SandboxesTable} sandboxes=${data?.sandboxes || []} token=${token} onAction=${reload} onShell=${openShell} /><//>`;
       case 'hosts':     return html`<${Card} className="p-4"><${HostsTable} hosts=${data?.hosts || []} /><//>`;
       case 'templates': return html`<${Card} className="p-4"><${TemplatesTable} templates=${data?.templates || []} /><//>`;
       case 'commands':  return html`<${Card} className="p-4"><${CommandsTable} commands=${data?.commands || []} /><//>`;
-      case 'terminal':  return html`<${TerminalView} sandboxes=${data?.sandboxes || []} token=${token} />`;
       case 'audit':     return html`<${Card} className="p-4"><${AuditTable} token=${token} /><//>`;
       case 'billing':   return html`<${Card} className="p-4"><${BillingTable} token=${token} /><//>`;
     }
@@ -603,26 +638,32 @@ const Shell = ({ token, onLogout }) => {
   return html`
     <div class="min-h-screen">
       <header class="border-b border-zinc-800 bg-zinc-950 sticky top-0 z-10 backdrop-blur">
-        <div class="max-w-7xl mx-auto px-4 py-3 flex items-center gap-6">
-          <div class="flex items-center gap-2">
+        <div class="max-w-7xl mx-auto px-4 py-3 flex items-center gap-4">
+          <div class="flex items-center gap-2 flex-shrink-0">
             <span class="text-purple-400 font-semibold tracking-tight">⬢ DaytoNah</span>
-            <span class="text-xs text-zinc-500">Admin · PAR2</span>
+            <span class="text-xs text-zinc-500 hidden sm:inline">Admin · PAR2</span>
           </div>
-          <nav class="flex items-center gap-1 text-sm flex-1">
+          <nav class="flex items-center gap-0.5 text-sm flex-1 overflow-x-auto">
             ${TABS.map(t => html`
-              <button key=${t.id} onClick=${() => setTab(t.id)}
-                class=${`px-3 py-1.5 rounded transition ${tab === t.id ? 'bg-purple-600 text-white' : 'text-zinc-300 hover:bg-zinc-900'}`}>
-                ${t.label}
+              <button key=${t.id} onClick=${() => setTab(t.id)} title=${t.label}
+                class=${`px-3 py-1.5 rounded inline-flex items-center gap-1.5 transition flex-shrink-0 ${tab === t.id ? 'bg-purple-600 text-white' : 'text-zinc-300 hover:bg-zinc-900'}`}>
+                <${t.icon} className="w-4 h-4" strokeWidth=${1.75} />
+                <span class="hidden md:inline">${t.label}</span>
               </button>`)}
           </nav>
-          <div class="flex items-center gap-3 text-xs text-zinc-500">
-            <span class="hidden md:inline">${data?.now?.slice(11, 19) || ''}</span>
-            <button onClick=${onLogout} class="text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900 px-3 py-1.5 rounded transition" title="Sign out">Sign out</button>
+          <div class="flex items-center gap-2 text-xs text-zinc-500 flex-shrink-0">
+            <button onClick=${reload} title="Refresh" class="w-8 h-8 inline-flex items-center justify-center rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900">
+              <${RefreshCw} className="w-4 h-4" strokeWidth=${1.75} />
+            </button>
+            <button onClick=${onLogout} title="Sign out" class="w-8 h-8 inline-flex items-center justify-center rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900">
+              <${LogOut} className="w-4 h-4" strokeWidth=${1.75} />
+            </button>
           </div>
         </div>
       </header>
       <main class="max-w-7xl mx-auto px-4 py-6">${Body()}</main>
       <footer class="max-w-7xl mx-auto px-4 py-6 text-[10px] text-zinc-600 text-center">${BUILD}</footer>
+      ${shellTarget && html`<${TerminalModal} sandbox=${shellTarget} token=${token} onClose=${() => setShellTarget(null)} />`}
     </div>`;
 };
 

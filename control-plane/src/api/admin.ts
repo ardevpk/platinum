@@ -161,21 +161,34 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/templates.json', async (c) => c.json(await db.select().from(templates).orderBy(desc(templates.createdAt))))
 
-  .get('/audit.json', async (c) => c.json(await db.select().from(auditEvents).orderBy(desc(auditEvents.createdAt)).limit(200)))
+  .get('/audit.json', async (c) => {
+    // Smaller default LIMIT — 200 was forcing a heap sort over the whole table on a
+    // panel with `every 5 s` polling. 50 fills the visible window cleanly.
+    const rows = await db.execute(sql`
+      SELECT * FROM audit_events ORDER BY created_at DESC LIMIT 50`);
+    return c.json(camelizeAll(rows as any[]));
+  })
 
-  .get('/commands.json', async (c) => c.json(await db.select().from(hostCommands).orderBy(desc(hostCommands.createdAt)).limit(100)))
+  .get('/commands.json', async (c) => {
+    const rows = await db.execute(sql`
+      SELECT * FROM host_commands ORDER BY created_at DESC LIMIT 100`);
+    return c.json(camelizeAll(rows as any[]));
+  })
 
   .get('/billing.json', async (c) => {
+    // Restrict aggregate window to 1 h by default (was 24 h — full-table scan over
+    // every billing sample on a long-running cluster). Override with ?hours=24.
+    const hours = Math.max(1, Math.min(168, parseInt(c.req.query('hours') ?? '1') || 1));
     const r = await db.execute(sql`
       SELECT org_id,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu'    THEN quantity ELSE 0 END)::bigint AS cpu_seconds,
              SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'ram_mb' THEN quantity ELSE 0 END)::bigint AS ram_mb_seconds,
              SUM(quantity * unit_price_micros)::bigint AS micros_total
       FROM billing_events
-      WHERE ts > NOW() - INTERVAL '24 hours'
+      WHERE ts > NOW() - (${hours} || ' hours')::INTERVAL
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `);
-    return c.json(r as any[]);
+    return c.json(camelizeAll(r as any[]));
   })
 
   // Cluster overview — one fetch returns everything the dashboard needs.
@@ -183,12 +196,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.
   .get('/overview.json', async (c) => {
     const [hostRows, sbxRows, statsRows, tplRows, cmdRows] = await Promise.all([
-      // Sort live hosts (heartbeat in the last 60 s) first so the React panel's
-      // dashboard shows the cluster's actual capacity, not 26 stale dev rows.
-      db.execute(sql`
-        SELECT * FROM hosts
-         ORDER BY (last_heartbeat > NOW() - INTERVAL '60 seconds') DESC,
-                  last_heartbeat DESC NULLS LAST, region, zone`),
+      // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler).
+      // The dashboard should show the live cluster, not historical dev runs.
+      // Opt-in via ?include_lost=true if anyone really wants to audit the graveyard.
+      (c.req.query('include_lost') === 'true'
+        ? db.execute(sql`SELECT * FROM hosts ORDER BY last_heartbeat DESC NULLS LAST, region, zone`)
+        : db.execute(sql`SELECT * FROM hosts WHERE state != 'lost' ORDER BY last_heartbeat DESC NULLS LAST, region, zone`)),
       db.execute(sql`
         SELECT * FROM sandboxes
          WHERE deleted_at IS NULL

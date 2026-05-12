@@ -172,6 +172,10 @@ const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 
 const server = Bun.serve({
   port,
+  // Default is 10 s — that was killing the panel's audit / billing requests while
+  // they waited on a Postgres connection during reconciler churn. 60 s gives the
+  // pool room to recover under a hot panel.
+  idleTimeout: 60,
   fetch(req, srv) {
     const url = new URL(req.url);
     // WS upgrades for terminal — Hono passthrough doesn't handle upgrade cleanly.
@@ -187,6 +191,11 @@ const server = Bun.serve({
   websocket: {
     async open(ws) {
       const { sandboxId } = (ws.data as any);
+      // Buffer keystrokes that arrive before the in-VM TCP socket is ready.
+      // Without this, the user types as soon as they see "connected" (WS handshake
+      // done) but our Bun.connect to 10.42.x.x is still in-flight — keystrokes
+      // get dropped silently. Buffer & flush on socket open.
+      (ws.data as any).pendingWrites = [];
       try {
         const { db } = await import('./db/client');
         const { sandboxes } = await import('./db/schema');
@@ -209,17 +218,26 @@ const server = Bun.serve({
         const hdr = new Uint8Array(4); new DataView(hdr.buffer).setUint32(0, hb.length, false);
         sock.write(hdr); sock.write(hb);
         (ws.data as any).sock = sock;
+        // Drain any keystrokes that came in while we were connecting.
+        const pending = (ws.data as any).pendingWrites as Uint8Array[];
+        for (const b of pending) sock.write(b);
+        (ws.data as any).pendingWrites = null;
       } catch (e) {
         try { ws.close(1011, String(e)); } catch {}
       }
     },
     message(ws, message) {
+      const bytes = typeof message === 'string'
+        ? new TextEncoder().encode(message)
+        : (message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message as any));
       const sock = (ws.data as any).sock;
-      if (!sock) return;
-      try {
-        if (typeof message === 'string') sock.write(new TextEncoder().encode(message));
-        else sock.write(message);
-      } catch {}
+      if (sock) {
+        try { sock.write(bytes); } catch {}
+      } else {
+        // Connect not finished yet — queue.
+        const pending = (ws.data as any).pendingWrites as Uint8Array[] | null;
+        if (pending) pending.push(bytes);
+      }
     },
     close(ws) {
       try { (ws.data as any).sock?.end(); } catch {}
