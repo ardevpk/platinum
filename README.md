@@ -20,7 +20,11 @@ Measured today against the deployed instance. Hardware: Scaleway PAR2 EM-B130E �
 | Fork (snapshot + clone in one call) | **66 ms** | "coming soon" | shipped |
 | Process overhead per sandbox | **2.8 MB** in guest, ~4 MB on host | <5 MB | parity |
 
-**About the Cube numbers.** Cube publishes their bench results; we couldn't install Cube on the same host for a true apples-to-apples test because their one-click installer is **427 MB and ships a custom kernel** (`kernel-6.6.69_cube.pvm.host`) that replaces the host kernel — we'd have to kernel-swap and reboot our live deployment. Their numbers come from their own bare-metal hardware (model undisclosed); our box is the Scaleway PAR2 EM-B130E spec above. The 5–8× delta is large enough to make the relative ordering clear even allowing for hardware differences.
+**About the Cube numbers — and why we couldn't run them on the same box.** Cube publishes their bench results, but a true apples-to-apples test was off the table: their one-click installer is **427 MB and replaces your host kernel** with `kernel-6.6.69_cube.pvm.host`, a custom out-of-tree build. To compare on equal hardware we'd have to kernel-swap and reboot our live deployment, then live with their kernel from then on. That's the deal you sign every time you install Cube — your host is no longer running a distro kernel.
+
+DaytoNah doesn't do that. We run on the stock Ubuntu kernel (`6.8.0-88-generic`, straight from `apt`), the guest is the same unmodified kernel extracted from `/boot`, and install is "drop three binaries". No patched kernel, no reboot, no waiting for the vendor to rebase when a CVE drops — kernel updates land on the normal `unattended-upgrades` schedule.
+
+Cube's bench numbers come from their own bare-metal hardware (model undisclosed); ours come from the Scaleway PAR2 EM-B130E spec above. The 5–8× delta is wide enough to make the relative ordering clear even allowing for hardware differences.
 
 ### Install footprint vs Cube
 
