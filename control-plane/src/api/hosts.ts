@@ -150,5 +150,35 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (u.state === 'deleted') upd.deletedAt = new Date();
       await db.update(sandboxes).set(upd).where(eq(sandboxes.id, u.sandboxId));
     }
+
+    // Template build completion: ratify state + persist buildLogs + content_hash.
+    // We don't bother with a sandboxStateUpdate-equivalent here — the cmd row's
+    // status already reflects success/failure, and we look up the template via the
+    // result payload's templateId.
+    const r = (body.result ?? {}) as any;
+    if (r.templateId) {
+      const { templates } = await import('../db/schema');
+      const isDone = body.status === 'done';
+      // Best-effort SHA-256 of the produced rootfs so the template's content_hash
+      // field is populated even when the build came in via the host-agent path.
+      let contentHash: string | undefined;
+      if (isDone && r.rootfsPath) {
+        // The rootfs file is created by the template-from-docker.sh script running
+        // as root, so the control-plane user usually can't open() it directly.
+        // Shell out to `sha256sum` via sudo (passwordless in our deploy) — that
+        // works regardless of file ownership.
+        try {
+          const out = Bun.spawnSync(['sudo', '-n', 'sha256sum', r.rootfsPath]).stdout.toString();
+          const m = out.match(/^([0-9a-f]{64})/);
+          if (m) contentHash = m[1];
+        } catch {}
+      }
+      await db.update(templates).set({
+        state: isDone ? 'ready' : 'failed',
+        buildLogs: (r.buildLogs as string) ?? body.errorMessage ?? null,
+        contentHash: contentHash ?? null,
+      }).where(eq(templates.id, r.templateId));
+    }
+
     return c.json({ ok: true });
   });

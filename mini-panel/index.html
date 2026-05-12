@@ -500,19 +500,24 @@ const TemplatesView = ({ templates, onCreate }) => html`
 
 const NewTemplateModal = ({ token, onClose, onCreated }) => {
   const [name, setName] = useState('');
-  const [version, setVersion] = useState('1.0.0');
-  const [rootfs, setRootfs] = useState('/var/dnah/data/templates/<name>/rootfs.ext4');
-  const [kernel, setKernel] = useState('/var/dnah/data/templates/_kernel/vmlinux');
+  const [image, setImage] = useState('ubuntu:22.04');
+  const [entrypoint, setEntrypoint] = useState('');
   const [cpu, setCpu] = useState(1);
   const [ram, setRam] = useState(512);
   const [disk, setDisk] = useState(2);
+  const [sizeMb, setSizeMb] = useState(1024);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const submit = async (e) => {
     e.preventDefault(); setBusy(true); setErr('');
-    const r = await apiFetch('/v1/templates', token, {
+    const r = await apiFetch('/v1/templates/from-image', token, {
       method: 'POST',
-      body: JSON.stringify({ name, version, kernelPath: kernel, rootfsPath: rootfs, defaultCpu: cpu, defaultRamMb: ram, defaultDiskGb: disk }),
+      body: JSON.stringify({
+        name, image,
+        entrypoint: entrypoint || undefined,
+        default_cpu: cpu, default_ram_mb: ram, default_disk_gb: disk,
+        size_mb: sizeMb,
+      }),
     });
     const j = await r.json();
     setBusy(false);
@@ -520,33 +525,31 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
     onCreated?.(j); onClose();
   };
   return html`
-    <${Modal} title="new template" onClose=${onClose} wide=${true}>
+    <${Modal} title="new template (from docker image)" onClose=${onClose} wide=${true}>
       <form onSubmit=${submit}>
-        <div class="grid grid-cols-2 gap-3">
-          <${Field} label="name" hint="lowercase, no spaces, e.g. dnah-python">
-            <${Input} required value=${name} onInput=${(e) => setName(e.target.value)} placeholder="dnah-python" />
-          <//>
-          <${Field} label="version">
-            <${Input} value=${version} onInput=${(e) => setVersion(e.target.value)} placeholder="1.0.0" />
-          <//>
-          <${Field} label="kernel path (on host)" hint="raw bzImage; usually shared">
-            <${Input} value=${kernel} onInput=${(e) => setKernel(e.target.value)} />
-          <//>
-          <${Field} label="rootfs path (on host)" hint="ext4 image; content hash auto-computed">
-            <${Input} required value=${rootfs} onInput=${(e) => setRootfs(e.target.value)} />
-          <//>
-          <${Field} label="default cpu"><${Input} type="number" min="1" max="16" value=${cpu} onChange=${(e) => setCpu(+e.target.value)} /><//>
-          <${Field} label="default ram (mb)"><${Input} type="number" min="128" step="128" value=${ram} onChange=${(e) => setRam(+e.target.value)} /><//>
-          <${Field} label="default disk (gb)"><${Input} type="number" min="1" max="100" value=${disk} onChange=${(e) => setDisk(+e.target.value)} /><//>
+        <${Field} label="template name" hint="lowercase, e.g. dnah-python — used in client SDKs to reference this template">
+          <${Input} required value=${name} onInput=${(e) => setName(e.target.value)} placeholder="dnah-python" />
+        <//>
+        <${Field} label="docker image" hint='must include a pinned tag (e.g. "ubuntu:22.04") or a digest (e.g. "@sha256:..."). ":latest" is rejected'>
+          <${Input} required value=${image} onInput=${(e) => setImage(e.target.value)} placeholder="ubuntu:22.04 · python:3.13-slim · postgres:16-alpine" />
+        <//>
+        <${Field} label="entrypoint (optional)" hint='shell command to run as the user app inside the sandbox. defaults to "sleep infinity" if omitted; for postgres/redis images this auto-discovers from CMD/ENTRYPOINT'>
+          <${Input} value=${entrypoint} onInput=${(e) => setEntrypoint(e.target.value)} placeholder="sleep infinity" />
+        <//>
+        <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 mt-4">resources</div>
+        <div class="grid grid-cols-4 gap-2 mb-1">
+          <${Field} label="cpu"><${Input} type="number" min="1" max="16" value=${cpu} onChange=${(e) => setCpu(+e.target.value)} /><//>
+          <${Field} label="ram (mb)"><${Input} type="number" min="128" step="128" value=${ram} onChange=${(e) => setRam(+e.target.value)} /><//>
+          <${Field} label="disk (gb)"><${Input} type="number" min="1" max="100" value=${disk} onChange=${(e) => setDisk(+e.target.value)} /><//>
+          <${Field} label="rootfs build size (mb)" hint="how big the ext4 we mkfs is"><${Input} type="number" min="128" step="128" value=${sizeMb} onChange=${(e) => setSizeMb(+e.target.value)} /><//>
         </div>
-        <p class="text-[10px] text-zinc-600 mt-1 mb-3">
-          to build a rootfs from a Docker image first:
-          <span class="text-zinc-400">sudo /home/ubuntu/daytonah/infra/scripts/template-from-docker.sh python:3.13-slim dnah-python --size-mb 768</span>
+        <p class="text-[10px] text-zinc-600 mt-2 mb-3">
+          we'll <span class="text-zinc-400">podman pull</span> the image on a healthy host, extract the rootfs, inject our in-vm agent + kernel modules, and register the template. Build runs async — the templates tab will flip from "building" to "ready" (or "failed" with logs).
         </p>
         ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
         <div class="flex gap-2 justify-end">
           <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
-          <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? html`<${Spinner} /><span class="ml-2">registering…</span>` : 'register →'}<//>
+          <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? html`<${Spinner} /><span class="ml-2">queueing build…</span>` : 'build →'}<//>
         </div>
       </form>
     <//>`;

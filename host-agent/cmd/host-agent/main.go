@@ -630,6 +630,24 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil { errMsg = err.Error() } else { result = res }
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
+	case "template.build_from_image":
+		var p struct {
+			TemplateID   string `json:"templateId"`
+			TemplateName string `json:"templateName"`
+			Image        string `json:"image"`
+			Entrypoint   string `json:"entrypoint"`
+			SizeMb       int    `json:"sizeMb"`
+			RootfsPath   string `json:"rootfsPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		res, err := buildTemplateFromImage(p.TemplateID, p.TemplateName, p.Image, p.Entrypoint, p.SizeMb, p.RootfsPath)
+		if err != nil {
+			errMsg = err.Error()
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else {
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+		}
+
 	case "sandbox.restore_clone":
 		var p struct {
 			SandboxID    string `json:"sandboxId"`
@@ -884,6 +902,55 @@ func createVolume(volumeID string, sizeGb int) (string, error) {
 // snapshotVM pauses the VM, takes a CH snapshot directory, then resumes it.
 // v1: snapshots stay on local disk under /var/dnah/data/snapshots/<sandboxID>/<snapshotID>/.
 // v2: chunk + upload to object storage for cross-host portability.
+// buildTemplateFromImage runs infra/scripts/template-from-docker.sh to materialise
+// a Docker/OCI image into a microVM rootfs. Streams output back as buildLogs so the
+// admin panel can show progress. Best-effort path resolution — falls back to a
+// well-known location if INFRA_DIR isn't exported.
+func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
+	scriptCandidates := []string{
+		os.Getenv("DNAH_TEMPLATE_BUILDER"),
+		"/home/ubuntu/daytonah/infra/scripts/template-from-docker.sh",
+		"/opt/daytonah/infra/scripts/template-from-docker.sh",
+	}
+	var script string
+	for _, p := range scriptCandidates {
+		if p == "" { continue }
+		if _, err := os.Stat(p); err == nil { script = p; break }
+	}
+	if script == "" {
+		return "", fmt.Errorf("template-from-docker.sh not found (set DNAH_TEMPLATE_BUILDER)")
+	}
+	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
+	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
+	args := []string{"bash", script, image, templateName, "--size-mb", strconv.Itoa(sizeMb)}
+	if entrypoint != "" {
+		args = append(args, "--entrypoint", entrypoint)
+	}
+	if os.Geteuid() != 0 {
+		args = append([]string{"sudo"}, args...)
+	}
+	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
+	cmd := exec.Command(args[0], args[1:]...)
+	// INVM_AGENT path is normally root-only (/var/dnah/data/builds/...). Forward
+	// the env var so the script picks up a custom location if set.
+	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
+	out, err := cmd.CombinedOutput()
+	logs := string(out)
+	// Trim to last ~32 KiB so the row insertion in Postgres doesn't fight a giant JSON payload.
+	if len(logs) > 32*1024 {
+		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
+	}
+	if err != nil {
+		return logs, fmt.Errorf("template build failed: %w", err)
+	}
+	// Verify the rootfs got written to the expected place.
+	if _, statErr := os.Stat(rootfsPath); statErr != nil {
+		return logs, fmt.Errorf("build claimed success but rootfs missing at %s: %w", rootfsPath, statErr)
+	}
+	log.Printf("[host-agent] template-build done: %s", templateName)
+	return logs, nil
+}
+
 func snapshotVM(sandboxID, snapshotID string) (any, error) {
 	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
 	if !ok { return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID) }

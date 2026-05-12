@@ -73,6 +73,100 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).onConflictDoUpdate({ target: templates.id, set: { state: 'ready' } });
     return c.json({ id, name: body.name, content_hash: body.contentHash ?? actualHash }, 201);
   })
+  // Build a template from a Docker / OCI image. The control plane inserts a
+  // template row with state='building', queues a host_commands entry for the
+  // host-agent, and returns 202 with the template id. The host-agent runs
+  // template-from-docker.sh (which already exists), then posts back state='ready'
+  // (or 'failed' + buildLogs) via the standard commands/complete pipe.
+  //
+  //   POST /v1/templates/from-image
+  //   { name, image, entrypoint?, version?, default_cpu?, default_ram_mb?, default_disk_gb?, size_mb? }
+  //
+  //   - image: "python:3.13-slim" or "ubuntu:22.04@sha256:..." — must be pinned.
+  //   - entrypoint: optional. "sleep infinity" by default. The image's CMD/ENTRYPOINT
+  //     is auto-discovered if entrypoint is omitted (see template-from-docker.sh).
+  .post('/from-image', async (c) => {
+    const auth = c.get('auth');
+    if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const body = z.object({
+      name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
+      image:          z.string().min(1).max(256),
+      entrypoint:     z.string().optional(),
+      version:        z.string().default('1.0.0'),
+      default_cpu:    z.number().int().min(1).max(16).default(1),
+      default_ram_mb: z.number().int().min(128).max(32768).default(512),
+      default_disk_gb:z.number().int().min(1).max(100).default(2),
+      size_mb:        z.number().int().min(128).max(20480).default(1024),
+    }).parse(await c.req.json());
+
+    // Floating-tag rejection on both the version AND the image tag. Docker
+    // images tagged :latest produce unreproducible builds — reject them here so
+    // the user gets a clear error instead of a surprising rebuild later.
+    const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+    if (FLOATING.has(body.version.toLowerCase())) {
+      return c.json({ error: 'pin a version like "1.0.0"', rejected: body.version }, 400);
+    }
+    const tagPart = body.image.includes('@sha256:') ? null : body.image.split(':')[1];
+    if (tagPart && FLOATING.has(tagPart.toLowerCase())) {
+      return c.json({
+        error: 'image tag must be pinned (no :latest, :lts, :stable). Use an explicit version or @sha256:...',
+        rejected: body.image,
+      }, 400);
+    }
+
+    // Pick a host with a recent heartbeat to run the build on. Build is heavy
+    // (podman pull + rootfs extract); we just need any healthy host.
+    const [host] = await db.execute(sqlExpr`
+      SELECT id FROM hosts
+       WHERE state = 'ready'
+         AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+       ORDER BY last_heartbeat DESC LIMIT 1`) as any[];
+    if (!host) return c.json({ error: 'no healthy host available for build' }, 503);
+
+    const tplId = `tpl_${ulid()}`;
+    const expectedRootfs = `/var/dnah/data/templates/${body.name}/rootfs.ext4`;
+    const expectedKernel = '/var/dnah/data/templates/_kernel/vmlinux';
+
+    await db.insert(templates).values({
+      id: tplId,
+      name: body.name,
+      version: body.version,
+      kernelPath: expectedKernel,
+      rootfsPath: expectedRootfs,
+      defaultCpu: body.default_cpu,
+      defaultRamMb: body.default_ram_mb,
+      defaultDiskGb: body.default_disk_gb,
+      state: 'building',
+      image: body.image,
+      entrypoint: body.entrypoint ?? null,
+      buildLogs: '',
+    });
+
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`,
+      hostId: host.id,
+      sandboxId: null,
+      op: 'template.build_from_image',
+      payload: {
+        templateId: tplId,
+        templateName: body.name,
+        image: body.image,
+        entrypoint: body.entrypoint ?? null,
+        sizeMb: body.size_mb,
+        rootfsPath: expectedRootfs,
+      },
+      status: 'pending',
+    });
+
+    return c.json({
+      id: tplId,
+      name: body.name,
+      image: body.image,
+      state: 'building',
+      message: 'build queued — poll GET /v1/templates to see state=ready (or state=failed with build_logs)',
+    }, 202);
+  })
+
   // Promote a snapshot into a reusable template.
   // POST /v1/templates/from-snapshot { snapshot_id, name, version }
   .post('/from-snapshot', async (c) => {

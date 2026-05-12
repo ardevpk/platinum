@@ -59,6 +59,15 @@ export const templates = pgTable('templates', {
   // Lets callers verify a template is byte-identical to what they expect — and
   // gives us a stable "image identity" that survives renames or `version` bumps.
   contentHash: text('content_hash'),
+  // Source image (e.g. "python:3.13-slim" or "ubuntu:22.04@sha256:..."). Set when
+  // the template was built from a Docker/OCI image via POST /v1/templates/from-image.
+  // Null for templates registered with an explicit rootfsPath.
+  image: text('image'),
+  // Entrypoint baked into /sbin/dnah-app at template-build time. Null falls back
+  // to "sleep infinity" — matches Daytona's snapshot model.
+  entrypoint: text('entrypoint'),
+  // Build progress visible to the panel + clients.
+  buildLogs: text('build_logs'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
