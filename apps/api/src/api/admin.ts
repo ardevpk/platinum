@@ -191,6 +191,160 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(camelizeAll(r as any[]));
   })
 
+  // Capacity dashboard — cluster aggregates + per-host utilization + recent
+  // "no capacity" rejections + a 24-h trend of created sandboxes. The
+  // recommendation field is what the operator looks at first: 🟢 / 🟡 / 🔴 +
+  // a short reason. Designed for a polled-every-5-s admin tab.
+  .get('/capacity.json', async (c) => {
+    const [hostRows, statsRows, noCapRows, hourlyRows, poolRows] = await Promise.all([
+      // Live hosts only — `lost` ones haven't heart-beated for >5 min and
+      // shouldn't count toward capacity.
+      db.execute(sql`
+        SELECT id, region, zone, state, public_ip, last_heartbeat, agent_version,
+               cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
+               disk_total_gb, disk_allocated_gb
+          FROM hosts
+         WHERE state != 'lost'
+         ORDER BY ram_allocated_mb::float / NULLIF(ram_total_mb, 0) DESC NULLS LAST
+      `),
+      db.execute(sql`
+        SELECT state, count(*)::int AS n
+          FROM sandboxes
+         WHERE deleted_at IS NULL
+           AND org_id != 'org_pool_warm_internal'
+         GROUP BY state
+      `),
+      // No-capacity rejections in the last hour — emitted by /v1/sandboxes
+      // when the scheduler returns no placement.
+      db.execute(sql`
+        SELECT created_at, org_id, resource_id, ip
+          FROM audit_events
+         WHERE action = 'sandbox.create.no_capacity'
+           AND created_at > NOW() - INTERVAL '1 hour'
+         ORDER BY created_at DESC
+         LIMIT 50
+      `),
+      // Hourly histogram of created sandboxes — last 24 h, includes the
+      // current bucket. Excludes pool VMs (which would dwarf real activity).
+      db.execute(sql`
+        SELECT date_trunc('hour', created_at) AS hour, count(*)::int AS n
+          FROM sandboxes
+         WHERE org_id != 'org_pool_warm_internal'
+           AND created_at > NOW() - INTERVAL '24 hours'
+         GROUP BY 1
+         ORDER BY 1
+      `),
+      // Warm-pool fill rate.
+      db.execute(sql`
+        SELECT count(*)::int AS n
+          FROM sandboxes
+         WHERE org_id = 'org_pool_warm_internal'
+           AND deleted_at IS NULL
+           AND state = 'running'
+      `),
+    ]);
+
+    const hosts = hostRows as any[];
+    const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
+    const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);
+    const ram_total_mb       = hosts.reduce((a, h) => a + (h.ram_total_mb ?? 0), 0);
+    const ram_allocated_mb   = hosts.reduce((a, h) => a + (h.ram_allocated_mb ?? 0), 0);
+    const disk_total_gb      = hosts.reduce((a, h) => a + (h.disk_total_gb ?? 0), 0);
+    const disk_allocated_gb  = hosts.reduce((a, h) => a + (h.disk_allocated_gb ?? 0), 0);
+    const hosts_ready        = hosts.filter(h => h.state === 'ready').length;
+
+    const stats: Record<string, number> = {};
+    for (const r of statsRows as any[]) stats[r.state] = r.n;
+    const running_sbx = stats.running ?? 0;
+
+    const cpu_pct = cpu_total ? Math.round(100 * cpu_allocated / cpu_total) : 0;
+    const ram_pct = ram_total_mb ? Math.round(100 * ram_allocated_mb / ram_total_mb) : 0;
+
+    // Headroom: how many more "standard" 256MB-1c sandboxes fit cluster-wide
+    // and per-host. Standard size is operator-tunable via env var.
+    const std_ram_mb = parseInt(process.env.DNAH_STD_SANDBOX_RAM_MB ?? '256');
+    const std_cpu    = parseInt(process.env.DNAH_STD_SANDBOX_CPU   ?? '1');
+    const ramFree    = ram_total_mb - ram_allocated_mb;
+    const cpuFree    = cpu_total - cpu_allocated;
+    const headroom_std = Math.min(
+      std_ram_mb > 0 ? Math.floor(ramFree / std_ram_mb) : 0,
+      std_cpu    > 0 ? Math.floor(cpuFree / std_cpu)    : 0,
+    );
+
+    // Recommendation logic. Tunable thresholds, but a 50k-star repo isn't
+    // going to want this configured — defaults match what operators expect.
+    const noCapLastHour = (noCapRows as any[]).length;
+    const noCapLast5Min = (noCapRows as any[]).filter(r =>
+      Date.now() - new Date(r.created_at).getTime() < 5 * 60 * 1000).length;
+    const busiestRamPct = hosts.reduce((m, h) => Math.max(m,
+      h.ram_total_mb ? Math.round(100 * h.ram_allocated_mb / h.ram_total_mb) : 0), 0);
+    let action: 'ok' | 'consider' | 'buy_now' = 'ok';
+    let reason = 'cluster has room';
+    if (noCapLast5Min > 0 || ram_pct > 90 || (hosts_ready > 0 && hosts.every(h =>
+        h.ram_total_mb && (100 * h.ram_allocated_mb / h.ram_total_mb) > 85))) {
+      action = 'buy_now';
+      reason = noCapLast5Min > 0
+        ? `${noCapLast5Min} schedule rejection(s) in the last 5 min`
+        : `cluster RAM at ${ram_pct}% allocated, every host above 85%`;
+    } else if (ram_pct > 70 || busiestRamPct > 80 || noCapLastHour > 0) {
+      action = 'consider';
+      reason = noCapLastHour > 0
+        ? `${noCapLastHour} schedule rejection(s) in the last hour`
+        : `busiest host at ${busiestRamPct}%, cluster at ${ram_pct}% RAM`;
+    }
+
+    return c.json({
+      now: new Date().toISOString(),
+      cluster: {
+        hosts_total:        hosts.length,
+        hosts_ready,
+        cpu_total, cpu_allocated, cpu_pct,
+        ram_total_mb, ram_allocated_mb, ram_pct,
+        disk_total_gb, disk_allocated_gb,
+        running_sbx,
+        warm_pool_current:  (poolRows as any[])[0]?.n ?? 0,
+        headroom_std,
+        std_ram_mb, std_cpu,
+      },
+      hosts: camelizeAll(hosts),
+      recent_no_capacity: camelizeAll(noCapRows as any[]),
+      hourly_created: (hourlyRows as any[]).map(r => ({ hour: r.hour, n: r.n })),
+      recommendation: { action, reason },
+    });
+  })
+
+  // Stuck / hung host-commands — anything `pending` or `in_progress` for too
+  // long is usually a sign of a host-agent hiccup. Two minutes is the
+  // poll interval × a couple of failed attempts. Operator can clear by hand.
+  .get('/stuck.json', async (c) => {
+    const rows = await db.execute(sql`
+      SELECT * FROM host_commands
+       WHERE status IN ('pending', 'in_progress')
+         AND created_at < NOW() - INTERVAL '2 minutes'
+       ORDER BY created_at ASC
+       LIMIT 100
+    `);
+    return c.json(camelizeAll(rows as any[]));
+  })
+
+  // Top orgs by recent activity — most-active first. Useful for tracing
+  // a sudden capacity spike back to one tenant.
+  .get('/top-orgs.json', async (c) => {
+    const rows = await db.execute(sql`
+      SELECT s.org_id,
+             COUNT(*)            FILTER (WHERE s.deleted_at IS NULL AND s.state = 'running') ::int AS running,
+             COUNT(*)            FILTER (WHERE s.created_at > NOW() - INTERVAL '1 hour')      ::int AS created_1h,
+             COUNT(*)            FILTER (WHERE s.created_at > NOW() - INTERVAL '24 hours')    ::int AS created_24h,
+             COALESCE(SUM(CASE WHEN s.state = 'running' THEN s.ram_mb ELSE 0 END), 0)         ::bigint AS ram_mb_live
+        FROM sandboxes s
+       WHERE s.org_id != 'org_pool_warm_internal'
+       GROUP BY s.org_id
+       ORDER BY running DESC, created_24h DESC
+       LIMIT 25
+    `);
+    return c.json(camelizeAll(rows as any[]));
+  })
+
   // Cluster overview — one fetch returns everything the dashboard needs.
   // Sandbox list excludes warm-pool VMs (they're not actionable from the panel).
   // Cluster-wide stats DO include pool VMs so the dashboard tiles tell the truth.

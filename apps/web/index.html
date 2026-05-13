@@ -53,10 +53,11 @@ import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
   Server, Box, FileBox, Activity, ClipboardList, DollarSign, LogOut, RefreshCw,
   Plus, ChevronRight, Cpu, MemoryStick, HardDrive, Network,
+  Gauge, TrendingUp, AlertTriangle, AlertCircle, CheckCircle2, Users, Clock,
 } from 'https://esm.sh/lucide-react@0.395.0?deps=react@18.3.1';
 
 const html = htm.bind(React.createElement);
-const BUILD = 'v3 · 2026-05-12 · 90s minimal';
+const BUILD = 'v4 · 2026-05-13 · capacity ops';
 
 // ── token store ──────────────────────────────────────────────────────────
 const tokenStore = {
@@ -694,11 +695,214 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
     </div>`;
 };
 
+// ── CAPACITY ─────────────────────────────────────────────────────────────
+// Cluster capacity dashboard. The one operators look at to answer "do we
+// need to buy more hosts?". Three layers:
+//   1. Recommendation banner — 🟢 / 🟡 / 🔴 + one-line reason
+//   2. Numbers — CPU%, RAM%, hosts ready, running, pool, headroom, fails/h
+//   3. Per-host utilization bars + 24-h sandbox-creation sparkline +
+//      recent no-capacity rejections
+//
+// All numbers come from /internal/admin/capacity.json which is recomputed
+// per request (cheap queries, no caching). Polled every 5 s here.
+
+const fmtBytesMB = (mb) => {
+  if (!mb && mb !== 0) return '—';
+  if (mb < 1024) return mb.toFixed(0) + ' MiB';
+  if (mb < 1024 * 1024) return (mb / 1024).toFixed(1) + ' GiB';
+  return (mb / 1024 / 1024).toFixed(2) + ' TiB';
+};
+
+const RecBanner = ({ rec }) => {
+  if (!rec) return null;
+  const tone = {
+    ok:       { cls: 'border-emerald-700/40 bg-emerald-950/30 text-emerald-300', Icon: CheckCircle2,   tag: 'cluster ok' },
+    consider: { cls: 'border-amber-700/40   bg-amber-950/30   text-amber-300',   Icon: AlertTriangle,  tag: 'consider buying' },
+    buy_now:  { cls: 'border-red-700/40     bg-red-950/30     text-red-300',     Icon: AlertCircle,    tag: 'add capacity now' },
+  }[rec.action] || { cls: 'border-zinc-800 bg-black text-zinc-400', Icon: AlertCircle, tag: rec.action };
+  return html`
+    <div class=${`flex items-center gap-3 border px-4 py-3 ${tone.cls}`}>
+      <${tone.Icon} className="w-4 h-4 shrink-0" strokeWidth=${1.5} />
+      <div class="text-[11px] uppercase tracking-wider font-medium">${tone.tag}</div>
+      <div class="text-xs opacity-80">${rec.reason || ''}</div>
+    </div>`;
+};
+
+const Sparkline = ({ points }) => {
+  if (!points?.length) return html`<div class="text-[11px] text-zinc-600">no data yet</div>`;
+  // 24 buckets — pad missing hours with zero so the line covers a full day.
+  const now = new Date();
+  const hours = [];
+  for (let i = 23; i >= 0; i--) {
+    const t = new Date(now.getTime() - i * 3600_000);
+    t.setMinutes(0, 0, 0);
+    const key = t.toISOString().slice(0, 13);
+    const hit = points.find(p => new Date(p.hour).toISOString().startsWith(key));
+    hours.push({ t, n: hit?.n || 0 });
+  }
+  const max = Math.max(1, ...hours.map(h => h.n));
+  const w = 100 / hours.length;
+  return html`
+    <svg viewBox="0 0 100 30" preserveAspectRatio="none" class="w-full h-16">
+      ${hours.map((h, i) => {
+        const bh = max ? (h.n / max) * 28 : 0;
+        return html`<rect key=${i} x=${i * w} y=${30 - bh} width=${w - 0.5} height=${bh} fill="rgba(168,85,247,0.65)" />`;
+      })}
+    </svg>
+    <div class="flex justify-between text-[9px] text-zinc-600 mt-1 px-0.5">
+      <span>24h ago</span><span>peak ${max}/h</span><span>now</span>
+    </div>`;
+};
+
+// One horizontal RAM bar per host, sorted by % allocated. Color shifts amber
+// → red as we approach saturation so the operator's eye lands on the worst
+// host first.
+const HostBars = ({ hosts }) => {
+  if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no live hosts</div>`;
+  return html`
+    <div class="space-y-2 p-2">
+      ${hosts.map(h => {
+        const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
+        const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
+        const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
+        const ramColor = ramPct > 85 ? 'bg-red-500' : ramPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
+        const cpuColor = cpuPct > 85 ? 'bg-red-500' : cpuPct > 70 ? 'bg-amber-500' : 'bg-purple-500';
+        return html`
+          <div key=${h.id} class="border border-zinc-900 p-2.5 bg-black/40">
+            <div class="flex items-center justify-between mb-2 gap-3">
+              <div class="min-w-0 flex items-center gap-2">
+                <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+                <span class="text-[11px] text-zinc-300 truncate" title=${h.id}>${h.id.slice(0, 24)}</span>
+                <span class="text-[9px] text-zinc-600">${h.region}/${h.zone}</span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
+                <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)}</span>
+              </div>
+            </div>
+            <div class="grid grid-cols-2 gap-3 text-[10px]">
+              <div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
+                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${ramColor}`} style=${{width:`${ramPct}%`}}/></div>
+              </div>
+              <div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU</span><span class="text-zinc-300 tabular-nums">${cpuPct}% · ${h.cpuAllocated} / ${h.cpuTotal}</span></div>
+                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${cpuColor}`} style=${{width:`${cpuPct}%`}}/></div>
+              </div>
+            </div>
+          </div>`;
+      })}
+    </div>`;
+};
+
+const CapacityView = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/capacity.json', token, 5000);
+  if (loading && !data) return html`<div class="p-10 text-center text-zinc-500 text-xs"><${Spinner} /> loading capacity…</div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data) return null;
+  const { cluster: cc, hosts, recent_no_capacity: nc, hourly_created, recommendation } = data;
+  const ramPctColor = cc.ram_pct > 85 ? 'text-red-400' : cc.ram_pct > 70 ? 'text-amber-400' : 'text-emerald-400';
+  const cpuPctColor = cc.cpu_pct > 85 ? 'text-red-400' : cc.cpu_pct > 70 ? 'text-amber-400' : 'text-emerald-400';
+
+  return html`
+    <div class="space-y-3">
+      <${RecBanner} rec=${recommendation} />
+
+      <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-2">
+        <${Stat} label="cluster RAM" value=${html`<span class=${ramPctColor}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
+        <${Stat} label="cluster CPU" value=${html`<span class=${cpuPctColor}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} cores`} />
+        <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
+        <${Stat} label="running"      value=${cc.running_sbx} sub="sandboxes" />
+        <${Stat} label="warm pool"    value=${cc.warm_pool_current} sub="ready to claim" />
+        <${Stat} label="headroom"     value=${cc.headroom_std} sub=${`× ${cc.std_ram_mb} MiB sandboxes`} />
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-[1.4fr_1fr] gap-2">
+        <${Card} title="hosts — sorted by RAM utilization">
+          <${HostBars} hosts=${hosts} />
+        <//>
+        <${Card} title="sandboxes created · last 24h">
+          <div class="p-3">
+            <${Sparkline} points=${hourly_created} />
+          </div>
+        <//>
+      </div>
+
+      <${Card} title="recent &quot;no capacity&quot; rejections · last hour">
+        ${(nc || []).length === 0
+          ? html`<div class="p-4 text-[11px] text-zinc-600">no schedule failures — every create has placed cleanly</div>`
+          : html`
+            <table class="w-full text-[11px]">
+              <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+                <th class="py-1.5 px-3">when</th><th>org</th><th>requested shape</th><th class="px-3">source IP</th>
+              </tr></thead>
+              <tbody>${nc.map((r, i) => html`
+                <tr key=${i} class="border-b border-zinc-900">
+                  <td class="py-1 px-3 text-zinc-500 tabular-nums">${new Date(r.createdAt).toISOString().slice(11,19)}</td>
+                  <td class="font-mono text-zinc-400">${(r.orgId || '').slice(0, 18)}</td>
+                  <td class="font-mono text-amber-400">${r.resourceId || ''}</td>
+                  <td class="text-zinc-500">${r.ip || ''}</td>
+                </tr>`)}
+              </tbody>
+            </table>`}
+      <//>
+    </div>`;
+};
+
+// ── TOP ORGS — who's driving load right now ──────────────────────────────
+const TopOrgsView = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/top-orgs.json', token, 10000);
+  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs with activity yet</div>`;
+  return html`
+    <table class="w-full text-xs">
+      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 px-3">org</th><th>running</th><th>created · 1h</th><th>created · 24h</th><th class="px-3">live RAM</th>
+      </tr></thead>
+      <tbody>${data.map(o => html`
+        <tr key=${o.orgId} class="border-b border-zinc-900">
+          <td class="py-1.5 px-3 font-mono text-zinc-300">${o.orgId}</td>
+          <td class="tabular-nums">${o.running}</td>
+          <td class="tabular-nums">${o.created_1h ?? o.created1h ?? 0}</td>
+          <td class="tabular-nums">${o.created_24h ?? o.created24h ?? 0}</td>
+          <td class="tabular-nums px-3">${fmtBytesMB(Number(o.ramMbLive))}</td>
+        </tr>`)}
+      </tbody>
+    </table>`;
+};
+
+// ── STUCK COMMANDS — host-agent hiccups ──────────────────────────────────
+const StuckView = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/stuck.json', token, 10000);
+  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data?.length) return html`<div class="p-6 text-center text-xs text-emerald-400/70">no stuck commands · every dispatch resolved</div>`;
+  return html`
+    <table class="w-full text-xs">
+      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 px-3">started</th><th>op</th><th>sandbox</th><th>host</th><th class="px-3">status</th>
+      </tr></thead>
+      <tbody>${data.map(r => html`
+        <tr key=${r.id} class="border-b border-zinc-900">
+          <td class="py-1.5 px-3 text-zinc-500 tabular-nums">${ageStr(r.createdAt)} ago</td>
+          <td class="font-mono">${r.op}</td>
+          <td class="font-mono text-zinc-400">${(r.sandboxId || '').slice(0, 18)}</td>
+          <td class="font-mono text-zinc-500">${r.hostId.slice(0, 14)}</td>
+          <td class=${`px-3 ${r.status === 'pending' ? 'text-amber-400' : 'text-blue-400'}`}>${r.status}</td>
+        </tr>`)}
+      </tbody>
+    </table>`;
+};
+
 // ── SHELL with SIDEBAR ───────────────────────────────────────────────────
 const NAV = [
+  { id: 'capacity',  label: 'capacity',  icon: Gauge },
   { id: 'dashboard', label: 'dashboard', icon: Activity },
   { id: 'sandboxes', label: 'sandboxes', icon: Box },
   { id: 'hosts',     label: 'hosts',     icon: Server },
+  { id: 'top-orgs',  label: 'top orgs',  icon: Users },
+  { id: 'stuck',     label: 'stuck',     icon: Clock },
   { id: 'templates', label: 'templates', icon: FileBox },
   { id: 'commands',  label: 'commands',  icon: ClipboardList },
   { id: 'audit',     label: 'audit',     icon: ClipboardList },
@@ -706,7 +910,7 @@ const NAV = [
 ];
 
 const Shell = ({ token, onLogout }) => {
-  const [tab, setTab] = useState('dashboard');
+  const [tab, setTab] = useState('capacity');
   const [shellTarget, setShellTarget] = useState(null);
   const [showNewSbx, setShowNewSbx] = useState(false);
   const [showNewTpl, setShowNewTpl] = useState(false);
@@ -718,6 +922,7 @@ const Shell = ({ token, onLogout }) => {
 
   const Body = () => {
     switch (tab) {
+      case 'capacity':  return html`<${CapacityView} token=${token} />`;
       case 'dashboard': return html`
         <div class="space-y-2">
           <${OverviewBar} data=${data} />
@@ -726,6 +931,8 @@ const Shell = ({ token, onLogout }) => {
         </div>`;
       case 'sandboxes': return html`<${Card} title="sandboxes"><${SandboxesView} data=${data} token=${token} onAction=${reload} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'hosts':     return html`<${Card} title="hosts"><${HostsView} hosts=${data?.hosts || []} /><//>`;
+      case 'top-orgs':  return html`<${Card} title="top orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
+      case 'stuck':     return html`<${Card} title="stuck host-commands (older than 2 min, not done)"><${StuckView} token=${token} /><//>`;
       case 'templates': return html`<${Card} title="templates"><${TemplatesView} templates=${data?.templates || []} onCreate=${() => setShowNewTpl(true)} /><//>`;
       case 'commands':  return html`<${Card} title="commands"><${CommandsView} commands=${data?.commands || []} /><//>`;
       case 'audit':     return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;

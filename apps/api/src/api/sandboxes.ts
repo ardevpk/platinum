@@ -181,7 +181,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const placement = await schedule({
       cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
     });
-    if (!placement) return c.json({ error: 'no capacity' }, 503);
+    if (!placement) {
+      // Capacity-planning signal — record this so the admin /capacity dashboard
+      // can show "how many sandbox creates were rejected in the last hour".
+      // Includes the requested shape so the operator can see what didn't fit.
+      audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g`, c).catch(() => {});
+      return c.json({ error: 'no capacity' }, 503);
+    }
 
     // Resolve volumes (must belong to org, be available, on same host)
     let vols: { id: string; backingPath: string; mountPath: string }[] = [];
