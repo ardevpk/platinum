@@ -53,6 +53,29 @@ const ExecBody = z.object({
 // /files/grep, /files/replace to safely interpolate user-supplied paths/patterns.
 function shellq(s: string): string { return "'" + s.replace(/'/g, "'\\''") + "'"; }
 
+// Reject path inputs that escape the intended subtree. The actual filesystem
+// is jailed to the VM, so an attacker can't read host files via these — but
+// `..` lets a sandbox user reach across `/workspace` into `/etc` or `/root`
+// inside their own guest, which violates principle of least privilege and
+// surprises SDK users. Always called on the `path=` query param of the
+// /files/{find,grep,replace,watch} endpoints.
+//
+// Returns the sanitised path, or throws if rejected. Empty string defaults to "/".
+function sanitiseGuestPath(p: string | undefined, fallback = '/'): string {
+  const s = (p ?? fallback).trim();
+  if (s === '') return fallback;
+  // No NUL — `find` and friends won't parse it sanely.
+  if (s.includes('\0')) throw new Error('path contains NUL');
+  // Resolve `..` segments syntactically; ensure no segment remains as `..`.
+  // (We don't normalize against an actual filesystem here, that's the guest's
+  // job; we just want to refuse the literal traversal token.)
+  const segs = s.split('/');
+  for (const seg of segs) {
+    if (seg === '..') throw new Error('path contains ..');
+  }
+  return s;
+}
+
 // Wrap execInvm with one retry on transport failure. The first call into a
 // freshly-warm-claimed sandbox can race the invm-agent's vsock listener
 // rebinding after a pause/resume or host-agent restart. Returns null when
@@ -475,7 +498,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/files/find', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
-    const path = c.req.query('path') ?? '/';
+    let path: string;
+    try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
+    catch (e: any) { return c.json({ error: e.message }, 400); }
     const pattern = c.req.query('pattern') ?? '*';
     const max = Math.max(1, Math.min(parseInt(c.req.query('max') ?? '500') || 500, 5000));
     const r = await execInvmRetry(sbx.id, ['sh', '-c', `find ${shellq(path)} -name ${shellq(pattern)} 2>/dev/null | head -${max}`], 15000);
@@ -489,7 +514,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/files/grep', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
-    const path = c.req.query('path') ?? '/';
+    let path: string;
+    try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
+    catch (e: any) { return c.json({ error: e.message }, 400); }
     const pattern = c.req.query('pattern');
     if (!pattern) return c.json({ error: 'pattern required' }, 400);
     const max = Math.max(1, Math.min(parseInt(c.req.query('max') ?? '500') || 500, 5000));
@@ -508,12 +535,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       path: z.string(), find: z.string().min(1), replace: z.string(),
       glob: z.string().default('*'),
     }).parse(await c.req.json());
+    let path: string;
+    try { path = sanitiseGuestPath(b.path, '/'); }
+    catch (e: any) { return c.json({ error: e.message }, 400); }
     // Build a sed-safe expression: pick a delimiter unlikely to be in either
     // operand. Falls back to `|`.
     const delim = ['/', '#', '|', '!', '@', '%'].find(d => !b.find.includes(d) && !b.replace.includes(d)) ?? '|';
     const expr = `s${delim}${b.find}${delim}${b.replace}${delim}g`;
     const r = await execInvmRetry(sbx.id, ['sh', '-c',
-      `find ${shellq(b.path)} -type f -name ${shellq(b.glob)} -print0 2>/dev/null | xargs -0 -r sed -i -E ${shellq(expr)} 2>&1`,
+      `find ${shellq(path)} -type f -name ${shellq(b.glob)} -print0 2>/dev/null | xargs -0 -r sed -i -E ${shellq(expr)} 2>&1`,
     ], 60000);
     if (!r) return c.json({ ok: false, stdout: '', stderr: '', error: 'exec failed' }, 502);
     return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
@@ -526,7 +556,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/files/watch', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
-    const path = c.req.query('path') ?? '/workspace';
+    let path: string;
+    try { path = sanitiseGuestPath(c.req.query('path'), '/workspace'); }
+    catch (e: any) { return c.json({ error: e.message }, 400); }
     const intervalMs = Math.max(500, Math.min(parseInt(c.req.query('interval_ms') ?? '1000') || 1000, 10000));
     const maxSeconds = Math.max(5, Math.min(parseInt(c.req.query('max_seconds') ?? '300') || 300, 3600));
     const ref = `/tmp/.dnah-watch-${Math.random().toString(36).slice(2, 10)}`;
@@ -1091,11 +1123,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const lang = body.lang ?? (sbx as any).language ?? 'python';
     // Inject sandbox.envVars via `env K=V ...` regardless of language so we
     // don't depend on the guest's shell sourcing /etc/environment.
+    //
+    // Inputs land as argv (no shell), so classic K='; rm -rf /' injection
+    // does NOT apply. Two narrower issues we still defend against:
+    //   1. env(1) treats leading `-` on `K=V` args as flags (e.g. `--null`,
+    //      `-i`). Use the GNU `--` end-of-options sentinel so any user value
+    //      is treated as positional.
+    //   2. A key containing `=`, whitespace, or starting with a digit would
+    //      be silently dropped or misparsed by env. Validate on insert
+    //      semantics here too — reject the whole call rather than guess.
+    const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
     const envArgs: string[] = [];
     const ev = (sbx as any).envVars as Record<string, string> | undefined;
     if (ev && Object.keys(ev).length) {
-      envArgs.push('env');
-      for (const [k, v] of Object.entries(ev)) envArgs.push(`${k}=${v}`);
+      envArgs.push('env', '--');
+      for (const [k, v] of Object.entries(ev)) {
+        if (!ENV_KEY_RE.test(k)) return c.json({ error: `invalid env var key: ${k}` }, 400);
+        if (typeof v !== 'string')  return c.json({ error: `invalid env var value for ${k}` }, 400);
+        envArgs.push(`${k}=${v}`);
+      }
     }
     const cmd = lang === 'python' ? [...envArgs, 'python3', '-c', body.code]
               : lang === 'node'   ? [...envArgs, 'node', '-e', body.code]

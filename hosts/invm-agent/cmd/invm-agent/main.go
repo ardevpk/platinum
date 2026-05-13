@@ -16,9 +16,11 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/creack/pty"
 	"github.com/mdlayher/vsock"
@@ -74,6 +76,12 @@ func main() {
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
+	// Load the vsock module chain ourselves before listening. This works for
+	// any base image (alpine, ubuntu, webtop, scratch) — no dependency on
+	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
+	// pre-decompressed to plain .ko by template-from-docker.sh).
+	loadKernelModules()
+
 	// Vsock listen. Retries cover the boot-time race where the kernel hasn't
 	// finished probing virtio-vsock yet (the device shows up a few ms after
 	// userspace starts). 50×20 ms = 1 s — well under any reasonable budget.
@@ -95,6 +103,49 @@ func main() {
 			continue
 		}
 		go handle(c)
+	}
+}
+
+// loadKernelModules insmods the vsock + virtio chain via the init_module(2)
+// syscall directly. The path list is the order they need to load in; we look
+// under /lib/modules/<uname-r>/kernel/... at the standard locations. Errors
+// are ignored — modules may already be loaded or built into the kernel.
+func loadKernelModules() {
+	var uts syscall.Utsname
+	if err := syscall.Uname(&uts); err != nil { return }
+	kver := make([]byte, 0, 64)
+	for _, c := range uts.Release {
+		if c == 0 { break }
+		kver = append(kver, byte(c))
+	}
+	base := "/lib/modules/" + string(kver) + "/kernel"
+	candidates := []string{
+		base + "/drivers/virtio/virtio.ko",
+		base + "/drivers/virtio/virtio_ring.ko",
+		base + "/drivers/virtio/virtio_pci.ko",
+		base + "/net/vmw_vsock/vsock.ko",
+		base + "/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko",
+		base + "/net/vmw_vsock/vmw_vsock_virtio_transport.ko",
+		base + "/drivers/net/virtio_net.ko",
+		base + "/drivers/block/virtio_blk.ko",
+	}
+	// Empty params string for init_module's uargs.
+	emptyParams := [...]byte{0}
+	for _, p := range candidates {
+		buf, err := os.ReadFile(p)
+		if err != nil { continue }
+		// init_module(void *image, unsigned long len, const char *uargs)
+		// syscall #175 on amd64.
+		const sysInitModule = 175
+		_, _, errno := syscall.Syscall(sysInitModule,
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+			uintptr(unsafe.Pointer(&emptyParams[0])))
+		if errno != 0 && errno != syscall.EEXIST {
+			// EEXIST = already loaded — silent. Other errors worth logging
+			// (e.g. ENOEXEC means we got a .ko.zst that wasn't pre-decompressed).
+			log.Printf("[invm-agent] init_module %s: %v", p, errno)
+		}
 	}
 }
 
@@ -248,12 +299,36 @@ func doPrepSnapshot(r req) resp {
 // is reading the response on. So we MUST reply before changing the IP. The
 // host serializes restores per snapshot (mutex), then verifies the new IP by
 // dialing it — that's the actual confirmation, not the OK we return here.
+//
+// Inputs are validated before any `ip` command is shelled out: although
+// exec.Command bypasses /bin/sh (no shell metachar parsing), `ip` itself
+// can be coerced into surprising behaviour by malformed args (e.g.
+// `ip route replace default via -h` prints help instead of failing).
+// Reject anything that doesn't parse as IPv4 / a sane iface name.
+var ifaceRe = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{1,15}$`)
+
 func doReconfigureNet(r req) resp {
 	iface := r.Iface
 	if iface == "" { iface = "eth0" }
+	if !ifaceRe.MatchString(iface) {
+		return resp{OK: false, Error: "invalid iface"}
+	}
 	mask := r.Mask
 	if mask == 0 { mask = 24 }
-	if r.IP == "" { return resp{OK: false, Error: "ip required"} }
+	if mask < 0 || mask > 32 {
+		return resp{OK: false, Error: "invalid mask"}
+	}
+	if r.IP == "" {
+		return resp{OK: false, Error: "ip required"}
+	}
+	if ip := net.ParseIP(r.IP); ip == nil || ip.To4() == nil {
+		return resp{OK: false, Error: "invalid ip"}
+	}
+	if r.Gateway != "" {
+		if gw := net.ParseIP(r.Gateway); gw == nil || gw.To4() == nil {
+			return resp{OK: false, Error: "invalid gateway"}
+		}
+	}
 
 	steps := [][]string{
 		{"ip", "addr", "flush", "dev", iface},

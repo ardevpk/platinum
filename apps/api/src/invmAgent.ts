@@ -11,11 +11,49 @@
 
 import { connect, type Socket } from "node:net";
 import { join } from "node:path";
+import { db } from "./db/client";
+import { sandboxes, hosts } from "./db/schema";
+import { eq, sql as sqlExpr } from "drizzle-orm";
 
 const GUEST_PORT = 18047;
 // Override with DNAH_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/dnah/data/vms. Single-host today.
 const VM_DATA_ROOT = process.env.DNAH_VM_DATA_ROOT ?? "/var/dnah/data/vms";
+
+// ── per-host vsock-rpc routing ──
+// In multi-host deployments each host runs its own vsock-rpc proxy on :18048.
+// We look up the sandbox's host at request time and build the URL from the
+// host's public_ip. Single-host deployments still respect DNAH_VSOCK_PROXY_URL.
+// Cache by sandboxId for 5s — the host assignment doesn't change in normal
+// operation (only on host-loss reschedule), and re-querying Postgres on every
+// /exec call would be silly.
+const PROXY_PORT = parseInt(process.env.DNAH_VSOCK_PROXY_PORT ?? "18048");
+const _proxyCache = new Map<string, { url: string; until: number }>();
+const PROXY_CACHE_TTL_MS = 5000;
+async function vsockProxyURLFor(sandboxId: string): Promise<string> {
+  const now = Date.now();
+  const cached = _proxyCache.get(sandboxId);
+  if (cached && cached.until > now) return cached.url;
+  const rows = await db.execute(sqlExpr`
+    SELECT h.public_ip
+      FROM ${sandboxes} s
+      JOIN ${hosts} h ON h.id = s.host_id
+     WHERE s.id = ${sandboxId}
+     LIMIT 1
+  `) as Array<{ public_ip: string }>;
+  if (rows.length === 0 || !rows[0].public_ip) {
+    // Fall back to the legacy single-host env. Useful before the sandbox row
+    // exists (rare race) or in single-host dev setups.
+    if (VSOCK_PROXY_URL) return VSOCK_PROXY_URL;
+    throw new Error(`vsock proxy URL: no host for sandbox ${sandboxId}`);
+  }
+  const url = `https://${rows[0].public_ip}:${PROXY_PORT}`;
+  _proxyCache.set(sandboxId, { url, until: now + PROXY_CACHE_TTL_MS });
+  return url;
+}
+// Public so reschedule paths (host-loss → restore on different host) can
+// invalidate the cache and force a re-lookup.
+export function invalidateVsockProxyURL(sandboxId: string) { _proxyCache.delete(sandboxId); }
 
 type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string };
 
@@ -69,10 +107,11 @@ export async function readFile(sandboxId: string, path: string, timeoutMs = 1200
 async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number): Promise<{ size: number; mode: number; data: Uint8Array }> {
   const reqBody = jsonHeader({ op: 'read_file', path });
   const tlsOpts = await vsockProxyTLSOpts();
+  const proxyURL = await vsockProxyURLFor(sandboxId);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const r = await fetch(`${VSOCK_PROXY_URL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
+    const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
@@ -114,10 +153,11 @@ export async function writeFile(sandboxId: string, path: string, body: Uint8Arra
     const merged = new Uint8Array(hdr.length + body.length);
     merged.set(hdr, 0); merged.set(body, hdr.length);
     const tlsOpts = await vsockProxyTLSOpts();
+    const proxyURL = await vsockProxyURLFor(sandboxId);
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
-      const r = await fetch(`${VSOCK_PROXY_URL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
+      const r = await fetch(`${proxyURL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
@@ -308,10 +348,11 @@ async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
 async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
   const buf = jsonHeader(body);
   const tlsOpts = await vsockProxyTLSOpts();
+  const proxyURL = await vsockProxyURLFor(sandboxId);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const r = await fetch(`${VSOCK_PROXY_URL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
+    const r = await fetch(`${proxyURL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,

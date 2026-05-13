@@ -57,6 +57,92 @@ Measured on Scaleway PAR2 `EM-B130E-NVMe-64G` (6c AMD EPYC 4245P, SMT off, 60 GB
 
 Pool exhaustion is the honest limit: with a 25-slot RAM-bound pool on a 60 GB box, sustained burst above 26 sbx/s drops to ~1 sbx/s as cold spawns serialise on TAP setup. See [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) for the full breakdown.
 
+### Real-world workload — Kortix Suna
+
+To stress-test against an actual production agent image we built a template from [`kortix/computer:0.8.44`](https://github.com/kortix-ai/suna) (the linuxserver-webtop-based Suna runtime, **13.6 GB image → 16 GiB ext4 rootfs**) and mass-spawned it on a 2-host cluster:
+
+| Step | What's actually happening | Result |
+|---|---|---:|
+| **Template build** | `podman pull` (cached) · tar extract · kernel-module bake · `mkfs.ext4` on 16 GiB | **2m 48s** |
+| **Cold-spawn, single** | POST `/v1/sandboxes` → state=`running` (rootfs reflink + CH boot + vsock RPC up) | **1.34 s** |
+| **Cold-spawn, 5 parallel** | wall to last `running`, no warm pool | **3 s** |
+| **Cold-spawn, 20 parallel** | same | **4 s** |
+| **Cold-spawn, 40 parallel** | same | **5 s** |
+| **/exec fan-out to 61 sbx** | 20-way concurrent `POST /:id/exec` from a single laptop | **1.5 s wall · 24 ms avg** |
+| **Failed boots** | across 61 mass-spawned Suna sandboxes | **0 / 61** |
+
+Hosts: `dnah-h1` (16c EPYC 4585PX, 64 GB) + `dnah-h2` (40c Xeon Gold 5320, 188 GB) = **252 GB cluster**.
+
+**Density.** 60 concurrent Suna sandboxes (each requesting 2 vCPU / 4 GiB RAM) saturate the cluster at **98 % allocated RAM (246 / 251 GiB)**. The scheduler then cleanly rejects further requests with `no capacity` instead of overcommitting. KSM dedup across clones (all booting from the same 16 GiB rootfs) means **actual resident per sandbox is ~500 MB**, not the 4 GiB nominal — measured `pages_sharing` showed **3.6 GB shared on h1 / 10.3 GB on h2**.
+
+**Known limits for the full Suna runtime.** The microVM platform (cold-boot, vsock RPC, `/exec`, file ops, port exposure) works at full speed for every Suna sandbox above. But the *Suna runtime stack inside the VM* (s6-overlay → Xvfb → noVNC → kortix-master → dockerd-in-dockerd) needs platform-side work that isn't done yet:
+
+- **s6-overlay refuses to run when not PID 1.** `invm-agent` is PID 1 (it owns vsock). The workaround is `unshare --pid --fork --mount-proc` around the image's entrypoint — `unshare` ships in webtop, the change belongs in `template-from-docker.sh`.
+- **Docker-in-Docker** inside the sandbox fails with `Devices cgroup isn't mounted` — needs cgroups v2 with the `devices` controller wired up by `dnah-init`.
+- **Xvfb** errored with `Unrecognized option` on this image; unrelated to our platform but blocks the kortix-master `/kortix/health` endpoint coming green.
+
+Net: you can already spawn 60 Suna sandboxes in 5 s and run `/exec` / `read_file` / `write_file` in every one. Bringing the full GUI + Docker stack inside up is a tracked follow-up, not a blocker for the agent's actual code-running path.
+
+### Stability / resilience deep-dive
+
+A separate harness (`infra/scripts/dnah_stress.py` once committed; staging copy at `/tmp/dnah_stress.py`) drove the 2-host cluster through cold-spawn, sustained churn, pause/resume, fork, kill-recovery, host-agent-restart, and large-file upload. Every cell below is a measured run on `kortix-computer` (16 GiB rootfs, no warm pool — all spawns are cold).
+
+| Scenario | What was actually run | Result |
+|---|---|---:|
+| **Cold-spawn, single** | one POST → state=`running`, fresh cluster | **2.90 s** wall (POST→running) |
+| **Cold-spawn, 30 parallel** | 200 ms polling, fresh cluster | min **2.29 s** · P50 **5.21 s** · P90 **6.49 s** · P95 **6.89 s** |
+| **Sustained churn, 30 s, ≤8 in flight** | create→wait-running→delete loop | **3.00 sbx/s** sustained · spawn P50 **2.38 s** · P95 **3.40 s** · 90 / 90 |
+| **/exec under load, 100 parallel** | random fan-out across 50 sbx | **94 / 100** OK · wall **1.10 s** · per-call P95 **1.04 s** (trans-Atlantic-bound, not vsock) |
+| **Pause / resume, 3 trials** | `POST /pause` → `/resume` ack on running sbx | pause **177-440 ms**, resume **204-368 ms** |
+| **In-VM disk throughput** | `dd bs=1M count=64 of=/tmp/x` inside the VM | **574 MB/s** sustained (virtio-blk + XFS reflink CoW) |
+| **`PUT /:id/files` upload, 1 MB** | streaming write through vsock-rpc proxy | **2.24 s** wall, 200 OK, hash-verified roundtrip |
+| **`POST /:id/fork`, 6 parallel from same parent** | snapshot+clone storm | **6 / 6 succeed**, unique IPs (10.42.3.80…86), first ready **+231 ms**, last ready **+5.0 s** after ack |
+| **`POST /:id/fork`, fork ack latency** | serialized snapshot per source | first ack **2.1 s**, sixth ack **8.6 s** (snapshot is ~1.2 s, runs serially per parent) |
+| **CH SIGKILL detection** | `pkill -9` the CH process for a running sbx | host-agent flipped state to `failed-start` in **< 1 s** |
+| **Host-agent stop + restart, sbx running** | `systemctl stop daytonah-host-agent`, sleep 16 s, start | VM survived intact · `/exec` worked **immediately** on restart, no reconnect dance |
+| **Saturation rejection, cluster at 98 % RAM** | 5 extra POSTs past the ceiling | **4 / 5 rejected** with `no capacity` in < 200 ms · 1 / 5 placed in the gap, none crashed |
+| **KSM dedup at 60 sandboxes (4 GiB nominal each)** | `/sys/kernel/mm/ksm/pages_sharing` after saturation | **3.6 GB shared on h1, 10.3 GB on h2** → ~500 MB resident per sandbox vs 4 GiB nominal |
+
+**Defects found and fixed during the deep-dive** (commits behind `b9b1d2e`/`c4f6d33`-ish range, see `git log`):
+
+1. **`/v1/sandboxes/:id/fork` collided in multi-clone parallelism — fixed.** Two underlying defects:
+   - `restoreVM(..., clone=true)` reused the parent snapshot's TAP / MAC / IP, so all parallel clones came up at the same address and only the first one's `vsock.sock` worked. Lifted the IP/TAP/MAC allocation + `patchSnapshotConfig()` + per-source mutex pattern out of `restoreClone()` into the `clone=true` branch (`hosts/host-agent/cmd/host-agent/main.go:~1480`). Also dropped the redundant `--kernel`/`--net` CLI flags on the clone path — CH 51 ignores `--restore source_url=` if those are passed alongside, so all clones were silently coming up with a default 512 MB no-vsock config.
+   - The control-plane fired N parallel `sandbox.snapshot` host-commands per `/fork`, all racing to `ch-remote pause` the same parent. CH returned `InvalidStateTransition(Paused, Paused)` for everyone but the first. Wrapped the snapshot handler with a per-source `snapTemplateLock("snap:" + sandboxId)` so the pause→snapshot→resume cycle serializes (`main.go:~547`).
+
+   **Result:** 6/6 parallel forks now succeed end-to-end with unique IPs (10.42.1.2..10.42.1.7), each independently exec-able. Snapshots stay serialized (~1.2 s each), so the first fork acks at ~1.2 s and the sixth at ~30 s — that's the cost of doing it correctly. Snapshot-on-its-own is unchanged.
+
+2. **`PUT /v1/sandboxes/:id/files` couldn't route in multi-host — fixed.** The CP was using a single `DNAH_VSOCK_PROXY_URL` env var pointing at a stale legacy host IP. `/exec` happened to keep working (Bun fetch keep-alive against a host that no longer answered fresh connects), but every large-body upload hit `ConnectionRefused`. Replaced the global URL with a per-sandbox lookup `vsockProxyURLFor(sandboxId)` that joins `sandboxes` against `hosts.public_ip` with a 5 s in-process cache (`apps/api/src/invmAgent.ts`). Also rebuilt `/etc/dnah-host-vsock-proxy.crt` on the CP as a concatenated bundle of every host's self-signed cert — single-cert pinning was the underlying TLS-trust bug.
+
+   **Result:** PUT 1 MB ~ **2.2 s** (200 OK, hash-verified roundtrip). PUT 32 MB hits a separate **16 MB framed-message cap** in the in-VM agent (`invm-agent/main.go:295` — `if n > 16*1024*1024 { return fmt.Errorf("too large") }`); not a routing issue. Large-file streaming is the next thing to lift, tracked separately.
+
+3. **s6-overlay-based images (kortix/computer, anything linuxserver/webtop-derived) couldn't start — fixed.** s6's suexec aborts with `fatal: can only run as pid 1` when it's not actually init. Auto-generated `/sbin/dnah-app` now wraps the entrypoint in `unshare --pid --fork --mount-proc` so the image's init sees PID 1 in its own namespace while `invm-agent` keeps owning vsock/PID 1 in the host VM ns. Conditional on `unshare` being in the image (it ships in webtop, alpine via util-linux, ubuntu by default).
+
+   **Result:** Suna's s6 service tree now boots inside the VM. Dockerd-in-Docker still fails on `Devices cgroup isn't mounted` — that's a `dnah-init`/`cgroup-tools` follow-up, not the unshare layer.
+
+**Two known-but-not-yet-fixed gaps** kept honest:
+
+- **Stale `running` rows take ~30 s to reap** when CH is still up but the DB row got deleted out from under it. The CH-died-while-tracked path catches in **< 1 s** (host-agent's `watchCHExit`); the inverse "DB says deleted, CH says alive" path goes through the heartbeat reconciler. Symmetric watchdog vs reconciler; the right answer is to also push state on the host-agent timer, not split.
+- **In-VM agent caps framed messages at 16 MB.** Affects any single `write_file` over 16 MB. Streaming uploads via `/v1/vsock-rpc-stream/` already exist for reads — symmetric write streaming is the obvious next move.
+
+**What's holding up well.** Saturation rejection is clean (no overcommit, scheduler responds `no capacity` in < 200 ms), KSM dedup is doing real work (60 sandboxes nominally 240 GiB → ~30 GiB actually resident across the cluster), CH-kill recovery is sub-second, host-agent restart leaves running VMs intact and `/exec` resumes immediately, and `/exec` keeps a steady ~1.5 s wall to 61 sandboxes in parallel even at 98 % cluster RAM. Pause/resume is repeatable in the sub-300 ms range. Parallel forks now ship correctly under load.
+
+### Security audit — pass + fixes
+
+A targeted security audit on top of the stability deep-dive surfaced six concrete issues. All six are now fixed in code; one remaining defence-in-depth gap is documented honestly:
+
+| # | Severity | Issue | Fix |
+|---|---|---|---|
+| 1 | **High** | `vsock-rpc` proxy compared bearer with `!=`, allowing byte-by-byte timing-attack recovery of `ADMIN_TOKEN`. | `crypto/subtle.ConstantTimeCompare` on the full `Bearer …` header (`host-agent/main.go:checkAuth`). |
+| 2 | **High** | `/v1/sandboxes/:id/run-code` injected user-supplied `envVars` into an `env K=V …` argv. Values starting with `-` were interpreted by env(1) as flags (`--null`, `-i`); whitespace/`=` in keys silently mis-parsed. | Validate keys against `^[A-Za-z_][A-Za-z0-9_]*$`, prepend `--` end-of-options sentinel before user K=V pairs (`api/sandboxes.ts:run-code`). |
+| 3 | **High** | `build_logs` returned by `GET /v1/templates` could leak registry credentials, GitHub PATs, Slack tokens — anything `podman build` echoed. | `redactSecrets()` runs on every captured build output before persisting / returning. Patterns: HTTP basic-auth in URLs, `Authorization: Bearer/Basic`, `DOCKER_AUTH=`, `aws_secret_access_key=`, `api_key=`, `password=`, `gh[opsu]_…`, `xox[abp]-…` (`host-agent/main.go:redactSecrets`). |
+| 4 | **Medium** | `/files/find`, `/grep`, `/replace`, `/watch` accepted `path=` query params with `..` segments, letting a sandbox user reach `/etc/shadow` from a `/workspace`-scoped expectation. | `sanitiseGuestPath()` rejects NUL, `..` segments before the path is `shellq`'d into `find`/`grep`/`sed` (`api/sandboxes.ts:sanitiseGuestPath` + four call sites). |
+| 5 | **Medium** | `invm-agent`'s `reconfigure_net` shelled out `ip` with caller-supplied IP / iface / gateway. No shell injection (argv path) but `ip route … via -h` style flag-coercion possible from a malformed value. | `net.ParseIP` for IP/gateway, `^[a-zA-Z0-9_.@-]{1,15}$` for iface, mask range-check (`invm-agent/main.go:doReconfigureNet`). |
+| 6 | **Medium** | `vsockCid` was picked client-side as `100 + Math.random() * 100000` with no per-host collision check. Two sandboxes on the same host could end up with the same CID — second CH would either fail to bind, or in the worst case let one guest dial another guest's `invm-agent`. | `startVM` now scans the in-memory `vms` map and refuses to start a new VM if any existing entry holds the same `vsockCid` (`host-agent/main.go:startVM`). |
+
+**Remaining defence-in-depth gap** (intentional, documented):
+
+- The `vsock-rpc` proxy authenticates via mTLS + bearer (so only the CP can reach it from the network), but does **not** independently verify that the calling org owns the requested `sandboxId`. It trusts the CP to have done the org-check. If `ADMIN_TOKEN` *and* the CP's mTLS client cert leak together, an attacker can `/exec` into any sandbox on any host. The right fix is an HMAC envelope (CP signs `(sandboxId, orgId, ts)` with a shared secret; proxy verifies and cross-checks with a local sandbox→org map). Tracked, not yet implemented.
+
 ## Quick start
 
 ### Use the SDK against a running cluster

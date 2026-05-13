@@ -12,6 +12,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -26,6 +27,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -513,12 +515,12 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
 			tReady := time.Now()
-			ready := waitForGuestReady(p.SandboxID, 15*time.Second)
+			ready := waitForGuestReady(p.SandboxID, guestReadyTimeout())
 			log.Printf("[perf] %s waitGuestReady=%dms total=%dms", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds())
 			if ready {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			} else {
-				errMsg = "in-VM agent didn't respond within 15s"
+				errMsg = fmt.Sprintf("in-VM agent didn't respond within %s", guestReadyTimeout())
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 			}
 		}
@@ -553,7 +555,16 @@ func handle(ctx context.Context, c hostCommand) {
 			ClearSSHKeys  bool     `json:"clearSshKeys,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Per-source mutex: parallel /fork calls each post their own
+		// sandbox.snapshot command. Without serialization here, two
+		// concurrent ch-remote pause calls collide and CH returns
+		// "InvalidStateTransition(Paused, Paused)". Keep the critical
+		// section to the pause→snapshot→resume cycle inside snapshotVM
+		// — a single VM can only be paused by one caller at a time.
+		mu := snapTemplateLock("snap:" + p.SandboxID)
+		mu.Lock()
 		res, err := snapshotVM(p.SandboxID, p.SnapshotID, p.ScrubEnv, p.ClearTmp, p.ClearSSHKeys)
+		mu.Unlock()
 		if err != nil { errMsg = err.Error() } else { result = res }
 
 	case "sandbox.restore":
@@ -569,10 +580,10 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else if waitForGuestReady(p.SandboxID, 15*time.Second) {
+		} else if waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
-			errMsg = "in-VM agent didn't respond within 15s after restore"
+			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after restore", guestReadyTimeout())
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
@@ -590,10 +601,10 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else if waitForGuestReady(p.SandboxID, 15*time.Second) {
+		} else if waitForGuestReady(p.SandboxID, guestReadyTimeout()) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
-			errMsg = "in-VM agent didn't respond within 15s after clone"
+			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after clone", guestReadyTimeout())
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
@@ -1024,6 +1035,21 @@ type volumeAttach struct {
 
 // startVM returns (internalIP, error).
 func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach) (string, error) {
+	// Defense-in-depth: the control plane picks vsockCid via Math.random and
+	// has no per-host collision check. If two new sandboxes ever land on the
+	// same host with the same CID, the second CH would either fail to bind
+	// or — worse — bind a different vsock device on the same CID and let one
+	// guest dial another guest's invm-agent. Reject early if we already
+	// track a VM with this CID.
+	vmsMu.Lock()
+	for existingID, v := range vms {
+		if v.vsockCid == vsockCid && existingID != sandboxID {
+			vmsMu.Unlock()
+			return "", fmt.Errorf("vsock CID %d already in use by %s", vsockCid, existingID)
+		}
+	}
+	vmsMu.Unlock()
+
 	tSV := time.Now()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
@@ -1085,12 +1111,19 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	}
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)
+	// Serial console capture — when DNAH_SERIAL_LOG=1 we keep kernel + early
+	// userspace dmesg in <jail>/console.log. Useful for debugging hung first
+	// boots on heavy custom templates. Off by default — costs ~30 KB/sandbox.
+	serialArg := "off"
+	if os.Getenv("DNAH_SERIAL_LOG") == "1" {
+		serialArg = "file=" + filepath.Join(jailDir, "console.log")
+	}
 	args = append(args,
-		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init quiet "+netCmdline+volCmdline+envCmdline,
+		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init "+netCmdline+volCmdline+envCmdline,
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
 		"--memory", fmt.Sprintf("size=%dM,thp=on,mergeable=on", ramMb),
 		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
-		"--serial", "off", "--console", "off",
+		"--serial", serialArg, "--console", "off",
 		"--seccomp", "true",
 	)
 	// Vsock for the control RPC. The host-side unix socket sits next to the
@@ -1240,6 +1273,41 @@ func createVolume(volumeID string, sizeGb int) (string, error) {
 // snapshotVM pauses the VM, takes a CH snapshot directory, then resumes it.
 // v1: snapshots stay on local disk under /var/dnah/data/snapshots/<sandboxID>/<snapshotID>/.
 // v2: chunk + upload to object storage for cross-host portability.
+
+// redactSecrets best-effort masks credentials that podman / docker / git
+// commonly print into build logs. The logs end up in the templates table
+// and are returned by GET /v1/templates — leaking a registry token there
+// would expose it to anyone who can list templates. Patterns covered:
+//   - HTTP basic-auth in URLs (https://user:pass@host)
+//   - Authorization: Bearer <token> headers
+//   - DOCKER_AUTH=...
+//   - aws_secret_access_key=... / AWS_SECRET_*=...
+//   - git push using https://<token>@github.com/...
+// Always run on the build output before persisting OR logging.
+var redactionPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)(://[^:/\s]+):[^@\s]+@`),                        // url userinfo
+	regexp.MustCompile(`(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._\-+/=]+`),
+	regexp.MustCompile(`(?i)(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+`),
+	regexp.MustCompile(`(?i)(docker_auth\s*[:=]\s*)[^\s"']+`),
+	regexp.MustCompile(`(?i)(aws_secret_access_key\s*[:=]\s*)[^\s"']+`),
+	regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*)[^\s"']+`),
+	regexp.MustCompile(`(?i)(password\s*[:=]\s*)[^\s"']+`),
+	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9]{30,}`),                         // GitHub PATs
+	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`),                        // Slack tokens
+}
+
+func redactSecrets(s string) string {
+	for _, re := range redactionPatterns {
+		// Two shapes: capture-group prefix to keep, or no group (full match) → replace whole.
+		if re.NumSubexp() > 0 {
+			s = re.ReplaceAllString(s, "${1}<REDACTED>")
+		} else {
+			s = re.ReplaceAllString(s, "<REDACTED>")
+		}
+	}
+	return s
+}
+
 // buildTemplateFromImage runs infra/scripts/template-from-docker.sh to materialise
 // a Docker/OCI image into a microVM rootfs. Streams output back as buildLogs so the
 // admin panel can show progress. Best-effort path resolution — falls back to a
@@ -1273,7 +1341,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	// the env var so the script picks up a custom location if set.
 	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	out, err := cmd.CombinedOutput()
-	logs := string(out)
+	logs := redactSecrets(string(out))
 	// Trim to last ~32 KiB so the row insertion in Postgres doesn't fight a giant JSON payload.
 	if len(logs) > 32*1024 {
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
@@ -1358,7 +1426,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if os.Geteuid() != 0 { args = append([]string{"sudo"}, args...) }
 	bcmd := exec.Command(args[0], args[1:]...)
 	bout, berr := bcmd.CombinedOutput()
-	logs := dockerfile + "\n\n---- podman build ----\n" + string(bout)
+	logs := redactSecrets(dockerfile + "\n\n---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 { logs = logs[len(logs)-32*1024:] }
 		return logs, fmt.Errorf("podman build: %w", berr)
@@ -1379,7 +1447,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	scmd := exec.Command(sargs[0], sargs[1:]...)
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := scmd.CombinedOutput()
-	logs += "\n---- template-from-docker.sh ----\n" + string(sout)
+	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 { logs = "…(truncated)…\n" + logs[len(logs)-32*1024:] }
 	if serr != nil { return logs, fmt.Errorf("rootfs build: %w", serr) }
 
@@ -1495,52 +1563,101 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	}
 	_ = json.Unmarshal(cfgBytes, &cfg)
 
-	// 1) Re-create disk file at expected path (reflink-clone from template — fast)
-	if len(cfg.Disks) > 0 {
-		dst := cfg.Disks[0].Path
-		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil { return "", err }
-		if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, dst).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("clone rootfs to %s: %w: %s", dst, err, out)
-		}
-	}
-
-	// 2) Re-create TAP with the same name + MAC as the snapshot
-	var tapName, mac string
-	var ip string
+	// Fork/clone path needs a UNIQUE TAP/MAC/IP per clone — otherwise parallel
+	// forks of the same parent collide on the host bridge and only the first
+	// clone's vsock.sock works. The warm-pool restoreClone() path does this
+	// right; this branch lifts the same logic so the public /fork API works
+	// for arbitrary parallelism.
+	var tapName, mac, ip string
 	var ipOct int
-	if len(cfg.Net) > 0 {
-		tapName, mac = cfg.Net[0].Tap, cfg.Net[0].Mac
-		// Tear down any stale TAP first (best-effort)
-		teardownTAP(tapName)
+	var oldMac string
+	if clone {
+		if len(cfg.Net) > 0 { oldMac = cfg.Net[0].Mac }
+		var newIP, newMac string
+		ipOct, newIP, newMac, err = allocIP()
+		if err != nil { return "", fmt.Errorf("clone allocIP: %w", err) }
+		tapName = fmt.Sprintf("dnah-fork-%d", ipOct)
+		mac = newMac
+		ip = newIP
 		if err := setupTAP(tapName, mac); err != nil {
-			return "", fmt.Errorf("setupTAP %s: %w", tapName, err)
+			releaseIP(ipOct)
+			return "", fmt.Errorf("clone setupTAP: %w", err)
 		}
-		// Derive the IP from the MAC's last TWO octets (allocIP encodes 02:42:00:00:HI:LO).
-		var hi, lo int
-		fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi)
-		fmt.Sscanf(mac[len(mac)-2:], "%x", &lo)
-		ip = fmt.Sprintf("10.42.%d.%d", hi, lo)
-		ipOct = (hi << 8) | lo
-		ipMu.Lock(); usedIPs[ipOct] = true; ipMu.Unlock()
+		// 1) reflink the parent rootfs (CoW — instant on XFS reflink=1)
+		cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
+		if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, cloneRootfs).CombinedOutput(); err != nil {
+			teardownTAP(tapName); releaseIP(ipOct)
+			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
+		}
+		// 2) build a clone-specific snap dir with patched config.json. memory-ranges
+		//    and state.json are symlinked to the parent so KSM gets to dedupe across
+		//    every clone of the same parent — same trick the warm pool uses.
+		cloneSnapDir := filepath.Join(jailDir, "snap")
+		if err := os.MkdirAll(cloneSnapDir, 0755); err != nil {
+			teardownTAP(tapName); releaseIP(ipOct)
+			return "", err
+		}
+		patched, err := patchSnapshotConfig(cfgBytes, oldMac, mac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"))
+		if err != nil {
+			teardownTAP(tapName); releaseIP(ipOct)
+			return "", fmt.Errorf("patch config: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(cloneSnapDir, "config.json"), patched, 0644); err != nil {
+			teardownTAP(tapName); releaseIP(ipOct)
+			return "", err
+		}
+		for _, f := range []string{"state.json", "memory-ranges"} {
+			_ = os.Remove(filepath.Join(cloneSnapDir, f))
+			if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(cloneSnapDir, f)); err != nil {
+				teardownTAP(tapName); releaseIP(ipOct)
+				return "", fmt.Errorf("symlink %s: %w", f, err)
+			}
+		}
+		// Redirect CH at our patched dir, not the parent's.
+		snapDir = cloneSnapDir
+	} else {
+		// Non-clone restore: re-create the disk + TAP exactly as the snapshot had them.
+		if len(cfg.Disks) > 0 {
+			dst := cfg.Disks[0].Path
+			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil { return "", err }
+			if out, err := exec.Command("cp", "--reflink=auto", rootfsPath, dst).CombinedOutput(); err != nil {
+				return "", fmt.Errorf("clone rootfs to %s: %w: %s", dst, err, out)
+			}
+		}
+		if len(cfg.Net) > 0 {
+			tapName, mac = cfg.Net[0].Tap, cfg.Net[0].Mac
+			teardownTAP(tapName)
+			if err := setupTAP(tapName, mac); err != nil {
+				return "", fmt.Errorf("setupTAP %s: %w", tapName, err)
+			}
+			var hi, lo int
+			fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi)
+			fmt.Sscanf(mac[len(mac)-2:], "%x", &lo)
+			ip = fmt.Sprintf("10.42.%d.%d", hi, lo)
+			ipOct = (hi << 8) | lo
+			ipMu.Lock(); usedIPs[ipOct] = true; ipMu.Unlock()
+		}
 	}
 
+	// CH 51's --restore loads kernel/memory/disks/net/vsock from the snapshot's
+	// config.json. For CLONES we've patched that config with this clone's TAP/
+	// MAC/disk/vsock paths, so passing extra --kernel/--net flags here makes
+	// CH ignore the snapshot entirely (verified empirically — VM came up with
+	// 512 MB default config, no vsock device). For non-clones (single restore)
+	// the original behaviour stands: pass --kernel/--net to match the legacy
+	// in-flight VM recovery path.
 	args := []string{
 		"--api-socket", apiSock,
-		"--kernel", kernelPath,
 		"--restore", fmt.Sprintf("source_url=file://%s", snapDir),
 		"--seccomp", "true",
 	}
-	// Re-attach net device with SAME tap+MAC as the snapshot (CH drops devices on restore in 51.1).
-	if tapName != "" && mac != "" {
-		args = append(args, "--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac))
+	if !clone {
+		args = append(args, "--kernel", kernelPath)
+		if tapName != "" && mac != "" {
+			args = append(args, "--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac))
+		}
 	}
-	// CH on --restore reads the vsock device from the snapshot's config.json
-	// (path + cid). We do NOT add a separate --vsock flag here — CH 51.1 then
-	// instantiates two vsock devices and the in-VM agent's listener doesn't
-	// re-bind correctly. Snapshots taken on the same host will have a valid
-	// socket path; cross-host restore needs patchSnapshotConfig (used by the
-	// fork/clone path) — restoreVM's caller is responsible for that.
-	_ = vsockCid // intentionally unused on this path
+	_ = vsockCid
 	cmd := exec.Command(chBinary, args...)
 	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -1556,7 +1673,54 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd)
-	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac)
+
+	// Wait for apiSock so we can talk to CH.
+	for i := 0; i < 200; i++ {
+		if _, err := os.Stat(apiSock); err == nil { break }
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// ─── critical section for clones ───
+	// Per restoreClone()'s design: the brief window where the guest is alive
+	// at the source's IP MUST be serialized across all clones of the same
+	// source — otherwise N clones come up at the same IP simultaneously and
+	// the bridge can't disambiguate. Acquire the per-source mutex BEFORE
+	// resume so only one clone is running-at-old-ip at a time.
+	if clone {
+		mu := snapTemplateLock("fork:" + srcSandbox)
+		mu.Lock()
+		defer mu.Unlock()
+	}
+
+	// CH 51 restore comes up Paused. Resume explicitly.
+	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
+		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
+			log.Printf("[host-agent] restoreVM resume warn for %s: %s", sandboxID, out)
+		}
+	}
+
+	if clone {
+		// Ask invm-agent to flip its eth0 to the new IP. Retry while the
+		// in-VM agent comes back from the snapshot image (vsock listener
+		// races CH's vsock device probe). doReconfigureNet replies BEFORE
+		// applying so the connection survives the addr flush.
+		var rcfgErr error
+		for i := 0; i < 50; i++ {
+			rcfgErr = guestSendRaw(sandboxID, map[string]any{
+				"op": "reconfigure_net", "ip": ip, "mask": 16, "gateway": "10.42.0.1",
+			}, 1*time.Second)
+			if rcfgErr == nil { break }
+			time.Sleep(50 * time.Millisecond)
+		}
+		if rcfgErr != nil {
+			log.Printf("[host-agent] clone %s reconfigure_net never landed: %v", sandboxID, rcfgErr)
+		}
+		// Wait for the guest to actually land the new IP before releasing
+		// the mutex — otherwise the next clone in line starts running at
+		// the same source IP before this one has flipped.
+		time.Sleep(80 * time.Millisecond)
+	}
+	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s clone=%t)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac, clone)
 	return ip, nil
 }
 
@@ -2177,11 +2341,15 @@ func startVsockRPCProxy(addr string) {
 	}
 
 	// Shared bearer + sandbox-id gate used by both single-shot and stream paths.
+	// Uses constant-time comparison so a remote attacker can't byte-by-byte
+	// recover the token via response-time differential.
+	expectedHeader := []byte("Bearer " + expectedToken)
 	checkAuth := func(w http.ResponseWriter, r *http.Request, prefix string) (string, bool) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed); return "", false
 		}
-		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, expectedHeader) != 1 {
 			w.WriteHeader(http.StatusUnauthorized); _, _ = w.Write([]byte("bad token")); return "", false
 		}
 		sandboxID := strings.TrimPrefix(r.URL.Path, prefix)
@@ -2416,6 +2584,19 @@ func postJSON(path string, body, out any) error {
 	}
 	if out != nil { return json.NewDecoder(resp.Body).Decode(out) }
 	return nil
+}
+
+// guestReadyTimeout — how long we'll wait for the in-VM agent on first boot.
+// Defaults to 15 s for small templates; bumped via DNAH_GUEST_READY_TIMEOUT_S
+// (parsed seconds) for heavy images like Kortix Suna (~13 GB ext4 rootfs, s6
+// service supervisor with 30+ start-up units; first cold boot takes 30–60 s).
+func guestReadyTimeout() time.Duration {
+	if v := os.Getenv("DNAH_GUEST_READY_TIMEOUT_S"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 600 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 15 * time.Second
 }
 
 func hostCapacity() (cpu, ramMb, diskGb int) {

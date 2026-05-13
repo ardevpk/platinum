@@ -94,6 +94,15 @@ case "$FAMILY" in
     chroot "$WORK/rfs" /bin/sh -c "(microdnf install -y iproute kmod util-linux 2>&1 || dnf install -y iproute kmod util-linux 2>&1) | tail -5" || true
     ;;
 esac
+# Belt-and-braces fallback — copy host's `ip` as /sbin/dnah-ip so dnah-init
+# can fall back when the chroot apt-install above silently fails (happens on
+# bleeding-edge bases like linuxserver/webtop where /etc/apt/sources.list is
+# missing or DNS resolution from inside the chroot fails).
+if [ -x /sbin/ip ]; then
+  install -D -m 0755 /sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
+elif [ -x /usr/sbin/ip ]; then
+  install -D -m 0755 /usr/sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
+fi
 
 # Nameserver + hostname
 cat > "$WORK/rfs/etc/resolv.conf" << 'EOF'
@@ -108,37 +117,74 @@ HOST_KVER=$(uname -r)
 HOST_MOD_DIR=/lib/modules/$HOST_KVER/kernel
 GUEST_MOD_DIR="$WORK/rfs/lib/modules/$HOST_KVER/kernel"
 copy_mod() {
+  # $1 = module name (e.g. "vsock") — pattern matches "vsock.ko", "vsock.ko.zst", etc.
   for f in $(find "$HOST_MOD_DIR" -name "$1.ko*" 2>/dev/null); do
     rel="${f#$HOST_MOD_DIR/}"
     install -D -m 0644 "$f" "$GUEST_MOD_DIR/$rel"
   done
 }
-copy_mod 'vsock.ko'
-copy_mod 'vmw_vsock_virtio_transport_common.ko'
-copy_mod 'vmw_vsock_virtio_transport.ko'
-copy_mod 'virtio.ko' && copy_mod 'virtio_ring.ko' && copy_mod 'virtio_pci.ko'
-copy_mod 'virtio_blk.ko' && copy_mod 'virtio_net.ko'
+copy_mod 'vsock'
+copy_mod 'vmw_vsock_virtio_transport_common'
+copy_mod 'vmw_vsock_virtio_transport'
+copy_mod 'virtio' && copy_mod 'virtio_ring' && copy_mod 'virtio_pci'
+copy_mod 'virtio_blk' && copy_mod 'virtio_net'
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
          modules.symbols modules.symbols.bin modules.builtin modules.devname; do
   install -D -m 0644 "/lib/modules/$HOST_KVER/$f" "$WORK/rfs/lib/modules/$HOST_KVER/$f" 2>/dev/null || true
 done
 
+# invm-agent's init_module(2) loader expects plain .ko, not .ko.zst. Pre-decompress
+# the few modules it loads so we don't need zstd-aware tooling in the guest.
+log "Decompressing kernel modules (.ko.zst → .ko)"
+if command -v unzstd >/dev/null 2>&1; then
+  find "$GUEST_MOD_DIR" -name '*.ko.zst' -print0 | while IFS= read -r -d '' zst; do
+    out="${zst%.zst}"
+    unzstd -q -o "$out" "$zst" 2>/dev/null && rm -f "$zst"
+  done
+elif command -v zstd >/dev/null 2>&1; then
+  find "$GUEST_MOD_DIR" -name '*.ko.zst' -print0 | while IFS= read -r -d '' zst; do
+    out="${zst%.zst}"
+    zstd -d -q -o "$out" "$zst" 2>/dev/null && rm -f "$zst"
+  done
+else
+  echo "WARN: no zstd/unzstd on build host — modules will stay .ko.zst and invm-agent won't be able to load them"
+fi
+
 # Inject our PID-1 init (works for any distro — replaces image's CMD/ENTRYPOINT)
 log "Installing /sbin/dnah-init + /usr/local/bin/invm-agent"
 cat > "$WORK/rfs/sbin/dnah-init" << 'EOF'
 #!/bin/sh
-# Slim dnah-init — boot path optimization (no vsock, no waits, single cmdline parse).
+# Slim dnah-init — boot path optimization. Loads virtio + vsock module chain
+# so invm-agent can listen on AF_VSOCK. Falls back to /sbin/dnah-ip (a copy of
+# the host's iproute2) when the image strips `ip` (e.g. webtop base).
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
-ip link set lo up 2>/dev/null
 
-# Load virtio_net + virtio_blk directly (skip modprobe to avoid modules.dep parse).
+# Pick an `ip` binary: prefer image-provided, fall back to host-injected.
+if command -v ip >/dev/null 2>&1; then
+  IP=ip
+elif [ -x /sbin/dnah-ip ]; then
+  IP=/sbin/dnah-ip
+else
+  IP=""
+fi
+[ -n "$IP" ] && $IP link set lo up 2>/dev/null
+
+# Load virtio + vsock chain directly (skip modprobe to avoid modules.dep parse).
+# Order matters: virtio core → transport → device drivers.
 KVER=$(uname -r)
-for f in /lib/modules/$KVER/kernel/drivers/net/virtio_net.ko* \
-         /lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko*; do
-  insmod "$f" 2>/dev/null
+for mod in \
+  /lib/modules/$KVER/kernel/drivers/virtio/virtio.ko* \
+  /lib/modules/$KVER/kernel/drivers/virtio/virtio_ring.ko* \
+  /lib/modules/$KVER/kernel/drivers/virtio/virtio_pci.ko* \
+  /lib/modules/$KVER/kernel/net/vmw_vsock/vsock.ko* \
+  /lib/modules/$KVER/kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko* \
+  /lib/modules/$KVER/kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko* \
+  /lib/modules/$KVER/kernel/drivers/net/virtio_net.ko* \
+  /lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko*; do
+  [ -e "$mod" ] && insmod "$mod" 2>/dev/null
 done
 
 CMDLINE=$(cat /proc/cmdline)
@@ -150,12 +196,12 @@ for tok in $CMDLINE; do
     dnah_mask=*) DNAH_MASK="${tok#dnah_mask=}";;
   esac
 done
-if [ -n "$DNAH_IP" ]; then
+if [ -n "$DNAH_IP" ] && [ -n "$IP" ]; then
   for _ in 1 2 3 4 5; do
     if [ -e /sys/class/net/eth0 ]; then
-      ip link set eth0 up
-      ip addr add "${DNAH_IP}/${DNAH_MASK}" dev eth0
-      [ -n "$DNAH_GW" ] && ip route add default via "$DNAH_GW"
+      $IP link set eth0 up
+      $IP addr add "${DNAH_IP}/${DNAH_MASK}" dev eth0
+      [ -n "$DNAH_GW" ] && $IP route add default via "$DNAH_GW"
       break
     fi
     sleep 0.02
@@ -228,9 +274,21 @@ case "$ENTRYPOINT_MODE" in
     WORKDIR=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print((d.get("Config",{}) or {}).get("WorkingDir","") or "/")')
     if [ -n "$EP" ]; then
       log "Entrypoint: $EP   (workdir: $WORKDIR)"
+      # dnah-app is launched as a CHILD of invm-agent (PID 1 in the VM's
+      # actual PID namespace). s6-overlay, runit, openrc, and a handful of
+      # other init systems use `getpid() == 1` as a sanity check and bail
+      # otherwise (s6-overlay-suexec: "fatal: can only run as pid 1"). Wrap
+      # the entrypoint in `unshare --pid --fork --mount-proc` so it gets
+      # its own PID namespace where it IS PID 1. invm-agent stays PID 1
+      # in the host VM namespace and keeps owning vsock.
       cat > "$WORK/rfs/sbin/dnah-app" << EOF
 #!/bin/sh
 # Auto-generated from the OCI image's ENTRYPOINT + CMD.
+# Re-exec under unshare so init-style entrypoints (s6, runit, ...) see PID 1.
+if [ -z "\$DNAH_APP_UNSHARED" ] && command -v unshare >/dev/null 2>&1; then
+  export DNAH_APP_UNSHARED=1
+  exec unshare --pid --fork --mount-proc "\$0" "\$@"
+fi
 cd "$WORKDIR" 2>/dev/null || true
 exec \${DNAH_APP_CMD:-$EP}
 EOF
@@ -243,6 +301,11 @@ EOF
     log "Entrypoint: explicit — '$ENTRYPOINT_MODE'"
     cat > "$WORK/rfs/sbin/dnah-app" << EOF
 #!/bin/sh
+# Re-exec under unshare so the entrypoint sees PID 1 in its namespace.
+if [ -z "\$DNAH_APP_UNSHARED" ] && command -v unshare >/dev/null 2>&1; then
+  export DNAH_APP_UNSHARED=1
+  exec unshare --pid --fork --mount-proc "\$0" "\$@"
+fi
 exec sh -c "$ENTRYPOINT_MODE"
 EOF
     chmod +x "$WORK/rfs/sbin/dnah-app"
