@@ -194,6 +194,18 @@ app.get('/openapi.json', async (c) => {
 app.get('/dashboard', async (c) => (await serveWebFile('dashboard.html')) ?? c.notFound());
 app.get('/dashboard/*', async (c) => (await serveWebFile('dashboard.html')) ?? c.notFound());
 
+// /docs → docs SPA. Markdown files live at apps/web/docs/<slug>.md and the
+// SPA fetches them on demand. The plain /docs URL serves the wrapper HTML;
+// /docs/<slug>.md serves the raw markdown for the SPA to render.
+app.get('/docs', async (c) => (await serveWebFile('docs.html')) ?? c.notFound());
+app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
+  const r = await serveWebFile('docs/' + c.req.param('slug'));
+  if (!r) return c.notFound();
+  r.headers.set('content-type', 'text/markdown; charset=utf-8');
+  r.headers.set('cache-control', 'public, max-age=60');
+  return r;
+});
+
 // /_admin/ → operator panel. Edge auth is enforced by Caddy (basic_auth on
 // /_admin/* in the Caddyfile). ENABLE_ADMIN_PANEL=false to kill the route
 // outright if you don't want it served at all.
