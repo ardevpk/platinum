@@ -51,7 +51,12 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // Step 2: copy vms/<id>/ from source dataRoot to target dataRoot. The SOURCE
   // host-agent does the copy (it runs as root and has the right permissions).
   // Same physical box → cp; different box → rsync over ssh.
-  const sameBox = src.publicIp === tgt.publicIp || src.internalIp === tgt.internalIp;
+  // Bug we hit: null === null is true, so two distinct hosts both lacking
+  // internalIp would have been classified as same-box. Only equate when both
+  // sides actually have an internal IP set.
+  const sameBox =
+    src.publicIp === tgt.publicIp ||
+    (!!src.internalIp && !!tgt.internalIp && src.internalIp === tgt.internalIp);
   const xferCmd = `cmd_${ulid()}`;
   await db.insert(hostCommands).values({
     id: xferCmd, hostId: src.id, sandboxId, op: 'sandbox.transfer',

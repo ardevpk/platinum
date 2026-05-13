@@ -32,7 +32,10 @@ export const POOL_CONFIGS: PoolConfig[] = [
   // 25 fits comfortably on a 60 GB host under repeated bench cycles. Bumped to
   // 50 once but burst tests + orphan accumulation OOM-killed the host. 25 is
   // still plenty to fully absorb the 50-concurrent perf bench we use.
-  { template: "dnah-base", cpu: 1, ramMb: 256, diskGb: 1, size: 25, snapshotName: "warm-base-256" },
+  // disk_gb MUST match the API default in apps/api/src/api/sandboxes.ts
+  // (`disk_gb: z.number().default(2)`). If they drift, tryClaim() will never
+  // match a pool sandbox and every create silently goes cold-boot.
+  { template: "dnah-base", cpu: 1, ramMb: 256, diskGb: 2, size: 25, snapshotName: "warm-base-256" },
 ];
 
 let started = false;
