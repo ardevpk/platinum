@@ -172,6 +172,57 @@ function ipToInt(ip: string): number | null {
   return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
 }
 
+// Root — content-negotiated. Browsers (Accept: text/html) get a tiny landing
+// page that points at /openapi.json, /llms.txt, /health, the GitHub repo and
+// the admin panel. Programmatic callers (curl, fetch, Accept: application/json)
+// get a JSON manifest with the same links. Either way you don't see a bare 404.
+app.get('/', (c) => {
+  const wantsJson = (c.req.header('accept') ?? '').includes('application/json');
+  const manifest = {
+    name: 'DaytoNah',
+    description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
+    version: '0.1',
+    routes: {
+      health:   '/health',
+      openapi:  '/openapi.json',
+      llms:     '/llms.txt',
+      metrics:  '/metrics',
+      admin:    '/_admin/',
+      sandboxes: '/v1/sandboxes',
+    },
+    docs:   'https://github.com/kubet/daytonah',
+  };
+  if (wantsJson) return c.json(manifest);
+  return c.html(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>DaytoNah</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px/1.55 ui-sans-serif,system-ui,-apple-system,sans-serif; max-width: 640px; margin: 4rem auto; padding: 0 1.25rem; }
+  h1 { font-size: 1.75rem; margin: 0 0 .25rem; letter-spacing: -.01em; }
+  p.tag { color: #666; margin: 0 0 2rem; }
+  ul { list-style: none; padding: 0; }
+  li { padding: .35rem 0; }
+  code { font: 13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; background: rgba(127,127,127,.12); padding: .12em .4em; border-radius: 4px; }
+  a { color: #06f; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  footer { margin-top: 3rem; color: #888; font-size: 13px; }
+</style></head><body>
+<h1>DaytoNah</h1>
+<p class="tag">Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.</p>
+<ul>
+  <li>Health check &nbsp;·&nbsp; <a href="/health"><code>GET /health</code></a></li>
+  <li>API spec &nbsp;·&nbsp; <a href="/openapi.json"><code>GET /openapi.json</code></a></li>
+  <li>LLM context &nbsp;·&nbsp; <a href="/llms.txt"><code>GET /llms.txt</code></a></li>
+  <li>Prometheus &nbsp;·&nbsp; <a href="/metrics"><code>GET /metrics</code></a></li>
+  <li>Admin panel &nbsp;·&nbsp; <a href="/_admin/"><code>GET /_admin/</code></a> &nbsp;<small>(IP-allowlisted)</small></li>
+  <li>Source &nbsp;·&nbsp; <a href="https://github.com/kubet/daytonah">github.com/kubet/daytonah</a></li>
+</ul>
+<footer>Need an API key? <code>POST /v1/sandboxes</code> with <code>Authorization: Bearer …</code>.</footer>
+</body></html>`);
+});
+
 // LLM context — single file with every endpoint + example. Inspired by
 // Daytona's llms.txt + Anthropic's llms.txt convention. No auth — the file
 // describes the API surface, not secrets. Cached by clients normally; we let
