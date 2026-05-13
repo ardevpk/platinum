@@ -648,6 +648,82 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   // Note: unarchive is implicit on POST /:id/start when state=archived (below).
 
+  // ── continuous backup of *running* sandboxes (Daytona-equivalent) ──
+  // Unlike archive (which freezes a stopped sandbox to cold storage), backup
+  // runs while the sandbox keeps serving requests. CH pause window is tens
+  // of ms; the heavy work — tar + S3 upload — happens after the resume.
+  // Triggered manually here, and also automatically by the backup cron in
+  // src/reconciler.ts every 60 s for sandboxes whose lastBackupAt is older
+  // than backupIntervalMin.
+  .post('/:id/backup', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox must be running to back up', state: sbx.state }, 409);
+    if ((sbx as any).backupState === 'in_progress' || (sbx as any).backupState === 'pending') {
+      return c.json({ error: 'backup already in flight', backup_state: (sbx as any).backupState }, 409);
+    }
+    await db.update(sandboxes).set({ backupState: 'pending' as any }).where(eq(sandboxes.id, id));
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.backup',
+      payload: { sandboxId: id }, status: 'pending',
+    });
+    await audit(auth, 'sandbox.backup', id, c);
+    return c.json({ id, backup_state: 'pending' });
+  })
+
+  // POST /:id/restore-from-backup — re-spawn the sandbox on a fresh host
+  // from its latest backup. The control plane re-picks a host via the
+  // scheduler (the original host_id is preserved as prev_host_id for the
+  // panel and for unwind). Useful when the original host was lost or drained.
+  .post('/:id/restore-from-backup', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    const bkKey = (sbx as any).backupS3Key as string | null;
+    if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
+
+    // Re-pick a host. Pure scheduler call — we don't carry preference for
+    // the original host because that's exactly the host we're trying to
+    // route around.
+    const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0 });
+    if (!sched) return c.json({ error: 'no capacity' }, 503);
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+    if (!tpl) return c.json({ error: 'template missing' }, 500);
+
+    await db.update(sandboxes).set({
+      prevHostId: sbx.hostId ?? null,
+      hostId: sched.hostId,
+      vsockCid: sched.vsockCid,
+      state: 'restoring',
+      errorMessage: null,
+    }).where(eq(sandboxes.id, id));
+
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`, hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
+      payload: {
+        sandboxId: id,
+        s3Key:     bkKey,
+        vsockCid:  sched.vsockCid,
+        cpu:       sbx.cpu,
+        ramMb:     sbx.ramMb,
+        gpus:      sbx.gpus ?? 0,
+        kernelPath: (tpl as any).kernelPath,
+      },
+      status: 'pending',
+    });
+    await audit(auth, 'sandbox.restore_from_backup', id, c);
+    return c.json({ id, state: 'restoring', host_id: sched.hostId, prev_host_id: sbx.hostId });
+  })
+
   // ── migration (cross-host) ──
   .post('/:id/migrate', async (c) => {
     const auth = c.get('auth');

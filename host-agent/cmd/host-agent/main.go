@@ -662,6 +662,165 @@ func handle(ctx context.Context, c hostCommand) {
 		result = map[string]any{"ok": true}
 		log.Printf("[host-agent] sandbox %s unarchived from %s", p.SandboxID, archPath)
 
+	case "sandbox.backup":
+		// Continuous filesystem backup of a *running* sandbox.
+		//
+		// We pause the VM via ch-remote (tens of ms), reflink-copy rootfs.ext4
+		// (O(1) on XFS), resume, then tar+zstd the copy and ship it to S3.
+		// Sandbox is back to serving requests before the upload starts.
+		//
+		// Why filesystem-only and not CH snapshot+memory: CH 51.1 vsock
+		// devices don't survive snapshot/restore reliably — the in-VM
+		// agent's listener silently goes deaf after restore even though the
+		// process is up. File-level backup is what most agent workloads
+		// actually need (durable disk; throw-away RAM) and it restores
+		// reliably via a fresh boot path.
+		var p struct{ SandboxID string `json:"sandboxId"` }
+		_ = json.Unmarshal(c.Payload, &p)
+		if s3Client == nil {
+			errMsg = "sandbox.backup needs DNAH_S3_* configured (no point taking a backup that can't survive host loss)"
+			break
+		}
+		vmsMu.Lock(); v, ok := vms[p.SandboxID]; vmsMu.Unlock()
+		if !ok || v.apiSock == "" {
+			errMsg = fmt.Sprintf("sandbox %s not running on this host", p.SandboxID)
+			break
+		}
+		bkDir := filepath.Join(dataRoot, "backups")
+		_ = os.MkdirAll(bkDir, 0o755)
+		stagingRootfs := filepath.Join(bkDir, p.SandboxID+".rootfs.ext4")
+		liveRootfs := filepath.Join(v.jailDir, "rootfs.ext4")
+
+		// Pre-pause: best-effort sync inside the guest to flush dirty pages.
+		// guestSendRaw is short-deadline so a flaky agent doesn't block backup.
+		_ = guestSendRaw(p.SandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
+
+		// Pause → reflink copy → resume. Reflink keeps the pause window O(1).
+		t0 := time.Now()
+		if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
+			errMsg = fmt.Sprintf("backup pause: %v: %s", err, out)
+			break
+		}
+		_ = os.Remove(stagingRootfs)
+		cpErr := exec.Command("cp", "--reflink=auto", liveRootfs, stagingRootfs).Run()
+		// Resume immediately — we want the pause window short even on cp failure.
+		_, _ = exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").CombinedOutput()
+		if cpErr != nil {
+			errMsg = fmt.Sprintf("backup reflink copy: %v", cpErr)
+			break
+		}
+		pausedMs := time.Since(t0).Milliseconds()
+
+		// Tar+zstd the staged rootfs alongside a tiny meta.json so the
+		// restore knows which template to fresh-boot against.
+		metaPath := filepath.Join(bkDir, p.SandboxID+".meta.json")
+		metaJSON, _ := json.Marshal(map[string]any{
+			"sandboxId":  p.SandboxID,
+			"vsockCid":   v.vsockCid,
+			"capturedAt": time.Now().UTC().Format(time.RFC3339Nano),
+			"format":     "rootfs+meta-v1",
+		})
+		_ = os.WriteFile(metaPath, metaJSON, 0o644)
+		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
+		out, err := exec.Command("tar", "-I", "zstd -T0", "-cf", bkPath,
+			"-C", bkDir, filepath.Base(stagingRootfs), filepath.Base(metaPath)).CombinedOutput()
+		if err != nil {
+			errMsg = fmt.Sprintf("backup tar: %v: %s", err, string(out))
+			break
+		}
+
+		s3Key := s3Client.Key("backups", p.SandboxID+".tar.zst")
+		etag, n, uerr := s3Client.Upload(context.Background(), bkPath, s3Key)
+		if uerr != nil {
+			errMsg = fmt.Sprintf("backup s3 upload: %v", uerr)
+			break
+		}
+		log.Printf("[host-agent] sandbox %s backup uploaded (pause=%dms total=%dms %d bytes → s3://%s/%s)",
+			p.SandboxID, pausedMs, time.Since(t0).Milliseconds(), n, s3Client.Bucket(), s3Key)
+		// Drop local staging — S3 is the master.
+		_ = os.Remove(stagingRootfs)
+		_ = os.Remove(metaPath)
+		_ = os.Remove(bkPath)
+		result = map[string]any{
+			"ok":        true,
+			"s3Bucket":  s3Client.Bucket(),
+			"s3Key":     s3Key,
+			"s3ETag":    etag,
+			"sizeBytes": n,
+			"pausedMs":  pausedMs,
+			"tookMs":    time.Since(t0).Milliseconds(),
+		}
+
+	case "sandbox.restore_from_backup":
+		// Inverse of sandbox.backup. Filesystem-level restore: download the
+		// tar from S3, extract rootfs.ext4 into the sandbox's jail dir,
+		// then cold-boot via startVM (no CH snapshot restore — see the
+		// comment in sandbox.backup for why we skip the memory image).
+		// In-memory state is lost on purpose; everything on disk survives.
+		var p struct {
+			SandboxID  string `json:"sandboxId"`
+			S3Key      string `json:"s3Key"`
+			VsockCid   uint32 `json:"vsockCid"`
+			Cpu        int    `json:"cpu"`
+			RamMb      int    `json:"ramMb"`
+			Gpus       int    `json:"gpus"`
+			KernelPath string `json:"kernelPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if s3Client == nil || p.S3Key == "" {
+			errMsg = "restore_from_backup needs DNAH_S3_* configured AND a backup s3Key on the sandbox"
+			break
+		}
+		bkDir := filepath.Join(dataRoot, "backups")
+		_ = os.MkdirAll(bkDir, 0o755)
+		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
+		t0 := time.Now()
+		nb, derr := s3Client.Download(context.Background(), p.S3Key, bkPath)
+		if derr != nil {
+			errMsg = fmt.Sprintf("restore_from_backup s3 download: %v", derr)
+			break
+		}
+		log.Printf("[host-agent] sandbox %s backup fetched from s3://%s/%s (%d bytes, %dms)",
+			p.SandboxID, s3Client.Bucket(), p.S3Key, nb, time.Since(t0).Milliseconds())
+		// Extract into a staging dir so we can validate before swapping into
+		// the live jail. Tar contents: <id>.rootfs.ext4 + <id>.meta.json.
+		stageDir, _ := os.MkdirTemp(bkDir, "restore-")
+		out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", bkPath, "-C", stageDir).CombinedOutput()
+		if err != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup tar: %v: %s", err, string(out))
+			break
+		}
+		_ = os.Remove(bkPath)
+		stagedRootfs := filepath.Join(stageDir, p.SandboxID+".rootfs.ext4")
+		if _, err := os.Stat(stagedRootfs); err != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup: rootfs missing in archive (%v)", err)
+			break
+		}
+
+		// Hand the rootfs into the vmdir at the path startVM expects, then
+		// cold-boot. startVM does its own reflink-clone of the template
+		// rootfs by default; we replace that with our own backup rootfs by
+		// pre-placing it where the cmd would have written. We pass the
+		// staged file path AS the templateRootfsPath so startVM clones from
+		// IT instead of the template's pristine image.
+		stopVM(p.SandboxID) // safe even if not running
+		ip, err := startVM(p.SandboxID, p.Cpu, p.RamMb, p.Gpus, p.KernelPath, stagedRootfs, p.VsockCid, nil)
+		if err != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = err.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else if waitForGuestReady(p.SandboxID, 30*time.Second) {
+			_ = os.RemoveAll(stageDir)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
+		} else {
+			_ = os.RemoveAll(stageDir)
+			errMsg = "restore_from_backup: in-VM agent didn't respond within 30s"
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
+		}
+
 	case "sandbox.transfer":
 		// Copy /var/dnah/data/vms/<id>/ to a given target path (used for cross-host
 		// migration). Source host-agent does the copy because it runs as root and
@@ -852,6 +1011,12 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
 	apiSock := filepath.Join(jailDir, "api.sock")
 	overlayPath := filepath.Join(jailDir, "rootfs.ext4")
+	// Stale unix sockets from a kill -9'd CH would make the new CH fail
+	// with EADDRINUSE before it loads the kernel. Belt-and-braces — same
+	// fix that lives in restoreVM. Caught the wave-7 host-loss recovery
+	// path; the kill-and-rebuild flow leaves these around.
+	_ = os.Remove(apiSock)
+	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
 
 	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1))
 	clone := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
@@ -1291,6 +1456,13 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
 	apiSock := filepath.Join(jailDir, "api.sock")
+	// Stale unix sockets from a previously-killed CH would make the new CH
+	// fail with EADDRINUSE before it even gets to load the snapshot. Caught
+	// us in wave 7's host-loss recovery test — kill -9 on CH leaves
+	// api.sock + vsock.sock on disk; the next bind has to start from a
+	// clean slate.
+	_ = os.Remove(apiSock)
+	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
 
 	srcSandbox := sandboxID
 	if clone { srcSandbox = sourceSandboxID }
@@ -1344,11 +1516,13 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	if tapName != "" && mac != "" {
 		args = append(args, "--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac))
 	}
-	// Vsock socket path is per-jail and the snapshot only remembers cid+port;
-	// CH on v51.1 requires us to re-supply the socket on restore.
-	if vsockCid > 0 {
-		args = append(args, "--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, filepath.Join(jailDir, "vsock.sock")))
-	}
+	// CH on --restore reads the vsock device from the snapshot's config.json
+	// (path + cid). We do NOT add a separate --vsock flag here — CH 51.1 then
+	// instantiates two vsock devices and the in-VM agent's listener doesn't
+	// re-bind correctly. Snapshots taken on the same host will have a valid
+	// socket path; cross-host restore needs patchSnapshotConfig (used by the
+	// fork/clone path) — restoreVM's caller is responsible for that.
+	_ = vsockCid // intentionally unused on this path
 	cmd := exec.Command(chBinary, args...)
 	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

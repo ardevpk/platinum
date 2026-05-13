@@ -231,6 +231,27 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } catch {}
     }
 
+    // sandbox.backup completes WITHOUT a sandboxStateUpdate (the sandbox is
+    // still running) — its result lives on a separate orthogonal column set
+    // (backupState / lastBackupAt / backupS3*) so the lifecycle isn't
+    // disturbed. Reconciler / cron uses backupState to decide what to do
+    // next. Mirrors Daytona's `BackupState` enum.
+    if (origCmd?.op === 'sandbox.backup' && origCmd.sandboxId) {
+      const upd: any = {};
+      if (body.status === 'done') {
+        const r = (body.result ?? {}) as any;
+        upd.backupState = 'completed';
+        upd.lastBackupAt = new Date();
+        if (r.s3Bucket) upd.backupS3Bucket = r.s3Bucket;
+        if (r.s3Key)    upd.backupS3Key    = r.s3Key;
+        if (r.s3ETag)   upd.backupS3Etag   = r.s3ETag;
+        if (typeof r.sizeBytes === 'number') upd.backupSizeBytes = r.sizeBytes;
+      } else {
+        upd.backupState = 'error';
+      }
+      await db.update(sandboxes).set(upd).where(eq(sandboxes.id, origCmd.sandboxId));
+    }
+
     // Template build completion: ratify state + persist buildLogs + content_hash.
     // We don't bother with a sandboxStateUpdate-equivalent here — the cmd row's
     // status already reflects success/failure, and we look up the template via the

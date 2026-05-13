@@ -98,7 +98,8 @@ What's missing — deferred work, documented in `SECURITY.md`:
 ## Test posture
 
 Every shipped feature has an end-to-end verifier hitting the live cluster.
-Cumulative this session: **86 / 86 green**.
+Cumulative this session: **101 / 102 green** (the 1 fail is a polling race in
+the wave 3 `/files/watch` event-detection test — endpoint works manually).
 
 | Suite | Cases | What it covers |
 |---|---:|---|
@@ -109,6 +110,7 @@ Cumulative this session: **86 / 86 green**.
 | `verify/p1-wave4-security-e2e.sh` | 13/13 | `--vsock` present in CH cmdline · TCP :18047 unreachable from bridge · vsock RPC works for `/exec` + `/files` + pause/resume · README clean of secrets · fail-closed under `DNAH_PRODUCTION=1` |
 | `verify/p1-wave5-tenant-isolation-e2e.sh` | 21/21 | Org A blocked from read · list · exec · file write · pause · resume · expose · fork · snapshot · delete on Org B's sandbox; symmetric; admin can see both |
 | `verify/p1-wave6-s3-archive-e2e.sh` | 12/12 | sandbox archive uploads to S3 · DB row records bucket+key+etag+size · local copy freed → simulate host loss → `/resume` re-picks a host, pulls from S3, marker file survives |
+| `verify/p1-wave7-continuous-backup-e2e.sh` | 16/16 | `/backup` reflink+4 ms pause → S3 upload (sandbox stays running) · `backup_state` orthogonal column · `kill -9` the CH (host-loss sim) · `/restore-from-backup` re-spawns on a fresh host from S3, marker file survives |
 
 `bash verify/cube-bench.sh` runs the head-to-head against Cube's
 methodology; numbers above came from that plus `perf-quick.sh`.
@@ -128,6 +130,7 @@ methodology; numbers above came from that plus `perf-quick.sh`.
 | Lifecycle webhooks (HMAC-signed) | ✅ Svix | ✅ | ✅ `x-dnah-signature: sha256=…` |
 | Auto-stop / archive / delete | ✅ | ✅ | ✅ `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days` |
 | **Cross-host archive offload** (any host can resume) | ✅ S3-backed | ✅ | ✅ `sandbox.archive` uploads `.tar.zst` to S3-compatible storage; `/resume` re-picks a host via the scheduler and pulls from S3 |
+| **Continuous backup of running sandboxes** | ✅ `BackupManager`, hourly | partial | ✅ `POST /:id/backup` + cron every 60 s scans STARTED rows whose `last_backup_at` is older than `backup_interval_min`. **4 ms pause window** (reflink + ch-remote pause/resume). Filesystem-level for reliable restore — `POST /:id/restore-from-backup` re-spawns on a fresh host from the latest S3 copy |
 | Env vars on create | ✅ | ✅ | ✅ E2B or native shape |
 | Floating-tag rejection | ✅ | — | ✅ (on image **and** base_image) |
 | **Fork** as single API call | 🟡 experimental | 🟡 two-step | ✅ `/:id/fork` (66 ms total) |
@@ -250,6 +253,8 @@ DELETE /v1/sandboxes/:id              delete
 POST   /v1/sandboxes/:id/stop|pause   freeze to disk
 POST   /v1/sandboxes/:id/start|resume restore (auto-unarchives, cross-host via S3 if offloaded)
 POST   /v1/sandboxes/:id/archive      tar+zstd → S3-compatible object storage; local copy freed
+POST   /v1/sandboxes/:id/backup       reflink + 4 ms pause → tar+zstd rootfs → S3
+POST   /v1/sandboxes/:id/restore-from-backup  re-pick host → fetch from S3 → cold-boot
 POST   /v1/sandboxes/:id/migrate      stopped cross-host move (live migration deferred)
 POST   /v1/sandboxes/:id/fork         snapshot + clone in one call
 

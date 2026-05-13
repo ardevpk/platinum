@@ -190,6 +190,42 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] auto-delete: ${row.id}`);
   }
 
+  // 3.6) Continuous backup of running sandboxes (Daytona-equivalent).
+  //
+  // Scan running sandboxes whose backup_interval_min > 0 and whose
+  // last_backup_at is older than the interval. Mark backup_state=pending
+  // and queue sandbox.backup. The orthogonal backup_state column means
+  // we don't disturb the lifecycle (sandbox stays 'running'); the cron
+  // doesn't pick the same row twice while a backup is in flight.
+  //
+  // Per-host cap: at most ONE backup in flight per host per cycle —
+  // backups are heavy (tar+S3 upload) and starting 25 of them at once
+  // would saturate the NIC. distinctOn(host_id) handles this.
+  const backupRows = await db.execute(sql`
+    WITH due AS (
+      SELECT DISTINCT ON (host_id) id, host_id
+        FROM ${sandboxes}
+       WHERE state = 'running'
+         AND backup_interval_min > 0
+         AND COALESCE(backup_state, 'none') NOT IN ('pending','in_progress')
+         AND host_id IS NOT NULL
+         AND deleted_at IS NULL
+         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+         AND COALESCE(last_backup_at, created_at) < NOW() - (backup_interval_min || ' minutes')::INTERVAL
+       ORDER BY host_id, COALESCE(last_backup_at, created_at) ASC
+    )
+    UPDATE ${sandboxes} SET backup_state = 'pending'
+     WHERE id IN (SELECT id FROM due)
+    RETURNING id, host_id
+  `);
+  for (const row of (backupRows as any[])) {
+    await db.insert(hostCommands).values({
+      id: `cmd_${ulid()}`, hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
+      payload: { sandboxId: row.id }, status: 'pending',
+    });
+    console.log(`[reconciler] backup queued: ${row.id} on ${row.host_id}`);
+  }
+
   // 4) Capacity reconciliation — recompute hosts.cpu_allocated/ram_allocated/disk_allocated
   // from the truth (sum of active sandboxes) every cycle. Any drift from leaked
   // allocations gets healed here, so a buggy code path can't poison the host's

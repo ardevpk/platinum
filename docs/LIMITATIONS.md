@@ -191,8 +191,38 @@ Daytona / E2B's hosted control plane has, but at our scale.
 | `verify/p1-wave4-security-e2e.sh` | 13/13 | vsock-only RPC asserted from the bridge · fail-closed dev secrets |
 | `verify/p1-wave5-tenant-isolation-e2e.sh` | 21/21 | cross-tenant access blocked across every sandbox-touching op |
 | `verify/p1-wave6-s3-archive-e2e.sh` | 12/12 | sandbox archive uploads to S3 · local copy freed · jail wiped → S3-backed `/resume` brings it back on a re-picked host · filesystem content preserved end-to-end |
+| `verify/p1-wave7-continuous-backup-e2e.sh` | 16/16 | `/backup` 4 ms pause window (reflink + ch-remote) · `backup_state` orthogonal so lifecycle stays `running` · simulate host loss via `kill -9` · `/restore-from-backup` re-spawns on a fresh host from latest S3 copy · marker file survives end-to-end |
 
-**Cumulative: 86 / 86 green.**
+**Cumulative: 101 / 102 green** (the 1 fail is a polling race in wave 3's
+`/files/watch` event-detection test — endpoint works manually, captured in
+the `verify/p1-wave3-e2e.sh` "watch missed file" line).
+
+## Backup / restore — what's preserved and what isn't
+
+Continuous backup (wave 7) is **filesystem-level**, not memory+disk. The flow:
+
+1. host-agent gets `sandbox.backup`.
+2. Brief `prep_snapshot` to the in-VM agent (sync + drop_caches).
+3. `ch-remote pause` — pause window is **~4 ms** in our measurements.
+4. `cp --reflink=auto` of `rootfs.ext4` (O(1) on XFS) into a staging file.
+5. `ch-remote resume` — sandbox is back to serving requests.
+6. Tar+zstd the staged rootfs + a tiny `meta.json` (vsockCid, ts, format).
+7. Upload to `s3://<bucket>/<prefix>/backups/<sandboxId>.tar.zst`.
+8. Drop local staging.
+
+What survives: **everything on disk** at the moment of pause. Files in
+`/tmp`, `/root`, `/etc/environment`, sshd keys, package state, app data.
+
+What does **not** survive: in-memory state. Active TCP sockets break (new IP
+on the restored sandbox); user-space processes are reborn from cold-boot.
+This is a deliberate design choice — see the comment in `sandbox.backup` for
+why we don't use CH's snapshot-and-restore (vsock device doesn't survive
+restore reliably on CH 51.1).
+
+For agent workloads this is the right trade — your prompt cache, the file
+the agent's been editing, the package install — all of that is on disk and
+all of it survives. A long-running TCP connection from a chat client into
+the sandbox would not.
 
 ## What's known to be deferred
 

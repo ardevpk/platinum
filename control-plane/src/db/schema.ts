@@ -152,6 +152,25 @@ export const sandboxes = pgTable('sandboxes', {
   archiveS3Key:      text('archive_s3_key'),
   archiveS3Etag:     text('archive_s3_etag'),
   archivedSizeBytes: bigint('archived_size_bytes', { mode: 'number' }),
+  // Continuous backup of *running* sandboxes (Daytona-equivalent). The cron
+  // every 60s queues sandbox.backup for STARTED rows whose lastBackupAt is
+  // older than the configured interval. backupState is orthogonal to the
+  // lifecycle state so we can show "running, backup in progress" without
+  // muddling the start/stop machine. backup* columns track the latest
+  // successful upload — if the host dies, /restore-from-backup pulls these
+  // bytes onto a freshly-scheduled host.
+  backupState:        text('backup_state').default('none'), // none|pending|in_progress|completed|error
+  lastBackupAt:       timestamp('last_backup_at', { withTimezone: true }),
+  backupS3Bucket:     text('backup_s3_bucket'),
+  backupS3Key:        text('backup_s3_key'),
+  backupS3Etag:       text('backup_s3_etag'),
+  backupSizeBytes:    bigint('backup_size_bytes', { mode: 'number' }),
+  // Per-sandbox backup interval. 0 disables continuous backup; the column
+  // exists so org admins can override globally for compliance / cost reasons.
+  backupIntervalMin:  integer('backup_interval_min').default(60),
+  // Set on /restore-from-backup so we can show lineage in the panel and
+  // unwind a bad migration ("which host was this on before?").
+  prevHostId:         text('prev_host_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }),
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
@@ -160,6 +179,9 @@ export const sandboxes = pgTable('sandboxes', {
   orgStateIdx:    index('sbx_org_state_idx').on(t.orgId, t.state),
   hostStateIdx:   index('sbx_host_state_idx').on(t.hostId, t.state),
   forkedFromIdx:  index('sbx_forked_from_idx').on(t.forkedFromId),
+  // The backup-cron's hot path: "running sandboxes whose last backup is old".
+  // Without this index it'd full-scan sandboxes every minute.
+  backupDueIdx:   index('sbx_backup_due_idx').on(t.backupState, t.lastBackupAt),
 }));
 
 // Pending commands the host agent should execute. Host agent polls for new rows.
