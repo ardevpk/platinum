@@ -306,6 +306,26 @@ func main() {
 		t := time.NewTicker(60 * time.Second)
 		for range t.C { sweepOrphanCH() }
 	}()
+	// CH binds the vsock unix socket with mode 0600 owned by root. Every 2 s
+	// scan jail dirs and chmod any vsock.sock to 0666 so the control-plane
+	// (running as ubuntu) can dial it. The per-spawn goroutine inside
+	// startVM races CH under load; this catches the stragglers.
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		for range t.C {
+			entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
+			if err != nil { continue }
+			for _, e := range entries {
+				if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") { continue }
+				p := filepath.Join(dataRoot, "vms", e.Name(), "vsock.sock")
+				st, err := os.Stat(p)
+				if err != nil { continue }
+				if st.Mode().Perm() != 0o666 {
+					_ = os.Chmod(p, 0o666)
+				}
+			}
+		}
+	}()
 	initGPUPool()
 
 	// 2. Heartbeat loop

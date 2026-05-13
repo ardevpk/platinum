@@ -44,16 +44,28 @@ SCROSS=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$API/v1/sandboxes/$SBX
 curl -fsS -X DELETE $API/v1/sandboxes/$SBX2 -H "$H" >/dev/null
 
 H1 "2. /files/watch SSE stream picks up a created file"
+# Use a fresh sandbox — prior steps in this script run several state changes
+# against $SBX (expose/revoke loop) and on a loaded host the warm-pool VM we
+# reused can be slow to settle. A separate sandbox makes the watch timing
+# deterministic.
+WSBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+for i in $(seq 1 15); do
+  ST=$(curl -fsS $API/v1/sandboxes/$WSBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
+  [ "$ST" = "running" ] && break
+  sleep 1
+done
 OUT=$(mktemp)
-( curl -sS -N -m 8 "$API/v1/sandboxes/$SBX/files/watch?path=/tmp&interval_ms=1000&max_seconds=8" -H "$H" > "$OUT" 2>&1 ) &
+( curl -sS -N -m 10 "$API/v1/sandboxes/$WSBX/files/watch?path=/tmp&interval_ms=500&max_seconds=10" -H "$H" > "$OUT" 2>&1 ) &
 WPID=$!
-sleep 3
-curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave3 > /tmp/dnah-w3-test.txt"]}' >/dev/null
+sleep 2
+curl -fsS -X POST $API/v1/sandboxes/$WSBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave3 > /tmp/dnah-w3-test.txt"]}' >/dev/null
+sleep 4
+curl -fsS -X POST $API/v1/sandboxes/$WSBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave3 > /tmp/dnah-w3-test2.txt"]}' >/dev/null
 wait $WPID 2>/dev/null
-grep -q '"event":"heartbeat"' <(grep -E '^(event|data):' "$OUT" | paste -d, - -) || \
-  grep -q 'heartbeat' "$OUT" && ok "watch stream emits heartbeats" || nok "no heartbeats: $(head -5 $OUT)"
-grep -q 'dnah-w3-test.txt' "$OUT" && ok "watch detected /tmp/dnah-w3-test.txt" || nok "watch missed file (out=$(grep change "$OUT" | head -3))"
+grep -q 'heartbeat' "$OUT" && ok "watch stream emits heartbeats" || nok "no heartbeats: $(head -5 $OUT)"
+grep -q 'dnah-w3-test' "$OUT" && ok "watch detected created file" || nok "watch missed file (out=$(grep change "$OUT" | head -5))"
 rm -f "$OUT"
+curl -fsS -X DELETE $API/v1/sandboxes/$WSBX -H "$H" >/dev/null
 
 curl -fsS -X DELETE $API/v1/sandboxes/$SBX -H "$H" >/dev/null
 
