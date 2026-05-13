@@ -56,7 +56,13 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND extract(epoch from now() - last_heartbeat) < 30
-      ORDER BY (cpu_total - cpu_allocated) DESC
+      -- Pick the host with the highest *percentage* of free RAM. Heterogeneous
+      -- fleets (e.g. a 188 GB box and a 62 GB box) need this — the prior
+      -- "ORDER BY (cpu_total - cpu_allocated) DESC" picked the biggest host
+      -- in absolute terms every time, so a smaller host stayed at 0% used
+      -- while the big one filled up. Percentage spreads load proportionally.
+      ORDER BY (ram_total_mb - ram_allocated_mb)::float / NULLIF(ram_total_mb, 0) DESC,
+               (cpu_total - cpu_allocated) DESC
       LIMIT 1
       FOR UPDATE
     )
@@ -86,7 +92,8 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
           AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
           AND (gpu_total - gpu_allocated) >= ${gpus}
           AND extract(epoch from now() - last_heartbeat) < 30
-        ORDER BY (cpu_total - cpu_allocated) DESC
+        ORDER BY (ram_total_mb - ram_allocated_mb)::float / NULLIF(ram_total_mb, 0) DESC,
+                 (cpu_total - cpu_allocated) DESC
         LIMIT 1
         FOR UPDATE
       )

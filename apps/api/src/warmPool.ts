@@ -12,7 +12,7 @@
 // Claim path is unchanged: atomic UPDATE transferring ownership = sub-10ms.
 
 import { db } from "./db/client";
-import { sandboxes, templates, hostCommands } from "./db/schema";
+import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule } from "./scheduler";
@@ -53,18 +53,23 @@ export async function tryClaim(
 ): Promise<{ id: string; hostId: string; internalIp: string | null; state: string } | null> {
   const rows = await db.execute(sql`
     WITH claim AS (
-      SELECT id FROM ${sandboxes}
-       WHERE metadata->>'pool' = 'true'
-         AND org_id = ${POOL_ORG_ID}
-         AND template_id = ${templateId}
-         AND cpu = ${cpu}
-         AND ram_mb = ${ramMb}
-         AND disk_gb = ${diskGb}
-         AND state = 'running'
-         AND deleted_at IS NULL
-       ORDER BY created_at ASC
+      SELECT s.id FROM ${sandboxes} s
+      -- Only pool sandboxes whose host is currently 'ready' are claimable. A
+      -- draining/quarantined/lost host shouldn't hand its pool out — that'd
+      -- defeat the whole point of operator state changes.
+      JOIN ${hosts} h ON h.id = s.host_id
+       WHERE s.metadata->>'pool' = 'true'
+         AND s.org_id = ${POOL_ORG_ID}
+         AND s.template_id = ${templateId}
+         AND s.cpu = ${cpu}
+         AND s.ram_mb = ${ramMb}
+         AND s.disk_gb = ${diskGb}
+         AND s.state = 'running'
+         AND s.deleted_at IS NULL
+         AND h.state = 'ready'
+       ORDER BY s.created_at ASC
        LIMIT 1
-       FOR UPDATE SKIP LOCKED
+       FOR UPDATE OF s SKIP LOCKED
     )
     UPDATE ${sandboxes}
        SET org_id = ${orgId},
