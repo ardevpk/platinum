@@ -30,7 +30,7 @@ H1 "3. MCP server (stdio JSON-RPC)"
 BUN=$(command -v bun || echo /home/ubuntu/.bun/bin/bun)
 # Resolve mcp-server relative to THIS script, not the caller's cwd.
 SCRIPT_DIR="$(cd "$(dirname "$0")"/.. && pwd)"
-MCP="$SCRIPT_DIR/mcp-server/index.ts"
+MCP="$SCRIPT_DIR/packages/mcp/index.ts"
 OUT=$(DNAH_API_URL=$API DNAH_TOKEN=${ADMIN_TOKEN:-dev_admin_token_change_me} $BUN "$MCP" <<EOF 2>/dev/null
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}

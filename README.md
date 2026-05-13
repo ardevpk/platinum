@@ -136,7 +136,7 @@ methodology; numbers above came from that plus `perf-quick.sh`.
 | **Fork** as single API call | 🟡 experimental | 🟡 two-step | ✅ `/:id/fork` (66 ms total) |
 | Per-sandbox egress firewall | ✅ CubeVS | ✅ SNI | ✅ nftables (CIDR-level) |
 | Preview URLs with revocable HMAC tokens | partial | partial | ✅ `POST /:id/expose/revoke` |
-| MCP server (stdio JSON-RPC) | ✅ | ✅ | ✅ `mcp-server/` — 20 tools |
+| MCP server (stdio JSON-RPC) | ✅ | ✅ | ✅ `packages/mcp/` — 20 tools |
 | OpenAPI 3.1 spec | ✅ | partial | ✅ `GET /openapi.json` — 51 paths |
 | Auto-resume on inbound HTTP | — | ✅ | ✅ edge-proxy wakes paused sandboxes |
 | `llms.txt` for LLM context | ✅ | — | ✅ |
@@ -345,14 +345,14 @@ sudo /opt/daytonah/infra/scripts/template-from-docker.sh \
 
 | Dir | What |
 |---|---|
-| `control-plane/` | Bun + Hono + Drizzle + Postgres API · warm pool · reconciler · billing |
-| `host-agent/` | Go agent — spawns CH, manages TAPs/IPs/snapshots, archive, GPU pool, orphan sweep |
-| `invm-agent/` | Go PID-1 in-VM agent on `AF_VSOCK :18047` — exec / PTY / files / prep_snapshot |
-| `edge-proxy/` | Reverse proxy — `<port>-<sbxid>.<host>.nip.io` → VM, with HMAC + revoke list + WS |
-| `mini-panel/` | Single-file React admin UI |
-| `sdk-ts/` · `sdk-py/` · `cli/` | TypeScript SDK, Python SDK, compiled `dnah` CLI |
-| `mcp-server/` | Stdio JSON-RPC MCP server — drop into Claude / Cursor / Windsurf |
-| `infra/` | Host bootstrap, systemd units, CH installer, kernel + rootfs builders |
+| `apps/api/` | Bun + Hono + Drizzle + Postgres control plane API · warm pool · reconciler · billing |
+| `apps/edge/` | Reverse proxy — `<port>-<sbxid>.<host>.nip.io` → VM, with HMAC + revoke list + WS |
+| `apps/web/` | Single-file admin UI + `llms.txt` |
+| `hosts/host-agent/` | Go agent — spawns CH, manages TAPs/IPs/snapshots, archive, GPU pool, orphan sweep, vsock-rpc HTTPS+mTLS proxy |
+| `hosts/invm-agent/` | Go PID-1 in-VM agent on `AF_VSOCK :18047` — exec / PTY / files / prep_snapshot |
+| `packages/sdk-ts/` · `packages/sdk-py/` · `packages/cli/` | TypeScript SDK, Python SDK, compiled `dnah` CLI |
+| `packages/mcp/` | Stdio JSON-RPC MCP server — drop into Claude / Cursor / Windsurf |
+| `infra/` | Host bootstrap, systemd units, Caddy config, CH installer, kernel + rootfs builders |
 | `verify/` | E2E + perf + stability scripts (run from the host or via SSH tunnel) |
 | `skills/dnah/` | Agent skill drop-in (`npx skills add`) |
 | `research/` | Daytona / E2B feature inventory + gap analysis |

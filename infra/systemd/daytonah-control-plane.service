@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 User=ubuntu
 Group=ubuntu
-WorkingDirectory=/home/ubuntu/daytonah/control-plane
+WorkingDirectory=/home/ubuntu/daytonah/apps/api
 Environment=DATABASE_URL=postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah
 Environment=ADMIN_TOKEN=dev_admin_token_change_me
 Environment=PORT=3000

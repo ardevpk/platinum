@@ -1,0 +1,52 @@
+# DaytoNah control-plane HTTPS reverse proxy (Caddy 2).
+#
+# Two deploy modes:
+#
+# 1. IP-only (default). HTTPS on the CP box IP using a Caddy-managed self-signed
+#    cert (Caddy's "internal" CA). Good enough for trial / dev — clients
+#    must `curl --cacert /etc/caddy/dnah-root.crt` or use --insecure.
+#
+# 2. Real-domain. Set DNAH_DOMAIN=api.example.com in /etc/dnah.env then swap
+#    the `https://151.115.144.133` block for `{$DNAH_DOMAIN}` and remove
+#    `tls internal`. Caddy will auto-fetch a Let's Encrypt cert.
+#
+{
+	# Turn the automatic HTTP→HTTPS redirect off so :80 stays available for
+	# anything the operator wants there (or just `ufw deny 80`).
+	auto_https disable_redirects
+	# Don't email anyone — we're using internal CA by default. Set an email
+	# when you switch to a real domain so LE renewal notices get to a human.
+	# email ops@example.com
+}
+
+# IP-listener mode. Listens on :443 with an internal-CA-signed cert.
+# When you switch to a real domain, replace the site address below with
+# `{$DNAH_DOMAIN}` and drop the `tls internal` line.
+https://151.115.144.133 {
+	tls internal
+	encode zstd gzip
+
+	# Strip the runtime fingerprint Bun adds to /health responses so a port
+	# scan from outside can't read it off.
+	header {
+		-Server
+		-X-Powered-By
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+	}
+
+	# Forward to the Bun control plane on localhost. X-Real-IP is what the
+	# admin-panel IP allowlist checks on the CP side.
+	reverse_proxy 127.0.0.1:3000 {
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		# Long timeouts so the streaming-readFile endpoint doesn't get
+		# cut off on big files.
+		transport http {
+			read_buffer 65536
+			write_buffer 65536
+		}
+	}
+}

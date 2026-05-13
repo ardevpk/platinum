@@ -87,10 +87,10 @@ else
   RUNNER=""
 fi
 if [ -n "$RUNNER" ]; then
-  cd "$REPO_ROOT/control-plane" 2>/dev/null && {
+  cd "$REPO_ROOT/apps/api" 2>/dev/null && {
     OUT=$(DNAH_PRODUCTION=1 ADMIN_TOKEN=dev_admin_token_change_me $RUNNER -e "import('./src/auth.ts').catch(e => { process.stdout.write(e.message); process.exit(0) })" 2>&1)
     echo "$OUT" | grep -q "refusing to start" && ok "control plane refuses default ADMIN_TOKEN under DNAH_PRODUCTION=1" || nok "trip wire didn't fire: $OUT"
-  } || nok "couldn't cd into control-plane to test"
+  } || nok "couldn't cd into apps/api to test"
 else
   echo "  ⓘ skipping fail-closed test — neither bun nor node found locally"
 fi

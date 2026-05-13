@@ -47,6 +47,7 @@ export async function mkdir(sandboxId: string, path: string, mode = 0o755) {
 // path (see GAPS.md).
 const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
 export async function readFile(sandboxId: string, path: string, timeoutMs = 120000): Promise<{ size: number; mode: number; data: Uint8Array }> {
+  if (VSOCK_PROXY_URL) return readFileViaProxy(sandboxId, path, timeoutMs);
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: "read_file", path }));
@@ -60,6 +61,49 @@ export async function readFile(sandboxId: string, path: string, timeoutMs = 1200
   }
 }
 
+// readFile-via-proxy uses the host-agent's streaming endpoint at
+// /v1/vsock-rpc-stream/<sbx>. The proxy pipes the vsock socket directly to
+// the HTTP response body, so we get: <4-byte BE len><JSON ack frame><raw N
+// bytes>. Bun's fetch streams the body so we can decode the frame as soon as
+// the first 4 bytes arrive.
+async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: number): Promise<{ size: number; mode: number; data: Uint8Array }> {
+  const reqBody = jsonHeader({ op: 'read_file', path });
+  const tlsOpts = await vsockProxyTLSOpts();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(`${VSOCK_PROXY_URL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
+        'content-type': 'application/octet-stream',
+      },
+      body: reqBody,
+      signal: ctl.signal,
+      // @ts-ignore Bun pin
+      tls: tlsOpts,
+    });
+    if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
+    if (!r.body) throw new Error('vsock read_file proxy: no response body');
+    // Pull the whole body in. We could decode the ack frame on-the-fly and
+    // expose a streaming API to callers, but every existing caller wants the
+    // whole file as a Uint8Array — keep that contract.
+    const raw = new Uint8Array(await r.arrayBuffer());
+    if (raw.length < 4) throw new Error(`short read_file reply (${raw.length}B)`);
+    const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
+    if (raw.length < 4 + n) throw new Error(`truncated read_file ack ${raw.length} < 4+${n}`);
+    const ack = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as { ok: boolean; size: number; mode: number; error?: string };
+    if (!ack.ok) throw new Error(ack.error || 'read_file failed');
+    if (ack.size > MAX_BUFFERED_FILE_BYTES) throw new Error(`file too large: ${ack.size} > ${MAX_BUFFERED_FILE_BYTES}`);
+    const start = 4 + n;
+    const end = start + ack.size;
+    if (raw.length < end) throw new Error(`truncated read_file body ${raw.length} < ${end}`);
+    return { size: ack.size, mode: ack.mode, data: raw.subarray(start, end) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // writeFile sends a JSON header + raw bytes. Body is buffered (caller passes Uint8Array).
 // When VSOCK_PROXY_URL is set the whole `<json-hdr><data>` payload goes in one
 // HTTP body and the proxy passes it verbatim to the in-VM agent; the agent
@@ -69,7 +113,7 @@ export async function writeFile(sandboxId: string, path: string, body: Uint8Arra
     const hdr = jsonHeader({ op: "write_file", path, size: body.length, mode });
     const merged = new Uint8Array(hdr.length + body.length);
     merged.set(hdr, 0); merged.set(body, hdr.length);
-    const ca = await vsockProxyCA();
+    const tlsOpts = await vsockProxyTLSOpts();
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     try {
@@ -82,7 +126,7 @@ export async function writeFile(sandboxId: string, path: string, body: Uint8Arra
         body: merged,
         signal: ctl.signal,
         // @ts-ignore Bun pin
-        tls: ca ? { ca } : undefined,
+        tls: tlsOpts,
       });
       if (!r.ok) throw new Error(`vsock write_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
       const raw = new Uint8Array(await r.arrayBuffer());
@@ -237,21 +281,33 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
 //
 // Set on the CP box's systemd unit when CP and sandbox host live on
 // separate machines, with the matching cert pinned in DNAH_VSOCK_PROXY_CA.
-const VSOCK_PROXY_URL   = process.env.DNAH_VSOCK_PROXY_URL ?? '';
-const VSOCK_PROXY_TOKEN = process.env.DNAH_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
-const VSOCK_PROXY_CA    = process.env.DNAH_VSOCK_PROXY_CA ?? '';
+const VSOCK_PROXY_URL         = process.env.DNAH_VSOCK_PROXY_URL ?? '';
+const VSOCK_PROXY_TOKEN       = process.env.DNAH_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
+const VSOCK_PROXY_CA          = process.env.DNAH_VSOCK_PROXY_CA ?? '';
+// mTLS client cert/key — when the host-agent runs with DNAH_VSOCK_RPC_CLIENT_CA
+// set, the proxy refuses connections that don't present a cert signed by that
+// CA. Set the matching cert+key here so the CP can authenticate as itself.
+const VSOCK_PROXY_CLIENT_CERT = process.env.DNAH_VSOCK_PROXY_CLIENT_CERT ?? '';
+const VSOCK_PROXY_CLIENT_KEY  = process.env.DNAH_VSOCK_PROXY_CLIENT_KEY ?? '';
 
-let _vsockProxyCA: Buffer | undefined;
-async function vsockProxyCA(): Promise<Buffer | undefined> {
-  if (_vsockProxyCA || !VSOCK_PROXY_CA) return _vsockProxyCA;
+type VsockProxyTLS = { ca?: Buffer; cert?: Buffer; key?: Buffer } | undefined;
+let _vsockProxyTLS: VsockProxyTLS;
+let _vsockProxyTLSLoaded = false;
+async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
+  if (_vsockProxyTLSLoaded) return _vsockProxyTLS;
   const fs = await import('node:fs/promises');
-  _vsockProxyCA = await fs.readFile(VSOCK_PROXY_CA);
-  return _vsockProxyCA;
+  const opts: { ca?: Buffer; cert?: Buffer; key?: Buffer } = {};
+  if (VSOCK_PROXY_CA)          opts.ca   = await fs.readFile(VSOCK_PROXY_CA);
+  if (VSOCK_PROXY_CLIENT_CERT) opts.cert = await fs.readFile(VSOCK_PROXY_CLIENT_CERT);
+  if (VSOCK_PROXY_CLIENT_KEY)  opts.key  = await fs.readFile(VSOCK_PROXY_CLIENT_KEY);
+  _vsockProxyTLS = Object.keys(opts).length ? opts : undefined;
+  _vsockProxyTLSLoaded = true;
+  return _vsockProxyTLS;
 }
 
 async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
   const buf = jsonHeader(body);
-  const ca = await vsockProxyCA();
+  const tlsOpts = await vsockProxyTLSOpts();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -263,8 +319,8 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
       },
       body: buf,
       signal: ctl.signal,
-      // @ts-ignore Bun-specific: pin the host-agent's self-signed cert
-      tls: ca ? { ca } : undefined,
+      // @ts-ignore Bun-specific: pin the host-agent's self-signed cert + optional client cert
+      tls: tlsOpts,
     });
     if (!r.ok) {
       const text = await r.text().catch(() => '');

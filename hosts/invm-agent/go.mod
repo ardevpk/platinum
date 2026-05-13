@@ -1,4 +1,4 @@
-module github.com/kubet/daytonah/invm-agent
+module github.com/kubet/daytonah/hosts/invm-agent
 
 go 1.22
 

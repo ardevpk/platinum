@@ -12,6 +12,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -30,7 +32,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/kubet/daytonah/host-agent/internal/s3"
+	"github.com/kubet/daytonah/hosts/host-agent/internal/s3"
 )
 
 
@@ -2122,19 +2124,28 @@ func stopVM(sandboxID string) {
 const guestPort = 18047 // matches invm-agent control port
 
 // startVsockRPCProxy serves a tiny HTTPS endpoint that lets a remote control
-// plane forward a single framed-JSON RPC to a sandbox's vsock socket. It
-// exists so the CP can live on a separate machine — the unix socket only
-// makes sense on the host where CH runs.
+// plane forward framed-JSON RPCs to a sandbox's vsock socket. It exists so
+// the CP can live on a separate machine — the unix socket only makes sense
+// on the host where CH runs.
 //
-// Wire (one POST per RPC):
-//   POST /v1/vsock-rpc/<sandbox-id>
-//   Authorization: Bearer <ADMIN_TOKEN>
-//   Body (octet-stream): <4-byte BE length><JSON request>
-//   Response 200: <4-byte BE length><JSON reply>
+// Two paths:
 //
-// Defence-in-depth: this listener should also be firewalled to CP-IP only
-// via nftables / Scaleway security group. TLS + bearer here are layer 2/3,
-// the firewall is layer 1.
+//   POST /v1/vsock-rpc/<sandbox-id>          — single request, single reply
+//     For ops whose reply is one framed-JSON frame: ping/exec/stat/list/
+//     mkdir/delete/write_file.
+//
+//   POST /v1/vsock-rpc-stream/<sandbox-id>   — single request, streamed reply
+//     For ops whose reply is "ack frame + raw bytes until EOF": read_file.
+//     The handler pipes everything from the vsock conn to the response body
+//     and flushes — the client reads frame header + N bytes + close.
+//
+// Auth layers, outermost to innermost:
+//   1. nftables on the host: only CP-box source IP can SYN to :18048
+//   2. TLS terminates here (DNAH_VSOCK_RPC_TLS_CERT/_KEY)
+//   3. Optional mTLS — when DNAH_VSOCK_RPC_CLIENT_CA is set, the client must
+//      present a cert signed by that CA, verified by ClientAuth=Require
+//   4. Bearer ADMIN_TOKEN
+//   5. Sandbox-id allowlist (sbx_<ulid>, no path tricks)
 func startVsockRPCProxy(addr string) {
 	expectedToken := strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
 	if expectedToken == "" {
@@ -2146,25 +2157,47 @@ func startVsockRPCProxy(addr string) {
 		log.Fatalf("[vsock-rpc] DNAH_VSOCK_RPC_TLS_CERT and _KEY must be set — refusing to serve cleartext")
 	}
 
+	// mTLS: when DNAH_VSOCK_RPC_CLIENT_CA is set we require the caller to
+	// present a client cert signed by that CA. We use VerifyClientCertIfGiven
+	// off — we want hard-required. This is layer 3 of the defence stack
+	// (firewall → TLS server cert → client cert → bearer).
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile := os.Getenv("DNAH_VSOCK_RPC_CLIENT_CA"); caFile != "" {
+		caPEM, err := os.ReadFile(caFile)
+		if err != nil {
+			log.Fatalf("[vsock-rpc] read client CA %s: %v", caFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			log.Fatalf("[vsock-rpc] no PEM certs in client CA %s", caFile)
+		}
+		tlsCfg.ClientCAs = pool
+		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+		log.Printf("[vsock-rpc] mTLS enabled, client certs verified against %s", caFile)
+	}
+
+	// Shared bearer + sandbox-id gate used by both single-shot and stream paths.
+	checkAuth := func(w http.ResponseWriter, r *http.Request, prefix string) (string, bool) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed); return "", false
+		}
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			w.WriteHeader(http.StatusUnauthorized); _, _ = w.Write([]byte("bad token")); return "", false
+		}
+		sandboxID := strings.TrimPrefix(r.URL.Path, prefix)
+		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
+			w.WriteHeader(http.StatusBadRequest); _, _ = w.Write([]byte("bad sandbox id")); return "", false
+		}
+		return sandboxID, true
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/vsock-rpc/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed); return
-		}
-		auth := r.Header.Get("Authorization")
-		if auth != "Bearer "+expectedToken {
-			w.WriteHeader(http.StatusUnauthorized); _, _ = w.Write([]byte("bad token")); return
-		}
-		sandboxID := strings.TrimPrefix(r.URL.Path, "/v1/vsock-rpc/")
-		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
-			w.WriteHeader(http.StatusBadRequest); _, _ = w.Write([]byte("bad sandbox id")); return
-		}
-		// Bounded body — same cap as invm-agent's framed-JSON reader (16 MiB).
+		sandboxID, ok := checkAuth(w, r, "/v1/vsock-rpc/")
+		if !ok { return }
 		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
 		if err != nil { w.WriteHeader(http.StatusBadRequest); return }
 
-		// Dial the per-sandbox vsock socket using the same shared dialer
-		// the host-agent uses for `guestExec` / `prepGuestForSnapshot`.
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway); return
@@ -2174,14 +2207,6 @@ func startVsockRPCProxy(addr string) {
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway); return
 		}
-		// Read one framed-JSON reply (4-byte BE length + body). Handles
-		// ping / exec / stat / list / mkdir / delete / write_file (which
-		// sends a single ack frame after consuming the data bytes inline).
-		// read_file is NOT handled here — its reply is "ack frame + raw
-		// bytes" and needs a separate streaming endpoint. The CP's invmAgent
-		// readFile() falls back to direct-dial when running same-box; in a
-		// cross-box deployment readFile through the proxy isn't supported
-		// yet and the caller gets an error from invmAgent.ts.
 		hdr := make([]byte, 4)
 		if _, err := io.ReadFull(conn, hdr); err != nil {
 			http.Error(w, fmt.Sprintf("vsock read header: %v", err), http.StatusBadGateway); return
@@ -2200,13 +2225,46 @@ func startVsockRPCProxy(addr string) {
 		_, _ = w.Write(reply)
 	})
 
+	// Stream path — for read_file. The agent's reply is one framed-JSON ack
+	// (ok/size/mode) followed by `size` raw bytes followed by socket close.
+	// We don't need to parse the frame here; we just pipe everything we read
+	// from the vsock conn back to the HTTP response body, flushing as we go.
+	// Cap the total bytes piped at MAX_READ_FILE_BYTES so a misbehaving guest
+	// can't fill our pipe.
+	const maxReadFileBytes = 256 * 1024 * 1024
+	mux.HandleFunc("/v1/vsock-rpc-stream/", func(w http.ResponseWriter, r *http.Request) {
+		sandboxID, ok := checkAuth(w, r, "/v1/vsock-rpc-stream/")
+		if !ok { return }
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1*1024*1024)) // request side is tiny — just the JSON RPC frame
+		if err != nil { w.WriteHeader(http.StatusBadRequest); return }
+
+		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway); return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(300 * time.Second)) // big files
+		if _, err := conn.Write(body); err != nil {
+			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway); return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Dnah-Sandbox", sandboxID)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		// Pipe vsock → HTTP body. io.CopyN with a LimitReader caps it at the
+		// max read size. The agent closes the socket after sending size bytes,
+		// which surfaces as io.EOF here — that's the normal happy-path end.
+		n, copyErr := io.Copy(w, io.LimitReader(conn, int64(maxReadFileBytes)+4))
+		if flusher != nil { flusher.Flush() }
+		if copyErr != nil && copyErr != io.EOF {
+			log.Printf("[vsock-rpc-stream] %s: copied %d B, err=%v", sandboxID, n, copyErr)
+		}
+	})
+
 	srv := &http.Server{
-		Addr:    addr,
-		Handler: mux,
-		// Short read deadline because the body is small (one framed-JSON
-		// request, capped at 16 MiB). Long write deadline because reply
-		// bodies are similarly small but the dial-handshake-and-pipe can
-		// take a second under load.
+		Addr:              addr,
+		Handler:           mux,
+		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       90 * time.Second,
 	}

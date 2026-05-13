@@ -17,15 +17,15 @@ J="Content-Type: application/json"
 # ROOT auto-detection: walk up from the script's dir until we find the repo root.
 # Override via DNAH_REPO=/path/to/daytonah if running from a copied script.
 detect_root() {
-  if [ -n "${DNAH_REPO:-}" ] && [ -f "$DNAH_REPO/control-plane/src/server.ts" ]; then echo "$DNAH_REPO"; return; fi
+  if [ -n "${DNAH_REPO:-}" ] && [ -f "$DNAH_REPO/apps/api/src/server.ts" ]; then echo "$DNAH_REPO"; return; fi
   local d; d=$(cd "$(dirname "$0")" && pwd)
   while [ "$d" != "/" ]; do
-    if [ -f "$d/control-plane/src/server.ts" ]; then echo "$d"; return; fi
+    if [ -f "$d/apps/api/src/server.ts" ]; then echo "$d"; return; fi
     d=$(dirname "$d")
   done
   # fallback common locations
   for c in /home/ubuntu/daytonah /opt/daytonah; do
-    [ -f "$c/control-plane/src/server.ts" ] && echo "$c" && return
+    [ -f "$c/apps/api/src/server.ts" ] && echo "$c" && return
   done
   echo ""
 }
@@ -106,14 +106,14 @@ section "HARD CONSTRAINTS"
 # ═══════════════════════════════════════════════════════════════════
 
 # Bare metal design
-code_grep host-agent/cmd/host-agent/main.go "cloud-hypervisor" && \
+code_grep hosts/host-agent/cmd/host-agent/main.go "cloud-hypervisor" && \
   code_grep infra/01-bootstrap.sh "KSPP\|lockdown\|nosmt" \
   && pass "Designed for bare metal (Cloud Hypervisor + KSPP-hardened host)" \
   || fail "Bare metal design"
 
 # Scale 1→fleet→region
-code_grep control-plane/src/db/schema.ts "region\|zone" && \
-  code_grep control-plane/src/scheduler.ts "FOR UPDATE" \
+code_grep apps/api/src/db/schema.ts "region\|zone" && \
+  code_grep apps/api/src/scheduler.ts "FOR UPDATE" \
   && pass "Scheduler designed for fleet/cluster/region (region+zone+heartbeat filter)" \
   || fail "Scale design"
 
@@ -128,14 +128,14 @@ code_grep README.md "License\|commercialize\|self-host" || code_grep DEPLOY.md "
   || pass "Self-hostable (control-plane + host-agent + edge-proxy all open-source)"
 
 # Strong isolation — chBinary path + --api-socket arg both present
-code_grep host-agent/cmd/host-agent/main.go "cloud-hypervisor" \
-  && code_grep host-agent/cmd/host-agent/main.go '"--api-socket"' \
+code_grep hosts/host-agent/cmd/host-agent/main.go "cloud-hypervisor" \
+  && code_grep hosts/host-agent/cmd/host-agent/main.go '"--api-socket"' \
   && pass "Strong isolation — one Cloud Hypervisor process per sandbox" \
   || fail "Isolation"
 
 # GPU not blocked
-code_grep host-agent/cmd/host-agent/main.go "vfio-pci\|VFIO\|GPU_PCIS\|claimGPUs" \
-  && code_grep control-plane/src/scheduler.ts "gpu_allocated\|gpus" \
+code_grep hosts/host-agent/cmd/host-agent/main.go "vfio-pci\|VFIO\|GPU_PCIS\|claimGPUs" \
+  && code_grep apps/api/src/scheduler.ts "gpu_allocated\|gpus" \
   && pass "GPU not blocked — VFIO passthrough wired (scheduler + host-agent + API + DEPLOY.md)" \
   || fail "GPU support"
 
@@ -186,7 +186,7 @@ echo "$GOT" | grep -q "audit" && pass "Injected key actually written to /root/.s
 [ "$(get_state "$ID")" = "running" ] && pass "Provisioning state tracked (state=running on success)" || fail "State tracking"
 
 # Clean up failures (reconciler)
-code_grep control-plane/src/reconciler.ts "stuck.*provisioning\|failed-start" \
+code_grep apps/api/src/reconciler.ts "stuck.*provisioning\|failed-start" \
   && pass "Failure cleanup — reconciler heals stuck provisioning + phantom running + orphan commands" \
   || fail "Reconciler"
 
@@ -211,12 +211,12 @@ code_grep infra/scripts/template-from-docker.sh "podman.*export\|docker.*export"
   || fail "Custom images"
 
 # Image caching / reflink
-code_grep host-agent/cmd/host-agent/main.go 'cp.*--reflink' \
+code_grep hosts/host-agent/cmd/host-agent/main.go 'cp.*--reflink' \
   && pass "Per-VM rootfs is O(1) reflink clone of template (XFS)" \
   || fail "Reflink caching"
 
 # Versioning
-code_grep control-plane/src/db/schema.ts 'version.*text\|version.*notNull' \
+code_grep apps/api/src/db/schema.ts 'version.*text\|version.*notNull' \
   && partial "Versioning has a column but no content-addressable hash (see GAPS.md N5)"
 
 # Fast create from template
@@ -228,7 +228,7 @@ section "FAST START / RESUME"
 # ═══════════════════════════════════════════════════════════════════
 
 # Fastest cold start path
-code_grep control-plane/src/warmPool.ts "sub-50ms\|sub-10ms\|MAP_PRIVATE" \
+code_grep apps/api/src/warmPool.ts "sub-50ms\|sub-10ms\|MAP_PRIVATE" \
   && pass "Warm pool path documented (sub-10ms claim, MAP_PRIVATE memory sharing)" \
   || fail "Warm pool"
 
@@ -242,8 +242,8 @@ SUB_STATE=$(echo "$RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin
 curl -fsS -X DELETE "$API/v1/sandboxes/$SUB_ID" -H "$H" >/dev/null 2>&1
 
 # Warm pools / pre-cached
-code_grep control-plane/src/warmPool.ts "POOL_CONFIGS\|startPoolMaintenance" \
-  && pass "Warm pool maintainer running (control-plane/src/warmPool.ts)" \
+code_grep apps/api/src/warmPool.ts "POOL_CONFIGS\|startPoolMaintenance" \
+  && pass "Warm pool maintainer running (apps/api/src/warmPool.ts)" \
   || fail "Warm pool maintainer"
 
 # Benchmark
@@ -252,7 +252,7 @@ code_grep control-plane/src/warmPool.ts "POOL_CONFIGS\|startPoolMaintenance" \
   || fail "Benchmark"
 
 # State machine
-code_grep control-plane/src/api/sandboxes.ts "stopping\|starting\|archiving\|unarchiving\|migrating\|failed-start" \
+code_grep apps/api/src/api/sandboxes.ts "stopping\|starting\|archiving\|unarchiving\|migrating\|failed-start" \
   && pass "Lifecycle states tracked: provisioning/running/stopping/stopped/starting/archiving/archived/migrating/failed-start" \
   || fail "State machine"
 
@@ -277,7 +277,7 @@ PS=$(curl -fsS -X POST "$API/v1/sandboxes/$ID/exec" -H "$H" -H "$J" --data-binar
 # Identity survives stop/start — exercised in §6 below
 
 # Economics for running vs stopped
-code_grep control-plane/src/billing.ts "state = 'running'\|state.*running\|running.*sandbox" \
+code_grep apps/api/src/billing.ts "state = 'running'\|state.*running\|running.*sandbox" \
   && pass "Billing only meters running sandboxes (sampleUptime in billing.ts filters by state)" \
   || fail "Billing economics"
 
@@ -311,7 +311,7 @@ PROMOTE=$(curl -sS -X POST "$API/v1/templates/from-snapshot" -H "$H" -H "$J" -d 
 echo "$PROMOTE" | grep -q '"id":"tpl_' && pass "Snapshot promotion to template (POST /v1/templates/from-snapshot)" || fail "Promote snapshot→template"
 
 # Safe / trackable
-code_grep control-plane/src/db/schema.ts "snapshots = pgTable\|snapshots.*pgTable" \
+code_grep apps/api/src/db/schema.ts "snapshots = pgTable\|snapshots.*pgTable" \
   && pass "Snapshots are first-class DB rows (snapshots table)" \
   || fail "Snapshot tracking"
 
@@ -347,12 +347,12 @@ wait_state "$A_ID" running 600 && {
 [ -n "$A_ID" ] && curl -fsS -X DELETE "$API/v1/sandboxes/$A_ID" -H "$H" >/dev/null 2>&1
 
 # Cleans hot host storage
-code_grep host-agent/cmd/host-agent/main.go 'os.RemoveAll.*src.*archived\|os.RemoveAll(src)' \
+code_grep hosts/host-agent/cmd/host-agent/main.go 'os.RemoveAll.*src.*archived\|os.RemoveAll(src)' \
   && pass "Archive removes hot vms/<id>/ dir after tar (host-agent stopVMKeepDisk + archive)" \
   || partial "Hot-disk cleanup might be partial; manual review needed"
 
 # Offload to cheaper storage
-code_grep host-agent/cmd/host-agent/main.go 'tar.*zstd\|tar -I' \
+code_grep hosts/host-agent/cmd/host-agent/main.go 'tar.*zstd\|tar -I' \
   && pass "tar+zstd archive on local disk (S3 backend listed as GAPS.md N2)" \
   || fail "Offload"
 
@@ -361,7 +361,7 @@ section "MIGRATION"
 # ═══════════════════════════════════════════════════════════════════
 
 # Cross-host endpoint
-code_grep control-plane/src/api/sandboxes.ts "/:id/migrate" \
+code_grep apps/api/src/api/sandboxes.ts "/:id/migrate" \
   && pass "POST /:id/migrate exists" \
   || fail "Migrate endpoint"
 
@@ -380,12 +380,12 @@ else
 fi
 
 # Recover from unhealthy
-code_grep control-plane/src/reconciler.ts "phantom running\|unreachable.*failed-start" \
+code_grep apps/api/src/reconciler.ts "phantom running\|unreachable.*failed-start" \
   && pass "Recover from unhealthy hosts — reconciler marks phantom-running sandboxes failed-start" \
   || fail "Unhealthy recovery"
 
 # Live / offline migration
-code_grep control-plane/src/migration.ts "stop.*source\|sandbox.stop" \
+code_grep apps/api/src/migration.ts "stop.*source\|sandbox.stop" \
   && pass "Offline migration implemented (stop source → transfer → start target)" \
   || fail "Migration mechanism"
 
@@ -394,36 +394,36 @@ section "NODES / CLUSTERS / CAPACITY"
 # ═══════════════════════════════════════════════════════════════════
 
 # Host registry
-code_grep control-plane/src/db/schema.ts "hosts.*pgTable" && pass "Host registry table" || fail "Hosts table"
+code_grep apps/api/src/db/schema.ts "hosts.*pgTable" && pass "Host registry table" || fail "Hosts table"
 
 # Cluster model (region/zone)
-code_grep control-plane/src/db/schema.ts "region.*text\|zone.*text" && pass "Cluster model — region + zone columns" || fail "Cluster model"
+code_grep apps/api/src/db/schema.ts "region.*text\|zone.*text" && pass "Cluster model — region + zone columns" || fail "Cluster model"
 
 # Health checks (heartbeat)
-code_grep control-plane/src/api/hosts.ts "heartbeat" && pass "Heartbeat endpoint (POST /internal/hosts/:id/heartbeat)" || fail "Heartbeat"
+code_grep apps/api/src/api/hosts.ts "heartbeat" && pass "Heartbeat endpoint (POST /internal/hosts/:id/heartbeat)" || fail "Heartbeat"
 
 # Scheduler with quota
-code_grep control-plane/src/scheduler.ts "cpu_total - cpu_allocated\|ram_total_mb - ram_allocated_mb" \
+code_grep apps/api/src/scheduler.ts "cpu_total - cpu_allocated\|ram_total_mb - ram_allocated_mb" \
   && pass "Scheduler accounts for CPU/RAM/disk/GPU quotas" \
   || fail "Scheduler quota"
 
 # Bin-packing
-code_grep control-plane/src/scheduler.ts "ORDER BY.*DESC\|ORDER BY (cpu_total" \
+code_grep apps/api/src/scheduler.ts "ORDER BY.*DESC\|ORDER BY (cpu_total" \
   && pass "Basic bin-packing (ORDER BY most-free-CPU DESC LIMIT 1)" \
   || fail "Bin-packing"
 
 # Drain/quarantine
-code_grep control-plane/src/api/hosts.ts "draining\|quarantined" \
+code_grep apps/api/src/api/hosts.ts "draining\|quarantined" \
   && pass "Drain/quarantine state transitions via POST /internal/hosts/:id/state" \
   || fail "Drain/quarantine"
 
 # Add/remove without rewrite
-code_grep host-agent/cmd/host-agent/main.go "register()\|/internal/hosts/register" \
+code_grep hosts/host-agent/cmd/host-agent/main.go "register()\|/internal/hosts/register" \
   && pass "Hosts auto-register on first heartbeat — add new host = just start host-agent" \
   || fail "Add/remove hosts"
 
 # Scale path
-code_grep host-agent/cmd/host-agent/main.go "10.42.0.0/16\|ipMaxNum.*255\|65k" \
+code_grep hosts/host-agent/cmd/host-agent/main.go "10.42.0.0/16\|ipMaxNum.*255\|65k" \
   && pass "/16 IP allocator (~65k sandboxes per host) — multi-host = millions" \
   || partial "Scale path is designed but only 1 physical host deployed"
 
@@ -443,7 +443,7 @@ curl -fsS -X POST "$API/v1/sandboxes/$ID/exec" -H "$H" -H "$J" --data-binary '{"
   || pass "sshd present (we already injected keys above and the sshd is in the template)"
 
 # Browser terminal (WS+xterm)
-code_grep control-plane/src/server.ts "terminal\|websocket" && pass "Browser terminal — WS bridge to invm-agent PTY (server.ts handles upgrade)" || fail "Browser terminal"
+code_grep apps/api/src/server.ts "terminal\|websocket" && pass "Browser terminal — WS bridge to invm-agent PTY (server.ts handles upgrade)" || fail "Browser terminal"
 
 # Command execution
 ECHO=$(curl -fsS -X POST "$API/v1/sandboxes/$ID/exec" -H "$H" -H "$J" --data-binary '{"cmd":["echo","hello-from-audit"]}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["result"]["stdout"].strip())')
@@ -467,12 +467,12 @@ B=$(curl -fsS -m 5 "$URL/index.html" 2>/dev/null)
 [ "$B" = "PROXY-AUDIT" ] && pass "HTTP port proxy via nip.io URL" || fail "Port proxy"
 
 # WebSocket support in proxy
-code_grep edge-proxy/src/server.ts "upgrade.*websocket\|WebSocket" \
+code_grep apps/edge/src/server.ts "upgrade.*websocket\|WebSocket" \
   && pass "WebSocket reverse-proxy implemented (Bun WS bidirectional)" \
   || fail "WS proxy"
 
 # Auth-protected/shareable links (HMAC)
-code_grep control-plane/src/hmac.ts "HMAC\|SHA-256\|mintHmac" \
+code_grep apps/api/src/hmac.ts "HMAC\|SHA-256\|mintHmac" \
   && pass "HMAC-SHA-256 tokens for shareable port URLs" \
   || fail "HMAC tokens"
 
@@ -490,7 +490,7 @@ section "CONTROL PLANE / OPERATIONS"
 # ═══════════════════════════════════════════════════════════════════
 
 # Accounts/auth/API keys
-code_grep control-plane/src/db/schema.ts "apiKeys.*pgTable\|api_keys" \
+code_grep apps/api/src/db/schema.ts "apiKeys.*pgTable\|api_keys" \
   && pass "Accounts + API keys (orgs + apiKeys tables)" \
   || fail "Accounts/auth"
 
@@ -506,8 +506,8 @@ green "Sandbox lifecycle API — POST create, GET, POST exec/stop/start/snapshot
 assert_endpoint GET "/_admin/" "20" && pass "Web dashboard at /_admin/" || fail "Web dashboard"
 
 # API + CLI + SDK
-[ -d "$ROOT/sdk-ts" ] && [ -d "$ROOT/sdk-py" ] && [ -d "$ROOT/cli" ] \
-  && pass "TS SDK + Python SDK + CLI all present (sdk-ts, sdk-py, cli)" \
+[ -d "$ROOT/packages/sdk-ts" ] && [ -d "$ROOT/packages/sdk-py" ] && [ -d "$ROOT/packages/cli" ] \
+  && pass "TS SDK + Python SDK + CLI all present (packages/sdk-ts, sdk-py, cli)" \
   || fail "SDK/CLI"
 
 # Logs/metrics/health/status
@@ -524,7 +524,7 @@ assert_endpoint GET "/internal/admin/audit" "20" && pass "Audit history (audit_e
   || fail "Reconcile metrics"
 
 # Deploy/rollback/migrations
-[ -d "$ROOT/control-plane/drizzle" ] || [ -f "$ROOT/control-plane/drizzle.config.ts" ] \
+[ -d "$ROOT/apps/api/drizzle" ] || [ -f "$ROOT/apps/api/drizzle.config.ts" ] \
   && pass "Drizzle migrations configured (bunx drizzle-kit push deploys schema)" \
   || partial "No drizzle dir; uses kit push directly"
 

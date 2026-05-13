@@ -115,10 +115,39 @@ app.route('/internal/admin', adminRoute);
 // existence to drive-by scans.
 const PANEL_ENABLED = process.env.ENABLE_ADMIN_PANEL !== 'false';
 const PANEL_ALLOW = (process.env.ADMIN_PANEL_ALLOW ?? '').split(',').map(s => s.trim()).filter(Boolean);
+// In production, an empty allowlist is fail-closed: a drive-by GET /_admin/
+// must NOT return HTML just because the operator forgot to set ENABLE_ADMIN_PANEL=false.
+// Set ADMIN_PANEL_ALLOW=<ip|cidr,...> to explicitly opt in (or front the route with Caddy basic-auth).
+const PANEL_FAIL_CLOSED_IN_PROD =
+  process.env.DNAH_PRODUCTION === '1' && PANEL_ALLOW.length === 0;
 
+// clientIp resolves the *trusted* source IP for IP-allowlist checks.
+//
+// Direct connections to :3000 (bypassing Caddy) use the TCP peer address as
+// reported by Bun.serve.requestIP — that can't be spoofed by the client. We
+// only honour X-Real-IP / X-Forwarded-For when the peer is a known trusted
+// upstream (loopback — the Caddy in front). Otherwise an external attacker
+// hitting :3000 directly with no proxy headers would have been treated as
+// 127.0.0.1 (which is in any sane allowlist) — that loophole is closed here.
+// The Bun.serve.fetch handler stamps the peer address on `x-dnah-peer-ip` so
+// every handler sees the same trustworthy value (header is stripped from
+// any inbound request — see below).
+const TRUSTED_PROXY_IPS = new Set(['127.0.0.1', '::1']);
+// Bun.serve.requestIP() returns IPv4-mapped IPv6 ("::ffff:127.0.0.1") for
+// v4 sockets when the listener is dual-stack. Normalise back to v4 so a
+// loopback peer matches both TRUSTED_PROXY_IPS and any operator-set
+// ADMIN_PANEL_ALLOW=127.0.0.1.
+function normalizeIp(ip: string): string {
+  if (ip.startsWith('::ffff:')) return ip.slice('::ffff:'.length);
+  return ip;
+}
 function clientIp(c: any): string {
-  return (c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0] ?? '').trim()
-      || '127.0.0.1';
+  const peer = normalizeIp((c.req.header('x-dnah-peer-ip') ?? '').trim());
+  if (peer && TRUSTED_PROXY_IPS.has(peer)) {
+    const fwd = (c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0] ?? '').trim();
+    if (fwd) return normalizeIp(fwd);
+  }
+  return peer || '127.0.0.1';
 }
 
 function ipAllowed(ip: string): boolean {
@@ -148,7 +177,9 @@ function ipToInt(ip: string): number | null {
 // describes the API surface, not secrets. Cached by clients normally; we let
 // the browser cache it for 5 min.
 app.get('/llms.txt', async (c) => {
-  for (const base of ['./mini-panel/', '../mini-panel/']) {
+  // Lookup is tolerant of two cwds: bun run from `apps/api/` (production
+  // systemd unit) → `../web/`, or bun run from repo root → `./apps/web/`.
+  for (const base of ['../web/', './apps/web/']) {
     const file = Bun.file(`${base}llms.txt`);
     if (await file.exists()) return new Response(file, {
       headers: { 'cache-control': 'public, max-age=300', 'content-type': 'text/plain; charset=utf-8' },
@@ -160,7 +191,7 @@ app.get('/llms.txt', async (c) => {
 // OpenAPI 3.1 spec — let users generate clients with openapi-generator, Postman,
 // curl-vsplugin, etc. Same place Daytona puts theirs (/docs/openapi.json).
 app.get('/openapi.json', async (c) => {
-  for (const base of ['./', '../control-plane/']) {
+  for (const base of ['./', './apps/api/']) {
     const file = Bun.file(`${base}openapi.json`);
     if (await file.exists()) return new Response(file, {
       headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' },
@@ -171,9 +202,10 @@ app.get('/openapi.json', async (c) => {
 
 if (PANEL_ENABLED) {
   app.get('/_admin/*', async (c) => {
+    if (PANEL_FAIL_CLOSED_IN_PROD) return c.notFound();
     if (!ipAllowed(clientIp(c))) return c.notFound();   // pretend the route doesn't exist
     const p = c.req.path.replace('/_admin/', '') || 'index.html';
-    for (const base of ['./mini-panel/', '../mini-panel/']) {
+    for (const base of ['../web/', './apps/web/']) {
       const file = Bun.file(`${base}${p}`);
       if (await file.exists()) {
         const isHtml = p.endsWith('.html') || p === '' || !p.includes('.');
@@ -210,6 +242,13 @@ const server = Bun.serve({
   idleTimeout: 60,
   fetch(req, srv) {
     const url = new URL(req.url);
+    // Stamp the *real* TCP peer IP on the request and strip any client-supplied
+    // value of the same header. clientIp() trusts this header inside handlers.
+    const peerIP = srv.requestIP(req)?.address ?? '';
+    const headers = new Headers(req.headers);
+    headers.delete('x-dnah-peer-ip');
+    if (peerIP) headers.set('x-dnah-peer-ip', peerIP);
+    const reqWithPeer = new Request(req, { headers });
     // WS upgrades for terminal — Hono passthrough doesn't handle upgrade cleanly.
     if (url.pathname.endsWith('/terminal') && url.pathname.startsWith('/v1/sandboxes/')) {
       const sandboxId = url.pathname.split('/')[3];
@@ -218,7 +257,7 @@ const server = Bun.serve({
       const ok = srv.upgrade(req, { data: { sandboxId } });
       return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
     }
-    return app.fetch(req, srv);
+    return app.fetch(reqWithPeer, srv);
   },
   websocket: {
     async open(ws) {

@@ -58,10 +58,10 @@ sudo ./template-from-docker.sh python:3.13-slim dnah-python --size-mb 768
 ### 3. Build the Go agents
 
 ```sh
-cd /opt/daytonah/host-agent
+cd /opt/daytonah/hosts/host-agent
 go build -o /usr/local/bin/host-agent ./cmd/host-agent
 
-cd /opt/daytonah/invm-agent
+cd /opt/daytonah/hosts/invm-agent
 CGO_ENABLED=0 GOOS=linux go build -ldflags='-s -w' -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent
 # Bake invm-agent into the rootfs (see template-from-docker.sh / build-guest-rootfs.sh
 # for the mount-loop-and-cp pattern).
@@ -70,12 +70,12 @@ CGO_ENABLED=0 GOOS=linux go build -ldflags='-s -w' -o /var/dnah/data/builds/invm
 ### 4. Install the control-plane and edge-proxy
 
 ```sh
-cd /opt/daytonah/control-plane
+cd /opt/daytonah/apps/api
 bun install
 # DB migrations:
 bunx drizzle-kit push   # creates orgs, hosts, sandboxes, etc. in the local Postgres
 
-cd /opt/daytonah/edge-proxy
+cd /opt/daytonah/apps/edge
 bun install
 ```
 
@@ -213,7 +213,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/dnah.env
-WorkingDirectory=/opt/daytonah/control-plane
+WorkingDirectory=/opt/daytonah/apps/api
 ExecStart=/root/.bun/bin/bun run src/server.ts
 Restart=always
 RestartSec=2
@@ -240,13 +240,18 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
 chmod 600 /etc/dnah/tls/vsock-proxy.key
 chmod 644 /etc/dnah/tls/vsock-proxy.crt
 
-# (b) systemd drop-in turns the proxy on
+# (b) systemd drop-in turns the proxy on. DNAH_VSOCK_RPC_CLIENT_CA flips it
+#     into mTLS-mode — the host-agent then rejects connections that don't
+#     present a client cert signed by the named CA (the CP's CA). Drop this
+#     line on a single-box deploy or you'd need to also generate a client
+#     cert for the local CP process.
 mkdir -p /etc/systemd/system/daytonah-host-agent.service.d
 cat > /etc/systemd/system/daytonah-host-agent.service.d/20-vsock-proxy.conf <<EOF
 [Service]
 Environment=DNAH_VSOCK_RPC_LISTEN=:18048
 Environment=DNAH_VSOCK_RPC_TLS_CERT=/etc/dnah/tls/vsock-proxy.crt
 Environment=DNAH_VSOCK_RPC_TLS_KEY=/etc/dnah/tls/vsock-proxy.key
+Environment=DNAH_VSOCK_RPC_CLIENT_CA=/etc/dnah/tls/cp-vsock-client-ca.crt
 EOF
 
 # (c) Point host-agent at the CP box; same ADMIN_TOKEN as the CP's /etc/dnah.env
@@ -279,12 +284,60 @@ systemctl disable --now daytonah-control-plane
 
 ### Defence-in-depth on the vsock-rpc proxy
 
-The HTTPS endpoint at `:18048` is the most powerful API in the cluster — anyone with valid creds can `/exec` any guest. Three layers protect it:
+The HTTPS endpoint at `:18048` is the most powerful API in the cluster — anyone with valid creds can `/exec` any guest. Five layers protect it:
 
 1. **L4 firewall (nft)** — only the CP box's IP can SYN to `:18048`. Everyone else gets dropped (timeout, no info leak).
 2. **TLS with pinned cert** — the CP only trusts the SAN-matched, self-signed cert from `/etc/dnah/tls/vsock-proxy.crt` (PEM pinned in `DNAH_VSOCK_PROXY_CA`). MITM with an attacker-supplied cert is rejected.
-3. **Bearer ADMIN_TOKEN** — same value on both boxes. Rotated by editing both `/etc/dnah.env` (CP) and the systemd drop-in (sandbox host).
-4. **Per-request `sandboxId` scope** — proxy refuses paths that don't match a `sbx_` ULID; refuses to dial a vsock socket that doesn't exist locally.
+3. **mTLS client cert** — when `DNAH_VSOCK_RPC_CLIENT_CA` is set on the host-agent, the proxy refuses callers that don't present a cert signed by that CA. The CP authenticates as itself via `DNAH_VSOCK_PROXY_CLIENT_CERT` / `_KEY`. Pure-TLS without client cert no longer reaches the bearer-check layer. (See "Generating the mTLS keypair" below.)
+4. **Bearer ADMIN_TOKEN** — same value on both boxes. Rotated by editing both `/etc/dnah.env` (CP) and the systemd drop-in (sandbox host).
+5. **Per-request `sandboxId` scope** — proxy refuses paths that don't match a `sbx_` ULID; refuses to dial a vsock socket that doesn't exist locally.
+
+#### Generating the mTLS keypair (CP box)
+
+```sh
+sudo mkdir -p /etc/dnah/tls && cd /etc/dnah/tls
+
+# CA — signs client certs the CP presents
+openssl ecparam -name prime256v1 -genkey -noout -out cp-vsock-ca.key
+openssl req -x509 -new -key cp-vsock-ca.key -days 1825 \
+  -subj "/CN=daytonah-cp-vsock-ca" -out cp-vsock-ca.crt
+
+# Client keypair — P-256 (Bun TLS client incompat with ed25519; see top of file)
+openssl ecparam -name prime256v1 -genkey -noout -out cp-vsock-client.key
+openssl req -new -key cp-vsock-client.key \
+  -subj "/CN=daytonah-cp-vsock-client" -out /tmp/req.csr
+openssl x509 -req -in /tmp/req.csr -CA cp-vsock-ca.crt -CAkey cp-vsock-ca.key \
+  -CAcreateserial -days 1825 -out cp-vsock-client.crt
+rm /tmp/req.csr cp-vsock-ca.srl
+chmod 600 *.key && chmod 644 *.crt
+```
+
+Push **just the CA cert** to every sandbox host (never the CA key):
+
+```sh
+sudo cat /etc/dnah/tls/cp-vsock-ca.crt | ssh host-N \
+  'sudo tee /etc/dnah/tls/cp-vsock-client-ca.crt > /dev/null'
+```
+
+Then add to `/etc/dnah.env` on the CP:
+
+```
+DNAH_VSOCK_PROXY_CLIENT_CERT=/etc/dnah/tls/cp-vsock-client.crt
+DNAH_VSOCK_PROXY_CLIENT_KEY=/etc/dnah/tls/cp-vsock-client.key
+```
+
+### HTTPS for the public API (Caddy)
+
+The Bun control plane listens cleartext on `:3000`. Front it with Caddy on `:443` so the public-facing API is TLS-terminated. `infra/caddy/Caddyfile` ships an IP-listener configuration with a Caddy-internal self-signed cert, suitable until you wire a real domain:
+
+```sh
+sudo apt-get install -y caddy
+sudo install -m 644 /opt/daytonah/infra/caddy/Caddyfile /etc/caddy/Caddyfile
+# Replace the IP in the Caddyfile with your CP box's public IP, or swap the
+# `https://<IP>` site address for `{$DNAH_DOMAIN}` and drop `tls internal`.
+# Caddy will auto-issue a Let's Encrypt cert once the domain resolves.
+sudo systemctl enable --now caddy
+```
 
 ### What runs WHERE in split-box mode — quick reference
 
@@ -299,9 +352,9 @@ The HTTPS endpoint at `:18048` is the most powerful API in the cluster — anyon
 
 ### Limitations of the cross-box path today
 
-- **`/files GET` (readFile)** goes through a different vsock wire (ack frame + raw bytes streaming) and isn't supported through the HTTPS proxy yet. WriteFile, exec, run-code, ping, stat, list, mkdir, delete all work. ReadFile in cross-box mode falls back to the host-command queue.
-- **mTLS, not just TLS** — the proxy validates the bearer but doesn't authenticate the *peer* via client cert. With nft IP-allowlist that's belt-and-braces enough for a small fleet; add mTLS before you scale to N untrusted operators.
 - **One Postgres** — for HA you'd add a read replica and pg_bouncer in front. Out of scope here.
+
+(Previously listed gaps for `/files GET` and mTLS were closed in wave 8 — readFile now streams through `/v1/vsock-rpc-stream/<sbx>` and the proxy enforces client-cert auth.)
 
 ## GPU support (VFIO passthrough)
 
