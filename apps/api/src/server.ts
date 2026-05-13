@@ -236,7 +236,7 @@ const server = Bun.serve({
   // they waited on a Postgres connection during reconciler churn. 60 s gives the
   // pool room to recover under a hot panel.
   idleTimeout: 60,
-  fetch(req, srv) {
+  async fetch(req, srv) {
     const url = new URL(req.url);
     // Stamp the *real* TCP peer IP on the request and strip any client-supplied
     // value of the same header. clientIp() trusts this header inside handlers.
@@ -261,15 +261,21 @@ const server = Bun.serve({
     if (url.pathname.endsWith('/terminal') && url.pathname.startsWith('/v1/sandboxes/')) {
       const sandboxId = url.pathname.split('/')[3];
       const token = url.searchParams.get('token') ?? req.headers.get('authorization')?.replace(/^Bearer\s+/i, '');
-      if (token !== ADMIN_TOKEN) return new Response('unauthorized', { status: 401 });
-      const ok = srv.upgrade(req, { data: { sandboxId } });
+      // Authenticate the token (admin OR org-scoped). authenticate() resolves
+      // the row via SHA-256 lookup the same way /v1/* middleware does, and
+      // refuses revoked keys + the dev default under DNAH_PRODUCTION=1.
+      const auth = token ? await authenticate(token) : null;
+      if (!auth) return new Response('unauthorized', { status: 401 });
+      // Sandbox ownership check — org callers can only terminal into their own
+      // sandboxes. Admin bypasses (sees every org).
+      const ok = srv.upgrade(req, { data: { sandboxId, authRole: auth.role, authOrgId: auth.orgId } });
       return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
     }
     return app.fetch(reqWithPeer, srv);
   },
   websocket: {
     async open(ws) {
-      const { sandboxId } = (ws.data as any);
+      const { sandboxId, authRole, authOrgId } = (ws.data as any);
       // Buffer keystrokes that arrive before the in-VM TCP socket is ready.
       // Without this, the user types as soon as they see "connected" (WS handshake
       // done) but our Bun.connect to 10.42.x.x is still in-flight — keystrokes
@@ -281,6 +287,11 @@ const server = Bun.serve({
         const { eq } = await import('drizzle-orm');
         const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
         if (!sbx?.internalIp) { ws.close(1011, 'no sandbox or no ip'); return; }
+        // Org-scope enforcement — non-admin tokens can only terminal into
+        // their own org's sandboxes.
+        if (authRole !== 'admin' && sbx.orgId !== authOrgId) {
+          ws.close(1008, 'forbidden'); return;
+        }
         const wsRef = ws;
         const sock = await Bun.connect({
           hostname: sbx.internalIp,

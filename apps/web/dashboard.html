@@ -194,13 +194,15 @@ function Sidebar({ tab, onTab, onLogout, org }) {
 }
 
 // ── sandboxes tab ─────────────────────────────────────────────────
-function Sandboxes({ api }) {
+function Sandboxes({ api, token, onTerminal }) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
   const [creating, setCreating] = useState(false);
   const [tpl, setTpl] = useState('dnah-base');
   const [ram, setRam] = useState(256);
+  const [query, setQuery] = useState('');
+  const [stateFilter, setStateFilter] = useState('all');
 
   const refresh = async () => {
     try { setRows(await api.get('/v1/sandboxes')); setErr(''); }
@@ -229,8 +231,22 @@ function Sandboxes({ api }) {
     catch (e) { setErr(String(e?.message || e)); }
   };
 
+  // Client-side search + state filter — no extra round-trips
+  const q = query.trim().toLowerCase();
+  const filtered = rows.filter(s => {
+    if (stateFilter !== 'all' && s.state !== stateFilter) return false;
+    if (!q) return true;
+    return (s.id || '').toLowerCase().includes(q) ||
+           (s.template || '').toLowerCase().includes(q) ||
+           (s.internalIp || '').toLowerCase().includes(q) ||
+           JSON.stringify(s.metadata || {}).toLowerCase().includes(q);
+  });
+  const stateCounts = rows.reduce((a, s) => { a[s.state] = (a[s.state] || 0) + 1; return a; }, {});
+  const stateOptions = ['all', ...Object.keys(stateCounts).sort()];
+
   return h(React.Fragment, null,
-    h('div', { className: 'flex flex-wrap items-end gap-3 mb-6' },
+    // ─ create row ─
+    h('div', { className: 'flex flex-wrap items-end gap-3 mb-4' },
       h('div', null,
         h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'template'),
         h('input', { value: tpl, onChange: e => setTpl(e.target.value), className: 'frame bg-black px-2.5 py-1.5 text-[14px] w-44' }),
@@ -240,7 +256,30 @@ function Sandboxes({ api }) {
         h('input', { type: 'number', min: 64, max: 16384, step: 64, value: ram, onChange: e => setRam(e.target.value), className: 'frame bg-black px-2.5 py-1.5 text-[14px] w-28' }),
       ),
       h('button', { disabled: creating, onClick: create, className: 'bg-brand-600 hover:bg-brand-500 disabled:opacity-40 px-4 py-1.5 text-[14px] text-zinc-50' }, creating ? 'spawning…' : '+ spawn'),
-      h('div', { className: 'ml-auto text-[12px] text-zinc-500' }, rows.length, ' total · refreshing every 4s'),
+      h('div', { className: 'ml-auto text-[12px] text-zinc-500' }, rows.length, ' total · 4 s refresh'),
+    ),
+
+    // ─ search + filter row ─
+    h('div', { className: 'flex flex-wrap items-center gap-3 mb-3' },
+      h('div', { className: 'relative flex-1 min-w-[240px]' },
+        h('input', {
+          value: query,
+          onChange: e => setQuery(e.target.value),
+          placeholder: 'search id · template · ip · metadata…',
+          className: 'w-full frame bg-black pl-8 pr-3 py-1.5 text-[13px] placeholder-zinc-600',
+        }),
+        h('span', { className: 'absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-600 text-[13px]' }, '⌕'),
+      ),
+      h('select', {
+        value: stateFilter,
+        onChange: e => setStateFilter(e.target.value),
+        className: 'frame bg-black px-2 py-1.5 text-[13px]',
+      },
+        stateOptions.map(s =>
+          h('option', { key: s, value: s }, s === 'all' ? `all (${rows.length})` : `${s} (${stateCounts[s]})`),
+        ),
+      ),
+      filtered.length !== rows.length && h('div', { className: 'text-[12px] text-zinc-500' }, filtered.length, ' shown'),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -261,17 +300,19 @@ function Sandboxes({ api }) {
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading
             ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-6 text-center text-zinc-500' }, 'loading…'))
-            : rows.length === 0
-              ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-10 text-center text-zinc-500' }, 'no sandboxes yet — spawn one above'))
-              : rows.map(s =>
+            : filtered.length === 0
+              ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-10 text-center text-zinc-500' },
+                  rows.length === 0 ? 'no sandboxes yet — spawn one above' : 'no matches — clear filter / search'))
+              : filtered.map(s =>
                 h('tr', { key: s.id },
-                  h('td', { className: 'px-3 py-2 text-zinc-300 text-[13px]' }, s.id),
+                  h('td', { className: 'px-3 py-2 text-zinc-300 text-[13px] font-mono' }, s.id),
                   h('td', { className: 'px-3 py-2' }, h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
                   h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px]' }, s.template || '—'),
-                  h('td', { className: 'px-3 py-2 text-right text-zinc-400 text-[13px]' }, (s.ram_mb ?? '—'), ' MiB'),
-                  h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px]' }, s.internalIp || '—'),
+                  h('td', { className: 'px-3 py-2 text-right text-zinc-400 text-[13px] tabular-nums' }, (s.ram_mb ?? s.ramMb ?? '—'), ' MiB'),
+                  h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px] font-mono' }, s.internalIp || '—'),
                   h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px]' }, fmtDate(s.createdAt || s.created_at)),
                   h('td', { className: 'px-3 py-2 text-right whitespace-nowrap' },
+                    s.state === 'running' && h('button', { onClick: () => onTerminal(s), className: 'text-[12px] text-brand-400 hover:text-brand-300 px-1.5', title: 'open shell' }, '⌘ shell'),
                     s.state === 'running' && h('button', { onClick: () => act(s.id, 'pause'),  className: 'text-[12px] text-zinc-400 hover:text-zinc-100 px-1.5' }, 'pause'),
                     s.state === 'stopped' && h('button', { onClick: () => act(s.id, 'resume'), className: 'text-[12px] text-zinc-400 hover:text-zinc-100 px-1.5' }, 'resume'),
                     s.state === 'running' && h('button', { onClick: () => act(s.id, 'fork'),   className: 'text-[12px] text-zinc-400 hover:text-zinc-100 px-1.5' }, 'fork'),
@@ -285,16 +326,131 @@ function Sandboxes({ api }) {
   );
 }
 
+// ── terminal modal (xterm via WebSocket → in-VM PTY) ─────────────
+function TerminalModal({ sandbox, token, onClose }) {
+  const containerRef = React.useRef(null);
+  const [status, setStatus] = useState('connecting');
+
+  useEffect(() => {
+    if (!sandbox || !containerRef.current) return;
+    let term, fit, ws;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        // Load xterm + addon from CDN on demand (keep first-render cheap)
+        if (!window.Terminal) {
+          await new Promise((res, rej) => {
+            const css = document.createElement('link');
+            css.rel = 'stylesheet';
+            css.href = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css';
+            document.head.appendChild(css);
+            const s1 = document.createElement('script');
+            s1.src = 'https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js';
+            s1.onload = () => {
+              const s2 = document.createElement('script');
+              s2.src = 'https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js';
+              s2.onload = res;
+              s2.onerror = rej;
+              document.head.appendChild(s2);
+            };
+            s1.onerror = rej;
+            document.head.appendChild(s1);
+          });
+        }
+        if (cancelled) return;
+
+        term = new window.Terminal({
+          fontFamily: 'JetBrains Mono, ui-monospace, Menlo, monospace',
+          fontSize: 13,
+          theme: {
+            background: '#0a0a0a', foreground: '#e4e4e7',
+            cursor: '#a78bfa', selectionBackground: '#a78bfa44',
+            black: '#27272a', red: '#f87171', green: '#34d399', yellow: '#fbbf24',
+            blue: '#60a5fa', magenta: '#c4b5fd', cyan: '#67e8f9', white: '#e4e4e7',
+          },
+          cursorBlink: true,
+          scrollback: 5000,
+        });
+        fit = new window.FitAddon.FitAddon();
+        term.loadAddon(fit);
+        term.open(containerRef.current);
+        fit.fit();
+
+        const wsUrl = `${location.origin.replace(/^http/, 'ws')}/v1/sandboxes/${sandbox.id}/terminal?token=${encodeURIComponent(token)}`;
+        ws = new WebSocket(wsUrl);
+        ws.binaryType = 'arraybuffer';
+        ws.onopen    = () => { setStatus('connected'); term.write('\\x1b[36m✓ connected — ' + sandbox.id + '\\x1b[0m\\r\\n'); };
+        ws.onclose   = () => { setStatus('disconnected'); term.write('\\r\\n\\x1b[33m✗ disconnected\\x1b[0m\\r\\n'); };
+        ws.onerror   = () => { setStatus('error'); };
+        ws.onmessage = (e) => {
+          const data = typeof e.data === 'string' ? e.data : new Uint8Array(e.data);
+          term.write(data);
+        };
+        term.onData(d => { if (ws.readyState === 1) ws.send(d); });
+        const onResize = () => { try { fit.fit(); } catch {} };
+        window.addEventListener('resize', onResize);
+        // Stash for cleanup
+        return () => window.removeEventListener('resize', onResize);
+      } catch (e) {
+        setStatus('error: ' + (e?.message || e));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      try { ws && ws.close(); } catch {}
+      try { term && term.dispose(); } catch {}
+    };
+  }, [sandbox, token]);
+
+  return h('div', {
+    className: 'fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6',
+    onClick: e => { if (e.target === e.currentTarget) onClose(); },
+  },
+    h('div', { className: 'w-full max-w-5xl h-[78vh] frame bg-zinc-950 flex flex-col' },
+      h('div', { className: 'h-10 flex items-center justify-between px-4 border-b border-zinc-900 text-[12px]' },
+        h('div', { className: 'flex items-center gap-2' },
+          h('span', { className: 'w-2 h-2 rounded-full ' + (status === 'connected' ? 'bg-emerald-500' : status === 'connecting' ? 'bg-amber-500' : 'bg-red-500') }),
+          h('span', { className: 'text-zinc-300 font-mono' }, sandbox.id),
+          h('span', { className: 'text-zinc-600' }, '· ', sandbox.internalIp || sandbox.state),
+        ),
+        h('button', { onClick: onClose, className: 'text-zinc-500 hover:text-zinc-100 px-2' }, '✕ close'),
+      ),
+      h('div', { ref: containerRef, className: 'flex-1 p-2 overflow-hidden' }),
+    ),
+  );
+}
+
 // ── templates tab ──────────────────────────────────────────────────
 function Templates({ api }) {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState('');
+  const [query, setQuery] = useState('');
   useEffect(() => {
     api.get('/v1/templates').then(setRows).catch(e => setErr(String(e?.message || e)));
   }, [api]);
+
+  const q = query.trim().toLowerCase();
+  const filtered = (rows || []).filter(t =>
+    !q || (t.name || '').toLowerCase().includes(q) ||
+          (t.base_image || t.baseImage || '').toLowerCase().includes(q) ||
+          (t.state || '').toLowerCase().includes(q));
+
   return h(React.Fragment, null,
-    h('div', { className: 'text-[13px] text-zinc-500 mb-4' }, 'Templates available to this org. Build new ones via ',
+    h('div', { className: 'text-[13px] text-zinc-500 mb-3' }, 'Templates available to this org. Build new ones via ',
       h('code', { className: 'text-zinc-300' }, 'POST /v1/templates/from-image'), '.'),
+
+    rows && rows.length > 0 && h('div', { className: 'relative max-w-md mb-3' },
+      h('input', {
+        value: query,
+        onChange: e => setQuery(e.target.value),
+        placeholder: 'search name · base image · state…',
+        className: 'w-full frame bg-black pl-8 pr-3 py-1.5 text-[13px] placeholder-zinc-600',
+      }),
+      h('span', { className: 'absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-600 text-[13px]' }, '⌕'),
+    ),
+
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full text-[14px]' },
@@ -310,13 +466,14 @@ function Templates({ api }) {
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows == null
             ? h('tr', null, h('td', { colSpan: 5, className: 'px-3 py-6 text-center text-zinc-500' }, 'loading…'))
-            : rows.length === 0
-              ? h('tr', null, h('td', { colSpan: 5, className: 'px-3 py-10 text-center text-zinc-500' }, 'no custom templates yet'))
-              : rows.map(t =>
+            : filtered.length === 0
+              ? h('tr', null, h('td', { colSpan: 5, className: 'px-3 py-10 text-center text-zinc-500' },
+                  rows.length === 0 ? 'no custom templates yet' : 'no matches'))
+              : filtered.map(t =>
                 h('tr', { key: t.id || t.name },
                   h('td', { className: 'px-3 py-2 text-zinc-200' }, t.name),
-                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px]' }, t.base_image || t.baseImage || '—'),
-                  h('td', { className: 'px-3 py-2 text-right text-zinc-400 text-[13px]' }, fmtBytes(t.rootfs_size_bytes || t.rootfsSizeBytes)),
+                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px] font-mono' }, t.base_image || t.baseImage || '—'),
+                  h('td', { className: 'px-3 py-2 text-right text-zinc-400 text-[13px] tabular-nums' }, fmtBytes(t.rootfs_size_bytes || t.rootfsSizeBytes)),
                   h('td', { className: 'px-3 py-2' }, h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready')),
                   h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px]' }, fmtDate(t.created_at || t.createdAt)),
                 ),
@@ -336,26 +493,76 @@ function Billing({ api }) {
   }, [api]);
   if (err) return h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err);
   if (!usage) return h('div', { className: 'text-zinc-500 text-[13px]' }, 'loading…');
+
+  // /v1/billing/usage shape:
+  //   { since, by_event: { "<event>/<size_class>": { units, micros, rows } }, total_micros, total_usd }
+  // Roll up uptime events into per-resource totals, leave create as a count.
+  const byEvent = usage.by_event || usage.byEvent || {};
+  let cpuSec = 0, ramMbSec = 0, sbxCreated = 0, totalRows = 0;
+  for (const [k, v] of Object.entries(byEvent)) {
+    totalRows += v.rows || 0;
+    if (k.startsWith('sandbox.create')) sbxCreated += v.units || 0;
+    if (k.startsWith('sandbox.uptime/cpu')) cpuSec += v.units || 0;
+    if (k.startsWith('sandbox.uptime/ram_mb')) ramMbSec += v.units || 0;
+  }
+  const ramGibSec = ramMbSec / 1024;
+  const since = usage.since ? new Date(usage.since) : null;
+  const totalUsd = usage.total_usd ?? usage.totalUsd ?? 0;
+
   const cards = [
-    ['Sandboxes · running-minutes', usage.compute_sbx_minutes ?? usage.computeSbxMinutes ?? 0],
-    ['CPU · core-seconds',           usage.cpu_core_seconds  ?? usage.cpuCoreSeconds  ?? 0],
-    ['RAM · GiB-seconds',            usage.ram_gib_seconds   ?? usage.ramGibSeconds   ?? 0],
-    ['Disk · GiB-hours',             usage.disk_gib_hours    ?? usage.diskGibHours    ?? 0],
-    ['Egress · MiB',                 usage.egress_mib        ?? usage.egressMib        ?? 0],
+    ['Sandboxes created',       sbxCreated.toLocaleString()],
+    ['CPU · core-seconds',      cpuSec.toLocaleString()],
+    ['RAM · GiB-seconds',       ramGibSec.toLocaleString(undefined, { maximumFractionDigits: 0 })],
+    ['Billing rows',            totalRows.toLocaleString()],
   ];
+
   return h(React.Fragment, null,
-    h('div', { className: 'text-[13px] text-zinc-500 mb-4' }, 'Current period roll-up (refreshes every 60s from the billing sampler).'),
-    h('div', { className: 'grid grid-cols-2 md:grid-cols-3 gap-px bg-zinc-900 frame mb-6' },
+    h('div', { className: 'text-[13px] text-zinc-500 mb-1' }, 'Rolled up from ',
+      h('code', { className: 'text-zinc-300' }, 'sandbox.create'), ' / ',
+      h('code', { className: 'text-zinc-300' }, 'sandbox.uptime'), ' events (60s sampler).'),
+    since && h('div', { className: 'text-[11px] text-zinc-600 mb-5' }, 'since ',
+      h('code', { className: 'text-zinc-400' }, since.toISOString().slice(0, 19) + 'Z'),
+      ' · ', Math.round((Date.now() - since.getTime()) / 3600_000), 'h window'),
+
+    h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6 flex items-baseline gap-4' },
+      h('div', null,
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
+        h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(totalUsd).toFixed(4)),
+      ),
+      h('div', { className: 'text-[11px] text-zinc-600 ml-auto' }, 'at the published unit rates'),
+    ),
+
+    h('div', { className: 'grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-900 frame mb-6' },
       cards.map(([label, v]) =>
-        h('div', { key: label, className: 'bg-black px-4 py-4' },
+        h('div', { key: label, className: 'bg-black px-4 py-3.5' },
           h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, label),
-          h('div', { className: 'text-2xl text-zinc-100 mt-1' }, typeof v === 'number' ? v.toFixed(2) : v),
+          h('div', { className: 'text-2xl text-zinc-100 mt-1 tabular-nums' }, v),
         ),
       ),
     ),
-    h('div', { className: 'frame bg-zinc-950/40 p-4 text-[13px]' },
-      h('div', { className: 'text-zinc-500 mb-2 text-[11px] uppercase tracking-wider' }, 'estimated cost (USD)'),
-      h('div', { className: 'text-3xl text-brand-400' }, '$', (usage.estimated_usd ?? usage.estimatedUsd ?? 0).toFixed?.(4) ?? '0.0000'),
+
+    // Per-event-class table
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full text-[13px]' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h('th', { className: 'text-left  px-3 py-2.5' }, 'event · size class'),
+            h('th', { className: 'text-right px-3 py-2.5' }, 'units'),
+            h('th', { className: 'text-right px-3 py-2.5' }, 'rows'),
+            h('th', { className: 'text-right px-3 py-2.5' }, 'micro-$'),
+          ),
+        ),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          Object.entries(byEvent).sort((a, b) => (b[1].micros || 0) - (a[1].micros || 0)).map(([k, v]) =>
+            h('tr', { key: k },
+              h('td', { className: 'px-3 py-2 font-mono text-zinc-300 text-[12px]' }, k),
+              h('td', { className: 'px-3 py-2 text-right tabular-nums' }, (v.units || 0).toLocaleString()),
+              h('td', { className: 'px-3 py-2 text-right tabular-nums text-zinc-500' }, (v.rows || 0).toLocaleString()),
+              h('td', { className: 'px-3 py-2 text-right tabular-nums text-zinc-400' }, ((v.micros || 0) / 1).toFixed(0)),
+            ),
+          ),
+        ),
+      ),
     ),
   );
 }
@@ -441,6 +648,7 @@ function App() {
   const [tab, setTab] = useState(() => location.hash.replace('#', '') || 'sandboxes');
   const [authedAt, setAuthedAt] = useState(0);  // used to force-remount on re-login
   const [org, setOrg] = useState('');
+  const [terminalFor, setTerminalFor] = useState(null);   // open terminal modal for this sandbox
 
   const onAuthFail = useCallback(() => { clearToken(); setToken(''); }, []);
   const api = useApi(token, onAuthFail);
@@ -468,7 +676,7 @@ function App() {
   }
 
   let body;
-  if      (tab === 'sandboxes') body = h(Sandboxes, { api });
+  if      (tab === 'sandboxes') body = h(Sandboxes, { api, token, onTerminal: setTerminalFor });
   else if (tab === 'templates') body = h(Templates, { api });
   else if (tab === 'billing')   body = h(Billing,   { api });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api });
@@ -484,6 +692,7 @@ function App() {
         ' · org-scoped — you only see your own resources.'),
       body,
     ),
+    terminalFor && h(TerminalModal, { sandbox: terminalFor, token, onClose: () => setTerminalFor(null) }),
   );
 }
 
