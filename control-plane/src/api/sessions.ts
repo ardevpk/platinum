@@ -93,7 +93,7 @@ export const sessionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // user code directly in an argv entry made execve return EINVAL on the
     // in-VM Go side.
     const result = await execInvm(
-      r.sbx.internalIp!,
+      r.sbx.id,
       ['env', `DNAH_USER_CMD=${body.cmd}`, 'bash', '-lc', wrapped],
       body.timeout_ms,
     );

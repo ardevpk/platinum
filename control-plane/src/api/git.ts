@@ -35,7 +35,7 @@ async function loadRunning(c: any): Promise<any | Response> {
   return sbx;
 }
 
-async function runGit(ip: string, argv: string[], timeoutMs = 60000, creds?: { username?: string; password?: string }) {
+async function runGit(sandboxId: string, argv: string[], timeoutMs = 60000, creds?: { username?: string; password?: string }) {
   // For HTTPS git push/pull/clone we use a one-shot credential helper that echoes
   // the supplied creds. Set GIT_TERMINAL_PROMPT=0 so the cmd never blocks if the
   // remote demands a password we don't have. We pass the credentials via a
@@ -47,7 +47,7 @@ async function runGit(ip: string, argv: string[], timeoutMs = 60000, creds?: { u
     wrapped.push(`GIT_CONFIG_COUNT=1`, `GIT_CONFIG_KEY_0=credential.helper`, `GIT_CONFIG_VALUE_0=${helper}`);
   }
   wrapped.push('git', ...argv);
-  return execInvm(ip, wrapped, timeoutMs);
+  return execInvm(sandboxId, wrapped, timeoutMs);
 }
 
 function shesc(s: string): string {
@@ -66,19 +66,19 @@ export const gitRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (b.branch) argv.push('-b', b.branch);
     if (b.depth)  argv.push('--depth', String(b.depth));
     argv.push('--', b.url, b.path);
-    const r = await runGit(sbx.internalIp!, argv, 300000, { username: b.username, password: b.password });
+    const r = await runGit(sbx.id, argv, 300000, { username: b.username, password: b.password });
     return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '', exit_code: r.exit_code ?? 0 });
   })
   .get('/status', async (c) => {
     const sbx = await loadRunning(c); if (sbx instanceof Response) return sbx;
     const path = c.req.query('path') ?? '.';
-    const r = await execInvm(sbx.internalIp!, ['git', '-C', path, 'status', '--porcelain', '--branch'], 15000);
+    const r = await execInvm(sbx.id, ['git', '-C', path, 'status', '--porcelain', '--branch'], 15000);
     return c.json({ ok: r.ok, raw: r.stdout ?? '', stderr: r.stderr ?? '' });
   })
   .post('/add', async (c) => {
     const sbx = await loadRunning(c); if (sbx instanceof Response) return sbx;
     const b = z.object({ path: z.string(), files: z.array(z.string()).default(['.']) }).parse(await c.req.json());
-    const r = await execInvm(sbx.internalIp!, ['git', '-C', b.path, 'add', ...b.files], 30000);
+    const r = await execInvm(sbx.id, ['git', '-C', b.path, 'add', ...b.files], 30000);
     return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
   })
   .post('/commit', async (c) => {
@@ -91,7 +91,7 @@ export const gitRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (b.author_name)  argv.push('-c', `user.name=${b.author_name}`);
     if (b.author_email) argv.push('-c', `user.email=${b.author_email}`);
     argv.push('commit', '-m', b.message);
-    const r = await execInvm(sbx.internalIp!, ['git', ...argv], 30000);
+    const r = await execInvm(sbx.id, ['git', ...argv], 30000);
     return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '', exit_code: r.exit_code ?? 0 });
   })
   .post('/push', async (c) => {
@@ -102,7 +102,7 @@ export const gitRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).parse(await c.req.json());
     const argv: string[] = ['-C', b.path, 'push', b.remote];
     if (b.branch) argv.push(b.branch);
-    const r = await runGit(sbx.internalIp!, argv, 120000, { username: b.username, password: b.password });
+    const r = await runGit(sbx.id, argv, 120000, { username: b.username, password: b.password });
     return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '', exit_code: r.exit_code ?? 0 });
   })
   .post('/pull', async (c) => {
@@ -113,26 +113,26 @@ export const gitRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).parse(await c.req.json());
     const argv: string[] = ['-C', b.path, 'pull', b.remote];
     if (b.branch) argv.push(b.branch);
-    const r = await runGit(sbx.internalIp!, argv, 120000, { username: b.username, password: b.password });
+    const r = await runGit(sbx.id, argv, 120000, { username: b.username, password: b.password });
     return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '', exit_code: r.exit_code ?? 0 });
   })
   .get('/branches', async (c) => {
     const sbx = await loadRunning(c); if (sbx instanceof Response) return sbx;
     const path = c.req.query('path') ?? '.';
-    const r = await execInvm(sbx.internalIp!, ['git', '-C', path, 'branch', '-a', '--format=%(refname:short)'], 15000);
+    const r = await execInvm(sbx.id, ['git', '-C', path, 'branch', '-a', '--format=%(refname:short)'], 15000);
     return c.json({ ok: r.ok, branches: (r.stdout ?? '').split('\n').map(s => s.trim()).filter(Boolean) });
   })
   .post('/checkout', async (c) => {
     const sbx = await loadRunning(c); if (sbx instanceof Response) return sbx;
     const b = z.object({ path: z.string(), ref: z.string() }).parse(await c.req.json());
-    const r = await execInvm(sbx.internalIp!, ['git', '-C', b.path, 'checkout', b.ref], 30000);
+    const r = await execInvm(sbx.id, ['git', '-C', b.path, 'checkout', b.ref], 30000);
     return c.json({ ok: r.ok, stdout: r.stdout ?? '', stderr: r.stderr ?? '' });
   })
   .get('/log', async (c) => {
     const sbx = await loadRunning(c); if (sbx instanceof Response) return sbx;
     const path = c.req.query('path') ?? '.';
     const limit = Math.max(1, Math.min(parseInt(c.req.query('limit') ?? '20') || 20, 200));
-    const r = await execInvm(sbx.internalIp!, ['git', '-C', path, 'log', `-n${limit}`, '--pretty=format:%H%x1f%an%x1f%ae%x1f%at%x1f%s'], 15000);
+    const r = await execInvm(sbx.id, ['git', '-C', path, 'log', `-n${limit}`, '--pretty=format:%H%x1f%an%x1f%ae%x1f%at%x1f%s'], 15000);
     const commits = (r.stdout ?? '').split('\n').filter(Boolean).map(line => {
       const [hash, author, email, ts, ...subjectParts] = line.split('\x1f');
       return { hash, author, email, ts: ts ? new Date(parseInt(ts) * 1000).toISOString() : '', subject: subjectParts.join('\x1f') };

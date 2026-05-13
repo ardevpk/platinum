@@ -98,7 +98,7 @@ async function cycle(): Promise<void> {
   const results: boolean[] = new Array(rows.length);
   for (let i = 0; i < rows.length; i += CONCURRENCY) {
     const batch = rows.slice(i, i + CONCURRENCY);
-    const r = await Promise.all(batch.map(row => pingInvm(row.internal_ip, 1500).catch(() => false)));
+    const r = await Promise.all(batch.map(row => pingInvm(row.id, 1500).catch(() => false)));
     for (let j = 0; j < r.length; j++) results[i + j] = r[j];
   }
   for (let i = 0; i < rows.length; i++) {

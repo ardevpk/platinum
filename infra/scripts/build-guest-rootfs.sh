@@ -49,11 +49,13 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
 ip link set lo up 2>/dev/null
 
-# Load virtio_net directly (skip modprobe to avoid modules.dep parse).
-KVER=$(uname -r)
-for f in /lib/modules/$KVER/kernel/drivers/net/virtio_net.ko*; do
-  insmod "$f" 2>/dev/null
-done
+# virtio_net / virtio_pci are CONFIG_*=y built-in on Ubuntu's kernel — no
+# need to load. The vsock stack is modules-only on Ubuntu, so we modprobe
+# them in dependency order. We use modprobe (from apk add kmod) so .ko.zst
+# files load correctly; busybox's insmod doesn't handle zstd compression.
+modprobe vsock 2>/dev/null
+modprobe vmw_vsock_virtio_transport_common 2>/dev/null
+modprobe vmw_vsock_virtio_transport 2>/dev/null
 
 # Parse cmdline once
 CMDLINE=$(cat /proc/cmdline)

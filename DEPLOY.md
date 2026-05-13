@@ -113,9 +113,10 @@ EOF
 ```sh
 curl http://127.0.0.1:3000/health
 
-# create a sandbox
+# create a sandbox — set DNAH_ADMIN_TOKEN from your env first
+export DNAH_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' /etc/systemd/system/daytonah-control-plane.service.d/*.conf 2>/dev/null | head -1 | cut -d= -f3- | tr -d ' \"')"
 curl -X POST http://127.0.0.1:3000/v1/sandboxes \
-  -H 'Authorization: Bearer dev_admin_token_change_me' \
+  -H "Authorization: Bearer $DNAH_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"template":"dnah-base","ram_mb":256}'
 
@@ -176,8 +177,9 @@ and releases on stopVM/delete.
 
 ## Production hardening checklist
 
-- [ ] Rotate `ADMIN_TOKEN` from `dev_admin_token_change_me` to a secret-manager value.
-- [ ] Rotate `EDGE_HMAC_SECRET` from `dev-hmac-secret-change-in-production-please`.
+- [ ] Override `ADMIN_TOKEN` (the dev default refuses to start when `DNAH_PRODUCTION=1`). Generate with `openssl rand -hex 32`.
+- [ ] Override `EDGE_HMAC_SECRET` (same hard-stop rule). Generate with `openssl rand -hex 32`.
+- [ ] Override `DATABASE_URL` so it doesn't include the `devpass_change_me` placeholder.
 - [ ] Front the edge proxy with Caddy / nginx + Let's Encrypt for TLS.
 - [ ] Enable per-org quotas (see GAPS.md N6).
 - [ ] Set up Postgres backup (pg_basebackup nightly + WAL archiving).

@@ -6,7 +6,14 @@ import { apiKeys, orgs } from './db/schema';
 import { eq, and, isNull } from 'drizzle-orm';
 import { ulid } from 'ulid';
 
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
+const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
+// Fail-closed: prod must override the dev default (or every install ships
+// with the same easily-guessable god mode token). DNAH_PRODUCTION=1 is the
+// trip wire — set it in the systemd unit alongside the real token.
+if (process.env.DNAH_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
+  throw new Error('refusing to start: ADMIN_TOKEN is the dev default but DNAH_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
+}
 
 export type AuthCtx = { orgId: string; apiKeyId: string | null; role: 'admin' | 'org' };
 

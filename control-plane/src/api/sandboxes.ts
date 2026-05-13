@@ -53,15 +53,16 @@ const ExecBody = z.object({
 // /files/grep, /files/replace to safely interpolate user-supplied paths/patterns.
 function shellq(s: string): string { return "'" + s.replace(/'/g, "'\\''") + "'"; }
 
-// Wrap execInvm with one retry on TCP failure. The first call into a freshly-
-// warm-claimed sandbox can race the invm-agent rebinding after a pause/resume
-// or a host-agent restart. Returns null when both attempts fail so the caller
-// can return a structured 5xx instead of letting the handler throw.
-async function execInvmRetry(ip: string, cmd: string[], timeoutMs: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
-  try { return await execInvm(ip, cmd, timeoutMs); }
+// Wrap execInvm with one retry on transport failure. The first call into a
+// freshly-warm-claimed sandbox can race the invm-agent's vsock listener
+// rebinding after a pause/resume or host-agent restart. Returns null when
+// both attempts fail so the caller can return a structured 5xx instead of
+// letting the handler throw.
+async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number): Promise<Awaited<ReturnType<typeof execInvm>> | null> {
+  try { return await execInvm(sandboxId, cmd, timeoutMs); }
   catch {
     await new Promise(r => setTimeout(r, 250));
-    try { return await execInvm(ip, cmd, timeoutMs); }
+    try { return await execInvm(sandboxId, cmd, timeoutMs); }
     catch { return null; }
   }
 }
@@ -162,13 +163,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           const lines = Object.entries(body.envVars)
             .filter(([k, v]) => !/[&\x00]/.test(k + v))
             .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
-          await writeFile(claimed.internalIp, '/etc/environment', new TextEncoder().encode(lines), 0o644).catch(() => {});
+          await writeFile(claimed.id, '/etc/environment', new TextEncoder().encode(lines), 0o644).catch(() => {});
         }
 
-        // Inject SSH keys synchronously (small payload, ~5 ms over the local network).
+        // Inject SSH keys synchronously (small payload, ~5 ms via vsock).
         if (body.ssh_keys.length && claimed.internalIp) {
           const keys = body.ssh_keys.join('\n') + '\n';
-          await writeFile(claimed.internalIp, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch(() => {});
+          await writeFile(claimed.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch(() => {});
         }
         audit(auth, 'sandbox.create.warm', claimed.id, c).catch(() => {});
         emitCreate(auth.orgId, claimed.id, body.cpu, body.ram_mb, body.disk_gb).catch(() => {});
@@ -229,7 +230,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           const [s] = await db.select().from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
           if (s?.state === 'running' && s.internalIp) {
             const keys = body.ssh_keys.join('\n') + '\n';
-            await writeFile(s.internalIp, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) =>
+            await writeFile(s.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) =>
               console.warn(`[ssh] inject failed for ${sbxId}: ${e.message}`));
             return;
           }
@@ -349,16 +350,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
 
-    // Direct TCP to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
+    // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
     if (sbx.internalIp) {
       try {
-        const result = await execInvm(sbx.internalIp, body.cmd, body.timeout_ms);
+        const result = await execInvm(sbx.id, body.cmd, body.timeout_ms);
         // Fire-and-forget audit + activity touch — neither blocks the response.
         audit(auth, 'sandbox.exec', id, c).catch(() => {});
         db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
         return c.json({ result, error: result.ok ? undefined : result.error });
       } catch (e: any) {
-        // Fall through to queued path on TCP failure (network blip, agent restart).
+        // Fall through to queued path on vsock failure (CH crash, agent restart).
       }
     }
 
@@ -397,7 +398,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
     try {
-      const { size, mode, data } = await readFile(sbx.internalIp!, path);
+      const { size, mode, data } = await readFile(sbx.id, path);
       return new Response(data, {
         status: 200,
         headers: {
@@ -419,7 +420,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // For multi-GB transfers the right path is chunked + shared host-disk staging,
       // tracked in GAPS.md.
       const buf = new Uint8Array(await c.req.arrayBuffer());
-      await writeFile(sbx.internalIp!, path, buf, mode);
+      await writeFile(sbx.id, path, buf, mode);
       return c.json({ ok: true, size: buf.length, mode: mode.toString(8) });
     } catch (e: any) { return c.json({ error: e.message }, 500); }
   })
@@ -428,7 +429,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx instanceof Response) return sbx;
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
-    const r = await statFile(sbx.internalIp!, path);
+    const r = await statFile(sbx.id, path);
     if (!r.ok) return c.json({ error: r.error }, 404);
     return c.json(r);
   })
@@ -436,7 +437,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
     const path = c.req.query('path') ?? '/';
-    const r = await listDir(sbx.internalIp!, path);
+    const r = await listDir(sbx.id, path);
     if (!r.ok) return c.json({ error: r.error }, 404);
     return c.json(r);
   })
@@ -446,7 +447,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
     const recurse = c.req.query('recurse') === 'true';
-    const r = await deletePath(sbx.internalIp!, path, recurse);
+    const r = await deletePath(sbx.id, path, recurse);
     if (!r.ok) return c.json({ error: r.error }, 500);
     return c.json({ ok: true });
   })
@@ -459,7 +460,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const path = c.req.query('path') ?? '/';
     const pattern = c.req.query('pattern') ?? '*';
     const max = Math.max(1, Math.min(parseInt(c.req.query('max') ?? '500') || 500, 5000));
-    const r = await execInvmRetry(sbx.internalIp!, ['sh', '-c', `find ${shellq(path)} -name ${shellq(pattern)} 2>/dev/null | head -${max}`], 15000);
+    const r = await execInvmRetry(sbx.id, ['sh', '-c', `find ${shellq(path)} -name ${shellq(pattern)} 2>/dev/null | head -${max}`], 15000);
     if (!r) return c.json({ ok: false, matches: [], error: 'exec failed' }, 502);
     return c.json({ ok: r.ok, matches: (r.stdout ?? '').split('\n').filter(Boolean) });
   })
@@ -474,7 +475,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const pattern = c.req.query('pattern');
     if (!pattern) return c.json({ error: 'pattern required' }, 400);
     const max = Math.max(1, Math.min(parseInt(c.req.query('max') ?? '500') || 500, 5000));
-    const r = await execInvmRetry(sbx.internalIp!, ['sh', '-c', `grep -RHn -- ${shellq(pattern)} ${shellq(path)} 2>/dev/null | head -${max}`], 30000);
+    const r = await execInvmRetry(sbx.id, ['sh', '-c', `grep -RHn -- ${shellq(pattern)} ${shellq(path)} 2>/dev/null | head -${max}`], 30000);
     if (!r) return c.json({ ok: false, lines: [], error: 'exec failed' }, 502);
     return c.json({ ok: r.ok, lines: (r.stdout ?? '').split('\n').filter(Boolean) });
   })
@@ -493,7 +494,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // operand. Falls back to `|`.
     const delim = ['/', '#', '|', '!', '@', '%'].find(d => !b.find.includes(d) && !b.replace.includes(d)) ?? '|';
     const expr = `s${delim}${b.find}${delim}${b.replace}${delim}g`;
-    const r = await execInvmRetry(sbx.internalIp!, ['sh', '-c',
+    const r = await execInvmRetry(sbx.id, ['sh', '-c',
       `find ${shellq(b.path)} -type f -name ${shellq(b.glob)} -print0 2>/dev/null | xargs -0 -r sed -i -E ${shellq(expr)} 2>&1`,
     ], 60000);
     if (!r) return c.json({ ok: false, stdout: '', stderr: '', error: 'exec failed' }, 502);
@@ -517,7 +518,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // bounded to events that happen during this watch session. Use the
       // retry helper because watch is one of the first ops a fresh sandbox
       // sees and the invm-agent can be cold on the first call.
-      const initialTouch = await execInvmRetry(sbx.internalIp!, ['touch', ref], 5000);
+      const initialTouch = await execInvmRetry(sbx.id, ['touch', ref], 5000);
       if (!initialTouch || initialTouch.exit_code !== 0) {
         await stream.writeSSE({ event: 'error', data: `failed to init watch ref: ${initialTouch?.error ?? 'unknown'}` });
         return;
@@ -536,7 +537,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // CAUTION: do NOT add an idempotency retry around this exec — each
         // attempt also touches ref to roll the watermark forward; a retry
         // would skip change events that landed between attempts. Single try.
-        const r = await execInvm(sbx.internalIp!,
+        const r = await execInvm(sbx.id,
           ['sh', '-c', `find ${shellq(path)} -newer ${shellq(ref)} ! -path ${shellq(ref)} 2>/dev/null | head -500 | while IFS= read -r p; do stat -c '%Y|%F|%n' "$p" 2>/dev/null; done; touch ${shellq(ref)}`],
           Math.max(intervalMs, 5000)).catch(() => null);
         if (r?.stdout) {
@@ -556,7 +557,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await new Promise(res => setTimeout(res, intervalMs));
       }
       // Clean up the marker
-      execInvm(sbx.internalIp!, ['rm', '-f', ref], 2000).catch(() => {});
+      execInvm(sbx.id, ['rm', '-f', ref], 2000).catch(() => {});
     });
   })
 
@@ -588,7 +589,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     };
     if (sbx.state !== 'running' || !sbx.internalIp) return c.json(base);
     try {
-      const r = await execInvm(sbx.internalIp,
+      const r = await execInvm(sbx.id,
         ['sh', '-c', `awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{printf "%d %d", (t-a)/1024, t/1024}' /proc/meminfo; printf "|"; awk '{print $1}' /proc/loadavg; printf "|"; df -m / 2>/dev/null | awk 'NR==2{print $3}'`],
         5000);
       const [memPart = '', loadPart = '', diskPart = ''] = (r.stdout ?? '').split('|');
@@ -609,7 +610,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
     const mode = parseInt(c.req.query('mode') ?? '0755', 8);
-    const r = await mkdir(sbx.internalIp!, path, mode);
+    const r = await mkdir(sbx.id, path, mode);
     if (!r.ok) return c.json({ error: r.error }, 500);
     return c.json({ ok: true });
   })
@@ -622,7 +623,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!body?.keys || !Array.isArray(body.keys) || body.keys.length === 0) return c.json({ error: 'keys[] required' }, 400);
     const keys = body.keys.join('\n') + '\n';
     try {
-      await writeFile(sbx.internalIp!, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600);
+      await writeFile(sbx.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600);
       return c.json({ ok: true, count: body.keys.length });
     } catch (e: any) { return c.json({ error: e.message }, 500); }
   })
@@ -974,7 +975,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               : lang === 'node'   ? [...envArgs, 'node', '-e', body.code]
               :                     [...envArgs, 'bash', '-c', body.code];
     const t0 = Date.now();
-    const result = await execInvmRetry(sbx.internalIp, cmd, body.timeout_ms);
+    const result = await execInvmRetry(sbx.id, cmd, body.timeout_ms);
     if (!result) {
       const duration_ms = Date.now() - t0;
       return c.json({

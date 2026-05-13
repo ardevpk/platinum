@@ -26,8 +26,14 @@ SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{
   "env":{"DNAH_TEST":"e2e","TIER":"prod"},
   "language":"bash","auto_stop_minutes":5
 }' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
-sleep 3
 [ -n "$SBX" ] && ok "created $SBX" || { nok "could not create sandbox"; exit 1; }
+# Wait for running. With vsock the cold-boot path can take ~5 s on a quiet
+# host; warm-pool claim is sub-second. Either way, poll until ready.
+for i in $(seq 1 30); do
+  ST=$(curl -fsS $API/v1/sandboxes/$SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
+  [ "$ST" = "running" ] && break
+  sleep 1
+done
 
 H1 "2. /run-code default language (omit lang → bash from sandbox.language)"
 RC=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/run-code -H "$H" -H "$J" -d '{"code":"echo lang=$0 env=$DNAH_TEST"}')

@@ -107,8 +107,11 @@ Trust levels (highest to lowest):
 - All write paths audit to `audit_events`.
 - HMAC secret for edge-proxy tokens is separate from admin auth.
 
+**Posture (cont)**:
+- ADMIN_TOKEN/EDGE_HMAC_SECRET defaults are dev-only — the control plane refuses to start with the default value when `DNAH_PRODUCTION=1` is set.
+- In-VM agent listens on AF_VSOCK only (no TCP on the bridge), so a compromised peer on `dnah-br0` cannot reach `/exec` `/files` `/run-code` directly.
+
 **Gaps**:
-- ADMIN_TOKEN is a static env var (`dev_admin_token_change_me`). For production, rotate and use a secret manager.
 - No mTLS between host-agent and control-plane (they're on the same box for now).
 - No audit log immutability (it's just a Postgres table — admin can DELETE rows).
 

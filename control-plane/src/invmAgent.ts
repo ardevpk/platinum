@@ -1,5 +1,8 @@
-// Direct TCP client to the in-VM agent (TCP :18047 inside the sandbox).
-// Bypasses the host_commands queue for synchronous ops — sub-50ms exec.
+// In-VM agent client over Cloud Hypervisor's vsock unix socket.
+// CH exposes one unix socket per VM at /var/dnah/data/vms/<sandboxId>/vsock.sock.
+// We dial it, speak CH's `CONNECT <port>\n` handshake, then run our framed
+// JSON RPC. Replaces the old TCP-on-the-bridge path (security: the in-VM
+// agent is no longer reachable from anything on dnah-br0).
 //
 // Wire protocol (matches invm-agent/main.go):
 //   request:  4-byte big-endian length || JSON body
@@ -7,40 +10,44 @@
 // For read_file/write_file the body bytes follow the JSON header inline.
 
 import { connect, type Socket } from "node:net";
+import { join } from "node:path";
 
 const GUEST_PORT = 18047;
+// Override with DNAH_VM_DATA_ROOT in deployments where the host-agent jails
+// its VMs somewhere other than /var/dnah/data/vms. Single-host today.
+const VM_DATA_ROOT = process.env.DNAH_VM_DATA_ROOT ?? "/var/dnah/data/vms";
 
 type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string };
 
-export async function execInvm(ip: string, cmd: string[], timeoutMs = 30000): Promise<ExecResult> {
-  return await rpcJSON<ExecResult>(ip, { op: "exec", cmd, timeout_ms: timeoutMs }, timeoutMs + 2000);
+export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000): Promise<ExecResult> {
+  return await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs }, timeoutMs + 2000);
 }
 
-export async function pingInvm(ip: string, timeoutMs = 1000): Promise<boolean> {
-  try { return !!(await rpcJSON<{ ok: boolean }>(ip, { op: "ping" }, timeoutMs)).ok; } catch { return false; }
+export async function pingInvm(sandboxId: string, timeoutMs = 1000): Promise<boolean> {
+  try { return !!(await rpcJSON<{ ok: boolean }>(sandboxId, { op: "ping" }, timeoutMs)).ok; } catch { return false; }
 }
 
-export async function statFile(ip: string, path: string) {
+export async function statFile(sandboxId: string, path: string) {
   return await rpcJSON<{ ok: boolean; size?: number; mode?: number; is_dir?: boolean; mtime?: number; error?: string }>(
-    ip, { op: "stat_file", path }, 5000);
+    sandboxId, { op: "stat_file", path }, 5000);
 }
-export async function listDir(ip: string, path: string) {
+export async function listDir(sandboxId: string, path: string) {
   return await rpcJSON<{ ok: boolean; entries?: Array<{ name: string; size: number; mode: number; is_dir: boolean }>; error?: string }>(
-    ip, { op: "list_dir", path }, 5000);
+    sandboxId, { op: "list_dir", path }, 5000);
 }
-export async function deletePath(ip: string, path: string, recurse = false) {
-  return await rpcJSON<{ ok: boolean; error?: string }>(ip, { op: "delete_path", path, recurse }, 10000);
+export async function deletePath(sandboxId: string, path: string, recurse = false) {
+  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "delete_path", path, recurse }, 10000);
 }
-export async function mkdir(ip: string, path: string, mode = 0o755) {
-  return await rpcJSON<{ ok: boolean; error?: string }>(ip, { op: "mkdir", path, mode }, 5000);
+export async function mkdir(sandboxId: string, path: string, mode = 0o755) {
+  return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "mkdir", path, mode }, 5000);
 }
 
 // readFile reads the file from the guest and returns its bytes as a single Uint8Array.
 // Caps at MAX_BUFFERED_FILE_BYTES — for larger files, callers should add a streaming
 // path (see GAPS.md).
 const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
-export async function readFile(ip: string, path: string, timeoutMs = 120000): Promise<{ size: number; mode: number; data: Uint8Array }> {
-  const sess = await openSession(ip, timeoutMs);
+export async function readFile(sandboxId: string, path: string, timeoutMs = 120000): Promise<{ size: number; mode: number; data: Uint8Array }> {
+  const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: "read_file", path }));
     const ack = await sess.readJSON<{ ok: boolean; size: number; mode: number; error?: string }>();
@@ -54,8 +61,8 @@ export async function readFile(ip: string, path: string, timeoutMs = 120000): Pr
 }
 
 // writeFile sends a JSON header + raw bytes. Body is buffered (caller passes Uint8Array).
-export async function writeFile(ip: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
-  const sess = await openSession(ip, timeoutMs);
+export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
+  const sess = await openSession(sandboxId, timeoutMs);
   await sess.send(jsonHeader({ op: "write_file", path, size: body.length, mode }));
   await sess.send(body);
   const ack = await sess.readJSON<{ ok: boolean; error?: string }>();
@@ -80,16 +87,42 @@ function jsonHeader(obj: any): Uint8Array {
   return out;
 }
 
-async function openSession(ip: string, timeoutMs: number): Promise<Session> {
-  // Bound the connect phase by timeoutMs — without this, a dead IP waits for the
-  // kernel's tcp_syn_retries (~63 s default), which serialised the reconciler under
-  // load and stalled phantom-running detection.
+async function openSession(sandboxId: string, timeoutMs: number): Promise<Session> {
+  const sockPath = join(VM_DATA_ROOT, sandboxId, "vsock.sock");
+  // Connect phase + CONNECT handshake are bounded by timeoutMs together. A
+  // dead unix socket fails fast (ENOENT/ECONNREFUSED), so this rarely sits
+  // on the deadline; we still cap it to avoid hangs when CH is paused mid-RPC.
   const sock: Socket = await new Promise((resolve, reject) => {
-    const s = connect({ host: ip, port: GUEST_PORT });
-    const cancel = setTimeout(() => { s.destroy(new Error(`connect timeout ${timeoutMs}ms to ${ip}:${GUEST_PORT}`)); }, timeoutMs);
+    const s = connect(sockPath);
+    const cancel = setTimeout(() => { s.destroy(new Error(`connect timeout ${timeoutMs}ms to ${sockPath}`)); }, timeoutMs);
     const onErr = (e: Error) => { clearTimeout(cancel); s.removeAllListeners(); reject(e); };
     s.once("error", onErr);
     s.once("connect", () => { clearTimeout(cancel); s.removeListener("error", onErr); resolve(s); });
+  });
+
+  // CH vsock CONNECT handshake. We send `CONNECT <port>\n`; CH replies
+  // `OK <peer_port>\n` on success, otherwise closes the socket. We have to
+  // consume the OK line before any framed-JSON traffic flows.
+  await new Promise<void>((resolve, reject) => {
+    const cancel = setTimeout(() => reject(new Error('vsock CONNECT timeout')), 2000);
+    let buf = '';
+    const onData = (d: Buffer) => {
+      buf += d.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl === -1) return;
+      sock.removeListener('data', onData);
+      clearTimeout(cancel);
+      const line = buf.slice(0, nl);
+      const rest = buf.slice(nl + 1);
+      if (!line.startsWith('OK ')) { reject(new Error(`vsock CONNECT failed: ${line}`)); return; }
+      // CH sometimes packs guest payload in the same TCP segment as the OK
+      // reply. Re-emit any post-newline bytes so the chunks listener picks
+      // them up.
+      if (rest.length > 0) sock.unshift(Buffer.from(rest, 'utf8'));
+      resolve();
+    };
+    sock.on('data', onData);
+    sock.write(`CONNECT ${GUEST_PORT}\n`);
   });
 
   // Pull-style buffer: collect incoming data, hand out bytes on demand.
@@ -164,8 +197,8 @@ async function openSession(ip: string, timeoutMs: number): Promise<Session> {
   };
 }
 
-async function rpcJSON<T>(ip: string, body: any, timeoutMs: number): Promise<T> {
-  const sess = await openSession(ip, timeoutMs);
+async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
+  const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader(body));
     return await sess.readJSON<T>();

@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# verify/p1-wave4-security-e2e.sh — security hardening wave:
+#   1. CH process is launched with --vsock (not TCP) for the in-VM control RPC
+#   2. invm-agent listens on vsock only (TCP :18047 from the bridge is dead)
+#   3. Functional regression check: exec / files / fork still work over vsock
+#   4. Fail-closed behaviour: control plane refuses dev-default ADMIN_TOKEN
+#      under DNAH_PRODUCTION=1
+#   5. README has no embedded dev secrets
+
+set -uo pipefail
+API=${API:-http://127.0.0.1:3000}
+H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
+J="Content-Type: application/json"
+SSH=${DNAH_SSH:-daytonah-host}
+
+PASS=0 FAIL=0
+ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }
+nok() { echo "  ✗ $*"; FAIL=$((FAIL+1)); }
+H1()  { echo; echo "═══ $* ═══"; }
+
+H1 "0. provision a fresh sandbox to probe"
+SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+[ -n "$SBX" ] && ok "created $SBX" || { nok "create failed"; exit 1; }
+for i in $(seq 1 25); do
+  ST=$(curl -fsS $API/v1/sandboxes/$SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
+  [ "$ST" = "running" ] && break
+  sleep 1
+done
+[ "$ST" = "running" ] && ok "running" || { nok "stuck in $ST"; exit 1; }
+INTERNAL_IP=$(curl -fsS $API/v1/sandboxes/$SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["internalIp"])')
+echo "    sandbox internal ip: $INTERNAL_IP"
+
+H1 "1. CH process for this sandbox has --vsock flag"
+CMDLINE=$(ssh $SSH "ps -eo args | grep cloud-hypervisor | grep $SBX | grep -v grep | head -1" 2>/dev/null)
+echo "$CMDLINE" | grep -q -- '--vsock cid=' && ok "CH cmdline has --vsock cid=…" || nok "no --vsock in CH cmdline: $CMDLINE"
+echo "$CMDLINE" | grep -qE '/var/dnah/data/vms/'"$SBX"'/vsock\.sock' && ok "vsock unix socket points at sandbox jail dir" || nok "wrong vsock socket path"
+
+H1 "2. in-VM agent's TCP listener on the bridge is dead (security)"
+# Hit the guest's internal IP on the agent port directly. With the old TCP path
+# this would return a framed JSON ping; with vsock-only it must refuse.
+TCP_PROBE=$(ssh $SSH "timeout 3 nc -w 2 -z $INTERNAL_IP 18047 && echo OPEN || echo CLOSED" 2>/dev/null | tail -1)
+[ "$TCP_PROBE" = "CLOSED" ] && ok "guest TCP :18047 unreachable from bridge ($TCP_PROBE)" || nok "guest TCP still reachable: $TCP_PROBE"
+
+H1 "3. functional check: exec works over vsock"
+RC=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo via-vsock && uname -s"]}')
+echo "$RC" | grep -q "via-vsock" && ok "/exec returned guest stdout via vsock" || nok "/exec broken: $RC"
+
+H1 "4. functional check: file write+read over vsock"
+echo "from-host-via-vsock" | curl -sS -o /dev/null -w "%{http_code}\n" -X PUT "$API/v1/sandboxes/$SBX/files?path=/tmp/wave4.txt" -H "$H" --data-binary @- | grep -q '^200' && ok "file write returned 200" || nok "file write failed"
+BACK=$(curl -fsS "$API/v1/sandboxes/$SBX/files?path=/tmp/wave4.txt" -H "$H")
+[ "$BACK" = "from-host-via-vsock" ] && ok "file read returned correct bytes" || nok "file read got: '$BACK'"
+
+H1 "5. functional check: pause + resume preserves vsock RPC"
+curl -fsS -X POST $API/v1/sandboxes/$SBX/pause -H "$H" >/dev/null
+for i in $(seq 1 15); do
+  ST=$(curl -fsS $API/v1/sandboxes/$SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
+  [ "$ST" = "stopped" ] && break
+  sleep 1
+done
+[ "$ST" = "stopped" ] && ok "pause reached stopped" || nok "pause stuck in $ST"
+curl -fsS -X POST $API/v1/sandboxes/$SBX/resume -H "$H" >/dev/null
+for i in $(seq 1 25); do
+  ST=$(curl -fsS $API/v1/sandboxes/$SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
+  [ "$ST" = "running" ] && break
+  sleep 1
+done
+[ "$ST" = "running" ] && ok "resume reached running" || nok "resume stuck in $ST"
+if [ "$ST" = "running" ]; then
+  R=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/wave4.txt"]}')
+  echo "$R" | grep -q "from-host-via-vsock" && ok "post-resume exec returns persisted file content over vsock" || nok "post-resume content lost: $R"
+fi
+
+H1 "6. README has no embedded dev tokens"
+REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+LEAKS=$(grep -nE 'dev_admin_token_change_me|devpass_change_me|dev-hmac-secret-change-in-production-please' "$REPO_ROOT/README.md" "$REPO_ROOT/skills/dnah/SKILL.md" 2>/dev/null || true)
+[ -z "$LEAKS" ] && ok "README + SKILL.md clean of dev secrets" || nok "leaks found:\n$LEAKS"
+
+H1 "7. fail-closed: DNAH_PRODUCTION=1 with default ADMIN_TOKEN refuses to start"
+# Run a control-plane-style import locally to exercise the auth.ts trip wire.
+# We use bun if present, otherwise node — the auth module is small and only
+# needs the env-var check path.
+if command -v bun >/dev/null 2>&1; then
+  RUNNER=bun
+elif command -v node >/dev/null 2>&1; then
+  RUNNER=node
+else
+  RUNNER=""
+fi
+if [ -n "$RUNNER" ]; then
+  cd "$REPO_ROOT/control-plane" 2>/dev/null && {
+    OUT=$(DNAH_PRODUCTION=1 ADMIN_TOKEN=dev_admin_token_change_me $RUNNER -e "import('./src/auth.ts').catch(e => { process.stdout.write(e.message); process.exit(0) })" 2>&1)
+    echo "$OUT" | grep -q "refusing to start" && ok "control plane refuses default ADMIN_TOKEN under DNAH_PRODUCTION=1" || nok "trip wire didn't fire: $OUT"
+  } || nok "couldn't cd into control-plane to test"
+else
+  echo "  ⓘ skipping fail-closed test — neither bun nor node found locally"
+fi
+
+curl -fsS -X DELETE $API/v1/sandboxes/$SBX -H "$H" >/dev/null
+
+echo
+echo "═══ result ═══"
+echo "  PASS: $PASS    FAIL: $FAIL"
+[ $FAIL -eq 0 ] && echo "  P1 wave 4 (security) GREEN ✓" && exit 0
+exit 1

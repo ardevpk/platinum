@@ -2,7 +2,7 @@
 
 A sandbox cloud for AI agents — like E2B, Daytona, or Modal — running on bare metal with Cloud Hypervisor microVMs. Each sandbox is a hardware-isolated Linux VM that you can boot in milliseconds, run code in, snapshot, fork, archive, or migrate across hosts.
 
-**Live:** `http://51.159.202.231:3000` · panel at `/_admin/` · token `dev_admin_token_change_me`
+**Live:** `http://51.159.202.231:3000` · panel at `/_admin/`. Set `DNAH_TOKEN` from your env (the dev default is intentionally not printed here — see `.env.example` and the deploy notes).
 
 ## Numbers
 
@@ -97,7 +97,7 @@ python3 verify/perf-concurrent-py.py 50
 
 ```ts
 import { DaytoNah } from "@daytonah/sdk";
-const dn  = new DaytoNah({ url: "http://51.159.202.231:3000", token: "dev_admin_token_change_me" });
+const dn  = new DaytoNah({ url: process.env.DNAH_API_URL!, token: process.env.DNAH_TOKEN! });
 
 const sbx = await dn.sandboxes.create({ template: "dnah-base", ram_mb: 256 });
 await sbx.waitRunning();
@@ -113,8 +113,8 @@ await sbx.delete();
 
 ```ts
 import { Sandbox } from "e2b";
-process.env.E2B_API_URL = "http://51.159.202.231:3000";
-process.env.E2B_API_KEY = "dev_admin_token_change_me";
+// Set E2B_API_URL and E2B_API_KEY in your environment (.env.local) — never
+// inline secrets in code or docs.
 
 const sbx = await Sandbox.create({ templateID: "dnah-base" });
 await sbx.process.startAndWait("echo from DaytoNah");
@@ -261,7 +261,7 @@ curl http://51.159.202.231:3000/metrics
 
 # Drain a host
 curl -X POST http://51.159.202.231:3000/internal/hosts/<host_id>/state \
-  -H "Authorization: Bearer dev_admin_token_change_me" \
+  -H "Authorization: Bearer $DNAH_ADMIN_TOKEN" \
   -d '{"state":"draining"}'
 ```
 

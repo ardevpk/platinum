@@ -2,7 +2,11 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
 
-const url = process.env.DATABASE_URL ?? 'postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah';
+const DEFAULT_URL = 'postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah';
+const url = process.env.DATABASE_URL ?? DEFAULT_URL;
+if (process.env.DNAH_PRODUCTION === '1' && url === DEFAULT_URL) {
+  throw new Error('refusing to start: DATABASE_URL still has the dev "devpass_change_me" placeholder but DNAH_PRODUCTION=1');
+}
 
 // max=64 — at 50-concurrent /sandboxes load each in-flight request needs ~2 connections
 // (warm-claim SELECT FOR UPDATE + INSERT + capacity UPDATE). 20 was too tight under

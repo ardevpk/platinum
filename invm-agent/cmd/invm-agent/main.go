@@ -1,5 +1,9 @@
 // In-VM agent — runs as PID 1 (or invoked by /sbin/dnah-init) inside the guest.
-// Listens on AF_VSOCK port 8000, handles ping/exec/file ops from the host agent.
+// Listens on AF_VSOCK port 18047. The host agent reaches us through Cloud
+// Hypervisor's vsock unix-socket using the `CONNECT <port>\n` handshake. No
+// TCP listener is opened — taking the agent off the bridge network was the
+// security win we wanted (anything on the L2 bridge would otherwise have
+// been able to ping/exec/read-files via the agent).
 
 package main
 
@@ -17,10 +21,12 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/mdlayher/vsock"
 )
 
-// Reserved high port for the in-VM agent control channel.
-// Docs: customer code MUST NOT bind to this port (will collide with the agent).
+// Reserved vsock port for the in-VM agent control channel.
+// Docs: customer code MUST NOT bind to this AF_VSOCK port (will collide
+// with the agent's listener and break /exec /files etc).
 const guestPort = 18047
 
 type req struct {
@@ -62,21 +68,21 @@ func main() {
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
-	addr := fmt.Sprintf("0.0.0.0:%d", guestPort)
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
-	// Listen FIRST (0.0.0.0 binds without any NIC). Network setup runs in parallel.
-	// Tight retry — if Listen fails (rare, port collision) we abort hard.
+	// Vsock listen. Retries cover the boot-time race where the kernel hasn't
+	// finished probing virtio-vsock yet (the device shows up a few ms after
+	// userspace starts). 50×20 ms = 1 s — well under any reasonable budget.
 	var l net.Listener
 	for tries := 0; tries < 50; tries++ {
 		var err error
-		l, err = net.Listen("tcp", addr)
+		l, err = vsock.Listen(uint32(guestPort), nil)
 		if err == nil { break }
-		time.Sleep(10 * time.Millisecond)
-		if tries == 49 { log.Fatalf("listen %s: %v", addr, err) }
+		if tries == 49 { log.Fatalf("vsock listen %d: %v", guestPort, err) }
+		time.Sleep(20 * time.Millisecond)
 	}
 	defer l.Close()
-	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	log.Printf("[invm-agent] ready on %s", addr)
+	log.Printf("[invm-agent] ready on vsock:%d (cid=any)", guestPort)
 
 	for {
 		c, err := l.Accept()
