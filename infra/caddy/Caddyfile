@@ -1,30 +1,34 @@
-# DaytoNah control-plane HTTPS reverse proxy (Caddy 2).
+# DaytoNah Caddy — TLS termination + per-domain routing.
 #
-# Auth layout:
-#   public  /  /v1/*  /health  /openapi.json  /llms.txt  /metrics   — open
-#   gated   /dashboard*  /_admin/*                                  — HTTP basic auth
+# DNS:
+#   web.mikroos.com   A   <cp-box-ip>           # browser-facing: landing, dashboard, admin
+#   api.mikroos.com   A   <cp-box-ip>           # programmatic API: /v1/* + read-only public routes
+#   *.sbx.mikroos.com A   <cp-box-ip>           # sandbox preview URLs (CP routes to whichever host)
 #
-# Basic-auth is the dev-time edge gate so a random scanner doesn't even
-# see the panel HTML. The app behind it still enforces its own bearer-
-# token auth on every /v1/* call — Basic is "this is a real human",
-# Bearer is "which org are you".
+# Everything terminates here and reverse-proxies to Bun on 127.0.0.1:3000.
+# The Bun control plane fans sandbox traffic out to the right sandbox host
+# based on its own routing table (apps/api/src/sandboxProxy.ts) — sandbox
+# hosts themselves can stay off the public internet.
 #
-# Two deploy modes:
-#   1. IP-only (default). HTTPS on the CP box IP with Caddy's internal CA.
-#      Clients accept the self-signed cert.
-#   2. Real domain. Swap `https://151.115.144.133` for `{$DNAH_DOMAIN}` and
-#      drop the `tls internal` line. Caddy auto-fetches Let's Encrypt.
+# Cert issuance:
+#   * web. / api.                  → Let's Encrypt via HTTP-01 (needs :80 open)
+#   * *.sbx.mikroos.com (wildcard) → Let's Encrypt via DNS-01 only. Until that's
+#                                    wired in, we fall back to `tls internal` so
+#                                    the gateway still works (clients accept the
+#                                    self-signed cert, or we keep the IP fallback).
 #
+# Until DNS propagates we keep the bare-IP block as a fallback so the cluster
+# stays reachable via https://<cp-box-ip>.
+#
+
 {
-	# Keep :80 free for whatever the operator wants (or `ufw deny 80`).
+	# Operator contact for LE renewal notices — set when you switch off internal certs.
+	# email ops@mikroos.com
 	auto_https disable_redirects
-	# email ops@example.com   # set this when you switch to a real domain
 }
 
-https://151.115.144.133 {
-	tls internal
-	encode zstd gzip
-
+# ── snippets ─────────────────────────────────────────────────────────
+(security_headers) {
 	header {
 		-Server
 		-X-Powered-By
@@ -33,20 +37,9 @@ https://151.115.144.133 {
 		X-Frame-Options DENY
 		Referrer-Policy no-referrer
 	}
+}
 
-	# Basic auth on the two HTML panels. The bcrypt hash below comes from
-	# `caddy hash-password --plaintext '<pw>'`. To rotate:
-	#   1. caddy hash-password --plaintext '<new-pw>'
-	#   2. replace both hash lines below
-	#   3. sudo systemctl reload caddy
-	# Plaintext lives at /etc/dnah/dashboard-basic-auth.txt (0600 root).
-	basic_auth /dashboard* {
-		dnah $2a$14$4C4dDI1eU6OtN1TNsWpxH.i9ASL7rEOd5OMmR9M2YGo6XyoD.9Qja
-	}
-	basic_auth /_admin/* {
-		dnah $2a$14$4C4dDI1eU6OtN1TNsWpxH.i9ASL7rEOd5OMmR9M2YGo6XyoD.9Qja
-	}
-
+(proxy_to_bun) {
 	reverse_proxy 127.0.0.1:3000 {
 		header_up X-Real-IP {remote_host}
 		header_up X-Forwarded-For {remote_host}
@@ -55,4 +48,71 @@ https://151.115.144.133 {
 			write_buffer 65536
 		}
 	}
+}
+
+# Bcrypt hash from `caddy hash-password --plaintext '<pw>'`.
+# Plaintext lives in /etc/dnah/dashboard-basic-auth.txt (0600 root). Rotate by
+# regenerating the hash and `sudo systemctl reload caddy`.
+(panel_basic_auth) {
+	basic_auth {
+		dnah $2a$14$4C4dDI1eU6OtN1TNsWpxH.i9ASL7rEOd5OMmR9M2YGo6XyoD.9Qja
+	}
+}
+
+# ── web.mikroos.com — human-facing (landing + panels) ───────────────
+web.mikroos.com {
+	encode zstd gzip
+	import security_headers
+
+	# Basic-auth gate on the two HTML panels (dev edge gate; app token auth
+	# still applies behind it).
+	@panels path /dashboard* /_admin/*
+	basic_auth @panels {
+		dnah $2a$14$4C4dDI1eU6OtN1TNsWpxH.i9ASL7rEOd5OMmR9M2YGo6XyoD.9Qja
+	}
+
+	import proxy_to_bun
+}
+
+# ── api.mikroos.com — programmatic API ──────────────────────────────
+api.mikroos.com {
+	encode zstd gzip
+	import security_headers
+	header X-Robots-Tag "noindex, nofollow"
+
+	# Block UI surface on the API host — those live on web.mikroos.com.
+	@ui path /dashboard* /_admin/*
+	respond @ui "Use https://web.mikroos.com for the panels." 404
+
+	import proxy_to_bun
+}
+
+# ── *.sbx.mikroos.com — sandbox preview URLs ───────────────────────
+# Pattern: <port>-<sbxid>.sbx.mikroos.com
+# Bun's sandboxProxy looks up which host owns <sbxid> and forwards.
+# Wildcard cert needs DNS-01; until DNS provider is wired in, fall back to
+# Caddy internal CA so the path still works (clients accept the cert or use
+# the IP-fallback site below for trusted-CA HTTPS via api.mikroos.com).
+*.sbx.mikroos.com {
+	tls internal
+	encode zstd gzip
+	import security_headers
+	header X-Robots-Tag "noindex, nofollow"
+	import proxy_to_bun
+}
+
+# ── IP fallback ─────────────────────────────────────────────────────
+# Keeps the cluster reachable while DNS is propagating. Once both domain
+# blocks above have real LE certs you can delete this whole block.
+https://151.115.144.133 {
+	tls internal
+	encode zstd gzip
+	import security_headers
+
+	@panels path /dashboard* /_admin/*
+	basic_auth @panels {
+		dnah $2a$14$4C4dDI1eU6OtN1TNsWpxH.i9ASL7rEOd5OMmR9M2YGo6XyoD.9Qja
+	}
+
+	import proxy_to_bun
 }

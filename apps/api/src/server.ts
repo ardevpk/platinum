@@ -14,6 +14,7 @@ import { webhooksRoute } from './api/webhooks';
 import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage } from './billing';
+import { matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured } from './sandboxProxy';
 
 type Variables = { auth: AuthCtx };
 
@@ -232,6 +233,18 @@ const server = Bun.serve({
     headers.delete('x-dnah-peer-ip');
     if (peerIP) headers.set('x-dnah-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
+
+    // Sandbox preview-URL gateway. When DNAH_SBX_DOMAIN is set and the Host
+    // header matches `<port>-<shortid>.<DNAH_SBX_DOMAIN>`, fan out to the
+    // sandbox host that currently owns the sandbox (lookup via Postgres).
+    // Falls through to the regular API on a non-matching Host.
+    if (sandboxDomainConfigured()) {
+      const incomingHost = req.headers.get('host') ?? '';
+      if (matchSandboxHost(incomingHost)) {
+        return proxySandboxRequest(reqWithPeer);
+      }
+    }
+
     // WS upgrades for terminal — Hono passthrough doesn't handle upgrade cleanly.
     if (url.pathname.endsWith('/terminal') && url.pathname.startsWith('/v1/sandboxes/')) {
       const sandboxId = url.pathname.split('/')[3];
