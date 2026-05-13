@@ -33,11 +33,16 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/', async (c) => {
     const auth = c.get('auth');
-    const rows = await db.select().from(webhooks).where(
-      auth.role === 'admin' ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId),
-    );
-    // Don't return the secret in list. Caller stored it on create.
-    return c.json(rows.map(({ secret: _, ...r }) => r));
+    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const paginated = c.req.query('paginated') === 'true';
+    const where = auth.role === 'admin' ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId);
+    const rows = (await db.select().from(webhooks).where(where).limit(limit).offset(offset))
+      .map(({ secret: _, ...r }) => r);   // never echo the HMAC secret
+    if (!paginated) return c.json(rows);
+    const r = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM webhooks WHERE ${where}`);
+    const total = Number((r as any[])[0]?.count ?? 0);
+    return c.json({ rows, total, offset, limit, has_more: offset + rows.length < total });
   })
 
   .delete('/:id', async (c) => {

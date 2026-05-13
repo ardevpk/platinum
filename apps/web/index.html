@@ -186,6 +186,56 @@ const useFetch = (path, token, ms) => {
   return { data, err, loading, reload: load };
 };
 
+// ── shared pager + paginated fetch hook ──────────────────────────────────
+const Pager = ({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
+  const start = total === 0 ? 0 : offset + 1;
+  const end   = Math.min(offset + limit, total);
+  const page  = Math.floor(offset / limit) + 1;
+  const pages = Math.max(1, Math.ceil(total / limit));
+  return html`
+    <div class="flex items-center justify-between gap-3 px-3 py-2 border-t border-zinc-800 text-[11px]">
+      <div class="text-zinc-500 tabular-nums">
+        ${total === 0 ? 'no rows' : `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()}`}
+      </div>
+      <div class="flex items-center gap-3">
+        <span class="text-zinc-600">size</span>
+        <select value=${limit} onChange=${e => onLimit(parseInt(e.target.value))}
+                class="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
+          ${sizes.map(s => html`<option key=${s} value=${s}>${s}</option>`)}
+        </select>
+        <span class="text-zinc-600 tabular-nums ml-2">page ${page} / ${pages}</span>
+        <button onClick=${() => onOffset(Math.max(0, offset - limit))} disabled=${offset === 0}
+                class="border border-zinc-800 px-2 py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
+        <button onClick=${() => has_more && onOffset(offset + limit)} disabled=${!has_more}
+                class="border border-zinc-800 px-2 py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">next ›</button>
+      </div>
+    </div>`;
+};
+
+const useDebounced = (value, ms = 300) => {
+  const [v, setV] = useState(value);
+  useEffect(() => { const t = setTimeout(() => setV(value), ms); return () => clearTimeout(t); }, [value, ms]);
+  return v;
+};
+
+const usePaginated = (baseUrl, token, { limit, offset, q, extra }, pollMs = 0) => {
+  const [data, setData] = useState({ rows: [], total: 0, has_more: false });
+  const [err, setErr]   = useState(null);
+  const [loading, setLoading] = useState(true);
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (q) params.set('q', q);
+  for (const [k, v] of Object.entries(extra || {})) if (v !== undefined && v !== '' && v !== 'all') params.set(k, String(v));
+  const url = `${baseUrl}?${params}`;
+  const load = useCallback(async () => {
+    try { setData(await apiJSON(url, token)); setErr(null); }
+    catch (e) { setErr(e.message); }
+    finally { setLoading(false); }
+  }, [url, token]);
+  useEffect(() => { load(); }, [load]);
+  useInterval(load, pollMs);
+  return { data, err, loading, reload: load };
+};
+
 // ── helpers ──────────────────────────────────────────────────────────────
 const ageStr = (ts) => {
   if (!ts) return '—';
@@ -557,6 +607,7 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
 };
 
 // ── COMMANDS / AUDIT / BILLING ───────────────────────────────────────────
+// CommandsView — small inline peek used by the dashboard tab (top N).
 const CommandsView = ({ commands }) => {
   if (!commands?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no recent commands.</div>`;
   return html`
@@ -567,33 +618,130 @@ const CommandsView = ({ commands }) => {
       <tbody>${commands.map(c => html`
         <tr key=${c.id} class="border-b border-zinc-900">
           <td class="py-1.5 px-3 text-zinc-500">${timeStr(c.createdAt)}</td>
-          <td class="text-zinc-200">${c.op}</td>
-          <td class="text-zinc-400">${c.sandboxId?.slice(0, 22) || '—'}</td>
-          <td class="text-zinc-400">${c.hostId?.slice(0, 12) || '—'}</td>
+          <td class="text-zinc-200 font-mono">${c.op}</td>
+          <td class="text-zinc-400 font-mono">${c.sandboxId?.slice(0, 22) || '—'}</td>
+          <td class="text-zinc-400 font-mono">${c.hostId?.slice(0, 12) || '—'}</td>
           <td><${Badge} state=${c.status} /></td>
           <td class="px-3 text-red-400">${c.errorMessage || ''}</td>
         </tr>`)}</tbody></table>`;
 };
 
-const AuditView = ({ token }) => {
-  const { data, err, loading } = useFetch('/internal/admin/audit.json', token, 5000);
-  if (loading && !data) return html`<div class="p-6 text-center"><${Spinner} /></div>`;
-  if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
-  const rows = data || [];
-  if (!rows.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no audit events yet.</div>`;
+// CommandsTab — dedicated tab with search + status filter + pagination.
+const CommandsTab = ({ token }) => {
+  const [q, setQ]               = useState('');
+  const dq                      = useDebounced(q, 300);
+  const [status, setStatus]     = useState('all');
+  const [limit, setLimit]       = useState(50);
+  const [offset, setOffset]     = useState(0);
+  useEffect(() => { setOffset(0); }, [dq, status, limit]);
+  const { data, err, loading } = usePaginated('/internal/admin/commands.json', token,
+    { limit, offset, q: dq, extra: { status: status === 'all' ? '' : status } }, 5000);
   return html`
-    <table class="w-full text-xs">
-      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-        <th class="py-2 px-3">time</th><th>action</th><th>resource</th><th>org</th><th class="px-3">ip</th>
-      </tr></thead>
-      <tbody>${rows.map((e, i) => html`
-        <tr key=${i} class="border-b border-zinc-900">
-          <td class="py-1.5 px-3 text-zinc-500">${timeStr(e.createdAt)}</td>
-          <td class="text-zinc-200">${e.action}</td>
-          <td class="text-zinc-400">${e.resourceId || ''}</td>
-          <td class="text-zinc-500">${e.orgId?.slice(0, 12) || ''}</td>
-          <td class="px-3 text-zinc-600">${e.ip || ''}</td>
-        </tr>`)}</tbody></table>`;
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+        <div class="relative flex-1 max-w-md min-w-[240px]">
+          <input value=${q} onChange=${e => setQ(e.target.value)}
+                 placeholder="search op · sandbox · host · error…"
+                 class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
+          <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
+        </div>
+        <select value=${status} onChange=${e => setStatus(e.target.value)}
+                class="bg-black border border-zinc-800 px-2 py-1 text-[12px]">
+          ${['all', 'pending', 'in_progress', 'done', 'failed'].map(s =>
+            html`<option key=${s} value=${s}>${s}</option>`)}
+        </select>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && data.rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no commands match.</div>` : html`
+        <table class="w-full text-xs">
+          <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+            <th class="py-2 px-3">time</th><th>op</th><th>sandbox</th><th>host</th><th>status</th><th class="px-3">error</th>
+          </tr></thead>
+          <tbody>${data.rows.map(c => html`
+            <tr key=${c.id} class="border-b border-zinc-900">
+              <td class="py-1.5 px-3 text-zinc-500">${timeStr(c.createdAt)}</td>
+              <td class="text-zinc-200 font-mono">${c.op}</td>
+              <td class="text-zinc-400 font-mono">${c.sandboxId?.slice(0, 22) || '—'}</td>
+              <td class="text-zinc-400 font-mono">${c.hostId?.slice(0, 12) || '—'}</td>
+              <td><${Badge} state=${c.status} /></td>
+              <td class="px-3 text-red-400">${c.errorMessage || ''}</td>
+            </tr>`)}</tbody>
+        </table>`}
+      <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
+    </div>`;
+};
+
+// SandboxesTab — paginated full-fleet sandbox listing for admin
+const SandboxesTab = ({ token, onShell, onCreate }) => {
+  const [q, setQ]             = useState('');
+  const dq                    = useDebounced(q, 300);
+  const [state, setState]     = useState('all');
+  const [limit, setLimit]     = useState(50);
+  const [offset, setOffset]   = useState(0);
+  useEffect(() => { setOffset(0); }, [dq, state, limit]);
+  const { data, err, loading, reload } = usePaginated('/internal/admin/sandboxes.json', token,
+    { limit, offset, q: dq, extra: { state: state === 'all' ? '' : state } }, 5000);
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+        <div class="relative flex-1 max-w-md min-w-[240px]">
+          <input value=${q} onChange=${e => setQ(e.target.value)}
+                 placeholder="search id · template · ip · org…"
+                 class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
+          <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
+        </div>
+        <select value=${state} onChange=${e => setState(e.target.value)}
+                class="bg-black border border-zinc-800 px-2 py-1 text-[12px]">
+          ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
+            html`<option key=${s} value=${s}>${s}</option>`)}
+        </select>
+        ${onCreate && html`<button onClick=${onCreate} class="ml-auto bg-purple-700 hover:bg-purple-600 px-3 py-1 text-[12px]">+ create</button>`}
+      </div>
+      <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
+      <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
+    </div>`;
+};
+
+const AuditView = ({ token }) => {
+  const [q, setQ]         = useState('');
+  const dq                = useDebounced(q, 300);
+  const [limit, setLimit] = useState(50);
+  const [offset, setOffset] = useState(0);
+  useEffect(() => { setOffset(0); }, [dq, limit]);
+  const { data, err, loading } = usePaginated('/internal/admin/audit.json', token,
+    { limit, offset, q: dq }, 5000);
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
+        <div class="relative flex-1 max-w-md">
+          <input value=${q} onChange=${e => setQ(e.target.value)}
+                 placeholder="search action · resource · org · ip…"
+                 class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
+          <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
+        </div>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && data.rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no audit events match.</div>` : html`
+        <table class="w-full text-xs">
+          <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+            <th class="py-2 px-3">time</th><th>action</th><th>resource</th><th>org</th><th class="px-3">ip</th>
+          </tr></thead>
+          <tbody>${data.rows.map((e, i) => html`
+            <tr key=${i} class="border-b border-zinc-900">
+              <td class="py-1.5 px-3 text-zinc-500">${timeStr(e.createdAt)}</td>
+              <td class="text-zinc-200 font-mono">${e.action}</td>
+              <td class="text-zinc-400 font-mono">${e.resourceId || ''}</td>
+              <td class="text-zinc-500 font-mono">${e.orgId?.slice(0, 14) || ''}</td>
+              <td class="px-3 text-zinc-600 font-mono">${e.ip || ''}</td>
+            </tr>`)}</tbody>
+        </table>`}
+      <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
+    </div>`;
 };
 
 const BillingView = ({ token }) => {
@@ -929,12 +1077,12 @@ const Shell = ({ token, onLogout }) => {
           <${Card} title="hosts"><${HostsView} hosts=${data?.hosts || []} /><//>
           <${Card} title="recent commands"><${CommandsView} commands=${(data?.commands || []).slice(0, 10)} /><//>
         </div>`;
-      case 'sandboxes': return html`<${Card} title="sandboxes"><${SandboxesView} data=${data} token=${token} onAction=${reload} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
+      case 'sandboxes': return html`<${Card} title="sandboxes · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'hosts':     return html`<${Card} title="hosts"><${HostsView} hosts=${data?.hosts || []} /><//>`;
       case 'top-orgs':  return html`<${Card} title="top orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'stuck':     return html`<${Card} title="stuck host-commands (older than 2 min, not done)"><${StuckView} token=${token} /><//>`;
       case 'templates': return html`<${Card} title="templates"><${TemplatesView} templates=${data?.templates || []} onCreate=${() => setShowNewTpl(true)} /><//>`;
-      case 'commands':  return html`<${Card} title="commands"><${CommandsView} commands=${data?.commands || []} /><//>`;
+      case 'commands':  return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
       case 'audit':     return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
       case 'billing':   return html`<${Card} title="billing"><${BillingView} token=${token} /><//>`;
     }

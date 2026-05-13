@@ -145,34 +145,62 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
 
+  // Pagination shape across the admin list endpoints:
+  //   ?limit=N (default 50, max 500)  ?offset=N (default 0)
+  // Response: { rows: [...], total, offset, limit, has_more }
+  // Search via ?q=<substring> on the obvious string columns.
   .get('/sandboxes.json', async (c) => {
-    // Exclude warm-pool internal VMs by default — they're noisy and not actionable
-    // from the panel. Add ?include_pool=true to see them.
     const includePool = c.req.query('include_pool') === 'true';
-    const rows = await db.execute(sql`
-      SELECT * FROM sandboxes
-       WHERE deleted_at IS NULL
-         ${includePool ? sql`` : sql`AND org_id != 'org_pool_warm_internal'`}
-       ORDER BY created_at DESC
-       LIMIT 200
-    `);
-    return c.json(camelizeAll(rows as any[]));
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const stateFilter = c.req.query('state');
+    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    // Build the WHERE in one place so total/rows agree.
+    const filters = sql`
+       deleted_at IS NULL
+       ${includePool ? sql`` : sql`AND org_id != 'org_pool_warm_internal'`}
+       ${stateFilter ? sql`AND state = ${stateFilter}` : sql``}
+       ${q ? sql`AND (lower(id) LIKE ${'%' + q + '%'} OR lower(coalesce(template_id, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(internal_ip, '')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id, '')) LIKE ${'%' + q + '%'})` : sql``}`;
+    const rows = await db.execute(sql`SELECT * FROM sandboxes WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
+    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM sandboxes WHERE ${filters}`);
+    const total = Number((cnt as any[])[0]?.count ?? 0);
+    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
   })
 
-  .get('/templates.json', async (c) => c.json(await db.select().from(templates).orderBy(desc(templates.createdAt))))
+  .get('/templates.json', async (c) => {
+    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    const rows = await db.execute(sql`SELECT * FROM templates WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
+    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM templates WHERE ${filters}`);
+    const total = Number((cnt as any[])[0]?.count ?? 0);
+    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
+  })
 
   .get('/audit.json', async (c) => {
-    // Smaller default LIMIT — 200 was forcing a heap sort over the whole table on a
-    // panel with `every 5 s` polling. 50 fills the visible window cleanly.
-    const rows = await db.execute(sql`
-      SELECT * FROM audit_events ORDER BY created_at DESC LIMIT 50`);
-    return c.json(camelizeAll(rows as any[]));
+    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const filters = sql`true ${q ? sql`AND (lower(action) LIKE ${'%' + q + '%'} OR lower(coalesce(resource_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(org_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(ip,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    const rows = await db.execute(sql`SELECT * FROM audit_events WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
+    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM audit_events WHERE ${filters}`);
+    const total = Number((cnt as any[])[0]?.count ?? 0);
+    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
   })
 
   .get('/commands.json', async (c) => {
-    const rows = await db.execute(sql`
-      SELECT * FROM host_commands ORDER BY created_at DESC LIMIT 100`);
-    return c.json(camelizeAll(rows as any[]));
+    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const statusFilter = c.req.query('status');   // pending/in_progress/done/failed
+    const filters = sql`true
+      ${statusFilter ? sql`AND status = ${statusFilter}` : sql``}
+      ${q ? sql`AND (lower(op) LIKE ${'%' + q + '%'} OR lower(coalesce(sandbox_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(host_id,'')) LIKE ${'%' + q + '%'} OR lower(coalesce(error_message,'')) LIKE ${'%' + q + '%'})` : sql``}`;
+    const rows = await db.execute(sql`SELECT * FROM host_commands WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
+    const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM host_commands WHERE ${filters}`);
+    const total = Number((cnt as any[])[0]?.count ?? 0);
+    return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
   })
 
   .get('/billing.json', async (c) => {

@@ -40,7 +40,14 @@ async function fileSha256(path: string): Promise<string | null> {
 
 export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
-    return c.json(await db.select().from(templates).orderBy(desc(templates.createdAt)).limit(100));
+    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const paginated = c.req.query('paginated') === 'true';
+    const rows = await db.select().from(templates).orderBy(desc(templates.createdAt)).limit(limit).offset(offset);
+    if (!paginated) return c.json(rows);
+    const r = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM templates`);
+    const total = Number((r as any[])[0]?.count ?? 0);
+    return c.json({ rows, total, offset, limit, has_more: offset + rows.length < total });
   })
   .post('/', async (c) => {
     const auth = c.get('auth');

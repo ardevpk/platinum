@@ -300,11 +300,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
-  // Supports state filter (?state=running) and ?limit=. E2B SDK calls this with no filter.
+  //
+  // Supports:
+  //   ?state=running                — filter by lifecycle state
+  //   ?limit=N  (default 50, max 200)
+  //   ?offset=N (default 0)
+  //   ?paginated=true               — opt-in wrapped response shape:
+  //                                   { rows, total, offset, limit, has_more }
+  //                                   (default returns a bare array for E2B-SDK
+  //                                   compatibility)
   .get('/', async (c) => {
     const auth = c.get('auth');
     const stateFilter = c.req.query('state');
-    const limit = Math.min(parseInt(c.req.query('limit') ?? '100'), 1000);
+    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const paginated = c.req.query('paginated') === 'true';
     const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
     const where = and(
       auth.role === 'admin' && !c.req.query('org_id') ? sqlExpr`true` : eq(sandboxes.orgId, orgId),
@@ -313,8 +323,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Hide pool VMs from normal callers — they're internal.
       auth.role === 'admin' ? sqlExpr`true` : sqlExpr`org_id != 'org_pool_warm_internal'`,
     );
-    const rows = await db.select().from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit);
-    return c.json(rows);
+    const rows = await db.select().from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
+    if (!paginated) return c.json(rows);
+    const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
+    return c.json({ rows, total: Number(count ?? 0), offset, limit, has_more: offset + rows.length < Number(count ?? 0) });
   })
 
   .get('/:id', async (c) => {
