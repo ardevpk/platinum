@@ -25,10 +25,11 @@ This is the v1 threat model. Plain language, no checklist theater. Each section 
 │ └───────────────┬─────────────┘                                │
 │                 │                                               │
 │ ┌───────────────▼─────────────────────────────────────────┐   │
-│ │ KVM microVMs — strong isolation, dedicated kernel each  │   │
-│ │  invm-agent (PID 1) on TCP :18047                        │   │
-│ │  sshd on :22                                              │   │
-│ │  user code in :anywhere                                   │   │
+│ │ Cloud Hypervisor microVM (one per sandbox)              │   │
+│ │  - control RPC: AF_VSOCK :18047 only (NO TCP listener)  │   │
+│ │    host dials CH's vsock unix socket with CONNECT 18047 │   │
+│ │  - sshd on :22 (for users who exposed SSH explicitly)   │   │
+│ │  - user code in :anywhere                                │   │
 │ └─────────────────────────────────────────────────────────┘   │
 └────────────────────────────────────────────────────────────────┘
 ```
