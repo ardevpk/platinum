@@ -113,114 +113,51 @@ app.route('/internal/admin', adminRoute);
 //
 // Either gate denies BEFORE any HTML is served so we don't leak the panel's
 // existence to drive-by scans.
-const PANEL_ENABLED = process.env.ENABLE_ADMIN_PANEL !== 'false';
-const PANEL_ALLOW = (process.env.ADMIN_PANEL_ALLOW ?? '').split(',').map(s => s.trim()).filter(Boolean);
-// In production, an empty allowlist is fail-closed: a drive-by GET /_admin/
-// must NOT return HTML just because the operator forgot to set ENABLE_ADMIN_PANEL=false.
-// Set ADMIN_PANEL_ALLOW=<ip|cidr,...> to explicitly opt in (or front the route with Caddy basic-auth).
-const PANEL_FAIL_CLOSED_IN_PROD =
-  process.env.DNAH_PRODUCTION === '1' && PANEL_ALLOW.length === 0;
+// Edge auth (basic auth in front of /dashboard* and /_admin/*) is enforced
+// by Caddy — see infra/caddy/Caddyfile. The app itself only enforces app-level
+// token auth on /v1/* routes. /dashboard and /_admin/ serve static HTML
+// without app-level token auth; the panel JS then prompts for a Bearer token
+// to talk to /v1/*. This is intentional: Basic at the edge is the "this is a
+// real human / dev access" gate, Bearer is the "which org are you" gate.
 
-// clientIp resolves the *trusted* source IP for IP-allowlist checks.
-//
-// Direct connections to :3000 (bypassing Caddy) use the TCP peer address as
-// reported by Bun.serve.requestIP — that can't be spoofed by the client. We
-// only honour X-Real-IP / X-Forwarded-For when the peer is a known trusted
-// upstream (loopback — the Caddy in front). Otherwise an external attacker
-// hitting :3000 directly with no proxy headers would have been treated as
-// 127.0.0.1 (which is in any sane allowlist) — that loophole is closed here.
-// The Bun.serve.fetch handler stamps the peer address on `x-dnah-peer-ip` so
-// every handler sees the same trustworthy value (header is stripped from
-// any inbound request — see below).
-const TRUSTED_PROXY_IPS = new Set(['127.0.0.1', '::1']);
-// Bun.serve.requestIP() returns IPv4-mapped IPv6 ("::ffff:127.0.0.1") for
-// v4 sockets when the listener is dual-stack. Normalise back to v4 so a
-// loopback peer matches both TRUSTED_PROXY_IPS and any operator-set
-// ADMIN_PANEL_ALLOW=127.0.0.1.
-function normalizeIp(ip: string): string {
-  if (ip.startsWith('::ffff:')) return ip.slice('::ffff:'.length);
-  return ip;
-}
-function clientIp(c: any): string {
-  const peer = normalizeIp((c.req.header('x-dnah-peer-ip') ?? '').trim());
-  if (peer && TRUSTED_PROXY_IPS.has(peer)) {
-    const fwd = (c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for')?.split(',')[0] ?? '').trim();
-    if (fwd) return normalizeIp(fwd);
+// Static-from-web helper. Tolerant of two cwds: Bun launched from `apps/api/`
+// under systemd (→ `../web/`) and Bun launched from the repo root (→ `./apps/web/`).
+async function serveWebFile(filename: string, contentType?: string) {
+  for (const base of ['../web/', './apps/web/']) {
+    const file = Bun.file(`${base}${filename}`);
+    if (await file.exists()) {
+      const isHtml = filename.endsWith('.html');
+      const headers: Record<string, string> = {};
+      if (contentType) headers['content-type'] = contentType;
+      if (isHtml) {
+        // HTML changes often — make browsers revalidate so a panel update isn't
+        // masked by a stale tab. Static assets (none today, but if you add
+        // them) can keep their default long cache.
+        headers['cache-control'] = 'no-store, no-cache, must-revalidate';
+      }
+      return new Response(file, { headers });
+    }
   }
-  return peer || '127.0.0.1';
+  return null;
 }
 
-function ipAllowed(ip: string): boolean {
-  if (PANEL_ALLOW.length === 0) return true;
-  if (PANEL_ALLOW.includes(ip)) return true;
-  // Very small CIDR matcher — only IPv4, enough for the common allowlist shapes.
-  for (const e of PANEL_ALLOW) {
-    if (!e.includes('/')) continue;
-    const [base, bitsStr] = e.split('/');
-    const bits = parseInt(bitsStr, 10);
-    if (!Number.isFinite(bits) || bits < 0 || bits > 32) continue;
-    const ipN = ipToInt(ip), baseN = ipToInt(base);
-    if (ipN === null || baseN === null) continue;
-    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
-    if ((ipN & mask) === (baseN & mask)) return true;
+// Root → marketing landing. JSON manifest if the caller wants JSON (so curl/SDK
+// probes still get useful data instead of an HTML page).
+app.get('/', async (c) => {
+  if ((c.req.header('accept') ?? '').includes('application/json')) {
+    return c.json({
+      name: 'DaytoNah',
+      description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
+      version: '0.1',
+      routes: {
+        health: '/health', openapi: '/openapi.json', llms: '/llms.txt',
+        metrics: '/metrics', dashboard: '/dashboard', sandboxes: '/v1/sandboxes',
+      },
+      docs: 'https://github.com/kubet/daytonah',
+    });
   }
-  return false;
-}
-function ipToInt(ip: string): number | null {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some(n => !Number.isFinite(n) || n < 0 || n > 255)) return null;
-  return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
-}
-
-// Root — content-negotiated. Browsers (Accept: text/html) get a tiny landing
-// page that points at /openapi.json, /llms.txt, /health, the GitHub repo and
-// the admin panel. Programmatic callers (curl, fetch, Accept: application/json)
-// get a JSON manifest with the same links. Either way you don't see a bare 404.
-app.get('/', (c) => {
-  const wantsJson = (c.req.header('accept') ?? '').includes('application/json');
-  const manifest = {
-    name: 'DaytoNah',
-    description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
-    version: '0.1',
-    routes: {
-      health:   '/health',
-      openapi:  '/openapi.json',
-      llms:     '/llms.txt',
-      metrics:  '/metrics',
-      admin:    '/_admin/',
-      sandboxes: '/v1/sandboxes',
-    },
-    docs:   'https://github.com/kubet/daytonah',
-  };
-  if (wantsJson) return c.json(manifest);
-  return c.html(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<title>DaytoNah</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-  :root { color-scheme: light dark; }
-  body { font: 15px/1.55 ui-sans-serif,system-ui,-apple-system,sans-serif; max-width: 640px; margin: 4rem auto; padding: 0 1.25rem; }
-  h1 { font-size: 1.75rem; margin: 0 0 .25rem; letter-spacing: -.01em; }
-  p.tag { color: #666; margin: 0 0 2rem; }
-  ul { list-style: none; padding: 0; }
-  li { padding: .35rem 0; }
-  code { font: 13px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; background: rgba(127,127,127,.12); padding: .12em .4em; border-radius: 4px; }
-  a { color: #06f; text-decoration: none; }
-  a:hover { text-decoration: underline; }
-  footer { margin-top: 3rem; color: #888; font-size: 13px; }
-</style></head><body>
-<h1>DaytoNah</h1>
-<p class="tag">Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.</p>
-<ul>
-  <li>Health check &nbsp;·&nbsp; <a href="/health"><code>GET /health</code></a></li>
-  <li>API spec &nbsp;·&nbsp; <a href="/openapi.json"><code>GET /openapi.json</code></a></li>
-  <li>LLM context &nbsp;·&nbsp; <a href="/llms.txt"><code>GET /llms.txt</code></a></li>
-  <li>Prometheus &nbsp;·&nbsp; <a href="/metrics"><code>GET /metrics</code></a></li>
-  <li>Admin panel &nbsp;·&nbsp; <a href="/_admin/"><code>GET /_admin/</code></a> &nbsp;<small>(IP-allowlisted)</small></li>
-  <li>Source &nbsp;·&nbsp; <a href="https://github.com/kubet/daytonah">github.com/kubet/daytonah</a></li>
-</ul>
-<footer>Need an API key? <code>POST /v1/sandboxes</code> with <code>Authorization: Bearer …</code>.</footer>
-</body></html>`);
+  const r = await serveWebFile('landing.html');
+  return r ?? c.text('DaytoNah landing page missing — check apps/web/landing.html', 500);
 });
 
 // LLM context — single file with every endpoint + example. Inspired by
@@ -251,26 +188,21 @@ app.get('/openapi.json', async (c) => {
   return c.notFound();
 });
 
-if (PANEL_ENABLED) {
+// /dashboard → user/org panel (SPA). All sub-paths fall through to the same
+// HTML so client-side routing works. Edge auth (basic) is enforced by Caddy.
+app.get('/dashboard', async (c) => (await serveWebFile('dashboard.html')) ?? c.notFound());
+app.get('/dashboard/*', async (c) => (await serveWebFile('dashboard.html')) ?? c.notFound());
+
+// /_admin/ → operator panel. Edge auth is enforced by Caddy (basic_auth on
+// /_admin/* in the Caddyfile). ENABLE_ADMIN_PANEL=false to kill the route
+// outright if you don't want it served at all.
+if (process.env.ENABLE_ADMIN_PANEL !== 'false') {
   app.get('/_admin/*', async (c) => {
-    if (PANEL_FAIL_CLOSED_IN_PROD) return c.notFound();
-    if (!ipAllowed(clientIp(c))) return c.notFound();   // pretend the route doesn't exist
     const p = c.req.path.replace('/_admin/', '') || 'index.html';
-    for (const base of ['../web/', './apps/web/']) {
-      const file = Bun.file(`${base}${p}`);
-      if (await file.exists()) {
-        const isHtml = p.endsWith('.html') || p === '' || !p.includes('.');
-        return new Response(file, {
-          headers: isHtml ? {
-            // Force browsers to revalidate every time so a panel update isn't masked
-            // by a stale cached HTML/JS sitting in the user's tab.
-            'cache-control': 'no-store, no-cache, must-revalidate',
-            'pragma': 'no-cache',
-          } : {},
-        });
-      }
-    }
-    return c.notFound();
+    // No directory traversal — operator HTML lives in apps/web only.
+    if (p.includes('..') || p.includes('\\')) return c.notFound();
+    const r = await serveWebFile(p);
+    return r ?? c.notFound();
   });
 }
 

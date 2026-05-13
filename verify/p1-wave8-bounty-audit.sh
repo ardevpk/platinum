@@ -22,10 +22,15 @@ set -uo pipefail
 
 CP_HOST=${CP_HOST:-151.115.144.133}
 SBX_HOST=${SBX_HOST:-51.159.202.231}
-CP_API_PORT=${CP_API_PORT:-3000}
+CP_API_PORT=${CP_API_PORT:-3000}             # internal-only (firewalled to loopback)
+CP_PUBLIC_PORT=${CP_PUBLIC_PORT:-443}         # Caddy HTTPS — the public face
 EDGE_PORT=${EDGE_PORT:-80}
 VSOCK_RPC_PORT=${VSOCK_RPC_PORT:-18048}
 PG_PORT=${PG_PORT:-5432}
+# Public base URL all auth tests hit. -k because we're using Caddy internal CA
+# until a real domain is wired in (DEPLOY.md → "HTTPS for the public API").
+API_BASE="https://$CP_HOST:$CP_PUBLIC_PORT"
+CURL='curl -k -sS'
 
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }
@@ -54,18 +59,20 @@ PY
 # ───────────────────────────────────────────────────────────────────────
 H1 "1. port scan — only the intended ports should answer from the internet"
 
-H2 "CP box ($CP_HOST):"
+H2 "CP box ($CP_HOST) — only :22 + :443 should answer:"
 for p in 22 80 443 $CP_API_PORT $PG_PORT $VSOCK_RPC_PORT 3306 6379 27017 5672; do
   st=$(probe_port $CP_HOST $p)
   case "$p:$st" in
-    22:OPEN)            ok "  $p (ssh)  open — expected" ;;
-    $CP_API_PORT:OPEN)  ok "  $p (api)  open — expected" ;;
-    $PG_PORT:BLOCKED|$PG_PORT:*BLOCKED) ok "  $p (postgres) BLOCKED to the internet" ;;
-    $PG_PORT:OPEN)      nok " $p (postgres) IS OPEN — every-IP allowlist is a backdoor" ;;
-    80:OPEN|443:OPEN)   ok "  $p (https/caddy) open — expected when TLS is fronting" ;;
-    80:BLOCKED|443:BLOCKED) echo "  ⓘ  $p closed (Caddy not deployed yet)" ;;
-    *:BLOCKED)          ok "  $p closed (no service)" ;;
-    *:OPEN)             nok " $p unexpectedly OPEN — investigate" ;;
+    22:OPEN)             ok "  $p (ssh)  open — expected" ;;
+    443:OPEN)            ok "  $p (Caddy / HTTPS) open — expected" ;;
+    443:BLOCKED)         nok " $p (Caddy) BLOCKED — the public API should be on :443" ;;
+    $CP_API_PORT:BLOCKED) ok "  $p (Bun :3000) BLOCKED to the internet — firewalled to loopback as intended" ;;
+    $CP_API_PORT:OPEN)   nok " $p (Bun :3000) IS OPEN — should be loopback-only behind Caddy" ;;
+    $PG_PORT:BLOCKED)    ok "  $p (postgres) BLOCKED to the internet" ;;
+    $PG_PORT:OPEN)       nok " $p (postgres) IS OPEN — every-IP allowlist is a backdoor" ;;
+    80:BLOCKED)          ok "  $p (HTTP) closed (auto-redirect disabled; only HTTPS is public)" ;;
+    *:BLOCKED)           ok "  $p closed (no service)" ;;
+    *:OPEN)              nok " $p unexpectedly OPEN — investigate" ;;
   esac
 done
 
@@ -102,7 +109,7 @@ PROTECTED_ROUTES=(
 for spec in "${PROTECTED_ROUTES[@]}"; do
   m=$(echo "$spec" | awk '{print $1}')
   r=$(echo "$spec" | awk '{print $2}')
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 -X "$m" "http://$CP_HOST:$CP_API_PORT$r")
+  code=$($CURL -o /dev/null -w '%{http_code}' -m 5 -X "$m" "$API_BASE$r")
   case "$code" in
     401) ok "  $m $r → 401 (proper deny)" ;;
     403) ok "  $m $r → 403 (proper deny)" ;;
@@ -114,7 +121,7 @@ done
 
 H2 "Public routes return 200 (no auth needed by design):"
 for r in /health /llms.txt /openapi.json /metrics; do
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 "http://$CP_HOST:$CP_API_PORT$r")
+  code=$($CURL -o /dev/null -w '%{http_code}' -m 5 "$API_BASE$r")
   case "$code" in
     200) ok "  GET $r → 200" ;;
     404) ok "  GET $r → 404 (not deployed; not a leak)" ;;
@@ -127,8 +134,8 @@ H1 "3. authentication weaknesses — common token-related shortcuts"
 
 H2 "Dev defaults must be rejected when DNAH_PRODUCTION=1 is set on the box."
 for tok in dev_admin_token_change_me admin password "" "Bearer null"; do
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 \
-    -H "Authorization: Bearer $tok" "http://$CP_HOST:$CP_API_PORT/v1/sandboxes")
+  code=$($CURL -o /dev/null -w '%{http_code}' -m 5 \
+    -H "Authorization: Bearer $tok" "$API_BASE/v1/sandboxes")
   case "$code" in
     401|403) ok "  Bearer '$tok' rejected ($code)" ;;
     200|201) nok "  Bearer '$tok' ACCEPTED ($code) — production trip wire failed" ;;
@@ -137,8 +144,8 @@ for tok in dev_admin_token_change_me admin password "" "Bearer null"; do
 done
 
 H2 "Token in URL query string is NOT accepted (would leak via logs):"
-code=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 \
-  "http://$CP_HOST:$CP_API_PORT/v1/sandboxes?token=${ADMIN_TOKEN:-x}")
+code=$($CURL -o /dev/null -w '%{http_code}' -m 5 \
+  "$API_BASE/v1/sandboxes?token=${ADMIN_TOKEN:-x}")
 case "$code" in
   401|403) ok "  ?token= query string ignored ($code)" ;;
   200)     nok "  ?token= query string accepted ($code) — would leak via reverse-proxy logs" ;;
@@ -148,7 +155,7 @@ esac
 # ───────────────────────────────────────────────────────────────────────
 H1 "4. info-leak surface — response headers must not advertise the stack"
 
-HEADERS=$(curl -fsS -I -m 5 "http://$CP_HOST:$CP_API_PORT/health" 2>&1)
+HEADERS=$($CURL -fI -m 5 "$API_BASE/health" 2>&1)
 echo "$HEADERS" | grep -i '^server:' | grep -qiE 'bun|hono|node|express' && \
   nok "  Server: header reveals the runtime — strip in production reverse proxy" || \
   ok "  Server: header doesn't betray the runtime"
@@ -156,7 +163,7 @@ echo "$HEADERS" | grep -i '^server:' | grep -qiE 'bun|hono|node|express' && \
 # Verbose error message on a malformed body — should NOT include stack trace
 H2 "Malformed JSON to /v1/sandboxes shouldn't leak a stack trace:"
 BODY='{not json'
-RESP=$(curl -sS -m 5 -X POST "http://$CP_HOST:$CP_API_PORT/v1/sandboxes" -H 'content-type: application/json' --data-binary "$BODY")
+RESP=$($CURL -m 5 -X POST "$API_BASE/v1/sandboxes" -H 'content-type: application/json' --data-binary "$BODY")
 echo "$RESP" | grep -iE 'at .*\.ts:[0-9]|stack\":\[' >/dev/null && \
   nok "  malformed-body response contains a stack trace: $(echo $RESP | head -c 120)…" || \
   ok "  malformed-body response is a generic error (no stack trace)"
@@ -187,7 +194,7 @@ H1 "6. edge-proxy hostname-trust check — a forged Host header can't pretend to
 # trusts arbitrary Host headers without validation we can route traffic
 # anywhere on dnah-br0 from the outside.
 for host in '8080-doesnotexist.51.159.202.231.nip.io' '../../../../etc' 'host.docker.internal'; do
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 \
+  code=$($CURL -o /dev/null -w '%{http_code}' -m 5 \
     -H "Host: $host" "http://$SBX_HOST:$EDGE_PORT/")
   case "$code" in
     404) ok "  Host: $host → 404 (route lookup denied)" ;;
@@ -203,8 +210,8 @@ H1 "7. unauthorised cross-host snooping — pretend to be a foreign host-agent"
 # /internal/hosts/* expects a real host id + a token (we use ADMIN_TOKEN).
 # Hitting it cold should refuse.
 for path in "/internal/hosts/host_evil/commands/poll" "/internal/hosts/host_evil/heartbeat" "/internal/hosts/register"; do
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 -X POST \
-    "http://$CP_HOST:$CP_API_PORT$path" -H 'content-type: application/json' --data-binary '{}')
+  code=$($CURL -o /dev/null -w '%{http_code}' -m 5 -X POST \
+    "$API_BASE$path" -H 'content-type: application/json' --data-binary '{}')
   case "$code" in
     401|403) ok "  POST $path → $code (refused)" ;;
     404)     ok "  POST $path → 404 (route guarded)" ;;
@@ -214,14 +221,26 @@ for path in "/internal/hosts/host_evil/commands/poll" "/internal/hosts/host_evil
 done
 
 # ───────────────────────────────────────────────────────────────────────
-H1 "8. admin panel — is it open to the world?"
+H1 "8. dashboard + admin panel — basic auth must challenge"
 
-for path in /_admin/ /_admin/overview.json /admin /admin/dashboard /panel; do
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 "http://$CP_HOST:$CP_API_PORT$path")
+# /dashboard and /_admin/ are wrapped by Caddy basic_auth — anonymous GETs
+# should return 401 with WWW-Authenticate: Basic. Random panel-y guesses
+# should 404 (no route).
+for path in /dashboard /_admin/ /_admin/overview.json; do
+  code=$($CURL -o /dev/null -w '%{http_code}' -m 5 "$API_BASE$path")
   case "$code" in
+    401) ok "  GET $path → 401 (basic-auth challenge — gated)" ;;
+    403) ok "  GET $path → 403 (gated)" ;;
+    200) nok "  GET $path → 200 (panel served WITHOUT auth — basic-auth missing)" ;;
+    *)   echo "  ⓘ  GET $path → $code" ;;
+  esac
+done
+for path in /admin /admin/dashboard /panel /wp-admin; do
+  code=$($CURL -o /dev/null -w '%{http_code}' -m 5 "$API_BASE$path")
+  case "$code" in
+    404)     ok "  GET $path → 404 (no such route)" ;;
     401|403) ok "  GET $path → $code (gated)" ;;
-    404)     ok "  GET $path → 404 (route disabled or unknown)" ;;
-    200)     nok "  GET $path → 200 (admin panel unauthenticated)" ;;
+    200)     nok "  GET $path → 200 (unexpected route)" ;;
     *)       echo "  ⓘ  GET $path → $code" ;;
   esac
 done
