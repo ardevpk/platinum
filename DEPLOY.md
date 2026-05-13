@@ -130,13 +130,19 @@ curl -X POST http://127.0.0.1:3000/v1/sandboxes \
 # wait for it to reach state=running (~10 s for first cold boot, then sub-50 ms via warm pool)
 ```
 
-Run the verify scripts:
+Run the verify suite (per wave, against the live cluster):
 
 ```sh
-bash verify/e2e.sh
-bash verify/snap-restore-e2e.sh
-bash verify/stop-start-e2e.sh
-bash verify/ws-proxy-e2e.sh
+bash verify/p0-features-e2e.sh
+bash verify/p1-features-e2e.sh
+bash verify/p1-wave2-e2e.sh
+bash verify/p1-wave3-e2e.sh
+bash verify/p1-wave4-security-e2e.sh
+bash verify/p1-wave5-tenant-isolation-e2e.sh    # needs DNAH_PSQL (psql to CP DB)
+bash verify/p1-wave6-s3-archive-e2e.sh           # needs DNAH_S3_* env
+bash verify/p1-wave7-continuous-backup-e2e.sh    # needs psql + sudo on a sandbox host
+bash verify/p1-wave8-bounty-audit.sh             # from outside the cluster
+bash verify/perf-quick.sh                        # P50/P95 numbers
 ```
 
 ## Adding a second host (multi-host cluster)

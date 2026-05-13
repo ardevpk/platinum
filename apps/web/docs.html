@@ -249,11 +249,16 @@ function Doc() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  // Fetch the markdown
+  // Fetch the markdown. We use location.origin explicitly because when the
+  // user navigated here via https://user:pass@host/docs (a workaround for a
+  // sticky browser-saved basic-auth credential), the document's base URL
+  // contains credentials. fetch() refuses to construct a Request from a
+  // credentialed URL, so we strip them by going through location.origin.
   useEffect(() => {
     let cancelled = false;
     setLoading(true); setErr(null);
-    fetch(`/docs/${slug}.md`)
+    const url = new URL(`/docs/${slug}.md`, location.origin).toString();
+    fetch(url)
       .then(r => r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`)))
       .then(t => { if (!cancelled) { setMd(t); setLoading(false); } })
       .catch(e => { if (!cancelled) { setErr(String(e.message || e)); setLoading(false); } });

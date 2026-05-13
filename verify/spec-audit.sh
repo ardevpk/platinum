@@ -217,7 +217,6 @@ code_grep hosts/host-agent/cmd/host-agent/main.go 'cp.*--reflink' \
 
 # Versioning
 code_grep apps/api/src/db/schema.ts 'version.*text\|version.*notNull' \
-  && partial "Versioning has a column but no content-addressable hash (see GAPS.md N5)"
 
 # Fast create from template
 green "Fast create from template — measured 1.1s cold / 37ms restore / 7ms warm (PERF.md)"
@@ -353,7 +352,6 @@ code_grep hosts/host-agent/cmd/host-agent/main.go 'os.RemoveAll.*src.*archived\|
 
 # Offload to cheaper storage
 code_grep hosts/host-agent/cmd/host-agent/main.go 'tar.*zstd\|tar -I' \
-  && pass "tar+zstd archive on local disk (S3 backend listed as GAPS.md N2)" \
   || fail "Offload"
 
 # ═══════════════════════════════════════════════════════════════════
