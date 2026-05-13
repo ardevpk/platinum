@@ -60,14 +60,16 @@
 }
 
 # ── web.mikroos.com — human-facing (landing + panels) ───────────────
+# Whole site behind HTTP basic-auth during the dev period. App-level token
+# auth still applies inside the dashboard SPA (Bearer token in /v1/* calls).
+# Basic auth = "is this a real human" gate, Bearer = "which org are you".
+# Drop the `basic_auth *` block when you're ready to expose the landing
+# publicly.
 web.mikroos.com {
 	encode zstd gzip
 	import security_headers
 
-	# Basic-auth gate on the two HTML panels (dev edge gate; app token auth
-	# still applies behind it).
-	@panels path /dashboard* /_admin/*
-	basic_auth @panels {
+	basic_auth {
 		dnah $2a$14$4C4dDI1eU6OtN1TNsWpxH.i9ASL7rEOd5OMmR9M2YGo6XyoD.9Qja
 	}
 
