@@ -61,7 +61,40 @@ export async function readFile(sandboxId: string, path: string, timeoutMs = 1200
 }
 
 // writeFile sends a JSON header + raw bytes. Body is buffered (caller passes Uint8Array).
+// When VSOCK_PROXY_URL is set the whole `<json-hdr><data>` payload goes in one
+// HTTP body and the proxy passes it verbatim to the in-VM agent; the agent
+// replies with a single framed-JSON ack which our proxy returns.
 export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
+  if (VSOCK_PROXY_URL) {
+    const hdr = jsonHeader({ op: "write_file", path, size: body.length, mode });
+    const merged = new Uint8Array(hdr.length + body.length);
+    merged.set(hdr, 0); merged.set(body, hdr.length);
+    const ca = await vsockProxyCA();
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const r = await fetch(`${VSOCK_PROXY_URL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
+          'content-type': 'application/octet-stream',
+        },
+        body: merged,
+        signal: ctl.signal,
+        // @ts-ignore Bun pin
+        tls: ca ? { ca } : undefined,
+      });
+      if (!r.ok) throw new Error(`vsock write_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
+      const raw = new Uint8Array(await r.arrayBuffer());
+      if (raw.length < 4) throw new Error('write_file: short ack');
+      const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
+      const ack = JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as { ok: boolean; error?: string };
+      if (!ack.ok) throw new Error(ack.error || 'write_file failed');
+      return;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   const sess = await openSession(sandboxId, timeoutMs);
   await sess.send(jsonHeader({ op: "write_file", path, size: body.length, mode }));
   await sess.send(body);
@@ -197,7 +230,58 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
   };
 }
 
+// Cross-box deployment toggle. Unset = dial the local vsock unix socket
+// (same-box layout, original behaviour). Set = POST the framed-JSON request
+// to the host-agent's HTTPS proxy and treat its body as the framed-JSON
+// reply. Same wire on both paths so callers stay naive.
+//
+// Set on the CP box's systemd unit when CP and sandbox host live on
+// separate machines, with the matching cert pinned in DNAH_VSOCK_PROXY_CA.
+const VSOCK_PROXY_URL   = process.env.DNAH_VSOCK_PROXY_URL ?? '';
+const VSOCK_PROXY_TOKEN = process.env.DNAH_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
+const VSOCK_PROXY_CA    = process.env.DNAH_VSOCK_PROXY_CA ?? '';
+
+let _vsockProxyCA: Buffer | undefined;
+async function vsockProxyCA(): Promise<Buffer | undefined> {
+  if (_vsockProxyCA || !VSOCK_PROXY_CA) return _vsockProxyCA;
+  const fs = await import('node:fs/promises');
+  _vsockProxyCA = await fs.readFile(VSOCK_PROXY_CA);
+  return _vsockProxyCA;
+}
+
+async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
+  const buf = jsonHeader(body);
+  const ca = await vsockProxyCA();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(`${VSOCK_PROXY_URL}/v1/vsock-rpc/${encodeURIComponent(sandboxId)}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`,
+        'content-type': 'application/octet-stream',
+      },
+      body: buf,
+      signal: ctl.signal,
+      // @ts-ignore Bun-specific: pin the host-agent's self-signed cert
+      tls: ca ? { ca } : undefined,
+    });
+    if (!r.ok) {
+      const text = await r.text().catch(() => '');
+      throw new Error(`vsock-rpc proxy ${r.status}: ${text}`);
+    }
+    const raw = new Uint8Array(await r.arrayBuffer());
+    if (raw.length < 4) throw new Error(`short proxy reply (${raw.length}B)`);
+    const n = new DataView(raw.buffer, raw.byteOffset, 4).getUint32(0, false);
+    if (raw.length < 4 + n) throw new Error(`truncated proxy reply ${raw.length} < 4+${n}`);
+    return JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
+  if (VSOCK_PROXY_URL) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs);
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader(body));

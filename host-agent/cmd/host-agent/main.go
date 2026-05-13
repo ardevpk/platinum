@@ -351,10 +351,26 @@ func main() {
 	}()
 	initGPUPool()
 
-	// 2. Heartbeat loop
+	// 2. Vsock-RPC HTTPS proxy. Lets a control plane on a different machine
+	//    reach the per-sandbox vsock socket (which is a unix path on THIS
+	//    host). Set DNAH_VSOCK_RPC_LISTEN=:18048 to enable; an unset value
+	//    keeps the same-box deployment (control plane dials unix socket
+	//    directly via the chmod-0666'd path). Defence in depth:
+	//      - this listener should be reachable only from the CP IP (nft +
+	//        Scaleway security group),
+	//      - TLS with a pinned self-signed cert (DNAH_VSOCK_RPC_TLS_CERT /
+	//        _KEY) terminates here,
+	//      - Bearer ADMIN_TOKEN required per request,
+	//      - URL is scoped to a single sandboxId; the proxy refuses anything
+	//        that doesn't have a matching local vsock socket.
+	if addr := os.Getenv("DNAH_VSOCK_RPC_LISTEN"); addr != "" {
+		go startVsockRPCProxy(addr)
+	}
+
+	// 3. Heartbeat loop
 	go heartbeatLoop(ctx)
 
-	// 3. Command poll loop
+	// 4. Command poll loop
 	pollLoop(ctx)
 }
 
@@ -2104,6 +2120,101 @@ func stopVM(sandboxID string) {
 //   4. Then it's a raw byte stream to the guest agent
 
 const guestPort = 18047 // matches invm-agent control port
+
+// startVsockRPCProxy serves a tiny HTTPS endpoint that lets a remote control
+// plane forward a single framed-JSON RPC to a sandbox's vsock socket. It
+// exists so the CP can live on a separate machine — the unix socket only
+// makes sense on the host where CH runs.
+//
+// Wire (one POST per RPC):
+//   POST /v1/vsock-rpc/<sandbox-id>
+//   Authorization: Bearer <ADMIN_TOKEN>
+//   Body (octet-stream): <4-byte BE length><JSON request>
+//   Response 200: <4-byte BE length><JSON reply>
+//
+// Defence-in-depth: this listener should also be firewalled to CP-IP only
+// via nftables / Scaleway security group. TLS + bearer here are layer 2/3,
+// the firewall is layer 1.
+func startVsockRPCProxy(addr string) {
+	expectedToken := strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
+	if expectedToken == "" {
+		log.Fatalf("[vsock-rpc] ADMIN_TOKEN must be set when DNAH_VSOCK_RPC_LISTEN is set")
+	}
+	certFile := os.Getenv("DNAH_VSOCK_RPC_TLS_CERT")
+	keyFile  := os.Getenv("DNAH_VSOCK_RPC_TLS_KEY")
+	if certFile == "" || keyFile == "" {
+		log.Fatalf("[vsock-rpc] DNAH_VSOCK_RPC_TLS_CERT and _KEY must be set — refusing to serve cleartext")
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/vsock-rpc/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed); return
+		}
+		auth := r.Header.Get("Authorization")
+		if auth != "Bearer "+expectedToken {
+			w.WriteHeader(http.StatusUnauthorized); _, _ = w.Write([]byte("bad token")); return
+		}
+		sandboxID := strings.TrimPrefix(r.URL.Path, "/v1/vsock-rpc/")
+		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
+			w.WriteHeader(http.StatusBadRequest); _, _ = w.Write([]byte("bad sandbox id")); return
+		}
+		// Bounded body — same cap as invm-agent's framed-JSON reader (16 MiB).
+		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		if err != nil { w.WriteHeader(http.StatusBadRequest); return }
+
+		// Dial the per-sandbox vsock socket using the same shared dialer
+		// the host-agent uses for `guestExec` / `prepGuestForSnapshot`.
+		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway); return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(60 * time.Second))
+		if _, err := conn.Write(body); err != nil {
+			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway); return
+		}
+		// Read one framed-JSON reply (4-byte BE length + body). Handles
+		// ping / exec / stat / list / mkdir / delete / write_file (which
+		// sends a single ack frame after consuming the data bytes inline).
+		// read_file is NOT handled here — its reply is "ack frame + raw
+		// bytes" and needs a separate streaming endpoint. The CP's invmAgent
+		// readFile() falls back to direct-dial when running same-box; in a
+		// cross-box deployment readFile through the proxy isn't supported
+		// yet and the caller gets an error from invmAgent.ts.
+		hdr := make([]byte, 4)
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			http.Error(w, fmt.Sprintf("vsock read header: %v", err), http.StatusBadGateway); return
+		}
+		n := binary.BigEndian.Uint32(hdr)
+		if n > 16*1024*1024 {
+			http.Error(w, fmt.Sprintf("oversized framed reply %d", n), http.StatusBadGateway); return
+		}
+		reply := make([]byte, 4+int(n))
+		copy(reply, hdr)
+		if _, err := io.ReadFull(conn, reply[4:]); err != nil {
+			http.Error(w, fmt.Sprintf("vsock read body: %v", err), http.StatusBadGateway); return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Dnah-Sandbox", sandboxID)
+		_, _ = w.Write(reply)
+	})
+
+	srv := &http.Server{
+		Addr:    addr,
+		Handler: mux,
+		// Short read deadline because the body is small (one framed-JSON
+		// request, capped at 16 MiB). Long write deadline because reply
+		// bodies are similarly small but the dial-handshake-and-pipe can
+		// take a second under load.
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+	log.Printf("[vsock-rpc] proxy listening on %s (TLS, bearer-auth, cert=%s)", addr, certFile)
+	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("[vsock-rpc] ListenAndServeTLS: %v", err)
+	}
+}
 
 type guestReq struct {
 	Op        string   `json:"op"`

@@ -1,6 +1,13 @@
-# DEPLOY.md — provisioning a fresh DaytoNah host
+# DEPLOY.md — provisioning DaytoNah
 
-End-to-end deploy guide. Goes from "blank Scaleway bare-metal box" to "live API at `http://<your_ip>:3000`".
+End-to-end deploy guide. Two topologies are supported:
+
+| Topology | Boxes | Use case |
+|---|---|---|
+| **Single-box** (legacy) | One bare-metal host runs everything — control plane, Postgres, host-agent, edge-proxy, sandboxes. | Trial / single-tenant dev. Cheapest. |
+| **Split-box** (recommended for prod / multi-host) | CP box (Bun + Postgres) + N sandbox hosts (host-agent + CH + edge-proxy). CP-→-sandbox-host RPC goes over an HTTPS vsock-rpc proxy with cert pinning + IP allowlist. | Production, multi-tenant, multi-host. |
+
+Skip to ["Split-box deployment"](#split-box-deployment-control-plane--sandbox-hosts) if you already have a working single-box and want to move CP onto its own machine. The single-box steps below build the sandbox-host half — same procedure either way.
 
 ## Hardware requirements
 
@@ -135,6 +142,166 @@ bash verify/ws-proxy-e2e.sh
 ## Adding a second host (multi-host cluster)
 
 Same steps 1-3 + 6 on the new host. For step 4-5, configure the host agent to point at the existing control plane's DATABASE_URL and the same `dnah-br0` subnet (different IP range allocated by your scheduler). The new host registers itself into the `hosts` table on first heartbeat; the scheduler picks it up automatically.
+
+## Split-box deployment (control plane ↔ sandbox hosts)
+
+### What runs where
+
+| Box | Listens on | Why |
+|---|---|---|
+| **CP box** | `:3000` API · `:5432` Postgres (allowlist) | API + admin panel + DB. Operators reach this. No sandbox bridge — never sees user-uploaded workloads. |
+| **Sandbox host(s)** | `:80` edge-proxy (public) · `:18048` vsock-rpc HTTPS proxy (CP-IP-only) | Where CH runs. Where `dnah-br0` lives. Where exposed-port URLs land. |
+
+### Configuration
+
+The same control-plane binary works in either mode — `DNAH_VSOCK_PROXY_URL` toggles. Unset → dial local unix sockets (single-box). Set → POST framed-JSON RPCs to the named HTTPS proxy. Same wire format on both paths so the rest of the code is naive.
+
+### Provisioning the CP box
+
+```sh
+# (1) Install deps
+apt-get install -y postgresql postgresql-contrib curl git
+curl -fsSL https://bun.sh/install | bash
+
+# (2) Provision Postgres (use a real password, not the dev default)
+DB_PASS=$(openssl rand -hex 24)
+sudo -u postgres psql <<SQL
+CREATE USER daytonah_admin WITH PASSWORD '$DB_PASS';
+CREATE DATABASE daytonah OWNER daytonah_admin;
+GRANT ALL ON SCHEMA public TO daytonah_admin;
+SQL
+
+# (3) Open Postgres to the sandbox host (only). Single-IP allowlist in
+#     pg_hba; iptables as belt-and-braces; postgresql.conf listens on *.
+sed -i "s/^#\?listen_addresses.*/listen_addresses = '*'/" /etc/postgresql/*/main/postgresql.conf
+echo "host daytonah daytonah_admin <SANDBOX_HOST_IP>/32 scram-sha-256" >> /etc/postgresql/*/main/pg_hba.conf
+systemctl restart postgresql
+iptables -I INPUT -p tcp --dport 5432 -j DROP
+iptables -I INPUT -p tcp --dport 5432 -s <SANDBOX_HOST_IP> -j ACCEPT
+iptables -I INPUT -p tcp --dport 5432 -s 127.0.0.1 -j ACCEPT
+
+# (4) Bring schema across from any existing single-box deploy
+# (single-box → split-box migration)
+sudo -u postgres pg_dump --schema-only daytonah > schema.sql
+sudo -u postgres pg_dump --data-only --table=templates --table=orgs --table=api_keys daytonah > essential.sql
+# ship to new CP box, restore there.
+
+# (5) Pin the sandbox-host's vsock-rpc cert. (Generate it on the sandbox
+#     host first — instructions below — then `scp` cert.pem over.)
+scp <SANDBOX_HOST>:/etc/dnah/tls/vsock-proxy.crt /etc/dnah-host-vsock-proxy.crt
+chmod 644 /etc/dnah-host-vsock-proxy.crt
+
+# (6) systemd unit — production env, fail-closed
+cat > /etc/dnah.env <<EOF
+DNAH_PRODUCTION=1
+ADMIN_TOKEN=$(openssl rand -hex 32)
+EDGE_HMAC_SECRET=$(openssl rand -hex 32)
+DATABASE_URL=postgres://daytonah_admin:$DB_PASS@127.0.0.1:5432/daytonah
+DNAH_VSOCK_PROXY_URL=https://<SANDBOX_HOST_IP>:18048
+DNAH_VSOCK_PROXY_CA=/etc/dnah-host-vsock-proxy.crt
+PUBLIC_HOST_IP=<SANDBOX_HOST_IP>
+EDGE_PORT=80
+# … S3 creds as in the single-box section
+EOF
+chmod 600 /etc/dnah.env
+
+cat > /etc/systemd/system/daytonah-control-plane.service <<'EOF'
+[Unit]
+Description=DaytoNah control plane (Bun)
+After=network-online.target postgresql.service
+Wants=network-online.target
+[Service]
+Type=simple
+EnvironmentFile=/etc/dnah.env
+WorkingDirectory=/opt/daytonah/control-plane
+ExecStart=/root/.bun/bin/bun run src/server.ts
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl enable --now daytonah-control-plane
+```
+
+### Provisioning the sandbox host(s)
+
+Same single-box procedure (steps 1-6 above) PLUS:
+
+```sh
+# (a) Generate the vsock-rpc TLS cert. ECDSA P-256 — Bun's TLS client
+#     doesn't accept ed25519. SAN binds the cert to this host's public IP.
+mkdir -p /etc/dnah/tls
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout /etc/dnah/tls/vsock-proxy.key \
+  -out    /etc/dnah/tls/vsock-proxy.crt \
+  -subj '/CN=daytonah-host-vsock-proxy' \
+  -addext "subjectAltName=IP:$(curl -fsS https://api.ipify.org),IP:127.0.0.1" \
+  -days 825
+chmod 600 /etc/dnah/tls/vsock-proxy.key
+chmod 644 /etc/dnah/tls/vsock-proxy.crt
+
+# (b) systemd drop-in turns the proxy on
+mkdir -p /etc/systemd/system/daytonah-host-agent.service.d
+cat > /etc/systemd/system/daytonah-host-agent.service.d/20-vsock-proxy.conf <<EOF
+[Service]
+Environment=DNAH_VSOCK_RPC_LISTEN=:18048
+Environment=DNAH_VSOCK_RPC_TLS_CERT=/etc/dnah/tls/vsock-proxy.crt
+Environment=DNAH_VSOCK_RPC_TLS_KEY=/etc/dnah/tls/vsock-proxy.key
+EOF
+
+# (c) Point host-agent at the CP box; same ADMIN_TOKEN as the CP's /etc/dnah.env
+cat > /etc/systemd/system/daytonah-host-agent.service.d/30-cp-prod.conf <<EOF
+[Service]
+Environment=ADMIN_TOKEN=<MATCHING_ADMIN_TOKEN>
+Environment=CONTROL_PLANE_URL=http://<CP_BOX_IP>:3000
+EOF
+
+# (d) Edge-proxy points at CP box's Postgres and inherits the CP's ADMIN_TOKEN
+mkdir -p /etc/systemd/system/daytonah-edge-proxy.service.d
+cat > /etc/systemd/system/daytonah-edge-proxy.service.d/20-cp-url.conf <<EOF
+[Service]
+Environment=DATABASE_URL=postgres://daytonah_admin:<DB_PASS>@<CP_BOX_IP>:5432/daytonah
+Environment=EDGE_HMAC_SECRET=<MATCHING_HMAC>
+Environment=CONTROL_PLANE_URL=http://<CP_BOX_IP>:3000
+Environment=ADMIN_TOKEN=<MATCHING_ADMIN_TOKEN>
+EOF
+
+# (e) Lock the vsock-rpc listener to the CP box's IP only. The chain name
+#     `daytonah_filter` already exists if you bootstrapped via infra/03-network.sh.
+nft "add rule inet daytonah_filter input tcp dport 18048 ip saddr <CP_BOX_IP> accept"
+nft "add rule inet daytonah_filter input tcp dport 18048 drop"
+
+systemctl daemon-reload
+systemctl restart daytonah-host-agent daytonah-edge-proxy
+# Stop the bundled CP — the new CP box is in charge now
+systemctl disable --now daytonah-control-plane
+```
+
+### Defence-in-depth on the vsock-rpc proxy
+
+The HTTPS endpoint at `:18048` is the most powerful API in the cluster — anyone with valid creds can `/exec` any guest. Three layers protect it:
+
+1. **L4 firewall (nft)** — only the CP box's IP can SYN to `:18048`. Everyone else gets dropped (timeout, no info leak).
+2. **TLS with pinned cert** — the CP only trusts the SAN-matched, self-signed cert from `/etc/dnah/tls/vsock-proxy.crt` (PEM pinned in `DNAH_VSOCK_PROXY_CA`). MITM with an attacker-supplied cert is rejected.
+3. **Bearer ADMIN_TOKEN** — same value on both boxes. Rotated by editing both `/etc/dnah.env` (CP) and the systemd drop-in (sandbox host).
+4. **Per-request `sandboxId` scope** — proxy refuses paths that don't match a `sbx_` ULID; refuses to dial a vsock socket that doesn't exist locally.
+
+### What runs WHERE in split-box mode — quick reference
+
+| Service | CP box | Sandbox host |
+|---|:-:|:-:|
+| `daytonah-control-plane` (Bun + Hono + Drizzle) | ✅ | — |
+| Postgres | ✅ | — |
+| `daytonah-host-agent` (Go) — runs CH children, manages TAPs, polls CP | — | ✅ |
+| `daytonah-edge-proxy` (Bun) — `<port>-<sbx>.<host_ip>.nip.io` URLs | — | ✅ |
+| `vsock-rpc-proxy` (inside host-agent, HTTPS :18048) | — | ✅ |
+| `invm-agent` (Go, PID 1 inside each sandbox, AF_VSOCK only) | — | ✅ |
+
+### Limitations of the cross-box path today
+
+- **`/files GET` (readFile)** goes through a different vsock wire (ack frame + raw bytes streaming) and isn't supported through the HTTPS proxy yet. WriteFile, exec, run-code, ping, stat, list, mkdir, delete all work. ReadFile in cross-box mode falls back to the host-command queue.
+- **mTLS, not just TLS** — the proxy validates the bearer but doesn't authenticate the *peer* via client cert. With nft IP-allowlist that's belt-and-braces enough for a small fleet; add mTLS before you scale to N untrusted operators.
+- **One Postgres** — for HA you'd add a read replica and pg_bouncer in front. Out of scope here.
 
 ## GPU support (VFIO passthrough)
 
