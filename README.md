@@ -1,9 +1,9 @@
 # DaytoNah
 
 Sandbox cloud for AI agents. Each sandbox is a hardware-isolated Linux microVM
-under Cloud Hypervisor, boots in milliseconds, can be exec'd into, snapshotted,
-forked, archived, or moved across hosts. Drop-in replacement for E2B's SDK,
-feature parity with Daytona's toolbox.
+under Cloud Hypervisor, claim-a-warm-VM in milliseconds, can be exec'd into,
+snapshotted, forked, archived, or moved across hosts. Drop-in replacement for
+E2B's SDK, feature parity with Daytona's toolbox.
 
 Bare metal install (not a SaaS, not a kernel-replacement package). One Bun
 control plane, one Go host agent per machine, one tiny Go agent inside each
@@ -16,30 +16,47 @@ all other secrets live in your env — never in this repo. See `.env.example` an
 ## Numbers
 
 Measured this session on the live cluster — Scaleway PAR2 EM-B130E, 6-core AMD
-EPYC 4245P (SMT off), 60 GB DDR5, 2× 1 TB NVMe RAID1. Run `bash
-verify/perf-quick.sh` on the host to reproduce.
+EPYC 4245P (SMT off), 60 GB DDR5, 2× 1 TB NVMe RAID1. Reproducible via
+`bash verify/perf-breakdown.sh` on the host (drains pool to force cold boots;
+needs psql + journalctl access).
 
-| Op | min | P50 | P95 | P99 | Cube published |
-|---|---:|---:|---:|---:|---:|
-| Single warm-pool create | 12 ms | **13 ms** | 28 ms | 31 ms | — |
-| 100 sequential create+delete | — | 22 ms | 39 ms | 47 ms | P50 49 ms |
-| 100 sequential — throughput | — | — | — | — | 7.29 sbx/s · ours **26.32 sbx/s** |
-| 10 parallel claims (wall) | — | — | — | 70 ms | — |
-| `/exec` roundtrip via vsock | 3 ms | **4 ms** | 5 ms | 5 ms | — |
-| Stop → start | — | ~100 ms | — | ~160 ms | — |
-| Stop → archive → unarchive → start | — | ~600 ms | — | ~700 ms | — |
-| Fork (snapshot + clone in one call) | — | **66 ms** | — | — | "coming soon" |
+The headline number people quote on sandbox clouds is "boot time", but it
+covers two very different paths. We measure each separately:
 
-The `/exec` 4 ms P50 is the new vsock RPC path — what used to be a TCP socket on
-the bridge is now Cloud Hypervisor's vsock unix socket with the `CONNECT <port>`
-handshake. Faster than the TCP path was, and unreachable from anything on
-`dnah-br0`.
+| Scenario | What it actually measures | P50 | P95 | P99 |
+|---|---|---:|---:|---:|
+| **Warm allocation** | `POST /v1/sandboxes` → row state=running, claims a pre-booted pool VM. No spawn. Pure DB tx. | **14 ms** | 24 ms | 24 ms |
+| **Cold boot** | Pool drained — real CH spawn: reflink rootfs, setup TAP, start CH, wait for vsock RPC. | **98 ms** | 313 ms | 313 ms |
+| **First-exec after warm allocation** | `POST /v1/sandboxes` → `POST /:id/exec` returning exit_code=0. User-visible time-to-first-command. | **22 ms** | 39 ms | 39 ms |
+| **First-exec after cold boot** | Same, but with cold-spawn. | ~133 ms | — | — |
+| **Resume from paused snapshot** | `pause → resume → running`. Memory + disk restore. | **104 ms** | 104 ms | 104 ms |
+| **`/exec` roundtrip via vsock** | One framed-JSON RPC over CH's vsock unix socket. | **4 ms** | 5 ms | 5 ms |
+| **100 sequential create+delete** | wall throughput, pool refills between iterations. | **22 ms** | 39 ms | 47 ms |
+| **100 sequential — throughput** | sbx/sec | — | — | **26.32 sbx/sec** |
+| **10 parallel claims (drains 10 of 25 pool slots)** | wall to last completion | — | — | **70 ms** |
 
-We don't have an honest 50-concurrent number to print: matching Cube's
-methodology requires a 50-VM warm pool and ours runs 25 to fit the host's RAM
-budget. The numbers in the table — measured against our 25-VM pool — match or
-beat Cube's published 50-concurrent and single-create numbers; we don't claim
-otherwise.
+Stop → start: ~100 ms / ~160 ms (P50 / P99).
+Stop → archive → unarchive → start: ~600 ms / ~700 ms.
+Fork (snapshot + clone, both via vsock): ~66 ms measured in `verify/fork-e2e.sh`.
+
+**On the Cube comparison.** Cube's published numbers (single create P50 49 ms,
+100-sequential 7.29 sbx/s, 50-concurrent P50 61.9 ms) come from undisclosed
+hardware; ours come from the EM-B130E above. Our warm allocation at 14 ms vs
+their 49 ms is ~3.5× — large enough to survive hardware variance — but we won't
+claim "5–8× faster" without a same-box test, which we can't run because
+installing Cube replaces the host kernel. The cold boot number is the honest
+one to use when planning: 98 ms when you exhaust the pool.
+
+**Pool exhaustion behaviour.** Our pool is 25 (RAM-bound on a 60 GB host).
+`verify/cube-bench.sh` runs Cube's 50-concurrent × 8-batches methodology
+against us; once the pool drains, throughput drops from 26 sbx/s to ~1 sbx/s
+because cold spawns serialise on TAP setup. The pool reconciler only refills
+between bursts. This is a known limit — see [`docs/LIMITATIONS.md`](./docs/LIMITATIONS.md).
+
+The 4 ms `/exec` roundtrip is the new vsock RPC path — what used to be a TCP
+socket on the bridge is now Cloud Hypervisor's vsock unix socket with the
+`CONNECT <port>` handshake. Faster than the TCP path was, and unreachable
+from anything on `dnah-br0`.
 
 ## Security
 

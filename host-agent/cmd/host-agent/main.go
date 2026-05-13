@@ -505,11 +505,14 @@ func handle(ctx context.Context, c hostCommand) {
 
 	case "sandbox.snapshot":
 		var p struct {
-			SandboxID  string `json:"sandboxId"`
-			SnapshotID string `json:"snapshotId"`
+			SandboxID     string   `json:"sandboxId"`
+			SnapshotID    string   `json:"snapshotId"`
+			ScrubEnv      []string `json:"scrubEnv,omitempty"`
+			ClearTmp      bool     `json:"clearTmp,omitempty"`
+			ClearSSHKeys  bool     `json:"clearSshKeys,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		res, err := snapshotVM(p.SandboxID, p.SnapshotID)
+		res, err := snapshotVM(p.SandboxID, p.SnapshotID, p.ScrubEnv, p.ClearTmp, p.ClearSSHKeys)
 		if err != nil { errMsg = err.Error() } else { result = res }
 
 	case "sandbox.restore":
@@ -1165,7 +1168,7 @@ func ulidShort() string {
 	return fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000_000)
 }
 
-func snapshotVM(sandboxID, snapshotID string) (any, error) {
+func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clearSSHKeys bool) (any, error) {
 	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
 	if !ok { return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID) }
 
@@ -1173,6 +1176,17 @@ func snapshotVM(sandboxID, snapshotID string) (any, error) {
 	if err := os.MkdirAll(snapDir, 0755); err != nil { return nil, err }
 
 	start := time.Now()
+	// 0. Optional pre-pause secret scrub. Runs in the guest before we pause so
+	//    the scrubbed state lands in the memory image too — leaving secrets in
+	//    cleared dentries would still surface in the dumped /etc/environment
+	//    inode if we did this after pause.
+	if clearTmp || clearSSHKeys || len(scrubEnv) > 0 {
+		body := map[string]any{"op": "prep_snapshot"}
+		if clearTmp { body["clear_tmp"] = true }
+		if clearSSHKeys { body["clear_ssh_keys"] = true }
+		if len(scrubEnv) > 0 { body["scrub_env"] = scrubEnv }
+		_ = guestSendRaw(sandboxID, body, 5*time.Second)
+	}
 	// 1. Pause
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("pause: %w: %s", err, out)

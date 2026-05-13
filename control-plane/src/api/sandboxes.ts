@@ -741,6 +741,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/snapshot', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
+    // Optional secret scrub flags. Default: preserve everything (fork-faithful).
+    // Pass {scrub_env: [...], clear_tmp: true, clear_ssh_keys: true} to wipe
+    // before the memory image is taken — useful when publishing a snapshot as
+    // a shared template. Same semantics as Daytona/E2B's prepare-snapshot
+    // hook; see SECURITY.md §"Fork & snapshot secret behaviour".
+    const body = await c.req.json().catch(() => ({})) as {
+      scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean;
+    };
     const [sbx] = await db.select().from(sandboxes).where(and(
       eq(sandboxes.id, id),
       auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
@@ -755,7 +763,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.snapshot',
-      payload: { sandboxId: id, snapshotId: snapId },
+      payload: {
+        sandboxId: id, snapshotId: snapId,
+        scrubEnv: body.scrub_env && body.scrub_env.length ? body.scrub_env : undefined,
+        clearTmp: body.clear_tmp === true ? true : undefined,
+        clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
+      },
       status: 'pending',
     });
 

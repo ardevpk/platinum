@@ -4,7 +4,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, hostCommands, sandboxes } from '../db/schema';
+import { hosts, hostCommands, sandboxes, auditEvents } from '../db/schema';
 import { eq, and, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
@@ -150,12 +150,40 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/commands/complete', async (c) => {
     const hostId = c.req.param('id');
     const body = CompleteBody.parse(await c.req.json());
+    // Capture the original command so the audit row knows what op finished
+    // and which sandbox it was for. Without this we'd lose the lineage once
+    // the row is mutated below.
+    const [origCmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, body.commandId)).limit(1);
     await db.update(hostCommands).set({
       status: body.status,
       result: body.result,
       errorMessage: body.errorMessage,
       finishedAt: new Date(),
     }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
+
+    // Audit every host-agent VM lifecycle completion. Lets an operator answer
+    // "which host did what to my sandbox and when". Best-effort — never
+    // blocks the host-agent's complete RPC.
+    if (origCmd && origCmd.op?.startsWith('sandbox.')) {
+      const [sbx] = origCmd.sandboxId
+        ? await db.select().from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
+        : [null as any];
+      db.insert(auditEvents).values({
+        id: `aud_${ulid()}`,
+        orgId: sbx?.orgId ?? null,
+        apiKeyId: null,
+        action: `host.${origCmd.op}.${body.status}`,
+        resourceType: 'sandbox',
+        resourceId: origCmd.sandboxId ?? null,
+        metadata: {
+          hostId,
+          commandId: origCmd.id,
+          op: origCmd.op,
+          errorMessage: body.errorMessage ?? null,
+        },
+        ip: null,
+      }).catch(() => {});
+    }
 
     if (body.sandboxStateUpdate) {
       const u = body.sandboxStateUpdate;

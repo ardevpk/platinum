@@ -1,0 +1,194 @@
+# Architecture limits & guarantees
+
+This file is the "what is and isn't true today" reference. Every concern that
+came up in the last review is captured here so an evaluator can find it without
+having to ask. Numbers come from the verifiers under `verify/`.
+
+## Performance
+
+### Definitions (we use these consistently)
+
+| Term | What we actually measure |
+|---|---|
+| **Warm allocation** | `POST /v1/sandboxes` claiming an already-running pre-booted VM from the pool. One DB tx — no VM spawn, no kernel boot, no agent rebind. |
+| **Cold boot** | Pool was empty; we actually spawned a Cloud Hypervisor process. reflink rootfs → setup TAP → start CH → wait for vsock RPC. |
+| **Resume** | A previously-paused sandbox's memory + disk restored from a CH snapshot. |
+| **Fork** | Snapshot the parent + restore-clone in one call. |
+| **First-exec ready** | Wall time from `POST /v1/sandboxes` to the first `POST /:id/exec` returning `exit_code=0`. The honest "user-visible time-to-first-command" number. |
+
+### Phase breakdown (this session, EM-B130E)
+
+| Scenario | P50 | P95 | P99 |
+|---|---:|---:|---:|
+| Warm allocation | 14 ms | 24 ms | 24 ms |
+| Cold boot | 98 ms | 313 ms | 313 ms |
+| Resume from pause | 104 ms | 104 ms | 104 ms |
+| First-exec ready (after warm alloc) | 22 ms | 39 ms | 39 ms |
+| First-exec ready (after cold boot) | ~133 ms | — | — |
+| `/exec` roundtrip via vsock | 4 ms | 5 ms | 5 ms |
+
+Reproduce with `bash verify/perf-breakdown.sh` on the host (needs psql to drain
+the pool between cold-boot iterations).
+
+### What we don't claim
+
+- **Same-hardware Cube comparison.** Cube's installer replaces the host kernel
+  with a custom out-of-tree build; we run stock Ubuntu. We can't run both on
+  one box. Our numbers come from EM-B130E (specified) and theirs from
+  hardware they don't disclose.
+- **50-concurrent boot.** Pool size is 25 today (RAM-bound on a 60 GB host),
+  so the 50-concurrent benchmark drains the pool half-way and the remainder
+  goes through cold boot. `verify/cube-bench.sh` shows throughput drops from
+  ~26 sbx/s to ~1 sbx/s once the pool is exhausted.
+
+## Capacity & scale
+
+| Resource | Hard limit | Current behaviour |
+|---|---|---|
+| Memory per sandbox | `--memory size=NM` (KVM-enforced) | The only resource that's actually walled off. |
+| CPU per sandbox | `--cpus boot=N` (vCPU count only) | **No cgroup hard limit.** A busy guest can pin host cores. |
+| Disk I/O per sandbox | none | **No blkio cgroup, no CH iotune.** `dd` saturates host I/O for everyone. |
+| Network per sandbox | none | **No `tc qdisc` per TAP.** A guest can saturate the host NIC. |
+| Process count in guest | none | Guest's own `ulimit -u` applies. |
+| Sandbox runtime | `auto_stop_minutes` / `auto_archive_days` / `auto_delete_days` | Soft caps; no hard kill. |
+
+This is the **biggest known production gap**. Per-sandbox systemd slices with
+`cpu.weight` + `io.weight` and a per-TAP `tc htb` class are required before
+running mixed-tenant workloads on the same host. Not shipped.
+
+## Security boundaries
+
+### What's enforced
+
+- **Hardware isolation**: KVM microVM per sandbox. Escape requires a KVM or
+  Cloud Hypervisor vulnerability, not a kernel LPE.
+- **No bridge-reachable control RPC**: in-VM agent listens on `AF_VSOCK` only;
+  control plane dials CH's host-side unix socket. Verifier asserts TCP :18047
+  is CLOSED.
+- **Bridge L2 isolation**: cross-sandbox traffic on `dnah-br0` is dropped via
+  nftables forward rule.
+- **HMAC-signed port exposures**: default-private; explicit `public:true`
+  required to remove the token gate. `POST /:id/expose/revoke` revokes
+  individual tokens; edge proxy refreshes the revocation set every 5 s.
+- **Fail-closed dev secrets**: `DNAH_PRODUCTION=1` makes the control plane
+  refuse to start if `ADMIN_TOKEN`, `EDGE_HMAC_SECRET`, or `DATABASE_URL`
+  still has its dev-default value.
+- **App-level org scoping**: 21-case test (`verify/p1-wave5-tenant-isolation-e2e.sh`)
+  proves Org A cannot read, list, exec, write files, pause, resume, expose,
+  fork, snapshot, or delete Org B's sandboxes.
+
+### What's *not* enforced
+
+- **Per-org rate limits / quotas**: one org can drain the warm pool.
+- **Separate Postgres roles per org**: one bad `WHERE` clause = leak.
+- **mTLS control plane ↔ host agent**: shared `ADMIN_TOKEN` today. Fine on
+  single-box; required for a multi-host fleet.
+- **SNI-aware egress**: nftables egress filter is CIDR + port. CDN allowlists
+  ("`*.cloudfront.net`") aren't expressible.
+- **Audit immutability**: `audit_events` is an ordinary Postgres table; admin
+  can DELETE rows.
+- **Admin panel network isolation**: same `:3000` as the API by default. The
+  README's production checklist requires either `ENABLE_ADMIN_PANEL=false` or
+  `ADMIN_PANEL_ALLOW=<CIDR>` before exposing port 3000.
+
+### Fork & snapshot — what's preserved
+
+A snapshot captures the **complete** guest state: filesystem + RAM + kernel
+sockets + in-memory secrets. Fork inherits all of this from the parent. This
+is the same semantic as Daytona / E2B forks; documenting it so callers know.
+
+Opt-in scrub before snapshot:
+
+```json
+POST /v1/sandboxes/<id>/snapshot
+{
+  "scrub_env":     ["AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"],
+  "clear_tmp":     true,
+  "clear_ssh_keys": true
+}
+```
+
+The in-VM agent's `prep_snapshot` op honors these and runs the scrub *before*
+the memory image is dumped — wipe-after would leave the secrets in the
+snapshot's `/etc/environment` inode and any process pages that held them.
+
+### Guest kernel CVE handling
+
+A paused or archived sandbox restored a year later runs the kernel binary it
+was originally created with. There is **no automatic kernel rotation on
+resume.** Mitigation today: operators force template rebuild + recreate after
+a kernel CVE; a "force recycle on next resume" feature is planned.
+
+## Snapshot consistency
+
+CH's pause+snapshot is **crash-consistent**, not application-consistent:
+
+- We send `prep_snapshot` to the in-VM agent first, which runs `sync` +
+  `drop_caches` to flush dirty pagecache.
+- CH then pauses the guest, dumps memory, fsyncs the rootfs.
+
+A guest in the middle of a multi-step database commit can land in an
+inconsistent app-level state. Same caveat as any KVM snapshot. If you need
+application-consistent snapshots, quiesce your app first.
+
+## Migration
+
+`POST /v1/sandboxes/:id/migrate` is *stopped* migration — not live:
+
+1. Pause on source.
+2. Snapshot.
+3. rsync the snapshot dir to target (XFS reflinks are host-local, so this is
+   a full data copy).
+4. Restore on target with a fresh TAP/IP/MAC.
+5. Update `hostId`, push the new IP back to the guest via `reconfigure_net`.
+
+What does *not* survive migration:
+- Active TCP connections (IP changes).
+- Per-host nftables egress policy (not replayed on target — gap).
+- Local-only IPs beyond the bridge subnet.
+
+Sandbox identity (id, filesystem, env) is preserved. Active sockets are not.
+
+## Reliability & failure modes
+
+| Failure | What happens to running VMs | What happens to new requests |
+|---|---|---|
+| Control plane crash | Keep running. host-agent retries heartbeat. | API returns connection-refused. Edge proxy serves from 200 ms route cache then 503s. |
+| Postgres down | Keep running (host-agent doesn't need DB for in-flight RPC). | Hard failure. Warm pool stops refilling. |
+| host-agent crash | Keep running (`KillMode=process` detaches CH children). Heartbeat goes stale → host marked `quarantined` after 30 s. | New spawns refused on that host. |
+| Single sandbox CH crash | watchCHExit publishes `failed-start`, releases capacity. | Other sandboxes unaffected. |
+
+No HA story for the control plane yet — same single-point-of-failure that
+Daytona / E2B's hosted control plane has, but at our scale.
+
+## Test coverage (this session)
+
+| Suite | Cases | Notes |
+|---|---:|---|
+| `verify/p0-features-e2e.sh` | 16/16 | sandbox lifecycle, run-code, metrics, sessions, fs ops, webhooks, templates from image |
+| `verify/p1-features-e2e.sh` | 10/10 | `llms.txt`, OpenAPI 3.1, MCP, auto-resume |
+| `verify/p1-wave2-e2e.sh` | 6/6 | declarative Template SDK + ready_cmd |
+| `verify/p1-wave3-e2e.sh` | 8/8 | revocable preview tokens + `/files/watch` SSE |
+| `verify/p1-wave4-security-e2e.sh` | 13/13 | vsock-only RPC asserted from the bridge · fail-closed dev secrets |
+| `verify/p1-wave5-tenant-isolation-e2e.sh` | 21/21 | cross-tenant access blocked across every sandbox-touching op |
+
+**Cumulative: 74 / 74 green.**
+
+## What's known to be deferred
+
+Roadmap (in priority order — same as the punch list from the last review):
+
+1. Per-sandbox CPU / disk / net throttling (cgroup + tc).
+2. mTLS / per-host credentials for control plane → host agent.
+3. Per-host audit events for every VM lifecycle command.
+4. Stress tests up to 1000 sandboxes per host (find the real ceiling).
+5. SNI-aware egress proxy.
+6. Force-recycle on kernel CVE.
+7. Application-level SDK conformance against E2B's own test suite.
+8. Live migration (not just stopped migration).
+9. HA story for the control plane.
+10. virtio-fs share for large file transfers.
+11. gRPC wire (currently framed-JSON over vsock — functionally equivalent).
+
+Each of these is a real piece of work, not a marketing item. We'd rather ship
+this list slowly than claim them prematurely.

@@ -43,6 +43,10 @@ type req struct {
 	Size     int64  `json:"size,omitempty"`
 	Mode     uint32 `json:"mode,omitempty"`
 	Recurse  bool   `json:"recurse,omitempty"`
+	// prep_snapshot params (optional secret/state scrub before the snapshot)
+	ScrubEnv     []string `json:"scrub_env,omitempty"`     // env keys to unset in /etc/environment
+	ClearTmp     bool     `json:"clear_tmp,omitempty"`     // rm -rf /tmp/* /var/tmp/*
+	ClearSSHKeys bool     `json:"clear_ssh_keys,omitempty"`// truncate /root/.ssh/authorized_keys
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -124,7 +128,7 @@ func handle(c net.Conn) {
 		case "list_dir": out = doListDir(r.Path)
 		case "delete_path": out = doDeletePath(r.Path, r.Recurse)
 		case "mkdir": out = doMkdir(r.Path, r.Mode)
-		case "prep_snapshot": out = doPrepSnapshot()
+		case "prep_snapshot": out = doPrepSnapshot(r)
 		default:    out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
 		if err := writeJSON(c, out); err != nil {
@@ -191,7 +195,35 @@ func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
 // Net effect after restore: each clone's memory image is mostly zero pages, which KSM
 // merges to a single shared page across all clones. Per-clone unique bytes drops
 // substantially.
-func doPrepSnapshot() resp {
+func doPrepSnapshot(r req) resp {
+	// 0. Optional secret/state scrub before the memory image is taken. Caller
+	//    decides what to wipe — keeping this opt-in keeps the default behaviour
+	//    fork-faithful (E2B / Daytona semantic) while making it trivial for a
+	//    caller that knows it's about to publish a template to nuke secrets.
+	if r.ClearTmp {
+		// Strip /tmp and /var/tmp contents but keep the dirs. ENOENT is fine
+		// (tmpfs may have been freshly mounted).
+		_ = exec.Command("sh", "-c", "rm -rf /tmp/* /tmp/.[!.]* /var/tmp/* /var/tmp/.[!.]* 2>/dev/null").Run()
+	}
+	if r.ClearSSHKeys {
+		_ = os.Truncate("/root/.ssh/authorized_keys", 0)
+	}
+	if len(r.ScrubEnv) > 0 {
+		// Filter /etc/environment in-place: drop any line whose KEY matches.
+		raw, err := os.ReadFile("/etc/environment")
+		if err == nil {
+			lines := strings.Split(string(raw), "\n")
+			drop := map[string]bool{}
+			for _, k := range r.ScrubEnv { drop[k] = true }
+			kept := make([]string, 0, len(lines))
+			for _, l := range lines {
+				if i := strings.IndexByte(l, '='); i > 0 && drop[l[:i]] { continue }
+				kept = append(kept, l)
+			}
+			_ = os.WriteFile("/etc/environment", []byte(strings.Join(kept, "\n")), 0644)
+		}
+	}
+
 	// 1. Sync filesystem caches to disk.
 	_ = exec.Command("sync").Run()
 	// 2. Drop page/dentry/inode caches (root-only proc file).
