@@ -133,17 +133,36 @@ application-consistent snapshots, quiesce your app first.
 
 ## Migration
 
-`POST /v1/sandboxes/:id/migrate` is *stopped* migration — not live:
+Two paths today, both *stopped* (not live) — pick the one that fits the
+operational scenario:
+
+### A. Stop → archive → resume (preferred when target host is decided lazily)
+
+1. `POST /:id/pause` — guest is suspended.
+2. `POST /:id/archive` — tar+zstd the vmdir, upload to S3 (`s3://<bucket>/<prefix>/archives/<id>.tar.zst`),
+   delete the local copy. DB row records `archive_s3_bucket/key/etag/size`.
+3. Original host can fail / be drained / be removed entirely.
+4. `POST /:id/resume` — control plane re-picks a host via the scheduler,
+   sends `sandbox.unarchive` with the S3 key; that host downloads the
+   archive, extracts to its own vmdir, then `sandbox.start` boots CH.
+
+This is the *Daytona-equivalent* path. Cross-host fallout proven by
+`verify/p1-wave6-s3-archive-e2e.sh` (12/12 green).
+
+### B. `POST /v1/sandboxes/:id/migrate` (older, host-to-host rsync)
 
 1. Pause on source.
 2. Snapshot.
-3. rsync the snapshot dir to target (XFS reflinks are host-local, so this is
-   a full data copy).
+3. rsync the snapshot dir to a *named* target (XFS reflinks are host-local,
+   so this is a full data copy).
 4. Restore on target with a fresh TAP/IP/MAC.
 5. Update `hostId`, push the new IP back to the guest via `reconfigure_net`.
 
-What does *not* survive migration:
-- Active TCP connections (IP changes).
+Useful when both hosts are online; redundant once the S3 offload path is in
+play. Will probably be deprecated in favour of (A).
+
+What does *not* survive either path:
+- Active TCP connections (IP changes; new TAP, new MAC).
 - Per-host nftables egress policy (not replayed on target — gap).
 - Local-only IPs beyond the bridge subnet.
 
@@ -171,24 +190,35 @@ Daytona / E2B's hosted control plane has, but at our scale.
 | `verify/p1-wave3-e2e.sh` | 8/8 | revocable preview tokens + `/files/watch` SSE |
 | `verify/p1-wave4-security-e2e.sh` | 13/13 | vsock-only RPC asserted from the bridge · fail-closed dev secrets |
 | `verify/p1-wave5-tenant-isolation-e2e.sh` | 21/21 | cross-tenant access blocked across every sandbox-touching op |
+| `verify/p1-wave6-s3-archive-e2e.sh` | 12/12 | sandbox archive uploads to S3 · local copy freed · jail wiped → S3-backed `/resume` brings it back on a re-picked host · filesystem content preserved end-to-end |
 
-**Cumulative: 74 / 74 green.**
+**Cumulative: 86 / 86 green.**
 
 ## What's known to be deferred
 
-Roadmap (in priority order — same as the punch list from the last review):
+Roadmap, ordered by priority:
 
-1. Per-sandbox CPU / disk / net throttling (cgroup + tc).
-2. mTLS / per-host credentials for control plane → host agent.
-3. Per-host audit events for every VM lifecycle command.
-4. Stress tests up to 1000 sandboxes per host (find the real ceiling).
-5. SNI-aware egress proxy.
-6. Force-recycle on kernel CVE.
-7. Application-level SDK conformance against E2B's own test suite.
-8. Live migration (not just stopped migration).
-9. HA story for the control plane.
-10. virtio-fs share for large file transfers.
-11. gRPC wire (currently framed-JSON over vsock — functionally equivalent).
+1. Per-sandbox CPU / disk / net throttling (cgroup `cpu.weight`/`io.weight` +
+   `tc htb` per TAP). Biggest production gap. Memory's the only resource
+   actually walled off today.
+2. mTLS / per-host credentials for control plane → host agent. Single shared
+   `ADMIN_TOKEN` is fine on a single box, weak on a multi-host fleet.
+3. Stress tests up to 1000 sandboxes per host (find the real ceiling).
+4. SNI-aware egress proxy. Current nftables filter is CIDR + port, can't
+   express `*.cloudfront.net`.
+5. Force-recycle on kernel CVE — auto-rebuild templates + recreate paused/
+   archived sandboxes when the embedded kernel is older than threshold.
+6. Application-level SDK conformance against E2B's own test suite.
+7. Live migration (not just stopped migration). Active TCP sockets break on
+   the IP swap today.
+8. HA story for the control plane. Single Bun process / Postgres today.
+9. virtio-fs share for large file transfers (large `/files PUT` goes over
+   vsock today).
+10. gRPC wire (currently framed-JSON over vsock — functionally equivalent;
+    gRPC adds proto-gen ergonomics).
+11. Per-org Postgres roles + per-org rate limits (one org can drain the warm
+    pool from another today).
+12. Audit log immutability (`audit_events` is an ordinary Postgres table).
 
 Each of these is a real piece of work, not a marketing item. We'd rather ship
 this list slowly than claim them prematurely.

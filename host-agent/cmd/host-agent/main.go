@@ -29,6 +29,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/kubet/daytonah/host-agent/internal/s3"
 )
 
 
@@ -83,6 +85,11 @@ var (
 	ipOffset   = parseEnvInt("IP_OFFSET", 0)
 	nextIPNum  = ((1 << 8) | 1) + ipOffset
 	usedIPs    = map[int]bool{}
+
+	// S3 client for cross-host archive offload (Scaleway / R2 / AWS / MinIO).
+	// nil when DNAH_S3_* env vars aren't set — in that case archive falls back
+	// to local-only and unarchive cross-host fails fast with a clear error.
+	s3Client *s3.Client
 )
 
 func parseEnvInt(k string, dflt int) int {
@@ -282,6 +289,22 @@ func main() {
 	}
 	log.Printf("[host-agent] v%s host_id=%s region=%s/%s public_ip=%s", agentVersion, hostID, region, zone, publicIP)
 	tuneKSM()
+
+	// Init S3 client for cross-host archive offload. Optional — if env vars
+	// aren't set we keep the local-only behaviour. Logged either way so
+	// the operator can see whether offload is on without grepping config.
+	if cfg := s3.FromEnv(); cfg.Enabled() {
+		c, err := s3.New(cfg)
+		if err != nil {
+			log.Printf("[host-agent] s3: init failed (%v) — archive will be local-only", err)
+		} else {
+			s3Client = c
+			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q",
+				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
+		}
+	} else {
+		log.Printf("[host-agent] s3: disabled (no DNAH_S3_ENDPOINT/BUCKET/ACCESS_KEY) — archive is local-only")
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -557,39 +580,76 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "sandbox.archive":
-		// Tar+zstd the sandbox's vms/<id>/ dir → archive/<id>.tar.zst, then remove
-		// the hot dir. Sandbox must already be stopped (no live CH).
+		// Tar+zstd the sandbox's vms/<id>/ dir → archive/<id>.tar.zst, then
+		// upload to S3 (if configured) so cross-host restore works, then
+		// remove the local hot dir AND the local archive copy. Sandbox must
+		// already be stopped (no live CH). Daytona-style: archive is the
+		// "source of truth in object storage" tier.
 		var p struct{ SandboxID string `json:"sandboxId"` }
 		_ = json.Unmarshal(c.Payload, &p)
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
 		archDir := filepath.Join(dataRoot, "archive")
 		_ = os.MkdirAll(archDir, 0755)
 		archPath := filepath.Join(archDir, p.SandboxID+".tar.zst")
-		// Use tar+zstd. zstd flag in tar gives ~3-5x compression on snap dirs.
 		out, err := exec.Command("tar", "-I", "zstd -T0", "-cf", archPath, "-C", filepath.Join(dataRoot, "vms"), p.SandboxID).CombinedOutput()
 		if err != nil {
 			errMsg = fmt.Sprintf("archive tar: %v: %s", err, string(out))
 			break
 		}
-		fi, statErr := os.Stat(archPath)
-		if statErr == nil {
-			result = map[string]any{"ok": true, "path": archPath, "sizeBytes": fi.Size()}
-		} else {
-			result = map[string]any{"ok": true, "path": archPath}
+		fi, _ := os.Stat(archPath)
+		var s3Key string
+		var s3ETag string
+		if s3Client != nil {
+			s3Key = s3Client.Key("archives", p.SandboxID+".tar.zst")
+			t0 := time.Now()
+			etag, n, uerr := s3Client.Upload(context.Background(), archPath, s3Key)
+			if uerr != nil {
+				errMsg = fmt.Sprintf("archive s3 upload: %v", uerr)
+				break
+			}
+			s3ETag = etag
+			log.Printf("[host-agent] sandbox %s archive uploaded to s3://%s/%s (%d bytes, %dms)",
+				p.SandboxID, s3Client.Bucket(), s3Key, n, time.Since(t0).Milliseconds())
+			// Cross-host: with S3 holding the master copy, drop the local
+			// archive too — keeps host disk usage proportional to active
+			// sandboxes only. unarchive will re-fetch on demand.
+			_ = os.Remove(archPath)
 		}
-		// Now safe to remove hot dir.
+		result = map[string]any{
+			"ok": true, "path": archPath,
+			"sizeBytes": func() int64 { if fi != nil { return fi.Size() }; return 0 }(),
+			"s3Bucket": func() string { if s3Client != nil { return s3Client.Bucket() }; return "" }(),
+			"s3Key":    s3Key,
+			"s3ETag":   s3ETag,
+		}
 		_ = os.RemoveAll(src)
-		log.Printf("[host-agent] sandbox %s archived to %s", p.SandboxID, archPath)
+		log.Printf("[host-agent] sandbox %s archived (local=%s s3Key=%s)", p.SandboxID, archPath, s3Key)
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "archived"}
 
 	case "sandbox.unarchive":
-		// Reverse: extract archive/<id>.tar.zst back into vms/<id>/.
-		var p struct{ SandboxID string `json:"sandboxId"` }
+		// Reverse: extract archive/<id>.tar.zst back into vms/<id>/. If the
+		// local copy is missing AND we have an s3 key, fetch from S3 first —
+		// that's how a different host (re-scheduled by the control plane
+		// after the original host went away) can restore the same sandbox.
+		var p struct {
+			SandboxID string `json:"sandboxId"`
+			S3Key     string `json:"s3Key,omitempty"`
+		}
 		_ = json.Unmarshal(c.Payload, &p)
 		archPath := filepath.Join(dataRoot, "archive", p.SandboxID+".tar.zst")
 		if _, err := os.Stat(archPath); err != nil {
-			errMsg = fmt.Sprintf("archive not found: %s", archPath)
-			break
+			if s3Client == nil || p.S3Key == "" {
+				errMsg = fmt.Sprintf("archive not found locally and no s3 key: %s", archPath)
+				break
+			}
+			t0 := time.Now()
+			n, derr := s3Client.Download(context.Background(), p.S3Key, archPath)
+			if derr != nil {
+				errMsg = fmt.Sprintf("archive s3 download: %v", derr)
+				break
+			}
+			log.Printf("[host-agent] sandbox %s archive fetched from s3://%s/%s (%d bytes, %dms)",
+				p.SandboxID, s3Client.Bucket(), p.S3Key, n, time.Since(t0).Milliseconds())
 		}
 		_ = os.MkdirAll(filepath.Join(dataRoot, "vms"), 0755)
 		out, err := exec.Command("tar", "-I", "zstd -T0", "-xf", archPath, "-C", filepath.Join(dataRoot, "vms")).CombinedOutput()
@@ -597,7 +657,8 @@ func handle(ctx context.Context, c hostCommand) {
 			errMsg = fmt.Sprintf("unarchive tar: %v: %s", err, string(out))
 			break
 		}
-		// Keep the archive on disk — it's effectively a backup. Caller can delete via sandbox.delete_dir if desired.
+		// Keep the local copy as a hot cache — next archive cycle can re-use
+		// it if nothing changed. S3 is the master, this is just convenience.
 		result = map[string]any{"ok": true}
 		log.Printf("[host-agent] sandbox %s unarchived from %s", p.SandboxID, archPath)
 

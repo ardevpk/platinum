@@ -206,6 +206,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
       }
       if (u.state === 'deleted') upd.deletedAt = new Date();
+      // sandbox.archive completion carries the s3 coordinates on the result
+      // payload — record them on the row so a later cross-host unarchive can
+      // pull from object storage. Only persist when state actually flips to
+      // 'archived' so we don't accidentally clobber on other transitions.
+      if (u.state === 'archived' && origCmd?.op === 'sandbox.archive') {
+        const r = (body.result ?? {}) as any;
+        if (r.s3Bucket) upd.archiveS3Bucket = r.s3Bucket;
+        if (r.s3Key)    upd.archiveS3Key    = r.s3Key;
+        if (r.s3ETag)   upd.archiveS3Etag   = r.s3ETag;
+        if (typeof r.sizeBytes === 'number') upd.archivedSizeBytes = r.sizeBytes;
+      }
       await db.update(sandboxes).set(upd).where(eq(sandboxes.id, u.sandboxId));
 
       // Fire webhooks for every state transition. Best-effort, doesn't block.

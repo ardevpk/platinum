@@ -705,15 +705,32 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     // If archived, queue an unarchive first; chain start after.
+    // Cross-host: when the sandbox has an S3 archive key we can unarchive
+    // anywhere — re-pick a host via the scheduler if the original host is
+    // unhealthy or gone. Without an S3 key we MUST land on the original host
+    // (only it has the .tar.zst on disk). Daytona-equivalent semantics.
     if (sbx.state === 'archived') {
-      await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+      let targetHostId = sbx.hostId!;
+      if (sbx.archiveS3Key) {
+        try {
+          const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0 });
+          if (sched) targetHostId = sched.hostId;
+        } catch {
+          // Fall back to original host if the scheduler can't pick.
+        }
+        if (targetHostId !== sbx.hostId) {
+          await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
+        } else {
+          await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+        }
+      } else {
+        await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+      }
       const unCmd = `cmd_${ulid()}`;
       await db.insert(hostCommands).values({
-        id: unCmd, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.unarchive',
-        payload: { sandboxId: id }, status: 'pending',
+        id: unCmd, hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
+        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined }, status: 'pending',
       });
-      // Wait for the unarchive to complete before queuing the start (host-agent is single-threaded
-      // per command op anyway, but we want a clean state transition).
       const deadline = Date.now() + 60_000;
       while (Date.now() < deadline) {
         const r = await db.execute(sqlExpr`SELECT status FROM ${hostCommands} WHERE id = ${unCmd} LIMIT 1`);
@@ -724,17 +741,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // Re-load to pick up any host_id rebind from the unarchive branch above.
+    const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
     await db.insert(hostCommands).values({
       id: `cmd_${ulid()}`,
-      hostId: sbx.hostId!,
+      hostId: fresh!.hostId!,
       sandboxId: id,
       op: 'sandbox.start',
       payload: { sandboxId: id },
       status: 'pending',
     });
     await audit(auth, 'sandbox.start', id, c);
-    return c.json({ id, state: 'starting' });
+    return c.json({ id, state: 'starting', host_id: fresh!.hostId });
   })
 
   // ── snapshots ──
@@ -1043,11 +1062,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
     }
     if (sbx.state === 'archived') {
-      await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+      // Same cross-host logic as /start above — re-pick a host via the
+      // scheduler when the archive lives in S3, fall back to the original
+      // when it's local-only.
+      let targetHostId = sbx.hostId!;
+      if (sbx.archiveS3Key) {
+        try {
+          const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0 });
+          if (sched) targetHostId = sched.hostId;
+        } catch {}
+        if (targetHostId !== sbx.hostId) {
+          await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
+        } else {
+          await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+        }
+      } else {
+        await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
+      }
       const unCmd = `cmd_${ulid()}`;
       await db.insert(hostCommands).values({
-        id: unCmd, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.unarchive',
-        payload: { sandboxId: id }, status: 'pending',
+        id: unCmd, hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
+        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined }, status: 'pending',
       });
       const deadline = Date.now() + 60_000;
       while (Date.now() < deadline) {
@@ -1058,13 +1093,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await Bun.sleep(50);
       }
     }
+    const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
     await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.start',
+      id: `cmd_${ulid()}`, hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
       payload: { sandboxId: id }, status: 'pending',
     });
     await audit(auth, 'sandbox.resume', id, c);
-    return c.json({ id, state: 'starting' });
+    return c.json({ id, state: 'starting', host_id: fresh!.hostId });
   })
 
   // POST /:id/egress-policy — per-sandbox outbound network policy. Translates to

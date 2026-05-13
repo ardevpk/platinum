@@ -144,6 +144,14 @@ export const sandboxes = pgTable('sandboxes', {
   // Lineage. Set at fork/clone time so the panel can render a tree and we can
   // refuse to delete a parent while live forks reference it.
   forkedFromId:      text('forked_from_id'),
+  // Cross-host archive offload. Set when sandbox.archive uploads to S3-
+  // compatible object storage; an unarchive on any host can re-fetch from
+  // here. If null, archive is local-only and unarchive must run on the host
+  // that holds the .tar.zst file. See docs/LIMITATIONS.md.
+  archiveS3Bucket:   text('archive_s3_bucket'),
+  archiveS3Key:      text('archive_s3_key'),
+  archiveS3Etag:     text('archive_s3_etag'),
+  archivedSizeBytes: bigint('archived_size_bytes', { mode: 'number' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }),
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),

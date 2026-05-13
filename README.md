@@ -98,7 +98,7 @@ What's missing — deferred work, documented in `SECURITY.md`:
 ## Test posture
 
 Every shipped feature has an end-to-end verifier hitting the live cluster.
-Cumulative this session: **53 / 53 green**.
+Cumulative this session: **86 / 86 green**.
 
 | Suite | Cases | What it covers |
 |---|---:|---|
@@ -107,6 +107,8 @@ Cumulative this session: **53 / 53 green**.
 | `verify/p1-wave2-e2e.sh` | 6/6 | declarative Template builder + ready_cmd + agent skill |
 | `verify/p1-wave3-e2e.sh` | 8/8 | revocable preview-URL tokens + `/files/watch` SSE stream |
 | `verify/p1-wave4-security-e2e.sh` | 13/13 | `--vsock` present in CH cmdline · TCP :18047 unreachable from bridge · vsock RPC works for `/exec` + `/files` + pause/resume · README clean of secrets · fail-closed under `DNAH_PRODUCTION=1` |
+| `verify/p1-wave5-tenant-isolation-e2e.sh` | 21/21 | Org A blocked from read · list · exec · file write · pause · resume · expose · fork · snapshot · delete on Org B's sandbox; symmetric; admin can see both |
+| `verify/p1-wave6-s3-archive-e2e.sh` | 12/12 | sandbox archive uploads to S3 · DB row records bucket+key+etag+size · local copy freed → simulate host loss → `/resume` re-picks a host, pulls from S3, marker file survives |
 
 `bash verify/cube-bench.sh` runs the head-to-head against Cube's
 methodology; numbers above came from that plus `perf-quick.sh`.
@@ -125,6 +127,7 @@ methodology; numbers above came from that plus `perf-quick.sh`.
 | Per-sandbox metrics (cpu/mem/disk) | partial | ✅ `getMetrics()` | ✅ `GET /:id/metrics` |
 | Lifecycle webhooks (HMAC-signed) | ✅ Svix | ✅ | ✅ `x-dnah-signature: sha256=…` |
 | Auto-stop / archive / delete | ✅ | ✅ | ✅ `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days` |
+| **Cross-host archive offload** (any host can resume) | ✅ S3-backed | ✅ | ✅ `sandbox.archive` uploads `.tar.zst` to S3-compatible storage; `/resume` re-picks a host via the scheduler and pulls from S3 |
 | Env vars on create | ✅ | ✅ | ✅ E2B or native shape |
 | Floating-tag rejection | ✅ | — | ✅ (on image **and** base_image) |
 | **Fork** as single API call | 🟡 experimental | 🟡 two-step | ✅ `/:id/fork` (66 ms total) |
@@ -245,9 +248,9 @@ GET    /v1/sandboxes                  list
 GET    /v1/sandboxes/:id              read
 DELETE /v1/sandboxes/:id              delete
 POST   /v1/sandboxes/:id/stop|pause   freeze to disk
-POST   /v1/sandboxes/:id/start|resume restore (auto-unarchives)
-POST   /v1/sandboxes/:id/archive      tar+zstd to cold storage
-POST   /v1/sandboxes/:id/migrate      cross-host move
+POST   /v1/sandboxes/:id/start|resume restore (auto-unarchives, cross-host via S3 if offloaded)
+POST   /v1/sandboxes/:id/archive      tar+zstd → S3-compatible object storage; local copy freed
+POST   /v1/sandboxes/:id/migrate      stopped cross-host move (live migration deferred)
 POST   /v1/sandboxes/:id/fork         snapshot + clone in one call
 
 # Code & I/O (all over vsock under the hood)
