@@ -66,6 +66,19 @@ web.mikroos.com {
 	encode zstd gzip
 	import security_headers
 
+	# Basic-auth ONLY on UI paths. /v1/* and /internal/* use their own
+	# Bearer-token auth — putting basic_auth in front of them would force a
+	# collision with SPA fetch()'s Authorization: Bearer header, which is
+	# what Brave was complaining about (basic-auth popup re-firing on the
+	# dashboard load).
+	@ui_paths path / /index.html /dashboard /dashboard/* /_admin/* /docs /docs/*
+	basic_auth @ui_paths {
+		mikroos $2a$14$N8mnAnpsghI.Yg.g.uRFQeduhWKkVS3cDZ4D7MFuN.bXZW1dRbG6q
+	}
+
+
+
+
 
 	import proxy_to_bun
 }
