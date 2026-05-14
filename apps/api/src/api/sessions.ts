@@ -48,7 +48,15 @@ export const sessionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .get('/', async (c) => {
+    const auth = c.get('auth');
     const id = c.req.param('id');
+    // Owner-check the parent sandbox first. Without this org A could enumerate
+    // org B's session ids by guessing sbx_*.
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'sandbox not found' }, 404);
     const rows = await db.select().from(sessions).where(eq(sessions.sandboxId, id)).orderBy(desc(sessions.createdAt));
     return c.json(rows);
   })
@@ -61,6 +69,10 @@ export const sessionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .delete('/:sid', async (c) => {
     const sid = c.req.param('sid');
+    // Same scope check the other handlers use — without this, anyone with a
+    // valid session id could nuke shells in sandboxes they don't own.
+    const r = await loadSession(c, sid);
+    if (!r) return c.json({ error: 'session not found' }, 404);
     await db.delete(sessionCommands).where(eq(sessionCommands.sessionId, sid));
     await db.delete(sessions).where(eq(sessions.id, sid));
     return c.json({ ok: true });
@@ -124,6 +136,10 @@ export const sessionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/:sid/commands', async (c) => {
     const sid = c.req.param('sid');
+    // Audit fix — historical command stdout/stderr can leak secrets across orgs
+    // if not gated. loadSession enforces both session→sandbox and sandbox→org.
+    const r = await loadSession(c, sid);
+    if (!r) return c.json({ error: 'session not found' }, 404);
     const rows = await db.select().from(sessionCommands).where(eq(sessionCommands.sessionId, sid))
       .orderBy(desc(sessionCommands.createdAt)).limit(100);
     return c.json(rows);

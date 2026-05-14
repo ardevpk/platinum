@@ -22,6 +22,25 @@ export const users = pgTable('users', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+// Pending org invitations. Single-use opaque token (sha256-hashed at rest);
+// inviter sees the plaintext once and shares it out-of-band (email/Slack).
+// Unaccepted invites expire after 7 days; accepted ones stay as audit history.
+export const orgInvites = pgTable('org_invites', {
+  id:         text('id').primaryKey(),
+  orgId:      text('org_id').notNull().references(() => orgs.id),
+  email:      text('email').notNull(),
+  role:       text('role').notNull(),  // admin | member  (not 'owner' — only ownership transfer can mint owner)
+  codeHash:   text('code_hash').notNull().unique(),
+  invitedBy:  text('invited_by').notNull().references(() => users.id),
+  expiresAt:  timestamp('expires_at', { withTimezone: true }).notNull(),
+  acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+  acceptedBy: text('accepted_by').references(() => users.id),
+  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgIdx:   index('org_invites_org_idx').on(t.orgId),
+  emailIdx: index('org_invites_email_idx').on(t.email),
+}));
+
 // Many-to-many: a user belongs to one or more orgs with a role.
 export const orgMembers = pgTable('org_members', {
   orgId:  text('org_id').notNull().references(() => orgs.id),

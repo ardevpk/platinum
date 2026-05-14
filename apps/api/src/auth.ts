@@ -27,15 +27,28 @@ function getSessionCookieFromHeader(cookieHeader: string | undefined): string | 
   return null;
 }
 
+// 30-day absolute lifetime, but every authenticated request slides expires_at
+// forward by `SESSION_REFRESH_AFTER_MS` if there's <½ window remaining. Keeps
+// active users logged in indefinitely without server-side state churn.
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_REFRESH_THRESHOLD_MS = SESSION_TTL_MS / 2;
+
 async function authBySessionToken(token: string): Promise<AuthCtx | null> {
   const tokenHash = await sha256Hex(token);
   const [row] = await db.select().from(userSessions).where(eq(userSessions.tokenHash, tokenHash)).limit(1);
   if (!row) return null;
-  if (row.expiresAt.getTime() < Date.now()) {
+  const now = Date.now();
+  if (row.expiresAt.getTime() < now) {
     db.delete(userSessions).where(eq(userSessions.id, row.id)).execute().catch(() => {});
     return null;
   }
-  db.update(userSessions).set({ lastSeenAt: new Date() }).where(eq(userSessions.id, row.id)).execute().catch(() => {});
+  // Sliding refresh + last_seen touch in one update.
+  const remaining = row.expiresAt.getTime() - now;
+  const updates: any = { lastSeenAt: new Date() };
+  if (remaining < SESSION_REFRESH_THRESHOLD_MS) {
+    updates.expiresAt = new Date(now + SESSION_TTL_MS);
+  }
+  db.update(userSessions).set(updates).where(eq(userSessions.id, row.id)).execute().catch(() => {});
   const [m] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, row.activeOrgId), eq(orgMembers.userId, row.userId))).limit(1);
   if (!m) return null;
   return {
@@ -46,6 +59,27 @@ async function authBySessionToken(token: string): Promise<AuthCtx | null> {
     role: 'org',
     orgRole: m.role as 'owner' | 'admin' | 'member',
   };
+}
+
+// Background GC for expired sessions. Runs on a 1-hour timer in the CP. Keeps
+// the user_sessions table small even for users who never log out; otherwise
+// rows accumulate forever (no cascade from user delete to expired sessions).
+let sessionGcStarted = false;
+export function startSessionGc() {
+  if (sessionGcStarted) return;
+  sessionGcStarted = true;
+  const tick = async () => {
+    try {
+      const cutoff = new Date();
+      // Drizzle's lt() — but auth.ts already imports eq/and. Inline raw SQL.
+      const { sql: rawSql } = await import('./db/client');
+      await rawSql`DELETE FROM user_sessions WHERE expires_at < ${cutoff}`;
+    } catch (e) {
+      console.warn('[session-gc] failed:', (e as any)?.message);
+    }
+  };
+  setTimeout(tick, 30_000);                           // first run after warmup
+  setInterval(tick, 60 * 60 * 1000).unref?.();        // every hour
 }
 
 const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';

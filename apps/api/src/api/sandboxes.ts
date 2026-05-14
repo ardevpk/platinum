@@ -987,7 +987,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(sandboxes.id, id),
       auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
     )).limit(1);
-    if (!sbx) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
 
     // Find target snapshot: latest if not specified
     let snapId = body.snapshot_id;
@@ -1021,7 +1021,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(sandboxes.id, id),
       auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
     )).limit(1);
-    if (!sbx) return c.json({ error: 'not found' }, 404);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
 
     let snapId = body.snapshot_id;
     if (!snapId) {

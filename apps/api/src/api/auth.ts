@@ -9,7 +9,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db, sql as sqlExpr } from '../db/client';
-import { users, orgs, orgMembers, userSessions, apiKeys } from '../db/schema';
+import { users, orgs, orgMembers, userSessions, apiKeys, orgInvites } from '../db/schema';
 import { eq, and, isNull, desc, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, randomToken, b32 } from '../crypto';
@@ -116,16 +116,36 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/login', async (c) => {
     const body = LoginBody.parse(await c.req.json());
 
+    // Brute-force defense: 10 attempts per (ip, email) per 10 minutes. Bucket
+    // is in-memory — fine for single-CP, would need Redis for multi-CP. The
+    // bucket counts FAILED attempts only; a successful login resets it.
+    const ip = clientIp(c);
+    const bucketKey = `${ip}|${body.email}`;
+    if (!loginBucketAllow(bucketKey)) {
+      return c.json({ error: 'too many attempts — wait 10 minutes' }, 429);
+    }
+
     const [u] = await db.select().from(users).where(eq(users.email, body.email)).limit(1);
     // Constant-time-ish: still hash a dummy when user doesn't exist so timing
     // doesn't leak existence. Bun.password.verify on garbage is ~50 ms.
-    const ok = u
-      ? await passwordVerify(body.password, u.passwordHash)
-      : (await passwordVerify(body.password, '$argon2id$v=19$m=19456,t=2,p=1$' + b32(16) + '$' + b32(16)).catch(() => false), false);
-    if (!u || !ok) return c.json({ error: 'invalid credentials' }, 401);
+    let ok = false;
+    if (u) {
+      ok = await passwordVerify(body.password, u.passwordHash);
+    } else {
+      // Constant-time-ish for non-existing email — burn the same ~50 ms argon2
+      // CPU so timing doesn't leak existence. Catch + drop result; any rejection
+      // is swallowed (some Bun versions throw on bad PHC strings).
+      try { await passwordVerify(body.password, '$argon2id$v=19$m=19456,t=2,p=1$' + b32(16) + '$' + b32(16)); } catch {}
+    }
+    if (!u || !ok) {
+      loginBucketRecordFail(bucketKey);
+      return c.json({ error: 'invalid credentials' }, 401);
+    }
 
     const orgId = u.defaultOrgId ?? (await firstOrgFor(u.id));
     if (!orgId) return c.json({ error: 'user has no org — contact support' }, 500);
+
+    loginBucketReset(bucketKey);
 
     const { token, sessId } = await mintSession(u.id, orgId, c.req.header('user-agent') ?? '', clientIp(c));
     setCookieHeader(c, token, Math.floor(SESSION_TTL_MS / 1000));
@@ -196,6 +216,142 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, activeOrgId: body.orgId, role: m.role });
   })
 
+  // ── org member management (active org only — to manage another org, switch first)
+  .get('/orgs/members', async (c) => {
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    const ms = await db.select().from(orgMembers).where(eq(orgMembers.orgId, auth.orgId));
+    if (!ms.length) return c.json([]);
+    const us = await db.select({ id: users.id, email: users.email, name: users.name })
+      .from(users).where(inArray(users.id, ms.map(m => m.userId)));
+    return c.json(ms.map(m => ({
+      userId: m.userId, role: m.role, joinedAt: m.createdAt,
+      user: us.find(u => u.id === m.userId) ?? null,
+    })));
+  })
+
+  .post('/orgs/members/invite', async (c) => {
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    if (!['owner', 'admin'].includes(auth.orgRole ?? '')) {
+      return c.json({ error: 'only owners + admins can invite' }, 403);
+    }
+    const body = z.object({
+      email: z.string().email().max(255).transform(s => s.toLowerCase().trim()),
+      role:  z.enum(['admin', 'member']).default('member'),
+    }).parse(await c.req.json());
+    // 7-day expiry; token is base32(24) — short enough to share, long enough
+    // to be unguessable. We return it ONCE; only the hash is stored.
+    const code = b32(24);
+    const codeHash = await sha256Hex(code);
+    const id = `invite_${ulid()}`;
+    await db.insert(orgInvites).values({
+      id, orgId: auth.orgId, email: body.email, role: body.role,
+      codeHash, invitedBy: auth.userId,
+      expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    });
+    return c.json({ id, email: body.email, role: body.role, code, warning: 'Share this code now — it is shown once.' }, 201);
+  })
+
+  .get('/orgs/invites', async (c) => {
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    if (!['owner', 'admin'].includes(auth.orgRole ?? '')) {
+      return c.json({ error: 'only owners + admins can view invites' }, 403);
+    }
+    const rows = await db.select({
+      id: orgInvites.id, email: orgInvites.email, role: orgInvites.role,
+      invitedBy: orgInvites.invitedBy, createdAt: orgInvites.createdAt,
+      expiresAt: orgInvites.expiresAt, acceptedAt: orgInvites.acceptedAt,
+    }).from(orgInvites).where(eq(orgInvites.orgId, auth.orgId)).orderBy(desc(orgInvites.createdAt));
+    return c.json(rows);
+  })
+
+  .delete('/orgs/invites/:id', async (c) => {
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    if (!['owner', 'admin'].includes(auth.orgRole ?? '')) return c.json({ error: 'forbidden' }, 403);
+    const id = c.req.param('id');
+    const [inv] = await db.select().from(orgInvites).where(eq(orgInvites.id, id)).limit(1);
+    if (!inv || inv.orgId !== auth.orgId) return c.json({ error: 'not found' }, 404);
+    if (inv.acceptedAt) return c.json({ error: 'already accepted' }, 409);
+    await db.delete(orgInvites).where(eq(orgInvites.id, id));
+    return c.json({ ok: true });
+  })
+
+  .post('/orgs/invites/accept', async (c) => {
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    const body = z.object({ code: z.string().min(8).max(80) }).parse(await c.req.json());
+    const codeHash = await sha256Hex(body.code);
+    const [inv] = await db.select().from(orgInvites).where(eq(orgInvites.codeHash, codeHash)).limit(1);
+    if (!inv) return c.json({ error: 'invalid code' }, 404);
+    if (inv.acceptedAt) return c.json({ error: 'code already used' }, 409);
+    if (inv.expiresAt.getTime() < Date.now()) return c.json({ error: 'code expired' }, 410);
+    // Don't require the email to match — sharing an invite is the inviter's
+    // intent, not a verification mechanism. Email field is descriptive only.
+    const existing = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, inv.orgId), eq(orgMembers.userId, auth.userId))).limit(1);
+    if (existing.length) {
+      // Already a member — mark accepted but no schema change.
+      await db.update(orgInvites).set({ acceptedAt: new Date(), acceptedBy: auth.userId }).where(eq(orgInvites.id, inv.id));
+      return c.json({ ok: true, orgId: inv.orgId, role: existing[0].role, alreadyMember: true });
+    }
+    await db.transaction(async (tx) => {
+      await tx.insert(orgMembers).values({ orgId: inv.orgId, userId: auth.userId!, role: inv.role });
+      await tx.update(orgInvites).set({ acceptedAt: new Date(), acceptedBy: auth.userId }).where(eq(orgInvites.id, inv.id));
+    });
+    const [o] = await db.select().from(orgs).where(eq(orgs.id, inv.orgId)).limit(1);
+    return c.json({ ok: true, orgId: inv.orgId, role: inv.role, orgName: o?.name });
+  })
+
+  .delete('/orgs/members/:userId', async (c) => {
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    const targetUserId = c.req.param('userId');
+    // Self-leave is always allowed; otherwise must be owner/admin.
+    const removingSelf = targetUserId === auth.userId;
+    if (!removingSelf && !['owner', 'admin'].includes(auth.orgRole ?? '')) {
+      return c.json({ error: 'forbidden' }, 403);
+    }
+    // Don't allow removing the last owner.
+    const [target] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, auth.orgId), eq(orgMembers.userId, targetUserId))).limit(1);
+    if (!target) return c.json({ error: 'not a member' }, 404);
+    if (target.role === 'owner') {
+      const owners = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, auth.orgId), eq(orgMembers.role, 'owner')));
+      if (owners.length <= 1) return c.json({ error: 'cannot remove the last owner — transfer ownership first' }, 409);
+    }
+    // Personal orgs can't have members removed (they're 1-user-only by design).
+    const [o] = await db.select().from(orgs).where(eq(orgs.id, auth.orgId)).limit(1);
+    if (o?.personal) return c.json({ error: 'personal orgs are single-user' }, 409);
+    await db.delete(orgMembers).where(and(eq(orgMembers.orgId, auth.orgId), eq(orgMembers.userId, targetUserId)));
+    // If the removed user had this org as their default, point them at any
+    // other org they're in (or null) so login doesn't 500.
+    if (removingSelf) {
+      const other = await firstOrgFor(targetUserId);
+      if (other) await db.update(users).set({ defaultOrgId: other }).where(and(eq(users.id, targetUserId), eq(users.defaultOrgId, auth.orgId)));
+      // Drop session so the next request re-resolves.
+      if (auth.sessionId) await db.delete(userSessions).where(eq(userSessions.id, auth.sessionId));
+      clearCookie(c);
+    }
+    return c.json({ ok: true });
+  })
+
+  .patch('/orgs/members/:userId', async (c) => {
+    // Role change. Only owners can promote/demote. Demoting self forbidden.
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    if (auth.orgRole !== 'owner') return c.json({ error: 'only owners can change roles' }, 403);
+    const targetUserId = c.req.param('userId');
+    const body = z.object({ role: z.enum(['owner', 'admin', 'member']) }).parse(await c.req.json());
+    if (targetUserId === auth.userId && body.role !== 'owner') {
+      return c.json({ error: 'cannot demote yourself — transfer ownership first' }, 409);
+    }
+    const [target] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, auth.orgId), eq(orgMembers.userId, targetUserId))).limit(1);
+    if (!target) return c.json({ error: 'not a member' }, 404);
+    await db.update(orgMembers).set({ role: body.role }).where(and(eq(orgMembers.orgId, auth.orgId), eq(orgMembers.userId, targetUserId)));
+    return c.json({ ok: true, role: body.role });
+  })
+
   // ── authed: API keys (per-user) ─────────────────────────────────────
   .get('/api-keys', async (c) => {
     const auth = c.get('auth');
@@ -235,6 +391,86 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!k || k.userId !== auth.userId) return c.json({ error: 'not found' }, 404);
     await db.update(apiKeys).set({ revokedAt: new Date() }).where(eq(apiKeys.id, id));
     return c.json({ ok: true });
+  })
+
+  // ── authed: account self-service ────────────────────────────────────
+  .post('/change-password', async (c) => {
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    const body = z.object({
+      currentPassword: z.string().min(1),
+      newPassword: z.string().min(8).max(256),
+    }).parse(await c.req.json());
+    const [u] = await db.select().from(users).where(eq(users.id, auth.userId)).limit(1);
+    if (!u) return c.json({ error: 'user not found' }, 404);
+    if (!(await passwordVerify(body.currentPassword, u.passwordHash))) {
+      return c.json({ error: 'current password incorrect' }, 401);
+    }
+    const newHash = await passwordHash(body.newPassword);
+    await db.update(users).set({ passwordHash: newHash }).where(eq(users.id, auth.userId));
+    // Invalidate every other session — keep the current one so the user
+    // doesn't get logged out from the device they're using.
+    await db.delete(userSessions).where(and(eq(userSessions.userId, auth.userId), sqlExpr`id != ${auth.sessionId}`));
+    return c.json({ ok: true });
+  })
+
+  .post('/change-email', async (c) => {
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    const body = z.object({
+      currentPassword: z.string().min(1),
+      newEmail: z.string().email().max(255).transform(s => s.toLowerCase().trim()),
+    }).parse(await c.req.json());
+    const [u] = await db.select().from(users).where(eq(users.id, auth.userId)).limit(1);
+    if (!u) return c.json({ error: 'user not found' }, 404);
+    if (!(await passwordVerify(body.currentPassword, u.passwordHash))) {
+      return c.json({ error: 'current password incorrect' }, 401);
+    }
+    const collision = await db.select().from(users).where(eq(users.email, body.newEmail)).limit(1);
+    if (collision.length && collision[0].id !== auth.userId) {
+      return c.json({ error: 'email already in use' }, 409);
+    }
+    await db.update(users).set({ email: body.newEmail }).where(eq(users.id, auth.userId));
+    return c.json({ ok: true, email: body.newEmail });
+  })
+
+  .post('/delete-account', async (c) => {
+    const auth = c.get('auth');
+    if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
+    const body = z.object({
+      currentPassword: z.string().min(1),
+      // Belt-and-braces: require the user to type their own email back.
+      confirmEmail: z.string().email(),
+    }).parse(await c.req.json());
+    const [u] = await db.select().from(users).where(eq(users.id, auth.userId)).limit(1);
+    if (!u) return c.json({ error: 'user not found' }, 404);
+    if (!(await passwordVerify(body.currentPassword, u.passwordHash))) {
+      return c.json({ error: 'password incorrect' }, 401);
+    }
+    if (body.confirmEmail.toLowerCase().trim() !== u.email) {
+      return c.json({ error: 'email confirmation mismatch' }, 400);
+    }
+    // Refuse deletion if user is the sole owner of any non-personal org with
+    // other members — they have to transfer ownership or remove members first.
+    const ownedNonPersonal = await db.select().from(orgs).where(and(eq(orgs.ownerUserId, auth.userId), eq(orgs.personal, 0)));
+    for (const o of ownedNonPersonal) {
+      const others = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, o.id), sqlExpr`user_id != ${auth.userId}`));
+      if (others.length) return c.json({ error: `org "${o.name}" has other members — transfer ownership or remove them first`, orgId: o.id }, 409);
+    }
+    // For personal orgs and empty owned orgs: cascade through dependent tables
+    // by null-ing or detaching what we can; leave audit/billing rows intact
+    // (they're append-only history and reference org_id, not user_id).
+    await db.transaction(async (tx) => {
+      await tx.delete(userSessions).where(eq(userSessions.userId, auth.userId!));
+      await tx.update(apiKeys).set({ revokedAt: new Date(), userId: null }).where(eq(apiKeys.userId, auth.userId!));
+      await tx.delete(orgMembers).where(eq(orgMembers.userId, auth.userId!));
+      // Don't auto-delete personal orgs — admin can sweep them later. Just
+      // detach owner so they're not flagged as user-owned.
+      await tx.update(orgs).set({ ownerUserId: null }).where(eq(orgs.ownerUserId, auth.userId!));
+      await tx.delete(users).where(eq(users.id, auth.userId!));
+    });
+    clearCookie(c);
+    return c.json({ ok: true });
   });
 
 // ── helpers ──────────────────────────────────────────────────────────
@@ -258,3 +494,31 @@ async function firstOrgFor(userId: string): Promise<string | null> {
 function clientIp(c: any): string {
   return (c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for') ?? '').split(',')[0].trim().substring(0, 64);
 }
+
+// ── login brute-force bucket (in-memory, per-CP) ────────────────────
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
+const LOGIN_MAX_FAILS = 10;
+type LoginEntry = { fails: number; until: number };
+const loginBucket = new Map<string, LoginEntry>();
+function loginBucketAllow(key: string): boolean {
+  const now = Date.now();
+  const e = loginBucket.get(key);
+  if (!e) return true;
+  if (e.until < now) { loginBucket.delete(key); return true; }
+  return e.fails < LOGIN_MAX_FAILS;
+}
+function loginBucketRecordFail(key: string) {
+  const now = Date.now();
+  const e = loginBucket.get(key);
+  if (!e || e.until < now) {
+    loginBucket.set(key, { fails: 1, until: now + LOGIN_WINDOW_MS });
+  } else {
+    e.fails++; e.until = now + LOGIN_WINDOW_MS;   // sliding window
+  }
+}
+function loginBucketReset(key: string) { loginBucket.delete(key); }
+// Prune dead entries every 5 min so the map can't grow without bound.
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of loginBucket) if (v.until < now) loginBucket.delete(k);
+}, 5 * 60 * 1000).unref?.();

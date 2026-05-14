@@ -2,7 +2,7 @@
 
 import { Hono } from 'hono';
 import { db, sql } from './db/client';
-import { authenticate, authenticateRequest, type AuthCtx } from './auth';
+import { authenticate, authenticateRequest, startSessionGc, type AuthCtx } from './auth';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
@@ -33,27 +33,31 @@ app.get('/health', async (c) => {
   }
 });
 
-// CORS for browser fetches from web.mikroos.com → api.mikroos.com. Echoes
-// the request Origin (so credentialed requests work — wildcard is forbidden
-// when Allow-Credentials is true). Only allows origins ending in the
-// configured cookie domain so we don't accidentally accept arbitrary origins.
-const CORS_ALLOWED_SUFFIX = (process.env.DNAH_COOKIE_DOMAIN ?? '').replace(/^\.+/, '');
+// CORS for browser fetches from the dashboard (web.<your-domain> by default)
+// → api.<your-domain>. EXPLICIT allowlist via DNAH_DASHBOARD_ORIGINS — never
+// trust the cookie domain alone, because *.sbx.<your-domain> is a sandbox
+// preview URL serving untrusted user code. Without an explicit allowlist, a
+// malicious sandbox could `fetch('https://api.<your-domain>/v1/sandboxes',
+// {credentials:'include'})` from a victim's browser tab and exfiltrate the
+// response (the session cookie would auto-attach because Domain matches).
+//
+// Origins listed here are matched verbatim (scheme + host + optional :port).
+// The sandbox-proxy (`/v1/sbx/*` host) is intentionally never in this list.
+const DASHBOARD_ORIGINS = (process.env.DNAH_DASHBOARD_ORIGINS ?? '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+function isDashboardOrigin(origin: string): boolean {
+  if (!DASHBOARD_ORIGINS.length) return false;
+  return DASHBOARD_ORIGINS.includes(origin);
+}
 app.use('*', async (c: any, next: any) => {
   const origin = c.req.header('origin');
-  if (origin) {
-    let host = '';
-    try { host = new URL(origin).hostname; } catch {}
-    const ok = CORS_ALLOWED_SUFFIX
-      ? (host === CORS_ALLOWED_SUFFIX || host.endsWith('.' + CORS_ALLOWED_SUFFIX))
-      : true;
-    if (ok) {
-      c.header('Access-Control-Allow-Origin', origin);
-      c.header('Vary', 'Origin');
-      c.header('Access-Control-Allow-Credentials', 'true');
-      c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-      c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type');
-      c.header('Access-Control-Max-Age', '86400');
-    }
+  if (origin && isDashboardOrigin(origin)) {
+    c.header('Access-Control-Allow-Origin', origin);
+    c.header('Vary', 'Origin');
+    c.header('Access-Control-Allow-Credentials', 'true');
+    c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+    c.header('Access-Control-Max-Age', '86400');
   }
   if (c.req.method === 'OPTIONS') return new Response(null, { status: 204 });
   await next();
@@ -72,6 +76,15 @@ const authMiddleware = async (c: any, next: any) => {
 };
 app.use('/v1/*', authMiddleware);
 app.use('/internal/*', authMiddleware);
+// /internal/* must additionally be admin-role (host-agent uses ADMIN_TOKEN).
+// Any authed org user reaching here is a finding from the security audit:
+// the routes (admin panel data + host-agent commands) trust the caller to
+// only ever be an operator. Forgery → cluster takeover.
+app.use('/internal/*', async (c: any, next: any) => {
+  const auth = c.get('auth') as AuthCtx;
+  if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+  await next();
+});
 
 app.route('/v1/auth', authRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
@@ -264,6 +277,7 @@ console.log(`[control-plane] listening on :${port}`);
 
 startPoolMaintenance();
 startReconciler();
+startSessionGc();
 startBillingSampler();
 
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
