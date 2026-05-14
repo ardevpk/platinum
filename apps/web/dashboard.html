@@ -16,18 +16,18 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet">
 <style>
-  html, body { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-weight: 400; font-size: 15px; }
+  html, body { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-weight: 400; font-size: 14px; }
   body { background: #0a0a0a; color: #e4e4e7; -webkit-font-smoothing: antialiased; }
   .frame { border: 1px solid #27272a; }
   .frame-hover:hover { border-color: #3f3f46; background: rgba(255,255,255,0.012); transition: background .12s ease, border-color .12s ease; }
   table { border-collapse: collapse; }
   th { font-weight: 500; letter-spacing: 0.05em; text-transform: uppercase; font-size: 10px; }
   tbody tr:hover { background: rgba(168,85,247,0.04); }
-  ::-webkit-scrollbar { width: 6px; height: 6px; }
-  ::-webkit-scrollbar-thumb { background: #27272a; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 0; }
   ::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
   input:focus, select:focus, textarea:focus { outline: 1px solid #a78bfa; outline-offset: -1px; }
-  .badge { display: inline-block; padding: 2px 6px; font-size: 10px; letter-spacing: .05em; text-transform: uppercase; border: 1px solid currentColor; }
+  .badge { display: inline-block; padding: 2px 6px; font-size: 10px; letter-spacing: .05em; text-transform: uppercase; border: 1px solid currentColor; line-height: 1.4; }
   .b-run  { color: #34d399; }
   .b-stop { color: #fbbf24; }
   .b-arch { color: #93c5fd; }
@@ -35,6 +35,36 @@
   .b-mut  { color: #71717a; }
   details > summary { cursor: pointer; list-style: none; }
   details > summary::-webkit-details-marker { display: none; }
+  /* Primary button — used for the main CTA in modals + page-level actions. */
+  .btn-primary    { background: #7c3aed; color: #fafafa; padding: .55rem 1.1rem; font-size: 13px; line-height: 1; border: 0; cursor: pointer; transition: background .12s; }
+  .btn-primary:hover:not(:disabled)    { background: #8b5cf6; }
+  .btn-primary:disabled { opacity: .35; cursor: not-allowed; }
+  .btn-secondary  { background: transparent; color: #a1a1aa; padding: .55rem .9rem; font-size: 13px; line-height: 1; border: 1px solid #27272a; cursor: pointer; transition: color .12s, border-color .12s; }
+  .btn-secondary:hover:not(:disabled)  { color: #e4e4e7; border-color: #3f3f46; }
+  .btn-secondary:disabled { opacity: .35; cursor: not-allowed; }
+  .btn-danger     { background: transparent; color: #f87171; padding: .55rem .9rem; font-size: 13px; line-height: 1; border: 1px solid #7f1d1d; cursor: pointer; transition: color .12s, border-color .12s; }
+  .btn-danger:hover:not(:disabled)     { color: #fca5a5; border-color: #b91c1c; }
+  .btn-ghost      { color: #a1a1aa; padding: .35rem .55rem; font-size: 12px; cursor: pointer; background: transparent; border: 0; transition: color .12s; }
+  .btn-ghost:hover { color: #fafafa; }
+  .btn-ghost.danger { color: #f87171; }
+  .btn-ghost.danger:hover { color: #fca5a5; }
+  /* Form input — consistent across all forms. */
+  .input { background: #000; border: 1px solid #27272a; color: #e4e4e7; padding: .5rem .65rem; font-size: 13px; font-family: inherit; width: 100%; }
+  .input:focus { outline: 1px solid #a78bfa; outline-offset: -1px; }
+  .label { display: block; font-size: 11px; color: #71717a; text-transform: uppercase; letter-spacing: .05em; margin-bottom: .35rem; }
+  /* Modal layout — header / body / footer with proper visual separation. */
+  .modal-shell { background: #0a0a0a; border: 1px solid #3f3f46; width: 100%; max-width: 640px; max-height: 90vh; display: flex; flex-direction: column; box-shadow: 0 30px 60px -20px rgba(0,0,0,.7); }
+  .modal-head  { padding: 1rem 1.25rem; border-bottom: 1px solid #18181b; display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+  .modal-body  { padding: 1.25rem; overflow-y: auto; flex: 1; }
+  .modal-foot  { padding: .85rem 1.25rem; border-top: 1px solid #18181b; display: flex; align-items: center; justify-content: flex-end; gap: .65rem; }
+  /* Search input wrapper. SVG sits inside, properly sized at 14px. */
+  .search-wrap { position: relative; }
+  .search-wrap svg { position: absolute; left: .65rem; top: 50%; transform: translateY(-50%); width: 14px; height: 14px; color: #52525b; pointer-events: none; }
+  .search-wrap input { padding-left: 2rem; }
+  /* Tighter table cell padding to make denser, more useful tables. */
+  .data-table th, .data-table td { padding: .55rem .85rem; }
+  .data-table tbody tr td:first-child, .data-table thead tr th:first-child { padding-left: 1rem; }
+  .data-table tbody tr td:last-child,  .data-table thead tr th:last-child  { padding-right: 1rem; }
 </style>
 </head>
 <body class="min-h-screen">
@@ -153,11 +183,57 @@ function useSorted(rows, defaultKey = null, defaultDir = null) {
 function SortTh({ sort, onSort, k, label, align = 'left', className = '' }) {
   const active = sort.key === k && sort.dir;
   const arrow  = active ? (sort.dir === 'desc' ? ' ↓' : ' ↑') : ' ';
-  const cls = `text-${align} px-3 py-2.5 cursor-pointer select-none hover:text-zinc-200 ${active ? 'text-zinc-300' : ''} ${className}`;
+  const cls = `text-${align} cursor-pointer select-none hover:text-zinc-200 ${active ? 'text-zinc-300' : ''} ${className}`;
   return h('th', { className: cls, onClick: () => onSort(k), title: 'click to sort' },
     label,
     h('span', { className: `text-zinc-600 ${active ? 'text-brand-400' : ''}` }, arrow),
   );
+}
+
+// ── reusable bits ──────────────────────────────────────────────────
+const SearchIcon = () => h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+  h('circle', { cx: 11, cy: 11, r: 7 }),
+  h('path', { d: 'm21 21-4.3-4.3' }),
+);
+function SearchInput({ value, onChange, placeholder, className = '' }) {
+  return h('div', { className: `search-wrap ${className}` },
+    h(SearchIcon),
+    h('input', { value, onChange: e => onChange(e.target.value), placeholder, className: 'input' }),
+  );
+}
+function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
+  return h('div', {
+    className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6',
+    onClick: onClose,
+    onKeyDown: e => { if (e.key === 'Escape') onClose?.(); },
+  },
+    h('div', {
+      onClick: e => e.stopPropagation(),
+      className: 'modal-shell',
+      style: wide ? { maxWidth: '900px' } : {},
+    },
+      h('div', { className: 'modal-head' },
+        h('div', null,
+          h('div', { className: 'text-zinc-100 text-[15px]' }, title),
+          subtitle && h('div', { className: 'text-zinc-500 text-[12px] mt-0.5' }, subtitle),
+        ),
+        h('button', { onClick: onClose, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
+      ),
+      h('div', { className: 'modal-body' }, children),
+      footer && h('div', { className: 'modal-foot' }, footer),
+    ),
+  );
+}
+async function copyToClipboard(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+}
+function CopyButton({ value, label = 'copy' }) {
+  const [hit, setHit] = useState(false);
+  return h('button', {
+    onClick: async () => { if (await copyToClipboard(value)) { setHit(true); setTimeout(() => setHit(false), 1200); } },
+    className: 'btn-ghost text-[11px]',
+    title: 'copy to clipboard',
+  }, hit ? '✓ copied' : label);
 }
 
 // ── API wrapper ─────────────────────────────────────────────────
@@ -176,10 +252,11 @@ function useApi(token, onAuthFail) {
       return body;
     };
     return {
-      get:  (p)        => call(p),
-      post: (p, b)     => call(p, { method: 'POST',   headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}) }),
-      put:  (p, raw)   => call(p, { method: 'PUT',    body: raw }),
-      del:  (p)        => call(p, { method: 'DELETE' }),
+      get:   (p)       => call(p),
+      post:  (p, b)    => call(p, { method: 'POST',   headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}) }),
+      patch: (p, b)    => call(p, { method: 'PATCH',  headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}) }),
+      put:   (p, raw)  => call(p, { method: 'PUT',    body: raw }),
+      del:   (p)       => call(p, { method: 'DELETE' }),
     };
   }, [token]);
 }
@@ -342,36 +419,34 @@ function Sandboxes({ api, token, onTerminal }) {
   // State filter dropdown — common states; "all" first.
   const STATES = ['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived', 'archiving'];
 
+  // Per-sandbox modals
+  const [portsFor, setPortsFor] = useState(null);
+
   return h(React.Fragment, null,
     // ─ create row ─
-    h('div', { className: 'flex flex-wrap items-end gap-3 mb-4' },
-      h('div', null,
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'template'),
-        h('input', { value: tpl, onChange: e => setTpl(e.target.value), className: 'frame bg-black px-2.5 py-1.5 text-[14px] w-44' }),
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-5 flex flex-wrap items-end gap-3' },
+      h('div', { className: 'flex-1 min-w-[200px]' },
+        h('div', { className: 'label' }, 'template'),
+        h('input', { value: tpl, onChange: e => setTpl(e.target.value), className: 'input', placeholder: 'dnah-base' }),
       ),
       h('div', null,
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'ram (MiB)'),
-        h('input', { type: 'number', min: 64, max: 16384, step: 64, value: ram, onChange: e => setRam(e.target.value), className: 'frame bg-black px-2.5 py-1.5 text-[14px] w-28' }),
+        h('div', { className: 'label' }, 'ram (MiB)'),
+        h('input', { type: 'number', min: 64, max: 16384, step: 64, value: ram, onChange: e => setRam(e.target.value), className: 'input', style: { width: '7rem' } }),
       ),
-      h('button', { disabled: creating, onClick: create, className: 'bg-brand-600 hover:bg-brand-500 disabled:opacity-40 px-4 py-1.5 text-[14px] text-zinc-50' }, creating ? 'spawning…' : '+ spawn'),
-      h('div', { className: 'ml-auto text-[12px] text-zinc-500' }, data.total, ' total · 4 s refresh'),
+      h('button', { disabled: creating, onClick: create, className: 'btn-primary' }, creating ? 'spawning…' : '+ spawn sandbox'),
+      h('div', { className: 'ml-auto text-[12px] text-zinc-500' }, data.total, ' total · refresh 4s'),
     ),
 
     // ─ search + state filter row ─
     h('div', { className: 'flex flex-wrap items-center gap-3 mb-3' },
-      h('div', { className: 'relative flex-1 min-w-[240px]' },
-        h('input', {
-          value: query,
-          onChange: e => setQuery(e.target.value),
-          placeholder: 'search id · template · ip · metadata…',
-          className: 'w-full frame bg-black pl-8 pr-3 py-1.5 text-[13px] placeholder-zinc-600',
-        }),
-        h('span', { className: 'absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-600 text-[13px]' }, '⌕'),
+      h('div', { className: 'flex-1 min-w-[240px]' },
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search id · template · ip · metadata…' }),
       ),
       h('select', {
         value: stateFilter,
         onChange: e => setStateFilter(e.target.value),
-        className: 'frame bg-black px-2 py-1.5 text-[13px]',
+        className: 'input',
+        style: { width: 'auto' },
       },
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
@@ -380,7 +455,7 @@ function Sandboxes({ api, token, onTerminal }) {
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
     h('div', { className: 'frame overflow-x-auto' },
-      h('table', { className: 'w-full text-[14px]' },
+      h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
             h(SortTh, { sort, onSort, k: 'id',          label: 'id' }),
@@ -388,37 +463,176 @@ function Sandboxes({ api, token, onTerminal }) {
             h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
             h(SortTh, { sort, onSort, k: (s) => s.ramMb ?? s.ram_mb, label: 'ram', align: 'right' }),
             h(SortTh, { sort, onSort, k: 'internalIp',  label: 'ip' }),
+            h(SortTh, { sort, onSort, k: (s) => (s.exposedPorts || []).length, label: 'ports', align: 'right' }),
             h(SortTh, { sort, onSort, k: (s) => s.createdAt || s.created_at, label: 'age' }),
-            h('th',   { className: 'text-right px-3 py-2.5' }, 'actions'),
+            h('th',   { className: 'text-right' }, 'actions'),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-6 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-10 text-center text-zinc-500' },
-                  data.total === 0 ? 'no sandboxes yet — spawn one above' : 'no matches on this page — try a different filter or page'))
-              : sorted.map(s =>
-                h('tr', { key: s.id },
-                  h('td', { className: 'px-3 py-2 text-zinc-300 text-[13px] font-mono' }, s.id),
-                  h('td', { className: 'px-3 py-2' }, h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
-                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px]' }, s.templateName || s.template_name || s.template || '—'),
-                  h('td', { className: 'px-3 py-2 text-right text-zinc-400 text-[13px] tabular-nums' }, (s.ram_mb ?? s.ramMb ?? '—'), ' MiB'),
-                  h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px] font-mono' }, s.internalIp || '—'),
-                  h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px]' }, fmtDate(s.createdAt || s.created_at)),
-                  h('td', { className: 'px-3 py-2 text-right whitespace-nowrap' },
-                    s.state === 'running' && h('button', { onClick: () => onTerminal(s), className: 'text-[12px] text-brand-400 hover:text-brand-300 px-1.5', title: 'open shell' }, '⌘ shell'),
-                    s.state === 'running' && h('button', { onClick: () => act(s.id, 'pause'),  className: 'text-[12px] text-zinc-400 hover:text-zinc-100 px-1.5' }, 'pause'),
-                    s.state === 'stopped' && h('button', { onClick: () => act(s.id, 'resume'), className: 'text-[12px] text-zinc-400 hover:text-zinc-100 px-1.5' }, 'resume'),
-                    s.state === 'running' && h('button', { onClick: () => act(s.id, 'fork'),   className: 'text-[12px] text-zinc-400 hover:text-zinc-100 px-1.5' }, 'fork'),
-                    h('button', { onClick: () => del(s.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-1.5' }, 'delete'),
+              ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' },
+                  data.total === 0 ? 'no sandboxes yet — spawn one above' : 'no matches on this page'))
+              : sorted.map(s => {
+                const portCount = (s.exposedPorts || s.exposed_ports || []).length;
+                return h('tr', { key: s.id },
+                  h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, s.id),
+                  h('td', null, h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
+                  h('td', { className: 'text-zinc-400 text-[13px]' }, s.templateName || s.template_name || s.template || '—'),
+                  h('td', { className: 'text-right text-zinc-400 text-[13px] tabular-nums' }, (s.ram_mb ?? s.ramMb ?? '—'), ' MiB'),
+                  h('td', { className: 'text-zinc-500 text-[13px] font-mono' }, s.internalIp || '—'),
+                  h('td', { className: 'text-right text-zinc-500 text-[13px] tabular-nums' }, portCount || '—'),
+                  h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(s.createdAt || s.created_at)),
+                  h('td', { className: 'text-right whitespace-nowrap' },
+                    s.state === 'running' && h('button', { onClick: () => setPortsFor(s),    className: 'btn-ghost', title: 'manage exposed ports' }, 'ports'),
+                    s.state === 'running' && h('button', { onClick: () => onTerminal(s),     className: 'btn-ghost', title: 'open shell' }, 'shell'),
+                    s.state === 'running' && h('button', { onClick: () => act(s.id, 'pause'),className: 'btn-ghost' }, 'pause'),
+                    s.state === 'stopped' && h('button', { onClick: () => act(s.id, 'resume'), className: 'btn-ghost' }, 'resume'),
+                    s.state === 'running' && h('button', { onClick: () => act(s.id, 'fork'), className: 'btn-ghost' }, 'fork'),
+                    h('button', { onClick: () => del(s.id), className: 'btn-ghost danger' }, 'delete'),
                   ),
-                ),
-              ),
+                );
+              }),
         ),
       ),
     ),
     h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+
+    portsFor && h(PortsModal, { api, sandbox: portsFor, onClose: () => setPortsFor(null), onChange: refresh }),
+  );
+}
+
+// ── ports / network expose modal ──────────────────────────────────
+// Mirrors Daytona's "Preview URLs" UX. Lists currently-exposed ports
+// with their public URL + copy button. Form to add a new port (number,
+// public toggle, optional TTL when private). Reads sandbox metadata
+// for current state, posts/deletes through /v1/sandboxes/:id/expose.
+function PortsModal({ api, sandbox, onClose, onChange }) {
+  const [sbx, setSbx]     = useState(sandbox);
+  const [port, setPort]   = useState('');
+  const [pub,  setPub]    = useState(true);
+  const [ttl,  setTtl]    = useState(86400);            // 1 day default for private
+  const [busy, setBusy]   = useState(false);
+  const [err,  setErr]    = useState('');
+  const [last, setLast]   = useState(null);             // last-issued URL (with token if private)
+
+  const refresh = useCallback(async () => {
+    try { const r = await api.get(`/v1/sandboxes/${sandbox.id}`); setSbx(r); } catch (e) { setErr(String(e?.message || e)); }
+  }, [api, sandbox.id]);
+
+  useEffect(() => { refresh(); const id = setInterval(refresh, 4000); return () => clearInterval(id); }, [refresh]);
+
+  // exposed_ports is the source of truth on the sandbox row.
+  // metadata.exposures records public/private + has_token per port.
+  const exposed = sbx.exposedPorts || sbx.exposed_ports || [];
+  const meta    = sbx.metadata?.exposures || {};
+
+  // Build the public URL the same way the API does — if the URL was minted as
+  // private, we don't have the token unless we just minted it. Show a "remint
+  // token" affordance for those.
+  const publicHostHint = (sbx.metadata?.publicHost) || ''; // optional; we let the user copy from `last`
+  const buildUrl = (p) => `http://${p}-${sandbox.id.replace(/^sbx_/, '').toLowerCase()}.<host>.nip.io/`;
+
+  const expose = async (e) => {
+    e?.preventDefault?.();
+    const portNum = parseInt(port);
+    if (!portNum || portNum < 1 || portNum > 65535) { setErr('port must be 1..65535'); return; }
+    setBusy(true); setErr(''); setLast(null);
+    try {
+      const body = { port: portNum, public: !!pub };
+      if (!pub) body.ttl_seconds = parseInt(ttl) || 86400;
+      const r = await api.post(`/v1/sandboxes/${sandbox.id}/expose`, body);
+      setLast({ port: portNum, url: r.url, token: r.token, public: r.public });
+      setPort('');
+      await refresh();
+      onChange?.();
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally { setBusy(false); }
+  };
+
+  const revoke = async (p) => {
+    if (!confirm(`Revoke port ${p}?`)) return;
+    setBusy(true); setErr('');
+    try {
+      await api.del(`/v1/sandboxes/${sandbox.id}/expose/${p}`);
+      await refresh();
+      onChange?.();
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+
+  return h(Modal, {
+    title: 'Exposed ports',
+    subtitle: h('span', null, sandbox.id, ' · in-VM ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
+    onClose,
+    wide: true,
+    footer: h('button', { onClick: onClose, className: 'btn-secondary' }, 'close'),
+  },
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }, err),
+
+    // ─ list of currently exposed ports ─
+    h('div', { className: 'mb-5' },
+      h('div', { className: 'label mb-2' }, 'currently exposed'),
+      exposed.length === 0
+        ? h('div', { className: 'text-zinc-500 text-[13px] frame px-3 py-6 text-center' }, 'no ports exposed yet')
+        : h('div', { className: 'frame divide-y divide-zinc-900' },
+            exposed.map(p => {
+              const m = meta[String(p)] || {};
+              return h('div', { key: p, className: 'flex items-center gap-3 px-3 py-2.5' },
+                h('div', { className: 'font-mono text-[13px] text-zinc-200', style: { width: 64 } }, ':', String(p)),
+                h('span', { className: 'badge ' + (m.public ? 'b-run' : 'b-stop') }, m.public ? 'public' : 'private'),
+                h('div', { className: 'flex-1 font-mono text-[12px] text-zinc-500 truncate' },
+                  last?.port === p && last.url
+                    ? last.url
+                    : buildUrl(p) + (m.has_token ? '?t=…' : '')),
+                last?.port === p && last.url && h(CopyButton, { value: last.url, label: 'copy URL' }),
+                h('button', { onClick: () => revoke(p), disabled: busy, className: 'btn-ghost danger' }, 'revoke'),
+              );
+            }),
+          ),
+    ),
+
+    // ─ add new port ─
+    h('form', { onSubmit: expose, className: 'frame bg-zinc-950/30 p-3' },
+      h('div', { className: 'label mb-2' }, 'expose new port'),
+      h('div', { className: 'flex flex-wrap items-end gap-3' },
+        h('div', { style: { width: 110 } },
+          h('div', { className: 'label' }, 'port'),
+          h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: e => setPort(e.target.value), placeholder: '8000', className: 'input' }),
+        ),
+        h('div', null,
+          h('div', { className: 'label' }, 'visibility'),
+          h('div', { className: 'flex items-center gap-3' },
+            h('label', { className: 'flex items-center gap-1.5 text-[13px] text-zinc-300' },
+              h('input', { type: 'radio', checked: pub === true,  onChange: () => setPub(true) }), 'public'),
+            h('label', { className: 'flex items-center gap-1.5 text-[13px] text-zinc-300' },
+              h('input', { type: 'radio', checked: pub === false, onChange: () => setPub(false) }), 'private (HMAC token)'),
+          ),
+        ),
+        !pub && h('div', { style: { width: 130 } },
+          h('div', { className: 'label' }, 'token TTL (s)'),
+          h('input', { type: 'number', min: 60, max: 31536000, value: ttl, onChange: e => setTtl(e.target.value), className: 'input' }),
+        ),
+        h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary' }, busy ? 'exposing…' : '+ expose'),
+      ),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-3 leading-relaxed' },
+        'Public URLs are reachable by anyone who knows the URL. Private URLs require an HMAC token (',
+        h('code', { className: 'text-zinc-400' }, '?t=…'), ') minted at expose-time and validated by the edge proxy. Tokens expire after the TTL.',
+      ),
+    ),
+
+    // ─ just-issued URL (highlights the token for private) ─
+    last && h('div', { className: 'frame bg-brand-600/10 border-brand-700/40 p-3 mt-4' },
+      h('div', { className: 'text-[11px] uppercase text-brand-400 tracking-wider mb-1' }, 'just exposed — copy this URL now'),
+      h('div', { className: 'flex items-center gap-2' },
+        h('code', { className: 'flex-1 text-zinc-100 text-[12px] break-all' }, last.url),
+        h(CopyButton, { value: last.url, label: 'copy' }),
+      ),
+      !last.public && last.token && h('div', { className: 'text-[11px] text-zinc-500 mt-2' },
+        'Private — token shown once. Re-expose to mint a new one.'),
+    ),
   );
 }
 
@@ -558,6 +772,8 @@ function Templates({ api }) {
     return () => clearInterval(id);
   }, [data.rows]);
 
+  const [editFor, setEditFor] = useState(null);
+
   const del = async (id, name) => {
     if (!confirm(`Delete template "${name}"? Sandboxes already running on it keep working; new spawns from this template will fail.`)) return;
     try { await api.del(`/v1/templates/${id}`); setTick(x => x + 1); }
@@ -565,28 +781,19 @@ function Templates({ api }) {
   };
 
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-start justify-between gap-3 mb-3' },
-      h('div', { className: 'text-[13px] text-zinc-500' },
-        'Templates available to this org. Build new ones from any pinned Docker image (`name:tag` or `name@sha256:…`).'),
-      h('button', {
-        onClick: () => setShowNew(true),
-        className: 'bg-brand-600 hover:bg-brand-500 text-zinc-50 px-3 py-1.5 text-[13px] whitespace-nowrap',
-      }, '+ new template'),
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-5 flex items-end justify-between gap-4 flex-wrap' },
+      h('div', { className: 'text-[13px] text-zinc-400 max-w-2xl leading-relaxed' },
+        'Templates are microVM rootfs images built from any pinned Docker image. Sandboxes spawn against a template by name. New templates take 3–6 minutes to build for a 1–2 GiB image.'),
+      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new template'),
     ),
 
-    h('div', { className: 'relative max-w-md mb-3' },
-      h('input', {
-        value: query,
-        onChange: e => setQuery(e.target.value),
-        placeholder: 'search name · base image · state…',
-        className: 'w-full frame bg-black pl-8 pr-3 py-1.5 text-[13px] placeholder-zinc-600',
-      }),
-      h('span', { className: 'absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-600 text-[13px]' }, '⌕'),
+    h('div', { className: 'mb-3 max-w-md' },
+      h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search name · base image · state…' }),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
-      h('table', { className: 'w-full text-[14px]' },
+      h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
             h(SortTh, { sort, onSort, k: 'name',                                            label: 'name' }),
@@ -595,28 +802,29 @@ function Templates({ api }) {
             h(SortTh, { sort, onSort, k: (t) => `${t.defaultCpu ?? t.default_cpu}c·${t.defaultRamMb ?? t.default_ram_mb}m`, label: 'defaults' }),
             h(SortTh, { sort, onSort, k: 'state',                                           label: 'state' }),
             h(SortTh, { sort, onSort, k: (t) => t.createdAt || t.created_at,                label: 'created' }),
-            h('th',   { className: 'text-right px-3 py-2.5' }, ''),
+            h('th',   { className: 'text-right' }, ''),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-6 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-10 text-center text-zinc-500' },
+              ? h('tr', null, h('td', { colSpan: 7, className: 'py-12 text-center text-zinc-500' },
                   data.total === 0 ? 'no templates yet — click + new template to build one' : 'no matches'))
               : sorted.map(t =>
                 h('tr', { key: t.id || t.name },
-                  h('td', { className: 'px-3 py-2 text-zinc-200' }, t.name,
+                  h('td', { className: 'text-zinc-200' }, t.name,
                     !t.orgId && !t.org_id && h('span', { className: 'ml-2 badge text-zinc-500 border-zinc-800' }, 'global'),
                   ),
-                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px] font-mono' }, t.image || t.base_image || t.baseImage || '—'),
-                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px] font-mono' }, t.version || '—'),
-                  h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px] tabular-nums' }, `${t.defaultCpu ?? t.default_cpu ?? '—'}c · ${t.defaultRamMb ?? t.default_ram_mb ?? '—'}m`),
-                  h('td', { className: 'px-3 py-2' }, h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready')),
-                  h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px]' }, fmtDate(t.created_at || t.createdAt)),
-                  h('td', { className: 'px-3 py-2 text-right whitespace-nowrap' },
-                    // Org-owned, not deprecated → user can delete to free quota.
-                    (t.orgId || t.org_id) && t.state !== 'deprecated' && h('button', { onClick: () => del(t.id, t.name), className: 'text-[12px] text-red-400 hover:text-red-300 px-1.5' }, 'delete'),
+                  h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.image || t.base_image || t.baseImage || '—'),
+                  h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.version || '—'),
+                  h('td', { className: 'text-zinc-500 text-[13px] tabular-nums' }, `${t.defaultCpu ?? t.default_cpu ?? '—'}c · ${t.defaultRamMb ?? t.default_ram_mb ?? '—'}m`),
+                  h('td', null, h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready')),
+                  h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(t.created_at || t.createdAt)),
+                  h('td', { className: 'text-right whitespace-nowrap' },
+                    // Edit + delete only on org-owned, not-deprecated. Globals stay locked.
+                    (t.orgId || t.org_id) && t.state !== 'deprecated' && t.state !== 'building' && h('button', { onClick: () => setEditFor(t), className: 'btn-ghost' }, 'edit'),
+                    (t.orgId || t.org_id) && t.state !== 'deprecated' && h('button', { onClick: () => del(t.id, t.name), className: 'btn-ghost danger' }, 'delete'),
                   ),
                 ),
               ),
@@ -630,6 +838,74 @@ function Templates({ api }) {
       onClose: () => setShowNew(false),
       onCreated: () => { setShowNew(false); setTick(x => x + 1); },
     }),
+    editFor && h(EditTemplateModal, {
+      api,
+      template: editFor,
+      onClose: () => setEditFor(null),
+      onSaved: () => { setEditFor(null); setTick(x => x + 1); },
+    }),
+  );
+}
+
+// ── edit-template modal ────────────────────────────────────────────
+function EditTemplateModal({ api, template, onClose, onSaved }) {
+  const t = template;
+  const [version, setVersion] = useState(t.version || '1.0.0');
+  const [cpu,     setCpu]     = useState(t.defaultCpu ?? t.default_cpu ?? 2);
+  const [ram,     setRam]     = useState(t.defaultRamMb ?? t.default_ram_mb ?? 2048);
+  const [disk,    setDisk]    = useState(t.defaultDiskGb ?? t.default_disk_gb ?? 4);
+  const [readyCmd,setReadyCmd]= useState(t.readyCmd ?? t.ready_cmd ?? '');
+  const [busy, setBusy] = useState(false);
+  const [err,  setErr]  = useState('');
+
+  const save = async (e) => {
+    e?.preventDefault?.();
+    setBusy(true); setErr('');
+    try {
+      await api.patch(`/v1/templates/${t.id}`, {
+        version:        version.trim(),
+        default_cpu:    Number(cpu),
+        default_ram_mb: Number(ram),
+        default_disk_gb:Number(disk),
+        ready_cmd:      readyCmd.trim() || null,
+      });
+      onSaved?.();
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+
+  return h(Modal, {
+    title: `Edit ${t.name}`,
+    subtitle: `PATCH /v1/templates/${t.id} · image is immutable (rebuild to change)`,
+    onClose,
+    footer: h(React.Fragment, null,
+      h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
+      h('button', { type: 'submit', form: 'edit-tpl-form', disabled: busy, className: 'btn-primary' }, busy ? 'saving…' : 'save'),
+    ),
+  },
+    h('form', { id: 'edit-tpl-form', onSubmit: save, className: 'space-y-4' },
+      h('div', null,
+        h('div', { className: 'label' }, 'image (read-only)'),
+        h('input', { value: t.image || '—', disabled: true, className: 'input opacity-60 font-mono' }),
+      ),
+      h('div', null,
+        h('div', { className: 'label' }, 'version'),
+        h('input', { value: version, onChange: e => setVersion(e.target.value), className: 'input' }),
+      ),
+      h('div', { className: 'grid grid-cols-3 gap-3' },
+        h('div', null, h('div', { className: 'label' }, 'default cpu'),
+          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
+        h('div', null, h('div', { className: 'label' }, 'default ram (MiB)'),
+          h('input', { type: 'number', min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
+        h('div', null, h('div', { className: 'label' }, 'default disk (GiB)'),
+          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
+      ),
+      h('div', null,
+        h('div', { className: 'label' }, 'ready_cmd (optional shell — must exit 0 for sandbox to be considered ready)'),
+        h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -fsS http://localhost:8000/health', className: 'input font-mono' }),
+      ),
+      err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
+    ),
   );
 }
 
@@ -668,44 +944,40 @@ function NewTemplateModal({ api, onClose, onCreated }) {
     } finally { setBusy(false); }
   };
 
-  return h('div', { className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6', onClick: onClose },
-    h('form', { onClick: e => e.stopPropagation(), onSubmit: submit, className: 'frame bg-zinc-950 w-full max-w-xl p-5 space-y-4' },
-      h('div', { className: 'flex items-baseline justify-between' },
-        h('div', { className: 'text-zinc-200 text-[15px]' }, 'New template'),
-        h('div', { className: 'text-zinc-600 text-[12px]' }, 'POST /v1/templates/from-image'),
-      ),
-      h('div', { className: 'text-zinc-500 text-[12px] -mt-2' },
-        'Build a microVM rootfs from any pinned Docker image. Build runs on a host with capacity (~3-6 min for a 1-2 GiB image, longer for big ones). New sandboxes spawn against this template by name.'),
-
+  return h(Modal, {
+    title: 'New template',
+    subtitle: 'Build a microVM rootfs from any pinned Docker image. Build runs on a host with capacity (~3-6 min for a 1-2 GiB image, longer for big ones).',
+    onClose,
+    footer: h(React.Fragment, null,
+      h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
+      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || !image, className: 'btn-primary' }, busy ? 'queueing…' : 'build template'),
+    ),
+  },
+    h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'space-y-4' },
       h('div', { className: 'grid grid-cols-2 gap-3' },
-        h('label', { className: 'text-[12px] text-zinc-500' }, 'name',
+        h('div', null, h('div', { className: 'label' }, 'name'),
           h('input', { value: name, onChange: e => setName(e.target.value), placeholder: 'my-python', required: true,
-            pattern: '[a-z0-9][a-z0-9._-]*', className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
-        h('label', { className: 'text-[12px] text-zinc-500' }, 'version',
+            pattern: '[a-z0-9][a-z0-9._-]*', className: 'input' })),
+        h('div', null, h('div', { className: 'label' }, 'version'),
           h('input', { value: version, onChange: e => setVersion(e.target.value), placeholder: '1.0.0', required: true,
-            className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
+            className: 'input' })),
       ),
-      h('label', { className: 'block text-[12px] text-zinc-500' }, 'docker image (must be pinned — no :latest)',
+      h('div', null, h('div', { className: 'label' }, 'docker image (must be pinned — no :latest)'),
         h('input', { value: image, onChange: e => setImage(e.target.value), placeholder: 'docker.io/library/python:3.13-slim', required: true,
-          className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] font-mono text-zinc-200' })),
+          className: 'input font-mono' })),
 
       h('div', { className: 'grid grid-cols-4 gap-3' },
-        h('label', { className: 'text-[12px] text-zinc-500' }, 'default cpu',
-          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
-        h('label', { className: 'text-[12px] text-zinc-500' }, 'ram (MiB)',
-          h('input', { type: 'number', min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
-        h('label', { className: 'text-[12px] text-zinc-500' }, 'disk (GiB)',
-          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
-        h('label', { className: 'text-[12px] text-zinc-500' }, 'rootfs size (MiB)',
-          h('input', { type: 'number', min: 256, max: 8192, step: 256, value: size, onChange: e => setSize(e.target.value), className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
+        h('div', null, h('div', { className: 'label' }, 'default cpu'),
+          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
+        h('div', null, h('div', { className: 'label' }, 'ram (MiB)'),
+          h('input', { type: 'number', min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
+        h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
+          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
+        h('div', null, h('div', { className: 'label' }, 'rootfs (MiB)'),
+          h('input', { type: 'number', min: 256, max: 8192, step: 256, value: size, onChange: e => setSize(e.target.value), className: 'input' })),
       ),
 
       err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
-
-      h('div', { className: 'flex items-center justify-end gap-2 pt-2' },
-        h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'px-3 py-1.5 text-[13px] text-zinc-400 hover:text-zinc-100 disabled:opacity-50' }, 'cancel'),
-        h('button', { type: 'submit', disabled: busy || !name || !image, className: 'bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 px-4 py-1.5 text-[13px]' }, busy ? 'queueing…' : 'build'),
-      ),
     ),
   );
 }
@@ -779,7 +1051,7 @@ function BillingByEventTable({ byEvent }) {
   );
   const { sorted, sort, onSort } = useSorted(rows, 'micros', 'desc');
   return h('div', { className: 'frame overflow-x-auto' },
-    h('table', { className: 'w-full text-[13px]' },
+    h('table', { className: 'w-full data-table' },
       h('thead', { className: 'bg-zinc-950 text-zinc-500' },
         h('tr', null,
           h(SortTh, { sort, onSort, k: 'k',      label: 'event · size class' }),
@@ -791,10 +1063,10 @@ function BillingByEventTable({ byEvent }) {
       h('tbody', { className: 'divide-y divide-zinc-900' },
         sorted.map(r =>
           h('tr', { key: r.k },
-            h('td', { className: 'px-3 py-2 font-mono text-zinc-300 text-[12px]' }, r.k),
-            h('td', { className: 'px-3 py-2 text-right tabular-nums' }, r.units.toLocaleString()),
-            h('td', { className: 'px-3 py-2 text-right tabular-nums text-zinc-500' }, r.rows.toLocaleString()),
-            h('td', { className: 'px-3 py-2 text-right tabular-nums text-zinc-400' }, r.micros.toFixed(0)),
+            h('td', { className: 'font-mono text-zinc-300 text-[12px]' }, r.k),
+            h('td', { className: 'text-right tabular-nums' }, r.units.toLocaleString()),
+            h('td', { className: 'text-right tabular-nums text-zinc-500' }, r.rows.toLocaleString()),
+            h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.micros.toFixed(0)),
           ),
         ),
       ),
@@ -817,38 +1089,38 @@ function Webhooks({ api }) {
   const del = async (id) => { if (confirm('Delete webhook?')) { try { await api.del(`/v1/webhooks/${id}`); refresh(); } catch (e) { setErr(String(e?.message || e)); } } };
   const { sorted, sort, onSort } = useSorted(rows || []);
   return h(React.Fragment, null,
-    h('div', { className: 'text-[13px] text-zinc-500 mb-4' }, 'POST hooks for sandbox lifecycle events. All deliveries are HMAC-SHA-256 signed with ',
-      h('code', { className: 'text-zinc-300' }, 'x-dnah-signature: sha256=…'), '.'),
-    h('div', { className: 'flex flex-wrap items-end gap-3 mb-6' },
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-5 flex flex-wrap items-end gap-3' },
       h('div', { className: 'flex-1 min-w-[260px]' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'URL'),
-        h('input', { value: url, onChange: e => setUrl(e.target.value), placeholder: 'https://your.app/webhooks/dnah', className: 'w-full frame bg-black px-2.5 py-1.5 text-[14px]' }),
+        h('div', { className: 'label' }, 'webhook URL'),
+        h('input', { value: url, onChange: e => setUrl(e.target.value), placeholder: 'https://your.app/webhooks/dnah', className: 'input' }),
       ),
-      h('button', { onClick: create, className: 'bg-brand-600 hover:bg-brand-500 px-4 py-1.5 text-[14px] text-zinc-50' }, '+ add'),
+      h('button', { onClick: create, className: 'btn-primary' }, '+ add webhook'),
     ),
+    h('div', { className: 'text-[12px] text-zinc-500 mb-4' }, 'POSTs are HMAC-SHA-256 signed via ',
+      h('code', { className: 'text-zinc-300' }, 'x-dnah-signature: sha256=…'), ' so receivers can verify origin.'),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
-      h('table', { className: 'w-full text-[14px]' },
+      h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
             h(SortTh, { sort, onSort, k: 'url',                                  label: 'url' }),
             h(SortTh, { sort, onSort, k: (w) => (w.events || ['*']).join(', '), label: 'events' }),
             h(SortTh, { sort, onSort, k: (w) => w.createdAt || w.created_at,    label: 'created' }),
-            h('th',   { className: 'text-right px-3 py-2.5' }, ''),
+            h('th',   { className: 'text-right' }, ''),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows == null
-            ? h('tr', null, h('td', { colSpan: 4, className: 'px-3 py-6 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 4, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 4, className: 'px-3 py-10 text-center text-zinc-500' }, 'no webhooks yet'))
+              ? h('tr', null, h('td', { colSpan: 4, className: 'py-12 text-center text-zinc-500' }, 'no webhooks yet'))
               : sorted.map(w =>
                 h('tr', { key: w.id },
-                  h('td', { className: 'px-3 py-2 text-zinc-200 text-[13px]' }, w.url),
-                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px]' }, (w.events || ['*']).join(', ')),
-                  h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px]' }, fmtDate(w.created_at || w.createdAt)),
-                  h('td', { className: 'px-3 py-2 text-right' },
-                    h('button', { onClick: () => del(w.id), className: 'text-[12px] text-red-400 hover:text-red-300' }, 'delete'),
+                  h('td', { className: 'text-zinc-200 text-[13px] font-mono' }, w.url),
+                  h('td', { className: 'text-zinc-400 text-[13px]' }, (w.events || ['*']).join(', ')),
+                  h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(w.created_at || w.createdAt)),
+                  h('td', { className: 'text-right' },
+                    h('button', { onClick: () => del(w.id), className: 'btn-ghost danger' }, 'delete'),
                   ),
                 ),
               ),
@@ -919,13 +1191,16 @@ function App() {
   else if (tab === 'account')   body = h(Account,   { api, token, onLogout: logout });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  return h('div', { className: 'flex' },
+  return h('div', { className: 'flex min-h-screen' },
     h(Sidebar, { tab, onTab: setTab, onLogout: logout, org }),
-    h('main', { className: 'flex-1 p-10 max-w-6xl' },
-      h('h1', { className: 'text-lg font-medium text-zinc-100 mb-1 capitalize' }, tab),
-      h('div', { className: 'text-[12px] text-zinc-600 mb-6' }, 'logged into ',
-        h('a', { href: '/', className: 'hover:text-zinc-300' }, 'DaytoNah'),
-        ' · org-scoped — you only see your own resources.'),
+    h('main', { className: 'flex-1 min-w-0 px-8 lg:px-10 py-8' },
+      h('div', { className: 'flex items-baseline justify-between mb-1 gap-4' },
+        h('h1', { className: 'text-lg font-medium text-zinc-100 capitalize' }, tab),
+        h('div', { className: 'text-[11px] text-zinc-600' },
+          'logged into ', h('a', { href: '/', className: 'hover:text-zinc-300' }, 'DaytoNah'),
+          ' · org-scoped'),
+      ),
+      h('div', { className: 'text-[12px] text-zinc-600 mb-6' }, 'You only see resources owned by your org.'),
       body,
     ),
     terminalFor && h(TerminalModal, { sandbox: terminalFor, token, onClose: () => setTerminalFor(null) }),

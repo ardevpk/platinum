@@ -308,6 +308,43 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, 202);
   })
 
+  // PATCH /v1/templates/:id  — edit defaults, version, ready_cmd, entrypoint.
+  // The image + rootfs are immutable (would require a rebuild). Org users can
+  // only edit their own templates; admins can edit anything (including globals).
+  .patch('/:id', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = z.object({
+      version:        z.string().min(1).max(64).optional(),
+      default_cpu:    z.number().int().min(1).max(16).optional(),
+      default_ram_mb: z.number().int().min(128).max(32768).optional(),
+      default_disk_gb:z.number().int().min(1).max(100).optional(),
+      ready_cmd:      z.string().nullable().optional(),
+      entrypoint:     z.string().nullable().optional(),
+    }).parse(await c.req.json());
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    if (!tpl) return c.json({ error: 'not found' }, 404);
+    if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
+      return c.json({ error: 'not yours' }, 403);
+    }
+    if (tpl.state === 'building') return c.json({ error: 'cannot edit while building' }, 409);
+    const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+    if (body.version && FLOATING.has(body.version.toLowerCase())) {
+      return c.json({ error: 'pin a specific version like "1.0.0"' }, 400);
+    }
+    const set: Record<string, unknown> = {};
+    if (body.version        !== undefined) set.version       = body.version;
+    if (body.default_cpu    !== undefined) set.defaultCpu    = body.default_cpu;
+    if (body.default_ram_mb !== undefined) set.defaultRamMb  = body.default_ram_mb;
+    if (body.default_disk_gb!== undefined) set.defaultDiskGb = body.default_disk_gb;
+    if (body.ready_cmd      !== undefined) set.readyCmd      = body.ready_cmd;
+    if (body.entrypoint     !== undefined) set.entrypoint    = body.entrypoint;
+    if (Object.keys(set).length === 0) return c.json({ error: 'nothing to update' }, 400);
+    await db.update(templates).set(set).where(eq(templates.id, id));
+    const [updated] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    return c.json(updated);
+  })
+
   // DELETE /v1/templates/:id  — org users can delete their own templates to free
   // up quota; admins can delete anything. Refuses if any non-deleted sandbox is
   // still bound to this template (otherwise sandboxes orphan with broken refs).
