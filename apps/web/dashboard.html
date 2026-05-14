@@ -36,22 +36,30 @@
   details > summary { cursor: pointer; list-style: none; }
   details > summary::-webkit-details-marker { display: none; }
   /* Primary button — used for the main CTA in modals + page-level actions. */
-  .btn-primary    { background: #7c3aed; color: #fafafa; padding: .55rem 1.1rem; font-size: 13px; line-height: 1; border: 0; cursor: pointer; transition: background .12s; }
+  /* Buttons share the same 32px height as .input so they sit flush in inline forms. */
+  .btn-primary    { display: inline-flex; align-items: center; justify-content: center; gap: .35rem; background: #7c3aed; color: #fafafa; padding: 0 .9rem; height: 32px; font-size: 13px; border: 0; cursor: pointer; transition: background .12s; }
   .btn-primary:hover:not(:disabled)    { background: #8b5cf6; }
   .btn-primary:disabled { opacity: .35; cursor: not-allowed; }
-  .btn-secondary  { background: transparent; color: #a1a1aa; padding: .55rem .9rem; font-size: 13px; line-height: 1; border: 1px solid #27272a; cursor: pointer; transition: color .12s, border-color .12s; }
+  .btn-secondary  { display: inline-flex; align-items: center; justify-content: center; gap: .35rem; background: transparent; color: #a1a1aa; padding: 0 .8rem; height: 32px; font-size: 13px; border: 1px solid #27272a; cursor: pointer; transition: color .12s, border-color .12s; }
   .btn-secondary:hover:not(:disabled)  { color: #e4e4e7; border-color: #3f3f46; }
   .btn-secondary:disabled { opacity: .35; cursor: not-allowed; }
-  .btn-danger     { background: transparent; color: #f87171; padding: .55rem .9rem; font-size: 13px; line-height: 1; border: 1px solid #7f1d1d; cursor: pointer; transition: color .12s, border-color .12s; }
+  .btn-danger     { display: inline-flex; align-items: center; justify-content: center; gap: .35rem; background: transparent; color: #f87171; padding: 0 .8rem; height: 32px; font-size: 13px; border: 1px solid #7f1d1d; cursor: pointer; transition: color .12s, border-color .12s; }
   .btn-danger:hover:not(:disabled)     { color: #fca5a5; border-color: #b91c1c; }
   .btn-ghost      { color: #a1a1aa; padding: .35rem .55rem; font-size: 12px; cursor: pointer; background: transparent; border: 0; transition: color .12s; }
   .btn-ghost:hover { color: #fafafa; }
   .btn-ghost.danger { color: #f87171; }
   .btn-ghost.danger:hover { color: #fca5a5; }
-  /* Form input — consistent across all forms. */
-  .input { background: #000; border: 1px solid #27272a; color: #e4e4e7; padding: .5rem .65rem; font-size: 13px; font-family: inherit; width: 100%; }
+  /* Form input — consistent across all forms. Height locked so they line up
+     pixel-perfect with .btn-* on inline forms. */
+  .input { background: #000; border: 1px solid #27272a; color: #e4e4e7; padding: 0 .65rem; font-size: 13px; font-family: inherit; width: 100%; height: 32px; line-height: 32px; box-sizing: border-box; }
   .input:focus { outline: 1px solid #a78bfa; outline-offset: -1px; }
-  .label { display: block; font-size: 11px; color: #71717a; text-transform: uppercase; letter-spacing: .05em; margin-bottom: .35rem; }
+  .label { display: block; font-size: 10px; color: #71717a; text-transform: uppercase; letter-spacing: .06em; margin-bottom: .3rem; }
+  /* Action icon buttons in tables — square 28x28, no padding-collapse. */
+  .icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; color: #a1a1aa; background: transparent; border: 0; cursor: pointer; transition: color .12s, background .12s; }
+  .icon-btn:hover:not(:disabled) { color: #fafafa; background: rgba(255,255,255,0.04); }
+  .icon-btn:disabled { opacity: .3; cursor: not-allowed; }
+  .icon-btn.danger { color: #ef4444; }
+  .icon-btn.danger:hover:not(:disabled) { color: #fca5a5; background: rgba(239,68,68,0.06); }
   /* Modal layout — header / body / footer with proper visual separation. */
   .modal-shell { background: #0a0a0a; border: 1px solid #3f3f46; width: 100%; max-width: 640px; max-height: 90vh; display: flex; flex-direction: column; box-shadow: 0 30px 60px -20px rgba(0,0,0,.7); }
   .modal-head  { padding: 1rem 1.25rem; border-bottom: 1px solid #18181b; display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
@@ -236,6 +244,44 @@ function CopyButton({ value, label = 'copy' }) {
   }, hit ? '✓ copied' : label);
 }
 
+// ── action icons (uniform 14px stroke, hairline weight) ────────────
+const _icoSvg = (paths, viewBox = '0 0 24 24') => h('svg', {
+  viewBox, fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round',
+  width: 14, height: 14,
+}, ...paths);
+const Ico = {
+  ports:  () => _icoSvg([h('path', { d: 'M5 12h14' }), h('path', { d: 'M12 5l7 7-7 7' })]),         // arrow-right (network out)
+  shell:  () => _icoSvg([h('path', { d: 'm6 9 6 6 6-6' })]),                                        // chevron-down ish; better: terminal prompt
+  pause:  () => _icoSvg([h('rect', { x: 6,  y: 5, width: 4, height: 14 }), h('rect', { x: 14, y: 5, width: 4, height: 14 })]),
+  resume: () => _icoSvg([h('polygon', { points: '6 4 20 12 6 20 6 4' })]),
+  fork:   () => _icoSvg([h('circle', { cx: 6, cy: 6, r: 2 }), h('circle', { cx: 18, cy: 6, r: 2 }), h('circle', { cx: 12, cy: 18, r: 2 }),
+                         h('path', { d: 'M6 8v3a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V8' }), h('path', { d: 'M12 14v2' })]),
+  edit:   () => _icoSvg([h('path', { d: 'M12 20h9' }), h('path', { d: 'M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4Z' })]),
+  trash:  () => _icoSvg([h('path', { d: 'M3 6h18' }), h('path', { d: 'M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2' }),
+                         h('path', { d: 'm6 6 1 14a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-14' }), h('path', { d: 'M10 11v6' }), h('path', { d: 'M14 11v6' })]),
+  refresh:() => _icoSvg([h('path', { d: 'M21 12a9 9 0 1 1-3-6.7' }), h('polyline', { points: '21 4 21 10 15 10' })]),
+  copy:   () => _icoSvg([h('rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }), h('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' })]),
+  close:  () => _icoSvg([h('path', { d: 'M18 6 6 18M6 6l12 12' })]),
+};
+function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
+  return h('button', {
+    onClick, disabled,
+    className: 'icon-btn' + (danger ? ' danger' : ''),
+    title: label, 'aria-label': label,
+  }, Ico[icon]?.());
+}
+
+// ── identity probe ─────────────────────────────────────────────────
+function useMe(api) {
+  const [me, setMe] = useState(null);
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/me').then(r => !cancelled && setMe(r)).catch(() => {});
+    return () => { cancelled = true; };
+  }, [api]);
+  return me;
+}
+
 // ── API wrapper ─────────────────────────────────────────────────
 function useApi(token, onAuthFail) {
   return useMemo(() => {
@@ -353,7 +399,7 @@ function Sidebar({ tab, onTab, onLogout, org }) {
 }
 
 // ── sandboxes tab ─────────────────────────────────────────────────
-function Sandboxes({ api, token, onTerminal }) {
+function Sandboxes({ api, token, me, onTerminal }) {
   // Pagination + filter state lives here. Refetched whenever any of these
   // change (debounced for the search box so each keystroke doesn't fire).
   const [data, setData]       = useState({ rows: [], total: 0, has_more: false });
@@ -423,34 +469,32 @@ function Sandboxes({ api, token, onTerminal }) {
   const [portsFor, setPortsFor] = useState(null);
 
   return h(React.Fragment, null,
-    // ─ create row ─
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-5 flex flex-wrap items-end gap-3' },
-      h('div', { className: 'flex-1 min-w-[200px]' },
-        h('div', { className: 'label' }, 'template'),
-        h('input', { value: tpl, onChange: e => setTpl(e.target.value), className: 'input', placeholder: 'dnah-base' }),
-      ),
-      h('div', null,
-        h('div', { className: 'label' }, 'ram (MiB)'),
-        h('input', { type: 'number', min: 64, max: 16384, step: 64, value: ram, onChange: e => setRam(e.target.value), className: 'input', style: { width: '7rem' } }),
-      ),
-      h('button', { disabled: creating, onClick: create, className: 'btn-primary' }, creating ? 'spawning…' : '+ spawn sandbox'),
-      h('div', { className: 'ml-auto text-[12px] text-zinc-500' }, data.total, ' total · refresh 4s'),
-    ),
-
-    // ─ search + state filter row ─
-    h('div', { className: 'flex flex-wrap items-center gap-3 mb-3' },
-      h('div', { className: 'flex-1 min-w-[240px]' },
+    // Top action bar — search + state filter + spawn (single row, all 32px high so they line up).
+    h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
+      h('div', { className: 'flex-1 min-w-[260px]' },
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search id · template · ip · metadata…' }),
       ),
       h('select', {
         value: stateFilter,
         onChange: e => setStateFilter(e.target.value),
         className: 'input',
-        style: { width: 'auto' },
+        style: { width: 'auto', minWidth: 130 },
+        title: 'filter by state',
       },
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
+      h('input', {
+        value: tpl, onChange: e => setTpl(e.target.value), placeholder: 'template (e.g. dnah-base)',
+        className: 'input', style: { width: 220 },
+      }),
+      h('input', {
+        type: 'number', min: 64, max: 16384, step: 64, value: ram, onChange: e => setRam(e.target.value),
+        className: 'input', style: { width: 100 }, title: 'RAM (MiB)',
+      }),
+      h('button', { disabled: creating, onClick: create, className: 'btn-primary whitespace-nowrap' },
+        creating ? 'spawning…' : '+ spawn'),
     ),
+    h('div', { className: 'text-[11px] text-zinc-600 mb-3' }, data.total, ' sandbox', data.total === 1 ? '' : 'es', ' · auto-refresh 4s'),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
@@ -485,12 +529,12 @@ function Sandboxes({ api, token, onTerminal }) {
                   h('td', { className: 'text-right text-zinc-500 text-[13px] tabular-nums' }, portCount || '—'),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(s.createdAt || s.created_at)),
                   h('td', { className: 'text-right whitespace-nowrap' },
-                    s.state === 'running' && h('button', { onClick: () => setPortsFor(s),    className: 'btn-ghost', title: 'manage exposed ports' }, 'ports'),
-                    s.state === 'running' && h('button', { onClick: () => onTerminal(s),     className: 'btn-ghost', title: 'open shell' }, 'shell'),
-                    s.state === 'running' && h('button', { onClick: () => act(s.id, 'pause'),className: 'btn-ghost' }, 'pause'),
-                    s.state === 'stopped' && h('button', { onClick: () => act(s.id, 'resume'), className: 'btn-ghost' }, 'resume'),
-                    s.state === 'running' && h('button', { onClick: () => act(s.id, 'fork'), className: 'btn-ghost' }, 'fork'),
-                    h('button', { onClick: () => del(s.id), className: 'btn-ghost danger' }, 'delete'),
+                    s.state === 'running' && h(IconBtn, { icon: 'ports',  label: 'exposed ports',          onClick: () => setPortsFor(s) }),
+                    s.state === 'running' && h(IconBtn, { icon: 'shell',  label: 'open shell',             onClick: () => onTerminal(s) }),
+                    s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause sandbox',          onClick: () => act(s.id, 'pause') }),
+                    s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume sandbox',         onClick: () => act(s.id, 'resume') }),
+                    s.state === 'running' && h(IconBtn, { icon: 'fork',   label: 'fork (snapshot+clone)',  onClick: () => act(s.id, 'fork') }),
+                    h(IconBtn, { icon: 'trash', label: 'delete sandbox', onClick: () => del(s.id), danger: true }),
                   ),
                 );
               }),
@@ -690,18 +734,28 @@ function TerminalModal({ sandbox, token, onClose }) {
         const wsUrl = `${location.origin.replace(/^http/, 'ws')}/v1/sandboxes/${sandbox.id}/terminal?token=${encodeURIComponent(token)}`;
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
-        ws.onopen    = () => { setStatus('connected'); term.write('\\x1b[36m✓ connected — ' + sandbox.id + '\\x1b[0m\\r\\n'); };
-        ws.onclose   = () => { setStatus('disconnected'); term.write('\\r\\n\\x1b[33m✗ disconnected\\x1b[0m\\r\\n'); };
+        ws.onopen    = () => { setStatus('connected'); term.write('\x1b[36m✓ connected — ' + sandbox.id + '\x1b[0m\r\n'); term.focus(); };
+        ws.onclose   = () => { setStatus('disconnected'); term.write('\r\n\x1b[33m✗ disconnected\x1b[0m\r\n'); };
         ws.onerror   = () => { setStatus('error'); };
         ws.onmessage = (e) => {
           const data = typeof e.data === 'string' ? e.data : new Uint8Array(e.data);
           term.write(data);
         };
         term.onData(d => { if (ws.readyState === 1) ws.send(d); });
+        // Focus the terminal so keystrokes route through xterm.onData. Without
+        // this, the user types into the page body and nothing reaches the WS.
+        // Also re-focus on any click inside the container (e.g. after switching
+        // browser tabs / modals).
+        term.focus();
+        const onContainerClick = () => term.focus();
+        containerRef.current?.addEventListener('click', onContainerClick);
         const onResize = () => { try { fit.fit(); } catch {} };
         window.addEventListener('resize', onResize);
         // Stash for cleanup
-        return () => window.removeEventListener('resize', onResize);
+        return () => {
+          window.removeEventListener('resize', onResize);
+          containerRef.current?.removeEventListener('click', onContainerClick);
+        };
       } catch (e) {
         setStatus('error: ' + (e?.message || e));
       }
@@ -733,7 +787,7 @@ function TerminalModal({ sandbox, token, onClose }) {
 }
 
 // ── templates tab ──────────────────────────────────────────────────
-function Templates({ api }) {
+function Templates({ api, me }) {
   const [data, setData]   = useState({ rows: [], total: 0, has_more: false });
   const [err, setErr]     = useState('');
   const [query, setQuery] = useState('');
@@ -780,15 +834,17 @@ function Templates({ api }) {
     catch (e) { setErr(String(e?.message || e)); }
   };
 
-  return h(React.Fragment, null,
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-5 flex items-end justify-between gap-4 flex-wrap' },
-      h('div', { className: 'text-[13px] text-zinc-400 max-w-2xl leading-relaxed' },
-        'Templates are microVM rootfs images built from any pinned Docker image. Sandboxes spawn against a template by name. New templates take 3–6 minutes to build for a 1–2 GiB image.'),
-      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new template'),
-    ),
+  const isAdmin = me?.role === 'admin';
+  const canMutate = (t) => isAdmin || t.orgId === me?.orgId || t.org_id === me?.orgId;
 
-    h('div', { className: 'mb-3 max-w-md' },
-      h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search name · base image · state…' }),
+  return h(React.Fragment, null,
+    h('div', { className: 'flex items-center gap-3 mb-4' },
+      h('div', { className: 'text-[12px] text-zinc-500 leading-relaxed' },
+        'microVM rootfs images built from any pinned Docker image. New templates take 3–6 min for a 1–2 GiB image.'),
+      h('div', { className: 'ml-auto flex items-center gap-2' },
+        h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search name · image · state…' })),
+        h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new template'),
+      ),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -802,7 +858,7 @@ function Templates({ api }) {
             h(SortTh, { sort, onSort, k: (t) => `${t.defaultCpu ?? t.default_cpu}c·${t.defaultRamMb ?? t.default_ram_mb}m`, label: 'defaults' }),
             h(SortTh, { sort, onSort, k: 'state',                                           label: 'state' }),
             h(SortTh, { sort, onSort, k: (t) => t.createdAt || t.created_at,                label: 'created' }),
-            h('th',   { className: 'text-right' }, ''),
+            h('th',   { className: 'text-right' }, 'actions'),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
@@ -811,8 +867,10 @@ function Templates({ api }) {
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 7, className: 'py-12 text-center text-zinc-500' },
                   data.total === 0 ? 'no templates yet — click + new template to build one' : 'no matches'))
-              : sorted.map(t =>
-                h('tr', { key: t.id || t.name },
+              : sorted.map(t => {
+                const editable = canMutate(t) && t.state !== 'deprecated' && t.state !== 'building';
+                const deletable = canMutate(t) && t.state !== 'deprecated';
+                return h('tr', { key: t.id || t.name },
                   h('td', { className: 'text-zinc-200' }, t.name,
                     !t.orgId && !t.org_id && h('span', { className: 'ml-2 badge text-zinc-500 border-zinc-800' }, 'global'),
                   ),
@@ -822,12 +880,11 @@ function Templates({ api }) {
                   h('td', null, h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(t.created_at || t.createdAt)),
                   h('td', { className: 'text-right whitespace-nowrap' },
-                    // Edit + delete only on org-owned, not-deprecated. Globals stay locked.
-                    (t.orgId || t.org_id) && t.state !== 'deprecated' && t.state !== 'building' && h('button', { onClick: () => setEditFor(t), className: 'btn-ghost' }, 'edit'),
-                    (t.orgId || t.org_id) && t.state !== 'deprecated' && h('button', { onClick: () => del(t.id, t.name), className: 'btn-ghost danger' }, 'delete'),
+                    editable  && h(IconBtn, { icon: 'edit',  label: 'edit defaults / version', onClick: () => setEditFor(t) }),
+                    deletable && h(IconBtn, { icon: 'trash', label: 'delete template',         onClick: () => del(t.id, t.name), danger: true }),
                   ),
-                ),
-              ),
+                );
+              }),
         ),
       ),
     ),
@@ -1183,12 +1240,14 @@ function App() {
     return h(Login, { onAuthed: (t) => { setToken(t); setAuthedAt(Date.now()); } });
   }
 
+  const me = useMe(api);
+
   let body;
-  if      (tab === 'sandboxes') body = h(Sandboxes, { api, token, onTerminal: setTerminalFor });
-  else if (tab === 'templates') body = h(Templates, { api });
+  if      (tab === 'sandboxes') body = h(Sandboxes, { api, token, me, onTerminal: setTerminalFor });
+  else if (tab === 'templates') body = h(Templates, { api, me });
   else if (tab === 'billing')   body = h(Billing,   { api });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api });
-  else if (tab === 'account')   body = h(Account,   { api, token, onLogout: logout });
+  else if (tab === 'account')   body = h(Account,   { api, token, me, onLogout: logout });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
   return h('div', { className: 'flex min-h-screen' },

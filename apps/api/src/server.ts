@@ -50,6 +50,13 @@ app.route('/v1/templates', templatesRoute);
 app.route('/v1/volumes', volumesRoute);
 app.route('/v1/webhooks', webhooksRoute);
 
+// Identity probe — UI uses this to know what the current token is allowed
+// to do (admin vs org), pick which buttons to render, etc.
+app.get('/v1/me', (c) => {
+  const auth = c.get('auth');
+  return c.json({ orgId: auth.orgId, role: auth.role });
+});
+
 // Billing roll-up. Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
 app.get('/v1/billing/usage', async (c) => {
   const auth = c.get('auth');
