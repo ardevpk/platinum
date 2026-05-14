@@ -271,14 +271,19 @@ function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   }, Ico[icon]?.());
 }
 
-// ── identity probe ─────────────────────────────────────────────────
-function useMe(api) {
+// ── identity probe — refetches on authedAt bump (org switch / re-login).
+function useMe(api, authedAt) {
   const [me, setMe] = useState(null);
   useEffect(() => {
     let cancelled = false;
-    api.get('/v1/me').then(r => !cancelled && setMe(r)).catch(() => {});
+    api.get('/v1/auth/me').then(r => !cancelled && setMe(r)).catch(() =>
+      // Fall back to legacy /v1/me when the user authed via API token
+      // (which doesn't have a user row → /v1/auth/me returns 200 but
+      // .user is null). /v1/me always returns at least {orgId, role}.
+      api.get('/v1/me').then(r => !cancelled && setMe(r)).catch(() => {}),
+    );
     return () => { cancelled = true; };
-  }, [api]);
+  }, [api, authedAt]);
   return me;
 }
 
@@ -417,7 +422,7 @@ function Login({ onAuthed }) {
 }
 
 // ── sidebar ────────────────────────────────────────────────────────
-function Sidebar({ tab, onTab, onLogout, org }) {
+function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
   const items = [
     ['sandboxes', 'Sandboxes'],
     ['templates', 'Templates'],
@@ -425,13 +430,49 @@ function Sidebar({ tab, onTab, onLogout, org }) {
     ['webhooks',  'Webhooks'],
     ['account',   'Account'],
   ];
+  const orgs = me?.orgs ?? [];
+  const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
+  const [orgMenuOpen, setOrgMenuOpen] = useState(false);
   return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 min-h-screen flex flex-col' },
     h('div', { className: 'p-4 border-b border-zinc-900' },
       h('div', { className: 'flex items-center gap-2 mb-3 text-[14px]' },
         h('span', { className: 'text-brand-500' }, '⬢'),
         h('span', { className: 'text-zinc-100 font-medium' }, 'DaytoNah'),
       ),
-      org && h('div', { className: 'text-[12px] text-zinc-500 truncate' }, 'org · ', h('span', { className: 'text-zinc-300' }, org)),
+      me?.user && h('div', { className: 'text-[12px] text-zinc-500 truncate mb-2' },
+        h('div', { className: 'text-zinc-300 truncate' }, me.user.name || me.user.email),
+        me.user.name && h('div', { className: 'text-zinc-600 truncate text-[11px]' }, me.user.email),
+      ),
+      // Org switcher — popover, no page reload.
+      activeOrg && h('div', { className: 'relative' },
+        h('button', {
+          onClick: () => setOrgMenuOpen(v => !v),
+          className: 'w-full text-left frame frame-hover px-2 py-1.5 flex items-center justify-between text-[12px]',
+        },
+          h('span', { className: 'truncate' },
+            h('span', { className: 'text-zinc-500 mr-1' }, 'org'),
+            h('span', { className: 'text-zinc-200' }, activeOrg.name),
+          ),
+          h('span', { className: 'text-zinc-500 ml-2' }, orgMenuOpen ? '▾' : '▸'),
+        ),
+        orgMenuOpen && h('div', {
+          className: 'absolute z-10 left-0 right-0 mt-1 frame bg-zinc-950 py-1 text-[12px]',
+        },
+          orgs.map(o => h('button', {
+            key: o.id,
+            onClick: () => { setOrgMenuOpen(false); if (o.id !== me.activeOrgId) onSwitchOrg(o.id); },
+            className: 'w-full text-left px-3 py-1.5 flex items-center justify-between hover:bg-zinc-900',
+          },
+            h('span', { className: 'truncate' },
+              h('span', { className: 'text-zinc-200' }, o.name),
+              o.personal && h('span', { className: 'ml-2 text-[10px] text-zinc-600 uppercase' }, 'personal'),
+            ),
+            o.id === me.activeOrgId
+              ? h('span', { className: 'text-brand-500 ml-2' }, '●')
+              : h('span', { className: 'text-zinc-600 text-[10px] uppercase ml-2' }, o.role),
+          )),
+        ),
+      ),
     ),
     h('nav', { className: 'flex-1 py-2' },
       items.map(([k, label]) =>
@@ -1254,7 +1295,7 @@ function Webhooks({ api }) {
 }
 
 // ── account tab ────────────────────────────────────────────────────
-function Account({ api, token, me, onLogout }) {
+function Account({ api, token, me, onLogout, authedAt }) {
   const [keys, setKeys] = useState([]);
   const [keysErr, setKeysErr] = useState('');
   const [newKeyName, setNewKeyName] = useState('');
@@ -1262,6 +1303,19 @@ function Account({ api, token, me, onLogout }) {
   const [busy, setBusy] = useState(false);
   const [orgs, setOrgs] = useState([]);
   const [newOrgName, setNewOrgName] = useState('');
+  const [members, setMembers] = useState([]);
+  const [invites, setInvites] = useState([]);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState('member');
+  const [inviteCode, setInviteCode] = useState('');
+  const [createdInvite, setCreatedInvite] = useState(null);
+  const [pwCur, setPwCur] = useState('');
+  const [pwNew, setPwNew] = useState('');
+  const [pwMsg, setPwMsg] = useState('');
+  const [acceptCode, setAcceptCode] = useState('');
+  const [acceptMsg, setAcceptMsg] = useState('');
+
+  const isOwnerOrAdmin = me?.orgRole === 'owner' || me?.orgRole === 'admin';
 
   const refreshKeys = useCallback(() => {
     api.get('/v1/auth/api-keys').then(setKeys).catch(e => setKeysErr(String(e?.message || e)));
@@ -1269,7 +1323,14 @@ function Account({ api, token, me, onLogout }) {
   const refreshOrgs = useCallback(() => {
     api.get('/v1/auth/orgs').then(setOrgs).catch(() => {});
   }, [api]);
-  useEffect(() => { refreshKeys(); refreshOrgs(); }, [refreshKeys, refreshOrgs]);
+  const refreshMembers = useCallback(() => {
+    api.get('/v1/auth/orgs/members').then(setMembers).catch(() => setMembers([]));
+  }, [api]);
+  const refreshInvites = useCallback(() => {
+    if (!isOwnerOrAdmin) { setInvites([]); return; }
+    api.get('/v1/auth/orgs/invites').then(setInvites).catch(() => setInvites([]));
+  }, [api, isOwnerOrAdmin]);
+  useEffect(() => { refreshKeys(); refreshOrgs(); refreshMembers(); refreshInvites(); }, [refreshKeys, refreshOrgs, refreshMembers, refreshInvites, authedAt]);
 
   const createKey = async () => {
     if (!newKeyName.trim()) return;
@@ -1287,15 +1348,58 @@ function Account({ api, token, me, onLogout }) {
     await api.del('/v1/auth/api-keys/' + id);
     refreshKeys();
   };
-  const switchOrg = async (id) => {
-    await api.post('/v1/auth/orgs/switch', { orgId: id });
-    location.reload();
-  };
   const createOrg = async () => {
     if (!newOrgName.trim()) return;
     await api.post('/v1/auth/orgs', { name: newOrgName.trim() });
     setNewOrgName('');
     refreshOrgs();
+  };
+  const inviteMember = async () => {
+    if (!inviteEmail.trim()) return;
+    try {
+      const r = await api.post('/v1/auth/orgs/members/invite', { email: inviteEmail.trim(), role: inviteRole });
+      setCreatedInvite(r);
+      setInviteEmail('');
+      refreshInvites();
+    } catch (e) { alert(String(e?.message || e)); }
+  };
+  const revokeInvite = async (id) => {
+    if (!confirm('Revoke this invite code?')) return;
+    await api.del('/v1/auth/orgs/invites/' + id);
+    refreshInvites();
+  };
+  const removeMember = async (userId, email) => {
+    const self = userId === me?.user?.id;
+    const msg = self ? 'Leave this org? You can be re-invited later.' : `Remove ${email} from the org?`;
+    if (!confirm(msg)) return;
+    try { await api.del('/v1/auth/orgs/members/' + userId); }
+    catch (e) { alert(String(e?.message || e)); return; }
+    if (self) { location.href = '/dashboard'; return; }
+    refreshMembers();
+  };
+  const changeRole = async (userId, newRole) => {
+    try {
+      await api.patch('/v1/auth/orgs/members/' + userId, { role: newRole });
+      refreshMembers();
+    } catch (e) { alert(String(e?.message || e)); }
+  };
+  const acceptInvite = async () => {
+    if (!acceptCode.trim()) return;
+    setAcceptMsg('');
+    try {
+      const r = await api.post('/v1/auth/orgs/invites/accept', { code: acceptCode.trim() });
+      setAcceptMsg(`Joined ${r.orgName ?? r.orgId} as ${r.role}.`);
+      setAcceptCode('');
+      refreshOrgs();
+    } catch (e) { setAcceptMsg('Failed: ' + String(e?.message || e)); }
+  };
+  const changePassword = async () => {
+    setPwMsg('');
+    if (pwNew.length < 8) { setPwMsg('New password must be ≥ 8 chars.'); return; }
+    try {
+      await api.post('/v1/auth/change-password', { currentPassword: pwCur, newPassword: pwNew });
+      setPwCur(''); setPwNew(''); setPwMsg('Password updated. Other sessions signed out.');
+    } catch (e) { setPwMsg('Failed: ' + String(e?.message || e)); }
   };
 
   const user = me?.user;
@@ -1306,6 +1410,19 @@ function Account({ api, token, me, onLogout }) {
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'signed in as'),
       h('div', { className: 'text-[14px] text-zinc-100' }, user.name || user.email),
       h('div', { className: 'text-[12px] text-zinc-500' }, user.email),
+    ),
+
+    // Change password
+    user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'change password'),
+      h('div', { className: 'flex flex-col gap-2 max-w-md' },
+        h('input', { type: 'password', value: pwCur, onChange: e => setPwCur(e.target.value), placeholder: 'current password', className: 'frame bg-black px-3 py-1 text-[13px]' }),
+        h('input', { type: 'password', value: pwNew, onChange: e => setPwNew(e.target.value), placeholder: 'new password (≥ 8)', className: 'frame bg-black px-3 py-1 text-[13px]' }),
+        h('div', null,
+          h('button', { onClick: changePassword, disabled: !pwCur || !pwNew, className: 'btn-primary' }, 'update password'),
+          pwMsg && h('span', { className: 'ml-3 text-[12px] ' + (pwMsg.startsWith('Failed') ? 'text-red-400' : 'text-zinc-400') }, pwMsg),
+        ),
+      ),
     ),
 
     h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
@@ -1322,16 +1439,95 @@ function Account({ api, token, me, onLogout }) {
           ),
           o.id === me?.activeOrgId
             ? h('span', { className: 'text-[11px] text-brand-500 uppercase' }, 'active')
-            : h('button', { onClick: () => switchOrg(o.id), className: 'text-[12px] text-zinc-400 hover:text-zinc-100 px-2 py-0.5 frame frame-hover' }, 'switch'),
+            : h('span', { className: 'text-[11px] text-zinc-600' }, 'switch via sidebar'),
         )),
       ),
-      h('div', { className: 'flex gap-2' },
+      h('div', { className: 'flex gap-2 mb-2' },
         h('input', {
           value: newOrgName, onChange: e => setNewOrgName(e.target.value),
           placeholder: 'New organization name',
           className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
         }),
         h('button', { onClick: createOrg, disabled: !newOrgName.trim(), className: 'btn-secondary' }, 'create'),
+      ),
+      h('div', { className: 'flex gap-2 pt-2 border-t border-zinc-900 mt-2' },
+        h('input', {
+          value: acceptCode, onChange: e => setAcceptCode(e.target.value),
+          placeholder: 'Join an org with an invite code',
+          className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
+        }),
+        h('button', { onClick: acceptInvite, disabled: !acceptCode.trim(), className: 'btn-secondary' }, 'join'),
+      ),
+      acceptMsg && h('div', { className: 'text-[12px] mt-1 ' + (acceptMsg.startsWith('Failed') ? 'text-red-400' : 'text-zinc-400') }, acceptMsg),
+    ),
+
+    // Members + invites for the active org (only if non-personal)
+    activeOrg && !activeOrg.personal && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
+      h('div', { className: 'flex items-center justify-between mb-2' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'members of ' + activeOrg.name),
+        h('div', { className: 'text-[11px] text-zinc-600' }, me?.orgRole),
+      ),
+      h('div', { className: 'space-y-1 mb-3' },
+        members.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No members loaded yet.')
+          : members.map(m => h('div', { key: m.userId, className: 'flex items-center justify-between text-[13px] py-1' },
+              h('div', null,
+                h('span', { className: 'text-zinc-100 mr-2' }, m.user?.name || m.user?.email || m.userId.slice(0, 12) + '…'),
+                m.user?.name && h('span', { className: 'text-[11px] text-zinc-600 mr-2' }, m.user.email),
+                me?.orgRole === 'owner' && m.userId !== me?.user?.id
+                  ? h('select', {
+                      value: m.role,
+                      onChange: e => changeRole(m.userId, e.target.value),
+                      className: 'frame bg-black px-1 py-0 text-[11px] text-zinc-300',
+                    },
+                      h('option', { value: 'member' }, 'member'),
+                      h('option', { value: 'admin' },  'admin'),
+                      h('option', { value: 'owner' },  'owner'),
+                    )
+                  : h('span', { className: 'text-[11px] text-zinc-500 uppercase' }, m.role),
+              ),
+              (m.userId === me?.user?.id || me?.orgRole === 'owner' || me?.orgRole === 'admin')
+                && h('button', {
+                    onClick: () => removeMember(m.userId, m.user?.email),
+                    className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover',
+                  }, m.userId === me?.user?.id ? 'leave' : 'remove'),
+            ))),
+
+      isOwnerOrAdmin && h('div', { className: 'pt-2 border-t border-zinc-900 mt-2' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'invite a member'),
+        h('div', { className: 'flex gap-2 mb-2' },
+          h('input', {
+            value: inviteEmail, onChange: e => setInviteEmail(e.target.value),
+            placeholder: 'email@example.com',
+            className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
+          }),
+          h('select', {
+            value: inviteRole, onChange: e => setInviteRole(e.target.value),
+            className: 'frame bg-black px-2 py-1 text-[13px]',
+          },
+            h('option', { value: 'member' }, 'member'),
+            h('option', { value: 'admin'  }, 'admin'),
+          ),
+          h('button', { onClick: inviteMember, disabled: !inviteEmail.trim(), className: 'btn-primary' }, 'invite'),
+        ),
+        createdInvite && h('div', { className: 'frame p-3 border-brand-500/40 bg-brand-500/5 mb-2' },
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500 mb-1' }, 'share this code with ' + createdInvite.email),
+          h('code', { className: 'block text-[12px] text-zinc-100 break-all mb-2' }, createdInvite.code),
+          h('button', { onClick: () => navigator.clipboard?.writeText(createdInvite.code), className: 'btn-secondary' }, 'copy'),
+          h('button', { onClick: () => setCreatedInvite(null), className: 'btn-ghost ml-2' }, 'dismiss'),
+        ),
+        invites.length > 0 && h('div', { className: 'space-y-1' },
+          h('div', { className: 'text-[11px] text-zinc-600 mb-1' }, 'pending / past invites'),
+          invites.map(i => h('div', { key: i.id, className: 'flex items-center justify-between text-[12px] py-0.5' },
+            h('span', null,
+              h('span', { className: 'text-zinc-300 mr-2' }, i.email),
+              h('span', { className: 'text-zinc-600 mr-2' }, i.role),
+              i.acceptedAt
+                ? h('span', { className: 'text-[10px] text-zinc-500 uppercase' }, 'accepted')
+                : h('span', { className: 'text-[10px] text-zinc-500 uppercase' }, 'pending'),
+            ),
+            !i.acceptedAt && h('button', { onClick: () => revokeInvite(i.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
+          )),
+        ),
       ),
     ),
 
@@ -1433,24 +1629,33 @@ function App() {
     return h(Login, { onAuthed: (t) => { setToken(t); setSessionAuthed(true); setAuthedAt(Date.now()); } });
   }
 
-  const me = useMe(api);
+  const me = useMe(api, authedAt);
+
+  const switchOrg = useCallback(async (orgId) => {
+    try {
+      await api.post('/v1/auth/orgs/switch', { orgId });
+      // Bump authedAt so useMe + Sandboxes refetch under the new org.
+      setAuthedAt(Date.now());
+    } catch (e) { console.warn('org switch failed', e); }
+  }, [api]);
 
   let body;
-  if      (tab === 'sandboxes') body = h(Sandboxes, { api, token, me, onTerminal: setTerminalFor });
-  else if (tab === 'templates') body = h(Templates, { api, me });
-  else if (tab === 'billing')   body = h(Billing,   { api });
-  else if (tab === 'webhooks')  body = h(Webhooks,  { api });
-  else if (tab === 'account')   body = h(Account,   { api, token, me, onLogout: logout });
+  if      (tab === 'sandboxes') body = h(Sandboxes, { api, token, me, onTerminal: setTerminalFor, authedAt });
+  else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
+  else if (tab === 'billing')   body = h(Billing,   { api, authedAt });
+  else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
+  else if (tab === 'account')   body = h(Account,   { api, token, me, onLogout: logout, authedAt });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
   return h('div', { className: 'flex min-h-screen' },
-    h(Sidebar, { tab, onTab: setTab, onLogout: logout, org }),
+    h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg }),
     h('main', { className: 'flex-1 min-w-0 px-8 lg:px-10 py-8' },
       h('div', { className: 'flex items-baseline justify-between mb-1 gap-4' },
         h('h1', { className: 'text-lg font-medium text-zinc-100 capitalize' }, tab),
         h('div', { className: 'text-[11px] text-zinc-600' },
           'logged into ', h('a', { href: '/', className: 'hover:text-zinc-300' }, 'DaytoNah'),
-          ' · org-scoped'),
+          me?.orgRole && [' · ', h('span', { key: 'r', className: 'text-zinc-400' }, me.orgRole)],
+        ),
       ),
       h('div', { className: 'text-[12px] text-zinc-600 mb-6' }, 'You only see resources owned by your org.'),
       body,
