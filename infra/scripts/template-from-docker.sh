@@ -154,13 +154,21 @@ fi
 log "Installing /sbin/dnah-init + /usr/local/bin/invm-agent"
 cat > "$WORK/rfs/sbin/dnah-init" << 'EOF'
 #!/bin/sh
-# Slim dnah-init — boot path optimization. Loads virtio + vsock module chain
-# so invm-agent can listen on AF_VSOCK. Falls back to /sbin/dnah-ip (a copy of
-# the host's iproute2) when the image strips `ip` (e.g. webtop base).
+# dnah-init bootstraps the VM: kernel mounts, vsock modules, network, cgroups
+# v2, env vars — then forks invm-agent in the background and execs the image's
+# entrypoint. The image becomes PID 1 in its own right (what s6/systemd/dockerd
+# all expect). invm-agent runs as a regular daemon with vsock listening; it
+# does not need PID 1 to bind AF_VSOCK.
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
+
+# cgroups v2 unified hierarchy. Required by dockerd-in-dockerd (devices
+# controller lives here) and by systemd-as-payload images. Idempotent —
+# if the image's init re-mounts, that's fine.
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
 
 # Pick an `ip` binary: prefer image-provided, fall back to host-injected.
 if command -v ip >/dev/null 2>&1; then
@@ -173,7 +181,6 @@ fi
 [ -n "$IP" ] && $IP link set lo up 2>/dev/null
 
 # Load virtio + vsock chain directly (skip modprobe to avoid modules.dep parse).
-# Order matters: virtio core → transport → device drivers.
 KVER=$(uname -r)
 for mod in \
   /lib/modules/$KVER/kernel/drivers/virtio/virtio.ko* \
@@ -226,13 +233,11 @@ mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
 ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 
-# Sandbox env vars passed via dnah_env=<base64-of-K=V&K2=V2> in cmdline.
-# Decode into /etc/environment so child processes (and /bin/sh -l) see them.
+# Sandbox env vars from dnah_env=<base64-of-K=V&K2=V2> in cmdline.
 for tok in $CMDLINE; do
   case "$tok" in
     dnah_env=*)
       enc="${tok#dnah_env=}"
-      # base64 -d on busybox accepts -d; coreutils uses --decode. Try both.
       decoded=$(echo "$enc" | base64 -d 2>/dev/null || echo "$enc" | base64 --decode 2>/dev/null)
       if [ -n "$decoded" ]; then
         : > /etc/environment
@@ -244,14 +249,20 @@ for tok in $CMDLINE; do
   esac
 done
 
-# Image's intended CMD/ENTRYPOINT, if the template builder baked it.
-# Runs in the background as a child of invm-agent. dnah-init stays PID 1
-# (so vm reapt the zombies); invm-agent takes over after this fires.
-if [ -x /sbin/dnah-app ]; then
-  (/sbin/dnah-app >/var/log/dnah-app.log 2>&1 &)
-fi
+# Background invm-agent. It loads vsock modules itself via init_module(2) and
+# binds AF_VSOCK :18047. Reparented to whoever takes PID 1 next (the image
+# entrypoint via the `exec` below, or invm-agent itself if no app baked in).
+nohup /usr/local/bin/invm-agent >/var/log/invm-agent.log 2>&1 &
 
-exec /usr/local/bin/invm-agent
+# Hand PID 1 to the image's entrypoint. s6, systemd, runit, dockerd all want
+# PID 1 — give it to them, no namespace tricks. If no entrypoint baked in,
+# fall back to invm-agent in the foreground so the kernel doesn't panic.
+if [ -x /sbin/dnah-app ]; then
+  exec /sbin/dnah-app
+else
+  wait
+  exec /usr/local/bin/invm-agent
+fi
 EOF
 chmod +x "$WORK/rfs/sbin/dnah-init"
 
@@ -274,21 +285,10 @@ case "$ENTRYPOINT_MODE" in
     WORKDIR=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print((d.get("Config",{}) or {}).get("WorkingDir","") or "/")')
     if [ -n "$EP" ]; then
       log "Entrypoint: $EP   (workdir: $WORKDIR)"
-      # dnah-app is launched as a CHILD of invm-agent (PID 1 in the VM's
-      # actual PID namespace). s6-overlay, runit, openrc, and a handful of
-      # other init systems use `getpid() == 1` as a sanity check and bail
-      # otherwise (s6-overlay-suexec: "fatal: can only run as pid 1"). Wrap
-      # the entrypoint in `unshare --pid --fork --mount-proc` so it gets
-      # its own PID namespace where it IS PID 1. invm-agent stays PID 1
-      # in the host VM namespace and keeps owning vsock.
       cat > "$WORK/rfs/sbin/dnah-app" << EOF
 #!/bin/sh
-# Auto-generated from the OCI image's ENTRYPOINT + CMD.
-# Re-exec under unshare so init-style entrypoints (s6, runit, ...) see PID 1.
-if [ -z "\$DNAH_APP_UNSHARED" ] && command -v unshare >/dev/null 2>&1; then
-  export DNAH_APP_UNSHARED=1
-  exec unshare --pid --fork --mount-proc "\$0" "\$@"
-fi
+# Auto-generated from the OCI image's ENTRYPOINT + CMD. dnah-init execs us, so
+# we inherit PID 1 — exactly what s6 / systemd / dockerd / etc. expect.
 cd "$WORKDIR" 2>/dev/null || true
 exec \${DNAH_APP_CMD:-$EP}
 EOF
@@ -301,11 +301,6 @@ EOF
     log "Entrypoint: explicit — '$ENTRYPOINT_MODE'"
     cat > "$WORK/rfs/sbin/dnah-app" << EOF
 #!/bin/sh
-# Re-exec under unshare so the entrypoint sees PID 1 in its namespace.
-if [ -z "\$DNAH_APP_UNSHARED" ] && command -v unshare >/dev/null 2>&1; then
-  export DNAH_APP_UNSHARED=1
-  exec unshare --pid --fork --mount-proc "\$0" "\$@"
-fi
 exec sh -c "$ENTRYPOINT_MODE"
 EOF
     chmod +x "$WORK/rfs/sbin/dnah-app"
