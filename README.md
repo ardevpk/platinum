@@ -16,7 +16,7 @@
 
 ---
 
-DaytoNah is a drop-in replacement for [E2B](https://e2b.dev/) and [Daytona](https://daytona.io/) you run on your own metal. Each sandbox is a [Cloud Hypervisor](https://www.cloudhypervisor.org/) microVM on stock KVM — kernel CVE blast radius stops at the VM boundary, no out-of-tree drivers, no kernel replacement. The control plane is one Bun process, the host agent is one Go binary, the in-VM agent is one 2.8 MB static Go binary that runs as PID 1.
+DaytoNah is a drop-in replacement for [E2B](https://e2b.dev/) and [Daytona](https://daytona.io/) you run on your own metal. Each sandbox is a [Cloud Hypervisor](https://www.cloudhypervisor.org/) microVM on stock KVM — kernel CVE blast radius stops at the VM boundary, no out-of-tree drivers, no kernel replacement. The control plane is one Bun process, the host agent is one Go binary, the in-VM agent is one 2.8 MB static Go binary that runs as a backgrounded daemon next to the image's own init (s6, systemd, dockerd — whatever PID 1 the image expects).
 
 ```
 $ time curl -X POST https://api.example.com/v1/sandboxes \
@@ -66,11 +66,12 @@ End-to-end: `POST /v1/sandboxes` → wait `state=running` → wait `GET /kortix/
 | | Result |
 |---|---:|
 | Template build (`podman pull` cached · tar extract · mkfs.ext4 18 GiB) | **~6 m** |
-| **Cold-spawn → state=running** (POST→running) | **2-6 s** |
-| **Cold-spawn → /kortix/health=200** (full Suna boot: dnah-init, s6, opencode, kortix-master) | **~60-90 s** |
+| **Warm-claim → /kortix/health=200** (pool-fed) | **~860 ms** |
+| **Cold-spawn → state=running** (POST→running, no warm pool) | **~2 s** |
+| **Cold-spawn → /kortix/health=200** (no pool, full snapshot mmap) | **~5 s** |
 | Snapshot of fully-booted-and-ready VM (`template.snapshot`, 8 GiB RAM dump) | **~1.2 s** on host |
 | Warm-pool snapshot template build (cold-boot + s6 + wait `/kortix/health=200` + snapshot) | **~40 s** one-shot |
-| Warm-pool refill: per-clone `restoreClone` (8 GiB snapshot mmap + reconfigure_net) | **~10 s** |
+| Warm-pool refill: per-clone `restoreClone` (8 GiB snapshot mmap + reconfigure_net) | **~3-5 s** |
 | Sustained cold-spawn + delete (≤8 in flight, 30 s window) | **3.0 sbx/s** · 90 / 90 |
 | Cold-spawn, 30 parallel — P50 / P95 | **5.2 s / 6.9 s** to state=running |
 | `/exec` fan-out, 100 parallel across 50 sbx | **94 / 100** OK · P95 1.04 s |
@@ -83,13 +84,19 @@ End-to-end: `POST /v1/sandboxes` → wait `state=running` → wait `GET /kortix/
 | Saturation at 98 % RAM (60 sbx × 4 GiB nominal) | 4 / 5 extra POSTs rejected `no capacity` in <200 ms |
 | KSM dedup across 60 clones | 3.6 GB shared h1 / 10.3 GB h2 → ~500 MB resident per sbx vs 4 GiB nominal |
 
-The full Suna runtime — s6 supervisor, OpenCode (Bun, port 4096), kortix-master (Bun, port 8000), nginx, dbus, pulseaudio, agent-browser-viewer, dockerd-in-dockerd, Selkies/noVNC — boots cleanly with **no platform-side workarounds required**: image as PID 1, cgroups v2 mounted, `/etc/hosts` populated, `KORTIX_ENABLE_INNER_DOCKER=0` to skip nested Docker. `GET http://<sbx>:8000/kortix/health` returns the documented `{"status":"ok","runtimeReady":true,...}` payload.
+The full Suna runtime — s6 supervisor, OpenCode (Bun, port 4096), kortix-master (Bun, port 8000), nginx, dbus, pulseaudio, agent-browser-viewer, dockerd-in-dockerd, Selkies/noVNC — boots cleanly with **no platform-side workarounds required**: image runs as PID 1, cgroups v2 mounted, `/etc/hosts` populated, `KORTIX_ENABLE_INNER_DOCKER=0` to skip nested Docker. `GET http://<sbx>:8000/kortix/health` returns the documented `{"status":"ok","runtimeReady":true,...}` payload.
 
-**Warm pool — disabled for Kortix.** The mechanical path works: pre-snapshot a fully-ready Suna VM, claim a clone in **~200 ms wall** with `{"warm":true,"state":"running"}`. But Bun's event loop doesn't survive Cloud Hypervisor snapshot/restore — the in-VM TCP listener accepts the connection after warm-claim but never processes the request body. Kortix users are routed to cold-boot (60 s to `/kortix/health=200`, honest and actually working) until we add a post-claim "kick" that bounces kortix-master through s6.
+**Warm pool — enabled.** Pre-snapshot a fully-ready Suna VM, claim a clone in **~860 ms wall** to `/kortix/health=200`. The trick was diagnosing why Bun looked frozen post-restore: kortix-master inherits stdout/stderr from `/dev/console`, and Cloud Hypervisor's default `serial.mode=Off` doesn't drain the virtio-serial queue on clones. Once the queue's 4 KB kernel buffer fills, every write blocks in `iterate_tty_write` and Bun's main thread parks there forever — TCP accepts but the request handler never runs. Fix: `host-agent`'s `patchSnapshotConfig` rewrites `serial.file=/dev/null` on every clone (mode stays `File`, so no PCI slot reshuffle), CH happily streams console bytes into a busy-bin, kernel buffer never fills, Bun's event loop resumes intact. Verified with `wchan=ep_poll` on the post-restore Bun pid and `/kortix/health=200` returning `runtimeReady:true` in <1 s.
 
 A targeted multi-host stability + security audit ran while landing this — fork parallelism, multi-host file routing, image-as-PID-1, `/etc/hosts` for localhost resolution, cgroups v2 for Docker-in-Docker, vsock-rpc constant-time auth, `/run-code` env injection, build-log secret redaction, file-op path traversal, `invm-agent` arg validation, and vsock CID collision detection were all fixed and shipped. Full diff in `git log` from `cfe82ae` onward.
 
 ## Quick start
+
+### Sign up and grab an API key (UI)
+
+1. Open the dashboard (`https://web.<your-domain>/dashboard`), click **Sign up**, give an email + password (≥ 8 chars). You're auto-dropped into a personal org as owner.
+2. **Account → API keys**, name a key (e.g. `local-dev`), copy the `dnah_live_…` token shown once. That's `DNAH_TOKEN` for the SDK.
+3. Need a shared workspace? **Account → Organizations → create**, then **switch**. The active org for your session updates immediately; future API keys you mint are bound to it.
 
 ### Use the SDK against a running cluster
 
@@ -177,7 +184,8 @@ DaytoNah deploys in two topologies. The single-box layout co-locates everything;
                        │   POST /v1/vsock-rpc-stream/<sbx> — readFile etc.
 ┌──────────────────────▼─────────────────────────── sandbox host(s) ───┐
 │  edge-proxy :80                                                      │
-│    <port>-<sbx>.<host>.nip.io  ──HMAC + revoke list──▶ guest port    │
+│    <port>-<sbx>.sbx.<your-domain>  ──HMAC + revoke list──▶ guest    │
+│    (CP looks up shortId, signs a route hint, host edge skips DB)     │
 │                                                                      │
 │  host-agent (Go, ~10 MB, root)                                       │
 │    ├─ spawns cloud-hypervisor per sandbox                            │
@@ -186,8 +194,8 @@ DaytoNah deploys in two topologies. The single-box layout co-locates everything;
 │    ├─ GPU pool (VFIO-PCI passthrough)                                │
 │    └─ vsock-rpc proxy :18048   (TLS + mTLS + bearer + sbx-id scope)  │
 │                                                                      │
-│  cloud-hypervisor → AF_VSOCK :18047 → invm-agent (Go, PID 1, 2.8 MB) │
-│                                       exec · PTY · files · snapshot  │
+│  cloud-hypervisor → AF_VSOCK :18047 → invm-agent (Go, daemon, 2.8MB) │
+│      next to the image's own PID 1 — exec · PTY · files · snapshot   │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -228,11 +236,12 @@ Full threat model in [`SECURITY.md`](SECURITY.md). The defence-in-depth posture 
 | Surface | How it's protected |
 |---|---|
 | **Public API** (`:443`) | Caddy in front of Bun on `:3000` · TLS terminates here · auto Let's Encrypt for a real domain or internal CA for IP-only deploys |
-| **Auth** | Bearer tokens (org-scoped or admin) · SHA-256 hashed in Postgres · revocable · fail-closed under `DNAH_PRODUCTION=1` if any default secret is still in place |
+| **Auth** | Email + password (Bun argon2id) · cookie sessions (`Domain=.<your-domain>`, HttpOnly, SameSite=Lax) · per-user API keys (`dnah_live_…`, SHA-256 hashed) · ADMIN_TOKEN super-admin bypass for ops scripts (fail-closed under `DNAH_PRODUCTION=1` if still on the dev default) |
+| **Org isolation** | Every sandbox / template / API key carries `org_id` · the active org for a session lives on the `user_sessions` row, switched via `POST /v1/auth/orgs/switch` · admins (env-token) can read across orgs |
 | **Admin panel** (`/_admin/`) | Fail-closed in production unless `ADMIN_PANEL_ALLOW` lists explicit IPs/CIDRs · `X-Real-IP` only trusted from a loopback peer (no `Bun.serve.requestIP` spoofing) |
 | **Sandbox isolation** | Cloud Hypervisor microVM + KVM · in-VM agent on `AF_VSOCK` only (no TCP on the bridge) · per-sandbox egress nftables chain · cross-sandbox L2 drop |
 | **CP → sandbox-host RPC** (`:18048`) | Five layers: nft IP-allowlist (CP IP only) · TLS server cert pin · **mTLS client cert** · bearer · per-request `sbx_<ulid>` scope |
-| **Preview URLs** (`<port>-<sbx>.<host>.nip.io`) | HMAC-SHA256 tokens · revocation list refreshed by edge-proxy every 5 s |
+| **Preview URLs** (`<port>-<sbx>.sbx.<your-domain>`) | Wildcard subdomain · CP gateway resolves shortId, signs an `X-Dnah-Route` hint with `EDGE_HINT_SECRET` so host edges never need DB access · HMAC-SHA256 access tokens with revocation list refreshed every 5 s |
 | **Webhooks** | Outbound POSTs HMAC-signed with `x-dnah-signature: sha256=<hex>` |
 
 ### Verifiers — every shipped feature has an E2E test
@@ -316,13 +325,16 @@ POST   /internal/hosts/:id/state    drain | quarantine | ready (admin)
 
 ```
 apps/
-  api/           Bun + Hono + Drizzle + Postgres control plane
-  edge/          Reverse proxy — <port>-<sbx>.<host>.nip.io with HMAC + WS upgrade
-  web/           Single-file admin UI + llms.txt
+  api/           Bun + Hono + Drizzle + Postgres control plane (auth, orgs,
+                 sandboxes, templates, billing, sandboxProxy gateway)
+  edge/          Per-host reverse proxy — accepts route hints from CP gateway
+                 to skip Postgres lookups; HMAC tokens + WS upgrade
+  web/           Single-file dashboard (signup/login, sandboxes, templates,
+                 API keys, org switching) + landing + llms.txt
 hosts/
   host-agent/    Go agent — spawns CH, manages TAPs/snapshots/archives/GPUs,
-                 vsock-rpc HTTPS+mTLS proxy
-  invm-agent/    Go PID-1 in-VM agent on AF_VSOCK :18047
+                 vsock-rpc HTTPS+mTLS proxy, patches snapshot configs
+  invm-agent/    Go in-VM agent (AF_VSOCK :18047) — exec, PTY, files, snapshot
 packages/
   sdk-ts/        TypeScript SDK
   sdk-py/        Python SDK
