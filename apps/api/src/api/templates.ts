@@ -8,6 +8,14 @@ import type { AuthCtx } from '../auth';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 
+// Per-org limits for customer-built templates. Admins are unbounded.
+// MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
+// MAX_SIZE_MB caps the on-disk ext4 image — keeps a single tenant from blowing up
+// host disk. Admins build the cluster-wide images (dnah-base, kortix-computer)
+// without these limits.
+const ORG_MAX_TEMPLATES_DEFAULT = parseInt(process.env.DNAH_ORG_MAX_TEMPLATES ?? '10');
+const ORG_MAX_SIZE_MB           = parseInt(process.env.DNAH_ORG_MAX_TEMPLATE_MB ?? '8192');
+
 const CreateBody = z.object({
   name: z.string(),
   version: z.string().default('1.0.0'),
@@ -40,12 +48,18 @@ async function fileSha256(path: string): Promise<string | null> {
 
 export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
+    const auth = c.get('auth');
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const paginated = c.req.query('paginated') === 'true';
-    const rows = await db.select().from(templates).orderBy(desc(templates.createdAt)).limit(limit).offset(offset);
+    // Org users see: their own templates + global templates (org_id IS NULL).
+    // Admins see everything.
+    const where = auth.role === 'admin'
+      ? sqlExpr`true`
+      : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
+    const rows = await db.select().from(templates).where(where).orderBy(desc(templates.createdAt)).limit(limit).offset(offset);
     if (!paginated) return c.json(rows);
-    const r = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM templates`);
+    const r = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM templates WHERE ${where}`);
     const total = Number((r as any[])[0]?.count ?? 0);
     return c.json({ rows, total, offset, limit, has_more: offset + rows.length < total });
   })
@@ -94,7 +108,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //     is auto-discovered if entrypoint is omitted (see template-from-docker.sh).
   .post('/from-image', async (c) => {
     const auth = c.get('auth');
-    if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const body = z.object({
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       image:          z.string().min(1).max(256),
@@ -105,6 +118,30 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_disk_gb:z.number().int().min(1).max(100).default(2),
       size_mb:        z.number().int().min(128).max(20480).default(1024),
     }).parse(await c.req.json());
+
+    // Per-org caps for non-admin callers. Admins build the global images
+    // (dnah-base, kortix-computer) and aren't bounded.
+    if (auth.role !== 'admin') {
+      if (body.size_mb > ORG_MAX_SIZE_MB) {
+        return c.json({ error: `size_mb exceeds per-org cap of ${ORG_MAX_SIZE_MB} MB`, max_size_mb: ORG_MAX_SIZE_MB }, 400);
+      }
+      const r = await db.execute(sqlExpr`
+        SELECT count(*)::int AS count FROM templates
+         WHERE org_id = ${auth.orgId}
+           AND state IN ('ready', 'building')`) as any[];
+      const used = Number(r[0]?.count ?? 0);
+      if (used >= ORG_MAX_TEMPLATES_DEFAULT) {
+        return c.json({
+          error: `org template quota reached (${used}/${ORG_MAX_TEMPLATES_DEFAULT}); delete an existing template first`,
+          quota: ORG_MAX_TEMPLATES_DEFAULT, used,
+        }, 429);
+      }
+      // Org users can't squat global names. dnah-base / kortix-computer are admin.
+      const [collision] = await db.select().from(templates).where(eq(templates.name, body.name)).limit(1);
+      if (collision) {
+        return c.json({ error: `template name "${body.name}" already exists`, existing_id: collision.id }, 409);
+      }
+    }
 
     // Floating-tag rejection on both the version AND the image tag. Docker
     // images tagged :latest produce unreproducible builds — reject them here so
@@ -131,11 +168,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!host) return c.json({ error: 'no healthy host available for build' }, 503);
 
     const tplId = `tpl_${ulid()}`;
-    const expectedRootfs = `/var/dnah/data/templates/${body.name}/rootfs.ext4`;
+    // Org-scoped templates land under org-prefixed dirs so two orgs can't
+    // collide on the same template name. Admin/global templates keep the flat
+    // /var/dnah/data/templates/<name>/ layout for backwards compat.
+    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`;
+    const expectedRootfs = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
     const expectedKernel = '/var/dnah/data/templates/_kernel/vmlinux';
 
     await db.insert(templates).values({
       id: tplId,
+      orgId: auth.role === 'admin' ? null : auth.orgId,  // admin builds = global
       name: body.name,
       version: body.version,
       kernelPath: expectedKernel,
@@ -156,7 +198,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       op: 'template.build_from_image',
       payload: {
         templateId: tplId,
-        templateName: body.name,
+        // templateName here = the on-disk dir name (under /var/dnah/data/templates/),
+        // which is org-prefixed for non-admin builds to avoid name collisions.
+        templateName: tplDirName,
         image: body.image,
         entrypoint: body.entrypoint ?? null,
         sizeMb: body.size_mb,
@@ -198,7 +242,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // existing template-from-docker.sh script.
   .post('/from-spec', async (c) => {
     const auth = c.get('auth');
-    if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const body = z.object({
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
       version:        z.string().default('1.0.0'),
@@ -212,6 +255,15 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       size_mb:        z.number().int().min(128).max(20480).default(1024),
     }).parse(await c.req.json());
 
+    if (auth.role !== 'admin') {
+      if (body.size_mb > ORG_MAX_SIZE_MB) return c.json({ error: `size_mb exceeds per-org cap of ${ORG_MAX_SIZE_MB} MB`, max_size_mb: ORG_MAX_SIZE_MB }, 400);
+      const r = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM templates WHERE org_id = ${auth.orgId} AND state IN ('ready','building')`) as any[];
+      const used = Number(r[0]?.count ?? 0);
+      if (used >= ORG_MAX_TEMPLATES_DEFAULT) return c.json({ error: `org template quota reached (${used}/${ORG_MAX_TEMPLATES_DEFAULT})`, quota: ORG_MAX_TEMPLATES_DEFAULT, used }, 429);
+      const [collision] = await db.select().from(templates).where(eq(templates.name, body.name)).limit(1);
+      if (collision) return c.json({ error: `template name "${body.name}" already exists`, existing_id: collision.id }, 409);
+    }
+
     const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
     if (FLOATING.has(body.version.toLowerCase())) return c.json({ error: 'pin a version' }, 400);
     const tagPart = body.base_image.includes('@sha256:') ? null : body.base_image.split(':')[1];
@@ -223,9 +275,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!host) return c.json({ error: 'no healthy host' }, 503);
 
     const tplId = `tpl_${ulid()}`;
-    const rootfsPath = `/var/dnah/data/templates/${body.name}/rootfs.ext4`;
+    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`;
+    const rootfsPath = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
     await db.insert(templates).values({
-      id: tplId, name: body.name, version: body.version,
+      id: tplId,
+      orgId: auth.role === 'admin' ? null : auth.orgId,
+      name: body.name, version: body.version,
       kernelPath: '/var/dnah/data/templates/_kernel/vmlinux',
       rootfsPath,
       defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
@@ -240,7 +295,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: `cmd_${ulid()}`, hostId: host.id, sandboxId: null,
       op: 'template.build_from_spec',
       payload: {
-        templateId: tplId, templateName: body.name,
+        templateId: tplId, templateName: tplDirName,
         baseImage: body.base_image, steps: body.steps,
         entrypoint: body.entrypoint ?? null, readyCmd: body.ready_cmd ?? null,
         sizeMb: body.size_mb, rootfsPath,
@@ -251,6 +306,32 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: tplId, name: body.name, base_image: body.base_image, steps: body.steps.length, state: 'building',
       message: 'build queued — poll GET /v1/templates for state=ready/failed',
     }, 202);
+  })
+
+  // DELETE /v1/templates/:id  — org users can delete their own templates to free
+  // up quota; admins can delete anything. Refuses if any non-deleted sandbox is
+  // still bound to this template (otherwise sandboxes orphan with broken refs).
+  .delete('/:id', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    if (!tpl) return c.json({ error: 'not found' }, 404);
+    // Admins can delete any template; non-admin can only delete their own org's.
+    if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
+      return c.json({ error: 'not yours' }, 403);
+    }
+    // Refuse if active sandboxes still reference it.
+    const r = await db.execute(sqlExpr`
+      SELECT count(*)::int AS count FROM sandboxes
+       WHERE template_id = ${id} AND deleted_at IS NULL`) as any[];
+    const using = Number(r[0]?.count ?? 0);
+    if (using > 0) {
+      return c.json({ error: `template still in use by ${using} sandbox(es); delete those first`, in_use: using }, 409);
+    }
+    // Mark deprecated (soft delete) so historical sandboxes can still resolve
+    // their templateId for billing/audit. Frees up quota.
+    await db.update(templates).set({ state: 'deprecated' }).where(eq(templates.id, id));
+    return c.json({ id, state: 'deprecated' });
   })
 
   // Promote a snapshot into a reusable template.

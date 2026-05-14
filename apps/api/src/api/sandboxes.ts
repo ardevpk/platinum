@@ -158,6 +158,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const tpl = await lookupTemplate(body.template);
     if (!tpl) return c.json({ error: 'template not found', template: body.template }, 404);
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
+    // Org isolation: users can only spawn from their own templates or globals
+    // (org_id IS NULL). Admins can spawn anything. Without this check an org
+    // user who knew another org's template name could spawn from it.
+    if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
+      return c.json({ error: 'template not found', template: body.template }, 404);
+    }
 
     // Fast path: try to claim a pre-booted VM from the warm pool. Skipped when the
     // user wants volumes (pool VMs have none attached), GPUs (pool VMs have none
@@ -347,6 +353,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       auth.role === 'admin' ? sqlExpr`true` : sqlExpr`org_id != 'org_pool_warm_internal'`,
     );
     const rows = await db.select().from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
+    // Inline-resolve template name for the UI (avoids a separate round-trip per
+    // page render). Bounded to the page (≤200 rows) so a single batched select
+    // is fine.
+    if (rows.length) {
+      const tplIds = [...new Set(rows.map(r => r.templateId).filter((v): v is string => !!v))];
+      if (tplIds.length) {
+        const tpls = await db.select({ id: templates.id, name: templates.name }).from(templates).where(inArray(templates.id, tplIds));
+        const m = new Map(tpls.map(t => [t.id, t.name]));
+        for (const r of rows as any[]) r.templateName = m.get(r.templateId) ?? null;
+      }
+    }
     if (!paginated) return c.json(rows);
     const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
     return c.json({ rows, total: Number(count ?? 0), offset, limit, has_more: offset + rows.length < Number(count ?? 0) });

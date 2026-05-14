@@ -118,6 +118,48 @@ function useDebounced(value, ms = 300) {
   return v;
 }
 
+// ── sortable table ──────────────────────────────────────────────
+// Click a SortTh once → desc, again → asc, again → off (back to page order).
+// Sort is applied client-side to the current page only — server-side pagination
+// is preserved. Per-column getters let you sort by computed values without
+// flattening the row first.
+function useSorted(rows, defaultKey = null, defaultDir = null) {
+  const [sort, setSort] = useState({ key: defaultKey, dir: defaultDir });
+  const onSort = useCallback((key) => {
+    setSort(s => {
+      if (s.key !== key) return { key, dir: 'desc' };
+      if (s.dir === 'desc') return { key, dir: 'asc' };
+      return { key: null, dir: null }; // third click clears
+    });
+  }, []);
+  const sorted = useMemo(() => {
+    if (!sort.key || !sort.dir) return rows;
+    const cp = rows.slice();
+    cp.sort((a, b) => {
+      const va = typeof sort.key === 'function' ? sort.key(a) : a?.[sort.key];
+      const vb = typeof sort.key === 'function' ? sort.key(b) : b?.[sort.key];
+      if (va == null && vb == null) return 0;
+      if (va == null) return 1;
+      if (vb == null) return -1;
+      if (typeof va === 'number' && typeof vb === 'number') return va - vb;
+      return String(va).localeCompare(String(vb), undefined, { numeric: true });
+    });
+    if (sort.dir === 'desc') cp.reverse();
+    return cp;
+  }, [rows, sort.key, sort.dir]);
+  return { sorted, sort, onSort };
+}
+
+function SortTh({ sort, onSort, k, label, align = 'left', className = '' }) {
+  const active = sort.key === k && sort.dir;
+  const arrow  = active ? (sort.dir === 'desc' ? ' ↓' : ' ↑') : ' ';
+  const cls = `text-${align} px-3 py-2.5 cursor-pointer select-none hover:text-zinc-200 ${active ? 'text-zinc-300' : ''} ${className}`;
+  return h('th', { className: cls, onClick: () => onSort(k), title: 'click to sort' },
+    label,
+    h('span', { className: `text-zinc-600 ${active ? 'text-brand-400' : ''}` }, arrow),
+  );
+}
+
 // ── API wrapper ─────────────────────────────────────────────────
 function useApi(token, onAuthFail) {
   return useMemo(() => {
@@ -248,6 +290,7 @@ function Sandboxes({ api, token, onTerminal }) {
   const [stateFilter, setStateFilter] = useState('all');
   const [limit, setLimit]     = useState(50);
   const [offset, setOffset]   = useState(0);
+  const { sorted, sort, onSort } = useSorted(data.rows);
 
   // Reset to page 1 when filters change.
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, limit]);
@@ -340,26 +383,26 @@ function Sandboxes({ api, token, onTerminal }) {
       h('table', { className: 'w-full text-[14px]' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'id'),
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'state'),
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'template'),
-            h('th', { className: 'text-right px-3 py-2.5' }, 'ram'),
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'ip'),
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'age'),
-            h('th', { className: 'text-right px-3 py-2.5' }, 'actions'),
+            h(SortTh, { sort, onSort, k: 'id',          label: 'id' }),
+            h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
+            h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
+            h(SortTh, { sort, onSort, k: (s) => s.ramMb ?? s.ram_mb, label: 'ram', align: 'right' }),
+            h(SortTh, { sort, onSort, k: 'internalIp',  label: 'ip' }),
+            h(SortTh, { sort, onSort, k: (s) => s.createdAt || s.created_at, label: 'age' }),
+            h('th',   { className: 'text-right px-3 py-2.5' }, 'actions'),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          loading && data.rows.length === 0
+          loading && sorted.length === 0
             ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-6 text-center text-zinc-500' }, 'loading…'))
-            : data.rows.length === 0
+            : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-10 text-center text-zinc-500' },
                   data.total === 0 ? 'no sandboxes yet — spawn one above' : 'no matches on this page — try a different filter or page'))
-              : data.rows.map(s =>
+              : sorted.map(s =>
                 h('tr', { key: s.id },
                   h('td', { className: 'px-3 py-2 text-zinc-300 text-[13px] font-mono' }, s.id),
                   h('td', { className: 'px-3 py-2' }, h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
-                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px]' }, s.template || '—'),
+                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px]' }, s.templateName || s.template_name || s.template || '—'),
                   h('td', { className: 'px-3 py-2 text-right text-zinc-400 text-[13px] tabular-nums' }, (s.ram_mb ?? s.ramMb ?? '—'), ' MiB'),
                   h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px] font-mono' }, s.internalIp || '—'),
                   h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px]' }, fmtDate(s.createdAt || s.created_at)),
@@ -484,6 +527,9 @@ function Templates({ api }) {
   const [limit, setLimit] = useState(50);
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [tick, setTick]   = useState(0);                 // bump to force refresh
+  const [showNew, setShowNew] = useState(false);
+  const { sorted, sort, onSort } = useSorted(data.rows);
 
   useEffect(() => { setOffset(0); }, [debounced, limit]);
 
@@ -495,18 +541,38 @@ function Templates({ api }) {
       const q = (debounced || '').trim().toLowerCase();
       const visible = q ? r.rows.filter(t =>
         (t.name || '').toLowerCase().includes(q) ||
-        (t.base_image || t.baseImage || '').toLowerCase().includes(q) ||
+        (t.image || t.base_image || t.baseImage || '').toLowerCase().includes(q) ||
         (t.state || '').toLowerCase().includes(q)) : r.rows;
       setData({ rows: visible, total: r.total, has_more: r.has_more });
       setErr('');
     }).catch(e => !cancelled && setErr(String(e?.message || e)))
       .finally(() => !cancelled && setLoading(false));
     return () => { cancelled = true; };
-  }, [api, limit, offset, debounced]);
+  }, [api, limit, offset, debounced, tick]);
+
+  // Poll while any template is still building so the table reflects state
+  // without a manual refresh.
+  useEffect(() => {
+    if (!data.rows.some(t => t.state === 'building')) return;
+    const id = setInterval(() => setTick(x => x + 1), 5000);
+    return () => clearInterval(id);
+  }, [data.rows]);
+
+  const del = async (id, name) => {
+    if (!confirm(`Delete template "${name}"? Sandboxes already running on it keep working; new spawns from this template will fail.`)) return;
+    try { await api.del(`/v1/templates/${id}`); setTick(x => x + 1); }
+    catch (e) { setErr(String(e?.message || e)); }
+  };
 
   return h(React.Fragment, null,
-    h('div', { className: 'text-[13px] text-zinc-500 mb-3' }, 'Templates available to this org. Build new ones via ',
-      h('code', { className: 'text-zinc-300' }, 'POST /v1/templates/from-image'), '.'),
+    h('div', { className: 'flex items-start justify-between gap-3 mb-3' },
+      h('div', { className: 'text-[13px] text-zinc-500' },
+        'Templates available to this org. Build new ones from any pinned Docker image (`name:tag` or `name@sha256:…`).'),
+      h('button', {
+        onClick: () => setShowNew(true),
+        className: 'bg-brand-600 hover:bg-brand-500 text-zinc-50 px-3 py-1.5 text-[13px] whitespace-nowrap',
+      }, '+ new template'),
+    ),
 
     h('div', { className: 'relative max-w-md mb-3' },
       h('input', {
@@ -523,32 +589,124 @@ function Templates({ api }) {
       h('table', { className: 'w-full text-[14px]' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'name'),
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'base image'),
-            h('th', { className: 'text-right px-3 py-2.5' }, 'rootfs'),
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'state'),
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'created'),
+            h(SortTh, { sort, onSort, k: 'name',                                            label: 'name' }),
+            h(SortTh, { sort, onSort, k: (t) => t.image || t.base_image || t.baseImage,     label: 'base image' }),
+            h(SortTh, { sort, onSort, k: 'version',                                         label: 'version' }),
+            h(SortTh, { sort, onSort, k: (t) => `${t.defaultCpu ?? t.default_cpu}c·${t.defaultRamMb ?? t.default_ram_mb}m`, label: 'defaults' }),
+            h(SortTh, { sort, onSort, k: 'state',                                           label: 'state' }),
+            h(SortTh, { sort, onSort, k: (t) => t.createdAt || t.created_at,                label: 'created' }),
+            h('th',   { className: 'text-right px-3 py-2.5' }, ''),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          loading && data.rows.length === 0
-            ? h('tr', null, h('td', { colSpan: 5, className: 'px-3 py-6 text-center text-zinc-500' }, 'loading…'))
-            : data.rows.length === 0
-              ? h('tr', null, h('td', { colSpan: 5, className: 'px-3 py-10 text-center text-zinc-500' },
-                  data.total === 0 ? 'no custom templates yet' : 'no matches'))
-              : data.rows.map(t =>
+          loading && sorted.length === 0
+            ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-6 text-center text-zinc-500' }, 'loading…'))
+            : sorted.length === 0
+              ? h('tr', null, h('td', { colSpan: 7, className: 'px-3 py-10 text-center text-zinc-500' },
+                  data.total === 0 ? 'no templates yet — click + new template to build one' : 'no matches'))
+              : sorted.map(t =>
                 h('tr', { key: t.id || t.name },
-                  h('td', { className: 'px-3 py-2 text-zinc-200' }, t.name),
-                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px] font-mono' }, t.base_image || t.baseImage || '—'),
-                  h('td', { className: 'px-3 py-2 text-right text-zinc-400 text-[13px] tabular-nums' }, fmtBytes(t.rootfs_size_bytes || t.rootfsSizeBytes)),
+                  h('td', { className: 'px-3 py-2 text-zinc-200' }, t.name,
+                    !t.orgId && !t.org_id && h('span', { className: 'ml-2 badge text-zinc-500 border-zinc-800' }, 'global'),
+                  ),
+                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px] font-mono' }, t.image || t.base_image || t.baseImage || '—'),
+                  h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px] font-mono' }, t.version || '—'),
+                  h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px] tabular-nums' }, `${t.defaultCpu ?? t.default_cpu ?? '—'}c · ${t.defaultRamMb ?? t.default_ram_mb ?? '—'}m`),
                   h('td', { className: 'px-3 py-2' }, h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready')),
                   h('td', { className: 'px-3 py-2 text-zinc-500 text-[13px]' }, fmtDate(t.created_at || t.createdAt)),
+                  h('td', { className: 'px-3 py-2 text-right whitespace-nowrap' },
+                    // Org-owned, not deprecated → user can delete to free quota.
+                    (t.orgId || t.org_id) && t.state !== 'deprecated' && h('button', { onClick: () => del(t.id, t.name), className: 'text-[12px] text-red-400 hover:text-red-300 px-1.5' }, 'delete'),
+                  ),
                 ),
               ),
         ),
       ),
     ),
     h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+
+    showNew && h(NewTemplateModal, {
+      api,
+      onClose: () => setShowNew(false),
+      onCreated: () => { setShowNew(false); setTick(x => x + 1); },
+    }),
+  );
+}
+
+// ── new-template modal ────────────────────────────────────────────
+function NewTemplateModal({ api, onClose, onCreated }) {
+  const [name,    setName]    = useState('');
+  const [image,   setImage]   = useState('');
+  const [version, setVersion] = useState('1.0.0');
+  const [cpu,     setCpu]     = useState(2);
+  const [ram,     setRam]     = useState(2048);
+  const [disk,    setDisk]    = useState(4);
+  const [size,    setSize]    = useState(2048);          // MiB ext4
+  const [busy,    setBusy]    = useState(false);
+  const [err,     setErr]     = useState('');
+
+  const submit = async (e) => {
+    e?.preventDefault?.();
+    setBusy(true); setErr('');
+    try {
+      const body = {
+        name:           name.trim(),
+        image:          image.trim(),
+        version:        version.trim(),
+        default_cpu:    Number(cpu),
+        default_ram_mb: Number(ram),
+        default_disk_gb:Number(disk),
+        size_mb:        Number(size),
+      };
+      const r = await api.post('/v1/templates/from-image', body);
+      if (r?.id) onCreated?.(r);
+    } catch (e) {
+      // server returns { error, ... }; surface the actual message
+      let msg = e?.message || String(e);
+      try { const j = JSON.parse(msg.split('|').pop()); if (j?.error) msg = j.error; } catch {}
+      setErr(msg);
+    } finally { setBusy(false); }
+  };
+
+  return h('div', { className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6', onClick: onClose },
+    h('form', { onClick: e => e.stopPropagation(), onSubmit: submit, className: 'frame bg-zinc-950 w-full max-w-xl p-5 space-y-4' },
+      h('div', { className: 'flex items-baseline justify-between' },
+        h('div', { className: 'text-zinc-200 text-[15px]' }, 'New template'),
+        h('div', { className: 'text-zinc-600 text-[12px]' }, 'POST /v1/templates/from-image'),
+      ),
+      h('div', { className: 'text-zinc-500 text-[12px] -mt-2' },
+        'Build a microVM rootfs from any pinned Docker image. Build runs on a host with capacity (~3-6 min for a 1-2 GiB image, longer for big ones). New sandboxes spawn against this template by name.'),
+
+      h('div', { className: 'grid grid-cols-2 gap-3' },
+        h('label', { className: 'text-[12px] text-zinc-500' }, 'name',
+          h('input', { value: name, onChange: e => setName(e.target.value), placeholder: 'my-python', required: true,
+            pattern: '[a-z0-9][a-z0-9._-]*', className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
+        h('label', { className: 'text-[12px] text-zinc-500' }, 'version',
+          h('input', { value: version, onChange: e => setVersion(e.target.value), placeholder: '1.0.0', required: true,
+            className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
+      ),
+      h('label', { className: 'block text-[12px] text-zinc-500' }, 'docker image (must be pinned — no :latest)',
+        h('input', { value: image, onChange: e => setImage(e.target.value), placeholder: 'docker.io/library/python:3.13-slim', required: true,
+          className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] font-mono text-zinc-200' })),
+
+      h('div', { className: 'grid grid-cols-4 gap-3' },
+        h('label', { className: 'text-[12px] text-zinc-500' }, 'default cpu',
+          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
+        h('label', { className: 'text-[12px] text-zinc-500' }, 'ram (MiB)',
+          h('input', { type: 'number', min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
+        h('label', { className: 'text-[12px] text-zinc-500' }, 'disk (GiB)',
+          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
+        h('label', { className: 'text-[12px] text-zinc-500' }, 'rootfs size (MiB)',
+          h('input', { type: 'number', min: 256, max: 8192, step: 256, value: size, onChange: e => setSize(e.target.value), className: 'w-full mt-1 frame bg-black px-2.5 py-1.5 text-[14px] text-zinc-200' })),
+      ),
+
+      err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+
+      h('div', { className: 'flex items-center justify-end gap-2 pt-2' },
+        h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'px-3 py-1.5 text-[13px] text-zinc-400 hover:text-zinc-100 disabled:opacity-50' }, 'cancel'),
+        h('button', { type: 'submit', disabled: busy || !name || !image, className: 'bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 px-4 py-1.5 text-[13px]' }, busy ? 'queueing…' : 'build'),
+      ),
+    ),
   );
 }
 
@@ -609,25 +767,34 @@ function Billing({ api }) {
       ),
     ),
 
-    // Per-event-class table
-    h('div', { className: 'frame overflow-x-auto' },
-      h('table', { className: 'w-full text-[13px]' },
-        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
-          h('tr', null,
-            h('th', { className: 'text-left  px-3 py-2.5' }, 'event · size class'),
-            h('th', { className: 'text-right px-3 py-2.5' }, 'units'),
-            h('th', { className: 'text-right px-3 py-2.5' }, 'rows'),
-            h('th', { className: 'text-right px-3 py-2.5' }, 'micro-$'),
-          ),
+    h(BillingByEventTable, { byEvent }),
+  );
+}
+
+// Per-event-class table — sortable. Default sort is micros desc (cost).
+function BillingByEventTable({ byEvent }) {
+  const rows = useMemo(
+    () => Object.entries(byEvent).map(([k, v]) => ({ k, units: v.units || 0, rows: v.rows || 0, micros: v.micros || 0 })),
+    [byEvent],
+  );
+  const { sorted, sort, onSort } = useSorted(rows, 'micros', 'desc');
+  return h('div', { className: 'frame overflow-x-auto' },
+    h('table', { className: 'w-full text-[13px]' },
+      h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+        h('tr', null,
+          h(SortTh, { sort, onSort, k: 'k',      label: 'event · size class' }),
+          h(SortTh, { sort, onSort, k: 'units',  label: 'units',   align: 'right' }),
+          h(SortTh, { sort, onSort, k: 'rows',   label: 'rows',    align: 'right' }),
+          h(SortTh, { sort, onSort, k: 'micros', label: 'micro-$', align: 'right' }),
         ),
-        h('tbody', { className: 'divide-y divide-zinc-900' },
-          Object.entries(byEvent).sort((a, b) => (b[1].micros || 0) - (a[1].micros || 0)).map(([k, v]) =>
-            h('tr', { key: k },
-              h('td', { className: 'px-3 py-2 font-mono text-zinc-300 text-[12px]' }, k),
-              h('td', { className: 'px-3 py-2 text-right tabular-nums' }, (v.units || 0).toLocaleString()),
-              h('td', { className: 'px-3 py-2 text-right tabular-nums text-zinc-500' }, (v.rows || 0).toLocaleString()),
-              h('td', { className: 'px-3 py-2 text-right tabular-nums text-zinc-400' }, ((v.micros || 0) / 1).toFixed(0)),
-            ),
+      ),
+      h('tbody', { className: 'divide-y divide-zinc-900' },
+        sorted.map(r =>
+          h('tr', { key: r.k },
+            h('td', { className: 'px-3 py-2 font-mono text-zinc-300 text-[12px]' }, r.k),
+            h('td', { className: 'px-3 py-2 text-right tabular-nums' }, r.units.toLocaleString()),
+            h('td', { className: 'px-3 py-2 text-right tabular-nums text-zinc-500' }, r.rows.toLocaleString()),
+            h('td', { className: 'px-3 py-2 text-right tabular-nums text-zinc-400' }, r.micros.toFixed(0)),
           ),
         ),
       ),
@@ -648,6 +815,7 @@ function Webhooks({ api }) {
     catch (e) { setErr(String(e?.message || e)); }
   };
   const del = async (id) => { if (confirm('Delete webhook?')) { try { await api.del(`/v1/webhooks/${id}`); refresh(); } catch (e) { setErr(String(e?.message || e)); } } };
+  const { sorted, sort, onSort } = useSorted(rows || []);
   return h(React.Fragment, null,
     h('div', { className: 'text-[13px] text-zinc-500 mb-4' }, 'POST hooks for sandbox lifecycle events. All deliveries are HMAC-SHA-256 signed with ',
       h('code', { className: 'text-zinc-300' }, 'x-dnah-signature: sha256=…'), '.'),
@@ -663,18 +831,18 @@ function Webhooks({ api }) {
       h('table', { className: 'w-full text-[14px]' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
-            h('th', { className: 'text-left px-3 py-2.5' }, 'url'),
-            h('th', { className: 'text-left px-3 py-2.5' }, 'events'),
-            h('th', { className: 'text-left px-3 py-2.5' }, 'created'),
-            h('th', { className: 'text-right px-3 py-2.5' }, ''),
+            h(SortTh, { sort, onSort, k: 'url',                                  label: 'url' }),
+            h(SortTh, { sort, onSort, k: (w) => (w.events || ['*']).join(', '), label: 'events' }),
+            h(SortTh, { sort, onSort, k: (w) => w.createdAt || w.created_at,    label: 'created' }),
+            h('th',   { className: 'text-right px-3 py-2.5' }, ''),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows == null
             ? h('tr', null, h('td', { colSpan: 4, className: 'px-3 py-6 text-center text-zinc-500' }, 'loading…'))
-            : rows.length === 0
+            : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 4, className: 'px-3 py-10 text-center text-zinc-500' }, 'no webhooks yet'))
-              : rows.map(w =>
+              : sorted.map(w =>
                 h('tr', { key: w.id },
                   h('td', { className: 'px-3 py-2 text-zinc-200 text-[13px]' }, w.url),
                   h('td', { className: 'px-3 py-2 text-zinc-400 text-[13px]' }, (w.events || ['*']).join(', ')),
