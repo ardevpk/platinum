@@ -504,7 +504,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/files/list', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
-    const path = c.req.query('path') ?? '/';
+    let path: string;
+    try { path = sanitiseGuestPath(c.req.query('path'), '/'); }
+    catch (e: any) { return c.json({ error: e.message }, 400); }
     const r = await listDir(sbx.id, path);
     if (!r.ok) return c.json({ error: r.error }, 404);
     return c.json(r);
@@ -512,8 +514,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/:id/files', async (c) => {
     const sbx = await loadRunning(c);
     if (sbx instanceof Response) return sbx;
-    const path = c.req.query('path');
-    if (!path) return c.json({ error: 'path required' }, 400);
+    let path: string;
+    try { path = sanitiseGuestPath(c.req.query('path')); }
+    catch (e: any) { return c.json({ error: e.message }, 400); }
     const recurse = c.req.query('recurse') === 'true';
     const r = await deletePath(sbx.id, path, recurse);
     if (!r.ok) return c.json({ error: r.error }, 500);

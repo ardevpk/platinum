@@ -60,7 +60,11 @@ export const gitRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const b = z.object({
       url: z.string().url(), path: z.string(),
       branch: z.string().optional(), depth: z.number().int().positive().optional(),
-      username: z.string().optional(), password: z.string().optional(),
+      // No NUL — git's credential helper interpolates these into a shell
+      // string. A NUL would silently truncate the value at the C-string
+      // boundary inside argv/env handling.
+      username: z.string().refine(s => !s.includes('\x00'), 'no NUL allowed').optional(),
+      password: z.string().refine(s => !s.includes('\x00'), 'no NUL allowed').optional(),
     }).parse(await c.req.json());
     const argv: string[] = ['clone'];
     if (b.branch) argv.push('-b', b.branch);
@@ -98,7 +102,11 @@ export const gitRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const sbx = await loadRunning(c); if (sbx instanceof Response) return sbx;
     const b = z.object({
       path: z.string(), remote: z.string().default('origin'), branch: z.string().optional(),
-      username: z.string().optional(), password: z.string().optional(),
+      // No NUL — git's credential helper interpolates these into a shell
+      // string. A NUL would silently truncate the value at the C-string
+      // boundary inside argv/env handling.
+      username: z.string().refine(s => !s.includes('\x00'), 'no NUL allowed').optional(),
+      password: z.string().refine(s => !s.includes('\x00'), 'no NUL allowed').optional(),
     }).parse(await c.req.json());
     const argv: string[] = ['-C', b.path, 'push', b.remote];
     if (b.branch) argv.push(b.branch);
@@ -109,7 +117,11 @@ export const gitRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const sbx = await loadRunning(c); if (sbx instanceof Response) return sbx;
     const b = z.object({
       path: z.string(), remote: z.string().default('origin'), branch: z.string().optional(),
-      username: z.string().optional(), password: z.string().optional(),
+      // No NUL — git's credential helper interpolates these into a shell
+      // string. A NUL would silently truncate the value at the C-string
+      // boundary inside argv/env handling.
+      username: z.string().refine(s => !s.includes('\x00'), 'no NUL allowed').optional(),
+      password: z.string().refine(s => !s.includes('\x00'), 'no NUL allowed').optional(),
     }).parse(await c.req.json());
     const argv: string[] = ['-C', b.path, 'pull', b.remote];
     if (b.branch) argv.push(b.branch);
