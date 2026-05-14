@@ -293,27 +293,76 @@ const server = Bun.serve({
         const { sandboxes } = await import('./db/schema');
         const { eq } = await import('drizzle-orm');
         const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-        if (!sbx?.internalIp) { ws.close(1011, 'no sandbox or no ip'); return; }
+        if (!sbx) { ws.close(1011, 'no sandbox'); return; }
         // Org-scope enforcement — non-admin tokens can only terminal into
         // their own org's sandboxes.
         if (authRole !== 'admin' && sbx.orgId !== authOrgId) {
           ws.close(1008, 'forbidden'); return;
         }
+        // The CP can't reach the in-VM agent directly — it lives on AF_VSOCK
+        // inside Cloud Hypervisor on a sandbox host. So we tunnel through the
+        // host-agent's vsock-rpc proxy, using a custom HTTP Upgrade ("dnah-pty")
+        // that hijacks the TCP connection into raw bidi after a 101 response.
+        const { vsockProxyHostFor, vsockProxyTLSOpts, VSOCK_PROXY_PORT_EXPORT: VSOCK_PROXY_PORT, VSOCK_PROXY_TOKEN_EXPORT: VSOCK_PROXY_TOKEN }
+          = await import('./invmAgent');
+        const proxyHost = await vsockProxyHostFor(sbx.id);
+        if (!proxyHost) { ws.close(1011, 'no host'); return; }
+        const tls = await vsockProxyTLSOpts();
         const wsRef = ws;
+        // Open TLS to host-agent and write the upgrade request manually.
         const sock = await Bun.connect({
-          hostname: sbx.internalIp,
-          port: 18047,
+          hostname: proxyHost,
+          port: VSOCK_PROXY_PORT,
+          tls: tls as any,
           socket: {
-            data(_sock, data) { try { wsRef.send(data); } catch {} },
+            data(_s, data) {
+              try {
+                const st = (ws.data as any) || {};
+                if (!st.upgradedSeen) {
+                  // Strip HTTP response headers up to the \r\n\r\n delimiter,
+                  // then forward everything after as raw bytes.
+                  const buf = st.headerBuf
+                    ? new Uint8Array(st.headerBuf.length + data.length)
+                    : data;
+                  if (st.headerBuf) {
+                    buf.set(st.headerBuf, 0);
+                    buf.set(data, st.headerBuf.length);
+                  }
+                  // Find \r\n\r\n
+                  let end = -1;
+                  for (let i = 3; i < buf.length; i++) {
+                    if (buf[i-3] === 0x0D && buf[i-2] === 0x0A && buf[i-1] === 0x0D && buf[i] === 0x0A) { end = i + 1; break; }
+                  }
+                  if (end < 0) { st.headerBuf = buf; (ws.data as any) = st; return; }
+                  const head = new TextDecoder().decode(buf.subarray(0, end));
+                  if (!head.startsWith('HTTP/1.1 101')) {
+                    try { wsRef.close(1011, 'upgrade refused: ' + head.split('\r\n')[0]); } catch {}
+                    return;
+                  }
+                  st.upgradedSeen = true;
+                  st.headerBuf = null;
+                  (ws.data as any) = st;
+                  // Forward any payload that was already in the same TCP segment.
+                  if (end < buf.length) try { wsRef.send(buf.subarray(end)); } catch {}
+                  return;
+                }
+                wsRef.send(data);
+              } catch {}
+            },
             close() { try { wsRef.close(1000, 'remote closed'); } catch {} },
-            error(_sock, err) { try { wsRef.close(1011, String(err)); } catch {} },
-            open() {},
+            error(_s, err) { try { wsRef.close(1011, String(err)); } catch {} },
+            open(s) {
+              const req =
+                `GET /v1/vsock-rpc-pty/${encodeURIComponent(sandboxId)} HTTP/1.1\r\n` +
+                `Host: ${proxyHost}:${VSOCK_PROXY_PORT}\r\n` +
+                `Authorization: Bearer ${VSOCK_PROXY_TOKEN}\r\n` +
+                `Upgrade: dnah-pty\r\n` +
+                `Connection: Upgrade\r\n` +
+                `\r\n`;
+              s.write(new TextEncoder().encode(req));
+            },
           },
         });
-        // 4-byte-len-prefixed JSON handshake → invm-agent enters PTY mode.
-        const hb = new TextEncoder().encode(JSON.stringify({ op: 'pty' }));
-        const hdr = new Uint8Array(4); new DataView(hdr.buffer).setUint32(0, hb.length, false);
-        sock.write(hdr); sock.write(hb);
         (ws.data as any).sock = sock;
         // Drain any keystrokes that came in while we were connecting.
         const pending = (ws.data as any).pendingWrites as Uint8Array[];

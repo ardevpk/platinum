@@ -22,6 +22,49 @@ type Route = {
 };
 const cache = new Map<string, { route: Route | null; until: number }>();
 
+// Trusted hint headers from the CP gateway. Sandbox hosts can be firewalled
+// to refuse Postgres entirely — when the CP gateway has already done the
+// lookup it forwards the resolved internal-ip + exposed-ports + state +
+// per-port public-flag, signed with EDGE_HINT_SECRET. Edge skips the DB
+// query entirely if the hint is valid.
+const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
+
+async function verifyHintSig(payload: string, sig: string): Promise<boolean> {
+  if (!HINT_SECRET) return false;
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw', enc.encode(HINT_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify'],
+  );
+  // sig is base64url
+  const fromB64u = (s: string) => {
+    s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '=';
+    const raw = atob(s); const u = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u;
+  };
+  try { return await crypto.subtle.verify('HMAC', key, fromB64u(sig), enc.encode(payload)); }
+  catch { return false; }
+}
+
+// Decode + verify a CP-supplied hint header. Returns null if missing or invalid.
+async function routeFromHint(hintB64: string | null, sigB64u: string | null): Promise<Route | null> {
+  if (!hintB64 || !sigB64u) return null;
+  if (!(await verifyHintSig(hintB64, sigB64u))) return null;
+  try {
+    const json = atob(hintB64);
+    const j = JSON.parse(json);
+    if (typeof j.id !== 'string' || typeof j.internalIp !== 'string') return null;
+    return {
+      fullId: j.id,
+      internalIp: j.internalIp,
+      ports: j.ports ?? [],
+      orgId: j.orgId ?? '',
+      state: j.state ?? 'running',
+      deleted: !!j.deleted,
+      exposures: j.exposures ?? {},
+    };
+  } catch { return null; }
+}
+
 async function lookup(shortId: string): Promise<Route | null> {
   const now = Date.now();
   const c = cache.get(shortId);
@@ -171,7 +214,14 @@ const server = Bun.serve<WSData>({
     const parsed = parseHost(host);
     if (!parsed) return notFound('host-format');
 
-    let route = await lookup(parsed.shortId);
+    // Prefer CP-signed hint header (avoids per-request Postgres roundtrip from
+    // the host edge — Postgres is bound to the CP's localhost). Falls back to
+    // direct DB lookup when the gateway isn't in front of us (single-host dev).
+    let route = await routeFromHint(
+      req.headers.get('x-dnah-route'),
+      req.headers.get('x-dnah-route-sig'),
+    );
+    if (!route) route = await lookup(parsed.shortId);
     if (!route || route.deleted) return notFound('no-such-sandbox');
     if (!route.ports.includes(parsed.port)) return notFound('port-not-exposed');
     // Auto-resume: if the sandbox is stopped/archived but a port is exposed,

@@ -55,6 +55,15 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
 // invalidate the cache and force a re-lookup.
 export function invalidateVsockProxyURL(sandboxId: string) { _proxyCache.delete(sandboxId); }
 
+// Same lookup as vsockProxyURLFor but returns just the hostname — used by the
+// terminal WS bridge which speaks raw TLS to the host-agent (not via fetch).
+export async function vsockProxyHostFor(sandboxId: string): Promise<string | null> {
+  const url = await vsockProxyURLFor(sandboxId).catch(() => '');
+  if (!url) return null;
+  try { return new URL(url).hostname; } catch { return null; }
+}
+export const vsockProxyPort: () => number = () => PROXY_PORT;
+
 type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string };
 
 export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000): Promise<ExecResult> {
@@ -322,6 +331,8 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
 // Set on the CP box's systemd unit when CP and sandbox host live on
 // separate machines, with the matching cert pinned in DNAH_VSOCK_PROXY_CA.
 const VSOCK_PROXY_URL         = process.env.DNAH_VSOCK_PROXY_URL ?? '';
+export const VSOCK_PROXY_TOKEN_EXPORT = process.env.DNAH_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
+export const VSOCK_PROXY_PORT_EXPORT  = parseInt(process.env.DNAH_VSOCK_PROXY_PORT ?? '18048');
 const VSOCK_PROXY_TOKEN       = process.env.DNAH_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
 const VSOCK_PROXY_CA          = process.env.DNAH_VSOCK_PROXY_CA ?? '';
 // mTLS client cert/key — when the host-agent runs with DNAH_VSOCK_RPC_CLIENT_CA
@@ -333,7 +344,7 @@ const VSOCK_PROXY_CLIENT_KEY  = process.env.DNAH_VSOCK_PROXY_CLIENT_KEY ?? '';
 type VsockProxyTLS = { ca?: Buffer; cert?: Buffer; key?: Buffer } | undefined;
 let _vsockProxyTLS: VsockProxyTLS;
 let _vsockProxyTLSLoaded = false;
-async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
+export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
   if (_vsockProxyTLSLoaded) return _vsockProxyTLS;
   const fs = await import('node:fs/promises');
   const opts: { ca?: Buffer; cert?: Buffer; key?: Buffer } = {};

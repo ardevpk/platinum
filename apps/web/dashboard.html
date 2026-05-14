@@ -574,9 +574,19 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
 
   // Build the public URL the same way the API does — if the URL was minted as
   // private, we don't have the token unless we just minted it. Show a "remint
-  // token" affordance for those.
-  const publicHostHint = (sbx.metadata?.publicHost) || ''; // optional; we let the user copy from `last`
-  const buildUrl = (p) => `http://${p}-${sandbox.id.replace(/^sbx_/, '').toLowerCase()}.<host>.nip.io/`;
+  // token" affordance for those. Hostname pattern matches /v1/expose:
+  // <port>-<sbxid>.<window-derived-domain>/ so we don't have to fetch env.
+  const sbxDomain = (() => {
+    // location.hostname is e.g. dashboard.web.mikroos.com or web.mikroos.com.
+    // Sandbox URLs live at *.sbx.<root>. Derive root by stripping the leftmost
+    // label until we hit a 2-label root.
+    const parts = (typeof window !== 'undefined' ? window.location.hostname : '').split('.');
+    if (parts.length >= 3) return 'sbx.' + parts.slice(-2).join('.');
+    return '';
+  })();
+  const buildUrl = (p) => sbxDomain
+    ? `https://${p}-${sandbox.id.replace(/^sbx_/, '').toLowerCase()}.${sbxDomain}/`
+    : `http://${p}-${sandbox.id.replace(/^sbx_/, '').toLowerCase()}.<host>.nip.io/`;
 
   const expose = async (e) => {
     e?.preventDefault?.();

@@ -171,6 +171,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.volume_ids.length === 0 && body.gpus === 0) {
       const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb);
       if (claimed) {
+        // Per-template post-claim hook. The Bun runtime in kortix-master
+        // doesn't survive Cloud Hypervisor's CoW snapshot/restore — TCP
+        // accepts but the request handler is frozen. Run a fire-and-forget
+        // /exec inside the guest to bounce the s6 service so the user gets
+        // a fresh process. ~3-5 s vs ~60 s cold-boot.
+        const { poolConfigForTemplate } = await import('../warmPool');
+        const pcfg = poolConfigForTemplate(tpl.name);
+        if (pcfg?.postClaimExec) {
+          execInvm(claimed.id, pcfg.postClaimExec, 5000).catch(() => {});
+        }
         // Propagate user-supplied lifecycle / language / env to the warm-claimed row.
         // tryWarmClaim doesn't know about these — the pool VM doesn't have them
         // until we set them here. Raw SQL because drizzle was producing an empty
@@ -1334,12 +1344,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     const shortId = id.replace(/^sbx_/, '').toLowerCase();
-    const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
-    const edgePort = parseInt(process.env.EDGE_PORT ?? '80');
-    const portSuffix = edgePort === 80 ? '' : `:${edgePort}`;
+    // Stable, host-independent URL: <port>-<sbxid>.<sbx-domain>. The CP gateway
+    // (sandboxProxy.ts) looks the sandbox up by shortId and forwards to whichever
+    // host currently owns it — sandboxes can migrate between hosts mid-session
+    // without changing the URL, and clients only ever see one hostname pattern.
+    // Falls back to <host_ip>.nip.io when DNAH_SBX_DOMAIN is unset (single-box dev).
+    const sbxDomain = (process.env.DNAH_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+    const edgePort = parseInt(process.env.EDGE_PORT ?? '443');
+    const isStdPort = edgePort === 443 || edgePort === 80;
+    const portSuffix = isStdPort ? '' : `:${edgePort}`;
+    const scheme = edgePort === 80 ? 'http' : 'https';
 
     let token: string | undefined;
-    let url = `http://${body.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
+    let url: string;
+    if (sbxDomain) {
+      url = `${scheme}://${body.port}-${shortId}.${sbxDomain}${portSuffix}/`;
+    } else {
+      const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
+      url = `http://${body.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
+    }
     if (!body.public) {
       // Default-private per 08b §6.4 — HMAC token required.
       token = await mintHmacToken(id, body.port, body.ttl_seconds ?? 86400);

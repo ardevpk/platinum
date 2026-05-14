@@ -1892,6 +1892,17 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	if err := cmd.Start(); err != nil {
 		teardownTAP(tapName); releaseIP(ipOct); return "", fmt.Errorf("ch restore start: %w", err)
 	}
+	// Track in vms[] IMMEDIATELY so sweepOrphanCH (60s ticker) doesn't kill us
+	// during the api.sock-wait + template-mutex + resume window below (can be
+	// hundreds of ms for 8 GB Kortix snapshots). watchCHExit also needs this
+	// entry to publish failed-start if CH dies during setup.
+	vmsMu.Lock()
+	vms[sandboxID] = &vmEntry{
+		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
+		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
+	}
+	vmsMu.Unlock()
+	go watchCHExit(sandboxID, cmd)
 	tCh := time.Now()
 
 	// Wait for api.sock to exist (CH writes it once it's ready).
@@ -1913,14 +1924,6 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		}
 	}
 	tResume := time.Now()
-
-	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{
-		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
-		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
-	}
-	vmsMu.Unlock()
-	go watchCHExit(sandboxID, cmd)
 
 	// Wait for invm-agent to be reachable on this clone's vsock socket.
 	// (Vsock is independent of guest IP, so the previous "snapshot's original
@@ -2004,15 +2007,37 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 			vs["socket"] = newVsockSock
 		}
 	}
-	// Serial / debug-console / console: snapshot may carry the BUILDER's host
-	// file paths (e.g. .../sbx_builder/console.log when DNAH_SERIAL_LOG=1).
+	// Serial / debug-console / console: snapshot carries the BUILDER's host
+	// paths (e.g. serial.file=.../sbx_builder/console.log when DNAH_SERIAL_LOG=1).
 	// On clone restore CH tries to open those paths and fails with NotFound.
-	// Force these to Off; clones don't need a captured serial console.
+	//
+	// Critical: only PRESERVE the device's existing mode (don't promote Off→File).
+	// The snapshot's saved device state has fixed PCI slot assignments; flipping
+	// a device from Off to File adds a NEW PCI device that collides with what
+	// the saved state expects → "AlreadyInUsePciDeviceSlot(1)" CH restore fail.
+	//
+	// For mode=File devices (typically `serial`), we MUST keep them File-backed
+	// AND point them at a sink that never blocks. Reasoning: with a File-mode
+	// serial in the snapshot, the guest kernel's tty driver queues bytes to the
+	// virtio queue; CH drains the queue and write(2)s to the file. If we change
+	// to mode=Off, CH stops draining → guest queue fills → guest's write() to
+	// /dev/console blocks on `iterate_tty_write`. Bun's s6-overlay services
+	// inherit /dev/console for stdout/stderr; once Bun's main thread blocks in
+	// a write, the JS event loop freezes (TCP listener accepts but no handler
+	// ever runs). Verified empirically with kortix-master pid 637.
+	//
+	// Solution: keep mode=File but rewrite the file path to /dev/null so CH
+	// always-succeeds drains the queue without keeping any disk state.
 	for _, key := range []string{"serial", "console", "debug_console"} {
 		if d, ok := c[key].(map[string]any); ok {
-			d["mode"] = "Off"
-			d["file"] = nil
-			d["socket"] = nil
+			if mode, _ := d["mode"].(string); mode == "File" {
+				d["file"] = "/dev/null"
+			} else {
+				// Was Off (or Pty/Tty/Socket) in the snapshot — leave as-is.
+				// Just clear the stale builder file/socket reference.
+				d["file"] = nil
+				d["socket"] = nil
+			}
 		}
 	}
 	out, err := json.Marshal(c)
@@ -2215,6 +2240,12 @@ func loadAndResume(sandboxID string) (string, error) {
 		teardownTAP(meta.Tap)
 		return "", fmt.Errorf("ch start: %w", err)
 	}
+	// Track immediately so sweepOrphanCH doesn't reap us during the
+	// api.sock-wait + resume window.
+	vmsMu.Lock()
+	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac}
+	vmsMu.Unlock()
+	go watchCHExit(sandboxID, cmd)
 	for i := 0; i < 200; i++ {
 		if _, err := os.Stat(apiSock); err == nil { break }
 		time.Sleep(2 * time.Millisecond)
@@ -2224,9 +2255,6 @@ func loadAndResume(sandboxID string) (string, error) {
 			log.Printf("[host-agent] resume warn: %s", out)
 		}
 	}
-	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac}
-	vmsMu.Unlock()
 	if !waitForGuestReady(sandboxID, 30*time.Second) {
 		return "", fmt.Errorf("guest not ready post-resume")
 	}
@@ -2360,12 +2388,15 @@ func startVsockRPCProxy(addr string) {
 		log.Printf("[vsock-rpc] mTLS enabled, client certs verified against %s", caFile)
 	}
 
-	// Shared bearer + sandbox-id gate used by both single-shot and stream paths.
-	// Uses constant-time comparison so a remote attacker can't byte-by-byte
-	// recover the token via response-time differential.
+	// Shared bearer + sandbox-id gate. Uses constant-time comparison so a
+	// remote attacker can't byte-by-byte recover the token via response-time
+	// differential. Allowed methods are caller-supplied so the PTY upgrade
+	// path can use GET while RPC paths stay POST-only.
 	expectedHeader := []byte("Bearer " + expectedToken)
-	checkAuth := func(w http.ResponseWriter, r *http.Request, prefix string) (string, bool) {
-		if r.Method != http.MethodPost {
+	checkAuthM := func(w http.ResponseWriter, r *http.Request, prefix string, allowed ...string) (string, bool) {
+		ok := false
+		for _, m := range allowed { if r.Method == m { ok = true; break } }
+		if !ok {
 			w.WriteHeader(http.StatusMethodNotAllowed); return "", false
 		}
 		got := []byte(r.Header.Get("Authorization"))
@@ -2377,6 +2408,9 @@ func startVsockRPCProxy(addr string) {
 			w.WriteHeader(http.StatusBadRequest); _, _ = w.Write([]byte("bad sandbox id")); return "", false
 		}
 		return sandboxID, true
+	}
+	checkAuth := func(w http.ResponseWriter, r *http.Request, prefix string) (string, bool) {
+		return checkAuthM(w, r, prefix, http.MethodPost)
 	}
 
 	mux := http.NewServeMux()
@@ -2447,6 +2481,70 @@ func startVsockRPCProxy(addr string) {
 		if copyErr != nil && copyErr != io.EOF {
 			log.Printf("[vsock-rpc-stream] %s: copied %d B, err=%v", sandboxID, n, copyErr)
 		}
+	})
+
+	// Bidirectional pipe for the in-VM PTY. The CP's browser-terminal handler
+	// can't reach the in-VM agent directly (it's vsock-only and the CP isn't on
+	// the host bridge), so the CP opens a TLS connection HERE, sends an HTTP
+	// Upgrade with `Upgrade: dnah-pty`, and from the 101 response onwards we
+	// hijack the TCP socket and pipe raw bytes between it and the in-VM agent's
+	// PTY mode (op=pty handshake first). This replaces the broken
+	// `Bun.connect("10.42.x.x:18047")` path the CP used before — that hung
+	// forever because invm-agent only listens on AF_VSOCK now.
+	mux.HandleFunc("/v1/vsock-rpc-pty/", func(w http.ResponseWriter, r *http.Request) {
+		sandboxID, ok := checkAuthM(w, r, "/v1/vsock-rpc-pty/", http.MethodGet)
+		if !ok { return }
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "dnah-pty") {
+			http.Error(w, "expected Upgrade: dnah-pty", http.StatusUpgradeRequired); return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok { http.Error(w, "no hijack", http.StatusInternalServerError); return }
+		clientConn, brw, err := hj.Hijack()
+		if err != nil { return }
+		defer clientConn.Close()
+
+		vsockConn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+		if err != nil {
+			_, _ = brw.Writer.WriteString("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+			brw.Writer.Flush(); return
+		}
+		defer vsockConn.Close()
+
+		// Send the in-VM agent's `pty` handshake (4-byte BE length + JSON).
+		hb := []byte(`{"op":"pty"}`)
+		hdr := make([]byte, 4)
+		binary.BigEndian.PutUint32(hdr, uint32(len(hb)))
+		if _, err := vsockConn.Write(hdr); err != nil { return }
+		if _, err := vsockConn.Write(hb); err != nil { return }
+
+		// Tell the client the upgrade is done. After this, the connection is
+		// raw bidirectional bytes — no more HTTP framing.
+		if _, err := brw.Writer.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: dnah-pty\r\nConnection: Upgrade\r\n\r\n"); err != nil { return }
+		if err := brw.Writer.Flush(); err != nil { return }
+
+		// Drain anything brw already buffered (the in-VM agent's pty ack JSON
+		// arrives almost immediately after the handshake; we want it out of
+		// the bufio reader and into the client).
+		// NOTE: brw is the buffered reader/writer for clientConn. Reads from
+		// brw.Reader come from the CLIENT, not the vsock. So nothing extra
+		// to drain here. Move on to bidi copy.
+
+		// Bidi pipe. One direction in a goroutine, the other inline. When
+		// either side closes, we close both to unblock the survivor.
+		done := make(chan struct{}, 2)
+		go func() {
+			// Wrap clientConn read with the buffered reader so we don't lose
+			// any bytes the client sent in the same TCP segment as the upgrade.
+			_, _ = io.Copy(vsockConn, brw.Reader)
+			vsockConn.Close()
+			done <- struct{}{}
+		}()
+		go func() {
+			_, _ = io.Copy(clientConn, vsockConn)
+			clientConn.Close()
+			done <- struct{}{}
+		}()
+		<-done
 	})
 
 	srv := &http.Server{

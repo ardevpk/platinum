@@ -61,7 +61,12 @@ export function matchSandboxHost(hostHeader: string): { port: number; shortId: s
 // requests doesn't hammer Postgres. 1 s TTL is plenty — host moves are rare
 // and a slightly stale answer just means one extra round-trip on the next
 // req when the cache flushes.
-type RouteRow = { sbxId: string; publicIp: string | null; state: string | null };
+type RouteRow = {
+  sbxId: string; publicIp: string | null; state: string | null;
+  internalIp: string | null; orgId: string;
+  exposedPorts: number[]; exposures: Record<string, { public: boolean; has_token: boolean }>;
+  deleted: boolean;
+};
 const routeCache = new Map<string, { row: RouteRow | null; until: number }>();
 const ROUTE_CACHE_TTL_MS = 1000;
 
@@ -71,19 +76,61 @@ async function lookupRoute(shortId: string): Promise<RouteRow | null> {
   if (c && c.until > now) return c.row;
 
   // Raw SQL — one query, joins a nullable FK, drizzle inference would just
-  // add noise.
+  // add noise. Pull everything the host edge needs so we can hint-forward
+  // and skip the host-side Postgres roundtrip.
   const full = 'sbx_' + shortId;
   const rows = await sql`
-    SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state
+    SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
+           s.internal_ip AS internal_ip, s.org_id AS org_id,
+           s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+           s.deleted_at AS deleted_at
       FROM sandboxes s
       LEFT JOIN hosts h ON h.id = s.host_id
      WHERE lower(s.id) = lower(${full})
      LIMIT 1
   `;
-  const r = rows[0] as { sbx_id: string; public_ip: string | null; state: string | null } | undefined;
-  const row: RouteRow | null = r ? { sbxId: r.sbx_id, publicIp: r.public_ip, state: r.state } : null;
+  const r = rows[0] as any;
+  const row: RouteRow | null = r ? {
+    sbxId: r.sbx_id,
+    publicIp: r.public_ip,
+    state: r.state,
+    internalIp: r.internal_ip,
+    orgId: r.org_id,
+    exposedPorts: r.exposed_ports ?? [],
+    exposures: r.metadata?.exposures ?? {},
+    deleted: !!r.deleted_at,
+  } : null;
   routeCache.set(shortId, { row, until: now + ROUTE_CACHE_TTL_MS });
   return row;
+}
+
+// Sign the hint payload so the host edge can trust it without round-tripping
+// to Postgres. Shared secret is EDGE_HINT_SECRET (same on CP + every host).
+const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
+let hintKeyPromise: Promise<CryptoKey> | null = null;
+function hintKey(): Promise<CryptoKey> {
+  if (!hintKeyPromise) {
+    hintKeyPromise = crypto.subtle.importKey(
+      'raw', new TextEncoder().encode(HINT_SECRET), { name: 'HMAC', hash: 'SHA-256' },
+      false, ['sign'],
+    );
+  }
+  return hintKeyPromise;
+}
+const toB64u = (u: Uint8Array) => {
+  let s = ''; for (const b of u) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+async function buildRouteHint(row: RouteRow): Promise<{ payload: string; sig: string } | null> {
+  if (!HINT_SECRET) return null;
+  const j = {
+    id: row.sbxId, internalIp: row.internalIp, ports: row.exposedPorts,
+    orgId: row.orgId, state: row.state, deleted: row.deleted, exposures: row.exposures,
+  };
+  const payload = btoa(JSON.stringify(j));
+  const k = await hintKey();
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(payload)));
+  return { payload, sig: toB64u(sig) };
 }
 
 function notFound(reason: string, status = 404): Response {
@@ -134,6 +181,14 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
   fwdHeaders.set('x-forwarded-for', req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '');
   fwdHeaders.set('x-forwarded-host', incomingHost);
   fwdHeaders.set('x-forwarded-proto', url.protocol.replace(':', ''));
+
+  // Pre-resolved route hint so the host edge can skip its own Postgres lookup
+  // (the CP's Postgres is bound to localhost, not reachable from sandbox hosts).
+  const hint = await buildRouteHint(route);
+  if (hint) {
+    fwdHeaders.set('x-dnah-route', hint.payload);
+    fwdHeaders.set('x-dnah-route-sig', hint.sig);
+  }
 
   // Build the HTTP/1.1 request line + header block. We force `Connection:
   // close` so the upstream signals end-of-body by closing the socket — that

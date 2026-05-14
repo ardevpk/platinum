@@ -36,6 +36,18 @@ type PoolConfig = {
   // Kortix where the user-facing service (s6 → opencode → kortix-master) needs
   // an extra ~30 s before /kortix/health flips to runtimeReady=true.
   readyHttp?:  { port: number; path: string; timeoutSec: number };
+  // Optional: argv to /exec inside the guest right after warm-claim. The Bun
+  // event loop in kortix-master doesn't survive Cloud Hypervisor's CoW restore
+  // (TCP listener accepts the connection but the request handler is frozen);
+  // bouncing the s6 service after claim gives the user a fresh process within
+  // ~3-5 s instead of full cold-boot's ~60 s. Fire-and-forget; the caller does
+  // not block on this.
+  postClaimExec?: string[];
+  // Optional: HTTP path to poll after postClaimExec to confirm the bounced
+  // service is back up. Used by the create endpoint to delay returning until
+  // the runtime is genuinely ready (so user code doesn't race against a
+  // half-restarted service). Same shape as readyHttp.
+  postClaimReady?: { port: number; path: string; timeoutSec: number };
 };
 
 export const POOL_CONFIGS: PoolConfig[] = [
@@ -43,17 +55,22 @@ export const POOL_CONFIGS: PoolConfig[] = [
   // (`disk_gb: z.number().default(2)`). If they drift, tryClaim() will never
   // match a pool sandbox and every create silently goes cold-boot.
   { template: "dnah-base",       cpu: 1, ramMb: 256,  diskGb: 2, size: 25, snapshotName: "warm-base-256" },
-  // NOT-YET-ENABLED: Kortix Suna warm pool. Snapshot+clone is mechanically
-  // working — claim returns 200 OK with `warm:true` in ~200 ms — but the Bun
-  // runtime that hosts kortix-master accepts the TCP connect post-restore yet
-  // doesn't process HTTP (event loop frozen). Same applies to other JS
-  // runtimes we tried. Until we add a "soft-restart kortix-master after warm
-  // claim" hook, Kortix users are better off on cold-boot (~60 s to
-  // /kortix/health=200), which is honest and actually works.
-  // { template: "kortix-computer", cpu: 4, ramMb: 8192, diskGb: 4, size: 4,  snapshotName: "warm-kortix-8g",
-  //   envVars:   { KORTIX_ENABLE_INNER_DOCKER: "0", PUID: "911", PGID: "911", TZ: "UTC" },
-  //   readyHttp: { port: 8000, path: "/kortix/health", timeoutSec: 180 } },
+  // Kortix Suna warm pool — pre-snapshot a fully-booted /kortix/health=200 VM,
+  // claim a clone in ~1-2 s. The host-agent's patchSnapshotConfig rewrites the
+  // CH serial backend to /dev/null on every clone so the guest's tty queue
+  // never blocks (without this, Bun's main thread freezes in iterate_tty_write
+  // and TCP accepts but never serves — see main.go patchSnapshotConfig).
+  // With that fix in place, the snapshotted Bun resumes a working event loop
+  // immediately on restore and serves /kortix/health within a second of claim.
+  { template: "kortix-computer", cpu: 4, ramMb: 8192, diskGb: 4, size: 3,
+    snapshotName: "warm-kortix-8g",
+    envVars:   { KORTIX_ENABLE_INNER_DOCKER: "0", PUID: "911", PGID: "911", TZ: "UTC" },
+    readyHttp: { port: 8000, path: "/kortix/health", timeoutSec: 180 } },
 ];
+
+export function poolConfigForTemplate(name: string): PoolConfig | undefined {
+  return POOL_CONFIGS.find(c => c.template === name);
+}
 
 let started = false;
 
