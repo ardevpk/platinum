@@ -1,31 +1,72 @@
-// Tiny auth: API keys live as `dnah_live_<base32>` strings. Hash stored in DB.
-// For v1 dev: also accept ADMIN_TOKEN env var directly.
+// Auth middleware. Three credential paths, in order:
+//
+//   1. Session cookie  (`dnah_session=<opaque-token>`)  — set by /v1/auth/login
+//   2. API key header  (`Authorization: Bearer dnah_live_…`) — minted via /v1/api-keys
+//   3. ADMIN_TOKEN env  — legacy super-admin bypass; refuses to use the dev
+//                         default in DNAH_PRODUCTION mode.
+//
+// AuthCtx flows into every Hono handler via `c.get('auth')`. It carries the
+// active org id (so list/create endpoints can scope), the user id (when present),
+// and a coarse role — `admin` for super-admin, `org` for everyone else. Per-org
+// role (owner/admin/member) lives in `orgRole`.
 
 import { db } from './db/client';
-import { apiKeys, orgs } from './db/schema';
+import { apiKeys, orgs, orgMembers, users, userSessions } from './db/schema';
 import { eq, and, isNull } from 'drizzle-orm';
 import { ulid } from 'ulid';
+import { sha256Hex } from './crypto';
+
+const SESSION_COOKIE_NAME = 'dnah_session';
+
+function getSessionCookieFromHeader(cookieHeader: string | undefined): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(SESSION_COOKIE_NAME + '=')) return trimmed.substring(SESSION_COOKIE_NAME.length + 1);
+  }
+  return null;
+}
+
+async function authBySessionToken(token: string): Promise<AuthCtx | null> {
+  const tokenHash = await sha256Hex(token);
+  const [row] = await db.select().from(userSessions).where(eq(userSessions.tokenHash, tokenHash)).limit(1);
+  if (!row) return null;
+  if (row.expiresAt.getTime() < Date.now()) {
+    db.delete(userSessions).where(eq(userSessions.id, row.id)).execute().catch(() => {});
+    return null;
+  }
+  db.update(userSessions).set({ lastSeenAt: new Date() }).where(eq(userSessions.id, row.id)).execute().catch(() => {});
+  const [m] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, row.activeOrgId), eq(orgMembers.userId, row.userId))).limit(1);
+  if (!m) return null;
+  return {
+    orgId: row.activeOrgId,
+    apiKeyId: null,
+    userId: row.userId,
+    sessionId: row.id,
+    role: 'org',
+    orgRole: m.role as 'owner' | 'admin' | 'member',
+  };
+}
 
 const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
-// Fail-closed: prod must override the dev default (or every install ships
-// with the same easily-guessable god mode token). DNAH_PRODUCTION=1 is the
-// trip wire — set it in the systemd unit alongside the real token.
 if (process.env.DNAH_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
   throw new Error('refusing to start: ADMIN_TOKEN is the dev default but DNAH_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
 }
 
-export type AuthCtx = { orgId: string; apiKeyId: string | null; role: 'admin' | 'org' };
-
-async function sha256(s: string) {
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
-}
+export type AuthCtx = {
+  orgId: string;
+  apiKeyId: string | null;
+  userId?: string;
+  sessionId?: string;
+  role: 'admin' | 'org';
+  orgRole?: 'owner' | 'admin' | 'member';
+};
 
 export async function authenticate(token: string | undefined): Promise<AuthCtx | null> {
   if (!token) return null;
   if (token === ADMIN_TOKEN) {
-    // Ensure a default admin org exists
+    // Ensure the legacy admin org exists. Super-admin is not tied to a user row.
     const [org] = await db.select().from(orgs).where(eq(orgs.name, 'admin')).limit(1);
     let orgId = org?.id;
     if (!orgId) {
@@ -34,12 +75,39 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
     }
     return { orgId, apiKeyId: null, role: 'admin' };
   }
-  // Real API key path
-  const prefix = token.substring(0, 16);
+  // Token shape: `dnah_live_<base32-public>_<base32-secret>`. Prefix is the
+  // public part — split on the SECOND underscore to handle variable widths.
+  const u2 = token.indexOf('_', token.indexOf('_') + 1);
+  const u3 = u2 > 0 ? token.indexOf('_', u2 + 1) : -1;
+  const prefix = u3 > 0 ? token.substring(0, u3) : '';
   const [key] = await db.select().from(apiKeys).where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
   if (!key) return null;
-  const hash = await sha256(token);
+  const hash = await sha256Hex(token);
   if (hash !== key.hash) return null;
   await db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id));
-  return { orgId: key.orgId, apiKeyId: key.id, role: 'org' };
+  // If this key was minted by a user, surface their org-role. System keys have no user.
+  let orgRole: AuthCtx['orgRole'];
+  if (key.userId) {
+    const [m] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, key.orgId), eq(orgMembers.userId, key.userId))).limit(1);
+    orgRole = m?.role as AuthCtx['orgRole'];
+  }
+  return { orgId: key.orgId, apiKeyId: key.id, userId: key.userId ?? undefined, role: 'org', orgRole };
+}
+
+// Pulled out so server.ts can run cookie auth without importing auth.ts circular deps.
+export async function authenticateRequest(authHeader: string | undefined, cookieHeader: string | undefined): Promise<AuthCtx | null> {
+  // Bearer token takes priority — programmatic clients use this even when a
+  // browser cookie is also present.
+  const bearer = authHeader?.startsWith('Bearer ') ? authHeader.substring(7).trim() : undefined;
+  if (bearer) {
+    const a = await authenticate(bearer);
+    if (a) return a;
+  }
+  // Then session cookie (browser-side dashboard).
+  const sess = getSessionCookieFromHeader(cookieHeader);
+  if (sess) {
+    const a = await authBySessionToken(sess);
+    if (a) return a;
+  }
+  return null;
 }

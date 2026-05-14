@@ -6,12 +6,53 @@ import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index } f
 export const orgs = pgTable('orgs', {
   id: text('id').primaryKey(),
   name: text('name').notNull(),
+  // null for legacy orgs; otherwise the user who created it (org_owner row also marks them owner)
+  ownerUserId: text('owner_user_id'),
+  // Personal orgs are auto-created on signup and can't be left or renamed via the UI.
+  personal: integer('personal').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const users = pgTable('users', {
+  id: text('id').primaryKey(),                          // user_<ulid>
+  email: text('email').notNull().unique(),
+  passwordHash: text('password_hash').notNull(),        // PHC-string from Bun.password.hash (argon2id)
+  name: text('name'),
+  defaultOrgId: text('default_org_id').references(() => orgs.id),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// Many-to-many: a user belongs to one or more orgs with a role.
+export const orgMembers = pgTable('org_members', {
+  orgId:  text('org_id').notNull().references(() => orgs.id),
+  userId: text('user_id').notNull().references(() => users.id),
+  role:   text('role').notNull(),  // owner | admin | member
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.userId] }),
+  userIdx: index('org_members_user_idx').on(t.userId),
+}));
+
+// Browser-session table — opaque random tokens. Hashed at rest.
+// Not to be confused with `sessions` (in-VM shell sessions, see below).
+export const userSessions = pgTable('user_sessions', {
+  id:        text('id').primaryKey(),                                  // sess_<ulid>
+  tokenHash: text('token_hash').notNull().unique(),                    // sha256(token)
+  userId:    text('user_id').notNull().references(() => users.id),
+  // The org this session is currently scoped to. Switching orgs updates this row.
+  activeOrgId: text('active_org_id').notNull().references(() => orgs.id),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
+  userAgent: text('user_agent'),
+  ip:        text('ip'),
+}, (t) => ({ userIdx: index('user_sessions_user_idx').on(t.userId) }));
 
 export const apiKeys = pgTable('api_keys', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => orgs.id),
+  // Attribution: which user minted this key. Null = legacy / system-issued.
+  userId: text('user_id').references(() => users.id),
   prefix: text('prefix').notNull().unique(),
   hash: text('hash').notNull(),
   scopes: jsonb('scopes').notNull().$type<string[]>(),

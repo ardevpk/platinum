@@ -2,7 +2,8 @@
 
 import { Hono } from 'hono';
 import { db, sql } from './db/client';
-import { authenticate, type AuthCtx } from './auth';
+import { authenticate, authenticateRequest, type AuthCtx } from './auth';
+import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
@@ -32,10 +33,39 @@ app.get('/health', async (c) => {
   }
 });
 
-// Auth middleware for /v1/* and /internal/*
+// CORS for browser fetches from web.mikroos.com → api.mikroos.com. Echoes
+// the request Origin (so credentialed requests work — wildcard is forbidden
+// when Allow-Credentials is true). Only allows origins ending in the
+// configured cookie domain so we don't accidentally accept arbitrary origins.
+const CORS_ALLOWED_SUFFIX = (process.env.DNAH_COOKIE_DOMAIN ?? '').replace(/^\.+/, '');
+app.use('*', async (c: any, next: any) => {
+  const origin = c.req.header('origin');
+  if (origin) {
+    let host = '';
+    try { host = new URL(origin).hostname; } catch {}
+    const ok = CORS_ALLOWED_SUFFIX
+      ? (host === CORS_ALLOWED_SUFFIX || host.endsWith('.' + CORS_ALLOWED_SUFFIX))
+      : true;
+    if (ok) {
+      c.header('Access-Control-Allow-Origin', origin);
+      c.header('Vary', 'Origin');
+      c.header('Access-Control-Allow-Credentials', 'true');
+      c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+      c.header('Access-Control-Max-Age', '86400');
+    }
+  }
+  if (c.req.method === 'OPTIONS') return new Response(null, { status: 204 });
+  await next();
+});
+
+// Auth middleware for /v1/* and /internal/*. Accepts session cookie OR API key
+// OR ADMIN_TOKEN. The /v1/auth/* endpoints are reachable without auth so the
+// browser can sign up / log in.
+const PUBLIC_AUTH_PATHS = new Set(['/v1/auth/signup', '/v1/auth/login']);
 const authMiddleware = async (c: any, next: any) => {
-  const token = c.req.header('authorization')?.replace(/^Bearer\s+/i, '');
-  const auth = await authenticate(token);
+  if (PUBLIC_AUTH_PATHS.has(new URL(c.req.url).pathname)) return next();
+  const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'));
   if (!auth) return c.json({ error: 'unauthorized' }, 401);
   c.set('auth', auth);
   await next();
@@ -43,6 +73,7 @@ const authMiddleware = async (c: any, next: any) => {
 app.use('/v1/*', authMiddleware);
 app.use('/internal/*', authMiddleware);
 
+app.route('/v1/auth', authRoute);
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/sandboxes/:id/sessions', sessionsRoute);
 app.route('/v1/sandboxes/:id/git', gitRoute);
@@ -54,7 +85,7 @@ app.route('/v1/webhooks', webhooksRoute);
 // to do (admin vs org), pick which buttons to render, etc.
 app.get('/v1/me', (c) => {
   const auth = c.get('auth');
-  return c.json({ orgId: auth.orgId, role: auth.role });
+  return c.json({ orgId: auth.orgId, role: auth.role, userId: auth.userId, orgRole: auth.orgRole });
 });
 
 // Billing roll-up. Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.

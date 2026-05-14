@@ -283,13 +283,15 @@ function useMe(api) {
 }
 
 // ── API wrapper ─────────────────────────────────────────────────
+// Sends the API base + the session cookie via credentials:'include' (real
+// users) AND, if a legacy paste-token is in localStorage, the Authorization
+// Bearer (SDK / power users on a fresh browser).
 function useApi(token, onAuthFail) {
   return useMemo(() => {
     const call = async (path, opts = {}) => {
-      const r = await fetch(API + path, {
-        ...opts,
-        headers: { ...(opts.headers || {}), authorization: `Bearer ${token}` },
-      });
+      const headers = { ...(opts.headers || {}) };
+      if (token) headers.authorization = `Bearer ${token}`;
+      const r = await fetch(API + path, { ...opts, headers, credentials: 'include' });
       if (r.status === 401 || r.status === 403) { onAuthFail?.(); throw new Error('auth'); }
       const txt = await r.text();
       let body;
@@ -307,11 +309,33 @@ function useApi(token, onAuthFail) {
   }, [token]);
 }
 
-// ── login (paste API token) ────────────────────────────────────────
+// ── login / signup / API token ─────────────────────────────────────
 function Login({ onAuthed }) {
+  const [mode, setMode] = useState('login');   // 'login' | 'signup' | 'token'
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [name, setName] = useState('');
   const [tok, setTok] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+
+  const submitCreds = async (path) => {
+    setBusy(true); setErr('');
+    try {
+      const body = mode === 'signup' ? { email, password, name: name || undefined } : { email, password };
+      const r = await fetch(API + '/v1/auth/' + path, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        credentials: 'include', body: JSON.stringify(body),
+      });
+      const txt = await r.text(); let j; try { j = JSON.parse(txt); } catch { j = { error: txt }; }
+      if (!r.ok) { setErr(j.error || ('HTTP ' + r.status)); return; }
+      // Cookie set by server. Don't store any client-side token; fetch the
+      // dashboard with credentials:'include' from now on.
+      onAuthed('');
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+
   const tryToken = async (raw) => {
     setBusy(true); setErr('');
     try {
@@ -319,43 +343,75 @@ function Login({ onAuthed }) {
       if (r.status === 401 || r.status === 403) { setErr('token rejected (401/403)'); return; }
       if (!r.ok) { setErr('unexpected response ' + r.status); return; }
       saveToken(raw); onAuthed(raw);
-    } catch (e) {
-      setErr(String(e?.message || e));
-    } finally { setBusy(false); }
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
   };
+
+  const tab = (id, label) => h('button', {
+    onClick: () => { setMode(id); setErr(''); },
+    className: 'px-3 py-1.5 text-[12px] uppercase tracking-wider transition ' +
+      (mode === id ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
+  }, label);
+
+  const fld = (label, type, val, setter, opts = {}) => h('div', { className: 'mb-3' },
+    h('label', { className: 'block text-[12px] uppercase tracking-wider text-zinc-500 mb-1' }, label),
+    h('input', {
+      type, value: val, onChange: e => setter(e.target.value),
+      onKeyDown: e => { if (e.key === 'Enter' && opts.onSubmit) opts.onSubmit(); },
+      placeholder: opts.placeholder, autoFocus: !!opts.autoFocus,
+      className: 'w-full frame bg-black px-3 py-2 text-[14px]',
+    }),
+  );
+
+  const canCreds = email && password && (mode !== 'signup' || password.length >= 8);
+
   return h('div', { className: 'min-h-screen flex items-center justify-center px-5' },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
       h('div', { className: 'flex items-center gap-2 mb-1 text-brand-500' },
         h('span', null, '⬢'),
         h('span', { className: 'text-zinc-100 font-medium' }, 'DaytoNah'),
-        h('span', { className: 'text-zinc-500' }, '· dashboard'),
       ),
-      h('div', { className: 'text-[13px] text-zinc-500 mb-5' }, 'Sign in with your org API token.'),
+      h('div', { className: 'text-[13px] text-zinc-500 mb-5' },
+        mode === 'login'  ? 'Sign in to your account.' :
+        mode === 'signup' ? 'Create an account — a personal org is created automatically.' :
+                            'Use a CLI / SDK token (legacy).'),
 
-      h('label', { className: 'block text-[12px] uppercase tracking-wider text-zinc-500 mb-1' }, 'API token'),
-      h('input', {
-        autoFocus: true,
-        type: 'password',
-        value: tok,
-        onChange: e => setTok(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter' && tok) tryToken(tok.trim()); },
-        placeholder: 'dnah_live_…',
-        className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
-      }),
-
-      err && h('div', { className: 'text-[13px] text-red-400 mb-3' }, err),
-
-      h('button', {
-        disabled: !tok || busy,
-        onClick: () => tryToken(tok.trim()),
-        className: 'w-full bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 text-sm py-2 transition',
-      }, busy ? 'verifying…' : 'sign in'),
-
-      h('div', { className: 'mt-6 pt-4 border-t border-zinc-900 text-[12px] text-zinc-500 leading-relaxed' },
-        'Tokens are minted by the operator via ',
-        h('code', { className: 'text-zinc-300' }, 'POST /internal/admin/api-keys'),
-        '. They\'re org-scoped and never leave this browser.',
+      h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
+        tab('login', 'Sign in'), tab('signup', 'Sign up'), tab('token', 'API token'),
       ),
+
+      mode !== 'token' ? [
+        fld('Email', 'email', email, setEmail, { placeholder: 'you@example.com', autoFocus: true }),
+        mode === 'signup' && fld('Name', 'text', name, setName, { placeholder: 'optional' }),
+        fld('Password', 'password', password, setPassword, {
+          placeholder: mode === 'signup' ? '≥ 8 characters' : '',
+          onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'signup' : 'login'),
+        }),
+        err && h('div', { className: 'text-[13px] text-red-400 mb-3' }, err),
+        h('button', {
+          disabled: !canCreds || busy,
+          onClick: () => submitCreds(mode === 'signup' ? 'signup' : 'login'),
+          className: 'w-full bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 text-sm py-2 transition',
+        }, busy ? 'working…' : (mode === 'signup' ? 'create account' : 'sign in')),
+      ] : [
+        h('label', { key: 'l', className: 'block text-[12px] uppercase tracking-wider text-zinc-500 mb-1' }, 'API token'),
+        h('input', {
+          key: 'i', autoFocus: true, type: 'password', value: tok,
+          onChange: e => setTok(e.target.value),
+          onKeyDown: e => { if (e.key === 'Enter' && tok) tryToken(tok.trim()); },
+          placeholder: 'dnah_live_…',
+          className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
+        }),
+        err && h('div', { key: 'e', className: 'text-[13px] text-red-400 mb-3' }, err),
+        h('button', {
+          key: 'b', disabled: !tok || busy,
+          onClick: () => tryToken(tok.trim()),
+          className: 'w-full bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 text-sm py-2 transition',
+        }, busy ? 'verifying…' : 'use token'),
+        h('div', { key: 'h', className: 'mt-4 text-[12px] text-zinc-500 leading-relaxed' },
+          'Mint API tokens under Account → API keys after signing in.',
+        ),
+      ],
     ),
   );
 }
@@ -1198,34 +1254,154 @@ function Webhooks({ api }) {
 }
 
 // ── account tab ────────────────────────────────────────────────────
-function Account({ api, token, onLogout }) {
+function Account({ api, token, me, onLogout }) {
+  const [keys, setKeys] = useState([]);
+  const [keysErr, setKeysErr] = useState('');
+  const [newKeyName, setNewKeyName] = useState('');
+  const [createdKey, setCreatedKey] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [orgs, setOrgs] = useState([]);
+  const [newOrgName, setNewOrgName] = useState('');
+
+  const refreshKeys = useCallback(() => {
+    api.get('/v1/auth/api-keys').then(setKeys).catch(e => setKeysErr(String(e?.message || e)));
+  }, [api]);
+  const refreshOrgs = useCallback(() => {
+    api.get('/v1/auth/orgs').then(setOrgs).catch(() => {});
+  }, [api]);
+  useEffect(() => { refreshKeys(); refreshOrgs(); }, [refreshKeys, refreshOrgs]);
+
+  const createKey = async () => {
+    if (!newKeyName.trim()) return;
+    setBusy(true);
+    try {
+      const r = await api.post('/v1/auth/api-keys', { name: newKeyName.trim() });
+      setCreatedKey(r);
+      setNewKeyName('');
+      refreshKeys();
+    } catch (e) { setKeysErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  const revokeKey = async (id) => {
+    if (!confirm('Revoke this key? Any client using it will start failing immediately.')) return;
+    await api.del('/v1/auth/api-keys/' + id);
+    refreshKeys();
+  };
+  const switchOrg = async (id) => {
+    await api.post('/v1/auth/orgs/switch', { orgId: id });
+    location.reload();
+  };
+  const createOrg = async () => {
+    if (!newOrgName.trim()) return;
+    await api.post('/v1/auth/orgs', { name: newOrgName.trim() });
+    setNewOrgName('');
+    refreshOrgs();
+  };
+
+  const user = me?.user;
+  const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
+
   return h(React.Fragment, null,
-    h('div', { className: 'text-[13px] text-zinc-500 mb-4' }, 'Session info. Tokens are minted by your operator and stored only in this browser.'),
+    user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'signed in as'),
+      h('div', { className: 'text-[14px] text-zinc-100' }, user.name || user.email),
+      h('div', { className: 'text-[12px] text-zinc-500' }, user.email),
+    ),
+
     h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'active API token'),
-      h('div', { className: 'flex items-center gap-2' },
-        h('code', { className: 'text-zinc-200 text-[13px] truncate' }, token.slice(0, 12) + '…' + token.slice(-6)),
-        h('button', {
-          onClick: () => navigator.clipboard?.writeText(token),
-          className: 'text-[12px] text-zinc-400 hover:text-zinc-100 px-2 py-0.5 frame frame-hover',
-        }, 'copy'),
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'organizations'),
+      h('div', { className: 'space-y-1 mb-3' },
+        orgs.map(o => h('div', {
+          key: o.id,
+          className: 'flex items-center justify-between text-[13px] py-1',
+        },
+          h('div', null,
+            h('span', { className: 'text-zinc-100 mr-2' }, o.name),
+            o.personal && h('span', { className: 'text-[10px] text-zinc-600 uppercase mr-2' }, 'personal'),
+            h('span', { className: 'text-[11px] text-zinc-500' }, o.role),
+          ),
+          o.id === me?.activeOrgId
+            ? h('span', { className: 'text-[11px] text-brand-500 uppercase' }, 'active')
+            : h('button', { onClick: () => switchOrg(o.id), className: 'text-[12px] text-zinc-400 hover:text-zinc-100 px-2 py-0.5 frame frame-hover' }, 'switch'),
+        )),
+      ),
+      h('div', { className: 'flex gap-2' },
+        h('input', {
+          value: newOrgName, onChange: e => setNewOrgName(e.target.value),
+          placeholder: 'New organization name',
+          className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
+        }),
+        h('button', { onClick: createOrg, disabled: !newOrgName.trim(), className: 'btn-secondary' }, 'create'),
       ),
     ),
+
+    h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
+      h('div', { className: 'flex items-center justify-between mb-2' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys (active org)'),
+        activeOrg && h('div', { className: 'text-[11px] text-zinc-600' }, activeOrg.name),
+      ),
+      h('div', { className: 'space-y-1 mb-3' },
+        keys.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No API keys minted yet.')
+          : keys.map(k => h('div', { key: k.id, className: 'flex items-center justify-between text-[13px] py-1' },
+              h('div', null,
+                h('span', { className: 'text-zinc-100 mr-2' }, k.name || '(unnamed)'),
+                h('code', { className: 'text-[11px] text-zinc-500' }, k.prefix + '…'),
+                k.revokedAt && h('span', { className: 'ml-2 text-[10px] text-red-500 uppercase' }, 'revoked'),
+              ),
+              !k.revokedAt && h('button', { onClick: () => revokeKey(k.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
+            ))),
+      h('div', { className: 'flex gap-2' },
+        h('input', {
+          value: newKeyName, onChange: e => setNewKeyName(e.target.value),
+          placeholder: 'Key name (e.g. "ci")',
+          className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
+        }),
+        h('button', { onClick: createKey, disabled: !newKeyName.trim() || busy, className: 'btn-primary' }, 'create'),
+      ),
+      createdKey && h('div', { className: 'mt-3 frame p-3 border-brand-500/40 bg-brand-500/5' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500 mb-1' }, 'copy this token now — it will not be shown again'),
+        h('code', { className: 'block text-[12px] text-zinc-100 break-all mb-2' }, createdKey.token),
+        h('button', { onClick: () => navigator.clipboard?.writeText(createdKey.token), className: 'btn-secondary' }, 'copy'),
+        h('button', { onClick: () => setCreatedKey(null), className: 'btn-ghost ml-2' }, 'dismiss'),
+      ),
+      keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
+    ),
+
     h('div', { className: 'flex gap-3' },
-      h('button', { onClick: onLogout, className: 'frame frame-hover px-4 py-1.5 text-[14px] text-red-400' }, 'sign out & forget token'),
+      h('button', { onClick: onLogout, className: 'frame frame-hover px-4 py-1.5 text-[14px] text-red-400' }, 'sign out'),
     ),
   );
 }
 
 // ── root app ───────────────────────────────────────────────────────
 function App() {
-  const [token, setToken] = useState(() => loadToken());
+  // Three credential paths:
+  //   - cookie session (set by /v1/auth/login) — most users
+  //   - paste-token in localStorage (legacy, SDK testing) — power users
+  //   - super-admin ADMIN_TOKEN (CLI / ops) — operators
+  // We check cookie first by probing /v1/auth/me with credentials:'include'.
+  const [token, setToken] = useState(() => loadToken());        // legacy paste token
+  const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true/false after probe
   const [tab, setTab] = useState(() => location.hash.replace('#', '') || 'sandboxes');
-  const [authedAt, setAuthedAt] = useState(0);  // used to force-remount on re-login
+  const [authedAt, setAuthedAt] = useState(0);
   const [org, setOrg] = useState('');
-  const [terminalFor, setTerminalFor] = useState(null);   // open terminal modal for this sandbox
+  const [terminalFor, setTerminalFor] = useState(null);
 
-  const onAuthFail = useCallback(() => { clearToken(); setToken(''); }, []);
+  // Probe cookie auth on mount.
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch(API + '/v1/auth/me', { credentials: 'include' });
+        if (!cancelled) setSessionAuthed(r.ok);
+      } catch { if (!cancelled) setSessionAuthed(false); }
+    })();
+    return () => { cancelled = true; };
+  }, [authedAt]);
+
+  const onAuthFail = useCallback(() => {
+    clearToken(); setToken(''); setSessionAuthed(false);
+  }, []);
   const api = useApi(token, onAuthFail);
 
   useEffect(() => {
@@ -1237,17 +1413,24 @@ function App() {
 
   // Fetch org name once after auth (best-effort).
   useEffect(() => {
-    if (!token) { setOrg(''); return; }
+    if (!token && !sessionAuthed) { setOrg(''); return; }
     api.get('/v1/sandboxes').then(rows => {
       const o = rows?.[0]?.orgId || rows?.[0]?.org_id || '';
       setOrg(o.startsWith('org_') ? o : '');
     }).catch(() => {});
-  }, [authedAt, token]);
+  }, [authedAt, token, sessionAuthed]);
 
-  const logout = () => { clearToken(); setToken(''); };
+  const logout = async () => {
+    try { await fetch(API + '/v1/auth/logout', { method: 'POST', credentials: 'include' }); } catch {}
+    clearToken(); setToken(''); setSessionAuthed(false); setAuthedAt(Date.now());
+  };
 
-  if (!token) {
-    return h(Login, { onAuthed: (t) => { setToken(t); setAuthedAt(Date.now()); } });
+  // Probing cookie auth — show a tiny placeholder so we don't flash the Login.
+  if (sessionAuthed === null && !token) {
+    return h('div', { className: 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
+  }
+  if (!token && !sessionAuthed) {
+    return h(Login, { onAuthed: (t) => { setToken(t); setSessionAuthed(true); setAuthedAt(Date.now()); } });
   }
 
   const me = useMe(api);
