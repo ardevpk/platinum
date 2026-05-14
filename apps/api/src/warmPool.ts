@@ -26,16 +26,33 @@ type PoolConfig = {
   diskGb: number;
   size: number;         // target pool size
   snapshotName: string; // file-system identifier for the snapshot template (one per cfg)
+  // Optional env vars baked into the builder so the snapshot captures a VM
+  // running with the right config. Kortix needs KORTIX_ENABLE_INNER_DOCKER=0
+  // to skip the broken DinD path on Firecracker microVMs.
+  envVars?: Record<string, string>;
+  // Optional: an HTTP path inside the guest that must return 2xx before the
+  // builder VM is snapshotted. Without this, the snapshot happens as soon as
+  // vsock RPC is up — which is fine for dnah-base but NOT for images like
+  // Kortix where the user-facing service (s6 → opencode → kortix-master) needs
+  // an extra ~30 s before /kortix/health flips to runtimeReady=true.
+  readyHttp?:  { port: number; path: string; timeoutSec: number };
 };
 
 export const POOL_CONFIGS: PoolConfig[] = [
-  // 25 fits comfortably on a 60 GB host under repeated bench cycles. Bumped to
-  // 50 once but burst tests + orphan accumulation OOM-killed the host. 25 is
-  // still plenty to fully absorb the 50-concurrent perf bench we use.
   // disk_gb MUST match the API default in apps/api/src/api/sandboxes.ts
   // (`disk_gb: z.number().default(2)`). If they drift, tryClaim() will never
   // match a pool sandbox and every create silently goes cold-boot.
-  { template: "dnah-base", cpu: 1, ramMb: 256, diskGb: 2, size: 25, snapshotName: "warm-base-256" },
+  { template: "dnah-base",       cpu: 1, ramMb: 256,  diskGb: 2, size: 25, snapshotName: "warm-base-256" },
+  // NOT-YET-ENABLED: Kortix Suna warm pool. Snapshot+clone is mechanically
+  // working — claim returns 200 OK with `warm:true` in ~200 ms — but the Bun
+  // runtime that hosts kortix-master accepts the TCP connect post-restore yet
+  // doesn't process HTTP (event loop frozen). Same applies to other JS
+  // runtimes we tried. Until we add a "soft-restart kortix-master after warm
+  // claim" hook, Kortix users are better off on cold-boot (~60 s to
+  // /kortix/health=200), which is honest and actually works.
+  // { template: "kortix-computer", cpu: 4, ramMb: 8192, diskGb: 4, size: 4,  snapshotName: "warm-kortix-8g",
+  //   envVars:   { KORTIX_ENABLE_INNER_DOCKER: "0", PUID: "911", PGID: "911", TZ: "UTC" },
+  //   readyHttp: { port: 8000, path: "/kortix/health", timeoutSec: 180 } },
 ];
 
 let started = false;
@@ -85,6 +102,25 @@ export async function tryClaim(
 }
 
 // Wait for a host_command to reach 'done'/'failed', or timeout.
+// Poll an HTTP endpoint inside the guest until 2xx or timeout. Uses /exec to
+// run `curl` in the VM rather than reaching in via the edge proxy, since pool
+// builders aren't exposed externally and this keeps the path independent of
+// the proxy's port-routing config.
+async function waitForGuestHttp(sandboxId: string, port: number, path: string, timeoutMs: number): Promise<boolean> {
+  const { execInvm } = await import("./invmAgent");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await execInvm(sandboxId, ["sh", "-c",
+        `curl -sk -m 3 -o /dev/null -w '%{http_code}' http://localhost:${port}${path}`], 5000);
+      const code = (r.stdout ?? "").trim();
+      if (/^2\d\d$/.test(code)) return true;
+    } catch { /* keep polling */ }
+    await Bun.sleep(2000);
+  }
+  return false;
+}
+
 async function waitCommand(cmdId: string, timeoutMs: number): Promise<"done" | "failed" | "timeout"> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -142,6 +178,7 @@ async function buildSnapshotTemplate(cfg: PoolConfig): Promise<boolean> {
       kernelPath: tpl.kernelPath,
       rootfsPath: tpl.rootfsPath,
       volumes: [],
+      envVars: cfg.envVars ?? {},
     },
     status: "pending",
   });
@@ -150,6 +187,18 @@ async function buildSnapshotTemplate(cfg: PoolConfig): Promise<boolean> {
   if (!await waitState(builderId, "running", 30000)) {
     console.warn(`[warm-pool] builder ${builderId} did not reach running`);
     return false;
+  }
+
+  // Optional: wait for the image's user-facing health endpoint to flip 2xx
+  // before snapshotting. Without this, clones from the snapshot resume in a
+  // half-booted state and the user-visible runtime takes another 30+ s to
+  // become ready — defeating the point of the warm pool for slow-booting
+  // payloads like Kortix Suna.
+  if (cfg.readyHttp) {
+    const ok = await waitForGuestHttp(builderId, cfg.readyHttp.port, cfg.readyHttp.path, cfg.readyHttp.timeoutSec * 1000);
+    if (!ok) {
+      console.warn(`[warm-pool] builder ${builderId} ${cfg.readyHttp.path}:${cfg.readyHttp.port} never returned 2xx within ${cfg.readyHttp.timeoutSec}s — snapshotting anyway`);
+    }
   }
 
   const snapCmd = `cmd_${ulid()}`;

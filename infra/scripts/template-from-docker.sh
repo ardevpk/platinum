@@ -77,6 +77,27 @@ else
 fi
 log "  → $FAMILY"
 
+# Nameserver + hostname + hosts FIRST — apt-get update inside the chroot
+# below needs DNS to reach archive.ubuntu.com; without resolv.conf the install
+# silently fails and we end up with no `ip` / no `kmod` in the rootfs (that's
+# how the kortix/computer build kept landing without iproute2).
+cat > "$WORK/rfs/etc/resolv.conf" << 'EOF'
+nameserver 1.1.1.1
+nameserver 8.8.8.8
+EOF
+echo "dnah-sandbox" > "$WORK/rfs/etc/hostname"
+# /etc/hosts: many slim base images ship this empty. Without `localhost` →
+# 127.0.0.1, every in-VM service that calls `fetch("http://localhost:...")`
+# (Bun, Node, Python requests with happy-eyeballs disabled) falls into the
+# IPv6 ::1 path first and stalls on connect — that's exactly what kept
+# kortix-master stuck at runtimeReady=false even after OpenCode was up.
+cat > "$WORK/rfs/etc/hosts" << 'EOF'
+127.0.0.1   localhost
+::1         localhost ip6-localhost ip6-loopback
+ff02::1     ip6-allnodes
+ff02::2     ip6-allrouters
+EOF
+
 # Install minimal runtime tools required by dnah-init (ip, mount, insmod).
 # Slim base images often strip these — we bring them in.
 log "Ensuring runtime deps (iproute2, kmod, mount) are present"
@@ -85,31 +106,68 @@ case "$FAMILY" in
     chroot "$WORK/rfs" /sbin/apk add --no-cache iproute2 kmod util-linux 2>&1 | tail -3 || true
     ;;
   debian)
-    # Use chroot + apt-get; need /etc/resolv.conf already in place
     chroot "$WORK/rfs" /bin/sh -c "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends iproute2 kmod mount procps" 2>&1 | tail -5 || true
-    # Clean apt caches to keep image small
     chroot "$WORK/rfs" /bin/sh -c "rm -rf /var/lib/apt/lists/* /var/cache/apt/* 2>/dev/null" || true
     ;;
   rhel)
     chroot "$WORK/rfs" /bin/sh -c "(microdnf install -y iproute kmod util-linux 2>&1 || dnf install -y iproute kmod util-linux 2>&1) | tail -5" || true
     ;;
 esac
-# Belt-and-braces fallback — copy host's `ip` as /sbin/dnah-ip so dnah-init
-# can fall back when the chroot apt-install above silently fails (happens on
-# bleeding-edge bases like linuxserver/webtop where /etc/apt/sources.list is
-# missing or DNS resolution from inside the chroot fails).
+# Belt-and-braces: copy host's `ip` as /sbin/dnah-ip so dnah-init has a
+# fallback when the chroot apt-install still doesn't yield a working `ip`
+# (e.g. webtop's libbpf-linked iproute2 is missing libbpf.so.1 in the image).
 if [ -x /sbin/ip ]; then
   install -D -m 0755 /sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
 elif [ -x /usr/sbin/ip ]; then
   install -D -m 0755 /usr/sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
 fi
+# And a 60-line Python fallback that uses raw ioctl(SIOCSIFADDR/...) to
+# configure lo + eth0 when neither `ip` nor `dnah-ip` runs (libc / libbpf
+# version mismatch). Python ships in nearly every modern image.
+cat > "$WORK/rfs/sbin/dnah-netconf" << 'NETEOF'
+#!/usr/bin/env python3
+"""Fallback network bring-up: configure lo + eth0 via raw ioctl.
+Used by dnah-init when neither /sbin/ip nor /sbin/dnah-ip is runnable."""
+import fcntl, socket, struct, sys, ipaddress
 
-# Nameserver + hostname
-cat > "$WORK/rfs/etc/resolv.conf" << 'EOF'
-nameserver 1.1.1.1
-nameserver 8.8.8.8
-EOF
-echo "dnah-sandbox" > "$WORK/rfs/etc/hostname"
+SIOCSIFADDR    = 0x8916
+SIOCSIFNETMASK = 0x891C
+SIOCSIFFLAGS   = 0x8914
+IFF_UP         = 0x1
+IFF_RUNNING    = 0x40
+
+def _pack_sockaddr(ip):
+    return struct.pack("16sH2s4s8s", b"", socket.AF_INET, b"\0\0",
+                       socket.inet_aton(ip), b"\0"*8)
+
+def setflags(iface, mask):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        ifr = struct.pack("16sh", iface.encode()[:15].ljust(16, b"\0"), 0)
+        cur = struct.unpack("16sh", fcntl.ioctl(s.fileno(), 0x8913, ifr))[1]
+        new = cur | mask
+        fcntl.ioctl(s.fileno(), SIOCSIFFLAGS,
+                    struct.pack("16sh", iface.encode()[:15].ljust(16, b"\0"), new))
+    finally:
+        s.close()
+
+def setaddr(iface, ip, prefix):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        nm = str(ipaddress.IPv4Network(f"0.0.0.0/{prefix}", strict=False).netmask)
+        for op, addr in ((SIOCSIFADDR, ip), (SIOCSIFNETMASK, nm)):
+            ifr = iface.encode()[:15].ljust(16, b"\0") + _pack_sockaddr(addr)[16:]
+            fcntl.ioctl(s.fileno(), op, ifr)
+    finally:
+        s.close()
+
+if __name__ == "__main__":
+    # usage: dnah-netconf <iface> <ip> <prefix>
+    iface, ip, prefix = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    setaddr(iface, ip, prefix)
+    setflags(iface, IFF_UP | IFF_RUNNING)
+NETEOF
+chmod +x "$WORK/rfs/sbin/dnah-netconf"
 
 # Embed kernel modules (vsock + virtio chain) so dnah-init can load them
 log "Embedding host kernel modules for vsock + virtio chain"
@@ -170,15 +228,32 @@ mkdir -p /tmp /run /var/log
 mkdir -p /sys/fs/cgroup
 mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
 
-# Pick an `ip` binary: prefer image-provided, fall back to host-injected.
-if command -v ip >/dev/null 2>&1; then
+# Pick a network-config tool. Order:
+#   1. image's own `ip` (apt-installed or shipped)
+#   2. /sbin/dnah-ip — host's `ip` copied in at template build time. May fail
+#      with linker errors on slim images (e.g. webtop has no libbpf.so.1).
+#   3. /sbin/dnah-netconf — Python ioctl fallback. Works as long as the
+#      image has python3 (most do).
+# We probe by actually running each candidate, not just by `command -v`.
+IP=""; NETCONF=""
+if command -v ip >/dev/null 2>&1 && ip -V >/dev/null 2>&1; then
   IP=ip
-elif [ -x /sbin/dnah-ip ]; then
+elif [ -x /sbin/dnah-ip ] && /sbin/dnah-ip -V >/dev/null 2>&1; then
   IP=/sbin/dnah-ip
-else
-  IP=""
+elif [ -x /sbin/dnah-netconf ] && command -v python3 >/dev/null 2>&1; then
+  NETCONF=/sbin/dnah-netconf
 fi
-[ -n "$IP" ] && $IP link set lo up 2>/dev/null
+
+# Loopback: kernel doesn't auto-assign 127.0.0.1/::1; without these, every
+# in-VM service that binds to localhost (kortix-master, opencode, dockerd
+# api socket via TCP, …) is unreachable from inside the same VM.
+if [ -n "$IP" ]; then
+  $IP link set lo up 2>/dev/null
+  $IP addr add 127.0.0.1/8 dev lo 2>/dev/null
+  $IP -6 addr add ::1/128 dev lo 2>/dev/null
+elif [ -n "$NETCONF" ]; then
+  $NETCONF lo 127.0.0.1 8 2>/dev/null
+fi
 
 # Load virtio + vsock chain directly (skip modprobe to avoid modules.dep parse).
 KVER=$(uname -r)
@@ -203,12 +278,19 @@ for tok in $CMDLINE; do
     dnah_mask=*) DNAH_MASK="${tok#dnah_mask=}";;
   esac
 done
-if [ -n "$DNAH_IP" ] && [ -n "$IP" ]; then
+if [ -n "$DNAH_IP" ]; then
   for _ in 1 2 3 4 5; do
     if [ -e /sys/class/net/eth0 ]; then
-      $IP link set eth0 up
-      $IP addr add "${DNAH_IP}/${DNAH_MASK}" dev eth0
-      [ -n "$DNAH_GW" ] && $IP route add default via "$DNAH_GW"
+      if [ -n "$IP" ]; then
+        $IP link set eth0 up
+        $IP addr add "${DNAH_IP}/${DNAH_MASK}" dev eth0
+        [ -n "$DNAH_GW" ] && $IP route add default via "$DNAH_GW"
+      elif [ -n "$NETCONF" ]; then
+        $NETCONF eth0 "$DNAH_IP" "$DNAH_MASK" 2>/dev/null
+        # default route via the Python helper would need raw netlink — skip;
+        # in-VM agent can dial out via the bridge once eth0 has an address,
+        # and most reverse-proxy paths are CP→sandbox not sandbox→internet.
+      fi
       break
     fi
     sleep 0.02

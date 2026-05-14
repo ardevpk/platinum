@@ -1925,7 +1925,16 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	// Wait for invm-agent to be reachable on this clone's vsock socket.
 	// (Vsock is independent of guest IP, so the previous "snapshot's original
 	// IP" race is gone — we just probe the socket the host owns.)
-	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+	// Timeout scales with the snapshot size: 8 GiB Kortix snapshots can take
+	// several seconds to mmap on a cold page cache; the dnah-base 256 MB
+	// snapshot was always sub-second.
+	postRestoreTimeout := 5 * time.Second
+	if v := os.Getenv("DNAH_POST_RESTORE_TIMEOUT_S"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 120 {
+			postRestoreTimeout = time.Duration(n) * time.Second
+		}
+	}
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, postRestoreTimeout)
 	if err != nil {
 		mu.Unlock()
 		stopVM(sandboxID); return "", fmt.Errorf("guest unreachable post-restore: %w", err)
@@ -1993,6 +2002,17 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 	if newVsockSock != "" {
 		if vs, ok := c["vsock"].(map[string]any); ok {
 			vs["socket"] = newVsockSock
+		}
+	}
+	// Serial / debug-console / console: snapshot may carry the BUILDER's host
+	// file paths (e.g. .../sbx_builder/console.log when DNAH_SERIAL_LOG=1).
+	// On clone restore CH tries to open those paths and fails with NotFound.
+	// Force these to Off; clones don't need a captured serial console.
+	for _, key := range []string{"serial", "console", "debug_console"} {
+		if d, ok := c[key].(map[string]any); ok {
+			d["mode"] = "Off"
+			d["file"] = nil
+			d["socket"] = nil
 		}
 	}
 	out, err := json.Marshal(c)

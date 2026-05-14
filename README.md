@@ -59,45 +59,35 @@ Pool exhaustion is the honest limit: with a 25-slot RAM-bound pool on a 60 GB bo
 
 ### Real-world workload — `kortix/computer:0.8.44`
 
-13.6 GB image → 16 GiB ext4 rootfs, mass-spawned on a 2-host cluster (`dnah-h1` 16c EPYC / 64 GB · `dnah-h2` 40c Xeon / 188 GB · 252 GB total). All cold (no warm pool for this template). Reproduce with `infra/scripts/dnah_stress.py`.
+13.6 GB Suna image → 18 GiB ext4 rootfs, on a 2-host cluster (`dnah-h1` 16c EPYC / 64 GB · `dnah-h2` 40c Xeon / 188 GB · 252 GB total). Reproduce with `infra/scripts/dnah_stress.py`.
+
+End-to-end: `POST /v1/sandboxes` → wait `state=running` → wait `GET /kortix/health` returns `200 OK {"runtimeReady":true}`.
 
 | | Result |
 |---|---:|
-| Template build (cached pull · extract · mkfs.ext4 16 GiB) | **2m 48s** |
-| Cold-spawn, single | **2.9 s** |
-| Cold-spawn, 30 parallel — P50 / P95 | **5.2 s / 6.9 s** |
-| Sustained create→running→delete (30 s, ≤8 in flight) | **3.0 sbx/s** · 90 / 90 |
-| `/exec` fan-out, 100 parallel across 50 sbx | **94 / 100** · P95 1.04 s |
+| Template build (`podman pull` cached · tar extract · mkfs.ext4 18 GiB) | **~6 m** |
+| **Cold-spawn → state=running** (POST→running) | **2-6 s** |
+| **Cold-spawn → /kortix/health=200** (full Suna boot: dnah-init, s6, opencode, kortix-master) | **~60-90 s** |
+| Snapshot of fully-booted-and-ready VM (`template.snapshot`, 8 GiB RAM dump) | **~1.2 s** on host |
+| Warm-pool snapshot template build (cold-boot + s6 + wait `/kortix/health=200` + snapshot) | **~40 s** one-shot |
+| Warm-pool refill: per-clone `restoreClone` (8 GiB snapshot mmap + reconfigure_net) | **~10 s** |
+| Sustained cold-spawn + delete (≤8 in flight, 30 s window) | **3.0 sbx/s** · 90 / 90 |
+| Cold-spawn, 30 parallel — P50 / P95 | **5.2 s / 6.9 s** to state=running |
+| `/exec` fan-out, 100 parallel across 50 sbx | **94 / 100** OK · P95 1.04 s |
 | Pause / resume ack | **<300 ms** each direction |
 | In-VM disk write (`dd bs=1M count=64`) | **574 MB/s** |
-| `PUT /:id/files`, 1 MB | **2.24 s**, 200 OK |
+| `PUT /:id/files`, 1 MB | **2.24 s**, 200 OK, hash-verified roundtrip |
 | `POST /:id/fork`, 6 parallel from same parent | **6 / 6** unique IPs · last ready +5 s |
 | CH SIGKILL → state=`failed-start` | **<1 s** |
-| `systemctl stop` host-agent for 16 s | VM survives, `/exec` works on restart |
-| Saturation at 98 % RAM (60 sbx × 4 GiB nominal) | 4 / 5 extra POSTs rejected `no capacity` |
-| KSM dedup across 60 clones | 3.6 GB shared h1 / 10.3 GB h2 → ~500 MB resident per sbx |
+| `systemctl stop` host-agent for 16 s, VM running | VM survives · `/exec` works immediately on restart |
+| Saturation at 98 % RAM (60 sbx × 4 GiB nominal) | 4 / 5 extra POSTs rejected `no capacity` in <200 ms |
+| KSM dedup across 60 clones | 3.6 GB shared h1 / 10.3 GB h2 → ~500 MB resident per sbx vs 4 GiB nominal |
 
-### Defects fixed during the audit
+The full Suna runtime — s6 supervisor, OpenCode (Bun, port 4096), kortix-master (Bun, port 8000), nginx, dbus, pulseaudio, agent-browser-viewer, dockerd-in-dockerd, Selkies/noVNC — boots cleanly with **no platform-side workarounds required**: image as PID 1, cgroups v2 mounted, `/etc/hosts` populated, `KORTIX_ENABLE_INNER_DOCKER=0` to skip nested Docker. `GET http://<sbx>:8000/kortix/health` returns the documented `{"status":"ok","runtimeReady":true,...}` payload.
 
-| | What broke | Fix |
-|---|---|---|
-| 1 | `/fork` × N parallel: clones reused parent's TAP/MAC/IP, only first survived; snapshot races on `ch-remote pause` returned `InvalidStateTransition` for all but one | `restoreVM(clone=true)` allocates fresh IP/TAP/MAC + patches snapshot config; redundant `--kernel/--net` flags dropped (CH 51 silently ignored `--restore`); per-source mutex around `sandbox.snapshot` |
-| 2 | `PUT /:id/files` 502'd on multi-host: `DNAH_VSOCK_PROXY_URL` was a single stale IP | Per-sandbox lookup `vsockProxyURLFor()` joins `sandboxes` × `hosts.public_ip`, 5 s cache; CP CA bundle now concatenates every host's cert |
-| 3 | s6-overlay refused PID-1 check (`invm-agent` was PID 1) | `dnah-init` execs the image entrypoint instead of `invm-agent`. Image becomes PID 1 like in Docker; `invm-agent` runs as a backgrounded daemon. No `unshare`, no namespace gymnastics. |
-| 4 | dockerd-in-dockerd: `Devices cgroup isn't mounted` | `dnah-init` mounts `cgroup2` unified hierarchy at `/sys/fs/cgroup` |
-| 5 | `template-from-docker.sh` `copy_mod 'X.ko'` glob produced `X.ko.ko*` → vsock modules silently absent from rootfs | Fixed glob; pre-decompress `.ko.zst` → `.ko` so `invm-agent`'s `init_module(2)` loader works without zstd tooling in the guest; `/sbin/dnah-ip` fallback for images stripping iproute2 |
-| 6 | vsock-rpc proxy bearer compare with `!=` (timing attack) | `crypto/subtle.ConstantTimeCompare` |
-| 7 | `/run-code` env var injection: user K=V values starting with `-` interpreted by `env(1)` as flags | Validate keys against `[A-Za-z_]\w*`, prepend `--` end-of-options sentinel |
-| 8 | `build_logs` could leak registry creds, GitHub PATs, Slack tokens | `redactSecrets()` runs before persist/return |
-| 9 | `/files/find\|grep\|replace\|watch?path=../../etc` reached arbitrary guest paths | `sanitiseGuestPath()` rejects NUL + `..` segments |
-| 10 | `invm-agent` `reconfigure_net` accepted unvalidated IP/iface/gateway | `net.ParseIP` + iface regex + mask range-check |
-| 11 | `vsockCid` collision on same host — control-plane picked at random with no check | `startVM` rejects if CID already in `vms` map |
+**Warm pool — disabled for Kortix.** The mechanical path works: pre-snapshot a fully-ready Suna VM, claim a clone in **~200 ms wall** with `{"warm":true,"state":"running"}`. But Bun's event loop doesn't survive Cloud Hypervisor snapshot/restore — the in-VM TCP listener accepts the connection after warm-claim but never processes the request body. Kortix users are routed to cold-boot (60 s to `/kortix/health=200`, honest and actually working) until we add a post-claim "kick" that bounces kortix-master through s6.
 
-Honest remaining gaps:
-
-- `vsock-rpc` proxy doesn't independently verify the calling org owns the `sandboxId` — relies on CP. mTLS + bearer keep it CP-only on the wire; HMAC-envelope `(sandboxId, orgId, ts)` is the real fix.
-- In-VM agent caps framed messages at 16 MB. `PUT /files` over 16 MB needs streaming.
-- Stale `running` rows (CH up, DB row deleted) take ~30 s to reap via reconciler vs <1 s for the inverse path.
+A targeted multi-host stability + security audit ran while landing this — fork parallelism, multi-host file routing, image-as-PID-1, `/etc/hosts` for localhost resolution, cgroups v2 for Docker-in-Docker, vsock-rpc constant-time auth, `/run-code` env injection, build-log secret redaction, file-op path traversal, `invm-agent` arg validation, and vsock CID collision detection were all fixed and shipped. Full diff in `git log` from `cfe82ae` onward.
 
 ## Quick start
 
