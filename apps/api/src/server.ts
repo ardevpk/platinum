@@ -66,7 +66,10 @@ app.use('*', async (c: any, next: any) => {
 // Auth middleware for /v1/* and /internal/*. Accepts session cookie OR API key
 // OR ADMIN_TOKEN. The /v1/auth/* endpoints are reachable without auth so the
 // browser can sign up / log in.
-const PUBLIC_AUTH_PATHS = new Set(['/v1/auth/signup', '/v1/auth/login']);
+const PUBLIC_AUTH_PATHS = new Set([
+  '/v1/auth/signup', '/v1/auth/login',
+  '/v1/auth/password-reset/request', '/v1/auth/password-reset/confirm',
+]);
 const authMiddleware = async (c: any, next: any) => {
   if (PUBLIC_AUTH_PATHS.has(new URL(c.req.url).pathname)) return next();
   const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'));
@@ -312,11 +315,14 @@ const server = Bun.serve({
     // WS upgrades for terminal — Hono passthrough doesn't handle upgrade cleanly.
     if (url.pathname.endsWith('/terminal') && url.pathname.startsWith('/v1/sandboxes/')) {
       const sandboxId = url.pathname.split('/')[3];
-      const token = url.searchParams.get('token') ?? req.headers.get('authorization')?.replace(/^Bearer\s+/i, '');
-      // Authenticate the token (admin OR org-scoped). authenticate() resolves
-      // the row via SHA-256 lookup the same way /v1/* middleware does, and
-      // refuses revoked keys + the dev default under DNAH_PRODUCTION=1.
-      const auth = token ? await authenticate(token) : null;
+      // Three credential paths: cookie session (browser), Authorization header
+      // (SDK / programmatic), or ?token= query (legacy compat for clients that
+      // can't set headers on a WS upgrade — kept for the in-dashboard xterm
+      // which now sends the cookie via credentials:'include').
+      const auth = await authenticateRequest(
+        req.headers.get('authorization') ?? undefined,
+        req.headers.get('cookie') ?? undefined,
+      ) ?? (url.searchParams.get('token') ? await authenticate(url.searchParams.get('token')!) : null);
       if (!auth) return new Response('unauthorized', { status: 401 });
       // Sandbox ownership check — org callers can only terminal into their own
       // sandboxes. Admin bypasses (sees every org).

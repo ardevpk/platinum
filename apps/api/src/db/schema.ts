@@ -52,6 +52,20 @@ export const orgMembers = pgTable('org_members', {
   userIdx: index('org_members_user_idx').on(t.userId),
 }));
 
+// One-shot password reset codes. The plaintext is shown ONCE (in dev: in
+// the response body; in prod: would be emailed). Hashed at rest. 30-min
+// TTL by default. Consuming is atomic — set consumed_at + delete other
+// open codes for the user in the same tx so a leaked code can't be reused.
+export const passwordResets = pgTable('password_resets', {
+  id:         text('id').primaryKey(),
+  userId:     text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  codeHash:   text('code_hash').notNull().unique(),
+  expiresAt:  timestamp('expires_at', { withTimezone: true }).notNull(),
+  consumedAt: timestamp('consumed_at', { withTimezone: true }),
+  ip:         text('ip'),
+  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({ userIdx: index('password_resets_user_idx').on(t.userId) }));
+
 // Browser-session table — opaque random tokens. Hashed at rest.
 // Not to be confused with `sessions` (in-VM shell sessions, see below).
 export const userSessions = pgTable('user_sessions', {

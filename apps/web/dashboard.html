@@ -4,7 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DaytoNah · Dashboard</title>
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#0a0a0a">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ctext y='20' font-size='20' font-family='monospace' fill='%23a78bfa'%3E%E2%AC%A2%3C/text%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230a0a0a'/%3E%3Ctext y='19' x='2' font-size='20' font-family='monospace' fill='%23a78bfa'%3E%E2%AC%A2%3C/text%3E%3C/svg%3E">
 <script src="https://cdn.tailwindcss.com"></script>
 <script>
   tailwind.config = { theme: { extend: {
@@ -85,11 +88,11 @@ import { createRoot } from 'https://esm.sh/react-dom@18.3.1/client';
 
 const h = React.createElement;
 
-// ── token store ──────────────────────────────────────────────────
-const TOKEN_KEY = 'dnah_org_token';
-const loadToken = () => { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch { return ''; } };
-const saveToken = (t) => { try { localStorage.setItem(TOKEN_KEY, t); } catch {} };
-const clearToken = () => { try { localStorage.removeItem(TOKEN_KEY); } catch {} };
+// Cookie-only auth. The legacy localStorage paste-token flow is gone — real
+// users sign in with email + password (cookie); SDK / CLI use API keys
+// minted under Account, never the dashboard. clearToken() stays as a no-op
+// shim so we don't have to chase its references through the file.
+const clearToken = () => { try { localStorage.removeItem('dnah_org_token'); } catch {} };
 
 const API = ''; // same-origin
 const stateColour = (s) => ({
@@ -235,6 +238,49 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
 async function copyToClipboard(text) {
   try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
 }
+
+// ── toasts ────────────────────────────────────────────────────────
+// Tiny global queue so any handler can `toast.error('boom')` without
+// threading state. Subscribers (the <ToastHost />) render the queue.
+const _toastSubs = new Set();
+let _toastSeq = 0;
+const toast = {
+  push(kind, msg, ttl = 4000) {
+    const id = ++_toastSeq;
+    const t = { id, kind, msg };
+    _toastSubs.forEach(fn => fn({ type: 'add', t }));
+    setTimeout(() => _toastSubs.forEach(fn => fn({ type: 'rm', id })), ttl);
+    return id;
+  },
+  info:    (m, ttl) => toast.push('info', m, ttl),
+  success: (m, ttl) => toast.push('success', m, ttl),
+  error:   (m, ttl) => toast.push('error', m, ttl ?? 6000),
+};
+function ToastHost() {
+  const [items, setItems] = useState([]);
+  useEffect(() => {
+    const sub = (e) => setItems(xs => e.type === 'add' ? [...xs, e.t] : xs.filter(x => x.id !== e.id));
+    _toastSubs.add(sub);
+    return () => { _toastSubs.delete(sub); };
+  }, []);
+  return h('div', { className: 'fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none' },
+    items.map(t => h('div', {
+      key: t.id,
+      className: 'pointer-events-auto frame px-3 py-2 text-[13px] max-w-md shadow-lg ' +
+        (t.kind === 'error'   ? 'bg-red-950/90 border-red-900 text-red-200'   :
+         t.kind === 'success' ? 'bg-zinc-950/90 border-brand-700 text-brand-300' :
+                                'bg-zinc-950/90 text-zinc-200'),
+    },
+      h('div', { className: 'flex items-start gap-3' },
+        h('span', null, t.msg),
+        h('button', {
+          onClick: () => _toastSubs.forEach(fn => fn({ type: 'rm', id: t.id })),
+          className: 'text-zinc-500 hover:text-zinc-200 ml-2',
+        }, '×'),
+      ),
+    )),
+  );
+}
 function CopyButton({ value, label = 'copy' }) {
   const [hit, setHit] = useState(false);
   return h('button', {
@@ -270,23 +316,37 @@ function CodeBlock({ code, lang }) {
 // without leaving the page.
 function NewKeyResult({ token, onDismiss }) {
   const apiUrl = publicApiUrl();
+  const [example, setExample] = useState('curl');   // curl | js | py
   const curlExample = `curl -X POST ${apiUrl}/v1/sandboxes \\
   -H "Authorization: Bearer ${token}" \\
   -H "Content-Type: application/json" \\
   -d '{"template":"dnah-base"}'`;
   const envExport = `export DNAH_API_URL="${apiUrl}"\nexport DNAH_TOKEN="${token}"`;
-  const jsExample = `import { DaytoNah } from "@daytonah/sdk";
-
-const dn = new DaytoNah({
-  url:   "${apiUrl}",
-  token: "${token}",
+  // Plain fetch — works out of the box in any modern runtime (Bun, Node 18+,
+  // Deno, browsers). No npm install. The typed SDK at packages/sdk-ts is
+  // available from the repo for users who want a wrapper.
+  const jsExample = `const r = await fetch("${apiUrl}/v1/sandboxes", {
+  method: "POST",
+  headers: {
+    "Authorization": "Bearer ${token}",
+    "Content-Type":  "application/json",
+  },
+  body: JSON.stringify({ template: "dnah-base" }),
 });
+const sbx = await r.json();
+console.log(sbx.id, sbx.state);`;
+  const pyExample = `import httpx
 
-const sbx = await dn.sandboxes.create({ template: "dnah-base" });
-await sbx.waitRunning();
-const { stdout } = await sbx.exec(["uname", "-a"]);
-console.log(stdout);
-await sbx.delete();`;
+r = httpx.post("${apiUrl}/v1/sandboxes",
+  headers={"Authorization": "Bearer ${token}"},
+  json={"template": "dnah-base"})
+sbx = r.json()
+print(sbx["id"], sbx["state"])`;
+  const tab = (id, label) => h('button', {
+    onClick: () => setExample(id),
+    className: 'px-2 py-0.5 text-[11px] uppercase tracking-wider transition ' +
+      (example === id ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
+  }, label);
   return h('div', { className: 'mt-3 frame p-3 border-brand-500/40 bg-brand-500/5' },
     h('div', { className: 'flex items-center justify-between mb-2' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500' }, 'copy this token now — it will not be shown again'),
@@ -303,13 +363,22 @@ await sbx.delete();`;
       h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'Shell env'),
       h(CodeBlock, { code: envExport, lang: 'bash' }),
     ),
-    h('div', { className: 'mb-3' },
-      h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'curl — first call'),
-      h(CodeBlock, { code: curlExample, lang: 'bash' }),
-    ),
     h('div', null,
-      h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'TypeScript SDK'),
-      h(CodeBlock, { code: jsExample, lang: 'typescript' }),
+      h('div', { className: 'flex items-center justify-between mb-1' },
+        h('div', { className: 'text-[11px] text-zinc-500' }, 'first call'),
+        h('div', { className: 'flex items-center gap-1 border-b border-zinc-900' },
+          tab('curl', 'curl'), tab('js', 'js / ts'), tab('py', 'python'),
+        ),
+      ),
+      h(CodeBlock, {
+        code: example === 'curl' ? curlExample : example === 'js' ? jsExample : pyExample,
+        lang: example,
+      }),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
+        'Plain HTTP — no SDK required. ',
+        h('a', { href: 'https://github.com/kubet/daytonah/tree/main/packages', target: '_blank', rel: 'noopener', className: 'text-zinc-400 hover:text-zinc-200' },
+          'Optional typed SDKs ↗'),
+      ),
     ),
   );
 }
@@ -341,6 +410,31 @@ function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   }, Ico[icon]?.());
 }
 
+// Polls `fn` every `intervalMs` while the document is visible and the deps
+// haven't changed. Pauses when the user switches tabs (no wasted fetches),
+// fires once on resume so the UI catches up immediately. Uses Page
+// Visibility API + a ref so we don't re-create timers per render.
+function usePolling(fn, intervalMs, deps = []) {
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    let cancelled = false;
+    let timer;
+    const tick = () => { if (!cancelled && document.visibilityState === 'visible') fn(); };
+    const start = () => {
+      tick();
+      timer = setInterval(tick, intervalMs);
+    };
+    const stop = () => { if (timer) clearInterval(timer); timer = null; };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') { stop(); start(); }
+      else stop();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    if (document.visibilityState === 'visible') start();
+    return () => { cancelled = true; stop(); document.removeEventListener('visibilitychange', onVis); };
+  }, deps);
+}
+
 // ── identity probe — refetches on authedAt bump (org switch / re-login).
 function useMe(api, authedAt) {
   const [me, setMe] = useState(null);
@@ -357,21 +451,24 @@ function useMe(api, authedAt) {
   return me;
 }
 
-// ── API wrapper ─────────────────────────────────────────────────
-// Sends the API base + the session cookie via credentials:'include' (real
-// users) AND, if a legacy paste-token is in localStorage, the Authorization
-// Bearer (SDK / power users on a fresh browser).
-function useApi(token, onAuthFail) {
+// ── API wrapper — cookie-only credentials, no client-stored token. ─
+function useApi(onAuthFail) {
   return useMemo(() => {
     const call = async (path, opts = {}) => {
       const headers = { ...(opts.headers || {}) };
-      if (token) headers.authorization = `Bearer ${token}`;
       const r = await fetch(API + path, { ...opts, headers, credentials: 'include' });
       if (r.status === 401 || r.status === 403) { onAuthFail?.(); throw new Error('auth'); }
       const txt = await r.text();
       let body;
       try { body = txt ? JSON.parse(txt) : null; } catch { body = txt; }
-      if (!r.ok) throw new Error(typeof body === 'string' ? body : (body?.error || `HTTP ${r.status}`));
+      if (!r.ok) {
+        const msg = typeof body === 'string' ? body : (body?.error || `HTTP ${r.status}`);
+        // Surface server-side errors as a toast so the user sees them even
+        // when the calling component has no inline error UI. Skip on /me
+        // probes (they 401 routinely — that's the auth check, not an error).
+        if (path !== '/v1/auth/me' && path !== '/v1/me') toast.error(msg);
+        throw new Error(msg);
+      }
       return body;
     };
     return {
@@ -381,25 +478,25 @@ function useApi(token, onAuthFail) {
       put:   (p, raw)  => call(p, { method: 'PUT',    body: raw }),
       del:   (p)       => call(p, { method: 'DELETE' }),
     };
-  }, [token]);
+  }, [onAuthFail]);
 }
 
-// ── login / signup / API token ─────────────────────────────────────
+// ── login / signup ────────────────────────────────────────────────
 function Login({ onAuthed }) {
   // Default tab from URL hash so landing CTAs can deep-link:
   //   /dashboard#signup → Sign up tab
   //   /dashboard#login  → Sign in tab
-  //   /dashboard#token  → API token tab
+  // (The legacy "API token" sign-in tab was removed — real users sign in
+  // with email + password, then mint tokens for SDK use under Account.)
   const initialMode = (() => {
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
-    if (hash === 'signup' || hash === 'login' || hash === 'token') return hash;
+    if (hash === 'signup' || hash === 'login') return hash;
     return 'login';
   })();
-  const [mode, setMode] = useState(initialMode);   // 'login' | 'signup' | 'token'
+  const [mode, setMode] = useState(initialMode);   // 'login' | 'signup'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
-  const [tok, setTok] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -413,26 +510,14 @@ function Login({ onAuthed }) {
       });
       const txt = await r.text(); let j; try { j = JSON.parse(txt); } catch { j = { error: txt }; }
       if (!r.ok) { setErr(j.error || ('HTTP ' + r.status)); return; }
-      // Cookie set by server. Don't store any client-side token; fetch the
-      // dashboard with credentials:'include' from now on.
-      onAuthed('');
-    } catch (e) { setErr(String(e?.message || e)); }
-    finally { setBusy(false); }
-  };
-
-  const tryToken = async (raw) => {
-    setBusy(true); setErr('');
-    try {
-      const r = await fetch(API + '/v1/sandboxes', { headers: { authorization: `Bearer ${raw}` } });
-      if (r.status === 401 || r.status === 403) { setErr('token rejected (401/403)'); return; }
-      if (!r.ok) { setErr('unexpected response ' + r.status); return; }
-      saveToken(raw); onAuthed(raw);
+      // Cookie set by server. Subsequent requests use credentials:'include'.
+      onAuthed();
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
   };
 
   const tab = (id, label) => h('button', {
-    onClick: () => { setMode(id); setErr(''); },
+    onClick: () => { setMode(id); setErr(''); window.location.hash = id; },
     className: 'px-3 py-1.5 text-[12px] uppercase tracking-wider transition ' +
       (mode === id ? 'text-zinc-100 border-b border-brand-500' : 'text-zinc-500 hover:text-zinc-300'),
   }, label);
@@ -443,6 +528,7 @@ function Login({ onAuthed }) {
       type, value: val, onChange: e => setter(e.target.value),
       onKeyDown: e => { if (e.key === 'Enter' && opts.onSubmit) opts.onSubmit(); },
       placeholder: opts.placeholder, autoFocus: !!opts.autoFocus,
+      autoComplete: opts.autoComplete,
       className: 'w-full frame bg-black px-3 py-2 text-[14px]',
     }),
   );
@@ -456,46 +542,148 @@ function Login({ onAuthed }) {
         h('span', { className: 'text-zinc-100 font-medium' }, 'DaytoNah'),
       ),
       h('div', { className: 'text-[13px] text-zinc-500 mb-5' },
-        mode === 'login'  ? 'Sign in to your account.' :
-        mode === 'signup' ? 'Create an account — a personal org is created automatically.' :
-                            'Use a CLI / SDK token (legacy).'),
+        mode === 'login' ? 'Sign in to your account.'
+                         : 'Create an account — a personal org is created automatically.'),
 
       h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
-        tab('login', 'Sign in'), tab('signup', 'Sign up'), tab('token', 'API token'),
+        tab('login', 'Sign in'), tab('signup', 'Sign up'),
       ),
 
-      mode !== 'token' ? [
-        fld('Email', 'email', email, setEmail, { placeholder: 'you@example.com', autoFocus: true }),
-        mode === 'signup' && fld('Name', 'text', name, setName, { placeholder: 'optional' }),
-        fld('Password', 'password', password, setPassword, {
-          placeholder: mode === 'signup' ? '≥ 8 characters' : '',
-          onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'signup' : 'login'),
-        }),
-        err && h('div', { className: 'text-[13px] text-red-400 mb-3' }, err),
-        h('button', {
-          disabled: !canCreds || busy,
-          onClick: () => submitCreds(mode === 'signup' ? 'signup' : 'login'),
-          className: 'w-full bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 text-sm py-2 transition',
-        }, busy ? 'working…' : (mode === 'signup' ? 'create account' : 'sign in')),
-      ] : [
-        h('label', { key: 'l', className: 'block text-[12px] uppercase tracking-wider text-zinc-500 mb-1' }, 'API token'),
-        h('input', {
-          key: 'i', autoFocus: true, type: 'password', value: tok,
-          onChange: e => setTok(e.target.value),
-          onKeyDown: e => { if (e.key === 'Enter' && tok) tryToken(tok.trim()); },
-          placeholder: 'dnah_live_…',
-          className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
-        }),
-        err && h('div', { key: 'e', className: 'text-[13px] text-red-400 mb-3' }, err),
-        h('button', {
-          key: 'b', disabled: !tok || busy,
-          onClick: () => tryToken(tok.trim()),
-          className: 'w-full bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 text-sm py-2 transition',
-        }, busy ? 'verifying…' : 'use token'),
-        h('div', { key: 'h', className: 'mt-4 text-[12px] text-zinc-500 leading-relaxed' },
-          'Mint API tokens under Account → API keys after signing in.',
-        ),
-      ],
+      fld('Email', 'email', email, setEmail, {
+        placeholder: 'you@example.com', autoFocus: true,
+        autoComplete: mode === 'signup' ? 'email' : 'username',
+      }),
+      mode === 'signup' && fld('Name', 'text', name, setName, {
+        placeholder: 'optional', autoComplete: 'name',
+      }),
+      fld('Password', 'password', password, setPassword, {
+        placeholder: mode === 'signup' ? '≥ 8 characters' : '',
+        onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'signup' : 'login'),
+        autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
+      }),
+
+      mode === 'login' && h('div', { className: 'text-right -mt-1 mb-3' },
+        h('a', {
+          href: '#forgot',
+          onClick: (e) => { e.preventDefault(); setMode('forgot'); setErr(''); },
+          className: 'text-[12px] text-zinc-500 hover:text-zinc-300',
+        }, 'Forgot password?'),
+      ),
+
+      err && h('div', { className: 'text-[13px] text-red-400 mb-3' }, err),
+
+      mode !== 'forgot' && h('button', {
+        disabled: !canCreds || busy,
+        onClick: () => submitCreds(mode === 'signup' ? 'signup' : 'login'),
+        className: 'w-full bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 text-sm py-2 transition',
+      }, busy ? 'working…' : (mode === 'signup' ? 'create account' : 'sign in')),
+
+      mode === 'forgot' && h(ForgotPassword, { email, onBack: () => setMode('login') }),
+
+      mode === 'login' && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
+        'New here? ',
+        h('a', {
+          href: '#signup',
+          onClick: (e) => { e.preventDefault(); setMode('signup'); window.location.hash = 'signup'; },
+          className: 'text-zinc-300 hover:text-zinc-100',
+        }, 'Create an account'),
+      ),
+      mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
+        'Have one? ',
+        h('a', {
+          href: '#login',
+          onClick: (e) => { e.preventDefault(); setMode('login'); window.location.hash = 'login'; },
+          className: 'text-zinc-300 hover:text-zinc-100',
+        }, 'Sign in'),
+      ),
+    ),
+  );
+}
+
+// Forgot-password — two-step. (1) request reset code via email, (2) submit
+// code + new password. Server returns the code in dev (no email infra yet).
+function ForgotPassword({ email: initialEmail, onBack }) {
+  const [step, setStep] = useState('request');     // 'request' | 'reset'
+  const [email, setEmail] = useState(initialEmail || '');
+  const [code, setCode] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const requestCode = async () => {
+    if (!email) return;
+    setBusy(true); setMsg('');
+    try {
+      const r = await fetch(API + '/v1/auth/password-reset/request', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+      const j = await r.json();
+      if (!r.ok) { setMsg(j.error || 'failed'); return; }
+      // Dev: code returned in response. Prod: it would arrive in email.
+      if (j.code) {
+        setCode(j.code);
+        setMsg(`Code generated (dev mode — would normally arrive by email).`);
+      } else {
+        setMsg('If an account exists for that email, a reset code was sent.');
+      }
+      setStep('reset');
+    } catch (e) { setMsg(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  const submitReset = async () => {
+    if (!code || newPw.length < 8) return;
+    setBusy(true); setMsg('');
+    try {
+      const r = await fetch(API + '/v1/auth/password-reset/confirm', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code, newPassword: newPw }),
+      });
+      const j = await r.json();
+      if (!r.ok) { setMsg(j.error || 'failed'); return; }
+      setMsg('Password reset. Sign in with the new password.');
+      setStep('done');
+    } catch (e) { setMsg(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+
+  return h('div', { className: 'mt-2' },
+    step === 'request' && h('div', null,
+      h('div', { className: 'text-[13px] text-zinc-400 mb-3' }, 'Enter your email — we\'ll send a reset code.'),
+      h('input', {
+        type: 'email', value: email, onChange: e => setEmail(e.target.value),
+        onKeyDown: e => { if (e.key === 'Enter') requestCode(); },
+        placeholder: 'you@example.com', autoFocus: true,
+        className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
+      }),
+      msg && h('div', { className: 'text-[12px] text-zinc-400 mb-2' }, msg),
+      h('div', { className: 'flex gap-2' },
+        h('button', { disabled: !email || busy, onClick: requestCode, className: 'flex-1 btn-primary' }, busy ? 'sending…' : 'send code'),
+        h('button', { onClick: onBack, className: 'btn-ghost' }, 'back'),
+      ),
+    ),
+    step === 'reset' && h('div', null,
+      msg && h('div', { className: 'text-[12px] text-zinc-400 mb-3' }, msg),
+      h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'Reset code'),
+      h('input', {
+        type: 'text', value: code, onChange: e => setCode(e.target.value),
+        className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3 font-mono',
+      }),
+      h('label', { className: 'block text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'New password'),
+      h('input', {
+        type: 'password', value: newPw, onChange: e => setNewPw(e.target.value),
+        onKeyDown: e => { if (e.key === 'Enter') submitReset(); },
+        placeholder: '≥ 8 characters',
+        className: 'w-full frame bg-black px-3 py-2 text-[14px] mb-3',
+      }),
+      h('div', { className: 'flex gap-2' },
+        h('button', { disabled: !code || newPw.length < 8 || busy, onClick: submitReset, className: 'flex-1 btn-primary' }, busy ? 'resetting…' : 'reset password'),
+        h('button', { onClick: onBack, className: 'btn-ghost' }, 'back'),
+      ),
+    ),
+    step === 'done' && h('div', null,
+      h('div', { className: 'text-[13px] text-zinc-300 mb-3' }, msg),
+      h('button', { onClick: onBack, className: 'w-full btn-primary' }, 'back to sign in'),
     ),
   );
 }
@@ -575,7 +763,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
 }
 
 // ── sandboxes tab ─────────────────────────────────────────────────
-function Sandboxes({ api, token, me, onTerminal, authedAt }) {
+function Sandboxes({ api, me, onTerminal, authedAt }) {
   // Pagination + filter state lives here. Refetched whenever any of these
   // change (debounced for the search box so each keystroke doesn't fire).
   const [data, setData]       = useState({ rows: [], total: 0, has_more: false });
@@ -648,33 +836,28 @@ function Sandboxes({ api, token, me, onTerminal, authedAt }) {
   }, [api, limit, offset, stateFilter, debouncedQuery]);
 
   // Initial load + filter change + 4 s poll for the current page only.
-  useEffect(() => {
-    refresh();
-    const t = setInterval(refresh, 4000);
-    return () => clearInterval(t);
-  }, [refresh]);
+  // Pauses while tab is hidden (no wasted fetches; re-fires on focus).
+  usePolling(refresh, 4000, [refresh]);
 
   const create = async () => {
     setCreating(true);
     try {
-      // Always send the template's defaults — sandboxes.ts requires at least
-      // template, ram_mb, cpu, disk_gb. Sending all three avoids the API
-      // silently substituting in defaults that don't match what the user sees.
-      await api.post('/v1/sandboxes', {
+      const r = await api.post('/v1/sandboxes', {
         template: tpl, cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
       });
+      toast.success(`spawning ${r.id} (${tpl}${r.warm ? ' · warm' : ''})`);
       setOffset(0); await refresh();
-    } catch (e) { setErr(String(e?.message || e)); }
+    } catch { /* useApi already toasted the error */ }
     finally { setCreating(false); }
   };
   const act = async (id, op) => {
-    try { await api.post(`/v1/sandboxes/${id}/${op}`, {}); await refresh(); }
-    catch (e) { setErr(String(e?.message || e)); }
+    try { await api.post(`/v1/sandboxes/${id}/${op}`, {}); toast.success(`${op} ok`); await refresh(); }
+    catch { /* toasted */ }
   };
   const del = async (id) => {
     if (!confirm(`Delete ${id}?`)) return;
-    try { await api.del(`/v1/sandboxes/${id}`); await refresh(); }
-    catch (e) { setErr(String(e?.message || e)); }
+    try { await api.del(`/v1/sandboxes/${id}`); toast.success(`deleted ${id}`); await refresh(); }
+    catch { /* toasted */ }
   };
 
   // State filter dropdown — common states; "all" first.
@@ -682,6 +865,16 @@ function Sandboxes({ api, token, me, onTerminal, authedAt }) {
 
   // Per-sandbox modals
   const [portsFor, setPortsFor] = useState(null);
+
+  const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
+  const sweepFailed = async () => {
+    if (!confirm(`Clear ${failedCount} failed-start sandbox${failedCount === 1 ? '' : 'es'}? They never started so this just hides the rows.`)) return;
+    try {
+      const r = await api.post('/v1/sandboxes/sweep-failed', {});
+      toast.success(`cleared ${r.swept} failed sandbox${r.swept === 1 ? '' : 'es'}`);
+      await refresh();
+    } catch { /* toasted */ }
+  };
 
   return h(React.Fragment, null,
     // Top action bar — search + state filter + spawn (single row, all 32px high so they line up).
@@ -739,7 +932,14 @@ function Sandboxes({ api, token, me, onTerminal, authedAt }) {
       h('span', { className: 'text-zinc-600 ml-3' }, 'defaults snap to the chosen template'),
     ),
 
-    h('div', { className: 'text-[11px] text-zinc-600 mb-3' }, data.total, ' sandbox', data.total === 1 ? '' : 'es', ' · auto-refresh 4s'),
+    h('div', { className: 'flex items-center justify-between text-[11px] text-zinc-600 mb-3' },
+      h('span', null, data.total, ' sandbox', data.total === 1 ? '' : 'es', ' · auto-refresh 4s · paused when tab hidden'),
+      failedCount > 0 && h('button', {
+        onClick: sweepFailed,
+        className: 'text-zinc-500 hover:text-red-300 px-2 py-0.5 frame frame-hover text-[11px]',
+        title: 'mark all failed-start rows deleted',
+      }, '⨯ clear ' + failedCount + ' failed'),
+    ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
@@ -821,7 +1021,7 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
     try { const r = await api.get(`/v1/sandboxes/${sandbox.id}`); setSbx(r); } catch (e) { setErr(String(e?.message || e)); }
   }, [api, sandbox.id]);
 
-  useEffect(() => { refresh(); const id = setInterval(refresh, 4000); return () => clearInterval(id); }, [refresh]);
+  usePolling(refresh, 4000, [refresh]);
 
   // exposed_ports is the source of truth on the sandbox row.
   // metadata.exposures records public/private + has_token per port.
@@ -968,7 +1168,7 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
 }
 
 // ── terminal modal (xterm via WebSocket → in-VM PTY) ─────────────
-function TerminalModal({ sandbox, token, onClose }) {
+function TerminalModal({ sandbox, onClose }) {
   const containerRef = React.useRef(null);
   const [status, setStatus] = useState('connecting');
 
@@ -1018,7 +1218,9 @@ function TerminalModal({ sandbox, token, onClose }) {
         term.open(containerRef.current);
         fit.fit();
 
-        const wsUrl = `${location.origin.replace(/^http/, 'ws')}/v1/sandboxes/${sandbox.id}/terminal?token=${encodeURIComponent(token)}`;
+        // Cookie-only auth: the browser auto-attaches dnah_session on the WS
+        // upgrade since same-origin. No query token needed.
+        const wsUrl = `${location.origin.replace(/^http/, 'ws')}/v1/sandboxes/${sandbox.id}/terminal`;
         ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
         ws.onopen    = () => { setStatus('connected'); term.write('\x1b[36m✓ connected — ' + sandbox.id + '\x1b[0m\r\n'); term.focus(); };
@@ -1475,7 +1677,7 @@ function Webhooks({ api }) {
 }
 
 // ── account tab ────────────────────────────────────────────────────
-function Account({ api, token, me, onLogout, authedAt }) {
+function Account({ api, me, onLogout, authedAt }) {
   const [keys, setKeys] = useState([]);
   const [keysErr, setKeysErr] = useState('');
   const [newKeyName, setNewKeyName] = useState('');
@@ -1760,21 +1962,18 @@ function Account({ api, token, me, onLogout, authedAt }) {
   );
 }
 
-// ── root app ───────────────────────────────────────────────────────
+// ── root app — cookie-only auth, no token state. ─────────────────
 function App() {
-  // Three credential paths:
-  //   - cookie session (set by /v1/auth/login) — most users
-  //   - paste-token in localStorage (legacy, SDK testing) — power users
-  //   - super-admin ADMIN_TOKEN (CLI / ops) — operators
-  // We check cookie first by probing /v1/auth/me with credentials:'include'.
-  const [token, setToken] = useState(() => loadToken());        // legacy paste token
-  const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true/false after probe
-  const [tab, setTab] = useState(() => location.hash.replace('#', '') || 'sandboxes');
+  const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true=authed, false=needs login
+  const [tab, setTab] = useState(() => {
+    const h = location.hash.replace('#', '');
+    // Reserved hashes for the unauthed flow shouldn't pick a dashboard tab.
+    return ['login', 'signup', 'forgot'].includes(h) ? 'sandboxes' : (h || 'sandboxes');
+  });
   const [authedAt, setAuthedAt] = useState(0);
-  const [org, setOrg] = useState('');
   const [terminalFor, setTerminalFor] = useState(null);
 
-  // Probe cookie auth on mount.
+  // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -1786,38 +1985,30 @@ function App() {
     return () => { cancelled = true; };
   }, [authedAt]);
 
-  const onAuthFail = useCallback(() => {
-    clearToken(); setToken(''); setSessionAuthed(false);
-  }, []);
-  const api = useApi(token, onAuthFail);
+  const onAuthFail = useCallback(() => { setSessionAuthed(false); }, []);
+  const api = useApi(onAuthFail);
 
   useEffect(() => {
-    const onHash = () => setTab(location.hash.replace('#', '') || 'sandboxes');
+    const onHash = () => {
+      const h = location.hash.replace('#', '');
+      if (['login', 'signup', 'forgot'].includes(h)) return;
+      setTab(h || 'sandboxes');
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
-  useEffect(() => { location.hash = tab; }, [tab]);
-
-  // Fetch org name once after auth (best-effort).
-  useEffect(() => {
-    if (!token && !sessionAuthed) { setOrg(''); return; }
-    api.get('/v1/sandboxes').then(rows => {
-      const o = rows?.[0]?.orgId || rows?.[0]?.org_id || '';
-      setOrg(o.startsWith('org_') ? o : '');
-    }).catch(() => {});
-  }, [authedAt, token, sessionAuthed]);
+  useEffect(() => { if (sessionAuthed) location.hash = tab; }, [tab, sessionAuthed]);
 
   const logout = async () => {
     try { await fetch(API + '/v1/auth/logout', { method: 'POST', credentials: 'include' }); } catch {}
-    clearToken(); setToken(''); setSessionAuthed(false); setAuthedAt(Date.now());
+    setSessionAuthed(false); setAuthedAt(Date.now());
   };
 
-  // Probing cookie auth — show a tiny placeholder so we don't flash the Login.
-  if (sessionAuthed === null && !token) {
+  if (sessionAuthed === null) {
     return h('div', { className: 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
   }
-  if (!token && !sessionAuthed) {
-    return h(Login, { onAuthed: (t) => { setToken(t); setSessionAuthed(true); setAuthedAt(Date.now()); } });
+  if (!sessionAuthed) {
+    return h(Login, { onAuthed: () => { setSessionAuthed(true); setAuthedAt(Date.now()); } });
   }
 
   const me = useMe(api, authedAt);
@@ -1831,11 +2022,11 @@ function App() {
   }, [api]);
 
   let body;
-  if      (tab === 'sandboxes') body = h(Sandboxes, { api, token, me, onTerminal: setTerminalFor, authedAt });
+  if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
-  else if (tab === 'account')   body = h(Account,   { api, token, me, onLogout: logout, authedAt });
+  else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
   return h('div', { className: 'flex min-h-screen' },
@@ -1851,7 +2042,8 @@ function App() {
       h('div', { className: 'text-[12px] text-zinc-600 mb-6' }, 'You only see resources owned by your org.'),
       body,
     ),
-    terminalFor && h(TerminalModal, { sandbox: terminalFor, token, onClose: () => setTerminalFor(null) }),
+    terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
+    h(ToastHost, null),
   );
 }
 

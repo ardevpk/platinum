@@ -9,7 +9,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db, sql as sqlExpr } from '../db/client';
-import { users, orgs, orgMembers, userSessions, apiKeys, orgInvites } from '../db/schema';
+import { users, orgs, orgMembers, userSessions, apiKeys, orgInvites, passwordResets } from '../db/schema';
 import { eq, and, isNull, desc, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, randomToken, b32 } from '../crypto';
@@ -90,6 +90,40 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/signup', async (c) => {
     const body = SignupBody.parse(await c.req.json());
 
+    // Per-IP throttle: cap new signups so a bot can't farm accounts. Burst
+    // 3 per IP per hour by default; tune with DNAH_SIGNUP_PER_IP_PER_HOUR.
+    const ip = clientIp(c);
+    if (ip && !signupBucketAllow(ip)) {
+      return c.json({ error: 'too many signups from this address — wait an hour' }, 429);
+    }
+
+    // Mode gate. DNAH_SIGNUP_MODE = open | allowlist | invite-only | closed
+    //   open       — anyone can create an account (default; rate-limited above).
+    //   allowlist  — DNAH_SIGNUP_ALLOW="example.com,acme.com,vip@x.com"
+    //                Email matches if the full address OR its domain is listed.
+    //   invite-only — signup needs a valid org_invite for this email; the
+    //                 invite is consumed atomically with account creation,
+    //                 putting the user straight into the inviter's org.
+    //   closed     — signup endpoint is dead (use it after onboarding ends).
+    const mode = (process.env.DNAH_SIGNUP_MODE ?? 'open').toLowerCase();
+    if (mode === 'closed') {
+      return c.json({ error: 'signups are disabled — contact your operator for an invite' }, 403);
+    }
+    if (mode === 'allowlist') {
+      const list = (process.env.DNAH_SIGNUP_ALLOW ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+      const domain = body.email.split('@')[1] ?? '';
+      const ok = list.includes(body.email) || list.includes(domain);
+      if (!ok) return c.json({ error: 'this email is not on the signup allowlist' }, 403);
+    }
+    let pendingInvite: { id: string; orgId: string; role: string } | null = null;
+    if (mode === 'invite-only') {
+      // Find a non-expired, non-accepted invite for this exact email.
+      const invs = await db.select().from(orgInvites).where(eq(orgInvites.email, body.email));
+      const live = invs.find(i => !i.acceptedAt && i.expiresAt.getTime() > Date.now());
+      if (!live) return c.json({ error: 'signup is invite-only — no live invite for this email' }, 403);
+      pendingInvite = { id: live.id, orgId: live.orgId, role: live.role };
+    }
+
     const existing = await db.select().from(users).where(eq(users.email, body.email)).limit(1);
     if (existing.length) return c.json({ error: 'email already in use' }, 409);
 
@@ -98,18 +132,95 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const personalOrgName = body.name?.trim() || body.email.split('@')[0];
 
     // Single transaction: create user → personal org → membership → session.
-    // Drizzle's tx helper isn't always available depending on driver; use a
-    // raw SQL transaction.
+    // If invite-only, also accept the invite + add membership to the inviter's
+    // org in the same transaction so the new user lands in the right place.
     await db.transaction(async (tx) => {
       const hash = await passwordHash(body.password);
       await tx.insert(orgs).values({ id: orgId, name: personalOrgName + "'s org", ownerUserId: userId, personal: 1 });
       await tx.insert(users).values({ id: userId, email: body.email, passwordHash: hash, name: body.name, defaultOrgId: orgId });
       await tx.insert(orgMembers).values({ orgId, userId, role: 'owner' });
+      if (pendingInvite) {
+        await tx.insert(orgMembers).values({ orgId: pendingInvite.orgId, userId, role: pendingInvite.role });
+        await tx.update(orgInvites).set({ acceptedAt: new Date(), acceptedBy: userId }).where(eq(orgInvites.id, pendingInvite.id));
+      }
     });
 
-    const { token, sessId } = await mintSession(userId, orgId, c.req.header('user-agent') ?? '', clientIp(c));
+    if (ip) signupBucketRecord(ip);
+    // Land the new user in the inviter's org by default if we have one — that's
+    // why they were invited. They can switch to their personal org later.
+    const activeOrg = pendingInvite?.orgId ?? orgId;
+    const { token, sessId } = await mintSession(userId, activeOrg, c.req.header('user-agent') ?? '', ip);
     setCookieHeader(c, token, Math.floor(SESSION_TTL_MS / 1000));
-    return c.json({ user: { id: userId, email: body.email, name: body.name ?? null }, org: { id: orgId, name: personalOrgName + "'s org", role: 'owner' }, sessionId: sessId }, 201);
+    return c.json({
+      user: { id: userId, email: body.email, name: body.name ?? null },
+      org: { id: activeOrg, name: personalOrgName + "'s org", role: pendingInvite ? pendingInvite.role : 'owner' },
+      sessionId: sessId,
+      joinedFromInvite: !!pendingInvite,
+    }, 201);
+  })
+
+  // ── public: forgot-password ────────────────────────────────────────
+  // Two-step flow:
+  //   1) POST /password-reset/request { email }  → generate single-use
+  //      code, store hash, mail it (dev: returns code in response).
+  //   2) POST /password-reset/confirm { code, newPassword } → verify,
+  //      consume, set password, kill all other sessions for that user.
+  .post('/password-reset/request', async (c) => {
+    const body = z.object({ email: z.string().email().transform(s => s.toLowerCase().trim()) })
+      .parse(await c.req.json());
+    // Rate-limit by IP — same bucket as signup (prevents code-grinding).
+    const ip = clientIp(c);
+    if (ip && !signupBucketAllow(ip)) {
+      return c.json({ error: 'too many requests — wait an hour' }, 429);
+    }
+    const [u] = await db.select().from(users).where(eq(users.email, body.email)).limit(1);
+    // Always return 200 + neutral message regardless of existence — don't
+    // leak whether the email is registered. In dev (DNAH_RETURN_RESET_CODE=1
+    // OR no DNAH_PRODUCTION) we ALSO return the code so a single-box install
+    // without email infra can still recover. Prod with email set up should
+    // unset DNAH_RETURN_RESET_CODE.
+    if (!u) return c.json({ ok: true, message: 'if an account exists, a reset code was sent' });
+    if (ip) signupBucketRecord(ip);
+    const code = b32(20);
+    const codeHash = await sha256Hex(code);
+    const id = `pwr_${ulid()}`;
+    await db.insert(passwordResets).values({
+      id, userId: u.id, codeHash,
+      expiresAt: new Date(Date.now() + 30 * 60 * 1000),  // 30 min
+      ip,
+    });
+    const expose = process.env.DNAH_RETURN_RESET_CODE === '1' || process.env.DNAH_PRODUCTION !== '1';
+    // TODO(prod): hand `code` to the email queue here. Until then, log so
+    // the operator can fish it out of journalctl in an emergency.
+    if (!expose) console.log(`[pw-reset] code minted for ${body.email} → ${code}`);
+    return c.json({
+      ok: true,
+      message: expose ? 'code returned in this response (dev mode)' : 'if an account exists, a reset code was sent',
+      ...(expose ? { code } : {}),
+    });
+  })
+
+  .post('/password-reset/confirm', async (c) => {
+    const body = z.object({
+      code: z.string().min(8).max(80),
+      newPassword: z.string().min(8).max(256),
+    }).parse(await c.req.json());
+    const codeHash = await sha256Hex(body.code);
+    const [row] = await db.select().from(passwordResets).where(eq(passwordResets.codeHash, codeHash)).limit(1);
+    if (!row) return c.json({ error: 'invalid code' }, 404);
+    if (row.consumedAt) return c.json({ error: 'code already used' }, 410);
+    if (row.expiresAt.getTime() < Date.now()) return c.json({ error: 'code expired' }, 410);
+    const newHash = await passwordHash(body.newPassword);
+    await db.transaction(async (tx) => {
+      await tx.update(users).set({ passwordHash: newHash }).where(eq(users.id, row.userId));
+      // Invalidate every active session — anyone with stolen creds can't keep
+      // a foothold via an existing cookie.
+      await tx.delete(userSessions).where(eq(userSessions.userId, row.userId));
+      // Burn ALL outstanding reset codes for this user so a second leak
+      // doesn't get a second swing.
+      await tx.delete(passwordResets).where(eq(passwordResets.userId, row.userId));
+    });
+    return c.json({ ok: true });
   })
 
   // ── public: login ───────────────────────────────────────────────────
@@ -522,3 +633,24 @@ setInterval(() => {
   const now = Date.now();
   for (const [k, v] of loginBucket) if (v.until < now) loginBucket.delete(k);
 }, 5 * 60 * 1000).unref?.();
+
+// ── signup throttle: cap accounts created per IP per hour ────────────
+const SIGNUP_WINDOW_MS = 60 * 60 * 1000;
+const SIGNUP_MAX_PER_IP = parseInt(process.env.DNAH_SIGNUP_PER_IP_PER_HOUR ?? '3');
+const signupBucket = new Map<string, { count: number; until: number }>();
+function signupBucketAllow(ip: string): boolean {
+  const now = Date.now();
+  const e = signupBucket.get(ip);
+  if (!e || e.until < now) return true;
+  return e.count < SIGNUP_MAX_PER_IP;
+}
+function signupBucketRecord(ip: string) {
+  const now = Date.now();
+  const e = signupBucket.get(ip);
+  if (!e || e.until < now) signupBucket.set(ip, { count: 1, until: now + SIGNUP_WINDOW_MS });
+  else e.count++;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of signupBucket) if (v.until < now) signupBucket.delete(k);
+}, 30 * 60 * 1000).unref?.();

@@ -70,10 +70,10 @@ export function startSessionGc() {
   sessionGcStarted = true;
   const tick = async () => {
     try {
-      const cutoff = new Date();
-      // Drizzle's lt() — but auth.ts already imports eq/and. Inline raw SQL.
       const { sql: rawSql } = await import('./db/client');
-      await rawSql`DELETE FROM user_sessions WHERE expires_at < ${cutoff}`;
+      // postgres-js doesn't auto-cast a JS Date in template params via this
+      // path; use NOW() so cutoff lives entirely in Postgres.
+      await rawSql`DELETE FROM user_sessions WHERE expires_at < NOW()`;
     } catch (e) {
       console.warn('[session-gc] failed:', (e as any)?.message);
     }

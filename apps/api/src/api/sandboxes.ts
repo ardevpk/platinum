@@ -165,6 +165,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'template not found', template: body.template }, 404);
     }
 
+    // Per-org sandbox cap. Counts non-deleted rows in any state — a stopped
+    // sandbox still has an IP, possibly a backup, and an archive footprint,
+    // so it counts. Default 25 per org; tune with DNAH_ORG_MAX_SANDBOXES.
+    // Admin bypass — operators sometimes need to scale beyond it transiently.
+    if (auth.role !== 'admin') {
+      const cap = parseInt(process.env.DNAH_ORG_MAX_SANDBOXES ?? '25');
+      const [{ count }] = await db.execute(sqlExpr`
+        SELECT count(*)::int AS count FROM sandboxes
+         WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
+      `) as any;
+      if (count >= cap) {
+        return c.json({ error: `org sandbox cap reached (${count}/${cap}) — delete some, or ask the operator to raise DNAH_ORG_MAX_SANDBOXES`, count, cap }, 429);
+      }
+    }
+
     // Fast path: try to claim a pre-booted VM from the warm pool. Skipped when the
     // user wants volumes (pool VMs have none attached), GPUs (pool VMs have none
     // attached), or non-default org metadata.
@@ -1453,6 +1468,26 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(auth, 'sandbox.delete', id, c);
     await emitDelete(sbx.orgId, id, sbx.cpu, sbx.ramMb).catch(() => {});
     return c.json({ id, state: 'stopping' });
+  })
+
+  // Sweep all failed-start rows in the caller's org. They never had IPs
+  // allocated and can't be revived, so we skip the host-agent delete cmd
+  // and mark them deleted directly. Surfaced as a "Clear failed" button
+  // in the dashboard so users can clean stuck pool overflow without
+  // clicking through 50 individual delete confirmations.
+  .post('/sweep-failed', async (c) => {
+    const auth = c.get('auth');
+    const where = auth.role === 'admin'
+      ? sqlExpr`state = 'failed-start' AND deleted_at IS NULL`
+      : sqlExpr`state = 'failed-start' AND deleted_at IS NULL AND org_id = ${auth.orgId}`;
+    const r = await db.execute(sqlExpr`
+      UPDATE sandboxes SET deleted_at = NOW(), state = 'deleted'
+       WHERE ${where}
+      RETURNING id
+    `) as any;
+    const ids = (Array.isArray(r) ? r : r.rows ?? []).map((x: any) => x.id);
+    await audit(auth, 'sandbox.sweep_failed', `count=${ids.length}`, c);
+    return c.json({ ok: true, swept: ids.length, ids });
   });
 
 async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
