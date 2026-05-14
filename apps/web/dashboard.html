@@ -244,6 +244,76 @@ function CopyButton({ value, label = 'copy' }) {
   }, hit ? '✓ copied' : label);
 }
 
+// Public API URL the user's SDK / CLI should hit. Browser is on
+// web.<root>; SDK uses api.<root>. Fallback to current origin for dev boxes.
+function publicApiUrl() {
+  try {
+    const u = new URL(window.location.href);
+    if (u.hostname.startsWith('web.')) return u.origin.replace(/\/\/web\./, '//api.');
+    return u.origin;
+  } catch { return ''; }
+}
+
+// Code block with a copy button on top-right. Used in onboarding panels —
+// keeps the eye on the code, copy on hover/click.
+function CodeBlock({ code, lang }) {
+  return h('div', { className: 'relative' },
+    h('div', { className: 'absolute top-2 right-2' }, h(CopyButton, { value: code, label: 'copy' })),
+    h('pre', { className: 'frame bg-black text-[12px] text-zinc-200 px-3 py-2 overflow-x-auto whitespace-pre' },
+      h('code', { 'data-lang': lang }, code)),
+  );
+}
+
+// Drop-in panel shown right after a fresh API key is minted. Combines the
+// raw token (must copy NOW), the public API URL, and ready-to-paste curl +
+// JS examples so the user goes from "click create" → "first API call works"
+// without leaving the page.
+function NewKeyResult({ token, onDismiss }) {
+  const apiUrl = publicApiUrl();
+  const curlExample = `curl -X POST ${apiUrl}/v1/sandboxes \\
+  -H "Authorization: Bearer ${token}" \\
+  -H "Content-Type: application/json" \\
+  -d '{"template":"dnah-base"}'`;
+  const envExport = `export DNAH_API_URL="${apiUrl}"\nexport DNAH_TOKEN="${token}"`;
+  const jsExample = `import { DaytoNah } from "@daytonah/sdk";
+
+const dn = new DaytoNah({
+  url:   "${apiUrl}",
+  token: "${token}",
+});
+
+const sbx = await dn.sandboxes.create({ template: "dnah-base" });
+await sbx.waitRunning();
+const { stdout } = await sbx.exec(["uname", "-a"]);
+console.log(stdout);
+await sbx.delete();`;
+  return h('div', { className: 'mt-3 frame p-3 border-brand-500/40 bg-brand-500/5' },
+    h('div', { className: 'flex items-center justify-between mb-2' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500' }, 'copy this token now — it will not be shown again'),
+      h('button', { onClick: onDismiss, className: 'btn-ghost text-[12px]' }, 'dismiss'),
+    ),
+    h('div', { className: 'mb-3' },
+      h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'Token'),
+      h('div', { className: 'flex items-center gap-2' },
+        h('code', { className: 'flex-1 frame bg-black text-[12px] text-zinc-100 px-2 py-1.5 break-all' }, token),
+        h(CopyButton, { value: token, label: 'copy' }),
+      ),
+    ),
+    h('div', { className: 'mb-3' },
+      h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'Shell env'),
+      h(CodeBlock, { code: envExport, lang: 'bash' }),
+    ),
+    h('div', { className: 'mb-3' },
+      h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'curl — first call'),
+      h(CodeBlock, { code: curlExample, lang: 'bash' }),
+    ),
+    h('div', null,
+      h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'TypeScript SDK'),
+      h(CodeBlock, { code: jsExample, lang: 'typescript' }),
+    ),
+  );
+}
+
 // ── action icons (uniform 14px stroke, hairline weight) ────────────
 const _icoSvg = (paths, viewBox = '0 0 24 24') => h('svg', {
   viewBox, fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round',
@@ -316,7 +386,16 @@ function useApi(token, onAuthFail) {
 
 // ── login / signup / API token ─────────────────────────────────────
 function Login({ onAuthed }) {
-  const [mode, setMode] = useState('login');   // 'login' | 'signup' | 'token'
+  // Default tab from URL hash so landing CTAs can deep-link:
+  //   /dashboard#signup → Sign up tab
+  //   /dashboard#login  → Sign in tab
+  //   /dashboard#token  → API token tab
+  const initialMode = (() => {
+    const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
+    if (hash === 'signup' || hash === 'login' || hash === 'token') return hash;
+    return 'login';
+  })();
+  const [mode, setMode] = useState(initialMode);   // 'login' | 'signup' | 'token'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
@@ -496,21 +575,53 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
 }
 
 // ── sandboxes tab ─────────────────────────────────────────────────
-function Sandboxes({ api, token, me, onTerminal }) {
+function Sandboxes({ api, token, me, onTerminal, authedAt }) {
   // Pagination + filter state lives here. Refetched whenever any of these
   // change (debounced for the search box so each keystroke doesn't fire).
   const [data, setData]       = useState({ rows: [], total: 0, has_more: false });
   const [loading, setLoading] = useState(true);
   const [err, setErr]         = useState('');
   const [creating, setCreating] = useState(false);
-  const [tpl, setTpl]         = useState('dnah-base');
+  // Template list drives the picker; specs default to the chosen template's
+  // defaults (no more guessing whether kortix wants 8 GB or 256 MB).
+  const [tpls, setTpls]       = useState([]);
+  const [tpl, setTpl]         = useState('');
+  const [advanced, setAdvanced] = useState(false);
+  const [cpu, setCpu]         = useState(1);
   const [ram, setRam]         = useState(256);
+  const [disk, setDisk]       = useState(2);
   const [query, setQuery]     = useState('');
   const debouncedQuery        = useDebounced(query, 300);
   const [stateFilter, setStateFilter] = useState('all');
   const [limit, setLimit]     = useState(50);
   const [offset, setOffset]   = useState(0);
   const { sorted, sort, onSort } = useSorted(data.rows);
+
+  // Load available templates once + on org switch.
+  useEffect(() => {
+    api.get('/v1/templates').then(rows => {
+      const ready = (rows || []).filter(t => t.state === 'ready');
+      setTpls(ready);
+      // Default selection: prefer kortix-computer (the marquee template),
+      // then dnah-base, then the first ready template.
+      if (!tpl) {
+        const pick = ready.find(t => t.name === 'kortix-computer')
+                  ?? ready.find(t => t.name === 'dnah-base')
+                  ?? ready[0];
+        if (pick) setTpl(pick.name);
+      }
+    }).catch(() => {});
+  }, [api, authedAt]);
+
+  // Whenever the selected template changes, snap specs to its defaults so the
+  // user doesn't have to know that kortix wants 4 cores / 8 GiB / 4 GiB disk.
+  useEffect(() => {
+    const t = tpls.find(x => x.name === tpl);
+    if (!t) return;
+    setCpu(t.defaultCpu  ?? t.default_cpu     ?? 1);
+    setRam(t.defaultRamMb?? t.default_ram_mb  ?? 256);
+    setDisk(t.defaultDiskGb ?? t.default_disk_gb ?? 2);
+  }, [tpl, tpls]);
 
   // Reset to page 1 when filters change.
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, limit]);
@@ -545,8 +656,15 @@ function Sandboxes({ api, token, me, onTerminal }) {
 
   const create = async () => {
     setCreating(true);
-    try { await api.post('/v1/sandboxes', { template: tpl, ram_mb: Number(ram) }); setOffset(0); await refresh(); }
-    catch (e) { setErr(String(e?.message || e)); }
+    try {
+      // Always send the template's defaults — sandboxes.ts requires at least
+      // template, ram_mb, cpu, disk_gb. Sending all three avoids the API
+      // silently substituting in defaults that don't match what the user sees.
+      await api.post('/v1/sandboxes', {
+        template: tpl, cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
+      });
+      setOffset(0); await refresh();
+    } catch (e) { setErr(String(e?.message || e)); }
     finally { setCreating(false); }
   };
   const act = async (id, op) => {
@@ -580,17 +698,47 @@ function Sandboxes({ api, token, me, onTerminal }) {
       },
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
-      h('input', {
-        value: tpl, onChange: e => setTpl(e.target.value), placeholder: 'template (e.g. dnah-base)',
-        className: 'input', style: { width: 220 },
-      }),
-      h('input', {
-        type: 'number', min: 64, max: 16384, step: 64, value: ram, onChange: e => setRam(e.target.value),
-        className: 'input', style: { width: 100 }, title: 'RAM (MiB)',
-      }),
-      h('button', { disabled: creating, onClick: create, className: 'btn-primary whitespace-nowrap' },
+      h('select', {
+        value: tpl, onChange: e => setTpl(e.target.value),
+        className: 'input', style: { width: 220 }, title: 'template',
+        disabled: tpls.length === 0,
+      },
+        tpls.length === 0
+          ? h('option', { value: '' }, 'loading templates…')
+          : tpls.map(t => h('option', { key: t.id, value: t.name },
+              t.name + (t.orgId ? ' (org)' : ''),
+            )),
+      ),
+      h('button', {
+        onClick: () => setAdvanced(v => !v),
+        className: 'btn-ghost whitespace-nowrap text-[12px]',
+        title: 'edit cpu / ram / disk',
+      }, advanced ? 'specs ▴' : 'specs ▾'),
+      h('button', { disabled: creating || !tpl, onClick: create, className: 'btn-primary whitespace-nowrap' },
         creating ? 'spawning…' : '+ spawn'),
     ),
+
+    // Advanced specs row — only when toggled. Defaults snap to the template
+    // on every selection change, so most users never need this.
+    advanced && h('div', { className: 'flex flex-wrap items-center gap-2 mb-3 text-[12px]' },
+      h('span', { className: 'text-zinc-500 mr-1' }, 'cpu'),
+      h('input', {
+        type: 'number', min: 1, max: 64, step: 1, value: cpu, onChange: e => setCpu(e.target.value),
+        className: 'input', style: { width: 80 },
+      }),
+      h('span', { className: 'text-zinc-500 ml-3 mr-1' }, 'ram (MiB)'),
+      h('input', {
+        type: 'number', min: 64, max: 32768, step: 64, value: ram, onChange: e => setRam(e.target.value),
+        className: 'input', style: { width: 110 },
+      }),
+      h('span', { className: 'text-zinc-500 ml-3 mr-1' }, 'disk (GiB)'),
+      h('input', {
+        type: 'number', min: 1, max: 100, step: 1, value: disk, onChange: e => setDisk(e.target.value),
+        className: 'input', style: { width: 80 },
+      }),
+      h('span', { className: 'text-zinc-600 ml-3' }, 'defaults snap to the chosen template'),
+    ),
+
     h('div', { className: 'text-[11px] text-zinc-600 mb-3' }, data.total, ' sandbox', data.total === 1 ? '' : 'es', ' · auto-refresh 4s'),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -613,8 +761,19 @@ function Sandboxes({ api, token, me, onTerminal }) {
           loading && sorted.length === 0
             ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' },
-                  data.total === 0 ? 'no sandboxes yet — spawn one above' : 'no matches on this page'))
+              ? h('tr', null, h('td', { colSpan: 8, className: 'py-16 text-center' },
+                  data.total === 0
+                    ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
+                        h('div', { className: 'text-[14px] text-zinc-400' }, 'No sandboxes yet.'),
+                        h('div', { className: 'text-[12px] text-zinc-600 mb-2' },
+                          'Spawn one in <1 s — it boots a Cloud Hypervisor microVM with the chosen template.'),
+                        h('button', {
+                          onClick: create, disabled: !tpl || creating,
+                          className: 'btn-primary',
+                        }, creating ? 'spawning…' : '⬢  spawn ' + (tpl || 'sandbox')),
+                      )
+                    : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
+                ))
               : sorted.map(s => {
                 const portCount = (s.exposedPorts || s.exposed_ports || []).length;
                 return h('tr', { key: s.id },
@@ -669,14 +828,9 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
   const exposed = sbx.exposedPorts || sbx.exposed_ports || [];
   const meta    = sbx.metadata?.exposures || {};
 
-  // Build the public URL the same way the API does — if the URL was minted as
-  // private, we don't have the token unless we just minted it. Show a "remint
-  // token" affordance for those. Hostname pattern matches /v1/expose:
-  // <port>-<sbxid>.<window-derived-domain>/ so we don't have to fetch env.
+  // Public sandbox URL pattern: <port>-<sbxid>.sbx.<root-domain>. Derived
+  // from the dashboard's own hostname so dev / staging / prod all just work.
   const sbxDomain = (() => {
-    // location.hostname is e.g. dashboard.web.mikroos.com or web.mikroos.com.
-    // Sandbox URLs live at *.sbx.<root>. Derive root by stripping the leftmost
-    // label until we hit a 2-label root.
     const parts = (typeof window !== 'undefined' ? window.location.hostname : '').split('.');
     if (parts.length >= 3) return 'sbx.' + parts.slice(-2).join('.');
     return '';
@@ -684,6 +838,15 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
   const buildUrl = (p) => sbxDomain
     ? `https://${p}-${sandbox.id.replace(/^sbx_/, '').toLowerCase()}.${sbxDomain}/`
     : `http://${p}-${sandbox.id.replace(/^sbx_/, '').toLowerCase()}.<host>.nip.io/`;
+
+  // Quick-pick: ports the average sandbox listens on. Click to fill + submit.
+  const COMMON_PORTS = [
+    { p: 8000, hint: 'kortix-master' },
+    { p: 4096, hint: 'opencode' },
+    { p: 3000, hint: 'react / next' },
+    { p: 8080, hint: 'http alt' },
+    { p: 5173, hint: 'vite' },
+  ];
 
   const expose = async (e) => {
     e?.preventDefault?.();
@@ -731,14 +894,17 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
         : h('div', { className: 'frame divide-y divide-zinc-900' },
             exposed.map(p => {
               const m = meta[String(p)] || {};
+              const liveUrl = (last?.port === p && last.url) ? last.url : buildUrl(p) + (m.has_token ? '?t=…' : '');
+              const openable = m.public || (last?.port === p && last.url);
               return h('div', { key: p, className: 'flex items-center gap-3 px-3 py-2.5' },
                 h('div', { className: 'font-mono text-[13px] text-zinc-200', style: { width: 64 } }, ':', String(p)),
                 h('span', { className: 'badge ' + (m.public ? 'b-run' : 'b-stop') }, m.public ? 'public' : 'private'),
-                h('div', { className: 'flex-1 font-mono text-[12px] text-zinc-500 truncate' },
-                  last?.port === p && last.url
-                    ? last.url
-                    : buildUrl(p) + (m.has_token ? '?t=…' : '')),
-                last?.port === p && last.url && h(CopyButton, { value: last.url, label: 'copy URL' }),
+                h('div', { className: 'flex-1 font-mono text-[12px] text-zinc-500 truncate' }, liveUrl),
+                openable && h('a', {
+                  href: liveUrl, target: '_blank', rel: 'noopener noreferrer',
+                  className: 'btn-ghost text-[12px]', title: 'open in new tab',
+                }, 'open ↗'),
+                h(CopyButton, { value: liveUrl, label: 'copy' }),
                 h('button', { onClick: () => revoke(p), disabled: busy, className: 'btn-ghost danger' }, 'revoke'),
               );
             }),
@@ -747,7 +913,17 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
 
     // ─ add new port ─
     h('form', { onSubmit: expose, className: 'frame bg-zinc-950/30 p-3' },
-      h('div', { className: 'label mb-2' }, 'expose new port'),
+      h('div', { className: 'flex items-center justify-between mb-2' },
+        h('div', { className: 'label' }, 'expose new port'),
+        h('div', { className: 'flex gap-1 text-[11px]' },
+          COMMON_PORTS.map(({ p, hint }) => h('button', {
+            key: p, type: 'button',
+            onClick: () => setPort(String(p)),
+            className: 'btn-ghost px-1.5',
+            title: hint,
+          }, String(p))),
+        ),
+      ),
       h('div', { className: 'flex flex-wrap items-end gap-3' },
         h('div', { style: { width: 110 } },
           h('div', { className: 'label' }, 'port'),
@@ -776,10 +952,14 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
 
     // ─ just-issued URL (highlights the token for private) ─
     last && h('div', { className: 'frame bg-brand-600/10 border-brand-700/40 p-3 mt-4' },
-      h('div', { className: 'text-[11px] uppercase text-brand-400 tracking-wider mb-1' }, 'just exposed — copy this URL now'),
+      h('div', { className: 'text-[11px] uppercase text-brand-400 tracking-wider mb-1' }, 'just exposed — copy or open it now'),
       h('div', { className: 'flex items-center gap-2' },
         h('code', { className: 'flex-1 text-zinc-100 text-[12px] break-all' }, last.url),
         h(CopyButton, { value: last.url, label: 'copy' }),
+        h('a', {
+          href: last.url, target: '_blank', rel: 'noopener noreferrer',
+          className: 'btn-secondary text-[12px]',
+        }, 'open ↗'),
       ),
       !last.public && last.token && h('div', { className: 'text-[11px] text-zinc-500 mt-2' },
         'Private — token shown once. Re-expose to mint a new one.'),
@@ -1531,6 +1711,22 @@ function Account({ api, token, me, onLogout, authedAt }) {
       ),
     ),
 
+    // Connection info — helps users discover where to point the SDK
+    // BEFORE they mint a key. They can copy DNAH_API_URL once and never
+    // think about it again.
+    h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'connection'),
+      h('div', { className: 'flex items-center gap-2 text-[12px] mb-1' },
+        h('span', { className: 'text-zinc-500 w-32' }, 'DNAH_API_URL'),
+        h('code', { className: 'flex-1 frame bg-black text-zinc-200 px-2 py-1' }, publicApiUrl()),
+        h(CopyButton, { value: publicApiUrl(), label: 'copy' }),
+      ),
+      h('div', { className: 'flex items-center gap-2 text-[12px]' },
+        h('span', { className: 'text-zinc-500 w-32' }, 'Sandbox URL pattern'),
+        h('code', { className: 'flex-1 frame bg-black text-zinc-400 px-2 py-1' }, 'https://<port>-<sbxid>.sbx.' + (publicApiUrl().replace(/^https?:\/\/api\./, '').replace(/^https?:\/\//, ''))),
+      ),
+    ),
+
     h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
       h('div', { className: 'flex items-center justify-between mb-2' },
         h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys (active org)'),
@@ -1554,12 +1750,7 @@ function Account({ api, token, me, onLogout, authedAt }) {
         }),
         h('button', { onClick: createKey, disabled: !newKeyName.trim() || busy, className: 'btn-primary' }, 'create'),
       ),
-      createdKey && h('div', { className: 'mt-3 frame p-3 border-brand-500/40 bg-brand-500/5' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500 mb-1' }, 'copy this token now — it will not be shown again'),
-        h('code', { className: 'block text-[12px] text-zinc-100 break-all mb-2' }, createdKey.token),
-        h('button', { onClick: () => navigator.clipboard?.writeText(createdKey.token), className: 'btn-secondary' }, 'copy'),
-        h('button', { onClick: () => setCreatedKey(null), className: 'btn-ghost ml-2' }, 'dismiss'),
-      ),
+      createdKey && h(NewKeyResult, { token: createdKey.token, onDismiss: () => setCreatedKey(null) }),
       keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
     ),
 
