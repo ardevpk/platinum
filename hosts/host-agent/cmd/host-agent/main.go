@@ -561,10 +561,10 @@ func handle(ctx context.Context, c hostCommand) {
 		// "InvalidStateTransition(Paused, Paused)". Keep the critical
 		// section to the pause→snapshot→resume cycle inside snapshotVM
 		// — a single VM can only be paused by one caller at a time.
-		mu := snapTemplateLock("snap:" + p.SandboxID)
+		mu, release := snapTemplateLock("snap:" + p.SandboxID)
 		mu.Lock()
 		res, err := snapshotVM(p.SandboxID, p.SnapshotID, p.ScrubEnv, p.ClearTmp, p.ClearSSHKeys)
-		mu.Unlock()
+		release()    // unlock + reap the per-sandbox map entry
 		if err != nil { errMsg = err.Error() } else { result = res }
 
 	case "sandbox.restore":
@@ -927,7 +927,16 @@ func handle(ctx context.Context, c hostCommand) {
 			TemplateName string `json:"templateName"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Serialize on templateName: two builders snapshotting into the
+		// SAME /var/dnah/data/snapshot-templates/<name>/ dir would race
+		// the os.RemoveAll → MkdirAll → CH-snapshot sequence and corrupt
+		// the on-disk artifact (audit P1). Sandbox-id-keyed serialization
+		// only protected against same-sandbox parallel snapshot, not the
+		// real risk: cross-sandbox same-template clobber.
+		muT, releaseT := snapTemplateLock("tplsnap:" + p.TemplateName)
+		muT.Lock()
 		res, err := snapshotTemplate(p.SandboxID, p.TemplateName)
+		releaseT()
 		if err != nil { errMsg = err.Error() } else { result = res }
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
@@ -1699,9 +1708,9 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	// the bridge can't disambiguate. Acquire the per-source mutex BEFORE
 	// resume so only one clone is running-at-old-ip at a time.
 	if clone {
-		mu := snapTemplateLock("fork:" + srcSandbox)
+		mu, release := snapTemplateLock("fork:" + srcSandbox)
 		mu.Lock()
-		defer mu.Unlock()
+		defer release()  // unlock + reap the per-source map entry
 	}
 
 	// CH 51 restore comes up Paused. Resume explicitly.
@@ -1753,15 +1762,42 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 //     per-clone IP. A per-template mutex serializes this brief window so only
 //     one clone is at the snapshot-time IP at a time.
 
-var snapshotTemplateMu sync.Mutex                      // protects per-template mutex map
-var snapshotTemplateLocks = map[string]*sync.Mutex{}   // serializes reconfigure per snap-template
+// Refcounted per-key mutex map. The previous version leaked entries forever:
+// every "snap:<sandboxID>" + "fork:<sandboxID>" key created a permanent map
+// entry on first use and was never cleaned up. Long-lived host-agent →
+// slow-leak the map.
+//
+// Pattern:
+//   mu, release := snapTemplateLock(name)
+//   mu.Lock(); defer release()
+//
+// release() unlocks AND decrements refcount; when refcount reaches 0 the
+// entry is deleted from the map. Per-template names (warm-base-256 etc.)
+// stay live across refcount=0 because the warm-pool maintainer reuses them
+// every cycle — but per-sandbox names (`snap:sbx_xxx`, `fork:sbx_xxx`) get
+// reaped after their critical section completes. Old call sites that used
+// `defer mu.Unlock()` keep working — it's a no-op double-unlock; the
+// release() is what actually cleans up.
+type lockEntry struct {
+	mu  sync.Mutex
+	ref int
+}
+var snapshotTemplateMu sync.Mutex
+var snapshotTemplateLocks = map[string]*lockEntry{}
 
-func snapTemplateLock(name string) *sync.Mutex {
+func snapTemplateLock(name string) (*sync.Mutex, func()) {
 	snapshotTemplateMu.Lock()
-	defer snapshotTemplateMu.Unlock()
-	m, ok := snapshotTemplateLocks[name]
-	if !ok { m = &sync.Mutex{}; snapshotTemplateLocks[name] = m }
-	return m
+	e, ok := snapshotTemplateLocks[name]
+	if !ok { e = &lockEntry{}; snapshotTemplateLocks[name] = e }
+	e.ref++
+	snapshotTemplateMu.Unlock()
+	return &e.mu, func() {
+		e.mu.Unlock()
+		snapshotTemplateMu.Lock()
+		e.ref--
+		if e.ref <= 0 { delete(snapshotTemplateLocks, name) }
+		snapshotTemplateMu.Unlock()
+	}
 }
 
 type snapshotMeta struct {
@@ -1926,8 +1962,10 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	// ── critical section: only one clone may be at snapshot.GuestIP at a time ──
 	// We hold the per-template mutex from JUST BEFORE resume to JUST AFTER reconfigure_net
 	// returns. Outside this window, multiple restores can run in parallel.
-	mu := snapTemplateLock(templateName)
+	mu, release := snapTemplateLock(templateName)
 	mu.Lock()
+	// Per-template names stay live across cycles (warm-pool reuses), but
+	// the refcount keeps the entry pinned only while critical section runs.
 
 	// Resume: CH 51 restore comes up Paused (verified empirically).
 	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
@@ -1951,7 +1989,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	}
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, postRestoreTimeout)
 	if err != nil {
-		mu.Unlock()
+		release()
 		stopVM(sandboxID); return "", fmt.Errorf("guest unreachable post-restore: %w", err)
 	}
 	conn.Close()
@@ -1961,11 +1999,11 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	// runs in a goroutine on the guest side AFTER the reply is sent).
 	cfg := map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0"}
 	if err := guestSendRaw(sandboxID, cfg, 2*time.Second); err != nil {
-		mu.Unlock()
+		release()
 		stopVM(sandboxID); return "", fmt.Errorf("reconfigure_net: %w", err)
 	}
 	tReconf := time.Now()
-	mu.Unlock()
+	release()
 	// ── end critical section ──
 
 	// Update the in-memory IP to the new one. Routing-wise, the guest still answers on the old
@@ -2806,6 +2844,13 @@ func claimGPUs(n int) []string {
 		out = append(out, bdf)
 		if len(out) == n { break }
 	}
+	// Atomic all-or-nothing: previous code returned a partial set of GPUs
+	// already marked '<reserving>' in gpuInUse, then the caller's "did we
+	// get N?" check ran a separate releaseGPUs(out) — but in the window
+	// between the partial mark and the release, a concurrent claim saw
+	// those BDFs as in-use and got nothing. Either claim ALL n, or claim
+	// NONE so concurrent callers see a consistent view.
+	if len(out) < n { return nil }
 	for _, bdf := range out { gpuInUse[bdf] = "<reserving>" }
 	return out
 }

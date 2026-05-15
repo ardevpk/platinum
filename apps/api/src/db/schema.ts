@@ -1,7 +1,7 @@
 // DaytoNah — control plane Postgres schema (Drizzle).
 // Reference: BUILD.md §7.3, research/07 §17-§19.
 
-import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, boolean } from 'drizzle-orm/pg-core';
 
 export const orgs = pgTable('orgs', {
   id: text('id').primaryKey(),
@@ -183,7 +183,7 @@ export const webhooks = pgTable('webhooks', {
   url:       text('url').notNull(),
   secret:    text('secret').notNull(),
   events:    jsonb('events').$type<string[]>().notNull().default([]),
-  enabled:   text('enabled').notNull().default('true'),
+  enabled:   boolean('enabled').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

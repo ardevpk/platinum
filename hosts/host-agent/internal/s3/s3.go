@@ -94,7 +94,14 @@ func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string
 	st, err := f.Stat()
 	if err != nil { return "", 0, fmt.Errorf("s3.upload stat: %w", err) }
 
-	uctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	// Timeout scales with size — 10 min was an arbitrary cap that bricked
+	// any 13 GB-class archive (Kortix Suna) over a slow link, leaving an
+	// orphan multipart upload in the bucket forever (S3 / minio do not
+	// auto-clean failed multiparts; storage costs accumulate). Allow up to
+	// 1 GiB/min throughput as a floor + a 10-min minimum for small files.
+	timeout := time.Duration(st.Size()/(1024*1024*1024)*60) * time.Second
+	if timeout < 10*time.Minute { timeout = 10 * time.Minute }
+	uctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	info, err := c.mc.PutObject(uctx, c.cfg.Bucket, key, f, st.Size(), minio.PutObjectOptions{
 		ContentType: "application/zstd",
@@ -102,7 +109,20 @@ func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string
 		// for our archive sizes (256 MiB rootfs ext4 → ~30-90 MiB compressed).
 		PartSize: 64 * 1024 * 1024,
 	})
-	if err != nil { return "", 0, fmt.Errorf("s3.upload PUT: %w", err) }
+	if err != nil {
+		// Best-effort: abort any in-flight multipart upload for this key so we
+		// don't accumulate orphan parts. minio's PutObject doesn't expose the
+		// upload ID, so we list+abort all incomplete uploads under this key.
+		// Hidden behind a 30s ceiling so a stuck list call can't pile cancels.
+		actx, acancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer acancel()
+		for in := range c.mc.ListIncompleteUploads(actx, c.cfg.Bucket, key, false) {
+			if in.Err != nil { continue }
+			_ = c.mc.RemoveIncompleteUpload(actx, c.cfg.Bucket, key)
+			break  // RemoveIncompleteUpload is exact-key; the loop is just to consume the channel
+		}
+		return "", 0, fmt.Errorf("s3.upload PUT: %w", err)
+	}
 	return info.ETag, info.Size, nil
 }
 
