@@ -34,11 +34,15 @@ app.onError((err: any, c: any) => {
   if (err?.name === 'ZodError') {
     return c.json({ error: 'invalid request body', issues: err.issues ?? null }, 400);
   }
-  const isAuth = err?.message === 'auth';
+  // Bun / SyntaxError from c.req.json() on bad payload — caller's bug, not ours.
+  const m = String(err?.message || err);
+  if (err?.name === 'SyntaxError' || m.startsWith('JSON Parse error') || m.startsWith('Unexpected token')) {
+    return c.json({ error: 'invalid JSON body', detail: m.slice(0, 200), code: 'bad_request' }, 400);
+  }
+  const isAuth = m === 'auth';
   if (isAuth) return c.json({ error: 'unauthorized' }, 401);
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
-  const msg = (err?.message || String(err)).slice(0, 500);
-  return c.json({ error: msg, code: 'internal' }, 500);
+  return c.json({ error: m.slice(0, 500), code: 'internal' }, 500);
 });
 
 app.get('/health', async (c) => {

@@ -423,8 +423,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
     const stateFilter = c.req.query('state');
-    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
-    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const limit  = Math.min(Math.max(Number.parseInt(c.req.query('limit')  ?? '50') || 50, 1), 200);
+    const offset = Math.max(Number.parseInt(c.req.query('offset') ?? '0') || 0, 0);
     const paginated = c.req.query('paginated') === 'true';
     // Org scoping. Default for everyone (admin or not) is the active org so
     // the dashboard's org switcher actually changes the visible list. Admins
