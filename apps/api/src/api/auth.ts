@@ -132,11 +132,22 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     let pendingInvite: { id: string; orgId: string; role: string } | null = null;
     if (mode === 'invite-only') {
-      // Find a non-expired, non-accepted invite for this exact email.
-      const invs = await db.select().from(orgInvites).where(eq(orgInvites.email, body.email));
-      const live = invs.find(i => !i.acceptedAt && i.expiresAt.getTime() > Date.now());
-      if (!live) return c.json({ error: 'signup is invite-only — no live invite for this email' }, 403);
-      pendingInvite = { id: live.id, orgId: live.orgId, role: live.role };
+      // Require BOTH the invite code AND a matching email — without the
+      // code check, anyone who learns an invited address could squat the
+      // account by signing up with that email and their own password
+      // (the invite would auto-bind on email alone).
+      if (!body.inviteCode) {
+        return c.json({ error: 'signup is invite-only — invite code required' }, 403);
+      }
+      const codeHash = await sha256Hex(body.inviteCode);
+      const [inv] = await db.select().from(orgInvites).where(eq(orgInvites.codeHash, codeHash)).limit(1);
+      if (!inv) return c.json({ error: 'invalid invite code' }, 403);
+      if (inv.email.toLowerCase() !== body.email) {
+        return c.json({ error: 'invite code does not match this email' }, 403);
+      }
+      if (inv.acceptedAt) return c.json({ error: 'invite already used' }, 409);
+      if (inv.expiresAt.getTime() < Date.now()) return c.json({ error: 'invite expired' }, 410);
+      pendingInvite = { id: inv.id, orgId: inv.orgId, role: inv.role };
     }
 
     const existing = await db.select().from(users).where(eq(users.email, body.email)).limit(1);
