@@ -1013,24 +1013,29 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     // If archived, queue an unarchive first; chain start after.
-    // Cross-host: when the sandbox has an S3 archive key we can unarchive
-    // anywhere — re-pick a host via the scheduler if the original host is
-    // unhealthy or gone. Without an S3 key we MUST land on the original host
-    // (only it has the .tar.zst on disk). Daytona-equivalent semantics.
+    // Host selection: PREFER the original host. Cross-host unarchive via S3
+    // is tempting but unsafe across heterogeneous CPUs — CH's snapshot
+    // captures CPUID flags, and restoring on a host with a different
+    // microarchitecture fails with `CpuidCheckCompatibility`. Verified in
+    // vivo (h1 ≠ h2 microarch → unarchive→start = failed-start). Fall back
+    // to the scheduler ONLY if the original host is gone/unhealthy AND
+    // there's an S3 key (otherwise the .tar.zst is host-local).
     if (sbx.state === 'archived') {
       let targetHostId = sbx.hostId!;
-      if (sbx.archiveS3Key) {
-        try {
-          const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0 });
-          if (sched) targetHostId = sched.hostId;
-        } catch {
-          // Fall back to original host if the scheduler can't pick.
+      if (sbx.archiveS3Key && sbx.hostId) {
+        const [origHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId)).limit(1);
+        const origAlive = origHost && origHost.state === 'ready'
+          && origHost.lastHeartbeat
+          && (Date.now() - new Date(origHost.lastHeartbeat).getTime() < 60_000);
+        if (!origAlive) {
+          try {
+            const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0 });
+            if (sched) targetHostId = sched.hostId;
+          } catch { /* keep original host id and let it fail loudly */ }
         }
-        if (targetHostId !== sbx.hostId) {
-          await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
-        } else {
-          await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
-        }
+      }
+      if (targetHostId !== sbx.hostId) {
+        await db.update(sandboxes).set({ hostId: targetHostId, state: 'unarchiving' }).where(eq(sandboxes.id, id));
       } else {
         await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
       }
