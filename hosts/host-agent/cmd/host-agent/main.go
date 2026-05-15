@@ -884,6 +884,22 @@ func handle(ctx context.Context, c hostCommand) {
 		_ = os.RemoveAll(filepath.Join(dataRoot, "vms", p.SandboxID))
 		result = map[string]any{"ok": true}
 
+	case "snapshot.delete":
+		// Remove an on-disk snapshot dir. Without this, snapshot DB rows could
+		// be deleted but the ~256MB+ snapshot blobs leaked on host disk forever.
+		var p struct {
+			SandboxID  string `json:"sandboxId"`
+			SnapshotID string `json:"snapshotId"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if p.SandboxID == "" || p.SnapshotID == "" || strings.ContainsAny(p.SandboxID+p.SnapshotID, "/\\") {
+			errMsg = "invalid sandboxId/snapshotId"
+		} else {
+			snapPath := filepath.Join(dataRoot, "snapshots", p.SandboxID, p.SnapshotID)
+			_ = os.RemoveAll(snapPath)
+			result = map[string]any{"ok": true, "removed": snapPath}
+		}
+
 	case "sandbox.egress_policy":
 		// Apply a per-sandbox egress policy as nftables rules on the sandbox's TAP.
 		// Modes: "allow" (default-allow, deny listed cidrs) or "deny" (default-deny,

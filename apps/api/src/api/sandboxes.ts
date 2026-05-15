@@ -1142,6 +1142,38 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(rows);
   })
 
+  // DELETE /v1/sandboxes/:id/snapshots/:snapId — free a snapshot's row + on-disk blob.
+  // Without this, snapshots accumulated (~256MB each for a 256MB VM) on host disk
+  // forever; the dashboard had no way to clean them up.
+  .delete('/:id/snapshots/:snapId', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const snapId = c.req.param('snapId');
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, id),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx) return c.json({ error: 'not found' }, 404);
+    const [snap] = await db.select().from(snapshots).where(and(
+      eq(snapshots.id, snapId),
+      eq(snapshots.sandboxId, id),
+    )).limit(1);
+    if (!snap) return c.json({ error: 'snapshot not found' }, 404);
+    if (sbx.hostId) {
+      await db.insert(hostCommands).values({
+        id: `cmd_${ulid()}`,
+        hostId: sbx.hostId,
+        sandboxId: id,
+        op: 'snapshot.delete',
+        payload: { sandboxId: id, snapshotId: snapId },
+        status: 'pending',
+      });
+    }
+    await db.delete(snapshots).where(eq(snapshots.id, snapId));
+    await audit(auth, 'snapshot.delete', snapId, c);
+    return c.json({ id: snapId, deleted: true });
+  })
+
   .post('/:id/restore', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
