@@ -56,8 +56,7 @@
       <a href="/openapi.json"               class="hover:text-zinc-100">API</a>
       <a href="/llms.txt"                   class="hover:text-zinc-100">llms.txt</a>
       <a href="https://github.com/kubet/daytonah" class="hover:text-zinc-100">GitHub</a>
-      <a href="/dashboard#login"            class="px-3 py-1.5 text-zinc-300 hover:text-zinc-100">Sign in</a>
-      <a href="/dashboard#signup"           class="px-3 py-1.5 frame frame-hover bg-brand-600/10 text-zinc-100">Get started →</a>
+      <a href="/dashboard#login"            class="px-3 py-1.5 frame frame-hover bg-brand-600/10 text-zinc-100">Sign in →</a>
     </div>
   </div>
 </nav>
@@ -75,12 +74,19 @@
       <span class="text-zinc-200">14 ms</span> warm-start, <span class="text-zinc-200">4 ms</span> exec roundtrip. Drop-in for the E2B and Daytona SDKs.
     </p>
 
-    <div class="flex flex-wrap gap-3 mb-14">
-      <a href="/dashboard#signup" class="px-5 py-2.5 bg-brand-600 hover:bg-brand-500 text-zinc-50 font-medium text-[15px] transition">Get started — free</a>
-      <a href="/dashboard#login" class="px-5 py-2.5 frame frame-hover text-[15px]">Sign in</a>
+    <div class="flex flex-wrap gap-3 mb-14" id="hero-cta">
+      <a href="/dashboard#login" class="px-5 py-2.5 bg-brand-600 hover:bg-brand-500 text-zinc-50 font-medium text-[15px] transition">Sign in to dashboard</a>
+      <a id="hero-signup" href="/dashboard#signup" class="hidden px-5 py-2.5 frame frame-hover text-[15px]">Create an account</a>
       <a href="/docs/quickstart" class="px-5 py-2.5 text-[15px] text-zinc-400 hover:text-zinc-100">Quickstart →</a>
       <a href="https://github.com/kubet/daytonah" class="px-5 py-2.5 text-[15px] text-zinc-400 hover:text-zinc-100">↗ Source on GitHub</a>
     </div>
+    <script>
+      // Reveal "Create an account" only when the server allows signups. Avoids
+      // dead-end clicks in the common (current) case where signups are closed.
+      fetch('/v1/auth/config').then(r => r.ok ? r.json() : null).then(j => {
+        if (j && j.signupsOpen) document.getElementById('hero-signup')?.classList.remove('hidden');
+      }).catch(() => {});
+    </script>
 
     <!-- stats -->
     <div class="grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-900 frame">

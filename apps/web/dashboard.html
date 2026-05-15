@@ -483,22 +483,29 @@ function useApi(onAuthFail) {
 
 // ── login / signup ────────────────────────────────────────────────
 function Login({ onAuthed }) {
-  // Default tab from URL hash so landing CTAs can deep-link:
-  //   /dashboard#signup → Sign up tab
-  //   /dashboard#login  → Sign in tab
-  // (The legacy "API token" sign-in tab was removed — real users sign in
-  // with email + password, then mint tokens for SDK use under Account.)
   const initialMode = (() => {
     const hash = (typeof window !== 'undefined' ? window.location.hash : '').replace(/^#/, '').toLowerCase();
     if (hash === 'signup' || hash === 'login') return hash;
     return 'login';
   })();
-  const [mode, setMode] = useState(initialMode);   // 'login' | 'signup'
+  const [mode, setMode] = useState(initialMode);   // 'login' | 'signup' | 'forgot'
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  // Server tells us if signups are open (env DNAH_SIGNUP_MODE). If closed
+  // we hide the Sign-up tab + the "Create an account" link so users don't
+  // waste time typing into a dead end.
+  const [signupsOpen, setSignupsOpen] = useState(true);
+  useEffect(() => {
+    fetch(API + '/v1/auth/config').then(r => r.ok ? r.json() : null).then(j => {
+      if (j) setSignupsOpen(!!j.signupsOpen);
+      // If we landed on /dashboard#signup but signups are closed, fall back
+      // to the sign-in form so the user isn't stranded on a hidden tab.
+      if (j && !j.signupsOpen && initialMode === 'signup') setMode('login');
+    }).catch(() => {});
+  }, []);
 
   const submitCreds = async (path) => {
     setBusy(true); setErr('');
@@ -546,7 +553,12 @@ function Login({ onAuthed }) {
                          : 'Create an account — a personal org is created automatically.'),
 
       h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
-        tab('login', 'Sign in'), tab('signup', 'Sign up'),
+        tab('login', 'Sign in'),
+        signupsOpen && tab('signup', 'Sign up'),
+        !signupsOpen && h('span', {
+          className: 'px-3 py-1.5 text-[11px] uppercase tracking-wider text-zinc-600',
+          title: 'New signups disabled by the operator. Ask for an invite to join an existing org.',
+        }, '· signups closed'),
       ),
 
       fld('Email', 'email', email, setEmail, {
@@ -580,13 +592,16 @@ function Login({ onAuthed }) {
 
       mode === 'forgot' && h(ForgotPassword, { email, onBack: () => setMode('login') }),
 
-      mode === 'login' && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
+      mode === 'login' && signupsOpen && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
         'New here? ',
         h('a', {
           href: '#signup',
           onClick: (e) => { e.preventDefault(); setMode('signup'); window.location.hash = 'signup'; },
           className: 'text-zinc-300 hover:text-zinc-100',
         }, 'Create an account'),
+      ),
+      mode === 'login' && !signupsOpen && h('div', { className: 'text-center text-[12px] text-zinc-600 mt-4' },
+        'Signups are currently closed. Ask an org owner for an invite.',
       ),
       mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
         'Have one? ',
@@ -2004,15 +2019,12 @@ function App() {
     setSessionAuthed(false); setAuthedAt(Date.now());
   };
 
-  if (sessionAuthed === null) {
-    return h('div', { className: 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
-  }
-  if (!sessionAuthed) {
-    return h(Login, { onAuthed: () => { setSessionAuthed(true); setAuthedAt(Date.now()); } });
-  }
-
+  // IMPORTANT: every hook must be called on EVERY render, in the same order.
+  // useMe + switchOrg below were previously placed AFTER the early returns
+  // for sessionAuthed null/false → React error #310 ("rendered more hooks
+  // than during the previous render") fired the moment a user logged in.
+  // Hoist them above the gates; useMe just no-ops the fetch when not authed.
   const me = useMe(api, authedAt);
-
   const switchOrg = useCallback(async (orgId) => {
     try {
       await api.post('/v1/auth/orgs/switch', { orgId });
@@ -2020,6 +2032,13 @@ function App() {
       setAuthedAt(Date.now());
     } catch (e) { console.warn('org switch failed', e); }
   }, [api]);
+
+  if (sessionAuthed === null) {
+    return h('div', { className: 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
+  }
+  if (!sessionAuthed) {
+    return h(Login, { onAuthed: () => { setSessionAuthed(true); setAuthedAt(Date.now()); } });
+  }
 
   let body;
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });

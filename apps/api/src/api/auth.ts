@@ -86,6 +86,21 @@ const CreateApiKeyBody = z.object({
 });
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  // ── public: client-discoverable auth config ────────────────────────
+  // Lets the dashboard's Login UI hide the Sign-up tab when signups are
+  // closed/invite-only/allowlist instead of letting users hit a dead-end.
+  // Cheap + cacheable; safe to expose (no secrets, just policy flags).
+  .get('/config', async (c) => {
+    const mode = (process.env.DNAH_SIGNUP_MODE ?? 'open').toLowerCase();
+    return c.json({
+      signupMode: mode,
+      signupsOpen: mode === 'open' || mode === 'allowlist',
+      // 'allowlist' is technically open from the UI's perspective: the user
+      // can submit, the server decides yes/no based on their email. Better
+      // UX than hiding the tab and forcing them to email an operator.
+    });
+  })
+
   // ── public: signup ──────────────────────────────────────────────────
   .post('/signup', async (c) => {
     const body = SignupBody.parse(await c.req.json());

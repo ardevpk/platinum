@@ -69,6 +69,7 @@ app.use('*', async (c: any, next: any) => {
 const PUBLIC_AUTH_PATHS = new Set([
   '/v1/auth/signup', '/v1/auth/login',
   '/v1/auth/password-reset/request', '/v1/auth/password-reset/confirm',
+  '/v1/auth/config',
 ]);
 const authMiddleware = async (c: any, next: any) => {
   if (PUBLIC_AUTH_PATHS.has(new URL(c.req.url).pathname)) return next();
