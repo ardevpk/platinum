@@ -324,7 +324,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const rows = await db.select().from(volumes).where(
         and(
           inArray(volumes.id, body.volume_ids),
-          auth.role === 'admin' ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+          (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
         )
       );
       for (const v of rows) {

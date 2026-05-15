@@ -25,7 +25,7 @@ async function loadSession(c: any, sid: string) {
   if (!sess || sess.sandboxId !== sbxId) return null;
   const [sbx] = await db.select().from(sandboxes).where(and(
     eq(sandboxes.id, sbxId),
-    auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
   )).limit(1);
   if (!sbx || sbx.deletedAt) return null;
   if (sbx.state !== 'running' || !sbx.internalIp) return null;
@@ -39,7 +39,7 @@ export const sessionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ cwd: z.string().default('/root') }).parse(await c.req.json().catch(() => ({})));
     const [sbx] = await db.select().from(sandboxes).where(and(
       eq(sandboxes.id, id),
-      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'sandbox not found' }, 404);
     const sid = `sess_${ulid()}`;
@@ -54,7 +54,7 @@ export const sessionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // org B's session ids by guessing sbx_*.
     const [sbx] = await db.select().from(sandboxes).where(and(
       eq(sandboxes.id, id),
-      auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'sandbox not found' }, 404);
     const rows = await db.select().from(sessions).where(eq(sessions.sandboxId, id)).orderBy(desc(sessions.createdAt));

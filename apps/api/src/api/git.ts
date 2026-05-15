@@ -27,7 +27,7 @@ async function loadRunning(c: any): Promise<any | Response> {
   const id = c.req.param('id');
   const [sbx] = await db.select().from(sandboxes).where(and(
     eq(sandboxes.id, id),
-    auth.role === 'admin' ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
   )).limit(1);
   if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
   if (sbx.state !== 'running') return c.json({ error: 'not running', state: sbx.state }, 409);

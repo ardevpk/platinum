@@ -61,9 +61,14 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/', async (c) => {
     const auth = c.get('auth');
-    const rows = await db.select().from(volumes).where(
-      auth.role === 'admin' ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
-    ).orderBy(desc(volumes.createdAt)).limit(200);
+    const includeDeleted = c.req.query('include_deleted') === 'true';
+    // Scope: cookie-session super-admins see only the active org (consistent
+    // with sandboxes/templates); bare ADMIN_TOKEN can opt into cross-org.
+    const orgScope = (auth.role === 'admin' && !auth.sessionId)
+      ? sqlExpr`true`
+      : eq(volumes.orgId, auth.orgId);
+    const where = includeDeleted ? orgScope : and(orgScope, sqlExpr`deleted_at IS NULL`)!;
+    const rows = await db.select().from(volumes).where(where).orderBy(desc(volumes.createdAt)).limit(200);
     return c.json(rows);
   })
 
@@ -71,7 +76,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
-      auth.role === 'admin' ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
     )).limit(1);
     if (!v) return c.json({ error: 'not found' }, 404);
     return c.json(v);
@@ -86,7 +91,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
-      auth.role === 'admin' ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
     return c.json({
@@ -99,7 +104,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
-      auth.role === 'admin' ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
     if (!v.attachedTo) return c.json({ error: 'not attached', volume_id: v.id }, 409);
@@ -115,7 +120,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, id),
-      auth.role === 'admin' ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
     )).limit(1);
     if (!v || v.deletedAt) return c.json({ error: 'not found' }, 404);
     if (v.attachedTo) return c.json({ error: 'volume attached to sandbox', sandbox_id: v.attachedTo }, 409);
