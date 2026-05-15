@@ -468,6 +468,23 @@ const Ico = {
     h('path',   { d: 'M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z' }),
     h('circle', { cx: 12, cy: 12, r: 3 }),
   ]),
+  // camera (Lucide "Camera") — used for the snapshots action button
+  camera: () => _icoSvg([
+    h('path',   { d: 'M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z' }),
+    h('circle', { cx: 12, cy: 13, r: 3 }),
+  ]),
+  // database (Lucide "Database") — Volumes tab + attach actions
+  disk: () => _icoSvg([
+    h('ellipse', { cx: 12, cy: 5, rx: 9, ry: 3 }),
+    h('path',    { d: 'M3 5v14a9 3 0 0 0 18 0V5' }),
+    h('path',    { d: 'M3 12a9 3 0 0 0 18 0' }),
+  ]),
+  // history (Lucide "History") — Webhook deliveries
+  history: () => _icoSvg([
+    h('path',     { d: 'M3 12a9 9 0 1 0 9-9 9.74 9.74 0 0 0-6.74 2.74L3 8' }),
+    h('path',     { d: 'M3 3v5h5' }),
+    h('path',     { d: 'M12 7v5l4 2' }),
+  ]),
 };
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
@@ -781,6 +798,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
   const items = [
     ['sandboxes', 'Sandboxes'],
     ['templates', 'Templates'],
+    ['volumes',   'Volumes'],
     ['billing',   'Billing'],
     ['webhooks',  'Webhooks'],
     ['account',   'Account'],
@@ -882,6 +900,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [cpu, setCpu]         = useState(1);
   const [ram, setRam]         = useState(256);
   const [disk, setDisk]       = useState(2);
+  // Region pin (optional). Blank = scheduler picks any region. We don't
+  // populate a dropdown from /v1/internal/admin/hosts because that requires
+  // ADMIN_TOKEN and most users don't have it; a free-text input is fine
+  // for the small set of regions we ship today (fr-par, etc.).
+  const [region, setRegion]   = useState('');
   const [query, setQuery]     = useState('');
   const debouncedQuery        = useDebounced(query, 300);
   const [stateFilter, setStateFilter] = useState('all');
@@ -951,6 +974,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     try {
       const r = await api.post('/v1/sandboxes', {
         template: tpl, cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
+        ...(region.trim() ? { region: region.trim() } : {}),
       });
       toast.success(`spawning ${r.id} (${tpl}${r.warm ? ' · warm' : ''})`);
       setOffset(0); await refresh();
@@ -972,6 +996,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 
   // Per-sandbox modals
   const [portsFor, setPortsFor] = useState(null);
+  const [snapsFor, setSnapsFor] = useState(null);
 
   const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
   const sweepFailed = async () => {
@@ -1036,6 +1061,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         type: 'number', min: 1, max: 100, step: 1, value: disk, onChange: e => setDisk(e.target.value),
         className: 'input', style: { width: 80 },
       }),
+      h('span', { className: 'text-zinc-500 ml-3 mr-1' }, 'region'),
+      h('input', {
+        type: 'text', value: region, onChange: e => setRegion(e.target.value),
+        placeholder: 'any', className: 'input', style: { width: 110 }, title: 'pin to region (e.g. fr-par); blank = any',
+      }),
       h('span', { className: 'text-zinc-600 ml-3' }, 'defaults snap to the chosen template'),
     ),
 
@@ -1057,6 +1087,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
             h(SortTh, { sort, onSort, k: 'id',          label: 'id' }),
             h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
             h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
+            h(SortTh, { sort, onSort, k: 'region',      label: 'region' }),
             h(SortTh, { sort, onSort, k: (s) => s.ramMb ?? s.ram_mb, label: 'ram', align: 'right' }),
             h(SortTh, { sort, onSort, k: 'internalIp',  label: 'ip' }),
             h(SortTh, { sort, onSort, k: (s) => (s.exposedPorts || []).length, label: 'ports', align: 'right' }),
@@ -1066,9 +1097,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 9, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-16 text-center' },
+              ? h('tr', null, h('td', { colSpan: 9, className: 'py-16 text-center' },
                   data.total === 0
                     ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
                         h('div', { className: 'text-[14px] text-zinc-400' }, 'No sandboxes yet.'),
@@ -1087,6 +1118,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, s.id),
                   h('td', null, h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
                   h('td', { className: 'text-zinc-400 text-[13px]' }, s.templateName || s.template_name || s.template || '—'),
+                  h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' }, s.region || '—'),
                   h('td', { className: 'text-right text-zinc-400 text-[13px] tabular-nums' }, (s.ram_mb ?? s.ramMb ?? '—'), ' MiB'),
                   h('td', { className: 'text-zinc-500 text-[13px] font-mono' }, s.internalIp || '—'),
                   h('td', { className: 'text-right text-zinc-500 text-[13px] tabular-nums' }, portCount || '—'),
@@ -1094,6 +1126,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   h('td', { className: 'text-right whitespace-nowrap' },
                     s.state === 'running' && h(IconBtn, { icon: 'ports',  label: 'exposed ports',          onClick: () => setPortsFor(s) }),
                     s.state === 'running' && h(IconBtn, { icon: 'shell',  label: 'open shell',             onClick: () => onTerminal(s) }),
+                    s.state === 'running' && h(IconBtn, { icon: 'camera', label: 'snapshots',              onClick: () => setSnapsFor(s) }),
                     s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause sandbox',          onClick: () => act(s.id, 'pause') }),
                     s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume sandbox',         onClick: () => act(s.id, 'resume') }),
                     s.state === 'running' && h(IconBtn, { icon: 'fork',   label: 'fork (snapshot+clone)',  onClick: () => act(s.id, 'fork') }),
@@ -1109,6 +1142,61 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     data.total > 0 && h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
 
     portsFor && h(PortsModal, { api, sandbox: portsFor, onClose: () => setPortsFor(null), onChange: refresh }),
+    snapsFor && h(SnapshotsModal, { api, sandbox: snapsFor, onClose: () => setSnapsFor(null) }),
+  );
+}
+
+// Snapshots modal — list snapshots for a sandbox + take new + delete + restore.
+// Wraps GET/POST/DELETE /v1/sandboxes/:id/snapshots(/:snapId) and POST /:id/restore.
+function SnapshotsModal({ api, sandbox, onClose }) {
+  const [rows, setRows] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr]   = useState('');
+  const refresh = useCallback(async () => {
+    try { const r = await api.get(`/v1/sandboxes/${sandbox.id}/snapshots`); setRows(r); setErr(''); }
+    catch (e) { setErr(String(e?.message || e)); }
+  }, [api, sandbox.id]);
+  useEffect(() => { refresh(); }, [refresh]);
+  const take = async () => {
+    setBusy(true);
+    try { const r = await api.post(`/v1/sandboxes/${sandbox.id}/snapshot`, {});
+          toast.success(`snapshot ${r.id} (${(r.size_bytes/1024/1024).toFixed(0)}MB · ${r.took_ms}ms${r.signed ? ' · signed' : ''})`);
+          await refresh();
+    } catch { /* toasted */ } finally { setBusy(false); }
+  };
+  const del = async (sid) => {
+    if (!confirm(`Delete snapshot ${sid}? Frees ~size on the host.`)) return;
+    try { await api.del(`/v1/sandboxes/${sandbox.id}/snapshots/${sid}`); toast.success('deleted'); await refresh(); }
+    catch { /* toasted */ }
+  };
+  const restore = async (sid) => {
+    if (!confirm(`Restore ${sandbox.id} from snapshot ${sid}? Live state will be replaced.`)) return;
+    try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); onClose(); }
+    catch { /* toasted */ }
+  };
+  return h(Modal, { title: `Snapshots · ${sandbox.id}`, onClose, wide: true },
+    err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
+    h('div', { className: 'flex justify-between items-center mb-3' },
+      h('div', { className: 'text-[12px] text-zinc-500' }, 'Each snapshot saves CPU + RAM + disk state. Signed (Ed25519) so /restore can verify before booting.'),
+      h('button', { onClick: take, disabled: busy, className: 'btn-primary text-[12px]' }, busy ? 'snapshotting…' : '+ snapshot now'),
+    ),
+    rows == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading…')
+      : rows.length === 0 ? h('div', { className: 'text-zinc-500 text-[12px] text-center py-6' }, 'no snapshots yet')
+      : h('table', { className: 'w-full data-table text-[12px]' },
+          h('thead', { className: 'text-zinc-500' },
+            h('tr', null, h('th', null, 'id'), h('th', null, 'size'), h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'))),
+          h('tbody', { className: 'divide-y divide-zinc-900' }, rows.map(s =>
+            h('tr', { key: s.id },
+              h('td', { className: 'font-mono text-zinc-300' }, s.id),
+              h('td', { className: 'tabular-nums text-zinc-400' }, ((s.sizeBytes ?? s.size_bytes ?? 0) / 1024 / 1024).toFixed(0), ' MiB'),
+              h('td', { className: 'text-zinc-500' }, fmtDate(s.createdAt || s.created_at)),
+              h('td', { className: 'text-right whitespace-nowrap' },
+                h('button', { onClick: () => restore(s.id), className: 'btn-ghost text-[11px] mr-1' }, 'restore'),
+                h('button', { onClick: () => del(s.id),    className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
+              ),
+            ),
+          )),
+        ),
   );
 }
 
@@ -1769,6 +1857,7 @@ function Webhooks({ api, authedAt }) {
   // so the user can copy it before navigating away — server never sends it
   // again, and we don't want them to have to delete + recreate to recover.
   const [createdSecret, setCreatedSecret] = useState(null);
+  const [deliveriesFor, setDeliveriesFor] = useState(null);
   const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(String(e?.message || e)));
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt]);
   const create = async () => {
@@ -1832,7 +1921,8 @@ function Webhooks({ api, authedAt }) {
                   h('td', { className: 'text-zinc-200 text-[13px] font-mono' }, w.url),
                   h('td', { className: 'text-zinc-400 text-[13px]' }, (w.events || ['*']).join(', ')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(w.created_at || w.createdAt)),
-                  h('td', { className: 'text-right' },
+                  h('td', { className: 'text-right whitespace-nowrap' },
+                    h('button', { onClick: () => setDeliveriesFor(w), className: 'btn-ghost text-[12px] mr-1' }, 'deliveries'),
                     h('button', { onClick: () => del(w.id), className: 'btn-ghost danger' }, 'delete'),
                   ),
                 ),
@@ -1840,6 +1930,185 @@ function Webhooks({ api, authedAt }) {
         ),
       ),
     ),
+    deliveriesFor && h(DeliveriesModal, { api, webhook: deliveriesFor, onClose: () => setDeliveriesFor(null) }),
+  );
+}
+
+// Webhook deliveries modal — surface what GET /v1/webhooks/:id/deliveries
+// returns. Lets the user actually see WHY their endpoint isn't getting hit
+// (4xx, timeout, DNS) instead of guessing. Manual retry button on
+// failed/dead_letter rows hits POST /:id/deliveries/:dlvId/retry.
+function DeliveriesModal({ api, webhook, onClose }) {
+  const [rows, setRows] = useState(null);
+  const [filter, setFilter] = useState('');
+  const [err, setErr] = useState('');
+  const refresh = useCallback(async () => {
+    try { const r = await api.get(`/v1/webhooks/${webhook.id}/deliveries${filter ? `?status=${filter}` : ''}`);
+          setRows(r.rows || []); setErr('');
+    } catch (e) { setErr(String(e?.message || e)); }
+  }, [api, webhook.id, filter]);
+  useEffect(() => { refresh(); }, [refresh]);
+  // Poll every 5 s so users see retries land without manual refresh.
+  usePolling(refresh, 5000, [refresh]);
+  const retry = async (dlvId) => {
+    try { await api.post(`/v1/webhooks/${webhook.id}/deliveries/${dlvId}/retry`, {}); toast.success('queued for retry'); await refresh(); }
+    catch { /* toasted */ }
+  };
+  const colour = (s) =>
+    s === 'success'     ? 'border-emerald-700 text-emerald-400'
+  : s === 'failed'      ? 'border-amber-700  text-amber-400'
+  : s === 'dead_letter' ? 'border-red-700    text-red-400'
+  :                       'border-zinc-700   text-zinc-400';
+  return h(Modal, { title: `Deliveries · ${webhook.url}`, onClose, wide: true },
+    err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
+    h('div', { className: 'flex items-center gap-2 mb-3 text-[12px]' },
+      h('span', { className: 'text-zinc-500' }, 'filter:'),
+      ...['', 'success', 'failed', 'dead_letter', 'pending'].map(s =>
+        h('button', { key: s || 'all',
+          onClick: () => setFilter(s),
+          className: 'btn-ghost text-[11px] ' + (filter === s ? 'border-brand-700 text-brand-400' : ''),
+        }, s || 'all')),
+    ),
+    rows == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading…')
+      : rows.length === 0 ? h('div', { className: 'text-zinc-500 text-[12px] text-center py-6' }, 'no deliveries')
+      : h('table', { className: 'w-full data-table text-[12px]' },
+          h('thead', { className: 'text-zinc-500' },
+            h('tr', null, h('th', null, 'when'), h('th', null, 'event'), h('th', null, 'status'),
+              h('th', null, 'attempt'), h('th', null, 'http'), h('th', null, 'detail'),
+              h('th', { className: 'text-right' }, ''))),
+          h('tbody', { className: 'divide-y divide-zinc-900' }, rows.map(d =>
+            h('tr', { key: d.id },
+              h('td', { className: 'text-zinc-500 whitespace-nowrap' }, fmtDate(d.created_at || d.createdAt)),
+              h('td', { className: 'text-zinc-300 font-mono' }, d.event),
+              h('td', null, h('span', { className: 'badge ' + colour(d.status) }, d.status)),
+              h('td', { className: 'text-zinc-400 tabular-nums' }, (d.attempt ?? 0) + 1),
+              h('td', { className: 'text-zinc-400 tabular-nums' }, d.response_code ?? '—'),
+              h('td', { className: 'text-zinc-500 max-w-[300px] truncate' }, d.error_message || (d.response_body_sample ?? '').slice(0, 120) || '—'),
+              h('td', { className: 'text-right whitespace-nowrap' },
+                (d.status === 'failed' || d.status === 'dead_letter') &&
+                  h('button', { onClick: () => retry(d.id), className: 'btn-ghost text-[11px]' }, 'retry now'),
+              ),
+            ),
+          )),
+        ),
+  );
+}
+
+// ── volumes tab ────────────────────────────────────────────────────
+// CRUD + hot attach/detach. Volumes are host-local in v1 — the panel shows
+// which host each lives on so users understand why "attach" enumerates only
+// sandboxes on the same host.
+function Volumes({ api, me, authedAt }) {
+  const [rows, setRows] = useState(null);
+  const [err, setErr] = useState('');
+  const [size, setSize] = useState(1);
+  const [busy, setBusy] = useState(false);
+  const [attachFor, setAttachFor] = useState(null);   // volume row to attach
+  const refresh = useCallback(async () => {
+    try { const r = await api.get('/v1/volumes'); setRows(r); setErr(''); }
+    catch (e) { setErr(String(e?.message || e)); }
+  }, [api]);
+  useEffect(() => { setRows(null); refresh(); }, [api, authedAt, refresh]);
+  usePolling(refresh, 5000, [refresh]);
+  const create = async () => {
+    setBusy(true);
+    try { await api.post('/v1/volumes', { size_gb: Number(size) }); toast.success('volume created'); await refresh(); }
+    catch { /* toasted */ } finally { setBusy(false); }
+  };
+  const detach = async (id) => {
+    if (!confirm('Detach this volume? In-flight writes are flushed first.')) return;
+    try { await api.post(`/v1/volumes/${id}/detach`, {}); toast.success('detached'); await refresh(); }
+    catch { /* toasted */ }
+  };
+  const del = async (id) => {
+    if (!confirm('Delete this volume? Backing file is freed.')) return;
+    try { await api.del(`/v1/volumes/${id}`); toast.success('deleted'); await refresh(); }
+    catch { /* toasted */ }
+  };
+  return h(React.Fragment, null,
+    h('div', { className: 'flex flex-wrap items-end gap-2 mb-4' },
+      h('div', { className: 'text-[12px] text-zinc-500 mr-auto' },
+        'Persistent ext4 volumes. Attach to a running sandbox at /mnt/data (or any path). Survives sandbox stop / start / delete.'),
+      h('span', { className: 'text-[12px] text-zinc-500' }, 'size'),
+      h('input', { type: 'number', min: 1, max: 500, value: size, onChange: e => setSize(e.target.value), className: 'input', style: { width: 80 } }),
+      h('span', { className: 'text-[12px] text-zinc-500' }, 'GiB'),
+      h('button', { onClick: create, disabled: busy, className: 'btn-primary text-[12px]' }, busy ? 'creating…' : '+ new volume'),
+    ),
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h('th', null, 'id'), h('th', null, 'state'), h('th', null, 'size'),
+            h('th', null, 'host'), h('th', null, 'attached to'), h('th', null, 'mount'),
+            h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'),
+          )),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          rows == null ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' }, 'no volumes yet — click + new volume above'))
+          : rows.map(v => h('tr', { key: v.id },
+              h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, v.id),
+              h('td', null, h('span', { className: 'badge ' + (v.state === 'attached' ? 'border-emerald-700 text-emerald-400' : v.state === 'available' ? 'border-zinc-700 text-zinc-400' : 'border-amber-700 text-amber-400') }, v.state)),
+              h('td', { className: 'text-zinc-400 text-[13px] tabular-nums' }, (v.sizeGb ?? v.size_gb) + ' GiB'),
+              h('td', { className: 'text-zinc-500 text-[12px] font-mono' }, (v.hostId ?? v.host_id ?? '—').slice(0, 22)),
+              h('td', { className: 'text-zinc-500 text-[12px] font-mono' }, (v.attachedTo ?? v.attached_to) || '—'),
+              h('td', { className: 'text-zinc-500 text-[12px] font-mono' }, v.mountPath ?? v.mount_path ?? '—'),
+              h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(v.createdAt ?? v.created_at)),
+              h('td', { className: 'text-right whitespace-nowrap' },
+                v.state === 'available' && h('button', { onClick: () => setAttachFor(v), className: 'btn-ghost text-[11px] mr-1' }, 'attach'),
+                v.state === 'attached'  && h('button', { onClick: () => detach(v.id), className: 'btn-ghost text-[11px] mr-1' }, 'detach'),
+                v.state !== 'attached'  && h('button', { onClick: () => del(v.id),    className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
+              ),
+            )),
+        ),
+      ),
+    ),
+    attachFor && h(VolumeAttachModal, { api, volume: attachFor, onClose: () => setAttachFor(null), onDone: () => { setAttachFor(null); refresh(); } }),
+  );
+}
+
+// Pick a sandbox + mount path for hot-attach. Filters the sandbox list to
+// those on the same host as the volume since cross-host attach isn't a
+// thing in v1 (backing file is host-local).
+function VolumeAttachModal({ api, volume, onClose, onDone }) {
+  const [sandboxes, setSandboxes] = useState(null);
+  const [target, setTarget] = useState('');
+  const [mount, setMount] = useState('/mnt/data');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api.get('/v1/sandboxes?paginated=true&limit=200').then(r => {
+      const candidates = (r.rows || r).filter(s =>
+        s.state === 'running' && (s.hostId === volume.hostId || s.host_id === (volume.hostId ?? volume.host_id))
+      );
+      setSandboxes(candidates);
+      if (candidates[0]) setTarget(candidates[0].id);
+    }).catch(() => setSandboxes([]));
+  }, [api, volume.id, volume.hostId]);
+  const submit = async () => {
+    if (!target) return;
+    setBusy(true);
+    try { await api.post(`/v1/volumes/${volume.id}/attach`, { sandbox_id: target, mount_path: mount });
+          toast.success(`attached to ${target} at ${mount}`); onDone();
+    } catch { /* toasted */ } finally { setBusy(false); }
+  };
+  return h(Modal, { title: `Attach ${volume.id}`, onClose },
+    h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
+      'Hot-attaches the volume to a running sandbox on the same host (', (volume.hostId ?? volume.host_id ?? '?').slice(0, 22), '). ',
+      'CH virtio-blk add-disk + guest mount. ~300 ms.'),
+    sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
+    : sandboxes.length === 0 ? h('div', { className: 'text-amber-400 text-[12px]' },
+        'No running sandboxes on this volume\'s host. Spawn one first, or use volume_ids at create time for cold-attach.')
+    : h(React.Fragment, null,
+        h('div', { className: 'label' }, 'sandbox'),
+        h('select', { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
+          sandboxes.map(s => h('option', { key: s.id, value: s.id }, s.id, ' (', s.templateName ?? s.template_name ?? s.template, ')'))),
+        h('div', { className: 'label' }, 'mount path'),
+        h('input', { value: mount, onChange: e => setMount(e.target.value), className: 'input mb-4', placeholder: '/mnt/data' }),
+        h('div', { className: 'flex justify-end gap-2' },
+          h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
+          h('button', { onClick: submit, disabled: busy, className: 'btn-primary' }, busy ? 'attaching…' : 'attach'),
+        ),
+      ),
   );
 }
 
@@ -2206,6 +2475,7 @@ function App() {
   let body;
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
+  else if (tab === 'volumes')   body = h(Volumes,   { api, me, authedAt });
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()) });
