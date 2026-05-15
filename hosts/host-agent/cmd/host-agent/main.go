@@ -1625,7 +1625,16 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		// Redirect CH at our patched dir, not the parent's.
 		snapDir = cloneSnapDir
 	} else {
-		// Non-clone restore: re-create the disk + TAP exactly as the snapshot had them.
+		// Non-clone restore: re-create the disk + TAP exactly as the snapshot
+		// had them. AND patch the config (same way clones do) so CH actually
+		// honors the snapshot's vsock/net/disk devices instead of ignoring
+		// them when --kernel is passed. The previous "non-clone keeps
+		// --kernel" path made CH come up with the default 512 MB config and
+		// no vsock device, so the in-VM agent was never reachable post-
+		// restore — every /v1/sandboxes/:id/restore failed with "in-VM agent
+		// didn't respond within 1m30s" until the sandbox flipped to
+		// failed-start. Now: write a patched config.json into a per-sandbox
+		// snap dir, point CH at that, drop --kernel + --net.
 		if len(cfg.Disks) > 0 {
 			dst := cfg.Disks[0].Path
 			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil { return "", err }
@@ -1649,34 +1658,39 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			usedIPs[ipOct] = true
 			ipMu.Unlock()
 			if collided {
-				// Recovery (or stop-snap restore) brought back an IP that's
-				// already in use by a live VM. Bridge can't disambiguate two
-				// MAC owners on the same IP — neighbor entries flap and both
-				// VMs lose connectivity. Fail fast so the CP can re-schedule
-				// instead of silently corrupting state.
 				teardownTAP(tapName)
 				return "", fmt.Errorf("ip collision: %s already in use on this host (bridge would conflict)", ip)
 			}
 		}
+		// Build a patched per-sandbox snap dir mirroring the clone-path layout.
+		patchSnapDir := filepath.Join(jailDir, "snap")
+		if err := os.MkdirAll(patchSnapDir, 0755); err != nil { return "", err }
+		var diskDst string
+		if len(cfg.Disks) > 0 { diskDst = cfg.Disks[0].Path }
+		patched, err := patchSnapshotConfig(cfgBytes, mac, mac, tapName, diskDst, filepath.Join(jailDir, "vsock.sock"))
+		if err != nil { return "", fmt.Errorf("patch restore config: %w", err) }
+		if err := os.WriteFile(filepath.Join(patchSnapDir, "config.json"), patched, 0644); err != nil {
+			return "", err
+		}
+		for _, f := range []string{"state.json", "memory-ranges"} {
+			_ = os.Remove(filepath.Join(patchSnapDir, f))
+			if err := os.Symlink(filepath.Join(snapDir, f), filepath.Join(patchSnapDir, f)); err != nil {
+				return "", fmt.Errorf("symlink %s: %w", f, err)
+			}
+		}
+		snapDir = patchSnapDir
 	}
 
 	// CH 51's --restore loads kernel/memory/disks/net/vsock from the snapshot's
-	// config.json. For CLONES we've patched that config with this clone's TAP/
-	// MAC/disk/vsock paths, so passing extra --kernel/--net flags here makes
-	// CH ignore the snapshot entirely (verified empirically — VM came up with
-	// 512 MB default config, no vsock device). For non-clones (single restore)
-	// the original behaviour stands: pass --kernel/--net to match the legacy
-	// in-flight VM recovery path.
+	// config.json. Both clone AND non-clone paths now use a patched config
+	// (vsock socket + serial backend + tap/mac), so DON'T pass --kernel /
+	// --net here — those flags make CH silently fall back to its built-in
+	// defaults and ignore the saved devices (vsock vanishes; in-VM agent
+	// becomes unreachable; sandbox flips to failed-start after 1m30s).
 	args := []string{
 		"--api-socket", apiSock,
 		"--restore", fmt.Sprintf("source_url=file://%s", snapDir),
 		"--seccomp", "true",
-	}
-	if !clone {
-		args = append(args, "--kernel", kernelPath)
-		if tapName != "" && mac != "" {
-			args = append(args, "--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac))
-		}
 	}
 	_ = vsockCid
 	cmd := exec.Command(chBinary, args...)

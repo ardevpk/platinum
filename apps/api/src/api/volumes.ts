@@ -77,6 +77,39 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(v);
   })
 
+  // Daytona-parity endpoints. v1 uses static attach: volumes are bound to a
+  // sandbox at sandbox-create time via POST /v1/sandboxes {volume_ids:[…]}.
+  // Hot-attach to a running VM requires CH virtio-blk add-disk + guest-side
+  // mount (the host-agent volume.create command path). Until that lands,
+  // these return 409 with the workflow so SDK callers don't see a bare 404.
+  .post('/:id/attach', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(
+      eq(volumes.id, c.req.param('id')),
+      auth.role === 'admin' ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+    )).limit(1);
+    if (!v) return c.json({ error: 'volume not found' }, 404);
+    return c.json({
+      error: 'hot-attach not supported in v1',
+      workflow: 'pass volume_ids:["' + v.id + '"] to POST /v1/sandboxes when creating a sandbox; the volume mounts at /mnt/data and persists across sandbox stop/start. Hot-attach to a running sandbox is on the roadmap.',
+    }, 409);
+  })
+
+  .post('/:id/detach', async (c) => {
+    const auth = c.get('auth');
+    const [v] = await db.select().from(volumes).where(and(
+      eq(volumes.id, c.req.param('id')),
+      auth.role === 'admin' ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+    )).limit(1);
+    if (!v) return c.json({ error: 'volume not found' }, 404);
+    if (!v.attachedTo) return c.json({ error: 'not attached', volume_id: v.id }, 409);
+    return c.json({
+      error: 'hot-detach not supported in v1',
+      workflow: 'delete the parent sandbox to detach the volume — DELETE /v1/sandboxes/' + v.attachedTo + '. The volume row keeps living and can be re-attached to a new sandbox at create time.',
+      attached_to: v.attachedTo,
+    }, 409);
+  })
+
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');

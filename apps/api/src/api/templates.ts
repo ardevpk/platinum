@@ -53,9 +53,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const paginated = c.req.query('paginated') === 'true';
     // Org users see: their own templates + global templates (org_id IS NULL).
-    // Admins default to the same active-org view so the dashboard's org
-    // switcher works for them too; ?org_id=* opts into the cross-org view.
-    const adminCrossOrg = auth.role === 'admin' && c.req.query('org_id') === '*';
+    // Cookie-session super-admins use the same view (so dashboard org switch
+    // actually changes the list); only bare ADMIN_TOKEN can opt into cross-org.
+    const adminCrossOrg = auth.role === 'admin' && !auth.sessionId && c.req.query('org_id') === '*';
     const where = adminCrossOrg
       ? sqlExpr`true`
       : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;

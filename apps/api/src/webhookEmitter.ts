@@ -21,7 +21,7 @@ export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<
       rows = await db.execute(sql`
         SELECT id, url, secret, events FROM webhooks
          WHERE org_id = ${orgId}
-           AND enabled = 'true'
+           AND enabled = true
       `) as any;
     } catch { return; }
     if (!rows.length) return;
