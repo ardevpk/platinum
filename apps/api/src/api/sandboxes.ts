@@ -542,10 +542,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
 
+    // Inject sandbox.envVars in front of the user's argv. /run-code already
+    // does this; /exec did not, so envVars set at create time silently
+    // weren't visible to /exec callers — verified bug, surprising DX.
+    // Same key validation + `env --` end-of-options sentinel as /run-code.
+    const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+    const ev = (sbx as any).envVars as Record<string, string> | undefined;
+    let cmdToRun = body.cmd;
+    if (ev && Object.keys(ev).length) {
+      const envArgs = ['env', '--'];
+      for (const [k, v] of Object.entries(ev)) {
+        if (!ENV_KEY_RE.test(k)) return c.json({ error: `invalid env var key: ${k}` }, 400);
+        if (typeof v !== 'string')  return c.json({ error: `invalid env var value for ${k}` }, 400);
+        envArgs.push(`${k}=${v}`);
+      }
+      cmdToRun = [...envArgs, ...body.cmd];
+    }
+
     // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
     if (sbx.internalIp) {
       try {
-        const result = await execInvm(sbx.id, body.cmd, body.timeout_ms);
+        const result = await execInvm(sbx.id, cmdToRun, body.timeout_ms);
         // Fire-and-forget audit + activity touch — neither blocks the response.
         audit(auth, 'sandbox.exec', id, c).catch(() => {});
         db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
@@ -562,7 +579,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.exec',
-      payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: body.cmd, timeoutMs: body.timeout_ms },
+      payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs: body.timeout_ms },
       status: 'pending',
     });
     const deadline = Date.now() + body.timeout_ms + 5000;
