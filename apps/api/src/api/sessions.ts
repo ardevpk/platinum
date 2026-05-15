@@ -104,9 +104,24 @@ export const sessionsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Pass user cmd via env so the wrap stays single-line. Embedding multi-line
     // user code directly in an argv entry made execve return EINVAL on the
     // in-VM Go side.
+    //
+    // Inject sandbox.envVars too — same DX gap as /exec used to have. Validate
+    // key shape (env(1) parses bare K=V; bad keys silently get dropped). The
+    // `--` end-of-options sentinel keeps user-supplied values starting with `-`
+    // from being treated as env(1) flags.
+    const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+    const envArgs: string[] = ['env', '--', `DNAH_USER_CMD=${body.cmd}`];
+    const ev = (r.sbx as any).envVars as Record<string, string> | undefined;
+    if (ev && Object.keys(ev).length) {
+      for (const [k, v] of Object.entries(ev)) {
+        if (!ENV_KEY_RE.test(k)) return c.json({ error: `invalid env var key: ${k}` }, 400);
+        if (typeof v !== 'string')  return c.json({ error: `invalid env var value for ${k}` }, 400);
+        envArgs.push(`${k}=${v}`);
+      }
+    }
     const result = await execInvm(
       r.sbx.id,
-      ['env', `DNAH_USER_CMD=${body.cmd}`, 'bash', '-lc', wrapped],
+      [...envArgs, 'bash', '-lc', wrapped],
       body.timeout_ms,
     );
     let stdout = result.stdout ?? '';
