@@ -15,7 +15,7 @@ import { db } from "./db/client";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { schedule } from "./scheduler";
+import { schedule, scheduleOnHost } from "./scheduler";
 
 export const POOL_ORG_ID = "org_pool_warm_internal";
 
@@ -74,9 +74,15 @@ export function poolConfigForTemplate(name: string): PoolConfig | undefined {
 
 let started = false;
 
-// In-memory cache of which snapshot templates we've built. Reset on process restart;
-// in that case the next refill round will detect missing template via host-agent and rebuild.
-const snapshotsBuilt = new Map<string, boolean>();
+// Per-host cache of which snapshot templates exist on each host's disk. Snapshot
+// templates are NOT replicated across hosts (no shared storage today), so a
+// freshly-onboarded host has none of them — restore_clone there 500s with
+// "snapshot-template missing" until we build one for that host.
+// Key: `${hostId}|${snapshotName}`. Reset on CP restart (next maintain cycle
+// re-checks; the per-host buildSnapshotTemplate is idempotent on the host-agent
+// side — the host writes meta.json + memory-ranges atomically, and an existing
+// dir is overwritten if re-built).
+const snapshotsBuiltPerHost = new Map<string, boolean>();
 
 export async function ensurePoolOrg(): Promise<void> {
   await db.execute(sql`INSERT INTO orgs (id, name) VALUES (${POOL_ORG_ID}, ${"(warm-pool internal)"}) ON CONFLICT (id) DO NOTHING`);
@@ -167,12 +173,20 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
   return false;
 }
 
-// Build a snapshot template by cold-booting a builder VM, snapshotting it, killing source.
-// Returns true on success, false on failure (caller falls back to cold-boot pool refill).
-async function buildSnapshotTemplate(cfg: PoolConfig): Promise<boolean> {
+// Build a snapshot template by cold-booting a builder VM on a SPECIFIC host,
+// snapshotting it (lands at /var/dnah/data/snapshot-templates/<name>/ on that
+// host), killing the builder. Returns true on success.
+//
+// Pinning to a target host is what makes multi-host warm-pool actually work
+// — every host needs its own copy of the snapshot dir. The previous code
+// only built once (on whichever host the scheduler picked) and other hosts
+// were stuck 500'ing on restore_clone forever.
+async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Promise<boolean> {
   const [tpl] = await db.select().from(templates).where(eq(templates.name, cfg.template)).limit(1);
   if (!tpl || tpl.state !== "ready") return false;
-  const placement = await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb });
+  const placement = targetHostId
+    ? await scheduleOnHost(targetHostId, { cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb })
+    : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb });
   if (!placement) return false;
 
   const builderId = `sbx_${ulid()}`;
@@ -292,15 +306,29 @@ async function poolSize(cfg: PoolConfig): Promise<number> {
 }
 
 async function maintainOnce(): Promise<void> {
+  // Discover ready hosts so we can ensure the snapshot template exists on
+  // each one before refilling there.
+  const readyHosts = await db.execute(sql`
+    SELECT id FROM ${hosts}
+     WHERE state = 'ready'
+       AND extract(epoch from now() - last_heartbeat) < 60
+  `);
+  const hostIds: string[] = (readyHosts as any[]).map(r => r.id);
+  if (!hostIds.length) return;
+
   for (const cfg of POOL_CONFIGS) {
     try {
-      // Bootstrap snapshot template once per process. Failures are tolerated — we'll retry
-      // next pass. While we don't yet have a built snapshot, pool refill skips this cycle.
-      if (!snapshotsBuilt.get(cfg.snapshotName)) {
-        const ok = await buildSnapshotTemplate(cfg);
-        if (!ok) continue;
-        snapshotsBuilt.set(cfg.snapshotName, true);
+      // Build the snapshot template on EVERY ready host the first time we
+      // see it. Without this, only the first host that ran a builder has
+      // the snapshot, and provisionPoolVM scheduling onto a different host
+      // 500s on restore_clone for that host's lifetime.
+      for (const hostId of hostIds) {
+        const k = `${hostId}|${cfg.snapshotName}`;
+        if (snapshotsBuiltPerHost.get(k)) continue;
+        const ok = await buildSnapshotTemplate(cfg, hostId);
+        if (ok) snapshotsBuiltPerHost.set(k, true);
       }
+
       const have = await poolSize(cfg);
       const need = cfg.size - have;
       for (let i = 0; i < need; i++) {

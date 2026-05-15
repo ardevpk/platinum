@@ -124,6 +124,32 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
   return { hostId: row.id, vsockCid };
 }
 
+// Place a sandbox on a SPECIFIC host (capacity-checked) — used by the warm
+// pool to build its snapshot template on every ready host, not just whichever
+// the scheduler happened to pick. Returns null if the host can't fit the
+// request (caller will fall back / skip).
+export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: number; diskGb: number; gpus?: number }): Promise<Placement | null> {
+  const gpus = req.gpus ?? 0;
+  const upd = await db.execute(sql`
+    UPDATE ${hosts}
+       SET cpu_allocated      = cpu_allocated + ${req.cpu},
+           ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
+           disk_allocated_gb  = disk_allocated_gb + ${req.diskGb},
+           gpu_allocated      = gpu_allocated + ${gpus}
+     WHERE id = ${hostId}
+       AND state = 'ready'
+       AND extract(epoch from now() - last_heartbeat) < 60
+       AND (cpu_total - cpu_allocated) >= ${req.cpu}
+       AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+       AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
+       AND (gpu_total - gpu_allocated) >= ${gpus}
+     RETURNING id
+  `);
+  if (!(upd as any[])[0]) return null;
+  const vsockCid = await allocVsockCid(hostId);
+  return { hostId, vsockCid };
+}
+
 // Allocate a vsockCid that's free on the chosen host. Random pick + collision
 // re-roll. Birthday math: ~370 active sandboxes / host before a single random
 // in [100, 100100) hits 50% chance; this keeps allocation correct even in the
