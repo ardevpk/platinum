@@ -1076,7 +1076,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         ),
       ),
     ),
-    h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+    // Hide pagination when there's nothing to page through. Otherwise the
+    // empty-state CTA gets a "no rows" line stacked under it.
+    data.total > 0 && h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
 
     portsFor && h(PortsModal, { api, sandbox: portsFor, onClose: () => setPortsFor(null), onChange: refresh }),
   );
@@ -1456,7 +1458,7 @@ function Templates({ api, me, authedAt }) {
         ),
       ),
     ),
-    h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+    data.total > 0 && h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
 
     showNew && h(NewTemplateModal, {
       api,
@@ -1608,12 +1610,13 @@ function NewTemplateModal({ api, onClose, onCreated }) {
 }
 
 // ── billing tab ────────────────────────────────────────────────────
-function Billing({ api }) {
+function Billing({ api, authedAt }) {
   const [usage, setUsage] = useState(null);
   const [err, setErr] = useState('');
   useEffect(() => {
+    setUsage(null);
     api.get('/v1/billing/usage').then(setUsage).catch(e => setErr(String(e?.message || e)));
-  }, [api]);
+  }, [api, authedAt]);
   if (err) return h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err);
   if (!usage) return h('div', { className: 'text-zinc-500 text-[13px]' }, 'loading…');
 
@@ -1700,12 +1703,12 @@ function BillingByEventTable({ byEvent }) {
 }
 
 // ── webhooks tab ───────────────────────────────────────────────────
-function Webhooks({ api }) {
+function Webhooks({ api, authedAt }) {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState('');
   const [url, setUrl] = useState('');
   const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(String(e?.message || e)));
-  useEffect(() => { refresh(); }, [api]);
+  useEffect(() => { setRows(null); refresh(); }, [api, authedAt]);
   const create = async () => {
     if (!url.trim()) return;
     try { await api.post('/v1/webhooks', { url: url.trim(), events: ['*'] }); setUrl(''); refresh(); }

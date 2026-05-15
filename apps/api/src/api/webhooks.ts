@@ -36,7 +36,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const paginated = c.req.query('paginated') === 'true';
-    const where = auth.role === 'admin' ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId);
+    const where = (auth.role === 'admin' && c.req.query('org_id') === '*') ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId);
     const rows = (await db.select().from(webhooks).where(where).limit(limit).offset(offset))
       .map(({ secret: _, ...r }) => r);   // never echo the HMAC secret
     if (!paginated) return c.json(rows);
@@ -50,7 +50,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     await db.delete(webhooks).where(and(
       eq(webhooks.id, id),
-      auth.role === 'admin' ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId),
+      (auth.role === 'admin' && c.req.query('org_id') === '*') ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId),
     ));
     return c.json({ ok: true });
   });
