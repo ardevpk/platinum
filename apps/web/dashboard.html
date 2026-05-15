@@ -503,16 +503,14 @@ function usePolling(fn, intervalMs, deps = []) {
 }
 
 // ── identity probe — refetches on authedAt bump (org switch / re-login).
+// /v1/auth/me works for any auth path: cookie session OR API key. It always
+// returns at least {orgId, role}; user + orgs[] + activeOrgId are populated
+// when a userId is present (cookie sessions).
 function useMe(api, authedAt) {
   const [me, setMe] = useState(null);
   useEffect(() => {
     let cancelled = false;
-    api.get('/v1/auth/me').then(r => !cancelled && setMe(r)).catch(() =>
-      // Fall back to legacy /v1/me when the user authed via API token
-      // (which doesn't have a user row → /v1/auth/me returns 200 but
-      // .user is null). /v1/me always returns at least {orgId, role}.
-      api.get('/v1/me').then(r => !cancelled && setMe(r)).catch(() => {}),
-    );
+    api.get('/v1/auth/me').then(r => !cancelled && setMe(r)).catch(() => {});
     return () => { cancelled = true; };
   }, [api, authedAt]);
   return me;

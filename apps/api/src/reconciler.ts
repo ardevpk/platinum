@@ -20,6 +20,7 @@ import { db } from './db/client';
 import { sandboxes, hostCommands } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { pingInvm } from './invmAgent';
+import { POOL_ORG_ID } from './warmPool';
 import { releaseCapacity } from './scheduler';
 import { ulid } from 'ulid';
 
@@ -89,7 +90,7 @@ async function cycle(): Promise<void> {
      WHERE state = 'running'
        AND internal_ip IS NOT NULL
        AND deleted_at IS NULL
-       AND ( org_id = ${'org_pool_warm_internal'}
+       AND ( org_id = ${POOL_ORG_ID}
              ${userPingTick ? sql`OR started_at < NOW() - INTERVAL '60 seconds'` : sql`AND false`} )
        AND started_at IS NOT NULL
        AND started_at < NOW() - INTERVAL '30 seconds'

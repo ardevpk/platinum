@@ -13,6 +13,7 @@ import { tryClaim as tryWarmClaim, POOL_CONFIGS } from '../warmPool';
 import { emitCreate, emitDelete } from '../billing';
 import { migrateSandbox } from '../migration';
 import { schedule, allocVsockCid } from '../scheduler';
+import { POOL_ORG_ID } from '../warmPool';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 
@@ -114,10 +115,16 @@ const CACHE_TTL_MS = 1000;
 const tplCache = new Map<string, { row: any; expires: number }>();
 const TPL_CACHE_TTL_MS = 5000;
 async function lookupTemplate(key: string) {
-  const hit = tplCache.get(key);
+  // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
+  // miss. ID match stays case-sensitive (ULIDs are case-sensitive); name uses
+  // LOWER both sides.
+  const k = (key ?? '').trim();
+  const cacheKey = k.toLowerCase();
+  const hit = tplCache.get(cacheKey);
   if (hit && hit.expires > Date.now()) return hit.row;
-  const [row] = await db.select().from(templates).where(sqlExpr`name = ${key} OR id = ${key}`).limit(1);
-  tplCache.set(key, { row, expires: Date.now() + TPL_CACHE_TTL_MS });
+  const [row] = await db.select().from(templates)
+    .where(sqlExpr`LOWER(name) = LOWER(${k}) OR id = ${k}`).limit(1);
+  tplCache.set(cacheKey, { row, expires: Date.now() + TPL_CACHE_TTL_MS });
   return row;
 }
 
@@ -390,7 +397,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
       // them only when explicitly asking for cross-org.
-      adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != 'org_pool_warm_internal'`,
+      adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${POOL_ORG_ID}`,
     );
     const rows = await db.select().from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
     // Inline-resolve template name for the UI (avoids a separate round-trip per
