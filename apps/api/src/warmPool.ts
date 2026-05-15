@@ -90,10 +90,14 @@ export async function ensurePoolOrg(): Promise<void> {
 
 export async function tryClaim(
   orgId: string, templateId: string, cpu: number, ramMb: number, diskGb: number,
-): Promise<{ id: string; hostId: string; internalIp: string | null; state: string } | null> {
+  region?: string | null,
+): Promise<{ id: string; hostId: string; internalIp: string | null; state: string; region: string | null } | null> {
+  // Region pin: when the caller asks for region X, only claim VMs whose host
+  // is in X. Empty/undefined → any region (back-compat).
+  const r = region && region.length ? region : null;
   const rows = await db.execute(sql`
     WITH claim AS (
-      SELECT s.id FROM ${sandboxes} s
+      SELECT s.id, h.region AS host_region FROM ${sandboxes} s
       -- Only pool sandboxes whose host is currently 'ready' are claimable. A
       -- draining/quarantined/lost host shouldn't hand its pool out — that'd
       -- defeat the whole point of operator state changes.
@@ -107,6 +111,7 @@ export async function tryClaim(
          AND s.state = 'running'
          AND s.deleted_at IS NULL
          AND h.state = 'ready'
+         AND ${r ? sql`h.region = ${r}` : sql`true`}
        -- random() so a burst of N concurrent /sandboxes calls naturally
        -- spreads across all hosts whose pool has eligible VMs, instead of
        -- draining the host with the oldest entries first (10-of-10 went
@@ -115,17 +120,20 @@ export async function tryClaim(
        LIMIT 1
        FOR UPDATE OF s SKIP LOCKED
     )
-    UPDATE ${sandboxes}
+    UPDATE ${sandboxes} s
        SET org_id = ${orgId},
-           metadata = metadata - 'pool',
+           metadata = s.metadata - 'pool',
            created_at = NOW(),
-           started_at = NOW()   -- reset so reconciler grace period applies for the new owner
-     WHERE id IN (SELECT id FROM claim)
-     RETURNING id, host_id, internal_ip, state
+           started_at = NOW(),  -- reset so reconciler grace period applies for the new owner
+           region = h.region
+      FROM ${hosts} h
+     WHERE s.id IN (SELECT id FROM claim)
+       AND h.id = s.host_id
+     RETURNING s.id, s.host_id, s.internal_ip, s.state, s.region
   `);
   const row = (rows as any[])[0];
   if (!row) return null;
-  return { id: row.id, hostId: row.host_id, internalIp: row.internal_ip, state: row.state };
+  return { id: row.id, hostId: row.host_id, internalIp: row.internal_ip, state: row.state, region: row.region };
 }
 
 // Wait for a host_command to reach 'done'/'failed', or timeout.

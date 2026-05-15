@@ -27,6 +27,11 @@ const CreateBody = z.object({
   // Optional — auto-computed from rootfsPath if absent. Letting callers supply it
   // lets them assert "I know exactly what rootfs you should be registering".
   contentHash: z.string().optional(),
+  // Region pin: null = anywhere. The on-disk rootfs is host-local (v1) so a
+  // template registered with region='fr-par' can only be spawned on hosts in
+  // fr-par. Cross-region distribution would need image push to an S3 layer
+  // we can pull from anywhere — out of scope for v1.
+  region: z.string().min(1).max(64).optional(),
 });
 
 // Compute SHA-256 of a file by streaming chunks. Used to fingerprint rootfs
@@ -92,6 +97,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       kernelPath: body.kernelPath, rootfsPath: body.rootfsPath,
       defaultCpu: body.defaultCpu, defaultRamMb: body.defaultRamMb, defaultDiskGb: body.defaultDiskGb,
       state: 'ready',
+      region: body.region ?? null,
       contentHash: body.contentHash ?? actualHash ?? null,
     }).onConflictDoUpdate({ target: templates.id, set: { state: 'ready' } });
     return c.json({ id, name: body.name, content_hash: body.contentHash ?? actualHash }, 201);
@@ -119,6 +125,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
       default_disk_gb:z.number().int().min(1).max(100).default(2),
       size_mb:        z.number().int().min(128).max(20480).default(1024),
+      // Region pin. If set, the build runs on a host in that region and the
+      // resulting template is region-scoped (since the rootfs is host-local).
+      region:         z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
 
     // Per-org caps for non-admin callers. Admins build the global images
@@ -161,13 +170,22 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     // Pick a host with a recent heartbeat to run the build on. Build is heavy
-    // (podman pull + rootfs extract); we just need any healthy host.
-    const [host] = await db.execute(sqlExpr`
-      SELECT id FROM hosts
-       WHERE state = 'ready'
-         AND last_heartbeat > NOW() - INTERVAL '60 seconds'
-       ORDER BY last_heartbeat DESC LIMIT 1`) as any[];
-    if (!host) return c.json({ error: 'no healthy host available for build' }, 503);
+    // (podman pull + rootfs extract); we just need any healthy host. If the
+    // caller pinned a region, only consider hosts in it — the on-disk rootfs
+    // is host-local and the resulting template is region-scoped.
+    const buildHost = body.region
+      ? await db.execute(sqlExpr`
+          SELECT id, region FROM hosts
+           WHERE state = 'ready' AND region = ${body.region}
+             AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+           ORDER BY last_heartbeat DESC LIMIT 1`)
+      : await db.execute(sqlExpr`
+          SELECT id, region FROM hosts
+           WHERE state = 'ready'
+             AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+           ORDER BY last_heartbeat DESC LIMIT 1`);
+    const host = (buildHost as any[])[0];
+    if (!host) return c.json({ error: 'no healthy host available for build', region: body.region ?? null }, 503);
 
     const tplId = `tpl_${ulid()}`;
     // Org-scoped templates land under org-prefixed dirs so two orgs can't
@@ -182,6 +200,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: auth.role === 'admin' ? null : auth.orgId,  // admin builds = global
       name: body.name,
       version: body.version,
+      // Persist the build host's region (or whatever the caller asked for —
+      // they're identical here because we filtered the host pick on it).
+      region: body.region ?? host.region ?? null,
       kernelPath: expectedKernel,
       rootfsPath: expectedRootfs,
       defaultCpu: body.default_cpu,
@@ -255,6 +276,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
       default_disk_gb:z.number().int().min(1).max(100).default(2),
       size_mb:        z.number().int().min(128).max(20480).default(1024),
+      // Region pin (same semantics as /from-image).
+      region:         z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
 
     if (auth.role !== 'admin') {
@@ -271,10 +294,15 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const tagPart = body.base_image.includes('@sha256:') ? null : body.base_image.split(':')[1];
     if (tagPart && FLOATING.has(tagPart.toLowerCase())) return c.json({ error: 'pin base_image tag' }, 400);
 
-    const [host] = await db.execute(sqlExpr`
-      SELECT id FROM hosts WHERE state='ready' AND last_heartbeat > NOW() - INTERVAL '60 seconds'
-       ORDER BY last_heartbeat DESC LIMIT 1`) as any[];
-    if (!host) return c.json({ error: 'no healthy host' }, 503);
+    const buildHost = body.region
+      ? await db.execute(sqlExpr`
+          SELECT id, region FROM hosts WHERE state='ready' AND region = ${body.region}
+            AND last_heartbeat > NOW() - INTERVAL '60 seconds' ORDER BY last_heartbeat DESC LIMIT 1`)
+      : await db.execute(sqlExpr`
+          SELECT id, region FROM hosts WHERE state='ready' AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+           ORDER BY last_heartbeat DESC LIMIT 1`);
+    const host = (buildHost as any[])[0];
+    if (!host) return c.json({ error: 'no healthy host', region: body.region ?? null }, 503);
 
     const tplId = `tpl_${ulid()}`;
     const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`;
@@ -283,6 +311,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: tplId,
       orgId: auth.role === 'admin' ? null : auth.orgId,
       name: body.name, version: body.version,
+      region: body.region ?? host.region ?? null,
       kernelPath: '/var/dnah/data/templates/_kernel/vmlinux',
       rootfsPath,
       defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,

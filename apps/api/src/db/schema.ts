@@ -127,6 +127,11 @@ export const templates = pgTable('templates', {
   orgId: text('org_id').references(() => orgs.id), // null = global
   name: text('name').notNull(),
   version: text('version').notNull(),
+  // Region pin: null = anywhere; otherwise templates can only be built / used
+  // from sandboxes scheduled to a host in that region. The on-disk rootfs
+  // lives only on hosts in the home region; cross-region use would need
+  // S3-backed image distribution (not v1).
+  region: text('region'),
   kernelPath: text('kernel_path').notNull(),    // path on host filesystem (v1)
   rootfsPath: text('rootfs_path').notNull(),
   defaultCpu: integer('default_cpu').notNull(),
@@ -200,6 +205,10 @@ export const sandboxes = pgTable('sandboxes', {
   orgId: text('org_id').notNull().references(() => orgs.id),
   templateId: text('template_id').notNull().references(() => templates.id),
   hostId: text('host_id').references(() => hosts.id),
+  // Region pin: denormalized from the chosen host on placement so cross-region
+  // moves require an explicit /restore-from-backup (which re-schedules).
+  // Lets the dashboard + scheduler reason about region without joining hosts.
+  region: text('region'),
   state: text('state').notNull(),
   cpu: integer('cpu').notNull(),
   ramMb: integer('ram_mb').notNull(),

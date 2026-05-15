@@ -45,6 +45,10 @@ const CreateBody = z.object({
   auto_archive_days:  z.number().int().min(0).max(365).default(0),
   auto_delete_days:   z.number().int().min(0).max(365).default(0),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
+  // Region pin. Optional — if absent we inherit the template's region (if it
+  // has one) else 'anywhere'. Lets the scheduler shard the fleet without the
+  // caller having to know which host id to target.
+  region:             z.string().min(1).max(64).optional(),
 }).transform((b) => ({
   ...b,
   template: b.template ?? b.templateID ?? 'dnah-base',
@@ -250,11 +254,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // Resolve effective region: caller's body wins; else inherit the template's
+    // region pin; else 'anywhere' (null). Templates can be region-scoped at
+    // build time so a Frankfurt-only image can't accidentally schedule onto Paris.
+    const effectiveRegion = body.region ?? (tpl as any).region ?? null;
+
     // Fast path: try to claim a pre-booted VM from the warm pool. Skipped when the
     // user wants volumes (pool VMs have none attached), GPUs (pool VMs have none
     // attached), or non-default org metadata.
     if (body.volume_ids.length === 0 && body.gpus === 0) {
-      const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb);
+      const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb, effectiveRegion);
       if (claimed) {
         // Per-template post-claim hook. The Bun runtime in kortix-master
         // doesn't survive Cloud Hypervisor's CoW snapshot/restore — TCP
@@ -315,13 +324,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const sbxId = `sbx_${ulid()}`;
     const placement = await schedule({
       cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
+      region: effectiveRegion,
     });
     if (!placement) {
       // Capacity-planning signal — record this so the admin /capacity dashboard
       // can show "how many sandbox creates were rejected in the last hour".
       // Includes the requested shape so the operator can see what didn't fit.
-      audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g`, c).catch(() => {});
-      return c.json({ error: 'no capacity' }, 503);
+      audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}`, c).catch(() => {});
+      return c.json({ error: 'no capacity', region: effectiveRegion }, 503);
     }
 
     // Resolve volumes (must belong to org, be available, on same host)
@@ -340,11 +350,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // Resolve the home region from the chosen host so the dashboard / scheduler
+    // can reason about it without joining hosts on every read. Source-of-truth
+    // is still hosts.region — sandboxes.region is denormalized.
+    const [hostRow] = await db.select({ region: hosts.region }).from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
+    const sbxRegion = hostRow?.region ?? null;
+
     await db.insert(sandboxes).values({
       id: sbxId,
       orgId: auth.orgId,
       templateId: tpl.id,
       hostId: placement.hostId,
+      region: sbxRegion,
       state: 'provisioning',
       cpu: body.cpu,
       ramMb: body.ram_mb,

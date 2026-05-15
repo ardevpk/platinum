@@ -43,8 +43,12 @@ async function reconcileHostCapacity(): Promise<void> {
   `);
 }
 
-export async function schedule(req: { cpu: number; ramMb: number; diskGb: number; gpus?: number }): Promise<Placement | null> {
+export async function schedule(req: { cpu: number; ramMb: number; diskGb: number; gpus?: number; region?: string | null }): Promise<Placement | null> {
   const gpus = req.gpus ?? 0;
+  // Region pin: if the caller passes region, only consider hosts in it.
+  // null/undefined = anywhere. Empty string treated like 'anywhere' so the
+  // CreateBody pass-through doesn't accidentally require ''.
+  const region = req.region && req.region.length ? req.region : null;
   // Atomically allocate on a host with enough free capacity (cpu+ram+disk + optional gpu).
   // Plain FOR UPDATE serializes concurrent allocations on the same row cleanly.
   const result = await db.execute(sql`
@@ -55,6 +59,7 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
         AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
+        AND ${region ? sql`region = ${region}` : sql`true`}
         AND extract(epoch from now() - last_heartbeat) < 30
       -- Pick the host with the highest *percentage* of free RAM. Heterogeneous
       -- fleets (e.g. a 188 GB box and a 62 GB box) need this — the prior
@@ -99,6 +104,7 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
           AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
           AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
           AND (gpu_total - gpu_allocated) >= ${gpus}
+          AND ${region ? sql`region = ${region}` : sql`true`}
           AND extract(epoch from now() - last_heartbeat) < 30
         ORDER BY (ram_total_mb - ram_allocated_mb)::float / NULLIF(ram_total_mb, 0) DESC,
                  (cpu_total - cpu_allocated) DESC
