@@ -2292,6 +2292,14 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 
 	apiSock := filepath.Join(jailDir, "api.sock")
+	// Unlink stale unix sockets left behind by the previous CH process.
+	// pauseAndSave SIGTERM/SIGKILLs CH but the kernel does NOT auto-unlink the
+	// bound file path on process death, so the new CH's bind() fails with
+	// EADDRINUSE and exits silently → "CH died unexpectedly" → failed-start.
+	// This was causing every snapshot/restore round-trip on the /stop+/start
+	// path to flip the sandbox to failed-start.
+	_ = os.Remove(apiSock)
+	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
 	args := []string{
 		"--api-socket", apiSock,
 		"--restore", "source_url=file://" + snapDir + ",prefault=off",
@@ -2326,6 +2334,43 @@ func loadAndResume(sandboxID string) (string, error) {
 	return meta.IP, nil
 }
 
+// killCHAndWait kills the CH process group and BLOCKS until reaped + the
+// rootfs flock is released. The previous flow (SIGTERM → 3s → SIGKILL → return)
+// raced loadAndResume's CH spawn against the kernel actually freeing CH's
+// disk lock + api.sock — the new CH would then fail with
+// `Failed to get Write lock for disk image` and die silently → failed-start.
+func killCHAndWait(cmd *exec.Cmd, jailDir string) {
+	if cmd == nil || cmd.Process == nil { return }
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() { _, _ = cmd.Process.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done   // ALWAYS wait for reap, no early return
+	}
+	// CH may release the flock asynchronously (kernel close-on-exit). Poll the
+	// rootfs file with a non-blocking exclusive flock until it succeeds, capped
+	// at 5s. Without this, the next CH on the SAME jail dir hits
+	// `AlreadyLocked` and exits → failed-start.
+	rootfs := filepath.Join(jailDir, "rootfs.ext4")
+	if _, err := os.Stat(rootfs); err == nil {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			f, err := os.OpenFile(rootfs, os.O_RDWR, 0)
+			if err != nil { time.Sleep(50 * time.Millisecond); continue }
+			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				f.Close()
+				return
+			}
+			f.Close()
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
 // stopVMKeepDisk: like stopVM but does NOT remove the jail dir (rootfs + stop-snap stay).
 func stopVMKeepDisk(sandboxID string) {
 	vmsMu.Lock()
@@ -2333,16 +2378,7 @@ func stopVMKeepDisk(sandboxID string) {
 	delete(vms, sandboxID)
 	vmsMu.Unlock()
 	if !ok { return }
-	if v.cmd != nil && v.cmd.Process != nil {
-		_ = syscall.Kill(-v.cmd.Process.Pid, syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _, _ = v.cmd.Process.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			_ = syscall.Kill(-v.cmd.Process.Pid, syscall.SIGKILL)
-		}
-	}
+	killCHAndWait(v.cmd, v.jailDir)
 	if v.tapName != "" { teardownTAP(v.tapName) }
 	if v.ip != "" {
 		var hi, lo int
@@ -2360,16 +2396,7 @@ func stopVM(sandboxID string) {
 	delete(vms, sandboxID)
 	vmsMu.Unlock()
 	if !ok { return }
-	if v.cmd != nil && v.cmd.Process != nil {
-		_ = syscall.Kill(-v.cmd.Process.Pid, syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _, _ = v.cmd.Process.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			_ = syscall.Kill(-v.cmd.Process.Pid, syscall.SIGKILL)
-		}
-	}
+	killCHAndWait(v.cmd, v.jailDir)
 	if v.tapName != "" { teardownTAP(v.tapName) }
 	if v.ip != "" {
 		var hi, lo int
