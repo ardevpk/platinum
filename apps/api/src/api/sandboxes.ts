@@ -369,13 +369,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const paginated = c.req.query('paginated') === 'true';
-    const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
+    // Org scoping. Default for everyone (admin or not) is the active org so
+    // the dashboard's org switcher actually changes the visible list. Admins
+    // can ask for cross-org explicitly via ?org_id=<id> (specific org) or
+    // ?org_id=* (every org). Without one of those, they see only the active
+    // org just like a regular user — otherwise switching org in the sidebar
+    // is a no-op for super-admin accounts.
+    const orgQ = c.req.query('org_id');
+    const adminCrossOrg = auth.role === 'admin' && orgQ === '*';
+    const adminPickedOrg = auth.role === 'admin' && orgQ && orgQ !== '*';
+    const orgId = adminPickedOrg ? orgQ! : auth.orgId;
     const where = and(
-      auth.role === 'admin' && !c.req.query('org_id') ? sqlExpr`true` : eq(sandboxes.orgId, orgId),
+      adminCrossOrg ? sqlExpr`true` : eq(sandboxes.orgId, orgId),
       sqlExpr`deleted_at IS NULL`,
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
-      // Hide pool VMs from normal callers — they're internal.
-      auth.role === 'admin' ? sqlExpr`true` : sqlExpr`org_id != 'org_pool_warm_internal'`,
+      // Hide pool VMs from normal callers — they're internal. Admin sees
+      // them only when explicitly asking for cross-org.
+      adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != 'org_pool_warm_internal'`,
     );
     const rows = await db.select().from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
     // Inline-resolve template name for the UI (avoids a separate round-trip per

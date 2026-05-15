@@ -186,10 +186,16 @@ async function serveWebFile(filename: string, contentType?: string) {
       const headers: Record<string, string> = {};
       if (contentType) headers['content-type'] = contentType;
       if (isHtml) {
-        // HTML changes often — make browsers revalidate so a panel update isn't
-        // masked by a stale tab. Static assets (none today, but if you add
-        // them) can keep their default long cache.
-        headers['cache-control'] = 'no-store, no-cache, must-revalidate';
+        // HTML changes often — combine no-store with an mtime-based ETag so
+        // browsers / proxies / service workers MUST revalidate. The ETag
+        // change alone defeats most stuck caches even when an intermediary
+        // ignores cache-control. Adds a Last-Modified for HTTP/1.0 caches.
+        const mtime = file.lastModified || Date.now();
+        headers['cache-control'] = 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0';
+        headers['pragma']        = 'no-cache';
+        headers['expires']       = '0';
+        headers['etag']          = `"d-${mtime}"`;
+        headers['last-modified'] = new Date(mtime).toUTCString();
       }
       return new Response(file, { headers });
     }
@@ -393,9 +399,38 @@ const server = Bun.serve({
                   }
                   st.upgradedSeen = true;
                   st.headerBuf = null;
+                  st.ackBuf = new Uint8Array(0);   // accumulator for the framed ack
+                  st.ackStripped = false;
                   (ws.data as any) = st;
-                  // Forward any payload that was already in the same TCP segment.
-                  if (end < buf.length) try { wsRef.send(buf.subarray(end)); } catch {}
+                  // Forward leftover bytes from the same TCP segment through
+                  // the ack-strip path below.
+                  if (end < buf.length) data = buf.subarray(end);
+                  else return;
+                }
+                // The in-VM agent emits ONE length-prefixed JSON frame as
+                // RPC ack before switching the socket to raw PTY mode:
+                //   [u32 BE length][{"ok":true,"exit_code":0}]
+                // Forwarding it makes the user's xterm show that JSON before
+                // the shell prompt. Swallow exactly those length+body bytes
+                // and start passthrough on the byte after.
+                if (!st.ackStripped) {
+                  const merged = new Uint8Array(st.ackBuf.length + data.length);
+                  merged.set(st.ackBuf, 0); merged.set(data, st.ackBuf.length);
+                  if (merged.length < 4) { st.ackBuf = merged; return; }
+                  const len = ((merged[0] << 24) | (merged[1] << 16) | (merged[2] << 8) | merged[3]) >>> 0;
+                  // Sanity bound — anything wildly larger means we're not
+                  // actually looking at a length prefix; bail to passthrough.
+                  if (len > 64 * 1024) {
+                    st.ackStripped = true; st.ackBuf = null;
+                    (ws.data as any) = st;
+                    try { wsRef.send(merged); } catch {}
+                    return;
+                  }
+                  if (merged.length < 4 + len) { st.ackBuf = merged; return; }
+                  st.ackStripped = true; st.ackBuf = null;
+                  (ws.data as any) = st;
+                  const tail = merged.subarray(4 + len);
+                  if (tail.length) try { wsRef.send(tail); } catch {}
                   return;
                 }
                 wsRef.send(data);
