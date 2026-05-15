@@ -63,11 +63,13 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
       -- while the big one filled up. Percentage spreads load proportionally.
       -- Weighted-random pick: bigger absolute free-RAM gets MORE traffic
       -- but smaller hosts still get a share. The earlier "highest free-%"
-      -- ORDER BY was deterministic — a burst of 10 concurrent creates
+      -- ORDER BY was deterministic -- a burst of 10 concurrent creates
       -- ALL landed on the bigger host until it caught up to the smaller's
-      -- free-%. Now `(free_ram_mb + 1) * random()` lottery: a host with
-      -- 100 GB free is ~10× more likely to win than a 10 GB host, but
+      -- free-%. Now (free_ram_mb + 1) * random() lottery: a host with
+      -- 100 GB free is ~10x more likely to win than a 10 GB host, but
       -- both get traffic. Tied hosts still settle randomly.
+      -- (NOTE: no backticks in this template literal, they close the JS
+      --  string early and Bun reports 'free_ram_mb is not defined'.)
       ORDER BY (GREATEST(ram_total_mb - ram_allocated_mb, 0) + 1)::float * random() DESC
       LIMIT 1
       FOR UPDATE
