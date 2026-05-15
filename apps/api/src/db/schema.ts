@@ -19,6 +19,10 @@ export const users = pgTable('users', {
   passwordHash: text('password_hash').notNull(),        // PHC-string from Bun.password.hash (argon2id)
   name: text('name'),
   defaultOrgId: text('default_org_id').references(() => orgs.id),
+  // Super-admin flag — same authority as the env ADMIN_TOKEN. Lets a human
+  // log into the dashboard with email + password and reach /internal/* +
+  // every org's data. Default 0 so signups never auto-promote.
+  isSuperAdmin: integer('is_super_admin').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

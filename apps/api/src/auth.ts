@@ -51,12 +51,17 @@ async function authBySessionToken(token: string): Promise<AuthCtx | null> {
   db.update(userSessions).set(updates).where(eq(userSessions.id, row.id)).execute().catch(() => {});
   const [m] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, row.activeOrgId), eq(orgMembers.userId, row.userId))).limit(1);
   if (!m) return null;
+  // Pull super-admin flag — promotes the AuthCtx role to 'admin' so the
+  // /internal/* middleware lets the user through and admin?true :false
+  // checks across handlers grant cross-org visibility.
+  const [u] = await db.select({ isSuperAdmin: users.isSuperAdmin }).from(users).where(eq(users.id, row.userId)).limit(1);
+  const role: 'admin' | 'org' = u?.isSuperAdmin ? 'admin' : 'org';
   return {
     orgId: row.activeOrgId,
     apiKeyId: null,
     userId: row.userId,
     sessionId: row.id,
-    role: 'org',
+    role,
     orgRole: m.role as 'owner' | 'admin' | 'member',
   };
 }
