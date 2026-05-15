@@ -1406,6 +1406,15 @@ function Templates({ api, me, authedAt }) {
 
   const isAdmin = me?.role === 'admin';
   const canMutate = (t) => isAdmin || t.orgId === me?.orgId || t.org_id === me?.orgId;
+  // Render the template's scope so the user understands why kortix-computer
+  // shows up in every org they switch to (it's a shared global, not a copy).
+  const orgNameById = new Map((me?.orgs ?? []).map(o => [o.id, o.name]));
+  const scopeOf = (t) => {
+    const oid = t.orgId ?? t.org_id;
+    if (!oid) return { label: 'global',   tone: 'border-zinc-800 text-zinc-500' };
+    if (oid === me?.activeOrgId) return { label: 'this org', tone: 'border-brand-700 text-brand-400' };
+    return { label: orgNameById.get(oid) ?? 'other org', tone: 'border-zinc-800 text-zinc-500' };
+  };
 
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center gap-3 mb-4' },
@@ -1423,6 +1432,7 @@ function Templates({ api, me, authedAt }) {
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
             h(SortTh, { sort, onSort, k: 'name',                                            label: 'name' }),
+            h(SortTh, { sort, onSort, k: (t) => (t.orgId ?? t.org_id) || 'global',          label: 'scope' }),
             h(SortTh, { sort, onSort, k: (t) => t.image || t.base_image || t.baseImage,     label: 'base image' }),
             h(SortTh, { sort, onSort, k: 'version',                                         label: 'version' }),
             h(SortTh, { sort, onSort, k: (t) => `${t.defaultCpu ?? t.default_cpu}c·${t.defaultRamMb ?? t.default_ram_mb}m`, label: 'defaults' }),
@@ -1433,17 +1443,17 @@ function Templates({ api, me, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 7, className: 'py-12 text-center text-zinc-500' },
+              ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' },
                   data.total === 0 ? 'no templates yet — click + new template to build one' : 'no matches'))
               : sorted.map(t => {
                 const editable = canMutate(t) && t.state !== 'deprecated' && t.state !== 'building';
                 const deletable = canMutate(t) && t.state !== 'deprecated';
+                const sc = scopeOf(t);
                 return h('tr', { key: t.id || t.name },
-                  h('td', { className: 'text-zinc-200' }, t.name,
-                    !t.orgId && !t.org_id && h('span', { className: 'ml-2 badge text-zinc-500 border-zinc-800' }, 'global'),
-                  ),
+                  h('td', { className: 'text-zinc-200' }, t.name),
+                  h('td', null, h('span', { className: 'badge ' + sc.tone }, sc.label)),
                   h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.image || t.base_image || t.baseImage || '—'),
                   h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.version || '—'),
                   h('td', { className: 'text-zinc-500 text-[13px] tabular-nums' }, `${t.defaultCpu ?? t.default_cpu ?? '—'}c · ${t.defaultRamMb ?? t.default_ram_mb ?? '—'}m`),
