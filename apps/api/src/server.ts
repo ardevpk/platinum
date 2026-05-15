@@ -32,7 +32,9 @@ const app = new Hono<{ Variables: Variables }>();
 app.onError((err: any, c: any) => {
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
   if (err?.name === 'ZodError') {
-    return c.json({ error: 'invalid request body', issues: err.issues ?? null }, 400);
+    // All 400-class responses now share the same shape: {error, code, ...}.
+    // Issues array is the per-field zod detail.
+    return c.json({ error: 'invalid request body', code: 'bad_request', issues: err.issues ?? null }, 400);
   }
   // Bun / SyntaxError from c.req.json() on bad payload — caller's bug, not ours.
   const m = String(err?.message || err);
@@ -40,7 +42,7 @@ app.onError((err: any, c: any) => {
     return c.json({ error: 'invalid JSON body', detail: m.slice(0, 200), code: 'bad_request' }, 400);
   }
   const isAuth = m === 'auth';
-  if (isAuth) return c.json({ error: 'unauthorized' }, 401);
+  if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   return c.json({ error: m.slice(0, 500), code: 'internal' }, 500);
 });
@@ -121,6 +123,15 @@ app.use('/internal/*', async (c: any, next: any) => {
 });
 
 app.route('/v1/auth', authRoute);
+// Discoverability aliases — top-level nouns (/v1/orgs, /v1/api-keys) 308 to
+// the canonical /v1/auth/orgs and /v1/auth/api-keys so SDK callers and
+// scripts that try the obvious path land on the right thing instead of 404.
+// 308 preserves method + body, so a future POST /v1/orgs (create org) is
+// also forwarded correctly.
+app.all('/v1/orgs', (c: any) => c.redirect('/v1/auth/orgs', 308));
+app.all('/v1/orgs/*', (c: any) => c.redirect(c.req.path.replace('/v1/orgs', '/v1/auth/orgs'), 308));
+app.all('/v1/api-keys', (c: any) => c.redirect('/v1/auth/api-keys', 308));
+app.all('/v1/api-keys/*', (c: any) => c.redirect(c.req.path.replace('/v1/api-keys', '/v1/auth/api-keys'), 308));
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/sandboxes/:id/sessions', sessionsRoute);
 app.route('/v1/sandboxes/:id/git', gitRoute);

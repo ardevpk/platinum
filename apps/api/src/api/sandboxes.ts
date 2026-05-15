@@ -495,6 +495,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    // Surface templateName (same field the list endpoint adds) so SDK
+    // callers don't need a second fetch to render the template column.
+    if (sbx.templateId) {
+      const [t] = await db.select({ name: templates.name })
+        .from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
+      if (t) (sbx as any).templateName = t.name;
+    }
     return c.json(sbx);
   })
 

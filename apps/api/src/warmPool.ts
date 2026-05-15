@@ -330,7 +330,37 @@ async function maintainOnce(): Promise<void> {
       }
 
       const have = await poolSize(cfg);
-      const need = cfg.size - have;
+      if (have > cfg.size) {
+        // Trim overshoot: warm-pool drift can land us above target if a
+        // refill cycle raced a topup, or if a sandbox got returned to the
+        // pool unexpectedly. Delete the excess (oldest first, queue real
+        // sandbox.delete commands so the host-agent reaps the CH process).
+        const excess = have - cfg.size;
+        const [tpl] = await db.select().from(templates).where(eq(templates.name, cfg.template)).limit(1);
+        if (tpl) {
+          const r = await db.execute(sql`
+            SELECT id, host_id FROM ${sandboxes}
+             WHERE org_id = ${POOL_ORG_ID}
+               AND template_id = ${tpl.id}
+               AND cpu = ${cfg.cpu} AND ram_mb = ${cfg.ramMb} AND disk_gb = ${cfg.diskGb}
+               AND state IN ('provisioning','running')
+               AND deleted_at IS NULL
+               AND COALESCE(metadata->>'snapshotBuilder','false') = 'false'
+             ORDER BY created_at ASC
+             LIMIT ${excess}
+          `);
+          for (const row of (r as any[])) {
+            await db.insert(hostCommands).values({
+              id: `cmd_${ulid()}`, hostId: row.host_id, sandboxId: row.id,
+              op: "sandbox.delete", payload: { sandboxId: row.id },
+              status: "pending",
+            });
+            await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, row.id));
+          }
+          if ((r as any[]).length) console.log(`[warm-pool] trim ${cfg.template}: ${(r as any[]).length} excess pool VMs`);
+        }
+      }
+      const need = Math.max(0, cfg.size - have);
       for (let i = 0; i < need; i++) {
         await provisionPoolVM(cfg);
       }
