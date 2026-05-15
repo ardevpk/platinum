@@ -24,12 +24,15 @@ import type { AuthCtx } from '../auth';
 const CreateBody = z.object({
   template: z.string().optional(),
   templateID: z.string().optional(),
-  cpu: z.number().int().min(1).max(16).default(1),
-  // Accept both snake_case (DaytoNah-native) and camelCase (E2B-style) so a
-  // request body of `{ramMb: 256}` doesn't silently get the default of 512.
-  // Whichever the caller sends wins; if they send both, snake_case wins.
-  ram_mb: z.number().int().min(128).max(32768).optional(),
-  ramMb:  z.number().int().min(128).max(32768).optional(),
+  // All three (cpu / ram_mb / disk_gb) accept both snake & camel case AND
+  // are optional — if the caller doesn't send them, the route handler falls
+  // back to the TEMPLATE's defaults, not a hardcoded floor. Without this,
+  // `POST {template:"kortix-computer"}` would silently get 1c/512m/2g and
+  // either OOM (kortix wants 8 GiB) or skip the warm-pool path entirely
+  // (the pool config is keyed on the exact 4c/8g/4g shape).
+  cpu:     z.number().int().min(1).max(16).optional(),
+  ram_mb:  z.number().int().min(128).max(32768).optional(),
+  ramMb:   z.number().int().min(128).max(32768).optional(),
   disk_gb: z.number().int().min(1).max(100).optional(),
   diskGb:  z.number().int().min(1).max(100).optional(),
   gpus: z.number().int().min(0).max(8).default(0),
@@ -45,8 +48,11 @@ const CreateBody = z.object({
 }).transform((b) => ({
   ...b,
   template: b.template ?? b.templateID ?? 'dnah-base',
-  ram_mb: b.ram_mb ?? b.ramMb ?? 512,
-  disk_gb: b.disk_gb ?? b.diskGb ?? 2,
+  // Pass the caller's intent through unchanged — the route handler defaults
+  // to the TEMPLATE's specs, not a hardcoded 512/2 floor (which is wrong for
+  // 8 GiB+ templates like kortix-computer). Leave undefined when omitted.
+  ram_mb:  b.ram_mb  ?? b.ramMb,
+  disk_gb: b.disk_gb ?? b.diskGb,
   envVars: { ...(b.env || {}), ...b.envVars },   // E2B-style env merged with native envVars
 }));
 
@@ -164,17 +170,51 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
     const auth = c.get('auth');
-    const body = CreateBody.parse(await c.req.json());
+    const raw = CreateBody.parse(await c.req.json());
 
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
-    const tpl = await lookupTemplate(body.template);
-    if (!tpl) return c.json({ error: 'template not found', template: body.template }, 404);
+    const tpl = await lookupTemplate(raw.template);
+    if (!tpl) return c.json({ error: 'template not found', template: raw.template }, 404);
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
     // Org isolation: users can only spawn from their own templates or globals
     // (org_id IS NULL). Admins can spawn anything. Without this check an org
     // user who knew another org's template name could spawn from it.
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
-      return c.json({ error: 'template not found', template: body.template }, 404);
+      return c.json({ error: 'template not found', template: raw.template }, 404);
+    }
+
+    // Spec defaulting: if the caller didn't send cpu/ram_mb/disk_gb, use the
+    // TEMPLATE's defaults — not the schema-level fallback of 1c/512m/2g, which
+    // is too small for big templates like kortix-computer (8 GiB minimum).
+    // Caught a real bug: a `POST {template:"kortix-computer"}` with no specs
+    // was getting a 512 MB box that 502'd the gateway 35s later because
+    // kortix-master OOM'd. Now defaults to whatever the template documents.
+    const body = {
+      ...raw,
+      cpu:     raw.cpu     ?? tpl.defaultCpu     ?? 1,
+      ram_mb:  raw.ram_mb  ?? tpl.defaultRamMb   ?? 512,
+      disk_gb: raw.disk_gb ?? tpl.defaultDiskGb  ?? 2,
+    };
+    // Refuse if the requested specs are below the template's minimums — we'd
+    // rather 400 with a clear message than start something that immediately
+    // OOMs / fills disk and looks like a platform bug.
+    if (tpl.defaultCpu && body.cpu < tpl.defaultCpu) {
+      return c.json({
+        error: `cpu=${body.cpu} is below the template minimum (${tpl.defaultCpu})`,
+        template: tpl.name, requested: body.cpu, minimum: tpl.defaultCpu,
+      }, 400);
+    }
+    if (tpl.defaultRamMb && body.ram_mb < tpl.defaultRamMb) {
+      return c.json({
+        error: `ram_mb=${body.ram_mb} is below the template minimum (${tpl.defaultRamMb})`,
+        template: tpl.name, requested: body.ram_mb, minimum: tpl.defaultRamMb,
+      }, 400);
+    }
+    if (tpl.defaultDiskGb && body.disk_gb < tpl.defaultDiskGb) {
+      return c.json({
+        error: `disk_gb=${body.disk_gb} is below the template minimum (${tpl.defaultDiskGb})`,
+        template: tpl.name, requested: body.disk_gb, minimum: tpl.defaultDiskGb,
+      }, 400);
     }
 
     // Per-org sandbox cap. Counts non-deleted rows in any state — a stopped
