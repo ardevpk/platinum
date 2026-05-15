@@ -919,10 +919,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     if (!tpl) return c.json({ error: 'template missing' }, 500);
 
+    // The OLD VM on the previous host keeps running until h2's next heartbeat
+    // (≤5s) sees the row's host_id has changed and reaps via reapStaleVM.
+    // In that window, /exec/files would otherwise route to the OLD internalIp
+    // — caller writes data to the about-to-die VM that the new VM never sees.
+    // Clear internalIp here so callers get 409 'sandbox not running' until
+    // the new host-agent posts a fresh ip.
     await db.update(sandboxes).set({
       prevHostId: sbx.hostId ?? null,
       hostId: sched.hostId,
       vsockCid: sched.vsockCid,
+      internalIp: null,
       state: 'restoring',
       errorMessage: null,
     }).where(eq(sandboxes.id, id));
