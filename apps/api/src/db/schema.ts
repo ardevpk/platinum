@@ -18,7 +18,7 @@ export const users = pgTable('users', {
   email: text('email').notNull().unique(),
   passwordHash: text('password_hash').notNull(),        // PHC-string from Bun.password.hash (argon2id)
   name: text('name'),
-  defaultOrgId: text('default_org_id').references(() => orgs.id),
+  defaultOrgId: text('default_org_id').references(() => orgs.id, { onDelete: 'set null' }),
   // Super-admin flag — same authority as the env ADMIN_TOKEN. Lets a human
   // log into the dashboard with email + password and reach /internal/* +
   // every org's data. Default 0 so signups never auto-promote.
@@ -47,8 +47,8 @@ export const orgInvites = pgTable('org_invites', {
 
 // Many-to-many: a user belongs to one or more orgs with a role.
 export const orgMembers = pgTable('org_members', {
-  orgId:  text('org_id').notNull().references(() => orgs.id),
-  userId: text('user_id').notNull().references(() => users.id),
+  orgId:  text('org_id').notNull().references(() => orgs.id, { onDelete: 'cascade' }),
+  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
   role:   text('role').notNull(),  // owner | admin | member
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
@@ -75,9 +75,9 @@ export const passwordResets = pgTable('password_resets', {
 export const userSessions = pgTable('user_sessions', {
   id:        text('id').primaryKey(),                                  // sess_<ulid>
   tokenHash: text('token_hash').notNull().unique(),                    // sha256(token)
-  userId:    text('user_id').notNull().references(() => users.id),
+  userId:    text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
   // The org this session is currently scoped to. Switching orgs updates this row.
-  activeOrgId: text('active_org_id').notNull().references(() => orgs.id),
+  activeOrgId: text('active_org_id').notNull().references(() => orgs.id, { onDelete: 'cascade' }),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),

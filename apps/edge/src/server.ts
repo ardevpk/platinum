@@ -149,7 +149,7 @@ async function refreshRevoked() {
 refreshRevoked();
 setInterval(refreshRevoked, 5000);
 
-async function verifyHmac(token: string, sandboxId: string, port: number): Promise<boolean> {
+async function verifyHmac(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
   if (revokedTokens.has(token)) return false;
   const parts = token.split('.');
   if (parts.length !== 2) return false;
@@ -167,6 +167,10 @@ async function verifyHmac(token: string, sandboxId: string, port: number): Promi
     const payload = JSON.parse(new TextDecoder().decode(payloadBytes));
     if (payload.s !== sandboxId) return false;
     if (payload.p !== port) return false;
+    // Generation gate — bumped on revoke. Old tokens carry stale g (or
+    // omit it = 0); the current expected g comes from the sandbox row's
+    // exposures[port].generation that the CP forwards in the route hint.
+    if ((payload.g ?? 0) !== expectGeneration) return false;
     if (payload.x < Math.floor(Date.now() / 1000)) return false;
     return true;
   } catch { return false; }
@@ -241,7 +245,8 @@ const server = Bun.serve<WSData>({
     if (!portCfg.public) {
       const token = url.searchParams.get('t') ?? req.headers.get('x-dnah-token');
       if (!token) return notFound('token-required');
-      if (!(await verifyHmac(token, route.fullId, parsed.port))) {
+      const portGen = (route.exposures[String(parsed.port)] as any)?.generation ?? 0;
+      if (!(await verifyHmac(token, route.fullId, parsed.port, portGen))) {
         await new Promise(r => setTimeout(r, 50));
         return notFound('bad-token');
       }

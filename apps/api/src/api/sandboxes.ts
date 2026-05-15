@@ -1448,16 +1448,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
       url = `http://${body.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
     }
-    if (!body.public) {
-      // Default-private per 08b §6.4 — HMAC token required.
-      token = await mintHmacToken(id, body.port, body.ttl_seconds ?? 86400);
-      url = `${url}?t=${token}`;
-    }
-
-    // Persist exposure config for the edge proxy. Stored in metadata for now.
+    // Per-(sandbox,port) generation counter. Bumped on revoke so prior tokens
+    // (which carry the old generation in their HMAC payload) verify-fail.
+    // Re-expose on a previously-revoked port picks up at the post-revoke
+    // generation, NOT 0 — otherwise the leaked old token (g=0) would silently
+    // re-validate against the new exposure.
     const meta = (sbx.metadata ?? {}) as any;
     meta.exposures = meta.exposures ?? {};
-    meta.exposures[String(body.port)] = { public: body.public, has_token: !body.public };
+    const prev = meta.exposures[String(body.port)] ?? {};
+    const revokedGen = meta.revoked_generations?.[String(body.port)] ?? 0;
+    const generation = Math.max(prev.generation ?? 0, revokedGen);
+    if (!body.public) {
+      token = await mintHmacToken(id, body.port, body.ttl_seconds ?? 86400, generation);
+      url = `${url}?t=${token}`;
+    }
+    meta.exposures[String(body.port)] = { public: body.public, has_token: !body.public, generation };
     await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
 
     await audit(auth, 'sandbox.expose', id, c);
@@ -1478,6 +1483,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     const ports = (sbx.exposedPorts ?? []).filter((p: number) => p !== port);
     const meta = (sbx.metadata ?? {}) as any;
+    // Bump the generation BEFORE deleting so a future re-expose carries the
+    // incremented value forward — that's how we make leaked tokens 401 even
+    // after the user re-exposes the same port. Stash it in a sibling
+    // structure so the metadata.exposures lookup-by-port still finds it.
+    meta.revoked_generations = meta.revoked_generations ?? {};
+    const prevGen = meta.exposures?.[String(port)]?.generation ?? 0;
+    meta.revoked_generations[String(port)] = prevGen + 1;
     if (meta.exposures) delete meta.exposures[String(port)];
     await db.update(sandboxes).set({ exposedPorts: ports, metadata: meta }).where(eq(sandboxes.id, id));
     await audit(auth, 'sandbox.unexpose', id, c);
