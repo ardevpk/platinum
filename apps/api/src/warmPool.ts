@@ -101,7 +101,11 @@ export async function tryClaim(
          AND s.state = 'running'
          AND s.deleted_at IS NULL
          AND h.state = 'ready'
-       ORDER BY s.created_at ASC
+       -- random() so a burst of N concurrent /sandboxes calls naturally
+       -- spreads across all hosts whose pool has eligible VMs, instead of
+       -- draining the host with the oldest entries first (10-of-10 went
+       -- to one host with the previous ORDER BY created_at).
+       ORDER BY random()
        LIMIT 1
        FOR UPDATE OF s SKIP LOCKED
     )

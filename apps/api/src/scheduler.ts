@@ -61,13 +61,14 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
       -- "ORDER BY (cpu_total - cpu_allocated) DESC" picked the biggest host
       -- in absolute terms every time, so a smaller host stayed at 0% used
       -- while the big one filled up. Percentage spreads load proportionally.
-      -- Tie-break with random() so a burst of 20 concurrent /sandboxes
-      -- calls with identical free-ram% don't all stack on the same host
-      -- (audit found 20-of-20 placements landed on host h2). With the
-      -- random tie, the burst spreads across hosts of equal headroom.
-      ORDER BY (ram_total_mb - ram_allocated_mb)::float / NULLIF(ram_total_mb, 0) DESC,
-               (cpu_total - cpu_allocated) DESC,
-               random()
+      -- Weighted-random pick: bigger absolute free-RAM gets MORE traffic
+      -- but smaller hosts still get a share. The earlier "highest free-%"
+      -- ORDER BY was deterministic — a burst of 10 concurrent creates
+      -- ALL landed on the bigger host until it caught up to the smaller's
+      -- free-%. Now `(free_ram_mb + 1) * random()` lottery: a host with
+      -- 100 GB free is ~10× more likely to win than a 10 GB host, but
+      -- both get traffic. Tied hosts still settle randomly.
+      ORDER BY (GREATEST(ram_total_mb - ram_allocated_mb, 0) + 1)::float * random() DESC
       LIMIT 1
       FOR UPDATE
     )
