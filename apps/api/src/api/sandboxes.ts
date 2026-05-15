@@ -56,8 +56,13 @@ const CreateBody = z.object({
   envVars: { ...(b.env || {}), ...b.envVars },   // E2B-style env merged with native envVars
 }));
 
+// `cmd` accepts either a string ("echo hi && ls") — which we wrap in
+// sh -c — or an array (["echo","hi"]) for direct execve. Daytona/E2B both
+// accept either; rejecting one form was a DX paper cut.
 const ExecBody = z.object({
-  cmd: z.array(z.string()).min(1),
+  cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
+    (v) => Array.isArray(v) ? v : ['sh', '-c', v],
+  ),
   timeout_ms: z.number().int().min(100).max(300000).default(30000),
 });
 
