@@ -192,6 +192,36 @@ export const webhooks = pgTable('webhooks', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+// One row per delivery attempt cycle. The emitter writes a 'pending' row
+// up front, posts to the URL, then updates with success/failed. A background
+// loop picks failed-but-eligible rows (attempt < max, next_retry_at <= now)
+// and retries with exponential backoff: 30s, 2m, 10m, 1h, 6h, then dead_letter.
+// Lets users see WHY their webhook isn't firing (4xx, timeout, DNS) instead
+// of "I never got it".
+export const webhookDeliveries = pgTable('webhook_deliveries', {
+  id:                 text('id').primaryKey(),
+  webhookId:          text('webhook_id').notNull().references(() => webhooks.id, { onDelete: 'cascade' }),
+  orgId:              text('org_id').notNull(),
+  event:              text('event').notNull(),
+  payload:            jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  // pending | success | failed | dead_letter
+  status:             text('status').notNull().default('pending'),
+  attempt:            integer('attempt').notNull().default(0),  // 0=initial, 1..N=retries
+  responseCode:       integer('response_code'),
+  responseBodySample: text('response_body_sample'),
+  errorMessage:       text('error_message'),
+  // null when not eligible to retry (success or dead_letter); populated when
+  // status='failed' and attempt < max so the retry loop's WHERE next_retry_at
+  // <= now() is the single source of truth.
+  nextRetryAt:        timestamp('next_retry_at', { withTimezone: true }),
+  createdAt:          timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  finishedAt:         timestamp('finished_at', { withTimezone: true }),
+}, (t) => ({
+  // Picker query: WHERE status='failed' AND next_retry_at <= now()
+  retryIdx: index('webhook_deliveries_retry_idx').on(t.status, t.nextRetryAt),
+  hookIdx:  index('webhook_deliveries_hook_idx').on(t.webhookId, t.createdAt),
+}));
+
 // Revoked HMAC port-exposure tokens. The edge proxy checks here before letting a
 // signed URL through; tokens with future-expiry are kept until their natural ttl.
 export const tokenRevocations = pgTable('token_revocations', {

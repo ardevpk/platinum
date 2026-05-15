@@ -16,6 +16,7 @@ import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage } from './billing';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
+import { startWebhookRetryLoop } from './webhookEmitter';
 import { matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured } from './sandboxProxy';
 
 type Variables = { auth: AuthCtx };
@@ -341,6 +342,7 @@ startPoolMaintenance();
 startReconciler();
 startSessionGc();
 startBillingSampler();
+startWebhookRetryLoop();
 
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 

@@ -12,8 +12,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { webhooks } from '../db/schema';
-import { eq, and, sql as sqlExpr } from 'drizzle-orm';
+import { webhooks, webhookDeliveries } from '../db/schema';
+import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 
 export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -53,4 +53,60 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       (auth.role === 'admin' && c.req.query('org_id') === '*') ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId),
     ));
     return c.json({ ok: true });
+  })
+
+  // Last N delivery attempts for one webhook so the user can see whether their
+  // endpoint is up. Mirrors GitHub/Stripe's "recent deliveries" panel.
+  // Filters: ?status=pending|success|failed|dead_letter, ?limit=N (max 200).
+  .get('/:id/deliveries', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 200);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const status = c.req.query('status');
+    const [w] = await db.select().from(webhooks).where(and(
+      eq(webhooks.id, id),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId),
+    )).limit(1);
+    if (!w) return c.json({ error: 'webhook not found' }, 404);
+    const filters = sqlExpr`webhook_id = ${id} ${status ? sqlExpr`AND status = ${status}` : sqlExpr``}`;
+    const rows = await db.execute(sqlExpr`
+      SELECT id, event, status, attempt, response_code, response_body_sample,
+             error_message, next_retry_at, created_at, finished_at
+        FROM webhook_deliveries
+       WHERE ${filters}
+       ORDER BY created_at DESC
+       LIMIT ${limit} OFFSET ${offset}
+    `);
+    const cnt = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM webhook_deliveries WHERE ${filters}`);
+    const total = Number((cnt as any[])[0]?.count ?? 0);
+    return c.json({
+      rows: rows as any[], total, offset, limit,
+      has_more: offset + (rows as any[]).length < total,
+    });
+  })
+
+  // Force a single delivery to retry NOW (skip the backoff). Useful when the
+  // user fixes their endpoint and doesn't want to wait the next 6 hours for
+  // the retry tick. Also unwedges dead_letter rows: bump back to failed +
+  // next_retry_at=now so the loop picks it up.
+  .post('/:id/deliveries/:dlvId/retry', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const dlvId = c.req.param('dlvId');
+    const [w] = await db.select().from(webhooks).where(and(
+      eq(webhooks.id, id),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId),
+    )).limit(1);
+    if (!w) return c.json({ error: 'webhook not found' }, 404);
+    const r = await db.execute(sqlExpr`
+      UPDATE webhook_deliveries
+         SET status = 'failed', next_retry_at = now(), error_message = COALESCE(error_message, '') || ' [manual retry]'
+       WHERE id = ${dlvId} AND webhook_id = ${id}
+         AND status IN ('failed', 'dead_letter')
+       RETURNING id, status, next_retry_at
+    `);
+    const row = (r as any[])[0];
+    if (!row) return c.json({ error: 'delivery not found or not retryable (only failed/dead_letter)' }, 404);
+    return c.json(row);
   });

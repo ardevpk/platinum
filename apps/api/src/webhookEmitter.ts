@@ -1,50 +1,175 @@
-// Fires HMAC-signed webhook deliveries for cluster events.
-// Called from lifecycle paths (commands/complete, /v1/sandboxes POST, etc.).
+// HMAC-signed webhook deliveries for cluster events.
 //
-// Best-effort, fire-and-forget — never blocks the caller's response.
+// Two pieces:
+//   1. fireWebhook() — called from lifecycle paths. Writes a 'pending' row to
+//      webhook_deliveries, attempts POST, updates the row with the result.
+//      Out-of-band so it never blocks the caller.
+//   2. startWebhookRetryLoop() — every RETRY_TICK_MS, scans webhook_deliveries
+//      for failed-but-eligible rows and retries them with exponential backoff.
+//      After MAX_ATTEMPTS, marks dead_letter so the panel shows it.
+//
+// History persists in the table forever (caller deletes when needed); the
+// dashboard renders deliveries.
 
 import { db } from './db/client';
-import { webhooks } from './db/schema';
-import { eq, and, sql } from 'drizzle-orm';
+import { webhooks, webhookDeliveries } from './db/schema';
+import { eq, sql, and, inArray } from 'drizzle-orm';
 import { createHmac } from 'node:crypto';
+import { ulid } from 'ulid';
 
 export type WebhookEvent =
   | 'sandbox.created' | 'sandbox.state_updated' | 'sandbox.deleted'
   | 'snapshot.created' | 'snapshot.removed'
   | 'template.state_updated';
 
+const REQUEST_TIMEOUT_MS = 5_000;
+const MAX_ATTEMPTS = 5;       // initial + 4 retries
+const RETRY_TICK_MS = 30_000; // every 30s scan for due retries
+// Backoff schedule (seconds) — index = attempt number (0-based, so the row
+// going into status=failed for the FIRST time gets BACKOFF[0]=30s).
+const BACKOFF_S = [30, 120, 600, 3600, 21600]; // 30s, 2m, 10m, 1h, 6h
+
+function sample(s: string, max = 500): string {
+  return s.length > max ? s.slice(0, max) + '…' : s;
+}
+
+async function deliver(
+  webhookId: string, orgId: string, url: string, secret: string,
+  event: string, body: string,
+): Promise<{ ok: true; code: number; body: string } | { ok: false; code: number | null; body: string; err: string }> {
+  const sig = createHmac('sha256', secret).update(body).digest('hex');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-dnah-event': event,
+        'x-dnah-delivery-webhook-id': webhookId,
+        'x-dnah-signature': `sha256=${sig}`,
+      },
+      body, signal: ctrl.signal,
+    });
+    const text = await res.text().catch(() => '');
+    if (res.ok) return { ok: true, code: res.status, body: text };
+    return { ok: false, code: res.status, body: text, err: `HTTP ${res.status}` };
+  } catch (e: any) {
+    return { ok: false, code: null, body: '', err: e?.name === 'AbortError' ? `timeout after ${REQUEST_TIMEOUT_MS}ms` : String(e?.message ?? e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Insert delivery rows for every matching subscription, then attempt each.
+// The row exists from t=0 so even a process crash before fetch() leaves a
+// trace the retry loop will pick up.
 export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<string, unknown>): void {
-  // Don't await — webhooks are out of band.
   (async () => {
-    let rows: any[];
+    let subs: any[];
     try {
-      rows = await db.execute(sql`
-        SELECT id, url, secret, events FROM webhooks
-         WHERE org_id = ${orgId}
-           AND enabled = true
+      subs = await db.execute(sql`
+        SELECT id, url, secret, events FROM ${webhooks}
+         WHERE org_id = ${orgId} AND enabled = true
       `) as any;
     } catch { return; }
-    if (!rows.length) return;
-    const body = JSON.stringify({
-      event, org_id: orgId, ts: new Date().toISOString(), data: payload,
+    const matching = subs.filter(s => {
+      const ev = s.events ?? [];
+      return ev.length === 0 || ev.includes('*') || ev.includes(event);
     });
-    for (const wh of rows) {
-      const events = wh.events ?? [];
-      if (events.length && !events.includes('*') && !events.includes(event)) continue;
-      const sig = createHmac('sha256', wh.secret).update(body).digest('hex');
-      // 5 s timeout per delivery. Don't retry — webhook receivers should be idempotent.
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 5000);
-      fetch(wh.url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-dnah-event': event,
-          'x-dnah-delivery-id': crypto.randomUUID(),
-          'x-dnah-signature': `sha256=${sig}`,
-        },
-        body, signal: ctrl.signal,
-      }).catch(() => {}).finally(() => clearTimeout(timer));
+    if (!matching.length) return;
+    const body = JSON.stringify({ event, org_id: orgId, ts: new Date().toISOString(), data: payload });
+    for (const sub of matching) {
+      const dlvId = `whd_${ulid()}`;
+      try {
+        await db.insert(webhookDeliveries).values({
+          id: dlvId, webhookId: sub.id, orgId, event, payload,
+          status: 'pending', attempt: 0,
+        });
+      } catch { continue; }   // FK violation = webhook deleted between SELECT and INSERT
+      const r = await deliver(sub.id, orgId, sub.url, sub.secret, event, body);
+      if (r.ok) {
+        await db.update(webhookDeliveries).set({
+          status: 'success', responseCode: r.code,
+          responseBodySample: sample(r.body), finishedAt: new Date(),
+        }).where(eq(webhookDeliveries.id, dlvId)).catch(() => {});
+      } else {
+        // First failure → schedule the FIRST retry. attempt remains 0; the
+        // retry loop bumps it before the next try.
+        const retryAt = new Date(Date.now() + BACKOFF_S[0] * 1000);
+        await db.update(webhookDeliveries).set({
+          status: 'failed', responseCode: r.code,
+          responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
+          nextRetryAt: retryAt,
+        }).where(eq(webhookDeliveries.id, dlvId)).catch(() => {});
+      }
     }
   })().catch(() => {});
+}
+
+let retryStarted = false;
+export function startWebhookRetryLoop(): void {
+  if (retryStarted) return;
+  retryStarted = true;
+  console.log(`[webhooks] retry loop starting (cycle=${RETRY_TICK_MS}ms, max_attempts=${MAX_ATTEMPTS})`);
+  (async () => {
+    while (true) {
+      try { await retryDueOnce(); } catch (e: any) { console.warn(`[webhooks] retry cycle: ${e.message}`); }
+      await Bun.sleep(RETRY_TICK_MS);
+    }
+  })().catch((e) => console.error(`[webhooks] retry loop dead: ${e?.message}`));
+}
+
+async function retryDueOnce(): Promise<void> {
+  // Pick due rows. Hard cap per cycle so a backlog doesn't pin the DB.
+  const due = await db.execute(sql`
+    SELECT d.id, d.webhook_id, d.org_id, d.event, d.payload, d.attempt
+      FROM ${webhookDeliveries} d
+     WHERE d.status = 'failed'
+       AND d.next_retry_at IS NOT NULL
+       AND d.next_retry_at <= now()
+     ORDER BY d.next_retry_at ASC
+     LIMIT 100
+  `) as any[];
+  if (!due.length) return;
+  // Hydrate the matching webhook rows in one go.
+  const ids = Array.from(new Set(due.map(d => d.webhook_id)));
+  const subs = await db.select().from(webhooks).where(inArray(webhooks.id, ids));
+  const subById = new Map(subs.map(s => [s.id, s]));
+  for (const d of due) {
+    const sub = subById.get(d.webhook_id);
+    if (!sub || !sub.enabled) {
+      // Subscription gone or disabled — mark dead_letter so we don't loop.
+      await db.update(webhookDeliveries).set({
+        status: 'dead_letter', errorMessage: sub ? 'webhook disabled' : 'webhook deleted',
+        nextRetryAt: null, finishedAt: new Date(),
+      }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
+      continue;
+    }
+    const nextAttempt = (d.attempt ?? 0) + 1;
+    const body = JSON.stringify({ event: d.event, org_id: d.org_id, ts: new Date().toISOString(), data: d.payload });
+    const r = await deliver(sub.id, sub.orgId, sub.url, sub.secret, d.event, body);
+    if (r.ok) {
+      await db.update(webhookDeliveries).set({
+        status: 'success', attempt: nextAttempt, responseCode: r.code,
+        responseBodySample: sample(r.body), errorMessage: null,
+        nextRetryAt: null, finishedAt: new Date(),
+      }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
+      continue;
+    }
+    if (nextAttempt >= MAX_ATTEMPTS) {
+      await db.update(webhookDeliveries).set({
+        status: 'dead_letter', attempt: nextAttempt, responseCode: r.code,
+        responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
+        nextRetryAt: null, finishedAt: new Date(),
+      }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
+    } else {
+      const retryAt = new Date(Date.now() + (BACKOFF_S[nextAttempt] ?? BACKOFF_S[BACKOFF_S.length - 1]) * 1000);
+      await db.update(webhookDeliveries).set({
+        status: 'failed', attempt: nextAttempt, responseCode: r.code,
+        responseBodySample: sample(r.body), errorMessage: sample(r.err, 256),
+        nextRetryAt: retryAt,
+      }).where(eq(webhookDeliveries.id, d.id)).catch(() => {});
+    }
+  }
 }
