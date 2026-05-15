@@ -1161,16 +1161,33 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
       if (cmd?.status === 'done') {
         const r = (cmd.result ?? {}) as any;
+        // Sign the manifest. Host-agent reports manifestHash (sha256 over the
+        // snapshot dir's bytes); CP signs (sandbox_id, snapshot_id,
+        // manifest_hash, size, ts) with its Ed25519 key. Stored as a JSON
+        // envelope in manifest_signature so /restore can verify before booting.
+        const { sign: sigSign } = await import('../snapshotSig');
+        const manifestHash = String(r.manifestHash ?? '');
+        const sizeBytes = r.sizeBytes ?? 0;
+        const envelope = manifestHash
+          ? sigSign({
+              v: 1, sandbox_id: id, snapshot_id: snapId,
+              manifest_hash: manifestHash, size_bytes: sizeBytes,
+              ts: Math.floor(Date.now() / 1000),
+            })
+          : null;
         await db.insert(snapshots).values({
           id: snapId,
           sandboxId: id,
           manifestKey: r.path ?? `local://${id}/${snapId}`,
-          manifestSignature: 'unsigned-v1', // TODO Ed25519 sign per 08b §6.5
-          sizeBytes: r.sizeBytes ?? 0,
+          // Store the envelope as-is — it carries ts + manifest_hash so verify()
+          // can reconstruct the canonical signed payload without us threading
+          // the fields through separately.
+          manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
+          sizeBytes,
           uniqueBytes: r.sizeBytes ?? 0,
         });
         await audit(auth, 'sandbox.snapshot', id, c);
-        return c.json({ id: snapId, sandbox_id: id, size_bytes: r.sizeBytes ?? 0, took_ms: r.tookMs ?? 0 });
+        return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
       }
       if (cmd?.status === 'failed') return c.json({ error: 'snapshot failed', detail: cmd.errorMessage }, 500);
       await Bun.sleep(50);
@@ -1246,6 +1263,40 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [latest] = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1);
       if (!latest) return c.json({ error: 'no snapshot to restore' }, 404);
       snapId = latest.id;
+    }
+    // Verify the snapshot's signature before booting attacker-controlled state.
+    // Stored as a JSON envelope { alg, kid, sig, payload_v, manifest_hash } —
+    // 'unsigned-v1' is the legacy placeholder for snapshots taken before the
+    // signing wire was deployed. Policy gate via DNAH_SIG_REQUIRED.
+    const [snapRow] = await db.select().from(snapshots).where(eq(snapshots.id, snapId)).limit(1);
+    if (snapRow) {
+      const sig = String((snapRow as any).manifestSignature ?? '');
+      const { verify: sigVerify, isRequired } = await import('../snapshotSig');
+      const required = isRequired();
+      if (sig === 'unsigned-v1') {
+        if (required) return c.json({ error: 'snapshot is unsigned and DNAH_SIG_REQUIRED=1', snapshot_id: snapId }, 409);
+        console.warn(`[restore] snapshot ${snapId} has no signature (DNAH_SIG_REQUIRED=0); booting anyway`);
+      } else {
+        try {
+          const env = JSON.parse(sig) as any;
+          // Reconstruct the canonical signed payload from envelope.{ts,
+          // manifest_hash} + the row's sandbox_id/snapshot_id/size — these
+          // are the fields sign() hashed. Drift in any of them flips the
+          // verify to false, which is the whole point.
+          const v = sigVerify({
+            v: 1, sandbox_id: id, snapshot_id: snapId,
+            manifest_hash: env.manifest_hash, size_bytes: snapRow.sizeBytes ?? 0,
+            ts: env.ts,
+          }, env);
+          if (!v.ok) {
+            if (required) return c.json({ error: 'snapshot signature invalid', detail: v.reason, snapshot_id: snapId }, 409);
+            console.warn(`[restore] snapshot ${snapId} signature invalid (${v.reason}); booting anyway`);
+          }
+        } catch (e: any) {
+          if (required) return c.json({ error: 'snapshot signature unparseable', detail: e.message }, 409);
+          console.warn(`[restore] snapshot ${snapId} signature unparseable: ${e.message}`);
+        }
+      }
     }
 
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
@@ -1349,10 +1400,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await Bun.sleep(25);
     }
     if (!snapResult) return c.json({ error: 'fork snapshot timed out' }, 504);
+    // Sign the fork's source-snapshot manifest too — the resulting clone
+    // boots from this snapshot, so the same supply-chain protection applies.
+    const { sign: sigSign2 } = await import('../snapshotSig');
+    const fmh = String(snapResult.manifestHash ?? '');
+    const fenv = fmh ? sigSign2({
+      v: 1, sandbox_id: id, snapshot_id: snapId,
+      manifest_hash: fmh, size_bytes: snapResult.sizeBytes ?? 0,
+      ts: Math.floor(Date.now() / 1000),
+    }) : null;
     await db.insert(snapshots).values({
       id: snapId, sandboxId: id,
       manifestKey: snapResult.path ?? `local://${id}/${snapId}`,
-      manifestSignature: 'unsigned-v1',
+      manifestSignature: fenv ? JSON.stringify(fenv) : 'unsigned-v1',
       sizeBytes: snapResult.sizeBytes ?? 0,
       uniqueBytes: snapResult.sizeBytes ?? 0,
     });

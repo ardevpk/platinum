@@ -15,6 +15,7 @@ import { webhooksRoute } from './api/webhooks';
 import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage } from './billing';
+import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured } from './sandboxProxy';
 
 type Variables = { auth: AuthCtx };
@@ -54,6 +55,15 @@ app.get('/health', async (c) => {
   } catch (e) {
     return c.json({ status: 'error', error: String(e) }, 500);
   }
+});
+
+// Snapshot-signing public key — clients/auditors can fetch the active kid +
+// JWK and any retired keys still trusted for verify. Letting third parties
+// independently verify a snapshot's signature is the whole point of having
+// asymmetric signing instead of an HMAC.
+app.get('/.well-known/dnah-snapshot-key.json', (c) => {
+  try { return c.json(publicKeyJwk()); }
+  catch (e: any) { return c.json({ error: String(e?.message ?? e) }, 500); }
 });
 
 // CORS for browser fetches from the dashboard (web.<your-domain> by default)
@@ -326,6 +336,7 @@ if (process.env.ENABLE_ADMIN_PANEL !== 'false') {
 const port = parseInt(process.env.PORT ?? '3000');
 console.log(`[control-plane] listening on :${port}`);
 
+initSnapshotSig();
 startPoolMaintenance();
 startReconciler();
 startSessionGc();

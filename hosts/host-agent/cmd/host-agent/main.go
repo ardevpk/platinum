@@ -12,11 +12,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,6 +30,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1537,15 +1540,32 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("resume after snapshot: %w: %s", err, out)
 	}
-	// Compute snapshot size
+	// Compute snapshot size + a sha256 over its bytes (config.json || state.json
+	// || memory-ranges, in lexical order so the hash is reproducible). The CP
+	// signs (sandbox_id, snapshot_id, manifest_hash, size, ts) with Ed25519 so
+	// /restore can reject a tampered or DB-forged snapshot before booting it.
 	var size int64
-	filepath.Walk(snapDir, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() { size += info.Size() }
+	hasher := sha256.New()
+	var paths []string
+	filepath.Walk(snapDir, func(p string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() { paths = append(paths, p); size += info.Size() }
 		return nil
 	})
+	sort.Strings(paths)
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil { return nil, fmt.Errorf("manifest hash open %s: %w", p, err) }
+		// Domain-separate per-file: write the basename + 0-byte before the bytes
+		// so two files with identical content but different names hash differently.
+		hasher.Write([]byte(filepath.Base(p)))
+		hasher.Write([]byte{0})
+		if _, err := io.Copy(hasher, f); err != nil { f.Close(); return nil, fmt.Errorf("manifest hash read %s: %w", p, err) }
+		f.Close()
+	}
+	manifestHash := hex.EncodeToString(hasher.Sum(nil))
 	took := time.Since(start)
-	log.Printf("[host-agent] sandbox %s snapshot %s done in %s (size=%d)", sandboxID, snapshotID, took, size)
-	return map[string]any{"path": snapDir, "sizeBytes": size, "tookMs": took.Milliseconds()}, nil
+	log.Printf("[host-agent] sandbox %s snapshot %s done in %s (size=%d hash=%s)", sandboxID, snapshotID, took, size, manifestHash[:16])
+	return map[string]any{"path": snapDir, "sizeBytes": size, "tookMs": took.Milliseconds(), "manifestHash": manifestHash}, nil
 }
 
 // restoreVM stops any current VM for sandboxID, then starts a fresh CH from the snapshot.
