@@ -82,22 +82,60 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(v);
   })
 
-  // Daytona-parity endpoints. v1 uses static attach: volumes are bound to a
-  // sandbox at sandbox-create time via POST /v1/sandboxes {volume_ids:[…]}.
-  // Hot-attach to a running VM requires CH virtio-blk add-disk + guest-side
-  // mount (the host-agent volume.create command path). Until that lands,
-  // these return 409 with the workflow so SDK callers don't see a bare 404.
+  // Hot-attach a volume to a running sandbox. Both must live on the same
+  // host (the volume's backing file is host-local). CH adds a virtio-blk
+  // device, guest mounts it, control plane bumps state→attached and stores
+  // the assigned device path so /detach can reverse it.
   .post('/:id/attach', async (c) => {
     const auth = c.get('auth');
+    const body = z.object({
+      sandbox_id: z.string().min(1),
+      mount_path: z.string().min(1).max(255).default('/mnt/data'),
+    }).parse(await c.req.json().catch(() => ({})));
+
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
       (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
     )).limit(1);
-    if (!v) return c.json({ error: 'volume not found' }, 404);
-    return c.json({
-      error: 'hot-attach not supported in v1',
-      workflow: 'pass volume_ids:["' + v.id + '"] to POST /v1/sandboxes when creating a sandbox; the volume mounts at /mnt/data and persists across sandbox stop/start. Hot-attach to a running sandbox is on the roadmap.',
-    }, 409);
+    if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
+    if (v.state !== 'available') return c.json({ error: 'volume not available', state: v.state, attached_to: v.attachedTo }, 409);
+    if (!v.backingPath) return c.json({ error: 'volume has no backing file (was create successful?)' }, 409);
+
+    const [sbx] = await db.select().from(sandboxes).where(and(
+      eq(sandboxes.id, body.sandbox_id),
+      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    )).limit(1);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'sandbox not found' }, 404);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if (sbx.hostId !== v.hostId) {
+      return c.json({ error: 'volume on different host', volume_host: v.hostId, sandbox_host: sbx.hostId }, 409);
+    }
+
+    const cmdId = `cmd_${ulid()}`;
+    await db.insert(hostCommands).values({
+      id: cmdId, hostId: v.hostId!, sandboxId: body.sandbox_id, op: 'volume.attach',
+      payload: { sandboxId: body.sandbox_id, volumeId: v.id, backingPath: v.backingPath, mountPath: body.mount_path },
+      status: 'pending',
+    });
+    // Synchronously wait for the attach (~1s typical: ch-remote + guest mount).
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+      if (cmd?.status === 'done') {
+        const r = (cmd.result ?? {}) as any;
+        await db.update(volumes).set({
+          state: 'attached', attachedTo: body.sandbox_id,
+          attachedDevicePath: r.device_path ?? null,
+          attachedAt: new Date(),
+          mountPath: body.mount_path,
+        }).where(eq(volumes.id, v.id));
+        await audit(auth, 'volume.attach', v.id, c);
+        return c.json({ id: v.id, sandbox_id: body.sandbox_id, mount_path: body.mount_path, device_path: r.device_path });
+      }
+      if (cmd?.status === 'failed') return c.json({ error: 'attach failed', detail: cmd.errorMessage }, 500);
+      await Bun.sleep(50);
+    }
+    return c.json({ error: 'attach timed out (host agent not responding)' }, 504);
   })
 
   .post('/:id/detach', async (c) => {
@@ -108,11 +146,28 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
     if (!v.attachedTo) return c.json({ error: 'not attached', volume_id: v.id }, 409);
-    return c.json({
-      error: 'hot-detach not supported in v1',
-      workflow: 'delete the parent sandbox to detach the volume — DELETE /v1/sandboxes/' + v.attachedTo + '. The volume row keeps living and can be re-attached to a new sandbox at create time.',
-      attached_to: v.attachedTo,
-    }, 409);
+
+    const cmdId = `cmd_${ulid()}`;
+    await db.insert(hostCommands).values({
+      id: cmdId, hostId: v.hostId!, sandboxId: v.attachedTo, op: 'volume.detach',
+      payload: { sandboxId: v.attachedTo, volumeId: v.id, mountPath: v.mountPath ?? '/mnt/data', devicePath: v.attachedDevicePath ?? '' },
+      status: 'pending',
+    });
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+      if (cmd?.status === 'done') {
+        await db.update(volumes).set({
+          state: 'available', attachedTo: null,
+          attachedDevicePath: null, attachedAt: null,
+        }).where(eq(volumes.id, v.id));
+        await audit(auth, 'volume.detach', v.id, c);
+        return c.json({ id: v.id, state: 'available' });
+      }
+      if (cmd?.status === 'failed') return c.json({ error: 'detach failed', detail: cmd.errorMessage }, 500);
+      await Bun.sleep(50);
+    }
+    return c.json({ error: 'detach timed out' }, 504);
   })
 
   .delete('/:id', async (c) => {

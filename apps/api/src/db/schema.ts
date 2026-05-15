@@ -328,6 +328,11 @@ export const volumes = pgTable('volumes', {
   backingPath: text('backing_path'),                                   // /var/dnah/data/volumes/<id>.ext4 once allocated
   state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
   attachedTo: text('attached_to').references(() => sandboxes.id),
+  // Guest-side device path the host-agent picked when hot-attaching (e.g.
+  // /dev/vdb). Stored so /detach knows what to umount + which CH disk id
+  // to remove.
+  attachedDevicePath: text('attached_device_path'),
+  attachedAt: timestamp('attached_at', { withTimezone: true }),
   mountPath: text('mount_path').default('/mnt/data'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   deletedAt: timestamp('deleted_at', { withTimezone: true }),

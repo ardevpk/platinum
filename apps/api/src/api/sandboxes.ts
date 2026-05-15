@@ -12,7 +12,7 @@ import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile } f
 import { tryClaim as tryWarmClaim, POOL_CONFIGS } from '../warmPool';
 import { emitCreate, emitDelete } from '../billing';
 import { migrateSandbox } from '../migration';
-import { schedule, allocVsockCid } from '../scheduler';
+import { schedule, scheduleOnHost, allocVsockCid } from '../scheduler';
 import { POOL_ORG_ID } from '../warmPool';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
@@ -322,20 +322,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     const sbxId = `sbx_${ulid()}`;
-    const placement = await schedule({
-      cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
-      region: effectiveRegion,
-    });
-    if (!placement) {
-      // Capacity-planning signal — record this so the admin /capacity dashboard
-      // can show "how many sandbox creates were rejected in the last hour".
-      // Includes the requested shape so the operator can see what didn't fit.
-      audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}`, c).catch(() => {});
-      return c.json({ error: 'no capacity', region: effectiveRegion }, 503);
-    }
 
-    // Resolve volumes (must belong to org, be available, on same host)
+    // Pre-resolve volumes BEFORE scheduling so we can pin the scheduler to
+    // the volumes' host. Volumes are host-local in v1 — boot-time attach
+    // requires the sandbox to land on the same host as the backing file.
     let vols: { id: string; backingPath: string; mountPath: string }[] = [];
+    let pinnedHostId: string | null = null;
     if (body.volume_ids.length > 0) {
       const rows = await db.select().from(volumes).where(
         and(
@@ -343,11 +335,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
         )
       );
+      const volHosts = new Set<string>();
       for (const v of rows) {
         if (v.state !== 'available') return c.json({ error: 'volume not available', volume_id: v.id, state: v.state }, 409);
-        if (v.hostId !== placement.hostId) return c.json({ error: 'volume on different host', volume_id: v.id }, 409);
+        if (v.hostId) volHosts.add(v.hostId);
         vols.push({ id: v.id, backingPath: v.backingPath!, mountPath: v.mountPath ?? '/mnt/data' });
       }
+      if (volHosts.size > 1) return c.json({ error: 'volumes span multiple hosts; only one host_id supported per sandbox' }, 409);
+      pinnedHostId = volHosts.values().next().value ?? null;
+    }
+
+    // If pinned by a volume, use scheduleOnHost so we don't lose to the
+    // weighted-random and end up with a "volume on different host" mismatch.
+    const placement = pinnedHostId
+      ? await scheduleOnHost(pinnedHostId, { cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus })
+      : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion });
+    if (!placement) {
+      audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${pinnedHostId ? `@host=${pinnedHostId}` : ''}`, c).catch(() => {});
+      return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: pinnedHostId }, 503);
     }
 
     // Resolve the home region from the chosen host so the dashboard / scheduler
