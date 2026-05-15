@@ -213,10 +213,16 @@ function SearchInput({ value, onChange, placeholder, className = '' }) {
   );
 }
 function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
+  // Document-level Escape — the previous onKeyDown on the div needed focus
+  // (which the div didn't have, so Escape silently did nothing).
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose?.(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
   return h('div', {
     className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6',
     onClick: onClose,
-    onKeyDown: e => { if (e.key === 'Escape') onClose?.(); },
   },
     h('div', {
       onClick: e => e.stopPropagation(),
@@ -525,9 +531,14 @@ function useApi(onAuthFail) {
       if (!r.ok) {
         const msg = typeof body === 'string' ? body : (body?.error || `HTTP ${r.status}`);
         // Surface server-side errors as a toast so the user sees them even
-        // when the calling component has no inline error UI. Skip on /me
-        // probes (they 401 routinely — that's the auth check, not an error).
-        if (path !== '/v1/auth/me' && path !== '/v1/me') toast.error(msg);
+        // when the calling component has no inline error UI. Stay quiet on:
+        //   - /me probes (401 is the auth gate, not an error)
+        //   - 409 conflicts during polling (sandbox in transition state) — every
+        //     poll cycle would spam toasts otherwise; the calling component
+        //     gets the throw and renders normally.
+        const isMeProbe = path === '/v1/auth/me' || path === '/v1/me';
+        const isTransientConflict = r.status === 409;
+        if (!isMeProbe && !isTransientConflict) toast.error(msg);
         throw new Error(msg);
       }
       return body;
@@ -625,6 +636,9 @@ function Login({ onAuthed }) {
       fld('Email', 'email', email, setEmail, {
         placeholder: 'you@example.com', autoFocus: true,
         autoComplete: mode === 'signup' ? 'email' : 'username',
+        // Enter on the email field tabs into password & submits if password
+        // already filled (browser autofill case). Otherwise just acts like Tab.
+        onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'signup' : 'login'),
       }),
       mode === 'signup' && fld('Name', 'text', name, setName, {
         placeholder: 'optional', autoComplete: 'name',
@@ -776,6 +790,22 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
   const orgs = me?.orgs ?? [];
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
   const [orgMenuOpen, setOrgMenuOpen] = useState(false);
+  // Click-outside to close — without this, the popover stays open until you
+  // click the toggle again, which is jarring after a switch.
+  const orgMenuRef = React.useRef(null);
+  useEffect(() => {
+    if (!orgMenuOpen) return;
+    const onClick = (e) => {
+      if (orgMenuRef.current && !orgMenuRef.current.contains(e.target)) setOrgMenuOpen(false);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') setOrgMenuOpen(false); };
+    document.addEventListener('mousedown', onClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [orgMenuOpen]);
   return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 min-h-screen flex flex-col' },
     h('div', { className: 'p-4 border-b border-zinc-900' },
       h('div', { className: 'flex items-center gap-2 mb-3 text-[14px]' },
@@ -786,8 +816,8 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
         h('div', { className: 'text-zinc-300 truncate' }, me.user.name || me.user.email),
         me.user.name && h('div', { className: 'text-zinc-600 truncate text-[11px]' }, me.user.email),
       ),
-      // Org switcher — popover, no page reload.
-      activeOrg && h('div', { className: 'relative' },
+      // Org switcher — popover, no page reload. Click-outside / Escape close.
+      activeOrg && h('div', { className: 'relative', ref: orgMenuRef },
         h('button', {
           onClick: () => setOrgMenuOpen(v => !v),
           className: 'w-full text-left frame frame-hover px-2 py-1.5 flex items-center justify-between text-[12px]',
@@ -1116,9 +1146,14 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
     if (parts.length >= 3) return 'sbx.' + parts.slice(-2).join('.');
     return '';
   })();
-  const buildUrl = (p) => sbxDomain
-    ? `https://${p}-${sandbox.id.replace(/^sbx_/, '').toLowerCase()}.${sbxDomain}/`
-    : `http://${p}-${sandbox.id.replace(/^sbx_/, '').toLowerCase()}.<host>.nip.io/`;
+  // When the dashboard is on a 1-label hostname (dev: localhost / IP), we
+  // can't derive sbx.<root>. Show a clear "(domain not configured)" hint
+  // instead of literal "<host>.nip.io" which users were copy-pasting.
+  const buildUrl = (p) => {
+    const short = sandbox.id.replace(/^sbx_/, '').toLowerCase();
+    if (sbxDomain) return `https://${p}-${short}.${sbxDomain}/`;
+    return `https://${p}-${short}.<sbx-domain-not-configured>/`;
+  };
 
   // Quick-pick: ports the average sandbox listens on. Click to fill + submit.
   const COMMON_PORTS = [
@@ -1251,6 +1286,14 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
 // ── terminal modal (xterm via WebSocket → in-VM PTY) ─────────────
 function TerminalModal({ sandbox, onClose }) {
   const containerRef = React.useRef(null);
+  const cleanupRef = React.useRef(null);
+  const resizeCleanupRef = React.useRef(null);
+  // Esc-to-close
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
   const [status, setStatus] = useState('connecting');
 
   useEffect(() => {
@@ -1321,11 +1364,12 @@ function TerminalModal({ sandbox, onClose }) {
         containerRef.current?.addEventListener('click', onContainerClick);
         const onResize = () => { try { fit.fit(); } catch {} };
         window.addEventListener('resize', onResize);
-        // Stash for cleanup
-        return () => {
-          window.removeEventListener('resize', onResize);
-          containerRef.current?.removeEventListener('click', onContainerClick);
-        };
+        // Hand listener handles up so the OUTER cleanup can remove them. The
+        // previous code returned them from inside the async IIFE — which is
+        // the IIFE's return value, not React's effect cleanup, so the
+        // listeners were leaking on every modal open.
+        cleanupRef.current = onContainerClick;
+        resizeCleanupRef.current = onResize;
       } catch (e) {
         setStatus('error: ' + (e?.message || e));
       }
@@ -1335,6 +1379,12 @@ function TerminalModal({ sandbox, onClose }) {
       cancelled = true;
       try { ws && ws.close(); } catch {}
       try { term && term.dispose(); } catch {}
+      if (resizeCleanupRef.current) window.removeEventListener('resize', resizeCleanupRef.current);
+      if (cleanupRef.current && containerRef.current) {
+        containerRef.current.removeEventListener('click', cleanupRef.current);
+      }
+      cleanupRef.current = null;
+      resizeCleanupRef.current = null;
     };
   }, [sandbox]);
 
@@ -1717,12 +1767,20 @@ function Webhooks({ api, authedAt }) {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState('');
   const [url, setUrl] = useState('');
+  // The HMAC secret is returned ONCE by POST /v1/webhooks. Stash it locally
+  // so the user can copy it before navigating away — server never sends it
+  // again, and we don't want them to have to delete + recreate to recover.
+  const [createdSecret, setCreatedSecret] = useState(null);
   const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(String(e?.message || e)));
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt]);
   const create = async () => {
     if (!url.trim()) return;
-    try { await api.post('/v1/webhooks', { url: url.trim(), events: ['*'] }); setUrl(''); refresh(); }
-    catch (e) { setErr(String(e?.message || e)); }
+    try {
+      const r = await api.post('/v1/webhooks', { url: url.trim(), events: ['*'] });
+      const secret = r?.secret_returned_once ?? r?.secret ?? null;
+      if (secret) setCreatedSecret({ url: r.url ?? url.trim(), secret });
+      setUrl(''); refresh();
+    } catch (e) { setErr(String(e?.message || e)); }
   };
   const del = async (id) => { if (confirm('Delete webhook?')) { try { await api.del(`/v1/webhooks/${id}`); refresh(); } catch (e) { setErr(String(e?.message || e)); } } };
   const { sorted, sort, onSort } = useSorted(rows || []);
@@ -1730,12 +1788,26 @@ function Webhooks({ api, authedAt }) {
     h('div', { className: 'frame bg-zinc-950/40 p-4 mb-5 flex flex-wrap items-end gap-3' },
       h('div', { className: 'flex-1 min-w-[260px]' },
         h('div', { className: 'label' }, 'webhook URL'),
-        h('input', { value: url, onChange: e => setUrl(e.target.value), placeholder: 'https://your.app/webhooks/dnah', className: 'input' }),
+        h('input', { value: url, onChange: e => setUrl(e.target.value),
+          onKeyDown: e => { if (e.key === 'Enter' && url.trim()) create(); },
+          placeholder: 'https://your.app/webhooks/dnah', className: 'input' }),
       ),
       h('button', { onClick: create, className: 'btn-primary' }, '+ add webhook'),
     ),
     h('div', { className: 'text-[12px] text-zinc-500 mb-4' }, 'POSTs are HMAC-SHA-256 signed via ',
       h('code', { className: 'text-zinc-300' }, 'x-dnah-signature: sha256=…'), ' so receivers can verify origin.'),
+    createdSecret && h('div', { className: 'frame p-3 mb-4 border-brand-500/40 bg-brand-500/5' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500 mb-1' },
+        'shown once — copy this secret now'),
+      h('div', { className: 'text-[12px] text-zinc-500 mb-2' },
+        'Use it as the HMAC key when validating ',
+        h('code', { className: 'text-zinc-300' }, 'x-dnah-signature'), ' on ', createdSecret.url),
+      h('div', { className: 'flex items-center gap-2' },
+        h('code', { className: 'flex-1 frame bg-black text-[12px] text-zinc-100 px-2 py-1.5 break-all' }, createdSecret.secret),
+        h(CopyButton, { value: createdSecret.secret, label: 'copy' }),
+        h('button', { onClick: () => setCreatedSecret(null), className: 'btn-ghost text-[12px]' }, 'dismiss'),
+      ),
+    ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
@@ -1751,7 +1823,12 @@ function Webhooks({ api, authedAt }) {
           rows == null
             ? h('tr', null, h('td', { colSpan: 4, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 4, className: 'py-12 text-center text-zinc-500' }, 'no webhooks yet'))
+              ? h('tr', null, h('td', { colSpan: 4, className: 'py-12 text-center text-zinc-500' },
+                  h('div', { className: 'mb-1 text-zinc-400' }, 'No webhooks yet.'),
+                  h('div', { className: 'text-[12px] text-zinc-600 max-w-md mx-auto' },
+                    'Add a URL above and DaytoNah will POST sandbox lifecycle events ',
+                    '(create / pause / resume / delete / fork / archive) so your service can react.'),
+                ))
               : sorted.map(w =>
                 h('tr', { key: w.id },
                   h('td', { className: 'text-zinc-200 text-[13px] font-mono' }, w.url),
@@ -1769,7 +1846,7 @@ function Webhooks({ api, authedAt }) {
 }
 
 // ── account tab ────────────────────────────────────────────────────
-function Account({ api, me, onLogout, authedAt }) {
+function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
   const [keys, setKeys] = useState([]);
   const [keysErr, setKeysErr] = useState('');
   const [newKeyName, setNewKeyName] = useState('');
@@ -1824,9 +1901,20 @@ function Account({ api, me, onLogout, authedAt }) {
   };
   const createOrg = async () => {
     if (!newOrgName.trim()) return;
-    await api.post('/v1/auth/orgs', { name: newOrgName.trim() });
-    setNewOrgName('');
-    refreshOrgs();
+    try {
+      const r = await api.post('/v1/auth/orgs', { name: newOrgName.trim() });
+      setNewOrgName('');
+      // Auto-switch into the org you just created — almost everyone wants
+      // to add members or mint a key inside it next, and finding it in the
+      // sidebar to switch is one extra click for no reason.
+      if (r?.id) {
+        try { await api.post('/v1/auth/orgs/switch', { orgId: r.id }); } catch {}
+        toast.success(`switched to ${r.name}`);
+        onAuthedAtBump?.();   // triggers useMe + every authedAt-keyed effect
+      } else {
+        refreshOrgs();
+      }
+    } catch { /* useApi toasted */ }
   };
   const inviteMember = async () => {
     if (!inviteEmail.trim()) return;
@@ -2122,7 +2210,7 @@ function App() {
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
-  else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt });
+  else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()) });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
   return h('div', { className: 'flex min-h-screen' },

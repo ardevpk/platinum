@@ -31,6 +31,7 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // Per-sandbox consecutive-failure counter so a single transient ping miss
 // doesn't trip a reconcile.
 const phantomMisses = new Map<string, number>();
+let phantomTickCounter = 0;
 
 let started = false;
 
@@ -77,21 +78,23 @@ async function cycle(): Promise<void> {
   // because (a) the warmPool ping was producing false negatives under burst load
   // (TCP transient fail even against alive VMs), and (b) for user sandboxes the
   // truth-source is the host-agent's CH-process liveness, which propagates as a
-  // 'failed-start' state via the command queue. User-visible reachability is best
-  // tested by the user via /exec — they get a clear error and can /delete + recreate.
-  //
-  // For pool VMs we DO reap on phantom — a stale pool entry is invisible to users
-  // and the warmPool maintainer will refill the slot in the next cycle.
+  // 'failed-start' state via the command queue. User-visible reachability is
+  // pinged at a slower cadence (every ~5th tick = ~50s) so the dashboard's
+  // green badge isn't a lie when a guest kernel-panics or invm-agent dies —
+  // users were getting "running" + 502 on every exec until manual delete.
+  // Pool VMs are pinged every tick so warm-pool refills churn-free.
+  const userPingTick = (phantomTickCounter++) % 5 === 0;
   const candidates = await db.execute(sql`
-    SELECT id, internal_ip, host_id, cpu, ram_mb, disk_gb FROM ${sandboxes}
+    SELECT id, internal_ip, host_id, cpu, ram_mb, disk_gb, org_id FROM ${sandboxes}
      WHERE state = 'running'
        AND internal_ip IS NOT NULL
        AND deleted_at IS NULL
-       AND org_id = ${'org_pool_warm_internal'}
+       AND ( org_id = ${'org_pool_warm_internal'}
+             ${userPingTick ? sql`OR started_at < NOW() - INTERVAL '60 seconds'` : sql`AND false`} )
        AND started_at IS NOT NULL
        AND started_at < NOW() - INTERVAL '30 seconds'
      ORDER BY started_at ASC NULLS FIRST
-     LIMIT 200
+     LIMIT 400
   `);
   const rows = candidates as any[];
   const CONCURRENCY = 32;

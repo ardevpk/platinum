@@ -12,7 +12,7 @@ import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile } f
 import { tryClaim as tryWarmClaim, POOL_CONFIGS } from '../warmPool';
 import { emitCreate, emitDelete } from '../billing';
 import { migrateSandbox } from '../migration';
-import { schedule } from '../scheduler';
+import { schedule, allocVsockCid } from '../scheduler';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 
@@ -171,9 +171,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Admin bypass — operators sometimes need to scale beyond it transiently.
     if (auth.role !== 'admin') {
       const cap = parseInt(process.env.DNAH_ORG_MAX_SANDBOXES ?? '25');
+      // Don't count archived rows — they have zero CPU/RAM/disk impact (rootfs
+      // is on cold S3, no host capacity). Otherwise users with auto-archive on
+      // hit the cap from accumulated history they can't see in the dashboard.
       const [{ count }] = await db.execute(sqlExpr`
         SELECT count(*)::int AS count FROM sandboxes
-         WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
+         WHERE org_id = ${auth.orgId}
+           AND deleted_at IS NULL
+           AND state NOT IN ('archived', 'archiving', 'unarchiving', 'failed-start')
       `) as any;
       if (count >= cap) {
         return c.json({ error: `org sandbox cap reached (${count}/${cap}) — delete some, or ask the operator to raise DNAH_ORG_MAX_SANDBOXES`, count, cap }, 429);
@@ -1060,7 +1065,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Schedule new sandbox with same shape on same host (later: any host)
     const newId = `sbx_${ulid()}`;
-    const newCid = 100 + Math.floor(Math.random() * 100000);
+    const newCid = await allocVsockCid(sbx.hostId!);
     await db.insert(sandboxes).values({
       id: newId,
       orgId: auth.orgId,
@@ -1128,7 +1133,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // 2. clone into a new sandbox (same shape, same host for now)
     const newId = `sbx_${ulid()}`;
-    const newCid = 100 + Math.floor(Math.random() * 100000);
+    const newCid = await allocVsockCid(sbx.hostId!);
     await db.insert(sandboxes).values({
       id: newId, orgId: auth.orgId, templateId: sbx.templateId, hostId: sbx.hostId,
       state: 'resuming', cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: newCid,

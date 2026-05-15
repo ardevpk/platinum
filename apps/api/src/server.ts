@@ -59,7 +59,16 @@ app.use('*', async (c: any, next: any) => {
     c.header('Access-Control-Allow-Headers', 'Authorization, Content-Type');
     c.header('Access-Control-Max-Age', '86400');
   }
-  if (c.req.method === 'OPTIONS') return new Response(null, { status: 204 });
+  // Only short-circuit OPTIONS for OUR routes (/v1/*, /internal/*, /dashboard,
+  // landing). For anything that's destined to be proxied to a sandbox preview
+  // — the URL we receive on the *.sbx.<dom> hostname — we MUST let the request
+  // flow through to proxySandboxRequest below, otherwise every browser CORS
+  // preflight from a user's app silently 204s and the real request never goes.
+  if (c.req.method === 'OPTIONS') {
+    const incomingHost = c.req.header('host') ?? '';
+    const isSandboxHost = !!matchSandboxHost(incomingHost);
+    if (!isSandboxHost) return new Response(null, { status: 204 });
+  }
   await next();
 });
 

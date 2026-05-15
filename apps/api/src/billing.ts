@@ -90,8 +90,11 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
         orgId, sandboxId, eventType: 'sandbox.uptime',
         sizeClass: 'ram_mb',
         storageTier: null,
-        quantity: seconds * ramMb,
-        unitPriceMicros: 1, // 0.1 micros rounded up since column is bigint
+        // PRICE.ramMbSecondMicros is 0.1 — bigint column can't hold a
+        // fractional micro, so we 10x both sides: divide quantity by 10
+        // and use unitPriceMicros=1. Net price is identical to the comment.
+        quantity: Math.round(seconds * ramMb / 10),
+        unitPriceMicros: 1,
         ts: new Date(),
       },
     ]);

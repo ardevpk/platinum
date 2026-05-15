@@ -618,7 +618,14 @@ async function firstOrgFor(userId: string): Promise<string | null> {
 }
 
 function clientIp(c: any): string {
-  return (c.req.header('x-real-ip') ?? c.req.header('x-forwarded-for') ?? '').split(',')[0].trim().substring(0, 64);
+  // Prefer the CP's own peer rewrite (x-dnah-peer-ip) — it's set from
+  // Bun.serve.requestIP at the edge. Behind Caddy x-real-ip is also set.
+  // Without one of those, all callers would collapse to "" and share a
+  // single login throttle bucket — globally rate-limiting the whole world.
+  return (c.req.header('x-dnah-peer-ip')
+       ?? c.req.header('x-real-ip')
+       ?? c.req.header('x-forwarded-for')
+       ?? 'unknown').split(',')[0].trim().substring(0, 64);
 }
 
 // ── login brute-force bucket (in-memory, per-CP) ────────────────────

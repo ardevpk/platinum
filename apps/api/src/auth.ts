@@ -49,8 +49,28 @@ async function authBySessionToken(token: string): Promise<AuthCtx | null> {
     updates.expiresAt = new Date(now + SESSION_TTL_MS);
   }
   db.update(userSessions).set(updates).where(eq(userSessions.id, row.id)).execute().catch(() => {});
-  const [m] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, row.activeOrgId), eq(orgMembers.userId, row.userId))).limit(1);
-  if (!m) return null;
+  let [m] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, row.activeOrgId), eq(orgMembers.userId, row.userId))).limit(1);
+  if (!m) {
+    // User got removed from the active org while logged in. Without recovery,
+    // every request 401s and the user thinks their session is corrupted. Fall
+    // back to ANY org they're still a member of (defaultOrgId preferred, else
+    // first available). If they're not in any org, we genuinely have nothing
+    // to scope to — only then 401.
+    const [u] = await db.select().from(users).where(eq(users.id, row.userId)).limit(1);
+    let fallbackOrgId: string | null = null;
+    if (u?.defaultOrgId) {
+      const [m2] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, u.defaultOrgId), eq(orgMembers.userId, row.userId))).limit(1);
+      if (m2) { fallbackOrgId = u.defaultOrgId; m = m2; }
+    }
+    if (!fallbackOrgId) {
+      const [any] = await db.select().from(orgMembers).where(eq(orgMembers.userId, row.userId)).limit(1);
+      if (any) { fallbackOrgId = any.orgId; m = any; }
+    }
+    if (!fallbackOrgId || !m) return null;
+    // Persist the recovery so future requests don't re-resolve every hit.
+    db.update(userSessions).set({ activeOrgId: fallbackOrgId }).where(eq(userSessions.id, row.id)).execute().catch(() => {});
+    row.activeOrgId = fallbackOrgId;
+  }
   // Pull super-admin flag — promotes the AuthCtx role to 'admin' so the
   // /internal/* middleware lets the user through and admin?true :false
   // checks across handlers grant cross-org visibility.

@@ -112,8 +112,26 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
     row = (retry as any[])[0];
     if (!row) return null;
   }
-  const vsockCid = 100 + Math.floor(Math.random() * 100000);
+  const vsockCid = await allocVsockCid(row.id);
   return { hostId: row.id, vsockCid };
+}
+
+// Allocate a vsockCid that's free on the chosen host. Random pick + collision
+// re-roll. Birthday math: ~370 active sandboxes / host before a single random
+// in [100, 100100) hits 50% chance; this keeps allocation correct even in the
+// extreme. Bounded to 50 tries — past that the host is hopelessly saturated
+// and the create call should 503 anyway.
+export async function allocVsockCid(hostId: string): Promise<number> {
+  for (let i = 0; i < 50; i++) {
+    const cid = 100 + Math.floor(Math.random() * 100000);
+    const r = await db.execute(sql`
+      SELECT 1 FROM ${sandboxes}
+       WHERE host_id = ${hostId} AND vsock_cid = ${cid} AND deleted_at IS NULL
+       LIMIT 1
+    `);
+    if (((r as any[]).length ?? (r as any).rows?.length ?? 0) === 0) return cid;
+  }
+  throw new Error(`exhausted vsock cid pool on host ${hostId}`);
 }
 
 export async function releaseCapacity(hostId: string, cpu: number, ramMb: number, diskGb: number, gpus = 0) {
