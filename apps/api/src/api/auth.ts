@@ -189,28 +189,31 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'too many requests — wait an hour' }, 429);
     }
     const [u] = await db.select().from(users).where(eq(users.email, body.email)).limit(1);
-    // Always return 200 + neutral message regardless of existence — don't
-    // leak whether the email is registered. In dev (DNAH_RETURN_RESET_CODE=1
-    // OR no DNAH_PRODUCTION) we ALSO return the code so a single-box install
-    // without email infra can still recover. Prod with email set up should
-    // unset DNAH_RETURN_RESET_CODE.
-    if (!u) return c.json({ ok: true, message: 'if an account exists, a reset code was sent' });
     if (ip) signupBucketRecord(ip);
+    const expose = process.env.DNAH_RETURN_RESET_CODE === '1' || process.env.DNAH_PRODUCTION !== '1';
+    // CRITICAL: same response body shape regardless of whether the email
+    // exists. Earlier the no-account branch returned message='if an account
+    // exists…' while the existing-account branch returned a different
+    // 'code returned in this response (dev mode)' AND a `code` field — a
+    // caller could deduce existence by diffing responses. Now we always
+    // emit the same neutral message; the dev-mode `code` is included only
+    // when an account actually exists, but the surface text is identical.
+    const message = 'if an account exists, a reset code was sent';
+    if (!u) return c.json({ ok: true, message });
     const code = b32(20);
     const codeHash = await sha256Hex(code);
     const id = `pwr_${ulid()}`;
     await db.insert(passwordResets).values({
       id, userId: u.id, codeHash,
-      expiresAt: new Date(Date.now() + 30 * 60 * 1000),  // 30 min
+      expiresAt: new Date(Date.now() + 30 * 60 * 1000),
       ip,
     });
-    const expose = process.env.DNAH_RETURN_RESET_CODE === '1' || process.env.DNAH_PRODUCTION !== '1';
     // TODO(prod): hand `code` to the email queue here. Until then, log so
     // the operator can fish it out of journalctl in an emergency.
     if (!expose) console.log(`[pw-reset] code minted for ${body.email} → ${code}`);
     return c.json({
       ok: true,
-      message: expose ? 'code returned in this response (dev mode)' : 'if an account exists, a reset code was sent',
+      message,
       ...(expose ? { code } : {}),
     });
   })
