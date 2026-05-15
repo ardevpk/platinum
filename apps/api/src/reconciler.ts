@@ -142,6 +142,38 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] orphan cmd → failed: ${row.id}`);
   }
 
+  // 3.1) Stuck `in_progress` host_commands. The host-agent picks a command,
+  // sets status='in_progress' + picked_at, then crashes / restarts before
+  // posting completion. Without a reaper these stay non-terminal forever
+  // (audit found 222 rows aged 1.5 days). 30-min lease window gives the
+  // longest legitimate operation (template build + S3 upload) plenty of
+  // headroom; anything older we declare lost.
+  const stuckCmds = await db.execute(sql`
+    UPDATE ${hostCommands}
+       SET status        = 'failed',
+           error_message = COALESCE(error_message, '') || ' [reconcile: in_progress >30min, host-agent crash?]',
+           finished_at   = NOW()
+     WHERE status = 'in_progress'
+       AND COALESCE(picked_at, created_at) < NOW() - INTERVAL '30 minutes'
+     RETURNING id
+  `);
+  if ((stuckCmds as any[]).length) {
+    console.log(`[reconciler] reaped ${(stuckCmds as any[]).length} stuck in_progress commands`);
+  }
+
+  // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
+  // data path). The DB integrity migration scrubbed existing ones; this
+  // catches future drift so the count stays at 0 instead of growing.
+  const ghosts = await db.execute(sql`
+    DELETE FROM ${hostCommands}
+     WHERE sandbox_id IS NOT NULL
+       AND sandbox_id NOT IN (SELECT id FROM ${sandboxes})
+     RETURNING id
+  `);
+  if ((ghosts as any[]).length) {
+    console.log(`[reconciler] deleted ${(ghosts as any[]).length} ghost host_commands`);
+  }
+
   // 3.5) Auto-lifecycle enforcement (Daytona parity).
   //   auto_stop_minutes:   running, no activity for N min  →  queue sandbox.stop
   //   auto_archive_days:   stopped for N days              →  queue sandbox.archive

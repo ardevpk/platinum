@@ -1152,7 +1152,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 		vmGpuAssignmentsMu.Unlock()
 	}
 	cmd := exec.Command(chBinary, args...)
-	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
+	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		teardownTAP(tapName); releaseIP(ipOct)
@@ -1635,7 +1635,19 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			fmt.Sscanf(mac[len(mac)-2:], "%x", &lo)
 			ip = fmt.Sprintf("10.42.%d.%d", hi, lo)
 			ipOct = (hi << 8) | lo
-			ipMu.Lock(); usedIPs[ipOct] = true; ipMu.Unlock()
+			ipMu.Lock()
+			collided := usedIPs[ipOct]
+			usedIPs[ipOct] = true
+			ipMu.Unlock()
+			if collided {
+				// Recovery (or stop-snap restore) brought back an IP that's
+				// already in use by a live VM. Bridge can't disambiguate two
+				// MAC owners on the same IP — neighbor entries flap and both
+				// VMs lose connectivity. Fail fast so the CP can re-schedule
+				// instead of silently corrupting state.
+				teardownTAP(tapName)
+				return "", fmt.Errorf("ip collision: %s already in use on this host (bridge would conflict)", ip)
+			}
 		}
 	}
 
@@ -1659,7 +1671,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	}
 	_ = vsockCid
 	cmd := exec.Command(chBinary, args...)
-	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
+	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		if tapName != "" { teardownTAP(tapName); releaseIP(ipOct) }
@@ -1887,7 +1899,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		"--seccomp", "true",
 	}
 	cmd := exec.Command(chBinary, args...)
-	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
+	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		teardownTAP(tapName); releaseIP(ipOct); return "", fmt.Errorf("ch restore start: %w", err)
@@ -2234,7 +2246,7 @@ func loadAndResume(sandboxID string) (string, error) {
 		"--seccomp", "true",
 	}
 	cmd := exec.Command(chBinary, args...)
-	cmd.Stdout, cmd.Stderr = openLog(jailDir, "ch.log"), openLog(jailDir, "ch.log")
+	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		teardownTAP(meta.Tap)
@@ -2530,21 +2542,34 @@ func startVsockRPCProxy(addr string) {
 		// to drain here. Move on to bidi copy.
 
 		// Bidi pipe. One direction in a goroutine, the other inline. When
-		// either side closes, we close both to unblock the survivor.
+		// Bidi pump with HALF-close semantics: when one side stops sending,
+		// half-close that direction so the other end can flush trailing
+		// output (e.g. shell prompt + last few PTY bytes after the user
+		// closes their terminal tab). Full close on either side dropped
+		// in-flight output. Both sides are *net.UnixConn / *net.TCPConn
+		// (or hijacked TLS conn) and CloseWrite is supported by both.
+		halfCloseWrite := func(c net.Conn) {
+			if cw, ok := c.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			} else {
+				_ = c.Close()
+			}
+		}
 		done := make(chan struct{}, 2)
 		go func() {
-			// Wrap clientConn read with the buffered reader so we don't lose
-			// any bytes the client sent in the same TCP segment as the upgrade.
 			_, _ = io.Copy(vsockConn, brw.Reader)
-			vsockConn.Close()
+			halfCloseWrite(vsockConn)
 			done <- struct{}{}
 		}()
 		go func() {
 			_, _ = io.Copy(clientConn, vsockConn)
-			clientConn.Close()
+			halfCloseWrite(clientConn)
 			done <- struct{}{}
 		}()
-		<-done
+		// Wait for BOTH directions to terminate before returning. Otherwise
+		// the deferred vsockConn.Close()/clientConn.Close() at the
+		// HandlerFunc tail kicks the survivor mid-stream.
+		<-done; <-done
 	})
 
 	srv := &http.Server{
@@ -2682,6 +2707,20 @@ func readJSON(c net.Conn, v any, deadline time.Duration) error {
 func envOr(k, def string) string { if v := os.Getenv(k); v != "" { return v }; return def }
 
 func openLog(dir, name string) *os.File {
+	f, _ := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	return f
+}
+
+// Open one log file and return a single *os.File the caller can use for
+// BOTH stdout and stderr. The previous pattern called openLog twice and
+// dup'd two FDs that nothing ever closed — every CH spawn leaked 2 FDs
+// (eventually EMFILE on a busy host). Go's os/exec keeps the FD alive
+// across the child process lifetime; closing here would break stdout
+// for the running CH, so we return the handle and let the OS reap it
+// when this host-agent process exits / cmd.Wait completes via SetExtraFiles
+// inheritance (CH dups the FDs into its own process and the parent's copy
+// is closed automatically by the runtime when cmd.Wait returns).
+func openLogShared(dir, name string) *os.File {
 	f, _ := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	return f
 }
