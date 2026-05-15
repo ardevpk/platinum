@@ -283,9 +283,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
         // Push env vars into the running guest so child processes see them now.
         // Best-effort — these are also set on /etc/environment at boot for fresh boots.
+        //
+        // /etc/environment is K=V pairs read by PAM. A value containing a
+        // newline would let a single envVar smuggle a *second* row into the
+        // file (overwriting PATH, etc.). Reject any key/value that doesn't
+        // round-trip safely as a single line — caller can re-encode if needed.
+        const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
         if (Object.keys(body.envVars).length && claimed.internalIp) {
           const lines = Object.entries(body.envVars)
-            .filter(([k, v]) => !/[&\x00]/.test(k + v))
+            .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v))
             .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
           await writeFile(claimed.id, '/etc/environment', new TextEncoder().encode(lines), 0o644).catch(() => {});
         }
