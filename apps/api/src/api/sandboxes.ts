@@ -25,23 +25,28 @@ const CreateBody = z.object({
   template: z.string().optional(),
   templateID: z.string().optional(),
   cpu: z.number().int().min(1).max(16).default(1),
-  ram_mb: z.number().int().min(128).max(32768).default(512),
-  disk_gb: z.number().int().min(1).max(100).default(2),
+  // Accept both snake_case (DaytoNah-native) and camelCase (E2B-style) so a
+  // request body of `{ramMb: 256}` doesn't silently get the default of 512.
+  // Whichever the caller sends wins; if they send both, snake_case wins.
+  ram_mb: z.number().int().min(128).max(32768).optional(),
+  ramMb:  z.number().int().min(128).max(32768).optional(),
+  disk_gb: z.number().int().min(1).max(100).optional(),
+  diskGb:  z.number().int().min(1).max(100).optional(),
   gpus: z.number().int().min(0).max(8).default(0),
   metadata: z.record(z.unknown()).default({}),
   envVars: z.record(z.string()).default({}),
   env: z.record(z.string()).optional(),   // E2B-style key
   volume_ids: z.array(z.string()).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
-  // Daytona-parity cost-model knobs. 0 = disabled.
   auto_stop_minutes:  z.number().int().min(0).max(43200).default(0),
   auto_archive_days:  z.number().int().min(0).max(365).default(0),
   auto_delete_days:   z.number().int().min(0).max(365).default(0),
-  // Default language for /run-code. Falls back to 'python' if unset.
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
 }).transform((b) => ({
   ...b,
   template: b.template ?? b.templateID ?? 'dnah-base',
+  ram_mb: b.ram_mb ?? b.ramMb ?? 512,
+  disk_gb: b.disk_gb ?? b.diskGb ?? 2,
   envVars: { ...(b.env || {}), ...b.envVars },   // E2B-style env merged with native envVars
 }));
 

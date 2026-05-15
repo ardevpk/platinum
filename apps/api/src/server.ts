@@ -24,6 +24,23 @@ const app = new Hono<{ Variables: Variables }>();
 // req/sec that's a lot of stdout / journald write amplification. Drop it; we still
 // have /metrics for visibility and audit_events for traceability.
 
+// Global JSON error envelope. Without this, an uncaught throw inside a handler
+// surfaces as Hono's default 'Internal Server Error' plain text — clients
+// expecting JSON parse-fail and the user has no clue what went wrong. Now we
+// always return {error, code} and log the full stack to journalctl. ZodError
+// gets a 400 with the validation issues.
+app.onError((err: any, c: any) => {
+  const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
+  if (err?.name === 'ZodError') {
+    return c.json({ error: 'invalid request body', issues: err.issues ?? null }, 400);
+  }
+  const isAuth = err?.message === 'auth';
+  if (isAuth) return c.json({ error: 'unauthorized' }, 401);
+  console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
+  const msg = (err?.message || String(err)).slice(0, 500);
+  return c.json({ error: msg, code: 'internal' }, 500);
+});
+
 app.get('/health', async (c) => {
   try {
     await sql`select 1`;
