@@ -54,7 +54,7 @@ if ! nft list chain inet daytonah_filter forward 2>/dev/null | grep -q '10.42.0.
   nft add rule inet daytonah_filter forward ct state '{established, related}' accept
   nft add rule inet daytonah_filter forward iifname "$BRIDGE" oifname "$EXT_IF" accept
   nft add rule inet daytonah_filter forward iifname "$EXT_IF" oifname "$BRIDGE" ct state '{established, related}' accept
-  # Block sandbox→sandbox by default (cross-VM isolation, per research/05)
+  # Block sandbox→sandbox by default — cross-VM L2 isolation on dnah-br0.
   # (allow same TAP traffic by accepting iifname == oifname, drop other bridge↔bridge)
   nft add rule inet daytonah_filter forward iifname "$BRIDGE" oifname "$BRIDGE" drop
 fi

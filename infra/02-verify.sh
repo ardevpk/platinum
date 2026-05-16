@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # DaytoNah — verify host hardening took effect after reboot.
-# Reference: research/08b §5 (35 controls), 11 §19.2 (CH requirements).
 
 set -euo pipefail
 ok()   { printf "\033[32m✓\033[0m %s\n" "$*"; }

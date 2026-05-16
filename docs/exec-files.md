@@ -200,11 +200,12 @@ Bytes flow both ways. The dashboard's terminal tab is the same WS.
 
 ## Limits
 
-- Bodies are capped at **16 MiB** per RPC over vsock. For larger reads/writes, chunk over an exposed port instead.
+- `/files/*` bodies are capped at **16 MiB** per RPC over vsock. For larger reads/writes use the [virtio-fs share](virtio-fs.md) — no cap, streamed directly through the host page cache.
 - Exec timeout is **5 minutes** max (server-side cap).
 - Output (`stdout` + `stderr`) is buffered up to **8 MiB** per call.
 
 ## See also
 
+- **[virtio-fs share](virtio-fs.md)** — bulk-file transfer at `/v1/sandboxes/:id/share/*` (bypasses vsock)
 - **[Networking](networking.md)** — preview URLs, egress, port revocation
 - **[Git](git.md)** — in-sandbox git ops (clone, commit, push)

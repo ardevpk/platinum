@@ -81,6 +81,14 @@ func main() {
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
 	// pre-decompressed to plain .ko by template-from-docker.sh).
 	loadKernelModules()
+	// Backstop the virtio-fs mount in case dnah-init didn't run (custom PID 1
+	// images that exec straight into uvicorn/etc. and skip our init script).
+	// Idempotent — if already mounted by dnah-init, syscall.Mount returns
+	// EBUSY which we swallow. Tag matches host-agent's --fs tag=dnah-share.
+	_ = os.MkdirAll("/mnt/dnah-share", 0o755)
+	if err := syscall.Mount("dnah-share", "/mnt/dnah-share", "virtiofs", 0, ""); err != nil && err != syscall.EBUSY {
+		log.Printf("[invm-agent] virtiofs mount (best-effort): %v", err)
+	}
 
 	// Vsock listen. Retries cover the boot-time race where the kernel hasn't
 	// finished probing virtio-vsock yet (the device shows up a few ms after
@@ -128,6 +136,12 @@ func loadKernelModules() {
 		base + "/net/vmw_vsock/vmw_vsock_virtio_transport.ko",
 		base + "/drivers/net/virtio_net.ko",
 		base + "/drivers/block/virtio_blk.ko",
+		// virtio-fs: fuse first (virtiofs depends on it), then virtiofs itself.
+		// Mount is done by dnah-init right after; this is just the module load
+		// so an image that skips dnah-init still ends up with the modules
+		// in-kernel (the agent runs in either case).
+		base + "/fs/fuse/fuse.ko",
+		base + "/fs/fuse/virtiofs.ko",
 	}
 	// Empty params string for init_module's uargs.
 	emptyParams := [...]byte{0}

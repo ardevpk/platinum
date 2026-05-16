@@ -56,6 +56,9 @@ ip link set lo up 2>/dev/null
 modprobe vsock 2>/dev/null
 modprobe vmw_vsock_virtio_transport_common 2>/dev/null
 modprobe vmw_vsock_virtio_transport 2>/dev/null
+# virtio-fs (mounted below) needs fuse + virtiofs. Both are modular on Ubuntu.
+modprobe fuse 2>/dev/null
+modprobe virtiofs 2>/dev/null
 
 # Parse cmdline once
 CMDLINE=$(cat /proc/cmdline)
@@ -101,6 +104,12 @@ mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
 ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 
+# Mount the virtio-fs share from the host. Tag matches what host-agent passes
+# to CH via `--fs tag=dnah-share,...`. If no --fs device is attached (older
+# host-agent, or stripped-down spawn), this is a silent no-op.
+mkdir -p /mnt/dnah-share
+mount -t virtiofs dnah-share /mnt/dnah-share 2>/dev/null || true
+
 # Hand off to invm-agent (it logs to its own file; no tee fork)
 exec /usr/local/bin/invm-agent
 EOF
@@ -143,6 +152,9 @@ copy_mod 'virtio_ring.ko'
 copy_mod 'virtio_pci.ko'
 copy_mod 'virtio_blk.ko'
 copy_mod 'virtio_net.ko'
+# virtio-fs (fuse + virtiofs). Lives under fs/fuse/ in the kernel tree.
+copy_mod 'fuse.ko'
+copy_mod 'virtiofs.ko'
 
 # Copy modules.* metadata files so depmod/modprobe work
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \

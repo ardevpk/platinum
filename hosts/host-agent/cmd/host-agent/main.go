@@ -72,6 +72,11 @@ func saveHostID(id string) {
 // In-memory registry of running VM processes (by sandbox id).
 type vmEntry struct {
 	cmd      *exec.Cmd
+	// virtiofsdCmd is the per-sandbox virtio-fs daemon. It exports
+	// <jailDir>/share to the guest (mounted at /mnt/dnah-share by dnah-init).
+	// nil when the host-agent was built/run against an older spawn path; we
+	// always start one on new spawns.
+	virtiofsdCmd *exec.Cmd
 	jailDir  string
 	apiSock  string
 	vsockCid uint32
@@ -1093,6 +1098,60 @@ type volumeAttach struct {
 }
 
 // startVM returns (internalIP, error).
+// httpStatusForFsErr maps filesystem errors to HTTP status codes so the
+// share routes behave like a real REST API instead of always 500'ing.
+func httpStatusForFsErr(err error) int {
+	switch {
+	case err == nil:                      return http.StatusOK
+	case os.IsNotExist(err):              return http.StatusNotFound
+	case os.IsPermission(err):            return http.StatusForbidden
+	case os.IsExist(err):                 return http.StatusConflict
+	default:                              return http.StatusInternalServerError
+	}
+}
+
+// startVirtiofsd spawns the per-sandbox virtio-fs daemon. The daemon exports
+// <jailDir>/share over a unix socket which CH attaches as a virtio-fs device
+// (tag=dnah-share). Returns the unix socket path on success. Caller must
+// pass --fs tag=dnah-share,socket=<sockPath> to cloud-hypervisor.
+//
+// --sandbox=none means virtiofsd doesn't chroot/mount-ns; we already have
+// the dir locked down at file-mode level. --xattr enables xattr passthrough
+// which is needed for git/POSIX semantics. --cache=auto trades a bit of
+// per-host RAM for read throughput.
+func startVirtiofsd(sandboxID, jailDir string) (*exec.Cmd, string, error) {
+	shareDir := filepath.Join(jailDir, "share")
+	if err := os.MkdirAll(shareDir, 0o775); err != nil { return nil, "", err }
+	sockPath := filepath.Join(jailDir, "virtiofs.sock")
+	_ = os.Remove(sockPath)
+	cmd := exec.Command("/usr/local/bin/virtiofsd",
+		"--socket-path", sockPath,
+		"--shared-dir", shareDir,
+		"--sandbox", "none",
+		"--cache", "auto",
+		"--xattr",
+		"--posix-acl",
+	)
+	lg := openLogShared(jailDir, "virtiofsd.log")
+	cmd.Stdout, cmd.Stderr = lg, lg
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, "", fmt.Errorf("virtiofsd start: %w", err)
+	}
+	// Wait up to 2 s for the socket to appear (virtiofsd is fast — usually
+	// <50 ms — but a cold-cache musl binary on a loaded host can be slower).
+	for tries := 0; tries < 100; tries++ {
+		if _, err := os.Stat(sockPath); err == nil {
+			_ = os.Chmod(sockPath, 0o660)
+			log.Printf("[host-agent] %s virtiofsd ready (pid=%d, share=%s)", sandboxID, cmd.Process.Pid, shareDir)
+			return cmd, sockPath, nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = cmd.Process.Kill()
+	return nil, "", fmt.Errorf("virtiofsd socket never appeared at %s", sockPath)
+}
+
 func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach) (string, error) {
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
@@ -1193,6 +1252,18 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	// hit by anything on dnah-br0).
 	vsockSock := filepath.Join(jailDir, "vsock.sock")
 	args = append(args, "--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, vsockSock))
+
+	// virtio-fs share. Spawned before CH so the socket exists when CH binds.
+	// num_queues=1 keeps the daemon small; queue_size=1024 is the CH default
+	// and matches what virtiofsd expects. Tag must match the guest mount.
+	vfsdCmd, vfsdSock, vfsdErr := startVirtiofsd(sandboxID, jailDir)
+	if vfsdErr != nil {
+		// Don't fail the whole spawn — virtio-fs is a feature, not the boot
+		// path. Log loudly so it shows up in ch.log review, but continue.
+		log.Printf("[host-agent] %s virtiofsd FAILED — sandbox will boot without share: %v", sandboxID, vfsdErr)
+	} else {
+		args = append(args, "--fs", fmt.Sprintf("tag=dnah-share,socket=%s,num_queues=1,queue_size=1024", vfsdSock))
+	}
 	// VFIO GPU passthrough: pass `gpus` PCI devices from the host's vfio-pci
 	// bound pool (detectGPUs() at register time). CH gets `--device path=/sys/bus/...`.
 	if gpus > 0 {
@@ -1236,7 +1307,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
-		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
+		cmd: cmd, virtiofsdCmd: vfsdCmd,
+		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 	}
 	vmsMu.Unlock()
@@ -2636,6 +2708,21 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 }
 
 // stopVMKeepDisk: like stopVM but does NOT remove the jail dir (rootfs + stop-snap stay).
+// killVirtiofsd kills the per-sandbox virtio-fs daemon. Safe on nil.
+// SIGTERM first so it can flush, fall back to SIGKILL after 500ms.
+func killVirtiofsd(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil { return }
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() { _, _ = cmd.Process.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+	}
+}
+
 func stopVMKeepDisk(sandboxID string) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
@@ -2643,6 +2730,7 @@ func stopVMKeepDisk(sandboxID string) {
 	vmsMu.Unlock()
 	if !ok { return }
 	killCHAndWait(v.cmd, v.jailDir)
+	killVirtiofsd(v.virtiofsdCmd)
 	if v.tapName != "" { teardownTAP(v.tapName) }
 	if v.ip != "" {
 		var hi, lo int
@@ -2650,7 +2738,7 @@ func stopVMKeepDisk(sandboxID string) {
 			releaseIP((hi << 8) | lo)
 		}
 	}
-	// jailDir kept on disk so resume can find rootfs + stop-snap
+	// jailDir kept on disk so resume can find rootfs + stop-snap + share/
 	log.Printf("[host-agent] sandbox %s paused (kept disk, released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 }
 
@@ -2661,6 +2749,7 @@ func stopVM(sandboxID string) {
 	vmsMu.Unlock()
 	if !ok { return }
 	killCHAndWait(v.cmd, v.jailDir)
+	killVirtiofsd(v.virtiofsdCmd)
 	if v.tapName != "" { teardownTAP(v.tapName) }
 	if v.ip != "" {
 		var hi, lo int
@@ -2913,6 +3002,146 @@ func startVsockRPCProxy(addr string) {
 		// the deferred vsockConn.Close()/clientConn.Close() at the
 		// HandlerFunc tail kicks the survivor mid-stream.
 		<-done; <-done
+	})
+
+	// /v1/share/<sbx>/<op>?path=...
+	//
+	// Direct file ops on the per-sandbox virtio-fs share — bypasses vsock
+	// entirely. The same dir is mounted in the guest at /mnt/dnah-share, so
+	// a PUT here is instantly visible to a process inside the VM and a write
+	// from inside the VM is instantly visible to a GET here.
+	//
+	// ops:
+	//   GET    list?path=<rel>             → JSON {entries:[{name,size,is_dir,mode,mtime_ms}]}
+	//   GET    stat?path=<rel>             → JSON {size,is_dir,mode,mtime_ms}
+	//   GET    get?path=<rel>              → raw bytes
+	//   POST   put?path=<rel>              → body = raw bytes
+	//   POST   mkdir?path=<rel>            → {}
+	//   DELETE delete?path=<rel>           → {}
+	//
+	// path is always relative to the share root. Empty/"" = share root.
+	// We reject any path that, after Clean, escapes the share root (`..`).
+	mux.HandleFunc("/v1/share/", func(w http.ResponseWriter, r *http.Request) {
+		// Parse /v1/share/<sbx>/<op>
+		tail := strings.TrimPrefix(r.URL.Path, "/v1/share/")
+		parts := strings.SplitN(tail, "/", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			http.Error(w, "bad path: expect /v1/share/<sbx>/<op>", http.StatusBadRequest); return
+		}
+		sandboxID, op := parts[0], parts[1]
+		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
+			http.Error(w, "bad sandbox id", http.StatusBadRequest); return
+		}
+		// Method whitelist by op
+		methodOK := map[string]string{
+			"list": "GET", "stat": "GET", "get": "GET",
+			"put": "POST", "mkdir": "POST", "delete": "DELETE",
+		}
+		want, known := methodOK[op]
+		if !known { http.Error(w, "unknown op", http.StatusNotFound); return }
+		if r.Method != want {
+			w.Header().Set("Allow", want); http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return
+		}
+		// Auth: same bearer as the other host-agent routes.
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, expectedHeader) != 1 {
+			http.Error(w, "bad token", http.StatusUnauthorized); return
+		}
+		// Resolve share root for this sandbox. We don't require the VM to be
+		// running — share/ is on disk under the jailDir even when stopped, so
+		// out-of-band uploads to a paused sandbox just work.
+		shareRoot := filepath.Join(dataRoot, "vms", sandboxID, "share")
+		if _, err := os.Stat(shareRoot); err != nil {
+			if os.IsNotExist(err) {
+				// Lazily create — host-agent might not have spawned the VM
+				// (cold-bind to share before first start is a valid pattern).
+				if err := os.MkdirAll(shareRoot, 0o775); err != nil {
+					http.Error(w, "share root mkdir: "+err.Error(), http.StatusInternalServerError); return
+				}
+			} else {
+				http.Error(w, "share root stat: "+err.Error(), http.StatusInternalServerError); return
+			}
+		}
+		// Resolve and constrain the user-supplied path under shareRoot.
+		rel := r.URL.Query().Get("path")
+		clean := filepath.Clean("/" + rel)             // forces leading slash + no ..
+		full  := filepath.Join(shareRoot, clean)
+		if !strings.HasPrefix(full, shareRoot) {        // belt-and-braces traversal check
+			http.Error(w, "path escapes share root", http.StatusBadRequest); return
+		}
+
+		switch op {
+		case "list":
+			entries, err := os.ReadDir(full)
+			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			type ent struct {
+				Name    string `json:"name"`
+				Size    int64  `json:"size"`
+				IsDir   bool   `json:"is_dir"`
+				Mode    string `json:"mode"`
+				MtimeMs int64  `json:"mtime_ms"`
+			}
+			out := make([]ent, 0, len(entries))
+			for _, e := range entries {
+				fi, err := e.Info()
+				if err != nil { continue }
+				out = append(out, ent{
+					Name: e.Name(), Size: fi.Size(), IsDir: fi.IsDir(),
+					Mode: fi.Mode().String(), MtimeMs: fi.ModTime().UnixMilli(),
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"entries": out, "path": clean})
+
+		case "stat":
+			fi, err := os.Stat(full)
+			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"size": fi.Size(), "is_dir": fi.IsDir(),
+				"mode": fi.Mode().String(), "mtime_ms": fi.ModTime().UnixMilli(),
+			})
+
+		case "get":
+			f, err := os.Open(full)
+			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			defer f.Close()
+			fi, _ := f.Stat()
+			if fi != nil && fi.IsDir() { http.Error(w, "is a directory", http.StatusBadRequest); return }
+			w.Header().Set("Content-Type", "application/octet-stream")
+			if fi != nil { w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10)) }
+			_, _ = io.Copy(w, f)
+
+		case "put":
+			// Ensure parent exists.
+			if err := os.MkdirAll(filepath.Dir(full), 0o775); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError); return
+			}
+			f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o664)
+			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			defer f.Close()
+			n, err := io.Copy(f, r.Body)
+			if err != nil { http.Error(w, err.Error(), http.StatusInternalServerError); return }
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"path": clean, "bytes": n})
+
+		case "mkdir":
+			if err := os.MkdirAll(full, 0o775); err != nil {
+				http.Error(w, err.Error(), httpStatusForFsErr(err)); return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+
+		case "delete":
+			// Allow files or empty dirs. Recursive deletes require ?recursive=1
+			// so a one-character typo doesn't nuke a whole agent run.
+			recursive := r.URL.Query().Get("recursive") == "1"
+			var derr error
+			if recursive { derr = os.RemoveAll(full) } else { derr = os.Remove(full) }
+			if derr != nil { http.Error(w, derr.Error(), httpStatusForFsErr(derr)); return }
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}
 	})
 
 	srv := &http.Server{

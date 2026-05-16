@@ -133,7 +133,7 @@ Full guide + split-box topology in [`DEPLOY.md`](DEPLOY.md).
 └────────────────────────────────────────────────┘
 ```
 
-**Guest data plane:** `AF_VSOCK :18047` for in-VM RPC (exec, files, snapshot — no TCP path to the agent, so the L2 neighbour can't reach it). `virtio-blk` for the rootfs + hot-attached volumes (live `add-disk`, image_type=raw). `virtio-net` on `dnah-br0`. virtio-fs share for very large file uploads is on the roadmap — today large `/files PUT` goes over vsock.
+**Guest data plane:** `AF_VSOCK :18047` for in-VM control RPC (exec, exec sessions, snapshot, port watch — no TCP path to the agent, so the L2 neighbour can't reach it). `virtio-blk` for the rootfs + hot-attached volumes (live `add-disk`, image_type=raw). `virtio-net` on `dnah-br0`. **`virtio-fs` per-sandbox share** mounted at `/mnt/dnah-share` in the guest, backed by host directory `<jailDir>/share`, served by `virtiofsd` — `/v1/sandboxes/:id/share/{list,stat,get,put,mkdir,delete}` hits this directly and skips vsock entirely (large files go through host page cache, not framed-JSON).
 **Storage:** XFS reflinks — per-VM rootfs is `cp --reflink=auto`, O(1). KSM dedupes identical guest pages.
 **Networking:** `dnah-br0` bridge in `10.42.0.0/16`. nftables masquerade out, per-sandbox egress chains, cross-sandbox L2 drop.
 **Scale:** per-host warm pools · per-region scheduler shards · S3-backed archive for cross-host portability · `DNAH_CPU_OVERCOMMIT` (default 20×).
@@ -159,6 +159,7 @@ Full threat model in [`SECURITY.md`](SECURITY.md). The numbers above are reprodu
 
 ```bash
 verify/p2-hosts-and-types-e2e.sh        # 102 checks — host bootstrap · type · activity tracking · reconciler edges
+verify/p3-virtiofs-share-e2e.sh         # virtio-fs share — 100 MiB round-trip · pause-survival · traversal
 verify/p1-wave5-tenant-isolation-e2e.sh # cross-org rejection on every endpoint (21/21)
 verify/p1-wave6-s3-archive-e2e.sh       # archive → S3 → simulate host loss → resume cross-host
 verify/p1-wave7-continuous-backup-e2e.sh # backup running VM · kill -9 CH · /restore-from-backup
@@ -190,6 +191,7 @@ If you find a regression we missed, the script that should have caught it is on 
 | Fork (snapshot + clone) | 🟡 | 🟡 | 🟡 | ✅ ~66 ms |
 | Signed snapshots (Ed25519) | — | — | — | ✅ |
 | Hot volume attach (virtio-blk add-disk) | — | — | partial | ✅ ~300 ms |
+| Host↔guest shared FS (virtio-fs) | — | — | — | ✅ per-sandbox at `/mnt/dnah-share` |
 | Ephemeral or persistent lifecycle | ✅ | ✅ | ✅ | ✅ `type:` field |
 | Add hosts from dashboard | partial | — | n/a | ✅ bootstrap-token + /install.sh |
 | Per-sandbox egress firewall (CIDR) | ✅ | ✅ SNI | partial | ✅ nftables |
@@ -220,8 +222,9 @@ packages/          sdk-ts · sdk-py · cli · mcp
 infra/             bootstrap · verify · network · CH install · Caddyfile · systemd units
 verify/            15 e2e + perf + stability + security scripts
 docs/              quickstart · sandboxes · templates · networking · git · sdks · LIMITATIONS · SCALEWAY-INTEGRATION
-research/          22 design docs
 skills/dnah/       Agent skill drop-in
 ```
 
-Apache 2.0. Upstream attribution preserved for Cloud Hypervisor and any reference patterns in [`research/`](research/).
+See [`docs/POSITIONING.md`](docs/POSITIONING.md) for where DaytoNah sits in the sandbox-cloud market and the use cases it's built for.
+
+Apache 2.0. Upstream attribution preserved for Cloud Hypervisor, virtiofsd, and the Linux microVM kernel.

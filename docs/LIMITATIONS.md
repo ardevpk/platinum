@@ -242,13 +242,11 @@ Roadmap, ordered by priority:
 7. Live migration (not just stopped migration). Active TCP sockets break on
    the IP swap today.
 8. HA story for the control plane. Single Bun process / Postgres today.
-9. virtio-fs share for large file transfers (large `/files PUT` goes over
-   vsock today).
-10. gRPC wire (currently framed-JSON over vsock — functionally equivalent;
-    gRPC adds proto-gen ergonomics).
-11. Per-org Postgres roles + per-org rate limits (one org can drain the warm
+9. gRPC wire (currently framed-JSON over vsock — functionally equivalent;
+   gRPC adds proto-gen ergonomics).
+10. Per-org Postgres roles + per-org rate limits (one org can drain the warm
     pool from another today).
-12. Audit log immutability (`audit_events` is an ordinary Postgres table).
+11. Audit log immutability (`audit_events` is an ordinary Postgres table).
 
 Each of these is a real piece of work, not a marketing item. We'd rather ship
 this list slowly than claim them prematurely.

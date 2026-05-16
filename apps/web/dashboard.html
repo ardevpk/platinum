@@ -491,6 +491,20 @@ const Ico = {
     h('path',     { d: 'M3 3v5h5' }),
     h('path',     { d: 'M12 7v5l4 2' }),
   ]),
+  // folder (Lucide "Folder") — virtio-fs share browser
+  files: () => _icoSvg([
+    h('path', { d: 'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z' }),
+  ]),
+  upload: () => _icoSvg([
+    h('path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }),
+    h('polyline', { points: '17 8 12 3 7 8' }),
+    h('line', { x1: 12, x2: 12, y1: 3, y2: 15 }),
+  ]),
+  download: () => _icoSvg([
+    h('path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4' }),
+    h('polyline', { points: '7 10 12 15 17 10' }),
+    h('line', { x1: 12, x2: 12, y1: 15, y2: 3 }),
+  ]),
 };
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
@@ -1028,6 +1042,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // Per-sandbox modals
   const [portsFor, setPortsFor] = useState(null);
   const [snapsFor, setSnapsFor] = useState(null);
+  const [filesFor, setFilesFor] = useState(null);
 
   const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
   const sweepFailed = async () => {
@@ -1216,6 +1231,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   h('td', { className: 'text-right whitespace-nowrap' },
                     s.state === 'running' && h(IconBtn, { icon: 'ports',  label: 'exposed ports',          onClick: () => setPortsFor(s) }),
                     s.state === 'running' && h(IconBtn, { icon: 'shell',  label: 'open shell',             onClick: () => onTerminal(s) }),
+                    h(IconBtn, { icon: 'files', label: 'browse share (virtio-fs)', onClick: () => setFilesFor(s) }),
                     s.state === 'running' && h(IconBtn, { icon: 'camera', label: 'snapshots',              onClick: () => setSnapsFor(s) }),
                     s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause sandbox',          onClick: () => act(s.id, 'pause') }),
                     s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume sandbox',         onClick: () => act(s.id, 'resume') }),
@@ -1233,11 +1249,156 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 
     portsFor && h(PortsModal, { api, sandbox: portsFor, onClose: () => setPortsFor(null), onChange: refresh }),
     snapsFor && h(SnapshotsModal, { api, sandbox: snapsFor, onClose: () => setSnapsFor(null) }),
+    filesFor && h(ShareFilesModal, { api, sandbox: filesFor, onClose: () => setFilesFor(null) }),
   );
 }
 
 // Snapshots modal — list snapshots for a sandbox + take new + delete + restore.
 // Wraps GET/POST/DELETE /v1/sandboxes/:id/snapshots(/:snapId) and POST /:id/restore.
+// ShareFilesModal — browses the per-sandbox virtio-fs share at /mnt/dnah-share
+// inside the guest. The same bytes are reachable from the host at
+// <jailDir>/share, which is what these routes operate on. Works on stopped
+// sandboxes too (handy for staging artefacts before /start).
+function ShareFilesModal({ api, sandbox, onClose }) {
+  const [cwd, setCwd]   = useState('');                     // path relative to share root
+  const [rows, setRows] = useState(null);
+  const [err, setErr]   = useState('');
+  const [busy, setBusy] = useState(false);
+  const fileInputRef    = React.useRef(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const r = await api.get(`/v1/sandboxes/${sandbox.id}/share/list?path=${encodeURIComponent(cwd)}`);
+      // Directories first, then files, both alphabetical.
+      const sorted = (r.entries || []).slice().sort((a, b) =>
+        (Number(b.is_dir) - Number(a.is_dir)) || a.name.localeCompare(b.name));
+      setRows(sorted); setErr('');
+    } catch (e) { setErr(String(e?.message || e)); setRows([]); }
+  }, [api, sandbox.id, cwd]);
+  useEffect(() => { refresh(); }, [refresh]);
+
+  const enter = (entry) => {
+    if (entry.is_dir) setCwd(cwd ? `${cwd}/${entry.name}` : entry.name);
+  };
+  const up = () => {
+    if (!cwd) return;
+    const parts = cwd.split('/');
+    parts.pop();
+    setCwd(parts.join('/'));
+  };
+  const download = async (entry) => {
+    const p = cwd ? `${cwd}/${entry.name}` : entry.name;
+    // We can't put an Authorization header on <a href> directly, so go
+    // through fetch (cookie-session is sent via credentials: 'include')
+    // and trigger the save via a blob: URL + invisible <a>.
+    try {
+      setBusy(true);
+      const r = await fetch(`/v1/sandboxes/${sandbox.id}/share/get?path=${encodeURIComponent(p)}`,
+                            { credentials: 'include' });
+      if (!r.ok) throw new Error(`download ${r.status}: ${await r.text().catch(() => '')}`);
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = entry.name;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (e) { toast.error(String(e?.message || e)); } finally { setBusy(false); }
+  };
+  const upload = async (files) => {
+    if (!files || files.length === 0) return;
+    setBusy(true);
+    try {
+      for (const f of files) {
+        const dest = cwd ? `${cwd}/${f.name}` : f.name;
+        const r = await fetch(`/v1/sandboxes/${sandbox.id}/share/put?path=${encodeURIComponent(dest)}`, {
+          method: 'POST', credentials: 'include', body: f,
+        });
+        if (!r.ok) throw new Error(`upload ${f.name}: ${r.status} ${r.statusText}`);
+      }
+      toast.success(`uploaded ${files.length} file${files.length === 1 ? '' : 's'}`);
+      await refresh();
+    } catch (e) { toast.error(String(e?.message || e)); } finally { setBusy(false); }
+  };
+  const onDrop = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    upload(e.dataTransfer?.files);
+  };
+  const onDragOver = (e) => { e.preventDefault(); };
+  const mkdir = async () => {
+    const name = prompt('New directory name:');
+    if (!name) return;
+    const p = cwd ? `${cwd}/${name}` : name;
+    try { await api.post(`/v1/sandboxes/${sandbox.id}/share/mkdir?path=${encodeURIComponent(p)}`, {}); await refresh(); }
+    catch (e) { toast.error(String(e?.message || e)); }
+  };
+  const del = async (entry) => {
+    const p = cwd ? `${cwd}/${entry.name}` : entry.name;
+    if (!confirm(`Delete ${entry.is_dir ? 'directory tree' : 'file'} "${p}"?`)) return;
+    try {
+      await api.del(`/v1/sandboxes/${sandbox.id}/share/delete?path=${encodeURIComponent(p)}${entry.is_dir ? '&recursive=1' : ''}`);
+      await refresh();
+    } catch (e) { toast.error(String(e?.message || e)); }
+  };
+
+  const fmtBytes = (n) => {
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MiB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GiB';
+  };
+
+  return h(Modal, {
+    title: `Files · ${sandbox.id}`,
+    subtitle: `/mnt/dnah-share inside the guest · virtio-fs · drop files anywhere to upload`,
+    onClose, wide: true,
+    footer: h(React.Fragment, null,
+      h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
+        onChange: e => { upload(e.target.files); e.target.value = ''; } }),
+      h('button', { className: 'btn-ghost', onClick: mkdir, disabled: busy }, '+ folder'),
+      h('button', { className: 'btn-ghost', onClick: () => fileInputRef.current?.click(), disabled: busy }, busy ? 'working…' : '↑ upload'),
+      h('button', { className: 'btn-ghost', onClick: refresh, disabled: busy }, '↻ refresh'),
+      h('button', { className: 'btn-primary', onClick: onClose }, 'Close'),
+    ),
+  },
+    h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2', style: { minHeight: 360 } },
+      h('div', { className: 'flex items-center gap-2 text-[12px] mb-1' },
+        h('button', { className: 'btn-ghost', disabled: !cwd, onClick: up }, '..'),
+        h('span', { className: 'text-zinc-500' }, '/'),
+        h('span', { className: 'text-zinc-200 font-mono truncate' }, cwd || '(root)'),
+      ),
+      err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
+      h('div', { className: 'frame' },
+        rows === null
+          ? h('div', { className: 'p-6 text-center text-zinc-500 text-[12px]' }, 'loading…')
+          : rows.length === 0
+            ? h('div', { className: 'p-8 text-center text-zinc-500 text-[12px]' }, 'Empty. Drop files here, or click upload.')
+            : h('table', { className: 'w-full data-table' },
+                h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+                  h('tr', null,
+                    h('th', { className: 'text-left' }, 'name'),
+                    h('th', { className: 'text-right' }, 'size'),
+                    h('th', { className: 'text-left' }, 'modified'),
+                    h('th', { className: 'text-right' }, 'actions'),
+                  )),
+                h('tbody', { className: 'divide-y divide-zinc-900' },
+                  rows.map(r => h('tr', { key: r.name },
+                    h('td', { className: r.is_dir ? 'text-brand-400 cursor-pointer text-[13px]' : 'text-zinc-200 text-[13px]',
+                              onClick: () => enter(r) },
+                      r.is_dir ? '📁 ' : '📄 ', r.name),
+                    h('td', { className: 'text-right text-zinc-500 text-[12px] tabular-nums' }, r.is_dir ? '—' : fmtBytes(r.size)),
+                    h('td', { className: 'text-zinc-500 text-[12px]' }, new Date(r.mtime_ms).toLocaleString()),
+                    h('td', { className: 'text-right whitespace-nowrap' },
+                      !r.is_dir && h(IconBtn, { icon: 'download', label: 'download', onClick: () => download(r) }),
+                      h(IconBtn, { icon: 'trash', label: 'delete', onClick: () => del(r), danger: true }),
+                    ),
+                  )),
+                )),
+      ),
+      h('div', { className: 'text-[11px] text-zinc-600' },
+        'Bypasses vsock — file ops hit the host-side virtio-fs share directly. Works while the sandbox is paused too.'),
+    ),
+  );
+}
+
 function SnapshotsModal({ api, sandbox, onClose }) {
   const [rows, setRows] = useState(null);
   const [busy, setBusy] = useState(false);

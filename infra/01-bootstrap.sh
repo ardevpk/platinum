@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # DaytoNah — host bootstrap. Idempotent, safe to re-run.
 # Targets Ubuntu 24.04 LTS on AMD EPYC bare metal.
-# Reference: research/08 §6, 08b §5 (35-control checklist), 06 §1 (XFS+reflink), 11 §19.2 (CH boot config).
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root (sudo)"; exit 1; }
