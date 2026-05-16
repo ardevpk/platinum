@@ -1,5 +1,5 @@
 // Minimal scheduler: filter by available capacity, pick first host. K-of-N+score added later.
-// Reference: research/07 §5, BUILD.md §10.1.
+// Reference: BUILD.md §10.1.
 
 import { db } from './db/client';
 import { hosts, sandboxes } from './db/schema';

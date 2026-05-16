@@ -220,7 +220,7 @@ Wants=network-online.target
 Type=simple
 EnvironmentFile=/etc/dnah.env
 WorkingDirectory=/opt/daytonah/apps/api
-ExecStart=/root/.bun/bin/bun run src/server.ts
+ExecStart=/usr/local/bin/bun run src/server.ts
 Restart=always
 RestartSec=2
 [Install]

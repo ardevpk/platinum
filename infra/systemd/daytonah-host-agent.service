@@ -27,7 +27,7 @@ KillMode=process
 #   DNAH_VSOCK_RPC_TLS_KEY=/etc/dnah/host-vsock.key
 #   EOF
 #   sudo chmod 0600 /etc/dnah/host-agent.env
-EnvironmentFile=/etc/dnah/host-agent.env
+EnvironmentFile=-/etc/dnah/host-agent.env
 
 ExecStart=/usr/local/bin/host-agent
 Restart=always

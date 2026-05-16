@@ -92,12 +92,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Cheap + cacheable; safe to expose (no secrets, just policy flags).
   .get('/config', async (c) => {
     const mode = (process.env.DNAH_SIGNUP_MODE ?? 'open').toLowerCase();
+    // passwordResetEnabled = there is a wired email delivery path. Until then
+    // the dashboard hides "Forgot password?" — without an email queue the
+    // user would request a code and never receive one (the code is also no
+    // longer logged after the auth.ts security fix).
+    const passwordResetEnabled =
+      process.env.DNAH_SIGNUP_MODE_DEV_EXPOSE_PW_CODE === '1' ||
+      !!process.env.DNAH_SMTP_URL ||
+      !!process.env.DNAH_EMAIL_QUEUE_URL;
     return c.json({
       signupMode: mode,
       signupsOpen: mode === 'open' || mode === 'allowlist',
-      // 'allowlist' is technically open from the UI's perspective: the user
-      // can submit, the server decides yes/no based on their email. Better
-      // UX than hiding the tab and forcing them to email an operator.
+      passwordResetEnabled,
     });
   })
 

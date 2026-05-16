@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercises every P0 feature from research/gap-analysis.md.
+# Exercises every P0 feature from docs/LIMITATIONS.md + the original spec.
 # Single script, one sandbox, run through:
 #   - sessions (create, exec preserves cwd, list, delete)
 #   - git (clone a tiny public repo, status, log)

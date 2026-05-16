@@ -1,5 +1,5 @@
 // DaytoNah — control plane Postgres schema (Drizzle).
-// Reference: BUILD.md §7.3, research/07 §17-§19.
+// Reference: BUILD.md §7.3.
 
 import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, boolean } from 'drizzle-orm/pg-core';
 

@@ -605,9 +605,10 @@ function Login({ onAuthed }) {
   // we hide the Sign-up tab + the "Create an account" link so users don't
   // waste time typing into a dead end.
   const [signupsOpen, setSignupsOpen] = useState(true);
+  const [passwordResetEnabled, setPasswordResetEnabled] = useState(false);
   useEffect(() => {
     fetch(API + '/v1/auth/config').then(r => r.ok ? r.json() : null).then(j => {
-      if (j) setSignupsOpen(!!j.signupsOpen);
+      if (j) { setSignupsOpen(!!j.signupsOpen); setPasswordResetEnabled(!!j.passwordResetEnabled); }
       // If we landed on /dashboard#signup but signups are closed, fall back
       // to the sign-in form so the user isn't stranded on a hidden tab.
       if (j && !j.signupsOpen && initialMode === 'signup') setMode('login');
@@ -684,7 +685,7 @@ function Login({ onAuthed }) {
         autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
       }),
 
-      mode === 'login' && h('div', { className: 'text-right -mt-1 mb-3' },
+      mode === 'login' && passwordResetEnabled && h('div', { className: 'text-right -mt-1 mb-3' },
         h('a', {
           href: '#forgot',
           onClick: (e) => { e.preventDefault(); setMode('forgot'); setErr(''); },
@@ -745,12 +746,14 @@ function ForgotPassword({ email: initialEmail, onBack }) {
       });
       const j = await r.json();
       if (!r.ok) { setMsg(j.error || 'failed'); return; }
-      // Dev: code returned in response. Prod: it would arrive in email.
+      // Dev-expose mode (DNAH_SIGNUP_MODE_DEV_EXPOSE_PW_CODE=1) returns the
+      // code in the response so a fresh self-hoster can test the flow before
+      // wiring an email provider. In prod the user just sees the boring line.
       if (j.code) {
         setCode(j.code);
-        setMsg(`Code generated (dev mode — would normally arrive by email).`);
+        setMsg('Dev-expose mode is on for this cluster: the code below is pre-filled. In production this arrives via the configured email provider only.');
       } else {
-        setMsg('If an account exists for that email, a reset code was sent.');
+        setMsg('If an account exists for that email, a reset code is on its way.');
       }
       setStep('reset');
     } catch (e) { setMsg(String(e?.message || e)); }
@@ -1027,13 +1030,33 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     finally { setCreating(false); }
   };
   const act = async (id, op) => {
-    try { await api.post(`/v1/sandboxes/${id}/${op}`, {}); toast.success(`${op} ok`); await refresh(); }
-    catch { /* toasted */ }
+    // Optimistic state hint — the API returns immediately but the actual
+    // state transition (running → stopping → stopped) is host-driven and
+    // takes 1-3s. The previous "pause ok" toast confused users into thinking
+    // it had already paused while the row still showed "running".
+    const transitionVerb = { pause: 'pausing', resume: 'resuming', fork: 'forking', archive: 'archiving' }[op] ?? op;
+    try {
+      await api.post(`/v1/sandboxes/${id}/${op}`, {});
+      toast.success(`${transitionVerb} ${id.slice(0, 18)}… — state catches up in a few seconds`);
+      // Optimistically mark the row in a transition state so the badge updates
+      // before the next 4 s poll tick. refresh() right after picks up reality.
+      setData(d => ({ ...d, rows: d.rows.map(s => s.id === id
+        ? { ...s, state: op === 'pause' ? 'stopping' : op === 'resume' ? 'starting' : s.state }
+        : s) }));
+      await refresh();
+    } catch { /* toasted */ }
   };
   const del = async (id) => {
-    if (!confirm(`Delete ${id}?`)) return;
-    try { await api.del(`/v1/sandboxes/${id}`); toast.success(`deleted ${id}`); await refresh(); }
-    catch { /* toasted */ }
+    // Two-step: require typing "delete" to avoid one-click oblivion.
+    const typed = window.prompt(`Delete ${id}?\n\nThis is irreversible. Type "delete" to confirm:`);
+    if (typed !== 'delete') return;
+    try {
+      await api.del(`/v1/sandboxes/${id}`);
+      toast.success(`deleted ${id.slice(0, 18)}…`);
+      // Hide the row immediately so it doesn't reappear for one poll cycle.
+      setData(d => ({ ...d, rows: d.rows.filter(s => s.id !== id), total: Math.max(0, d.total - 1) }));
+      await refresh();
+    } catch { /* toasted */ }
   };
 
   // State filter dropdown — common states; "all" first.
@@ -1172,13 +1195,21 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     ),
     spawnModal,
 
+    // Prominent banner for failed-start sandboxes. Used to be a tiny ghost
+    // button in the corner that operators with 20 failed rows didn't notice;
+    // now it's an amber strip across the top of the list.
+    failedCount > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-3 flex items-center justify-between gap-3' },
+      h('span', { className: 'text-[12px] text-amber-300' },
+        '⚠ ', h('strong', { className: 'font-medium' }, failedCount), ' sandbox',
+        failedCount === 1 ? ' ' : 'es ', 'failed to start.',
+        h('span', { className: 'text-amber-500/70 ml-2' }, 'Capacity is held until they\'re cleared.'),
+      ),
+      h('button', { onClick: sweepFailed, className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap' },
+        'Clear all ' + failedCount),
+    ),
+
     h('div', { className: 'flex items-center justify-between text-[11px] text-zinc-600 mb-3' },
-      h('span', null, data.total, ' sandbox', data.total === 1 ? '' : 'es', ' · auto-refresh 4s · paused when tab hidden'),
-      failedCount > 0 && h('button', {
-        onClick: sweepFailed,
-        className: 'text-zinc-500 hover:text-red-300 px-2 py-0.5 frame frame-hover text-[11px]',
-        title: 'mark all failed-start rows deleted',
-      }, '⨯ clear ' + failedCount + ' failed'),
+      h('span', null, data.total, ' sandbox', data.total === 1 ? '' : 'es', ' · auto-refresh 4 s · paused when tab hidden'),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -2121,8 +2152,30 @@ function Webhooks({ api, authedAt }) {
   const [deliveriesFor, setDeliveriesFor] = useState(null);
   const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(String(e?.message || e)));
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt]);
+  const validateUrl = (raw) => {
+    const v = raw.trim();
+    if (!v) return 'URL is required';
+    let parsed; try { parsed = new URL(v); } catch { return 'Not a valid URL'; }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return 'Use http:// or https://';
+    // The CP server must be able to reach this URL — localhost and RFC1918
+    // ranges from the browser hint that the receiver lives on the user's
+    // laptop, not somewhere the server can dial. http:// against a remote
+    // address is also a red flag (signature is bytes; HMAC-on-cleartext is
+    // still cryptographic but the body is sniffable).
+    const host = parsed.hostname;
+    const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1' ||
+                    host.startsWith('192.168.') || host.startsWith('10.') ||
+                    /^172\.(1[6-9]|2[0-9]|3[0-1])\./.test(host);
+    if (isLocal) return 'The control plane can\'t reach localhost / RFC1918 addresses — use a publicly-routable URL.';
+    if (parsed.protocol === 'http:' && location.protocol === 'https:') {
+      return 'Refusing http:// from a https://dashboard origin. Use https://.';
+    }
+    return null;
+  };
   const create = async () => {
-    if (!url.trim()) return;
+    const issue = validateUrl(url);
+    if (issue) { setErr(issue); return; }
+    setErr('');
     try {
       const r = await api.post('/v1/webhooks', { url: url.trim(), events: ['*'] });
       const secret = r?.secret_returned_once ?? r?.secret ?? null;
@@ -2277,7 +2330,7 @@ function Volumes({ api, me, authedAt }) {
     catch { /* toasted */ } finally { setBusy(false); }
   };
   const detach = async (id) => {
-    if (!confirm('Detach this volume? In-flight writes are flushed first.')) return;
+    if (!confirm('Detach this volume?\n\nIn-flight writes are flushed through the host page cache first (a few seconds). The volume stays allocated and can be re-attached.')) return;
     try { await api.post(`/v1/volumes/${id}/detach`, {}); toast.success('detached'); await refresh(); }
     catch { /* toasted */ }
   };
@@ -2353,12 +2406,21 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
     } catch { /* toasted */ } finally { setBusy(false); }
   };
   return h(Modal, { title: `Attach ${volume.id}`, onClose },
-    h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
-      'Hot-attaches the volume to a running sandbox on the same host (', (volume.hostId ?? volume.host_id ?? '?').slice(0, 22), '). ',
-      'CH virtio-blk add-disk + guest mount. ~300 ms.'),
+    h('div', { className: 'text-[12px] text-zinc-500 mb-3 leading-relaxed' },
+      'Hot-attach via CH ', h('code', { className: 'text-zinc-400' }, 'virtio-blk add-disk'), ' + guest mount (~300 ms).',
+      h('br'),
+      h('span', { className: 'text-zinc-600' },
+        'Volumes are host-local in v1 — the backing ext4 file lives on the host that owns the volume. ',
+        'Only running sandboxes on host ',
+        h('code', { className: 'text-zinc-400' }, (volume.hostId ?? volume.host_id ?? '?').slice(0, 22)),
+        ' can attach.',
+      ),
+    ),
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
-    : sandboxes.length === 0 ? h('div', { className: 'text-amber-400 text-[12px]' },
-        'No running sandboxes on this volume\'s host. Spawn one first, or use volume_ids at create time for cold-attach.')
+    : sandboxes.length === 0 ? h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2' },
+        'No running sandboxes on this volume\'s host. ',
+        h('span', { className: 'text-amber-500/80' },
+          'Either spawn one on this host (pin via region), or pass volume_ids at create-time for cold-attach.'))
     : h(React.Fragment, null,
         h('div', { className: 'label' }, 'sandbox'),
         h('select', { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
@@ -2832,9 +2894,11 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
 
     h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
       h('div', { className: 'flex items-center justify-between mb-2' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys (active org)'),
-        activeOrg && h('div', { className: 'text-[11px] text-zinc-600' }, activeOrg.name),
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys'),
+        activeOrg && h('div', { className: 'text-[11px] text-zinc-600' }, 'scoped to ', h('span', { className: 'text-zinc-400' }, activeOrg.name)),
       ),
+      h('div', { className: 'text-[11px] text-zinc-600 mb-3' },
+        'Keys belong to the active org only. Switch orgs in the sidebar to mint keys for a different one.'),
       h('div', { className: 'space-y-1 mb-3' },
         keys.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No API keys minted yet.')
           : keys.map(k => h('div', { key: k.id, className: 'flex items-center justify-between text-[13px] py-1' },
@@ -2857,8 +2921,63 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
       keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
     ),
 
-    h('div', { className: 'flex gap-3' },
-      h('button', { onClick: onLogout, className: 'frame frame-hover px-4 py-1.5 text-[14px] text-red-400' }, 'sign out'),
+    // ── Danger zone — account deletion (GDPR + general hygiene) ──
+    h(DangerZone, { api, me, onLogout }),
+
+    h('div', { className: 'flex gap-3 mt-4' },
+      h('button', { onClick: onLogout, className: 'frame frame-hover px-4 py-1.5 text-[14px] text-zinc-300' }, 'sign out'),
+    ),
+  );
+}
+
+// DangerZone — wraps POST /v1/auth/delete-account. Server requires current
+// password + the user typing their email back; this UI surfaces both fields
+// + collapsed-by-default so the destructive action isn't visible until
+// explicitly opened.
+function DangerZone({ api, me, onLogout }) {
+  const [open, setOpen]     = useState(false);
+  const [pw, setPw]         = useState('');
+  const [email, setEmail]   = useState('');
+  const [busy, setBusy]     = useState(false);
+  const [err, setErr]       = useState('');
+  const userEmail = me?.user?.email || '';
+  const canSubmit = pw.length > 0 && email.toLowerCase().trim() === userEmail.toLowerCase();
+  const submit = async () => {
+    if (!canSubmit) return;
+    setBusy(true); setErr('');
+    try {
+      await api.post('/v1/auth/delete-account', { currentPassword: pw, confirmEmail: email });
+      toast.success('Account deleted.');
+      onLogout();
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  return h('div', { className: 'frame border-red-900/60 bg-red-950/15 p-4 mb-4' },
+    h('div', { className: 'flex items-center justify-between' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-red-400' }, 'Danger zone'),
+      h('button', { onClick: () => setOpen(v => !v), className: 'text-[12px] text-zinc-500 hover:text-zinc-300' }, open ? 'cancel' : 'delete my account →'),
+    ),
+    open && h(React.Fragment, null,
+      h('div', { className: 'text-[12px] text-zinc-400 mt-3 mb-3 leading-relaxed' },
+        'Permanently removes your user, API keys, and org memberships. ',
+        'If you\'re the sole owner of an org with other members, the server will refuse — transfer ownership first. ',
+        'Personal orgs are detached; audit + billing rows persist (append-only).'),
+      h('input', {
+        type: 'password', value: pw, onChange: e => setPw(e.target.value),
+        placeholder: 'Current password',
+        className: 'w-full frame bg-black px-3 py-2 text-[13px] mb-2',
+        autoComplete: 'current-password',
+      }),
+      h('input', {
+        value: email, onChange: e => setEmail(e.target.value),
+        placeholder: `Type your email (${userEmail}) to confirm`,
+        className: 'w-full frame bg-black px-3 py-2 text-[13px] mb-2',
+      }),
+      err && h('div', { className: 'text-[12px] text-red-400 mb-2' }, err),
+      h('button', {
+        onClick: submit, disabled: busy || !canSubmit,
+        className: 'frame px-4 py-1.5 text-[13px] border-red-700 text-red-300 hover:bg-red-900/30 disabled:opacity-40',
+      }, busy ? 'deleting…' : 'Delete account permanently'),
     ),
   );
 }
@@ -2901,7 +3020,11 @@ function App() {
   useEffect(() => { if (sessionAuthed) location.hash = tab; }, [tab, sessionAuthed]);
 
   const logout = async () => {
-    try { await fetch(API + '/v1/auth/logout', { method: 'POST', credentials: 'include' }); } catch {}
+    try {
+      const r = await fetch(API + '/v1/auth/logout', { method: 'POST', credentials: 'include' });
+      if (r.ok) toast.info('Signed out');
+      else      toast.error('Server-side logout failed — clearing local session anyway');
+    } catch { toast.error('Network error during logout — local session cleared'); }
     setSessionAuthed(false); setAuthedAt(Date.now());
   };
 

@@ -20,7 +20,7 @@
 #   sudo template-from-docker.sh postgres:16-alpine  dnah-pg     --size-mb 1024
 #   sudo template-from-docker.sh redis:7-alpine      dnah-redis  --size-mb 384 --entrypoint auto
 #
-# Reference: BUILD.md §8.1, research/09 §15.3 (Buildkit pattern).
+# Reference: BUILD.md §8.1.
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }

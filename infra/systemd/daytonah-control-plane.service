@@ -28,7 +28,10 @@ WorkingDirectory=/opt/daytonah/apps/api
 #   DNAH_PRODUCTION=1
 #   EOF
 #   sudo chmod 0600 /etc/dnah/control-plane.env
-EnvironmentFile=/etc/dnah/control-plane.env
+# `-` prefix = optional — unit still starts if the file is missing so a fresh
+# operator gets a meaningful "ADMIN_TOKEN missing" error from auth.ts instead
+# of a cryptic systemd "Failed to load environment file" before bun runs.
+EnvironmentFile=-/etc/dnah/control-plane.env
 
 ExecStart=/usr/local/bin/bun run src/server.ts
 Restart=always

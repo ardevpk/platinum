@@ -313,7 +313,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const { poolConfigForTemplate } = await import('../warmPool');
         const pcfg = poolConfigForTemplate(tpl.name);
         if (pcfg?.postClaimExec) {
-          execInvm(claimed.id, pcfg.postClaimExec, 5000).catch(() => {});
+          fireForget("postClaimExec", execInvm(claimed.id, pcfg.postClaimExec, 5000));
         }
         // Propagate user-supplied lifecycle / language / env to the warm-claimed row.
         // tryWarmClaim doesn't know about these — the pool VM doesn't have them
@@ -343,13 +343,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           const lines = Object.entries(body.envVars)
             .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v))
             .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
-          await writeFile(claimed.id, '/etc/environment', new TextEncoder().encode(lines), 0o644).catch(() => {});
+          await writeFile(claimed.id, '/etc/environment', new TextEncoder().encode(lines), 0o644).catch((e) => console.warn('[/etc/environment write]', claimed.id, e?.message ?? e));
         }
 
         // Inject SSH keys synchronously (small payload, ~5 ms via vsock).
         if (body.ssh_keys.length && claimed.internalIp) {
           const keys = body.ssh_keys.join('\n') + '\n';
-          await writeFile(claimed.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch(() => {});
+          await writeFile(claimed.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) => console.warn('[ssh-keys write]', claimed.id, e?.message ?? e));
         }
         fireForget('audit', audit(auth, 'sandbox.create.warm', claimed.id, c));
         fireForget('emitCreate', emitCreate(auth.orgId, claimed.id, body.cpu, body.ram_mb, body.disk_gb));
@@ -636,7 +636,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       try {
         const result = await execInvm(sbx.id, cmdToRun, body.timeout_ms);
         // Fire-and-forget audit + activity touch — neither blocks the response.
-        audit(auth, 'sandbox.exec', id, c).catch(() => {});
+        fireForget('audit', audit(auth, 'sandbox.exec', id, c));
         db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
         return c.json({ result, error: result.ok ? undefined : result.error });
       } catch (e: any) {
@@ -1057,7 +1057,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ((sbx as any).backupState === 'in_progress' || (sbx as any).backupState === 'pending') {
       return c.json({ error: 'backup already in flight', backup_state: (sbx as any).backupState }, 409);
     }
-    await db.update(sandboxes).set({ backupState: 'pending' as any }).where(eq(sandboxes.id, id));
+    // Atomic claim — the previous "read-then-write" was a race: two clients
+    // POSTing /backup at the same time could both see backupState=null on
+    // their read, both write 'pending', and both queue a hostCommand. The
+    // RETURNING clause tells us whether THIS request was the one that won
+    // the claim; if rows is empty, someone beat us to it.
+    const claim = await db.execute(sqlExpr`
+      UPDATE ${sandboxes}
+         SET backup_state = 'pending'
+       WHERE id = ${id}
+         AND state = 'running'
+         AND (backup_state IS NULL OR backup_state NOT IN ('pending','in_progress'))
+       RETURNING id
+    `);
+    if ((claim as any[]).length === 0) {
+      return c.json({ error: 'backup already in flight (lost race)', backup_state: 'pending' }, 409);
+    }
     await db.insert(hostCommands).values({
       id: `cmd_${ulid()}`, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.backup',
       payload: { sandboxId: id }, status: 'pending',
@@ -1643,7 +1658,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Bump last_activity_at — feeds the autostop reaper. Daytona's autostop
     // ignores background traffic; we count any user-driven exec / run-code.
     db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
-    audit(auth, 'sandbox.run_code', id, c).catch(() => {});
+    fireForget('audit', audit(auth, 'sandbox.run_code', id, c));
     return c.json({
       stdout: result.stdout ?? '',
       stderr: result.stderr ?? '',
@@ -1945,7 +1960,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, id));
     await audit(auth, 'sandbox.delete', id, c);
-    await emitDelete(sbx.orgId, id, sbx.cpu, sbx.ramMb).catch(() => {});
+    fireForget('emitDelete', emitDelete(sbx.orgId, id, sbx.cpu, sbx.ramMb));
     import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
       sandbox_id: id, host_id: sbx.hostId,
     })).catch(() => {});

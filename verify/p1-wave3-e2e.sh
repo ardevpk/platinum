@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # verify/p1-wave3-e2e.sh — P1 wave 3: revocable preview-URL tokens +
 # /files/watch SSE stream. Closes the last two checked-off boxes from
-# research/gap-analysis.md.
+# the original spec.
 
 set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
