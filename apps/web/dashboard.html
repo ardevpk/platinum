@@ -20,6 +20,10 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet">
 <style>
   html, body { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-weight: 400; font-size: 14px; }
+  /* Modest zoom so the dense ops UI is comfortable on a 1440p+ monitor
+     without redoing every text-[12px] / icon size. zoom: works in all
+     evergreen browsers (Chromium, Safari, Firefox 126+). */
+  html { zoom: 1.18; }
   body { background: #0a0a0a; color: #e4e4e7; -webkit-font-smoothing: antialiased; }
   .frame { border: 1px solid #27272a; }
   .frame-hover:hover { border-color: #3f3f46; background: rgba(255,255,255,0.012); transition: background .12s ease, border-color .12s ease; }
