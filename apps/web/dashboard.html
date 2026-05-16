@@ -908,6 +908,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // ADMIN_TOKEN and most users don't have it; a free-text input is fine
   // for the small set of regions we ship today (fr-par, etc.).
   const [region, setRegion]   = useState('');
+  // Lifecycle type — Daytona-style. 'persistent' (default, kept around
+  // forever) or 'ephemeral' (auto-stop after 15 min idle · auto-archive
+  // after 7 d stopped · auto-delete after 30 d). Visible in the always-on
+  // top row so users don't have to expand advanced to see the difference.
+  const [sbxType, setSbxType] = useState('persistent');
   const [query, setQuery]     = useState('');
   const debouncedQuery        = useDebounced(query, 300);
   const [stateFilter, setStateFilter] = useState('all');
@@ -977,6 +982,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     try {
       const r = await api.post('/v1/sandboxes', {
         template: tpl, cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
+        type: sbxType,
         ...(region.trim() ? { region: region.trim() } : {}),
       });
       toast.success(`spawning ${r.id} (${tpl}${r.warm ? ' · warm' : ''})`);
@@ -1037,6 +1043,16 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
               t.name + (t.orgId ? ' (org)' : ''),
             )),
       ),
+      h('select', {
+        value: sbxType, onChange: e => setSbxType(e.target.value),
+        className: 'input', style: { width: 130 },
+        title: sbxType === 'ephemeral'
+          ? 'ephemeral — auto-stop after 15 min idle, auto-archive 7 d, auto-delete 30 d'
+          : 'persistent — stays around until you delete it (no auto-stop)',
+      },
+        h('option', { value: 'persistent' }, 'persistent'),
+        h('option', { value: 'ephemeral' }, 'ephemeral'),
+      ),
       h('button', {
         onClick: () => setAdvanced(v => !v),
         className: 'btn-ghost whitespace-nowrap text-[12px]',
@@ -1089,6 +1105,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
           h('tr', null,
             h(SortTh, { sort, onSort, k: 'id',          label: 'id' }),
             h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
+            h(SortTh, { sort, onSort, k: 'type',        label: 'type' }),
             h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
             h(SortTh, { sort, onSort, k: 'region',      label: 'region' }),
             h(SortTh, { sort, onSort, k: (s) => s.ramMb ?? s.ram_mb, label: 'ram', align: 'right' }),
@@ -1100,9 +1117,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 9, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 10, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 9, className: 'py-16 text-center' },
+              ? h('tr', null, h('td', { colSpan: 10, className: 'py-16 text-center' },
                   data.total === 0
                     ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
                         h('div', { className: 'text-[14px] text-zinc-400' }, 'No sandboxes yet.'),
@@ -1120,6 +1137,17 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                 return h('tr', { key: s.id },
                   h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, s.id),
                   h('td', null, h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
+                  h('td', null,
+                    s.type === 'ephemeral'
+                      ? h('span', {
+                          className: 'badge border-amber-700 text-amber-400',
+                          title: `auto-stop ${s.autoStopMinutes ?? s.auto_stop_minutes ?? 0}m · auto-archive ${s.autoArchiveDays ?? s.auto_archive_days ?? 0}d · auto-delete ${s.autoDeleteDays ?? s.auto_delete_days ?? 0}d`,
+                        }, 'ephemeral')
+                      : h('span', {
+                          className: 'badge border-zinc-700 text-zinc-400',
+                          title: 'no auto-lifecycle — kept around until you delete',
+                        }, 'persistent'),
+                  ),
                   h('td', { className: 'text-zinc-400 text-[13px]' }, s.templateName || s.template_name || s.template || '—'),
                   h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' }, s.region || '—'),
                   h('td', { className: 'text-right text-zinc-400 text-[13px] tabular-nums' }, (s.ram_mb ?? s.ramMb ?? '—'), ' MiB'),

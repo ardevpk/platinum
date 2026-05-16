@@ -29,6 +29,9 @@ async function loadSession(c: any, sid: string) {
   )).limit(1);
   if (!sbx || sbx.deletedAt) return null;
   if (sbx.state !== 'running' || !sbx.internalIp) return null;
+  // Bump the auto-stop timer — using a persistent shell session IS activity,
+  // even when the user happens to be running short polls between keystrokes.
+  db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sbxId}`).catch(() => {});
   return { sess, sbx };
 }
 

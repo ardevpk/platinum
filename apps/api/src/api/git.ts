@@ -32,6 +32,8 @@ async function loadRunning(c: any): Promise<any | Response> {
   if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
   if (sbx.state !== 'running') return c.json({ error: 'not running', state: sbx.state }, 409);
   if (!sbx.internalIp) return c.json({ error: 'no ip' }, 409);
+  // Git ops in-sandbox count as activity for ephemeral auto-stop.
+  db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
   return sbx;
 }
 

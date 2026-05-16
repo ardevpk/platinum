@@ -41,24 +41,40 @@ const CreateBody = z.object({
   env: z.record(z.string()).optional(),   // E2B-style key
   volume_ids: z.array(z.string()).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
-  auto_stop_minutes:  z.number().int().min(0).max(43200).default(0),
-  auto_archive_days:  z.number().int().min(0).max(365).default(0),
-  auto_delete_days:   z.number().int().min(0).max(365).default(0),
+  // Auto-lifecycle. 0 = disabled. If the caller doesn't set these AND picks
+  // type='ephemeral', the transform below fills in Daytona Cloud defaults
+  // (15 / 7 / 30). Explicit caller values always win.
+  auto_stop_minutes:  z.number().int().min(0).max(43200).optional(),
+  auto_archive_days:  z.number().int().min(0).max(365).optional(),
+  auto_delete_days:   z.number().int().min(0).max(365).optional(),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
   // Region pin. Optional — if absent we inherit the template's region (if it
   // has one) else 'anywhere'. Lets the scheduler shard the fleet without the
   // caller having to know which host id to target.
   region:             z.string().min(1).max(64).optional(),
-}).transform((b) => ({
-  ...b,
-  template: b.template ?? b.templateID ?? 'dnah-base',
-  // Pass the caller's intent through unchanged — the route handler defaults
-  // to the TEMPLATE's specs, not a hardcoded 512/2 floor (which is wrong for
-  // 8 GiB+ templates like kortix-computer). Leave undefined when omitted.
-  ram_mb:  b.ram_mb  ?? b.ramMb,
-  disk_gb: b.disk_gb ?? b.diskGb,
-  envVars: { ...(b.env || {}), ...b.envVars },   // E2B-style env merged with native envVars
-}));
+  // Lifecycle type (Daytona-style shorthand). Default 'persistent' so omitting
+  // the field preserves the back-compat "stays running forever" behaviour
+  // existing SDK callers depend on.
+  //   persistent → auto* default to 0 (never auto-stop)
+  //   ephemeral  → auto* default to (15min, 7d, 30d) unless caller overrides
+  type:               z.enum(['persistent', 'ephemeral']).default('persistent'),
+}).transform((b) => {
+  // Resolve effective auto* based on type, but ALWAYS prefer an explicit
+  // caller value (zero counts as explicit since the schema is optional).
+  const ephemeralDefaults = { stop: 15, archive: 7, del: 30 };
+  const persistentDefaults = { stop: 0, archive: 0, del: 0 };
+  const d = b.type === 'ephemeral' ? ephemeralDefaults : persistentDefaults;
+  return {
+    ...b,
+    template: b.template ?? b.templateID ?? 'dnah-base',
+    ram_mb:  b.ram_mb  ?? b.ramMb,
+    disk_gb: b.disk_gb ?? b.diskGb,
+    envVars: { ...(b.env || {}), ...b.envVars },
+    auto_stop_minutes: b.auto_stop_minutes ?? d.stop,
+    auto_archive_days: b.auto_archive_days ?? d.archive,
+    auto_delete_days:  b.auto_delete_days  ?? d.del,
+  };
+});
 
 // `cmd` accepts either a string ("echo hi && ls") — which we wrap in
 // sh -c — or an array (["echo","hi"]) for direct execve. Daytona/E2B both
@@ -109,6 +125,15 @@ async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number
     try { return await execInvm(sandboxId, cmd, timeoutMs); }
     catch { return null; }
   }
+}
+
+// Resets the auto-stop timer. Call from EVERY route that represents a
+// user action against the guest (exec, files, sessions, git, run-code,
+// terminal). Without this, an ephemeral sandbox getting steady file traffic
+// would still auto-stop because exec is the only thing that bumps.
+// Fire-and-forget — never blocks the response.
+function bumpActivity(sandboxId: string): void {
+  db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`).catch(() => {});
 }
 
 // Owner-scoped fetch — admins see everything, normal callers see only their org.
@@ -175,11 +200,16 @@ async function loadSbxCached(c: any) {
 }
 
 // loadRunning fetches a running, owner-checked sandbox or returns a Response (404/409).
+// Also bumps the activity timer — every route that takes loadRunning is, by
+// definition, a user action against the guest, so resetting last_activity_at
+// here covers /files/* + /sessions + /git + /metrics + /terminal without
+// each handler having to remember.
 async function loadRunning(c: any): Promise<any> {
   const { sbx } = await loadSbx(c);
   if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
   if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
   if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);
+  bumpActivity(sbx.id);
   return sbx;
 }
 
@@ -286,7 +316,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  auto_delete_days   = ${body.auto_delete_days},
                  last_activity_at   = NOW(),
                  language           = ${body.language ?? null},
-                 env_vars           = ${JSON.stringify(body.envVars)}::jsonb
+                 env_vars           = ${JSON.stringify(body.envVars)}::jsonb,
+                 type               = ${body.type}
            WHERE id = ${claimed.id}
         `);
 
@@ -367,6 +398,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       templateId: tpl.id,
       hostId: placement.hostId,
       region: sbxRegion,
+      type: body.type,
       state: 'provisioning',
       cpu: body.cpu,
       ramMb: body.ram_mb,

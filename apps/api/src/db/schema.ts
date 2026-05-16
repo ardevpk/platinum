@@ -257,6 +257,15 @@ export const sandboxes = pgTable('sandboxes', {
   // moves require an explicit /restore-from-backup (which re-schedules).
   // Lets the dashboard + scheduler reason about region without joining hosts.
   region: text('region'),
+  // Lifecycle type — Daytona-style shorthand.
+  //   'persistent' (default): user explicitly wants this kept around,
+  //                            all auto* = 0 unless they override.
+  //   'ephemeral': Daytona Cloud defaults — autoStopMinutes=15,
+  //                autoArchiveDays=7, autoDeleteDays=30, unless overridden.
+  // The actual lifecycle is enforced by the auto* columns + the reconciler;
+  // this column is the semantic intent so the dashboard can render a clear
+  // badge + the spawn form can pick the right defaults.
+  type: text('type').notNull().default('persistent'),
   state: text('state').notNull(),
   cpu: integer('cpu').notNull(),
   ramMb: integer('ram_mb').notNull(),
