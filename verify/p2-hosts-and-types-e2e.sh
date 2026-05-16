@@ -411,6 +411,190 @@ STA=$(psql_q "SELECT state FROM sandboxes WHERE id='$SAR'")
 psql_x "UPDATE sandboxes SET state = 'running' WHERE id='$SAR'" >/dev/null
 
 # ════════════════════════════════════════════════════════════════════
+hr "K. AUTO-LIFECYCLE DEEP — every reconciler edge case"
+# ════════════════════════════════════════════════════════════════════
+# What we want to be precise about for ephemeral SDK users:
+#   - The auto-stop timer ticks from last_activity_at, OR from created_at
+#     when no activity has happened yet (COALESCE in reconciler.ts:187).
+#   - auto-stop ONLY fires on state='running'. Anything else — stopping,
+#     stopped, archived, resuming, failed-start — is left alone.
+#   - Pool VMs (metadata.pool='true') are immune even if auto_stop > 0.
+#   - Activity = ANY route that touches the guest (loadRunning, /exec,
+#     /run-code, /sessions/exec, /git/*). Metadata reads (detail, list)
+#     do NOT count.
+#   - auto-archive only fires on state='stopped' and uses stopped_at.
+#   - auto-delete only fires on state='archived'.
+
+# K tests target the reconciler's SQL — it operates on rows, not on the
+# actual CH process. So we INSERT fake sandbox rows directly (no spawn,
+# no warm-pool claim, no host capacity pressure) and watch the reconciler
+# act on them. Much faster + no cluster-load knock-on for later sections.
+# Exclude the warm-pool's own org — its trim-overshoot loop sees fake rows
+# with matching (template, cpu, ram, disk) as overshoot and queues
+# sandbox.delete on them within a second or two of insert.
+ORG_ID=$(psql_q "SELECT id FROM orgs WHERE id <> 'org_pool_warm_internal' AND (name = 'admin' OR personal = 0) ORDER BY created_at LIMIT 1")
+TPL_ID=$(psql_q "SELECT id FROM templates LIMIT 1")
+fake_sbx() {
+  # $1=id, $2=state, $3=auto_stop_minutes, $4=auto_archive_days,
+  # $5=auto_delete_days, $6=stopped_at offset (e.g. "0 minutes"),
+  # $7=last_activity_at offset, $8=created_at offset
+  # Postgres parses INTERVAL literally at plan time — even an unreachable
+  # CASE branch with INTERVAL '' is a syntax error. Compose the expressions
+  # in bash so we never emit INTERVAL '' at all.
+  local stopped_expr last_act_expr
+  if [ -z "$6" ]; then stopped_expr="NULL"; else stopped_expr="NOW() - INTERVAL '$6'"; fi
+  if [ -z "$7" ]; then last_act_expr="NULL"; else last_act_expr="NOW() - INTERVAL '$7'"; fi
+  psql_x "DELETE FROM sandboxes WHERE id = '$1';
+          INSERT INTO sandboxes (id, org_id, template_id, host_id, type, state,
+                                 cpu, ram_mb, disk_gb, gpus,
+                                 auto_stop_minutes, auto_archive_days, auto_delete_days,
+                                 stopped_at, last_activity_at, created_at)
+          VALUES ('$1', '$ORG_ID', '$TPL_ID', NULL, 'persistent', '$2',
+                  1, 256, 2, 0,
+                  $3, $4, $5,
+                  $stopped_expr, $last_act_expr,
+                  NOW() - INTERVAL '$8');" >/dev/null
+  SBX_TO_DEL+=("$1")   # trap cleanup will DELETE via API (no-op for fake rows; psql_x handles real removal below)
+}
+
+# K1. Idle-since-creation (last_activity_at NULL): COALESCE falls back to
+# created_at, which we backdate >1m. Reconciler should fire sandbox.stop
+# on the next tick (it transitions state→stopping immediately).
+fake_sbx "sbx_E2E_K1_${RUN}" "running"      1 0 0 "" "" "2 minutes"
+ST=""
+for i in $(seq 1 8); do
+  ST=$(psql_q "SELECT state FROM sandboxes WHERE id='sbx_E2E_K1_${RUN}'")
+  [ "$ST" = "stopping" ] && break; sleep 3
+done
+[ "$ST" = "stopping" ] && ok "K1 idle-since-creation (NULL last_activity_at + created_at-2m) → auto-stop via COALESCE" || nope "K1 coalesce" "$ST"
+
+# K2. Fresh row (created NOW), no activity, autoStop=1m → still 'running'
+# after 30s because the policy hasn't elapsed yet.
+fake_sbx "sbx_E2E_K2_${RUN}" "running"      1 0 0 "" "" "10 seconds"
+sleep 30
+ST=$(psql_q "SELECT state FROM sandboxes WHERE id='sbx_E2E_K2_${RUN}'")
+[ "$ST" = "running" ] && ok "K2 fresh row (created 10s ago, autoStop=1m) still 'running' after 30s" || nope "K2 premature" "$ST"
+
+# K3. state='stopping' — reconciler must NOT re-issue sandbox.stop.
+fake_sbx "sbx_E2E_K3_${RUN}" "stopping"     1 0 0 "" "2 minutes" "5 minutes"
+CT_BEFORE=$(psql_q "SELECT count(*)::int FROM host_commands WHERE sandbox_id='sbx_E2E_K3_${RUN}' AND op='sandbox.stop'" | tr -dc '0-9'); CT_BEFORE=${CT_BEFORE:-0}
+sleep 15
+CT_AFTER=$(psql_q "SELECT count(*)::int FROM host_commands WHERE sandbox_id='sbx_E2E_K3_${RUN}' AND op='sandbox.stop'" | tr -dc '0-9'); CT_AFTER=${CT_AFTER:-0}
+[ "$CT_BEFORE" = "$CT_AFTER" ] && ok "K3 state='stopping' protected (${CT_BEFORE} stop cmds, +0 in 15s)" || nope "K3 double-stop" "${CT_BEFORE}→${CT_AFTER}"
+
+# K4–K6. State filter: stopped / archived / resuming / failed-start /
+# stopping must all be ignored by the auto-stop sweep.
+for pair in "K4 stopped" "K5 archived" "K6 resuming" "K13 failed-start"; do
+  TAG="${pair% *}"
+  S="${pair#* }"
+  ID="sbx_E2E_${TAG}_${RUN}"
+  fake_sbx "$ID" "$S" 1 0 0 "1 minute" "2 minutes" "5 minutes"
+  sleep 15
+  ST=$(psql_q "SELECT state FROM sandboxes WHERE id='$ID'")
+  [ "$ST" = "$S" ] && ok "$TAG state='$S' unaffected by auto-stop sweep" || nope "$TAG state-filter" "expected $S got $ST"
+done
+
+# K7. Activity within the window keeps a REAL ephemeral sandbox alive.
+# Spawn ONE sandbox (autoStop=1m), bump activity every 15s for 75s.
+SK7=$(spawn '{"template":"dnah-base","type":"ephemeral","auto_stop_minutes":1}'); sleep 2
+KEEPS=0
+for i in 1 2 3 4 5; do
+  curl -s -X POST -H "$H" -H "$J" "$API/v1/sandboxes/$SK7/exec" -d '{"cmd":"true"}' >/dev/null 2>&1
+  sleep 15
+  ST=$(state_of "$SK7" 2>/dev/null)
+  [ "$ST" = "running" ] && KEEPS=$((KEEPS+1)) || break
+done
+[ "$KEEPS" = "5" ] && ok "K7 steady activity (exec every 15s for 75s) keeps autoStop=1m sandbox alive" || nope "K7 keepalive" "$KEEPS/5 cycles"
+
+# K8. auto-archive — stopped + autoArchive=1d + stopped_at-2d → archiving.
+fake_sbx "sbx_E2E_K8_${RUN}" "stopped"      0 1 0 "2 days"   "2 days"   "3 days"
+ST=""
+for i in $(seq 1 8); do
+  ST=$(psql_q "SELECT state FROM sandboxes WHERE id='sbx_E2E_K8_${RUN}'")
+  [ "$ST" = "archiving" ] || [ "$ST" = "archived" ] && break; sleep 3
+done
+[ "$ST" = "archiving" ] || [ "$ST" = "archived" ] && ok "K8 stopped+autoArchive=1d (backdate 2d) → $ST" || nope "K8 auto-archive" "got $ST"
+
+# K9. Running sandbox with autoArchive=1d + ancient timestamps → NOT
+# archived (auto-archive only fires from state='stopped').
+fake_sbx "sbx_E2E_K9_${RUN}" "running"      0 1 0 "" "5 days" "5 days"
+sleep 15
+ST=$(psql_q "SELECT state FROM sandboxes WHERE id='sbx_E2E_K9_${RUN}'")
+[ "$ST" = "running" ] && ok "K9 running+autoArchive=1d (5d-old) NOT archived (state filter)" || nope "K9 archive-running" "$ST"
+
+# K10. auto-delete — archived + autoDelete=1d + stopped_at-2d → soft-deleted.
+fake_sbx "sbx_E2E_K10_${RUN}" "archived"    0 0 1 "2 days"   "2 days"   "3 days"
+WIN=""
+for i in $(seq 1 8); do
+  R=$(psql_q "SELECT state || '|' || (deleted_at IS NOT NULL) FROM sandboxes WHERE id='sbx_E2E_K10_${RUN}'")
+  echo "$R" | grep -qE '^deleted\|(t|true)$' && { WIN=$R; break; }; sleep 3
+done
+[ -n "$WIN" ] && ok "K10 archived+autoDelete=1d (backdate 2d) → soft-deleted ($WIN)" || nope "K10 auto-delete" "$R"
+
+# K11. Persistent (auto_stop_minutes=0) + last_activity 1 year ago → still
+# 'running'. Proves the auto_stop=0 short-circuit.
+fake_sbx "sbx_E2E_K11_${RUN}" "running"     0 0 0 "" "365 days" "365 days"
+sleep 15
+ST=$(psql_q "SELECT state FROM sandboxes WHERE id='sbx_E2E_K11_${RUN}'")
+[ "$ST" = "running" ] && ok "K11 persistent (auto_stop=0) 1 year idle → still running" || nope "K11 persist-forever" "$ST"
+
+# K12. Insert with auto_stop=1 then UPDATE to 0 mid-test. The reconciler
+# reads the CURRENT row, so the change MUST take effect immediately.
+fake_sbx "sbx_E2E_K12_${RUN}" "running"     1 0 0 "" "5 minutes" "5 minutes"
+psql_x "UPDATE sandboxes SET auto_stop_minutes = 0 WHERE id='sbx_E2E_K12_${RUN}'" >/dev/null
+sleep 15
+ST=$(psql_q "SELECT state FROM sandboxes WHERE id='sbx_E2E_K12_${RUN}'")
+[ "$ST" = "running" ] && ok "K12 auto_stop mutated 1→0 mid-test → reconciler honours new value" || nope "K12 mutation" "$ST"
+
+# K14. Pool VMs are excluded — set auto_stop=1, backdate, must stay running.
+POOL_ID=$(psql_q "SELECT id FROM sandboxes WHERE metadata->>'pool' = 'true' AND state = 'running' AND deleted_at IS NULL LIMIT 1")
+if [ -n "$POOL_ID" ]; then
+  psql_x "UPDATE sandboxes SET auto_stop_minutes = 1, last_activity_at = NOW() - INTERVAL '5 minutes' WHERE id='$POOL_ID'" >/dev/null
+  sleep 20
+  ST=$(psql_q "SELECT state FROM sandboxes WHERE id='$POOL_ID'")
+  [ "$ST" = "running" ] && ok "K14 pool VM with auto_stop=1m + 5min idle still running (pool flag → skip)" || nope "K14 pool-skip" "$ST"
+  psql_x "UPDATE sandboxes SET auto_stop_minutes = 0 WHERE id='$POOL_ID'" >/dev/null
+fi
+
+# K15. Negative-list expansion: snapshots LIST and billing usage must NOT
+# bump last_activity_at (they're metadata-only reads).
+SK15=$(spawn '{"template":"dnah-base","type":"ephemeral","auto_stop_minutes":9999}'); sleep 2
+backdate2() { psql_x "UPDATE sandboxes SET last_activity_at = NOW() - INTERVAL '50 seconds' WHERE id='$SK15'" >/dev/null; }
+age2()      { psql_q "SELECT extract(epoch from NOW() - last_activity_at)::int FROM sandboxes WHERE id='$SK15'"; }
+backdate2; curl -s -H "$H" "$API/v1/sandboxes/$SK15/snapshots" >/dev/null; A=$(age2)
+[ "$A" -ge 45 ] && ok "K15 /snapshots LIST does NOT bump activity ($A s)" || nope "K15 snap-list" "$A"
+backdate2; curl -s -H "$H" "$API/v1/billing/usage" >/dev/null; A=$(age2)
+[ "$A" -ge 45 ] && ok "K15 /billing/usage does NOT bump activity ($A s)" || nope "K15 billing" "$A"
+
+# K16. Sequential exec bursts keep last_activity_at within 5s every time.
+K16_OK=1
+for i in 1 2 3 4 5; do
+  curl -s -X POST -H "$H" -H "$J" "$API/v1/sandboxes/$SK15/exec" -d '{"cmd":"true"}' >/dev/null
+  AGE=$(psql_q "SELECT extract(epoch from NOW() - last_activity_at)::int FROM sandboxes WHERE id='$SK15'")
+  AGE=${AGE:-99}
+  [ "$AGE" -gt 5 ] && { K16_OK=0; break; }
+  sleep 2
+done
+[ "$K16_OK" = "1" ] && ok "K16 5 sequential execs keep last_activity_at fresh (always ≤5s)" || nope "K16 rapid-bursts" "$AGE"
+
+# K17. Reconciler's exclusion clause for pool VMs uses metadata->>'pool'.
+# If we set the flag on a FAKE row, even with auto_stop=1, it should
+# survive — confirms the SQL predicate.
+fake_sbx "sbx_E2E_K17_${RUN}" "running"     1 0 0 "" "5 minutes" "5 minutes"
+psql_x "UPDATE sandboxes SET metadata = jsonb_build_object('pool','true') WHERE id='sbx_E2E_K17_${RUN}'" >/dev/null
+sleep 20
+ST=$(psql_q "SELECT state FROM sandboxes WHERE id='sbx_E2E_K17_${RUN}'")
+[ "$ST" = "running" ] && ok "K17 metadata.pool='true' → excluded from auto-stop sweep (even with auto_stop=1m + 5m idle)" || nope "K17 pool-meta-skip" "$ST"
+
+# Clean ALL K fake rows by ID prefix; trap can't reach them via the API
+# (they have no host so DELETE on /v1/sandboxes/:id is a queue op that
+# never completes).
+psql_x "DELETE FROM sandboxes WHERE id ~ '^sbx_E2E_K[0-9]+_'" >/dev/null
+
+# Drain real-spawned K sandboxes before G/H/I so we don't hit org cap.
+drain_sbxes
+
+# ════════════════════════════════════════════════════════════════════
 hr "G. CROSS-FEATURE — type × region × sig × hot-volume"
 # ════════════════════════════════════════════════════════════════════
 
