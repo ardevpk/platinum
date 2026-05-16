@@ -11,9 +11,11 @@
 <meta property="og:description" content="One Cloud Hypervisor microVM per sandbox. KVM-backed. 14ms warm-start. Drop-in for the E2B and Daytona SDKs.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://daytonah.com/">
+<meta property="og:image" content="/dnah-cover.png">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="DaytoNah — hardware-isolated sandboxes for AI agents">
 <meta name="twitter:description" content="Apache 2.0 · self-hostable · 14ms warm-start">
+<meta name="twitter:image" content="/dnah-cover.png">
 <meta name="theme-color" content="#0a0a0a">
 <script src="https://cdn.tailwindcss.com"></script>
 <script>
@@ -132,12 +134,16 @@
 <span class="text-zinc-600">// claim a warm pool VM — ~14 ms P50</span>
 <span class="text-zinc-500">const</span> sbx = <span class="text-zinc-500">await</span> dn.sandboxes.create({
   template: <span class="text-brand-400">"dnah-base"</span>,
+  type:     <span class="text-brand-400">"ephemeral"</span>,   <span class="text-zinc-600">// auto-stop 15m · archive 7d · delete 30d</span>
+  region:   <span class="text-brand-400">"fr-par"</span>,
   ram_mb:   <span class="text-emerald-400">256</span>,
-  auto_stop_minutes: <span class="text-emerald-400">30</span>,
 });
 
 <span class="text-zinc-600">// exec over vsock — ~4 ms inside the guest</span>
-<span class="text-zinc-500">const</span> { stdout } = <span class="text-zinc-500">await</span> sbx.exec([<span class="text-brand-400">"uname"</span>, <span class="text-brand-400">"-a"</span>]);
+<span class="text-zinc-500">await</span> sbx.exec([<span class="text-brand-400">"uname"</span>, <span class="text-brand-400">"-a"</span>]);
+
+<span class="text-zinc-600">// bulk file? virtio-fs share, host page cache, no vsock</span>
+<span class="text-zinc-500">await</span> sbx.share.put(<span class="text-brand-400">"in/data.parquet"</span>, bytes);
 
 <span class="text-zinc-600">// snapshot + clone in one call — ~66 ms</span>
 <span class="text-zinc-500">const</span> twin = <span class="text-zinc-500">await</span> sbx.fork();<span class="caret"></span></code></pre>
@@ -203,6 +209,73 @@
         </div>
       </div>
 
+      <div class="bg-black p-5">
+        <div class="text-brand-500 text-sm mb-2">▸ virtio-fs share</div>
+        <div class="text-[13px] text-zinc-400 leading-relaxed">
+          Every sandbox gets a host↔guest share at <code class="text-zinc-200">/mnt/dnah-share</code>.
+          Bulk file transfer goes through the host page cache, not framed JSON.
+          Works while the sandbox is paused.
+        </div>
+      </div>
+
+      <div class="bg-black p-5">
+        <div class="text-brand-500 text-sm mb-2">▸ Signed snapshots</div>
+        <div class="text-[13px] text-zinc-400 leading-relaxed">
+          Ed25519 signature over <code class="text-zinc-200">(sandbox_id, snapshot_id, manifest_hash, size, ts)</code>.
+          Restore rejects unsigned or tampered images. Key rotation via <code class="text-zinc-200">kid</code>.
+        </div>
+      </div>
+
+      <div class="bg-black p-5">
+        <div class="text-brand-500 text-sm mb-2">▸ Add hosts from dashboard</div>
+        <div class="text-[13px] text-zinc-400 leading-relaxed">
+          Mint a one-time bootstrap token, run <code class="text-zinc-200">curl /install.sh | sudo bash</code> on a fresh Ubuntu box.
+          Host self-registers in ~5 s. No Ansible.
+        </div>
+      </div>
+
+    </div>
+  </div>
+</section>
+
+<!-- ── lifecycle / types ──────────────────────────────────────────── -->
+<section class="border-t border-zinc-900/80">
+  <div class="max-w-6xl mx-auto px-5 py-20">
+    <h2 class="text-[13px] font-medium uppercase tracking-wider text-zinc-400 mb-8">Lifecycle</h2>
+    <p class="text-zinc-400 text-[14px] max-w-3xl mb-6 leading-relaxed">
+      Two presets over the underlying <code class="text-zinc-200">auto_stop_minutes / auto_archive_days / auto_delete_days</code> columns. Pick <code class="text-zinc-200">type</code> at create; explicit values always win.
+    </p>
+    <div class="frame overflow-x-auto">
+      <table class="w-full text-[13px]">
+        <thead class="text-[10px] uppercase tracking-wider text-zinc-500 bg-zinc-950">
+          <tr>
+            <th class="text-left  font-medium px-4 py-3">type</th>
+            <th class="text-right font-medium px-4 py-3">auto-stop</th>
+            <th class="text-right font-medium px-4 py-3">auto-archive</th>
+            <th class="text-right font-medium px-4 py-3">auto-delete</th>
+            <th class="text-left  font-medium px-4 py-3">Use for</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-zinc-900">
+          <tr>
+            <td class="px-4 py-3"><code class="text-brand-400">persistent</code> <span class="text-zinc-600 text-[11px] ml-1">(default)</span></td>
+            <td class="px-4 py-3 text-right text-zinc-500">0</td>
+            <td class="px-4 py-3 text-right text-zinc-500">0</td>
+            <td class="px-4 py-3 text-right text-zinc-500">0</td>
+            <td class="px-4 py-3 text-zinc-400">Long-lived dev workspaces — never auto-anything.</td>
+          </tr>
+          <tr>
+            <td class="px-4 py-3"><code class="text-brand-400">ephemeral</code></td>
+            <td class="px-4 py-3 text-right text-zinc-200">15 min idle</td>
+            <td class="px-4 py-3 text-right text-zinc-200">7 d stopped</td>
+            <td class="px-4 py-3 text-right text-zinc-200">30 d archived</td>
+            <td class="px-4 py-3 text-zinc-400">Agent runs, CI jobs, throwaway compute (Daytona defaults).</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="text-[12px] text-zinc-600 mt-3">
+      Activity = any route that touches the guest (<code class="text-zinc-400">/exec</code>, <code class="text-zinc-400">/run-code</code>, <code class="text-zinc-400">/files</code>, <code class="text-zinc-400">/sessions</code>, <code class="text-zinc-400">/git</code>, <code class="text-zinc-400">/metrics</code>, <code class="text-zinc-400">/terminal</code>, <code class="text-zinc-400">/snapshot</code>, <code class="text-zinc-400">/share</code>). Detail reads and listings don't count.
     </div>
   </div>
 </section>
@@ -226,7 +299,8 @@
           <tr><td class="px-4 py-3 text-zinc-200">Cold spawn</td><td class="px-4 py-3 text-zinc-500">Reflink rootfs · TAP · CH boot · vsock RPC up</td><td class="px-4 py-3 text-right text-brand-400">98 ms</td><td class="px-4 py-3 text-right text-zinc-400">313 ms</td></tr>
           <tr><td class="px-4 py-3 text-zinc-200">First exec (warm)</td><td class="px-4 py-3 text-zinc-500">create → exec returning exit 0</td><td class="px-4 py-3 text-right text-brand-400">22 ms</td><td class="px-4 py-3 text-right text-zinc-400">39 ms</td></tr>
           <tr><td class="px-4 py-3 text-zinc-200">/exec roundtrip</td><td class="px-4 py-3 text-zinc-500">Framed-JSON RPC over vsock</td><td class="px-4 py-3 text-right text-brand-400">4 ms</td><td class="px-4 py-3 text-right text-zinc-400">5 ms</td></tr>
-          <tr><td class="px-4 py-3 text-zinc-200">Resume paused</td><td class="px-4 py-3 text-zinc-500">Memory + disk restore</td><td class="px-4 py-3 text-right text-brand-400">104 ms</td><td class="px-4 py-3 text-right text-zinc-400">104 ms</td></tr>
+          <tr><td class="px-4 py-3 text-zinc-200">Resume from stop-snap</td><td class="px-4 py-3 text-zinc-500">Memory + disk restore, identity preserved</td><td class="px-4 py-3 text-right text-brand-400">309 ms</td><td class="px-4 py-3 text-right text-zinc-400">—</td></tr>
+          <tr><td class="px-4 py-3 text-zinc-200">Restore signed snapshot</td><td class="px-4 py-3 text-zinc-500">Ed25519 verify · CH <code class="text-zinc-400">--restore</code> · resume</td><td class="px-4 py-3 text-right text-brand-400">1.0 s</td><td class="px-4 py-3 text-right text-zinc-400">—</td></tr>
           <tr><td class="px-4 py-3 text-zinc-200">Fork</td><td class="px-4 py-3 text-zinc-500">Snapshot + clone in one call</td><td class="px-4 py-3 text-right text-brand-400">66 ms</td><td class="px-4 py-3 text-right text-zinc-400">—</td></tr>
           <tr><td class="px-4 py-3 text-zinc-200">Sequential throughput</td><td class="px-4 py-3 text-zinc-500">100× create+delete, pool refills</td><td class="px-4 py-3 text-right text-brand-400">26.3 /s</td><td class="px-4 py-3 text-right text-zinc-400">—</td></tr>
         </tbody>
@@ -239,26 +313,135 @@
 <section class="border-t border-zinc-900/80">
   <div class="max-w-6xl mx-auto px-5 py-20">
     <h2 class="text-[13px] font-medium uppercase tracking-wider text-zinc-400 mb-8">Architecture</h2>
-    <div class="frame bg-zinc-950/40 p-6 overflow-x-auto">
-<pre class="text-[12px] leading-snug text-zinc-400">┌───────────────────────────── CP box ───────────────────────────────┐
-│  Caddy :443  ──TLS──▶  Bun control plane :3000                     │
-│                        ├─ scheduler · warm pool · reconciler       │
-│                        ├─ billing · audit · webhooks               │
-│                        └─ <span class="text-zinc-200">Postgres</span>                                 │
-└──────────────────────┬─────────────────────────────────────────────┘
-                       │ HTTPS · mTLS · bearer · nft IP-allowlist
-┌──────────────────────▼───────────────────────── sandbox host(s) ───┐
-│  edge-proxy :80   &lt;port&gt;-&lt;sbx&gt;.&lt;host&gt;.nip.io → guest port (HMAC)   │
-│                                                                    │
-│  host-agent (Go, root)                                             │
-│   ├─ spawns cloud-hypervisor per sandbox                           │
-│   ├─ TAP/IP allocator on dnah-br0 (10.42.0.0/16)                   │
-│   ├─ archive/backup to S3-compatible storage                       │
-│   └─ vsock-rpc proxy :18048 (TLS + mTLS + bearer)                  │
-│                                                                    │
-│  cloud-hypervisor → AF_VSOCK :18047 → <span class="text-zinc-200">invm-agent</span> (PID 1)         │
-│                                       exec · PTY · files · snap   │
-└────────────────────────────────────────────────────────────────────┘</pre>
+
+    <div class="grid lg:grid-cols-[1fr_auto_2fr] gap-px bg-zinc-900 frame">
+
+      <!-- left column: stack of tiers -->
+      <div class="bg-black p-6 space-y-5">
+
+        <!-- CP -->
+        <div class="frame bg-zinc-950/60">
+          <div class="px-3 h-7 flex items-center justify-between border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-500">
+            <span>Control plane</span><span class="text-zinc-700">CP box</span>
+          </div>
+          <div class="px-3 py-3 text-[12.5px] text-zinc-300 space-y-1.5">
+            <div><span class="text-brand-400">Caddy</span> <span class="text-zinc-600">:443</span> <span class="text-zinc-500">→</span> <span class="text-brand-400">Bun</span> <span class="text-zinc-600">:3000</span></div>
+            <div class="text-zinc-500 pl-3 text-[12px]">scheduler · warm pool · reconciler</div>
+            <div class="text-zinc-500 pl-3 text-[12px]">billing · audit · webhook retry</div>
+            <div class="text-zinc-500 pl-3 text-[12px]">snapshot signer <span class="text-zinc-700">(Ed25519)</span></div>
+            <div class="pt-1 border-t border-zinc-900 mt-1.5"><span class="text-zinc-400">Postgres</span> <span class="text-zinc-600 text-[11px]">— orgs · sandboxes · audit · …</span></div>
+          </div>
+        </div>
+
+        <!-- pipe label -->
+        <div class="flex items-center gap-2 pl-2 text-[11px] text-zinc-600">
+          <span class="text-brand-500">▼</span>
+          <span>HTTPS · mTLS · bearer · nft IP-allowlist</span>
+        </div>
+
+        <!-- Host -->
+        <div class="frame bg-zinc-950/60">
+          <div class="px-3 h-7 flex items-center justify-between border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-500">
+            <span>Sandbox host</span><span class="text-zinc-700">bare metal · KVM</span>
+          </div>
+          <div class="px-3 py-3 text-[12.5px] text-zinc-300 space-y-2">
+            <div><span class="text-brand-400">edge-proxy</span> <span class="text-zinc-600">:80</span> <span class="text-zinc-500">— &lt;port&gt;-&lt;sbx&gt;.&lt;host&gt;.nip.io</span></div>
+            <div><span class="text-brand-400">host-agent</span> <span class="text-zinc-600 text-[11px]">(Go, root)</span></div>
+            <div class="text-zinc-500 pl-3 text-[12px]">spawns cloud-hypervisor per sandbox</div>
+            <div class="text-zinc-500 pl-3 text-[12px]">TAP / IP on dnah-br0 <span class="text-zinc-700">(10.42/16)</span></div>
+            <div class="text-zinc-500 pl-3 text-[12px]">XFS reflink rootfs · KSM dedup</div>
+            <div class="text-zinc-500 pl-3 text-[12px]">S3 archive · GPU VFIO</div>
+            <div class="text-zinc-500 pl-3 text-[12px]">vsock-rpc proxy <span class="text-zinc-700">:18048</span> <span class="text-zinc-700">(TLS+mTLS+bearer)</span></div>
+            <div class="pt-1"><span class="text-brand-400">virtiofsd</span> <span class="text-zinc-500">— per-sandbox virtio-fs share</span></div>
+          </div>
+        </div>
+
+        <!-- arrow into VM -->
+        <div class="flex items-center gap-2 pl-2 text-[11px] text-zinc-600">
+          <span class="text-brand-500">▼</span>
+          <span>--vsock cid=N · --fs tag=dnah-share · --disk · --net</span>
+        </div>
+
+        <!-- VM -->
+        <div class="frame bg-zinc-950/60">
+          <div class="px-3 h-7 flex items-center justify-between border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-500">
+            <span>Cloud Hypervisor microVM</span><span class="text-zinc-700">stock kernel</span>
+          </div>
+          <div class="px-3 py-3 text-[12.5px] text-zinc-300 space-y-1.5">
+            <div><span class="text-brand-400">invm-agent</span> <span class="text-zinc-600 text-[11px]">(Go, 2.8 MB · AF_VSOCK :18047)</span></div>
+            <div class="text-zinc-500 pl-3 text-[12px]">exec · PTY · files · snapshot RPC</div>
+            <div class="pt-1 mt-1 border-t border-zinc-900">
+              <span class="text-zinc-400">/dev/vda</span> <span class="text-zinc-600">virtio-blk · rootfs (+ volumes)</span>
+            </div>
+            <div>
+              <span class="text-zinc-400">/mnt/dnah-share</span> <span class="text-zinc-600">virtio-fs · host page-cache</span>
+            </div>
+            <div>
+              <span class="text-zinc-400">eth0</span> <span class="text-zinc-600">virtio-net · 10.42.X.Y</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- divider column (lg only) -->
+      <div class="hidden lg:block bg-zinc-900"></div>
+
+      <!-- right column: callouts -->
+      <div class="bg-black p-6 grid grid-cols-1 sm:grid-cols-2 gap-px bg-zinc-900">
+
+        <div class="bg-black p-4">
+          <div class="text-brand-500 text-[12px] mb-1.5">Control RPC</div>
+          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
+            Small messages — exec, stat, snapshot ack — over <code class="text-zinc-200">AF_VSOCK :18047</code>. Framed-JSON, ~4 ms roundtrip.
+            No TCP socket to the agent. The L2 neighbour can't reach it.
+          </div>
+        </div>
+
+        <div class="bg-black p-4">
+          <div class="text-brand-500 text-[12px] mb-1.5">Bulk file plane</div>
+          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
+            <code class="text-zinc-200">virtio-fs</code> share at <code class="text-zinc-200">/mnt/dnah-share</code>. Host page cache, zero JSON wrapping.
+            Files visible on both sides instantly. Works while the VM is paused.
+          </div>
+        </div>
+
+        <div class="bg-black p-4">
+          <div class="text-brand-500 text-[12px] mb-1.5">Storage</div>
+          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
+            XFS reflink — per-VM rootfs is <code class="text-zinc-200">cp --reflink=auto</code>, O(1).
+            KSM dedupes identical guest pages — density scales with sandbox similarity.
+          </div>
+        </div>
+
+        <div class="bg-black p-4">
+          <div class="text-brand-500 text-[12px] mb-1.5">Network</div>
+          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
+            <code class="text-zinc-200">dnah-br0</code> bridge, <code class="text-zinc-200">10.42.0.0/16</code> (~65k IPs).
+            nftables masquerade out, per-sandbox egress chains, cross-sandbox L2 drop.
+          </div>
+        </div>
+
+        <div class="bg-black p-4">
+          <div class="text-brand-500 text-[12px] mb-1.5">Scale</div>
+          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
+            Per-host warm pools · per-region scheduler shards · S3-backed archive for cross-host portability ·
+            <code class="text-zinc-200">DNAH_CPU_OVERCOMMIT</code> (default 20×).
+          </div>
+        </div>
+
+        <div class="bg-black p-4">
+          <div class="text-brand-500 text-[12px] mb-1.5">Trust</div>
+          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
+            Snapshots are Ed25519-signed; restore rejects unsigned/tampered.
+            Public key at <code class="text-zinc-200">/.well-known/dnah-snapshot-key.json</code>.
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <div class="text-[12px] text-zinc-600 mt-4">
+      Three planes: control (vsock RPC), bulk (virtio-fs), block (virtio-blk). The neighbour-VM blast radius stops at KVM.
     </div>
   </div>
 </section>
@@ -267,7 +450,8 @@
 <footer class="border-t border-zinc-900 py-10">
   <div class="max-w-6xl mx-auto px-5 flex flex-wrap items-center justify-between gap-4 text-[12px] text-zinc-500">
     <div>DaytoNah · Apache 2.0 · <a class="link" href="https://github.com/kubet/daytonah">github.com/kubet/daytonah</a></div>
-    <div class="flex gap-5">
+    <div class="flex gap-5 flex-wrap">
+      <a class="hover:text-zinc-200" href="https://github.com/kubet/daytonah/blob/main/docs/POSITIONING.md">Positioning</a>
       <a class="hover:text-zinc-200" href="https://github.com/kubet/daytonah/blob/main/SECURITY.md">Security</a>
       <a class="hover:text-zinc-200" href="https://github.com/kubet/daytonah/blob/main/docs/LIMITATIONS.md">Limitations</a>
       <a class="hover:text-zinc-200" href="https://github.com/kubet/daytonah/blob/main/DEPLOY.md">Deploy</a>

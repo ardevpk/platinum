@@ -416,13 +416,36 @@ app.get('/dashboard/*', async (c) => (await serveWebFile('dashboard.html')) ?? c
 // /docs → docs SPA. Markdown files live at apps/web/docs/<slug>.md and the
 // SPA fetches them on demand. The plain /docs URL serves the wrapper HTML;
 // /docs/<slug>.md serves the raw markdown for the SPA to render.
+// Cover image referenced from landing OG / twitter cards. Lives at the repo
+// root; serve it through the same dual-cwd trick as the docs handler so it
+// works whether bun is launched from apps/api or the repo root.
+app.get('/dnah-cover.png', async (c) => {
+  for (const base of ['../../', './', '../']) {
+    const file = Bun.file(`${base}dnah-cover.png`);
+    if (await file.exists()) return new Response(file, { headers: {
+      'content-type': 'image/png',
+      'cache-control': 'public, max-age=86400',
+    }});
+  }
+  return c.notFound();
+});
+
 app.get('/docs', async (c) => (await serveWebFile('docs.html')) ?? c.notFound());
 app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
-  const r = await serveWebFile('docs/' + c.req.param('slug'));
-  if (!r) return c.notFound();
-  r.headers.set('content-type', 'text/markdown; charset=utf-8');
-  r.headers.set('cache-control', 'public, max-age=60');
-  return r;
+  // Read straight from the repo's docs/ directory — single source of truth.
+  // Falls back to apps/web/docs/ for back-compat with older deploys that
+  // mirrored the markdown there.
+  const slug = c.req.param('slug');
+  for (const base of ['../../docs/', './docs/', '../web/docs/', './apps/web/docs/']) {
+    const file = Bun.file(`${base}${slug}`);
+    if (await file.exists()) {
+      return new Response(file, { headers: {
+        'content-type':  'text/markdown; charset=utf-8',
+        'cache-control': 'public, max-age=60',
+      }});
+    }
+  }
+  return c.notFound();
 });
 
 // /_admin/ → operator panel. Edge auth is enforced by Caddy (basic_auth on
