@@ -20,12 +20,13 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css">
 <style>
   /* 90s tech-terminal vibe — everything mono, thin borders, no shadows, no rounded blobs */
-  html, body { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-weight: 400; }
-  /* Proportional zoom on the dense ops UI so it's comfortable on a 1440p+
-     monitor without rewriting every text-[12px] / icon size. zoom: scales
-     everything (text, padding, icons, borders) the same way and works in
-     Chromium, Safari, and Firefox 126+. */
-  html { zoom: 1.30; }
+  /* Big bump on base font + page zoom — the dense ops UI was uncomfortably
+     small on a 1440p+ monitor. zoom: scales everything proportionally
+     (text, padding, icons, borders) in Chromium, Safari, Firefox 126+;
+     the font-size bump is the belt-and-suspenders for older Firefox and
+     anything that ignores `zoom`. */
+  html { zoom: 1.40; font-size: 17px; }
+  html, body { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-weight: 400; font-size: 15px; }
   body { background: #0a0a0a; color: #e4e4e7; }
   .grid-bg { background-image: radial-gradient(circle at 1px 1px, rgba(255,255,255,0.04) 1px, transparent 0); background-size: 16px 16px; }
   /* Pixel-tight tables */
@@ -62,7 +63,7 @@ import {
 } from 'https://esm.sh/lucide-react@0.395.0?deps=react@18.3.1';
 
 const html = htm.bind(React.createElement);
-const BUILD = 'v5 · 2026-05-16 · add host / scaleway';
+const BUILD = 'v6 · 2026-05-16 · ui sweep · spawn modal · sticky sidebar';
 
 // ── token store ──────────────────────────────────────────────────────────
 const tokenStore = {
@@ -441,9 +442,6 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
             </button>`)}
         </div>
         <div class="flex-1"></div>
-        <${Btn} variant="accent" size="sm" onClick=${onCreate}>
-          <${Plus} className="w-3 h-3 inline mr-1" strokeWidth=${1.5} />new sandbox
-        <//>
       </div>
       ${filtered.length === 0
         ? html`<div class="p-8 text-center text-xs text-zinc-500">${list.length === 0 ? 'no sandboxes yet. click "new sandbox" or POST /v1/sandboxes.' : `nothing in '${filter}' state.`}</div>`
@@ -462,32 +460,78 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
 // ── NEW SANDBOX modal ────────────────────────────────────────────────────
 const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
   const ready = (templates || []).filter(t => t.state === 'ready');
-  const [tpl, setTpl] = useState(ready[0]?.name || 'dnah-base');
-  const [cpu, setCpu] = useState(1);
-  const [ram, setRam] = useState(256);
-  const [disk, setDisk] = useState(1);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState('');
+  const [tpl, setTpl]       = useState(ready[0]?.name || 'dnah-base');
+  const [sbxType, setType]  = useState('persistent');
+  const [cpu, setCpu]       = useState(1);
+  const [ram, setRam]       = useState(256);
+  const [disk, setDisk]     = useState(1);
+  const [region, setRegion] = useState('');
+  const [regions, setRegions] = useState([]);
+  const [envRaw, setEnvRaw]   = useState('');
+  const [metaRaw, setMetaRaw] = useState('');
+  const [busy, setBusy]       = useState(false);
+  const [err, setErr]         = useState('');
+
+  // Snap CPU/RAM/disk to chosen template defaults whenever it changes.
+  useEffect(() => {
+    const t = ready.find(x => x.name === tpl);
+    if (!t) return;
+    setCpu(t.defaultCpu ?? 1);
+    setRam(t.defaultRamMb ?? 256);
+    setDisk(t.defaultDiskGb ?? 1);
+  }, [tpl]);
+
+  // Load regions for the dropdown.
+  useEffect(() => {
+    apiFetch('/v1/regions', token).then(r => r.ok ? r.json() : []).then(setRegions).catch(() => {});
+  }, [token]);
+
   const submit = async (e) => {
-    e.preventDefault(); setBusy(true); setErr('');
+    e.preventDefault(); setErr('');
+    let env, metadata;
+    try { env = envRaw.trim() ? JSON.parse(envRaw) : undefined; }
+    catch { setErr('env: invalid JSON'); return; }
+    try { metadata = metaRaw.trim() ? JSON.parse(metaRaw) : undefined; }
+    catch { setErr('metadata: invalid JSON'); return; }
+    setBusy(true);
     try {
       const r = await apiFetch('/v1/sandboxes', token, {
         method: 'POST',
-        body: JSON.stringify({ template: tpl, cpu, ram_mb: ram, disk_gb: disk }),
+        body: JSON.stringify({
+          template: tpl, type: sbxType, cpu, ram_mb: ram, disk_gb: disk,
+          ...(region ? { region } : {}),
+          ...(env ? { env } : {}),
+          ...(metadata ? { metadata } : {}),
+        }),
       });
       const j = await r.json();
       if (!r.ok) { setErr(j.error || `${r.status}`); setBusy(false); return; }
       onCreated?.(j); onClose();
     } catch (e) { setErr(e.message); setBusy(false); }
   };
+
   return html`
     <${Modal} title="new sandbox" onClose=${onClose}>
       <form onSubmit=${submit}>
-        <${Field} label="template">
+        <${Field} label="template" hint="cpu / ram / disk default to this template; override below">
           <${Select} value=${tpl} onChange=${(e) => setTpl(e.target.value)}>
             ${ready.length === 0 && html`<option value="">(no ready templates — create one first)</option>`}
-            ${ready.map(t => html`<option key=${t.id} value=${t.name}>${t.name} · ${t.version}</option>`)}
+            ${ready.map(t => html`<option key=${t.id} value=${t.name}>${t.name} · ${t.version}${t.region ? ' · ' + t.region : ''}</option>`)}
           <//>
+        <//>
+        <${Field} label="type">
+          <div class="grid grid-cols-2 gap-2">
+            <button type="button" onClick=${() => setType('persistent')}
+                    class=${`text-left px-2.5 py-1.5 border text-[11px] ${sbxType === 'persistent' ? 'border-purple-500 bg-purple-500/10' : 'border-zinc-800 hover:border-zinc-700'}`}>
+              <div class="text-zinc-100 text-[12px]">persistent</div>
+              <div class="text-zinc-500">no auto-stop · delete by hand</div>
+            </button>
+            <button type="button" onClick=${() => setType('ephemeral')}
+                    class=${`text-left px-2.5 py-1.5 border text-[11px] ${sbxType === 'ephemeral' ? 'border-amber-500 bg-amber-500/10' : 'border-zinc-800 hover:border-zinc-700'}`}>
+              <div class="text-zinc-100 text-[12px]">ephemeral</div>
+              <div class="text-zinc-500">stop 15m · archive 7d · delete 30d</div>
+            </button>
+          </div>
         <//>
         <div class="grid grid-cols-3 gap-2 mb-3">
           <${Field} label="cpu">
@@ -500,6 +544,22 @@ const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
             <${Input} type="number" min="1" max="100" value=${disk} onChange=${(e) => setDisk(parseInt(e.target.value)||1)} />
           <//>
         </div>
+        <${Field} label="region">
+          <${Select} value=${region} onChange=${(e) => setRegion(e.target.value)}>
+            <option value="">any (scheduler picks)</option>
+            ${regions.map(r => html`<option key=${r.region} value=${r.region}>${r.region} · ${r.hosts} host${r.hosts === 1 ? '' : 's'}</option>`)}
+          <//>
+        <//>
+        <${Field} label="env vars (optional · JSON object)">
+          <textarea value=${envRaw} onInput=${(e) => setEnvRaw(e.target.value)} rows="2"
+                    placeholder=${'{"OPENAI_API_KEY":"sk-…"}'}
+                    class="w-full bg-black border border-zinc-800 px-2 py-1 text-[11px] font-mono"></textarea>
+        <//>
+        <${Field} label="metadata (optional · JSON object)">
+          <textarea value=${metaRaw} onInput=${(e) => setMetaRaw(e.target.value)} rows="2"
+                    placeholder=${'{"runId":"…"}'}
+                    class="w-full bg-black border border-zinc-800 px-2 py-1 text-[11px] font-mono"></textarea>
+        <//>
         ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
         <div class="flex gap-2 justify-end">
           <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
@@ -1245,15 +1305,14 @@ const Shell = ({ token, onLogout }) => {
   };
 
   return html`
-    <div class="min-h-screen flex">
-      <!-- sidebar -->
-      <aside class="w-52 border-r border-zinc-800 bg-[#070707] flex flex-col flex-shrink-0">
-        <div class="px-4 py-3 border-b border-zinc-800">
-          <div class="flex items-center gap-2">
-            <span class="text-purple-400 text-lg">⬢</span>
-            <span class="text-sm font-medium">dnah</span>
-          </div>
-          <div class="text-[10px] text-zinc-600 uppercase tracking-wider mt-0.5 ml-6">admin · par2</div>
+    <div class="h-screen flex overflow-hidden">
+      <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
+      <aside class="w-52 border-r border-zinc-800 bg-[#070707] flex flex-col flex-shrink-0 h-screen overflow-y-auto">
+        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0">
+          <span class="text-purple-400 text-lg leading-none">⬢</span>
+          <span class="text-sm font-medium">dnah</span>
+          <span class="text-zinc-700">·</span>
+          <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
         </div>
         <nav class="flex-1 py-2">
           ${NAV.map(n => {
@@ -1283,9 +1342,9 @@ const Shell = ({ token, onLogout }) => {
         </div>
       </aside>
 
-      <!-- main -->
-      <main class="flex-1 min-w-0 grid-bg">
-        <div class="px-4 py-3 border-b border-zinc-800 flex items-baseline gap-2">
+      <!-- main — the only thing that scrolls -->
+      <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
+        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm">
           <span class="text-zinc-500">$</span>
           <span class="text-sm text-zinc-200">dnah ${tab}</span>
           <span class="text-[10px] text-zinc-600 caret"></span>

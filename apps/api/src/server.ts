@@ -248,6 +248,21 @@ app.get('/v1/me', (c) => {
   return c.json({ orgId: auth.orgId, role: auth.role, userId: auth.userId, orgRole: auth.orgRole });
 });
 
+// Region list — drives the region dropdown on spawn/template UIs. Returns
+// every region with at least one ready host (so users can't pick a region
+// the scheduler can't serve). Cheap query, public, no auth needed.
+app.get('/v1/regions', async (c) => {
+  const { sql: sqlExpr } = await import('drizzle-orm');
+  const r = await db.execute(sqlExpr`
+    SELECT region, COUNT(*)::int AS hosts
+      FROM hosts
+     WHERE state = 'ready' AND region IS NOT NULL
+     GROUP BY region
+     ORDER BY region ASC
+  `);
+  return c.json((r as any[]).map(row => ({ region: row.region, hosts: row.hosts })));
+});
+
 // Billing roll-up. Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
 app.get('/v1/billing/usage', async (c) => {
   const auth = c.get('auth');

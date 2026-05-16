@@ -19,12 +19,13 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet">
 <style>
-  html, body { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-weight: 400; font-size: 14px; }
-  /* Proportional zoom on the dense ops UI so it's comfortable on a 1440p+
-     monitor without rewriting every text-[12px] / icon size. zoom: scales
-     everything (text, padding, icons, borders) the same way and works in
-     Chromium, Safari, and Firefox 126+. */
-  html { zoom: 1.30; }
+  /* Big bump on base font + page zoom — the dense ops UI was uncomfortably
+     small on a 1440p+ monitor. zoom: scales everything proportionally
+     (text, padding, icons, borders) in Chromium, Safari, Firefox 126+;
+     the font-size bump is the belt-and-suspenders for older Firefox and
+     anything that ignores `zoom`. */
+  html { zoom: 1.40; font-size: 17px; }
+  html, body { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-weight: 400; font-size: 15px; }
   body { background: #0a0a0a; color: #e4e4e7; -webkit-font-smoothing: antialiased; }
   .frame { border: 1px solid #27272a; }
   .frame-hover:hover { border-color: #3f3f46; background: rgba(255,255,255,0.012); transition: background .12s ease, border-color .12s ease; }
@@ -830,12 +831,12 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
       document.removeEventListener('keydown', onKey);
     };
   }, [orgMenuOpen]);
-  return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 min-h-screen flex flex-col' },
-    h('div', { className: 'p-4 border-b border-zinc-900' },
-      h('div', { className: 'flex items-center gap-2 mb-3 text-[14px]' },
-        h('span', { className: 'text-brand-500' }, '⬢'),
-        h('span', { className: 'text-zinc-100 font-medium' }, 'DaytoNah'),
-      ),
+  return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-y-auto flex flex-col' },
+    h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 gap-2 flex-shrink-0' },
+      h('span', { className: 'text-brand-500 text-[16px] leading-none' }, '⬢'),
+      h('span', { className: 'text-zinc-100 font-medium text-[15px]' }, 'DaytoNah'),
+    ),
+    h('div', { className: 'p-4 border-b border-zinc-900 flex-shrink-0' },
       me?.user && h('div', { className: 'text-[12px] text-zinc-500 truncate mb-2' },
         h('div', { className: 'text-zinc-300 truncate' }, me.user.name || me.user.email),
         me.user.name && h('div', { className: 'text-zinc-600 truncate text-[11px]' }, me.user.email),
@@ -882,7 +883,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
         }, label),
       ),
     ),
-    h('div', { className: 'p-3 border-t border-zinc-900 text-[13px]' },
+    h('div', { className: 'p-3 border-t border-zinc-900 text-[13px] flex-shrink-0' },
       h('button', { onClick: onLogout, className: 'text-zinc-500 hover:text-zinc-100' }, '↩ sign out'),
       h('div', { className: 'mt-3 text-[11px] text-zinc-600' },
         h('a', { href: '/', className: 'hover:text-zinc-300' }, '← landing'), ' · ',
@@ -904,20 +905,25 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // defaults (no more guessing whether kortix wants 8 GB or 256 MB).
   const [tpls, setTpls]       = useState([]);
   const [tpl, setTpl]         = useState('');
-  const [advanced, setAdvanced] = useState(false);
   const [cpu, setCpu]         = useState(1);
   const [ram, setRam]         = useState(256);
   const [disk, setDisk]       = useState(2);
-  // Region pin (optional). Blank = scheduler picks any region. We don't
-  // populate a dropdown from /v1/internal/admin/hosts because that requires
-  // ADMIN_TOKEN and most users don't have it; a free-text input is fine
-  // for the small set of regions we ship today (fr-par, etc.).
+  // Region pin (optional). Blank = scheduler picks any region. Choices
+  // come from /v1/regions which lists regions with at least one ready host.
   const [region, setRegion]   = useState('');
+  const [regions, setRegions] = useState([]);
   // Lifecycle type — Daytona-style. 'persistent' (default, kept around
   // forever) or 'ephemeral' (auto-stop after 15 min idle · auto-archive
-  // after 7 d stopped · auto-delete after 30 d). Visible in the always-on
-  // top row so users don't have to expand advanced to see the difference.
+  // after 7 d stopped · auto-delete after 30 d).
   const [sbxType, setSbxType] = useState('persistent');
+  // Spawn modal — all create options live behind this so the top toolbar
+  // stays simple (search · state · +spawn) and doesn't leak template/region/
+  // cpu/ram/disk into the listing view.
+  const [spawnOpen, setSpawnOpen] = useState(false);
+  // Optional metadata + env (parsed as JSON on submit). The API has no
+  // dedicated `name` field; put a friendly label in metadata.name if needed.
+  const [metadataRaw, setMetadataRaw] = useState('');
+  const [envRaw, setEnvRaw]     = useState('');
   const [query, setQuery]     = useState('');
   const debouncedQuery        = useDebounced(query, 300);
   const [stateFilter, setStateFilter] = useState('all');
@@ -925,7 +931,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [offset, setOffset]   = useState(0);
   const { sorted, sort, onSort } = useSorted(data.rows);
 
-  // Load available templates once + on org switch.
+  // Load available templates + regions once + on org switch.
   useEffect(() => {
     api.get('/v1/templates').then(rows => {
       const ready = (rows || []).filter(t => t.state === 'ready');
@@ -939,6 +945,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         if (pick) setTpl(pick.name);
       }
     }).catch(() => {});
+    api.get('/v1/regions').then(rows => setRegions(rows || [])).catch(() => {});
   }, [api, authedAt]);
 
   // Whenever the selected template changes, snap specs to its defaults so the
@@ -983,14 +990,24 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   usePolling(refresh, 4000, [refresh]);
 
   const create = async () => {
+    // Lightweight JSON validation for the optional fields so we don't push
+    // a bad blob to the server and get a confusing 400 back.
+    let env, metadata;
+    try { env = envRaw.trim() ? JSON.parse(envRaw) : undefined; }
+    catch { toast.error('env: invalid JSON (use {"KEY":"value"})'); return; }
+    try { metadata = metadataRaw.trim() ? JSON.parse(metadataRaw) : undefined; }
+    catch { toast.error('metadata: invalid JSON'); return; }
     setCreating(true);
     try {
       const r = await api.post('/v1/sandboxes', {
         template: tpl, cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
         type: sbxType,
         ...(region.trim() ? { region: region.trim() } : {}),
+        ...(env      ? { env } : {}),
+        ...(metadata ? { metadata } : {}),
       });
       toast.success(`spawning ${r.id} (${tpl}${r.warm ? ' · warm' : ''})`);
+      setSpawnOpen(false);
       setOffset(0); await refresh();
     } catch { /* useApi already toasted the error */ }
     finally { setCreating(false); }
@@ -1022,76 +1039,113 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     } catch { /* toasted */ }
   };
 
+  // Spawn modal — all create options behind one button so the toolbar stays
+  // clean. Template/type/specs/region/env/metadata all live in here.
+  const spawnModal = spawnOpen && h(Modal, {
+    title: 'Spawn sandbox', subtitle: 'New Cloud Hypervisor microVM — typically up in ~1 s on a warm pool.',
+    onClose: () => !creating && setSpawnOpen(false), wide: true,
+    footer: h(React.Fragment, null,
+      h('button', { className: 'btn-ghost', onClick: () => setSpawnOpen(false), disabled: creating }, 'Cancel'),
+      h('button', { className: 'btn-primary', onClick: create, disabled: creating || !tpl },
+        creating ? 'spawning…' : 'Spawn sandbox'),
+    ),
+  },
+    h('div', { className: 'grid grid-cols-2 gap-4' },
+      h('label', { className: 'flex flex-col gap-1 col-span-2' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Template'),
+        h('select', {
+          value: tpl, onChange: e => setTpl(e.target.value), className: 'input',
+          disabled: tpls.length === 0,
+        },
+          tpls.length === 0
+            ? h('option', { value: '' }, 'loading templates…')
+            : tpls.map(t => h('option', { key: t.id, value: t.name },
+                t.name + (t.orgId ? ' (org)' : ' (global)') + (t.region ? ' · ' + t.region : ''),
+              )),
+        ),
+        h('span', { className: 'text-[11px] text-zinc-600' }, 'CPU / RAM / disk default to this template; you can override below.'),
+      ),
+
+      h('label', { className: 'flex flex-col gap-1 col-span-2' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Lifecycle type'),
+        h('div', { className: 'flex gap-2' },
+          h('button', {
+            type: 'button',
+            onClick: () => setSbxType('persistent'),
+            className: 'flex-1 frame px-3 py-2 text-left text-[12px] ' + (sbxType === 'persistent' ? 'border-brand-500 bg-brand-500/10' : 'frame-hover'),
+          },
+            h('div', { className: 'text-zinc-100 text-[13px]' }, 'persistent'),
+            h('div', { className: 'text-zinc-500' }, 'Stays around until you delete it. No auto-stop.'),
+          ),
+          h('button', {
+            type: 'button',
+            onClick: () => setSbxType('ephemeral'),
+            className: 'flex-1 frame px-3 py-2 text-left text-[12px] ' + (sbxType === 'ephemeral' ? 'border-amber-500 bg-amber-500/10' : 'frame-hover'),
+          },
+            h('div', { className: 'text-zinc-100 text-[13px]' }, 'ephemeral'),
+            h('div', { className: 'text-zinc-500' }, 'Auto-stop 15 min idle · archive 7 d · delete 30 d.'),
+          ),
+        ),
+      ),
+
+      h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'CPU'),
+        h('input', { type: 'number', min: 1, max: 64, step: 1, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' }),
+      ),
+      h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'RAM (MiB)'),
+        h('input', { type: 'number', min: 64, max: 32768, step: 64, value: ram, onChange: e => setRam(e.target.value), className: 'input' }),
+      ),
+      h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Disk (GiB)'),
+        h('input', { type: 'number', min: 1, max: 100, step: 1, value: disk, onChange: e => setDisk(e.target.value), className: 'input' }),
+      ),
+      h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Region'),
+        h('select', { value: region, onChange: e => setRegion(e.target.value), className: 'input' },
+          h('option', { value: '' }, 'any (scheduler picks)'),
+          regions.map(r => h('option', { key: r.region, value: r.region }, r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'))),
+        ),
+      ),
+
+      h('label', { className: 'flex flex-col gap-1 col-span-2' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Env vars (optional · JSON object)'),
+        h('textarea', {
+          value: envRaw, onChange: e => setEnvRaw(e.target.value),
+          placeholder: '{"OPENAI_API_KEY": "sk-…", "HF_TOKEN": "hf_…"}',
+          className: 'input font-mono', rows: 3,
+        }),
+      ),
+
+      h('label', { className: 'flex flex-col gap-1 col-span-2' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Metadata (optional · JSON object)'),
+        h('textarea', {
+          value: metadataRaw, onChange: e => setMetadataRaw(e.target.value),
+          placeholder: '{"runId": "…", "owner": "agent-x"}',
+          className: 'input font-mono', rows: 2,
+        }),
+      ),
+    ),
+  );
+
   return h(React.Fragment, null,
-    // Top action bar — search + state filter + spawn (single row, all 32px high so they line up).
+    // Clean toolbar — search · state filter · spawn (opens modal).
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       h('div', { className: 'flex-1 min-w-[260px]' },
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search id · template · ip · metadata…' }),
       ),
       h('select', {
-        value: stateFilter,
-        onChange: e => setStateFilter(e.target.value),
-        className: 'input',
-        style: { width: 'auto', minWidth: 130 },
+        value: stateFilter, onChange: e => setStateFilter(e.target.value),
+        className: 'input', style: { width: 'auto', minWidth: 140 },
         title: 'filter by state',
       },
         STATES.map(s => h('option', { key: s, value: s }, s)),
       ),
-      h('select', {
-        value: tpl, onChange: e => setTpl(e.target.value),
-        className: 'input', style: { width: 220 }, title: 'template',
-        disabled: tpls.length === 0,
-      },
-        tpls.length === 0
-          ? h('option', { value: '' }, 'loading templates…')
-          : tpls.map(t => h('option', { key: t.id, value: t.name },
-              t.name + (t.orgId ? ' (org)' : ''),
-            )),
-      ),
-      h('select', {
-        value: sbxType, onChange: e => setSbxType(e.target.value),
-        className: 'input', style: { width: 130 },
-        title: sbxType === 'ephemeral'
-          ? 'ephemeral — auto-stop after 15 min idle, auto-archive 7 d, auto-delete 30 d'
-          : 'persistent — stays around until you delete it (no auto-stop)',
-      },
-        h('option', { value: 'persistent' }, 'persistent'),
-        h('option', { value: 'ephemeral' }, 'ephemeral'),
-      ),
       h('button', {
-        onClick: () => setAdvanced(v => !v),
-        className: 'btn-ghost whitespace-nowrap text-[12px]',
-        title: 'edit cpu / ram / disk',
-      }, advanced ? 'specs ▴' : 'specs ▾'),
-      h('button', { disabled: creating || !tpl, onClick: create, className: 'btn-primary whitespace-nowrap' },
-        creating ? 'spawning…' : '+ spawn'),
+        onClick: () => setSpawnOpen(true), className: 'btn-primary whitespace-nowrap',
+      }, '+ Spawn sandbox'),
     ),
-
-    // Advanced specs row — only when toggled. Defaults snap to the template
-    // on every selection change, so most users never need this.
-    advanced && h('div', { className: 'flex flex-wrap items-center gap-2 mb-3 text-[12px]' },
-      h('span', { className: 'text-zinc-500 mr-1' }, 'cpu'),
-      h('input', {
-        type: 'number', min: 1, max: 64, step: 1, value: cpu, onChange: e => setCpu(e.target.value),
-        className: 'input', style: { width: 80 },
-      }),
-      h('span', { className: 'text-zinc-500 ml-3 mr-1' }, 'ram (MiB)'),
-      h('input', {
-        type: 'number', min: 64, max: 32768, step: 64, value: ram, onChange: e => setRam(e.target.value),
-        className: 'input', style: { width: 110 },
-      }),
-      h('span', { className: 'text-zinc-500 ml-3 mr-1' }, 'disk (GiB)'),
-      h('input', {
-        type: 'number', min: 1, max: 100, step: 1, value: disk, onChange: e => setDisk(e.target.value),
-        className: 'input', style: { width: 80 },
-      }),
-      h('span', { className: 'text-zinc-500 ml-3 mr-1' }, 'region'),
-      h('input', {
-        type: 'text', value: region, onChange: e => setRegion(e.target.value),
-        placeholder: 'any', className: 'input', style: { width: 110 }, title: 'pin to region (e.g. fr-par); blank = any',
-      }),
-      h('span', { className: 'text-zinc-600 ml-3' }, 'defaults snap to the chosen template'),
-    ),
+    spawnModal,
 
     h('div', { className: 'flex items-center justify-between text-[11px] text-zinc-600 mb-3' },
       h('span', null, data.total, ' sandbox', data.total === 1 ? '' : 'es', ' · auto-refresh 4s · paused when tab hidden'),
@@ -1131,9 +1185,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                         h('div', { className: 'text-[12px] text-zinc-600 mb-2' },
                           'Spawn one in <1 s — it boots a Cloud Hypervisor microVM with the chosen template.'),
                         h('button', {
-                          onClick: create, disabled: !tpl || creating,
+                          onClick: () => setSpawnOpen(true),
                           className: 'btn-primary',
-                        }, creating ? 'spawning…' : '⬢  spawn ' + (tpl || 'sandbox')),
+                        }, '+ Spawn sandbox'),
                       )
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
@@ -2711,18 +2765,22 @@ function App() {
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()) });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  return h('div', { className: 'flex min-h-screen' },
+  return h('div', { className: 'flex h-screen overflow-hidden' },
     h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg }),
-    h('main', { className: 'flex-1 min-w-0 px-8 lg:px-10 py-8' },
-      h('div', { className: 'flex items-baseline justify-between mb-1 gap-4' },
-        h('h1', { className: 'text-lg font-medium text-zinc-100 capitalize' }, tab),
+    h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
+      h('div', {
+        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm',
+      },
+        h('h1', { className: 'text-[15px] font-medium text-zinc-100 capitalize' }, tab),
         h('div', { className: 'text-[11px] text-zinc-600' },
           'logged into ', h('a', { href: '/', className: 'hover:text-zinc-300' }, 'DaytoNah'),
           me?.orgRole && [' · ', h('span', { key: 'r', className: 'text-zinc-400' }, me.orgRole)],
         ),
       ),
-      h('div', { className: 'text-[12px] text-zinc-600 mb-6' }, 'You only see resources owned by your org.'),
-      body,
+      h('div', { className: 'px-8 lg:px-10 py-6' },
+        h('div', { className: 'text-[12px] text-zinc-600 mb-4' }, 'You only see resources owned by your org.'),
+        body,
+      ),
     ),
     terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
     h(ToastHost, null),
