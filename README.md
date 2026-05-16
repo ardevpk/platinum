@@ -11,9 +11,10 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#sandbox-types">Sandbox types</a> ·
   <a href="#performance">Performance</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#lifecycle">Lifecycle</a> ·
   <a href="#security--transparency">Security</a> ·
   <a href="DEPLOY.md">Deploy</a>
 </p>
@@ -29,17 +30,6 @@ $ time curl -X POST https://api.example.com/v1/sandboxes \
 {"id":"sbx_01KRG…","state":"running","warm":true}
 real    0m0.014s
 ```
-
-## Sandbox types
-
-Specify `type` at create. They're conveniences over the underlying `auto_stop_minutes` / `auto_archive_days` / `auto_delete_days` columns — explicit values always win.
-
-| Type | auto_stop | auto_archive | auto_delete | Use for |
-|---|---:|---:|---:|---|
-| `persistent` (default) | 0 | 0 | 0 | Long-lived dev workspaces — never auto-anything |
-| `ephemeral` | **15 min idle** | **7 d stopped** | **30 d archived** | Agent runs, CI jobs, throwaway compute (Daytona defaults) |
-
-The auto-stop timer ticks from `last_activity_at`. **Activity = any route that touches the guest** (`/exec`, `/run-code`, `/files/*`, `/sessions/:sid/exec`, `/git/*`, `/metrics`, `/terminal`, `/snapshot`, `/ssh-keys`). Detail reads, listings, and admin dashboards don't count. Reconciler runs every 10s — `auto-stop` from `running` only, `auto-archive` from `stopped`, `auto-delete` from `archived`. Pool VMs are immune.
 
 ## Performance
 
@@ -143,6 +133,7 @@ Full guide + split-box topology in [`DEPLOY.md`](DEPLOY.md).
 └────────────────────────────────────────────────┘
 ```
 
+**Guest data plane:** `AF_VSOCK :18047` for in-VM RPC (exec, files, snapshot — no TCP path to the agent, so the L2 neighbour can't reach it). `virtio-blk` for the rootfs + hot-attached volumes (live `add-disk`, image_type=raw). `virtio-net` on `dnah-br0`. virtio-fs share for very large file uploads is on the roadmap — today large `/files PUT` goes over vsock.
 **Storage:** XFS reflinks — per-VM rootfs is `cp --reflink=auto`, O(1). KSM dedupes identical guest pages.
 **Networking:** `dnah-br0` bridge in `10.42.0.0/16`. nftables masquerade out, per-sandbox egress chains, cross-sandbox L2 drop.
 **Scale:** per-host warm pools · per-region scheduler shards · S3-backed archive for cross-host portability · `DNAH_CPU_OVERCOMMIT` (default 20×).
@@ -205,6 +196,17 @@ If you find a regression we missed, the script that should have caught it is on 
 | MCP server (stdio JSON-RPC) | ✅ | ✅ | ✅ | ✅ — 20 tools |
 | OpenAPI 3.1 · `llms.txt` · agent skill | ✅ | partial | partial | ✅ all three |
 | Multi-tenant org isolation, every endpoint | ✅ | ✅ | ✅ | ✅ (21/21 verified) |
+
+## Lifecycle
+
+`type` at create. Pure conveniences over `auto_stop_minutes` / `auto_archive_days` / `auto_delete_days` — explicit values always win.
+
+| `type` | auto_stop | auto_archive | auto_delete |
+|---|---:|---:|---:|
+| `persistent` (default) | 0 | 0 | 0 |
+| `ephemeral` | 15 min idle | 7 d stopped | 30 d archived |
+
+Auto-stop ticks from `last_activity_at`. Activity = any route that touches the guest (`/exec`, `/run-code`, `/files/*`, `/sessions/:sid/exec`, `/git/*`, `/metrics`, `/terminal`, `/snapshot`, `/ssh-keys`); detail reads, listings and admin dashboards don't count. Reconciler 10s loop: `auto-stop` from `running` only, `auto-archive` from `stopped`, `auto-delete` from `archived`. Pool VMs are immune. Covered end-to-end in [`verify/p2-hosts-and-types-e2e.sh`](verify/p2-hosts-and-types-e2e.sh) (102 checks).
 
 ## Repo
 

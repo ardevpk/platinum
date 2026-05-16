@@ -21,10 +21,11 @@
 <style>
   /* 90s tech-terminal vibe — everything mono, thin borders, no shadows, no rounded blobs */
   html, body { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; font-weight: 400; }
-  /* Modest zoom so the dense ops UI is comfortable on a 1440p+ monitor
-     without redoing every text-[12px] / icon size. zoom: works in all
-     evergreen browsers (Chromium, Safari, Firefox 126+). */
-  html { zoom: 1.18; }
+  /* Proportional zoom on the dense ops UI so it's comfortable on a 1440p+
+     monitor without rewriting every text-[12px] / icon size. zoom: scales
+     everything (text, padding, icons, borders) the same way and works in
+     Chromium, Safari, and Firefox 126+. */
+  html { zoom: 1.30; }
   body { background: #0a0a0a; color: #e4e4e7; }
   .grid-bg { background-image: radial-gradient(circle at 1px 1px, rgba(255,255,255,0.04) 1px, transparent 0); background-size: 16px 16px; }
   /* Pixel-tight tables */
