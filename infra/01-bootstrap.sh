@@ -160,14 +160,26 @@ systemctl enable --now nftables >/dev/null 2>&1
 nft -f /etc/nftables.conf
 ok "nftables base rules loaded"
 
-log "10/10 local Postgres for dev (managed Postgres can replace later)"
+log "10/11 local Postgres for dev (managed Postgres can replace later)"
+# Generate a fresh DB password if /etc/dnah/postgres-password doesn't exist.
+# Lives outside /opt/daytonah so re-running bootstrap doesn't rotate it.
+install -d -m 0750 -o root -g root /etc/dnah
+PG_PW_FILE=/etc/dnah/postgres-password
+if [ ! -f "$PG_PW_FILE" ]; then
+  install -m 0600 -o root -g root /dev/null "$PG_PW_FILE"
+  openssl rand -hex 32 > "$PG_PW_FILE"
+  ok "Postgres password generated → $PG_PW_FILE"
+fi
+PG_PW=$(cat "$PG_PW_FILE")
 if ! sudo -u postgres psql -lqt | cut -d\| -f1 | grep -qw daytonah; then
-  sudo -u postgres psql -c "CREATE USER daytonah_admin WITH PASSWORD 'devpass_change_me';"
+  sudo -u postgres psql -c "CREATE USER daytonah_admin WITH PASSWORD '$PG_PW';"
   sudo -u postgres psql -c "CREATE DATABASE daytonah OWNER daytonah_admin;"
   sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE daytonah TO daytonah_admin;"
   ok "Postgres DB 'daytonah' created (user daytonah_admin)"
+else
+  # Reset the password to the file in case it was rotated externally.
+  sudo -u postgres psql -c "ALTER USER daytonah_admin WITH PASSWORD '$PG_PW';" >/dev/null
 fi
-# Allow local password connections
 PG_HBA=$(ls /etc/postgresql/*/main/pg_hba.conf 2>/dev/null | head -1)
 if [ -n "$PG_HBA" ] && ! grep -q "daytonah" "$PG_HBA"; then
   echo "host    daytonah  daytonah_admin  127.0.0.1/32  scram-sha-256" >> "$PG_HBA"
@@ -175,12 +187,41 @@ if [ -n "$PG_HBA" ] && ! grep -q "daytonah" "$PG_HBA"; then
 fi
 ok "Postgres reachable on 127.0.0.1:5432"
 
-cat << 'EOF'
+log "11/11 install Bun (control plane + edge proxy runtime)"
+if ! command -v bun >/dev/null 2>&1; then
+  curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || {
+    echo "[!] Bun install failed — install manually: https://bun.sh/install"; exit 4;
+  }
+  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
+  ok "Bun installed → /usr/local/bin/bun ($(/usr/local/bin/bun --version))"
+else
+  ln -sf "$(command -v bun)" /usr/local/bin/bun 2>/dev/null || true
+  ok "Bun already present ($(bun --version))"
+fi
+
+cat <<EOF
 
 ═══════════════════════════════════════════════════════════════════════════════
- ✅ Bootstrap complete.
- ✅ REBOOT REQUIRED for grub + sysctl changes (SMT, lockdown, IOMMU).
-    sudo reboot
- Then run: sudo bash /tmp/02-verify.sh
+ ✅ Bootstrap complete. Reboot, then continue with the post-boot steps:
+
+      sudo reboot
+
+   After reboot (as root, in the repo directory):
+
+      sudo bash infra/02-verify.sh        # confirms SMT off, lockdown, /dev/kvm
+      sudo bash infra/03-network.sh       # bridge + nft NAT + systemd unit
+      sudo bash infra/ch/install.sh       # cloud-hypervisor + virtiofsd
+
+   Then write /etc/dnah/control-plane.env (template in
+   infra/systemd/daytonah-control-plane.service) using:
+
+      DATABASE_URL=postgres://daytonah_admin:$PG_PW@127.0.0.1:5432/daytonah
+
+   …then enable the services:
+
+      sudo cp infra/systemd/*.service /etc/systemd/system/
+      sudo systemctl daemon-reload
+      sudo systemctl enable --now daytonah-network daytonah-control-plane \\
+                                  daytonah-host-agent daytonah-edge-proxy
 ═══════════════════════════════════════════════════════════════════════════════
 EOF

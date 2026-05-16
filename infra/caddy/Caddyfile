@@ -1,29 +1,30 @@
 # DaytoNah Caddy — TLS termination + per-domain routing.
 #
+# This file is a TEMPLATE. Caddy substitutes {$VAR} at start-time from the
+# environment, so you set domains + (optional) basic-auth via systemd or
+# /etc/default/caddy without forking this file. Minimum env:
+#
+#   DNAH_WEB_DOMAIN=web.example.com         # landing + panels host
+#   DNAH_API_DOMAIN=api.example.com         # /v1/* API host
+#   DNAH_SANDBOX_DOMAIN=*.sbx.example.com   # wildcard for preview URLs
+#   DNAH_CONTACT_EMAIL=ops@example.com      # Let's Encrypt renewal notices
+#
+# Optional dev-period basic-auth gate on the panels (drop once you're public):
+#
+#   DNAH_PANEL_USER=ops                     # leave empty to disable basic-auth
+#   DNAH_PANEL_HASH=$2a$14$…                # bcrypt — `caddy hash-password`
+#
 # DNS:
-#   web.mikroos.com   A   <cp-box-ip>           # browser-facing: landing, dashboard, admin
-#   api.mikroos.com   A   <cp-box-ip>           # programmatic API: /v1/* + read-only public routes
-#   *.sbx.mikroos.com A   <cp-box-ip>           # sandbox preview URLs (CP routes to whichever host)
+#   {$DNAH_WEB_DOMAIN}      A    <cp-box-ip>
+#   {$DNAH_API_DOMAIN}      A    <cp-box-ip>
+#   {$DNAH_SANDBOX_DOMAIN}  A    <cp-box-ip>   # wildcard
 #
-# Everything terminates here and reverse-proxies to Bun on 127.0.0.1:3000.
-# The Bun control plane fans sandbox traffic out to the right sandbox host
-# based on its own routing table (apps/api/src/sandboxProxy.ts) — sandbox
-# hosts themselves can stay off the public internet.
-#
-# Cert issuance:
-#   * web. / api.                  → Let's Encrypt via HTTP-01 (needs :80 open)
-#   * *.sbx.mikroos.com (wildcard) → Let's Encrypt via DNS-01 only. Until that's
-#                                    wired in, we fall back to `tls internal` so
-#                                    the gateway still works (clients accept the
-#                                    self-signed cert, or we keep the IP fallback).
-#
-# Until DNS propagates we keep the bare-IP block as a fallback so the cluster
-# stays reachable via https://<cp-box-ip>.
-#
+# Cert issuance: web. / api. via Let's Encrypt HTTP-01 (needs :80 open).
+# *.sbx.* needs DNS-01 (wildcard). Until you wire a DNS provider, the
+# *.sbx block falls back to Caddy's internal CA.
 
 {
-	# Operator contact for LE renewal notices — set when you switch off internal certs.
-	# email ops@mikroos.com
+	email {$DNAH_CONTACT_EMAIL}
 	auto_https disable_redirects
 }
 
@@ -50,79 +51,46 @@
 	}
 }
 
-# Bcrypt hash from `caddy hash-password --plaintext '<pw>'`.
-# Plaintext lives in /etc/dnah/dashboard-basic-auth.txt (0600 root). Rotate by
-# regenerating the hash and `sudo systemctl reload caddy`.
-(panel_basic_auth) {
-}
-
-# ── web.mikroos.com — human-facing (landing + panels) ───────────────
-# Whole site behind HTTP basic-auth during the dev period. App-level token
-# auth still applies inside the dashboard SPA (Bearer token in /v1/* calls).
-# Basic auth = "is this a real human" gate, Bearer = "which org are you".
-# Drop the `basic_auth *` block when you're ready to expose the landing
-# publicly.
-web.mikroos.com {
+# ── {$DNAH_WEB_DOMAIN} — landing + dashboard + admin panel ──────────────
+{$DNAH_WEB_DOMAIN} {
 	encode zstd gzip
 	import security_headers
 
-	# Basic-auth ONLY on UI paths. /v1/* and /internal/* use their own
-	# Bearer-token auth — putting basic_auth in front of them would force a
-	# collision with SPA fetch()'s Authorization: Bearer header, which is
-	# what Brave was complaining about (basic-auth popup re-firing on the
-	# dashboard load).
+	# Optional dev-period basic-auth on UI paths only. /v1/* and /internal/*
+	# use their own Bearer-token auth — running basic-auth in front of them
+	# would clash with the SPA's `Authorization: Bearer` header. Set
+	# DNAH_PANEL_USER + DNAH_PANEL_HASH to enable; leave blank to skip.
 	@ui_paths path / /index.html /dashboard /dashboard/* /_admin/* /docs /docs/*
+	@panel_gate `{$DNAH_PANEL_USER} != ""`
 	basic_auth @ui_paths {
-		mikroos $2a$14$N8mnAnpsghI.Yg.g.uRFQeduhWKkVS3cDZ4D7MFuN.bXZW1dRbG6q
+		{$DNAH_PANEL_USER} {$DNAH_PANEL_HASH}
 	}
-
-
-
-
 
 	import proxy_to_bun
 }
 
-# ── api.mikroos.com — programmatic API ──────────────────────────────
-api.mikroos.com {
+# ── {$DNAH_API_DOMAIN} — programmatic API ─────────────────────────────
+{$DNAH_API_DOMAIN} {
 	encode zstd gzip
 	import security_headers
 	header X-Robots-Tag "noindex, nofollow"
 
-	# Block UI surface on the API host — those live on web.mikroos.com.
+	# Panel surface lives on the web host — 404 anyone hitting it on the API host.
 	@ui path /dashboard* /_admin/*
-	respond @ui "Use https://web.mikroos.com for the panels." 404
+	respond @ui "Use the dashboard host for panels." 404
 
 	import proxy_to_bun
 }
 
-# ── *.sbx.mikroos.com — sandbox preview URLs ───────────────────────
-# Pattern: <port>-<sbxid>.sbx.mikroos.com
+# ── {$DNAH_SANDBOX_DOMAIN} — sandbox preview URLs ──────────────────────
+# Pattern: <port>-<sbxid>.sbx.<your-domain>
 # Bun's sandboxProxy looks up which host owns <sbxid> and forwards.
-# Wildcard cert needs DNS-01; until DNS provider is wired in, fall back to
-# Caddy internal CA so the path still works (clients accept the cert or use
-# the IP-fallback site below for trusted-CA HTTPS via api.mikroos.com).
-*.sbx.mikroos.com {
+# Wildcard cert needs DNS-01; until DNS provider is wired in, fall back
+# to Caddy's internal CA so the path still works.
+{$DNAH_SANDBOX_DOMAIN} {
 	tls internal
 	encode zstd gzip
 	import security_headers
 	header X-Robots-Tag "noindex, nofollow"
-	import proxy_to_bun
-}
-
-# ── IP fallback ─────────────────────────────────────────────────────
-# Keeps the cluster reachable while DNS is propagating. Once both domain
-# blocks above have real LE certs you can delete this whole block.
-https://151.115.144.133 {
-	tls internal
-	encode zstd gzip
-	import security_headers
-
-	@ip_ui_paths path / /index.html /dashboard /dashboard/* /_admin/* /docs /docs/*
-	basic_auth @ip_ui_paths {
-		mikroos $2a$14$N8mnAnpsghI.Yg.g.uRFQeduhWKkVS3cDZ4D7MFuN.bXZW1dRbG6q
-	}
-
-
 	import proxy_to_bun
 }

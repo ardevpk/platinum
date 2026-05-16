@@ -1061,8 +1061,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     onClose: () => !creating && setSpawnOpen(false), wide: true,
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', onClick: () => setSpawnOpen(false), disabled: creating }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: create, disabled: creating || !tpl },
-        creating ? 'spawning…' : 'Spawn sandbox'),
+      h('button', {
+        className: 'btn-primary',
+        onClick: create,
+        disabled: creating || !tpl || regions.length === 0,
+        title: regions.length === 0 ? 'No regions with ready hosts — add one in Cluster' : '',
+      }, creating ? 'spawning…' : 'Spawn sandbox'),
     ),
   },
     h('div', { className: 'grid grid-cols-2 gap-4' },
@@ -1117,26 +1121,32 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       ),
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Region'),
-        h('select', { value: region, onChange: e => setRegion(e.target.value), className: 'input' },
-          h('option', { value: '' }, 'any (scheduler picks)'),
-          regions.map(r => h('option', { key: r.region, value: r.region }, r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'))),
-        ),
+        regions.length === 0
+          ? h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2' },
+              'No regions with ready hosts. ',
+              me?.role === 'admin'
+                ? h('a', { href: '#cluster', className: 'underline' }, 'Add a host →')
+                : 'Ask your admin to add a host before spawning.')
+          : h('select', { value: region, onChange: e => setRegion(e.target.value), className: 'input' },
+              h('option', { value: '' }, 'any (scheduler picks)'),
+              regions.map(r => h('option', { key: r.region, value: r.region }, r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'))),
+            ),
       ),
 
       h('label', { className: 'flex flex-col gap-1 col-span-2' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Env vars (optional · JSON object)'),
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Env vars (optional)'),
         h('textarea', {
           value: envRaw, onChange: e => setEnvRaw(e.target.value),
-          placeholder: '{"OPENAI_API_KEY": "sk-…", "HF_TOKEN": "hf_…"}',
-          className: 'input font-mono', rows: 3,
+          placeholder: '{}  // JSON object · e.g. {"API_KEY": "..."}',
+          className: 'input font-mono', rows: 2,
         }),
       ),
 
       h('label', { className: 'flex flex-col gap-1 col-span-2' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Metadata (optional · JSON object)'),
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Metadata (optional)'),
         h('textarea', {
           value: metadataRaw, onChange: e => setMetadataRaw(e.target.value),
-          placeholder: '{"runId": "…", "owner": "agent-x"}',
+          placeholder: '{}  // any JSON object — surfaced on /v1/sandboxes/:id',
           className: 'input font-mono', rows: 2,
         }),
       ),

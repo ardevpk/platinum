@@ -5,22 +5,32 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=ubuntu
-Group=ubuntu
-WorkingDirectory=/home/ubuntu/daytonah/apps/api
-Environment=DATABASE_URL=postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah
-Environment=ADMIN_TOKEN=dev_admin_token_change_me
-Environment=PORT=3000
-Environment=PUBLIC_HOST_IP=51.159.202.231
-Environment=EDGE_PORT=80
-Environment=EDGE_HMAC_SECRET=daytonah-prod-hmac-secret-31416
-# Admin panel posture. Defaults below are DEV-CONVENIENT, NOT PRODUCTION-SAFE.
-# For prod: either ENABLE_ADMIN_PANEL=false (operators use the CLI + API), or
-# ADMIN_PANEL_ALLOW=127.0.0.1,<your-VPN-CIDR> so the panel only answers behind
-# an SSH tunnel or VPN. Both gates deny BEFORE serving any HTML.
-Environment=ENABLE_ADMIN_PANEL=true
-Environment=ADMIN_PANEL_ALLOW=
-ExecStart=/home/ubuntu/.bun/bin/bun run src/server.ts
+# User + group are created by infra/01-bootstrap.sh. Override here if you
+# installed under a different account.
+User=daytonah
+Group=daytonah
+WorkingDirectory=/opt/daytonah/apps/api
+
+# Secrets + per-deployment config live in a drop-in env file that the operator
+# writes ONCE. This unit ships with NO defaults so nothing leaks in git.
+# Create the env file like this (mode 0600, root-owned):
+#
+#   sudo install -d -m 0750 -o root -g root /etc/dnah
+#   sudo tee /etc/dnah/control-plane.env >/dev/null <<EOF
+#   DATABASE_URL=postgres://daytonah_admin:CHANGE-ME@127.0.0.1:5432/daytonah
+#   ADMIN_TOKEN=$(openssl rand -hex 32)
+#   EDGE_HMAC_SECRET=$(openssl rand -hex 32)
+#   PORT=3000
+#   PUBLIC_HOST_IP=<this-host-public-ip>
+#   EDGE_PORT=80
+#   ENABLE_ADMIN_PANEL=true
+#   ADMIN_PANEL_ALLOW=127.0.0.1,<your-VPN-CIDR>
+#   DNAH_PRODUCTION=1
+#   EOF
+#   sudo chmod 0600 /etc/dnah/control-plane.env
+EnvironmentFile=/etc/dnah/control-plane.env
+
+ExecStart=/usr/local/bin/bun run src/server.ts
 Restart=always
 RestartSec=2
 StandardOutput=journal

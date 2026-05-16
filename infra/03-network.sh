@@ -77,9 +77,27 @@ ExecStop=/usr/local/bin/dnah-network-down
 WantedBy=multi-user.target
 EOF
 
+# dnah-network-up is a self-contained script — DON'T call back into
+# 03-network.sh from here because /opt/daytonah might not exist on boot
+# (think: rsync deploy mid-update) and the call chain becomes brittle.
+# Inline the bridge + NAT setup so the unit works as long as ip + nft are
+# in the path. Idempotent (matches 03-network.sh semantics).
 cat > /usr/local/bin/dnah-network-up << EOF
 #!/bin/sh
-exec bash $(realpath "$0")
+set -e
+BRIDGE=$BRIDGE
+SUBNET=$SUBNET
+HOST_IP=$HOST_IP
+EXT_IF=\$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if(\$i=="dev") print \$(i+1)}')
+ip link show "\$BRIDGE" >/dev/null 2>&1 || { ip link add name "\$BRIDGE" type bridge; ip link set "\$BRIDGE" up; }
+ip addr show dev "\$BRIDGE" | grep -q "\$HOST_IP/16" || ip addr add "\$HOST_IP/16" dev "\$BRIDGE"
+ip link set "\$BRIDGE" up
+sysctl -wq net.ipv4.ip_forward=1
+sysctl -wq net.ipv4.conf.all.forwarding=1
+nft list table inet daytonah_nat >/dev/null 2>&1 && nft delete table inet daytonah_nat
+nft add table inet daytonah_nat
+nft add chain inet daytonah_nat postrouting '{ type nat hook postrouting priority 100 ; }'
+nft add rule  inet daytonah_nat postrouting ip saddr "\$SUBNET" oifname "\$EXT_IF" masquerade
 EOF
 chmod +x /usr/local/bin/dnah-network-up
 

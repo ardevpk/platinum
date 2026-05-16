@@ -5,13 +5,22 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=ubuntu
-Group=ubuntu
-WorkingDirectory=/home/ubuntu/daytonah/apps/edge
-Environment=DATABASE_URL=postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah
-Environment=EDGE_PORT=80
-Environment=EDGE_HMAC_SECRET=daytonah-prod-hmac-secret-31416
-ExecStart=/home/ubuntu/.bun/bin/bun run src/server.ts
+User=daytonah
+Group=daytonah
+WorkingDirectory=/opt/daytonah/apps/edge
+
+# Drop-in env file. Create like this (mode 0600, root-owned):
+#
+#   sudo install -d -m 0750 -o root -g root /etc/dnah
+#   sudo tee /etc/dnah/edge-proxy.env >/dev/null <<EOF
+#   DATABASE_URL=postgres://daytonah_admin:CHANGE-ME@127.0.0.1:5432/daytonah
+#   EDGE_HMAC_SECRET=$(openssl rand -hex 32)   # MUST match control plane
+#   EDGE_PORT=80
+#   EOF
+#   sudo chmod 0600 /etc/dnah/edge-proxy.env
+EnvironmentFile=/etc/dnah/edge-proxy.env
+
+ExecStart=/usr/local/bin/bun run src/server.ts
 Restart=always
 RestartSec=2
 AmbientCapabilities=CAP_NET_BIND_SERVICE

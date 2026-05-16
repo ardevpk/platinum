@@ -91,17 +91,23 @@ fi
 
 cd "$INSTALL_DIR"
 
-# Phase 1: base packages, XFS, KSM, sysctls
-[ -x infra/01-bootstrap.sh ] && infra/01-bootstrap.sh
-# Phase 2: bridge + NAT
-[ -x infra/03-network.sh ]   && infra/03-network.sh
-# Phase 3: Cloud Hypervisor
-[ -x infra/ch/install.sh ]   && infra/ch/install.sh
+# Phase 1: base packages, XFS, KSM, sysctls, Go, Bun, Postgres
+infra/01-bootstrap.sh
+# Phase 2: hardening verify (SMT off, lockdown, /dev/kvm). Loud fail if any
+# of those didn't take — we'd rather refuse to install than silently boot
+# sandboxes on an insecure host.
+infra/02-verify.sh || { echo "[install] 02-verify failed — host not safe to run sandboxes"; exit 4; }
+# Phase 3: bridge + NAT
+infra/03-network.sh
+# Phase 4: Cloud Hypervisor + virtiofsd
+infra/ch/install.sh
 
-# Build the host-agent. Go was installed by 01-bootstrap.
-cd hosts/host-agent
-CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent
-cd "$INSTALL_DIR"
+# Build the in-VM agent first — build-guest-rootfs.sh aborts if it's missing.
+command -v go >/dev/null || { echo "[install] Go not installed — 01-bootstrap should have done this"; exit 5; }
+mkdir -p /var/dnah/data/builds
+(cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent)
+# Build the host-agent.
+(cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
 
 # Per-host env. Bootstrap token used once for /register; from then on the
 # host-agent uses it as ADMIN_TOKEN until rotated. Generate a real

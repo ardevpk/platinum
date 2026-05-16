@@ -17,8 +17,16 @@ ok()  { printf "\033[32m✓ %s\033[0m\n" "$*"; }
 
 log "Downloading Cloud Hypervisor ${CH_VERSION} for ${ARCH}"
 cd /tmp
-wget -q "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/cloud-hypervisor-static" -O cloud-hypervisor
-wget -q "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/ch-remote-static" -O ch-remote
+# Drop `-q` so a 404 / DNS failure shows up in the operator's terminal
+# instead of leaving them with a silently-missing binary. --fail makes
+# 404/5xx exit non-zero; -L follows redirects.
+curl -fL --retry 3 --retry-delay 2 \
+  "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/cloud-hypervisor-static" \
+  -o cloud-hypervisor
+curl -fL --retry 3 --retry-delay 2 \
+  "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/ch-remote-static" \
+  -o ch-remote
+[ -s cloud-hypervisor ] && [ -s ch-remote ] || { echo "[!] download failed — release ${CH_VERSION} unreachable?"; exit 2; }
 chmod +x cloud-hypervisor ch-remote
 mv cloud-hypervisor ch-remote ${INSTALL_DIR}/
 
@@ -27,7 +35,10 @@ setcap cap_net_admin+ep ${INSTALL_DIR}/cloud-hypervisor
 
 log "Downloading virtiofsd ${VIRTIOFSD_VERSION}"
 VFSD_ZIP="/tmp/virtiofsd-${VIRTIOFSD_VERSION}.zip"
-wget -q "https://gitlab.com/virtio-fs/virtiofsd/-/releases/${VIRTIOFSD_VERSION}/downloads/virtiofsd-${VIRTIOFSD_VERSION}.zip" -O "${VFSD_ZIP}"
+curl -fL --retry 3 --retry-delay 2 \
+  "https://gitlab.com/virtio-fs/virtiofsd/-/releases/${VIRTIOFSD_VERSION}/downloads/virtiofsd-${VIRTIOFSD_VERSION}.zip" \
+  -o "${VFSD_ZIP}"
+[ -s "${VFSD_ZIP}" ] || { echo "[!] virtiofsd download failed — release ${VIRTIOFSD_VERSION} unreachable?"; exit 2; }
 VFSD_DIR=$(mktemp -d)
 unzip -o -q "${VFSD_ZIP}" -d "${VFSD_DIR}"
 VFSD_BIN=$(find "${VFSD_DIR}" -maxdepth 6 -type f -name 'virtiofsd' -executable | head -1)

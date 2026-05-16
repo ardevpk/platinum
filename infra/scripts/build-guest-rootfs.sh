@@ -115,19 +115,19 @@ exec /usr/local/bin/invm-agent
 EOF
 chmod +x "$WORK/sbin/dnah-init"
 
-# Bake in the in-VM agent if present
-if [ -f "$INVM_AGENT" ]; then
-  install -m 0755 "$INVM_AGENT" "$WORK/usr/local/bin/invm-agent"
-  log "in-VM agent installed: $(stat -c%s $INVM_AGENT) bytes"
-else
-  echo "WARNING: in-VM agent not found at $INVM_AGENT — guest will hang at PID 1"
-  cat > "$WORK/usr/local/bin/invm-agent" << 'EOF'
-#!/bin/sh
-echo "[invm-agent stub] no real agent baked in. sleeping forever."
-exec sleep infinity
-EOF
-  chmod +x "$WORK/usr/local/bin/invm-agent"
+# Bake in the in-VM agent. Abort if it's missing — building a rootfs with the
+# sleep-forever stub used to ship silently and every sandbox would hang at PID 1
+# with a one-line WARNING the operator never read. Build the agent first:
+#   ( cd hosts/invm-agent && go build -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent )
+if [ ! -f "$INVM_AGENT" ]; then
+  echo "[!] FATAL: in-VM agent not found at $INVM_AGENT"
+  echo "[!] Build it first:"
+  echo "[!]   (cd hosts/invm-agent && go build -o $INVM_AGENT ./cmd/invm-agent)"
+  echo "[!] Then re-run this script."
+  exit 3
 fi
+install -m 0755 "$INVM_AGENT" "$WORK/usr/local/bin/invm-agent"
+log "in-VM agent installed: $(stat -c%s $INVM_AGENT) bytes"
 
 # Embed kernel modules needed by guest (vsock + virtio-vsock).
 # Ubuntu kernel ships these as modules; we modprobe them in dnah-init.

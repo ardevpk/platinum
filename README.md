@@ -100,13 +100,34 @@ Host self-registers within ~5 s. Provider-managed via Scaleway bare-metal: desig
 ### Stand up your own cluster
 
 ```bash
+# 1. clone + bootstrap (installs Postgres, nft, KVM, Bun; generates a per-host
+#    DB password into /etc/dnah/postgres-password; configures grub/sysctl)
 git clone https://github.com/kubet/daytonah /opt/daytonah
-cd /opt/daytonah/infra
-sudo ./01-bootstrap.sh && sudo reboot
-sudo ./02-verify.sh && sudo ./03-network.sh && sudo ./ch/install.sh
+cd /opt/daytonah
+sudo bash infra/01-bootstrap.sh
+sudo reboot
+
+# 2. after reboot — verify hardening took effect, then bring up networking
+#    + cloud-hypervisor + virtiofsd
+sudo bash infra/02-verify.sh
+sudo bash infra/03-network.sh
+sudo bash infra/ch/install.sh
+
+# 3. apply the schema
+sudo bash infra/migrate.sh
+
+# 4. write the per-deployment env file (template inside each .service file)
+sudo install -d -m 0750 -o root -g root /etc/dnah
+# … fill in /etc/dnah/control-plane.env, /etc/dnah/edge-proxy.env, /etc/dnah/host-agent.env …
+
+# 5. install + start the services
+sudo cp infra/systemd/*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now daytonah-network daytonah-control-plane \
+                            daytonah-host-agent daytonah-edge-proxy
 ```
 
-Full guide + split-box topology in [`DEPLOY.md`](DEPLOY.md).
+Full guide + split-box topology + Caddy/TLS in [`DEPLOY.md`](DEPLOY.md).
 
 ## Architecture
 

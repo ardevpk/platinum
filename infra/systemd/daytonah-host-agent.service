@@ -1,6 +1,6 @@
 [Unit]
 Description=DaytoNah host agent
-After=network-online.target postgresql.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]
@@ -9,8 +9,26 @@ Type=simple
 # child processes (each sandbox VM). recoverRunningVMs() on startup rediscovers
 # any CH that survived.
 KillMode=process
-Environment=CONTROL_PLANE_URL=http://127.0.0.1:3000
-Environment=ADMIN_TOKEN=dev_admin_token_change_me
+
+# Drop-in env file written by the operator OR the generated /install.sh on
+# `curl <api>/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN>`. ADMIN_TOKEN
+# below is the long-lived host-agent ↔ control-plane bearer, NOT the bootstrap
+# token (which is single-use). Create manually like this:
+#
+#   sudo install -d -m 0750 -o root -g root /etc/dnah
+#   sudo tee /etc/dnah/host-agent.env >/dev/null <<EOF
+#   CONTROL_PLANE_URL=https://api.<your-domain>
+#   ADMIN_TOKEN=<must match control-plane.env ADMIN_TOKEN>
+#   PUBLIC_IP=<this-host-public-ip>
+#   REGION=<fr-par|nl-ams|…>
+#   DATA_ROOT=/var/dnah/data
+#   DNAH_VSOCK_RPC_LISTEN=:18048
+#   DNAH_VSOCK_RPC_TLS_CERT=/etc/dnah/host-vsock.crt
+#   DNAH_VSOCK_RPC_TLS_KEY=/etc/dnah/host-vsock.key
+#   EOF
+#   sudo chmod 0600 /etc/dnah/host-agent.env
+EnvironmentFile=/etc/dnah/host-agent.env
+
 ExecStart=/usr/local/bin/host-agent
 Restart=always
 RestartSec=2
