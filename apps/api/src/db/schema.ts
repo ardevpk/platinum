@@ -252,7 +252,10 @@ export const sandboxes = pgTable('sandboxes', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => orgs.id),
   templateId: text('template_id').notNull().references(() => templates.id),
-  hostId: text('host_id').references(() => hosts.id),
+  // ON DELETE SET NULL: soft-deleted sandbox rows live on for audit/billing
+  // trail; the FK shouldn't pin the hosts row when an operator removes the
+  // host. Active sandboxes are blocked separately by the API handler.
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
   // Region pin: denormalized from the chosen host on placement so cross-region
   // moves require an explicit /restore-from-backup (which re-schedules).
   // Lets the dashboard + scheduler reason about region without joining hosts.
@@ -332,7 +335,10 @@ export const sandboxes = pgTable('sandboxes', {
 // Simple queue: one row per command, status transitions: pending → in_progress → done|failed
 export const hostCommands = pgTable('host_commands', {
   id: text('id').primaryKey(),
-  hostId: text('host_id').notNull().references(() => hosts.id),
+  // ON DELETE CASCADE: host_commands is a queue, not an audit log
+  // (audit_events covers that). When an operator removes a host, the
+  // queue's purpose is over — cascade the rows.
+  hostId: text('host_id').notNull().references(() => hosts.id, { onDelete: 'cascade' }),
   sandboxId: text('sandbox_id'),
   op: text('op').notNull(), // 'sandbox.create' | 'sandbox.exec' | 'sandbox.stop' | 'sandbox.delete'
   payload: jsonb('payload').notNull(),
@@ -349,7 +355,10 @@ export const hostCommands = pgTable('host_commands', {
 export const volumes = pgTable('volumes', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => orgs.id),
-  hostId: text('host_id').references(() => hosts.id),  // null until first attach
+  // ON DELETE SET NULL: a soft-deleted volume still references its host
+  // via FK; SET NULL keeps the audit row intact when the host is removed.
+  // Live volumes block the host delete via the API handler's volume_count check.
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),  // null until first attach
   sizeGb: integer('size_gb').notNull(),
   backingType: text('backing_type').notNull().default('local_nvme'), // 'local_nvme' | 'scaleway_sbs'
   backingPath: text('backing_path'),                                   // /var/dnah/data/volumes/<id>.ext4 once allocated

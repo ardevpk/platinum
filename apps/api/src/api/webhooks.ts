@@ -71,7 +71,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!w) return c.json({ error: 'webhook not found' }, 404);
     const filters = sqlExpr`webhook_id = ${id} ${status ? sqlExpr`AND status = ${status}` : sqlExpr``}`;
     const rows = await db.execute(sqlExpr`
-      SELECT id, event, status, attempt, response_code, response_body_sample,
+      SELECT id, event, payload, status, attempt, response_code, response_body_sample,
              error_message, next_retry_at, created_at, finished_at
         FROM webhook_deliveries
        WHERE ${filters}

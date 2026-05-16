@@ -859,6 +859,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    // Metrics poll = user action on this sandbox → reset the auto-stop
+    // timer. Without this, a dashboard left open on the metrics panel
+    // would let an ephemeral sandbox auto-stop under the user's nose.
+    if (sbx.state === 'running') bumpActivity(sbx.id);
 
     const base = {
       ts: new Date().toISOString(),

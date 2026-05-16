@@ -60,21 +60,38 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(r[0]);
   })
 
-  // Hard-remove a host from the registry. Refuses if any non-deleted sandbox
-  // still references it — operator must drain + delete those first.
+  // Hard-remove a host from the registry. Refuses if any live sandbox OR
+  // any live volume still references the host — operator must drain those
+  // first. host_commands cascade away (queue, not audit). Without the
+  // volume check we'd 500 on the FK (volumes.host_id has no cascade — the
+  // backing files are host-local and shouldn't be orphaned by a host
+  // removal).
   .delete('/hosts/:id', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
-    const [{ n }] = await db.execute(sql`
+    const [{ n: sbxN }] = await db.execute(sql`
       SELECT count(*)::int AS n FROM ${sandboxes}
        WHERE host_id = ${id} AND deleted_at IS NULL AND state <> 'deleted'
     `) as any;
-    if (Number(n) > 0) {
-      return c.json({ error: `host still has ${n} sandbox(es); drain + delete first`, sandbox_count: Number(n) }, 409);
+    if (Number(sbxN) > 0) {
+      return c.json({ error: `host still has ${sbxN} sandbox(es); drain + delete first`, sandbox_count: Number(sbxN) }, 409);
     }
-    const r = await db.delete(hosts).where(eq(hosts.id, id)).returning({ id: hosts.id });
-    if (!r[0]) return c.json({ error: 'host not found' }, 404);
-    return c.json({ ok: true, id });
+    const [{ n: volN }] = await db.execute(sql`
+      SELECT count(*)::int AS n FROM volumes
+       WHERE host_id = ${id} AND deleted_at IS NULL
+    `) as any;
+    if (Number(volN) > 0) {
+      return c.json({ error: `host still has ${volN} volume(s); delete or migrate them first`, volume_count: Number(volN) }, 409);
+    }
+    try {
+      const r = await db.delete(hosts).where(eq(hosts.id, id)).returning({ id: hosts.id });
+      if (!r[0]) return c.json({ error: 'host not found' }, 404);
+      return c.json({ ok: true, id });
+    } catch (e: any) {
+      // FK violation from a table we didn't account for — surface the
+      // actual reason instead of a generic 500.
+      return c.json({ error: 'host has other dependencies', detail: String(e?.message ?? e) }, 409);
+    }
   })
 
   // ── Bootstrap tokens (admin only) ────────────────────────────────────
