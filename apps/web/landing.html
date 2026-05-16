@@ -64,92 +64,49 @@
 </nav>
 
 <!-- ── hero ───────────────────────────────────────────────────────── -->
-<section class="max-w-6xl mx-auto px-5 pt-20 pb-24 lg:grid lg:grid-cols-[1.05fr_1fr] lg:gap-12">
+<section class="max-w-6xl mx-auto px-5 pt-24 pb-20 lg:grid lg:grid-cols-[1.05fr_1fr] lg:gap-14">
   <div>
-    <div class="text-[12px] text-brand-400 uppercase tracking-wider mb-6">Apache 2.0 · self-hostable · one repo · one bootstrap script</div>
-    <h1 class="text-4xl md:text-6xl leading-[1.05] tracking-tight mb-7">
+    <h1 class="text-4xl md:text-6xl leading-[1.05] tracking-tight mb-6">
       Hardware-isolated sandboxes<br/>
       for AI agents<span class="text-brand-500">.</span>
     </h1>
-    <p class="text-zinc-400 text-[17px] leading-relaxed max-w-2xl mb-10">
-      One Cloud Hypervisor <span class="text-zinc-200">microVM per sandbox</span>. Stock kernel, KVM-backed, no containers.
-      <span class="text-zinc-200">14 ms</span> warm-start, <span class="text-zinc-200">4 ms</span> exec roundtrip. Drop-in for the E2B and Daytona SDKs.
+    <p class="text-zinc-400 text-[17px] leading-relaxed max-w-xl mb-10">
+      One Cloud Hypervisor microVM per sandbox. Drop-in for the E2B and Daytona SDKs. Apache 2.0, self-hostable.
     </p>
 
-    <div class="flex flex-wrap gap-3 mb-14" id="hero-cta">
-      <a href="/dashboard#login" class="px-5 py-2.5 bg-brand-600 hover:bg-brand-500 text-zinc-50 font-medium text-[15px] transition">Sign in to dashboard</a>
+    <div class="flex flex-wrap items-center gap-3" id="hero-cta">
+      <a href="/dashboard#login" class="px-5 py-2.5 bg-brand-600 hover:bg-brand-500 text-zinc-50 font-medium text-[15px] transition">Sign in</a>
       <a id="hero-signup" href="/dashboard#signup" class="hidden px-5 py-2.5 frame frame-hover text-[15px]">Create an account</a>
-      <a href="/docs/quickstart" class="px-5 py-2.5 text-[15px] text-zinc-400 hover:text-zinc-100">Quickstart →</a>
-      <a href="https://github.com/kubet/daytonah" class="px-5 py-2.5 text-[15px] text-zinc-400 hover:text-zinc-100">↗ Source on GitHub</a>
+      <a href="https://github.com/kubet/daytonah" class="text-[14px] text-zinc-400 hover:text-zinc-100 ml-1">↗ GitHub</a>
+      <span class="text-zinc-700">·</span>
+      <a href="/docs/quickstart" class="text-[14px] text-zinc-400 hover:text-zinc-100">Quickstart</a>
     </div>
     <script>
-      // Reveal "Create an account" only when the server allows signups. Avoids
-      // dead-end clicks in the common (current) case where signups are closed.
+      // Reveal "Create an account" only when the server allows signups.
       fetch('/v1/auth/config').then(r => r.ok ? r.json() : null).then(j => {
         if (j && j.signupsOpen) document.getElementById('hero-signup')?.classList.remove('hidden');
       }).catch(() => {});
     </script>
-
-    <!-- stats -->
-    <div class="grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-900 frame">
-      <div class="bg-black px-5 py-4">
-        <div class="text-[11px] uppercase tracking-wider text-zinc-500">Warm start P50</div>
-        <div class="text-3xl text-zinc-100 mt-1.5">14<span class="text-base text-zinc-500"> ms</span></div>
-      </div>
-      <div class="bg-black px-5 py-4">
-        <div class="text-[11px] uppercase tracking-wider text-zinc-500">Cold spawn P50</div>
-        <div class="text-3xl text-zinc-100 mt-1.5">98<span class="text-base text-zinc-500"> ms</span></div>
-      </div>
-      <div class="bg-black px-5 py-4">
-        <div class="text-[11px] uppercase tracking-wider text-zinc-500">exec roundtrip</div>
-        <div class="text-3xl text-zinc-100 mt-1.5">4<span class="text-base text-zinc-500"> ms</span></div>
-      </div>
-      <div class="bg-black px-5 py-4">
-        <div class="text-[11px] uppercase tracking-wider text-zinc-500">Fork (snapshot + clone)</div>
-        <div class="text-3xl text-zinc-100 mt-1.5">66<span class="text-base text-zinc-500"> ms</span></div>
-      </div>
-    </div>
-    <div class="text-[12px] text-zinc-600 mt-3">Scaleway PAR2 · reproducible via <a class="link" href="https://github.com/kubet/daytonah/blob/main/verify/perf-quick.sh"><code>verify/perf-quick.sh</code></a></div>
   </div>
 
   <!-- hero code -->
-  <aside class="mt-12 lg:mt-0 lg:sticky-1 self-start">
+  <aside class="mt-14 lg:mt-0 lg:sticky-1 self-start">
     <div class="frame bg-zinc-950/60">
       <div class="px-3 h-8 flex items-center justify-between border-b border-zinc-900 text-[11px] text-zinc-500">
-        <div class="flex items-center gap-1.5">
-          <span class="w-2 h-2 rounded-full bg-zinc-700"></span>
-          <span class="w-2 h-2 rounded-full bg-zinc-700"></span>
-          <span class="w-2 h-2 rounded-full bg-zinc-700"></span>
-          <span class="ml-2">spawn.ts</span>
-        </div>
-        <span>TypeScript</span>
+        <span>spawn.ts</span><span>TypeScript</span>
       </div>
 <pre class="text-[12.5px] px-4 py-4 leading-relaxed"><code><span class="text-zinc-500">import</span> { DaytoNah } <span class="text-zinc-500">from</span> <span class="text-brand-400">"@daytonah/sdk"</span>;
 
-<span class="text-zinc-500">const</span> dn = <span class="text-zinc-500">new</span> DaytoNah({
-  url:   <span class="text-zinc-500">process.env.</span>DNAH_API_URL,
-  token: <span class="text-zinc-500">process.env.</span>DNAH_TOKEN,
-});
-
-<span class="text-zinc-600">// claim a warm pool VM — ~14 ms P50</span>
+<span class="text-zinc-500">const</span> dn  = <span class="text-zinc-500">new</span> DaytoNah({ token: <span class="text-zinc-500">process.env.</span>DNAH_TOKEN });
 <span class="text-zinc-500">const</span> sbx = <span class="text-zinc-500">await</span> dn.sandboxes.create({
   template: <span class="text-brand-400">"dnah-base"</span>,
-  type:     <span class="text-brand-400">"ephemeral"</span>,   <span class="text-zinc-600">// auto-stop 15m · archive 7d · delete 30d</span>
-  region:   <span class="text-brand-400">"fr-par"</span>,
-  ram_mb:   <span class="text-emerald-400">256</span>,
+  type:     <span class="text-brand-400">"ephemeral"</span>,
 });
 
-<span class="text-zinc-600">// exec over vsock — ~4 ms inside the guest</span>
-<span class="text-zinc-500">await</span> sbx.exec([<span class="text-brand-400">"uname"</span>, <span class="text-brand-400">"-a"</span>]);
-
-<span class="text-zinc-600">// bulk file? virtio-fs share, host page cache, no vsock</span>
-<span class="text-zinc-500">await</span> sbx.share.put(<span class="text-brand-400">"in/data.parquet"</span>, bytes);
-
-<span class="text-zinc-600">// snapshot + clone in one call — ~66 ms</span>
-<span class="text-zinc-500">const</span> twin = <span class="text-zinc-500">await</span> sbx.fork();<span class="caret"></span></code></pre>
+<span class="text-zinc-500">await</span> sbx.exec([<span class="text-brand-400">"uname"</span>, <span class="text-brand-400">"-a"</span>]);<span class="caret"></span></code></pre>
     </div>
     <div class="text-[11px] text-zinc-600 mt-2 px-1">
-      E2B drop-in: set <code class="text-zinc-400">E2B_API_URL</code> + <code class="text-zinc-400">E2B_API_KEY</code> — upstream SDKs work unchanged.
+      <code class="text-zinc-400">E2B_API_URL</code> + <code class="text-zinc-400">E2B_API_KEY</code> work too — E2B SDKs are unchanged.
     </div>
   </aside>
 </section>
