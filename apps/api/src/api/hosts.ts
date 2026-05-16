@@ -76,6 +76,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         metadata: body.metadata as any,
       },
     });
+    // If this register was authenticated by a bootstrap token (apiKeyId =
+    // 'bootstrap:<id>'), mark it consumed so the same token can't be
+    // replayed on a second host. ADMIN_TOKEN registrations carry no
+    // bootstrap reference and skip this.
+    const auth = c.get('auth');
+    const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
+    if (bs) {
+      const { hostBootstrapTokens } = await import('../db/schema');
+      await db.update(hostBootstrapTokens)
+        .set({ usedAt: new Date(), usedByHostId: id })
+        .where(eq(hostBootstrapTokens.id, bs))
+        .catch(() => {});
+    }
     return c.json({ id });
   })
 

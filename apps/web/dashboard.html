@@ -802,6 +802,9 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
     ['billing',   'Billing'],
     ['webhooks',  'Webhooks'],
     ['account',   'Account'],
+    // Super-admin only — managing the host fleet is a cluster operator
+    // concern, not a per-org one.
+    ...(me?.role === 'admin' ? [['cluster', 'Cluster']] : []),
   ];
   const orgs = me?.orgs ?? [];
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
@@ -2112,6 +2115,199 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
   );
 }
 
+// ── cluster tab (admin only) ───────────────────────────────────────
+// Host fleet management. Mints bootstrap tokens an operator pastes onto a
+// fresh Ubuntu bare-metal box; that box self-registers and shows up here
+// within ~5 s. Replaces the old "ssh in, paste ADMIN_TOKEN, hand-edit
+// systemd unit" dance.
+function Cluster({ api, me, authedAt }) {
+  const [hosts, setHosts]     = useState(null);
+  const [tokens, setTokens]   = useState(null);
+  const [err, setErr]         = useState('');
+  const [addOpen, setAddOpen] = useState(false);
+  const refresh = useCallback(async () => {
+    try {
+      const [h, t] = await Promise.all([
+        api.get('/v1/admin/hosts'),
+        api.get('/v1/admin/hosts/bootstrap-tokens'),
+      ]);
+      setHosts(h); setTokens(t); setErr('');
+    } catch (e) { setErr(String(e?.message || e)); }
+  }, [api]);
+  useEffect(() => { setHosts(null); setTokens(null); refresh(); }, [api, authedAt, refresh]);
+  usePolling(refresh, 5000, [refresh]);
+
+  const setState = async (id, state) => {
+    try { await api.post(`/v1/admin/hosts/${id}/state`, { state }); toast.success(`${id.slice(0,16)} → ${state}`); refresh(); }
+    catch { /* toasted */ }
+  };
+  const delHost = async (id, sandboxCount) => {
+    if (sandboxCount > 0) { toast.error(`drain + delete ${sandboxCount} sandbox(es) first`); return; }
+    if (!confirm(`Remove host ${id} from the registry? Underlying machine is NOT shut down.`)) return;
+    try { await api.del(`/v1/admin/hosts/${id}`); toast.success('removed'); refresh(); }
+    catch { /* toasted */ }
+  };
+  const delTok = async (id) => {
+    if (!confirm('Revoke this bootstrap token? Unused tokens become unusable; already-used ones are unchanged.')) return;
+    try { await api.del(`/v1/admin/hosts/bootstrap-tokens/${id}`); refresh(); }
+    catch { /* toasted */ }
+  };
+
+  const hostState = (s) =>
+    s === 'ready'       ? 'border-emerald-700 text-emerald-400'
+  : s === 'draining'    ? 'border-amber-700  text-amber-400'
+  : s === 'quarantined' ? 'border-red-700    text-red-400'
+  :                       'border-zinc-700   text-zinc-400';
+
+  return h(React.Fragment, null,
+    h('div', { className: 'flex items-center justify-between mb-4' },
+      h('div', { className: 'text-[12px] text-zinc-500 max-w-[60%]' },
+        'Cluster operator view. ',
+        h('b', { className: 'text-zinc-300' }, 'Add host'),
+        ' mints a one-time bootstrap token + an install command — paste it on a fresh Ubuntu 24.04 bare-metal box with /dev/kvm and the host joins automatically.'),
+      h('button', { onClick: () => setAddOpen(true), className: 'btn-primary text-[12px]' }, '+ add host'),
+    ),
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+
+    h('div', { className: 'text-[12px] text-zinc-500 mb-2' }, 'Hosts'),
+    h('div', { className: 'frame overflow-x-auto mb-6' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h('th', null, 'id'), h('th', null, 'state'), h('th', null, 'region/zone'),
+            h('th', null, 'public ip'), h('th', null, 'capacity'), h('th', null, 'allocated'),
+            h('th', null, 'sandboxes'), h('th', null, 'last hb'),
+            h('th', { className: 'text-right' }, 'actions'),
+          )),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          hosts == null ? h('tr', null, h('td', { colSpan: 9, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+          : hosts.length === 0 ? h('tr', null, h('td', { colSpan: 9, className: 'py-12 text-center text-zinc-500' },
+              h('div', { className: 'mb-2 text-zinc-400' }, 'No hosts in this cluster yet.'),
+              h('div', { className: 'text-[12px]' }, 'Click + add host to mint a bootstrap token + installer.')))
+          : hosts.map(host => h('tr', { key: host.id },
+              h('td', { className: 'text-zinc-300 text-[12px] font-mono' }, host.id),
+              h('td', null, h('span', { className: 'badge ' + hostState(host.state) }, host.state)),
+              h('td', { className: 'text-zinc-400 text-[12px]' }, host.region, ' / ', host.zone),
+              h('td', { className: 'text-zinc-400 text-[12px] font-mono' }, host.publicIp ?? host.public_ip),
+              h('td', { className: 'text-zinc-400 text-[12px] tabular-nums' },
+                (host.cpuTotal ?? host.cpu_total), 'c · ',
+                ((host.ramTotalMb ?? host.ram_total_mb) / 1024).toFixed(0), 'G · ',
+                (host.diskTotalGb ?? host.disk_total_gb), 'G',
+                (host.gpuTotal ?? host.gpu_total) > 0 ? ` · ${host.gpuTotal ?? host.gpu_total} GPU` : ''),
+              h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' },
+                (host.cpuAllocated ?? host.cpu_allocated), 'c · ',
+                ((host.ramAllocatedMb ?? host.ram_allocated_mb) / 1024).toFixed(0), 'G · ',
+                (host.diskAllocatedGb ?? host.disk_allocated_gb), 'G'),
+              h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' }, host.sandbox_count ?? '—'),
+              h('td', { className: 'text-zinc-500 text-[12px]' },
+                (host.hb_age_s == null) ? '—' :
+                host.hb_age_s < 60  ? h('span', { className: 'text-emerald-500' }, host.hb_age_s, 's ago') :
+                host.hb_age_s < 300 ? h('span', { className: 'text-amber-400'  }, host.hb_age_s, 's ago') :
+                                       h('span', { className: 'text-red-400'    }, Math.floor(host.hb_age_s/60), 'm ago')),
+              h('td', { className: 'text-right whitespace-nowrap' },
+                host.state !== 'ready'       && h('button', { onClick: () => setState(host.id, 'ready'),       className: 'btn-ghost text-[11px] mr-1' }, 'ready'),
+                host.state !== 'draining'    && h('button', { onClick: () => setState(host.id, 'draining'),    className: 'btn-ghost text-[11px] mr-1' }, 'drain'),
+                host.state !== 'quarantined' && h('button', { onClick: () => setState(host.id, 'quarantined'), className: 'btn-ghost text-[11px] mr-1' }, 'quarantine'),
+                h('button', { onClick: () => delHost(host.id, host.sandbox_count ?? 0), className: 'btn-ghost text-[11px] text-red-400' }, 'remove'),
+              ),
+            )),
+        ),
+      ),
+    ),
+
+    h('div', { className: 'text-[12px] text-zinc-500 mb-2' },
+      'Active bootstrap tokens · ',
+      h('span', { className: 'text-zinc-600' }, 'single-use · expire 1 h by default')),
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h('th', null, 'id'), h('th', null, 'label'), h('th', null, 'region'),
+            h('th', null, 'expires'), h('th', null, 'status'),
+            h('th', { className: 'text-right' }, 'actions'),
+          )),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          tokens == null ? h('tr', null, h('td', { colSpan: 6, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+          : tokens.length === 0 ? h('tr', null, h('td', { colSpan: 6, className: 'py-6 text-center text-zinc-500 text-[12px]' }, 'no active tokens'))
+          : tokens.map(t => {
+              const expired = new Date(t.expiresAt) < new Date();
+              const used = !!t.usedAt;
+              return h('tr', { key: t.id },
+                h('td', { className: 'text-zinc-400 text-[12px] font-mono' }, t.id),
+                h('td', { className: 'text-zinc-300 text-[12px]' }, t.label ?? '—'),
+                h('td', { className: 'text-zinc-500 text-[12px]' }, t.region ?? '—'),
+                h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(t.expiresAt)),
+                h('td', null,
+                  used     ? h('span', { className: 'badge border-emerald-700 text-emerald-400' }, 'used → ' + (t.usedByHostId ?? '?').slice(0,16)) :
+                  expired  ? h('span', { className: 'badge border-zinc-700 text-zinc-500' }, 'expired') :
+                             h('span', { className: 'badge border-amber-700 text-amber-400' }, 'pending')),
+                h('td', { className: 'text-right' },
+                  !used && h('button', { onClick: () => delTok(t.id), className: 'btn-ghost text-[11px] text-red-400' }, 'revoke'),
+                ),
+              );
+            }),
+        ),
+      ),
+    ),
+
+    addOpen && h(AddHostModal, { api, onClose: () => setAddOpen(false), onMinted: () => { setAddOpen(false); refresh(); } }),
+  );
+}
+
+// Mint a bootstrap token + show the copy-pasteable install command. The
+// token is shown ONCE — closing the modal forfeits it (caller can mint
+// another). Parallels the API-key panel's UX.
+function AddHostModal({ api, onClose, onMinted }) {
+  const [label, setLabel]   = useState('');
+  const [region, setRegion] = useState('');
+  const [ttl, setTtl]       = useState(3600);
+  const [busy, setBusy]     = useState(false);
+  const [minted, setMinted] = useState(null);
+  const submit = async () => {
+    setBusy(true);
+    try {
+      const r = await api.post('/v1/admin/hosts/bootstrap-tokens', {
+        ...(label.trim() ? { label: label.trim() } : {}),
+        ...(region.trim() ? { region: region.trim() } : {}),
+        ttl_seconds: Number(ttl),
+      });
+      setMinted(r);
+    } catch { /* toasted */ } finally { setBusy(false); }
+  };
+  const copy = (s) => navigator.clipboard?.writeText(s).then(() => toast.success('copied'));
+  return h(Modal, { title: minted ? 'Bootstrap token minted' : 'Add host', onClose: () => { if (minted) onMinted(); else onClose(); }, wide: true },
+    !minted ? h(React.Fragment, null,
+      h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
+        'Mint a one-time token. Run the install command shown next on a fresh Ubuntu 24.04 bare-metal box with /dev/kvm. The host joins the cluster within seconds.'),
+      h('div', { className: 'label' }, 'label (optional, for the dashboard)'),
+      h('input', { value: label, onChange: e => setLabel(e.target.value), placeholder: 'e.g. us-east-1 expansion', className: 'input mb-3' }),
+      h('div', { className: 'label' }, 'region hint (optional)'),
+      h('input', { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. fr-par', className: 'input mb-3' }),
+      h('div', { className: 'label' }, 'token lifetime (seconds, max 24 h)'),
+      h('input', { type: 'number', min: 60, max: 86400, value: ttl, onChange: e => setTtl(e.target.value), className: 'input mb-4' }),
+      h('div', { className: 'flex justify-end gap-2' },
+        h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
+        h('button', { onClick: submit, disabled: busy, className: 'btn-primary' }, busy ? 'minting…' : 'mint token'),
+      ),
+    ) : h(React.Fragment, null,
+      h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' },
+        '⚠ Copy this now — the plaintext token is shown ONCE. Closing the modal forfeits it.'),
+      h('div', { className: 'label' }, 'install command — run this on the new host as root'),
+      h('div', { className: 'relative mb-3' },
+        h('textarea', { readOnly: true, value: minted.install_command, className: 'input font-mono text-[11px]', style: { height: 90, resize: 'none' }, onClick: e => e.target.select() }),
+        h('button', { onClick: () => copy(minted.install_command), className: 'absolute top-2 right-2 btn-ghost text-[11px]' }, 'copy'),
+      ),
+      h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
+        'Bootstrap token: ', h('code', { className: 'font-mono text-zinc-300' }, minted.token_returned_once), ' · ',
+        'expires ', fmtDate(minted.expires_at), '. ',
+        'The installer clones the repo, runs ', h('code', null, 'infra/01-bootstrap.sh'), ' + ', h('code', null, '03-network.sh'), ' + ', h('code', null, 'ch/install.sh'), ', builds the host-agent, writes ', h('code', null, '/etc/dnah/host.env'), ', and starts systemd.'),
+      h('div', { className: 'flex justify-end gap-2' },
+        h('button', { onClick: onMinted, className: 'btn-primary' }, 'done'),
+      ),
+    ),
+  );
+}
+
 // ── account tab ────────────────────────────────────────────────────
 function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
   const [keys, setKeys] = useState([]);
@@ -2476,6 +2672,7 @@ function App() {
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
   else if (tab === 'volumes')   body = h(Volumes,   { api, me, authedAt });
+  else if (tab === 'cluster')   body = h(Cluster,   { api, me, authedAt });
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()) });

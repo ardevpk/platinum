@@ -99,6 +99,24 @@ export const apiKeys = pgTable('api_keys', {
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
 });
 
+// One-time bootstrap tokens minted by a super-admin to authorise a new
+// host's first `POST /internal/hosts/register` call. Without this, every
+// new host had to be hand-configured with ADMIN_TOKEN in its systemd unit
+// — so adding capacity meant SSHing the box and editing a service file.
+// Tokens are single-use, short-lived (1h default), sha256-hashed at rest.
+// Plaintext is returned exactly once at mint time.
+export const hostBootstrapTokens = pgTable('host_bootstrap_tokens', {
+  id:            text('id').primaryKey(),
+  tokenHash:     text('token_hash').notNull().unique(),
+  label:         text('label'),           // operator-supplied name e.g. "us-east-1 expansion"
+  region:        text('region'),          // hint baked into the install command
+  createdBy:     text('created_by').notNull(),  // user_id or 'admin-token'
+  expiresAt:     timestamp('expires_at',  { withTimezone: true }).notNull(),
+  usedAt:        timestamp('used_at',     { withTimezone: true }),
+  usedByHostId:  text('used_by_host_id'),
+  createdAt:     timestamp('created_at',  { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const hosts = pgTable('hosts', {
   id: text('id').primaryKey(),
   region: text('region').notNull(),

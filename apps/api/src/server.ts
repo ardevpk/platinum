@@ -12,6 +12,7 @@ import { volumesRoute } from './api/volumes';
 import { sessionsRoute } from './api/sessions';
 import { gitRoute } from './api/git';
 import { webhooksRoute } from './api/webhooks';
+import { clusterRoute } from './api/cluster';
 import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage } from './billing';
@@ -47,6 +48,95 @@ app.onError((err: any, c: any) => {
   if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   return c.json({ error: m.slice(0, 500), code: 'internal' }, 500);
+});
+
+// Public installer for new sandbox hosts. The operator runs
+//   curl -fsSL https://api.<dom>/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
+// on a fresh Ubuntu 24.04 bare-metal box and the box joins the cluster.
+// Script is generated server-side so the hard-coded URLs match this CP.
+app.get('/install.sh', async (c) => {
+  const apiUrl = process.env.DNAH_PUBLIC_API_URL
+    ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
+  const repoUrl = process.env.DNAH_REPO_URL ?? 'https://github.com/kubet/daytonah';
+  const repoBranch = process.env.DNAH_REPO_BRANCH ?? 'main';
+  const body = `#!/usr/bin/env bash
+# DaytoNah host installer. Idempotent. Targets Ubuntu 24.04 LTS bare metal.
+# Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
+
+TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
+API_URL="\${2:-${apiUrl}}"
+REPO_URL="\${DNAH_REPO_URL:-${repoUrl}}"
+REPO_BRANCH="\${DNAH_REPO_BRANCH:-${repoBranch}}"
+INSTALL_DIR="\${DNAH_INSTALL_DIR:-/opt/daytonah}"
+
+echo "[install] DaytoNah host installer"
+echo "[install]   API_URL = $API_URL"
+echo "[install]   repo    = $REPO_URL @ $REPO_BRANCH"
+echo "[install]   token   = \${TOKEN:0:12}…"
+
+# Pre-flight
+[ -e /dev/kvm ] || { echo "[install] /dev/kvm not present — enable virtualisation in BIOS"; exit 2; }
+command -v apt-get >/dev/null || { echo "[install] needs apt (Ubuntu/Debian)"; exit 3; }
+
+# Repo
+if [ ! -d "$INSTALL_DIR" ]; then
+  apt-get update -qq
+  apt-get install -y -q git
+  git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" "$INSTALL_DIR"
+else
+  echo "[install] $INSTALL_DIR exists — running idempotent re-bootstrap"
+fi
+
+cd "$INSTALL_DIR"
+
+# Phase 1: base packages, XFS, KSM, sysctls
+[ -x infra/01-bootstrap.sh ] && infra/01-bootstrap.sh
+# Phase 2: bridge + NAT
+[ -x infra/03-network.sh ]   && infra/03-network.sh
+# Phase 3: Cloud Hypervisor
+[ -x infra/ch/install.sh ]   && infra/ch/install.sh
+
+# Build the host-agent. Go was installed by 01-bootstrap.
+cd hosts/host-agent
+CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent
+cd "$INSTALL_DIR"
+
+# Per-host env. Bootstrap token used once for /register; from then on the
+# host-agent uses it as ADMIN_TOKEN until rotated. Generate a real
+# ADMIN_TOKEN per-host in a follow-up.
+mkdir -p /etc/dnah
+cat > /etc/dnah/host.env <<EOF
+CONTROL_PLANE_URL=$API_URL
+ADMIN_TOKEN=$TOKEN
+EOF
+chmod 0600 /etc/dnah/host.env
+
+# systemd unit — overlay our env file on top of the shipped unit so the
+# default dev token in infra/systemd/* is bypassed.
+install -m 0644 infra/systemd/daytonah-host-agent.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/daytonah-host-agent.service.d
+cat > /etc/systemd/system/daytonah-host-agent.service.d/override.conf <<'EOF'
+[Service]
+Environment=
+EnvironmentFile=/etc/dnah/host.env
+EOF
+
+systemctl daemon-reload
+systemctl enable --now daytonah-host-agent
+
+echo "[install] done. Tailing the agent for 5s to confirm registration…"
+journalctl -u daytonah-host-agent --since '5 seconds ago' --no-pager | tail -20
+echo "[install] check https://web.\${API_URL#https://api.}/dashboard → Cluster tab"
+`;
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'content-type': 'text/x-shellscript; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
 });
 
 app.get('/health', async (c) => {
@@ -149,6 +239,7 @@ app.route('/v1/sandboxes/:id/git', gitRoute);
 app.route('/v1/templates', templatesRoute);
 app.route('/v1/volumes', volumesRoute);
 app.route('/v1/webhooks', webhooksRoute);
+app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 
 // Identity probe — UI uses this to know what the current token is allowed
 // to do (admin vs org), pick which buttons to render, etc.

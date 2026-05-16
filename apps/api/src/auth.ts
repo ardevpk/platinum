@@ -124,6 +124,25 @@ export type AuthCtx = {
 
 export async function authenticate(token: string | undefined): Promise<AuthCtx | null> {
   if (!token) return null;
+  // Host bootstrap tokens (`htok_…`) — single-use, short-lived, minted by an
+  // admin so a new sandbox host can self-register without the operator
+  // SSHing in to paste ADMIN_TOKEN into systemd. Recognised here so the
+  // existing /internal/* admin-only middleware passes; the /internal/hosts/
+  // register handler is responsible for consuming the token (set used_at)
+  // and rejecting if it's expired or already used.
+  if (token.startsWith('htok_')) {
+    const { hostBootstrapTokens } = await import('./db/schema');
+    const tokenHash = await sha256Hex(token);
+    const [row] = await db.select().from(hostBootstrapTokens).where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
+    if (!row) return null;
+    if (row.usedAt) return null;
+    if (row.expiresAt.getTime() < Date.now()) return null;
+    // Same shape as ADMIN_TOKEN's auth ctx so the existing middleware
+    // doesn't need to special-case bootstrap. Carry the token id in
+    // apiKeyId so /register can mark it consumed.
+    const [org] = await db.select().from(orgs).where(eq(orgs.name, 'admin')).limit(1);
+    return { orgId: org?.id ?? 'org_admin', apiKeyId: `bootstrap:${row.id}`, role: 'admin' };
+  }
   if (token === ADMIN_TOKEN) {
     // Ensure the legacy admin org exists. Super-admin is not tied to a user row.
     const [org] = await db.select().from(orgs).where(eq(orgs.name, 'admin')).limit(1);

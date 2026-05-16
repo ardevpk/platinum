@@ -1,0 +1,162 @@
+// Cluster admin — super-admin-only routes for managing the host fleet from
+// the dashboard. Before this lived, adding a host meant:
+//   ssh root@new-box, edit /etc/systemd/.../daytonah-host-agent.service,
+//   paste ADMIN_TOKEN, systemctl daemon-reload && start.
+//
+// Now: mint a one-time bootstrap token, run `curl /install.sh | sudo bash
+// -s -- <TOKEN>` on the new box, host self-registers + appears in the
+// dashboard.
+
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { ulid } from 'ulid';
+import { eq, and, sql, sql as sqlExpr, desc, isNull } from 'drizzle-orm';
+import { db } from '../db/client';
+import { hosts, hostBootstrapTokens, sandboxes } from '../db/schema';
+import { sha256Hex } from '../crypto';
+import type { AuthCtx } from '../auth';
+
+const TOKEN_TTL_MS = 60 * 60 * 1000;   // 1h default
+const TOKEN_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+
+function b32(n: number): string {
+  // base32-ish — alphanumeric, URL-safe, 5 bits/char. Crypto-random.
+  const buf = new Uint8Array(n);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, b => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[b & 31]).join('');
+}
+
+function requireAdmin(c: any) {
+  const auth = c.get('auth') as AuthCtx | undefined;
+  if (!auth || auth.role !== 'admin') {
+    return c.json({ error: 'super-admin only' }, 403);
+  }
+  return null;
+}
+
+export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  // ── Hosts CRUD (admin only) ──────────────────────────────────────────
+  .get('/hosts', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    // Joined with sandbox count + live freshness so the panel shows
+    // everything an operator needs without N round-trips.
+    const rows = await db.execute(sql`
+      SELECT h.*,
+             (SELECT count(*)::int FROM ${sandboxes} s
+                WHERE s.host_id = h.id AND s.deleted_at IS NULL AND s.state <> 'deleted') AS sandbox_count,
+             extract(epoch from now() - h.last_heartbeat)::int AS hb_age_s
+        FROM ${hosts} h
+       ORDER BY h.region, h.zone, h.created_at
+    `);
+    return c.json(rows as any[]);
+  })
+
+  .post('/hosts/:id/state', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const body = z.object({ state: z.enum(['ready', 'draining', 'quarantined']) }).parse(await c.req.json());
+    const r = await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, c.req.param('id'))).returning({ id: hosts.id, state: hosts.state });
+    if (!r[0]) return c.json({ error: 'host not found' }, 404);
+    return c.json(r[0]);
+  })
+
+  // Hard-remove a host from the registry. Refuses if any non-deleted sandbox
+  // still references it — operator must drain + delete those first.
+  .delete('/hosts/:id', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const id = c.req.param('id');
+    const [{ n }] = await db.execute(sql`
+      SELECT count(*)::int AS n FROM ${sandboxes}
+       WHERE host_id = ${id} AND deleted_at IS NULL AND state <> 'deleted'
+    `) as any;
+    if (Number(n) > 0) {
+      return c.json({ error: `host still has ${n} sandbox(es); drain + delete first`, sandbox_count: Number(n) }, 409);
+    }
+    const r = await db.delete(hosts).where(eq(hosts.id, id)).returning({ id: hosts.id });
+    if (!r[0]) return c.json({ error: 'host not found' }, 404);
+    return c.json({ ok: true, id });
+  })
+
+  // ── Bootstrap tokens (admin only) ────────────────────────────────────
+  .post('/hosts/bootstrap-tokens', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const body = z.object({
+      label:        z.string().min(1).max(120).optional(),
+      region:       z.string().min(1).max(64).optional(),
+      ttl_seconds:  z.number().int().min(60).max(TOKEN_MAX_TTL_MS / 1000).optional(),
+    }).parse(await c.req.json().catch(() => ({})));
+    const id = `htok_${ulid()}`;
+    // 16 bytes of entropy → 26 base32 chars. Prefix lets log scrapers spot
+    // a leaked token by shape alone, the same pattern as `dnah_live_…` keys.
+    const secret = `htok_${b32(16)}`;
+    const tokenHash = await sha256Hex(secret);
+    const ttlMs = (body.ttl_seconds ?? TOKEN_TTL_MS / 1000) * 1000;
+    const expiresAt = new Date(Date.now() + ttlMs);
+    const auth = c.get('auth');
+    await db.insert(hostBootstrapTokens).values({
+      id, tokenHash,
+      label: body.label ?? null,
+      region: body.region ?? null,
+      createdBy: auth.userId ?? 'admin-token',
+      expiresAt,
+    });
+    // Build the install command the operator copy-pastes onto the new box.
+    // Single curl + bash, token + control plane URL as args so the script
+    // never has to ship an embedded secret.
+    const apiUrl = process.env.DNAH_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
+    const installCmd = `curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}`;
+    return c.json({
+      id, expires_at: expiresAt.toISOString(),
+      label: body.label ?? null, region: body.region ?? null,
+      // ONLY chance to see plaintext — same posture as POST /v1/auth/api-keys.
+      token_returned_once: secret,
+      install_command: installCmd,
+    }, 201);
+  })
+
+  .get('/hosts/bootstrap-tokens', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const rows = await db.select({
+      id: hostBootstrapTokens.id,
+      label: hostBootstrapTokens.label,
+      region: hostBootstrapTokens.region,
+      createdBy: hostBootstrapTokens.createdBy,
+      expiresAt: hostBootstrapTokens.expiresAt,
+      usedAt: hostBootstrapTokens.usedAt,
+      usedByHostId: hostBootstrapTokens.usedByHostId,
+      createdAt: hostBootstrapTokens.createdAt,
+    }).from(hostBootstrapTokens).orderBy(desc(hostBootstrapTokens.createdAt)).limit(100);
+    return c.json(rows);
+  })
+
+  .delete('/hosts/bootstrap-tokens/:id', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const r = await db.delete(hostBootstrapTokens).where(eq(hostBootstrapTokens.id, c.req.param('id'))).returning({ id: hostBootstrapTokens.id });
+    if (!r[0]) return c.json({ error: 'token not found' }, 404);
+    return c.json({ ok: true });
+  })
+
+  // ── Scaleway integration: design-stage stub ──────────────────────────
+  // Returns 501 with the planned shape so the SDK + dashboard can wire
+  // against it now. See docs/SCALEWAY-INTEGRATION.md for the build-out.
+  .post('/hosts/providers/scaleway/provision', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    return c.json({
+      error: 'not yet implemented — design ready, see docs/SCALEWAY-INTEGRATION.md',
+      planned_shape: {
+        zone:          'fr-par-2 | nl-ams-1 | pl-waw-1',
+        commercial_type: 'EM-B112X-SSD | EM-B130E-NVMe-64G | EM-A115X-SSD | …',
+        scaleway_api_key: '(SCW_SECRET_KEY — encrypted at rest)',
+        scaleway_project_id: 'optional, default project',
+        label:         'optional',
+      },
+      flow: [
+        '1. CP encrypts SCW_SECRET_KEY with DNAH_SIG_PRIVATE_KEY-derived KEK + stores per-org',
+        '2. POST baremetal/v1/zones/<zone>/servers with cloud-init user_data',
+        '3. user_data calls /install.sh with a freshly-minted bootstrap token',
+        '4. CP polls /servers/{id} until status=ready (~3-8 min for bare metal)',
+        '5. host self-registers via the bootstrap token',
+        '6. dashboard surfaces the new host within 5s',
+      ],
+    }, 501);
+  });
