@@ -12,8 +12,16 @@
 //
 // Protocol: JSON-RPC 2.0 over line-delimited JSON on stdio.
 
-const API   = process.env.DNAH_API_URL ?? 'http://127.0.0.1:3000';
-const TOKEN = process.env.DNAH_TOKEN   ?? 'dev_admin_token_change_me';
+const API = process.env.DNAH_API_URL ?? 'http://127.0.0.1:3000';
+const TOKEN = process.env.DNAH_TOKEN;
+if (!TOKEN) {
+  // Fail loud, not silent. A hardcoded dev fallback in an MCP server that ends
+  // up in a user's Claude Desktop config could quietly authenticate against a
+  // production cluster if the operator forgot to rotate the dev token.
+  console.error('[dnah-mcp] DNAH_TOKEN env var is required — refusing to start.');
+  console.error('[dnah-mcp] Mint one in the dashboard → Account → API keys, then set DNAH_TOKEN in your MCP server config.');
+  process.exit(2);
+}
 
 const VERSION = '0.1.0';
 const PROTOCOL_VERSION = '2025-03-26';   // current MCP spec

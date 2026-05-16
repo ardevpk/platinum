@@ -131,9 +131,19 @@ async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number
 // user action against the guest (exec, files, sessions, git, run-code,
 // terminal). Without this, an ephemeral sandbox getting steady file traffic
 // would still auto-stop because exec is the only thing that bumps.
-// Fire-and-forget — never blocks the response.
+// Fire-and-forget — never blocks the response, but DO log errors. If activity
+// tracking silently breaks, ephemeral sandboxes won't auto-stop on idle and
+// users keep getting charged. Loud-fail in the logs is the trip-wire.
 function bumpActivity(sandboxId: string): void {
-  db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`).catch(() => {});
+  db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`)
+    .catch((e) => console.warn(`[bumpActivity] ${sandboxId} update failed:`, e?.message ?? e));
+}
+
+// Wrap fire-and-forget promises so failures land in journalctl instead of
+// disappearing into the void. Use this instead of bare `.catch(() => {})`
+// — silent swallow was hiding broken audit logging + missed webhook deliveries.
+function fireForget(label: string, p: Promise<unknown>): void {
+  p.catch((e) => console.warn(`[${label}] failed:`, e?.message ?? e));
 }
 
 // Owner-scoped fetch — admins see everything, normal callers see only their org.
@@ -341,13 +351,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           const keys = body.ssh_keys.join('\n') + '\n';
           await writeFile(claimed.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch(() => {});
         }
-        audit(auth, 'sandbox.create.warm', claimed.id, c).catch(() => {});
-        emitCreate(auth.orgId, claimed.id, body.cpu, body.ram_mb, body.disk_gb).catch(() => {});
+        fireForget('audit', audit(auth, 'sandbox.create.warm', claimed.id, c));
+        fireForget('emitCreate', emitCreate(auth.orgId, claimed.id, body.cpu, body.ram_mb, body.disk_gb));
         // Webhook: sandbox.created. Fire-and-forget, never blocks the response.
-        import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(auth.orgId, 'sandbox.created', {
-          sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
-          cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, warm: true,
-        })).catch(() => {});
+        fireForget('webhook.sandbox.created.warm', import('../webhookEmitter').then(({ fireWebhook }) =>
+          fireWebhook(auth.orgId, 'sandbox.created', {
+            sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
+            cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, warm: true,
+          })));
         return c.json({ id: claimed.id, state: claimed.state, host_id: claimed.hostId, warm: true }, 201);
       }
     }
@@ -382,7 +393,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? await scheduleOnHost(pinnedHostId, { cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus })
       : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion });
     if (!placement) {
-      audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${pinnedHostId ? `@host=${pinnedHostId}` : ''}`, c).catch(() => {});
+      fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${pinnedHostId ? `@host=${pinnedHostId}` : ''}`, c));
       return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: pinnedHostId }, 503);
     }
 
@@ -484,12 +495,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     await audit(auth, 'sandbox.create', sbxId, c);
-    await emitCreate(auth.orgId, sbxId, body.cpu, body.ram_mb, body.disk_gb).catch(() => {});
-    import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(auth.orgId, 'sandbox.created', {
-      sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
-      cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
-      via: useRestore ? 'restore' : 'cold-boot',
-    })).catch(() => {});
+    fireForget('emitCreate', emitCreate(auth.orgId, sbxId, body.cpu, body.ram_mb, body.disk_gb));
+    fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
+      fireWebhook(auth.orgId, 'sandbox.created', {
+        sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
+        cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
+        via: useRestore ? 'restore' : 'cold-boot',
+      })));
     return c.json({ id: sbxId, state: 'provisioning', host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' }, 201);
   })
 

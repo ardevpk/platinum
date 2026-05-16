@@ -154,10 +154,14 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // ── Scaleway integration: design-stage stub ──────────────────────────
-  // Returns 501 with the planned shape so the SDK + dashboard can wire
-  // against it now. See docs/SCALEWAY-INTEGRATION.md for the build-out.
+  // Hidden by default so the dashboard doesn't surface a button that always
+  // 501s. Set DNAH_SCALEWAY_PREVIEW=1 to expose the planned-shape JSON for
+  // SDK wiring; see docs/SCALEWAY-INTEGRATION.md for the build-out plan.
   .post('/hosts/providers/scaleway/provision', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
+    if (process.env.DNAH_SCALEWAY_PREVIEW !== '1') {
+      return c.json({ error: 'scaleway provisioning not enabled — use the bootstrap-token flow (curl /install.sh)' }, 404);
+    }
     return c.json({
       error: 'not yet implemented — design ready, see docs/SCALEWAY-INTEGRATION.md',
       planned_shape: {

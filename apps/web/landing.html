@@ -66,7 +66,7 @@
 <!-- ── hero ───────────────────────────────────────────────────────── -->
 <section class="max-w-6xl mx-auto px-5 pt-20 pb-24 lg:grid lg:grid-cols-[1.05fr_1fr] lg:gap-12">
   <div>
-    <div class="text-[12px] text-brand-400 uppercase tracking-wider mb-6">v0.1 · Apache 2.0 · self-hostable</div>
+    <div class="text-[12px] text-brand-400 uppercase tracking-wider mb-6">Apache 2.0 · self-hostable · one repo · one bootstrap script</div>
     <h1 class="text-4xl md:text-6xl leading-[1.05] tracking-tight mb-7">
       Hardware-isolated sandboxes<br/>
       for AI agents<span class="text-brand-500">.</span>
@@ -109,7 +109,7 @@
         <div class="text-3xl text-zinc-100 mt-1.5">66<span class="text-base text-zinc-500"> ms</span></div>
       </div>
     </div>
-    <div class="text-[12px] text-zinc-600 mt-3">Scaleway PAR2 · reproducible via <code class="text-zinc-400">verify/perf-quick.sh</code></div>
+    <div class="text-[12px] text-zinc-600 mt-3">Scaleway PAR2 · reproducible via <a class="link" href="https://github.com/kubet/daytonah/blob/main/verify/perf-quick.sh"><code>verify/perf-quick.sh</code></a></div>
   </div>
 
   <!-- hero code -->
@@ -314,134 +314,167 @@
   <div class="max-w-6xl mx-auto px-5 py-20">
     <h2 class="text-[13px] font-medium uppercase tracking-wider text-zinc-400 mb-8">Architecture</h2>
 
-    <div class="grid lg:grid-cols-[1fr_auto_2fr] gap-px bg-zinc-900 frame">
+    <div class="frame bg-[#08080a] p-4 sm:p-8 overflow-x-auto">
+      <svg viewBox="0 0 1100 720" class="w-full h-auto" style="min-width: 720px; max-height: 760px;"
+           xmlns="http://www.w3.org/2000/svg" font-family="JetBrains Mono, ui-monospace, Menlo, monospace">
+        <defs>
+          <!-- arrowheads, one per channel colour -->
+          <marker id="ah-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#a78bfa"/>
+          </marker>
+          <marker id="ah-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#22d3ee"/>
+          </marker>
+          <marker id="ah-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#f59e0b"/>
+          </marker>
+          <marker id="ah-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#34d399"/>
+          </marker>
+          <marker id="ah-zinc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#71717a"/>
+          </marker>
+        </defs>
 
-      <!-- left column: stack of tiers -->
-      <div class="bg-black p-6 space-y-5">
+        <!-- ── CLIENT (top left) ── -->
+        <g>
+          <rect x="40" y="40" width="220" height="92" rx="6" fill="#0d0d10" stroke="#27272a" stroke-width="1"/>
+          <text x="56" y="62" fill="#71717a" font-size="10" letter-spacing="1.2">CLIENT</text>
+          <text x="56" y="88" fill="#e4e4e7" font-size="14">SDK · CLI · MCP</text>
+          <text x="56" y="110" fill="#a1a1aa" font-size="11">curl · @daytonah/sdk · skill</text>
+        </g>
 
-        <!-- CP -->
-        <div class="frame bg-zinc-950/60">
-          <div class="px-3 h-7 flex items-center justify-between border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-500">
-            <span>Control plane</span><span class="text-zinc-700">CP box</span>
-          </div>
-          <div class="px-3 py-3 text-[12.5px] text-zinc-300 space-y-1.5">
-            <div><span class="text-brand-400">Caddy</span> <span class="text-zinc-600">:443</span> <span class="text-zinc-500">→</span> <span class="text-brand-400">Bun</span> <span class="text-zinc-600">:3000</span></div>
-            <div class="text-zinc-500 pl-3 text-[12px]">scheduler · warm pool · reconciler</div>
-            <div class="text-zinc-500 pl-3 text-[12px]">billing · audit · webhook retry</div>
-            <div class="text-zinc-500 pl-3 text-[12px]">snapshot signer <span class="text-zinc-700">(Ed25519)</span></div>
-            <div class="pt-1 border-t border-zinc-900 mt-1.5"><span class="text-zinc-400">Postgres</span> <span class="text-zinc-600 text-[11px]">— orgs · sandboxes · audit · …</span></div>
-          </div>
-        </div>
+        <!-- ── CONTROL PLANE (top right) ── -->
+        <g>
+          <rect x="640" y="40" width="420" height="200" rx="6" fill="#0d0d10" stroke="#27272a" stroke-width="1"/>
+          <text x="656" y="62" fill="#71717a" font-size="10" letter-spacing="1.2">CONTROL PLANE</text>
+          <text x="1044" y="62" fill="#52525b" font-size="10" text-anchor="end">CP BOX</text>
 
-        <!-- pipe label -->
-        <div class="flex items-center gap-2 pl-2 text-[11px] text-zinc-600">
-          <span class="text-brand-500">▼</span>
-          <span>HTTPS · mTLS · bearer · nft IP-allowlist</span>
-        </div>
+          <text x="656" y="92" fill="#a78bfa" font-size="14">Caddy</text>
+          <text x="710" y="92" fill="#71717a" font-size="12">:443</text>
+          <text x="752" y="92" fill="#52525b" font-size="12">→</text>
+          <text x="772" y="92" fill="#a78bfa" font-size="14">Bun</text>
+          <text x="810" y="92" fill="#71717a" font-size="12">:3000</text>
 
-        <!-- Host -->
-        <div class="frame bg-zinc-950/60">
-          <div class="px-3 h-7 flex items-center justify-between border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-500">
-            <span>Sandbox host</span><span class="text-zinc-700">bare metal · KVM</span>
-          </div>
-          <div class="px-3 py-3 text-[12.5px] text-zinc-300 space-y-2">
-            <div><span class="text-brand-400">edge-proxy</span> <span class="text-zinc-600">:80</span> <span class="text-zinc-500">— &lt;port&gt;-&lt;sbx&gt;.&lt;host&gt;.nip.io</span></div>
-            <div><span class="text-brand-400">host-agent</span> <span class="text-zinc-600 text-[11px]">(Go, root)</span></div>
-            <div class="text-zinc-500 pl-3 text-[12px]">spawns cloud-hypervisor per sandbox</div>
-            <div class="text-zinc-500 pl-3 text-[12px]">TAP / IP on dnah-br0 <span class="text-zinc-700">(10.42/16)</span></div>
-            <div class="text-zinc-500 pl-3 text-[12px]">XFS reflink rootfs · KSM dedup</div>
-            <div class="text-zinc-500 pl-3 text-[12px]">S3 archive · GPU VFIO</div>
-            <div class="text-zinc-500 pl-3 text-[12px]">vsock-rpc proxy <span class="text-zinc-700">:18048</span> <span class="text-zinc-700">(TLS+mTLS+bearer)</span></div>
-            <div class="pt-1"><span class="text-brand-400">virtiofsd</span> <span class="text-zinc-500">— per-sandbox virtio-fs share</span></div>
-          </div>
-        </div>
+          <text x="676" y="118" fill="#a1a1aa" font-size="12">scheduler · warm pool · reconciler</text>
+          <text x="676" y="138" fill="#a1a1aa" font-size="12">billing · audit · webhook retry · backups</text>
+          <text x="676" y="158" fill="#a1a1aa" font-size="12">snapshot signer <tspan fill="#52525b">(Ed25519, JWK published)</tspan></text>
 
-        <!-- arrow into VM -->
-        <div class="flex items-center gap-2 pl-2 text-[11px] text-zinc-600">
-          <span class="text-brand-500">▼</span>
-          <span>--vsock cid=N · --fs tag=dnah-share · --disk · --net</span>
-        </div>
+          <line x1="656" y1="178" x2="1044" y2="178" stroke="#1a1a1d"/>
+          <text x="656" y="200" fill="#fafafa" font-size="13">Postgres</text>
+          <text x="724" y="200" fill="#71717a" font-size="11">— orgs · sandboxes · audit · webhooks · billing</text>
+          <text x="656" y="222" fill="#52525b" font-size="10.5">single source of truth; reconciler reads · routes write</text>
+        </g>
 
-        <!-- VM -->
-        <div class="frame bg-zinc-950/60">
-          <div class="px-3 h-7 flex items-center justify-between border-b border-zinc-900 text-[10px] uppercase tracking-wider text-zinc-500">
-            <span>Cloud Hypervisor microVM</span><span class="text-zinc-700">stock kernel</span>
-          </div>
-          <div class="px-3 py-3 text-[12.5px] text-zinc-300 space-y-1.5">
-            <div><span class="text-brand-400">invm-agent</span> <span class="text-zinc-600 text-[11px]">(Go, 2.8 MB · AF_VSOCK :18047)</span></div>
-            <div class="text-zinc-500 pl-3 text-[12px]">exec · PTY · files · snapshot RPC</div>
-            <div class="pt-1 mt-1 border-t border-zinc-900">
-              <span class="text-zinc-400">/dev/vda</span> <span class="text-zinc-600">virtio-blk · rootfs (+ volumes)</span>
-            </div>
-            <div>
-              <span class="text-zinc-400">/mnt/dnah-share</span> <span class="text-zinc-600">virtio-fs · host page-cache</span>
-            </div>
-            <div>
-              <span class="text-zinc-400">eth0</span> <span class="text-zinc-600">virtio-net · 10.42.X.Y</span>
-            </div>
-          </div>
-        </div>
-      </div>
+        <!-- CLIENT → CP arrow (HTTPS bearer) -->
+        <path d="M 260 86 C 380 86, 540 86, 640 86" stroke="#a78bfa" stroke-width="1.5" fill="none" marker-end="url(#ah-purple)"/>
+        <text x="450" y="76" fill="#a78bfa" font-size="11" text-anchor="middle">HTTPS · Bearer · cookie session</text>
 
-      <!-- divider column (lg only) -->
-      <div class="hidden lg:block bg-zinc-900"></div>
+        <!-- ── SANDBOX HOST (middle, full width) ── -->
+        <g>
+          <rect x="40" y="290" width="1020" height="200" rx="6" fill="#0d0d10" stroke="#27272a" stroke-width="1"/>
+          <text x="56" y="312" fill="#71717a" font-size="10" letter-spacing="1.2">SANDBOX HOST</text>
+          <text x="1044" y="312" fill="#52525b" font-size="10" text-anchor="end">BARE METAL · KVM · STOCK KERNEL</text>
 
-      <!-- right column: callouts -->
-      <div class="bg-black p-6 grid grid-cols-1 sm:grid-cols-2 gap-px bg-zinc-900">
+          <!-- edge proxy block -->
+          <rect x="56" y="330" width="280" height="140" rx="4" fill="#0a0a0a" stroke="#1a1a1d"/>
+          <text x="68" y="350" fill="#22d3ee" font-size="12">edge-proxy</text>
+          <text x="140" y="350" fill="#52525b" font-size="11">:80</text>
+          <text x="68" y="372" fill="#a1a1aa" font-size="11">&lt;port&gt;-&lt;sbx&gt;.&lt;host&gt;.nip.io</text>
+          <text x="68" y="390" fill="#52525b" font-size="11">HMAC token · auto-resume on hit</text>
+          <line x1="68" y1="404" x2="324" y2="404" stroke="#18181b"/>
+          <text x="68" y="424" fill="#22d3ee" font-size="12">virtiofsd</text>
+          <text x="68" y="442" fill="#a1a1aa" font-size="11">per-sandbox · exports</text>
+          <text x="68" y="458" fill="#a1a1aa" font-size="11">&lt;jail&gt;/share via virtio-fs</text>
 
-        <div class="bg-black p-4">
-          <div class="text-brand-500 text-[12px] mb-1.5">Control RPC</div>
-          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
-            Small messages — exec, stat, snapshot ack — over <code class="text-zinc-200">AF_VSOCK :18047</code>. Framed-JSON, ~4 ms roundtrip.
-            No TCP socket to the agent. The L2 neighbour can't reach it.
-          </div>
-        </div>
+          <!-- host-agent block -->
+          <rect x="356" y="330" width="404" height="140" rx="4" fill="#0a0a0a" stroke="#1a1a1d"/>
+          <text x="368" y="350" fill="#a78bfa" font-size="12">host-agent</text>
+          <text x="438" y="350" fill="#52525b" font-size="11">(Go, root)</text>
+          <text x="368" y="372" fill="#a1a1aa" font-size="11">▸ spawns cloud-hypervisor per sandbox</text>
+          <text x="368" y="390" fill="#a1a1aa" font-size="11">▸ TAP/IP allocator on dnah-br0 (10.42/16)</text>
+          <text x="368" y="408" fill="#a1a1aa" font-size="11">▸ XFS reflink rootfs · KSM dedup · S3 archive</text>
+          <text x="368" y="426" fill="#a1a1aa" font-size="11">▸ vsock-rpc proxy :18048 (TLS+mTLS+bearer)</text>
+          <text x="368" y="444" fill="#a1a1aa" font-size="11">▸ /v1/share/* — direct host FS ops, no vsock</text>
+          <text x="368" y="462" fill="#a1a1aa" font-size="11">▸ GPU VFIO passthrough · hot volume attach</text>
 
-        <div class="bg-black p-4">
-          <div class="text-brand-500 text-[12px] mb-1.5">Bulk file plane</div>
-          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
-            <code class="text-zinc-200">virtio-fs</code> share at <code class="text-zinc-200">/mnt/dnah-share</code>. Host page cache, zero JSON wrapping.
-            Files visible on both sides instantly. Works while the VM is paused.
-          </div>
-        </div>
+          <!-- VM block -->
+          <rect x="780" y="330" width="262" height="140" rx="4" fill="#0a0a0a" stroke="#7c3aed" stroke-width="1"/>
+          <text x="792" y="350" fill="#c4b5fd" font-size="12">CH microVM</text>
+          <text x="1030" y="350" fill="#52525b" font-size="10" text-anchor="end">per sandbox</text>
+          <text x="792" y="372" fill="#a78bfa" font-size="11">invm-agent</text>
+          <text x="868" y="372" fill="#52525b" font-size="10">(Go, 2.8 MB)</text>
+          <text x="792" y="390" fill="#71717a" font-size="10.5">listens on AF_VSOCK :18047</text>
+          <line x1="792" y1="402" x2="1030" y2="402" stroke="#18181b"/>
+          <text x="792" y="420" fill="#22d3ee" font-size="11">/mnt/dnah-share</text>
+          <text x="906" y="420" fill="#52525b" font-size="10">virtio-fs</text>
+          <text x="792" y="438" fill="#f59e0b" font-size="11">/dev/vda</text>
+          <text x="858" y="438" fill="#52525b" font-size="10">virtio-blk · rootfs</text>
+          <text x="792" y="456" fill="#34d399" font-size="11">eth0</text>
+          <text x="828" y="456" fill="#52525b" font-size="10">virtio-net · 10.42.X.Y</text>
+        </g>
 
-        <div class="bg-black p-4">
-          <div class="text-brand-500 text-[12px] mb-1.5">Storage</div>
-          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
-            XFS reflink — per-VM rootfs is <code class="text-zinc-200">cp --reflink=auto</code>, O(1).
-            KSM dedupes identical guest pages — density scales with sandbox similarity.
-          </div>
-        </div>
+        <!-- CP → HOST arrow -->
+        <path d="M 850 240 L 850 290" stroke="#71717a" stroke-width="1.5" fill="none" marker-end="url(#ah-zinc)"/>
+        <text x="858" y="270" fill="#a1a1aa" font-size="11">mTLS · bearer · nft IP-allowlist</text>
 
-        <div class="bg-black p-4">
-          <div class="text-brand-500 text-[12px] mb-1.5">Network</div>
-          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
-            <code class="text-zinc-200">dnah-br0</code> bridge, <code class="text-zinc-200">10.42.0.0/16</code> (~65k IPs).
-            nftables masquerade out, per-sandbox egress chains, cross-sandbox L2 drop.
-          </div>
-        </div>
+        <!-- 4 parallel data-plane arrows from host-agent into VM -->
+        <!-- control RPC (purple, vsock) -->
+        <path d="M 760 372 L 780 372" stroke="#a78bfa" stroke-width="1.5" fill="none" marker-end="url(#ah-purple)"/>
+        <!-- virtio-fs (cyan, bulk) -->
+        <path d="M 760 420 L 780 420" stroke="#22d3ee" stroke-width="1.5" fill="none" marker-end="url(#ah-cyan)"/>
+        <!-- virtio-blk (amber) -->
+        <path d="M 760 438 L 780 438" stroke="#f59e0b" stroke-width="1.5" fill="none" marker-end="url(#ah-amber)"/>
+        <!-- virtio-net (emerald) -->
+        <path d="M 760 456 L 780 456" stroke="#34d399" stroke-width="1.5" fill="none" marker-end="url(#ah-emerald)"/>
 
-        <div class="bg-black p-4">
-          <div class="text-brand-500 text-[12px] mb-1.5">Scale</div>
-          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
-            Per-host warm pools · per-region scheduler shards · S3-backed archive for cross-host portability ·
-            <code class="text-zinc-200">DNAH_CPU_OVERCOMMIT</code> (default 20×).
-          </div>
-        </div>
+        <!-- ── PLANE LEGEND (bottom) ── -->
+        <g transform="translate(40, 540)">
+          <text x="0" y="0" fill="#71717a" font-size="10" letter-spacing="1.2">FOUR PLANES INTO THE GUEST</text>
 
-        <div class="bg-black p-4">
-          <div class="text-brand-500 text-[12px] mb-1.5">Trust</div>
-          <div class="text-[12.5px] text-zinc-400 leading-relaxed">
-            Snapshots are Ed25519-signed; restore rejects unsigned/tampered.
-            Public key at <code class="text-zinc-200">/.well-known/dnah-snapshot-key.json</code>.
-          </div>
-        </div>
+          <g transform="translate(0, 24)">
+            <rect width="248" height="120" rx="4" fill="#0d0d10" stroke="#1a1a1d"/>
+            <line x1="0" y1="0" x2="0" y2="120" stroke="#a78bfa" stroke-width="3"/>
+            <text x="14" y="22" fill="#a78bfa" font-size="12">control RPC</text>
+            <text x="14" y="42" fill="#a1a1aa" font-size="11">AF_VSOCK :18047 · framed-JSON</text>
+            <text x="14" y="60" fill="#a1a1aa" font-size="11">exec · stat · sessions · snapshot</text>
+            <text x="14" y="78" fill="#52525b" font-size="10.5">~4 ms roundtrip · no TCP</text>
+            <text x="14" y="100" fill="#71717a" font-size="10.5">/v1/sandboxes/:id/{exec, files, sessions}</text>
+          </g>
+          <g transform="translate(258, 24)">
+            <rect width="248" height="120" rx="4" fill="#0d0d10" stroke="#1a1a1d"/>
+            <line x1="0" y1="0" x2="0" y2="120" stroke="#22d3ee" stroke-width="3"/>
+            <text x="14" y="22" fill="#22d3ee" font-size="12">bulk file</text>
+            <text x="14" y="42" fill="#a1a1aa" font-size="11">virtio-fs · /mnt/dnah-share</text>
+            <text x="14" y="60" fill="#a1a1aa" font-size="11">host page cache · zero JSON</text>
+            <text x="14" y="78" fill="#52525b" font-size="10.5">works while VM is paused</text>
+            <text x="14" y="100" fill="#71717a" font-size="10.5">/v1/sandboxes/:id/share/*</text>
+          </g>
+          <g transform="translate(516, 24)">
+            <rect width="248" height="120" rx="4" fill="#0d0d10" stroke="#1a1a1d"/>
+            <line x1="0" y1="0" x2="0" y2="120" stroke="#f59e0b" stroke-width="3"/>
+            <text x="14" y="22" fill="#f59e0b" font-size="12">block storage</text>
+            <text x="14" y="42" fill="#a1a1aa" font-size="11">virtio-blk · /dev/vd{a,b,c…}</text>
+            <text x="14" y="60" fill="#a1a1aa" font-size="11">XFS reflink rootfs · O(1) clone</text>
+            <text x="14" y="78" fill="#52525b" font-size="10.5">live add-disk for hot volumes</text>
+            <text x="14" y="100" fill="#71717a" font-size="10.5">/v1/volumes/:id/attach</text>
+          </g>
+          <g transform="translate(774, 24)">
+            <rect width="246" height="120" rx="4" fill="#0d0d10" stroke="#1a1a1d"/>
+            <line x1="0" y1="0" x2="0" y2="120" stroke="#34d399" stroke-width="3"/>
+            <text x="14" y="22" fill="#34d399" font-size="12">network</text>
+            <text x="14" y="42" fill="#a1a1aa" font-size="11">virtio-net · dnah-br0</text>
+            <text x="14" y="60" fill="#a1a1aa" font-size="11">10.42.0.0/16 · nft egress per sbx</text>
+            <text x="14" y="78" fill="#52525b" font-size="10.5">cross-sandbox L2 drop</text>
+            <text x="14" y="100" fill="#71717a" font-size="10.5">/v1/sandboxes/:id/{expose, egress-policy}</text>
+          </g>
+        </g>
 
-      </div>
+      </svg>
     </div>
 
-    <div class="text-[12px] text-zinc-600 mt-4">
-      Three planes: control (vsock RPC), bulk (virtio-fs), block (virtio-blk). The neighbour-VM blast radius stops at KVM.
+    <div class="text-[12px] text-zinc-600 mt-4 leading-relaxed">
+      The neighbour-VM blast radius stops at <span class="text-zinc-400">KVM</span>. The host-agent never opens a TCP socket to the in-VM agent — control RPC crosses on <code class="text-zinc-400">AF_VSOCK</code>, bulk files cross on <code class="text-zinc-400">virtio-fs</code>, disks on <code class="text-zinc-400">virtio-blk</code>, network on <code class="text-zinc-400">virtio-net</code>. Each plane is independently auditable.
     </div>
   </div>
 </section>

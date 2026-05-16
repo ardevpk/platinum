@@ -219,9 +219,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       expiresAt: new Date(Date.now() + 30 * 60 * 1000),
       ip,
     });
-    // TODO(prod): hand `code` to the email queue here. Until then, log so
-    // the operator can fish it out of journalctl in an emergency.
-    if (!expose) console.log(`[pw-reset] code minted for ${body.email} → ${code}`);
+    // Plaintext reset code MUST NOT touch the logs — anyone with `journalctl -u`
+    // could reset accounts they don't own. The op-mode escape hatch is the
+    // `expose` flag (signup-open dev mode only) which returns the code in the
+    // JSON response, never in logs. Production: route `code` to your email
+    // provider before this block. The codeHash row above is the durable record.
+    if (expose) console.log(`[pw-reset] code minted for ${body.email} (returned to caller, signup-open mode)`);
+    else        console.log(`[pw-reset] code minted for ${body.email} — wire SMTP/email queue to deliver`);
     return c.json({
       ok: true,
       message,
