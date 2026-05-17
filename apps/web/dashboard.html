@@ -2444,13 +2444,8 @@ function DeliveriesModal({ api, webhook, onClose }) {
 function Volumes({ api, me, authedAt }) {
   const [rows, setRows] = useState(null);
   const [err, setErr] = useState('');
-  const [size, setSize] = useState(1);
-  const [busy, setBusy] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
   const [attachFor, setAttachFor] = useState(null);   // volume row to attach
-  // Sandbox picker for cold-pin at create time. Default '' = scheduler picks
-  // any ready host (old behaviour). Picking a sandbox pins the volume to
-  // that sandbox's host so a later /attach actually has a target.
-  const [pinSbx, setPinSbx] = useState('');
   const [sbxs, setSbxs] = useState([]);
   const refresh = useCallback(async () => {
     try { const r = await api.get('/v1/volumes'); setRows(r); setErr(''); }
@@ -2458,26 +2453,16 @@ function Volumes({ api, me, authedAt }) {
   }, [api]);
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt, refresh]);
   usePolling(refresh, 5000, [refresh]);
-  // Load running sandboxes for the pinning picker. Re-load on tab focus
-  // (org switch bumps authedAt). Filter to running — only host known there.
-  useEffect(() => {
+  // Load running sandboxes for the create modal's attach target. Refreshed
+  // on org switch (authedAt) AND each time the modal opens, so the user sees
+  // sandboxes spawned in the same session without a hard reload.
+  const loadSbxs = useCallback(() => {
     api.get('/v1/sandboxes?limit=200').then(r => {
       const all = r?.rows ?? r ?? [];
       setSbxs(all.filter(s => s.state === 'running' && (s.hostId || s.host_id)));
     }).catch(() => {});
-  }, [api, authedAt]);
-  const create = async () => {
-    setBusy(true);
-    try {
-      const body = { size_gb: Number(size) };
-      if (pinSbx) body.sandbox_id = pinSbx;
-      await api.post('/v1/volumes', body);
-      toast.success(pinSbx ? `volume created · pinned to ${pinSbx.slice(0, 18)}…` : 'volume created');
-      setPinSbx('');
-      await refresh();
-    }
-    catch { /* toasted */ } finally { setBusy(false); }
-  };
+  }, [api]);
+  useEffect(() => { loadSbxs(); }, [loadSbxs, authedAt]);
   const detach = async (id) => {
     if (!confirm('Detach this volume?\n\nIn-flight writes are flushed through the host page cache first (a few seconds). The volume stays allocated and can be re-attached.')) return;
     try { await api.post(`/v1/volumes/${id}/detach`, {}); toast.success('detached'); await refresh(); }
@@ -2492,22 +2477,10 @@ function Volumes({ api, me, authedAt }) {
     h('div', { className: 'flex flex-wrap items-end gap-2 mb-4' },
       h('div', { className: 'text-[12px] text-zinc-500 mr-auto' },
         'Persistent ext4 volumes. Attach to a running sandbox at /mnt/data (or any path). Survives sandbox stop / start / delete.'),
-      h('span', { className: 'text-[12px] text-zinc-500' }, 'pin to'),
-      h('select', {
-        value: pinSbx, onChange: e => setPinSbx(e.target.value), className: 'input text-[12px]',
-        style: { width: 220 },
-        title: 'Volume is host-local — pinning to a sandbox guarantees attach works later.',
-      },
-        h('option', { value: '' }, 'any host (scheduler picks)'),
-        sbxs.length === 0
-          ? h('option', { value: '', disabled: true }, '— no running sandboxes —')
-          : sbxs.map(s => h('option', { key: s.id, value: s.id },
-              `${s.id.slice(0, 18)}… · ${(s.hostId ?? s.host_id ?? '').slice(0, 14)} · ${s.region ?? '—'}`)),
-      ),
-      h('span', { className: 'text-[12px] text-zinc-500' }, 'size'),
-      h('input', { type: 'number', min: 1, max: 500, value: size, onChange: e => setSize(e.target.value), className: 'input', style: { width: 80 } }),
-      h('span', { className: 'text-[12px] text-zinc-500' }, 'GiB'),
-      h('button', { onClick: create, disabled: busy, className: 'btn-primary text-[12px]' }, busy ? 'creating…' : '+ new volume'),
+      h('button', {
+        onClick: () => { loadSbxs(); setCreateOpen(true); },
+        className: 'btn-primary text-[12px]',
+      }, '+ new volume'),
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
     h('div', { className: 'frame overflow-x-auto' },
@@ -2539,6 +2512,72 @@ function Volumes({ api, me, authedAt }) {
       ),
     ),
     attachFor && h(VolumeAttachModal, { api, volume: attachFor, onClose: () => setAttachFor(null), onDone: () => { setAttachFor(null); refresh(); } }),
+    createOpen && h(VolumeCreateModal, {
+      api, sbxs,
+      onClose: () => setCreateOpen(false),
+      onDone:  () => { setCreateOpen(false); refresh(); loadSbxs(); },
+    }),
+  );
+}
+
+// + new volume modal — create + (optionally) auto-attach in one go.
+// The previous inline form created the volume on some random host and
+// then attach would dead-end if your sandboxes were elsewhere. This flow
+// asks for the sandbox upfront so the volume lands where it's needed.
+function VolumeCreateModal({ api, sbxs, onClose, onDone }) {
+  const [sbxId, setSbxId] = useState(sbxs[0]?.id ?? '');
+  const [size, setSize] = useState(1);
+  const [mount, setMount] = useState('/mnt/data');
+  const [busy, setBusy] = useState(false);
+  const submit = async () => {
+    setBusy(true);
+    try {
+      const body = { size_gb: Number(size), mount_path: mount };
+      if (sbxId) body.sandbox_id = sbxId;
+      const r = await api.post('/v1/volumes', body);
+      if (r.state === 'attached') toast.success(`volume created · attached at ${mount}`);
+      else if (r.warning)         toast.success(`volume created (${r.warning})`);
+      else                        toast.success('volume created');
+      onDone();
+    } catch { /* toasted */ } finally { setBusy(false); }
+  };
+  return h(Modal, {
+    title: 'New volume',
+    subtitle: 'Allocates an ext4 file on the sandbox\'s host. If a sandbox is picked, the volume is also attached + mounted in one call.',
+    onClose: () => !busy && onClose(),
+    footer: h(React.Fragment, null,
+      h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: busy },
+        busy ? (sbxId ? 'creating + attaching…' : 'creating…')
+             : (sbxId ? 'Create + attach'      : 'Create')),
+    ),
+  },
+    h('div', { className: 'flex flex-col gap-4' },
+      h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Attach to sandbox'),
+        h('select', { value: sbxId, onChange: e => setSbxId(e.target.value), className: 'input' },
+          h('option', { value: '' }, 'none — just allocate (manual attach later)'),
+          sbxs.length === 0
+            ? h('option', { value: '', disabled: true }, '— no running sandboxes —')
+            : sbxs.map(s => h('option', { key: s.id, value: s.id },
+                `${s.id.slice(0, 22)} · ${s.region ?? '—'}`)),
+        ),
+        h('span', { className: 'text-[11px] text-zinc-600' },
+          sbxId
+            ? 'Volume will land on this sandbox\'s host and mount immediately.'
+            : 'No sandbox — you\'ll need to attach later via the table\'s "attach" button.'),
+      ),
+      h('div', { className: 'grid grid-cols-2 gap-3' },
+        h('label', { className: 'flex flex-col gap-1' },
+          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Size (GiB)'),
+          h('input', { type: 'number', min: 1, max: 500, value: size, onChange: e => setSize(e.target.value), className: 'input' }),
+        ),
+        h('label', { className: 'flex flex-col gap-1' },
+          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Mount path'),
+          h('input', { value: mount, onChange: e => setMount(e.target.value), className: 'input', placeholder: '/mnt/data' }),
+        ),
+      ),
+    ),
   );
 }
 
@@ -2550,47 +2589,51 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
   const [target, setTarget] = useState('');
   const [mount, setMount] = useState('/mnt/data');
   const [busy, setBusy] = useState(false);
+  const volHost = volume.hostId ?? volume.host_id;
   useEffect(() => {
     api.get('/v1/sandboxes?paginated=true&limit=200').then(r => {
-      const candidates = (r.rows || r).filter(s =>
-        s.state === 'running' && (s.hostId === volume.hostId || s.host_id === (volume.hostId ?? volume.host_id))
-      );
-      setSandboxes(candidates);
-      if (candidates[0]) setTarget(candidates[0].id);
+      // Show ALL running sandboxes — disable cross-host ones in the picker
+      // rather than hide them, so the user understands WHY they can't pick
+      // (instead of staring at an empty list).
+      const all = (r.rows || r).filter(s => s.state === 'running');
+      setSandboxes(all);
+      const sameHost = all.find(s => (s.hostId ?? s.host_id) === volHost);
+      if (sameHost) setTarget(sameHost.id);
     }).catch(() => setSandboxes([]));
-  }, [api, volume.id, volume.hostId]);
+  }, [api, volume.id, volHost]);
   const submit = async () => {
     if (!target) return;
     setBusy(true);
     try { await api.post(`/v1/volumes/${volume.id}/attach`, { sandbox_id: target, mount_path: mount });
-          toast.success(`attached to ${target} at ${mount}`); onDone();
+          toast.success(`attached to ${target.slice(0, 22)} at ${mount}`); onDone();
     } catch { /* toasted */ } finally { setBusy(false); }
   };
+  const sameHostCount = (sandboxes ?? []).filter(s => (s.hostId ?? s.host_id) === volHost).length;
   return h(Modal, { title: `Attach ${volume.id}`, onClose },
     h('div', { className: 'text-[12px] text-zinc-500 mb-3 leading-relaxed' },
-      'Hot-attach via CH ', h('code', { className: 'text-zinc-400' }, 'virtio-blk add-disk'), ' + guest mount (~300 ms).',
-      h('br'),
-      h('span', { className: 'text-zinc-600' },
-        'Volumes are host-local in v1 — the backing ext4 file lives on the host that owns the volume. ',
-        'Only running sandboxes on host ',
-        h('code', { className: 'text-zinc-400' }, (volume.hostId ?? volume.host_id ?? '?').slice(0, 22)),
-        ' can attach.',
-      ),
+      'Hot-attach via CH ', h('code', { className: 'text-zinc-400' }, 'virtio-blk add-disk'),
+      ' + guest mount (~300 ms). Volumes are host-local in v1, so the sandbox must be on the same host.',
     ),
     sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
-    : sandboxes.length === 0 ? h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2' },
-        'No running sandboxes on this volume\'s host. ',
-        h('span', { className: 'text-amber-500/80' },
-          'Either spawn one on this host (pin via region), or pass volume_ids at create-time for cold-attach.'))
     : h(React.Fragment, null,
-        h('div', { className: 'label' }, 'sandbox'),
+        h('div', { className: 'label' }, `sandbox (${sameHostCount} on same host · others greyed out)`),
         h('select', { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
-          sandboxes.map(s => h('option', { key: s.id, value: s.id }, s.id, ' (', s.templateName ?? s.template_name ?? s.template, ')'))),
+          sandboxes.length === 0
+            ? h('option', { value: '', disabled: true }, 'no running sandboxes — spawn one first')
+            : sandboxes.map(s => {
+                const sHost = s.hostId ?? s.host_id;
+                const sameHost = sHost === volHost;
+                const label = `${s.id.slice(0, 22)}${sameHost ? '' : ' — different host (' + (sHost ?? '?').slice(0, 10) + ')'}`;
+                return h('option', { key: s.id, value: s.id, disabled: !sameHost }, label);
+              }),
+        ),
+        sameHostCount === 0 && sandboxes.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' },
+          'All your running sandboxes are on a different host than this volume. Either delete + recreate the volume via "+ new volume" picking one of your sandboxes, or spawn a fresh sandbox on the volume\'s host.'),
         h('div', { className: 'label' }, 'mount path'),
         h('input', { value: mount, onChange: e => setMount(e.target.value), className: 'input mb-4', placeholder: '/mnt/data' }),
         h('div', { className: 'flex justify-end gap-2' },
           h('button', { onClick: onClose, className: 'btn-ghost' }, 'cancel'),
-          h('button', { onClick: submit, disabled: busy, className: 'btn-primary' }, busy ? 'attaching…' : 'attach'),
+          h('button', { onClick: submit, disabled: busy || !target || sameHostCount === 0, className: 'btn-primary' }, busy ? 'attaching…' : 'attach'),
         ),
       ),
   );

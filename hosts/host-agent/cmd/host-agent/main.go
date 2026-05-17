@@ -1246,10 +1246,15 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	if os.Getenv("DNAH_SERIAL_LOG") == "1" {
 		serialArg = "file=" + filepath.Join(jailDir, "console.log")
 	}
+	// shared=on is REQUIRED when we attach --fs (virtio-fs uses vhost-user
+	// which mandates a shared memory backend). Without it CH dies in <30 ms
+	// with "VhostUserRequiresSharedMemory" before the guest even runs. We
+	// always pass shared=on so the same args work whether virtiofsd starts
+	// or not — perf cost is negligible (still THP + KSM-mergeable).
 	args = append(args,
 		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init "+netCmdline+volCmdline+envCmdline,
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
-		"--memory", fmt.Sprintf("size=%dM,thp=on,mergeable=on", ramMb),
+		"--memory", fmt.Sprintf("size=%dM,thp=on,mergeable=on,shared=on", ramMb),
 		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
 		"--serial", serialArg, "--console", "off",
 		"--seccomp", "true",

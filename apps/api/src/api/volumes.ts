@@ -68,18 +68,71 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Wait for completion (≤30s for sparse file alloc — should be near-instant)
     const deadline = Date.now() + 30_000;
+    let backingPath = '';
     while (Date.now() < deadline) {
       const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
       if (cmd?.status === 'done') {
         const r = (cmd.result ?? {}) as any;
-        await db.update(volumes).set({ state: 'available', backingPath: r.path }).where(eq(volumes.id, id));
+        backingPath = r.path;
+        await db.update(volumes).set({ state: 'available', backingPath }).where(eq(volumes.id, id));
         await audit(auth, 'volume.create', id, c);
-        return c.json({ id, size_gb: body.size_gb, state: 'available', mount_path: body.mount_path, host_id: host.id });
+        break;
       }
       if (cmd?.status === 'failed') return c.json({ error: 'volume create failed', detail: cmd.errorMessage }, 500);
       await Bun.sleep(50);
     }
-    return c.json({ error: 'volume create timed out' }, 504);
+    if (!backingPath) return c.json({ error: 'volume create timed out' }, 504);
+
+    // Chain attach when sandbox_id was provided AND that sandbox is running.
+    // Means the caller goes from zero to mounted-and-usable in one HTTP call
+    // — the previous flow (create, then click attach in the UI) was a
+    // user-hostile dead-end whenever the volume landed on a different host
+    // than the user's sandbox.
+    if (body.sandbox_id) {
+      const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, body.sandbox_id)).limit(1);
+      if (sbx && sbx.state === 'running' && sbx.hostId === host.id) {
+        const attachCmdId = `cmd_${ulid()}`;
+        await db.insert(hostCommands).values({
+          id: attachCmdId, hostId: host.id, sandboxId: body.sandbox_id, op: 'volume.attach',
+          payload: { sandboxId: body.sandbox_id, volumeId: id, backingPath, mountPath: body.mount_path },
+          status: 'pending',
+        });
+        const attachDeadline = Date.now() + 30_000;
+        while (Date.now() < attachDeadline) {
+          const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, attachCmdId)).limit(1);
+          if (cmd?.status === 'done') {
+            const r = (cmd.result ?? {}) as any;
+            await db.update(volumes).set({
+              state: 'attached', attachedTo: body.sandbox_id,
+              attachedDevicePath: r.device_path ?? null,
+              attachedAt: new Date(),
+            }).where(eq(volumes.id, id));
+            await audit(auth, 'volume.attach', id, c);
+            return c.json({
+              id, size_gb: body.size_gb, state: 'attached',
+              mount_path: body.mount_path, host_id: host.id,
+              attached_to: body.sandbox_id, device_path: r.device_path,
+            });
+          }
+          if (cmd?.status === 'failed') {
+            // Volume still exists in 'available' state — caller can retry /attach.
+            return c.json({
+              id, size_gb: body.size_gb, state: 'available',
+              mount_path: body.mount_path, host_id: host.id,
+              warning: `volume created but auto-attach failed: ${cmd.errorMessage} — retry via /v1/volumes/${id}/attach`,
+            }, 207);
+          }
+          await Bun.sleep(50);
+        }
+        // Attach timed out — volume is created, attach is still pending; caller can poll.
+        return c.json({
+          id, size_gb: body.size_gb, state: 'available',
+          mount_path: body.mount_path, host_id: host.id,
+          warning: 'volume created but auto-attach timed out — check /v1/volumes/' + id,
+        }, 207);
+      }
+    }
+    return c.json({ id, size_gb: body.size_gb, state: 'available', mount_path: body.mount_path, host_id: host.id });
   })
 
   .get('/', async (c) => {
