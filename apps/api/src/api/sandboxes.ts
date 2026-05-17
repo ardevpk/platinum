@@ -292,6 +292,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (count >= cap) {
         return c.json({ error: `org sandbox cap reached (${count}/${cap}) — delete some, or ask the operator to raise DNAH_ORG_MAX_SANDBOXES`, count, cap }, 429);
       }
+
+      // Concurrent-in-flight cap: prevents spawn bursts from CPU-thrashing
+      // a host (every started VM contends for cores during early boot →
+      // invm-agent ping cascades into 90s timeouts → mass failed-start).
+      // Counts only early-lifecycle states; once a sandbox reaches running/
+      // stopped it stops contributing.
+      const inflightCap = parseInt(process.env.DNAH_ORG_MAX_INFLIGHT ?? '10');
+      const [{ inflight }] = await db.execute(sqlExpr`
+        SELECT count(*)::int AS inflight FROM sandboxes
+         WHERE org_id = ${auth.orgId}
+           AND deleted_at IS NULL
+           AND state IN ('provisioning', 'starting')
+      `) as any;
+      if (inflight >= inflightCap) {
+        return c.json({ error: `too many starts in flight (${inflight}/${inflightCap}) — wait a few seconds, or ask the operator to raise DNAH_ORG_MAX_INFLIGHT`, inflight, cap: inflightCap }, 429);
+      }
     }
 
     // Resolve effective region: caller's body wins; else inherit the template's

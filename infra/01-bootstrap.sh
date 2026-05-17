@@ -111,7 +111,10 @@ log "7/10 Data dir at /var/dnah/data (XFS-loop with reflink=1 inside the RAID1 r
 # Workaround: create a sparse XFS file with reflink=1 and loop-mount it.
 # Lose: tiny perf vs raw block. Keep: reflink semantics for fast template clones.
 DATA_IMG="/var/dnah/data.xfs"
-DATA_SIZE_GB="${DATA_DISK_SIZE_GB:-300}"
+# 1 TiB default — a busy host churns 25-50 GB/day in failed-start rootfs copies
+# plus per-sandbox snapshots before the reaper catches up. 300 GB filled in
+# under a day under stress and bricked every spawn with ENOSPC.
+DATA_SIZE_GB="${DATA_DISK_SIZE_GB:-1024}"
 if ! mountpoint -q /var/dnah/data; then
   if [ ! -f "$DATA_IMG" ]; then
     mkdir -p /var/dnah
@@ -124,6 +127,26 @@ if ! mountpoint -q /var/dnah/data; then
     echo "$DATA_IMG /var/dnah/data xfs loop,defaults,noatime,nodiratime 0 0" >> /etc/fstab
   mount /var/dnah/data || mount -o loop "$DATA_IMG" /var/dnah/data
   ok "/var/dnah/data mounted (XFS reflink=1)"
+fi
+
+# Auto-grow an existing image up to DATA_SIZE_GB. Lets us bump the default and
+# have re-runs upgrade existing hosts without manual ops. XFS supports online
+# grow; we extend the backing file → refresh the loop device → xfs_growfs.
+if mountpoint -q /var/dnah/data; then
+  cur_bytes=$(stat -c %s "$DATA_IMG" 2>/dev/null || echo 0)
+  want_bytes=$(( DATA_SIZE_GB * 1024 * 1024 * 1024 ))
+  if [ "$cur_bytes" -lt "$want_bytes" ]; then
+    log "Growing $DATA_IMG: $((cur_bytes / 1024 / 1024 / 1024))G → ${DATA_SIZE_GB}G (online)"
+    truncate -s "${DATA_SIZE_GB}G" "$DATA_IMG"
+    loop_dev=$(losetup -j "$DATA_IMG" | head -1 | cut -d: -f1)
+    if [ -n "$loop_dev" ]; then
+      losetup -c "$loop_dev"
+      xfs_growfs /var/dnah/data >/dev/null
+      ok "XFS grown to ${DATA_SIZE_GB}G on $loop_dev"
+    else
+      warn "could not find loop device for $DATA_IMG — re-mount may be needed"
+    fi
+  fi
 fi
 mkdir -p /var/dnah/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wireguard,builds}
 chown -R daytonah:daytonah /var/dnah

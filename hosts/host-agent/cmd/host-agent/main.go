@@ -341,6 +341,16 @@ func main() {
 		t := time.NewTicker(60 * time.Second)
 		for range t.C { sweepOrphanCH() }
 	}()
+	// 1.7. Sweep orphan tuntap devices — created by setupTAP but never
+	// successfully claimed by CH (rootfs flock, bridge cap, OOM, …). Without
+	// this they leak indefinitely and eventually saturate the 1024-port
+	// bridge cap → every new spawn fails with RTNETLINK Exchange full.
+	// Boot-time + every 5 min.
+	sweepOrphanTaps()
+	go func() {
+		t := time.NewTicker(5 * time.Minute)
+		for range t.C { sweepOrphanTaps() }
+	}()
 	// CH binds the vsock unix socket with mode 0600 owned by root. Every 2 s
 	// scan jail dirs and chmod any vsock.sock to 0666 so the control-plane
 	// (running as ubuntu) can dial it. The per-spawn goroutine inside
@@ -1353,6 +1363,62 @@ func sweepOrphanCH() {
 		}
 	}
 	if reaped > 0 { log.Printf("[host-agent] sweepOrphanCH reaped %d orphan CH processes", reaped) }
+}
+
+// sweepOrphanTaps deletes dnah-* tuntap devices that no live process has open.
+//
+// Why: setupTAP creates a tuntap before launching CH. If CH fails to start
+// (rootfs flock, OOM, bridge cap reached, etc.) the tap leaks. Over hours
+// these pile up — we've seen 20k+ orphans on a single host, exhausting the
+// 1024-port bridge cap and kernel netdevice memory.
+//
+// In-use detection: a tuntap fd held by any process exposes its name via
+// /proc/<pid>/fdinfo/<fd>'s `iff:` line. Bulletproof against pgrep cmdline
+// quirks (e.g. -x silently capping at 15 chars).
+//
+// Race guard: a freshly-created tap exists for ~200ms before CH opens it.
+// Skip taps younger than 60s by checking /sys/class/net/<name> mtime.
+func sweepOrphanTaps() {
+	inUse := map[string]bool{}
+	procs, err := os.ReadDir("/proc")
+	if err != nil { return }
+	for _, p := range procs {
+		if _, err := strconv.Atoi(p.Name()); err != nil { continue }
+		fdinfoDir := filepath.Join("/proc", p.Name(), "fdinfo")
+		fds, err := os.ReadDir(fdinfoDir)
+		if err != nil { continue }
+		for _, fd := range fds {
+			data, err := os.ReadFile(filepath.Join(fdinfoDir, fd.Name()))
+			if err != nil { continue }
+			for _, line := range strings.Split(string(data), "\n") {
+				if !strings.HasPrefix(line, "iff:") { continue }
+				name := strings.TrimSpace(strings.TrimPrefix(line, "iff:"))
+				if name != "" { inUse[name] = true }
+			}
+		}
+	}
+	out, err := exec.Command("ip", "tuntap", "show").Output()
+	if err != nil { log.Printf("[reaper] ip tuntap show: %v", err); return }
+	deleted, skippedYoung := 0, 0
+	for _, line := range strings.Split(string(out), "\n") {
+		colon := strings.IndexByte(line, ':')
+		if colon < 0 { continue }
+		name := line[:colon]
+		if !strings.HasPrefix(name, "dnah-") { continue }
+		if inUse[name] { continue }
+		if st, err := os.Stat(filepath.Join("/sys/class/net", name)); err == nil {
+			if time.Since(st.ModTime()) < 60*time.Second {
+				skippedYoung++
+				continue
+			}
+		}
+		if err := exec.Command("ip", "tuntap", "del", "mode", "tap", "name", name).Run(); err == nil {
+			deleted++
+		}
+	}
+	if deleted > 0 || skippedYoung > 0 {
+		log.Printf("[reaper] tuntap sweep: deleted=%d in_use=%d skipped_young=%d", deleted, len(inUse), skippedYoung)
+	}
 }
 
 // watchCHExit blocks on cmd.Wait() and notifies the control plane when CH exits

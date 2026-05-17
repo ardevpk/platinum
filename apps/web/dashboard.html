@@ -932,6 +932,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // come from /v1/regions which lists regions with at least one ready host.
   const [region, setRegion]   = useState('');
   const [regions, setRegions] = useState([]);
+  // Volume cold-attach: pick zero or more available volumes at spawn time.
+  // Backend pins host to volume's host and rejects volumes from multiple hosts.
+  // We filter the picker to one host at a time to make that constraint obvious.
+  const [vols, setVols]       = useState([]);
+  const [volIds, setVolIds]   = useState([]);
   // Lifecycle type — Daytona-style. 'persistent' (default, kept around
   // forever) or 'ephemeral' (auto-stop after 15 min idle · auto-archive
   // after 7 d stopped · auto-delete after 30 d).
@@ -966,7 +971,15 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       }
     }).catch(() => {});
     api.get('/v1/regions').then(rows => setRegions(rows || [])).catch(() => {});
+    api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
   }, [api, authedAt]);
+
+  // Volume picker constraint: backend rejects volumes from different hosts.
+  // Compute the host pin once any volume is selected so we can grey-out others.
+  const pinnedVolHost = volIds.length === 0 ? null
+    : vols.find(v => v.id === volIds[0])?.hostId ?? null;
+  const toggleVol = (id) => setVolIds(curr =>
+    curr.includes(id) ? curr.filter(x => x !== id) : [...curr, id]);
 
   // Whenever the selected template changes, snap specs to its defaults so the
   // user doesn't have to know that kortix wants 4 cores / 8 GiB / 4 GiB disk.
@@ -1023,11 +1036,15 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         template: tpl, cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
         type: sbxType,
         ...(region.trim() ? { region: region.trim() } : {}),
+        ...(volIds.length ? { volume_ids: volIds } : {}),
         ...(env      ? { env } : {}),
         ...(metadata ? { metadata } : {}),
       });
-      toast.success(`spawning ${r.id} (${tpl}${r.warm ? ' · warm' : ''})`);
+      toast.success(`spawning ${r.id} (${tpl}${r.warm ? ' · warm' : ''}${volIds.length ? ` · ${volIds.length} vol` : ''})`);
       setSpawnOpen(false);
+      setVolIds([]);
+      // Refresh volume list — selected ones flipped to 'attached'
+      api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
       setOffset(0); await refresh();
     } catch { /* useApi already toasted the error */ }
     finally { setCreating(false); }
@@ -1154,6 +1171,38 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
               h('option', { value: '' }, 'any (scheduler picks)'),
               regions.map(r => h('option', { key: r.region, value: r.region }, r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'))),
             ),
+      ),
+
+      vols.length > 0 && h('div', { className: 'flex flex-col gap-1 col-span-2' },
+        h('div', { className: 'flex items-center justify-between' },
+          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
+            `Volumes (${volIds.length} of ${vols.length} selected)`),
+          pinnedVolHost && h('span', { className: 'text-[10px] text-amber-400' },
+            `host pinned: ${pinnedVolHost.slice(0, 22)}`),
+        ),
+        h('div', { className: 'frame max-h-40 overflow-auto divide-y divide-zinc-900' },
+          vols.map(v => {
+            const disabled = pinnedVolHost && v.hostId !== pinnedVolHost;
+            const checked  = volIds.includes(v.id);
+            return h('label', {
+              key: v.id,
+              className: 'flex items-center gap-2 px-3 py-1.5 text-[12px] ' +
+                (disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/40'),
+              title: disabled ? 'volume on a different host than your other selection' : '',
+            },
+              h('input', {
+                type: 'checkbox', checked, disabled,
+                onChange: () => !disabled && toggleVol(v.id),
+                className: 'accent-brand-500',
+              }),
+              h('span', { className: 'font-mono text-zinc-200 flex-1 truncate' }, v.id),
+              h('span', { className: 'text-zinc-500' }, `${v.sizeGb ?? v.size_gb} GiB`),
+              h('span', { className: 'text-zinc-600' }, v.mountPath ?? v.mount_path ?? '/mnt/data'),
+            );
+          })
+        ),
+        h('span', { className: 'text-[11px] text-zinc-600' },
+          'Cold-attach at create. Sandbox lands on the volume\'s host. Manage volumes in the Volumes tab.'),
       ),
 
       h('label', { className: 'flex flex-col gap-1 col-span-2' },
