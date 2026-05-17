@@ -1,7 +1,7 @@
 {
   "name": "@daytonah/sdk",
-  "version": "0.1.0",
-  "description": "DaytoNah TypeScript SDK",
+  "version": "0.2.0",
+  "description": "DaytoNah TypeScript SDK — typed client for hardware-isolated sandbox microVMs.",
   "type": "module",
   "main": "dist/index.js",
   "module": "dist/index.js",

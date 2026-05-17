@@ -2636,6 +2636,22 @@ func loadAndResume(sandboxID string) (string, error) {
 	// path to flip the sandbox to failed-start.
 	_ = os.Remove(apiSock)
 	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
+
+	// Restart virtiofsd at the SAME socket path before CH --restore. The CH
+	// snapshot config references --fs socket=<jailDir>/virtiofs.sock; that
+	// socket was unlinked when pauseAndSave killed the prior virtiofsd. If we
+	// don't bring it back, CH starts then dies immediately with "VM could not
+	// resume" because the vhost-user device can't connect. The share dir itself
+	// is preserved across pause (stopVMKeepDisk doesn't remove jailDir/share).
+	vfsdCmd, _, vfsdErr := startVirtiofsd(sandboxID, jailDir)
+	if vfsdErr != nil {
+		// Don't fail the whole resume — if the original sandbox was spawned by
+		// an older host-agent it might not have a share dir and the snapshot
+		// config might not include --fs at all. Let CH try; if it depended on
+		// virtiofsd it'll die and we'll surface the failed-start cleanly.
+		log.Printf("[host-agent] resume %s: virtiofsd restart failed (proceeding): %v", sandboxID, vfsdErr)
+	}
+
 	args := []string{
 		"--api-socket", apiSock,
 		"--restore", "source_url=file://" + snapDir + ",prefault=off",
@@ -2645,13 +2661,14 @@ func loadAndResume(sandboxID string) (string, error) {
 	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		killVirtiofsd(vfsdCmd)
 		teardownTAP(meta.Tap)
 		return "", fmt.Errorf("ch start: %w", err)
 	}
 	// Track immediately so sweepOrphanCH doesn't reap us during the
 	// api.sock-wait + resume window.
 	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{cmd: cmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac}
+	vms[sandboxID] = &vmEntry{cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd)
 	for i := 0; i < 200; i++ {
@@ -2676,23 +2693,33 @@ func loadAndResume(sandboxID string) (string, error) {
 // disk lock + api.sock — the new CH would then fail with
 // `Failed to get Write lock for disk image` and die silently → failed-start.
 func killCHAndWait(cmd *exec.Cmd, jailDir string) {
-	if cmd == nil || cmd.Process == nil { return }
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() { _, _ = cmd.Process.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-done   // ALWAYS wait for reap, no early return
+	if cmd != nil && cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		done := make(chan struct{})
+		go func() { _, _ = cmd.Process.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-done   // ALWAYS wait for reap, no early return
+		}
 	}
+
+	// Belt-and-braces: also kill any OTHER cloud-hypervisor processes whose
+	// --api-socket points into this jailDir. The vms[] entry might track only
+	// one Cmd handle, but a restart/recovery cycle (or a previous botched
+	// pause) can leave a second CH running on the same jail — that ghost
+	// holds the rootfs flock and a subsequent --restore hits AlreadyLocked
+	// → failed-start. pgrep is cheap; ~5 ms.
+	killOrphanCHForJail(jailDir)
+
 	// CH may release the flock asynchronously (kernel close-on-exit). Poll the
 	// rootfs file with a non-blocking exclusive flock until it succeeds, capped
-	// at 5s. Without this, the next CH on the SAME jail dir hits
+	// at 10s. Without this, the next CH on the SAME jail dir hits
 	// `AlreadyLocked` and exits → failed-start.
 	rootfs := filepath.Join(jailDir, "rootfs.ext4")
 	if _, err := os.Stat(rootfs); err == nil {
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			f, err := os.OpenFile(rootfs, os.O_RDWR, 0)
 			if err != nil { time.Sleep(50 * time.Millisecond); continue }
@@ -2704,6 +2731,28 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 			f.Close()
 			time.Sleep(50 * time.Millisecond)
 		}
+		log.Printf("[host-agent] killCHAndWait: rootfs %s still locked after 10s; resume may fail with AlreadyLocked", rootfs)
+	}
+}
+
+// killOrphanCHForJail finds and kills any cloud-hypervisor processes whose
+// --api-socket sits inside the given jail directory. Used by killCHAndWait to
+// catch ghost CH processes that escape the tracked Cmd handle.
+func killOrphanCHForJail(jailDir string) {
+	out, err := exec.Command("pgrep", "-af", "cloud-hypervisor").Output()
+	if err != nil { return }
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" || !strings.Contains(line, "/usr/local/bin/cloud-hypervisor") { continue }
+		if !strings.Contains(line, jailDir) { continue }
+		fields := strings.Fields(line)
+		if len(fields) < 1 { continue }
+		pid, _ := strconv.Atoi(fields[0])
+		if pid <= 0 { continue }
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		// Best-effort reap; on Linux you can't waitpid on someone else's child,
+		// but the parent (typically systemd or the previous host-agent) handles
+		// the SIGCHLD. We just need the flock released, which the kernel does
+		// on close-on-exit.
 	}
 }
 

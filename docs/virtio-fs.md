@@ -80,10 +80,28 @@ for (const e of (await sbx.share.list("runs/r1")).entries) {
 }
 ```
 
+## Guest mount requires the kernel modules to be in the rootfs
+
+The host-side `/v1/sandboxes/:id/share/*` routes work on every sandbox the
+moment a virtiofsd-aware host-agent is rolled out (May 17 2026 onwards).
+The guest's `/mnt/dnah-share` mount, however, requires `fuse.ko` +
+`virtiofs.ko` to be present in the rootfs's `/lib/modules/<kver>/kernel/fs/fuse/`.
+Templates baked **before** May 17 2026 don't have them and will silently
+fall back to a non-existent `/mnt/dnah-share` directory. Re-run
+`infra/scripts/build-guest-rootfs.sh` for `dnah-base`, or rebuild your
+custom template, to pick up the new kernel modules.
+
+In the meantime, every other share operation works — clients can `share.put`
+and `share.get` files directly on the host-mirrored directory while the
+guest's own view catches up.
+
 ## Operational
 
 - **Process**: one `virtiofsd` per sandbox, launched by host-agent right
   before CH. Logs to `<jailDir>/virtiofsd.log`.
+- **Pause/resume**: virtiofsd is killed on pause to free the socket; a fresh
+  daemon is spawned at the same socket path before CH `--restore` so the
+  device can reconnect. The share dir on disk survives pause untouched.
 - **Flags**: `--sandbox=none --cache=auto --xattr --posix-acl`. We don't
   use `--sandbox=chroot` because the share root is already locked down at
   file-mode level (`chmod 0o775`, owned by the host-agent user).
