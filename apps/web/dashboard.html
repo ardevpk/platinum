@@ -828,9 +828,9 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
     ['billing',   'Billing'],
     ['webhooks',  'Webhooks'],
     ['account',   'Account'],
-    // Super-admin only — managing the host fleet is a cluster operator
-    // concern, not a per-org one.
-    ...(me?.role === 'admin' ? [['cluster', 'Cluster']] : []),
+    // Cluster/fleet management lives on /_admin/ for operators — not in the
+    // user-facing dashboard. End users (even admin ones) don't need to think
+    // about which host their sandbox lands on; that's the scheduler's job.
   ];
   const orgs = me?.orgs ?? [];
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
@@ -1091,7 +1091,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         className: 'btn-primary',
         onClick: create,
         disabled: creating || !tpl || regions.length === 0,
-        title: regions.length === 0 ? 'No regions with ready hosts — add one in Cluster' : '',
+        title: regions.length === 0 ? 'No regions with ready hosts — ask your admin' : '',
       }, creating ? 'spawning…' : 'Spawn sandbox'),
     ),
   },
@@ -1149,10 +1149,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Region'),
         regions.length === 0
           ? h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2' },
-              'No regions with ready hosts. ',
-              me?.role === 'admin'
-                ? h('a', { href: '#cluster', className: 'underline' }, 'Add a host →')
-                : 'Ask your admin to add a host before spawning.')
+              'No regions with ready hosts. Ask your admin — host fleet is managed from the operator panel.')
           : h('select', { value: region, onChange: e => setRegion(e.target.value), className: 'input' },
               h('option', { value: '' }, 'any (scheduler picks)'),
               regions.map(r => h('option', { key: r.region, value: r.region }, r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'))),
@@ -3056,7 +3053,12 @@ function App() {
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
   else if (tab === 'volumes')   body = h(Volumes,   { api, me, authedAt });
-  else if (tab === 'cluster')   body = h(Cluster,   { api, me, authedAt });
+  else if (tab === 'cluster')   {
+    // Anyone deep-linking #cluster gets bounced — the tab is gone, and host
+    // fleet management has moved to the operator panel at /_admin/.
+    if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+    body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Cluster management moved to ', h('a', { href: '/_admin/', className: 'underline' }, '/_admin/'), '.');
+  }
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()) });

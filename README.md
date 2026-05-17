@@ -206,7 +206,7 @@ If you find a regression we missed, the script that should have caught it is on 
 | Per-sandbox CPU / mem / disk metrics | partial | ✅ | ✅ | ✅ |
 | Lifecycle webhooks, HMAC-signed | ✅ Svix | ✅ | ✅ | ✅ |
 | Webhook delivery log + retry | ✅ | ✅ | ✅ | ✅ exp backoff |
-| Cross-host archive offload (S3) | ✅ | ✅ | ✅ | ✅ |
+| Cross-host archive offload (S3) | ✅ | ✅ | ✅ | ✅ any S3-compatible (Scaleway · R2 · MinIO · AWS) |
 | Continuous backup of running VM | ✅ hourly | partial | ✅ | ✅ 4 ms pause |
 | Restore from S3 on host loss | ✅ | — | ✅ | ✅ |
 | Fork (snapshot + clone) | 🟡 | 🟡 | 🟡 | ✅ ~66 ms |
