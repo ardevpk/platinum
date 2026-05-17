@@ -1300,42 +1300,89 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 // inside the guest. The same bytes are reachable from the host at
 // <jailDir>/share, which is what these routes operate on. Works on stopped
 // sandboxes too (handy for staging artefacts before /start).
+// ShareFilesModal — two modes:
+//   "guest" (default) = the whole guest filesystem via /v1/sandboxes/:id/files
+//                        (vsock RPC, paths anywhere — /workspace, /etc, /root…)
+//   "share"           = host↔guest exchange dir at /mnt/dnah-share, served by
+//                        /v1/sandboxes/:id/share (virtio-fs, bulk-friendly, also
+//                        readable/writable from outside the running guest)
+// People hitting the "files" button want to see what's in the VM — they
+// expect 'guest'. The share is an explicit exchange surface that starts empty.
 function ShareFilesModal({ api, sandbox, onClose }) {
-  const [cwd, setCwd]   = useState('');                     // path relative to share root
+  const [mode, setMode] = useState('guest'); // 'guest' | 'share'
+  const [cwd, setCwd]   = useState(mode === 'guest' ? '/workspace' : '');
   const [rows, setRows] = useState(null);
   const [err, setErr]   = useState('');
   const [busy, setBusy] = useState(false);
   const fileInputRef    = React.useRef(null);
 
+  // Switch mode → reset cwd to that mode's natural root.
+  const switchMode = (m) => { setMode(m); setRows(null); setErr(''); setCwd(m === 'guest' ? '/workspace' : ''); };
+
+  // ── URL builders for each mode ──────────────────────────────
+  // Guest FS uses absolute paths (/etc, /root, /workspace, …).
+  // Share uses relative paths under /mnt/dnah-share.
+  const u = {
+    listUrl:   () => mode === 'guest'
+      ? `/v1/sandboxes/${sandbox.id}/files/list?path=${encodeURIComponent(cwd || '/')}`
+      : `/v1/sandboxes/${sandbox.id}/share/list?path=${encodeURIComponent(cwd)}`,
+    childPath: (name) => mode === 'guest'
+      ? (cwd === '/' ? '/' + name : (cwd || '') + '/' + name)
+      : (cwd ? cwd + '/' + name : name),
+    getUrl:    (p) => mode === 'guest'
+      ? `/v1/sandboxes/${sandbox.id}/files?path=${encodeURIComponent(p)}`
+      : `/v1/sandboxes/${sandbox.id}/share/get?path=${encodeURIComponent(p)}`,
+    putReq:    (p, body) => mode === 'guest'
+      ? fetch(`/v1/sandboxes/${sandbox.id}/files?path=${encodeURIComponent(p)}`,
+              { method: 'PUT', credentials: 'include', body })
+      : fetch(`/v1/sandboxes/${sandbox.id}/share/put?path=${encodeURIComponent(p)}`,
+              { method: 'POST', credentials: 'include', body }),
+    mkdirUrl:  (p) => mode === 'guest'
+      ? `/v1/sandboxes/${sandbox.id}/files/mkdir?path=${encodeURIComponent(p)}`
+      : `/v1/sandboxes/${sandbox.id}/share/mkdir?path=${encodeURIComponent(p)}`,
+    delUrl:    (p, recurse) => mode === 'guest'
+      ? `/v1/sandboxes/${sandbox.id}/files?path=${encodeURIComponent(p)}${recurse ? '&recurse=true' : ''}`
+      : `/v1/sandboxes/${sandbox.id}/share/delete?path=${encodeURIComponent(p)}${recurse ? '&recursive=1' : ''}`,
+  };
+
   const refresh = useCallback(async () => {
     try {
-      const r = await api.get(`/v1/sandboxes/${sandbox.id}/share/list?path=${encodeURIComponent(cwd)}`);
-      // Directories first, then files, both alphabetical.
+      const r = await api.get(u.listUrl());
       const sorted = (r.entries || []).slice().sort((a, b) =>
         (Number(b.is_dir) - Number(a.is_dir)) || a.name.localeCompare(b.name));
       setRows(sorted); setErr('');
-    } catch (e) { setErr(String(e?.message || e)); setRows([]); }
-  }, [api, sandbox.id, cwd]);
+    } catch (e) {
+      // /files/list 404s if cwd doesn't exist (e.g. /workspace on a base
+      // template). Fall back gracefully to /.
+      if (mode === 'guest' && cwd !== '/' && String(e?.message || '').includes('404')) {
+        setCwd('/'); return;
+      }
+      setErr(String(e?.message || e)); setRows([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, sandbox.id, cwd, mode]);
   useEffect(() => { refresh(); }, [refresh]);
 
   const enter = (entry) => {
-    if (entry.is_dir) setCwd(cwd ? `${cwd}/${entry.name}` : entry.name);
+    if (!entry.is_dir) return;
+    setCwd(u.childPath(entry.name));
   };
   const up = () => {
-    if (!cwd) return;
-    const parts = cwd.split('/');
-    parts.pop();
-    setCwd(parts.join('/'));
+    if (mode === 'guest') {
+      if (cwd === '/' || !cwd) return;
+      const parts = cwd.split('/').filter(Boolean); parts.pop();
+      setCwd('/' + parts.join('/'));
+    } else {
+      if (!cwd) return;
+      const parts = cwd.split('/'); parts.pop();
+      setCwd(parts.join('/'));
+    }
   };
   const download = async (entry) => {
-    const p = cwd ? `${cwd}/${entry.name}` : entry.name;
-    // We can't put an Authorization header on <a href> directly, so go
-    // through fetch (cookie-session is sent via credentials: 'include')
-    // and trigger the save via a blob: URL + invisible <a>.
+    const p = u.childPath(entry.name);
     try {
       setBusy(true);
-      const r = await fetch(`/v1/sandboxes/${sandbox.id}/share/get?path=${encodeURIComponent(p)}`,
-                            { credentials: 'include' });
+      const r = await fetch(u.getUrl(p), { credentials: 'include' });
       if (!r.ok) throw new Error(`download ${r.status}: ${await r.text().catch(() => '')}`);
       const blob = await r.blob();
       const url = URL.createObjectURL(blob);
@@ -1349,47 +1396,50 @@ function ShareFilesModal({ api, sandbox, onClose }) {
     setBusy(true);
     try {
       for (const f of files) {
-        const dest = cwd ? `${cwd}/${f.name}` : f.name;
-        const r = await fetch(`/v1/sandboxes/${sandbox.id}/share/put?path=${encodeURIComponent(dest)}`, {
-          method: 'POST', credentials: 'include', body: f,
-        });
+        const dest = u.childPath(f.name);
+        const r = await u.putReq(dest, f);
         if (!r.ok) throw new Error(`upload ${f.name}: ${r.status} ${r.statusText}`);
       }
       toast.success(`uploaded ${files.length} file${files.length === 1 ? '' : 's'}`);
       await refresh();
     } catch (e) { toast.error(String(e?.message || e)); } finally { setBusy(false); }
   };
-  const onDrop = (e) => {
-    e.preventDefault(); e.stopPropagation();
-    upload(e.dataTransfer?.files);
-  };
+  const onDrop = (e) => { e.preventDefault(); e.stopPropagation(); upload(e.dataTransfer?.files); };
   const onDragOver = (e) => { e.preventDefault(); };
   const mkdir = async () => {
     const name = prompt('New directory name:');
     if (!name) return;
-    const p = cwd ? `${cwd}/${name}` : name;
-    try { await api.post(`/v1/sandboxes/${sandbox.id}/share/mkdir?path=${encodeURIComponent(p)}`, {}); await refresh(); }
+    const p = u.childPath(name);
+    try { await api.post(u.mkdirUrl(p), {}); await refresh(); }
     catch (e) { toast.error(String(e?.message || e)); }
   };
   const del = async (entry) => {
-    const p = cwd ? `${cwd}/${entry.name}` : entry.name;
+    const p = u.childPath(entry.name);
     if (!confirm(`Delete ${entry.is_dir ? 'directory tree' : 'file'} "${p}"?`)) return;
     try {
-      await api.del(`/v1/sandboxes/${sandbox.id}/share/delete?path=${encodeURIComponent(p)}${entry.is_dir ? '&recursive=1' : ''}`);
+      await api.del(u.delUrl(p, entry.is_dir));
       await refresh();
     } catch (e) { toast.error(String(e?.message || e)); }
   };
 
   const fmtBytes = (n) => {
+    if (n == null) return '—';
     if (n < 1024) return n + ' B';
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
     if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MiB';
     return (n / 1024 / 1024 / 1024).toFixed(2) + ' GiB';
   };
 
+  const tabBtn = (id, label) => h('button', {
+    onClick: () => switchMode(id), disabled: busy,
+    className: 'px-3 py-1 text-[12px] frame ' + (mode === id ? 'border-brand-500 bg-brand-500/10 text-brand-300' : 'frame-hover text-zinc-400'),
+  }, label);
+
   return h(Modal, {
     title: `Files · ${sandbox.id}`,
-    subtitle: `/mnt/dnah-share inside the guest · virtio-fs · drop files anywhere to upload`,
+    subtitle: mode === 'guest'
+      ? 'Browse the running guest filesystem over vsock. Paths are absolute (/etc, /workspace, …).'
+      : '/mnt/dnah-share — explicit host↔guest exchange dir (virtio-fs). Drop files to upload.',
     onClose, wide: true,
     footer: h(React.Fragment, null,
       h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
@@ -1401,23 +1451,30 @@ function ShareFilesModal({ api, sandbox, onClose }) {
     ),
   },
     h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2', style: { minHeight: 360 } },
-      h('div', { className: 'flex items-center gap-2 text-[12px] mb-1' },
-        h('button', { className: 'btn-ghost', disabled: !cwd, onClick: up }, '..'),
-        h('span', { className: 'text-zinc-500' }, '/'),
-        h('span', { className: 'text-zinc-200 font-mono truncate' }, cwd || '(root)'),
+      h('div', { className: 'flex items-center gap-2 mb-1' },
+        tabBtn('guest', 'Guest filesystem'),
+        tabBtn('share', 'Share (/mnt/dnah-share)'),
+      ),
+      h('div', { className: 'flex items-center gap-2 text-[12px]' },
+        h('button', { className: 'btn-ghost', disabled: !cwd || cwd === '/', onClick: up }, '..'),
+        h('span', { className: 'text-zinc-500' }, mode === 'guest' ? '' : '/'),
+        h('span', { className: 'text-zinc-200 font-mono truncate' }, cwd || (mode === 'guest' ? '/' : '(share root)')),
       ),
       err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
       h('div', { className: 'frame' },
         rows === null
           ? h('div', { className: 'p-6 text-center text-zinc-500 text-[12px]' }, 'loading…')
           : rows.length === 0
-            ? h('div', { className: 'p-8 text-center text-zinc-500 text-[12px]' }, 'Empty. Drop files here, or click upload.')
+            ? h('div', { className: 'p-8 text-center text-zinc-500 text-[12px]' },
+                mode === 'guest'
+                  ? 'Empty directory. Drop files to upload (writes to the guest FS over vsock).'
+                  : 'Empty. The share starts empty by design — it\'s an explicit exchange dir, not a mirror of the guest. Drop files here to push them to /mnt/dnah-share, or write to /mnt/dnah-share from inside the guest.')
             : h('table', { className: 'w-full data-table' },
                 h('thead', { className: 'bg-zinc-950 text-zinc-500' },
                   h('tr', null,
                     h('th', { className: 'text-left' }, 'name'),
                     h('th', { className: 'text-right' }, 'size'),
-                    h('th', { className: 'text-left' }, 'modified'),
+                    mode === 'share' && h('th', { className: 'text-left' }, 'modified'),
                     h('th', { className: 'text-right' }, 'actions'),
                   )),
                 h('tbody', { className: 'divide-y divide-zinc-900' },
@@ -1426,7 +1483,7 @@ function ShareFilesModal({ api, sandbox, onClose }) {
                               onClick: () => enter(r) },
                       r.is_dir ? '📁 ' : '📄 ', r.name),
                     h('td', { className: 'text-right text-zinc-500 text-[12px] tabular-nums' }, r.is_dir ? '—' : fmtBytes(r.size)),
-                    h('td', { className: 'text-zinc-500 text-[12px]' }, new Date(r.mtime_ms).toLocaleString()),
+                    mode === 'share' && h('td', { className: 'text-zinc-500 text-[12px]' }, r.mtime_ms ? new Date(r.mtime_ms).toLocaleString() : '—'),
                     h('td', { className: 'text-right whitespace-nowrap' },
                       !r.is_dir && h(IconBtn, { icon: 'download', label: 'download', onClick: () => download(r) }),
                       h(IconBtn, { icon: 'trash', label: 'delete', onClick: () => del(r), danger: true }),
@@ -1435,7 +1492,9 @@ function ShareFilesModal({ api, sandbox, onClose }) {
                 )),
       ),
       h('div', { className: 'text-[11px] text-zinc-600' },
-        'Bypasses vsock — file ops hit the host-side virtio-fs share directly. Works while the sandbox is paused too.'),
+        mode === 'guest'
+          ? 'Guest filesystem via vsock RPC — paths are absolute. Files written here land inside the running VM.'
+          : 'Bypasses vsock — file ops hit the host-side virtio-fs share directly. Works while the sandbox is paused too.'),
     ),
   );
 }
