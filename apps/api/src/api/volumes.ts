@@ -14,6 +14,12 @@ import type { AuthCtx } from '../auth';
 const CreateBody = z.object({
   size_gb: z.number().int().min(1).max(500).default(1),
   mount_path: z.string().default('/mnt/data'),
+  // Pin the volume to a specific host. Two ways: pass a sandbox_id (we look
+  // up its host) or a host_id directly. Both optional — omit for scheduler
+  // pick. Pinning to a sandbox is the common case: the volume only matters
+  // if it can attach somewhere, and v1 volumes are host-local.
+  sandbox_id: z.string().optional(),
+  host_id:    z.string().optional(),
 });
 
 export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -22,10 +28,27 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const body = CreateBody.parse(await c.req.json());
     const id = `vol_${ulid()}`;
-    // For simplicity: pick the first ready host with capacity (real impl: scheduler-style)
-    const [host] = await db.select().from(hosts)
-      .where(and(eq(hosts.state, 'ready'), sqlExpr`extract(epoch from now() - last_heartbeat) < 30`))
-      .limit(1);
+
+    // Resolve target host: explicit host_id > sandbox_id's host > scheduler pick.
+    // Either explicit id must belong to this org (admin bypasses).
+    let host: { id: string } | undefined;
+    if (body.sandbox_id) {
+      const [sbx] = await db.select().from(sandboxes).where(and(
+        eq(sandboxes.id, body.sandbox_id),
+        (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+      )).limit(1);
+      if (!sbx) return c.json({ error: 'sandbox not found', sandbox_id: body.sandbox_id }, 404);
+      if (!sbx.hostId) return c.json({ error: 'sandbox has no host yet', sandbox_id: body.sandbox_id, state: sbx.state }, 409);
+      host = { id: sbx.hostId };
+    } else if (body.host_id) {
+      const [h] = await db.select().from(hosts).where(and(eq(hosts.id, body.host_id), eq(hosts.state, 'ready'))).limit(1);
+      if (!h) return c.json({ error: 'host not ready', host_id: body.host_id }, 409);
+      host = { id: h.id };
+    } else {
+      [host] = await db.select().from(hosts)
+        .where(and(eq(hosts.state, 'ready'), sqlExpr`extract(epoch from now() - last_heartbeat) < 30`))
+        .limit(1);
+    }
     if (!host) return c.json({ error: 'no host' }, 503);
 
     await db.insert(volumes).values({
