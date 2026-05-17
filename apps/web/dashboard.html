@@ -1455,10 +1455,31 @@ function ShareFilesModal({ api, sandbox, onClose }) {
         tabBtn('guest', 'Guest filesystem'),
         tabBtn('share', 'Share (/mnt/dnah-share)'),
       ),
-      h('div', { className: 'flex items-center gap-2 text-[12px]' },
-        h('button', { className: 'btn-ghost', disabled: !cwd || cwd === '/', onClick: up }, '..'),
-        h('span', { className: 'text-zinc-500' }, mode === 'guest' ? '' : '/'),
-        h('span', { className: 'text-zinc-200 font-mono truncate' }, cwd || (mode === 'guest' ? '/' : '(share root)')),
+      // Clickable breadcrumb. Each segment jumps to that level — no .. button.
+      // Guest mode: absolute paths starting at `/`; share mode: relative under share root.
+      h('nav', { className: 'flex items-center gap-1 text-[12px] font-mono flex-wrap', 'aria-label': 'path' },
+        (() => {
+          const parts = (mode === 'guest' ? cwd : cwd).split('/').filter(Boolean);
+          const rootLabel = mode === 'guest' ? '/' : 'share';
+          const rootCwd   = mode === 'guest' ? '/' : '';
+          const crumb = (label, target, isLast) => h('button', {
+            key: target || '_root',
+            onClick: () => setCwd(target),
+            disabled: isLast,
+            className: 'px-1 py-0.5 ' + (isLast
+              ? 'text-zinc-200 cursor-default'
+              : 'text-zinc-400 hover:text-brand-300 hover:underline cursor-pointer'),
+          }, label);
+          const sep = (key) => h('span', { key: 'sep-' + key, className: 'text-zinc-700' }, '/');
+          const out = [crumb(rootLabel, rootCwd, parts.length === 0)];
+          let acc = mode === 'guest' ? '' : '';
+          parts.forEach((p, i) => {
+            acc = mode === 'guest' ? acc + '/' + p : (acc ? acc + '/' + p : p);
+            out.push(sep(i));
+            out.push(crumb(p, acc, i === parts.length - 1));
+          });
+          return out;
+        })(),
       ),
       err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
       h('div', { className: 'frame' },
