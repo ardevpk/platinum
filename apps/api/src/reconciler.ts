@@ -22,7 +22,7 @@ import { sql } from 'drizzle-orm';
 import { pingInvm } from './invmAgent';
 import { POOL_ORG_ID } from './warmPool';
 import { releaseCapacity } from './scheduler';
-import { ulid } from 'ulid';
+import { enqueueHostCommand } from './hostCommandPolicy';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -180,10 +180,10 @@ async function cycle(): Promise<void> {
   // data path). The DB integrity migration scrubbed existing ones; this
   // catches future drift so the count stays at 0 instead of growing.
   const ghosts = await db.execute(sql`
-    DELETE FROM ${hostCommands}
-     WHERE sandbox_id IS NOT NULL
-       AND sandbox_id NOT IN (SELECT id FROM ${sandboxes})
-     RETURNING id
+    DELETE FROM ${hostCommands} c
+     WHERE c.sandbox_id IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = c.sandbox_id)
+     RETURNING c.id
   `);
   if ((ghosts as any[]).length) {
     console.log(`[reconciler] deleted ${(ghosts as any[]).length} ghost host_commands`);
@@ -220,9 +220,9 @@ async function cycle(): Promise<void> {
   `);
   for (const row of (stopRows as any[])) {
     if (!row.host_id) continue;
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
-      payload: { sandboxId: row.id }, status: 'pending',
+    await enqueueHostCommand({
+      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
+      payload: { sandboxId: row.id },
     });
     console.log(`[reconciler] auto-stop: ${row.id}`);
   }
@@ -237,9 +237,9 @@ async function cycle(): Promise<void> {
   `);
   for (const row of (archRows as any[])) {
     if (!row.host_id) continue;
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: row.host_id, sandboxId: row.id, op: 'sandbox.archive',
-      payload: { sandboxId: row.id }, status: 'pending',
+    await enqueueHostCommand({
+      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.archive',
+      payload: { sandboxId: row.id },
     });
     console.log(`[reconciler] auto-archive: ${row.id}`);
   }
@@ -285,9 +285,9 @@ async function cycle(): Promise<void> {
     RETURNING id, host_id
   `);
   for (const row of (backupRows as any[])) {
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
-      payload: { sandboxId: row.id }, status: 'pending',
+    await enqueueHostCommand({
+      hostId: row.host_id, sandboxId: row.id, op: 'sandbox.backup',
+      payload: { sandboxId: row.id },
     });
     console.log(`[reconciler] backup queued: ${row.id} on ${row.host_id}`);
   }

@@ -16,6 +16,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
+import { enqueueHostCommand } from "./hostCommandPolicy";
 
 export const POOL_ORG_ID = "org_pool_warm_internal";
 
@@ -210,9 +211,7 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
     vsockCid: placement.vsockCid,
     metadata: { pool: true, snapshotBuilder: true, snapshotName: cfg.snapshotName },
   });
-  const createCmd = `cmd_${ulid()}`;
-  await db.insert(hostCommands).values({
-    id: createCmd,
+  await enqueueHostCommand({
     hostId: placement.hostId,
     sandboxId: builderId,
     op: "sandbox.create",
@@ -225,7 +224,6 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
       volumes: [],
       envVars: cfg.envVars ?? {},
     },
-    status: "pending",
   });
   console.log(`[warm-pool] building snapshot template '${cfg.snapshotName}' via builder ${builderId}`);
 
@@ -246,14 +244,11 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
     }
   }
 
-  const snapCmd = `cmd_${ulid()}`;
-  await db.insert(hostCommands).values({
-    id: snapCmd,
+  const snapCmd = await enqueueHostCommand({
     hostId: placement.hostId,
     sandboxId: builderId,
     op: "template.snapshot",
     payload: { sandboxId: builderId, templateName: cfg.snapshotName },
-    status: "pending",
   });
   const status = await waitCommand(snapCmd, 30000);
   if (status !== "done") {
@@ -282,8 +277,7 @@ async function provisionPoolVM(cfg: PoolConfig): Promise<void> {
     vsockCid: placement.vsockCid,
     metadata: { pool: true },
   });
-  await db.insert(hostCommands).values({
-    id: `cmd_${ulid()}`,
+  await enqueueHostCommand({
     hostId: placement.hostId,
     sandboxId: sbxId,
     op: "sandbox.restore_clone",
@@ -293,7 +287,6 @@ async function provisionPoolVM(cfg: PoolConfig): Promise<void> {
       cpu: cfg.cpu,
       ramMb: cfg.ramMb,
     },
-    status: "pending",
   });
 }
 
@@ -360,10 +353,9 @@ async function maintainOnce(): Promise<void> {
              LIMIT ${excess}
           `);
           for (const row of (r as any[])) {
-            await db.insert(hostCommands).values({
-              id: `cmd_${ulid()}`, hostId: row.host_id, sandboxId: row.id,
+            await enqueueHostCommand({
+              hostId: row.host_id, sandboxId: row.id,
               op: "sandbox.delete", payload: { sandboxId: row.id },
-              status: "pending",
             });
             await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, row.id));
           }

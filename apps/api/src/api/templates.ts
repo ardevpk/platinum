@@ -5,6 +5,7 @@ import { templates, sandboxes, hostCommands, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
+import { enqueueHostCommand } from '../hostCommandPolicy';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 
@@ -214,8 +215,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildLogs: '',
     });
 
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`,
+    await enqueueHostCommand({
       hostId: host.id,
       sandboxId: null,
       op: 'template.build_from_image',
@@ -229,7 +229,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         sizeMb: body.size_mb,
         rootfsPath: expectedRootfs,
       },
-      status: 'pending',
     });
 
     return c.json({
@@ -322,8 +321,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       buildSpec: body as unknown,
       buildLogs: '',
     });
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: host.id, sandboxId: null,
+    await enqueueHostCommand({
+      hostId: host.id, sandboxId: null,
       op: 'template.build_from_spec',
       payload: {
         templateId: tplId, templateName: tplDirName,
@@ -331,7 +330,6 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         entrypoint: body.entrypoint ?? null, readyCmd: body.ready_cmd ?? null,
         sizeMb: body.size_mb, rootfsPath,
       },
-      status: 'pending',
     });
     return c.json({
       id: tplId, name: body.name, base_image: body.base_image, steps: body.steps.length, state: 'building',

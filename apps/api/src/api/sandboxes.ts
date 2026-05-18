@@ -654,14 +654,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     // Fallback: command-queue path (original v1 behavior)
-    const cmdId = `cmd_${ulid()}`;
-    await db.insert(hostCommands).values({
-      id: cmdId,
+    const cmdId = await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.exec',
       payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs: body.timeout_ms },
-      status: 'pending',
     });
     const deadline = Date.now() + body.timeout_ms + 5000;
     while (Date.now() < deadline) {
@@ -1034,9 +1031,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
     await db.update(sandboxes).set({ state: 'archiving' }).where(eq(sandboxes.id, id));
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.archive',
-      payload: { sandboxId: id }, status: 'pending',
+    await enqueueHostCommand({
+      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.archive',
+      payload: { sandboxId: id },
     });
     await audit(auth, 'sandbox.archive', id, c);
     return c.json({ id, state: 'archiving' });
@@ -1082,9 +1079,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ((claim as any[]).length === 0) {
       return c.json({ error: 'backup already in flight (lost race)', backup_state: 'pending' }, 409);
     }
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.backup',
-      payload: { sandboxId: id }, status: 'pending',
+    await enqueueHostCommand({
+      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.backup',
+      payload: { sandboxId: id },
     });
     await audit(auth, 'sandbox.backup', id, c);
     return c.json({ id, backup_state: 'pending' });
@@ -1132,8 +1129,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       errorMessage: null,
     }).where(eq(sandboxes.id, id));
 
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
+    await enqueueHostCommand({
+      hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
       payload: {
         sandboxId: id,
         s3Key:     bkKey,
@@ -1143,7 +1140,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         gpus:      sbx.gpus ?? 0,
         kernelPath: (tpl as any).kernelPath,
       },
-      status: 'pending',
     });
     await audit(auth, 'sandbox.restore_from_backup', id, c);
     return c.json({ id, state: 'restoring', host_id: sched.hostId, prev_host_id: sbx.hostId });
@@ -1190,13 +1186,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
 
     await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, id));
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`,
+    await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.stop',
       payload: { sandboxId: id },
-      status: 'pending',
     });
     await audit(auth, 'sandbox.stop', id, c);
     return c.json({ id, state: 'stopping' });
@@ -1244,10 +1238,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } else {
         await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
       }
-      const unCmd = `cmd_${ulid()}`;
-      await db.insert(hostCommands).values({
-        id: unCmd, hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined }, status: 'pending',
+      const unCmd = await enqueueHostCommand({
+        hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
+        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
       });
       const deadline = Date.now() + 60_000;
       while (Date.now() < deadline) {
@@ -1262,13 +1255,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Re-load to pick up any host_id rebind from the unarchive branch above.
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`,
+    await enqueueHostCommand({
       hostId: fresh!.hostId!,
       sandboxId: id,
       op: 'sandbox.start',
       payload: { sandboxId: id },
-      status: 'pending',
     });
     await audit(auth, 'sandbox.start', id, c);
     return c.json({ id, state: 'starting', host_id: fresh!.hostId });
@@ -1298,9 +1289,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
 
     const snapId = `snap_${ulid()}`;
-    const cmdId = `cmd_${ulid()}`;
-    await db.insert(hostCommands).values({
-      id: cmdId,
+    const cmdId = await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.snapshot',
@@ -1310,7 +1299,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         clearTmp: body.clear_tmp === true ? true : undefined,
         clearSshKeys: body.clear_ssh_keys === true ? true : undefined,
       },
-      status: 'pending',
     });
 
     // Synchronous-ish: poll for completion (max 60s for memory snapshot)
@@ -1387,13 +1375,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     )).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
     if (sbx.hostId) {
-      await db.insert(hostCommands).values({
-        id: `cmd_${ulid()}`,
+      await enqueueHostCommand({
         hostId: sbx.hostId,
         sandboxId: id,
         op: 'snapshot.delete',
         payload: { sandboxId: id, snapshotId: snapId },
-        status: 'pending',
       });
     }
     await db.delete(snapshots).where(eq(snapshots.id, snapId));
@@ -1461,13 +1447,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!tpl) return c.json({ error: 'template missing' }, 500);
 
     await db.update(sandboxes).set({ state: 'resuming' }).where(eq(sandboxes.id, id));
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`,
+    await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.restore',
       payload: { sandboxId: id, snapshotId: snapId, vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath },
-      status: 'pending',
     });
     await audit(auth, 'sandbox.restore', id, c);
     return c.json({ id, snapshot_id: snapId, state: 'resuming' });
@@ -1511,14 +1495,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.execute(sqlExpr`UPDATE ${hosts} SET cpu_allocated = cpu_allocated + ${sbx.cpu}, ram_allocated_mb = ram_allocated_mb + ${sbx.ramMb}, disk_allocated_gb = disk_allocated_gb + ${sbx.diskGb} WHERE id = ${sbx.hostId!}`);
 
     const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`,
+    await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: newId,
       op: 'sandbox.clone',
       payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: newCid,
                  kernelPath: tpl2?.kernelPath, rootfsPath: tpl2?.rootfsPath },
-      status: 'pending',
     });
     await audit(auth, 'sandbox.clone', newId, c);
     return c.json({ id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming' }, 201);
@@ -1544,10 +1526,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // 1. snapshot
     const snapId = `snap_${ulid()}`;
-    const snapCmdId = `cmd_${ulid()}`;
-    await db.insert(hostCommands).values({
-      id: snapCmdId, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.snapshot',
-      payload: { sandboxId: id, snapshotId: snapId }, status: 'pending',
+    const snapCmdId = await enqueueHostCommand({
+      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.snapshot',
+      payload: { sandboxId: id, snapshotId: snapId },
     });
     const deadline = Date.now() + 60_000;
     let snapResult: any = null;
@@ -1591,11 +1572,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     await db.execute(sqlExpr`UPDATE ${hosts} SET cpu_allocated = cpu_allocated + ${sbx.cpu}, ram_allocated_mb = ram_allocated_mb + ${sbx.ramMb}, disk_allocated_gb = disk_allocated_gb + ${sbx.diskGb} WHERE id = ${sbx.hostId!}`);
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
+    await enqueueHostCommand({
+      hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
       payload: { sourceSandboxId: id, sandboxId: newId, snapshotId: snapId, vsockCid: newCid,
                  kernelPath: tpl3?.kernelPath, rootfsPath: tpl3?.rootfsPath },
-      status: 'pending',
     });
     await audit(auth, 'sandbox.fork', newId, c);
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
@@ -1693,9 +1673,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
     await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, id));
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.stop',
-      payload: { sandboxId: id }, status: 'pending',
+    await enqueueHostCommand({
+      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.stop',
+      payload: { sandboxId: id },
     });
     await audit(auth, 'sandbox.pause', id, c);
     return c.json({ id, state: 'stopping' });
@@ -1735,10 +1715,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } else {
         await db.update(sandboxes).set({ state: 'unarchiving' }).where(eq(sandboxes.id, id));
       }
-      const unCmd = `cmd_${ulid()}`;
-      await db.insert(hostCommands).values({
-        id: unCmd, hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
-        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined }, status: 'pending',
+      const unCmd = await enqueueHostCommand({
+        hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
+        payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
       });
       const deadline = Date.now() + 60_000;
       while (Date.now() < deadline) {
@@ -1751,9 +1730,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`, hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
-      payload: { sandboxId: id }, status: 'pending',
+    await enqueueHostCommand({
+      hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
+      payload: { sandboxId: id },
     });
     await audit(auth, 'sandbox.resume', id, c);
     return c.json({ id, state: 'starting', host_id: fresh!.hostId });
@@ -1787,12 +1766,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
 
-    const cmdId = `cmd_${ulid()}`;
-    await db.insert(hostCommands).values({
-      id: cmdId, hostId: sbx.hostId!, sandboxId: id,
+    const cmdId = await enqueueHostCommand({
+      hostId: sbx.hostId!, sandboxId: id,
       op: 'sandbox.egress_policy',
       payload: { sandboxId: id, mode: body.mode, cidrs: body.cidrs },
-      status: 'pending',
     });
     // Wait briefly for host-agent to apply — nftables ops are fast (<50 ms).
     const deadline = Date.now() + 5_000;
@@ -1959,13 +1936,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
 
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`,
+    await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
       op: 'sandbox.delete',
       payload: { sandboxId: id, vsockCid: sbx.vsockCid },
-      status: 'pending',
     });
     await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, id));
     await audit(auth, 'sandbox.delete', id, c);

@@ -16,7 +16,7 @@
 import { db } from './db/client';
 import { sandboxes, hosts, hostCommands } from './db/schema';
 import { eq, sql } from 'drizzle-orm';
-import { ulid } from 'ulid';
+import { enqueueHostCommand } from './hostCommandPolicy';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
@@ -39,10 +39,9 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
 
   // Step 1: stop on source if needed.
   if (startedRunning) {
-    const stopCmd = `cmd_${ulid()}`;
-    await db.insert(hostCommands).values({
-      id: stopCmd, hostId: src.id, sandboxId, op: 'sandbox.stop',
-      payload: { sandboxId }, status: 'pending',
+    await enqueueHostCommand({
+      hostId: src.id, sandboxId, op: 'sandbox.stop',
+      payload: { sandboxId },
     });
     await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, sandboxId));
     if (!await waitState(sandboxId, 'stopped', 30000)) throw new Error('stop on source did not complete');
@@ -57,15 +56,13 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const sameBox =
     src.publicIp === tgt.publicIp ||
     (!!src.internalIp && !!tgt.internalIp && src.internalIp === tgt.internalIp);
-  const xferCmd = `cmd_${ulid()}`;
-  await db.insert(hostCommands).values({
-    id: xferCmd, hostId: src.id, sandboxId, op: 'sandbox.transfer',
+  const xferCmd = await enqueueHostCommand({
+    hostId: src.id, sandboxId, op: 'sandbox.transfer',
     payload: {
       sandboxId,
       targetPath: `${tgtRoot}/vms`,
       targetHost: sameBox ? '' : tgt.publicIp,
     },
-    status: 'pending',
   });
   if (!await waitCommand(xferCmd, 60000)) throw new Error('transfer to target did not complete');
 
@@ -74,21 +71,19 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
 
   // Step 4: start on target if it was running before.
   if (startedRunning && !opts.keepStopped) {
-    const startCmd = `cmd_${ulid()}`;
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
-    await db.insert(hostCommands).values({
-      id: startCmd, hostId: tgt.id, sandboxId, op: 'sandbox.start',
-      payload: { sandboxId }, status: 'pending',
+    await enqueueHostCommand({
+      hostId: tgt.id, sandboxId, op: 'sandbox.start',
+      payload: { sandboxId },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   }
 
   // Step 5: cleanup source's dir (best-effort). Queued on source host-agent
   // because it has the file perms; result not awaited.
-  const cleanupCmd = `cmd_${ulid()}`;
-  await db.insert(hostCommands).values({
-    id: cleanupCmd, hostId: src.id, sandboxId, op: 'sandbox.delete_dir',
-    payload: { sandboxId }, status: 'pending',
+  await enqueueHostCommand({
+    hostId: src.id, sandboxId, op: 'sandbox.delete_dir',
+    payload: { sandboxId },
   });
 
   const [final] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
