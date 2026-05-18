@@ -21,6 +21,10 @@ type DBOrTx = typeof db | any;
 // drop any leaked allocations from the host row, then retry. The reconciler does the
 // same job on a 10 s cycle, but we want zero recovery window for user-visible 503s.
 async function reconcileHostCapacity(): Promise<void> {
+  // Exclusion list mirrors reconciler.ts cycle's capacity step + hosts.ts's
+  // releaseCapacity trigger states. Stopped/deleted/archived sandboxes do
+  // not consume host CPU/RAM/disk — their CH process is gone. Including
+  // them here was a bug that made stopped sandboxes ghost-allocate capacity.
   await db.execute(sql`
     WITH live AS (
       SELECT host_id,
@@ -30,7 +34,7 @@ async function reconcileHostCapacity(): Promise<void> {
              COALESCE(SUM(gpus), 0)::int     AS gpus
         FROM ${sandboxes}
        WHERE deleted_at IS NULL
-         AND state NOT IN ('failed-start', 'archived')
+         AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
        GROUP BY host_id
     )
     UPDATE hosts h
@@ -47,7 +51,7 @@ async function reconcileHostCapacity(): Promise<void> {
      WHERE NOT EXISTS (
        SELECT 1 FROM ${sandboxes} s
         WHERE s.host_id = h.id AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived')
+          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
      )
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
   `);

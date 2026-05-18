@@ -293,9 +293,16 @@ async function cycle(): Promise<void> {
   }
 
   // 4) Capacity reconciliation — recompute hosts.cpu_allocated/ram_allocated/disk_allocated
-  // from the truth (sum of active sandboxes) every cycle. Any drift from leaked
-  // allocations gets healed here, so a buggy code path can't poison the host's
+  // from the truth (sum of LIVE sandboxes whose CH process is consuming
+  // host resources) every cycle. Any drift from leaked allocations gets
+  // healed here, so a buggy code path can't poison the host's
   // free-capacity calculation for more than 30 s.
+  //
+  // Exclusion list mirrors hosts.ts:206-213 (where releaseCapacity fires):
+  // any state we release capacity FOR on transition must NOT be summed
+  // here, otherwise the reconciler undoes the release on its next tick
+  // (verified bug: cap=21 → /stop releases → cap=17 → reconciler tick →
+  // cap=21 again. Stopped sandboxes became permanent capacity ghosts.)
   await db.execute(sql`
     WITH live AS (
       SELECT host_id,
@@ -305,7 +312,7 @@ async function cycle(): Promise<void> {
              COALESCE(SUM(gpus), 0)::int     AS gpus
         FROM ${sandboxes}
        WHERE deleted_at IS NULL
-         AND state NOT IN ('failed-start', 'archived')
+         AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
        GROUP BY host_id
     )
     UPDATE hosts h
@@ -324,7 +331,7 @@ async function cycle(): Promise<void> {
        SELECT 1 FROM ${sandboxes} s
         WHERE s.host_id = h.id
           AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived')
+          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
      )
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
   `);
