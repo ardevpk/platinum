@@ -91,11 +91,13 @@ export async function ensurePoolOrg(): Promise<void> {
 export async function tryClaim(
   orgId: string, templateId: string, cpu: number, ramMb: number, diskGb: number,
   region?: string | null,
+  tx?: any,
 ): Promise<{ id: string; hostId: string; internalIp: string | null; state: string; region: string | null } | null> {
   // Region pin: when the caller asks for region X, only claim VMs whose host
   // is in X. Empty/undefined → any region (back-compat).
   const r = region && region.length ? region : null;
-  const rows = await db.execute(sql`
+  const dbOrTx = tx ?? db;
+  const rows = await dbOrTx.execute(sql`
     WITH claim AS (
       SELECT s.id, h.region AS host_region FROM ${sandboxes} s
       -- Only pool sandboxes whose host is currently 'ready' are claimable. A

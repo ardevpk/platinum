@@ -7,6 +7,16 @@ import { sql } from 'drizzle-orm';
 
 export type Placement = { hostId: string; vsockCid: number };
 
+// schedule(), scheduleOnHost(), allocVsockCid() accept an optional `tx`
+// (a Drizzle transaction object). When passed, all DB work runs inside
+// that transaction — used by /v1/sandboxes POST to make placement +
+// sandbox INSERT + host_commands INSERT atomic (a crash between scheduler
+// success and sandbox INSERT used to leak host capacity until the
+// 10s reconciler cycle reclaimed it).
+// Type as `any` — Drizzle's PgTransaction generic is verbose and these
+// .execute() calls are interface-compatible with `db`.
+type DBOrTx = typeof db | any;
+
 // Inline capacity recompute — when the scheduler is about to 503, run this first to
 // drop any leaked allocations from the host row, then retry. The reconciler does the
 // same job on a 10 s cycle, but we want zero recovery window for user-visible 503s.
@@ -43,7 +53,8 @@ async function reconcileHostCapacity(): Promise<void> {
   `);
 }
 
-export async function schedule(req: { cpu: number; ramMb: number; diskGb: number; gpus?: number; region?: string | null }): Promise<Placement | null> {
+export async function schedule(req: { cpu: number; ramMb: number; diskGb: number; gpus?: number; region?: string | null }, tx?: DBOrTx): Promise<Placement | null> {
+  const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
   // Region pin: if the caller passes region, only consider hosts in it.
   // null/undefined = anywhere. Empty string treated like 'anywhere' so the
@@ -51,7 +62,7 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
   const region = req.region && req.region.length ? req.region : null;
   // Atomically allocate on a host with enough free capacity (cpu+ram+disk + optional gpu).
   // Plain FOR UPDATE serializes concurrent allocations on the same row cleanly.
-  const result = await db.execute(sql`
+  const result = await dbOrTx.execute(sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
       WHERE state = 'ready'
@@ -95,8 +106,10 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
   if (!row) {
     // Try once more after reconciling live capacity. Catches the burst case where
     // capacity was just released but `cpu_allocated` hadn't been zeroed yet.
+    // NOTE: reconcileHostCapacity uses the global `db` (committed reads) — running
+    // it inside a tx would just lock the hosts table for ourselves. Fine here.
     await reconcileHostCapacity().catch(() => {});
-    const retry = await db.execute(sql`
+    const retry = await dbOrTx.execute(sql`
       WITH cand AS (
         SELECT id FROM ${hosts}
         WHERE state = 'ready'
@@ -126,7 +139,7 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
     row = (retry as any[])[0];
     if (!row) return null;
   }
-  const vsockCid = await allocVsockCid(row.id);
+  const vsockCid = await allocVsockCid(row.id, tx);
   return { hostId: row.id, vsockCid };
 }
 
@@ -134,9 +147,10 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
 // pool to build its snapshot template on every ready host, not just whichever
 // the scheduler happened to pick. Returns null if the host can't fit the
 // request (caller will fall back / skip).
-export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: number; diskGb: number; gpus?: number }): Promise<Placement | null> {
+export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: number; diskGb: number; gpus?: number }, tx?: DBOrTx): Promise<Placement | null> {
+  const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
-  const upd = await db.execute(sql`
+  const upd = await dbOrTx.execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated      = cpu_allocated + ${req.cpu},
            ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
@@ -152,7 +166,7 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
      RETURNING id
   `);
   if (!(upd as any[])[0]) return null;
-  const vsockCid = await allocVsockCid(hostId);
+  const vsockCid = await allocVsockCid(hostId, tx);
   return { hostId, vsockCid };
 }
 
@@ -161,10 +175,11 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
 // in [100, 100100) hits 50% chance; this keeps allocation correct even in the
 // extreme. Bounded to 50 tries — past that the host is hopelessly saturated
 // and the create call should 503 anyway.
-export async function allocVsockCid(hostId: string): Promise<number> {
+export async function allocVsockCid(hostId: string, tx?: DBOrTx): Promise<number> {
+  const dbOrTx = tx ?? db;
   for (let i = 0; i < 50; i++) {
     const cid = 100 + Math.floor(Math.random() * 100000);
-    const r = await db.execute(sql`
+    const r = await dbOrTx.execute(sql`
       SELECT 1 FROM ${sandboxes}
        WHERE host_id = ${hostId} AND vsock_cid = ${cid} AND deleted_at IS NULL
        LIMIT 1

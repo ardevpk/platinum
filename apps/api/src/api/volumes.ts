@@ -9,6 +9,7 @@ import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { volumes, hostCommands, hosts, auditEvents, sandboxes } from '../db/schema';
 import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
+import { enqueueHostCommand } from '../hostCommandPolicy';
 import type { AuthCtx } from '../auth';
 
 const CreateBody = z.object({
@@ -57,16 +58,19 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       state: 'pending',
     });
 
-    // Enqueue allocation command
-    const cmdId = `cmd_${ulid()}`;
-    await db.insert(hostCommands).values({
-      id: cmdId, hostId: host.id, sandboxId: null,
+    // Enqueue allocation command. Per-op policy gives volume.create
+    // a 60s visibility timeout and 3 max attempts (transient virtio races).
+    const cmdId = await enqueueHostCommand({
+      hostId: host.id, sandboxId: null,
       op: 'volume.create',
       payload: { volumeId: id, sizeGb: body.size_gb },
-      status: 'pending',
     });
 
-    // Wait for completion (≤30s for sparse file alloc — should be near-instant)
+    // Wait for completion (≤30s for sparse file alloc — should be near-instant).
+    // On every failure/timeout path we HARD-DELETE the volume row: leaving it
+    // in 'pending' was the bug that made volumes appear stuck forever in the
+    // UI. The host-side ext4 file (if create partially succeeded) is reaped
+    // by the reconciler's orphan sweep.
     const deadline = Date.now() + 30_000;
     let backingPath = '';
     while (Date.now() < deadline) {
@@ -78,24 +82,28 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await audit(auth, 'volume.create', id, c);
         break;
       }
-      if (cmd?.status === 'failed') return c.json({ error: 'volume create failed', detail: cmd.errorMessage }, 500);
+      if (cmd?.status === 'failed') {
+        await db.delete(volumes).where(eq(volumes.id, id));
+        return c.json({ error: 'volume create failed', detail: cmd.errorMessage }, 500);
+      }
       await Bun.sleep(50);
     }
-    if (!backingPath) return c.json({ error: 'volume create timed out' }, 504);
+    if (!backingPath) {
+      await db.delete(volumes).where(eq(volumes.id, id));
+      return c.json({ error: 'volume create timed out' }, 504);
+    }
 
     // Chain attach when sandbox_id was provided AND that sandbox is running.
-    // Means the caller goes from zero to mounted-and-usable in one HTTP call
-    // — the previous flow (create, then click attach in the UI) was a
-    // user-hostile dead-end whenever the volume landed on a different host
-    // than the user's sandbox.
+    // Means the caller goes from zero to mounted-and-usable in one HTTP call.
+    // On attach failure or timeout we leave the volume in 'available' state
+    // (it IS allocated and usable) and surface a structured `auto_attach`
+    // field so SDKs can branch on error_code instead of parsing strings.
     if (body.sandbox_id) {
       const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, body.sandbox_id)).limit(1);
       if (sbx && sbx.state === 'running' && sbx.hostId === host.id) {
-        const attachCmdId = `cmd_${ulid()}`;
-        await db.insert(hostCommands).values({
-          id: attachCmdId, hostId: host.id, sandboxId: body.sandbox_id, op: 'volume.attach',
+        const attachCmdId = await enqueueHostCommand({
+          hostId: host.id, sandboxId: body.sandbox_id, op: 'volume.attach',
           payload: { sandboxId: body.sandbox_id, volumeId: id, backingPath, mountPath: body.mount_path },
-          status: 'pending',
         });
         const attachDeadline = Date.now() + 30_000;
         while (Date.now() < attachDeadline) {
@@ -112,25 +120,32 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               id, size_gb: body.size_gb, state: 'attached',
               mount_path: body.mount_path, host_id: host.id,
               attached_to: body.sandbox_id, device_path: r.device_path,
+              auto_attach: { ok: true },
             });
           }
           if (cmd?.status === 'failed') {
-            // Volume still exists in 'available' state — caller can retry /attach.
             return c.json({
               id, size_gb: body.size_gb, state: 'available',
               mount_path: body.mount_path, host_id: host.id,
-              warning: `volume created but auto-attach failed: ${cmd.errorMessage} — retry via /v1/volumes/${id}/attach`,
+              auto_attach: { ok: false, error_code: 'ATTACH_FAILED', detail: cmd.errorMessage ?? 'unknown' },
             }, 207);
           }
           await Bun.sleep(50);
         }
-        // Attach timed out — volume is created, attach is still pending; caller can poll.
         return c.json({
           id, size_gb: body.size_gb, state: 'available',
           mount_path: body.mount_path, host_id: host.id,
-          warning: 'volume created but auto-attach timed out — check /v1/volumes/' + id,
+          auto_attach: { ok: false, error_code: 'ATTACH_TIMEOUT', detail: 'attach did not complete within 30s' },
         }, 207);
       }
+      // Sandbox provided but not eligible (deleted, wrong host, not running).
+      // Volume is still created; caller can use /attach when ready.
+      return c.json({
+        id, size_gb: body.size_gb, state: 'available',
+        mount_path: body.mount_path, host_id: host.id,
+        auto_attach: { ok: false, error_code: 'SANDBOX_NOT_ELIGIBLE',
+          detail: sbx ? `sandbox state=${sbx.state} host=${sbx.hostId} (expected running on ${host.id})` : 'sandbox not found' },
+      }, 207);
     }
     return c.json({ id, size_gb: body.size_gb, state: 'available', mount_path: body.mount_path, host_id: host.id });
   })
@@ -187,11 +202,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'volume on different host', volume_host: v.hostId, sandbox_host: sbx.hostId }, 409);
     }
 
-    const cmdId = `cmd_${ulid()}`;
-    await db.insert(hostCommands).values({
-      id: cmdId, hostId: v.hostId!, sandboxId: body.sandbox_id, op: 'volume.attach',
+    const cmdId = await enqueueHostCommand({
+      hostId: v.hostId!, sandboxId: body.sandbox_id, op: 'volume.attach',
       payload: { sandboxId: body.sandbox_id, volumeId: v.id, backingPath: v.backingPath, mountPath: body.mount_path },
-      status: 'pending',
     });
     // Synchronously wait for the attach (~1s typical: ch-remote + guest mount).
     const deadline = Date.now() + 30_000;
@@ -223,11 +236,9 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!v) return c.json({ error: 'volume not found' }, 404);
     if (!v.attachedTo) return c.json({ error: 'not attached', volume_id: v.id }, 409);
 
-    const cmdId = `cmd_${ulid()}`;
-    await db.insert(hostCommands).values({
-      id: cmdId, hostId: v.hostId!, sandboxId: v.attachedTo, op: 'volume.detach',
+    const cmdId = await enqueueHostCommand({
+      hostId: v.hostId!, sandboxId: v.attachedTo, op: 'volume.detach',
       payload: { sandboxId: v.attachedTo, volumeId: v.id, mountPath: v.mountPath ?? '/mnt/data', devicePath: v.attachedDevicePath ?? '' },
-      status: 'pending',
     });
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
@@ -255,12 +266,10 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     )).limit(1);
     if (!v || v.deletedAt) return c.json({ error: 'not found' }, 404);
     if (v.attachedTo) return c.json({ error: 'volume attached to sandbox', sandbox_id: v.attachedTo }, 409);
-    await db.insert(hostCommands).values({
-      id: `cmd_${ulid()}`,
+    await enqueueHostCommand({
       hostId: v.hostId!, sandboxId: null,
       op: 'volume.delete',
       payload: { volumeId: id, backingPath: v.backingPath },
-      status: 'pending',
     });
     await db.update(volumes).set({ deletedAt: new Date(), state: 'deleted' }).where(eq(volumes.id, id));
     await audit(auth, 'volume.delete', id, c);

@@ -13,6 +13,7 @@ import { users, orgs, orgMembers, userSessions, apiKeys, orgInvites, passwordRes
 import { eq, and, isNull, desc, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, randomToken, b32 } from '../crypto';
+import { withRetry } from '../db/retry';
 import type { AuthCtx } from '../auth';
 
 const SESSION_TTL_MS  = 30 * 24 * 60 * 60 * 1000;          // 30 days
@@ -166,7 +167,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Single transaction: create user → personal org → membership → session.
     // If invite-only, also accept the invite + add membership to the inviter's
     // org in the same transaction so the new user lands in the right place.
-    await db.transaction(async (tx) => {
+    await withRetry(() => db.transaction(async (tx) => {
       const hash = await passwordHash(body.password);
       await tx.insert(orgs).values({ id: orgId, name: personalOrgName + "'s org", ownerUserId: userId, personal: 1 });
       await tx.insert(users).values({ id: userId, email: body.email, passwordHash: hash, name: body.name, defaultOrgId: orgId });
@@ -175,7 +176,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await tx.insert(orgMembers).values({ orgId: pendingInvite.orgId, userId, role: pendingInvite.role });
         await tx.update(orgInvites).set({ acceptedAt: new Date(), acceptedBy: userId }).where(eq(orgInvites.id, pendingInvite.id));
       }
-    });
+    }));
 
     if (ip) signupBucketRecord(ip);
     // Land the new user in the inviter's org by default if we have one — that's
@@ -250,7 +251,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (row.consumedAt) return c.json({ error: 'code already used' }, 410);
     if (row.expiresAt.getTime() < Date.now()) return c.json({ error: 'code expired' }, 410);
     const newHash = await passwordHash(body.newPassword);
-    await db.transaction(async (tx) => {
+    await withRetry(() => db.transaction(async (tx) => {
       await tx.update(users).set({ passwordHash: newHash }).where(eq(users.id, row.userId));
       // Invalidate every active session — anyone with stolen creds can't keep
       // a foothold via an existing cookie.
@@ -258,7 +259,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Burn ALL outstanding reset codes for this user so a second leak
       // doesn't get a second swing.
       await tx.delete(passwordResets).where(eq(passwordResets.userId, row.userId));
-    });
+    }));
     return c.json({ ok: true });
   })
 
@@ -349,10 +350,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!auth?.userId) return c.json({ error: 'unauthenticated' }, 401);
     const body = CreateOrgBody.parse(await c.req.json());
     const orgId = `org_${ulid()}`;
-    await db.transaction(async (tx) => {
+    await withRetry(() => db.transaction(async (tx) => {
       await tx.insert(orgs).values({ id: orgId, name: body.name, ownerUserId: auth.userId, personal: 0 });
       await tx.insert(orgMembers).values({ orgId, userId: auth.userId!, role: 'owner' });
-    });
+    }));
     return c.json({ id: orgId, name: body.name, role: 'owner', personal: false }, 201);
   })
 
@@ -446,10 +447,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await db.update(orgInvites).set({ acceptedAt: new Date(), acceptedBy: auth.userId }).where(eq(orgInvites.id, inv.id));
       return c.json({ ok: true, orgId: inv.orgId, role: existing[0].role, alreadyMember: true });
     }
-    await db.transaction(async (tx) => {
+    await withRetry(() => db.transaction(async (tx) => {
       await tx.insert(orgMembers).values({ orgId: inv.orgId, userId: auth.userId!, role: inv.role });
       await tx.update(orgInvites).set({ acceptedAt: new Date(), acceptedBy: auth.userId }).where(eq(orgInvites.id, inv.id));
-    });
+    }));
     const [o] = await db.select().from(orgs).where(eq(orgs.id, inv.orgId)).limit(1);
     return c.json({ ok: true, orgId: inv.orgId, role: inv.role, orgName: o?.name });
   })
@@ -610,7 +611,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // For personal orgs and empty owned orgs: cascade through dependent tables
     // by null-ing or detaching what we can; leave audit/billing rows intact
     // (they're append-only history and reference org_id, not user_id).
-    await db.transaction(async (tx) => {
+    await withRetry(() => db.transaction(async (tx) => {
       await tx.delete(userSessions).where(eq(userSessions.userId, auth.userId!));
       await tx.update(apiKeys).set({ revokedAt: new Date(), userId: null }).where(eq(apiKeys.userId, auth.userId!));
       await tx.delete(orgMembers).where(eq(orgMembers.userId, auth.userId!));
@@ -618,7 +619,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // detach owner so they're not flagged as user-owned.
       await tx.update(orgs).set({ ownerUserId: null }).where(eq(orgs.ownerUserId, auth.userId!));
       await tx.delete(users).where(eq(users.id, auth.userId!));
-    });
+    }));
     clearCookie(c);
     return c.json({ ok: true });
   });

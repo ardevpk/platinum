@@ -14,6 +14,8 @@ import { emitCreate, emitDelete } from '../billing';
 import { migrateSandbox } from '../migration';
 import { schedule, scheduleOnHost, allocVsockCid } from '../scheduler';
 import { POOL_ORG_ID } from '../warmPool';
+import { withRetry } from '../db/retry';
+import { enqueueHostCommand } from '../hostCommandPolicy';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 
@@ -274,177 +276,216 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 400);
     }
 
-    // Per-org sandbox cap. Counts non-deleted rows in any state — a stopped
-    // sandbox still has an IP, possibly a backup, and an archive footprint,
-    // so it counts. Default 25 per org; tune with DNAH_ORG_MAX_SANDBOXES.
-    // Admin bypass — operators sometimes need to scale beyond it transiently.
-    if (auth.role !== 'admin') {
-      const cap = parseInt(process.env.DNAH_ORG_MAX_SANDBOXES ?? '25');
-      // Don't count archived rows — they have zero CPU/RAM/disk impact (rootfs
-      // is on cold S3, no host capacity). Otherwise users with auto-archive on
-      // hit the cap from accumulated history they can't see in the dashboard.
-      const [{ count }] = await db.execute(sqlExpr`
-        SELECT count(*)::int AS count FROM sandboxes
-         WHERE org_id = ${auth.orgId}
-           AND deleted_at IS NULL
-           AND state NOT IN ('archived', 'archiving', 'unarchiving', 'failed-start')
-      `) as any;
-      if (count >= cap) {
-        return c.json({ error: `org sandbox cap reached (${count}/${cap}) — delete some, or ask the operator to raise DNAH_ORG_MAX_SANDBOXES`, count, cap }, 429);
-      }
-
-      // Concurrent-in-flight cap: prevents spawn bursts from CPU-thrashing
-      // a host (every started VM contends for cores during early boot →
-      // invm-agent ping cascades into 90s timeouts → mass failed-start).
-      // Counts only early-lifecycle states; once a sandbox reaches running/
-      // stopped it stops contributing.
-      const inflightCap = parseInt(process.env.DNAH_ORG_MAX_INFLIGHT ?? '10');
-      const [{ inflight }] = await db.execute(sqlExpr`
-        SELECT count(*)::int AS inflight FROM sandboxes
-         WHERE org_id = ${auth.orgId}
-           AND deleted_at IS NULL
-           AND state IN ('provisioning', 'starting')
-      `) as any;
-      if (inflight >= inflightCap) {
-        return c.json({ error: `too many starts in flight (${inflight}/${inflightCap}) — wait a few seconds, or ask the operator to raise DNAH_ORG_MAX_INFLIGHT`, inflight, cap: inflightCap }, 429);
-      }
-    }
-
     // Resolve effective region: caller's body wins; else inherit the template's
     // region pin; else 'anywhere' (null). Templates can be region-scoped at
     // build time so a Frankfurt-only image can't accidentally schedule onto Paris.
     const effectiveRegion = body.region ?? (tpl as any).region ?? null;
 
-    // Fast path: try to claim a pre-booted VM from the warm pool. Skipped when the
-    // user wants volumes (pool VMs have none attached), GPUs (pool VMs have none
-    // attached), or non-default org metadata.
-    if (body.volume_ids.length === 0 && body.gpus === 0) {
-      const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb, effectiveRegion);
-      if (claimed) {
-        // Per-template post-claim hook. The Bun runtime in kortix-master
-        // doesn't survive Cloud Hypervisor's CoW snapshot/restore — TCP
-        // accepts but the request handler is frozen. Run a fire-and-forget
-        // /exec inside the guest to bounce the s6 service so the user gets
-        // a fresh process. ~3-5 s vs ~60 s cold-boot.
-        const { poolConfigForTemplate } = await import('../warmPool');
-        const pcfg = poolConfigForTemplate(tpl.name);
-        if (pcfg?.postClaimExec) {
-          fireForget("postClaimExec", execInvm(claimed.id, pcfg.postClaimExec, 5000));
-        }
-        // Propagate user-supplied lifecycle / language / env to the warm-claimed row.
-        // tryWarmClaim doesn't know about these — the pool VM doesn't have them
-        // until we set them here. Raw SQL because drizzle was producing an empty
-        // SET clause for these defaulted fields.
-        await db.execute(sqlExpr`
-          UPDATE ${sandboxes}
-             SET auto_stop_minutes  = ${body.auto_stop_minutes},
-                 auto_archive_days  = ${body.auto_archive_days},
-                 auto_delete_days   = ${body.auto_delete_days},
-                 last_activity_at   = NOW(),
-                 language           = ${body.language ?? null},
-                 env_vars           = ${JSON.stringify(body.envVars)}::jsonb,
-                 type               = ${body.type}
-           WHERE id = ${claimed.id}
-        `);
+    // Everything below — cap check, warm-claim attempt, cold-boot placement +
+    // INSERTs — happens inside ONE transaction with a per-org advisory lock.
+    // The lock serializes concurrent same-org spawns so:
+    //   - cap check + INSERT can't race past the cap (was TOCTOU before)
+    //   - inflight check + INSERT same story
+    //   - the host capacity claim, sandbox row, and host_commands enqueue are
+    //     atomic — a crash mid-handler used to leak host capacity for ~10s
+    //     until the reconciler reclaimed it.
+    // Side effects (vsock writeFile, audit, webhook) run AFTER commit to keep
+    // the tx short. withRetry handles 40P01 deadlocks from concurrent
+    // hosts-row locking between the scheduler and other writers.
+    type SpawnOutcome =
+      | { kind: 'cap_exceeded';      count: number; cap: number }
+      | { kind: 'inflight_exceeded'; inflight: number; cap: number }
+      | { kind: 'volume_bad';        volId: string; state: string }
+      | { kind: 'volume_multihost' }
+      | { kind: 'no_capacity'; pinnedHostId: string | null }
+      | { kind: 'warm';   claimed: NonNullable<Awaited<ReturnType<typeof tryWarmClaim>>> }
+      | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean; vols: { id: string; backingPath: string; mountPath: string }[] };
 
-        // Push env vars into the running guest so child processes see them now.
-        // Best-effort — these are also set on /etc/environment at boot for fresh boots.
-        //
-        // /etc/environment is K=V pairs read by PAM. A value containing a
-        // newline would let a single envVar smuggle a *second* row into the
-        // file (overwriting PATH, etc.). Reject any key/value that doesn't
-        // round-trip safely as a single line — caller can re-encode if needed.
-        const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-        if (Object.keys(body.envVars).length && claimed.internalIp) {
-          const lines = Object.entries(body.envVars)
-            .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v))
-            .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
-          await writeFile(claimed.id, '/etc/environment', new TextEncoder().encode(lines), 0o644).catch((e) => console.warn('[/etc/environment write]', claimed.id, e?.message ?? e));
-        }
+    let outcome!: SpawnOutcome;
 
-        // Inject SSH keys synchronously (small payload, ~5 ms via vsock).
-        if (body.ssh_keys.length && claimed.internalIp) {
-          const keys = body.ssh_keys.join('\n') + '\n';
-          await writeFile(claimed.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) => console.warn('[ssh-keys write]', claimed.id, e?.message ?? e));
-        }
-        fireForget('audit', audit(auth, 'sandbox.create.warm', claimed.id, c));
-        fireForget('emitCreate', emitCreate(auth.orgId, claimed.id, body.cpu, body.ram_mb, body.disk_gb));
-        // Webhook: sandbox.created. Fire-and-forget, never blocks the response.
-        fireForget('webhook.sandbox.created.warm', import('../webhookEmitter').then(({ fireWebhook }) =>
-          fireWebhook(auth.orgId, 'sandbox.created', {
-            sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
-            cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, warm: true,
-          })));
-        return c.json({ id: claimed.id, state: claimed.state, host_id: claimed.hostId, warm: true }, 201);
+    await withRetry(() => db.transaction(async (tx) => {
+      // Per-org spawn serialization. Released automatically on COMMIT/ROLLBACK.
+      // hashtext('sbx-spawn:' || org_id) collides only across unrelated orgs;
+      // collisions cost one extra tx of wait — harmless.
+      if (auth.role !== 'admin') {
+        await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${'sbx-spawn:' + auth.orgId}))`);
+
+        const cap = parseInt(process.env.DNAH_ORG_MAX_SANDBOXES ?? '25');
+        const [{ count }] = await tx.execute(sqlExpr`
+          SELECT count(*)::int AS count FROM sandboxes
+           WHERE org_id = ${auth.orgId}
+             AND deleted_at IS NULL
+             AND state NOT IN ('archived', 'archiving', 'unarchiving', 'failed-start')
+        `) as any;
+        if (count >= cap) { outcome = { kind: 'cap_exceeded', count, cap }; return; }
+
+        const inflightCap = parseInt(process.env.DNAH_ORG_MAX_INFLIGHT ?? '10');
+        const [{ inflight }] = await tx.execute(sqlExpr`
+          SELECT count(*)::int AS inflight FROM sandboxes
+           WHERE org_id = ${auth.orgId}
+             AND deleted_at IS NULL
+             AND state IN ('provisioning', 'starting')
+        `) as any;
+        if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
       }
-    }
 
-    const sbxId = `sbx_${ulid()}`;
+      // Fast path: claim a pre-booted VM from the warm pool. Skipped when the
+      // user wants volumes (pool VMs have none) or GPUs (pool VMs have none).
+      if (body.volume_ids.length === 0 && body.gpus === 0) {
+        const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb, effectiveRegion, tx);
+        if (claimed) {
+          // Propagate user-supplied lifecycle / language / env / type to the
+          // warm-claimed row. The pool VM doesn't have these — we set them now.
+          await tx.execute(sqlExpr`
+            UPDATE ${sandboxes}
+               SET auto_stop_minutes  = ${body.auto_stop_minutes},
+                   auto_archive_days  = ${body.auto_archive_days},
+                   auto_delete_days   = ${body.auto_delete_days},
+                   last_activity_at   = NOW(),
+                   language           = ${body.language ?? null},
+                   env_vars           = ${JSON.stringify(body.envVars)}::jsonb,
+                   type               = ${body.type}
+             WHERE id = ${claimed.id}
+          `);
+          outcome = { kind: 'warm', claimed };
+          return;
+        }
+      }
 
-    // Pre-resolve volumes BEFORE scheduling so we can pin the scheduler to
-    // the volumes' host. Volumes are host-local in v1 — boot-time attach
-    // requires the sandbox to land on the same host as the backing file.
-    let vols: { id: string; backingPath: string; mountPath: string }[] = [];
-    let pinnedHostId: string | null = null;
-    if (body.volume_ids.length > 0) {
-      const rows = await db.select().from(volumes).where(
-        and(
-          inArray(volumes.id, body.volume_ids),
-          (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
-        )
+      // Cold-boot path: resolve volumes (host-pin), schedule, INSERT.
+      let vols: { id: string; backingPath: string; mountPath: string }[] = [];
+      let pinnedHostId: string | null = null;
+      if (body.volume_ids.length > 0) {
+        const rows = await tx.select().from(volumes).where(
+          and(
+            inArray(volumes.id, body.volume_ids),
+            (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+          )
+        );
+        const volHosts = new Set<string>();
+        for (const v of rows) {
+          if (v.state !== 'available') { outcome = { kind: 'volume_bad', volId: v.id, state: v.state }; return; }
+          if (v.hostId) volHosts.add(v.hostId);
+          vols.push({ id: v.id, backingPath: v.backingPath!, mountPath: v.mountPath ?? '/mnt/data' });
+        }
+        if (volHosts.size > 1) { outcome = { kind: 'volume_multihost' }; return; }
+        pinnedHostId = volHosts.values().next().value ?? null;
+      }
+
+      const placement = pinnedHostId
+        ? await scheduleOnHost(pinnedHostId, { cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus }, tx)
+        : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion }, tx);
+      if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
+
+      const [hostRow] = await tx.select({ region: hosts.region }).from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
+      const sbxRegion = hostRow?.region ?? null;
+      const sbxId = `sbx_${ulid()}`;
+
+      await tx.insert(sandboxes).values({
+        id: sbxId,
+        orgId: auth.orgId,
+        templateId: tpl.id,
+        hostId: placement.hostId,
+        region: sbxRegion,
+        type: body.type,
+        state: 'provisioning',
+        cpu: body.cpu,
+        ramMb: body.ram_mb,
+        diskGb: body.disk_gb,
+        gpus: body.gpus,
+        vsockCid: placement.vsockCid,
+        autoStopMinutes:  body.auto_stop_minutes,
+        autoArchiveDays:  body.auto_archive_days,
+        autoDeleteDays:   body.auto_delete_days,
+        lastActivityAt:   new Date(),
+        language:         body.language ?? null,
+        envVars:          body.envVars,
+        // Stash ssh_keys in metadata so the post-running poller (outside tx) can inject them.
+        metadata: body.ssh_keys.length ? { ...body.metadata, ssh_keys: body.ssh_keys } : body.metadata,
+      });
+
+      if (body.volume_ids.length > 0) {
+        await tx.update(volumes).set({ attachedTo: sbxId, state: 'attached' })
+          .where(inArray(volumes.id, body.volume_ids));
+      }
+
+      // Choose op: if a snapshot template exists for this exact config, use
+      // restore_clone (~50-150ms with KSM-shared memory); else cold-boot create
+      // (~1.1s). Restore-clone is skipped when volumes are attached (the
+      // snapshot template doesn't carry user volumes).
+      const cfg = POOL_CONFIGS.find((c) =>
+        c.template === tpl.name && c.cpu === body.cpu && c.ramMb === body.ram_mb && c.diskGb === body.disk_gb
       );
-      const volHosts = new Set<string>();
-      for (const v of rows) {
-        if (v.state !== 'available') return c.json({ error: 'volume not available', volume_id: v.id, state: v.state }, 409);
-        if (v.hostId) volHosts.add(v.hostId);
-        vols.push({ id: v.id, backingPath: v.backingPath!, mountPath: v.mountPath ?? '/mnt/data' });
+      const useRestore = !!cfg && body.volume_ids.length === 0;
+      await enqueueHostCommand({
+        hostId: placement.hostId,
+        sandboxId: sbxId,
+        op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
+        payload: useRestore
+          ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb }
+          : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
+              vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
+              envVars: body.envVars, volumes: vols },
+      }, tx);
+
+      outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
+    }));
+
+    // ── post-tx: surface errors as HTTP, run side effects on success ──
+    if (outcome.kind === 'cap_exceeded') {
+      return c.json({ error: `org sandbox cap reached (${outcome.count}/${outcome.cap}) — delete some, or ask the operator to raise DNAH_ORG_MAX_SANDBOXES`, count: outcome.count, cap: outcome.cap }, 429);
+    }
+    if (outcome.kind === 'inflight_exceeded') {
+      return c.json({ error: `too many starts in flight (${outcome.inflight}/${outcome.cap}) — wait a few seconds, or ask the operator to raise DNAH_ORG_MAX_INFLIGHT`, inflight: outcome.inflight, cap: outcome.cap }, 429);
+    }
+    if (outcome.kind === 'volume_bad') {
+      return c.json({ error: 'volume not available', volume_id: outcome.volId, state: outcome.state }, 409);
+    }
+    if (outcome.kind === 'volume_multihost') {
+      return c.json({ error: 'volumes span multiple hosts; only one host_id supported per sandbox' }, 409);
+    }
+    if (outcome.kind === 'no_capacity') {
+      fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${outcome.pinnedHostId ? `@host=${outcome.pinnedHostId}` : ''}`, c));
+      return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId }, 503);
+    }
+
+    if (outcome.kind === 'warm') {
+      const claimed = outcome.claimed;
+      // Per-template post-claim hook. The Bun runtime in kortix-master
+      // doesn't survive CoW snapshot/restore — TCP accepts but the request
+      // handler is frozen. Bounce the s6 service so the user gets a fresh
+      // process. ~3-5 s vs ~60 s cold-boot.
+      const { poolConfigForTemplate } = await import('../warmPool');
+      const pcfg = poolConfigForTemplate(tpl.name);
+      if (pcfg?.postClaimExec) {
+        fireForget("postClaimExec", execInvm(claimed.id, pcfg.postClaimExec, 5000));
       }
-      if (volHosts.size > 1) return c.json({ error: 'volumes span multiple hosts; only one host_id supported per sandbox' }, 409);
-      pinnedHostId = volHosts.values().next().value ?? null;
+      // Push env vars into the running guest. /etc/environment is K=V pairs
+      // read by PAM; reject any key/value that won't round-trip safely as a
+      // single line so a single envVar can't smuggle a second row.
+      const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+      if (Object.keys(body.envVars).length && claimed.internalIp) {
+        const lines = Object.entries(body.envVars)
+          .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v))
+          .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+        await writeFile(claimed.id, '/etc/environment', new TextEncoder().encode(lines), 0o644).catch((e) => console.warn('[/etc/environment write]', claimed.id, e?.message ?? e));
+      }
+      if (body.ssh_keys.length && claimed.internalIp) {
+        const keys = body.ssh_keys.join('\n') + '\n';
+        await writeFile(claimed.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) => console.warn('[ssh-keys write]', claimed.id, e?.message ?? e));
+      }
+      fireForget('audit', audit(auth, 'sandbox.create.warm', claimed.id, c));
+      fireForget('emitCreate', emitCreate(auth.orgId, claimed.id, body.cpu, body.ram_mb, body.disk_gb));
+      fireForget('webhook.sandbox.created.warm', import('../webhookEmitter').then(({ fireWebhook }) =>
+        fireWebhook(auth.orgId, 'sandbox.created', {
+          sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
+          cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, warm: true,
+        })));
+      return c.json({ id: claimed.id, state: claimed.state, host_id: claimed.hostId, warm: true }, 201);
     }
 
-    // If pinned by a volume, use scheduleOnHost so we don't lose to the
-    // weighted-random and end up with a "volume on different host" mismatch.
-    const placement = pinnedHostId
-      ? await scheduleOnHost(pinnedHostId, { cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus })
-      : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion });
-    if (!placement) {
-      fireForget('audit', audit(auth, 'sandbox.create.no_capacity', `${body.cpu}c/${body.ram_mb}m/${body.disk_gb}g${effectiveRegion ? `@${effectiveRegion}` : ''}${pinnedHostId ? `@host=${pinnedHostId}` : ''}`, c));
-      return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: pinnedHostId }, 503);
-    }
-
-    // Resolve the home region from the chosen host so the dashboard / scheduler
-    // can reason about it without joining hosts on every read. Source-of-truth
-    // is still hosts.region — sandboxes.region is denormalized.
-    const [hostRow] = await db.select({ region: hosts.region }).from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
-    const sbxRegion = hostRow?.region ?? null;
-
-    await db.insert(sandboxes).values({
-      id: sbxId,
-      orgId: auth.orgId,
-      templateId: tpl.id,
-      hostId: placement.hostId,
-      region: sbxRegion,
-      type: body.type,
-      state: 'provisioning',
-      cpu: body.cpu,
-      ramMb: body.ram_mb,
-      diskGb: body.disk_gb,
-      gpus: body.gpus,
-      vsockCid: placement.vsockCid,
-      autoStopMinutes:  body.auto_stop_minutes,
-      autoArchiveDays:  body.auto_archive_days,
-      autoDeleteDays:   body.auto_delete_days,
-      lastActivityAt:   new Date(),
-      language:         body.language ?? null,
-      envVars:          body.envVars,
-      // Stash ssh_keys in metadata so the host-agent (or our post-running poller below)
-      // can inject them once the VM reaches running.
-      metadata: body.ssh_keys.length ? { ...body.metadata, ssh_keys: body.ssh_keys } : body.metadata,
-    });
-
-    // Post-running poller: when the sandbox reaches running, push SSH keys via invm-agent.
-    // Runs out-of-band; we still return immediately to the caller.
+    // cold-boot post-tx side effects
+    const { sbxId, placement, useRestore } = outcome;
     if (body.ssh_keys.length > 0) {
       (async () => {
         const deadline = Date.now() + 30000;
@@ -462,54 +503,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         console.warn(`[ssh] timeout waiting for ${sbxId} to be ready for key inject`);
       })().catch(() => {});
     }
-
-    // Now that sandbox row exists, attach volumes
-    if (body.volume_ids.length > 0) {
-      await db.update(volumes).set({ attachedTo: sbxId, state: 'attached' })
-        .where(inArray(volumes.id, body.volume_ids));
-    }
-
-    // Choose op: if a snapshot template exists for this exact config, use restore_clone
-    // (~50-150ms with KSM-shared memory); else fall back to cold-boot create (~1.1s).
-    // Restore-clone is skipped when the user wants volumes attached, since the snapshot
-    // template doesn't carry user volumes.
-    const cfg = POOL_CONFIGS.find((c) =>
-      c.template === tpl.name && c.cpu === body.cpu && c.ramMb === body.ram_mb && c.diskGb === body.disk_gb
-    );
-    const useRestore = cfg && body.volume_ids.length === 0;
-    if (useRestore) {
-      await db.insert(hostCommands).values({
-        id: `cmd_${ulid()}`,
-        hostId: placement.hostId,
-        sandboxId: sbxId,
-        op: 'sandbox.restore_clone',
-        payload: {
-          sandboxId: sbxId,
-          templateName: cfg!.snapshotName,
-          cpu: body.cpu, ramMb: body.ram_mb,
-        },
-        status: 'pending',
-      });
-    } else {
-      await db.insert(hostCommands).values({
-        id: `cmd_${ulid()}`,
-        hostId: placement.hostId,
-        sandboxId: sbxId,
-        op: 'sandbox.create',
-        payload: {
-          sandboxId: sbxId,
-          cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb,
-          gpus: body.gpus,
-          vsockCid: placement.vsockCid,
-          kernelPath: tpl.kernelPath,
-          rootfsPath: tpl.rootfsPath,
-          envVars: body.envVars,
-          volumes: vols,
-        },
-        status: 'pending',
-      });
-    }
-
     await audit(auth, 'sandbox.create', sbxId, c);
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, body.cpu, body.ram_mb, body.disk_gb));
     fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>

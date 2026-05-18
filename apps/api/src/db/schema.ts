@@ -348,6 +348,19 @@ export const hostCommands = pgTable('host_commands', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   pickedAt: timestamp('picked_at', { withTimezone: true }),
   finishedAt: timestamp('finished_at', { withTimezone: true }),
+  // Per-op visibility timeout: seconds since picked_at after which the
+  // reconciler marks an in_progress command as failed (assumes the
+  // host-agent crashed). User-facing ops (exec, files, run-code) set
+  // 60s; background ops (archive, backup) set 1800s. Default protects
+  // legacy enqueuers that haven't been updated.
+  visibilityTimeoutS: integer('visibility_timeout_s').notNull().default(1800),
+  // Retry counters. attempts is bumped each time a failed command is
+  // re-enqueued (status flipped back to 'pending' + picked_at cleared).
+  // When attempts >= max_attempts the command stays failed and the
+  // sandbox/volume row gets its failed-state propagation. Default
+  // max_attempts=1 means "no retry" — opt-in per op.
+  attempts: integer('attempts').notNull().default(0),
+  maxAttempts: integer('max_attempts').notNull().default(1),
 }, (t) => ({
   hostStatusIdx: index('cmd_host_status_idx').on(t.hostId, t.status, t.createdAt),
 }));

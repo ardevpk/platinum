@@ -167,11 +167,32 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and which sandbox it was for. Without this we'd lose the lineage once
     // the row is mutated below.
     const [origCmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, body.commandId)).limit(1);
+
+    // Auto-retry on transient failures: if the agent reported 'failed' AND
+    // the command has retry budget left, re-enqueue (status=pending,
+    // picked_at=null, attempts+1) instead of finalizing. The host-agent's
+    // poll picks it up next tick. NO state propagation in the retry path —
+    // the sandbox/volume should stay in its provisioning state until either
+    // a retry succeeds or attempts is exhausted.
+    const attemptsAfter = (origCmd?.attempts ?? 0) + 1;
+    const willRetry = body.status === 'failed' && origCmd && attemptsAfter < (origCmd.maxAttempts ?? 1);
+    if (willRetry) {
+      await db.update(hostCommands).set({
+        status: 'pending',
+        pickedAt: null,
+        attempts: attemptsAfter,
+        errorMessage: body.errorMessage,
+      }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
+      console.log(`[hosts] auto-retry cmd ${body.commandId} op=${origCmd.op} attempt=${attemptsAfter}/${origCmd.maxAttempts} reason=${body.errorMessage}`);
+      return c.json({ ok: true, retry: true, attempts: attemptsAfter });
+    }
+
     await db.update(hostCommands).set({
       status: body.status,
       result: body.result,
       errorMessage: body.errorMessage,
       finishedAt: new Date(),
+      attempts: attemptsAfter,
     }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
 
     // Audit every host-agent VM lifecycle completion. Lets an operator answer

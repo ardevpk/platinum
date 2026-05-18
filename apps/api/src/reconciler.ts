@@ -17,7 +17,7 @@
 // Each pass is idempotent and logs what it changed.
 
 import { db } from './db/client';
-import { sandboxes, hostCommands } from './db/schema';
+import { sandboxes, hostCommands, volumes } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { pingInvm } from './invmAgent';
 import { POOL_ORG_ID } from './warmPool';
@@ -144,21 +144,36 @@ async function cycle(): Promise<void> {
 
   // 3.1) Stuck `in_progress` host_commands. The host-agent picks a command,
   // sets status='in_progress' + picked_at, then crashes / restarts before
-  // posting completion. Without a reaper these stay non-terminal forever
-  // (audit found 222 rows aged 1.5 days). 30-min lease window gives the
-  // longest legitimate operation (template build + S3 upload) plenty of
-  // headroom; anything older we declare lost.
+  // posting completion. Without a reaper these stay non-terminal forever.
+  // Per-cmd visibility timeout (apps/api/src/hostCommandPolicy.ts) lets
+  // interactive ops (sandbox.exec → 60s) fail-loud at minute 1 instead of
+  // waiting the global 30-min default. Re-enqueue if attempts < max_attempts
+  // (transient agent-crash retries); else mark failed.
+  const stuckRetry = await db.execute(sql`
+    UPDATE ${hostCommands}
+       SET status     = 'pending',
+           picked_at  = NULL,
+           attempts   = attempts + 1
+     WHERE status = 'in_progress'
+       AND COALESCE(picked_at, created_at) < NOW() - (visibility_timeout_s || ' seconds')::INTERVAL
+       AND attempts + 1 < max_attempts
+     RETURNING id
+  `);
+  if ((stuckRetry as any[]).length) {
+    console.log(`[reconciler] re-enqueued ${(stuckRetry as any[]).length} stuck in_progress commands for retry`);
+  }
   const stuckCmds = await db.execute(sql`
     UPDATE ${hostCommands}
        SET status        = 'failed',
-           error_message = COALESCE(error_message, '') || ' [reconcile: in_progress >30min, host-agent crash?]',
-           finished_at   = NOW()
+           error_message = COALESCE(error_message, '') || ' [reconcile: in_progress past visibility_timeout, host-agent crash?]',
+           finished_at   = NOW(),
+           attempts      = attempts + 1
      WHERE status = 'in_progress'
-       AND COALESCE(picked_at, created_at) < NOW() - INTERVAL '30 minutes'
+       AND COALESCE(picked_at, created_at) < NOW() - (visibility_timeout_s || ' seconds')::INTERVAL
      RETURNING id
   `);
   if ((stuckCmds as any[]).length) {
-    console.log(`[reconciler] reaped ${(stuckCmds as any[]).length} stuck in_progress commands`);
+    console.log(`[reconciler] reaped ${(stuckCmds as any[]).length} stuck in_progress commands (max_attempts exhausted)`);
   }
 
   // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
@@ -172,6 +187,21 @@ async function cycle(): Promise<void> {
   `);
   if ((ghosts as any[]).length) {
     console.log(`[reconciler] deleted ${(ghosts as any[]).length} ghost host_commands`);
+  }
+
+  // 3.3) Sweep orphan pending volumes — a POST /v1/volumes that crashed
+  // mid-create (CP killed, network drop) leaves a row in state='pending'
+  // with no path forward. The HTTP handler's defensive HARD-DELETE catches
+  // the common cases; this is the safety net for the rest. 5 min grace
+  // gives in-flight creates plenty of room (timeout is 30s).
+  const orphanVols = await db.execute(sql`
+    DELETE FROM ${volumes}
+     WHERE state = 'pending'
+       AND created_at < NOW() - INTERVAL '5 minutes'
+     RETURNING id
+  `);
+  if ((orphanVols as any[]).length) {
+    console.log(`[reconciler] swept ${(orphanVols as any[]).length} orphan pending volumes`);
   }
 
   // 3.5) Auto-lifecycle enforcement (Daytona parity).
