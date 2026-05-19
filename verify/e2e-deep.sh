@@ -523,21 +523,17 @@ http_code -X PUT -H "$H" --data-binary "$MARKER_A" "$API/v1/sandboxes/$SBX/files
 snap_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{}' "$API/v1/sandboxes/$SBX/snapshot")
 SNAP=$(printf '%s' "$snap_resp" | grep -oE 'snap_[A-Z0-9]+' | head -1)
 if [ -n "$SNAP" ]; then
-  # wait for snapshot ready
-  for i in $(seq 1 30); do
-    s_st=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/snapshots" | grep -oE '"state":"[^"]+"' | head -1 | cut -d'"' -f4)
-    [ "$s_st" = "ready" ] && break
-    sleep 1
-  done
+  # POST /:id/snapshot already blocks until the host-side command finishes
+  # (180 s ceiling), and the snapshots table has no 'state' column — the
+  # row exists iff the snapshot succeeded. No extra wait needed here.
   http_code -X PUT -H "$H" --data-binary "$MARKER_B" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" >/dev/null
   # restore brings the snapshot's FS back
   http_code -X POST -H "$H" -H "$JSON" -d "{\"snapshot_id\":\"$SNAP\"}" "$API/v1/sandboxes/$SBX/restore" >/dev/null
-  # restore may need a moment to settle
-  for i in $(seq 1 20); do
-    st=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX" | grep -oE '"state":"[^"]+"' | head -1 | cut -d'"' -f4)
-    [ "$st" = "running" ] && break
-    sleep 1
-  done
+  # 8 GiB CH --restore (memory image read + reload) clocks 30-60 s in
+  # practice on prod NVMe. The previous 20 s ceiling timed out almost
+  # every time, the test moved on while state was still 'resuming', and
+  # every later flow on the fixture 409'd cascade-style.
+  wait_for_state "$SBX" running 120 || true
   back=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" 2>/dev/null)
   if [ "$back" = "$MARKER_A" ]; then
     ok "34. snapshot+restore reverts file to snapshot version" "got '$back'"
@@ -748,8 +744,15 @@ if [ -n "$MS" ]; then
   fi
 fi
 
-# 46. SQL injection probe in metadata search — should NOT 500
-code=$(http_code -H "$H" "$API/v1/sandboxes?paginated=true&limit=5&q=' OR 1=1; DROP TABLE sandboxes; --")
+# 46. SQL injection probe in metadata search — should NOT 500.
+# Use --data-urlencode + --get so curl handles all the shell-hostile bytes
+# (apostrophe, semicolons, equals, dashes) safely. The previous inline form
+# silently produced an invalid URL → curl returned code 000.
+code=$(curl -sSL -o /dev/null -w '%{http_code}' -H "$H" --get \
+  --data-urlencode "paginated=true" \
+  --data-urlencode "limit=5" \
+  --data-urlencode "q=' OR 1=1; DROP TABLE sandboxes; --" \
+  "$API/v1/sandboxes")
 if [ "$code" = "200" ] || [ "$code" = "400" ]; then
   ok "46. SQL injection in query → 200|400 (no 500)" "code=$code"
 else
