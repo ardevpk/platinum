@@ -181,14 +181,24 @@ async function cycle(): Promise<void> {
   // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
   // data path). The DB integrity migration scrubbed existing ones; this
   // catches future drift so the count stays at 0 instead of growing.
-  const ghosts = await db.execute(sql`
-    DELETE FROM ${hostCommands} c
-     WHERE c.sandbox_id IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = c.sandbox_id)
-     RETURNING c.id
-  `);
-  if ((ghosts as any[]).length) {
-    console.log(`[reconciler] deleted ${(ghosts as any[]).length} ghost host_commands`);
+  // pg_stat_statements showed this query as the #1 by total exec time
+  // (56 ms × every 10 s cycle = 5 % of one core burned). Two fixes:
+  //   (a) Only check commands created in the last 7 days (older ones
+  //       were validated by a prior sweep and host_commands TTL purges
+  //       finalised ones at >7 d anyway).
+  //   (b) Only run every 30th cycle (~5 min). Ghost commands are a
+  //       legacy-drift safety net, not a hot path.
+  if ((phantomTickCounter % 30) === 0) {
+    const ghosts = await db.execute(sql`
+      DELETE FROM ${hostCommands} c
+       WHERE c.sandbox_id IS NOT NULL
+         AND c.created_at > NOW() - INTERVAL '7 days'
+         AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = c.sandbox_id)
+       RETURNING c.id
+    `);
+    if ((ghosts as any[]).length) {
+      console.log(`[reconciler] deleted ${(ghosts as any[]).length} ghost host_commands`);
+    }
   }
 
   // 3.3) Sweep orphan pending volumes — a POST /v1/volumes that crashed
