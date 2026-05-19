@@ -1319,7 +1319,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // 'unsigned-v1' is the legacy placeholder for snapshots taken before the
     // signing wire was deployed. Policy gate via DNAH_SIG_REQUIRED.
     const [snapRow] = await db.select().from(snapshots).where(eq(snapshots.id, snapId)).limit(1);
-    if (snapRow) {
+    // The snapshots row is inserted ONLY when sandbox.snapshot completes
+    // (either by the /snapshot endpoint's done-branch or by the hosts.ts
+    // complete handler, whichever wins). If the row is absent the snapshot
+    // is either still being written by the host or it failed — either way
+    // restoring would read a half-written memory image and ALSO collide
+    // with the snapshotVM mutex on the source. Refuse cleanly.
+    if (!snapRow) {
+      return c.json({
+        error: 'snapshot not ready',
+        detail: 'snapshot is still being created on the host (or the create failed). Poll GET /v1/sandboxes/:id/snapshots until the row appears.',
+        snapshot_id: snapId,
+      }, 409);
+    }
+    {
       const sig = String((snapRow as any).manifestSignature ?? '');
       const { verify: sigVerify, isRequired } = await import('../snapshotSig');
       const required = isRequired();

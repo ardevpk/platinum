@@ -523,9 +523,17 @@ http_code -X PUT -H "$H" --data-binary "$MARKER_A" "$API/v1/sandboxes/$SBX/files
 snap_resp=$(curl -sS -X POST -H "$H" -H "$JSON" -d '{}' "$API/v1/sandboxes/$SBX/snapshot")
 SNAP=$(printf '%s' "$snap_resp" | grep -oE 'snap_[A-Z0-9]+' | head -1)
 if [ -n "$SNAP" ]; then
-  # POST /:id/snapshot already blocks until the host-side command finishes
-  # (180 s ceiling), and the snapshots table has no 'state' column — the
-  # row exists iff the snapshot succeeded. No extra wait needed here.
+  # POST /:id/snapshot returns 200 when the host-side command finishes
+  # within 180 s, or 202 + state='in_progress' when the host is taking
+  # longer (under burst load 8 GiB snapshots can stretch to 4 min).
+  # The snapshots table row is INSERTed only when the host command
+  # completes, so wait for it to appear before /restore — restoring
+  # against a half-written memory image fails or worse.
+  for i in $(seq 1 60); do
+    snaps=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/snapshots" 2>/dev/null)
+    printf '%s' "$snaps" | grep -q "\"$SNAP\"" && break
+    sleep 2
+  done
   http_code -X PUT -H "$H" --data-binary "$MARKER_B" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" >/dev/null
   # restore brings the snapshot's FS back
   http_code -X POST -H "$H" -H "$JSON" -d "{\"snapshot_id\":\"$SNAP\"}" "$API/v1/sandboxes/$SBX/restore" >/dev/null
