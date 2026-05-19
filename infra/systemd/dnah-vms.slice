@@ -1,0 +1,35 @@
+[Unit]
+Description=DaytoNah sandbox VMs — cgroup parent for per-VM transient scopes
+Documentation=https://github.com/kubet/daytonah/blob/main/research/noisy-neighbors-and-overcommit.md
+DefaultDependencies=no
+Before=slices.target
+
+# Why this slice exists:
+#   Without it every Cloud Hypervisor process ran in the host-agent's own
+#   cgroup (system.slice/daytonah-host-agent.service). A VM OOM could
+#   kill the host-agent (or any sibling VM, kernel-OOM's choice). One VM
+#   running stress -c 64 starved every other.
+#
+#   This slice is the cgroup parent for per-VM transient scopes
+#   (dnah-vm-<sandboxId>.scope, created by host-agent via systemd-run).
+#   Memory + CPU + I/O constraints below cap the WORKLOAD as a whole
+#   relative to the host-agent and host services.
+
+[Slice]
+# Memory: never let the sandbox workload exceed 90% of host RAM.
+# Leaves headroom for kernel, host-agent, virtiofsd, control-plane RPC.
+MemoryHigh=80%
+MemoryMax=90%
+
+# CPU weight: dnah-vms (10000) vs system.slice (default 100) means the
+# workload is heavily prioritized when there's contention, BUT only
+# fairly within the slice — see per-VM CPUWeight on each scope.
+CPUWeight=10000
+
+# I/O weight on the data volume (NVMe). dnah-vms outranks
+# system.slice for disk under contention.
+IOWeight=1000
+
+# Task ceiling — guard against vmexit-storm forking. ~256 per sandbox
+# × 200 sandboxes = 50k tasks; pick a high but bounded ceiling.
+TasksMax=65536

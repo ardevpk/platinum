@@ -83,6 +83,11 @@ type vmEntry struct {
 	tapName  string
 	ip       string  // 10.42.0.X
 	mac      string
+	// cpu + ramMb track the resource spec so we can recreate the per-VM
+	// cgroup scope on stop/start cycles (loadAndResume). 0 when launched
+	// by older code paths that didn't carry the spec through.
+	cpu   int
+	ramMb int
 }
 var (
 	vmsMu sync.Mutex
@@ -301,6 +306,7 @@ func main() {
 	}
 	log.Printf("[host-agent] v%s host_id=%s region=%s/%s public_ip=%s", agentVersion, hostID, region, zone, publicIP)
 	tuneKSM()
+	initLaunchMode()
 
 	// Init S3 client for cross-host archive offload. Optional — if env vars
 	// aren't set we keep the local-only behaviour. Logged either way so
@@ -1120,6 +1126,73 @@ func httpStatusForFsErr(err error) int {
 	}
 }
 
+// useSystemdRun is set at startup based on whether systemd-run is available
+// AND dnah-vms.slice is loaded. When true, every CH launch goes through a
+// transient per-VM systemd .scope unit inside the dnah-vms.slice cgroup —
+// gives us hard MemoryMax, proportional CPUWeight, IOWeight, TasksMax per
+// sandbox. When false (dev boxes without systemd, or hosts where the slice
+// unit wasn't installed yet) we fall back to direct exec.Command and rely
+// on the kernel-default no-isolation behaviour.
+//
+// See research/noisy-neighbors-and-overcommit.md for the full rationale.
+var useSystemdRun bool
+
+func initLaunchMode() {
+	if _, err := exec.LookPath("systemd-run"); err != nil {
+		log.Printf("[host-agent] systemd-run not in PATH; per-VM cgroup isolation DISABLED")
+		return
+	}
+	out, err := exec.Command("systemctl", "show", "dnah-vms.slice", "--property=LoadState").Output()
+	if err != nil || !strings.Contains(string(out), "LoadState=loaded") {
+		log.Printf("[host-agent] dnah-vms.slice not loaded; per-VM cgroup isolation DISABLED " +
+			"(install infra/systemd/dnah-vms.slice and `systemctl daemon-reload` to enable)")
+		return
+	}
+	useSystemdRun = true
+	log.Printf("[host-agent] per-VM cgroup isolation ENABLED (dnah-vms.slice loaded)")
+}
+
+// launchCH spawns Cloud Hypervisor for a sandbox. When useSystemdRun is true,
+// CH is placed in a per-VM transient .scope inside dnah-vms.slice with
+// MemoryMax = ram_mb + 128 MiB (hard cap), CPUWeight = max(cpu*100, 100)
+// (proportional fair share), IOWeight = 100 (default), TasksMax = 1024.
+//
+// cpu / ramMb may be 0 — paths that don't carry the spec (recovery, older
+// snapshots) get the slice-level controls only.
+func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
+	if !useSystemdRun {
+		return exec.Command(chBinary, chArgs...)
+	}
+	weight := cpu * 100
+	if weight < 100 { weight = 100 }
+	// systemd-run requires --property=KEY=VAL (the -p form needs an
+	// ARG-SEPARATED-BY-SPACE which exec.Command can't express). Using the
+	// long form avoids the "Unknown assignment: =CPUWeight=400" error
+	// systemd-run was throwing when called with -p=KEY=VAL.
+	wrap := []string{
+		"--scope", "--quiet", "--collect",
+		"--unit=dnah-vm-" + sandboxID,
+		"--slice=dnah-vms.slice",
+		fmt.Sprintf("--property=CPUWeight=%d", weight),
+		"--property=IOWeight=100",
+		"--property=TasksMax=1024",
+	}
+	if ramMb > 0 {
+		// 128 MiB slack for virtiofsd + CH overhead. Tuned for kortix-computer
+		// (8 GiB guest): seeing ~30-50 MiB CH RSS + ~50 MiB virtiofsd RSS in
+		// practice. 128 leaves comfortable margin without making the cap
+		// useless. Bump if false-OOMs show up.
+		wrap = append(wrap,
+			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb+64),
+			fmt.Sprintf("--property=MemoryMax=%dM", ramMb+128),
+		)
+	}
+	args := append([]string{}, wrap...)
+	args = append(args, "--", chBinary)
+	args = append(args, chArgs...)
+	return exec.Command("systemd-run", args...)
+}
+
 // startVirtiofsd spawns the per-sandbox virtio-fs daemon. The daemon exports
 // <jailDir>/share over a unix socket which CH attaches as a virtio-fs device
 // (tag=dnah-share). Returns the unix socket path on success. Caller must
@@ -1296,7 +1369,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 		vmGpuAssignments[sandboxID] = assigned
 		vmGpuAssignmentsMu.Unlock()
 	}
-	cmd := exec.Command(chBinary, args...)
+	cmd := launchCH(sandboxID, cpu, ramMb, args)
 	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -1325,6 +1398,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 		cmd: cmd, virtiofsdCmd: vfsdCmd,
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
+		cpu: cpu, ramMb: ramMb,
 	}
 	vmsMu.Unlock()
 
@@ -2000,10 +2074,16 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	cfgBytes, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
 	if err != nil { return "", fmt.Errorf("read snapshot config: %w", err) }
 	var cfg struct {
-		Disks []struct{ Path string `json:"path"` } `json:"disks"`
-		Net   []struct{ Tap, Mac string }            `json:"net"`
+		Disks  []struct{ Path string `json:"path"` } `json:"disks"`
+		Net    []struct{ Tap, Mac string }           `json:"net"`
+		Cpus   struct{ BootVcpus int `json:"boot_vcpus"` } `json:"cpus"`
+		Memory struct{ Size int64 `json:"size"` }     `json:"memory"`
 	}
 	_ = json.Unmarshal(cfgBytes, &cfg)
+	// Cpu + RAM extracted from the snapshot config drive per-VM cgroup caps
+	// when we launch CH. CH config.json's memory.size is BYTES.
+	snapCpu := cfg.Cpus.BootVcpus
+	snapRamMb := int(cfg.Memory.Size / 1024 / 1024)
 
 	// Fork/clone path needs a UNIQUE TAP/MAC/IP per clone — otherwise parallel
 	// forks of the same parent collide on the host bridge and only the first
@@ -2135,7 +2215,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		"--seccomp", "true",
 	}
 	_ = vsockCid
-	cmd := exec.Command(chBinary, args...)
+	cmd := launchCH(sandboxID, snapCpu, snapRamMb, args)
 	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -2147,6 +2227,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	vms[sandboxID] = &vmEntry{
 		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
+		cpu: snapCpu, ramMb: snapRamMb,
 	}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd)
@@ -2401,7 +2482,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		"--restore", "source_url=file://" + cloneSnapDir + ",prefault=off",
 		"--seccomp", "true",
 	}
-	cmd := exec.Command(chBinary, args...)
+	cmd := launchCH(sandboxID, cpu, ramMb, args)
 	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -2415,6 +2496,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	vms[sandboxID] = &vmEntry{
 		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
 		vsockCid: 0, tapName: tapName, ip: meta.GuestIP, mac: newMac,
+		cpu: cpu, ramMb: ramMb,
 	}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd)
@@ -2703,6 +2785,11 @@ type stopSnapMeta struct {
 	Mac    string `json:"mac"`
 	Tap    string `json:"tap"`
 	Rootfs string `json:"rootfs"`
+	// Cpu + RamMb persisted at pause time so loadAndResume can recreate
+	// the per-VM cgroup scope with the right caps. Older meta.json files
+	// without these fields fall back to no-per-VM-cgroup launch.
+	Cpu   int `json:"cpu,omitempty"`
+	RamMb int `json:"ram_mb,omitempty"`
 }
 
 func pauseAndSave(sandboxID string) error {
@@ -2730,7 +2817,7 @@ func pauseAndSave(sandboxID string) error {
 		return fmt.Errorf("snapshot: %w: %s", err, out)
 	}
 
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4")}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
 
@@ -2791,7 +2878,7 @@ func loadAndResume(sandboxID string) (string, error) {
 		"--restore", "source_url=file://" + snapDir + ",prefault=off",
 		"--seccomp", "true",
 	}
-	cmd := exec.Command(chBinary, args...)
+	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
 	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -2802,7 +2889,7 @@ func loadAndResume(sandboxID string) (string, error) {
 	// Track immediately so sweepOrphanCH doesn't reap us during the
 	// api.sock-wait + resume window.
 	vmsMu.Lock()
-	vms[sandboxID] = &vmEntry{cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac}
+	vms[sandboxID] = &vmEntry{cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd)
 	for i := 0; i < 200; i++ {
