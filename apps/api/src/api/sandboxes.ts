@@ -1302,16 +1302,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       },
     });
 
-    // Synchronous-ish: poll for completion (max 60s for memory snapshot)
-    const deadline = Date.now() + 60_000;
+    // Synchronous-ish: poll for completion. Kortix 8 GiB snapshots clock
+    // 80-90 s in practice (memory dump + reflink + manifest hash); we
+    // wait up to 180 s before returning a "still in progress" code.
+    // The hosts.ts complete handler INSERTs the snapshots row on its own
+    // (`ON CONFLICT DO NOTHING`), so if we time out here the snapshot
+    // still gets recorded — caller polls /v1/sandboxes/:id/snapshots
+    // and finds it under the snap_id we returned.
+    const deadline = Date.now() + 180_000;
     while (Date.now() < deadline) {
       const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
       if (cmd?.status === 'done') {
         const r = (cmd.result ?? {}) as any;
-        // Sign the manifest. Host-agent reports manifestHash (sha256 over the
-        // snapshot dir's bytes); CP signs (sandbox_id, snapshot_id,
-        // manifest_hash, size, ts) with its Ed25519 key. Stored as a JSON
-        // envelope in manifest_signature so /restore can verify before booting.
         const { sign: sigSign } = await import('../snapshotSig');
         const manifestHash = String(r.manifestHash ?? '');
         const sizeBytes = r.sizeBytes ?? 0;
@@ -1322,24 +1324,27 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ts: Math.floor(Date.now() / 1000),
             })
           : null;
+        // Upsert so we don't fight the hosts.ts complete handler if it
+        // wrote first (race-safe in either order).
         await db.insert(snapshots).values({
           id: snapId,
           sandboxId: id,
           manifestKey: r.path ?? `local://${id}/${snapId}`,
-          // Store the envelope as-is — it carries ts + manifest_hash so verify()
-          // can reconstruct the canonical signed payload without us threading
-          // the fields through separately.
           manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
           sizeBytes,
           uniqueBytes: r.sizeBytes ?? 0,
-        });
+        }).onConflictDoNothing();
         await audit(auth, 'sandbox.snapshot', id, c);
         return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
       }
       if (cmd?.status === 'failed') return c.json({ error: 'snapshot failed', detail: cmd.errorMessage }, 500);
       await Bun.sleep(50);
     }
-    return c.json({ error: 'snapshot timed out' }, 504);
+    // Async fallback — caller polls /v1/sandboxes/:id/snapshots for the row.
+    return c.json({
+      id: snapId, sandbox_id: id, state: 'in_progress',
+      detail: 'snapshot still running on host; poll GET /v1/sandboxes/:id/snapshots',
+    }, 202);
   })
 
   .get('/:id/snapshots', async (c) => {
@@ -1549,13 +1554,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       manifest_hash: fmh, size_bytes: snapResult.sizeBytes ?? 0,
       ts: Math.floor(Date.now() / 1000),
     }) : null;
+    // hosts.ts complete handler also inserts on sandbox.snapshot done — race
+    // either way is safe with onConflictDoNothing. Without this, fork hits
+    // "duplicate key value violates snapshots_pkey" when the host-agent's
+    // complete RPC lands first.
     await db.insert(snapshots).values({
       id: snapId, sandboxId: id,
       manifestKey: snapResult.path ?? `local://${id}/${snapId}`,
       manifestSignature: fenv ? JSON.stringify(fenv) : 'unsigned-v1',
       sizeBytes: snapResult.sizeBytes ?? 0,
       uniqueBytes: snapResult.sizeBytes ?? 0,
-    });
+    }).onConflictDoNothing();
 
     // 2. clone into a new sandbox (same shape, same host for now)
     const newId = `sbx_${ulid()}`;

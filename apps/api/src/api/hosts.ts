@@ -275,6 +275,43 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (backupState / lastBackupAt / backupS3*) so the lifecycle isn't
     // disturbed. Reconciler / cron uses backupState to decide what to do
     // next. Mirrors Daytona's `BackupState` enum.
+    // sandbox.snapshot completion: INSERT the snapshots row here, in the
+    // complete handler, so the API timeout path can't lose the result.
+    // The /snapshot POST handler waits up to 60-180 s for done, but kortix
+    // 8 GiB snapshots can take 80-90 s. Old bug: API timed out → returned
+    // 504 → never INSERTed the snapshots row → on-disk snapshot existed
+    // but couldn't be restored (DB had no manifest entry). Now the row
+    // appears as soon as the host-agent reports success, regardless of
+    // whether the original HTTP request is still waiting.
+    if (origCmd?.op === 'sandbox.snapshot' && origCmd.sandboxId && body.status === 'done') {
+      const r = (body.result ?? {}) as any;
+      const payload = (origCmd.payload ?? {}) as any;
+      const snapId = payload.snapshotId as string | undefined;
+      if (snapId) {
+        const { snapshots } = await import('../db/schema');
+        const { sign: sigSign } = await import('../snapshotSig');
+        const manifestHash = String(r.manifestHash ?? '');
+        const sizeBytes = r.sizeBytes ?? 0;
+        const envelope = manifestHash
+          ? sigSign({
+              v: 1, sandbox_id: origCmd.sandboxId, snapshot_id: snapId,
+              manifest_hash: manifestHash, size_bytes: sizeBytes,
+              ts: Math.floor(Date.now() / 1000),
+            })
+          : null;
+        // ON CONFLICT DO NOTHING: the /snapshot handler may have INSERTed
+        // already if it managed to complete before timeout.
+        await db.insert(snapshots).values({
+          id: snapId,
+          sandboxId: origCmd.sandboxId,
+          manifestKey: r.path ?? `local://${origCmd.sandboxId}/${snapId}`,
+          manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
+          sizeBytes,
+          uniqueBytes: r.sizeBytes ?? 0,
+        }).onConflictDoNothing();
+      }
+    }
+
     if (origCmd?.op === 'sandbox.backup' && origCmd.sandboxId) {
       const upd: any = {};
       if (body.status === 'done') {
