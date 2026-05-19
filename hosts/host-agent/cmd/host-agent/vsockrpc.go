@@ -1,0 +1,415 @@
+package main
+
+// HTTPS-over-vsock-rpc proxy. Lets a remote control plane forward framed-JSON
+// RPCs into a sandbox's AF_VSOCK socket — the CP can live on its own box,
+// the unix socket only makes sense on the host where Cloud Hypervisor runs.
+//
+// Exposes three paths under :18048, each fronted by:
+//   nft IP-allowlist → TLS server cert → optional mTLS → ADMIN_TOKEN bearer
+//
+//   POST /v1/vsock-rpc/<sbx>           single request, single framed reply
+//                                       (ping / exec / stat / list / mkdir / delete / write_file)
+//   POST /v1/vsock-rpc-stream/<sbx>    single request, streamed bytes back
+//                                       (read_file: ack frame + raw bytes + EOF)
+//   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: dnah-pty → bidi PTY pipe
+//   GET  /v1/share/<sbx>/<op>          per-sandbox virtio-fs share (skips vsock)
+//                                       list / stat / get / put / mkdir / delete
+//
+// The function lives in its own file so main.go doesn't have to host ~400
+// lines of HTTP routing + auth + hijack logic.
+
+import (
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// startVsockRPCProxy serves a tiny HTTPS endpoint that lets a remote control
+// plane forward framed-JSON RPCs to a sandbox's vsock socket. It exists so
+// the CP can live on a separate machine — the unix socket only makes sense
+// on the host where CH runs.
+//
+// Two paths:
+//
+//   POST /v1/vsock-rpc/<sandbox-id>          — single request, single reply
+//     For ops whose reply is one framed-JSON frame: ping/exec/stat/list/
+//     mkdir/delete/write_file.
+//
+//   POST /v1/vsock-rpc-stream/<sandbox-id>   — single request, streamed reply
+//     For ops whose reply is "ack frame + raw bytes until EOF": read_file.
+//     The handler pipes everything from the vsock conn to the response body
+//     and flushes — the client reads frame header + N bytes + close.
+//
+// Auth layers, outermost to innermost:
+//   1. nftables on the host: only CP-box source IP can SYN to :18048
+//   2. TLS terminates here (DNAH_VSOCK_RPC_TLS_CERT/_KEY)
+//   3. Optional mTLS — when DNAH_VSOCK_RPC_CLIENT_CA is set, the client must
+//      present a cert signed by that CA, verified by ClientAuth=Require
+//   4. Bearer ADMIN_TOKEN
+//   5. Sandbox-id allowlist (sbx_<ulid>, no path tricks)
+func startVsockRPCProxy(addr string) {
+	expectedToken := strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
+	if expectedToken == "" {
+		log.Fatalf("[vsock-rpc] ADMIN_TOKEN must be set when DNAH_VSOCK_RPC_LISTEN is set")
+	}
+	certFile := os.Getenv("DNAH_VSOCK_RPC_TLS_CERT")
+	keyFile  := os.Getenv("DNAH_VSOCK_RPC_TLS_KEY")
+	if certFile == "" || keyFile == "" {
+		log.Fatalf("[vsock-rpc] DNAH_VSOCK_RPC_TLS_CERT and _KEY must be set — refusing to serve cleartext")
+	}
+
+	// mTLS: when DNAH_VSOCK_RPC_CLIENT_CA is set we require the caller to
+	// present a client cert signed by that CA. We use VerifyClientCertIfGiven
+	// off — we want hard-required. This is layer 3 of the defence stack
+	// (firewall → TLS server cert → client cert → bearer).
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caFile := os.Getenv("DNAH_VSOCK_RPC_CLIENT_CA"); caFile != "" {
+		caPEM, err := os.ReadFile(caFile)
+		if err != nil {
+			log.Fatalf("[vsock-rpc] read client CA %s: %v", caFile, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			log.Fatalf("[vsock-rpc] no PEM certs in client CA %s", caFile)
+		}
+		tlsCfg.ClientCAs = pool
+		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
+		log.Printf("[vsock-rpc] mTLS enabled, client certs verified against %s", caFile)
+	}
+
+	// Shared bearer + sandbox-id gate. Uses constant-time comparison so a
+	// remote attacker can't byte-by-byte recover the token via response-time
+	// differential. Allowed methods are caller-supplied so the PTY upgrade
+	// path can use GET while RPC paths stay POST-only.
+	expectedHeader := []byte("Bearer " + expectedToken)
+	checkAuthM := func(w http.ResponseWriter, r *http.Request, prefix string, allowed ...string) (string, bool) {
+		ok := false
+		for _, m := range allowed { if r.Method == m { ok = true; break } }
+		if !ok {
+			w.WriteHeader(http.StatusMethodNotAllowed); return "", false
+		}
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, expectedHeader) != 1 {
+			w.WriteHeader(http.StatusUnauthorized); _, _ = w.Write([]byte("bad token")); return "", false
+		}
+		sandboxID := strings.TrimPrefix(r.URL.Path, prefix)
+		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
+			w.WriteHeader(http.StatusBadRequest); _, _ = w.Write([]byte("bad sandbox id")); return "", false
+		}
+		return sandboxID, true
+	}
+	checkAuth := func(w http.ResponseWriter, r *http.Request, prefix string) (string, bool) {
+		return checkAuthM(w, r, prefix, http.MethodPost)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/vsock-rpc/", func(w http.ResponseWriter, r *http.Request) {
+		sandboxID, ok := checkAuth(w, r, "/v1/vsock-rpc/")
+		if !ok { return }
+		body, err := io.ReadAll(io.LimitReader(r.Body, 16*1024*1024))
+		if err != nil { w.WriteHeader(http.StatusBadRequest); return }
+
+		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway); return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(60 * time.Second))
+		if _, err := conn.Write(body); err != nil {
+			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway); return
+		}
+		hdr := make([]byte, 4)
+		if _, err := io.ReadFull(conn, hdr); err != nil {
+			http.Error(w, fmt.Sprintf("vsock read header: %v", err), http.StatusBadGateway); return
+		}
+		n := binary.BigEndian.Uint32(hdr)
+		if n > 16*1024*1024 {
+			http.Error(w, fmt.Sprintf("oversized framed reply %d", n), http.StatusBadGateway); return
+		}
+		reply := make([]byte, 4+int(n))
+		copy(reply, hdr)
+		if _, err := io.ReadFull(conn, reply[4:]); err != nil {
+			http.Error(w, fmt.Sprintf("vsock read body: %v", err), http.StatusBadGateway); return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Dnah-Sandbox", sandboxID)
+		_, _ = w.Write(reply)
+	})
+
+	// Stream path — for read_file. The agent's reply is one framed-JSON ack
+	// (ok/size/mode) followed by `size` raw bytes followed by socket close.
+	// We don't need to parse the frame here; we just pipe everything we read
+	// from the vsock conn back to the HTTP response body, flushing as we go.
+	// Cap the total bytes piped at MAX_READ_FILE_BYTES so a misbehaving guest
+	// can't fill our pipe.
+	const maxReadFileBytes = 256 * 1024 * 1024
+	mux.HandleFunc("/v1/vsock-rpc-stream/", func(w http.ResponseWriter, r *http.Request) {
+		sandboxID, ok := checkAuth(w, r, "/v1/vsock-rpc-stream/")
+		if !ok { return }
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1*1024*1024)) // request side is tiny — just the JSON RPC frame
+		if err != nil { w.WriteHeader(http.StatusBadRequest); return }
+
+		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway); return
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(300 * time.Second)) // big files
+		if _, err := conn.Write(body); err != nil {
+			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway); return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-Dnah-Sandbox", sandboxID)
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		// Pipe vsock → HTTP body. io.CopyN with a LimitReader caps it at the
+		// max read size. The agent closes the socket after sending size bytes,
+		// which surfaces as io.EOF here — that's the normal happy-path end.
+		n, copyErr := io.Copy(w, io.LimitReader(conn, int64(maxReadFileBytes)+4))
+		if flusher != nil { flusher.Flush() }
+		if copyErr != nil && copyErr != io.EOF {
+			log.Printf("[vsock-rpc-stream] %s: copied %d B, err=%v", sandboxID, n, copyErr)
+		}
+	})
+
+	// Bidirectional pipe for the in-VM PTY. The CP's browser-terminal handler
+	// can't reach the in-VM agent directly (it's vsock-only and the CP isn't on
+	// the host bridge), so the CP opens a TLS connection HERE, sends an HTTP
+	// Upgrade with `Upgrade: dnah-pty`, and from the 101 response onwards we
+	// hijack the TCP socket and pipe raw bytes between it and the in-VM agent's
+	// PTY mode (op=pty handshake first). This replaces the broken
+	// `Bun.connect("10.42.x.x:18047")` path the CP used before — that hung
+	// forever because invm-agent only listens on AF_VSOCK now.
+	mux.HandleFunc("/v1/vsock-rpc-pty/", func(w http.ResponseWriter, r *http.Request) {
+		sandboxID, ok := checkAuthM(w, r, "/v1/vsock-rpc-pty/", http.MethodGet)
+		if !ok { return }
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "dnah-pty") {
+			http.Error(w, "expected Upgrade: dnah-pty", http.StatusUpgradeRequired); return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok { http.Error(w, "no hijack", http.StatusInternalServerError); return }
+		clientConn, brw, err := hj.Hijack()
+		if err != nil { return }
+		defer clientConn.Close()
+
+		vsockConn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+		if err != nil {
+			_, _ = brw.Writer.WriteString("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+			brw.Writer.Flush(); return
+		}
+		defer vsockConn.Close()
+
+		// Send the in-VM agent's `pty` handshake (4-byte BE length + JSON).
+		hb := []byte(`{"op":"pty"}`)
+		hdr := make([]byte, 4)
+		binary.BigEndian.PutUint32(hdr, uint32(len(hb)))
+		if _, err := vsockConn.Write(hdr); err != nil { return }
+		if _, err := vsockConn.Write(hb); err != nil { return }
+
+		// Tell the client the upgrade is done. After this, the connection is
+		// raw bidirectional bytes — no more HTTP framing.
+		if _, err := brw.Writer.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: dnah-pty\r\nConnection: Upgrade\r\n\r\n"); err != nil { return }
+		if err := brw.Writer.Flush(); err != nil { return }
+
+		// Drain anything brw already buffered (the in-VM agent's pty ack JSON
+		// arrives almost immediately after the handshake; we want it out of
+		// the bufio reader and into the client).
+		// NOTE: brw is the buffered reader/writer for clientConn. Reads from
+		// brw.Reader come from the CLIENT, not the vsock. So nothing extra
+		// to drain here. Move on to bidi copy.
+
+		// Bidi pipe. One direction in a goroutine, the other inline. When
+		// Bidi pump with HALF-close semantics: when one side stops sending,
+		// half-close that direction so the other end can flush trailing
+		// output (e.g. shell prompt + last few PTY bytes after the user
+		// closes their terminal tab). Full close on either side dropped
+		// in-flight output. Both sides are *net.UnixConn / *net.TCPConn
+		// (or hijacked TLS conn) and CloseWrite is supported by both.
+		halfCloseWrite := func(c net.Conn) {
+			if cw, ok := c.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			} else {
+				_ = c.Close()
+			}
+		}
+		done := make(chan struct{}, 2)
+		go func() {
+			_, _ = io.Copy(vsockConn, brw.Reader)
+			halfCloseWrite(vsockConn)
+			done <- struct{}{}
+		}()
+		go func() {
+			_, _ = io.Copy(clientConn, vsockConn)
+			halfCloseWrite(clientConn)
+			done <- struct{}{}
+		}()
+		// Wait for BOTH directions to terminate before returning. Otherwise
+		// the deferred vsockConn.Close()/clientConn.Close() at the
+		// HandlerFunc tail kicks the survivor mid-stream.
+		<-done; <-done
+	})
+
+	// /v1/share/<sbx>/<op>?path=...
+	//
+	// Direct file ops on the per-sandbox virtio-fs share — bypasses vsock
+	// entirely. The same dir is mounted in the guest at /mnt/dnah-share, so
+	// a PUT here is instantly visible to a process inside the VM and a write
+	// from inside the VM is instantly visible to a GET here.
+	//
+	// ops:
+	//   GET    list?path=<rel>             → JSON {entries:[{name,size,is_dir,mode,mtime_ms}]}
+	//   GET    stat?path=<rel>             → JSON {size,is_dir,mode,mtime_ms}
+	//   GET    get?path=<rel>              → raw bytes
+	//   POST   put?path=<rel>              → body = raw bytes
+	//   POST   mkdir?path=<rel>            → {}
+	//   DELETE delete?path=<rel>           → {}
+	//
+	// path is always relative to the share root. Empty/"" = share root.
+	// We reject any path that, after Clean, escapes the share root (`..`).
+	mux.HandleFunc("/v1/share/", func(w http.ResponseWriter, r *http.Request) {
+		// Parse /v1/share/<sbx>/<op>
+		tail := strings.TrimPrefix(r.URL.Path, "/v1/share/")
+		parts := strings.SplitN(tail, "/", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			http.Error(w, "bad path: expect /v1/share/<sbx>/<op>", http.StatusBadRequest); return
+		}
+		sandboxID, op := parts[0], parts[1]
+		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
+			http.Error(w, "bad sandbox id", http.StatusBadRequest); return
+		}
+		// Method whitelist by op
+		methodOK := map[string]string{
+			"list": "GET", "stat": "GET", "get": "GET",
+			"put": "POST", "mkdir": "POST", "delete": "DELETE",
+		}
+		want, known := methodOK[op]
+		if !known { http.Error(w, "unknown op", http.StatusNotFound); return }
+		if r.Method != want {
+			w.Header().Set("Allow", want); http.Error(w, "method not allowed", http.StatusMethodNotAllowed); return
+		}
+		// Auth: same bearer as the other host-agent routes.
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, expectedHeader) != 1 {
+			http.Error(w, "bad token", http.StatusUnauthorized); return
+		}
+		// Resolve share root for this sandbox. We don't require the VM to be
+		// running — share/ is on disk under the jailDir even when stopped, so
+		// out-of-band uploads to a paused sandbox just work.
+		shareRoot := filepath.Join(dataRoot, "vms", sandboxID, "share")
+		if _, err := os.Stat(shareRoot); err != nil {
+			if os.IsNotExist(err) {
+				// Lazily create — host-agent might not have spawned the VM
+				// (cold-bind to share before first start is a valid pattern).
+				if err := os.MkdirAll(shareRoot, 0o775); err != nil {
+					http.Error(w, "share root mkdir: "+err.Error(), http.StatusInternalServerError); return
+				}
+			} else {
+				http.Error(w, "share root stat: "+err.Error(), http.StatusInternalServerError); return
+			}
+		}
+		// Resolve and constrain the user-supplied path under shareRoot.
+		rel := r.URL.Query().Get("path")
+		clean := filepath.Clean("/" + rel)             // forces leading slash + no ..
+		full  := filepath.Join(shareRoot, clean)
+		if !strings.HasPrefix(full, shareRoot) {        // belt-and-braces traversal check
+			http.Error(w, "path escapes share root", http.StatusBadRequest); return
+		}
+
+		switch op {
+		case "list":
+			entries, err := os.ReadDir(full)
+			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			type ent struct {
+				Name    string `json:"name"`
+				Size    int64  `json:"size"`
+				IsDir   bool   `json:"is_dir"`
+				Mode    string `json:"mode"`
+				MtimeMs int64  `json:"mtime_ms"`
+			}
+			out := make([]ent, 0, len(entries))
+			for _, e := range entries {
+				fi, err := e.Info()
+				if err != nil { continue }
+				out = append(out, ent{
+					Name: e.Name(), Size: fi.Size(), IsDir: fi.IsDir(),
+					Mode: fi.Mode().String(), MtimeMs: fi.ModTime().UnixMilli(),
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"entries": out, "path": clean})
+
+		case "stat":
+			fi, err := os.Stat(full)
+			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"size": fi.Size(), "is_dir": fi.IsDir(),
+				"mode": fi.Mode().String(), "mtime_ms": fi.ModTime().UnixMilli(),
+			})
+
+		case "get":
+			f, err := os.Open(full)
+			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			defer f.Close()
+			fi, _ := f.Stat()
+			if fi != nil && fi.IsDir() { http.Error(w, "is a directory", http.StatusBadRequest); return }
+			w.Header().Set("Content-Type", "application/octet-stream")
+			if fi != nil { w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10)) }
+			_, _ = io.Copy(w, f)
+
+		case "put":
+			// Ensure parent exists.
+			if err := os.MkdirAll(filepath.Dir(full), 0o775); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError); return
+			}
+			f, err := os.OpenFile(full, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o664)
+			if err != nil { http.Error(w, err.Error(), httpStatusForFsErr(err)); return }
+			defer f.Close()
+			n, err := io.Copy(f, r.Body)
+			if err != nil { http.Error(w, err.Error(), http.StatusInternalServerError); return }
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"path": clean, "bytes": n})
+
+		case "mkdir":
+			if err := os.MkdirAll(full, 0o775); err != nil {
+				http.Error(w, err.Error(), httpStatusForFsErr(err)); return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+
+		case "delete":
+			// Allow files or empty dirs. Recursive deletes require ?recursive=1
+			// so a one-character typo doesn't nuke a whole agent run.
+			recursive := r.URL.Query().Get("recursive") == "1"
+			var derr error
+			if recursive { derr = os.RemoveAll(full) } else { derr = os.Remove(full) }
+			if derr != nil { http.Error(w, derr.Error(), httpStatusForFsErr(derr)); return }
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+	log.Printf("[vsock-rpc] proxy listening on %s (TLS, bearer-auth, cert=%s)", addr, certFile)
+	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("[vsock-rpc] ListenAndServeTLS: %v", err)
+	}
+}
