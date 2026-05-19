@@ -35,12 +35,17 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.share.delete':         { visibilityTimeoutS: 60,  maxAttempts: 1 },
 
   // ── lifecycle (user is waiting, but slower) ─────────────────────
+  // start/stop/pause/resume of an 8 GiB VM all run pauseAndSave or
+  // loadAndResume, which clock 30-70 s on prod NVMe (memory snapshot +
+  // disk write or restore + guest-ready wait). 60 s was inside that
+  // window — the reconciler reaped in-flight commands as "host-agent
+  // crash" and the user saw spurious failed/failed-start transitions.
   'sandbox.create':               { visibilityTimeoutS: 180, maxAttempts: 1 },
   'sandbox.restore_clone':        { visibilityTimeoutS: 180, maxAttempts: 1 },
-  'sandbox.start':                { visibilityTimeoutS: 60,  maxAttempts: 1 },
-  'sandbox.stop':                 { visibilityTimeoutS: 60,  maxAttempts: 1 },
-  'sandbox.pause':                { visibilityTimeoutS: 60,  maxAttempts: 1 },
-  'sandbox.resume':               { visibilityTimeoutS: 60,  maxAttempts: 1 },
+  'sandbox.start':                { visibilityTimeoutS: 180, maxAttempts: 1 },
+  'sandbox.stop':                 { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'sandbox.pause':                { visibilityTimeoutS: 120, maxAttempts: 1 },
+  'sandbox.resume':               { visibilityTimeoutS: 180, maxAttempts: 1 },
   'sandbox.delete':               { visibilityTimeoutS: 120, maxAttempts: 2 }, // delete should keep trying
   'sandbox.fork':                 { visibilityTimeoutS: 180, maxAttempts: 1 },
 

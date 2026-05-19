@@ -438,9 +438,9 @@ fi
 #     root is host-mirrored). Either 400 or 404-after-sanitisation is OK.
 code=$(http_code -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=../etc/passwd")
 if [ "$code" = "400" ] || [ "$code" = "404" ]; then
-  ok "26. share `..` traversal rejected/sanitised" "code=$code"
+  ok "26. share '..' traversal rejected/sanitised" "code=$code"
 else
-  nope "26. share `..` traversal" "got $code (escaped share root?)"
+  nope "26. share '..' traversal" "got $code (escaped share root?)"
 fi
 
 # 27. read non-existent file → 404

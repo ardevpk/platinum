@@ -410,6 +410,20 @@ async function maintainOnce(): Promise<void> {
   // 2 days, all from the kortix-8g builder timing out on the old 30 s
   // ceiling. They carry no useful telemetry (no exec history, no user
   // payload) so a hard-delete past 1 hour is safe.
+  //
+  // Delete host_commands first — sandbox_id has no FK so a sandboxes
+  // delete leaves ghost rows that the reconciler only sweeps on a 5 min
+  // cycle. Doing both in order keeps the integrity-check (e2e flow 30)
+  // green and matches the reconciler's "no orphan command" invariant.
+  await db.execute(sql`
+    DELETE FROM ${hostCommands}
+     WHERE sandbox_id IN (
+       SELECT id FROM ${sandboxes}
+        WHERE org_id = ${POOL_ORG_ID}
+          AND state = 'failed-start'
+          AND created_at < NOW() - INTERVAL '1 hour'
+     )
+  `);
   await db.execute(sql`
     DELETE FROM ${sandboxes}
      WHERE org_id = ${POOL_ORG_ID}
