@@ -85,6 +85,15 @@ let started = false;
 // dir is overwritten if re-built).
 const snapshotsBuiltPerHost = new Map<string, boolean>();
 
+// Per-(host,snapshotName) last-failure timestamp. After a failed build,
+// don't retry for 5 minutes. Without this, the 2-second maintenance loop
+// hot-spawns a new builder every cycle on the same host until kortix
+// finally happens to boot fast enough — leaving 1000+ failed-start
+// trash sandboxes (verified on prod: 1702 failed-start pool builders
+// for kortix-computer alone).
+const lastBuildFailure = new Map<string, number>();
+const BUILD_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+
 export async function ensurePoolOrg(): Promise<void> {
   await db.execute(sql`INSERT INTO orgs (id, name) VALUES (${POOL_ORG_ID}, ${"(warm-pool internal)"}) ON CONFLICT (id) DO NOTHING`);
 }
@@ -227,8 +236,13 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
   });
   console.log(`[warm-pool] building snapshot template '${cfg.snapshotName}' via builder ${builderId}`);
 
-  if (!await waitState(builderId, "running", 30000)) {
-    console.warn(`[warm-pool] builder ${builderId} did not reach running`);
+  // Kortix cold-boot takes 30-60 s in practice (8 GiB rootfs + s6 service
+  // tree). 30 s timeout was too tight — it failed almost every time on
+  // kortix-computer, leaving the snapshot-template never built on at
+  // least one host. Bump to 120 s with the per-host failure backoff in
+  // maintainOnce to throttle re-attempts.
+  if (!await waitState(builderId, "running", 120000)) {
+    console.warn(`[warm-pool] builder ${builderId} did not reach running within 120s`);
     return false;
   }
 
@@ -328,8 +342,12 @@ async function maintainOnce(): Promise<void> {
       for (const hostId of hostIds) {
         const k = `${hostId}|${cfg.snapshotName}`;
         if (snapshotsBuiltPerHost.get(k)) continue;
+        // Back off after a recent failure — don't hot-loop on a slow host.
+        const lastFail = lastBuildFailure.get(k);
+        if (lastFail && Date.now() - lastFail < BUILD_RETRY_COOLDOWN_MS) continue;
         const ok = await buildSnapshotTemplate(cfg, hostId);
         if (ok) snapshotsBuiltPerHost.set(k, true);
+        else    lastBuildFailure.set(k, Date.now());
       }
 
       const have = await poolSize(cfg);
