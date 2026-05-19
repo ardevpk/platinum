@@ -1422,7 +1422,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.snapshot',
       payload: { sandboxId: id, snapshotId: snapId },
     });
-    const snapCmd = await waitForCommand(snapCmdId, 60_000, 25);
+    // Same 180 s ceiling as /:id/snapshot — 8 GiB kortix dumps clock 70-90 s
+    // in practice; the previous 60 s ceiling was timing out forks even when
+    // the snapshot eventually succeeded on the host.
+    const snapCmd = await waitForCommand(snapCmdId, 180_000, 25);
     if (!snapCmd) return c.json({ error: 'fork snapshot timed out' }, 504);
     if (snapCmd.status === 'failed') return c.json({ error: 'fork snapshot failed', detail: snapCmd.errorMessage }, 500);
     const snapResult: any = snapCmd.result ?? {};

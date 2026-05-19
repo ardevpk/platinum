@@ -185,8 +185,14 @@ else
 fi
 
 # 15. STOP, then second STOP on already-stopped → should be 409
+# Stop of an 8 GiB VM is pauseAndSave: pause + snapshot-to-disk + free
+# resources. The memory dump alone runs ~25-35 s on prod NVMe, so we
+# wait up to 90 s before considering it hung. The previous 30 s ceiling
+# was racing the snapshot — wait_for_state would time out exactly as
+# state flipped to 'stopped', leaving the fixture in 'stopping' and
+# silently 409-ing every later flow that needs it.
 curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX/stop" >/dev/null
-wait_for_state "$SBX" stopped 30
+wait_for_state "$SBX" stopped 90
 code=$(http_code -X POST -H "$H" "$API/v1/sandboxes/$SBX/stop")
 if [ "$code" = "409" ]; then
   ok "15. stop of stopped → 409" "code=$code"
@@ -196,9 +202,20 @@ else
   nope "15. stop of stopped" "got $code"
 fi
 
-# 16. start back up so subsequent flows can use it
-curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX/start" >/dev/null
-wait_for_state "$SBX" running 60 || echo "  ↳ couldn't restart $SBX"
+# 16. start back up so subsequent flows can use it. Retry the /start if
+# the row is still 'stopping' (race with the stop-completion handler);
+# /start returns 409 in that case, so a one-shot curl would silently
+# leave the fixture stopped and cascade-fail every later filesystem /
+# exec / share test.
+for attempt in 1 2 3; do
+  rcode=$(http_code -X POST -H "$H" "$API/v1/sandboxes/$SBX/start")
+  case "$rcode" in
+    200|202) break ;;
+    409)     sleep 2 ;;
+    *)       echo "  ↳ /start returned $rcode on attempt $attempt"; sleep 2 ;;
+  esac
+done
+wait_for_state "$SBX" running 90 || echo "  ↳ couldn't restart $SBX"
 
 # Bonus: get non-existent sandbox → 404
 code=$(http_code -H "$H" "$API/v1/sandboxes/sbx_doesnotexist_zzzz")
@@ -535,9 +552,14 @@ fi
 MARKER_C="marker-stop-start-${RUN}"
 http_code -X PUT -H "$H" --data-binary "$MARKER_C" "$API/v1/sandboxes/$SBX/files?path=/tmp/stop-start-$RUN.txt" >/dev/null
 curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX/stop" >/dev/null
-wait_for_state "$SBX" stopped 30
-curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX/start" >/dev/null
-if wait_for_state "$SBX" running 60; then
+# 8 GiB pauseAndSave runs ~25-35 s; give it 90 s so /start below isn't
+# racing a still-'stopping' row (which would 409 silently).
+wait_for_state "$SBX" stopped 90
+for attempt in 1 2 3; do
+  rcode=$(http_code -X POST -H "$H" "$API/v1/sandboxes/$SBX/start")
+  case "$rcode" in 200|202) break ;; 409) sleep 2 ;; *) sleep 2 ;; esac
+done
+if wait_for_state "$SBX" running 90; then
   back=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/files?path=/tmp/stop-start-$RUN.txt" 2>/dev/null)
   if [ "$back" = "$MARKER_C" ]; then
     ok "35. file persists across stop+start" "match"
@@ -676,9 +698,9 @@ for f in "${CLAIM_FILES[@]}"; do
   [ -n "$id" ] && CLAIM_IDS+=("$id") && SBX_TO_DEL+=("$id")
   rm -f "$f"
 done
-distinct=$(printf '%s\n' "${CLAIM_IDS[@]}" | sort -u | wc -l)
+distinct=$(printf '%s\n' "${CLAIM_IDS[@]}" | sort -u | wc -l | tr -d ' ')
 total=${#CLAIM_IDS[@]}
-if [ "$total" -ge 5 ] && [ "$distinct" = "$total" ]; then
+if [ "$total" -ge 5 ] && [ "$distinct" -eq "$total" ]; then
   ok "42. warm-pool claim race — 5 distinct sandboxes" "n=$total distinct=$distinct"
 else
   nope "42. warm-pool claim race" "n=$total distinct=$distinct (DOUBLE-CLAIM BUG)"
