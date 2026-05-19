@@ -402,6 +402,20 @@ async function maintainOnce(): Promise<void> {
       console.warn(`[warm-pool] maintain ${cfg.template}/${cfg.ramMb}MB error: ${e.message}`);
     }
   }
+
+  // Garbage-collect pool failed-start leftovers. Each warm-pool builder or
+  // refill that fails leaves a row in 'failed-start' state with deleted_at
+  // NULL — capacity was released on the transition, but the row sits in
+  // the sandboxes table forever. Prod was seeing 2000+ such rows within
+  // 2 days, all from the kortix-8g builder timing out on the old 30 s
+  // ceiling. They carry no useful telemetry (no exec history, no user
+  // payload) so a hard-delete past 1 hour is safe.
+  await db.execute(sql`
+    DELETE FROM ${sandboxes}
+     WHERE org_id = ${POOL_ORG_ID}
+       AND state = 'failed-start'
+       AND created_at < NOW() - INTERVAL '1 hour'
+  `);
 }
 
 export function startPoolMaintenance(): void {
