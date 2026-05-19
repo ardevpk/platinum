@@ -14,6 +14,7 @@ import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { webhooks, webhookDeliveries } from '../db/schema';
 import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
+import { orgScope } from './_helpers';
 import type { AuthCtx } from '../auth';
 
 export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -66,7 +67,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const status = c.req.query('status');
     const [w] = await db.select().from(webhooks).where(and(
       eq(webhooks.id, id),
-      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId),
+      orgScope(auth, webhooks),
     )).limit(1);
     if (!w) return c.json({ error: 'webhook not found' }, 404);
     const filters = sqlExpr`webhook_id = ${id} ${status ? sqlExpr`AND status = ${status}` : sqlExpr``}`;
@@ -96,7 +97,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const dlvId = c.req.param('dlvId');
     const [w] = await db.select().from(webhooks).where(and(
       eq(webhooks.id, id),
-      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId),
+      orgScope(auth, webhooks),
     )).limit(1);
     if (!w) return c.json({ error: 'webhook not found' }, 404);
     const r = await db.execute(sqlExpr`

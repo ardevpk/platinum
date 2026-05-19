@@ -10,6 +10,7 @@ import { db } from '../db/client';
 import { volumes, hostCommands, hosts, auditEvents, sandboxes } from '../db/schema';
 import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { orgScope } from './_helpers';
 import type { AuthCtx } from '../auth';
 
 const CreateBody = z.object({
@@ -36,7 +37,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.sandbox_id) {
       const [sbx] = await db.select().from(sandboxes).where(and(
         eq(sandboxes.id, body.sandbox_id),
-        (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+        orgScope(auth, sandboxes),
       )).limit(1);
       if (!sbx) return c.json({ error: 'sandbox not found', sandbox_id: body.sandbox_id }, 404);
       if (!sbx.hostId) return c.json({ error: 'sandbox has no host yet', sandbox_id: body.sandbox_id, state: sbx.state }, 409);
@@ -153,12 +154,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
     const includeDeleted = c.req.query('include_deleted') === 'true';
-    // Scope: cookie-session super-admins see only the active org (consistent
-    // with sandboxes/templates); bare ADMIN_TOKEN can opt into cross-org.
-    const orgScope = (auth.role === 'admin' && !auth.sessionId)
-      ? sqlExpr`true`
-      : eq(volumes.orgId, auth.orgId);
-    const where = includeDeleted ? orgScope : and(orgScope, sqlExpr`deleted_at IS NULL`)!;
+    const scope = orgScope(auth, volumes);
+    const where = includeDeleted ? scope : and(scope, sqlExpr`deleted_at IS NULL`)!;
     const rows = await db.select().from(volumes).where(where).orderBy(desc(volumes.createdAt)).limit(200);
     return c.json(rows);
   })
@@ -167,7 +164,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
-      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+      orgScope(auth, volumes),
     )).limit(1);
     if (!v) return c.json({ error: 'not found' }, 404);
     return c.json(v);
@@ -186,7 +183,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
-      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+      orgScope(auth, volumes),
     )).limit(1);
     if (!v || v.deletedAt) return c.json({ error: 'volume not found' }, 404);
     if (v.state !== 'available') return c.json({ error: 'volume not available', state: v.state, attached_to: v.attachedTo }, 409);
@@ -194,7 +191,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const [sbx] = await db.select().from(sandboxes).where(and(
       eq(sandboxes.id, body.sandbox_id),
-      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+      orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'sandbox not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
@@ -231,7 +228,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, c.req.param('id')),
-      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+      orgScope(auth, volumes),
     )).limit(1);
     if (!v) return c.json({ error: 'volume not found' }, 404);
     if (!v.attachedTo) return c.json({ error: 'not attached', volume_id: v.id }, 409);
@@ -262,7 +259,7 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const [v] = await db.select().from(volumes).where(and(
       eq(volumes.id, id),
-      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+      orgScope(auth, volumes),
     )).limit(1);
     if (!v || v.deletedAt) return c.json({ error: 'not found' }, 404);
     if (v.attachedTo) return c.json({ error: 'volume attached to sandbox', sandbox_id: v.attachedTo }, 409);

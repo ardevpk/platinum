@@ -9,8 +9,6 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { volumesRoute } from './api/volumes';
-import { sessionsRoute } from './api/sessions';
-import { gitRoute } from './api/git';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { startPoolMaintenance } from './warmPool';
@@ -240,8 +238,6 @@ app.all('/v1/orgs/*', (c: any) => c.redirect(c.req.path.replace('/v1/orgs', '/v1
 app.all('/v1/api-keys', (c: any) => c.redirect('/v1/auth/api-keys', 308));
 app.all('/v1/api-keys/*', (c: any) => c.redirect(c.req.path.replace('/v1/api-keys', '/v1/auth/api-keys'), 308));
 app.route('/v1/sandboxes', sandboxesRoute);
-app.route('/v1/sandboxes/:id/sessions', sessionsRoute);
-app.route('/v1/sandboxes/:id/git', gitRoute);
 app.route('/v1/templates', templatesRoute);
 app.route('/v1/volumes', volumesRoute);
 app.route('/v1/webhooks', webhooksRoute);

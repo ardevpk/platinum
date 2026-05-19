@@ -27,10 +27,12 @@ export const sql = postgres(url, {
   idle_timeout: 30,
   max_lifetime: 60 * 30,
   connect_timeout: 5,
+  // postgres-js typings expect string|number depending on field; statement_timeout
+  // is a numeric PG GUC. Cast through the option bag to dodge the strict-mode mismatch.
   connection: {
-    statement_timeout: '30000',
+    statement_timeout: 30000,
     application_name: `daytonah-cp-${process.pid}`,
-  },
+  } as any,
 });
 export const db = drizzle(sql, { schema });
 

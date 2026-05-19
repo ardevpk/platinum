@@ -17,6 +17,7 @@ import { POOL_ORG_ID } from '../warmPool';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
+import { orgScope } from './_helpers';
 import type { AuthCtx } from '../auth';
 
 // CreateBody accepts BOTH DaytoNah-native fields AND the E2B SDK shape so the e2b-code-interpreter
@@ -158,7 +159,7 @@ async function loadSbx(c: any) {
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
   )).limit(1);
   return { sbx, auth, id };
 }
@@ -201,7 +202,7 @@ async function loadSbxCached(c: any) {
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
   )).limit(1);
   sbxCache.set(key, { row: sbx, expires: Date.now() + CACHE_TTL_MS });
   // Bound the map; 10k entries is plenty for any realistic burst.
@@ -359,7 +360,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const rows = await tx.select().from(volumes).where(
           and(
             inArray(volumes.id, body.volume_ids),
-            (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(volumes.orgId, auth.orgId),
+            orgScope(auth, volumes),
           )
         );
         const volHosts = new Set<string>();
@@ -578,7 +579,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     // Surface templateName (same field the list endpoint adds) so SDK
@@ -602,7 +603,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
@@ -955,7 +956,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     // Metrics poll = user action on this sandbox → reset the auto-stop
@@ -1026,7 +1027,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
@@ -1056,7 +1057,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox must be running to back up', state: sbx.state }, 409);
@@ -1100,7 +1101,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     const bkKey = (sbx as any).backupS3Key as string | null;
@@ -1157,7 +1158,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     try {
@@ -1179,7 +1180,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
@@ -1204,7 +1205,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
@@ -1283,7 +1284,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
@@ -1350,7 +1351,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx) return c.json({ error: 'not found' }, 404);
     const rows = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt));
@@ -1366,7 +1367,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const snapId = c.req.param('snapId');
     const [sbx] = await db.select().from(sandboxes).where(and(
       eq(sandboxes.id, id),
-      (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+      orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx) return c.json({ error: 'not found' }, 404);
     const [snap] = await db.select().from(snapshots).where(and(
@@ -1397,7 +1398,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
 
@@ -1467,7 +1468,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
 
@@ -1519,7 +1520,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
@@ -1602,7 +1603,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
@@ -1667,7 +1668,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
@@ -1691,7 +1692,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
@@ -1761,7 +1762,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
@@ -1805,7 +1806,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
@@ -1871,7 +1872,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     const ports = (sbx.exposedPorts ?? []).filter((p: number) => p !== port);
@@ -1904,7 +1905,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     // The token's payload includes the sandbox id — verify the caller is
@@ -1932,7 +1933,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // a logged-in operator browsing as themselves should see what their
     // current org sees, not every org's data. ADMIN_TOKEN bearer still
     // bypasses (ops scripts / SDK need cross-org access).
-    (auth.role === 'admin' && !auth.sessionId) ? sqlExpr`true` : eq(sandboxes.orgId, auth.orgId),
+    orgScope(auth, sandboxes),
     )).limit(1);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
 

@@ -174,28 +174,9 @@ export const templates = pgTable('templates', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
-// Persistent shell sessions — like Daytona's `POST /process/session`. Each session
-// has a stable cwd that survives between exec calls. We don't yet keep a long-lived
-// shell process; instead the cwd is captured/replayed on each /exec to keep the
-// implementation small. Env vars are taken from the parent sandbox's envVars.
-export const sessions = pgTable('sessions', {
-  id:        text('id').primaryKey(),
-  sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id),
-  cwd:       text('cwd').notNull().default('/root'),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-}, (t) => ({ sbxIdx: index('sess_sbx_idx').on(t.sandboxId) }));
-
-export const sessionCommands = pgTable('session_commands', {
-  id:         text('id').primaryKey(),
-  sessionId:  text('session_id').notNull().references(() => sessions.id),
-  cmd:        text('cmd').notNull(),
-  stdout:     text('stdout').default(''),
-  stderr:     text('stderr').default(''),
-  exitCode:   integer('exit_code'),
-  cwd:        text('cwd'),
-  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-  finishedAt: timestamp('finished_at', { withTimezone: true }),
-});
+// (Removed: `sessions` + `session_commands` tables. Used by the unused
+// /v1/sandboxes/:id/sessions endpoint set; no consumer in dashboard, SDK,
+// or CLI. See research/decomposition/02-essential-vs-accidental.md.)
 
 // Outbound webhooks per org — same shape Daytona / E2B publish. Events fire on
 // every sandbox state transition + template/volume lifecycle. HMAC-SHA256 over
