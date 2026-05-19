@@ -115,6 +115,14 @@ export async function tryClaim(
       -- defeat the whole point of operator state changes.
       JOIN ${hosts} h ON h.id = s.host_id
        WHERE s.metadata->>'pool' = 'true'
+         -- Exclude template-builder VMs. Builders also carry pool=true (so
+         -- /stop /pause etc reject them), but they're temporary: the warm
+         -- pool snapshots and then deletes them. Claiming one mid-build
+         -- hands the user a sandbox that's about to vanish under their
+         -- feet — observed in vivo when the cp restarted with empty
+         -- snapshot templates and the very next user spawn raced the
+         -- kortix-8g builder.
+         AND COALESCE(s.metadata->>'snapshotBuilder','') <> 'true'
          AND s.org_id = ${POOL_ORG_ID}
          AND s.template_id = ${templateId}
          AND s.cpu = ${cpu}
@@ -264,7 +272,13 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
     op: "template.snapshot",
     payload: { sandboxId: builderId, templateName: cfg.snapshotName },
   });
-  const status = await waitCommand(snapCmd, 30000);
+  // Wide ceiling: an 8 GiB kortix template.snapshot clocks 70-90 s on prod
+  // NVMe (memory dump dominates). The previous 30 s was guaranteed to time
+  // out — the snapshot would eventually succeed on the host, but the CP
+  // treated every build as failed, leaked the builder row, and the
+  // failure-backoff in maintainOnce kept us from retrying for 5 min after
+  // each "failure".
+  const status = await waitCommand(snapCmd, 180000);
   if (status !== "done") {
     console.warn(`[warm-pool] template.snapshot failed: ${status}`);
     return false;
