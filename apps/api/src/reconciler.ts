@@ -238,34 +238,36 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] freed ${(strandedVols as any[]).length} stranded volumes`);
   }
 
-  // 3.45) TTL on terminal host_commands. Without this the table grows
-  // unbounded — prod was sitting at 65k rows (5 days of done/failed).
-  // 7-day retention is plenty: anything older than that can't be useful
-  // for incident review (we have audit_events for the long-term log).
-  // Done in two passes so the slow batch (DELETE) doesn't hold a row
-  // lock that conflicts with the active in_progress reaper.
-  const reapedCmds = await db.execute(sql`
-    DELETE FROM ${hostCommands}
-     WHERE status IN ('done', 'failed')
-       AND COALESCE(finished_at, created_at) < NOW() - INTERVAL '7 days'
-     RETURNING id
-  `);
-  if ((reapedCmds as any[]).length > 100) {
-    console.log(`[reconciler] purged ${(reapedCmds as any[]).length} old host_commands (>7d)`);
-  }
+  // 3.45 + 3.46) TTL sweeps — gated to every 30th cycle (~5 min).
+  // The retention windows are 7 days / 30 days, so a 5-min lag is
+  // irrelevant. Before the gate, each TTL DELETE was running every
+  // 10s and burning ~45 ms on a 67k-row scan even when 0 rows were
+  // eligible (pg_stat_statements showed it as a top-3 hot query).
+  // Pairs with the same pattern already used for the ghost-cmd sweep.
+  if ((phantomTickCounter % 30) === 0) {
+    // host_commands: drop done/failed > 7 days. audit_events keeps the
+    // long-term log; this table is just the queue.
+    const reapedCmds = await db.execute(sql`
+      DELETE FROM ${hostCommands}
+       WHERE status IN ('done', 'failed')
+         AND COALESCE(finished_at, created_at) < NOW() - INTERVAL '7 days'
+       RETURNING id
+    `);
+    if ((reapedCmds as any[]).length > 100) {
+      console.log(`[reconciler] purged ${(reapedCmds as any[]).length} old host_commands (>7d)`);
+    }
 
-  // 3.46) TTL on hard-soft-deleted sandboxes. Rows with deleted_at older
-  // than 30 days are no longer useful — billing has its own row, audit
-  // events keep the history. Hard-delete to keep the sandboxes table
-  // navigable (was 62 MB / 62k rows on prod, ~95 % of those soft-deleted).
-  const reapedSbxs = await db.execute(sql`
-    DELETE FROM ${sandboxes}
-     WHERE deleted_at IS NOT NULL
-       AND deleted_at < NOW() - INTERVAL '30 days'
-     RETURNING id
-  `);
-  if ((reapedSbxs as any[]).length > 100) {
-    console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>30d)`);
+    // sandboxes: hard-delete rows soft-deleted > 30 days. billing_events
+    // keeps the per-sandbox usage row independently.
+    const reapedSbxs = await db.execute(sql`
+      DELETE FROM ${sandboxes}
+       WHERE deleted_at IS NOT NULL
+         AND deleted_at < NOW() - INTERVAL '30 days'
+       RETURNING id
+    `);
+    if ((reapedSbxs as any[]).length > 100) {
+      console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>30d)`);
+    }
   }
 
   // 3.5) Auto-lifecycle enforcement (Daytona parity).
