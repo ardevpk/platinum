@@ -17,7 +17,7 @@ import type { Context } from 'hono';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { db } from '../db/client';
-import { sandboxes } from '../db/schema';
+import { sandboxes, hostCommands } from '../db/schema';
 import type { AuthCtx } from '../auth';
 
 /**
@@ -38,6 +38,34 @@ export function orgScope(auth: AuthCtx, table: { orgId: any }): SQL {
   return (auth.role === 'admin' && !auth.sessionId)
     ? sqlExpr`true`
     : eq(table.orgId, auth.orgId);
+}
+
+/**
+ * Wait for a host_commands row to reach a terminal state ('done' or
+ * 'failed'), or return null on timeout.
+ *
+ * Replaces the same 8-line poll loop that appeared 9 times across
+ * sandboxes.ts and volumes.ts.
+ *
+ * Returns the command row (with status + result + errorMessage) when
+ * it reaches terminal state, or null if the timeout elapses first.
+ * Caller decides what to do on each branch — usually
+ *   if (!cmd)              → 504 'op timed out'
+ *   if (cmd.status==='failed') → 500 'op failed: '+cmd.errorMessage
+ *   if (cmd.status==='done')   → use cmd.result
+ */
+export async function waitForCommand(
+  cmdId: string,
+  timeoutMs: number,
+  pollMs: number = 50,
+): Promise<typeof hostCommands.$inferSelect | null> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+    if (cmd?.status === 'done' || cmd?.status === 'failed') return cmd;
+    await Bun.sleep(pollMs);
+  }
+  return null;
 }
 
 /**

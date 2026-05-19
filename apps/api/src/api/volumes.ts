@@ -10,7 +10,7 @@ import { db } from '../db/client';
 import { volumes, hostCommands, hosts, auditEvents, sandboxes } from '../db/schema';
 import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { orgScope } from './_helpers';
+import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 
 const CreateBody = z.object({
@@ -72,27 +72,19 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // in 'pending' was the bug that made volumes appear stuck forever in the
     // UI. The host-side ext4 file (if create partially succeeded) is reaped
     // by the reconciler's orphan sweep.
-    const deadline = Date.now() + 30_000;
-    let backingPath = '';
-    while (Date.now() < deadline) {
-      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
-      if (cmd?.status === 'done') {
-        const r = (cmd.result ?? {}) as any;
-        backingPath = r.path;
-        await db.update(volumes).set({ state: 'available', backingPath }).where(eq(volumes.id, id));
-        await audit(auth, 'volume.create', id, c);
-        break;
-      }
-      if (cmd?.status === 'failed') {
-        await db.delete(volumes).where(eq(volumes.id, id));
-        return c.json({ error: 'volume create failed', detail: cmd.errorMessage }, 500);
-      }
-      await Bun.sleep(50);
-    }
-    if (!backingPath) {
+    const cCmd = await waitForCommand(cmdId, 30_000);
+    if (!cCmd) {
       await db.delete(volumes).where(eq(volumes.id, id));
       return c.json({ error: 'volume create timed out' }, 504);
     }
+    if (cCmd.status === 'failed') {
+      await db.delete(volumes).where(eq(volumes.id, id));
+      return c.json({ error: 'volume create failed', detail: cCmd.errorMessage }, 500);
+    }
+    const cResult = (cCmd.result ?? {}) as any;
+    const backingPath = cResult.path as string;
+    await db.update(volumes).set({ state: 'available', backingPath }).where(eq(volumes.id, id));
+    await audit(auth, 'volume.create', id, c);
 
     // Chain attach when sandbox_id was provided AND that sandbox is running.
     // Means the caller goes from zero to mounted-and-usable in one HTTP call.
@@ -106,38 +98,18 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           hostId: host.id, sandboxId: body.sandbox_id, op: 'volume.attach',
           payload: { sandboxId: body.sandbox_id, volumeId: id, backingPath, mountPath: body.mount_path },
         });
-        const attachDeadline = Date.now() + 30_000;
-        while (Date.now() < attachDeadline) {
-          const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, attachCmdId)).limit(1);
-          if (cmd?.status === 'done') {
-            const r = (cmd.result ?? {}) as any;
-            await db.update(volumes).set({
-              state: 'attached', attachedTo: body.sandbox_id,
-              attachedDevicePath: r.device_path ?? null,
-              attachedAt: new Date(),
-            }).where(eq(volumes.id, id));
-            await audit(auth, 'volume.attach', id, c);
-            return c.json({
-              id, size_gb: body.size_gb, state: 'attached',
-              mount_path: body.mount_path, host_id: host.id,
-              attached_to: body.sandbox_id, device_path: r.device_path,
-              auto_attach: { ok: true },
-            });
-          }
-          if (cmd?.status === 'failed') {
-            return c.json({
-              id, size_gb: body.size_gb, state: 'available',
-              mount_path: body.mount_path, host_id: host.id,
-              auto_attach: { ok: false, error_code: 'ATTACH_FAILED', detail: cmd.errorMessage ?? 'unknown' },
-            }, 207);
-          }
-          await Bun.sleep(50);
-        }
-        return c.json({
-          id, size_gb: body.size_gb, state: 'available',
-          mount_path: body.mount_path, host_id: host.id,
-          auto_attach: { ok: false, error_code: 'ATTACH_TIMEOUT', detail: 'attach did not complete within 30s' },
-        }, 207);
+        const aCmd = await waitForCommand(attachCmdId, 30_000);
+        const baseResp = { id, size_gb: body.size_gb, mount_path: body.mount_path, host_id: host.id };
+        if (!aCmd) return c.json({ ...baseResp, state: 'available', auto_attach: { ok: false, error_code: 'ATTACH_TIMEOUT', detail: 'attach did not complete within 30s' } }, 207);
+        if (aCmd.status === 'failed') return c.json({ ...baseResp, state: 'available', auto_attach: { ok: false, error_code: 'ATTACH_FAILED', detail: aCmd.errorMessage ?? 'unknown' } }, 207);
+        const aResult = (aCmd.result ?? {}) as any;
+        await db.update(volumes).set({
+          state: 'attached', attachedTo: body.sandbox_id,
+          attachedDevicePath: aResult.device_path ?? null,
+          attachedAt: new Date(),
+        }).where(eq(volumes.id, id));
+        await audit(auth, 'volume.attach', id, c);
+        return c.json({ ...baseResp, state: 'attached', attached_to: body.sandbox_id, device_path: aResult.device_path, auto_attach: { ok: true } });
       }
       // Sandbox provided but not eligible (deleted, wrong host, not running).
       // Volume is still created; caller can use /attach when ready.
@@ -204,24 +176,18 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: { sandboxId: body.sandbox_id, volumeId: v.id, backingPath: v.backingPath, mountPath: body.mount_path },
     });
     // Synchronously wait for the attach (~1s typical: ch-remote + guest mount).
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
-      if (cmd?.status === 'done') {
-        const r = (cmd.result ?? {}) as any;
-        await db.update(volumes).set({
-          state: 'attached', attachedTo: body.sandbox_id,
-          attachedDevicePath: r.device_path ?? null,
-          attachedAt: new Date(),
-          mountPath: body.mount_path,
-        }).where(eq(volumes.id, v.id));
-        await audit(auth, 'volume.attach', v.id, c);
-        return c.json({ id: v.id, sandbox_id: body.sandbox_id, mount_path: body.mount_path, device_path: r.device_path });
-      }
-      if (cmd?.status === 'failed') return c.json({ error: 'attach failed', detail: cmd.errorMessage }, 500);
-      await Bun.sleep(50);
-    }
-    return c.json({ error: 'attach timed out (host agent not responding)' }, 504);
+    const cmd = await waitForCommand(cmdId, 30_000);
+    if (!cmd) return c.json({ error: 'attach timed out (host agent not responding)' }, 504);
+    if (cmd.status === 'failed') return c.json({ error: 'attach failed', detail: cmd.errorMessage }, 500);
+    const r = (cmd.result ?? {}) as any;
+    await db.update(volumes).set({
+      state: 'attached', attachedTo: body.sandbox_id,
+      attachedDevicePath: r.device_path ?? null,
+      attachedAt: new Date(),
+      mountPath: body.mount_path,
+    }).where(eq(volumes.id, v.id));
+    await audit(auth, 'volume.attach', v.id, c);
+    return c.json({ id: v.id, sandbox_id: body.sandbox_id, mount_path: body.mount_path, device_path: r.device_path });
   })
 
   .post('/:id/detach', async (c) => {
@@ -237,21 +203,15 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: v.hostId!, sandboxId: v.attachedTo, op: 'volume.detach',
       payload: { sandboxId: v.attachedTo, volumeId: v.id, mountPath: v.mountPath ?? '/mnt/data', devicePath: v.attachedDevicePath ?? '' },
     });
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
-      if (cmd?.status === 'done') {
-        await db.update(volumes).set({
-          state: 'available', attachedTo: null,
-          attachedDevicePath: null, attachedAt: null,
-        }).where(eq(volumes.id, v.id));
-        await audit(auth, 'volume.detach', v.id, c);
-        return c.json({ id: v.id, state: 'available' });
-      }
-      if (cmd?.status === 'failed') return c.json({ error: 'detach failed', detail: cmd.errorMessage }, 500);
-      await Bun.sleep(50);
-    }
-    return c.json({ error: 'detach timed out' }, 504);
+    const cmd = await waitForCommand(cmdId, 30_000);
+    if (!cmd) return c.json({ error: 'detach timed out' }, 504);
+    if (cmd.status === 'failed') return c.json({ error: 'detach failed', detail: cmd.errorMessage }, 500);
+    await db.update(volumes).set({
+      state: 'available', attachedTo: null,
+      attachedDevicePath: null, attachedAt: null,
+    }).where(eq(volumes.id, v.id));
+    await audit(auth, 'volume.detach', v.id, c);
+    return c.json({ id: v.id, state: 'available' });
   })
 
   .delete('/:id', async (c) => {

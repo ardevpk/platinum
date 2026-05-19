@@ -17,7 +17,7 @@ import { POOL_ORG_ID } from '../warmPool';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
-import { orgScope } from './_helpers';
+import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 
 // CreateBody accepts BOTH DaytoNah-native fields AND the E2B SDK shape so the e2b-code-interpreter
@@ -661,16 +661,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       op: 'sandbox.exec',
       payload: { sandboxId: id, vsockCid: sbx.vsockCid, cmd: cmdToRun, timeoutMs: body.timeout_ms },
     });
-    const deadline = Date.now() + body.timeout_ms + 5000;
-    while (Date.now() < deadline) {
-      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
-      if (cmd && (cmd.status === 'done' || cmd.status === 'failed')) {
-        await audit(auth, 'sandbox.exec', id, c);
-        return c.json({ result: cmd.result, error: cmd.errorMessage });
-      }
-      await Bun.sleep(25);
-    }
-    return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
+    const cmd = await waitForCommand(cmdId, body.timeout_ms + 5000, 25);
+    if (!cmd) return c.json({ error: 'exec timed out (host agent not responding)' }, 504);
+    await audit(auth, 'sandbox.exec', id, c);
+    return c.json({ result: cmd.result, error: cmd.errorMessage });
   })
 
   // ── file ops (streaming via invm-agent) ──
@@ -1243,14 +1237,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
         payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
       });
-      const deadline = Date.now() + 60_000;
-      while (Date.now() < deadline) {
-        const r = await db.execute(sqlExpr`SELECT status FROM ${hostCommands} WHERE id = ${unCmd} LIMIT 1`);
-        const row = (r as any[])[0];
-        if (row?.status === 'done') break;
-        if (row?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
-        await Bun.sleep(50);
-      }
+      const cmd = await waitForCommand(unCmd, 60_000);
+      if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed', commandId: unCmd }, 500);
     }
 
     // Re-load to pick up any host_id rebind from the unarchive branch above.
@@ -1309,37 +1297,33 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (`ON CONFLICT DO NOTHING`), so if we time out here the snapshot
     // still gets recorded — caller polls /v1/sandboxes/:id/snapshots
     // and finds it under the snap_id we returned.
-    const deadline = Date.now() + 180_000;
-    while (Date.now() < deadline) {
-      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
-      if (cmd?.status === 'done') {
-        const r = (cmd.result ?? {}) as any;
-        const { sign: sigSign } = await import('../snapshotSig');
-        const manifestHash = String(r.manifestHash ?? '');
-        const sizeBytes = r.sizeBytes ?? 0;
-        const envelope = manifestHash
-          ? sigSign({
-              v: 1, sandbox_id: id, snapshot_id: snapId,
-              manifest_hash: manifestHash, size_bytes: sizeBytes,
-              ts: Math.floor(Date.now() / 1000),
-            })
-          : null;
-        // Upsert so we don't fight the hosts.ts complete handler if it
-        // wrote first (race-safe in either order).
-        await db.insert(snapshots).values({
-          id: snapId,
-          sandboxId: id,
-          manifestKey: r.path ?? `local://${id}/${snapId}`,
-          manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
-          sizeBytes,
-          uniqueBytes: r.sizeBytes ?? 0,
-        }).onConflictDoNothing();
-        await audit(auth, 'sandbox.snapshot', id, c);
-        return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
-      }
-      if (cmd?.status === 'failed') return c.json({ error: 'snapshot failed', detail: cmd.errorMessage }, 500);
-      await Bun.sleep(50);
+    const cmd = await waitForCommand(cmdId, 180_000);
+    if (cmd?.status === 'done') {
+      const r = (cmd.result ?? {}) as any;
+      const { sign: sigSign } = await import('../snapshotSig');
+      const manifestHash = String(r.manifestHash ?? '');
+      const sizeBytes = r.sizeBytes ?? 0;
+      const envelope = manifestHash
+        ? sigSign({
+            v: 1, sandbox_id: id, snapshot_id: snapId,
+            manifest_hash: manifestHash, size_bytes: sizeBytes,
+            ts: Math.floor(Date.now() / 1000),
+          })
+        : null;
+      // Upsert so we don't fight the hosts.ts complete handler if it
+      // wrote first (race-safe in either order).
+      await db.insert(snapshots).values({
+        id: snapId,
+        sandboxId: id,
+        manifestKey: r.path ?? `local://${id}/${snapId}`,
+        manifestSignature: envelope ? JSON.stringify(envelope) : 'unsigned-v1',
+        sizeBytes,
+        uniqueBytes: r.sizeBytes ?? 0,
+      }).onConflictDoNothing();
+      await audit(auth, 'sandbox.snapshot', id, c);
+      return c.json({ id: snapId, sandbox_id: id, size_bytes: sizeBytes, took_ms: r.tookMs ?? 0, signed: !!envelope });
     }
+    if (cmd?.status === 'failed') return c.json({ error: 'snapshot failed', detail: cmd.errorMessage }, 500);
     // Async fallback — caller polls /v1/sandboxes/:id/snapshots for the row.
     return c.json({
       id: snapId, sandbox_id: id, state: 'in_progress',
@@ -1536,15 +1520,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.snapshot',
       payload: { sandboxId: id, snapshotId: snapId },
     });
-    const deadline = Date.now() + 60_000;
-    let snapResult: any = null;
-    while (Date.now() < deadline) {
-      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, snapCmdId)).limit(1);
-      if (cmd?.status === 'done') { snapResult = cmd.result ?? {}; break; }
-      if (cmd?.status === 'failed') return c.json({ error: 'fork snapshot failed', detail: cmd.errorMessage }, 500);
-      await Bun.sleep(25);
-    }
-    if (!snapResult) return c.json({ error: 'fork snapshot timed out' }, 504);
+    const snapCmd = await waitForCommand(snapCmdId, 60_000, 25);
+    if (!snapCmd) return c.json({ error: 'fork snapshot timed out' }, 504);
+    if (snapCmd.status === 'failed') return c.json({ error: 'fork snapshot failed', detail: snapCmd.errorMessage }, 500);
+    const snapResult: any = snapCmd.result ?? {};
     // Sign the fork's source-snapshot manifest too — the resulting clone
     // boots from this snapshot, so the same supply-chain protection applies.
     const { sign: sigSign2 } = await import('../snapshotSig');
@@ -1729,14 +1708,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: targetHostId, sandboxId: id, op: 'sandbox.unarchive',
         payload: { sandboxId: id, s3Key: sbx.archiveS3Key ?? undefined },
       });
-      const deadline = Date.now() + 60_000;
-      while (Date.now() < deadline) {
-        const r = await db.execute(sqlExpr`SELECT status FROM ${hostCommands} WHERE id = ${unCmd} LIMIT 1`);
-        const row = (r as any[])[0];
-        if (row?.status === 'done') break;
-        if (row?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);
-        await Bun.sleep(50);
-      }
+      const cmd = await waitForCommand(unCmd, 60_000);
+      if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);
     }
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
@@ -1782,21 +1755,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: { sandboxId: id, mode: body.mode, cidrs: body.cidrs },
     });
     // Wait briefly for host-agent to apply — nftables ops are fast (<50 ms).
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline) {
-      const [cmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
-      if (cmd?.status === 'done') {
-        // Persist on the sandbox row so callers can read it back.
-        const meta = (sbx.metadata ?? {}) as any;
-        meta.egress = { mode: body.mode, cidrs: body.cidrs, applied_at: new Date().toISOString() };
-        await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
-        await audit(auth, 'sandbox.egress_policy', id, c);
-        return c.json({ ok: true, mode: body.mode, cidrs: body.cidrs });
-      }
-      if (cmd?.status === 'failed') return c.json({ error: 'apply failed', detail: cmd.errorMessage }, 500);
-      await Bun.sleep(25);
-    }
-    return c.json({ error: 'apply timed out' }, 504);
+    const cmd = await waitForCommand(cmdId, 5_000, 25);
+    if (!cmd) return c.json({ error: 'apply timed out' }, 504);
+    if (cmd.status === 'failed') return c.json({ error: 'apply failed', detail: cmd.errorMessage }, 500);
+    // Persist on the sandbox row so callers can read it back.
+    const meta = (sbx.metadata ?? {}) as any;
+    meta.egress = { mode: body.mode, cidrs: body.cidrs, applied_at: new Date().toISOString() };
+    await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
+    await audit(auth, 'sandbox.egress_policy', id, c);
+    return c.json({ ok: true, mode: body.mode, cidrs: body.cidrs });
   })
 
   .post('/:id/expose', async (c) => {
