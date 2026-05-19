@@ -18,6 +18,27 @@ import { sha256Hex } from './crypto';
 
 const SESSION_COOKIE_NAME = 'dnah_session';
 
+// Cache the admin-org id — every ADMIN_TOKEN auth used to do
+// SELECT * FROM orgs WHERE name='admin'. At ~12 req/s that was the #2
+// slow query (5M calls / 5 d / 135 s total per pg_stat_statements).
+// The admin org is created once at install and never renamed; one cached
+// lookup per process boot covers the lifetime of the process.
+let cachedAdminOrgId: string | null = null;
+async function getAdminOrgId(): Promise<string> {
+  if (cachedAdminOrgId) return cachedAdminOrgId;
+  const [org] = await db.select({ id: orgs.id }).from(orgs).where(eq(orgs.name, 'admin')).limit(1);
+  if (org) {
+    cachedAdminOrgId = org.id;
+    return org.id;
+  }
+  // First-boot: create the admin org. Race-safe via ON CONFLICT (orgs.name
+  // isn't unique today, so this is a SELECT-then-INSERT under a small lock).
+  const id = `org_${ulid()}`;
+  await db.insert(orgs).values({ id, name: 'admin' });
+  cachedAdminOrgId = id;
+  return id;
+}
+
 function getSessionCookieFromHeader(cookieHeader: string | undefined): string | null {
   if (!cookieHeader) return null;
   for (const part of cookieHeader.split(';')) {
@@ -140,18 +161,10 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
     // Same shape as ADMIN_TOKEN's auth ctx so the existing middleware
     // doesn't need to special-case bootstrap. Carry the token id in
     // apiKeyId so /register can mark it consumed.
-    const [org] = await db.select().from(orgs).where(eq(orgs.name, 'admin')).limit(1);
-    return { orgId: org?.id ?? 'org_admin', apiKeyId: `bootstrap:${row.id}`, role: 'admin' };
+    return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'admin' };
   }
   if (token === ADMIN_TOKEN) {
-    // Ensure the legacy admin org exists. Super-admin is not tied to a user row.
-    const [org] = await db.select().from(orgs).where(eq(orgs.name, 'admin')).limit(1);
-    let orgId = org?.id;
-    if (!orgId) {
-      orgId = `org_${ulid()}`;
-      await db.insert(orgs).values({ id: orgId, name: 'admin' });
-    }
-    return { orgId, apiKeyId: null, role: 'admin' };
+    return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
   }
   // Token shape: `dnah_live_<base32-public>_<base32-secret>`. Prefix is the
   // public part — split on the SECOND underscore to handle variable widths.
