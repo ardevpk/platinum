@@ -573,14 +573,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     // Surface templateName (same field the list endpoint adds) so SDK
     // callers don't need a second fetch to render the template column.
@@ -597,14 +590,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Accept token via Authorization header OR ?token= query (browsers can't set headers on WS).
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
     if (!sbx.internalIp) return c.json({ error: 'sandbox no ip' }, 503);
@@ -944,14 +930,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/metrics', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     // Metrics poll = user action on this sandbox → reset the auto-stop
     // timer. Without this, a dashboard left open on the metrics panel
@@ -1015,14 +994,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/archive', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'stopped') return c.json({ error: 'sandbox must be stopped to archive', state: sbx.state }, 409);
     await db.update(sandboxes).set({ state: 'archiving' }).where(eq(sandboxes.id, id));
@@ -1045,14 +1017,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/backup', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox must be running to back up', state: sbx.state }, 409);
     if ((sbx as any).backupState === 'in_progress' || (sbx as any).backupState === 'pending') {
@@ -1089,14 +1054,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/restore-from-backup', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     const bkKey = (sbx as any).backupS3Key as string | null;
     if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
@@ -1146,14 +1104,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const body = (await c.req.json().catch(() => null)) as { target_host_id?: string; keep_stopped?: boolean } | null;
     if (!body?.target_host_id) return c.json({ error: 'target_host_id required' }, 400);
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     try {
       const r = await migrateSandbox(id, { targetHostId: body.target_host_id, keepStopped: body.keep_stopped });
@@ -1168,14 +1119,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/stop', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
@@ -1193,14 +1137,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not stopped/archived', state: sbx.state }, 409);
@@ -1266,14 +1203,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = await c.req.json().catch(() => ({})) as {
       scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean;
     };
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
 
@@ -1334,14 +1264,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/snapshots', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx) return c.json({ error: 'not found' }, 404);
     const rows = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt));
     return c.json(rows);
@@ -1381,14 +1304,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
 
     // Find target snapshot: latest if not specified
@@ -1451,14 +1367,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
 
     let snapId = body.snapshot_id;
@@ -1503,14 +1412,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/fork', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
 
@@ -1585,14 +1487,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       lang: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       timeout_ms: z.number().int().min(100).max(300000).default(30000),
     }).parse(await c.req.json());
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
@@ -1650,14 +1545,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/pause', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
@@ -1674,14 +1562,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/resume', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
@@ -1738,14 +1619,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       mode: z.enum(['allow', 'deny']),
       cidrs: z.array(z.string()).default([]),
     }).parse(await c.req.json());
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
 
@@ -1776,14 +1650,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ttl_seconds: z.number().int().positive().max(31536000).optional(),
     }).parse(await c.req.json());
 
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
 
@@ -1842,14 +1709,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const port = parseInt(c.req.param('port'));
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     const ports = (sbx.exposedPorts ?? []).filter((p: number) => p !== port);
     const meta = (sbx.metadata ?? {}) as any;
@@ -1875,14 +1735,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const id = c.req.param('id');
     const body = z.object({ token: z.string().min(8), reason: z.string().max(200).optional() }).parse(await c.req.json());
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     // The token's payload includes the sandbox id — verify the caller is
     // authorised to revoke a token bound to this sandbox.
@@ -1903,14 +1756,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .delete('/:id', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
-    const [sbx] = await db.select().from(sandboxes).where(and(
-      eq(sandboxes.id, id),
-      // Super-admin via SESSION (cookie / dashboard) scopes to active org —
-    // a logged-in operator browsing as themselves should see what their
-    // current org sees, not every org's data. ADMIN_TOKEN bearer still
-    // bypasses (ops scripts / SDK need cross-org access).
-    orgScope(auth, sandboxes),
-    )).limit(1);
+    const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
 
     await enqueueHostCommand({
