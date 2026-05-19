@@ -16,7 +16,7 @@ import { schedule, scheduleOnHost, allocVsockCid } from '../scheduler';
 import { POOL_ORG_ID } from '../warmPool';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
+import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 
