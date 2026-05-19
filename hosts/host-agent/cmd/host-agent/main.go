@@ -287,18 +287,7 @@ func cleanExistingJumps(tapName string) {
 // after pool refills or burst-create. Costs a small amount of CPU on otherwise-idle
 // cores, gains a lot of memory back. Best-effort — silently skips if /sys/kernel/mm/ksm
 // isn't writable (non-host environments).
-func tuneKSM() {
-	writes := map[string]string{
-		"/sys/kernel/mm/ksm/run":              "1",
-		"/sys/kernel/mm/ksm/pages_to_scan":    "2000",
-		"/sys/kernel/mm/ksm/sleep_millisecs":  "20",
-		"/sys/kernel/mm/ksm/merge_across_nodes": "1",
-	}
-	for path, val := range writes {
-		_ = os.WriteFile(path, []byte(val), 0644)
-	}
-	log.Printf("[host-agent] KSM tuned (pages_to_scan=2000, sleep=20ms)")
-}
+// tuneKSM moved to ksm.go
 
 func main() {
 	if publicIP == "" {
@@ -1126,72 +1115,8 @@ func httpStatusForFsErr(err error) int {
 	}
 }
 
-// useSystemdRun is set at startup based on whether systemd-run is available
-// AND dnah-vms.slice is loaded. When true, every CH launch goes through a
-// transient per-VM systemd .scope unit inside the dnah-vms.slice cgroup —
-// gives us hard MemoryMax, proportional CPUWeight, IOWeight, TasksMax per
-// sandbox. When false (dev boxes without systemd, or hosts where the slice
-// unit wasn't installed yet) we fall back to direct exec.Command and rely
-// on the kernel-default no-isolation behaviour.
-//
-// See research/noisy-neighbors-and-overcommit.md for the full rationale.
-var useSystemdRun bool
-
-func initLaunchMode() {
-	if _, err := exec.LookPath("systemd-run"); err != nil {
-		log.Printf("[host-agent] systemd-run not in PATH; per-VM cgroup isolation DISABLED")
-		return
-	}
-	out, err := exec.Command("systemctl", "show", "dnah-vms.slice", "--property=LoadState").Output()
-	if err != nil || !strings.Contains(string(out), "LoadState=loaded") {
-		log.Printf("[host-agent] dnah-vms.slice not loaded; per-VM cgroup isolation DISABLED " +
-			"(install infra/systemd/dnah-vms.slice and `systemctl daemon-reload` to enable)")
-		return
-	}
-	useSystemdRun = true
-	log.Printf("[host-agent] per-VM cgroup isolation ENABLED (dnah-vms.slice loaded)")
-}
-
-// launchCH spawns Cloud Hypervisor for a sandbox. When useSystemdRun is true,
-// CH is placed in a per-VM transient .scope inside dnah-vms.slice with
-// MemoryMax = ram_mb + 128 MiB (hard cap), CPUWeight = max(cpu*100, 100)
-// (proportional fair share), IOWeight = 100 (default), TasksMax = 1024.
-//
-// cpu / ramMb may be 0 — paths that don't carry the spec (recovery, older
-// snapshots) get the slice-level controls only.
-func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
-	if !useSystemdRun {
-		return exec.Command(chBinary, chArgs...)
-	}
-	weight := cpu * 100
-	if weight < 100 { weight = 100 }
-	// systemd-run requires --property=KEY=VAL (the -p form needs an
-	// ARG-SEPARATED-BY-SPACE which exec.Command can't express). Using the
-	// long form avoids the "Unknown assignment: =CPUWeight=400" error
-	// systemd-run was throwing when called with -p=KEY=VAL.
-	wrap := []string{
-		"--scope", "--quiet", "--collect",
-		"--unit=dnah-vm-" + sandboxID,
-		"--slice=dnah-vms.slice",
-		fmt.Sprintf("--property=CPUWeight=%d", weight),
-		"--property=IOWeight=100",
-		"--property=TasksMax=1024",
-	}
-	if ramMb > 0 {
-		// 128 MiB slack for virtiofsd + CH overhead. Tuned for kortix-computer
-		// (8 GiB guest): seeing ~30-50 MiB CH RSS + ~50 MiB virtiofsd RSS in
-		// practice. 128 leaves comfortable margin without making the cap
-		// useless. Bump if false-OOMs show up.
-		wrap = append(wrap,
-			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb+64),
-			fmt.Sprintf("--property=MemoryMax=%dM", ramMb+128),
-		)
-	}
-	args := append([]string{}, wrap...)
-	args = append(args, "--", chBinary)
-	args = append(args, chArgs...)
-	return exec.Command("systemd-run", args...)
-}
+// Per-VM cgroup isolation (initLaunchMode, launchCH, useSystemdRun)
+// moved to cgroup.go.
 
 // startVirtiofsd spawns the per-sandbox virtio-fs daemon. The daemon exports
 // <jailDir>/share over a unix socket which CH attaches as a virtio-fs device
@@ -3630,63 +3555,8 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 // At register() we enumerate VFIO-bound GPUs (or read the GPU_PCIS env override).
 // startVM with gpus > 0 claims that many free BDFs from the pool; stopVM returns them.
 
-var (
-	gpuPoolMu     sync.Mutex
-	gpuPool       []string         // detected at startup, set in main via initGPUPool
-	gpuInUse      = map[string]string{} // BDF -> sandboxID
-	vmGpuAssignmentsMu sync.Mutex
-	vmGpuAssignments   = map[string][]string{} // sandboxID -> []BDF
-)
-
-func initGPUPool() { gpuPoolMu.Lock(); gpuPool = detectGPUs(); gpuPoolMu.Unlock() }
-
-func claimGPUs(n int) []string {
-	gpuPoolMu.Lock(); defer gpuPoolMu.Unlock()
-	out := []string{}
-	for _, bdf := range gpuPool {
-		if _, used := gpuInUse[bdf]; used { continue }
-		out = append(out, bdf)
-		if len(out) == n { break }
-	}
-	// Atomic all-or-nothing: previous code returned a partial set of GPUs
-	// already marked '<reserving>' in gpuInUse, then the caller's "did we
-	// get N?" check ran a separate releaseGPUs(out) — but in the window
-	// between the partial mark and the release, a concurrent claim saw
-	// those BDFs as in-use and got nothing. Either claim ALL n, or claim
-	// NONE so concurrent callers see a consistent view.
-	if len(out) < n { return nil }
-	for _, bdf := range out { gpuInUse[bdf] = "<reserving>" }
-	return out
-}
-
-func releaseGPUs(bdfs []string) {
-	gpuPoolMu.Lock(); defer gpuPoolMu.Unlock()
-	for _, bdf := range bdfs { delete(gpuInUse, bdf) }
-}
-
-// detectGPUs returns a list of PCI BDFs (e.g. "0000:01:00.0") for VFIO-bound GPUs.
-// Set GPU_PCIS env to a comma-separated list to override (e.g. "0000:01:00.0,0000:02:00.0").
-// Otherwise scans /sys/bus/pci/drivers/vfio-pci/ for devices already bound to VFIO.
-func detectGPUs() []string {
-	if v := os.Getenv("GPU_PCIS"); v != "" {
-		out := []string{}
-		for _, p := range strings.Split(v, ",") {
-			p = strings.TrimSpace(p); if p != "" { out = append(out, p) }
-		}
-		return out
-	}
-	entries, err := os.ReadDir("/sys/bus/pci/drivers/vfio-pci")
-	if err != nil { return nil }
-	out := []string{}
-	for _, e := range entries {
-		name := e.Name()
-		// VFIO bind dirs look like "0000:01:00.0" — 4-2-2.1 BDF format.
-		if len(name) == 12 && name[4] == ':' && name[7] == ':' && name[10] == '.' {
-			out = append(out, name)
-		}
-	}
-	return out
-}
+// GPU pool moved to gpu.go (initGPUPool, claimGPUs, releaseGPUs,
+// detectGPUs, gpuPoolMu/gpuPool/gpuInUse/vmGpuAssignments*).
 
 func detectPublicIP() string {
 	// Plain-text IP endpoint
