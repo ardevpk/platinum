@@ -232,8 +232,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         upd.stoppedAt = new Date();
         const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
         if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0);
-        // On delete: detach any attached volumes (return to 'available')
-        if (u.state === 'deleted') {
+        // On delete OR failed-start: detach any attached volumes (return to
+        // 'available'). Before this also covered failed-start, a cold-attached
+        // volume on a sandbox that never reached running would get stuck
+        // forever in state=attached, attachedTo=<dead sbx> — un-deletable
+        // (API rejects delete-while-attached) AND un-detachable (API rejects
+        // detach-while-not-running). The user had no recovery path.
+        if (u.state === 'deleted' || u.state === 'failed-start') {
           const { volumes } = await import('../db/schema');
           await db.update(volumes).set({ attachedTo: null, state: 'available' })
             .where(eq(volumes.attachedTo, u.sandboxId));

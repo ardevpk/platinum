@@ -66,11 +66,13 @@ async function cycle(): Promise<void> {
      WHERE state = 'provisioning'
        AND created_at < NOW() - (${PROVISIONING_STUCK_MS / 1000} || ' seconds')::INTERVAL
        AND deleted_at IS NULL
-     RETURNING id, cpu, ram_mb, disk_gb, host_id
+     RETURNING id, cpu, ram_mb, disk_gb, gpus, host_id
   `);
   for (const row of (stuck as any[])) {
     if (row.host_id) {
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb).catch(() => {});
+      // releaseCapacity has `gpus = 0` default — passing the row's gpus
+      // explicitly so GPU-using sandboxes don't leak their VFIO allocation.
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
     }
     console.log(`[reconciler] stuck provisioning → failed-start: ${row.id}`);
   }
@@ -86,7 +88,7 @@ async function cycle(): Promise<void> {
   // Pool VMs are pinged every tick so warm-pool refills churn-free.
   const userPingTick = (phantomTickCounter++) % 5 === 0;
   const candidates = await db.execute(sql`
-    SELECT id, internal_ip, host_id, cpu, ram_mb, disk_gb, org_id FROM ${sandboxes}
+    SELECT id, internal_ip, host_id, cpu, ram_mb, disk_gb, gpus, org_id FROM ${sandboxes}
      WHERE state = 'running'
        AND internal_ip IS NOT NULL
        AND deleted_at IS NULL
@@ -119,7 +121,7 @@ async function cycle(): Promise<void> {
                deleted_at = NOW()
          WHERE id = ${id} AND deleted_at IS NULL
       `);
-      if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb).catch(() => {});
+      if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       phantomMisses.delete(id);
       console.log(`[reconciler] phantom running → failed-start: ${id} (${row.internal_ip})`);
     }
@@ -202,6 +204,28 @@ async function cycle(): Promise<void> {
   `);
   if ((orphanVols as any[]).length) {
     console.log(`[reconciler] swept ${(orphanVols as any[]).length} orphan pending volumes`);
+  }
+
+  // 3.4) Detach volumes whose attached-to sandbox is dead (deleted /
+  // failed-start). hosts.ts's complete handler should do this on the
+  // state transition, but if a CH-died sandbox skipped that path (e.g. the
+  // synthetic-death notification raced or got dropped) the volume gets
+  // stranded in state=attached, attachedTo=<dead sbx> — un-deletable,
+  // un-re-attachable. Reconcile every cycle so it self-heals within 10s.
+  const strandedVols = await db.execute(sql`
+    UPDATE ${volumes} v
+       SET attached_to = NULL,
+           state = 'available',
+           attached_device_path = NULL,
+           attached_at = NULL
+      FROM ${sandboxes} s
+     WHERE v.attached_to = s.id
+       AND v.state = 'attached'
+       AND (s.deleted_at IS NOT NULL OR s.state IN ('deleted', 'failed-start'))
+     RETURNING v.id
+  `);
+  if ((strandedVols as any[]).length) {
+    console.log(`[reconciler] freed ${(strandedVols as any[]).length} stranded volumes`);
   }
 
   // 3.5) Auto-lifecycle enforcement (Daytona parity).

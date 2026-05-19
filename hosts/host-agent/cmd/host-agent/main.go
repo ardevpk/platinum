@@ -1429,16 +1429,42 @@ func sweepOrphanTaps() {
 // watchCHExit blocks on cmd.Wait() and notifies the control plane when CH exits
 // unexpectedly. If the vm has been intentionally removed from `vms` (normal stop /
 // delete path), we skip the notification — the deliberate cleanup already handled state.
+//
+// On unexpected death we MUST also free the per-VM resources that the stopVM /
+// stopVMKeepDisk paths would normally release: the TAP device, the IP slot,
+// and any VFIO GPUs. Before this code released only the in-memory vms[] entry;
+// the actual TAP got swept by sweepOrphanTaps within 5 min, but the IP slot
+// (usedIPs map) and the GPU assignments leaked until host-agent restart.
 func watchCHExit(sandboxID string, cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil { return }
 	_ = cmd.Wait()
 	vmsMu.Lock()
-	_, stillTracked := vms[sandboxID]
+	v, stillTracked := vms[sandboxID]
+	if stillTracked { delete(vms, sandboxID) }
 	vmsMu.Unlock()
 	if !stillTracked { return }   // intentional stop/delete already cleaned up
 	// VM entry was still tracked → CH died unexpectedly.
-	log.Printf("[host-agent] CH for %s died unexpectedly (pid=%d) → publishing failed-start", sandboxID, cmd.Process.Pid)
-	vmsMu.Lock(); delete(vms, sandboxID); vmsMu.Unlock()
+	log.Printf("[host-agent] CH for %s died unexpectedly (pid=%d) → publishing failed-start + releasing resources", sandboxID, cmd.Process.Pid)
+
+	// Mirror stopVM's cleanup so TAP, IP slot, and GPUs return to the pool
+	// even though this wasn't a deliberate stop.
+	if v != nil {
+		killVirtiofsd(v.virtiofsdCmd)
+		if v.tapName != "" { teardownTAP(v.tapName) }
+		if v.ip != "" {
+			var hi, lo int
+			if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
+				releaseIP((hi << 8) | lo)
+			}
+		}
+		vmGpuAssignmentsMu.Lock()
+		if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
+			releaseGPUs(bdfs)
+			delete(vmGpuAssignments, sandboxID)
+		}
+		vmGpuAssignmentsMu.Unlock()
+	}
+
 	// Best-effort capacity release notification via the commands/complete endpoint.
 	// We don't have a commandId to attribute it to, so use a synthetic one. The
 	// control plane releases capacity when sandboxStateUpdate.state == 'failed-start'.
