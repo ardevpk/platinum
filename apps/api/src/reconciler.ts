@@ -87,16 +87,30 @@ async function cycle(): Promise<void> {
   // users were getting "running" + 502 on every exec until manual delete.
   // Pool VMs are pinged every tick so warm-pool refills churn-free.
   const userPingTick = (phantomTickCounter++) % 5 === 0;
+  // Skip sandboxes with an in-flight snapshot/backup/pause command — the
+  // host pauses the guest VCPU for the duration (8 GiB kortix dumps clock
+  // ~80 s), so invm-agent pings are GUARANTEED to fail in that window.
+  // Without this exclusion the phantom counter ratchets to 3 mid-snapshot,
+  // we deleted_at-flip the row, and the host-agent's next heartbeat reaps
+  // CH with SIGKILL — surfacing as `snapshot: signal: killed`. Observed
+  // in e2e flow 34 against the kortix fixture.
   const candidates = await db.execute(sql`
-    SELECT id, internal_ip, host_id, cpu, ram_mb, disk_gb, gpus, org_id FROM ${sandboxes}
-     WHERE state = 'running'
-       AND internal_ip IS NOT NULL
-       AND deleted_at IS NULL
-       AND ( org_id = ${POOL_ORG_ID}
-             ${userPingTick ? sql`OR started_at < NOW() - INTERVAL '60 seconds'` : sql`AND false`} )
-       AND started_at IS NOT NULL
-       AND started_at < NOW() - INTERVAL '30 seconds'
-     ORDER BY started_at ASC NULLS FIRST
+    SELECT s.id, s.internal_ip, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.org_id
+      FROM ${sandboxes} s
+     WHERE s.state = 'running'
+       AND s.internal_ip IS NOT NULL
+       AND s.deleted_at IS NULL
+       AND ( s.org_id = ${POOL_ORG_ID}
+             ${userPingTick ? sql`OR s.started_at < NOW() - INTERVAL '60 seconds'` : sql`AND false`} )
+       AND s.started_at IS NOT NULL
+       AND s.started_at < NOW() - INTERVAL '30 seconds'
+       AND NOT EXISTS (
+         SELECT 1 FROM ${hostCommands} hc
+          WHERE hc.sandbox_id = s.id
+            AND hc.status IN ('pending','in_progress')
+            AND hc.op IN ('sandbox.snapshot','sandbox.backup','sandbox.pause','template.snapshot')
+       )
+     ORDER BY s.started_at ASC NULLS FIRST
      LIMIT 400
   `);
   const rows = candidates as any[];
