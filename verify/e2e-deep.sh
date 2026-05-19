@@ -548,19 +548,30 @@ else
   nope "35. file persists across stop+start" "sandbox didn't restart"
 fi
 
-# 36. capacity is identical before and after stop+start (no double-allocation)
+# 36. capacity accounting stays consistent across stop+start (no double-allocation)
+#
+# Originally compared raw hosts.cpu_allocated before/after — broke whenever the
+# warm pool refilled on the same host during the test window. Replaced with the
+# stronger invariant: hosts.cpu_allocated must equal SUM(cpu) over every active
+# sandbox on that host. If they match after the round-trip, accounting is
+# consistent — a leak would manifest as cap_allocated > SUM(cpu) (released
+# capacity wasn't deducted) or cap_allocated < SUM(cpu) (capacity was
+# double-released). Active = anything not terminal (stopped/archived/deleted/
+# failed-start) and not soft-deleted.
 HOST_CAP=$(psql_q "SELECT host_id FROM sandboxes WHERE id='$SBX'")
-cap_before=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_CAP'")
+ACTIVE_STATES="('running','starting','provisioning','stopping','unarchiving','resuming','snapshotting','archiving')"
 curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX/stop" >/dev/null
 wait_for_state "$SBX" stopped 30
-cap_stopped=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_CAP'")
 curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX/start" >/dev/null
 wait_for_state "$SBX" running 60
+# Give the complete-handler a beat to commit the running-state update.
+sleep 1
 cap_after=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_CAP'")
-if [ "$cap_before" = "$cap_after" ]; then
-  ok "36. stop+start: capacity round-trips" "before=$cap_before stopped=$cap_stopped after=$cap_after"
+sum_after=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$HOST_CAP' AND state IN $ACTIVE_STATES AND deleted_at IS NULL")
+if [ "$cap_after" = "$sum_after" ]; then
+  ok "36. stop+start: capacity accounting consistent" "cap=$cap_after sum=$sum_after"
 else
-  nope "36. stop+start: capacity round-trips" "before=$cap_before after=$cap_after  Δ=$((cap_after - cap_before)) — LEAK"
+  nope "36. stop+start: capacity accounting" "cap_allocated=$cap_after sum(active.cpu)=$sum_after Δ=$((cap_after - sum_after)) — LEAK"
 fi
 
 # ════════════════════════════════════════════════════════════════════
