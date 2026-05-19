@@ -23,6 +23,19 @@
 
 DaytoNah is a drop-in for [E2B](https://e2b.dev/), [Daytona](https://daytona.io/), and [Modal](https://modal.com/) you run on your own metal. Each sandbox is a [Cloud Hypervisor](https://www.cloudhypervisor.org/) microVM on stock KVM — the boundary is the hypervisor, not a container runtime. Control plane is one Bun process. Host agent is one Go binary. In-VM agent is a 2.8 MB static Go daemon next to whatever PID 1 your image expects.
 
+### Small enough to hold in your head
+
+| Component | Lines | Form |
+|---|---:|---|
+| Control plane (Bun + Hono + Drizzle, single process) | **8.8 k TS** | one binary |
+| Host agent (Go, root, one per sandbox host) | **3.9 k Go** | one binary |
+| Edge proxy (per-host reverse proxy, HMAC preview URLs) | **0.4 k TS** | one binary |
+| In-VM agent (vsock RPC for exec/files/snapshot) | **0.5 k Go** | one binary, 2.8 MB static |
+| **Total product code** | **≈ 13.6 k** | 4 binaries |
+| End-to-end test scripts (one PASS/FAIL per behaviour) | 4.7 k bash | reproducible |
+
+No queue broker, no service mesh, no Kubernetes. Postgres is the queue (`FOR UPDATE SKIP LOCKED`), `cp --reflink=auto` is the storage system, `systemd-run --scope` is the per-VM isolation. The whole product fits in [`apps/`](apps/) + [`hosts/`](hosts/) — about a day of reading.
+
 ```bash
 $ time curl -X POST https://api.example.com/v1/sandboxes \
        -H "Authorization: Bearer $DNAH_TOKEN" \
@@ -234,14 +247,14 @@ Auto-stop ticks from `last_activity_at`. Activity = any route that touches the g
 ## Repo
 
 ```
-apps/api/          Bun + Hono + Drizzle + Postgres control plane
-apps/edge/         Per-host reverse proxy (HMAC tokens · WS upgrade)
+apps/api/          Bun + Hono + Drizzle + Postgres control plane (26 files · 8.8 k LOC)
+apps/edge/         Per-host reverse proxy (HMAC tokens · WS upgrade) (1 file · 0.4 k LOC)
 apps/web/          React dashboard + operator/admin panel (single file, no build step)
-hosts/host-agent/  Go — CH lifecycle · TAP · snapshot · archive · volume · GPU · vsock-rpc proxy
-hosts/invm-agent/  Go (2.8 MB) — exec · PTY · files · snapshot via AF_VSOCK
+hosts/host-agent/  Go — CH lifecycle · TAP · snapshot · archive · volume · GPU · vsock-rpc proxy (8 files · 3.9 k LOC)
+hosts/invm-agent/  Go (2.8 MB) — exec · PTY · files · snapshot via AF_VSOCK (0.5 k LOC)
 packages/          sdk-ts · sdk-py · cli · mcp
 infra/             bootstrap · verify · network · CH install · Caddyfile · systemd units
-verify/            15 e2e + perf + stability + security scripts
+verify/            e2e + perf + stability + security scripts (4.7 k LOC, all reproducible)
 docs/              quickstart · sandboxes · templates · networking · git · sdks · LIMITATIONS · SCALEWAY-INTEGRATION
 skills/dnah/       Agent skill drop-in
 ```
