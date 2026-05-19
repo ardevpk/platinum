@@ -8,11 +8,11 @@ package main
 //
 // Now each CH spawn becomes a transient .scope under dnah-vms.slice,
 // carrying:
-//   CPUWeight = max(cpu * 100, 100)   proportional fair share
-//   MemoryMax = ram_mb + 128 MiB      hard OOM ceiling, scoped to one VM
-//   MemoryHigh = ram_mb + 64 MiB      kernel throttles before OOM
-//   IOWeight  = 100                    disk fair share
-//   TasksMax  = 1024                   vmexit-storm guard
+//   CPUWeight = max(cpu * 100, 100)             proportional fair share
+//   MemoryMax = ram_mb + max(256, ram_mb/16)    hard OOM ceiling
+//   MemoryHigh = MemoryMax - 64 MiB             kernel throttles before OOM
+//   IOWeight  = 100                              disk fair share
+//   TasksMax  = 1024                             vmexit-storm guard
 //
 // Fallback path: if systemd-run isn't on PATH (dev box) or the slice
 // unit isn't loaded yet, launchCH falls back to direct exec.Command
@@ -71,13 +71,21 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 		"--property=TasksMax=1024",
 	}
 	if ramMb > 0 {
-		// 128 MiB slack for virtiofsd + CH overhead. Tuned for kortix-computer
-		// (8 GiB guest): seeing ~30-50 MiB CH RSS + ~50 MiB virtiofsd RSS in
-		// practice. 128 leaves comfortable margin without making the cap
-		// useless. Bump if false-OOMs show up.
+		// Slack absorbs CH's RSS (~30-50 MiB), page tables (~0.2% of RAM),
+		// kernel slab + struct-page overhead, AND writeback buffers during
+		// a snapshot — the snapshot path dirties its destination file as
+		// fast as the disk can absorb it, and that writeback is charged to
+		// the VM's scope. The previous flat 128 MiB was steady-state-safe
+		// but snapshot-fatal for 8 GiB VMs (9 OOM-kills/day observed on
+		// h2 → MissingProtocol errors from ch-remote when CH was reaped
+		// mid-snapshot). Formula: max(256, ram_mb/16) → 8 GiB VM gets
+		// 512 MiB slack (6% of guest RAM), small VMs get a 256 MiB floor.
+		// virtiofsd runs in a separate process tree and isn't counted here.
+		slack := ramMb / 16
+		if slack < 256 { slack = 256 }
 		wrap = append(wrap,
-			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb+64),
-			fmt.Sprintf("--property=MemoryMax=%dM", ramMb+128),
+			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb+slack-64),
+			fmt.Sprintf("--property=MemoryMax=%dM", ramMb+slack),
 		)
 	}
 	args := append([]string{}, wrap...)
