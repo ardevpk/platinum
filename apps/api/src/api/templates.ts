@@ -130,11 +130,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const body = CreateBody.parse(await c.req.json());
-    // Floating-tag rejection — same posture as Daytona. A template tagged
-    // 'latest'/'lts'/'stable' is a future bug; require an explicit pinned
-    // version so a rebuild today won't surprise yesterday's deployment.
-    const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
-    if (FLOATING.has(body.version.toLowerCase())) {
+    // Floating-tag rejection — see FLOATING_TAGS comment up top. Use the
+    // module-level set so a new floating tag is one edit, not four.
+    if (FLOATING_TAGS.has(body.version.toLowerCase())) {
       return c.json({
         error: 'floating version not allowed — pin a specific version like "1.0.0"',
         rejected: body.version,
