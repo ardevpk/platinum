@@ -1753,6 +1753,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.insert(tokenRevocations)
       .values({ token: body.token, reason: body.reason ?? null })
       .onConflictDoNothing();
+    // Push the revocation to every edge proxy via NOTIFY — no more
+    // 5-second polling loop on each host. The payload is the token itself
+    // so the edge can add it to its in-memory set immediately without
+    // waiting on the follow-up refresh. Fire-and-forget; if NOTIFY fails
+    // the 5-min safety-net poll on the edge catches up eventually.
+    db.execute(sqlExpr`SELECT pg_notify('dnah_token_revoked', ${body.token})`).catch(() => {});
     await audit(auth, 'sandbox.revoke_token', id, c);
     return c.json({ ok: true });
   })

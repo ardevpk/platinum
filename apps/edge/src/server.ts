@@ -133,9 +133,12 @@ async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null
 
 const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? 'dev-hmac-secret-change-in-production-please';
 
-// In-memory revocation set. Refreshed every 5 s from token_revocations.
-// 5 s is the soft-revoke window — well below most operational SLAs and small
-// enough that we don't keep stale tokens valid after a leak.
+// In-memory revocation set. Refreshed on startup + whenever the CP emits a
+// `dnah_token_revoked` LISTEN/NOTIFY (it does that inside the revoke handler).
+// One slow safety-net poll (5 min) catches any missed notifications — pg
+// LISTEN drops the queue if the connection goes away. The previous design
+// polled every 5 s on every sandbox host, which was 17 280 unnecessary DB
+// round-trips per host per day in the steady state (revokes are rare).
 const revokedTokens = new Set<string>();
 async function refreshRevoked() {
   try {
@@ -147,7 +150,16 @@ async function refreshRevoked() {
   } catch {}
 }
 refreshRevoked();
-setInterval(refreshRevoked, 5000);
+setInterval(refreshRevoked, 5 * 60 * 1000);    // safety net only — push is via LISTEN below
+// Push-based refresh. CP's POST /:id/revoke-token emits
+//   NOTIFY dnah_token_revoked, '<token>'
+// after each insert. The payload could just be empty (we refresh the full
+// set anyway) but carrying the token lets us skip the round-trip — we add
+// it to the Set immediately AND fire the full refresh to stay consistent.
+DB.listen('dnah_token_revoked', (payload?: string) => {
+  if (payload) revokedTokens.add(payload);
+  refreshRevoked();
+}).catch((e) => console.warn('[edge] LISTEN dnah_token_revoked failed:', e?.message));
 
 async function verifyHmac(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
   if (revokedTokens.has(token)) return false;
