@@ -17,6 +17,61 @@ import { open } from 'node:fs/promises';
 const ORG_MAX_TEMPLATES_DEFAULT = parseInt(process.env.DNAH_ORG_MAX_TEMPLATES ?? '10');
 const ORG_MAX_SIZE_MB           = parseInt(process.env.DNAH_ORG_MAX_TEMPLATE_MB ?? '8192');
 
+// Tags that mean "give me whatever's current" — they re-resolve over time and
+// destroy build reproducibility. We reject both the template version and the
+// image tag (whichever follows the last `:`) against this set.
+const FLOATING_TAGS = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+
+// Shared prelude for /from-image and /from-spec: org quota + size cap + name
+// collision + floating-tag rejection + healthy-host pick. Returns either the
+// build host row or a Response to short-circuit the handler.
+async function pickBuildHost(
+  auth: AuthCtx,
+  args: { name: string; version: string; image: string; sizeMb: number; region?: string },
+): Promise<{ id: string; region: string | null } | Response> {
+  if (auth.role !== 'admin') {
+    if (args.sizeMb > ORG_MAX_SIZE_MB) {
+      return Response.json({ error: `size_mb exceeds per-org cap of ${ORG_MAX_SIZE_MB} MB`, max_size_mb: ORG_MAX_SIZE_MB }, { status: 400 });
+    }
+    const r = await db.execute(sqlExpr`
+      SELECT count(*)::int AS count FROM templates
+       WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')`) as any[];
+    const used = Number(r[0]?.count ?? 0);
+    if (used >= ORG_MAX_TEMPLATES_DEFAULT) {
+      return Response.json({
+        error: `org template quota reached (${used}/${ORG_MAX_TEMPLATES_DEFAULT}); delete an existing template first`,
+        quota: ORG_MAX_TEMPLATES_DEFAULT, used,
+      }, { status: 429 });
+    }
+    const [collision] = await db.select().from(templates).where(eq(templates.name, args.name)).limit(1);
+    if (collision) {
+      return Response.json({ error: `template name "${args.name}" already exists`, existing_id: collision.id }, { status: 409 });
+    }
+  }
+  if (FLOATING_TAGS.has(args.version.toLowerCase())) {
+    return Response.json({ error: 'pin a specific version like "1.0.0"', rejected: args.version }, { status: 400 });
+  }
+  const tagPart = args.image.includes('@sha256:') ? null : args.image.split(':')[1];
+  if (tagPart && FLOATING_TAGS.has(tagPart.toLowerCase())) {
+    return Response.json({
+      error: 'image tag must be pinned (no :latest, :lts, :stable). Use an explicit version or @sha256:...',
+      rejected: args.image,
+    }, { status: 400 });
+  }
+  const rows = args.region
+    ? await db.execute(sqlExpr`
+        SELECT id, region FROM hosts WHERE state='ready' AND region = ${args.region}
+          AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+         ORDER BY last_heartbeat DESC LIMIT 1`)
+    : await db.execute(sqlExpr`
+        SELECT id, region FROM hosts WHERE state='ready'
+          AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+         ORDER BY last_heartbeat DESC LIMIT 1`);
+  const host = (rows as any[])[0];
+  if (!host) return Response.json({ error: 'no healthy host available for build', region: args.region ?? null }, { status: 503 });
+  return host;
+}
+
 const CreateBody = z.object({
   name: z.string(),
   version: z.string().default('1.0.0'),
@@ -131,62 +186,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       region:         z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
 
-    // Per-org caps for non-admin callers. Admins build the global images
-    // (dnah-base, kortix-computer) and aren't bounded.
-    if (auth.role !== 'admin') {
-      if (body.size_mb > ORG_MAX_SIZE_MB) {
-        return c.json({ error: `size_mb exceeds per-org cap of ${ORG_MAX_SIZE_MB} MB`, max_size_mb: ORG_MAX_SIZE_MB }, 400);
-      }
-      const r = await db.execute(sqlExpr`
-        SELECT count(*)::int AS count FROM templates
-         WHERE org_id = ${auth.orgId}
-           AND state IN ('ready', 'building')`) as any[];
-      const used = Number(r[0]?.count ?? 0);
-      if (used >= ORG_MAX_TEMPLATES_DEFAULT) {
-        return c.json({
-          error: `org template quota reached (${used}/${ORG_MAX_TEMPLATES_DEFAULT}); delete an existing template first`,
-          quota: ORG_MAX_TEMPLATES_DEFAULT, used,
-        }, 429);
-      }
-      // Org users can't squat global names. dnah-base / kortix-computer are admin.
-      const [collision] = await db.select().from(templates).where(eq(templates.name, body.name)).limit(1);
-      if (collision) {
-        return c.json({ error: `template name "${body.name}" already exists`, existing_id: collision.id }, 409);
-      }
-    }
-
-    // Floating-tag rejection on both the version AND the image tag. Docker
-    // images tagged :latest produce unreproducible builds — reject them here so
-    // the user gets a clear error instead of a surprising rebuild later.
-    const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
-    if (FLOATING.has(body.version.toLowerCase())) {
-      return c.json({ error: 'pin a version like "1.0.0"', rejected: body.version }, 400);
-    }
-    const tagPart = body.image.includes('@sha256:') ? null : body.image.split(':')[1];
-    if (tagPart && FLOATING.has(tagPart.toLowerCase())) {
-      return c.json({
-        error: 'image tag must be pinned (no :latest, :lts, :stable). Use an explicit version or @sha256:...',
-        rejected: body.image,
-      }, 400);
-    }
-
-    // Pick a host with a recent heartbeat to run the build on. Build is heavy
-    // (podman pull + rootfs extract); we just need any healthy host. If the
-    // caller pinned a region, only consider hosts in it — the on-disk rootfs
-    // is host-local and the resulting template is region-scoped.
-    const buildHost = body.region
-      ? await db.execute(sqlExpr`
-          SELECT id, region FROM hosts
-           WHERE state = 'ready' AND region = ${body.region}
-             AND last_heartbeat > NOW() - INTERVAL '60 seconds'
-           ORDER BY last_heartbeat DESC LIMIT 1`)
-      : await db.execute(sqlExpr`
-          SELECT id, region FROM hosts
-           WHERE state = 'ready'
-             AND last_heartbeat > NOW() - INTERVAL '60 seconds'
-           ORDER BY last_heartbeat DESC LIMIT 1`);
-    const host = (buildHost as any[])[0];
-    if (!host) return c.json({ error: 'no healthy host available for build', region: body.region ?? null }, 503);
+    const hostOrErr = await pickBuildHost(auth, {
+      name: body.name, version: body.version, image: body.image, sizeMb: body.size_mb, region: body.region,
+    });
+    if (hostOrErr instanceof Response) return hostOrErr;
+    const host = hostOrErr;
 
     const tplId = `tpl_${ulid()}`;
     // Org-scoped templates land under org-prefixed dirs so two orgs can't
@@ -279,29 +283,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       region:         z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
 
-    if (auth.role !== 'admin') {
-      if (body.size_mb > ORG_MAX_SIZE_MB) return c.json({ error: `size_mb exceeds per-org cap of ${ORG_MAX_SIZE_MB} MB`, max_size_mb: ORG_MAX_SIZE_MB }, 400);
-      const r = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM templates WHERE org_id = ${auth.orgId} AND state IN ('ready','building')`) as any[];
-      const used = Number(r[0]?.count ?? 0);
-      if (used >= ORG_MAX_TEMPLATES_DEFAULT) return c.json({ error: `org template quota reached (${used}/${ORG_MAX_TEMPLATES_DEFAULT})`, quota: ORG_MAX_TEMPLATES_DEFAULT, used }, 429);
-      const [collision] = await db.select().from(templates).where(eq(templates.name, body.name)).limit(1);
-      if (collision) return c.json({ error: `template name "${body.name}" already exists`, existing_id: collision.id }, 409);
-    }
-
-    const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
-    if (FLOATING.has(body.version.toLowerCase())) return c.json({ error: 'pin a version' }, 400);
-    const tagPart = body.base_image.includes('@sha256:') ? null : body.base_image.split(':')[1];
-    if (tagPart && FLOATING.has(tagPart.toLowerCase())) return c.json({ error: 'pin base_image tag' }, 400);
-
-    const buildHost = body.region
-      ? await db.execute(sqlExpr`
-          SELECT id, region FROM hosts WHERE state='ready' AND region = ${body.region}
-            AND last_heartbeat > NOW() - INTERVAL '60 seconds' ORDER BY last_heartbeat DESC LIMIT 1`)
-      : await db.execute(sqlExpr`
-          SELECT id, region FROM hosts WHERE state='ready' AND last_heartbeat > NOW() - INTERVAL '60 seconds'
-           ORDER BY last_heartbeat DESC LIMIT 1`);
-    const host = (buildHost as any[])[0];
-    if (!host) return c.json({ error: 'no healthy host', region: body.region ?? null }, 503);
+    const hostOrErr = await pickBuildHost(auth, {
+      name: body.name, version: body.version, image: body.base_image, sizeMb: body.size_mb, region: body.region,
+    });
+    if (hostOrErr instanceof Response) return hostOrErr;
+    const host = hostOrErr;
 
     const tplId = `tpl_${ulid()}`;
     const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`;
@@ -357,8 +343,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'not yours' }, 403);
     }
     if (tpl.state === 'building') return c.json({ error: 'cannot edit while building' }, 409);
-    const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
-    if (body.version && FLOATING.has(body.version.toLowerCase())) {
+    if (body.version && FLOATING_TAGS.has(body.version.toLowerCase())) {
       return c.json({ error: 'pin a specific version like "1.0.0"' }, 400);
     }
     const set: Record<string, unknown> = {};
