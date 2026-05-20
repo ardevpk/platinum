@@ -25,6 +25,26 @@ const app = new Hono<{ Variables: Variables }>();
 // req/sec that's a lot of stdout / journald write amplification. Drop it; we still
 // have /metrics for visibility and audit_events for traceability.
 
+// Graceful-shutdown gate. Registered FIRST so it short-circuits before any
+// other middleware (auth, body parse, route) fires. The actual SIGTERM
+// handler + the gracefulShutdown() function live at the bottom of this file
+// next to server creation.
+let shuttingDown = false;
+let inFlight = 0;
+app.use('*', async (c: any, next: any) => {
+  // /health stays available so an external LB / Caddy sees the dying CP
+  // as still-OK while existing connections drain — without this, the LB
+  // tears down existing connections too and we 502 in-flight requests
+  // we were about to drain cleanly.
+  const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '/'; } })();
+  if (shuttingDown && path !== '/health') {
+    c.header('Retry-After', '5');
+    return c.json({ error: 'shutting down', code: 'shutting_down' }, 503);
+  }
+  inFlight++;
+  try { await next(); } finally { inFlight--; }
+});
+
 // Global JSON error envelope. Without this, an uncaught throw inside a handler
 // surfaces as Hono's default 'Internal Server Error' plain text — clients
 // expecting JSON parse-fail and the user has no clue what went wrong. Now we
@@ -662,5 +682,38 @@ const server = Bun.serve({
     },
   },
 });
+
+// Graceful shutdown. Without this a `systemctl restart daytonah-control-plane`
+// SIGKILLs every in-flight request after the systemd grace period; clients see
+// 502s for ops the host-agent actually completed (snapshot/restore/backup all
+// hit this). Sequence on SIGTERM / SIGINT:
+//   1. Flip the `shuttingDown` flag (set up top of file). Subsequent requests
+//      short-circuit to 503 + Retry-After: 5 via the gate middleware.
+//      /health keeps returning 200 so the external LB sees us as healthy and
+//      doesn't yank existing connections too aggressively.
+//   2. server.stop() — Bun stops accepting new connections, lets in-flight
+//      drain. Cheap; returns a Promise we don't have to await.
+//   3. Poll the inFlight counter until it hits 0 or DRAIN_TIMEOUT_MS elapses.
+//   4. Close the Postgres pool, exit(0).
+const DRAIN_TIMEOUT_MS = parseInt(process.env.DNAH_DRAIN_TIMEOUT_MS ?? '30000');
+async function gracefulShutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[control-plane] ${signal} received — draining (inFlight=${inFlight}, deadline=${DRAIN_TIMEOUT_MS}ms)`);
+  try { (server as any).stop?.(); } catch {}
+  const deadline = Date.now() + DRAIN_TIMEOUT_MS;
+  while (Date.now() < deadline && inFlight > 0) {
+    await Bun.sleep(100);
+  }
+  if (inFlight > 0) {
+    console.warn(`[control-plane] drain timed out with inFlight=${inFlight} — forcing exit`);
+  } else {
+    console.log(`[control-plane] drain complete`);
+  }
+  try { await sql.end({ timeout: 5 }); } catch {}
+  process.exit(0);
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT',  () => gracefulShutdown('SIGINT'));
 
 export default server;
