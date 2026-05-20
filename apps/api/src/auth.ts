@@ -63,13 +63,18 @@ async function authBySessionToken(token: string): Promise<AuthCtx | null> {
     db.delete(userSessions).where(eq(userSessions.id, row.id)).execute().catch(() => {});
     return null;
   }
-  // Sliding refresh + last_seen touch in one update.
+  // Sliding refresh + last_seen touch. lastSeenAt is throttled to 60 s
+  // per session (UX hint, no semantic value). expiresAt refresh fires
+  // unthrottled when remaining < ½ window since that's the actual TTL.
   const remaining = row.expiresAt.getTime() - now;
-  const updates: any = { lastSeenAt: new Date() };
-  if (remaining < SESSION_REFRESH_THRESHOLD_MS) {
-    updates.expiresAt = new Date(now + SESSION_TTL_MS);
+  const refreshing = remaining < SESSION_REFRESH_THRESHOLD_MS;
+  const shouldStamp = shouldTouch('sess:' + row.id);
+  if (refreshing || shouldStamp) {
+    const updates: any = {};
+    if (shouldStamp)  updates.lastSeenAt = new Date();
+    if (refreshing)   updates.expiresAt  = new Date(now + SESSION_TTL_MS);
+    db.update(userSessions).set(updates).where(eq(userSessions.id, row.id)).execute().catch(() => {});
   }
-  db.update(userSessions).set(updates).where(eq(userSessions.id, row.id)).execute().catch(() => {});
   let [m] = await db.select().from(orgMembers).where(and(eq(orgMembers.orgId, row.activeOrgId), eq(orgMembers.userId, row.userId))).limit(1);
   if (!m) {
     // User got removed from the active org while logged in. Without recovery,
@@ -105,6 +110,22 @@ async function authBySessionToken(token: string): Promise<AuthCtx | null> {
     role,
     orgRole: m.role as 'owner' | 'admin' | 'member',
   };
+}
+
+// Throttle for the "touch a timestamp" UPDATEs that fire on every authed
+// request. apiKey.lastUsedAt and session.lastSeenAt are UX hints — accurate
+// to the minute is plenty. Without throttle, every hot key (e.g. a service
+// account hitting /v1/sandboxes 100×/sec) generates 100 UPDATEs/sec on the
+// same row; the WAL fsync + heap-only-tuple writes were showing up in
+// pg_stat_statements top-10. One Map per kind, 60 s window.
+const lastTouched = new Map<string, number>();
+const LAST_TOUCH_TTL_MS = 60_000;
+function shouldTouch(key: string): boolean {
+  const now = Date.now();
+  const prev = lastTouched.get(key) ?? 0;
+  if (now - prev < LAST_TOUCH_TTL_MS) return false;
+  lastTouched.set(key, now);
+  return true;
 }
 
 // Background GC for expired sessions. Runs on a 1-hour timer in the CP. Keeps
@@ -175,7 +196,10 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
   if (!key) return null;
   const hash = await sha256Hex(token);
   if (hash !== key.hash) return null;
-  await db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id));
+  if (shouldTouch('key:' + key.id)) {
+    db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
+      .execute().catch(() => {});  // fire-and-forget — UX hint, not load-bearing
+  }
   // If this key was minted by a user, surface their org-role. System keys have no user.
   let orgRole: AuthCtx['orgRole'];
   if (key.userId) {
