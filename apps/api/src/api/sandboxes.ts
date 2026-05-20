@@ -226,6 +226,33 @@ async function loadRunning(c: any): Promise<any> {
   return sbx;
 }
 
+// Wraps the 6 /share/* endpoints: loadSbx → 404 → (bump on writes) →
+// shareRequest → wrap Response with sensible defaults. Each handler is
+// reduced to one line — `(c) => shareDispatch(c, 'op', 'METHOD', opts)`.
+async function shareDispatch(
+  c: any,
+  op: 'list' | 'stat' | 'get' | 'put' | 'mkdir' | 'delete',
+  method: 'GET' | 'POST' | 'DELETE',
+  opts: { writes?: boolean; body?: any; defaultCT?: string; forwardContentLength?: boolean } = {},
+): Promise<Response> {
+  const { sbx } = await loadSbx(c);
+  if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
+  if (opts.writes) bumpActivity(sbx.id);
+  const r = await shareRequest({
+    sandboxId: sbx.id, op, method,
+    path: c.req.query('path') || '',
+    body: opts.body,
+    recursive: c.req.query('recursive') === '1',
+  });
+  const headers: Record<string, string> = {
+    'content-type': r.headers.get('content-type') || (opts.defaultCT ?? 'application/json'),
+  };
+  if (opts.forwardContentLength) {
+    const cl = r.headers.get('content-length'); if (cl) headers['content-length'] = cl;
+  }
+  return new Response(r.body, { status: r.status, headers });
+}
+
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
@@ -867,60 +894,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //   POST   /:id/share/put?path=foo.txt     → body = raw bytes
   //   POST   /:id/share/mkdir?path=subdir    → {}
   //   DELETE /:id/share/delete?path=foo.txt  → {} (?recursive=1 to nuke a tree)
+  // ── virtio-fs share: 6 endpoints, all the same shape ──
+  //   loadSbx → 404 → (bump activity on writes) → shareRequest → stream Response
+  // back through. shareDispatch keeps that contract in one place so adding a
+  // new share op is one extra line, not a copy-paste.
   .get('/:id/share/info', async (c) => {
     const { sbx } = await loadSbx(c);
     if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
     return c.json({ guest_mount: '/mnt/dnah-share', sandbox_id: sbx.id, fs_type: 'virtio-fs' });
   })
-
-  .get('/:id/share/list', async (c) => {
-    const { sbx } = await loadSbx(c);
-    if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
-    const r = await shareRequest({ sandboxId: sbx.id, op: 'list', method: 'GET', path: c.req.query('path') || '' });
-    return new Response(r.body, { status: r.status, headers: { 'content-type': r.headers.get('content-type') || 'application/json' } });
-  })
-
-  .get('/:id/share/stat', async (c) => {
-    const { sbx } = await loadSbx(c);
-    if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
-    const r = await shareRequest({ sandboxId: sbx.id, op: 'stat', method: 'GET', path: c.req.query('path') || '' });
-    return new Response(r.body, { status: r.status, headers: { 'content-type': r.headers.get('content-type') || 'application/json' } });
-  })
-
-  .get('/:id/share/get', async (c) => {
-    const { sbx } = await loadSbx(c);
-    if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
-    const r = await shareRequest({ sandboxId: sbx.id, op: 'get', method: 'GET', path: c.req.query('path') || '' });
-    // Stream straight through — keeps memory flat for multi-GB downloads.
-    const headers: Record<string, string> = { 'content-type': r.headers.get('content-type') || 'application/octet-stream' };
-    const cl = r.headers.get('content-length'); if (cl) headers['content-length'] = cl;
-    return new Response(r.body, { status: r.status, headers });
-  })
-
-  .post('/:id/share/put', async (c) => {
-    const { sbx } = await loadSbx(c);
-    if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
-    bumpActivity(sbx.id);
-    const r = await shareRequest({ sandboxId: sbx.id, op: 'put', method: 'POST', path: c.req.query('path') || '', body: c.req.raw.body });
-    return new Response(r.body, { status: r.status, headers: { 'content-type': r.headers.get('content-type') || 'application/json' } });
-  })
-
-  .post('/:id/share/mkdir', async (c) => {
-    const { sbx } = await loadSbx(c);
-    if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
-    bumpActivity(sbx.id);
-    const r = await shareRequest({ sandboxId: sbx.id, op: 'mkdir', method: 'POST', path: c.req.query('path') || '' });
-    return new Response(r.body, { status: r.status, headers: { 'content-type': r.headers.get('content-type') || 'application/json' } });
-  })
-
-  .delete('/:id/share/delete', async (c) => {
-    const { sbx } = await loadSbx(c);
-    if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
-    bumpActivity(sbx.id);
-    const r = await shareRequest({ sandboxId: sbx.id, op: 'delete', method: 'DELETE',
-      path: c.req.query('path') || '', recursive: c.req.query('recursive') === '1' });
-    return new Response(r.body, { status: r.status, headers: { 'content-type': r.headers.get('content-type') || 'application/json' } });
-  })
+  .get('/:id/share/list',     (c) => shareDispatch(c, 'list',   'GET'))
+  .get('/:id/share/stat',     (c) => shareDispatch(c, 'stat',   'GET'))
+  .get('/:id/share/get',      (c) => shareDispatch(c, 'get',    'GET',    { defaultCT: 'application/octet-stream', forwardContentLength: true }))
+  .post('/:id/share/put',     (c) => shareDispatch(c, 'put',    'POST',   { writes: true, body: c.req.raw.body }))
+  .post('/:id/share/mkdir',   (c) => shareDispatch(c, 'mkdir',  'POST',   { writes: true }))
+  .delete('/:id/share/delete',(c) => shareDispatch(c, 'delete', 'DELETE', { writes: true }))
 
   // GET /:id/metrics  — per-sandbox stats. Returns allocated resources, age,
   // state, last_activity. We read live in-guest usage (CPU/RAM/disk) by exec'ing

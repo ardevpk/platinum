@@ -337,7 +337,9 @@ type hostCommand struct {
 
 func handle(ctx context.Context, c hostCommand) {
 	t0 := time.Now()
-	log.Printf("[host-agent] cmd %s op=%s sbx=%v", c.ID, c.Op, c.SandboxID)
+	sbxLabel := ""
+	if c.SandboxID != nil { sbxLabel = *c.SandboxID }
+	log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
 	var (
 		result      any
 		errMsg      string
@@ -1247,54 +1249,17 @@ func ulidShort() string {
 // a host-agent restart. For each one with a live api.sock that responds to
 // `ch-remote info`, it reconstructs the in-memory vmEntry so subsequent ops
 // (stop, exec via direct TCP fallback, file ops) keep working.
-func recoverRunningVMs() {
-	root := filepath.Join(dataRoot, "vms")
-	entries, err := os.ReadDir(root)
-	if err != nil { return }
-	recovered := 0
-	for _, e := range entries {
-		if !e.IsDir() { continue }
-		sandboxID := e.Name()
-		if !strings.HasPrefix(sandboxID, "sbx_") { continue }
-		jailDir := filepath.Join(root, sandboxID)
-		apiSock := filepath.Join(jailDir, "api.sock")
-		if _, err := os.Stat(apiSock); err != nil { continue }
-		out, err := exec.Command("ch-remote", "--api-socket", apiSock, "info").Output()
-		if err != nil {
-			// dead socket — clean up so it doesn't confuse future spawns
-			_ = os.Remove(apiSock)
-			continue
-		}
-		var info struct {
-			Config struct {
-				Net []struct{ Tap, Mac string } `json:"net"`
-			} `json:"config"`
-		}
-		if err := json.Unmarshal(out, &info); err != nil { continue }
-		if len(info.Config.Net) == 0 { continue }
-		tap := info.Config.Net[0].Tap
-		mac := info.Config.Net[0].Mac
-		// IP recovered from MAC last two octets (allocIP encodes 02:42:00:00:HI:LO).
-		var hi, lo int
-		if n, _ := fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi); n == 0 { continue }
-		if n, _ := fmt.Sscanf(mac[len(mac)-2:], "%x", &lo); n == 0 { continue }
-		ip := fmt.Sprintf("10.42.%d.%d", hi, lo)
-		ipMu.Lock(); usedIPs[(hi<<8)|lo] = true; ipMu.Unlock()
-		vmsMu.Lock()
-		vms[sandboxID] = &vmEntry{
-			cmd: nil, // can't recover process handle, but we don't need it for normal ops
-			jailDir: jailDir, apiSock: apiSock, tapName: tap, ip: ip, mac: mac,
-		}
-		vmsMu.Unlock()
-		recovered++
-	}
-	log.Printf("[host-agent] recovered %d in-flight VMs from disk", recovered)
-}
-
-// recoverOneFromDisk reconstructs a single sandbox's vmEntry from disk + ch-remote info.
-// Useful when an op (stop/exec/etc) hits an entry missing from vms because of a
-// host-agent restart that happened mid-flight.
-func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
+// entryFromDisk reconstructs a vmEntry by querying ch-remote against the live
+// api.sock under <dataRoot>/vms/<sandboxID>/. Used by both recovery paths:
+// the boot-time scan (recoverRunningVMs) and the on-demand fallback when a
+// handler hits a sandbox missing from the in-memory vms map after a
+// host-agent restart (recoverOneFromDisk).
+//
+// IP comes back from the MAC's last two octets — allocIP encodes the IP as
+// 02:42:00:00:HI:LO so we can round-trip without separate persistence.
+// cmd is left nil — we can't recover the os/exec.Cmd handle across restarts,
+// but normal ops (stop, exec, file bridge) don't need it.
+func entryFromDisk(sandboxID string) (*vmEntry, error) {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	apiSock := filepath.Join(jailDir, "api.sock")
 	if _, err := os.Stat(apiSock); err != nil { return nil, fmt.Errorf("no api.sock at %s", apiSock) }
@@ -1310,23 +1275,62 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 	tap := info.Config.Net[0].Tap
 	mac := info.Config.Net[0].Mac
 	var hi, lo int
-	fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi)
-	fmt.Sscanf(mac[len(mac)-2:], "%x", &lo)
-	ip := fmt.Sprintf("10.42.%d.%d", hi, lo)
-	v := &vmEntry{cmd: nil, jailDir: jailDir, apiSock: apiSock, tapName: tap, ip: ip, mac: mac}
+	if n, _ := fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi); n == 0 { return nil, fmt.Errorf("mac parse hi") }
+	if n, _ := fmt.Sscanf(mac[len(mac)-2:],         "%x", &lo); n == 0 { return nil, fmt.Errorf("mac parse lo") }
+	return &vmEntry{
+		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac,
+		ip: fmt.Sprintf("10.42.%d.%d", hi, lo),
+	}, nil
+}
+
+// trackVM inserts an entry into the in-memory maps and re-reserves its IP
+// slot. Pulled out of the recovery helpers so both paths share the same
+// commit step.
+func trackVM(sandboxID string, v *vmEntry) {
 	vmsMu.Lock(); vms[sandboxID] = v; vmsMu.Unlock()
-	ipMu.Lock(); usedIPs[(hi<<8)|lo] = true; ipMu.Unlock()
-	log.Printf("[recover-on-demand] %s reconstructed from disk (ip=%s tap=%s)", sandboxID, ip, tap)
+	var hi, lo int
+	if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
+		ipMu.Lock(); usedIPs[(hi<<8)|lo] = true; ipMu.Unlock()
+	}
+}
+
+func recoverRunningVMs() {
+	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
+	if err != nil { return }
+	recovered := 0
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") { continue }
+		v, err := entryFromDisk(e.Name())
+		if err != nil {
+			// dead socket — clean it up so it doesn't confuse future spawns
+			_ = os.Remove(filepath.Join(dataRoot, "vms", e.Name(), "api.sock"))
+			continue
+		}
+		trackVM(e.Name(), v)
+		recovered++
+	}
+	log.Printf("[host-agent] recovered %d in-flight VMs from disk", recovered)
+}
+
+func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
+	v, err := entryFromDisk(sandboxID)
+	if err != nil { return nil, err }
+	trackVM(sandboxID, v)
+	log.Printf("[recover-on-demand] %s reconstructed from disk (ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 	return v, nil
 }
 
 // pauseAndSave + loadAndResume + stopSnapMeta moved to pause.go
 
-func stopVMKeepDisk(sandboxID string) {
-	vmsMu.Lock()
-	v, ok := vms[sandboxID]
-	delete(vms, sandboxID)
-	vmsMu.Unlock()
+// teardownVM is the shared kill path for both stop variants — kills CH,
+// kills virtiofsd, tears down the TAP, releases the IP slot. The keepDisk
+// flag controls whether the per-VM jail dir on disk and any GPU passthrough
+// stays put (pause path) or is reclaimed (delete path).
+//
+// Map deletion happens BEFORE the kill so a concurrent op can't find the
+// half-destroyed entry and try to act on it.
+func teardownVM(sandboxID string, keepDisk bool) {
+	vmsMu.Lock(); v, ok := vms[sandboxID]; delete(vms, sandboxID); vmsMu.Unlock()
 	if !ok { return }
 	killCHAndWait(v.cmd, v.jailDir)
 	killVirtiofsd(v.virtiofsdCmd)
@@ -1337,35 +1341,24 @@ func stopVMKeepDisk(sandboxID string) {
 			releaseIP((hi << 8) | lo)
 		}
 	}
-	// jailDir kept on disk so resume can find rootfs + stop-snap + share/
-	log.Printf("[host-agent] sandbox %s paused (kept disk, released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
-}
-
-func stopVM(sandboxID string) {
-	vmsMu.Lock()
-	v, ok := vms[sandboxID]
-	delete(vms, sandboxID)
-	vmsMu.Unlock()
-	if !ok { return }
-	killCHAndWait(v.cmd, v.jailDir)
-	killVirtiofsd(v.virtiofsdCmd)
-	if v.tapName != "" { teardownTAP(v.tapName) }
-	if v.ip != "" {
-		var hi, lo int
-		if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
-			releaseIP((hi << 8) | lo)
-		}
+	if keepDisk {
+		// jailDir kept on disk so resume can find rootfs + stop-snap + share/.
+		log.Printf("[host-agent] sandbox %s paused (kept disk, released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
+		return
 	}
-	// Release GPUs back to the pool.
+	// Release GPUs back to the pool (only on real stop — pause keeps the
+	// VFIO binding so resume gets the same device back).
 	vmGpuAssignmentsMu.Lock()
 	if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
-		releaseGPUs(bdfs)
-		delete(vmGpuAssignments, sandboxID)
+		releaseGPUs(bdfs); delete(vmGpuAssignments, sandboxID)
 	}
 	vmGpuAssignmentsMu.Unlock()
 	_ = os.RemoveAll(v.jailDir)
 	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 }
+
+func stopVM(sandboxID string)         { teardownVM(sandboxID, false) }
+func stopVMKeepDisk(sandboxID string) { teardownVM(sandboxID, true) }
 
 
 // ───────────────────────── Helpers ─────────────────────────
