@@ -195,12 +195,14 @@ func main() {
 		t := time.NewTicker(5 * time.Minute)
 		for range t.C { sweepOrphanTaps() }
 	}()
-	// CH binds the vsock unix socket with mode 0600 owned by root. Every 2 s
-	// scan jail dirs and chmod any vsock.sock to 0666 so the control-plane
-	// (running as ubuntu) can dial it. The per-spawn goroutine inside
-	// startVM races CH under load; this catches the stragglers.
+	// Fallback chmod for vsock.sock — the primary path is the per-spawn
+	// goroutine inside startVM (100×20 ms = 2 s of polling). This catches
+	// the rare cases where CH took longer than 2 s to bind (heavy host load)
+	// OR where the socket got recreated by a snapshot restore. Every 30 s
+	// is plenty for "stragglers"; the previous 2 s interval was scanning
+	// every VM directory 30×/min for nothing.
 	go func() {
-		t := time.NewTicker(2 * time.Second)
+		t := time.NewTicker(30 * time.Second)
 		for range t.C {
 			entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 			if err != nil { continue }

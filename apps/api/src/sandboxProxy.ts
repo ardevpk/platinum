@@ -157,12 +157,10 @@ const HOP_BY_HOP = new Set([
 export async function proxySandboxRequest(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
-  console.log(`[sbx-proxy] ENTER host=${incomingHost} method=${req.method} path=${url.pathname}`);
   const parsed = matchSandboxHost(incomingHost);
   if (!parsed) return notFound('host-format');
 
   const route = await lookupRoute(parsed.shortId);
-  console.log(`[sbx-proxy]   short=${parsed.shortId} port=${parsed.port} → host=${route?.publicIp ?? '<none>'} state=${route?.state ?? '<none>'}`);
   if (!route)             return notFound('no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   // State filtering (deleted, archived, etc.) is the edge-proxy's job — it
