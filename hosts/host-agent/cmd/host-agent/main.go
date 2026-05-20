@@ -1306,7 +1306,14 @@ func entryFromDisk(sandboxID string) (*vmEntry, error) {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	apiSock := filepath.Join(jailDir, "api.sock")
 	if _, err := os.Stat(apiSock); err != nil { return nil, fmt.Errorf("no api.sock at %s", apiSock) }
-	out, err := exec.Command("ch-remote", "--api-socket", apiSock, "info").Output()
+	// Hard timeout on ch-remote — a stuck CH (kernel-paniced guest, blocked
+	// kthread, etc) leaves api.sock on disk but doesn't reply. Without the
+	// timeout the call hangs forever; recoverRunningVMs (which iterates) then
+	// hangs the entire main() before heartbeatLoop ever starts. Observed in
+	// vivo on h2: 3 956 jaildirs, one stuck CH, host-agent silent for 13 min.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ch-remote", "--api-socket", apiSock, "info").Output()
 	if err != nil { return nil, fmt.Errorf("ch-remote info: %w", err) }
 	var info struct {
 		Config struct {
@@ -1340,16 +1347,38 @@ func trackVM(sandboxID string, v *vmEntry) {
 func recoverRunningVMs() {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
 	if err != nil { return }
-	recovered := 0
+	// Parallelize the ch-remote probes so a host with N live VMs doesn't
+	// take N×timeout to come up. Each entryFromDisk runs in its own
+	// goroutine with its own 2 s context (set inside the helper). A
+	// semaphore caps concurrency so we don't fork-bomb ch-remote on a host
+	// with hundreds of jaildirs.
+	type result struct{ name string; v *vmEntry; err error }
+	const maxParallel = 32
+	sem := make(chan struct{}, maxParallel)
+	var wg sync.WaitGroup
+	resCh := make(chan result, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") { continue }
-		v, err := entryFromDisk(e.Name())
-		if err != nil {
-			// dead socket — clean it up so it doesn't confuse future spawns
-			_ = os.Remove(filepath.Join(dataRoot, "vms", e.Name(), "api.sock"))
+		// Cheap pre-check — most jaildirs are stopped (no api.sock); skip the
+		// goroutine spawn entirely for those.
+		apiSock := filepath.Join(dataRoot, "vms", e.Name(), "api.sock")
+		if _, err := os.Stat(apiSock); err != nil { continue }
+		wg.Add(1); sem <- struct{}{}
+		go func(name string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			v, err := entryFromDisk(name)
+			resCh <- result{name, v, err}
+		}(e.Name())
+	}
+	wg.Wait(); close(resCh)
+	recovered := 0
+	for r := range resCh {
+		if r.err != nil {
+			_ = os.Remove(filepath.Join(dataRoot, "vms", r.name, "api.sock"))
 			continue
 		}
-		trackVM(e.Name(), v)
+		trackVM(r.name, r.v)
 		recovered++
 	}
 	log.Printf("[host-agent] recovered %d in-flight VMs from disk", recovered)
