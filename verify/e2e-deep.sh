@@ -539,11 +539,13 @@ if [ -n "$SNAP" ]; then
   http_code -X PUT -H "$H" --data-binary "$MARKER_B" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" >/dev/null
   # restore brings the snapshot's FS back
   http_code -X POST -H "$H" -H "$JSON" -d "{\"snapshot_id\":\"$SNAP\"}" "$API/v1/sandboxes/$SBX/restore" >/dev/null
-  # 8 GiB CH --restore (memory image read + reload) clocks 30-60 s in
-  # practice on prod NVMe. The previous 20 s ceiling timed out almost
-  # every time, the test moved on while state was still 'resuming', and
-  # every later flow on the fixture 409'd cascade-style.
-  wait_for_state "$SBX" running 120 || true
+  # 8 GiB CH --restore (memory image read + reload) clocks 30-60 s on a
+  # quiet host but can stretch to 5+ min when the host is also serving
+  # warm-pool template refills + concurrent restoreClones. Tied to the
+  # hostCommandPolicy visibility_timeout for sandbox.restore (900 s);
+  # picking 600 s here keeps the test within the host's max-attempt
+  # window while covering observed worst-case durations.
+  wait_for_state "$SBX" running 600 || true
   back=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/files?path=/tmp/persist-$RUN.txt" 2>/dev/null)
   if [ "$back" = "$MARKER_A" ]; then
     ok "34. snapshot+restore reverts file to snapshot version" "got '$back'"
