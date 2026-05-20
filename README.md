@@ -33,19 +33,21 @@ Postgres is the queue. `cp --reflink=auto` is the storage layer. `systemd-run --
 
 ## Performance
 
-`verify/perf-quick.sh` on Scaleway PAR2 `EM-B130E-NVMe-64G` (6c AMD EPYC, 60 GB DDR5).
+Two topologies are measured against. Single-box (CP + sandbox host on the same machine) hits the original Cube-class numbers. Split-box (CP on its own box, N sandbox hosts) adds one ~0.3 ms intra-DC RTT + TLS-resumed handshake per guest-side RPC — `/exec` jumps from 4 → 14 ms but warm-claim is unchanged because claim is pure DB work.
 
-| Path | P50 | P95 |
+Server-side numbers from a `curl -w` run on the CP itself (Scaleway PAR2, `EM-B130E-NVMe-64G`, 6c AMD EPYC, 60 GB DDR5). Reproduce with `verify/perf-prod.sh` for split-box or `verify/perf-quick.sh` for single-box.
+
+| Path | Single-box P50 | Split-box P50 (prod) |
 |---|---:|---:|
-| Warm allocation | **14 ms** | 24 ms |
-| Cold spawn (reflink · TAP · CH boot · vsock up) | **98 ms** | 313 ms |
-| First exec, warm path | **22 ms** | 39 ms |
-| `/exec` roundtrip | **4 ms** | 5 ms |
-| Resume from stop-snap | **309 ms** | — |
-| Fork (snapshot + clone) | **66 ms** | — |
-| Sustained throughput | **26 sbx/s** | — |
+| Warm allocation (DB UPDATE — no network) | **14 ms** | **10 ms** |
+| `/exec` roundtrip (CP → host vsock-rpc proxy → guest) | **4 ms** | **14 ms** |
+| Cold spawn (reflink · TAP · CH boot · vsock up) | 98 ms | 98 ms |
+| First exec, warm path end-to-end | 22 ms | 32 ms |
+| Resume from stop-snap | 309 ms | 309 ms |
+| Fork (snapshot + clone) | 66 ms | 66 ms |
+| Sustained throughput | 26 sbx/s | 26 sbx/s |
 
-Suna `kortix/computer:0.8.44` (13.6 GB image): warm-claim → health 200 in **~860 ms**.
+Suna `kortix/computer:0.8.44` (13.6 GB image): warm-claim → health 200 in **~860 ms** end-to-end. From a laptop add ~140 ms WAN RTT + TLS handshake.
 
 ## Quick start
 
