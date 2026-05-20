@@ -367,7 +367,7 @@ code_grep apps/api/src/api/sandboxes.ts "/:id/migrate" \
 [ -f "$ROOT/verify/migration-e2e.sh" ] && pass "Cross-host migration test script (verify/migration-e2e.sh)" || fail "Migration test"
 
 # Drain
-DRAIN_HOST=$(curl -fsS "$API/internal/admin/hosts" -H "$H" 2>/dev/null | grep -oE 'host_[A-Z0-9]+' | head -1)
+DRAIN_HOST=$(curl -fsS "$API/internal/admin/hosts.json" -H "$H" 2>/dev/null | grep -oE 'host_[A-Z0-9]+' | head -1)
 if [ -n "$DRAIN_HOST" ]; then
   DRAIN_RESP=$(curl -sS -X POST "$API/internal/hosts/$DRAIN_HOST/state" -H "$H" -H "$J" -d '{"state":"draining"}')
   echo "$DRAIN_RESP" | grep -q '"state":"draining"' && pass "Drain/maintenance — POST /internal/hosts/:id/state (drain|quarantine|ready)" || fail "Drain"
@@ -514,7 +514,7 @@ M=$(curl -fsS "$API/metrics" 2>/dev/null)
 echo "$M" | grep -q '^dnah_hosts_healthy' && pass "Prometheus /metrics endpoint with dnah_* gauges" || fail "Metrics"
 
 # Operation history
-assert_endpoint GET "/internal/admin/audit" "20" && pass "Audit history (audit_events table + /internal/admin/audit)" || fail "Audit"
+assert_endpoint GET "/internal/admin/audit.json" "20" && pass "Audit history (audit_events table + /internal/admin/audit.json)" || fail "Audit"
 
 # Reconciliation
 [ "$(curl -fsS "$API/metrics" 2>/dev/null | grep -E '^dnah_commands{status="failed"}' | awk '{print $2}')" != "" ] \
