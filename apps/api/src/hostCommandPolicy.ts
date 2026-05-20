@@ -56,8 +56,15 @@ const POLICIES: Record<string, OpPolicy> = {
   'volume.delete':                { visibilityTimeoutS: 60,  maxAttempts: 2 },
 
   // ── background / heavy ops (user is NOT waiting) ────────────────
-  'sandbox.snapshot':             { visibilityTimeoutS: 300, maxAttempts: 1 },
-  'sandbox.restore':              { visibilityTimeoutS: 300, maxAttempts: 1 },
+  // Snapshot + restore: typical 8 GiB kortix clocks 30-90 s, but under
+  // burst-load with the warm pool refilling a template in parallel we've
+  // seen single snapshots stretch to 4m28s and the corresponding restore
+  // to 5m09s. The reconciler at 300 s flipped these to "in_progress past
+  // visibility_timeout, host-agent crash?" — sandbox got stuck in
+  // 'resuming' forever even though the host eventually completed. 900 s
+  // covers the worst observed × 1.5.
+  'sandbox.snapshot':             { visibilityTimeoutS: 900, maxAttempts: 1 },
+  'sandbox.restore':              { visibilityTimeoutS: 900, maxAttempts: 1 },
   'sandbox.snapshot.delete':      { visibilityTimeoutS: 60,  maxAttempts: 2 },
   'sandbox.archive':              { visibilityTimeoutS: 1800, maxAttempts: 3 }, // S3 upload, flaky
   'sandbox.unarchive':            { visibilityTimeoutS: 1800, maxAttempts: 3 },
