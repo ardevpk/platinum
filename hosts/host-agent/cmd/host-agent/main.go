@@ -268,23 +268,64 @@ func register() (string, error) {
 func heartbeatLoop(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
+	// Disk jaildirs are enumerated every 6th heartbeat (30 s) — reading the
+	// vms dir + sending an array of N IDs every 5 s is wasteful when the
+	// orphans accumulate over hours.
+	tick := 0
 	for {
 		select {
 		case <-ctx.Done(): return
 		case <-t.C:
+			tick++
 			vmsMu.Lock()
 			owned := make([]string, 0, len(vms))
-			for id := range vms { owned = append(owned, id) }
+			inMap := make(map[string]struct{}, len(vms))
+			for id := range vms { owned = append(owned, id); inMap[id] = struct{}{} }
 			vmsMu.Unlock()
-			var resp struct{ Stale []string `json:"stale"` }
 			body := map[string]any{ "ownedSandboxes": owned }
+			if tick % 6 == 0 {
+				if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
+					body["diskJailDirs"] = dirs
+				}
+			}
+			var resp struct{
+				Stale     []string `json:"stale"`
+				ReapDisk  []string `json:"reapDisk"`
+			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil { continue }
 			for _, sid := range resp.Stale {
 				log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
 				reapStaleVM(sid)
 			}
+			for _, sid := range resp.ReapDisk {
+				dir := filepath.Join(dataRoot, "vms", sid)
+				if err := os.RemoveAll(dir); err != nil {
+					log.Printf("[host-agent] heartbeat: reap-disk %s failed: %v", sid, err)
+				}
+			}
+			if n := len(resp.ReapDisk); n > 0 {
+				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", n)
+			}
 		}
 	}
+}
+
+// jailDirsNotInVMs lists sbx_* subdirs of dataRoot/vms that aren't in the
+// in-memory vms map. The CP decides which of these are truly safe to delete
+// (vs e.g. stopped sandboxes that need their disk kept around for resume).
+func jailDirsNotInVMs(inMap map[string]struct{}) []string {
+	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
+	if err != nil { return nil }
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() { continue }
+		name := e.Name()
+		if !strings.HasPrefix(name, "sbx_") { continue }
+		if _, tracked := inMap[name]; tracked { continue }
+		out = append(out, name)
+		if len(out) >= 5000 { break }   // CP-side hard cap; don't blow the request body
+	}
+	return out
 }
 
 // reapStaleVM kills the CH for a sandbox the control plane no longer claims,

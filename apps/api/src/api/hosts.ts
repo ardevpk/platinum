@@ -34,6 +34,12 @@ const HeartbeatBody = z.object({
   // for the orphan-CH leak that drives the host OOM cycle when a sandbox
   // delete races a host-agent restart.
   ownedSandboxes: z.array(z.string()).optional(),
+  // Host-agent enumerates jaildirs on disk that are NOT in its in-memory
+  // vms[] map (i.e. nothing is using them right now). The CP replies with
+  // the subset that's safe to hard-delete: any sandbox whose DB row is gone
+  // OR is state=deleted/failed-start older than 30 min. Without this, stale
+  // jaildirs accumulated forever (3915 dirs / ~500 GiB on h2 at writing).
+  diskJailDirs: z.array(z.string()).optional(),
 });
 
 const CompleteBody = z.object({
@@ -137,7 +143,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         stale = owned.filter(sid => !live.has(sid));
       }
     }
-    return c.json({ ok: true, stale });
+    // Reapable disk dirs — any jaildir on disk that's not in vms[] AND not in
+    // any "we still need this" DB state. Safe-to-reap = sandbox row absent OR
+    // (state in deleted/failed-start AND deleted_at > 30 min ago). Stopped/
+    // archived sandboxes are LEFT (the host needs the jaildir to resume).
+    let reapDisk: string[] = [];
+    if (body.diskJailDirs && body.diskJailDirs.length) {
+      const dirs = body.diskJailDirs.slice(0, 5000)
+        .filter(s => /^sbx_[A-Z0-9]+$/.test(s));
+      if (dirs.length) {
+        const arrLit = `{${dirs.join(',')}}`;
+        const keepRows = await db.execute(sql`
+          SELECT id FROM ${sandboxes}
+           WHERE id = ANY(${arrLit}::text[])
+             AND host_id = ${id}
+             AND (
+               (deleted_at IS NULL AND state NOT IN ('deleted'))
+               OR (state IN ('deleted', 'failed-start') AND deleted_at > NOW() - INTERVAL '30 minutes')
+             )
+        `);
+        const keep = new Set((keepRows as any[]).map(r => r.id));
+        reapDisk = dirs.filter(d => !keep.has(d));
+      }
+    }
+    return c.json({ ok: true, stale, reapDisk });
   })
 
   // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.
