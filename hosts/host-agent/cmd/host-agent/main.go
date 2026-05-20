@@ -735,6 +735,18 @@ func handle(ctx context.Context, c hostCommand) {
 			break
 		}
 
+		// Pre-flight check: the kernel image must exist on THIS host. Templates
+		// are host-local in v1 — a sandbox restored on a new host (e.g. via the
+		// auto-failover reconciler step) hits this if the new host never built
+		// the template. Better to fail loud here with a clear error than let
+		// startVM die deep in CH with "kernel not found".
+		if _, kerr := os.Stat(p.KernelPath); kerr != nil {
+			_ = os.RemoveAll(stageDir)
+			errMsg = fmt.Sprintf("restore_from_backup: kernel %s missing on this host (template not built here); see research/operator-handbook.md §9", p.KernelPath)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
+
 		// Hand the rootfs into the vmdir at the path startVM expects, then
 		// cold-boot. startVM does its own reflink-clone of the template
 		// rootfs by default; we replace that with our own backup rootfs by
@@ -1038,6 +1050,18 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 		}
 	}
 	vmsMu.Unlock()
+
+	// Pre-flight: kernel + rootfs must exist on THIS host. Templates are
+	// host-local in v1; the scheduler doesn't know which hosts have which
+	// templates. Without these checks we'd fail deep inside CH with a
+	// "kernel not found" or generic cp failure, surface "ch start: ..." to
+	// the user, and leave them guessing.
+	if _, err := os.Stat(kernelPath); err != nil {
+		return "", fmt.Errorf("template kernel %s missing on this host (not built here): %w", kernelPath, err)
+	}
+	if _, err := os.Stat(rootfsPath); err != nil {
+		return "", fmt.Errorf("template rootfs %s missing on this host (not built here): %w", rootfsPath, err)
+	}
 
 	tSV := time.Now()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)

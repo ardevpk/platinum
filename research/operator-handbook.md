@@ -714,9 +714,10 @@ filesystem).
 **Failure modes:**
 - mkfs fails (disk full) → volume stuck in 'pending', orphan-pending
   sweep deletes after 5 min
-- attach but mount fails in guest → device added to CH but not mounted
-  in guest; user sees the volume as "attached" but can't read/write.
-  **Gap** — should roll back the add-disk on mount failure.
+- attach but mount fails in guest → `volumes.go::attachVolume` rolls
+  back the `ch-remote add-disk` via `remove-device` on EVERY error path
+  (dev-prep / mount script / mknod). User sees `volume.attach failed`
+  with the guest stderr. Verified by reading the code, not an open gap.
 - detach with mountpoint busy → umount returns EBUSY, command fails;
   user must lsof in the guest and free the mount
 
