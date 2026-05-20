@@ -525,11 +525,13 @@ SNAP=$(printf '%s' "$snap_resp" | grep -oE 'snap_[A-Z0-9]+' | head -1)
 if [ -n "$SNAP" ]; then
   # POST /:id/snapshot returns 200 when the host-side command finishes
   # within 180 s, or 202 + state='in_progress' when the host is taking
-  # longer (under burst load 8 GiB snapshots can stretch to 4 min).
-  # The snapshots table row is INSERTed only when the host command
-  # completes, so wait for it to appear before /restore — restoring
-  # against a half-written memory image fails or worse.
-  for i in $(seq 1 60); do
+  # longer. Under burst load 8 GiB snapshots stretched to ~4 min on prod
+  # (warm-pool refill churning the disk in parallel). The snapshots
+  # table row is INSERTed only when the host command completes, so we
+  # poll for the row to appear before /restore — restoring against a
+  # half-written memory image fails. Cap is 6 min: anything longer is
+  # probably a real bug and worth surfacing as a test failure.
+  for i in $(seq 1 180); do
     snaps=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/snapshots" 2>/dev/null)
     printf '%s' "$snaps" | grep -q "\"$SNAP\"" && break
     sleep 2
