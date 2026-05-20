@@ -57,15 +57,19 @@ async function reconcileHostCapacity(): Promise<void> {
   `);
 }
 
-export async function schedule(req: { cpu: number; ramMb: number; diskGb: number; gpus?: number; region?: string | null }, tx?: DBOrTx): Promise<Placement | null> {
-  const dbOrTx = tx ?? db;
-  const gpus = req.gpus ?? 0;
-  // Region pin: if the caller passes region, only consider hosts in it.
-  // null/undefined = anywhere. Empty string treated like 'anywhere' so the
-  // CreateBody pass-through doesn't accidentally require ''.
-  const region = req.region && req.region.length ? req.region : null;
-  // Atomically allocate on a host with enough free capacity (cpu+ram+disk + optional gpu).
-  // Plain FOR UPDATE serializes concurrent allocations on the same row cleanly.
+// One atomic "find a host with room, allocate on it" attempt. Picks via a
+// weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×
+// more likely to win than a 10 GB-free host, but both get traffic. A pure
+// "highest free-%" ORDER BY was deterministic and channelled every burst into
+// the same biggest host until it caught up, defeating the spread.
+// (No backticks in this template literal — they close the JS string early
+// and Bun reports 'free_ram_mb is not defined'.)
+async function tryAllocateOnAnyHost(
+  dbOrTx: DBOrTx,
+  req: { cpu: number; ramMb: number; diskGb: number },
+  gpus: number,
+  region: string | null,
+): Promise<{ id: string } | undefined> {
   const result = await dbOrTx.execute(sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
@@ -76,71 +80,42 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${region ? sql`region = ${region}` : sql`true`}
         AND extract(epoch from now() - last_heartbeat) < 30
-      -- Pick the host with the highest *percentage* of free RAM. Heterogeneous
-      -- fleets (e.g. a 188 GB box and a 62 GB box) need this — the prior
-      -- "ORDER BY (cpu_total - cpu_allocated) DESC" picked the biggest host
-      -- in absolute terms every time, so a smaller host stayed at 0% used
-      -- while the big one filled up. Percentage spreads load proportionally.
-      -- Weighted-random pick: bigger absolute free-RAM gets MORE traffic
-      -- but smaller hosts still get a share. The earlier "highest free-%"
-      -- ORDER BY was deterministic -- a burst of 10 concurrent creates
-      -- ALL landed on the bigger host until it caught up to the smaller's
-      -- free-%. Now (free_ram_mb + 1) * random() lottery: a host with
-      -- 100 GB free is ~10x more likely to win than a 10 GB host, but
-      -- both get traffic. Tied hosts still settle randomly.
-      -- (NOTE: no backticks in this template literal, they close the JS
-      --  string early and Bun reports 'free_ram_mb is not defined'.)
       ORDER BY (GREATEST(ram_total_mb - ram_allocated_mb, 0) + 1)::float * random() DESC
       LIMIT 1
       FOR UPDATE
     )
     UPDATE ${hosts}
-       SET cpu_allocated = cpu_allocated + ${req.cpu},
-           ram_allocated_mb = ram_allocated_mb + ${req.ramMb},
+       SET cpu_allocated     = cpu_allocated     + ${req.cpu},
+           ram_allocated_mb  = ram_allocated_mb  + ${req.ramMb},
            disk_allocated_gb = disk_allocated_gb + ${req.diskGb},
-           gpu_allocated = gpu_allocated + ${gpus}
+           gpu_allocated     = gpu_allocated     + ${gpus}
      WHERE id IN (SELECT id FROM cand)
-       AND (cpu_total - cpu_allocated) >= ${req.cpu}
-       AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+       AND (cpu_total - cpu_allocated)         >= ${req.cpu}
+       AND (ram_total_mb - ram_allocated_mb)   >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-       AND (gpu_total - gpu_allocated) >= ${gpus}
+       AND (gpu_total - gpu_allocated)         >= ${gpus}
      RETURNING id
   `);
-  let row = (result as any[])[0];
+  return (result as any[])[0];
+}
+
+export async function schedule(req: { cpu: number; ramMb: number; diskGb: number; gpus?: number; region?: string | null }, tx?: DBOrTx): Promise<Placement | null> {
+  const dbOrTx = tx ?? db;
+  const gpus = req.gpus ?? 0;
+  // Region pin: empty string treated like 'anywhere' so the CreateBody
+  // pass-through doesn't accidentally require ''.
+  const region = req.region && req.region.length ? req.region : null;
+
+  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region);
   if (!row) {
-    // Try once more after reconciling live capacity. Catches the burst case where
-    // capacity was just released but `cpu_allocated` hadn't been zeroed yet.
-    // NOTE: reconcileHostCapacity uses the global `db` (committed reads) — running
-    // it inside a tx would just lock the hosts table for ourselves. Fine here.
+    // Catch the burst case where capacity was just released but
+    // cpu_allocated hadn't been zeroed yet — reconcile, then retry the SAME
+    // query (previously the retry used a deterministic ORDER BY that
+    // re-introduced the very burst-skew problem the primary path fixed).
+    // reconcileHostCapacity uses the global db (committed reads); running
+    // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity().catch(() => {});
-    const retry = await dbOrTx.execute(sql`
-      WITH cand AS (
-        SELECT id FROM ${hosts}
-        WHERE state = 'ready'
-          AND (cpu_total - cpu_allocated) >= ${req.cpu}
-          AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
-          AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-          AND (gpu_total - gpu_allocated) >= ${gpus}
-          AND ${region ? sql`region = ${region}` : sql`true`}
-          AND extract(epoch from now() - last_heartbeat) < 30
-        ORDER BY (ram_total_mb - ram_allocated_mb)::float / NULLIF(ram_total_mb, 0) DESC,
-                 (cpu_total - cpu_allocated) DESC
-        LIMIT 1
-        FOR UPDATE
-      )
-      UPDATE ${hosts}
-         SET cpu_allocated      = cpu_allocated + ${req.cpu},
-             ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
-             disk_allocated_gb  = disk_allocated_gb + ${req.diskGb},
-             gpu_allocated      = gpu_allocated + ${gpus}
-       WHERE id IN (SELECT id FROM cand)
-         AND (cpu_total - cpu_allocated) >= ${req.cpu}
-         AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
-         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
-         AND (gpu_total - gpu_allocated) >= ${gpus}
-       RETURNING id
-    `);
-    row = (retry as any[])[0];
+    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region);
     if (!row) return null;
   }
   const vsockCid = await allocVsockCid(row.id, tx);
