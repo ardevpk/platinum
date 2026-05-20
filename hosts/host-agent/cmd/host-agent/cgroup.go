@@ -58,6 +58,17 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	}
 	weight := cpu * 100
 	if weight < 100 { weight = 100 }
+	// systemd deactivates scopes a couple seconds after the underlying
+	// process exits. If the next launch reuses the same --unit name in
+	// that window, systemd-run aborts with "Unit … was already loaded or
+	// has a fragment file" and CH dies immediately (observed: a stop+start
+	// round-trip within 2 s hit this every time on 8 GiB VMs).
+	// reset-failed + clearing the unit before launch is the documented
+	// fix — it's a no-op if the scope is already gone, and it short-
+	// circuits the deactivation lag if it's still tracked.
+	unitName := "dnah-vm-" + sandboxID + ".scope"
+	_ = exec.Command("systemctl", "reset-failed", unitName).Run()
+	_ = exec.Command("systemctl", "stop", unitName).Run()
 	// systemd-run requires --property=KEY=VAL (the -p form needs an
 	// ARG-SEPARATED-BY-SPACE which exec.Command can't express). Using the
 	// long form avoids the "Unknown assignment: =CPUWeight=400" error
