@@ -18,7 +18,7 @@
 
 import { db } from './db/client';
 import { sandboxes, hostCommands, volumes } from './db/schema';
-import { sql } from 'drizzle-orm';
+import { sql, eq } from 'drizzle-orm';
 import { pingInvm } from './invmAgent';
 import { POOL_ORG_ID } from './warmPool';
 import { releaseCapacity } from './scheduler';
@@ -75,6 +75,83 @@ async function cycle(): Promise<void> {
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
     }
     console.log(`[reconciler] stuck provisioning → failed-start: ${row.id}`);
+  }
+
+  // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
+  // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
+  // be recovered locally. Two paths:
+  //   (a) backup_s3_key NOT NULL → schedule onto a fresh host, queue
+  //       sandbox.restore_from_backup, flip state='restoring'. The user
+  //       sees a brief blip but their data survives (up to the last
+  //       sandbox.backup which is up to backup_interval_min stale).
+  //   (b) no backup → flip to failed-start with a clear error message so
+  //       the user/SDK can react. Release capacity. Detach volumes (the
+  //       volume-stranded sweep further down handles the volume side).
+  // Pool VMs are skipped — losing a warm-pool VM is fine, the pool refills.
+  // The HOST_LOST_GRACE_MS bound (10 min) is intentionally longer than
+  // the 5 min "mark host lost" threshold so a brief network blip doesn't
+  // trigger a destructive failover.
+  const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+  const lostSbx = await db.execute(sql`
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
+           s.gpus, s.org_id, s.backup_s3_key, s.vsock_cid
+      FROM ${sandboxes} s
+      JOIN hosts h ON h.id = s.host_id
+     WHERE s.state IN ('running', 'starting', 'resuming')
+       AND s.deleted_at IS NULL
+       AND s.org_id <> ${POOL_ORG_ID}
+       AND h.state = 'lost'
+       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+     LIMIT 50
+  `);
+  for (const row of (lostSbx as any[])) {
+    const sbxId = row.id as string;
+    const hasBackup = !!row.backup_s3_key;
+    if (hasBackup) {
+      // Try to schedule onto a fresh host (NOT the lost one). Skip if no
+      // capacity — we'll try again next cycle.
+      const { schedule } = await import('./scheduler');
+      const sched = await schedule({
+        cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      });
+      if (!sched) {
+        console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
+        continue;
+      }
+      const { templates: tpl } = await import('./db/schema');
+      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+      if (!tplRow) {
+        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
+        continue;
+      }
+      // Release the old host's capacity FIRST (it's never coming back).
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await db.update(sandboxes).set({
+        prevHostId: row.host_id,
+        hostId: sched.hostId,
+        vsockCid: sched.vsockCid,
+        internalIp: null,
+        state: 'restoring',
+        errorMessage: null,
+      }).where(eq(sandboxes.id, sbxId));
+      await enqueueHostCommand({
+        hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
+        payload: {
+          sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+          cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+          kernelPath: (tplRow as any).kernelPath,
+        },
+      });
+      console.log(`[reconciler] auto-failover ${sbxId}: ${row.host_id} → ${sched.hostId} via S3 backup`);
+    } else {
+      await db.update(sandboxes).set({
+        state: 'failed-start',
+        errorMessage: 'host hardware unreachable > 10 min; no backup configured to restore',
+        deletedAt: new Date(),
+      }).where(eq(sandboxes.id, sbxId));
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
+    }
   }
 
   // 2) Phantom running — POOL VMs ONLY. We don't phantom-check user sandboxes here
