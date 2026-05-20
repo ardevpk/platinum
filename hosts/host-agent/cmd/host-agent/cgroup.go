@@ -26,6 +26,7 @@ import (
 	"log"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 var useSystemdRun bool
@@ -58,24 +59,27 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	}
 	weight := cpu * 100
 	if weight < 100 { weight = 100 }
-	// systemd deactivates scopes a couple seconds after the underlying
-	// process exits. If the next launch reuses the same --unit name in
-	// that window, systemd-run aborts with "Unit … was already loaded or
-	// has a fragment file" and CH dies immediately (observed: a stop+start
-	// round-trip within 2 s hit this every time on 8 GiB VMs).
-	// reset-failed + clearing the unit before launch is the documented
-	// fix — it's a no-op if the scope is already gone, and it short-
-	// circuits the deactivation lag if it's still tracked.
-	unitName := "dnah-vm-" + sandboxID + ".scope"
-	_ = exec.Command("systemctl", "reset-failed", unitName).Run()
-	_ = exec.Command("systemctl", "stop", unitName).Run()
+	// systemd deactivates scopes a couple seconds AFTER the underlying
+	// process exits, and `systemctl stop` returns when the job is queued,
+	// not when the unit name is freed. The previous design used a fixed
+	// `dnah-vm-<sbxId>` unit name — every stop+start round-trip within
+	// the deactivation lag hit "Unit was already loaded or has a fragment
+	// file" and CH died immediately on launch (observed on every 8 GiB
+	// kortix stop+start in e2e flow 16).
+	//
+	// Fix: append a per-launch nanosecond suffix to the unit name. Slice
+	// stays `dnah-vms.slice` so `systemctl list-units --slice=dnah-vms.slice`
+	// still enumerates every VM, and ch.log carries the chosen name in the
+	// systemd-run banner for forensics. Names are unique per process so
+	// systemd never tries to reuse one in its deactivation window.
+	unitName := fmt.Sprintf("dnah-vm-%s-%d", sandboxID, time.Now().UnixNano())
 	// systemd-run requires --property=KEY=VAL (the -p form needs an
 	// ARG-SEPARATED-BY-SPACE which exec.Command can't express). Using the
 	// long form avoids the "Unknown assignment: =CPUWeight=400" error
 	// systemd-run was throwing when called with -p=KEY=VAL.
 	wrap := []string{
 		"--scope", "--quiet", "--collect",
-		"--unit=dnah-vm-" + sandboxID,
+		"--unit=" + unitName,
 		"--slice=dnah-vms.slice",
 		fmt.Sprintf("--property=CPUWeight=%d", weight),
 		"--property=IOWeight=100",
