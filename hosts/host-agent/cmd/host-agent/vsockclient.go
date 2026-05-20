@@ -1,0 +1,147 @@
+package main
+
+// Vsock client — host-side path into the in-VM agent.
+//
+// Cloud Hypervisor's --vsock cid=N,socket=PATH bridges guest virtio-vsock
+// through a unix socket on the host. To reach guest port P:
+//   1. connect to PATH (unix socket)
+//   2. send "CONNECT <P>\n"
+//   3. read "OK <local-port>\n" reply line
+//   4. raw byte stream after that, framed-JSON in both directions
+//
+// All consumers live in the host-agent (snapshot prep, exec, ready-probe,
+// file-ops bridge) — the vsockrpc proxy in vsockrpc.go also dials via these
+// helpers when the CP forwards an RPC over HTTPS.
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+
+const guestPort = 18047 // matches invm-agent control port
+
+
+type guestReq struct {
+	Op        string   `json:"op"`
+	Cmd       []string `json:"cmd,omitempty"`
+	TimeoutMs int      `json:"timeout_ms,omitempty"`
+}
+type guestResp struct {
+	OK       bool   `json:"ok"`
+	Stdout   string `json:"stdout,omitempty"`
+	Stderr   string `json:"stderr,omitempty"`
+	ExitCode int    `json:"exit_code"`
+	Error    string `json:"error,omitempty"`
+}
+
+// dialGuestVsock dials the in-VM agent via Cloud Hypervisor's vsock unix
+// socket using the CONNECT <port>\n handshake. Replaces the prior TCP path
+// that left invm-agent reachable from anything on the L2 bridge.
+//
+// Wire (CH vsock socket protocol):
+//   host → "CONNECT <port>\n"
+//   host ← "OK <peer_port>\n" on success, otherwise the conn closes
+// After the OK line, raw bytes flow as a normal duplex stream.
+func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, error) {
+	sockPath := filepath.Join(jailDir, "vsock.sock")
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		// Reset per-iteration error so a stale EOF from the previous attempt
+		// doesn't poison the success check on a later attempt — caught us once.
+		var iterErr error
+		conn, err := net.DialTimeout("unix", sockPath, 1*time.Second)
+		if err != nil { lastErr = err; time.Sleep(20 * time.Millisecond); continue }
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {
+			conn.Close(); lastErr = err; time.Sleep(20 * time.Millisecond); continue
+		}
+		hdr := make([]byte, 0, 32)
+		buf := make([]byte, 1)
+		for {
+			n, err := conn.Read(buf)
+			if err != nil { iterErr = err; break }
+			if n == 0 { continue }
+			if buf[0] == '\n' { break }
+			hdr = append(hdr, buf[0])
+			if len(hdr) > 64 { iterErr = fmt.Errorf("vsock CONNECT reply too long"); break }
+		}
+		if iterErr == nil && strings.HasPrefix(string(hdr), "OK ") {
+			conn.SetDeadline(time.Time{})
+			return conn, nil
+		}
+		conn.Close()
+		if iterErr == nil { iterErr = fmt.Errorf("vsock CONNECT got %q", string(hdr)) }
+		lastErr = iterErr
+		time.Sleep(20 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("guest vsock %s :%d unreachable after %s: %v", sockPath, port, timeout, lastErr)
+}
+
+// dialGuestForSandbox is the sandbox-scoped wrapper: looks up the jail dir
+// from the in-memory vms map (or falls back to the dataRoot convention if
+// the entry was lost in a host-agent restart) and dials the vsock socket.
+func dialGuestForSandbox(sandboxID string, port int, timeout time.Duration) (net.Conn, error) {
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	vmsMu.Unlock()
+	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
+	if ok && v.jailDir != "" { jailDir = v.jailDir }
+	return dialGuestVsock(jailDir, port, timeout)
+}
+
+func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, timeout)
+	if err != nil {
+		log.Printf("[host-agent] dial guest %s vsock failed: %v", sandboxID, err)
+		return false
+	}
+	defer conn.Close()
+	if err := writeJSON(conn, guestReq{Op: "ping"}); err != nil { return false }
+	var r guestResp
+	if err := readJSON(conn, &r, 3*time.Second); err != nil { return false }
+	return r.OK
+}
+
+func guestExec(sandboxID string, cmd []string, timeout time.Duration) (any, error) {
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+	if err != nil { return nil, err }
+	defer conn.Close()
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: cmd, TimeoutMs: int(timeout.Milliseconds())}); err != nil { return nil, err }
+	var r guestResp
+	if err := readJSON(conn, &r, timeout+3*time.Second); err != nil { return nil, err }
+	return map[string]any{
+		"stdout":    r.Stdout,
+		"stderr":    r.Stderr,
+		"exit_code": r.ExitCode,
+		"error":     r.Error,
+	}, nil
+}
+
+func writeJSON(c net.Conn, v any) error {
+	b, _ := json.Marshal(v)
+	hdr := make([]byte, 4)
+	binary.BigEndian.PutUint32(hdr, uint32(len(b)))
+	if _, err := c.Write(hdr); err != nil { return err }
+	_, err := c.Write(b)
+	return err
+}
+
+func readJSON(c net.Conn, v any, deadline time.Duration) error {
+	c.SetReadDeadline(time.Now().Add(deadline))
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(c, hdr); err != nil { return err }
+	n := binary.BigEndian.Uint32(hdr)
+	if n > 16*1024*1024 { return fmt.Errorf("response too large: %d", n) }
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(c, buf); err != nil { return err }
+	return json.Unmarshal(buf, v)
+}

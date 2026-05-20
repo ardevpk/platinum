@@ -1,0 +1,212 @@
+package main
+
+// Template build path — turns a Docker/OCI image or a declarative spec into a
+// microVM rootfs that warm-pool builders and user spawns can boot from.
+//
+//   buildTemplateFromImage  invokes infra/scripts/template-from-docker.sh
+//                           against `image` → produces rootfs at rootfsPath,
+//                           streams stdout/stderr through redactSecrets
+//   buildTemplateFromSpec   runs each step (FROM/RUN/COPY/ENV/CMD) inline,
+//                           composes a build context, then hands off to the
+//                           same template-from-docker.sh
+//   redactSecrets           regex-masks credentials that podman/docker/git
+//                           commonly print so build logs (returned by
+//                           GET /v1/templates) can't leak registry tokens
+//
+// Build output is best-effort — these scripts shell out heavily. If anything
+// surfaces a real credential we'd rather drop the log line than ship it.
+
+import (
+	"encoding/base64"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// redactSecrets best-effort masks credentials that podman / docker / git
+// commonly print into build logs. The logs end up in the templates table
+// and are returned by GET /v1/templates — leaking a registry token there
+// would expose it to anyone who can list templates. Patterns covered:
+//   - HTTP basic-auth in URLs (https://user:pass@host)
+//   - Authorization: Bearer <token> headers
+//   - DOCKER_AUTH=...
+//   - aws_secret_access_key=... / AWS_SECRET_*=...
+//   - git push using https://<token>@github.com/...
+// Always run on the build output before persisting OR logging.
+var redactionPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)(://[^:/\s]+):[^@\s]+@`),                        // url userinfo
+	regexp.MustCompile(`(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._\-+/=]+`),
+	regexp.MustCompile(`(?i)(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+`),
+	regexp.MustCompile(`(?i)(docker_auth\s*[:=]\s*)[^\s"']+`),
+	regexp.MustCompile(`(?i)(aws_secret_access_key\s*[:=]\s*)[^\s"']+`),
+	regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*)[^\s"']+`),
+	regexp.MustCompile(`(?i)(password\s*[:=]\s*)[^\s"']+`),
+	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9]{30,}`),                         // GitHub PATs
+	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`),                        // Slack tokens
+}
+
+func redactSecrets(s string) string {
+	for _, re := range redactionPatterns {
+		// Two shapes: capture-group prefix to keep, or no group (full match) → replace whole.
+		if re.NumSubexp() > 0 {
+			s = re.ReplaceAllString(s, "${1}<REDACTED>")
+		} else {
+			s = re.ReplaceAllString(s, "<REDACTED>")
+		}
+	}
+	return s
+}
+
+// buildTemplateFromImage runs infra/scripts/template-from-docker.sh to materialise
+// a Docker/OCI image into a microVM rootfs. Streams output back as buildLogs so the
+// admin panel can show progress. Best-effort path resolution — falls back to a
+// well-known location if INFRA_DIR isn't exported.
+func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
+	scriptCandidates := []string{
+		os.Getenv("DNAH_TEMPLATE_BUILDER"),
+		"/home/ubuntu/daytonah/infra/scripts/template-from-docker.sh",
+		"/opt/daytonah/infra/scripts/template-from-docker.sh",
+	}
+	var script string
+	for _, p := range scriptCandidates {
+		if p == "" { continue }
+		if _, err := os.Stat(p); err == nil { script = p; break }
+	}
+	if script == "" {
+		return "", fmt.Errorf("template-from-docker.sh not found (set DNAH_TEMPLATE_BUILDER)")
+	}
+	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
+	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
+	args := []string{"bash", script, image, templateName, "--size-mb", strconv.Itoa(sizeMb)}
+	if entrypoint != "" {
+		args = append(args, "--entrypoint", entrypoint)
+	}
+	if os.Geteuid() != 0 {
+		args = append([]string{"sudo"}, args...)
+	}
+	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
+	cmd := exec.Command(args[0], args[1:]...)
+	// INVM_AGENT path is normally root-only (/var/dnah/data/builds/...). Forward
+	// the env var so the script picks up a custom location if set.
+	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
+	out, err := cmd.CombinedOutput()
+	logs := redactSecrets(string(out))
+	// Trim to last ~32 KiB so the row insertion in Postgres doesn't fight a giant JSON payload.
+	if len(logs) > 32*1024 {
+		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
+	}
+	if err != nil {
+		return logs, fmt.Errorf("template build failed: %w", err)
+	}
+	// Verify the rootfs got written to the expected place.
+	if _, statErr := os.Stat(rootfsPath); statErr != nil {
+		return logs, fmt.Errorf("build claimed success but rootfs missing at %s: %w", rootfsPath, statErr)
+	}
+	log.Printf("[host-agent] template-build done: %s", templateName)
+	return logs, nil
+}
+
+// buildTemplateFromSpec writes a Dockerfile from a declarative step list, runs
+// `podman build`, then hands the resulting local image to template-from-docker.sh
+// (with --skip-pull so it uses our just-built tag instead of trying to pull).
+//
+// Step ops: env / workdir / user / run / pip / npm / apt / copy.
+// Anything unknown is silently skipped — callers should send valid ops.
+func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
+	work, err := os.MkdirTemp("", "dnah-build-*")
+	if err != nil { return "", err }
+	defer os.RemoveAll(work)
+
+	var df strings.Builder
+	df.WriteString("FROM " + baseImage + "\n")
+	for i, st := range steps {
+		op, _ := st["op"].(string)
+		switch op {
+		case "env":
+			df.WriteString(fmt.Sprintf("ENV %s=%q\n", str(st["key"]), str(st["value"])))
+		case "workdir":
+			df.WriteString("WORKDIR " + str(st["path"]) + "\n")
+		case "user":
+			df.WriteString("USER " + str(st["user"]) + "\n")
+		case "run":
+			df.WriteString("RUN " + str(st["cmd"]) + "\n")
+		case "pip":
+			pkgs := asStringSlice(st["packages"])
+			if len(pkgs) > 0 {
+				df.WriteString("RUN pip install --no-cache-dir " + shellArgs(pkgs) + "\n")
+			}
+		case "npm":
+			pkgs := asStringSlice(st["packages"])
+			if len(pkgs) > 0 {
+				df.WriteString("RUN npm install -g " + shellArgs(pkgs) + "\n")
+			}
+		case "apt":
+			pkgs := asStringSlice(st["packages"])
+			if len(pkgs) > 0 {
+				df.WriteString("RUN apt-get update && apt-get install -y --no-install-recommends " +
+					shellArgs(pkgs) + " && rm -rf /var/lib/apt/lists/*\n")
+			}
+		case "copy":
+			b64, _ := st["content_b64"].(string)
+			dst    := str(st["dst"])
+			if b64 == "" || dst == "" { continue }
+			raw, err := base64.StdEncoding.DecodeString(b64)
+			if err != nil { return df.String(), fmt.Errorf("step %d copy: bad base64: %w", i, err) }
+			fname := fmt.Sprintf("inline-%d", i)
+			if err := os.WriteFile(filepath.Join(work, fname), raw, 0644); err != nil { return df.String(), err }
+			df.WriteString(fmt.Sprintf("COPY %s %s\n", fname, dst))
+			if mode, ok := st["mode"].(string); ok && mode != "" {
+				df.WriteString(fmt.Sprintf("RUN chmod %s %s\n", mode, dst))
+			}
+		}
+	}
+	if entrypoint != "" {
+		df.WriteString("CMD [\"sh\", \"-c\", " + jsonStr(entrypoint) + "]\n")
+	}
+
+	dockerfile := df.String()
+	if err := os.WriteFile(filepath.Join(work, "Dockerfile"), []byte(dockerfile), 0644); err != nil {
+		return dockerfile, err
+	}
+
+	localTag := "dnah-build/" + name + ":" + ulidShort()
+	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
+	args := []string{"podman", "build", "-t", localTag, "--no-cache=false", work}
+	if os.Geteuid() != 0 { args = append([]string{"sudo"}, args...) }
+	bcmd := exec.Command(args[0], args[1:]...)
+	bout, berr := bcmd.CombinedOutput()
+	logs := redactSecrets(dockerfile + "\n\n---- podman build ----\n" + string(bout))
+	if berr != nil {
+		if len(logs) > 32*1024 { logs = logs[len(logs)-32*1024:] }
+		return logs, fmt.Errorf("podman build: %w", berr)
+	}
+
+	// Hand off to template-from-docker.sh. Re-uses every code path: extract,
+	// inject invm-agent, mkfs.ext4, install at rootfsPath.
+	scriptCandidates := []string{
+		os.Getenv("DNAH_TEMPLATE_BUILDER"),
+		"/home/ubuntu/daytonah/infra/scripts/template-from-docker.sh",
+	}
+	var script string
+	for _, p := range scriptCandidates { if p == "" { continue }; if _, err := os.Stat(p); err == nil { script = p; break } }
+	if script == "" { return logs, fmt.Errorf("template-from-docker.sh not found") }
+	sargs := []string{"bash", script, localTag, name, "--size-mb", strconv.Itoa(sizeMb), "--skip-pull"}
+	if entrypoint != "" { sargs = append(sargs, "--entrypoint", entrypoint) }
+	if os.Geteuid() != 0 { sargs = append([]string{"sudo"}, sargs...) }
+	scmd := exec.Command(sargs[0], sargs[1:]...)
+	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
+	sout, serr := scmd.CombinedOutput()
+	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
+	if len(logs) > 32*1024 { logs = "…(truncated)…\n" + logs[len(logs)-32*1024:] }
+	if serr != nil { return logs, fmt.Errorf("rootfs build: %w", serr) }
+
+	if _, statErr := os.Stat(rootfsPath); statErr != nil {
+		return logs, fmt.Errorf("rootfs missing at %s: %w", rootfsPath, statErr)
+	}
+	return logs, nil
+}
