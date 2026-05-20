@@ -114,7 +114,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
     const body = HeartbeatBody.parse(await c.req.json());
-    const upd: any = { lastHeartbeat: new Date() };
+    // Auto-revert from 'lost' on a fresh heartbeat. Reconciler step 0 flips
+    // hosts.state → 'lost' after 5 min of silence; without this the operator
+    // has to manually un-lost the host once it comes back. 'draining' and
+    // 'quarantined' are operator-set states and stay sticky — only 'lost'
+    // is automatic-and-thus-auto-revertable.
+    const upd: any = {
+      lastHeartbeat: new Date(),
+      state: sql`CASE WHEN state = 'lost' THEN 'ready' ELSE state END`,
+    };
     if (body.cpuAllocated !== undefined) upd.cpuAllocated = body.cpuAllocated;
     if (body.ramAllocatedMb !== undefined) upd.ramAllocatedMb = body.ramAllocatedMb;
     if (body.diskAllocatedGb !== undefined) upd.diskAllocatedGb = body.diskAllocatedGb;
