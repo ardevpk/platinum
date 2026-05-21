@@ -236,7 +236,10 @@ func doExec(args []string, timeoutMs int) resp {
 	cmd.Stdout = writerFunc(func(p []byte) (int, error) { so.b = append(so.b, p...); return len(p), nil })
 	cmd.Stderr = writerFunc(func(p []byte) (int, error) { se.b = append(se.b, p...); return len(p), nil })
 	done := make(chan error, 1)
-	if err := cmd.Start(); err != nil { return resp{OK: false, Error: err.Error()} }
+	// Shell convention: 127 = command not found. Without this, "bad-binary"
+	// returned {ok:false, exit_code:0} — callers that check exit_code instead
+	// of ok would think the command succeeded.
+	if err := cmd.Start(); err != nil { return resp{OK: false, Error: err.Error(), ExitCode: 127} }
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:

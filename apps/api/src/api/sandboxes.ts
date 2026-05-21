@@ -692,6 +692,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx instanceof Response) return sbx;
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
+    if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     try {
       const { size, mode, data } = await readFile(sbx.id, path);
       return new Response(data, {
@@ -709,6 +710,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx instanceof Response) return sbx;
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
+    // NUL byte truncates C strings — caller could bypass downstream path
+    // validation by encoding %00 mid-path. Reject at the API edge.
+    if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
     try {
       // Buffer the full body — simplest correct path for files up to a few hundred MB.
@@ -724,6 +728,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx instanceof Response) return sbx;
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
+    if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     const r = await statFile(sbx.id, path);
     if (!r.ok) return c.json({ error: r.error }, 404);
     return c.json(r);
@@ -959,6 +964,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx instanceof Response) return sbx;
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
+    if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     const mode = parseInt(c.req.query('mode') ?? '0755', 8);
     const r = await mkdir(sbx.id, path, mode);
     if (!r.ok) return c.json({ error: r.error }, 500);
