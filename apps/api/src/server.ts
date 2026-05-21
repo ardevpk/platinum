@@ -306,7 +306,10 @@ app.get('/metrics', async (c) => {
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'archived' AND deleted_at IS NULL) AS sandboxes_archived,
       (SELECT count(*)::int FROM ${sbxT} WHERE state = 'failed-start' AND deleted_at IS NULL) AS sandboxes_failed,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'pending') AS commands_pending,
+      (SELECT count(*)::int FROM ${hcT} WHERE status = 'in_progress') AS commands_in_progress,
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'failed') AS commands_failed,
+      (SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(created_at)))::int, 0)
+         FROM ${hcT} WHERE status = 'in_progress') AS commands_oldest_in_progress_age_s,
       (SELECT COALESCE(SUM(quantity * unit_price_micros), 0)::bigint FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour
   `);
   const m = (hRows as any[])[0] ?? {};
@@ -362,7 +365,11 @@ app.get('/metrics', async (c) => {
     `# HELP dnah_commands Host commands by status`,
     `# TYPE dnah_commands gauge`,
     `dnah_commands{status="pending"} ${m.commands_pending ?? 0}`,
+    `dnah_commands{status="in_progress"} ${m.commands_in_progress ?? 0}`,
     `dnah_commands{status="failed"} ${m.commands_failed ?? 0}`,
+    `# HELP dnah_commands_oldest_in_progress_age_s Seconds since the oldest in_progress command's created_at. Climbs when host-agents wedge or restore hangs.`,
+    `# TYPE dnah_commands_oldest_in_progress_age_s gauge`,
+    `dnah_commands_oldest_in_progress_age_s ${m.commands_oldest_in_progress_age_s ?? 0}`,
     `# HELP dnah_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
     `# TYPE dnah_billing_micros_last_hour counter`,
     `dnah_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,

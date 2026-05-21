@@ -85,14 +85,15 @@ let started = false;
 // dir is overwritten if re-built).
 const snapshotsBuiltPerHost = new Map<string, boolean>();
 
-// Per-(host,snapshotName) last-failure timestamp. After a failed build,
-// don't retry for 5 minutes. Without this, the 2-second maintenance loop
-// hot-spawns a new builder every cycle on the same host until kortix
-// finally happens to boot fast enough — leaving 1000+ failed-start
-// trash sandboxes (verified on prod: 1702 failed-start pool builders
-// for kortix-computer alone).
+// Per-(host,snapshotName) last-failure timestamp + consecutive-failure count.
+// After each failed build, back off [10s, 30s, 2m, 5m] then 5m forever — fast
+// retry on transient blips, slow retry on persistent breakage. Flat 5-min
+// cooldown left the pool empty for too long after any first failure (verified
+// during the May 21 dnah-base virtio-fs rollback; pool stayed at 1/25 for
+// the full 5-min window despite the underlying issue clearing in ~30 s).
 const lastBuildFailure = new Map<string, number>();
-const BUILD_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
+const buildFailCount   = new Map<string, number>();
+const BUILD_BACKOFFS_MS = [10_000, 30_000, 120_000, 300_000];
 
 export async function ensurePoolOrg(): Promise<void> {
   await db.execute(sql`INSERT INTO orgs (id, name) VALUES (${POOL_ORG_ID}, ${"(warm-pool internal)"}) ON CONFLICT (id) DO NOTHING`);
@@ -356,13 +357,22 @@ async function maintainOnce(): Promise<void> {
       for (const hostId of hostIds) {
         const k = `${hostId}|${cfg.snapshotName}`;
         if (snapshotsBuiltPerHost.get(k)) continue;
-        // Back off after a recent failure — don't hot-loop on a slow host.
+        // Exponential backoff after consecutive failures (see BUILD_BACKOFFS_MS).
         const lastFail = lastBuildFailure.get(k);
-        if (lastFail && Date.now() - lastFail < BUILD_RETRY_COOLDOWN_MS) continue;
+        const fails    = buildFailCount.get(k) ?? 0;
+        const cooldown = BUILD_BACKOFFS_MS[Math.min(fails, BUILD_BACKOFFS_MS.length) - 1] ?? 0;
+        if (lastFail && Date.now() - lastFail < cooldown) continue;
         const ok = await buildSnapshotTemplate(cfg, hostId);
-        if (ok) snapshotsBuiltPerHost.set(k, true);
-        else    lastBuildFailure.set(k, Date.now());
+        if (ok) { snapshotsBuiltPerHost.set(k, true); buildFailCount.delete(k); lastBuildFailure.delete(k); }
+        else    { lastBuildFailure.set(k, Date.now()); buildFailCount.set(k, fails + 1); }
       }
+
+      // Don't provision until EVERY ready host has the template built. Otherwise
+      // schedule() can pick a host that hasn't built it yet and we burn 25
+      // doomed restore_clone commands that sit in_progress for the reconciler's
+      // 5-min visibility_timeout (verified on May 21: 25 zombie pool VMs from
+      // exactly this race after draining + rebuilding warm-base-256).
+      if (!hostIds.every(h => snapshotsBuiltPerHost.get(`${h}|${cfg.snapshotName}`))) continue;
 
       const have = await poolSize(cfg);
       if (have > cfg.size) {
