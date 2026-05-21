@@ -38,23 +38,6 @@ const (
 	chBinary     = "/usr/local/bin/cloud-hypervisor"
 )
 
-// Back-compat env shim. Prod /etc/dnah/host-agent.env still ships DNAH_*
-// vars (DNAH_S3_*, DNAH_VSOCK_RPC_LISTEN, …); new code reads AEC_*.
-// Surface each DNAH_X under AEC_X (unless AEC_X already set) so a binary
-// swap works without rewriting the env file. All readers of AEC_* in this
-// file run from main() — after init() — so the shim is in effect by then.
-// Remove once every host has been re-provisioned with AEC_* env files.
-func init() {
-	for _, p := range os.Environ() {
-		if !strings.HasPrefix(p, "DNAH_") { continue }
-		i := strings.IndexByte(p, '=')
-		if i < 0 { continue }
-		k, v := p[:i], p[i+1:]
-		ak := "AEC_" + k[5:]
-		if _, ok := os.LookupEnv(ak); !ok { _ = os.Setenv(ak, v) }
-	}
-}
-
 var (
 	cpURL       = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
 	adminToken  = envOr("ADMIN_TOKEN", "dev_admin_token_change_me")

@@ -1,17 +1,5 @@
 // AegentCloud control plane — Bun + Hono entry.
 
-// Back-compat env shim: existing prod hosts have /etc/dnah.env with DNAH_*
-// env vars. New code reads AEC_*. Until /etc/dnah.env is rewritten on each
-// host, surface DNAH_X under AEC_X (without clobbering AEC_X if it's already
-// set). Lets us roll out the rename without forcing a synchronised env-file
-// update. Remove once all hosts run install.sh-rewritten env files.
-for (const [k, v] of Object.entries(process.env)) {
-  if (k.startsWith('DNAH_') && v !== undefined) {
-    const ak = 'AEC_' + k.slice(5);
-    if (process.env[ak] === undefined) process.env[ak] = v;
-  }
-}
-
 import { Hono } from 'hono';
 import { db, sql } from './db/client';
 import { authenticate, authenticateRequest, startSessionGc, type AuthCtx } from './auth';
