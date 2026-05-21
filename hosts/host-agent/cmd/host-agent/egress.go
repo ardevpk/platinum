@@ -36,11 +36,16 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	if !ok { return fmt.Errorf("sandbox %s not running on this host", sandboxID) }
 	if mode != "allow" && mode != "deny" { return fmt.Errorf("mode must be allow|deny") }
 	chain := egressChainName(v.tapName)
-	// 1. Drop any existing rules in our chain (idempotent).
-	exec.Command("nft", "delete", "chain", "inet", "daytonah_filter", chain).Run()
-	// 2. Create a fresh regular chain (no hook — we jump into it from forward).
-	if out, err := exec.Command("nft", "add", "chain", "inet", "daytonah_filter", chain).CombinedOutput(); err != nil {
-		return fmt.Errorf("create chain: %w: %s", err, out)
+	// 1. Ensure chain exists, then flush its rules. `delete chain` (the
+	// previous approach) FAILS SILENTLY when the chain still has a jump
+	// rule pointing at it from forward — and we don't drop the jump until
+	// step 5 below. Result: old rules stayed, new rules appended, both
+	// policies in effect, first-match-wins → policy changes silently
+	// degraded to "first one wins". `add chain` is idempotent in nft; `flush
+	// chain` empties it. Two-step is correct + race-free.
+	exec.Command("nft", "add", "chain", "inet", "daytonah_filter", chain).Run()
+	if out, err := exec.Command("nft", "flush", "chain", "inet", "daytonah_filter", chain).CombinedOutput(); err != nil {
+		return fmt.Errorf("flush chain: %w: %s", err, out)
 	}
 	// 3. Per-CIDR rules.
 	for _, cidr := range cidrs {
@@ -59,10 +64,25 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	// 5. Hook chain into forward — INSERTED at the top so it runs BEFORE the
 	// generic "iifname dnah-br0 oifname ext accept" rule (which would otherwise
 	// short-circuit the per-sandbox check). Cleanup first: remove any existing
-	// jump rules for this TAP (handle-based delete since nft has no predicate-delete).
-	cleanExistingJumps(v.tapName)
+	// jump rules for this sandbox (handle-based delete since nft has no
+	// predicate-delete).
+	//
+	// Match by `ip saddr v.ip` rather than `iifname v.tapName`. When a packet
+	// from the sandbox is routed out the bridge, the IP-layer forward chain
+	// sees iif=dnah-br0 (the bridge), NOT the TAP — even with br_netfilter
+	// loaded, you need physiifname to recover the TAP name. Verified live
+	// with counter rules: iifname=dnah-clo-X matched 0 packets while
+	// iifname=dnah-br0 carried all traffic. IP-saddr match is bridge-mode
+	// independent and matches the per-VM IP that allocIP() owns.
+	//
+	// Anti-spoof note: a malicious guest could craft packets with a fake src
+	// IP and bypass its own egress policy. The bridge doesn't filter — to
+	// harden, add an ebtables/bridge rule that drops packets from a TAP whose
+	// src IP doesn't match its allocated address. Tracked separately; for
+	// non-malicious tenants the current match is sufficient.
+	cleanExistingJumps(v.tapName, v.ip)
 	if out, err := exec.Command("nft", "insert", "rule", "inet", "daytonah_filter", "forward",
-		"iifname", v.tapName, "jump", chain).CombinedOutput(); err != nil {
+		"ip", "saddr", v.ip, "jump", chain).CombinedOutput(); err != nil {
 		return fmt.Errorf("hook chain: %w: %s", err, out)
 	}
 	log.Printf("[host-agent] egress policy applied: sbx=%s tap=%s mode=%s cidrs=%v", sandboxID, v.tapName, mode, cidrs)
@@ -78,14 +98,17 @@ func egressChainName(tapName string) string {
 }
 
 // cleanExistingJumps removes any rules in the forward chain that match
-// `iifname <tap> jump …`. Used before inserting a fresh jump so we don't
-// accumulate duplicates across re-applies of the policy.
-func cleanExistingJumps(tapName string) {
+// either `iifname <tap> jump …` (legacy match — present on hosts upgraded
+// from before the IP-saddr fix) OR `ip saddr <ip> … jump …` (the current
+// match). Used before inserting a fresh jump so we don't accumulate
+// duplicates across re-applies of the policy.
+func cleanExistingJumps(tapName, ip string) {
 	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "daytonah_filter", "forward").Output()
 	if err != nil { return }
 	for _, line := range strings.Split(string(out), "\n") {
-		// Looking for: `iifname "tap-X" jump egress_tap_X # handle N`
-		if !strings.Contains(line, "iifname \""+tapName+"\" jump ") { continue }
+		legacy := strings.Contains(line, "iifname \""+tapName+"\" jump ")
+		current := ip != "" && strings.Contains(line, "ip saddr "+ip+" jump ")
+		if !legacy && !current { continue }
 		hi := strings.Index(line, "# handle ")
 		if hi < 0 { continue }
 		handle := strings.TrimSpace(line[hi+len("# handle "):])
