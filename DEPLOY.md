@@ -388,6 +388,26 @@ detects + assigns), but requires host prep.
    GPU_PCIS=0000:01:00.0,0000:02:00.0
    ```
 
+### Org-level feature flag
+
+`gpus > 0` is gated per-org. Default is off — a user calling `POST /v1/sandboxes`
+with `gpus: 1` against an org that doesn't have it enabled gets `403
+{"code":"gpu_not_enabled"}`. Admin tokens always bypass the flag.
+
+Enable for an org (admin only):
+
+```sh
+curl -X POST $API/internal/admin/orgs/$ORG_ID/gpu-enabled \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": true}'
+```
+
+Inspect: `GET /internal/admin/orgs.json` returns each org's `gpuEnabled` flag
+and current `gpusInUse`. Authenticated users see their active-org flag at
+`GET /v1/auth/me`'s `features.gpuEnabled` — the SDK uses this to hide the GPU
+knob in the dashboard until it's available.
+
 ### Usage
 
 ```sh
@@ -400,6 +420,22 @@ curl -X POST $API/v1/sandboxes \
 Scheduler picks a host with `gpu_total - gpu_allocated >= gpus`. host-agent claims
 specific BDFs from its pool, passes them to CH as `--device path=/sys/bus/pci/devices/<bdf>,iommu=on`,
 and releases on stopVM/delete.
+
+### Scaleway H100/L40S instances
+
+On Scaleway, the GPU-capable bare-metal SKUs (e.g. `H100-1-80G`, `L40S-1-48G`)
+arrive with the NVIDIA driver pre-installed. Strip it and bind to vfio-pci
+before the standard `infra/01-bootstrap.sh` run:
+
+```sh
+sudo systemctl disable --now nvidia-persistenced
+sudo apt purge -y 'nvidia-*' && sudo reboot
+# After reboot, follow steps 1-4 above. The H100 vendor:device on PCIe is
+# `10de:2330` (H100 80G PCIe) — confirm with `lspci -nn -d 10de:`.
+```
+
+No Scaleway-specific code path in the CP — once the GPU is vfio-bound and
+`host-agent` registers, the scheduler treats it like any other GPU host.
 
 ## Production hardening checklist
 

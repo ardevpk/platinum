@@ -10,6 +10,13 @@ export const orgs = pgTable('orgs', {
   ownerUserId: text('owner_user_id'),
   // Personal orgs are auto-created on signup and can't be left or renamed via the UI.
   personal: integer('personal').notNull().default(0),
+  // GPU-passthrough feature flag. 0 = sandbox POST refuses gpus>0 (403). 1 =
+  // org may request up to the schema cap (max=8 per sandbox); the scheduler
+  // still gates on cluster-wide gpu_total - gpu_allocated. Toggle via
+  // POST /internal/admin/orgs/:id/gpu-enabled {enabled:true}. Single int
+  // instead of a jsonb features blob to keep the index + check trivial —
+  // promote to jsonb when a second flag lands.
+  gpuEnabled: integer('gpu_enabled').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

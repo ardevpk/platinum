@@ -304,6 +304,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 400);
     }
 
+    // GPU feature flag. gpus>0 requires the org's `gpu_enabled` to be set.
+    // Toggled by an admin (POST /internal/admin/orgs/:id/gpu-enabled). Admin
+    // bypasses the check — the admin token can always provision anything.
+    // Cluster-wide capacity (gpu_total - gpu_allocated) is still enforced by
+    // the scheduler, so this flag is purely an access gate, not a quota.
+    if (body.gpus > 0 && auth.role !== 'admin') {
+      const r = await db.execute(sqlExpr`SELECT gpu_enabled FROM orgs WHERE id = ${auth.orgId} LIMIT 1`);
+      if (!((r as any[])[0]?.gpu_enabled)) {
+        return c.json({
+          error: 'GPU passthrough is not enabled for this org. Contact an admin (POST /internal/admin/orgs/:id/gpu-enabled).',
+          code: 'gpu_not_enabled',
+          requested_gpus: body.gpus,
+        }, 403);
+      }
+    }
+
     // Resolve effective region: caller's body wins; else inherit the template's
     // region pin; else 'anywhere' (null). Templates can be region-scoped at
     // build time so a Frankfurt-only image can't accidentally schedule onto Paris.

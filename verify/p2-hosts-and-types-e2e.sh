@@ -698,8 +698,8 @@ ST=$(curl -s "$API/health" | python3 -c 'import sys,json;print(json.load(sys.std
 [ "$ST" = "ok" ] && ok "J1 /health=ok" || nope "J1 health" "$ST"
 KID=$(curl -s "$API/.well-known/aec-snapshot-key.json" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("kid"))')
 [ ${#KID} -ge 8 ] && ok "J2 snapshot-key kid=$KID" || nope "J2 sig-key" "$KID"
-M=$(curl -s "$API/metrics" | grep -c '^dnah_')
-[ "$M" -ge 3 ] && ok "J3 /metrics: $M dnah_* lines" || nope "J3 metrics" "$M"
+M=$(curl -s "$API/metrics" | grep -c '^aec_')
+[ "$M" -ge 3 ] && ok "J3 /metrics: $M aec_* lines" || nope "J3 metrics" "$M"
 # grep -c always outputs a single line ("0" if no match). The `|| echo 0`
 # made it "0\n0" when grep matched 0 — `[ "0\n0" = "0" ]` is false. Drop
 # the fallback; grep -c on an empty input still emits "0".

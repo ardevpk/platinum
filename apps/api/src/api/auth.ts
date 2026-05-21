@@ -319,6 +319,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!auth) return c.json({ error: 'unauthenticated' }, 401);
     const userId = auth.userId;
     const me: any = { orgId: auth.orgId, role: auth.role };
+    // Always include features for the active org so API-key clients (no
+    // userId) can read gpu_enabled too — the SDK gates GPU UI on this.
+    const [activeOrg] = await db.select().from(orgs).where(eq(orgs.id, auth.orgId)).limit(1);
+    me.features = { gpuEnabled: !!activeOrg?.gpuEnabled };
     if (userId) {
       const [u] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
       if (u) me.user = { id: u.id, email: u.email, name: u.name, defaultOrgId: u.defaultOrgId };
@@ -327,7 +331,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const myOrgs = orgIds.length
         ? await db.select().from(orgs).where(inArray(orgs.id, orgIds))
         : [];
-      me.orgs = myOrgs.map(o => ({ id: o.id, name: o.name, personal: !!o.personal, role: memberships.find(m => m.orgId === o.id)?.role }));
+      me.orgs = myOrgs.map(o => ({
+        id: o.id, name: o.name, personal: !!o.personal,
+        gpuEnabled: !!o.gpuEnabled,
+        role: memberships.find(m => m.orgId === o.id)?.role,
+      }));
       me.activeOrgId = auth.orgId;
       me.orgRole = auth.orgRole;
     }

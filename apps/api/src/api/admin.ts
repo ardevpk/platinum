@@ -303,4 +303,57 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       stats,
       now: new Date().toISOString(),
     });
+  })
+
+  // List orgs with their feature flags + active sandbox count. Lets the
+  // operator see at a glance who has GPU access (or any future flag) and
+  // who's actively using capacity.
+  .get('/orgs.json', async (c) => {
+    const rows = await db.execute(sql`
+      SELECT o.id, o.name, o.personal, o.gpu_enabled, o.created_at,
+             COALESCE(s.active, 0)::int AS active_sandboxes,
+             COALESCE(s.gpus_in_use, 0)::int AS gpus_in_use
+        FROM orgs o
+   LEFT JOIN (
+              SELECT org_id,
+                     COUNT(*) FILTER (WHERE deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted')) AS active,
+                     COALESCE(SUM(CASE WHEN deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted') THEN gpus ELSE 0 END), 0) AS gpus_in_use
+                FROM sandboxes
+               GROUP BY org_id
+             ) s ON s.org_id = o.id
+       WHERE o.id != 'org_pool_warm_internal'
+       ORDER BY active DESC NULLS LAST, o.created_at DESC
+       LIMIT 200
+    `);
+    return c.json(camelizeAll(rows as any[]));
+  })
+
+  // GPU feature toggle. Single endpoint, single column — promote to a
+  // /orgs/:id/features blob when there's a second flag.
+  //   POST /internal/admin/orgs/:id/gpu-enabled  {"enabled": true|false}
+  .post('/orgs/:id/gpu-enabled', async (c) => {
+    const id = c.req.param('id');
+    let body: any;
+    try { body = await c.req.json(); }
+    catch { return c.json({ error: 'invalid JSON body' }, 400); }
+    if (typeof body?.enabled !== 'boolean') {
+      return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
+    }
+    const r = await db.execute(sql`
+      UPDATE orgs SET gpu_enabled = ${body.enabled ? 1 : 0}
+       WHERE id = ${id}
+   RETURNING id, name, gpu_enabled
+    `);
+    const row = (r as any[])[0];
+    if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
+    // Audit so we can trace who flipped it and when.
+    const auth = c.get('auth');
+    await db.insert(auditEvents).values({
+      id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      actor: auth?.apiKeyId ?? 'admin',
+      action: 'org.gpu_enabled_set',
+      target: id,
+      meta: { enabled: body.enabled },
+    }).catch(() => {});
+    return c.json({ ok: true, org: camelize(row) });
   });
