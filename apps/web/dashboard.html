@@ -928,6 +928,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [cpu, setCpu]         = useState(1);
   const [ram, setRam]         = useState(256);
   const [disk, setDisk]       = useState(2);
+  // GPU passthrough — only shown when the org has the gpu_enabled feature
+  // flag (server returns 403 gpu_not_enabled otherwise, see /v1/auth/me).
+  // 0 = no GPU (default). Spinner is hidden entirely when the flag is off
+  // so unentitled users don't see a knob they can't use.
+  const [gpus, setGpus]       = useState(0);
+  const gpuEnabled = !!me?.features?.gpuEnabled;
   // Region pin (optional). Blank = scheduler picks any region. Choices
   // come from /v1/regions which lists regions with at least one ready host.
   const [region, setRegion]   = useState('');
@@ -1037,6 +1043,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         type: sbxType,
         ...(region.trim() ? { region: region.trim() } : {}),
         ...(volIds.length ? { volume_ids: volIds } : {}),
+        ...(gpuEnabled && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
         ...(env      ? { env } : {}),
         ...(metadata ? { metadata } : {}),
       });
@@ -1161,6 +1168,10 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Disk (GiB)'),
         h('input', { type: 'number', min: 1, max: 100, step: 1, value: disk, onChange: e => setDisk(e.target.value), className: 'input' }),
+      ),
+      gpuEnabled && h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'GPUs'),
+        h('input', { type: 'number', min: 0, max: 8, step: 1, value: gpus, onChange: e => setGpus(e.target.value), className: 'input', title: 'VFIO passthrough — scheduler picks a host with free GPU capacity' }),
       ),
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Region'),

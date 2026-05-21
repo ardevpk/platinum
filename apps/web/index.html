@@ -1252,6 +1252,56 @@ const TopOrgsView = ({ token }) => {
     </table>`;
 };
 
+// ── ORGS — feature flags (currently just gpu_enabled) ───────────────────
+const OrgsView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/orgs.json', token, 15000);
+  const [busyOrgId, setBusyOrgId] = useState(null);
+  const toggle = async (org, enabled) => {
+    setBusyOrgId(org.id);
+    try {
+      const r = await fetch(API + '/internal/admin/orgs/' + org.id + '/gpu-enabled', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      reload?.();
+    } catch (e) {
+      alert('toggle failed: ' + e.message);
+    } finally {
+      setBusyOrgId(null);
+    }
+  };
+  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
+  return html`
+    <table class="w-full text-xs">
+      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 px-3">org</th><th>name</th><th>kind</th>
+        <th class="px-3">active</th><th>gpus in use</th><th class="px-3">gpu access</th>
+      </tr></thead>
+      <tbody>${data.map(o => html`
+        <tr key=${o.id} class="border-b border-zinc-900">
+          <td class="py-1.5 px-3 font-mono text-zinc-300">${o.id}</td>
+          <td class="text-zinc-200">${o.name || '—'}</td>
+          <td class="text-zinc-500">${o.personal ? 'personal' : 'team'}</td>
+          <td class="tabular-nums px-3 text-zinc-400">${o.activeSandboxes ?? 0}</td>
+          <td class="tabular-nums text-zinc-400">${o.gpusInUse ?? 0}</td>
+          <td class="px-3">
+            <button
+              class=${"px-2 py-0.5 rounded text-[11px] font-medium " + (o.gpuEnabled
+                ? "bg-emerald-900/40 text-emerald-300 hover:bg-emerald-900/60"
+                : "bg-zinc-900 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300")}
+              disabled=${busyOrgId === o.id}
+              onClick=${() => toggle(o, !o.gpuEnabled)}
+            >${busyOrgId === o.id ? '…' : (o.gpuEnabled ? 'enabled · click to disable' : 'disabled · click to enable')}</button>
+          </td>
+        </tr>`)}
+      </tbody>
+    </table>`;
+};
+
 // ── STUCK COMMANDS — host-agent hiccups ──────────────────────────────────
 const StuckView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/stuck.json', token, 10000);
@@ -1282,6 +1332,7 @@ const NAV = [
   { id: 'sandboxes', label: 'sandboxes', icon: Box },
   { id: 'hosts',     label: 'hosts',     icon: Server },
   { id: 'top-orgs',  label: 'top orgs',  icon: Users },
+  { id: 'orgs',      label: 'orgs · flags', icon: Users },
   { id: 'stuck',     label: 'stuck',     icon: Clock },
   { id: 'templates', label: 'templates', icon: FileBox },
   { id: 'commands',  label: 'commands',  icon: ClipboardList },
@@ -1314,6 +1365,7 @@ const Shell = ({ token, onLogout }) => {
       case 'sandboxes': return html`<${Card} title="sandboxes · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'hosts':     return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'top-orgs':  return html`<${Card} title="top orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
+      case 'orgs':      return html`<${Card} title="orgs · feature flags (gpu_enabled)"><${OrgsView} token=${token} /><//>`;
       case 'stuck':     return html`<${Card} title="stuck host-commands (older than 2 min, not done)"><${StuckView} token=${token} /><//>`;
       case 'templates': return html`<${Card} title="templates"><${TemplatesView} templates=${data?.templates || []} onCreate=${() => setShowNewTpl(true)} /><//>`;
       case 'commands':  return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
