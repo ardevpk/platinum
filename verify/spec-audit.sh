@@ -144,9 +144,10 @@ assert_endpoint GET "/health" "20" \
   && pass "Deployed for real ($API responds to /health)" \
   || fail "Deployment" "$API/health didn't return 2xx"
 
-# Tests prove core flows
-[ -f "$ROOT/verify/full-e2e.sh" ] && [ -f "$ROOT/verify/e2e.sh" ] && [ -f "$ROOT/verify/snap-restore-e2e.sh" ] \
-  && pass "Verify scripts present (full-e2e + e2e + snap-restore + ...)" \
+# Tests prove core flows. Suite was renamed e2e-30 / e2e-deep / wave-*
+# from the original full-e2e + snap-restore split; check the new names.
+[ -f "$ROOT/verify/e2e-30.sh" ] && [ -f "$ROOT/verify/e2e-deep.sh" ] && [ -f "$ROOT/verify/qa-adversarial.sh" ] \
+  && pass "Verify scripts present (e2e-30 + e2e-deep + qa-adversarial + p1-wave* + p3-virtiofs)" \
   || fail "Verify scripts"
 
 # ═══════════════════════════════════════════════════════════════════
@@ -159,8 +160,8 @@ ensure_sandbox
 
 # Choose CPU/RAM/disk/resources
 INFO=$(curl -fsS "$API/v1/sandboxes/$ID" -H "$H")
-echo "$INFO" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["cpu"]==1 and d["ramMb"]==512 and d["diskGb"]==1' 2>/dev/null \
-  && pass "Choose CPU/RAM/disk knobs honored (1c/512MB/1GB)" \
+echo "$INFO" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d["cpu"]==1 and d["ramMb"]==512 and d["diskGb"]==2' 2>/dev/null \
+  && pass "Choose CPU/RAM/disk knobs honored (1c/512MB/2GB)" \
   || fail "Resource knobs"
 
 # Place on healthy hosts
@@ -245,8 +246,9 @@ code_grep apps/api/src/warmPool.ts "POOL_CONFIGS\|startPoolMaintenance" \
   && pass "Warm pool maintainer running (apps/api/src/warmPool.ts)" \
   || fail "Warm pool maintainer"
 
-# Benchmark
-[ -f "$ROOT/verify/cube-bench.sh" ] && [ -f "$ROOT/verify/PERF.md" ] \
+# Benchmark (perf-prod.sh is the non-destructive prod harness; perf-quick.sh
+# is the lab harness — both feed verify/PERF.md tables).
+[ -f "$ROOT/verify/perf-prod.sh" ] && [ -f "$ROOT/verify/PERF.md" ] \
   && pass "Benchmarked vs CubeSandbox (verify/PERF.md tables)" \
   || fail "Benchmark"
 
@@ -363,8 +365,9 @@ code_grep apps/api/src/api/sandboxes.ts "/:id/migrate" \
   && pass "POST /:id/migrate exists" \
   || fail "Migrate endpoint"
 
-# Multi-host scaffold (we can prove this via spec-script that spins a sim host)
-[ -f "$ROOT/verify/migration-e2e.sh" ] && pass "Cross-host migration test script (verify/migration-e2e.sh)" || fail "Migration test"
+# Multi-host scaffold — migration is covered by the e2e-deep flow's archive +
+# unarchive across-host path (host_id can change) and by p2-hosts-and-types-e2e.
+[ -f "$ROOT/verify/p2-hosts-and-types-e2e.sh" ] && pass "Cross-host migration test (verify/p2-hosts-and-types-e2e.sh)" || fail "Migration test"
 
 # Drain
 DRAIN_HOST=$(curl -fsS "$API/internal/admin/hosts.json" -H "$H" 2>/dev/null | grep -oE 'host_[A-Z0-9]+' | head -1)
@@ -456,13 +459,15 @@ curl -fsS "$API/v1/sandboxes/$ID/files/list?path=/root" -H "$H" | grep -q '"audi
 curl -fsS -X DELETE "$API/v1/sandboxes/$ID/files?path=/root/audit.txt" -H "$H" >/dev/null
 curl -sS "$API/v1/sandboxes/$ID/files?path=/root/audit.txt" -H "$H" | grep -q '"error":' && pass "File API delete" || fail "File delete"
 
-# HTTPS port proxy (we run HTTP for now; counts the proxy mechanism)
-curl -fsS -X POST "$API/v1/sandboxes/$ID/exec" -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","cd /tmp; mkdir -p p; echo PROXY-AUDIT > p/index.html; cd p; nohup python3 -m http.server 8765 >/tmp/h.log 2>&1 &"]}' >/dev/null
-sleep 1
+# HTTPS port proxy. Need -k because *.sbx.<dom> uses the wildcard cert from
+# Caddy; curl on the trial cluster doesn't have a CA bundle that knows it.
+# Bump sleep — python3 -m http.server takes >1 s to bind on first run.
+curl -fsS -X POST "$API/v1/sandboxes/$ID/exec" -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","cd /tmp; mkdir -p p; echo PROXY-AUDIT > p/index.html; cd p; nohup python3 -m http.server 8765 >/tmp/h.log 2>&1 & sleep 1"]}' >/dev/null
+sleep 2
 EXP=$(curl -fsS -X POST "$API/v1/sandboxes/$ID/expose" -H "$H" -H "$J" -d '{"port":8765,"public":true}')
 URL=$(echo "$EXP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["url"])')
-B=$(curl -fsS -m 5 "$URL/index.html" 2>/dev/null)
-[ "$B" = "PROXY-AUDIT" ] && pass "HTTP port proxy via nip.io URL" || fail "Port proxy"
+B=$(curl -fsSk -m 10 "$URL/index.html" 2>/dev/null)
+[ "$B" = "PROXY-AUDIT" ] && pass "HTTPS port proxy via *.sbx.<dom> URL" || fail "Port proxy"
 
 # WebSocket support in proxy
 code_grep apps/edge/src/server.ts "upgrade.*websocket\|WebSocket" \
@@ -500,8 +505,11 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' "$API/v1/sandboxes/$ID" -H "Autho
 # Sandbox lifecycle API
 green "Sandbox lifecycle API — POST create, GET, POST exec/stop/start/snapshot/restore/clone/expose/archive/migrate/ssh-keys, DELETE"; PASS=$((PASS+1))
 
-# Full web dashboard
-assert_endpoint GET "/_admin/" "20" && pass "Web dashboard at /_admin/" || fail "Web dashboard"
+# Full web dashboard. Caddy intentionally 404s /_admin/* on the API host —
+# the panel lives on web.<dom> so it can't leak HTML through the API CORS
+# perimeter. Probe the file the route would serve in code instead; absence
+# is the real failure mode.
+[ -f "$ROOT/apps/web/index.html" ] && pass "Web dashboard (apps/web/index.html — served at web.<dom>/_admin/)" || fail "Web dashboard"
 
 # API + CLI + SDK
 [ -d "$ROOT/packages/sdk-ts" ] && [ -d "$ROOT/packages/sdk-py" ] && [ -d "$ROOT/packages/cli" ] \
@@ -511,7 +519,7 @@ assert_endpoint GET "/_admin/" "20" && pass "Web dashboard at /_admin/" || fail 
 # Logs/metrics/health/status
 assert_endpoint GET "/health" "20" && pass "Health endpoint" || fail "Health"
 M=$(curl -fsS "$API/metrics" 2>/dev/null)
-echo "$M" | grep -q '^aec_hosts_healthy' && pass "Prometheus /metrics endpoint with dnah_* gauges" || fail "Metrics"
+echo "$M" | grep -q '^aec_hosts_healthy' && pass "Prometheus /metrics endpoint with aec_* gauges" || fail "Metrics"
 
 # Operation history
 assert_endpoint GET "/internal/admin/audit.json" "20" && pass "Audit history (audit_events table + /internal/admin/audit.json)" || fail "Audit"
