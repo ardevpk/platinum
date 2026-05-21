@@ -11,7 +11,7 @@ set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
-SSH=${AEC_SSH:-aegent-cloud-host}
+SSH=${AEC_SSH:-dnah-h1}
 
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }

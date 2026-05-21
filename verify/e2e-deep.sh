@@ -468,12 +468,12 @@ if [ -n "$NET_SBX" ]; then
     [ "$found" -gt 0 ] && break
   done
   # actually the IP lives inside the guest; on host the TAP exists. Check tuntap.
-  tap_count_before=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'aec-'" 2>/dev/null || echo 0)
+  tap_count_before=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'dnah-'" 2>/dev/null || echo 0)
   echo "  baseline tuntap on $H_TRY: $tap_count_before  guest_ip=$ip"
   curl -sS -X DELETE -H "$H" "$API/v1/sandboxes/$NET_SBX" >/dev/null
   SBX_TO_DEL=("${SBX_TO_DEL[@]/$NET_SBX}")
   sleep 5
-  tap_count_after=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'aec-'" 2>/dev/null || echo 0)
+  tap_count_after=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'dnah-'" 2>/dev/null || echo 0)
   if [ "$tap_count_after" -le "$tap_count_before" ]; then
     ok "28. delete → TAP count not growing" "before=$tap_count_before after=$tap_count_after"
   else
@@ -591,17 +591,30 @@ fi
 HOST_CAP=$(psql_q "SELECT host_id FROM sandboxes WHERE id='$SBX'")
 ACTIVE_STATES="('running','starting','provisioning','stopping','unarchiving','resuming','snapshotting','archiving')"
 curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX/stop" >/dev/null
-wait_for_state "$SBX" stopped 30
-curl -sS -X POST -H "$H" "$API/v1/sandboxes/$SBX/start" >/dev/null
-wait_for_state "$SBX" running 60
-# Give the complete-handler a beat to commit the running-state update.
-sleep 1
-cap_after=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_CAP'")
-sum_after=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$HOST_CAP' AND state IN $ACTIVE_STATES AND deleted_at IS NULL")
-if [ "$cap_after" = "$sum_after" ]; then
-  ok "36. stop+start: capacity accounting consistent" "cap=$cap_after sum=$sum_after"
+# 30s was too tight: pauseAndSave on 8 GiB kortix VMs runs 25-35 s,
+# the wait returned just as state flipped, and the /start below raced
+# the still-'stopping' row (409 silently). Bump matches flow 35 + retry.
+wait_for_state "$SBX" stopped 90
+for attempt in 1 2 3; do
+  rcode=$(http_code -X POST -H "$H" "$API/v1/sandboxes/$SBX/start")
+  case "$rcode" in 200|202) break ;; 409) sleep 2 ;; *) sleep 2 ;; esac
+done
+# Failure to actually re-enter running state used to slip past — both
+# cap_allocated and sum collapsed to 0 (sandbox stopped + dropped from
+# active) and the test reported "consistent". Gate the invariant on a
+# real running state so downstream exec/fork/share probes don't cascade
+# on a left-stopped fixture.
+if ! wait_for_state "$SBX" running 90; then
+  nope "36. stop+start: capacity accounting" "sandbox failed to re-enter running after start"
 else
-  nope "36. stop+start: capacity accounting" "cap_allocated=$cap_after sum(active.cpu)=$sum_after Δ=$((cap_after - sum_after)) — LEAK"
+  sleep 1
+  cap_after=$(psql_q "SELECT cpu_allocated FROM hosts WHERE id='$HOST_CAP'")
+  sum_after=$(psql_q "SELECT COALESCE(SUM(cpu),0) FROM sandboxes WHERE host_id='$HOST_CAP' AND state IN $ACTIVE_STATES AND deleted_at IS NULL")
+  if [ "$cap_after" = "$sum_after" ]; then
+    ok "36. stop+start: capacity accounting consistent" "cap=$cap_after sum=$sum_after"
+  else
+    nope "36. stop+start: capacity accounting" "cap_allocated=$cap_after sum(active.cpu)=$sum_after Δ=$((cap_after - sum_after)) — LEAK"
+  fi
 fi
 
 # ════════════════════════════════════════════════════════════════════
