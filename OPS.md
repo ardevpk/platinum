@@ -93,7 +93,7 @@ Known gaps to prod-ready (none blocking trial):
 
 | Env | Default | What |
 |---|---|---|
-| `DNAH_CPU_OVERCOMMIT` | 20 | logical:physical vCPU ratio reported as `cpu_total` |
+| `DNAH_CPU_OVERCOMMIT` | 20 | logical:physical vCPU ratio reported as `cpu_total` (ticket inventory ceiling) |
 | `DNAH_POST_RESTORE_TIMEOUT_S` | 5 (env on prod: 30) | how long to wait for invm-agent after CH restore |
 | `DNAH_GUEST_READY_TIMEOUT_S` | 15 (env on prod: 90) | how long to wait for invm-agent after cold-boot |
 | `DNAH_VSOCK_RPC_LISTEN` | unset (single-box) | enables the host-agent's HTTPS vsock-rpc proxy |
@@ -121,6 +121,7 @@ Known gaps to prod-ready (none blocking trial):
 | `DNAH_SIG_REQUIRED` | 0 | 1 = restore refuses unsigned snapshots |
 | `EDGE_HMAC_SECRET` | required for exposed ports | HMAC for preview-URL tokens |
 | `EDGE_HINT_SECRET` | optional | signs CP→edge route hint (skip-DB fast path) |
+| `DNAH_HOST_CPU_REFUSE_PCT` | 85 | scheduler refuses new placements on hosts whose host-agent-reported `cpu_used_pct` exceeds this. Hard failsafe distinct from the 20× ticket ceiling — protects users when sold-tickets math allows what the actual CPU can't. Fail-open: hosts without a recent `cpu_used_pct` (old agents, stale heartbeats) are NOT refused. |
 
 ### Per-sandbox knobs (passed in `POST /v1/sandboxes` body OR template defaults)
 

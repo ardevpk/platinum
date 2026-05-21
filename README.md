@@ -49,6 +49,33 @@ Server-side numbers from a `curl -w` run on the CP itself (Scaleway PAR2, `EM-B1
 
 Suna `kortix/computer:0.8.44` (13.6 GB image): warm-claim → health 200 in **~860 ms** end-to-end. From a laptop add ~140 ms WAN RTT + TLS handshake.
 
+### Capacity model
+
+Two-layer cap, so the ticket inventory and the actual cabin pressure are independent levers:
+
+| Knob | Default | Job |
+|---|---:|---|
+| `DNAH_CPU_OVERCOMMIT` | `20` | ticket ceiling — `cpu_total = physical × 20`. How many `cpu=1` tickets we'll sell. |
+| `DNAH_HOST_CPU_REFUSE_PCT` | `85` | failsafe — scheduler refuses placement when host-agent-reported `cpu_used_pct` (from `/proc/stat`, sent every 5 s heartbeat) is above this. Fail-open if metadata missing. |
+
+Empirics from `verify/perf-realapp.sh` + `perf-saturate.sh` (12-core host, 30 sandboxes each running a Python `ThreadingHTTPServer` doing 50 KiB alloc + 200 SHA-256 rounds/req — representative of a "small API endpoint" workload):
+
+| Active fraction | host user-CPU% | p50 | p95 | p99 |
+|---|---:|---:|---:|---:|
+| 10 % (3 of 30 active) | 24 | 11 ms | 26 ms | 30 ms |
+| 33 % (10) | 31 | 12 ms | 28 ms | 35 ms |
+| 66 % (19) | 37 | 11 ms | 27 ms | **97 ms** |
+| 100 % (29) | 31 | 11 ms | 27 ms | 98 ms |
+
+The 20× ticket ceiling is conservative for the agent-sandbox workload (typical active ratio 1–10 %). For always-on web-service customers the soft cliff is around 5–8× active. The 85% real-CPU failsafe protects against runaway mixes without changing the ticket math. Live numbers from `/metrics`:
+
+```
+dnah_host_cpu_used_pct{ip="51.159.214.43"} 34.7    # actual
+dnah_host_cpu_alloc_ratio{ip="51.159.214.43"} 0.16 # tickets sold
+```
+
+Full methodology + per-VM cgroup fairness numbers + saturation timeline in [`PERF-REPORT-REALAPP.md`](PERF-REPORT-REALAPP.md).
+
 ## Quick start
 
 ```bash
@@ -91,7 +118,7 @@ await sbx.delete();
 
 - **Guest plane:** `virtio-blk` rootfs + hot-attach volumes, `virtio-net` on `dnah-br0`, `virtio-fs` per-sandbox share at `/mnt/dnah-share`, `AF_VSOCK :18047` for control RPC.
 - **Storage:** XFS reflinks → O(1) per-VM rootfs; KSM dedupes guest pages.
-- **Scale:** per-host warm pools, per-region scheduler, S3-backed cross-host archive, `DNAH_CPU_OVERCOMMIT` (default 20×).
+- **Scale:** per-host warm pools, per-region scheduler with two-layer cap (`DNAH_CPU_OVERCOMMIT=20` ticket ceiling + `DNAH_HOST_CPU_REFUSE_PCT=85` real-CPU failsafe — see Capacity above), S3-backed cross-host archive.
 
 ## Deploy
 

@@ -272,6 +272,8 @@ func heartbeatLoop(ctx context.Context) {
 	// vms dir + sending an array of N IDs every 5 s is wasteful when the
 	// orphans accumulate over hours.
 	tick := 0
+	// Prime the CPU-delta calc; first heartbeat's cpu_used_pct will be 0.
+	primeCPUStat()
 	for {
 		select {
 		case <-ctx.Done(): return
@@ -283,6 +285,14 @@ func heartbeatLoop(ctx context.Context) {
 			for id := range vms { owned = append(owned, id); inMap[id] = struct{}{} }
 			vmsMu.Unlock()
 			body := map[string]any{ "ownedSandboxes": owned }
+			// Actual host CPU% over the last heartbeat interval — cheap (~50 µs
+			// to read /proc/stat) and gives the CP a number it can alert on
+			// without needing per-host Prometheus scraping. Sent every tick
+			// because it's tiny (one int) and rapidly-changing.
+			if pct, loadAvg, ok := readCPUUsedPct(); ok {
+				body["cpuUsedPct"] = pct
+				body["loadAvg1"]   = loadAvg
+			}
 			if tick % 6 == 0 {
 				if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
 					body["diskJailDirs"] = dirs
@@ -1509,6 +1519,55 @@ func guestReadyTimeout() time.Duration {
 		}
 	}
 	return 15 * time.Second
+}
+
+// readCPUUsedPct returns the host's (user+nice+system+iowait+irq+softirq)
+// CPU% over the interval since the previous call, plus load1. Used by the
+// heartbeat so the CP can alert on actual saturation rather than just
+// declared-vCPU sum (cpu_allocated, which says nothing about whether
+// customers are actually using their tickets).
+//
+// First call after primeCPUStat() returns ok=false (no delta yet).
+var (
+	prevCPUTotal int64
+	prevCPUIdle  int64
+)
+func primeCPUStat() {
+	if total, idle, ok := readCPUStat(); ok {
+		prevCPUTotal = total
+		prevCPUIdle  = idle
+	}
+}
+func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
+	total, idle, gotStat := readCPUStat()
+	if !gotStat || prevCPUTotal == 0 { return 0, 0, false }
+	dt := total - prevCPUTotal
+	di := idle  - prevCPUIdle
+	prevCPUTotal, prevCPUIdle = total, idle
+	if dt <= 0 { return 0, 0, false }
+	pct = 100.0 * float64(dt - di) / float64(dt)
+	// Read /proc/loadavg first field
+	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
+		fmt.Sscanf(string(b), "%f", &loadAvg)
+	}
+	return pct, loadAvg, true
+}
+func readCPUStat() (total, idle int64, ok bool) {
+	b, err := os.ReadFile("/proc/stat")
+	if err != nil { return 0, 0, false }
+	// First line: "cpu  user nice sys idle iowait irq softirq steal guest guest_nice"
+	line := strings.SplitN(string(b), "\n", 2)[0]
+	fields := strings.Fields(line)
+	if len(fields) < 5 || fields[0] != "cpu" { return 0, 0, false }
+	var sum int64
+	var idleVal int64
+	for i := 1; i < len(fields); i++ {
+		v, err := strconv.ParseInt(fields[i], 10, 64)
+		if err != nil { return 0, 0, false }
+		sum += v
+		if i == 4 { idleVal = v }       // /proc/stat field 4 = idle (post-cpu-name shift = index 3 of fields[1:])
+	}
+	return sum, idleVal, true
 }
 
 func hostCapacity() (cpu, ramMb, diskGb int) {

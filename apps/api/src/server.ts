@@ -310,6 +310,42 @@ app.get('/metrics', async (c) => {
       (SELECT COALESCE(SUM(quantity * unit_price_micros), 0)::bigint FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour
   `);
   const m = (hRows as any[])[0] ?? {};
+  // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
+  // operator the only signal that distinguishes "sold a lot of tickets" from
+  // "passengers are actually flying" — without it the scheduler-refusal at
+  // DNAH_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
+  const perHost = await db.execute(sqlExpr`
+    SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
+           COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
+           COALESCE((metadata->>'load1')::float, -1)        AS load1,
+           extract(epoch from now() - last_heartbeat)::int  AS hb_age_s
+      FROM ${hostsT}
+     WHERE state <> 'lost'
+  `);
+  const hostLines: string[] = [
+    `# HELP dnah_host_cpu_used_pct Live host CPU utilisation % from /proc/stat (host-agent heartbeat). -1 = no recent sample.`,
+    `# TYPE dnah_host_cpu_used_pct gauge`,
+  ];
+  const allocLines: string[] = [
+    `# HELP dnah_host_cpu_alloc_ratio Declared vCPU / advertised vCPU (ticket utilization, 0-1)`,
+    `# TYPE dnah_host_cpu_alloc_ratio gauge`,
+  ];
+  const loadLines: string[] = [
+    `# HELP dnah_host_load1 1-minute load average from host-agent heartbeat. -1 = unknown.`,
+    `# TYPE dnah_host_load1 gauge`,
+  ];
+  const hbLines: string[] = [
+    `# HELP dnah_host_heartbeat_age_s Seconds since the host-agent's last heartbeat`,
+    `# TYPE dnah_host_heartbeat_age_s gauge`,
+  ];
+  for (const r of perHost as any[]) {
+    const lbl = `{host_id="${r.id}",ip="${r.public_ip}"}`;
+    hostLines.push(`dnah_host_cpu_used_pct${lbl} ${r.cpu_used_pct}`);
+    const ratio = r.cpu_total > 0 ? (r.cpu_allocated / r.cpu_total).toFixed(3) : '0';
+    allocLines.push(`dnah_host_cpu_alloc_ratio${lbl} ${ratio}`);
+    loadLines.push(`dnah_host_load1${lbl} ${r.load1}`);
+    hbLines.push(`dnah_host_heartbeat_age_s${lbl} ${r.hb_age_s ?? -1}`);
+  }
   const lines = [
     `# HELP dnah_hosts_healthy Number of hosts heartbeating in the last 60s`,
     `# TYPE dnah_hosts_healthy gauge`,
@@ -330,6 +366,10 @@ app.get('/metrics', async (c) => {
     `# HELP dnah_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
     `# TYPE dnah_billing_micros_last_hour counter`,
     `dnah_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
+    ...hostLines,
+    ...allocLines,
+    ...loadLines,
+    ...hbLines,
     ``,
   ];
   return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });

@@ -186,6 +186,13 @@ copy_mod 'vmw_vsock_virtio_transport_common'
 copy_mod 'vmw_vsock_virtio_transport'
 copy_mod 'virtio' && copy_mod 'virtio_ring' && copy_mod 'virtio_pci'
 copy_mod 'virtio_blk' && copy_mod 'virtio_net'
+# virtio-fs (host→guest live share at /mnt/dnah-share). fuse is usually
+# built-in on Ubuntu's cloud kernels, but copy it anyway so invm-agent's
+# init_module(2) loader has a real file to point at on kernels that ship
+# fuse as a module. Without virtiofs.ko the guest mount silently fails
+# and /mnt/dnah-share doesn't exist — verified live on dnah-base @ k 6.8.0-88.
+copy_mod 'fuse'
+copy_mod 'virtiofs'
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
          modules.symbols modules.symbols.bin modules.builtin modules.devname; do
   install -D -m 0644 "/lib/modules/$HOST_KVER/$f" "$WORK/rfs/lib/modules/$HOST_KVER/$f" 2>/dev/null || true
@@ -265,7 +272,9 @@ for mod in \
   /lib/modules/$KVER/kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko* \
   /lib/modules/$KVER/kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko* \
   /lib/modules/$KVER/kernel/drivers/net/virtio_net.ko* \
-  /lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko*; do
+  /lib/modules/$KVER/kernel/drivers/block/virtio_blk.ko* \
+  /lib/modules/$KVER/kernel/fs/fuse/fuse.ko* \
+  /lib/modules/$KVER/kernel/fs/fuse/virtiofs.ko*; do
   [ -e "$mod" ] && insmod "$mod" 2>/dev/null
 done
 
@@ -348,8 +357,16 @@ fi
 EOF
 chmod +x "$WORK/rfs/sbin/dnah-init"
 
-# in-VM agent (musl-static Go binary — works on any libc)
+# in-VM agent (must be statically linked — guest rootfs may be alpine/musl
+# OR debian/glibc and we can't predict which dynamic linker exists. A
+# dynamic invm-agent fails at exec time with "not found" → PID 1 dies →
+# kernel panic. See note in build-guest-rootfs.sh.)
 [ -f "$INVM_AGENT" ] || { echo "missing $INVM_AGENT — build invm-agent first"; exit 2; }
+if file "$INVM_AGENT" 2>/dev/null | grep -q "dynamically linked"; then
+  echo "[!] FATAL: $INVM_AGENT is dynamically linked — rebuild with CGO_ENABLED=0"
+  echo "[!]   (cd hosts/invm-agent && CGO_ENABLED=0 go build -ldflags='-s -w' -o $INVM_AGENT ./cmd/invm-agent)"
+  exit 2
+fi
 install -D -m 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
 
 # Resolve the image's intended ENTRYPOINT + CMD (Docker-style), then bake a

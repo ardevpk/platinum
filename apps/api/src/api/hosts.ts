@@ -40,6 +40,13 @@ const HeartbeatBody = z.object({
   // OR is state=deleted/failed-start older than 30 min. Without this, stale
   // jaildirs accumulated forever (3915 dirs / ~500 GiB on h2 at writing).
   diskJailDirs: z.array(z.string()).optional(),
+  // Actual host CPU% over the last heartbeat interval (host-agent reads
+  // /proc/stat deltas). This is the only signal that distinguishes "sold
+  // a lot of tickets" (cpu_allocated) from "passengers actually flying".
+  // The scheduler uses it to refuse new placements when the host is
+  // genuinely saturated, regardless of overcommit math.
+  cpuUsedPct: z.number().min(0).max(100).optional(),
+  loadAvg1:   z.number().min(0).optional(),
 });
 
 const CompleteBody = z.object({
@@ -126,6 +133,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.cpuAllocated !== undefined) upd.cpuAllocated = body.cpuAllocated;
     if (body.ramAllocatedMb !== undefined) upd.ramAllocatedMb = body.ramAllocatedMb;
     if (body.diskAllocatedGb !== undefined) upd.diskAllocatedGb = body.diskAllocatedGb;
+    // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
+    // schema migration while we shake the numbers out in prod. Move to
+    // first-class columns once we wire alerting / scheduler-refusal on them.
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined) {
+      const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
+      const md: any = { ...(cur?.md ?? {}) };
+      if (body.cpuUsedPct !== undefined) md.cpu_used_pct = Math.round(body.cpuUsedPct * 10) / 10;
+      if (body.loadAvg1   !== undefined) md.load1        = Math.round(body.loadAvg1   * 100) / 100;
+      md.cpu_used_at = new Date().toISOString();
+      upd.metadata = md;
+    }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
 
     // Reconcile reported CHs against the DB. Any sandbox the host says it owns

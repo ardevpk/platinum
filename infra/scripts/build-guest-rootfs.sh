@@ -118,12 +118,22 @@ chmod +x "$WORK/sbin/dnah-init"
 # Bake in the in-VM agent. Abort if it's missing — building a rootfs with the
 # sleep-forever stub used to ship silently and every sandbox would hang at PID 1
 # with a one-line WARNING the operator never read. Build the agent first:
-#   ( cd hosts/invm-agent && go build -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent )
+#   ( cd hosts/invm-agent && CGO_ENABLED=0 go build -ldflags='-s -w' -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent )
 if [ ! -f "$INVM_AGENT" ]; then
   echo "[!] FATAL: in-VM agent not found at $INVM_AGENT"
   echo "[!] Build it first:"
-  echo "[!]   (cd hosts/invm-agent && go build -o $INVM_AGENT ./cmd/invm-agent)"
+  echo "[!]   (cd hosts/invm-agent && CGO_ENABLED=0 go build -ldflags='-s -w' -o $INVM_AGENT ./cmd/invm-agent)"
   echo "[!] Then re-run this script."
+  exit 3
+fi
+# Verify the agent is statically linked. The guest rootfs is Alpine (musl);
+# a glibc-dynamic agent fails at exec time with "not found" because
+# /lib64/ld-linux-x86-64.so.2 doesn't exist there, and dnah-init panics PID 1
+# → kernel panic. This blocked virtio-fs in trial week and is invisible
+# without serial console. Refuse to build rather than ship a broken template.
+if file "$INVM_AGENT" 2>/dev/null | grep -q "dynamically linked"; then
+  echo "[!] FATAL: $INVM_AGENT is dynamically linked — rebuild with CGO_ENABLED=0"
+  echo "[!]   (cd hosts/invm-agent && CGO_ENABLED=0 go build -ldflags='-s -w' -o $INVM_AGENT ./cmd/invm-agent)"
   exit 3
 fi
 install -m 0755 "$INVM_AGENT" "$WORK/usr/local/bin/invm-agent"

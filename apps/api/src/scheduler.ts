@@ -57,6 +57,16 @@ async function reconcileHostCapacity(): Promise<void> {
   `);
 }
 
+// Real-CPU saturation guard. `DNAH_HOST_CPU_REFUSE_PCT` (default 85) refuses
+// placement on any host whose host-agent-reported cpu_used_pct exceeds it.
+// Without this, the ticket-count check above lets you keep selling vCPU
+// even on a host that's already at 95% measured load — the very thing the
+// 20× overcommit relies on you NOT doing once you're past the safe zone.
+// metadata.cpu_used_pct ships with every 5-s heartbeat (host-agent main.go
+// readCPUUsedPct). When the field is absent (older host-agents, stale
+// heartbeats), the gate is permissive — fail-open, not closed.
+const HOST_CPU_REFUSE_PCT = parseInt(process.env.DNAH_HOST_CPU_REFUSE_PCT ?? '85');
+
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
 // weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×
 // more likely to win than a 10 GB-free host, but both get traffic. A pure
@@ -80,6 +90,7 @@ async function tryAllocateOnAnyHost(
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${region ? sql`region = ${region}` : sql`true`}
         AND extract(epoch from now() - last_heartbeat) < 30
+        AND COALESCE((metadata->>'cpu_used_pct')::float, 0) < ${HOST_CPU_REFUSE_PCT}
       ORDER BY (GREATEST(ram_total_mb - ram_allocated_mb, 0) + 1)::float * random() DESC
       LIMIT 1
       FOR UPDATE
@@ -142,6 +153,7 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
+       AND COALESCE((metadata->>'cpu_used_pct')::float, 0) < ${HOST_CPU_REFUSE_PCT}
      RETURNING id
   `);
   if (!(upd as any[])[0]) return null;

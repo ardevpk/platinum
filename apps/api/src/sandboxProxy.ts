@@ -209,10 +209,17 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
     let headerBuf = new Uint8Array(0);
     let headersDone = false;
     let resolved = false;
-    // Body framing — set after we parse the headers. We support both chunked
-    // and identity (content-length / close-delimited). HTTP keep-alive is off
-    // (we set `Connection: close` on the request) so we never need to multiplex.
+    // Body framing — set after we parse the headers. Three paths:
+    //   chunked:        Transfer-Encoding: chunked
+    //   content-length: identity body of known length (close after N bytes)
+    //   close-delimited: identity body, end-of-body = socket close
+    // We set `Connection: close` on the upstream request but Bun.serve doesn't
+    // always honor that on the response side, so we MUST handle content-length
+    // explicitly — otherwise the response stream stays open forever and Caddy
+    // never sends the trailing chunked-0 to the client (verified bug: HMAC 404s
+    // hung curl for 10s before close-of-write).
     let chunked = false;
+    let identityRemaining = -1;      // -1 = unknown / close-delimited
     // For chunked: accumulating buffer + state-machine state.
     let chunkBuf = new Uint8Array(0);
     let chunkRemaining = 0;          // bytes left in current chunk
@@ -220,6 +227,17 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
 
     const feedBody = (data: Uint8Array) => {
       if (!chunked) {
+        if (identityRemaining === 0) return;  // already done
+        if (identityRemaining > 0) {
+          const take = Math.min(identityRemaining, data.length);
+          bodyController?.enqueue(take === data.length ? data : data.subarray(0, take));
+          identityRemaining -= take;
+          if (identityRemaining === 0) {
+            try { bodyController?.close(); } catch {}
+            try { sock.end(); } catch {}
+          }
+          return;
+        }
         bodyController?.enqueue(data);
         return;
       }
@@ -274,6 +292,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
       const status = parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
       const respHeaders = new Headers();
       let upstreamChunked = false;
+      let upstreamContentLength = -1;
       for (let i = 1; i < lines.length; i++) {
         const idx = lines[i].indexOf(':');
         if (idx < 0) continue;
@@ -283,10 +302,15 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
           upstreamChunked = true;
           continue;                    // strip — we decode and re-frame
         }
+        if (k === 'content-length') {
+          const n = parseInt(v);
+          if (Number.isFinite(n) && n >= 0) upstreamContentLength = n;
+        }
         if (HOP_BY_HOP.has(k)) continue;
         respHeaders.append(k, v);
       }
       chunked = upstreamChunked;
+      if (!chunked && upstreamContentLength >= 0) identityRemaining = upstreamContentLength;
 
       const body = new ReadableStream<Uint8Array>({
         start(c) { bodyController = c; },
@@ -295,7 +319,13 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
       headersDone = true;
       resolved = true;
       resolve(new Response(body, { status, headers: respHeaders }));
-      if (rest.length) feedBody(rest);
+      // CL=0 → close immediately; nothing in `rest` for the body.
+      if (!chunked && identityRemaining === 0) {
+        try { bodyController?.close(); } catch {}
+        try { sock.end(); } catch {}
+      } else if (rest.length) {
+        feedBody(rest);
+      }
       return true;
     };
 
