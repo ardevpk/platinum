@@ -16,7 +16,7 @@ H1()  { echo; echo "═══ $* ═══"; }
 
 H1 "1. floating-tag rejection on base_image"
 RESP=$(curl -sS -X POST $API/v1/templates/from-spec -H "$H" -H "$J" -d '{"name":"reject","base_image":"alpine:latest","steps":[]}')
-echo "$RESP" | grep -q "pin base_image" && ok "rejected alpine:latest" || nok "did not reject floating: $RESP"
+echo "$RESP" | grep -q "image tag must be pinned" && ok "rejected alpine:latest" || nok "did not reject floating: $RESP"
 
 H1 "2. build a layered template (env + run + cmd)"
 TPLNAME="e2e-spec-$(date +%s)"
@@ -71,7 +71,7 @@ H1 "4. skills/aec/SKILL.md exists"
 [ -f skills/aec/SKILL.md ] && ok "skills file present" || nok "skills file missing"
 
 H1 "5. SDK Template class exported"
-grep -q "export { Template }" sdk-ts/src/index.ts && ok "Template exported from @aegent-cloud/sdk" || nok "Template not exported"
+grep -q "export { Template }" packages/sdk-ts/src/index.ts && ok "Template exported from @aegent-cloud/sdk" || nok "Template not exported"
 
 echo
 echo "═══ result ═══"

@@ -191,10 +191,11 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	scriptCandidates := []string{
 		os.Getenv("AEC_TEMPLATE_BUILDER"),
 		"/home/ubuntu/aegent-cloud/infra/scripts/template-from-docker.sh",
+		"/opt/daytonah/infra/scripts/template-from-docker.sh",
 	}
 	var script string
 	for _, p := range scriptCandidates { if p == "" { continue }; if _, err := os.Stat(p); err == nil { script = p; break } }
-	if script == "" { return logs, fmt.Errorf("template-from-docker.sh not found") }
+	if script == "" { return logs, fmt.Errorf("template-from-docker.sh not found (set AEC_TEMPLATE_BUILDER)") }
 	sargs := []string{"bash", script, localTag, name, "--size-mb", strconv.Itoa(sizeMb), "--skip-pull"}
 	if entrypoint != "" { sargs = append(sargs, "--entrypoint", entrypoint) }
 	if os.Geteuid() != 0 { sargs = append([]string{"sudo"}, sargs...) }
