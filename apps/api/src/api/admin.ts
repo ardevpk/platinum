@@ -350,10 +350,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     await db.insert(auditEvents).values({
       id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
-      actor: auth?.apiKeyId ?? 'admin',
+      orgId: id,
+      apiKeyId: auth?.apiKeyId ?? null,
       action: 'org.gpu_enabled_set',
-      target: id,
-      meta: { enabled: body.enabled },
+      resourceType: 'org',
+      resourceId: id,
+      metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }).catch(() => {});
     return c.json({ ok: true, org: camelize(row) });
   });
