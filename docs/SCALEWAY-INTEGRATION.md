@@ -65,9 +65,9 @@ CREATE TABLE org_provider_credentials (
 );
 ```
 
-KEK is HKDF-derived from `DNAH_SIG_PRIVATE_KEY` (already pinned in prod env) with info `dnah-provider-credentials-v1`. Rotation: add new `kid`, decrypt-with-old / encrypt-with-new on next read.
+KEK is HKDF-derived from `AEC_SIG_PRIVATE_KEY` (already pinned in prod env) with info `aec-provider-credentials-v1`. Rotation: add new `kid`, decrypt-with-old / encrypt-with-new on next read.
 
-Alternative: don't store the key at all. Make every call require the API key in the request body. Worse UX (operator pastes the key each time) but zero secret at rest. Default to **stored**, gate behind `DNAH_PROVIDER_STORE_CREDENTIALS=1`.
+Alternative: don't store the key at all. Make every call require the API key in the request body. Worse UX (operator pastes the key each time) but zero secret at rest. Default to **stored**, gate behind `AEC_PROVIDER_STORE_CREDENTIALS=1`.
 
 ### 2. Scaleway client
 
@@ -82,14 +82,14 @@ Thin wrapper around `https://api.scaleway.com/baremetal/v1`. Three calls used:
 Body for create:
 ```json
 {
-  "name": "dnah-<label>",
+  "name": "aec-<label>",
   "offer_id": "<resolved from commercial_type>",
   "os_id":   "<latest Ubuntu 24.04 LTS image id, looked up via GET /zones/{zone}/os>",
   "ssh_key_ids": ["<one preloaded into Scaleway project — provider supplies the public key>"],
-  "tags": ["managed-by=daytonah", "label=<label>"],
+  "tags": ["managed-by=aegent-cloud", "label=<label>"],
   "install": {
     "os_id": "<same>",
-    "hostname": "dnah-<host_id-suffix>",
+    "hostname": "aec-<host_id-suffix>",
     "service_user": "ubuntu",
     "user_data": {
       "cloud-init": "<base64-encoded yaml — see below>"
@@ -164,7 +164,7 @@ CREATE INDEX host_provisions_active_idx ON host_provisions(state, provider) WHER
 
 ### 6. Billing / lifecycle
 
-Scaleway invoices the user's Scaleway account directly — DaytoNah doesn't touch payments. We **DO** surface "provider cost / hour" in the host row so the dashboard can show running spend (looked up from Scaleway's `/offers` price field at provision time, cached).
+Scaleway invoices the user's Scaleway account directly — AegentCloud doesn't touch payments. We **DO** surface "provider cost / hour" in the host row so the dashboard can show running spend (looked up from Scaleway's `/offers` price field at provision time, cached).
 
 `DELETE /v1/admin/hosts/providers/scaleway/provisions/:server_id`:
 1. Drain the host (refuse if non-zero sandbox count or force=true)

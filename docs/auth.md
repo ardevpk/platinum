@@ -21,7 +21,7 @@ Dashboard → **Account** → **Generate API token** → copy. The token is show
 For programmatic provisioning. Admin token required:
 
 ```bash
-curl -X POST $DNAH_API_URL/internal/admin/api-keys \
+curl -X POST $AEC_API_URL/internal/admin/api-keys \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -70,7 +70,7 @@ We **do not** accept tokens in query strings (e.g. `?token=`) — they leak via 
 
 ## Fail-closed posture
 
-When `DNAH_PRODUCTION=1` is set on the control plane, the process refuses to start with any of:
+When `AEC_PRODUCTION=1` is set on the control plane, the process refuses to start with any of:
 
 - `ADMIN_TOKEN` still on its dev default (`dev_admin_token_change_me`)
 - `EDGE_HMAC_SECRET` on its dev default

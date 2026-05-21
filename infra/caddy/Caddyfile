@@ -1,30 +1,30 @@
-# DaytoNah Caddy — TLS termination + per-domain routing.
+# AegentCloud Caddy — TLS termination + per-domain routing.
 #
 # This file is a TEMPLATE. Caddy substitutes {$VAR} at start-time from the
 # environment, so you set domains + (optional) basic-auth via systemd or
 # /etc/default/caddy without forking this file. Minimum env:
 #
-#   DNAH_WEB_DOMAIN=web.example.com         # landing + panels host
-#   DNAH_API_DOMAIN=api.example.com         # /v1/* API host
-#   DNAH_SANDBOX_DOMAIN=*.sbx.example.com   # wildcard for preview URLs
-#   DNAH_CONTACT_EMAIL=ops@example.com      # Let's Encrypt renewal notices
+#   AEC_WEB_DOMAIN=web.example.com         # landing + panels host
+#   AEC_API_DOMAIN=api.example.com         # /v1/* API host
+#   AEC_SANDBOX_DOMAIN=*.sbx.example.com   # wildcard for preview URLs
+#   AEC_CONTACT_EMAIL=ops@example.com      # Let's Encrypt renewal notices
 #
 # Optional dev-period basic-auth gate on the panels (drop once you're public):
 #
-#   DNAH_PANEL_USER=ops                     # leave empty to disable basic-auth
-#   DNAH_PANEL_HASH=$2a$14$…                # bcrypt — `caddy hash-password`
+#   AEC_PANEL_USER=ops                     # leave empty to disable basic-auth
+#   AEC_PANEL_HASH=$2a$14$…                # bcrypt — `caddy hash-password`
 #
 # DNS:
-#   {$DNAH_WEB_DOMAIN}      A    <cp-box-ip>
-#   {$DNAH_API_DOMAIN}      A    <cp-box-ip>
-#   {$DNAH_SANDBOX_DOMAIN}  A    <cp-box-ip>   # wildcard
+#   {$AEC_WEB_DOMAIN}      A    <cp-box-ip>
+#   {$AEC_API_DOMAIN}      A    <cp-box-ip>
+#   {$AEC_SANDBOX_DOMAIN}  A    <cp-box-ip>   # wildcard
 #
 # Cert issuance: web. / api. via Let's Encrypt HTTP-01 (needs :80 open).
 # *.sbx.* needs DNS-01 (wildcard). Until you wire a DNS provider, the
 # *.sbx block falls back to Caddy's internal CA.
 
 {
-	email {$DNAH_CONTACT_EMAIL}
+	email {$AEC_CONTACT_EMAIL}
 	auto_https disable_redirects
 }
 
@@ -51,26 +51,26 @@
 	}
 }
 
-# ── {$DNAH_WEB_DOMAIN} — landing + dashboard + admin panel ──────────────
-{$DNAH_WEB_DOMAIN} {
+# ── {$AEC_WEB_DOMAIN} — landing + dashboard + admin panel ──────────────
+{$AEC_WEB_DOMAIN} {
 	encode zstd gzip
 	import security_headers
 
 	# Optional dev-period basic-auth on UI paths only. /v1/* and /internal/*
 	# use their own Bearer-token auth — running basic-auth in front of them
 	# would clash with the SPA's `Authorization: Bearer` header. Set
-	# DNAH_PANEL_USER + DNAH_PANEL_HASH to enable; leave blank to skip.
+	# AEC_PANEL_USER + AEC_PANEL_HASH to enable; leave blank to skip.
 	@ui_paths path / /index.html /dashboard /dashboard/* /_admin/* /docs /docs/*
-	@panel_gate `{$DNAH_PANEL_USER} != ""`
+	@panel_gate `{$AEC_PANEL_USER} != ""`
 	basic_auth @ui_paths {
-		{$DNAH_PANEL_USER} {$DNAH_PANEL_HASH}
+		{$AEC_PANEL_USER} {$AEC_PANEL_HASH}
 	}
 
 	import proxy_to_bun
 }
 
-# ── {$DNAH_API_DOMAIN} — programmatic API ─────────────────────────────
-{$DNAH_API_DOMAIN} {
+# ── {$AEC_API_DOMAIN} — programmatic API ─────────────────────────────
+{$AEC_API_DOMAIN} {
 	encode zstd gzip
 	import security_headers
 	header X-Robots-Tag "noindex, nofollow"
@@ -82,12 +82,12 @@
 	import proxy_to_bun
 }
 
-# ── {$DNAH_SANDBOX_DOMAIN} — sandbox preview URLs ──────────────────────
+# ── {$AEC_SANDBOX_DOMAIN} — sandbox preview URLs ──────────────────────
 # Pattern: <port>-<sbxid>.sbx.<your-domain>
 # Bun's sandboxProxy looks up which host owns <sbxid> and forwards.
 # Wildcard cert needs DNS-01; until DNS provider is wired in, fall back
 # to Caddy's internal CA so the path still works.
-{$DNAH_SANDBOX_DOMAIN} {
+{$AEC_SANDBOX_DOMAIN} {
 	tls internal
 	encode zstd gzip
 	import security_headers

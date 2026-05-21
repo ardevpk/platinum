@@ -1,14 +1,14 @@
 """Python SDK E2E. Run with:
-    DNAH_API_URL=http://51.159.202.231:3000 DNAH_TOKEN=dev_admin_token_change_me \
+    AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=dev_admin_token_change_me \
       python sdk-py/test_e2e.py
 """
 import os
 import sys
 import urllib.request
 sys.path.insert(0, os.path.dirname(__file__))
-from daytonah import DaytoNah
+from aegent_cloud import AegentCloud
 
-dn = DaytoNah()
+dn = AegentCloud()
 print("health:", dn.health())
 
 sbx = dn.sandboxes.create(template="dnah-base", ram_mb=768)
@@ -20,8 +20,8 @@ r = sbx.exec(["uname", "-a"]).check()
 assert "Linux" in r.stdout, r
 print("uname:", r.stdout.strip())
 
-r = sbx.sh("echo dnah-py-marker; cat /etc/os-release | head -1").check()
-assert "dnah-py-marker" in r.stdout
+r = sbx.sh("echo aec-py-marker; cat /etc/os-release | head -1").check()
+assert "aec-py-marker" in r.stdout
 print("shell:", r.stdout.strip())
 
 sbx.sh("rm -f /tmp/*.html; echo via-python > /tmp/index.html; cd /tmp; nohup python3 -m http.server 8000 >/dev/null 2>&1 & sleep 0.6").check()

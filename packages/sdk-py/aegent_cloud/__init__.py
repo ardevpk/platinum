@@ -1,9 +1,9 @@
-"""DaytoNah Python SDK.
+"""AegentCloud Python SDK.
 
 Quick start:
 
-    from daytonah import DaytoNah
-    dn = DaytoNah(token="dnah_live_...", api_url="https://api.daytonah.xyz")
+    from aegent_cloud import AegentCloud
+    dn = AegentCloud(token="dnah_live_...", api_url="https://api.aegent-cloud.xyz")
 
     sbx = dn.sandboxes.create(template="dnah-base")
     sbx.wait_running()
@@ -12,7 +12,7 @@ Quick start:
     sbx.delete()
 
 Async variant:
-    async with DaytoNah(token=..., async_=True) as dn:
+    async with AegentCloud(token=..., async_=True) as dn:
         sbx = await dn.sandboxes.create_async(...)
 """
 
@@ -24,10 +24,10 @@ from typing import Any, Optional
 
 import httpx
 
-__all__ = ["DaytoNah", "Sandbox", "DaytoNahError", "ExecResult"]
+__all__ = ["AegentCloud", "Sandbox", "AegentCloudError", "ExecResult"]
 
 
-class DaytoNahError(Exception):
+class AegentCloudError(Exception):
     def __init__(self, status: int, body: Any, message: str):
         super().__init__(message)
         self.status = status
@@ -44,12 +44,12 @@ class ExecResult:
     def check(self) -> "ExecResult":
         """Raise if exit_code != 0 (analogous to subprocess.check_output)."""
         if self.exit_code != 0:
-            raise DaytoNahError(0, self, f"exec exit_code={self.exit_code}: {self.stderr or self.error}")
+            raise AegentCloudError(0, self, f"exec exit_code={self.exit_code}: {self.stderr or self.error}")
         return self
 
 
 class _Sandboxes:
-    def __init__(self, client: "DaytoNah"):
+    def __init__(self, client: "AegentCloud"):
         self._c = client
 
     def create(self, template: str, cpu: int = 1, ram_mb: int = 512, disk_gb: int = 2,
@@ -68,20 +68,20 @@ class _Sandboxes:
 
 
 class _Templates:
-    def __init__(self, client: "DaytoNah"):
+    def __init__(self, client: "AegentCloud"):
         self._c = client
 
     def list(self) -> list:
         return self._c._req("GET", "/v1/templates")
 
 
-class DaytoNah:
+class AegentCloud:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
                  timeout: float = 60.0):
-        self.token = token or os.environ.get("DNAH_TOKEN")
+        self.token = token or os.environ.get("AEC_TOKEN")
         if not self.token:
-            raise ValueError("DaytoNah(token=...) or DNAH_TOKEN env required")
-        self.api_url = (api_url or os.environ.get("DNAH_API_URL") or "http://127.0.0.1:3000").rstrip("/")
+            raise ValueError("AegentCloud(token=...) or AEC_TOKEN env required")
+        self.api_url = (api_url or os.environ.get("AEC_API_URL") or "http://127.0.0.1:3000").rstrip("/")
         self._http = httpx.Client(timeout=timeout, headers={"authorization": f"Bearer {self.token}"})
         self.sandboxes = _Sandboxes(self)
         self.templates = _Templates(self)
@@ -98,7 +98,7 @@ class DaytoNah:
         try: body = r.json()
         except Exception: body = r.text
         if r.status_code >= 300:
-            raise DaytoNahError(r.status_code, body, f"{method} {path} -> {r.status_code}")
+            raise AegentCloudError(r.status_code, body, f"{method} {path} -> {r.status_code}")
         return body
 
     def health(self) -> dict:
@@ -106,7 +106,7 @@ class DaytoNah:
 
 
 class Sandbox:
-    def __init__(self, client: DaytoNah, sandbox_id: str):
+    def __init__(self, client: AegentCloud, sandbox_id: str):
         self._c = client
         self.id = sandbox_id
 
@@ -121,15 +121,15 @@ class Sandbox:
             if last["state"] == "running":
                 return last
             if last["state"].startswith("failed") or last["state"] in ("lost", "deleted"):
-                raise DaytoNahError(0, last, f"sandbox {self.id} terminal: {last['state']}")
+                raise AegentCloudError(0, last, f"sandbox {self.id} terminal: {last['state']}")
             time.sleep(interval)
-        raise DaytoNahError(0, last, f"timeout waiting for running ({last.get('state')})")
+        raise AegentCloudError(0, last, f"timeout waiting for running ({last.get('state')})")
 
     def exec(self, cmd: list, timeout_ms: int = 30_000) -> ExecResult:
         r = self._c._req("POST", f"/v1/sandboxes/{self.id}/exec",
                          json={"cmd": cmd, "timeout_ms": timeout_ms})
         if r.get("error"):
-            raise DaytoNahError(0, r, r["error"])
+            raise AegentCloudError(0, r, r["error"])
         rr = r["result"]
         return ExecResult(stdout=rr.get("stdout", ""), stderr=rr.get("stderr", ""),
                           exit_code=rr.get("exit_code", 0), error=rr.get("error"))

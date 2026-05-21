@@ -1,5 +1,5 @@
 [Unit]
-Description=DaytoNah host agent
+Description=AegentCloud host agent
 After=network-online.target
 Wants=network-online.target
 
@@ -22,9 +22,9 @@ KillMode=process
 #   PUBLIC_IP=<this-host-public-ip>
 #   REGION=<fr-par|nl-ams|…>
 #   DATA_ROOT=/var/dnah/data
-#   DNAH_VSOCK_RPC_LISTEN=:18048
-#   DNAH_VSOCK_RPC_TLS_CERT=/etc/dnah/host-vsock.crt
-#   DNAH_VSOCK_RPC_TLS_KEY=/etc/dnah/host-vsock.key
+#   AEC_VSOCK_RPC_LISTEN=:18048
+#   AEC_VSOCK_RPC_TLS_CERT=/etc/dnah/host-vsock.crt
+#   AEC_VSOCK_RPC_TLS_KEY=/etc/dnah/host-vsock.key
 #   EOF
 #   sudo chmod 0600 /etc/dnah/host-agent.env
 EnvironmentFile=-/etc/dnah/host-agent.env

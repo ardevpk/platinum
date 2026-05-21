@@ -70,7 +70,7 @@ running mixed-tenant workloads on the same host. Not shipped.
 - **HMAC-signed port exposures**: default-private; explicit `public:true`
   required to remove the token gate. `POST /:id/expose/revoke` revokes
   individual tokens; edge proxy refreshes the revocation set every 5 s.
-- **Fail-closed dev secrets**: `DNAH_PRODUCTION=1` makes the control plane
+- **Fail-closed dev secrets**: `AEC_PRODUCTION=1` makes the control plane
   refuse to start if `ADMIN_TOKEN`, `EDGE_HMAC_SECRET`, or `DATABASE_URL`
   still has its dev-default value.
 - **App-level org scoping**: 21-case test (`verify/p1-wave5-tenant-isolation-e2e.sh`)

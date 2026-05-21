@@ -1,4 +1,4 @@
-# DaytoNah docs
+# AegentCloud docs
 
 Hardware-isolated sandboxes for AI agents — one Cloud Hypervisor microVM per sandbox. **14 ms warm-start, 4 ms exec roundtrip.** Drop-in for the E2B and Daytona SDKs.
 
@@ -24,7 +24,7 @@ Hardware-isolated sandboxes for AI agents — one Cloud Hypervisor microVM per s
 
 - **[Agents](agents.md)** — MCP server (Claude / Cursor / Windsurf) · `llms.txt` · agent skill
 - **[Webhooks](webhooks.md)** — HMAC-SHA-256 signed lifecycle events
-- **[SDKs](sdks.md)** — TypeScript · Python · `dnah` CLI
+- **[SDKs](sdks.md)** — TypeScript · Python · `aec` CLI
 
 ## Self-host & operate
 

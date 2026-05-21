@@ -22,7 +22,7 @@ set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
-PSQL_RUN() { ${DNAH_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc} "$1"; }
+PSQL_RUN() { ${AEC_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc} "$1"; }
 
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }
@@ -38,8 +38,8 @@ for i in $(seq 1 25); do
   sleep 1
 done
 [ "$ST" = "running" ] && ok "running" || { nok "stuck $ST"; exit 1; }
-curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave7-marker > /tmp/dnah-wave7.txt"]}' >/dev/null
-ok "marker /tmp/dnah-wave7.txt written"
+curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave7-marker > /tmp/aec-wave7.txt"]}' >/dev/null
+ok "marker /tmp/aec-wave7.txt written"
 
 H1 "1. POST /:id/backup queues an upload (sandbox stays 'running')"
 RESP=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/backup -H "$H")
@@ -99,7 +99,7 @@ done
 
 H1 "4. marker file survived backup → kill → S3 download → restore → exec"
 if [ "$ST" = "running" ]; then
-  MARK=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/dnah-wave7.txt"]}' \
+  MARK=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/aec-wave7.txt"]}' \
     | python3 -c 'import json,sys;d=json.load(sys.stdin).get("result") or {};print((d.get("stdout") or "").strip())')
   [ "$MARK" = "wave7-marker" ] && ok "marker preserved end-to-end" || nok "marker lost: '$MARK'"
 fi

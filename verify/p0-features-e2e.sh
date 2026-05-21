@@ -23,7 +23,7 @@ H1()   { echo; echo "═══ $* ═══"; }
 H1 "1. create sandbox with env + language=bash + auto_stop=5min"
 SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{
   "template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":1,
-  "env":{"DNAH_TEST":"e2e","TIER":"prod"},
+  "env":{"AEC_TEST":"e2e","TIER":"prod"},
   "language":"bash","auto_stop_minutes":5
 }' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 [ -n "$SBX" ] && ok "created $SBX" || { nok "could not create sandbox"; exit 1; }
@@ -36,9 +36,9 @@ for i in $(seq 1 30); do
 done
 
 H1 "2. /run-code default language (omit lang → bash from sandbox.language)"
-RC=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/run-code -H "$H" -H "$J" -d '{"code":"echo lang=$0 env=$DNAH_TEST"}')
+RC=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/run-code -H "$H" -H "$J" -d '{"code":"echo lang=$0 env=$AEC_TEST"}')
 echo "$RC" | grep -q '"lang":"bash"' && ok "lang resolved to bash" || nok "expected lang=bash, got: $RC"
-echo "$RC" | grep -q 'env=e2e' && ok "env var DNAH_TEST=e2e visible in guest" || nok "env var missing: $RC"
+echo "$RC" | grep -q 'env=e2e' && ok "env var AEC_TEST=e2e visible in guest" || nok "env var missing: $RC"
 
 H1 "3. metrics"
 M=$(curl -fsS $API/v1/sandboxes/$SBX/metrics -H "$H")

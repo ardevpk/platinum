@@ -4,14 +4,14 @@ import * as schema from './schema';
 
 const DEFAULT_URL = 'postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah';
 const url = process.env.DATABASE_URL ?? DEFAULT_URL;
-if (process.env.DNAH_PRODUCTION === '1' && url === DEFAULT_URL) {
-  throw new Error('refusing to start: DATABASE_URL still has the dev "devpass_change_me" placeholder but DNAH_PRODUCTION=1');
+if (process.env.AEC_PRODUCTION === '1' && url === DEFAULT_URL) {
+  throw new Error('refusing to start: DATABASE_URL still has the dev "devpass_change_me" placeholder but AEC_PRODUCTION=1');
 }
 
 // Pool sizing rationale (research/postgres/04-connection-pooling.md):
 //   max:64           — at 50-concurrent /sandboxes load each request needs
 //                      ~2 connections. 20 was too tight; 64 gives headroom
-//                      on a 60GB box. Override via DNAH_DB_POOL_MAX.
+//                      on a 60GB box. Override via AEC_DB_POOL_MAX.
 //   max_lifetime:1800 — cycle each connection every 30 min to free Postgres'
 //                       per-connection prepared-statement plan cache. Without
 //                       this, sustained-load connections never recycle.
@@ -21,7 +21,7 @@ if (process.env.DNAH_PRODUCTION === '1' && url === DEFAULT_URL) {
 //                             runaway queries (missing index → seq scan). Bg
 //                             jobs needing longer can `SET LOCAL statement_timeout=0`.
 //   application_name   — shows in pg_stat_activity per CP process.
-const poolMax = parseInt(process.env.DNAH_DB_POOL_MAX ?? '64');
+const poolMax = parseInt(process.env.AEC_DB_POOL_MAX ?? '64');
 export const sql = postgres(url, {
   max: poolMax,
   idle_timeout: 30,
@@ -40,7 +40,7 @@ export const db = drizzle(sql, { schema });
 // or near saturation, so operators see it in journal before users hit 504s.
 // `sql.parameters` is active connections; `sql.queue` is the in-process wait
 // queue (postgres-js queues requests when max is reached).
-if (process.env.DNAH_DB_POOL_MONITOR !== '0') {
+if (process.env.AEC_DB_POOL_MONITOR !== '0') {
   setInterval(() => {
     const active = (sql as any).parameters?.length ?? 0;
     const queued = (sql as any).queue?.length ?? 0;

@@ -3,35 +3,35 @@
 #
 # Run as:
 #   bash verify/spec-audit.sh                          # tests against 127.0.0.1
-#   DNAH_API_URL=http://51.159.202.231:3000 bash ...   # tests against deployed
+#   AEC_API_URL=http://51.159.202.231:3000 bash ...   # tests against deployed
 #
 # Each spec bullet → one test → PASS/FAIL line. Final summary maps:
 #   spec section → done / partial / missing
 # Mirrors the spec structure exactly so a reviewer can read top-to-bottom.
 
 set -uo pipefail
-API=${DNAH_API_URL:-http://127.0.0.1:3000}
-TOKEN=${DNAH_TOKEN:-dev_admin_token_change_me}
+API=${AEC_API_URL:-http://127.0.0.1:3000}
+TOKEN=${AEC_TOKEN:-dev_admin_token_change_me}
 H="Authorization: Bearer $TOKEN"
 J="Content-Type: application/json"
 # ROOT auto-detection: walk up from the script's dir until we find the repo root.
-# Override via DNAH_REPO=/path/to/daytonah if running from a copied script.
+# Override via AEC_REPO=/path/to/aegent-cloud if running from a copied script.
 detect_root() {
-  if [ -n "${DNAH_REPO:-}" ] && [ -f "$DNAH_REPO/apps/api/src/server.ts" ]; then echo "$DNAH_REPO"; return; fi
+  if [ -n "${AEC_REPO:-}" ] && [ -f "$AEC_REPO/apps/api/src/server.ts" ]; then echo "$AEC_REPO"; return; fi
   local d; d=$(cd "$(dirname "$0")" && pwd)
   while [ "$d" != "/" ]; do
     if [ -f "$d/apps/api/src/server.ts" ]; then echo "$d"; return; fi
     d=$(dirname "$d")
   done
   # fallback common locations
-  for c in /home/ubuntu/daytonah /opt/daytonah; do
+  for c in /home/ubuntu/aegent-cloud /opt/daytonah; do
     [ -f "$c/apps/api/src/server.ts" ] && echo "$c" && return
   done
   echo ""
 }
 ROOT=$(detect_root)
 if [ -z "$ROOT" ]; then
-  echo "ERROR: couldn't find repo root. Set DNAH_REPO=/path/to/daytonah." >&2
+  echo "ERROR: couldn't find repo root. Set AEC_REPO=/path/to/aegent-cloud." >&2
   exit 2
 fi
 echo "  repo root: $ROOT"
@@ -97,7 +97,7 @@ cleanup_sandbox() { [ -n "${ID:-}" ] && curl -fsS -X DELETE "$API/v1/sandboxes/$
 trap cleanup_sandbox EXIT
 
 echo "════════════════════════════════════════════════════════════════"
-echo "  DaytoNah spec audit — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "  AegentCloud spec audit — $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "  API: $API"
 echo "════════════════════════════════════════════════════════════════"
 

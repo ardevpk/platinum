@@ -11,7 +11,7 @@ package main
 //                                       (ping / exec / stat / list / mkdir / delete / write_file)
 //   POST /v1/vsock-rpc-stream/<sbx>    single request, streamed bytes back
 //                                       (read_file: ack frame + raw bytes + EOF)
-//   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: dnah-pty → bidi PTY pipe
+//   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: aec-pty → bidi PTY pipe
 //   GET  /v1/share/<sbx>/<op>          per-sandbox virtio-fs share (skips vsock)
 //                                       list / stat / get / put / mkdir / delete
 //
@@ -54,28 +54,28 @@ import (
 //
 // Auth layers, outermost to innermost:
 //   1. nftables on the host: only CP-box source IP can SYN to :18048
-//   2. TLS terminates here (DNAH_VSOCK_RPC_TLS_CERT/_KEY)
-//   3. Optional mTLS — when DNAH_VSOCK_RPC_CLIENT_CA is set, the client must
+//   2. TLS terminates here (AEC_VSOCK_RPC_TLS_CERT/_KEY)
+//   3. Optional mTLS — when AEC_VSOCK_RPC_CLIENT_CA is set, the client must
 //      present a cert signed by that CA, verified by ClientAuth=Require
 //   4. Bearer ADMIN_TOKEN
 //   5. Sandbox-id allowlist (sbx_<ulid>, no path tricks)
 func startVsockRPCProxy(addr string) {
 	expectedToken := strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
 	if expectedToken == "" {
-		log.Fatalf("[vsock-rpc] ADMIN_TOKEN must be set when DNAH_VSOCK_RPC_LISTEN is set")
+		log.Fatalf("[vsock-rpc] ADMIN_TOKEN must be set when AEC_VSOCK_RPC_LISTEN is set")
 	}
-	certFile := os.Getenv("DNAH_VSOCK_RPC_TLS_CERT")
-	keyFile  := os.Getenv("DNAH_VSOCK_RPC_TLS_KEY")
+	certFile := os.Getenv("AEC_VSOCK_RPC_TLS_CERT")
+	keyFile  := os.Getenv("AEC_VSOCK_RPC_TLS_KEY")
 	if certFile == "" || keyFile == "" {
-		log.Fatalf("[vsock-rpc] DNAH_VSOCK_RPC_TLS_CERT and _KEY must be set — refusing to serve cleartext")
+		log.Fatalf("[vsock-rpc] AEC_VSOCK_RPC_TLS_CERT and _KEY must be set — refusing to serve cleartext")
 	}
 
-	// mTLS: when DNAH_VSOCK_RPC_CLIENT_CA is set we require the caller to
+	// mTLS: when AEC_VSOCK_RPC_CLIENT_CA is set we require the caller to
 	// present a client cert signed by that CA. We use VerifyClientCertIfGiven
 	// off — we want hard-required. This is layer 3 of the defence stack
 	// (firewall → TLS server cert → client cert → bearer).
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if caFile := os.Getenv("DNAH_VSOCK_RPC_CLIENT_CA"); caFile != "" {
+	if caFile := os.Getenv("AEC_VSOCK_RPC_CLIENT_CA"); caFile != "" {
 		caPEM, err := os.ReadFile(caFile)
 		if err != nil {
 			log.Fatalf("[vsock-rpc] read client CA %s: %v", caFile, err)
@@ -187,7 +187,7 @@ func startVsockRPCProxy(addr string) {
 	// Bidirectional pipe for the in-VM PTY. The CP's browser-terminal handler
 	// can't reach the in-VM agent directly (it's vsock-only and the CP isn't on
 	// the host bridge), so the CP opens a TLS connection HERE, sends an HTTP
-	// Upgrade with `Upgrade: dnah-pty`, and from the 101 response onwards we
+	// Upgrade with `Upgrade: aec-pty`, and from the 101 response onwards we
 	// hijack the TCP socket and pipe raw bytes between it and the in-VM agent's
 	// PTY mode (op=pty handshake first). This replaces the broken
 	// `Bun.connect("10.42.x.x:18047")` path the CP used before — that hung
@@ -195,8 +195,8 @@ func startVsockRPCProxy(addr string) {
 	mux.HandleFunc("/v1/vsock-rpc-pty/", func(w http.ResponseWriter, r *http.Request) {
 		sandboxID, ok := checkAuthM(w, r, "/v1/vsock-rpc-pty/", http.MethodGet)
 		if !ok { return }
-		if !strings.EqualFold(r.Header.Get("Upgrade"), "dnah-pty") {
-			http.Error(w, "expected Upgrade: dnah-pty", http.StatusUpgradeRequired); return
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "aec-pty") {
+			http.Error(w, "expected Upgrade: aec-pty", http.StatusUpgradeRequired); return
 		}
 		hj, ok := w.(http.Hijacker)
 		if !ok { http.Error(w, "no hijack", http.StatusInternalServerError); return }
@@ -220,7 +220,7 @@ func startVsockRPCProxy(addr string) {
 
 		// Tell the client the upgrade is done. After this, the connection is
 		// raw bidirectional bytes — no more HTTP framing.
-		if _, err := brw.Writer.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: dnah-pty\r\nConnection: Upgrade\r\n\r\n"); err != nil { return }
+		if _, err := brw.Writer.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: aec-pty\r\nConnection: Upgrade\r\n\r\n"); err != nil { return }
 		if err := brw.Writer.Flush(); err != nil { return }
 
 		// Drain anything brw already buffered (the in-VM agent's pty ack JSON

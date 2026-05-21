@@ -1,8 +1,8 @@
-# Noisy neighbors & CPU overcommit — DaytoNah deep dive
+# Noisy neighbors & CPU overcommit — AegentCloud deep dive
 
 ## TL;DR
 
-- We advertise **20× CPU overcommit** (`DNAH_CPU_OVERCOMMIT=20`): an
+- We advertise **20× CPU overcommit** (`AEC_CPU_OVERCOMMIT=20`): an
   8-core host reports 160 schedulable cores. The scheduler trusts this
   count; the kernel never enforces it.
 - **No per-sandbox cgroup isolation.** Every Cloud Hypervisor process
@@ -44,7 +44,7 @@ queue via bridge → guest virtio-net). CPU, memory, disk: all shared.
 `hosts/host-agent/cmd/host-agent/main.go:3389-3392`:
 
 ```go
-cpu := getEnvInt("DNAH_CPU_OVERCOMMIT", 20)
+cpu := getEnvInt("AEC_CPU_OVERCOMMIT", 20)
 totalCores := runtime.NumCPU() * cpu
 ```
 
@@ -120,7 +120,7 @@ Create `/etc/systemd/system/dnah-vms.slice`:
 
 ```
 [Unit]
-Description=DaytoNah sandbox VMs
+Description=AegentCloud sandbox VMs
 
 [Slice]
 CPUWeight=10000
@@ -194,9 +194,9 @@ balancing without operator intervention.**
 
 ### Option D — tiered slices (premium tier)
 
-`dnah-vms-guaranteed.slice` with `CPUQuota=100%` per CH means real
+`aec-vms-guaranteed.slice` with `CPUQuota=100%` per CH means real
 hard CPU guarantee.
-`dnah-vms-burstable.slice` with `CPUWeight` only — today's behavior.
+`aec-vms-burstable.slice` with `CPUWeight` only — today's behavior.
 
 Spawn picks slice based on `metadata.tier`. Premium users pay more,
 get real isolation. Standard users share the burstable pool.

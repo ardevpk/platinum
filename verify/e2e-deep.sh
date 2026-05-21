@@ -15,25 +15,25 @@
 # the API alone can't tell us.
 #
 # Required env:
-#   DNAH_ADMIN_TOK   — bearer ADMIN_TOKEN
+#   AEC_ADMIN_TOK   — bearer ADMIN_TOKEN
 #
 # Optional:
-#   DNAH_API_URL     — default https://api.mikroos.com
-#   DNAH_CP_SSH      — default daytonah-cp
-#   DNAH_HOST_SSH    — default dnah-h1
-#   DNAH_TEMPLATE    — default kortix-computer
-#   DNAH_SMALL_TPL   — default dnah-base
+#   AEC_API_URL     — default https://api.mikroos.com
+#   AEC_CP_SSH      — default daytonah-cp
+#   AEC_HOST_SSH    — default dnah-h1
+#   AEC_TEMPLATE    — default kortix-computer
+#   AEC_SMALL_TPL   — default dnah-base
 #
 # Each finding prints ✓ (pass), ✗ (fail = bug), or ~ (skip).
 
 set -uo pipefail
 
-API="${DNAH_API_URL:-https://api.mikroos.com}"
-TOK="${DNAH_ADMIN_TOK:?set DNAH_ADMIN_TOK}"
-CP_SSH="${DNAH_CP_SSH:-daytonah-cp}"
-HOST_SSH="${DNAH_HOST_SSH:-dnah-h1}"
-TPL="${DNAH_TEMPLATE:-kortix-computer}"
-SMALL_TPL="${DNAH_SMALL_TPL:-dnah-base}"
+API="${AEC_API_URL:-https://api.mikroos.com}"
+TOK="${AEC_ADMIN_TOK:?set AEC_ADMIN_TOK}"
+CP_SSH="${AEC_CP_SSH:-daytonah-cp}"
+HOST_SSH="${AEC_HOST_SSH:-dnah-h1}"
+TPL="${AEC_TEMPLATE:-kortix-computer}"
+SMALL_TPL="${AEC_SMALL_TPL:-dnah-base}"
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
 RUN="deep-$(date +%s)-$$"
@@ -72,7 +72,7 @@ http_body_code() {
   local code; code=$(curl -sSL -o "$f" -w '%{http_code}' "$@")
   cat "$f"; echo "|||CODE=$code"; rm -f "$f"
 }
-PGPW="${DNAH_DB_PW:-}"
+PGPW="${AEC_DB_PW:-}"
 psql_q() {
   if [ -z "$PGPW" ]; then
     PGPW=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/dnah.env" 2>/dev/null)
@@ -468,12 +468,12 @@ if [ -n "$NET_SBX" ]; then
     [ "$found" -gt 0 ] && break
   done
   # actually the IP lives inside the guest; on host the TAP exists. Check tuntap.
-  tap_count_before=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'dnah-'" 2>/dev/null || echo 0)
+  tap_count_before=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'aec-'" 2>/dev/null || echo 0)
   echo "  baseline tuntap on $H_TRY: $tap_count_before  guest_ip=$ip"
   curl -sS -X DELETE -H "$H" "$API/v1/sandboxes/$NET_SBX" >/dev/null
   SBX_TO_DEL=("${SBX_TO_DEL[@]/$NET_SBX}")
   sleep 5
-  tap_count_after=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'dnah-'" 2>/dev/null || echo 0)
+  tap_count_after=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'aec-'" 2>/dev/null || echo 0)
   if [ "$tap_count_after" -le "$tap_count_before" ]; then
     ok "28. delete → TAP count not growing" "before=$tap_count_before after=$tap_count_after"
   else

@@ -25,7 +25,7 @@ SPEC=$(cat <<JSON
   "name": "$TPLNAME",
   "base_image": "alpine:3.20",
   "steps": [
-    { "op":"env",  "key":"DNAH_BUILT_VIA", "value":"spec" },
+    { "op":"env",  "key":"AEC_BUILT_VIA", "value":"spec" },
     { "op":"run",  "cmd":"echo built-via-spec > /etc/dnah-built-marker" },
     { "op":"apt",  "packages": [] }
   ],
@@ -67,11 +67,11 @@ for t in json.load(sys.stdin):
   echo "$ROW" | grep -q "alpine:3.20|sleep infinity|True|ready" && ok "image, entrypoint, build_spec, state all populated (via API)" || nok "row shape unexpected: $ROW"
 fi
 
-H1 "4. skills/dnah/SKILL.md exists"
-[ -f skills/dnah/SKILL.md ] && ok "skills file present" || nok "skills file missing"
+H1 "4. skills/aec/SKILL.md exists"
+[ -f skills/aec/SKILL.md ] && ok "skills file present" || nok "skills file missing"
 
 H1 "5. SDK Template class exported"
-grep -q "export { Template }" sdk-ts/src/index.ts && ok "Template exported from @daytonah/sdk" || nok "Template not exported"
+grep -q "export { Template }" sdk-ts/src/index.ts && ok "Template exported from @aegent-cloud/sdk" || nok "Template not exported"
 
 echo
 echo "═══ result ═══"

@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="dnah-cover.png" alt="DaytoNah" width="100%" />
+  <img src="aec-cover.png" alt="Aegent Cloud" width="100%" />
 </p>
 
-<h1 align="center">DaytoNah</h1>
+<h1 align="center">Aegent Cloud</h1>
 
 <p align="center">
   <b>Hardware-isolated sandboxes for developers and AI agents.</b><br/>
@@ -55,8 +55,8 @@ Two-layer cap, so the ticket inventory and the actual cabin pressure are indepen
 
 | Knob | Default | Job |
 |---|---:|---|
-| `DNAH_CPU_OVERCOMMIT` | `20` | ticket ceiling — `cpu_total = physical × 20`. How many `cpu=1` tickets we'll sell. |
-| `DNAH_HOST_CPU_REFUSE_PCT` | `85` | failsafe — scheduler refuses placement when host-agent-reported `cpu_used_pct` (from `/proc/stat`, sent every 5 s heartbeat) is above this. Fail-open if metadata missing. |
+| `AEC_CPU_OVERCOMMIT` | `20` | ticket ceiling — `cpu_total = physical × 20`. How many `cpu=1` tickets we'll sell. |
+| `AEC_HOST_CPU_REFUSE_PCT` | `85` | failsafe — scheduler refuses placement when host-agent-reported `cpu_used_pct` (from `/proc/stat`, sent every 5 s heartbeat) is above this. Fail-open if metadata missing. |
 
 Empirics from `verify/perf-realapp.sh` + `perf-saturate.sh` (12-core host, 30 sandboxes each running a Python `ThreadingHTTPServer` doing 50 KiB alloc + 200 SHA-256 rounds/req — representative of a "small API endpoint" workload):
 
@@ -79,12 +79,12 @@ Full methodology + per-VM cgroup fairness numbers + saturation timeline in [`PER
 ## Quick start
 
 ```bash
-npm i @daytonah/sdk          # or:  pip install daytonah-sdk
+npm i @aegent-cloud/sdk          # or:  pip install aegent-cloud-sdk
 ```
 
 ```ts
-import { DaytoNah } from "@daytonah/sdk";
-const dn = new DaytoNah({ url: process.env.DNAH_API_URL!, token: process.env.DNAH_TOKEN! });
+import { AegentCloud } from "@aegent-cloud/sdk";
+const dn = new AegentCloud({ url: process.env.AEC_API_URL!, token: process.env.AEC_TOKEN! });
 
 const sbx = await dn.sandboxes.create({ template: "dnah-base", type: "ephemeral" });
 await sbx.exec(["uname", "-a"]);
@@ -92,7 +92,7 @@ await sbx.fork();                                            // ~66 ms
 await sbx.delete();
 ```
 
-**E2B drop-in:** `E2B_API_URL=$DNAH_API_URL E2B_API_KEY=$DNAH_TOKEN` — upstream `@e2b/code-interpreter` works unchanged.
+**E2B drop-in:** `E2B_API_URL=$AEC_API_URL E2B_API_KEY=$AEC_TOKEN` — upstream `@e2b/code-interpreter` works unchanged.
 
 ## Architecture
 
@@ -118,16 +118,16 @@ await sbx.delete();
 
 - **Guest plane:** `virtio-blk` rootfs + hot-attach volumes, `virtio-net` on `dnah-br0`, `virtio-fs` per-sandbox share at `/mnt/dnah-share`, `AF_VSOCK :18047` for control RPC.
 - **Storage:** XFS reflinks → O(1) per-VM rootfs; KSM dedupes guest pages.
-- **Scale:** per-host warm pools, per-region scheduler with two-layer cap (`DNAH_CPU_OVERCOMMIT=20` ticket ceiling + `DNAH_HOST_CPU_REFUSE_PCT=85` real-CPU failsafe — see Capacity above), S3-backed cross-host archive.
+- **Scale:** per-host warm pools, per-region scheduler with two-layer cap (`AEC_CPU_OVERCOMMIT=20` ticket ceiling + `AEC_HOST_CPU_REFUSE_PCT=85` real-CPU failsafe — see Capacity above), S3-backed cross-host archive.
 
 ## Deploy
 
 ```bash
-git clone https://github.com/kubet/daytonah /opt/daytonah && cd /opt/daytonah
+git clone https://github.com/kubet/aegent-cloud /opt/daytonah && cd /opt/daytonah
 sudo bash infra/01-bootstrap.sh && sudo reboot                          # Postgres + KVM + Bun + hardening
 sudo bash infra/{02-verify,03-network,ch/install,migrate}.sh            # network + CH + schema
 sudo cp infra/systemd/*.service /etc/systemd/system/ && sudo systemctl daemon-reload
-sudo systemctl enable --now daytonah-{network,control-plane,host-agent,edge-proxy}
+sudo systemctl enable --now aegent-cloud-{network,control-plane,host-agent,edge-proxy}
 ```
 
 Add a sandbox host from the dashboard (super-admin → **Cluster → + add host**):

@@ -11,13 +11,13 @@
 #      from disk pulls the archive back from S3 and brings the sandbox up
 #   5. Exec works post-restore
 #
-# Reads the same DNAH_S3_* env vars as host-agent — required.
+# Reads the same AEC_S3_* env vars as host-agent — required.
 #
 set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
-PSQL_RUN() { ${DNAH_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc} "$1"; }
+PSQL_RUN() { ${AEC_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc} "$1"; }
 
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }
@@ -27,7 +27,7 @@ H1()  { echo; echo "═══ $* ═══"; }
 # Need the same S3 creds the host-agent runs with so we can probe the bucket
 # directly. Pull them from the systemd drop-in (mode 0600 root-only — sudo
 # needed) when not set in env.
-if [ -z "${DNAH_S3_ACCESS_KEY:-}" ]; then
+if [ -z "${AEC_S3_ACCESS_KEY:-}" ]; then
   CONF=/etc/systemd/system/daytonah-host-agent.service.d/10-s3.conf
   if sudo -n test -r "$CONF" 2>/dev/null; then
     set -a
@@ -35,8 +35,8 @@ if [ -z "${DNAH_S3_ACCESS_KEY:-}" ]; then
     set +a
   fi
 fi
-[ -n "${DNAH_S3_ENDPOINT:-}" ] && [ -n "${DNAH_S3_BUCKET:-}" ] && [ -n "${DNAH_S3_ACCESS_KEY:-}" ] || {
-  echo "  ✗ DNAH_S3_* env not set — can't probe bucket from this script"
+[ -n "${AEC_S3_ENDPOINT:-}" ] && [ -n "${AEC_S3_BUCKET:-}" ] && [ -n "${AEC_S3_ACCESS_KEY:-}" ] || {
+  echo "  ✗ AEC_S3_* env not set — can't probe bucket from this script"
   exit 1
 }
 
@@ -45,9 +45,9 @@ s3_head() {
   local key="$1"
   python3 - <<PYEOF
 import os, hmac, hashlib, datetime, sys, urllib.request
-ak=os.environ['DNAH_S3_ACCESS_KEY']; sk=os.environ['DNAH_S3_SECRET_KEY']
-region=os.environ['DNAH_S3_REGION']; bucket=os.environ['DNAH_S3_BUCKET']
-endpoint=os.environ['DNAH_S3_ENDPOINT']; key="$key"
+ak=os.environ['AEC_S3_ACCESS_KEY']; sk=os.environ['AEC_S3_SECRET_KEY']
+region=os.environ['AEC_S3_REGION']; bucket=os.environ['AEC_S3_BUCKET']
+endpoint=os.environ['AEC_S3_ENDPOINT']; key="$key"
 host=f"{bucket}.{endpoint}"; payload_hash=hashlib.sha256(b'').hexdigest()
 now=datetime.datetime.now(datetime.timezone.utc)
 amz=now.strftime('%Y%m%dT%H%M%SZ'); ds=now.strftime('%Y%m%d')
@@ -78,7 +78,7 @@ done
 [ "$ST" = "running" ] && ok "sandbox running" || { nok "stuck $ST"; exit 1; }
 
 # Drop a marker file so we can verify the same filesystem comes back post-restore.
-curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave6-marker > /tmp/dnah-wave6.txt"]}' >/dev/null
+curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave6-marker > /tmp/aec-wave6.txt"]}' >/dev/null
 ok "marker file written inside guest"
 
 curl -fsS -X POST $API/v1/sandboxes/$SBX/pause -H "$H" >/dev/null
@@ -135,7 +135,7 @@ done
 
 H1 "6. marker file survived the round-trip (S3 archive → restore → exec)"
 if [ "$ST" = "running" ]; then
-  MARK=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/dnah-wave6.txt"]}' \
+  MARK=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/aec-wave6.txt"]}' \
     | python3 -c 'import json,sys;d=json.load(sys.stdin).get("result") or {};print((d.get("stdout") or "").strip())')
   [ "$MARK" = "wave6-marker" ] && ok "marker file content preserved end-to-end" || nok "marker lost: '$MARK'"
 fi

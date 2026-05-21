@@ -1,4 +1,4 @@
-// DaytoNah edge proxy — Bun.serve.
+// AegentCloud edge proxy — Bun.serve.
 // Routes  http(s)://<port>-<sbx_short_id>.<host_ip>.nip.io  →  internal VM ip:port
 // Source of truth: Postgres `sandboxes` table (internalIp + exposedPorts).
 //
@@ -290,7 +290,7 @@ const server = Bun.serve<WSData>({
     // ── HTTP forward ──
     const upstream = `http://${route.internalIp}:${parsed.port}${pathAndQs}`;
     const fwHeaders = new Headers(req.headers);
-    fwHeaders.set('host', `${parsed.port}-${parsed.shortId}.dnah.local`);
+    fwHeaders.set('host', `${parsed.port}-${parsed.shortId}.aec.local`);
     fwHeaders.set('x-forwarded-for', srv.requestIP(req)?.address ?? '');
     fwHeaders.set('x-forwarded-host', host);
     fwHeaders.set('x-forwarded-proto', 'http');

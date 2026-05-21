@@ -3,8 +3,8 @@
 # Non-destructive: spawns sandboxes under our own auth, then deletes them.
 #
 # Two modes:
-#   API=http://127.0.0.1:3000 DNAH_ADMIN_TOK=... bash verify/stress-and-isolation.sh
-#   API=https://api.mikroos.com DNAH_ADMIN_TOK=...  (slower — WAN RTT)
+#   API=http://127.0.0.1:3000 AEC_ADMIN_TOK=... bash verify/stress-and-isolation.sh
+#   API=https://api.mikroos.com AEC_ADMIN_TOK=...  (slower — WAN RTT)
 #
 # What it proves:
 #   §1  Functional sweep — spawn, exec, files, share, snapshot, restore,
@@ -20,7 +20,7 @@
 
 set -uo pipefail
 API="${API:-https://api.mikroos.com}"
-TOK="${DNAH_ADMIN_TOK:?set DNAH_ADMIN_TOK}"
+TOK="${AEC_ADMIN_TOK:?set AEC_ADMIN_TOK}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 

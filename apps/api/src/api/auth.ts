@@ -22,7 +22,7 @@ const COOKIE_OPTIONS  = (maxAgeSec: number, secure: boolean) =>
   // Secure attribute only when CP is fronted by TLS — the local dev box runs HTTP.
   `${COOKIE_NAME}=${'$$'}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}` + (secure ? '; Secure' : '');
 
-function isProd(): boolean { return process.env.DNAH_PRODUCTION === '1'; }
+function isProd(): boolean { return process.env.AEC_PRODUCTION === '1'; }
 
 async function passwordHash(pw: string): Promise<string> {
   // Bun.password supports argon2id by default — safer than rolling our own.
@@ -34,10 +34,10 @@ async function passwordVerify(pw: string, h: string): Promise<boolean> {
   return await Bun.password.verify(pw, h);
 }
 
-// Cookie domain. Set DNAH_COOKIE_DOMAIN=mikroos.com so the dashboard at
+// Cookie domain. Set AEC_COOKIE_DOMAIN=mikroos.com so the dashboard at
 // web.mikroos.com can reuse the session cookie set by api.mikroos.com (same
 // registrable domain → SameSite=Lax is sufficient).
-const COOKIE_DOMAIN = process.env.DNAH_COOKIE_DOMAIN ?? '';
+const COOKIE_DOMAIN = process.env.AEC_COOKIE_DOMAIN ?? '';
 
 function buildCookie(token: string, maxAgeSec: number): string {
   let v = `${COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`;
@@ -92,15 +92,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // closed/invite-only/allowlist instead of letting users hit a dead-end.
   // Cheap + cacheable; safe to expose (no secrets, just policy flags).
   .get('/config', async (c) => {
-    const mode = (process.env.DNAH_SIGNUP_MODE ?? 'open').toLowerCase();
+    const mode = (process.env.AEC_SIGNUP_MODE ?? 'open').toLowerCase();
     // passwordResetEnabled = there is a wired email delivery path. Until then
     // the dashboard hides "Forgot password?" — without an email queue the
     // user would request a code and never receive one (the code is also no
     // longer logged after the auth.ts security fix).
     const passwordResetEnabled =
-      process.env.DNAH_SIGNUP_MODE_DEV_EXPOSE_PW_CODE === '1' ||
-      !!process.env.DNAH_SMTP_URL ||
-      !!process.env.DNAH_EMAIL_QUEUE_URL;
+      process.env.AEC_SIGNUP_MODE_DEV_EXPOSE_PW_CODE === '1' ||
+      !!process.env.AEC_SMTP_URL ||
+      !!process.env.AEC_EMAIL_QUEUE_URL;
     return c.json({
       signupMode: mode,
       signupsOpen: mode === 'open' || mode === 'allowlist',
@@ -113,26 +113,26 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = SignupBody.parse(await c.req.json());
 
     // Per-IP throttle: cap new signups so a bot can't farm accounts. Burst
-    // 3 per IP per hour by default; tune with DNAH_SIGNUP_PER_IP_PER_HOUR.
+    // 3 per IP per hour by default; tune with AEC_SIGNUP_PER_IP_PER_HOUR.
     const ip = clientIp(c);
     if (ip && !signupBucketAllow(ip)) {
       return c.json({ error: 'too many signups from this address — wait an hour' }, 429);
     }
 
-    // Mode gate. DNAH_SIGNUP_MODE = open | allowlist | invite-only | closed
+    // Mode gate. AEC_SIGNUP_MODE = open | allowlist | invite-only | closed
     //   open       — anyone can create an account (default; rate-limited above).
-    //   allowlist  — DNAH_SIGNUP_ALLOW="example.com,acme.com,vip@x.com"
+    //   allowlist  — AEC_SIGNUP_ALLOW="example.com,acme.com,vip@x.com"
     //                Email matches if the full address OR its domain is listed.
     //   invite-only — signup needs a valid org_invite for this email; the
     //                 invite is consumed atomically with account creation,
     //                 putting the user straight into the inviter's org.
     //   closed     — signup endpoint is dead (use it after onboarding ends).
-    const mode = (process.env.DNAH_SIGNUP_MODE ?? 'open').toLowerCase();
+    const mode = (process.env.AEC_SIGNUP_MODE ?? 'open').toLowerCase();
     if (mode === 'closed') {
       return c.json({ error: 'signups are disabled — contact your operator for an invite' }, 403);
     }
     if (mode === 'allowlist') {
-      const list = (process.env.DNAH_SIGNUP_ALLOW ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+      const list = (process.env.AEC_SIGNUP_ALLOW ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
       const domain = body.email.split('@')[1] ?? '';
       const ok = list.includes(body.email) || list.includes(domain);
       if (!ok) return c.json({ error: 'this email is not on the signup allowlist' }, 403);
@@ -208,7 +208,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const [u] = await db.select().from(users).where(eq(users.email, body.email)).limit(1);
     if (ip) signupBucketRecord(ip);
-    const expose = process.env.DNAH_RETURN_RESET_CODE === '1' || process.env.DNAH_PRODUCTION !== '1';
+    const expose = process.env.AEC_RETURN_RESET_CODE === '1' || process.env.AEC_PRODUCTION !== '1';
     // CRITICAL: same response body shape regardless of whether the email
     // exists. Earlier the no-account branch returned message='if an account
     // exists…' while the existing-account branch returned a different
@@ -683,7 +683,7 @@ setInterval(() => {
 
 // ── signup throttle: cap accounts created per IP per hour ────────────
 const SIGNUP_WINDOW_MS = 60 * 60 * 1000;
-const SIGNUP_MAX_PER_IP = parseInt(process.env.DNAH_SIGNUP_PER_IP_PER_HOUR ?? '3');
+const SIGNUP_MAX_PER_IP = parseInt(process.env.AEC_SIGNUP_PER_IP_PER_HOUR ?? '3');
 const signupBucket = new Map<string, { count: number; until: number }>();
 function signupBucketAllow(ip: string): boolean {
   const now = Date.now();

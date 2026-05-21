@@ -68,8 +68,8 @@ func redactSecrets(s string) string {
 // well-known location if INFRA_DIR isn't exported.
 func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
 	scriptCandidates := []string{
-		os.Getenv("DNAH_TEMPLATE_BUILDER"),
-		"/home/ubuntu/daytonah/infra/scripts/template-from-docker.sh",
+		os.Getenv("AEC_TEMPLATE_BUILDER"),
+		"/home/ubuntu/aegent-cloud/infra/scripts/template-from-docker.sh",
 		"/opt/daytonah/infra/scripts/template-from-docker.sh",
 	}
 	var script string
@@ -78,7 +78,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 		if _, err := os.Stat(p); err == nil { script = p; break }
 	}
 	if script == "" {
-		return "", fmt.Errorf("template-from-docker.sh not found (set DNAH_TEMPLATE_BUILDER)")
+		return "", fmt.Errorf("template-from-docker.sh not found (set AEC_TEMPLATE_BUILDER)")
 	}
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
@@ -118,7 +118,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 // Step ops: env / workdir / user / run / pip / npm / apt / copy.
 // Anything unknown is silently skipped — callers should send valid ops.
 func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
-	work, err := os.MkdirTemp("", "dnah-build-*")
+	work, err := os.MkdirTemp("", "aec-build-*")
 	if err != nil { return "", err }
 	defer os.RemoveAll(work)
 
@@ -174,7 +174,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 		return dockerfile, err
 	}
 
-	localTag := "dnah-build/" + name + ":" + ulidShort()
+	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
 	args := []string{"podman", "build", "-t", localTag, "--no-cache=false", work}
 	if os.Geteuid() != 0 { args = append([]string{"sudo"}, args...) }
@@ -189,8 +189,8 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// Hand off to template-from-docker.sh. Re-uses every code path: extract,
 	// inject invm-agent, mkfs.ext4, install at rootfsPath.
 	scriptCandidates := []string{
-		os.Getenv("DNAH_TEMPLATE_BUILDER"),
-		"/home/ubuntu/daytonah/infra/scripts/template-from-docker.sh",
+		os.Getenv("AEC_TEMPLATE_BUILDER"),
+		"/home/ubuntu/aegent-cloud/infra/scripts/template-from-docker.sh",
 	}
 	var script string
 	for _, p := range scriptCandidates { if p == "" { continue }; if _, err := os.Stat(p); err == nil { script = p; break } }

@@ -92,7 +92,7 @@ host-agent pollLoop (every 25 ms)
   │   ├── watchCHExit goroutine
   │   ├── chmod vsock.sock 0666 (CP runs as different uid)
   │   └── (returns the new IP)
-  ├── waitForGuestReady (vsock probe, up to DNAH_GUEST_READY_TIMEOUT_S)
+  ├── waitForGuestReady (vsock probe, up to AEC_GUEST_READY_TIMEOUT_S)
   └── POST /internal/hosts/:id/commands/complete
        status='done', sandbox.state='running', internal_ip=…
 
@@ -281,7 +281,7 @@ changes (org_id, started_at, etc).
 
 The SDK call:
 ```ts
-const dn = new DaytoNah({ url: 'https://api.mikroos.com',
+const dn = new AegentCloud({ url: 'https://api.mikroos.com',
                           token: 'dnah_live_…' });
 
 const sbx = await dn.sandboxes.create({
@@ -350,7 +350,7 @@ same-rack monitoring scraper → 10-15 ms.
    user-side problem.
 
 4. **Slow first boot of a stopped VM.** loadAndResume + waitForGuestReady
-   with `DNAH_GUEST_READY_TIMEOUT_S=90` (set higher than the 15s default
+   with `AEC_GUEST_READY_TIMEOUT_S=90` (set higher than the 15s default
    for prod). 8 GiB resume can stretch to 30-60 s on a busy host.
 
 5. **Audit/billing/webhook fire-and-forget can drop on a CP crash mid-

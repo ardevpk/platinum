@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DaytoNah — verify host hardening took effect after reboot.
+# AegentCloud — verify host hardening took effect after reboot.
 
 set -euo pipefail
 ok()   { printf "\033[32m✓\033[0m %s\n" "$*"; }
@@ -7,7 +7,7 @@ warn() { printf "\033[33m⚠\033[0m %s\n" "$*"; }
 err()  { printf "\033[31m✗\033[0m %s\n" "$*"; FAIL=1; }
 FAIL=0
 
-echo "═════ DaytoNah host verify ═════"
+echo "═════ AegentCloud host verify ═════"
 
 # 1. KVM
 [ -e /dev/kvm ] && ok "/dev/kvm present" || err "/dev/kvm missing"
@@ -63,9 +63,9 @@ for f in /sys/devices/system/cpu/vulnerabilities/*; do
   esac
 done
 
-# 9. daytonah user + group
+# 9. aegent-cloud user + group
 id daytonah >/dev/null 2>&1 && ok "user 'daytonah' exists" || err "user 'daytonah' missing"
-groups daytonah 2>/dev/null | grep -qw kvm && ok "daytonah in kvm group" || err "daytonah NOT in kvm group"
+groups aegent-cloud 2>/dev/null | grep -qw kvm && ok "aegent-cloud in kvm group" || err "aegent-cloud NOT in kvm group"
 
 # 10. Postgres
 if pg_isready -h 127.0.0.1 -U daytonah_admin -d daytonah -t 3 >/dev/null 2>&1; then

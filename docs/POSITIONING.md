@@ -1,6 +1,6 @@
-# Where DaytoNah sits
+# Where AegentCloud sits
 
-A frank look at the sandbox-cloud landscape and the cases DaytoNah is built for.
+A frank look at the sandbox-cloud landscape and the cases AegentCloud is built for.
 
 ## The five-bucket map
 
@@ -12,36 +12,36 @@ Sandbox / remote-execution products tend to land in one of these buckets:
 | **Container sandboxes** | Replit, GitHub Codespaces, Daytona OSS (devcontainer mode) | namespaces + cgroups | trust the kernel |
 | **Hardened containers** | gVisor, kata-containers, Sysbox | user-space kernel / nested namespaces | trust user-space syscall reimplementation OR a 2nd kernel |
 | **Hosted microVM clouds (managed)** | E2B, Modal sandboxes, Daytona Cloud, Vercel sandboxes, Anthropic Code Execution | Firecracker / CH (their infra) | their problem, you can't see it |
-| **Self-host microVM cloud** | **DaytoNah**, Fly Machines (kinda), QEMU-by-hand DIY | Cloud Hypervisor microVMs on your KVM | you own the host, primitives are documented |
+| **Self-host microVM cloud** | **AegentCloud**, Fly Machines (kinda), QEMU-by-hand DIY | Cloud Hypervisor microVMs on your KVM | you own the host, primitives are documented |
 
-DaytoNah is the only thing in bucket 5 you can `git clone` and run on a fresh Ubuntu box in 30 minutes. That's the position.
+AegentCloud is the only thing in bucket 5 you can `git clone` and run on a fresh Ubuntu box in 30 minutes. That's the position.
 
 ## Vs the named alternatives
 
 ### Vs E2B
-- **API shape:** their SDKs work unchanged — `E2B_API_URL=$DNAH_API_URL` + `E2B_API_KEY=$DNAH_TOKEN`. We accept their `templateID` body and ship `/pause`, `/resume`, `/files/watch`, `/sessions`, `/git/*`.
+- **API shape:** their SDKs work unchanged — `E2B_API_URL=$AEC_API_URL` + `E2B_API_KEY=$AEC_TOKEN`. We accept their `templateID` body and ship `/pause`, `/resume`, `/files/watch`, `/sessions`, `/git/*`.
 - **Isolation:** they're Firecracker-on-AWS-Nitro; we're Cloud Hypervisor on stock KVM. Same security class, no managed cloud markup.
 - **What we don't do:** their managed multi-region routing, sandbox-marketplace ecosystem. If you want SaaS you keep using E2B.
 - **What we add:** virtio-fs share (no GB-of-data-over-vsock), signed Ed25519 snapshots, host fleet you can audit, hot volume attach.
 
 ### Vs Daytona (the OSS workspace tool, not Daytona Cloud)
-- Different problem class. Daytona OSS gives developers reproducible dev workspaces (devcontainer + ssh + IDE). DaytoNah gives agents ephemeral compute.
+- Different problem class. Daytona OSS gives developers reproducible dev workspaces (devcontainer + ssh + IDE). AegentCloud gives agents ephemeral compute.
 - We borrow Daytona's lifecycle vocabulary (`auto_stop_minutes` / `auto_archive_days` / `auto_delete_days`, `type: ephemeral`) because their defaults are sensible and their SDK users can move over without a rewrite.
 
 ### Vs Modal
-- Modal is a serverless compute platform — you ship Python functions, they run them. DaytoNah is a sandbox cloud — you get a microVM you `exec` into.
-- Both are CH-class isolation. Modal is much bigger surface (their Image API, mounts, distributed-functions, GPUs at scale). DaytoNah is the lower-level primitive.
-- If your workload is "a function that runs on demand" — use Modal. If it's "an agent that needs a persistent Linux VM with a shell" — DaytoNah.
+- Modal is a serverless compute platform — you ship Python functions, they run them. AegentCloud is a sandbox cloud — you get a microVM you `exec` into.
+- Both are CH-class isolation. Modal is much bigger surface (their Image API, mounts, distributed-functions, GPUs at scale). AegentCloud is the lower-level primitive.
+- If your workload is "a function that runs on demand" — use Modal. If it's "an agent that needs a persistent Linux VM with a shell" — AegentCloud.
 
 ### Vs Anthropic Code Execution / OpenAI Code Interpreter
 - They are the managed in-process bucket. Fine for "run this snippet of Python on this dataframe."
 - Not fine for: spinning up your own services, hosting an HTTP server, persistent disk between calls, GPU access, custom Docker images, root inside the VM, anything that touches the network you don't tightly control.
-- Use them for the simple case; reach for DaytoNah when you outgrow.
+- Use them for the simple case; reach for AegentCloud when you outgrow.
 
 ### Vs Fly Machines
 - Fly is closest in spirit — bare-metal-ish, microVM per workload, you can stop/start cheaply.
-- Fly is a managed platform with a CLI; their core isn't open. DaytoNah is the same primitive served from your own hardware with the control plane in the open.
-- Fly has dramatically more polish around networking, regions, anycast. DaytoNah has a Postgres you can `psql` into and a CH process you can `strace`.
+- Fly is a managed platform with a CLI; their core isn't open. AegentCloud is the same primitive served from your own hardware with the control plane in the open.
+- Fly has dramatically more polish around networking, regions, anycast. AegentCloud has a Postgres you can `psql` into and a CH process you can `strace`.
 
 ### Vs "just run Docker / Kubernetes"
 - Containers share the host kernel. A kernel CVE inside one container is potentially a CVE for every container on the box. CH gives you a separate kernel per sandbox.
@@ -74,7 +74,7 @@ DaytoNah is the only thing in bucket 5 you can `git clone` and run on a fresh Ub
 ## Use cases we are *not* the answer for
 
 - **Stateless function compute.** You want Modal, Lambda, or Cloudflare Workers.
-- **Highly available web apps.** This isn't an app platform. Run your Bun/Node app under a normal orchestrator; use DaytoNah for the per-tenant sandbox compute it spawns.
+- **Highly available web apps.** This isn't an app platform. Run your Bun/Node app under a normal orchestrator; use AegentCloud for the per-tenant sandbox compute it spawns.
 - **GUI dev environments for humans.** Daytona OSS / Coder / Codespaces are purpose-built for that, with the IDE plumbing we don't ship.
 
 ## The honest constraint list

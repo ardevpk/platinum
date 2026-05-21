@@ -32,13 +32,13 @@
 import { sql } from './db/client';
 import { connect as bunConnect, type Socket } from 'bun';
 
-// Hostname suffix the gateway responds to. Set DNAH_SBX_DOMAIN=sbx.your.dom.
+// Hostname suffix the gateway responds to. Set AEC_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
-const SBX_DOMAIN = (process.env.DNAH_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+const SBX_DOMAIN = (process.env.AEC_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
 
 // Where each sandbox host's edge-proxy lives. The default `:80` matches the
 // systemd unit. Override only if you remap.
-const EDGE_PORT = parseInt(process.env.DNAH_EDGE_PORT ?? '80');
+const EDGE_PORT = parseInt(process.env.AEC_EDGE_PORT ?? '80');
 
 export function sandboxDomainConfigured(): string { return SBX_DOMAIN; }
 

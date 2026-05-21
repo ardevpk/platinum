@@ -1,5 +1,5 @@
 [Unit]
-Description=DaytoNah edge proxy (Bun)
+Description=AegentCloud edge proxy (Bun)
 After=network-online.target daytonah-control-plane.service
 Wants=network-online.target
 

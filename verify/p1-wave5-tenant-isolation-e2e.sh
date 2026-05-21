@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # verify/p1-wave5-tenant-isolation-e2e.sh
 #
-# Multi-tenancy in DaytoNah is enforced at the application layer — every query
+# Multi-tenancy in AegentCloud is enforced at the application layer — every query
 # carries `WHERE org_id = $auth.orgId`. This test proves that boundary holds
 # for every sandbox-touching operation: Org A's API key cannot read, exec,
 # expose, fork, snapshot, pause, resume, or delete Org B's sandbox, and
@@ -10,13 +10,13 @@
 # Runs on the host (needs psql to bootstrap two non-admin orgs + their API
 # keys directly; no public org-create endpoint exists yet).
 #
-#   ssh daytonah-host bash /home/ubuntu/daytonah/verify/p1-wave5-tenant-isolation-e2e.sh
+#   ssh aegent-cloud-host bash /home/ubuntu/aegent-cloud/verify/p1-wave5-tenant-isolation-e2e.sh
 #
 set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H_ADMIN="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
-PSQL_RUN() { ${DNAH_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc} "$1"; }
+PSQL_RUN() { ${AEC_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc} "$1"; }
 
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }

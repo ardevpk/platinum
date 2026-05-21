@@ -20,7 +20,7 @@ import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 
-// CreateBody accepts BOTH DaytoNah-native fields AND the E2B SDK shape so the e2b-code-interpreter
+// CreateBody accepts BOTH AegentCloud-native fields AND the E2B SDK shape so the e2b-code-interpreter
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
 //   { templateID, metadata, envVars, autoPause, timeout }
 // We map templateID → template, leave the rest passthrough.
@@ -338,7 +338,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (auth.role !== 'admin') {
         await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${'sbx-spawn:' + auth.orgId}))`);
 
-        const cap = parseInt(process.env.DNAH_ORG_MAX_SANDBOXES ?? '25');
+        const cap = parseInt(process.env.AEC_ORG_MAX_SANDBOXES ?? '25');
         const [{ count }] = await tx.execute(sqlExpr`
           SELECT count(*)::int AS count FROM sandboxes
            WHERE org_id = ${auth.orgId}
@@ -347,7 +347,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `) as any;
         if (count >= cap) { outcome = { kind: 'cap_exceeded', count, cap }; return; }
 
-        const inflightCap = parseInt(process.env.DNAH_ORG_MAX_INFLIGHT ?? '10');
+        const inflightCap = parseInt(process.env.AEC_ORG_MAX_INFLIGHT ?? '10');
         const [{ inflight }] = await tx.execute(sqlExpr`
           SELECT count(*)::int AS inflight FROM sandboxes
            WHERE org_id = ${auth.orgId}
@@ -461,10 +461,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // ── post-tx: surface errors as HTTP, run side effects on success ──
     if (outcome.kind === 'cap_exceeded') {
-      return c.json({ error: `org sandbox cap reached (${outcome.count}/${outcome.cap}) — delete some, or ask the operator to raise DNAH_ORG_MAX_SANDBOXES`, count: outcome.count, cap: outcome.cap }, 429);
+      return c.json({ error: `org sandbox cap reached (${outcome.count}/${outcome.cap}) — delete some, or ask the operator to raise AEC_ORG_MAX_SANDBOXES`, count: outcome.count, cap: outcome.cap }, 429);
     }
     if (outcome.kind === 'inflight_exceeded') {
-      return c.json({ error: `too many starts in flight (${outcome.inflight}/${outcome.cap}) — wait a few seconds, or ask the operator to raise DNAH_ORG_MAX_INFLIGHT`, inflight: outcome.inflight, cap: outcome.cap }, 429);
+      return c.json({ error: `too many starts in flight (${outcome.inflight}/${outcome.cap}) — wait a few seconds, or ask the operator to raise AEC_ORG_MAX_INFLIGHT`, inflight: outcome.inflight, cap: outcome.cap }, 429);
     }
     if (outcome.kind === 'volume_bad') {
       return c.json({ error: 'volume not available', volume_id: outcome.volId, state: outcome.state }, 409);
@@ -826,7 +826,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     catch (e: any) { return c.json({ error: e.message }, 400); }
     const intervalMs = Math.max(500, Math.min(parseInt(c.req.query('interval_ms') ?? '1000') || 1000, 10000));
     const maxSeconds = Math.max(5, Math.min(parseInt(c.req.query('max_seconds') ?? '300') || 300, 3600));
-    const ref = `/tmp/.dnah-watch-${Math.random().toString(36).slice(2, 10)}`;
+    const ref = `/tmp/.aec-watch-${Math.random().toString(36).slice(2, 10)}`;
     const { streamSSE } = await import('hono/streaming');
     return streamSSE(c, async (stream) => {
       // Touch the baseline timestamp file so subsequent -newer compares are
@@ -1315,7 +1315,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Verify the snapshot's signature before booting attacker-controlled state.
     // Stored as a JSON envelope { alg, kid, sig, payload_v, manifest_hash } —
     // 'unsigned-v1' is the legacy placeholder for snapshots taken before the
-    // signing wire was deployed. Policy gate via DNAH_SIG_REQUIRED.
+    // signing wire was deployed. Policy gate via AEC_SIG_REQUIRED.
     const [snapRow] = await db.select().from(snapshots).where(eq(snapshots.id, snapId)).limit(1);
     // The snapshots row is inserted ONLY when sandbox.snapshot completes
     // (either by the /snapshot endpoint's done-branch or by the hosts.ts
@@ -1335,8 +1335,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const { verify: sigVerify, isRequired } = await import('../snapshotSig');
       const required = isRequired();
       if (sig === 'unsigned-v1') {
-        if (required) return c.json({ error: 'snapshot is unsigned and DNAH_SIG_REQUIRED=1', snapshot_id: snapId }, 409);
-        console.warn(`[restore] snapshot ${snapId} has no signature (DNAH_SIG_REQUIRED=0); booting anyway`);
+        if (required) return c.json({ error: 'snapshot is unsigned and AEC_SIG_REQUIRED=1', snapshot_id: snapId }, 409);
+        console.warn(`[restore] snapshot ${snapId} has no signature (AEC_SIG_REQUIRED=0); booting anyway`);
       } else {
         try {
           const env = JSON.parse(sig) as any;
@@ -1691,8 +1691,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (sandboxProxy.ts) looks the sandbox up by shortId and forwards to whichever
     // host currently owns it — sandboxes can migrate between hosts mid-session
     // without changing the URL, and clients only ever see one hostname pattern.
-    // Falls back to <host_ip>.nip.io when DNAH_SBX_DOMAIN is unset (single-box dev).
-    const sbxDomain = (process.env.DNAH_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+    // Falls back to <host_ip>.nip.io when AEC_SBX_DOMAIN is unset (single-box dev).
+    const sbxDomain = (process.env.AEC_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
     const edgePort = parseInt(process.env.EDGE_PORT ?? '443');
     const isStdPort = edgePort === 443 || edgePort === 80;
     const portSuffix = isStdPort ? '' : `:${edgePort}`;

@@ -35,7 +35,7 @@ No when:
 - Need pub/sub fan-out across many consumers (NATS/Redis Streams better).
 - Need cross-DC replication of the queue itself.
 
-DaytoNah is squarely in the "yes" camp at current scale. The pattern
+AegentCloud is squarely in the "yes" camp at current scale. The pattern
 scales to ~5K cmd/s on modest hardware (3-host benchmark in the linked
 Crunchy Data post below).
 

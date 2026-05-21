@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mass-spawn Kortix Suna sandboxes via DaytoNah's REST API. Measure perf."""
+"""Mass-spawn Kortix Suna sandboxes via AegentCloud's REST API. Measure perf."""
 import argparse, concurrent.futures, json, os, ssl, sys, time, urllib.request
 
 API   = os.environ.get("API", "https://api.mikroos.com")

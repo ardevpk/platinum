@@ -45,8 +45,8 @@ GET /v1/templates/:id
 Once `state: ready`, use the template:
 
 ```bash
-curl -X POST $DNAH_API_URL/v1/sandboxes \
-  -H "Authorization: Bearer $DNAH_TOKEN" \
+curl -X POST $AEC_API_URL/v1/sandboxes \
+  -H "Authorization: Bearer $AEC_TOKEN" \
   -d '{"template":"py3-data","ram_mb":1024}'
 ```
 
@@ -66,7 +66,7 @@ Build typically takes 30 s – 3 min depending on image size + network.
 Dockerfile-as-code. Same target output as `from-image`, but composable from your code:
 
 ```ts
-import { Template } from "@daytonah/sdk";
+import { Template } from "@aegent-cloud/sdk";
 
 const tpl = await Template
   .fromPythonImage("3.13-slim")                   // base image

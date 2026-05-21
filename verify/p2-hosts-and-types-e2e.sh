@@ -4,10 +4,10 @@
 # happy paths — every section has at least one "this would normally
 # silently succeed if our validation was broken" case.
 
-API="${DNAH_API_URL:-https://api.mikroos.com}"
-TOK="${DNAH_TOKEN:?set DNAH_TOKEN to a super-admin bearer}"
-SSH="${DNAH_CP_SSH:-daytonah-cp}"
-PGPW="${DNAH_PG_PW:-7a8101c9d53bb3611e4e1bb7a1c1a0a8cfe0a71c35a12498}"
+API="${AEC_API_URL:-https://api.mikroos.com}"
+TOK="${AEC_TOKEN:?set AEC_TOKEN to a super-admin bearer}"
+SSH="${AEC_CP_SSH:-daytonah-cp}"
+PGPW="${AEC_PG_PW:-7a8101c9d53bb3611e4e1bb7a1c1a0a8cfe0a71c35a12498}"
 RUN="$(date +%s)$$"   # unique per-run nonce so test rows can't collide
 H="Authorization: Bearer $TOK"; J="Content-Type: application/json"
 
@@ -92,7 +92,7 @@ detail()   { curl -s -H "$H" "$API/v1/sandboxes/$1"; }
 field()    { python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('$2'))" <<<"$1"; }
 state_of() { detail "$1" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("state"))'; }
 
-echo "DaytoNah deep e2e — $(date -u +%Y-%m-%dT%H:%M:%SZ)  (run id $RUN)"
+echo "AegentCloud deep e2e — $(date -u +%Y-%m-%dT%H:%M:%SZ)  (run id $RUN)"
 echo "API: $API · CP: $SSH"
 
 # ════════════════════════════════════════════════════════════════════
@@ -696,7 +696,7 @@ hr "J. RECONCILER & FLEET sanity"
 # ════════════════════════════════════════════════════════════════════
 ST=$(curl -s "$API/health" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("status"))')
 [ "$ST" = "ok" ] && ok "J1 /health=ok" || nope "J1 health" "$ST"
-KID=$(curl -s "$API/.well-known/dnah-snapshot-key.json" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("kid"))')
+KID=$(curl -s "$API/.well-known/aec-snapshot-key.json" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("kid"))')
 [ ${#KID} -ge 8 ] && ok "J2 snapshot-key kid=$KID" || nope "J2 sig-key" "$KID"
 M=$(curl -s "$API/metrics" | grep -c '^dnah_')
 [ "$M" -ge 3 ] && ok "J3 /metrics: $M dnah_* lines" || nope "J3 metrics" "$M"

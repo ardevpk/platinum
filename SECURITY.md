@@ -1,4 +1,4 @@
-# SECURITY.md — DaytoNah threat model + posture
+# SECURITY.md — AegentCloud threat model + posture
 
 This is the v1 threat model. Plain language, no checklist theater. Each section says *what we're worried about*, *what we do about it*, and *what we don't do yet*.
 
@@ -109,7 +109,7 @@ Trust levels (highest to lowest):
 - HMAC secret for edge-proxy tokens is separate from admin auth.
 
 **Posture (cont)**:
-- ADMIN_TOKEN/EDGE_HMAC_SECRET defaults are dev-only — the control plane refuses to start with the default value when `DNAH_PRODUCTION=1` is set.
+- ADMIN_TOKEN/EDGE_HMAC_SECRET defaults are dev-only — the control plane refuses to start with the default value when `AEC_PRODUCTION=1` is set.
 - In-VM agent listens on AF_VSOCK only (no TCP on the bridge), so a compromised peer on `dnah-br0` cannot reach `/exec` `/files` `/run-code` directly.
 
 **Gaps**:
@@ -154,4 +154,4 @@ Trust levels (highest to lowest):
 
 ## Reporting
 
-Open a security issue at `kortix/daytonah` with the prefix `SECURITY:`. We'll respond within 48 h.
+Open a security issue at `kortix/aegent-cloud` with the prefix `SECURITY:`. We'll respond within 48 h.

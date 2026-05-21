@@ -1,5 +1,5 @@
 [Unit]
-Description=DaytoNah control plane (Bun)
+Description=AegentCloud control plane (Bun)
 After=network-online.target postgresql.service
 Wants=network-online.target
 
@@ -25,7 +25,7 @@ WorkingDirectory=/opt/daytonah/apps/api
 #   EDGE_PORT=80
 #   ENABLE_ADMIN_PANEL=true
 #   ADMIN_PANEL_ALLOW=127.0.0.1,<your-VPN-CIDR>
-#   DNAH_PRODUCTION=1
+#   AEC_PRODUCTION=1
 #   EOF
 #   sudo chmod 0600 /etc/dnah/control-plane.env
 # `-` prefix = optional — unit still starts if the file is missing so a fresh

@@ -9,7 +9,7 @@ Everything else is in the code; read this when you're paged or planning a change
 
 | Resource | Overcommit | Where set | Enforcement |
 |---|---|---|---|
-| **CPU** | **20×** (env `DNAH_CPU_OVERCOMMIT`) | `host-agent::hostCapacity` reports `physical_cores × 20` to the CP | per-VM `CPUWeight=cpu×100` via cgroup. Fair-share when bursts collide; idle VMs cost ~0% |
+| **CPU** | **20×** (env `AEC_CPU_OVERCOMMIT`) | `host-agent::hostCapacity` reports `physical_cores × 20` to the CP | per-VM `CPUWeight=cpu×100` via cgroup. Fair-share when bursts collide; idle VMs cost ~0% |
 | **RAM** | **1× hard cap** | not overcommitted | per-VM cgroup `MemoryMax = ram_mb + max(256 MiB, ram_mb/16)`. Slack absorbs CH RSS + page tables + snapshot writeback |
 | **Disk** | **1× tracked** | `disk_allocated_gb = SUM(sandboxes.disk_gb)` | not enforced. Rootfs is sparse + reflinked, so apparent ≫ physical (live h2: 43 GiB logical / 493 GiB physical of 1 TiB) |
 | **GPU** | **1×** (exclusive) | VFIO passthrough; one BDF per VM | hard count in `vmGpuAssignments` |
@@ -73,7 +73,7 @@ Sandbox `state` (string column, no enum):
 | Host hardware lost (with S3 backup) | reconciler step 1.5 after 10min of `lost` | auto-restore on fresh host via S3 backup | <15min | up to backup_interval_min |
 | Host hardware lost (no backup) | same step | flip to failed-start with clear error | <15min | total |
 | CP crash | systemd | restart in ~150ms; in-flight requests get 502 unless SIGTERM-drain triggers | <1s | 0 |
-| CP `systemctl restart` (clean) | SIGTERM handler | drain via `shuttingDown` flag → in-flight finish → exit | up to `DNAH_DRAIN_TIMEOUT_MS` (30s default) | 0 |
+| CP `systemctl restart` (clean) | SIGTERM handler | drain via `shuttingDown` flag → in-flight finish → exit | up to `AEC_DRAIN_TIMEOUT_MS` (30s default) | 0 |
 | Postgres unreachable | every query throws | manual; PG recovery | PG recovery | 0 |
 | Postgres data loss | catastrophic | restore from backup | hours, manual | hours (no WAL archive shipped) |
 | S3 archive upload fail | host_command marked failed | maxAttempts=3 retry | retries | 0 |
@@ -93,35 +93,35 @@ Known gaps to prod-ready (none blocking trial):
 
 | Env | Default | What |
 |---|---|---|
-| `DNAH_CPU_OVERCOMMIT` | 20 | logical:physical vCPU ratio reported as `cpu_total` (ticket inventory ceiling) |
-| `DNAH_POST_RESTORE_TIMEOUT_S` | 5 (env on prod: 30) | how long to wait for invm-agent after CH restore |
-| `DNAH_GUEST_READY_TIMEOUT_S` | 15 (env on prod: 90) | how long to wait for invm-agent after cold-boot |
-| `DNAH_VSOCK_RPC_LISTEN` | unset (single-box) | enables the host-agent's HTTPS vsock-rpc proxy |
-| `DNAH_VSOCK_RPC_TLS_CERT/_KEY` | required when `_LISTEN` set | TLS termination cert |
-| `DNAH_VSOCK_RPC_CLIENT_CA` | optional | enables mTLS — refuses clients without matching cert |
-| `DNAH_S3_ENDPOINT/_REGION/_BUCKET/_ACCESS_KEY/_SECRET_KEY/_PREFIX` | unset = no S3 | archive/backup target |
-| `DNAH_SERIAL_LOG` | 0 | 1 = capture guest dmesg to `<jail>/console.log` |
+| `AEC_CPU_OVERCOMMIT` | 20 | logical:physical vCPU ratio reported as `cpu_total` (ticket inventory ceiling) |
+| `AEC_POST_RESTORE_TIMEOUT_S` | 5 (env on prod: 30) | how long to wait for invm-agent after CH restore |
+| `AEC_GUEST_READY_TIMEOUT_S` | 15 (env on prod: 90) | how long to wait for invm-agent after cold-boot |
+| `AEC_VSOCK_RPC_LISTEN` | unset (single-box) | enables the host-agent's HTTPS vsock-rpc proxy |
+| `AEC_VSOCK_RPC_TLS_CERT/_KEY` | required when `_LISTEN` set | TLS termination cert |
+| `AEC_VSOCK_RPC_CLIENT_CA` | optional | enables mTLS — refuses clients without matching cert |
+| `AEC_S3_ENDPOINT/_REGION/_BUCKET/_ACCESS_KEY/_SECRET_KEY/_PREFIX` | unset = no S3 | archive/backup target |
+| `AEC_SERIAL_LOG` | 0 | 1 = capture guest dmesg to `<jail>/console.log` |
 | `ADMIN_TOKEN` | required | bearer to CP + this proxy |
 
 ### CP
 
 | Env | Default | What |
 |---|---|---|
-| `DATABASE_URL` | refuses with dev placeholder if `DNAH_PRODUCTION=1` | Postgres |
+| `DATABASE_URL` | refuses with dev placeholder if `AEC_PRODUCTION=1` | Postgres |
 | `ADMIN_TOKEN` | required in prod | bypasses org auth |
-| `DNAH_DB_POOL_MAX` | 64 | postgres-js pool max conns |
-| `DNAH_DB_POOL_MONITOR` | 1 | enables saturation alarm logs |
-| `DNAH_DRAIN_TIMEOUT_MS` | 30000 | SIGTERM-drain ceiling |
-| `DNAH_ORG_MAX_TEMPLATES` | 10 | per-org template quota (non-admin) |
-| `DNAH_ORG_MAX_TEMPLATE_MB` | 8192 | per-org template size cap |
-| `DNAH_SBX_DOMAIN` | unset | wildcard for preview URLs (`*.sbx.<dom>`) |
-| `DNAH_SIGNUP_MODE` | open | open / allowlist / invite-only / closed |
-| `DNAH_SIGNUP_ALLOW` | empty | comma-sep emails/domains when mode=allowlist |
+| `AEC_DB_POOL_MAX` | 64 | postgres-js pool max conns |
+| `AEC_DB_POOL_MONITOR` | 1 | enables saturation alarm logs |
+| `AEC_DRAIN_TIMEOUT_MS` | 30000 | SIGTERM-drain ceiling |
+| `AEC_ORG_MAX_TEMPLATES` | 10 | per-org template quota (non-admin) |
+| `AEC_ORG_MAX_TEMPLATE_MB` | 8192 | per-org template size cap |
+| `AEC_SBX_DOMAIN` | unset | wildcard for preview URLs (`*.sbx.<dom>`) |
+| `AEC_SIGNUP_MODE` | open | open / allowlist / invite-only / closed |
+| `AEC_SIGNUP_ALLOW` | empty | comma-sep emails/domains when mode=allowlist |
 | `SNAPSHOT_SIGNING_SEED_B64` | required for signed snapshots | Ed25519 seed |
-| `DNAH_SIG_REQUIRED` | 0 | 1 = restore refuses unsigned snapshots |
+| `AEC_SIG_REQUIRED` | 0 | 1 = restore refuses unsigned snapshots |
 | `EDGE_HMAC_SECRET` | required for exposed ports | HMAC for preview-URL tokens |
 | `EDGE_HINT_SECRET` | optional | signs CP→edge route hint (skip-DB fast path) |
-| `DNAH_HOST_CPU_REFUSE_PCT` | 85 | scheduler refuses new placements on hosts whose host-agent-reported `cpu_used_pct` exceeds this. Hard failsafe distinct from the 20× ticket ceiling — protects users when sold-tickets math allows what the actual CPU can't. Fail-open: hosts without a recent `cpu_used_pct` (old agents, stale heartbeats) are NOT refused. |
+| `AEC_HOST_CPU_REFUSE_PCT` | 85 | scheduler refuses new placements on hosts whose host-agent-reported `cpu_used_pct` exceeds this. Hard failsafe distinct from the 20× ticket ceiling — protects users when sold-tickets math allows what the actual CPU can't. Fail-open: hosts without a recent `cpu_used_pct` (old agents, stale heartbeats) are NOT refused. |
 
 ### Per-sandbox knobs (passed in `POST /v1/sandboxes` body OR template defaults)
 
@@ -148,7 +148,7 @@ Known gaps to prod-ready (none blocking trial):
 
 **Clean a stuck sandbox:** `DELETE /v1/sandboxes/:id` is always safe; idempotent on terminal states.
 
-**Restart CP cleanly:** `systemctl restart daytonah-control-plane` — SIGTERM-drain handles in-flight requests up to `DNAH_DRAIN_TIMEOUT_MS`. For planned restarts during big snapshots, bump to 120000.
+**Restart CP cleanly:** `systemctl restart daytonah-control-plane` — SIGTERM-drain handles in-flight requests up to `AEC_DRAIN_TIMEOUT_MS`. For planned restarts during big snapshots, bump to 120000.
 
 **Re-deploy host-agent without losing VMs:** `systemctl restart daytonah-host-agent`. CHs keep running across the bounce (they're not host-agent children). `recoverRunningVMs` rebuilds the vms[] map on start (parallel, 2s timeout per VM).
 

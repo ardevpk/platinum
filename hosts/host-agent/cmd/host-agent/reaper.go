@@ -7,7 +7,7 @@ package main
 //      every 60 s. Catches CHs that survived a host-agent crash or a
 //      DB-side delete that didn't propagate.
 //
-//   2. sweepOrphanTaps — finds dnah-* tuntap devices that no live
+//   2. sweepOrphanTaps — finds aec-* tuntap devices that no live
 //      process has open (via /proc/<pid>/fdinfo iff: lines — bulletproof
 //      against pgrep's 15-char cmdline cap). Runs at startup + every 5 min.
 //      Catches TAPs leaked when setupTAP succeeded but CH failed to start.
@@ -63,7 +63,7 @@ func sweepOrphanCH() {
 	if reaped > 0 { log.Printf("[host-agent] sweepOrphanCH reaped %d orphan CH processes", reaped) }
 }
 
-// sweepOrphanTaps deletes dnah-* tuntap devices that no live process has open.
+// sweepOrphanTaps deletes aec-* tuntap devices that no live process has open.
 //
 // Why: setupTAP creates a tuntap before launching CH. If CH fails to start
 // (rootfs flock, OOM, bridge cap reached, etc.) the tap leaks. Over hours
@@ -102,7 +102,7 @@ func sweepOrphanTaps() {
 		colon := strings.IndexByte(line, ':')
 		if colon < 0 { continue }
 		name := line[:colon]
-		if !strings.HasPrefix(name, "dnah-") { continue }
+		if !strings.HasPrefix(name, "aec-") { continue }
 		if inUse[name] { continue }
 		if st, err := os.Stat(filepath.Join("/sys/class/net", name)); err == nil {
 			if time.Since(st.ModTime()) < 60*time.Second {

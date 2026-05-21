@@ -11,8 +11,8 @@
 #   6. share routes work while paused (host-side dir, no vsock needed)
 #   7. delete · mkdir · stat · list semantics match the docs
 
-API="${DNAH_API_URL:-https://api.mikroos.com}"
-TOK="${DNAH_TOKEN:?set DNAH_TOKEN to a non-admin bearer (or admin — either works)}"
+API="${AEC_API_URL:-https://api.mikroos.com}"
+TOK="${AEC_TOKEN:?set AEC_TOKEN to a non-admin bearer (or admin — either works)}"
 H="Authorization: Bearer $TOK"
 RUN="$(date +%s)$$"
 

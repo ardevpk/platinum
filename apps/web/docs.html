@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DaytoNah · Docs</title>
-<meta name="description" content="DaytoNah documentation — hardware-isolated sandboxes for AI agents. SDKs, API reference, deployment.">
+<title>AegentCloud · Docs</title>
+<meta name="description" content="AegentCloud documentation — hardware-isolated sandboxes for AI agents. SDKs, API reference, deployment.">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ctext y='20' font-size='20' font-family='monospace' fill='%23a78bfa'%3E%E2%AC%A2%3C/text%3E%3C/svg%3E">
 <script src="https://cdn.tailwindcss.com"></script>
 <script>
@@ -205,10 +205,10 @@ renderer.link = (href, title, text) => {
     }
   }
   if (/^\.\.\/(DEPLOY|SECURITY|README|BUILD|GAPS)\.md/i.test(hrefStr)) {
-    hrefStr = 'https://github.com/kubet/daytonah/blob/main/' + hrefStr.replace(/^\.\.\//,'');
+    hrefStr = 'https://github.com/kubet/aegent-cloud/blob/main/' + hrefStr.replace(/^\.\.\//,'');
   }
   if (/^LIMITATIONS\.md/i.test(hrefStr)) {
-    hrefStr = 'https://github.com/kubet/daytonah/blob/main/docs/' + hrefStr;
+    hrefStr = 'https://github.com/kubet/aegent-cloud/blob/main/docs/' + hrefStr;
   }
   const title2 = typeof title === 'string' ? title : '';
   const ext = /^https?:\/\//i.test(hrefStr) ? ' target="_blank" rel="noopener noreferrer"' : '';
@@ -304,7 +304,7 @@ function Doc() {
       h('div', { className: 'h-14 flex items-center px-5 border-b border-zinc-900' },
         h('a', { href: '/', className: 'flex items-center gap-2 text-[13px]' },
           h('span', { className: 'text-brand-500 text-lg' }, '⬢'),
-          h('span', { className: 'font-medium text-zinc-100' }, 'DaytoNah'),
+          h('span', { className: 'font-medium text-zinc-100' }, 'AegentCloud'),
           h('span', { className: 'text-zinc-600 text-[11px]' }, '· docs'),
         ),
       ),
@@ -321,7 +321,7 @@ function Doc() {
           h('a', { href: '/openapi.json',     className: 'block hover:text-zinc-300' }, '→ OpenAPI 3.1 spec'),
           h('a', { href: '/llms.txt',          className: 'block hover:text-zinc-300' }, '→ llms.txt'),
           h('a', { href: '/dashboard',         className: 'block hover:text-zinc-300' }, '→ Dashboard'),
-          h('a', { href: 'https://github.com/kubet/daytonah', target: '_blank', rel: 'noopener', className: 'block hover:text-zinc-300' }, '→ GitHub'),
+          h('a', { href: 'https://github.com/kubet/aegent-cloud', target: '_blank', rel: 'noopener', className: 'block hover:text-zinc-300' }, '→ GitHub'),
         ),
       ),
     ),

@@ -51,7 +51,7 @@ floor, leaving headroom for burst.
 
 A more useful framing: **what's the average connection hold time?**
 
-For DaytoNah's hot paths:
+For AegentCloud's hot paths:
 - Scheduler claim (`schedule()`): 1 statement, ~2-5ms.
 - Sandbox INSERT: 1 statement, ~1ms.
 - Command poll (`/commands/poll`): 1 statement (CTE), ~5ms.
@@ -161,7 +161,7 @@ pgbouncer gotchas:
 - Breaks `SET LOCAL` (resets per-tx, fine) but breaks `SET` (persists,
   pollutes other users).
 
-For DaytoNah's profile (single CP, ~50 connections under load),
+For AegentCloud's profile (single CP, ~50 connections under load),
 adding pgbouncer is more complexity than benefit. Skip.
 
 ## Monitoring
@@ -209,7 +209,7 @@ This is a one-time `infra/01-bootstrap.sh` change worth shipping.
 
 ```ts
 export const sql = postgres(url, {
-  max: parseInt(process.env.DNAH_DB_POOL_MAX ?? '64'),
+  max: parseInt(process.env.AEC_DB_POOL_MAX ?? '64'),
   idle_timeout: 30,
   max_lifetime: 60 * 30,           // 30 min — cycle plan cache
   connect_timeout: 5,              // 5s — fail fast on bad DB

@@ -1,25 +1,25 @@
-// DaytoNah MCP server — exposes sandbox lifecycle, exec, files, run-code, git
+// AegentCloud MCP server — exposes sandbox lifecycle, exec, files, run-code, git
 // and fork as tools over the Model Context Protocol (stdio transport).
 //
 // Usage:
-//   DNAH_API_URL=http://51.159.202.231:3000 DNAH_TOKEN=<token> bun mcp-server/index.ts
+//   AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=<token> bun mcp-server/index.ts
 //
-// Or via the CLI:  dnah mcp        (runs this script)
+// Or via the CLI:  aec mcp        (runs this script)
 //
 // Wire into Claude Desktop / Cursor / Windsurf by adding to their MCP config:
-//   {"mcpServers": {"dnah": {"command": "dnah", "args": ["mcp"], "env": {
-//      "DNAH_API_URL": "http://...", "DNAH_TOKEN": "..."}}}}
+//   {"mcpServers": {"aec": {"command": "aec", "args": ["mcp"], "env": {
+//      "AEC_API_URL": "http://...", "AEC_TOKEN": "..."}}}}
 //
 // Protocol: JSON-RPC 2.0 over line-delimited JSON on stdio.
 
-const API = process.env.DNAH_API_URL ?? 'http://127.0.0.1:3000';
-const TOKEN = process.env.DNAH_TOKEN;
+const API = process.env.AEC_API_URL ?? 'http://127.0.0.1:3000';
+const TOKEN = process.env.AEC_TOKEN;
 if (!TOKEN) {
   // Fail loud, not silent. A hardcoded dev fallback in an MCP server that ends
   // up in a user's Claude Desktop config could quietly authenticate against a
   // production cluster if the operator forgot to rotate the dev token.
-  console.error('[dnah-mcp] DNAH_TOKEN env var is required — refusing to start.');
-  console.error('[dnah-mcp] Mint one in the dashboard → Account → API keys, then set DNAH_TOKEN in your MCP server config.');
+  console.error('[aec-mcp] AEC_TOKEN env var is required — refusing to start.');
+  console.error('[aec-mcp] Mint one in the dashboard → Account → API keys, then set AEC_TOKEN in your MCP server config.');
   process.exit(2);
 }
 
@@ -35,7 +35,7 @@ const TOOLS: Record<string, { description: string; inputSchema: any; handler: (a
     inputSchema: {
       type: 'object',
       properties: {
-        template: { type: 'string', description: 'Template name, e.g. "dnah-base" or "dnah-python".', default: 'dnah-base' },
+        template: { type: 'string', description: 'Template name, e.g. "dnah-base" or "aec-python".', default: 'dnah-base' },
         cpu:    { type: 'integer', minimum: 1, maximum: 16, default: 1 },
         ram_mb: { type: 'integer', minimum: 128, maximum: 32768, default: 256 },
         disk_gb:{ type: 'integer', minimum: 1, maximum: 100, default: 1 },
@@ -219,7 +219,7 @@ async function handle(msg: any): Promise<void> {
         return reply(id, {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'dnah', version: VERSION },
+          serverInfo: { name: 'aec', version: VERSION },
         });
       case 'initialized':
       case 'notifications/initialized':
@@ -281,4 +281,4 @@ process.stdin.on('end', async () => {
 });
 
 // stderr banner so the user can see we started.
-process.stderr.write(`[dnah-mcp] ready · API=${API} · tools=${Object.keys(TOOLS).length}\n`);
+process.stderr.write(`[aec-mcp] ready · API=${API} · tools=${Object.keys(TOOLS).length}\n`);

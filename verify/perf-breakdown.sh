@@ -7,7 +7,7 @@
 # Run on the host (the script reads host-agent's [perf] log lines to pull the
 # spawn-phase numbers; running off-box won't have access to journalctl).
 #
-#   ssh daytonah-host bash /home/ubuntu/daytonah/verify/perf-breakdown.sh
+#   ssh aegent-cloud-host bash /home/ubuntu/aegent-cloud/verify/perf-breakdown.sh
 #
 set -uo pipefail
 API=${API:-http://127.0.0.1:3000}

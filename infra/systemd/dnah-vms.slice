@@ -1,6 +1,6 @@
 [Unit]
-Description=DaytoNah sandbox VMs — cgroup parent for per-VM transient scopes
-Documentation=https://github.com/kubet/daytonah/blob/main/research/noisy-neighbors-and-overcommit.md
+Description=AegentCloud sandbox VMs — cgroup parent for per-VM transient scopes
+Documentation=https://github.com/kubet/aegent-cloud/blob/main/research/noisy-neighbors-and-overcommit.md
 DefaultDependencies=no
 Before=slices.target
 
@@ -21,12 +21,12 @@ Before=slices.target
 MemoryHigh=80%
 MemoryMax=90%
 
-# CPU weight: dnah-vms (10000) vs system.slice (default 100) means the
+# CPU weight: aec-vms (10000) vs system.slice (default 100) means the
 # workload is heavily prioritized when there's contention, BUT only
 # fairly within the slice — see per-VM CPUWeight on each scope.
 CPUWeight=10000
 
-# I/O weight on the data volume (NVMe). dnah-vms outranks
+# I/O weight on the data volume (NVMe). aec-vms outranks
 # system.slice for disk under contention.
 IOWeight=1000
 

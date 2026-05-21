@@ -31,7 +31,7 @@ func createVolume(volumeID string, sizeGb int) (string, error) {
 	if out, err := exec.Command("truncate", "-s", fmt.Sprintf("%dG", sizeGb), path).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("truncate: %w: %s", err, out)
 	}
-	if out, err := exec.Command("mkfs.ext4", "-F", "-L", "dnah-vol", path).CombinedOutput(); err != nil {
+	if out, err := exec.Command("mkfs.ext4", "-F", "-L", "aec-vol", path).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("mkfs.ext4: %w: %s", err, out)
 	}
 	log.Printf("[host-agent] volume %s allocated at %s (%d GB sparse)", volumeID, path, sizeGb)

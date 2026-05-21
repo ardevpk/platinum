@@ -5,22 +5,22 @@
 # snapshots/archive + volumes + concurrent burst.
 #
 # Required env:
-#   DNAH_API_URL    — defaults to https://api.mikroos.com
-#   DNAH_ADMIN_TOK  — bearer ADMIN_TOKEN; used for the bulk of flows
+#   AEC_API_URL    — defaults to https://api.mikroos.com
+#   AEC_ADMIN_TOK  — bearer ADMIN_TOKEN; used for the bulk of flows
 #
 # Optional:
-#   DNAH_TEMPLATE   — default 'kortix-computer' (has warm pool)
-#   DNAH_SMALL_TPL  — default 'dnah-base'       (small cold-boot path)
+#   AEC_TEMPLATE   — default 'kortix-computer' (has warm pool)
+#   AEC_SMALL_TPL  — default 'dnah-base'       (small cold-boot path)
 #
 # Each flow prints ✓ or ✗ + duration. Final summary table at bottom.
 # Exit 0 if all pass, 1 if any failed.
 
 set -uo pipefail
 
-API="${DNAH_API_URL:-https://api.mikroos.com}"
-TOK="${DNAH_ADMIN_TOK:?set DNAH_ADMIN_TOK to the prod ADMIN_TOKEN}"
-TPL="${DNAH_TEMPLATE:-kortix-computer}"
-SMALL_TPL="${DNAH_SMALL_TPL:-dnah-base}"
+API="${AEC_API_URL:-https://api.mikroos.com}"
+TOK="${AEC_ADMIN_TOK:?set AEC_ADMIN_TOK to the prod ADMIN_TOKEN}"
+TPL="${AEC_TEMPLATE:-kortix-computer}"
+SMALL_TPL="${AEC_SMALL_TPL:-dnah-base}"
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
 RUN="e2e30-$(date +%s)-$$"
@@ -73,7 +73,7 @@ SIGNUPS_OPEN="false"
 [ "$SIGNUP_MODE" = "open" ] || [ "$SIGNUP_MODE" = "allowlist" ] && SIGNUPS_OPEN="true"
 
 # 1. signup → user account
-t=$(clock); EMAIL="e2e-${RUN}@dnah.test"; PW="ZxK9$(date +%s)QQqq"
+t=$(clock); EMAIL="e2e-${RUN}@aec.test"; PW="ZxK9$(date +%s)QQqq"
 if [ "$SIGNUPS_OPEN" = "true" ]; then
   resp=$(curl -sS -X POST -H "$JSON" -d "{\"email\":\"$EMAIL\",\"password\":\"$PW\",\"name\":\"E2E Bot\"}" "$API/v1/auth/signup")
   USR_ID=$(printf '%s' "$resp" | extract_id user)
@@ -296,7 +296,7 @@ fi
 
 # 16. ssh key inject + verify via exec
 t=$(clock)
-PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA${RUN}e2etest e2e@dnah.test"
+PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA${RUN}e2etest e2e@aec.test"
 skcode=$(http_code -X POST -H "$H" -H "$JSON" -d "{\"keys\":[\"$PUBKEY\"]}" "$API/v1/sandboxes/$SBX_WARM/ssh-keys")
 sleep 1
 verify=$(curl -sS -X POST -H "$H" -H "$JSON" \

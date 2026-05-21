@@ -1,6 +1,6 @@
-# dnah MCP server
+# aec MCP server
 
-Exposes DaytoNah's sandbox API as Model Context Protocol tools.
+Exposes AegentCloud's sandbox API as Model Context Protocol tools.
 Drop into Claude Desktop / Cursor / Windsurf / any MCP-capable agent.
 
 ## Tools shipped (18)
@@ -17,15 +17,15 @@ Drop into Claude Desktop / Cursor / Windsurf / any MCP-capable agent.
 
 ```sh
 cp .mcp.config.example.json ~/.cursor/mcp.json    # or wherever your agent reads MCP config
-# edit DNAH_TOKEN and DNAH_API_URL inside
+# edit AEC_TOKEN and AEC_API_URL inside
 ```
 
-Or via the CLI: `dnah mcp` runs this server.
+Or via the CLI: `aec mcp` runs this server.
 
 ## Run manually for testing
 
 ```sh
-DNAH_API_URL=http://51.159.202.231:3000 DNAH_TOKEN=dev_admin_token_change_me \
+AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=dev_admin_token_change_me \
   bun mcp-server/index.ts
 ```
 
@@ -42,12 +42,12 @@ Then pipe JSON-RPC lines on stdin:
 ```json
 {
   "mcpServers": {
-    "dnah": {
+    "aec": {
       "command": "bun",
-      "args": ["/path/to/daytonah/mcp-server/index.ts"],
+      "args": ["/path/to/aegent-cloud/mcp-server/index.ts"],
       "env": {
-        "DNAH_API_URL": "http://51.159.202.231:3000",
-        "DNAH_TOKEN":   "your-token-here"
+        "AEC_API_URL": "http://51.159.202.231:3000",
+        "AEC_TOKEN":   "your-token-here"
       }
     }
   }

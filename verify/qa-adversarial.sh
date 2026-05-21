@@ -353,10 +353,10 @@ fi
 # ────────────────────────────────────────────────────────────────────
 sec "§G · capacity edge / scheduler"
 
-# G.1: verify scheduler refuses when DNAH_HOST_CPU_REFUSE_PCT exceeded (one-shot)
+# G.1: verify scheduler refuses when AEC_HOST_CPU_REFUSE_PCT exceeded (one-shot)
 # Temporarily set gate very low, spawn cold (disk_gb=3 bypasses pool), expect 503.
-ORIG_GATE=$(ssh daytonah-cp "sudo grep -oE 'DNAH_HOST_CPU_REFUSE_PCT=.*' /etc/dnah.env | cut -d= -f2")
-ssh daytonah-cp "sudo sed -i 's/DNAH_HOST_CPU_REFUSE_PCT=.*/DNAH_HOST_CPU_REFUSE_PCT=5/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
+ORIG_GATE=$(ssh daytonah-cp "sudo grep -oE 'AEC_HOST_CPU_REFUSE_PCT=.*' /etc/dnah.env | cut -d= -f2")
+ssh daytonah-cp "sudo sed -i 's/AEC_HOST_CPU_REFUSE_PCT=.*/AEC_HOST_CPU_REFUSE_PCT=5/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
 sleep 8
 R=$(api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":3}')
 ERR=$(echo "$R" | jq -r '.error // ""')
@@ -369,7 +369,7 @@ elif [ -n "$ID" ]; then
 else
   fail "G.1 scheduler refuse" "got: $R"
 fi
-ssh daytonah-cp "sudo sed -i 's/DNAH_HOST_CPU_REFUSE_PCT=.*/DNAH_HOST_CPU_REFUSE_PCT=${ORIG_GATE:-85}/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
+ssh daytonah-cp "sudo sed -i 's/AEC_HOST_CPU_REFUSE_PCT=.*/AEC_HOST_CPU_REFUSE_PCT=${ORIG_GATE:-85}/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
 sleep 4
 
 # G.2: spawn until 503 to check no oversold past advertised

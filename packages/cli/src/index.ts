@@ -1,26 +1,26 @@
 #!/usr/bin/env bun
-// dnah — DaytoNah CLI. Single binary via `bun build --compile`.
-// Reads creds from env or ~/.dnah/config.json
-//   DNAH_API_URL  (default http://127.0.0.1:3000)
-//   DNAH_TOKEN    (required)
+// aec — AegentCloud CLI. Single binary via `bun build --compile`.
+// Reads creds from env or ~/.aec/config.json
+//   AEC_API_URL  (default http://127.0.0.1:3000)
+//   AEC_TOKEN    (required)
 //
 // Commands:
-//   dnah health
-//   dnah sandbox create [--template T] [--cpu N] [--ram M] [--disk G]
-//   dnah sandbox list
-//   dnah sandbox get <id>
-//   dnah sandbox exec <id> -- <cmd...>
-//   dnah sandbox sh <id> "<script>"
-//   dnah sandbox expose <id> <port>
-//   dnah sandbox delete <id>
-//   dnah template list
+//   aec health
+//   aec sandbox create [--template T] [--cpu N] [--ram M] [--disk G]
+//   aec sandbox list
+//   aec sandbox get <id>
+//   aec sandbox exec <id> -- <cmd...>
+//   aec sandbox sh <id> "<script>"
+//   aec sandbox expose <id> <port>
+//   aec sandbox delete <id>
+//   aec template list
 
-import { DaytoNah, DaytoNahError } from '../../sdk-ts/src/index';
+import { AegentCloud, AegentCloudError } from '../../sdk-ts/src/index';
 
-const API   = process.env.DNAH_API_URL ?? 'http://127.0.0.1:3000';
-const TOKEN = process.env.DNAH_TOKEN;
-if (!TOKEN) die('DNAH_TOKEN env var required');
-const dn = new DaytoNah({ apiUrl: API, token: TOKEN });
+const API   = process.env.AEC_API_URL ?? 'http://127.0.0.1:3000';
+const TOKEN = process.env.AEC_TOKEN;
+if (!TOKEN) die('AEC_TOKEN env var required');
+const dn = new AegentCloud({ apiUrl: API, token: TOKEN });
 
 const argv = Bun.argv.slice(2);
 const cmd  = argv[0];
@@ -100,7 +100,7 @@ try {
     help(); process.exit(2);
   }
 } catch (e: any) {
-  if (e instanceof DaytoNahError) {
+  if (e instanceof AegentCloudError) {
     log(`${ANSI.r}✗ ${e.status} ${e.message}${ANSI.reset}`);
     if (e.body) console.error(typeof e.body === 'string' ? e.body : JSON.stringify(e.body, null, 2));
   } else {
@@ -127,24 +127,24 @@ function parseFlags(args: string[], defaults: Record<string,string>) {
 }
 
 function help() {
-  process.stderr.write(`dnah — DaytoNah CLI
+  process.stderr.write(`aec — AegentCloud CLI
 
 Usage:
-  dnah health
-  dnah sandbox create [--template T] [--cpu N] [--ram M] [--disk G] [--no-wait]
-  dnah sandbox get <id>
-  dnah sandbox exec <id> -- <cmd> <args...>
-  dnah sandbox sh <id> "<script>"
-  dnah sandbox expose <id> <port>
-  dnah sandbox delete <id>
-  dnah template list
+  aec health
+  aec sandbox create [--template T] [--cpu N] [--ram M] [--disk G] [--no-wait]
+  aec sandbox get <id>
+  aec sandbox exec <id> -- <cmd> <args...>
+  aec sandbox sh <id> "<script>"
+  aec sandbox expose <id> <port>
+  aec sandbox delete <id>
+  aec template list
 
 Env:
-  DNAH_API_URL   ${API}
-  DNAH_TOKEN     ${TOKEN ? '<set>' : ANSI.r + '<UNSET>' + ANSI.reset}
+  AEC_API_URL   ${API}
+  AEC_TOKEN     ${TOKEN ? '<set>' : ANSI.r + '<UNSET>' + ANSI.reset}
 
 Example:
-  DNAH_API_URL=http://51.159.202.231:3000 DNAH_TOKEN=dev_admin_token_change_me \\
-    dnah sandbox create --template dnah-base --ram 512
+  AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=dev_admin_token_change_me \\
+    aec sandbox create --template dnah-base --ram 512
 `);
 }

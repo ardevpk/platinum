@@ -24,27 +24,27 @@ import (
 type Config struct {
 	Endpoint  string // e.g. "s3.fr-par.scw.cloud"
 	Region    string // e.g. "fr-par"
-	Bucket    string // e.g. "daytonah"
+	Bucket    string // e.g. "aegent-cloud"
 	AccessKey string
 	SecretKey string
 	Prefix    string // optional path prefix inside the bucket, e.g. "prod/"
 	UseSSL    bool   // default true
 }
 
-// FromEnv reads DNAH_S3_* env vars. Returns a zero-value Config if the
+// FromEnv reads AEC_S3_* env vars. Returns a zero-value Config if the
 // endpoint isn't set — callers check Enabled().
 func FromEnv() Config {
 	useSSL := true
-	if strings.EqualFold(os.Getenv("DNAH_S3_USE_SSL"), "false") {
+	if strings.EqualFold(os.Getenv("AEC_S3_USE_SSL"), "false") {
 		useSSL = false
 	}
 	return Config{
-		Endpoint:  os.Getenv("DNAH_S3_ENDPOINT"),
-		Region:    os.Getenv("DNAH_S3_REGION"),
-		Bucket:    os.Getenv("DNAH_S3_BUCKET"),
-		AccessKey: os.Getenv("DNAH_S3_ACCESS_KEY"),
-		SecretKey: os.Getenv("DNAH_S3_SECRET_KEY"),
-		Prefix:    os.Getenv("DNAH_S3_PREFIX"),
+		Endpoint:  os.Getenv("AEC_S3_ENDPOINT"),
+		Region:    os.Getenv("AEC_S3_REGION"),
+		Bucket:    os.Getenv("AEC_S3_BUCKET"),
+		AccessKey: os.Getenv("AEC_S3_ACCESS_KEY"),
+		SecretKey: os.Getenv("AEC_S3_SECRET_KEY"),
+		Prefix:    os.Getenv("AEC_S3_PREFIX"),
 		UseSSL:    useSSL,
 	}
 }
@@ -60,7 +60,7 @@ type Client struct {
 
 func New(cfg Config) (*Client, error) {
 	if !cfg.Enabled() {
-		return nil, errors.New("s3: not configured (DNAH_S3_ENDPOINT/BUCKET/ACCESS_KEY required)")
+		return nil, errors.New("s3: not configured (AEC_S3_ENDPOINT/BUCKET/ACCESS_KEY required)")
 	}
 	mc, err := minio.New(cfg.Endpoint, &minio.Options{
 		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),

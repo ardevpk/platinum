@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deep stress / stability tests for DaytoNah using kortix-computer template.
+"""Deep stress / stability tests for AegentCloud using kortix-computer template.
 
 Sections:
   1. Fine-grained cold-spawn distribution (200ms poll)
@@ -267,7 +267,7 @@ def main():
   ap.add_argument("--fork-k", type=int, default=8)
   a = ap.parse_args()
   sections = set(a.sections.split(","))
-  print(f"━━━━ DaytoNah stress test — template={TPL}, sections={sorted(sections)} ━━━━")
+  print(f"━━━━ AegentCloud stress test — template={TPL}, sections={sorted(sections)} ━━━━")
   cluster_snapshot("start")
   all_created = []
   parent = None

@@ -1,4 +1,4 @@
-# Isolation & locking in Postgres — applied to DaytoNah
+# Isolation & locking in Postgres — applied to AegentCloud
 
 ## TL;DR
 

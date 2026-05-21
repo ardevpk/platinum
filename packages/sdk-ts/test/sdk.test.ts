@@ -1,14 +1,14 @@
 // SDK smoke test against the live host (or local control plane).
-// Run with: DNAH_API_URL=http://51.159.202.231:3000 DNAH_TOKEN=... bun test
+// Run with: AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=... bun test
 import { describe, test, expect } from 'bun:test';
-import { DaytoNah } from '../src/index';
+import { AegentCloud } from '../src/index';
 
-const apiUrl = process.env.DNAH_API_URL ?? 'http://127.0.0.1:3000';
-const token  = process.env.DNAH_TOKEN ?? 'dev_admin_token_change_me';
-const tpl    = process.env.DNAH_TEMPLATE ?? 'dnah-base';
+const apiUrl = process.env.AEC_API_URL ?? 'http://127.0.0.1:3000';
+const token  = process.env.AEC_TOKEN ?? 'dev_admin_token_change_me';
+const tpl    = process.env.AEC_TEMPLATE ?? 'dnah-base';
 
-describe('DaytoNah SDK e2e', () => {
-  const dn = new DaytoNah({ apiUrl, token });
+describe('AegentCloud SDK e2e', () => {
+  const dn = new AegentCloud({ apiUrl, token });
 
   test('health', async () => {
     const r = await dn.health.check();
@@ -27,8 +27,8 @@ describe('DaytoNah SDK e2e', () => {
     expect(r.stdout).toContain('Linux');
     expect(r.exit_code).toBe(0);
 
-    const r2 = await sbx.sh('echo dnah-sdk-marker; cat /etc/os-release | head -1');
-    expect(r2.stdout).toContain('dnah-sdk-marker');
+    const r2 = await sbx.sh('echo aec-sdk-marker; cat /etc/os-release | head -1');
+    expect(r2.stdout).toContain('aec-sdk-marker');
 
     // Start http server then expose
     await sbx.sh('echo via-sdk > /tmp/index.html; cd /tmp; nohup python3 -m http.server 8000 >/tmp/srv.log 2>&1 &  sleep 0.6');

@@ -1,6 +1,6 @@
-# DaytoNah
+# AegentCloud
 
-> Sandbox cloud for AI agents on bare metal. Cloud Hypervisor microVMs, one process per sandbox, hardware isolation. SDKs in TypeScript/Python plus a compiled `dnah` CLI. E2B SDK is drop-in compatible — just point `E2B_API_URL` at us.
+> Sandbox cloud for AI agents on bare metal. Cloud Hypervisor microVMs, one process per sandbox, hardware isolation. SDKs in TypeScript/Python plus a compiled `aec` CLI. E2B SDK is drop-in compatible — just point `E2B_API_URL` at us.
 
 Live: http://51.159.202.231:3000 · admin panel at /_admin/ · token: dev_admin_token_change_me
 
@@ -84,8 +84,8 @@ Headers on each delivery: `x-dnah-event`, `x-dnah-delivery-id`, `x-dnah-signatur
 
 ## TS SDK example
 ```ts
-import { DaytoNah } from "@daytonah/sdk";
-const dn = new DaytoNah({ url: "http://51.159.202.231:3000", token: "<token>" });
+import { AegentCloud } from "@aegent-cloud/sdk";
+const dn = new AegentCloud({ url: "http://51.159.202.231:3000", token: "<token>" });
 const sbx = await dn.sandboxes.create({
   template: "dnah-base", ram_mb: 256, language: "bash",
   env: { OPENAI_API_KEY: process.env.OPENAI_API_KEY! },
@@ -113,6 +113,6 @@ bash    verify/p0-features-e2e.sh          # all P0 features green
 ```
 
 ## More
-- Repo: https://github.com/kubet/daytonah
+- Repo: https://github.com/kubet/aegent-cloud
 - Research: research/daytona-features.md, research/e2b-features.md, research/gap-analysis.md
 - Spec audit: bash verify/spec-audit.sh  (75 PASS · 1 PARTIAL · 1 FAIL)

@@ -1,4 +1,4 @@
-# DaytoNah perf report — real Python web service across 30 sandboxes
+# AegentCloud perf report — real Python web service across 30 sandboxes
 
 **Date:** 2026-05-21
 **Cluster:** prod (api.mikroos.com), h2 (12 physical cores, 240 advertised vCPU, 193 GiB RAM)
@@ -27,7 +27,7 @@ with p99 doubling from 30 ms to 97 ms.**
 
 Concretely:
 
-- **20× sold tickets** (`DNAH_CPU_OVERCOMMIT=20`) means a 12-core host can have **240 vCPU on the books**.
+- **20× sold tickets** (`AEC_CPU_OVERCOMMIT=20`) means a 12-core host can have **240 vCPU on the books**.
 - **Measured active ratio under load**: 30 sandboxes × 1 vCPU each, all serving HTTP traffic = **2.5× active**. Host user-CPU went from 9.8 % baseline to 36.8 % at peak (P3, 19/30 active). Even at 100 % active fraction the host only got to ~31 % user CPU — driver bottlenecked first.
 - **Latency stayed bounded**: p50 ≈ 11 ms across all phases, p95 ≈ 27 ms. p99 climbed from 30 ms (10 % active) to 97 ms (66 %+ active) — that's the soft degradation point.
 - **Errors grew with concurrency**: 110 / 442 / 828 / 1575 across the 4 load phases — these are client-side timeouts/connection refusals as the app's threading queue fills.
@@ -42,7 +42,7 @@ Concretely:
 | > 8× active | > 80 % | seconds | **Cluster degrading. Stop selling more tickets.** |
 
 **Recommended new defaults:**
-- Keep `DNAH_CPU_OVERCOMMIT=20` (it's the ticket ceiling).
+- Keep `AEC_CPU_OVERCOMMIT=20` (it's the ticket ceiling).
 - Add a **soft alert** when host user CPU > 70 % for 60 s. That's the real signal.
 - Add a **hard scheduler refusal** when host user CPU > 90 %. Drop new placements there until pressure relieves.
 - Document the formula: *practical_ratio = sold_vCPU / physical_cores*. Below 5× is safe for any workload mix on this hardware; above 8× requires mostly-idle customers.
@@ -122,7 +122,7 @@ The 30 target VMs collectively used 57 % of one core (1.9 % each on average), wi
 
 Each sandbox declares 1 vCPU. h2 has 12 physical cores. 30 sandboxes all hitting their CPU = 30 vCPU demanded against 12 physical = 2.5× active oversell. The system delivered: p50 stable at 11 ms, p95 stable at 27 ms. Only p99 degraded (30 ms → 97 ms) and only when more than half the targets were active.
 
-For comparison the host advertises 240 vCPU (`DNAH_CPU_OVERCOMMIT=20`). We've barely scratched that. The ticket ceiling is well above the practical ceiling.
+For comparison the host advertises 240 vCPU (`AEC_CPU_OVERCOMMIT=20`). We've barely scratched that. The ticket ceiling is well above the practical ceiling.
 
 ### b) The bottleneck under load is the app, not the cluster
 
@@ -142,7 +142,7 @@ P0 idle (just 30 fresh + ~25 other warm-pool sandboxes) showed 9.8 % user CPU. T
 
 ---
 
-## 4 · So is `DNAH_CPU_OVERCOMMIT=20` too aggressive?
+## 4 · So is `AEC_CPU_OVERCOMMIT=20` too aggressive?
 
 **Short version: no for the typical workload, yes for some specific ones.**
 
@@ -150,7 +150,7 @@ The 20× number is *advertised capacity* — the scheduler will keep accepting `
 
 Two regimes:
 
-1. **Agent / sandbox workloads (most DaytoNah customers).** Average active fraction is ~1–10 %. A user's Cursor-like agent burns 1 vCPU for 30 s of compilation, then sleeps for an hour. 20× ticket inventory ≈ 0.2–2× *active*. Host runs at 10–25 % CPU even at full ticket utilization. **20× is conservative.**
+1. **Agent / sandbox workloads (most AegentCloud customers).** Average active fraction is ~1–10 %. A user's Cursor-like agent burns 1 vCPU for 30 s of compilation, then sleeps for an hour. 20× ticket inventory ≈ 0.2–2× *active*. Host runs at 10–25 % CPU even at full ticket utilization. **20× is conservative.**
 2. **Always-on web service customers.** If every customer puts a Python/Node web service in their sandbox and you sell 240 vCPU on a 12-core host, the active ratio becomes 20× and the cluster catches fire. **20× is dangerous.**
 
 Default `20` is a reasonable compromise: it permits the agent-sandbox case without operator tuning, and a customer running 24/7 web services will hit cluster-wide degradation visible in the host CPU % well before user requests start failing. The error-rate slope means you have ~20-30 minutes of "things degrading" to notice.
@@ -158,11 +158,11 @@ Default `20` is a reasonable compromise: it permits the agent-sandbox case witho
 ### Recommended tweaks (do these regardless of overcommit value)
 
 1. **Add a host-CPU-utilization metric to the heartbeat.** The host-agent reports `cpu_allocated` (declared vCPU sum) to the CP every 5 s. It doesn't report `cpu_used` (actual /proc/stat user+sys delta). Add that single number to the heartbeat payload, surface it on the dashboard host card.
-2. **Cap scheduler placement at user CPU > 90 %.** Trivial check in the scheduler: query the host's last-known `cpu_used` and refuse `state=ready` for that host until it drops back below 80 %. No need to change `DNAH_CPU_OVERCOMMIT`.
+2. **Cap scheduler placement at user CPU > 90 %.** Trivial check in the scheduler: query the host's last-known `cpu_used` and refuse `state=ready` for that host until it drops back below 80 %. No need to change `AEC_CPU_OVERCOMMIT`.
 3. **Alert at user CPU > 70 % sustained.** That's the real SLA-impact threshold.
 4. **Per-customer concurrent-active-CPU limit.** If one customer is running 30 always-on web service sandboxes, that's a different tier of usage and should be priced or limited accordingly. The current model can't distinguish "1 customer × 30 sandboxes" from "30 customers × 1 sandbox each", but a quick `SUM(cpu) GROUP BY org_id` would surface it.
 
-For the question as literally asked: I'd **leave `DNAH_CPU_OVERCOMMIT=20` and add the host-CPU% observability**. Changing the overcommit ceiling without first having the visibility is a guess. With the visibility, you'll know within a week of real traffic whether 20× is right.
+For the question as literally asked: I'd **leave `AEC_CPU_OVERCOMMIT=20` and add the host-CPU% observability**. Changing the overcommit ceiling without first having the visibility is a guess. With the visibility, you'll know within a week of real traffic whether 20× is right.
 
 ---
 
@@ -207,7 +207,7 @@ Follow-up that bypasses the Python GIL on the driver side: 18 sandboxes
 each running the same web service (with `APP_WORK_ITERS=2000` for ~50 ms
 CPU/req), driven by 18 parallel `hey` processes (c=50 each = 900
 concurrent connections), and a probe that tries to cold-spawn one
-extra sandbox every 2 s to verify the new `DNAH_HOST_CPU_REFUSE_PCT`
+extra sandbox every 2 s to verify the new `AEC_HOST_CPU_REFUSE_PCT`
 gate.
 
 90 s storm result (h2, 12 physical cores):
@@ -233,18 +233,18 @@ target C:   3.2 RPS  p95 = 11.3 s     p99 = 19.6 s  ← tail catastrophe
 **Key findings:**
 
 - **18 active web-service sandboxes on a 12-core host = ~60 % host CPU.** That's the actual ceiling for this workload — Python's GIL caps each sandbox at ~1 vCPU, so 18 × 1 vCPU contending for 12 physical cores ≈ 1.5× active oversell.
-- **Scheduler refusal gate (`DNAH_HOST_CPU_REFUSE_PCT=85`) never triggered**, because the host stayed at 60–63 % even under saturation. The gate is a *failsafe* for runaway workloads, not an SLA gate. Verified separately by lowering `DNAH_HOST_CPU_REFUSE_PCT=25`: scheduler returned `503 no capacity` on all cold-spawn attempts because both hosts measured ~30 % CPU. Production-default of 85 restored.
+- **Scheduler refusal gate (`AEC_HOST_CPU_REFUSE_PCT=85`) never triggered**, because the host stayed at 60–63 % even under saturation. The gate is a *failsafe* for runaway workloads, not an SLA gate. Verified separately by lowering `AEC_HOST_CPU_REFUSE_PCT=25`: scheduler returned `503 no capacity` on all cold-spawn attempts because both hosts measured ~30 % CPU. Production-default of 85 restored.
 - **Per-VM tail latency is severe at ~50-VU concurrency per app**: even on a "fast" target, p99 = 2.1 s. On contested targets, p99 = 20 s. This is *per-VM queue buildup* (the app's Python ThreadingHTTPServer + GIL), NOT a cluster-level problem. The host has slack; the individual app is overloaded. **The right fix is the customer's responsibility** (scale their app, use async runtime). The scheduler refusal won't help here.
 
-**Implication for `DNAH_CPU_OVERCOMMIT=20`:** unchanged from §4 — the 20× ticket ceiling is fine. The `DNAH_HOST_CPU_REFUSE_PCT=85` failsafe is the right complement: it catches *cluster*-level saturation (rare) without ever interfering with the normal high-overcommit ticket model.
+**Implication for `AEC_CPU_OVERCOMMIT=20`:** unchanged from §4 — the 20× ticket ceiling is fine. The `AEC_HOST_CPU_REFUSE_PCT=85` failsafe is the right complement: it catches *cluster*-level saturation (rare) without ever interfering with the normal high-overcommit ticket model.
 
 ### What shipped from this report (deployed live on prod h1 + h2)
 
 - **`hosts/host-agent/cmd/host-agent/main.go`**: new `readCPUUsedPct()` → host-agent reports actual /proc/stat-derived `cpu_used_pct` + `loadAvg1` in every 5-s heartbeat. ~50 µs cost per heartbeat.
 - **`apps/api/src/api/hosts.ts`**: heartbeat handler stashes the two values in `hosts.metadata.cpu_used_pct` / `.load1` (+ `cpu_used_at` timestamp).
-- **`apps/api/src/scheduler.ts`**: both `tryAllocateOnAnyHost` and `scheduleOnHost` now refuse placements when `metadata.cpu_used_pct >= DNAH_HOST_CPU_REFUSE_PCT` (default 85). Fail-open if metadata absent.
+- **`apps/api/src/scheduler.ts`**: both `tryAllocateOnAnyHost` and `scheduleOnHost` now refuse placements when `metadata.cpu_used_pct >= AEC_HOST_CPU_REFUSE_PCT` (default 85). Fail-open if metadata absent.
 - **`apps/api/src/server.ts`** `/metrics`: new prometheus gauges — `dnah_host_cpu_used_pct`, `dnah_host_cpu_alloc_ratio`, `dnah_host_load1`, `dnah_host_heartbeat_age_s` (per-host labels).
-- **`OPS.md`**: `DNAH_HOST_CPU_REFUSE_PCT` documented under CP knobs.
+- **`OPS.md`**: `AEC_HOST_CPU_REFUSE_PCT` documented under CP knobs.
 
 Verified end-to-end:
 

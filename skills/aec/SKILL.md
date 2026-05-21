@@ -1,9 +1,9 @@
 ---
-name: dnah
-description: Daytonah is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork running state, host↔guest virtio-fs share, manage templates from Docker images.
+name: aec
+description: AegentCloud is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork running state, host↔guest virtio-fs share, manage templates from Docker images.
 ---
 
-# dnah — DaytoNah sandbox cloud skill
+# aec — AegentCloud sandbox cloud skill
 
 Use this skill when the user wants to spin up an isolated Linux environment to:
 - run Python / Bash / Node code without affecting their machine
@@ -16,11 +16,11 @@ Use this skill when the user wants to spin up an isolated Linux environment to:
 ## Quickstart (TypeScript SDK)
 
 ```ts
-import { DaytoNah, Template } from "@daytonah/sdk";
+import { AegentCloud, Template } from "@aegent-cloud/sdk";
 
-const dn = new DaytoNah({
-  url:   process.env.DNAH_API_URL!,
-  token: process.env.DNAH_TOKEN!,
+const dn = new AegentCloud({
+  url:   process.env.AEC_API_URL!,
+  token: process.env.AEC_TOKEN!,
 });
 
 // 1. Create a sandbox. Warm pool is ~14 ms p50; cold is ~98 ms p50.
@@ -77,17 +77,17 @@ console.log(built.state);   // "ready" or "failed"
 
 ## MCP integration
 
-`dnah` ships a Model Context Protocol server: drop into Claude Desktop / Cursor / Windsurf:
+`aec` ships a Model Context Protocol server: drop into Claude Desktop / Cursor / Windsurf:
 
 ```json
 {
   "mcpServers": {
-    "dnah": {
+    "aec": {
       "command": "bun",
-      "args": ["/path/to/daytonah/mcp-server/index.ts"],
+      "args": ["/path/to/aegent-cloud/mcp-server/index.ts"],
       "env": {
-        "DNAH_API_URL": "http://51.159.202.231:3000",
-        "DNAH_TOKEN":   "your-token-here"
+        "AEC_API_URL": "http://51.159.202.231:3000",
+        "AEC_TOKEN":   "your-token-here"
       }
     }
   }

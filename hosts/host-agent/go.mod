@@ -1,4 +1,4 @@
-module github.com/kubet/daytonah/hosts/host-agent
+module github.com/kubet/aegent-cloud/hosts/host-agent
 
 go 1.22
 

@@ -58,12 +58,12 @@ OUT=$(mktemp)
 ( curl -sS -N -m 10 "$API/v1/sandboxes/$WSBX/files/watch?path=/tmp&interval_ms=500&max_seconds=10" -H "$H" > "$OUT" 2>&1 ) &
 WPID=$!
 sleep 2
-curl -fsS -X POST $API/v1/sandboxes/$WSBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave3 > /tmp/dnah-w3-test.txt"]}' >/dev/null
+curl -fsS -X POST $API/v1/sandboxes/$WSBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave3 > /tmp/aec-w3-test.txt"]}' >/dev/null
 sleep 4
-curl -fsS -X POST $API/v1/sandboxes/$WSBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave3 > /tmp/dnah-w3-test2.txt"]}' >/dev/null
+curl -fsS -X POST $API/v1/sandboxes/$WSBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave3 > /tmp/aec-w3-test2.txt"]}' >/dev/null
 wait $WPID 2>/dev/null
 grep -q 'heartbeat' "$OUT" && ok "watch stream emits heartbeats" || nok "no heartbeats: $(head -5 $OUT)"
-grep -q 'dnah-w3-test' "$OUT" && ok "watch detected created file" || nok "watch missed file (out=$(grep change "$OUT" | head -5))"
+grep -q 'aec-w3-test' "$OUT" && ok "watch detected created file" || nok "watch missed file (out=$(grep change "$OUT" | head -5))"
 rm -f "$OUT"
 curl -fsS -X DELETE $API/v1/sandboxes/$WSBX -H "$H" >/dev/null
 

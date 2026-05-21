@@ -26,7 +26,7 @@ cat > "$WORK/etc/resolv.conf" << 'EOF'
 nameserver 1.1.1.1
 nameserver 8.8.8.8
 EOF
-echo "dnah-sandbox" > "$WORK/etc/hostname"
+echo "aec-sandbox" > "$WORK/etc/hostname"
 cat > "$WORK/etc/inittab" << 'EOF'
 ::sysinit:/sbin/openrc sysinit
 ::sysinit:/sbin/openrc boot
@@ -62,22 +62,22 @@ modprobe virtiofs 2>/dev/null
 
 # Parse cmdline once
 CMDLINE=$(cat /proc/cmdline)
-DNAH_IP=""; DNAH_GW=""; DNAH_MASK="24"
+AEC_IP=""; AEC_GW=""; AEC_MASK="24"
 for tok in $CMDLINE; do
   case "$tok" in
-    dnah_ip=*)   DNAH_IP="${tok#dnah_ip=}";;
-    dnah_gw=*)   DNAH_GW="${tok#dnah_gw=}";;
-    dnah_mask=*) DNAH_MASK="${tok#dnah_mask=}";;
+    dnah_ip=*)   AEC_IP="${tok#dnah_ip=}";;
+    dnah_gw=*)   AEC_GW="${tok#dnah_gw=}";;
+    dnah_mask=*) AEC_MASK="${tok#dnah_mask=}";;
   esac
 done
 
 # Configure eth0 (try immediately; if device hasn't appeared yet, brief retry)
-if [ -n "$DNAH_IP" ]; then
+if [ -n "$AEC_IP" ]; then
   for _ in 1 2 3 4 5; do
     if [ -e /sys/class/net/eth0 ]; then
       ip link set eth0 up
-      ip addr add "${DNAH_IP}/${DNAH_MASK}" dev eth0
-      [ -n "$DNAH_GW" ] && ip route add default via "$DNAH_GW"
+      ip addr add "${AEC_IP}/${AEC_MASK}" dev eth0
+      [ -n "$AEC_GW" ] && ip route add default via "$AEC_GW"
       break
     fi
     sleep 0.02
@@ -182,7 +182,7 @@ chroot "$WORK" /sbin/apk add --no-cache kmod python3 curl bash 2>/dev/null || {
 # Build the ext4 image
 log "Building ext4 image (${SIZE_MB} MB)"
 truncate -s "${SIZE_MB}M" "$DEST_IMG"
-mkfs.ext4 -d "$WORK" -F -L dnah-rootfs -O ^has_journal "$DEST_IMG" >/dev/null
+mkfs.ext4 -d "$WORK" -F -L aec-rootfs -O ^has_journal "$DEST_IMG" >/dev/null
 
 ls -la "$DEST_IMG"
 echo "✓ rootfs ready at $DEST_IMG"

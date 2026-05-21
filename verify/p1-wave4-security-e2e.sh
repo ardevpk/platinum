@@ -4,14 +4,14 @@
 #   2. invm-agent listens on vsock only (TCP :18047 from the bridge is dead)
 #   3. Functional regression check: exec / files / fork still work over vsock
 #   4. Fail-closed behaviour: control plane refuses dev-default ADMIN_TOKEN
-#      under DNAH_PRODUCTION=1
+#      under AEC_PRODUCTION=1
 #   5. README has no embedded dev secrets
 
 set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
-SSH=${DNAH_SSH:-daytonah-host}
+SSH=${AEC_SSH:-aegent-cloud-host}
 
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }
@@ -72,10 +72,10 @@ fi
 
 H1 "6. README has no embedded dev tokens"
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-LEAKS=$(grep -nE 'dev_admin_token_change_me|devpass_change_me|dev-hmac-secret-change-in-production-please' "$REPO_ROOT/README.md" "$REPO_ROOT/skills/dnah/SKILL.md" 2>/dev/null || true)
+LEAKS=$(grep -nE 'dev_admin_token_change_me|devpass_change_me|dev-hmac-secret-change-in-production-please' "$REPO_ROOT/README.md" "$REPO_ROOT/skills/aec/SKILL.md" 2>/dev/null || true)
 [ -z "$LEAKS" ] && ok "README + SKILL.md clean of dev secrets" || nok "leaks found:\n$LEAKS"
 
-H1 "7. fail-closed: DNAH_PRODUCTION=1 with default ADMIN_TOKEN refuses to start"
+H1 "7. fail-closed: AEC_PRODUCTION=1 with default ADMIN_TOKEN refuses to start"
 # Run a control-plane-style import locally to exercise the auth.ts trip wire.
 # We use bun if present, otherwise node — the auth module is small and only
 # needs the env-var check path.
@@ -88,8 +88,8 @@ else
 fi
 if [ -n "$RUNNER" ]; then
   cd "$REPO_ROOT/apps/api" 2>/dev/null && {
-    OUT=$(DNAH_PRODUCTION=1 ADMIN_TOKEN=dev_admin_token_change_me $RUNNER -e "import('./src/auth.ts').catch(e => { process.stdout.write(e.message); process.exit(0) })" 2>&1)
-    echo "$OUT" | grep -q "refusing to start" && ok "control plane refuses default ADMIN_TOKEN under DNAH_PRODUCTION=1" || nok "trip wire didn't fire: $OUT"
+    OUT=$(AEC_PRODUCTION=1 ADMIN_TOKEN=dev_admin_token_change_me $RUNNER -e "import('./src/auth.ts').catch(e => { process.stdout.write(e.message); process.exit(0) })" 2>&1)
+    echo "$OUT" | grep -q "refusing to start" && ok "control plane refuses default ADMIN_TOKEN under AEC_PRODUCTION=1" || nok "trip wire didn't fire: $OUT"
   } || nok "couldn't cd into apps/api to test"
 else
   echo "  ⓘ skipping fail-closed test — neither bun nor node found locally"

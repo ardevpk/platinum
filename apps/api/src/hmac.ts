@@ -4,8 +4,8 @@
 
 const DEFAULT_SECRET = 'dev-hmac-secret-change-in-production-please';
 const SECRET = process.env.EDGE_HMAC_SECRET ?? DEFAULT_SECRET;
-if (process.env.DNAH_PRODUCTION === '1' && SECRET === DEFAULT_SECRET) {
-  throw new Error('refusing to start: EDGE_HMAC_SECRET is the dev default but DNAH_PRODUCTION=1 — generate a real secret (openssl rand -hex 32)');
+if (process.env.AEC_PRODUCTION === '1' && SECRET === DEFAULT_SECRET) {
+  throw new Error('refusing to start: EDGE_HMAC_SECRET is the dev default but AEC_PRODUCTION=1 — generate a real secret (openssl rand -hex 32)');
 }
 
 function b64url(buf: ArrayBuffer | Uint8Array): string {

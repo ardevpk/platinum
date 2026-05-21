@@ -120,7 +120,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Build the install command the operator copy-pastes onto the new box.
     // Single curl + bash, token + control plane URL as args so the script
     // never has to ship an embedded secret.
-    const apiUrl = process.env.DNAH_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
+    const apiUrl = process.env.AEC_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
     const installCmd = `curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}`;
     return c.json({
       id, expires_at: expiresAt.toISOString(),
@@ -155,11 +155,11 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // ── Scaleway integration: design-stage stub ──────────────────────────
   // Hidden by default so the dashboard doesn't surface a button that always
-  // 501s. Set DNAH_SCALEWAY_PREVIEW=1 to expose the planned-shape JSON for
+  // 501s. Set AEC_SCALEWAY_PREVIEW=1 to expose the planned-shape JSON for
   // SDK wiring; see docs/SCALEWAY-INTEGRATION.md for the build-out plan.
   .post('/hosts/providers/scaleway/provision', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
-    if (process.env.DNAH_SCALEWAY_PREVIEW !== '1') {
+    if (process.env.AEC_SCALEWAY_PREVIEW !== '1') {
       return c.json({ error: 'scaleway provisioning not enabled — use the bootstrap-token flow (curl /install.sh)' }, 404);
     }
     return c.json({
@@ -172,7 +172,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         label:         'optional',
       },
       flow: [
-        '1. CP encrypts SCW_SECRET_KEY with DNAH_SIG_PRIVATE_KEY-derived KEK + stores per-org',
+        '1. CP encrypts SCW_SECRET_KEY with AEC_SIG_PRIVATE_KEY-derived KEK + stores per-org',
         '2. POST baremetal/v1/zones/<zone>/servers with cloud-init user_data',
         '3. user_data calls /install.sh with a freshly-minted bootstrap token',
         '4. CP polls /servers/{id} until status=ready (~3-8 min for bare metal)',

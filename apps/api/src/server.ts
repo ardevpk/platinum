@@ -1,4 +1,16 @@
-// DaytoNah control plane — Bun + Hono entry.
+// AegentCloud control plane — Bun + Hono entry.
+
+// Back-compat env shim: existing prod hosts have /etc/dnah.env with DNAH_*
+// env vars. New code reads AEC_*. Until /etc/dnah.env is rewritten on each
+// host, surface DNAH_X under AEC_X (without clobbering AEC_X if it's already
+// set). Lets us roll out the rename without forcing a synchronised env-file
+// update. Remove once all hosts run install.sh-rewritten env files.
+for (const [k, v] of Object.entries(process.env)) {
+  if (k.startsWith('DNAH_') && v !== undefined) {
+    const ak = 'AEC_' + k.slice(5);
+    if (process.env[ak] === undefined) process.env[ak] = v;
+  }
+}
 
 import { Hono } from 'hono';
 import { db, sql } from './db/client';
@@ -73,23 +85,23 @@ app.onError((err: any, c: any) => {
 // on a fresh Ubuntu 24.04 bare-metal box and the box joins the cluster.
 // Script is generated server-side so the hard-coded URLs match this CP.
 app.get('/install.sh', async (c) => {
-  const apiUrl = process.env.DNAH_PUBLIC_API_URL
+  const apiUrl = process.env.AEC_PUBLIC_API_URL
     ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
-  const repoUrl = process.env.DNAH_REPO_URL ?? 'https://github.com/kubet/daytonah';
-  const repoBranch = process.env.DNAH_REPO_BRANCH ?? 'main';
+  const repoUrl = process.env.AEC_REPO_URL ?? 'https://github.com/kubet/aegent-cloud';
+  const repoBranch = process.env.AEC_REPO_BRANCH ?? 'main';
   const body = `#!/usr/bin/env bash
-# DaytoNah host installer. Idempotent. Targets Ubuntu 24.04 LTS bare metal.
+# AegentCloud host installer. Idempotent. Targets Ubuntu 24.04 LTS bare metal.
 # Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
-REPO_URL="\${DNAH_REPO_URL:-${repoUrl}}"
-REPO_BRANCH="\${DNAH_REPO_BRANCH:-${repoBranch}}"
-INSTALL_DIR="\${DNAH_INSTALL_DIR:-/opt/daytonah}"
+REPO_URL="\${AEC_REPO_URL:-${repoUrl}}"
+REPO_BRANCH="\${AEC_REPO_BRANCH:-${repoBranch}}"
+INSTALL_DIR="\${AEC_INSTALL_DIR:-/opt/daytonah}"
 
-echo "[install] DaytoNah host installer"
+echo "[install] AegentCloud host installer"
 echo "[install]   API_URL = $API_URL"
 echo "[install]   repo    = $REPO_URL @ $REPO_BRANCH"
 echo "[install]   token   = \${TOKEN:0:12}…"
@@ -176,13 +188,13 @@ app.get('/health', async (c) => {
 // JWK and any retired keys still trusted for verify. Letting third parties
 // independently verify a snapshot's signature is the whole point of having
 // asymmetric signing instead of an HMAC.
-app.get('/.well-known/dnah-snapshot-key.json', (c) => {
+app.get('/.well-known/aec-snapshot-key.json', (c) => {
   try { return c.json(publicKeyJwk()); }
   catch (e: any) { return c.json({ error: String(e?.message ?? e) }, 500); }
 });
 
 // CORS for browser fetches from the dashboard (web.<your-domain> by default)
-// → api.<your-domain>. EXPLICIT allowlist via DNAH_DASHBOARD_ORIGINS — never
+// → api.<your-domain>. EXPLICIT allowlist via AEC_DASHBOARD_ORIGINS — never
 // trust the cookie domain alone, because *.sbx.<your-domain> is a sandbox
 // preview URL serving untrusted user code. Without an explicit allowlist, a
 // malicious sandbox could `fetch('https://api.<your-domain>/v1/sandboxes',
@@ -191,7 +203,7 @@ app.get('/.well-known/dnah-snapshot-key.json', (c) => {
 //
 // Origins listed here are matched verbatim (scheme + host + optional :port).
 // The sandbox-proxy (`/v1/sbx/*` host) is intentionally never in this list.
-const DASHBOARD_ORIGINS = (process.env.DNAH_DASHBOARD_ORIGINS ?? '')
+const DASHBOARD_ORIGINS = (process.env.AEC_DASHBOARD_ORIGINS ?? '')
   .split(',').map(s => s.trim()).filter(Boolean);
 function isDashboardOrigin(origin: string): boolean {
   if (!DASHBOARD_ORIGINS.length) return false;
@@ -316,7 +328,7 @@ app.get('/metrics', async (c) => {
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
   // operator the only signal that distinguishes "sold a lot of tickets" from
   // "passengers are actually flying" — without it the scheduler-refusal at
-  // DNAH_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
+  // AEC_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
   const perHost = await db.execute(sqlExpr`
     SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
            COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
@@ -387,7 +399,7 @@ app.route('/internal/admin', adminRoute);
 // Mini panel static files. Two layers of admin posture here:
 //
 //   1. ENABLE_ADMIN_PANEL=false turns the panel route off entirely. Production
-//      hosts should set this — operators connect via the API + the dnah CLI,
+//      hosts should set this — operators connect via the API + the aec CLI,
 //      not via a browser UI on a public host.
 //
 //   2. ADMIN_PANEL_ALLOW is a comma-separated list of CIDRs / IPs allowed to
@@ -435,18 +447,18 @@ async function serveWebFile(filename: string, contentType?: string) {
 app.get('/', async (c) => {
   if ((c.req.header('accept') ?? '').includes('application/json')) {
     return c.json({
-      name: 'DaytoNah',
+      name: 'AegentCloud',
       description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
       version: '0.1',
       routes: {
         health: '/health', openapi: '/openapi.json', llms: '/llms.txt',
         metrics: '/metrics', dashboard: '/dashboard', sandboxes: '/v1/sandboxes',
       },
-      docs: 'https://github.com/kubet/daytonah',
+      docs: 'https://github.com/kubet/aegent-cloud',
     });
   }
   const r = await serveWebFile('landing.html');
-  return r ?? c.text('DaytoNah landing page missing — check apps/web/landing.html', 500);
+  return r ?? c.text('AegentCloud landing page missing — check apps/web/landing.html', 500);
 });
 
 // LLM context — single file with every endpoint + example. Inspired by
@@ -488,9 +500,9 @@ app.get('/dashboard/*', async (c) => (await serveWebFile('dashboard.html')) ?? c
 // Cover image referenced from landing OG / twitter cards. Lives at the repo
 // root; serve it through the same dual-cwd trick as the docs handler so it
 // works whether bun is launched from apps/api or the repo root.
-app.get('/dnah-cover.png', async (c) => {
+app.get('/aec-cover.png', async (c) => {
   for (const base of ['../../', './', '../']) {
-    const file = Bun.file(`${base}dnah-cover.png`);
+    const file = Bun.file(`${base}aec-cover.png`);
     if (await file.exists()) return new Response(file, { headers: {
       'content-type': 'image/png',
       'cache-control': 'public, max-age=86400',
@@ -560,8 +572,8 @@ const server = Bun.serve({
     if (peerIP) headers.set('x-dnah-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
 
-    // Sandbox preview-URL gateway. When DNAH_SBX_DOMAIN is set and the Host
-    // header matches `<port>-<shortid>.<DNAH_SBX_DOMAIN>`, fan out to the
+    // Sandbox preview-URL gateway. When AEC_SBX_DOMAIN is set and the Host
+    // header matches `<port>-<shortid>.<AEC_SBX_DOMAIN>`, fan out to the
     // sandbox host that currently owns the sandbox (lookup via Postgres).
     // Falls through to the regular API on a non-matching Host.
     if (sandboxDomainConfigured()) {
@@ -611,7 +623,7 @@ const server = Bun.serve({
         }
         // The CP can't reach the in-VM agent directly — it lives on AF_VSOCK
         // inside Cloud Hypervisor on a sandbox host. So we tunnel through the
-        // host-agent's vsock-rpc proxy, using a custom HTTP Upgrade ("dnah-pty")
+        // host-agent's vsock-rpc proxy, using a custom HTTP Upgrade ("aec-pty")
         // that hijacks the TCP connection into raw bidi after a 101 response.
         const { vsockProxyHostFor, vsockProxyTLSOpts, VSOCK_PROXY_PORT_EXPORT: VSOCK_PROXY_PORT, VSOCK_PROXY_TOKEN_EXPORT: VSOCK_PROXY_TOKEN }
           = await import('./invmAgent');
@@ -695,7 +707,7 @@ const server = Bun.serve({
                 `GET /v1/vsock-rpc-pty/${encodeURIComponent(sandboxId)} HTTP/1.1\r\n` +
                 `Host: ${proxyHost}:${VSOCK_PROXY_PORT}\r\n` +
                 `Authorization: Bearer ${VSOCK_PROXY_TOKEN}\r\n` +
-                `Upgrade: dnah-pty\r\n` +
+                `Upgrade: aec-pty\r\n` +
                 `Connection: Upgrade\r\n` +
                 `\r\n`;
               s.write(new TextEncoder().encode(req));
@@ -742,7 +754,7 @@ const server = Bun.serve({
 //      drain. Cheap; returns a Promise we don't have to await.
 //   3. Poll the inFlight counter until it hits 0 or DRAIN_TIMEOUT_MS elapses.
 //   4. Close the Postgres pool, exit(0).
-const DRAIN_TIMEOUT_MS = parseInt(process.env.DNAH_DRAIN_TIMEOUT_MS ?? '30000');
+const DRAIN_TIMEOUT_MS = parseInt(process.env.AEC_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;

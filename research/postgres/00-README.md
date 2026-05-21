@@ -1,4 +1,4 @@
-# Postgres research — DaytoNah control plane
+# Postgres research — AegentCloud control plane
 
 This folder is the spec we'll implement from. Read in order; each doc cites
 the file:line of the current state and proposes a concrete delta.

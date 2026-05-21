@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Postgres diagnostics for DaytoNah CP.
+# Postgres diagnostics for AegentCloud CP.
 #
 # Run from the CP box. Reads DATABASE_URL from /etc/dnah.env if present,
 # else uses local defaults. Outputs concise sections — pipe to `less -R`

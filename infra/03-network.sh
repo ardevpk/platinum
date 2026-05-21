@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DaytoNah host networking: bridge + NAT for sandbox VMs.
+# AegentCloud host networking: bridge + NAT for sandbox VMs.
 # Each sandbox gets a TAP attached to dnah-br0 (10.42.0.1/16, ~65k usable IPs).
 # Outbound NAT via masquerade. IP forwarding already on (sysctl).
 # Idempotent — safe to re-run.
@@ -63,26 +63,26 @@ ok "forward chain set"
 # Persist via systemd unit so it survives reboot
 cat > /etc/systemd/system/daytonah-network.service << EOF
 [Unit]
-Description=DaytoNah host networking (bridge + NAT)
+Description=AegentCloud host networking (bridge + NAT)
 After=network-online.target nftables.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/bin/dnah-network-up
-ExecStop=/usr/local/bin/dnah-network-down
+ExecStart=/usr/local/bin/aec-network-up
+ExecStop=/usr/local/bin/aec-network-down
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-# dnah-network-up is a self-contained script — DON'T call back into
+# aec-network-up is a self-contained script — DON'T call back into
 # 03-network.sh from here because /opt/daytonah might not exist on boot
 # (think: rsync deploy mid-update) and the call chain becomes brittle.
 # Inline the bridge + NAT setup so the unit works as long as ip + nft are
 # in the path. Idempotent (matches 03-network.sh semantics).
-cat > /usr/local/bin/dnah-network-up << EOF
+cat > /usr/local/bin/aec-network-up << EOF
 #!/bin/sh
 set -e
 BRIDGE=$BRIDGE
@@ -99,14 +99,14 @@ nft add table inet daytonah_nat
 nft add chain inet daytonah_nat postrouting '{ type nat hook postrouting priority 100 ; }'
 nft add rule  inet daytonah_nat postrouting ip saddr "\$SUBNET" oifname "\$EXT_IF" masquerade
 EOF
-chmod +x /usr/local/bin/dnah-network-up
+chmod +x /usr/local/bin/aec-network-up
 
-cat > /usr/local/bin/dnah-network-down << EOF
+cat > /usr/local/bin/aec-network-down << EOF
 #!/bin/sh
 ip link delete $BRIDGE 2>/dev/null || true
 nft delete table inet daytonah_nat 2>/dev/null || true
 EOF
-chmod +x /usr/local/bin/dnah-network-down
+chmod +x /usr/local/bin/aec-network-down
 
 systemctl daemon-reload
 systemctl enable daytonah-network.service >/dev/null 2>&1

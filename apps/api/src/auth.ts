@@ -3,7 +3,7 @@
 //   1. Session cookie  (`dnah_session=<opaque-token>`)  — set by /v1/auth/login
 //   2. API key header  (`Authorization: Bearer dnah_live_…`) — minted via /v1/api-keys
 //   3. ADMIN_TOKEN env  — legacy super-admin bypass; refuses to use the dev
-//                         default in DNAH_PRODUCTION mode.
+//                         default in AEC_PRODUCTION mode.
 //
 // AuthCtx flows into every Hono handler via `c.get('auth')`. It carries the
 // active org id (so list/create endpoints can scope), the user id (when present),
@@ -151,8 +151,8 @@ export function startSessionGc() {
 
 const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
-if (process.env.DNAH_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
-  throw new Error('refusing to start: ADMIN_TOKEN is the dev default but DNAH_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
+if (process.env.AEC_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
+  throw new Error('refusing to start: ADMIN_TOKEN is the dev default but AEC_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
 }
 
 export type AuthCtx = {

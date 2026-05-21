@@ -1,7 +1,7 @@
 {
-  "name": "@daytonah/sdk",
+  "name": "@aegent-cloud/sdk",
   "version": "0.2.0",
-  "description": "DaytoNah TypeScript SDK — typed client for hardware-isolated sandbox microVMs.",
+  "description": "AegentCloud TypeScript SDK — typed client for hardware-isolated sandbox microVMs.",
   "type": "module",
   "main": "dist/index.js",
   "module": "dist/index.js",

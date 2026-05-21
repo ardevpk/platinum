@@ -1,25 +1,25 @@
 # SDKs
 
-TypeScript, Python, and a compiled `dnah` CLI. All three thin wrappers over the same REST API — anything not in an SDK can be hit with `fetch` / `requests` directly.
+TypeScript, Python, and a compiled `aec` CLI. All three thin wrappers over the same REST API — anything not in an SDK can be hit with `fetch` / `requests` directly.
 
-## TypeScript — `@daytonah/sdk`
+## TypeScript — `@aegent-cloud/sdk`
 
 ### Install
 
 ```bash
-npm i @daytonah/sdk
+npm i @aegent-cloud/sdk
 # or
-bun add @daytonah/sdk
+bun add @aegent-cloud/sdk
 ```
 
 ### Initialize
 
 ```ts
-import { DaytoNah } from "@daytonah/sdk";
+import { AegentCloud } from "@aegent-cloud/sdk";
 
-const dn = new DaytoNah({
-  url:   process.env.DNAH_API_URL ?? "https://api.mikroos.com",
-  token: process.env.DNAH_TOKEN!,
+const dn = new AegentCloud({
+  url:   process.env.AEC_API_URL ?? "https://api.mikroos.com",
+  token: process.env.AEC_TOKEN!,
 });
 ```
 
@@ -57,7 +57,7 @@ await sbx.delete();
 ### Templates (declarative builder)
 
 ```ts
-import { Template } from "@daytonah/sdk";
+import { Template } from "@aegent-cloud/sdk";
 
 const tpl = await Template
   .fromPythonImage("3.13-slim")
@@ -73,12 +73,12 @@ See **[templates.md](templates.md)** for the full builder surface.
 ### Errors
 
 ```ts
-import { DaytoNahError } from "@daytonah/sdk";
+import { AegentCloudError } from "@aegent-cloud/sdk";
 
 try {
   await dn.sandboxes.create({ template: "doesnt-exist", ram_mb: 1024*1024 });
 } catch (e) {
-  if (e instanceof DaytoNahError) {
+  if (e instanceof AegentCloudError) {
     console.log(e.status, e.body);   // → 404 { error: "template not found" }
   }
 }
@@ -96,23 +96,23 @@ const r = await fetch(`${dn.apiUrl}/v1/sandboxes/${sbx.id}/run-code`, {
 }).then(r => r.json());
 ```
 
-## Python — `daytonah`
+## Python — `aegent-cloud`
 
 ### Install
 
 ```bash
-pip install daytonah
+pip install aegent-cloud
 ```
 
 ### Initialize
 
 ```python
 import os
-from daytonah import DaytoNah
+from aegent_cloud import AegentCloud
 
-dn = DaytoNah(
-    url   = os.environ.get("DNAH_API_URL", "https://api.mikroos.com"),
-    token = os.environ["DNAH_TOKEN"],
+dn = AegentCloud(
+    url   = os.environ.get("AEC_API_URL", "https://api.mikroos.com"),
+    token = os.environ["AEC_TOKEN"],
 )
 ```
 
@@ -162,32 +162,32 @@ with dn.sandboxes.create(template="dnah-base") as sbx:
 # point E2B SDK at us — no code change needed
 import os
 os.environ["E2B_API_URL"] = "https://api.mikroos.com"
-os.environ["E2B_API_KEY"] = os.environ["DNAH_TOKEN"]
+os.environ["E2B_API_KEY"] = os.environ["AEC_TOKEN"]
 
 from e2b_code_interpreter import Sandbox
 with Sandbox() as sbx:
     print(sbx.run_code("print(2+2)").results)
 ```
 
-## `dnah` CLI
+## `aec` CLI
 
 A compiled Go binary — single-file, no runtime deps. Handy for ad-hoc operator tasks and CI hooks.
 
 ### Install
 
 ```bash
-go install github.com/kubet/daytonah/packages/cli/cmd/dnah@latest
+go install github.com/kubet/aegent-cloud/packages/cli/cmd/aec@latest
 # or pull a release binary from GitHub
 ```
 
 ### Configure
 
 ```bash
-export DNAH_API_URL=https://api.mikroos.com
-export DNAH_TOKEN=dnah_live_…
+export AEC_API_URL=https://api.mikroos.com
+export AEC_TOKEN=dnah_live_…
 ```
 
-Or `~/.dnah/config.toml`:
+Or `~/.aec/config.toml`:
 
 ```toml
 api_url = "https://api.mikroos.com"
@@ -197,20 +197,20 @@ token   = "dnah_live_…"
 ### Common commands
 
 ```bash
-dnah sandbox list                                              # list yours
-dnah sandbox create --template dnah-base --ram 256             # create
-dnah sandbox exec sbx_01K… -- python3 -c 'print(2+2)'          # run
-dnah sandbox sh sbx_01K… 'date && uname'                       # shell shorthand
-dnah sandbox files put sbx_01K… /workspace/app.py < app.py     # upload a file
-dnah sandbox files get sbx_01K… /workspace/output.csv > out    # download
-dnah sandbox expose sbx_01K… --port 8000 --public              # mint URL
-dnah sandbox fork sbx_01K…                                     # snapshot+clone
-dnah sandbox pause sbx_01K…   /   resume sbx_01K…              # lifecycle
-dnah sandbox delete sbx_01K…
-dnah sandbox terminal sbx_01K…                                 # interactive PTY
+aec sandbox list                                              # list yours
+aec sandbox create --template dnah-base --ram 256             # create
+aec sandbox exec sbx_01K… -- python3 -c 'print(2+2)'          # run
+aec sandbox sh sbx_01K… 'date && uname'                       # shell shorthand
+aec sandbox files put sbx_01K… /workspace/app.py < app.py     # upload a file
+aec sandbox files get sbx_01K… /workspace/output.csv > out    # download
+aec sandbox expose sbx_01K… --port 8000 --public              # mint URL
+aec sandbox fork sbx_01K…                                     # snapshot+clone
+aec sandbox pause sbx_01K…   /   resume sbx_01K…              # lifecycle
+aec sandbox delete sbx_01K…
+aec sandbox terminal sbx_01K…                                 # interactive PTY
 ```
 
-`dnah --help` for the full command list. Output is JSON by default — pipe to `jq`.
+`aec --help` for the full command list. Output is JSON by default — pipe to `jq`.
 
 ## Drop-in for other ecosystems
 

@@ -1,11 +1,11 @@
 {
   "mcpServers": {
-    "dnah": {
+    "aec": {
       "command": "bun",
-      "args": ["/ABSOLUTE/PATH/TO/daytonah/mcp-server/index.ts"],
+      "args": ["/ABSOLUTE/PATH/TO/aegent-cloud/mcp-server/index.ts"],
       "env": {
-        "DNAH_API_URL": "http://51.159.202.231:3000",
-        "DNAH_TOKEN":   "REPLACE_WITH_YOUR_TOKEN"
+        "AEC_API_URL": "http://51.159.202.231:3000",
+        "AEC_TOKEN":   "REPLACE_WITH_YOUR_TOKEN"
       }
     }
   }

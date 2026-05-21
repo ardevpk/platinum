@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "DaytoNah API",
+    "title": "AegentCloud API",
     "version": "0.1.0",
     "description": "Sandbox cloud for AI agents — Cloud Hypervisor microVMs on bare metal. E2B-SDK drop-in compatible.\n\nSee `/llms.txt` for an LLM-friendly summary and `research/{daytona,e2b}-features.md` for the parity matrix."
   },

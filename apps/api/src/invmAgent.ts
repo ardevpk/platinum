@@ -16,18 +16,18 @@ import { sandboxes, hosts } from "./db/schema";
 import { eq, sql as sqlExpr } from "drizzle-orm";
 
 const GUEST_PORT = 18047;
-// Override with DNAH_VM_DATA_ROOT in deployments where the host-agent jails
+// Override with AEC_VM_DATA_ROOT in deployments where the host-agent jails
 // its VMs somewhere other than /var/dnah/data/vms. Single-host today.
-const VM_DATA_ROOT = process.env.DNAH_VM_DATA_ROOT ?? "/var/dnah/data/vms";
+const VM_DATA_ROOT = process.env.AEC_VM_DATA_ROOT ?? "/var/dnah/data/vms";
 
 // ── per-host vsock-rpc routing ──
 // In multi-host deployments each host runs its own vsock-rpc proxy on :18048.
 // We look up the sandbox's host at request time and build the URL from the
-// host's public_ip. Single-host deployments still respect DNAH_VSOCK_PROXY_URL.
+// host's public_ip. Single-host deployments still respect AEC_VSOCK_PROXY_URL.
 // Cache by sandboxId for 5s — the host assignment doesn't change in normal
 // operation (only on host-loss reschedule), and re-querying Postgres on every
 // /exec call would be silly.
-const PROXY_PORT = parseInt(process.env.DNAH_VSOCK_PROXY_PORT ?? "18048");
+const PROXY_PORT = parseInt(process.env.AEC_VSOCK_PROXY_PORT ?? "18048");
 const _proxyCache = new Map<string, { url: string; until: number }>();
 const PROXY_CACHE_TTL_MS = 5000;
 async function vsockProxyURLFor(sandboxId: string): Promise<string> {
@@ -362,17 +362,17 @@ async function openSession(sandboxId: string, timeoutMs: number): Promise<Sessio
 // reply. Same wire on both paths so callers stay naive.
 //
 // Set on the CP box's systemd unit when CP and sandbox host live on
-// separate machines, with the matching cert pinned in DNAH_VSOCK_PROXY_CA.
-const VSOCK_PROXY_URL         = process.env.DNAH_VSOCK_PROXY_URL ?? '';
-export const VSOCK_PROXY_TOKEN_EXPORT = process.env.DNAH_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
-export const VSOCK_PROXY_PORT_EXPORT  = parseInt(process.env.DNAH_VSOCK_PROXY_PORT ?? '18048');
-const VSOCK_PROXY_TOKEN       = process.env.DNAH_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
-const VSOCK_PROXY_CA          = process.env.DNAH_VSOCK_PROXY_CA ?? '';
-// mTLS client cert/key — when the host-agent runs with DNAH_VSOCK_RPC_CLIENT_CA
+// separate machines, with the matching cert pinned in AEC_VSOCK_PROXY_CA.
+const VSOCK_PROXY_URL         = process.env.AEC_VSOCK_PROXY_URL ?? '';
+export const VSOCK_PROXY_TOKEN_EXPORT = process.env.AEC_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
+export const VSOCK_PROXY_PORT_EXPORT  = parseInt(process.env.AEC_VSOCK_PROXY_PORT ?? '18048');
+const VSOCK_PROXY_TOKEN       = process.env.AEC_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
+const VSOCK_PROXY_CA          = process.env.AEC_VSOCK_PROXY_CA ?? '';
+// mTLS client cert/key — when the host-agent runs with AEC_VSOCK_RPC_CLIENT_CA
 // set, the proxy refuses connections that don't present a cert signed by that
 // CA. Set the matching cert+key here so the CP can authenticate as itself.
-const VSOCK_PROXY_CLIENT_CERT = process.env.DNAH_VSOCK_PROXY_CLIENT_CERT ?? '';
-const VSOCK_PROXY_CLIENT_KEY  = process.env.DNAH_VSOCK_PROXY_CLIENT_KEY ?? '';
+const VSOCK_PROXY_CLIENT_CERT = process.env.AEC_VSOCK_PROXY_CLIENT_CERT ?? '';
+const VSOCK_PROXY_CLIENT_KEY  = process.env.AEC_VSOCK_PROXY_CLIENT_KEY ?? '';
 
 type VsockProxyTLS = { ca?: Buffer; cert?: Buffer; key?: Buffer } | undefined;
 let _vsockProxyTLS: VsockProxyTLS;
