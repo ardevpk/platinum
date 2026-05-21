@@ -86,7 +86,7 @@ wait_state() {
 # Ensure a running sandbox exists; export $ID and $IP.
 ensure_sandbox() {
   local resp
-  resp=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":512,"cpu":1,"disk_gb":1}')
+  resp=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":512,"cpu":1,"disk_gb":2}')
   ID=$(echo "$resp" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
   wait_state "$ID" running 600 || { red "failed to create sandbox"; exit 1; }
   local info; info=$(curl -fsS "$API/v1/sandboxes/$ID" -H "$H")
@@ -232,7 +232,7 @@ code_grep apps/api/src/warmPool.ts "sub-50ms\|sub-10ms\|MAP_PRIVATE" \
   || fail "Warm pool"
 
 # Sub-1s start/resume
-RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":1}')
+RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}')
 SUB_ID=$(echo "$RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 SUB_STATE=$(echo "$RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("state","?"))')
 [ "$SUB_STATE" = "running" ] \
@@ -319,7 +319,7 @@ section "ARCHIVE / OFFLOAD"
 # ═══════════════════════════════════════════════════════════════════
 
 # We use a separate test sandbox so we don't tear down the audit one mid-flow.
-A_RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":512,"cpu":1,"disk_gb":1}')
+A_RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":512,"cpu":1,"disk_gb":2}')
 A_ID=$(echo "$A_RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 wait_state "$A_ID" running 600 && {
   echo -n "archive-marker-$(date +%s)" | curl -fsS -X PUT "$API/v1/sandboxes/$A_ID/files?path=/root/m.txt" -H "$H" --data-binary @- >/dev/null
@@ -511,13 +511,13 @@ assert_endpoint GET "/_admin/" "20" && pass "Web dashboard at /_admin/" || fail 
 # Logs/metrics/health/status
 assert_endpoint GET "/health" "20" && pass "Health endpoint" || fail "Health"
 M=$(curl -fsS "$API/metrics" 2>/dev/null)
-echo "$M" | grep -q '^dnah_hosts_healthy' && pass "Prometheus /metrics endpoint with dnah_* gauges" || fail "Metrics"
+echo "$M" | grep -q '^aec_hosts_healthy' && pass "Prometheus /metrics endpoint with dnah_* gauges" || fail "Metrics"
 
 # Operation history
 assert_endpoint GET "/internal/admin/audit.json" "20" && pass "Audit history (audit_events table + /internal/admin/audit.json)" || fail "Audit"
 
 # Reconciliation
-[ "$(curl -fsS "$API/metrics" 2>/dev/null | grep -E '^dnah_commands{status="failed"}' | awk '{print $2}')" != "" ] \
+[ "$(curl -fsS "$API/metrics" 2>/dev/null | grep -E '^aec_commands{status="failed"}' | awk '{print $2}')" != "" ] \
   && pass "Reconciliation reflected in /metrics" \
   || fail "Reconcile metrics"
 

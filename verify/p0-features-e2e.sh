@@ -22,7 +22,7 @@ H1()   { echo; echo "═══ $* ═══"; }
 
 H1 "1. create sandbox with env + language=bash + auto_stop=5min"
 SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{
-  "template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":1,
+  "template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2,
   "env":{"AEC_TEST":"e2e","TIER":"prod"},
   "language":"bash","auto_stop_minutes":5
 }' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
@@ -145,7 +145,7 @@ class H(http.server.BaseHTTPRequestHandler):
   def log_message(self,*a): pass
 http.server.HTTPServer(("0.0.0.0",7777),H).serve_forever()
 '
-  BIN_SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":1}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+  BIN_SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
   for i in 1 2 3 4 5 6 7 8 9 10; do
     ST=$(curl -fsS $API/v1/sandboxes/$BIN_SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
     [ "$ST" = "running" ] && break

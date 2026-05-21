@@ -30,7 +30,7 @@ trap cleanup EXIT
 # ──────────────────────────────────────────────────────────────────────
 hr "0. spawn a fresh persistent sandbox for the test"
 spawn_resp=$(curl -fsSL -X POST -H "$H" -H 'Content-Type: application/json' \
-  -d '{"template":"dnah-base","type":"persistent","cpu":1,"ram_mb":256,"disk_gb":1}' \
+  -d '{"template":"dnah-base","type":"persistent","cpu":1,"ram_mb":256,"disk_gb":2}' \
   "$API/v1/sandboxes")
 SBX=$(printf '%s' "$spawn_resp" | grep -oE 'sbx_[A-Z0-9]+' | head -1)
 [ -n "$SBX" ] || { echo "spawn failed: $spawn_resp"; exit 1; }

@@ -61,7 +61,7 @@ first_exec_ms() {
   echo 0
 }
 
-CREATE_BODY='{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":1}'
+CREATE_BODY='{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}'
 
 # Ensure the warm pool is full before we start (or we'll mis-attribute claims
 # to cold boots).

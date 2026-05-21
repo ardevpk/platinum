@@ -321,8 +321,8 @@ fi
 # ────────────────────────────────────────────────────────────────────
 sec "§F · observability accuracy"
 
-# F.1: /metrics dnah_sandboxes{running} matches DB
-M_RUN=$(curl -sS http://127.0.0.1:13000/metrics | grep '^dnah_sandboxes{state="running"}' | awk '{print $2}')
+# F.1: /metrics aec_sandboxes{running} matches DB
+M_RUN=$(curl -sS http://127.0.0.1:13000/metrics | grep '^aec_sandboxes{state="running"}' | awk '{print $2}')
 DB_RUN=$(ssh daytonah-cp "sudo -u postgres psql -tA -d daytonah -c \"SELECT count(*) FROM sandboxes WHERE state='running' AND deleted_at IS NULL\"" 2>/dev/null | tr -d ' ')
 if [ "$M_RUN" = "$DB_RUN" ]; then
   pass "F.1 /metrics sandboxes_running == DB" "$M_RUN"
@@ -330,8 +330,8 @@ else
   bug "F.1 /metrics sandboxes_running != DB" "metric=$M_RUN db=$DB_RUN"
 fi
 
-# F.2: /metrics dnah_commands{in_progress} ~= DB (allow ±2 due to scrape lag)
-M_INP=$(curl -sS http://127.0.0.1:13000/metrics | grep '^dnah_commands{status="in_progress"}' | awk '{print $2}')
+# F.2: /metrics aec_commands{in_progress} ~= DB (allow ±2 due to scrape lag)
+M_INP=$(curl -sS http://127.0.0.1:13000/metrics | grep '^aec_commands{status="in_progress"}' | awk '{print $2}')
 DB_INP=$(ssh daytonah-cp "sudo -u postgres psql -tA -d daytonah -c \"SELECT count(*) FROM host_commands WHERE status='in_progress'\"" 2>/dev/null | tr -d ' ')
 DIFF=$((M_INP > DB_INP ? M_INP - DB_INP : DB_INP - M_INP))
 if [ "$DIFF" -le 2 ]; then

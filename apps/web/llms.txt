@@ -75,7 +75,7 @@ Headers on each delivery: `x-dnah-event`, `x-dnah-delivery-id`, `x-dnah-signatur
 
 ## Billing / observability
 - GET /v1/billing/usage[?since_ms&org_id] — per-org roll-up: units, micros, USD.
-- GET /metrics — Prometheus exposition: `dnah_hosts_*`, `dnah_sandboxes{state=...}`, `dnah_commands{status=...}`, `dnah_billing_micros_last_hour`.
+- GET /metrics — Prometheus exposition: `aec_hosts_*`, `aec_sandboxes{state=...}`, `aec_commands{status=...}`, `aec_billing_micros_last_hour`.
 - GET /health.
 
 ## Admin (org-scoped)

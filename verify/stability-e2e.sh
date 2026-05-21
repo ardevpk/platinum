@@ -39,7 +39,7 @@ echo "── 1. boot $N sandboxes ──"
 IDS=()
 for i in $(seq 1 $N); do
   ID=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" \
-    -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":1}' \
+    -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}' \
     | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null || echo "")
   [ -n "$ID" ] && IDS+=("$ID")
 done

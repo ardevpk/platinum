@@ -326,53 +326,53 @@ app.get('/metrics', async (c) => {
      WHERE state <> 'lost'
   `);
   const hostLines: string[] = [
-    `# HELP dnah_host_cpu_used_pct Live host CPU utilisation % from /proc/stat (host-agent heartbeat). -1 = no recent sample.`,
-    `# TYPE dnah_host_cpu_used_pct gauge`,
+    `# HELP aec_host_cpu_used_pct Live host CPU utilisation % from /proc/stat (host-agent heartbeat). -1 = no recent sample.`,
+    `# TYPE aec_host_cpu_used_pct gauge`,
   ];
   const allocLines: string[] = [
-    `# HELP dnah_host_cpu_alloc_ratio Declared vCPU / advertised vCPU (ticket utilization, 0-1)`,
-    `# TYPE dnah_host_cpu_alloc_ratio gauge`,
+    `# HELP aec_host_cpu_alloc_ratio Declared vCPU / advertised vCPU (ticket utilization, 0-1)`,
+    `# TYPE aec_host_cpu_alloc_ratio gauge`,
   ];
   const loadLines: string[] = [
-    `# HELP dnah_host_load1 1-minute load average from host-agent heartbeat. -1 = unknown.`,
-    `# TYPE dnah_host_load1 gauge`,
+    `# HELP aec_host_load1 1-minute load average from host-agent heartbeat. -1 = unknown.`,
+    `# TYPE aec_host_load1 gauge`,
   ];
   const hbLines: string[] = [
-    `# HELP dnah_host_heartbeat_age_s Seconds since the host-agent's last heartbeat`,
-    `# TYPE dnah_host_heartbeat_age_s gauge`,
+    `# HELP aec_host_heartbeat_age_s Seconds since the host-agent's last heartbeat`,
+    `# TYPE aec_host_heartbeat_age_s gauge`,
   ];
   for (const r of perHost as any[]) {
     const lbl = `{host_id="${r.id}",ip="${r.public_ip}"}`;
-    hostLines.push(`dnah_host_cpu_used_pct${lbl} ${r.cpu_used_pct}`);
+    hostLines.push(`aec_host_cpu_used_pct${lbl} ${r.cpu_used_pct}`);
     const ratio = r.cpu_total > 0 ? (r.cpu_allocated / r.cpu_total).toFixed(3) : '0';
-    allocLines.push(`dnah_host_cpu_alloc_ratio${lbl} ${ratio}`);
-    loadLines.push(`dnah_host_load1${lbl} ${r.load1}`);
-    hbLines.push(`dnah_host_heartbeat_age_s${lbl} ${r.hb_age_s ?? -1}`);
+    allocLines.push(`aec_host_cpu_alloc_ratio${lbl} ${ratio}`);
+    loadLines.push(`aec_host_load1${lbl} ${r.load1}`);
+    hbLines.push(`aec_host_heartbeat_age_s${lbl} ${r.hb_age_s ?? -1}`);
   }
   const lines = [
-    `# HELP dnah_hosts_healthy Number of hosts heartbeating in the last 60s`,
-    `# TYPE dnah_hosts_healthy gauge`,
-    `dnah_hosts_healthy ${m.hosts_healthy ?? 0}`,
-    `# HELP dnah_hosts_total Number of hosts ever registered`,
-    `# TYPE dnah_hosts_total gauge`,
-    `dnah_hosts_total ${m.hosts_total ?? 0}`,
-    `# HELP dnah_sandboxes Sandbox count by state`,
-    `# TYPE dnah_sandboxes gauge`,
-    `dnah_sandboxes{state="running"} ${m.sandboxes_running ?? 0}`,
-    `dnah_sandboxes{state="stopped"} ${m.sandboxes_stopped ?? 0}`,
-    `dnah_sandboxes{state="archived"} ${m.sandboxes_archived ?? 0}`,
-    `dnah_sandboxes{state="failed-start"} ${m.sandboxes_failed ?? 0}`,
-    `# HELP dnah_commands Host commands by status`,
-    `# TYPE dnah_commands gauge`,
-    `dnah_commands{status="pending"} ${m.commands_pending ?? 0}`,
-    `dnah_commands{status="in_progress"} ${m.commands_in_progress ?? 0}`,
-    `dnah_commands{status="failed"} ${m.commands_failed ?? 0}`,
-    `# HELP dnah_commands_oldest_in_progress_age_s Seconds since the oldest in_progress command's created_at. Climbs when host-agents wedge or restore hangs.`,
-    `# TYPE dnah_commands_oldest_in_progress_age_s gauge`,
-    `dnah_commands_oldest_in_progress_age_s ${m.commands_oldest_in_progress_age_s ?? 0}`,
-    `# HELP dnah_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
-    `# TYPE dnah_billing_micros_last_hour counter`,
-    `dnah_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
+    `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
+    `# TYPE aec_hosts_healthy gauge`,
+    `aec_hosts_healthy ${m.hosts_healthy ?? 0}`,
+    `# HELP aec_hosts_total Number of hosts ever registered`,
+    `# TYPE aec_hosts_total gauge`,
+    `aec_hosts_total ${m.hosts_total ?? 0}`,
+    `# HELP aec_sandboxes Sandbox count by state`,
+    `# TYPE aec_sandboxes gauge`,
+    `aec_sandboxes{state="running"} ${m.sandboxes_running ?? 0}`,
+    `aec_sandboxes{state="stopped"} ${m.sandboxes_stopped ?? 0}`,
+    `aec_sandboxes{state="archived"} ${m.sandboxes_archived ?? 0}`,
+    `aec_sandboxes{state="failed-start"} ${m.sandboxes_failed ?? 0}`,
+    `# HELP aec_commands Host commands by status`,
+    `# TYPE aec_commands gauge`,
+    `aec_commands{status="pending"} ${m.commands_pending ?? 0}`,
+    `aec_commands{status="in_progress"} ${m.commands_in_progress ?? 0}`,
+    `aec_commands{status="failed"} ${m.commands_failed ?? 0}`,
+    `# HELP aec_commands_oldest_in_progress_age_s Seconds since the oldest in_progress command's created_at. Climbs when host-agents wedge or restore hangs.`,
+    `# TYPE aec_commands_oldest_in_progress_age_s gauge`,
+    `aec_commands_oldest_in_progress_age_s ${m.commands_oldest_in_progress_age_s ?? 0}`,
+    `# HELP aec_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
+    `# TYPE aec_billing_micros_last_hour counter`,
+    `aec_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
     ...hostLines,
     ...allocLines,
     ...loadLines,
