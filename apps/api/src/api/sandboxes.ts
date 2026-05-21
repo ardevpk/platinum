@@ -693,6 +693,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
+    if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
     try {
       const { size, mode, data } = await readFile(sbx.id, path);
       return new Response(data, {
@@ -713,6 +714,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // NUL byte truncates C strings — caller could bypass downstream path
     // validation by encoding %00 mid-path. Reject at the API edge.
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
+    if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
     try {
       // Buffer the full body — simplest correct path for files up to a few hundred MB.
@@ -729,6 +731,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
+    if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
     const r = await statFile(sbx.id, path);
     if (!r.ok) return c.json({ error: r.error }, 404);
     return c.json(r);
@@ -965,6 +968,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const path = c.req.query('path');
     if (!path) return c.json({ error: 'path required' }, 400);
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
+    if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
     const mode = parseInt(c.req.query('mode') ?? '0755', 8);
     const r = await mkdir(sbx.id, path, mode);
     if (!r.ok) return c.json({ error: r.error }, 500);
@@ -1613,15 +1617,26 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // POST /:id/egress-policy — per-sandbox outbound network policy. Translates to
-  // nftables rules on the sandbox's TAP via the host-agent command queue. Same
-  // threat coverage as CubeVS's eBPF egress filter.
+  // nftables rules matched on the sandbox's source IP (host-agent egress.go).
+  // Same threat coverage as CubeVS's eBPF egress filter.
+  //
+  // The mode names describe the LIST's role, NOT the default verdict:
+  //   - "allow" mode → listed CIDRs are dropped, default = accept. The list is
+  //     a deny-list within an otherwise open egress (default-allow).
+  //   - "deny"  mode → listed CIDRs are accepted, default = drop. The list is
+  //     an allow-list within an otherwise closed egress (default-deny).
   //
   // Body shape:
   //   { "mode": "allow", "cidrs": ["169.254.169.254/32", "10.0.0.0/8"] }
-  //       → block those CIDRs, allow everything else (default-allow)
+  //       → block IMDS + RFC1918, allow everything else
   //   { "mode": "deny",  "cidrs": ["1.1.1.1/32", "8.8.8.8/32"] }
-  //       → only those CIDRs, block everything else (default-deny)
-  //   { "mode": "deny",  "cidrs": ["0.0.0.0/0"] }  → kill all egress
+  //       → only those two CIDRs reachable, block everything else
+  //   { "mode": "allow", "cidrs": ["0.0.0.0/0"] }  → kill all egress (drop 0/0)
+  //   { "mode": "deny",  "cidrs": [] }             → kill all egress (default-deny, no exceptions)
+  //
+  // BEWARE: `{mode:"deny", cidrs:["0.0.0.0/0"]}` does NOT kill egress — it
+  // ACCEPTS 0/0 (which matches every packet) and never reaches the default.
+  // Use one of the two correct kill-all forms above.
   .post('/:id/egress-policy', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
