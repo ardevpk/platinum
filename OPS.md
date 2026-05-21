@@ -1,0 +1,184 @@
+# OPS.md — operator reference
+
+What you need to keep this cluster up. Source-grounded against HEAD.
+Everything else is in the code; read this when you're paged or planning a change.
+
+---
+
+## 1. Resource model
+
+| Resource | Overcommit | Where set | Enforcement |
+|---|---|---|---|
+| **CPU** | **20×** (env `DNAH_CPU_OVERCOMMIT`) | `host-agent::hostCapacity` reports `physical_cores × 20` to the CP | per-VM `CPUWeight=cpu×100` via cgroup. Fair-share when bursts collide; idle VMs cost ~0% |
+| **RAM** | **1× hard cap** | not overcommitted | per-VM cgroup `MemoryMax = ram_mb + max(256 MiB, ram_mb/16)`. Slack absorbs CH RSS + page tables + snapshot writeback |
+| **Disk** | **1× tracked** | `disk_allocated_gb = SUM(sandboxes.disk_gb)` | not enforced. Rootfs is sparse + reflinked, so apparent ≫ physical (live h2: 43 GiB logical / 493 GiB physical of 1 TiB) |
+| **GPU** | **1×** (exclusive) | VFIO passthrough; one BDF per VM | hard count in `vmGpuAssignments` |
+
+**The "we overcommit CPU but not RAM" rule** is correct *as a guarantee to the user*:
+- A user who requested 8 GiB gets 8 GiB they can actually fault into shmem.
+- A user who requested 4 vCPU may get 4/20 of a core under worst-case contention.
+
+But we *effectively* overcommit RAM via KSM + MAP_PRIVATE (5-10× sharing in vivo;
+live h2: 8 GiB declared / 2 GiB PSS = 4× per kortix clone). That's a host-side
+saving, not a per-tenant guarantee — we don't bill against it, the user doesn't
+see it. See `research/spawn-flow.md` §4.
+
+**Disk overcommit is silent.** Sparse + reflink → typical effective ratio 2-10×.
+A guardrail (refuse spawns when `df` says physical free < 15%) isn't shipped;
+documented gap. Workaround: monitor `df /var/dnah/data` per host.
+
+---
+
+## 2. State machine
+
+Sandbox `state` (string column, no enum):
+
+| State | Allocates capacity? | Has jail dir? | Has CH? |
+|---|---:|---:|---:|
+| `provisioning` | yes | being created | not yet |
+| `running` | yes | yes | yes |
+| `stopping` | yes | yes | being torn down |
+| `stopped` | no | yes (rootfs + stop-snap) | no |
+| `starting` | yes | yes | being launched |
+| `archiving` | no | being torn down | no |
+| `archived` | no | no | no |
+| `unarchiving` | no | being recreated | no |
+| `resuming` | yes | yes | being launched |
+| `restoring` | yes | being recreated | being launched |
+| `failed-start` | no (released on flip) | maybe | no |
+| `deleted` | no | no (reaped) | no |
+
+**Capacity-releasing states** (counted as 0 by reconciler's capacity recompute):
+`failed-start`, `archived`, `archiving`, `stopped`, `deleted`.
+
+**Invariants** (violations = bug):
+1. `hosts.cpu_allocated == SUM(sandboxes.cpu)` over non-capacity-releasing states.
+2. Every `failed-start` has `deleted_at IS NOT NULL`.
+3. Every alive sandbox has `host_id IS NOT NULL`.
+4. Every running sandbox has a reachable invm-agent (or gets phantom-reaped in ≤150s).
+5. Every `host_commands.sandbox_id` references a live row (5-min ghost sweep).
+6. `volumes.attached_to` only references non-terminal sandboxes (stranded-volume sweep).
+
+---
+
+## 3. Failure → recovery matrix
+
+| Failure | Detection | Recovery | RTO | RPO |
+|---|---|---|---:|---:|
+| Single CH dies (panic/OOM/kill) | `watchCHExit` | publish failed-start, user spawns new | seconds | last backup |
+| invm-agent wedged | reconciler phantom-ping (3× consecutive miss) | flip to failed-start, release cap | ≤150s | last backup |
+| Sandbox stuck `provisioning` >5m | reconciler step 1 | flip to failed-start | ≤10s | 0 |
+| host-agent crash | systemd Restart=always | `recoverRunningVMs` rebuilds vms[] in parallel (32 concurrent, 2s timeout/probe) | <30s | 0 |
+| host-agent network partition | heartbeat fails → host marked `lost` after 5min | scheduler skips; heartbeat returning auto-flips back to `ready` | seconds after heal | 0 |
+| Host hardware lost (with S3 backup) | reconciler step 1.5 after 10min of `lost` | auto-restore on fresh host via S3 backup | <15min | up to backup_interval_min |
+| Host hardware lost (no backup) | same step | flip to failed-start with clear error | <15min | total |
+| CP crash | systemd | restart in ~150ms; in-flight requests get 502 unless SIGTERM-drain triggers | <1s | 0 |
+| CP `systemctl restart` (clean) | SIGTERM handler | drain via `shuttingDown` flag → in-flight finish → exit | up to `DNAH_DRAIN_TIMEOUT_MS` (30s default) | 0 |
+| Postgres unreachable | every query throws | manual; PG recovery | PG recovery | 0 |
+| Postgres data loss | catastrophic | restore from backup | hours, manual | hours (no WAL archive shipped) |
+| S3 archive upload fail | host_command marked failed | maxAttempts=3 retry | retries | 0 |
+| S3 unreachable + host lost | both gone | wait for S3 | S3 recovery | last backup |
+| OOM in cgroup | `watchCHExit` | publish failed-start | seconds | last backup |
+
+Known gaps to prod-ready (none blocking trial):
+- **Postgres WAL archive** — currently no continuous archive; RPO on PG loss = hours.
+- **Cross-host template availability** — `startVM` now pre-stats kernel+rootfs and fails clean (commit `ae1929b`); a user-initiated cross-host restore still needs the template built on the target host first.
+- **Disk-fill guardrail** — no automatic refuse-spawn above 85% physical.
+
+---
+
+## 4. Knob inventory
+
+### host-agent
+
+| Env | Default | What |
+|---|---|---|
+| `DNAH_CPU_OVERCOMMIT` | 20 | logical:physical vCPU ratio reported as `cpu_total` |
+| `DNAH_POST_RESTORE_TIMEOUT_S` | 5 (env on prod: 30) | how long to wait for invm-agent after CH restore |
+| `DNAH_GUEST_READY_TIMEOUT_S` | 15 (env on prod: 90) | how long to wait for invm-agent after cold-boot |
+| `DNAH_VSOCK_RPC_LISTEN` | unset (single-box) | enables the host-agent's HTTPS vsock-rpc proxy |
+| `DNAH_VSOCK_RPC_TLS_CERT/_KEY` | required when `_LISTEN` set | TLS termination cert |
+| `DNAH_VSOCK_RPC_CLIENT_CA` | optional | enables mTLS — refuses clients without matching cert |
+| `DNAH_S3_ENDPOINT/_REGION/_BUCKET/_ACCESS_KEY/_SECRET_KEY/_PREFIX` | unset = no S3 | archive/backup target |
+| `DNAH_SERIAL_LOG` | 0 | 1 = capture guest dmesg to `<jail>/console.log` |
+| `ADMIN_TOKEN` | required | bearer to CP + this proxy |
+
+### CP
+
+| Env | Default | What |
+|---|---|---|
+| `DATABASE_URL` | refuses with dev placeholder if `DNAH_PRODUCTION=1` | Postgres |
+| `ADMIN_TOKEN` | required in prod | bypasses org auth |
+| `DNAH_DB_POOL_MAX` | 64 | postgres-js pool max conns |
+| `DNAH_DB_POOL_MONITOR` | 1 | enables saturation alarm logs |
+| `DNAH_DRAIN_TIMEOUT_MS` | 30000 | SIGTERM-drain ceiling |
+| `DNAH_ORG_MAX_TEMPLATES` | 10 | per-org template quota (non-admin) |
+| `DNAH_ORG_MAX_TEMPLATE_MB` | 8192 | per-org template size cap |
+| `DNAH_SBX_DOMAIN` | unset | wildcard for preview URLs (`*.sbx.<dom>`) |
+| `DNAH_SIGNUP_MODE` | open | open / allowlist / invite-only / closed |
+| `DNAH_SIGNUP_ALLOW` | empty | comma-sep emails/domains when mode=allowlist |
+| `SNAPSHOT_SIGNING_SEED_B64` | required for signed snapshots | Ed25519 seed |
+| `DNAH_SIG_REQUIRED` | 0 | 1 = restore refuses unsigned snapshots |
+| `EDGE_HMAC_SECRET` | required for exposed ports | HMAC for preview-URL tokens |
+| `EDGE_HINT_SECRET` | optional | signs CP→edge route hint (skip-DB fast path) |
+
+### Per-sandbox knobs (passed in `POST /v1/sandboxes` body OR template defaults)
+
+`cpu`, `ram_mb`, `disk_gb`, `gpus`, `region`, `env_vars`, `ssh_keys`,
+`auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`,
+`backup_interval_min`, `egress_mode`, `egress_cidrs`.
+
+### Per-op visibility timeouts (`hostCommandPolicy.ts`)
+
+- Interactive (exec, files, run-code): 60s
+- Lifecycle (start/stop/pause/resume): 120-180s
+- Heavy (snapshot/restore): 900s
+- Bulk (archive/unarchive/backup): 1800s
+
+---
+
+## 5. Daily-ops cheat sheet
+
+**Add a host:** super-admin → `POST /v1/admin/hosts/bootstrap-tokens`, get `htok_…`, run `curl $API/install.sh | sudo bash -s -- $TOK $API` on the new box.
+
+**Drain a host:** `POST /v1/admin/hosts/:id/state {state:'draining'}` (scheduler skips it; existing sandboxes keep running).
+
+**Force-revert a `lost` host:** just wait for the next heartbeat (auto-revert shipped commit `3c70055`).
+
+**Clean a stuck sandbox:** `DELETE /v1/sandboxes/:id` is always safe; idempotent on terminal states.
+
+**Restart CP cleanly:** `systemctl restart daytonah-control-plane` — SIGTERM-drain handles in-flight requests up to `DNAH_DRAIN_TIMEOUT_MS`. For planned restarts during big snapshots, bump to 120000.
+
+**Re-deploy host-agent without losing VMs:** `systemctl restart daytonah-host-agent`. CHs keep running across the bounce (they're not host-agent children). `recoverRunningVMs` rebuilds the vms[] map on start (parallel, 2s timeout per VM).
+
+**Disk-fill on a host:** `du -shx /var/dnah/data/*` to identify; `archive` old stopped sandboxes; the orphan-jaildir reaper runs every 30s via heartbeat (commit `dd5d1a9`).
+
+**S3 backup an org's data:** `POST /v1/sandboxes/:id/backup` per sandbox; set `backup_interval_min` for continuous.
+
+**Pause the warm pool (e.g. during maintenance):** edit `POOL_CONFIGS` in `apps/api/src/warmPool.ts` (set `size: 0`) + restart CP.
+
+---
+
+## 6. The seven things that actually fail
+
+In order of how often, in this session:
+
+1. **Snapshot/restore on slow hosts** — host under load, 8 GiB snapshot stretches past visibility timeout. Fixed: 900s ceiling.
+2. **Stop+start race on scope name** — systemd's lazy scope deactivation collides with the next launch's `--unit=` name. Fixed: per-launch unique scope names.
+3. **invm-agent silent wedge** — guest keeps running but RPC times out. Fixed: phantom-reap; *gap*: detection window 50-150s.
+4. **Capacity drift after burst** — race between scheduler-allocate and reconciler-recompute. Fixed: in-line reconcile-and-retry.
+5. **Orphan jaildirs on host-agent restart** — accumulated across hours/days. Fixed: heartbeat-driven reap.
+6. **CP restart during in-flight request** — caller sees 502. Fixed: SIGTERM-drain.
+7. **Host hardware loss** — sandboxes stuck `running` forever in DB. Fixed: reconciler step 1.5 auto-failover via S3 backup OR clean `failed-start` flip.
+
+---
+
+## 7. What to read when
+
+- "How does feature X actually work end-to-end?" → `research/spawn-flow.md` (kortix path traced live).
+- "What's broken in prod right now?" → look at `/metrics` then `journalctl -u daytonah-control-plane`.
+- "What state can a sandbox be in?" → §2 above.
+- "What's tunable?" → §4 above.
+- "How do I add/remove a host?" → §5 above.
+
+If a file you need isn't here, it isn't load-bearing. Read the code.
