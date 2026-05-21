@@ -56,7 +56,7 @@ URL=$(echo "$EX" | python3 -c 'import json,sys;print(json.load(sys.stdin)["url"]
 echo "exposed at: $URL"
 # Baseline: running, should respond.
 sleep 1
-HTTP=$(curl -sS -o /tmp/wake-base -w "%{http_code}" -m 5 "$URL/index.html" || echo 000)
+HTTP=$(curl -sSk -o /tmp/wake-base -w "%{http_code}" -m 5 "$URL/index.html" || echo 000)
 [ "$HTTP" = "200" ] && ok "exposed URL serves while running ($HTTP)" || nok "exposed URL not serving while running: $HTTP"
 
 # Pause and wait for state=stopped
@@ -69,7 +69,7 @@ done
 
 # Auto-resume on first inbound HTTP
 START=$(date +%s)
-HTTP=$(curl -sS -o /tmp/wake-after -w "%{http_code}" -m 60 "$URL/index.html" || echo 000)
+HTTP=$(curl -sSk -o /tmp/wake-after -w "%{http_code}" -m 60 "$URL/index.html" || echo 000)
 ELAPSED=$(( $(date +%s) - START ))
 [ "$HTTP" = "200" ] && ok "edge-proxy auto-resumed paused sandbox and served (${ELAPSED}s)" || nok "auto-resume failed: $HTTP after ${ELAPSED}s"
 

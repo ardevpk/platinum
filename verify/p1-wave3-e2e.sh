@@ -28,14 +28,14 @@ RESP=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/expose -H "$H" -H "$J" -d '{"por
 TOK=$(echo "$RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])')
 URL=$(echo "$RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["url"])')
 [ -n "$TOK" ] && ok "expose minted token (len=${#TOK})" || nok "no token in expose response"
-PRE=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 "$URL")
+PRE=$(curl -sSk -o /dev/null -w '%{http_code}' -m 5 "$URL")
 # Acceptable codes before revoke: any non-404 (no listener gives 502/504 typically)
 [ "$PRE" != "404" ] && ok "token passes pre-revoke (http=$PRE)" || nok "expose URL 404 before revoke"
 REV=$(curl -fsS -X POST "$API/v1/sandboxes/$SBX/expose/revoke" -H "$H" -H "$J" -d "{\"token\":\"$TOK\",\"reason\":\"e2e-test\"}")
 echo "$REV" | grep -q '"ok":true' && ok "revoke 200" || nok "revoke unexpected: $REV"
 # Edge proxy refreshes its revoked-set every 5 s; give it a beat.
 sleep 6
-POST=$(curl -sS -o /dev/null -w '%{http_code}' -m 5 "$URL")
+POST=$(curl -sSk -o /dev/null -w '%{http_code}' -m 5 "$URL")
 [ "$POST" = "404" ] && ok "token rejected post-revoke (http=$POST)" || nok "revoked token still accepted (http=$POST)"
 # Cross-sandbox revoke (different sandbox owns the token) should 403
 SBX2=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')

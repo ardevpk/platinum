@@ -173,7 +173,7 @@ http.server.HTTPServer(("0.0.0.0",7777),H).serve_forever()
   # Optional sanity ping at the expose URL — informational only. If this 5s
   # probe times out it usually just means the proxy hadn't picked up the
   # exposure yet; the webhook delivery 8 s later will still hit it.
-  curl -sS -o /dev/null -w 'ping=%{http_code}\n' -m 5 -X POST "$EXPOSE" -H 'x-dnah-event:test' -H 'x-dnah-signature:sha256=ping' -d 'ping' 2>/dev/null || true
+  curl -sSk -o /dev/null -w 'ping=%{http_code}\n' -m 5 -X POST "$EXPOSE" -H 'x-dnah-event:test' -H 'x-dnah-signature:sha256=ping' -d 'ping' 2>/dev/null || true
   WH=$(curl -fsS -X POST $API/v1/webhooks -H "$H" -H "$J" -d "{\"url\":\"$EXPOSE\",\"events\":[\"sandbox.state_updated\"]}")
   WHID=$(echo "$WH" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
   [ -n "$WHID" ] && ok "webhook registered $WHID (target=$EXPOSE)" || nok "webhook create failed: $WH"

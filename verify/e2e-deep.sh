@@ -694,7 +694,7 @@ if [ -n "$URL" ]; then
   http_code -X PUT -H "$H" --data-binary "hello-from-exposed" "$API/v1/sandboxes/$SBX/files?path=/tmp/index.html" >/dev/null
   # Hit it externally
   sleep 1
-  ext=$(curl -sS --max-time 10 "$URL/index.html")
+  ext=$(curl -sSk --max-time 10 "$URL/index.html")
   if [ "$ext" = "hello-from-exposed" ]; then
     ok "41. exposed URL externally reachable" "got expected body"
   elif printf '%s' "$ext" | grep -q "hello-from-exposed"; then
