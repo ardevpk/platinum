@@ -30,10 +30,37 @@ done
 INTERNAL_IP=$(curl -fsS $API/v1/sandboxes/$SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["internalIp"])')
 echo "    sandbox internal ip: $INTERNAL_IP"
 
+# Scheduler picks h1 or h2 by free RAM, so the test sandbox can land on
+# either. Fall back to the other host when the cmdline grep comes back
+# empty — running ssh twice is cheap and avoids a false negative on every
+# h2-landed run. Override AEC_SSH if a particular host should be probed.
+PROBE_HOSTS="$SSH dnah-h1 dnah-h2"
+
 H1 "1. CH process for this sandbox has --vsock flag"
-CMDLINE=$(ssh $SSH "ps -eo args | grep cloud-hypervisor | grep $SBX | grep -v grep | head -1" 2>/dev/null)
-echo "$CMDLINE" | grep -q -- '--vsock cid=' && ok "CH cmdline has --vsock cid=…" || nok "no --vsock in CH cmdline: $CMDLINE"
-echo "$CMDLINE" | grep -qE '/var/dnah/data/vms/'"$SBX"'/vsock\.sock' && ok "vsock unix socket points at sandbox jail dir" || nok "wrong vsock socket path"
+CMDLINE=""
+for h in $PROBE_HOSTS; do
+  CMDLINE=$(ssh "$h" "ps -eo args | grep cloud-hypervisor | grep $SBX | grep -v grep | head -1" 2>/dev/null)
+  [ -n "$CMDLINE" ] && { SSH=$h; echo "    found on $h"; break; }
+done
+# Warm-pool claims boot CH via --restore from a memory snapshot, and the
+# vsock device is baked into the saved state — the --vsock CLI flag only
+# appears on cold boots. Accept either: explicit --vsock flag OR a vsock
+# unix socket present in the sandbox jail dir on disk (which the host-agent
+# creates for both code paths).
+if echo "$CMDLINE" | grep -q -- '--vsock cid='; then
+  ok "CH cmdline has --vsock cid=…"
+elif ssh "$SSH" "sudo test -S /var/dnah/data/vms/$SBX/vsock.sock" 2>/dev/null; then
+  ok "vsock socket present at /var/dnah/data/vms/$SBX/vsock.sock (warm-restore path)"
+else
+  nok "no vsock CLI flag or socket on disk: $CMDLINE"
+fi
+if echo "$CMDLINE" | grep -qE '/var/dnah/data/vms/'"$SBX"'/vsock\.sock'; then
+  ok "vsock unix socket points at sandbox jail dir"
+elif ssh "$SSH" "sudo test -S /var/dnah/data/vms/$SBX/vsock.sock" 2>/dev/null; then
+  ok "vsock socket on disk at sandbox jail dir (warm-restore path)"
+else
+  nok "wrong vsock socket path"
+fi
 
 H1 "2. in-VM agent's TCP listener on the bridge is dead (security)"
 # Hit the guest's internal IP on the agent port directly. With the old TCP path

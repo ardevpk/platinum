@@ -55,11 +55,17 @@ for i in $(seq 1 15); do
   sleep 1
 done
 OUT=$(mktemp)
-( curl -sS -N -m 10 "$API/v1/sandboxes/$WSBX/files/watch?path=/tmp&interval_ms=500&max_seconds=10" -H "$H" > "$OUT" 2>&1 ) &
+( curl -sS -N -m 15 "$API/v1/sandboxes/$WSBX/files/watch?path=/tmp&interval_ms=500&max_seconds=12" -H "$H" > "$OUT" 2>&1 ) &
 WPID=$!
-sleep 2
+# Wait for the watch endpoint's 'ready' event (emitted after initialTouch
+# returns) before creating files. Without this the test races cold-sandbox
+# exec latency and the test file ends up older than the watch baseline.
+for i in $(seq 1 30); do
+  grep -q '^event: ready' "$OUT" 2>/dev/null && break
+  sleep 0.5
+done
 curl -fsS -X POST $API/v1/sandboxes/$WSBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave3 > /tmp/aec-w3-test.txt"]}' >/dev/null
-sleep 4
+sleep 3
 curl -fsS -X POST $API/v1/sandboxes/$WSBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","echo wave3 > /tmp/aec-w3-test2.txt"]}' >/dev/null
 wait $WPID 2>/dev/null
 grep -q 'heartbeat' "$OUT" && ok "watch stream emits heartbeats" || nok "no heartbeats: $(head -5 $OUT)"

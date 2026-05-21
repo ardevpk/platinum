@@ -833,15 +833,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // bounded to events that happen during this watch session. Use the
       // retry helper because watch is one of the first ops a fresh sandbox
       // sees and the invm-agent can be cold on the first call.
+      let id = 0;
       const initialTouch = await execInvmRetry(sbx.id, ['touch', ref], 5000);
       if (!initialTouch || initialTouch.exit_code !== 0) {
         await stream.writeSSE({ event: 'error', data: `failed to init watch ref: ${initialTouch?.error ?? 'unknown'}` });
         return;
       }
+      // Tell the client the baseline ref has been touched so it can safely
+      // create files knowing they'll be newer than ref. Without this the
+      // caller has to guess (a 2 s sleep races cold-sandbox exec latency:
+      // initialTouch returns after the test file was already created, so
+      // -newer skips it). E2B SDK + watch test in p1-wave3 both wait for
+      // this event.
+      await stream.writeSSE({ event: 'ready', id: String(++id), data: 'ok' });
       const deadline = Date.now() + maxSeconds * 1000;
       let aborted = false;
       stream.onAbort(() => { aborted = true; });
-      let id = 0;
       while (!aborted && Date.now() < deadline) {
         // `-printf` is GNU-only; busybox `find` (Alpine) drops the line so we
         // get nothing. Emit one path per line and use `stat -c` for type/mtime
