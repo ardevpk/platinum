@@ -113,7 +113,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       db.execute(sql`
         SELECT id, region, zone, state, public_ip, last_heartbeat, agent_version,
                cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
-               disk_total_gb, disk_allocated_gb
+               disk_total_gb, disk_allocated_gb,
+               (metadata->>'cpu_used_pct')::float AS cpu_used_pct,
+               (metadata->>'load1')::float AS load1
           FROM hosts
          WHERE state != 'lost'
          ORDER BY ram_allocated_mb::float / NULLIF(ram_total_mb, 0) DESC NULLS LAST
@@ -171,6 +173,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const cpu_pct = cpu_total ? Math.round(100 * cpu_allocated / cpu_total) : 0;
     const ram_pct = ram_total_mb ? Math.round(100 * ram_allocated_mb / ram_total_mb) : 0;
 
+    // Actual host-side CPU% (from /proc/stat in the heartbeat). Averaged across
+    // hosts that have reported it (older agents have NULL). This is the only
+    // signal that distinguishes "sold a lot of tickets" (cpu_pct above) from
+    // "passengers are actually flying". Without it, the recommendation logic
+    // below can't fire on real-CPU saturation, only on declared-vCPU.
+    const realCpuVals = hosts.map(h => h.cpu_used_pct).filter(v => typeof v === 'number');
+    const cpu_used_pct_avg = realCpuVals.length
+      ? Math.round(realCpuVals.reduce((a, v) => a + v, 0) / realCpuVals.length)
+      : null;
+    const cpu_used_pct_max = realCpuVals.length ? Math.max(...realCpuVals) : null;
+
     // Headroom: how many more "standard" 256MB-1c sandboxes fit cluster-wide
     // and per-host. Standard size is operator-tunable via env var.
     const std_ram_mb = parseInt(process.env.DNAH_STD_SANDBOX_RAM_MB ?? '256');
@@ -210,6 +223,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hosts_total:        hosts.length,
         hosts_ready,
         cpu_total, cpu_allocated, cpu_pct,
+        cpu_used_pct_avg, cpu_used_pct_max,
         ram_total_mb, ram_allocated_mb, ram_pct,
         disk_total_gb, disk_allocated_gb,
         running_sbx,

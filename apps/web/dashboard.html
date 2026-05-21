@@ -2700,12 +2700,12 @@ function Cluster({ api, me, authedAt }) {
           h('tr', null,
             h('th', null, 'id'), h('th', null, 'state'), h('th', null, 'region/zone'),
             h('th', null, 'public ip'), h('th', null, 'capacity'), h('th', null, 'allocated'),
-            h('th', null, 'sandboxes'), h('th', null, 'last hb'),
+            h('th', null, 'actual cpu'), h('th', null, 'sandboxes'), h('th', null, 'last hb'),
             h('th', { className: 'text-right' }, 'actions'),
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          hosts == null ? h('tr', null, h('td', { colSpan: 9, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
-          : hosts.length === 0 ? h('tr', null, h('td', { colSpan: 9, className: 'py-12 text-center text-zinc-500' },
+          hosts == null ? h('tr', null, h('td', { colSpan: 10, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+          : hosts.length === 0 ? h('tr', null, h('td', { colSpan: 10, className: 'py-12 text-center text-zinc-500' },
               h('div', { className: 'mb-2 text-zinc-400' }, 'No hosts in this cluster yet.'),
               h('div', { className: 'text-[12px]' }, 'Click + add host to mint a bootstrap token + installer.')))
           : hosts.map(host => h('tr', { key: host.id },
@@ -2722,6 +2722,19 @@ function Cluster({ api, me, authedAt }) {
                 (host.cpuAllocated ?? host.cpu_allocated), 'c · ',
                 ((host.ramAllocatedMb ?? host.ram_allocated_mb) / 1024).toFixed(0), 'G · ',
                 (host.diskAllocatedGb ?? host.disk_allocated_gb), 'G'),
+              // Actual host CPU% + load1 from host-agent heartbeat (metadata.cpu_used_pct, .load1).
+              // Distinguishes "tickets sold" (allocated col) from "passengers flying". Color-coded:
+              // red if past the scheduler-refuse threshold (default 85%, env DNAH_HOST_CPU_REFUSE_PCT).
+              h('td', { className: 'text-[12px] tabular-nums' }, (() => {
+                const pct = host.metadata?.cpu_used_pct;
+                const l1  = host.metadata?.load1;
+                if (pct == null) return h('span', { className: 'text-zinc-600' }, '—');
+                const cls = pct >= 85 ? 'text-red-400' : pct >= 70 ? 'text-amber-400' : 'text-emerald-500';
+                return h('span', null,
+                  h('span', { className: cls }, pct.toFixed(0), '%'),
+                  l1 != null && h('span', { className: 'text-zinc-600 ml-1' }, '· ld ', l1.toFixed(1)),
+                );
+              })()),
               h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' }, host.sandbox_count ?? '—'),
               h('td', { className: 'text-zinc-500 text-[12px]' },
                 (host.hb_age_s == null) ? '—' :

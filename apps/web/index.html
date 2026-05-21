@@ -1128,9 +1128,15 @@ const HostBars = ({ hosts }) => {
       ${hosts.map(h => {
         const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
         const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
+        // Actual host CPU% from /proc/stat in the heartbeat. NULL if the
+        // host-agent on this box predates the cpu_used_pct field — fall back
+        // gracefully (the bar just shows declared, like before).
+        const realPct = typeof h.cpuUsedPct === 'number' ? h.cpuUsedPct : null;
         const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
-        const ramColor = ramPct > 85 ? 'bg-red-500' : ramPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
-        const cpuColor = cpuPct > 85 ? 'bg-red-500' : cpuPct > 70 ? 'bg-amber-500' : 'bg-purple-500';
+        const ramColor  = ramPct  > 85 ? 'bg-red-500' : ramPct  > 70 ? 'bg-amber-500' : 'bg-emerald-500';
+        const cpuColor  = cpuPct  > 85 ? 'bg-red-500' : cpuPct  > 70 ? 'bg-amber-500' : 'bg-purple-500';
+        const realColor = realPct == null ? 'bg-zinc-700'
+                        : realPct > 85 ? 'bg-red-500' : realPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
         return html`
           <div key=${h.id} class="border border-zinc-900 p-2.5 bg-black/40">
             <div class="flex items-center justify-between mb-2 gap-3">
@@ -1144,14 +1150,18 @@ const HostBars = ({ hosts }) => {
                 <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)}</span>
               </div>
             </div>
-            <div class="grid grid-cols-2 gap-3 text-[10px]">
+            <div class="grid grid-cols-3 gap-3 text-[10px]">
               <div>
                 <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
                 <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${ramColor}`} style=${{width:`${ramPct}%`}}/></div>
               </div>
               <div>
-                <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU</span><span class="text-zinc-300 tabular-nums">${cpuPct}% · ${h.cpuAllocated} / ${h.cpuTotal}</span></div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU sold</span><span class="text-zinc-300 tabular-nums">${cpuPct}% · ${h.cpuAllocated}/${h.cpuTotal}</span></div>
                 <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${cpuColor}`} style=${{width:`${cpuPct}%`}}/></div>
+              </div>
+              <div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU real</span><span class="text-zinc-300 tabular-nums">${realPct == null ? '— · n/a' : `${realPct.toFixed(0)}% · ld ${h.load1?.toFixed(1) ?? '—'}`}</span></div>
+                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${realColor}`} style=${{width:`${realPct ?? 0}%`}}/></div>
               </div>
             </div>
           </div>`;
@@ -1167,14 +1177,20 @@ const CapacityView = ({ token }) => {
   const { cluster: cc, hosts, recent_no_capacity: nc, hourly_created, recommendation } = data;
   const ramPctColor = cc.ram_pct > 85 ? 'text-red-400' : cc.ram_pct > 70 ? 'text-amber-400' : 'text-emerald-400';
   const cpuPctColor = cc.cpu_pct > 85 ? 'text-red-400' : cc.cpu_pct > 70 ? 'text-amber-400' : 'text-emerald-400';
+  // Real CPU% averaged across hosts (from /proc/stat in heartbeat). Distinct
+  // from `cpu_pct` (which is declared-vCPU / advertised), this measures actual
+  // saturation. Color thresholds match DNAH_HOST_CPU_REFUSE_PCT (default 85).
+  const realCpu = cc.cpu_used_pct_avg;
+  const realCpuColor = realCpu == null ? 'text-zinc-600' : realCpu > 85 ? 'text-red-400' : realCpu > 70 ? 'text-amber-400' : 'text-emerald-400';
 
   return html`
     <div class="space-y-3">
       <${RecBanner} rec=${recommendation} />
 
-      <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-2">
+      <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2">
         <${Stat} label="cluster RAM" value=${html`<span class=${ramPctColor}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
-        <${Stat} label="cluster CPU" value=${html`<span class=${cpuPctColor}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} cores`} />
+        <${Stat} label="CPU tickets" value=${html`<span class=${cpuPctColor}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
+        <${Stat} label="CPU actual"  value=${html`<span class=${realCpuColor}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
         <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
         <${Stat} label="running"      value=${cc.running_sbx} sub="sandboxes" />
         <${Stat} label="warm pool"    value=${cc.warm_pool_current} sub="ready to claim" />
