@@ -64,24 +64,26 @@ export const auth = betterAuth({
     },
   }),
 
-  // Email/password — Argon2id via Better Auth's built-in (same algo class as
-  // our legacy Bun.password.hash). Min length 8, no upper-case requirement
-  // (NIST 800-63B says length > complexity).
+  // Email/password — argon2id via Bun.password. Wired as a custom hasher so:
+  //   (a) freshly migrated legacy users keep their existing $argon2id$… hashes
+  //       (the legacy /v1/auth/signup used Bun.password.hash with the same
+  //       algorithm + params), and
+  //   (b) new signups get hashes in the same format so we never have to mix
+  //       hashers within the bauth_account table.
+  // NIST 800-63B min-length-8, no complexity requirement.
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 8,
     maxPasswordLength: 256,
-    // Auto-sign-in after signup — same UX as our legacy /v1/auth/signup.
     autoSignIn: true,
-    // Don't require email verification before login. We'll wire it later
-    // when AEC_SMTP_URL is set; until then it'd lock dev users out.
     requireEmailVerification: false,
-    // Respect the same `AEC_SIGNUP_MODE=closed` gate the legacy /v1/auth/signup
-    // honored, so an operator who locked down signups via env doesn't see
-    // Better Auth quietly bypass the gate. Better Auth surfaces a 403 with
-    // code "SIGN_UP_DISABLED" when this is true — the dashboard already hides
-    // the Sign-up tab based on /v1/auth/config.signupsOpen.
     disableSignUp: ['closed', 'invite-only'].includes((process.env.AEC_SIGNUP_MODE ?? 'open').toLowerCase()),
+    password: {
+      // @ts-ignore — Bun-only API
+      hash:   async (pw: string)            => Bun.password.hash(pw, { algorithm: 'argon2id', timeCost: 2, memoryCost: 19 * 1024 }),
+      // @ts-ignore — Bun-only API
+      verify: async ({ password, hash }: { password: string; hash: string }) => Bun.password.verify(password, hash),
+    },
   },
 
   // OAuth providers. Only enabled when the corresponding _CLIENT_ID env is set,
@@ -107,6 +109,9 @@ export const auth = betterAuth({
   // org's slug derives from the email local-part (collision-safe via ulid
   // suffix). Idempotent — re-run on existing users is a no-op via member
   // table FK constraint.
+  // Auto-create a personal organization + owner membership on signup so a
+  // fresh user can spawn sandboxes immediately. The personal org's slug
+  // derives from the email local-part (collision-safe via ulid suffix).
   databaseHooks: {
     user: {
       create: {
@@ -117,41 +122,17 @@ export const auth = betterAuth({
             const slug = `${slugBase}-${ulid().slice(-6).toLowerCase()}`;
             const orgId = `org_${ulid()}`;
             const orgName = user.name ? `${user.name}'s Workspace` : `${slugBase}'s Workspace`;
-            await db.insert(schema.bauthOrganization).values({
-              id: orgId, name: orgName, slug,
-            });
+            await db.insert(schema.bauthOrganization).values({ id: orgId, name: orgName, slug });
             await db.insert(schema.bauthMember).values({
               id: `mem_${ulid()}`,
               organizationId: orgId,
               userId: user.id,
               role: 'owner',
             });
-            // ── Legacy bridge ────────────────────────────────────────
-            // sandboxes/templates/volumes/api_keys all FK to the legacy
-            // `orgs` table. Until those FKs are migrated to bauth_organization,
-            // mirror every bauth org into the legacy `orgs` row with the
-            // SAME id so a sandbox spawned with org_id=<bauth org> still
-            // satisfies the FK. Idempotent via ON CONFLICT — re-runs are no-ops.
-            const { orgs, users: legacyUsers, orgMembers } = await import('../db/schema');
-            await db.insert(orgs).values({ id: orgId, name: orgName })
-              .onConflictDoNothing();
-            // Same mirror for user — api_keys.user_id and some audit rows
-            // reference legacy users(id). Same-id INSERT keeps FKs valid.
-            await db.insert(legacyUsers).values({
-              id: user.id,
-              email: user.email,
-              passwordHash: 'bauth',   // placeholder — real hash lives in bauth_account.password
-              defaultOrgId: orgId,
-              name: user.name ?? null,
-              isSuperAdmin: false,
-            }).onConflictDoNothing();
-            await db.insert(orgMembers).values({
-              orgId, userId: user.id, role: 'owner',
-            }).onConflictDoNothing();
-            // Set as active org on the next session create. Better Auth picks
-            // this up via session.activeOrganizationId fallback in the org
-            // plugin — but for the FIRST session right after sign-up the
-            // session row is already written, so we patch it directly.
+            // Patch the just-created session so its activeOrganizationId
+            // points at the new personal org. Better Auth's org plugin
+            // resolves activeOrg lazily otherwise; this avoids a null
+            // window for the very first request after sign-up.
             await db.update(schema.bauthSession)
               .set({ activeOrganizationId: orgId })
               .where(eq(schema.bauthSession.userId, user.id));

@@ -307,13 +307,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // List orgs with their feature flags + active sandbox count. Lets the
   // operator see at a glance who has GPU access (or any future flag) and
-  // who's actively using capacity.
+  // who's actively using capacity. Reads from bauth_organization
+  // (the legacy `orgs` table was dropped in migrations/bauth_cutover.sql).
+  // Feature flags live in bauth_organization.metadata jsonb.
   .get('/orgs.json', async (c) => {
     const rows = await db.execute(sql`
-      SELECT o.id, o.name, o.personal, o.gpu_enabled, o.created_at,
+      SELECT o.id, o.name, o.slug,
+             COALESCE((o.metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled,
+             o.created_at,
              COALESCE(s.active, 0)::int AS active_sandboxes,
              COALESCE(s.gpus_in_use, 0)::int AS gpus_in_use
-        FROM orgs o
+        FROM bauth_organization o
    LEFT JOIN (
               SELECT org_id,
                      COUNT(*) FILTER (WHERE deleted_at IS NULL AND state NOT IN ('stopped','archived','failed-start','deleted')) AS active,
@@ -328,8 +332,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(camelizeAll(rows as any[]));
   })
 
-  // GPU feature toggle. Single endpoint, single column — promote to a
-  // /orgs/:id/features blob when there's a second flag.
+  // GPU feature toggle. Stored in bauth_organization.metadata.gpuEnabled
+  // (jsonb merge so other future flags can coexist).
   //   POST /internal/admin/orgs/:id/gpu-enabled  {"enabled": true|false}
   .post('/orgs/:id/gpu-enabled', async (c) => {
     const id = c.req.param('id');
@@ -340,9 +344,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
     const r = await db.execute(sql`
-      UPDATE orgs SET gpu_enabled = ${body.enabled ? 1 : 0}
+      UPDATE bauth_organization
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('gpuEnabled', ${body.enabled})
        WHERE id = ${id}
-   RETURNING id, name, gpu_enabled
+   RETURNING id, name,
+             COALESCE((metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled
     `);
     const row = (r as any[])[0];
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);

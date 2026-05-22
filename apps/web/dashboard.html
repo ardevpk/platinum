@@ -805,7 +805,9 @@ function ForgotPassword({ email: initialEmail, onBack }) {
     if (!email) return;
     setBusy(true); setMsg('');
     try {
-      const r = await fetch(API + '/v1/auth/password-reset/request', {
+      // Wired to Better Auth's forgot-password route. Body shape matches
+      // Better Auth's expected { email, redirectTo }.
+      const r = await fetch(API + '/api/auth/forget-password', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ email }),
       });
@@ -828,7 +830,7 @@ function ForgotPassword({ email: initialEmail, onBack }) {
     if (!code || newPw.length < 8) return;
     setBusy(true); setMsg('');
     try {
-      const r = await fetch(API + '/v1/auth/password-reset/confirm', {
+      const r = await fetch(API + '/api/auth/reset-password', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ code, newPassword: newPw }),
       });

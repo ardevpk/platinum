@@ -96,7 +96,14 @@ const buildFailCount   = new Map<string, number>();
 const BUILD_BACKOFFS_MS = [10_000, 30_000, 120_000, 300_000];
 
 export async function ensurePoolOrg(): Promise<void> {
-  await db.execute(sql`INSERT INTO orgs (id, name) VALUES (${POOL_ORG_ID}, ${"(warm-pool internal)"}) ON CONFLICT (id) DO NOTHING`);
+  // Warm-pool sandboxes have org_id = POOL_ORG_ID so the user-facing lists
+  // never show them. The row needs to exist in bauth_organization (where the
+  // sandboxes.org_id FK now points) for the INSERT to satisfy the constraint.
+  // Slug is unused for this internal row but needs to be unique — derive from id.
+  await db.execute(sql`
+    INSERT INTO bauth_organization (id, name, slug)
+    VALUES (${POOL_ORG_ID}, ${'(warm-pool internal)'}, ${'warm-pool-internal'})
+    ON CONFLICT (id) DO NOTHING`);
 }
 
 export async function tryClaim(

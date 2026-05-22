@@ -310,7 +310,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Cluster-wide capacity (gpu_total - gpu_allocated) is still enforced by
     // the scheduler, so this flag is purely an access gate, not a quota.
     if (body.gpus > 0 && auth.role !== 'admin') {
-      const r = await db.execute(sqlExpr`SELECT gpu_enabled FROM orgs WHERE id = ${auth.orgId} LIMIT 1`);
+      const r = await db.execute(sqlExpr`SELECT COALESCE((metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled FROM bauth_organization WHERE id = ${auth.orgId} LIMIT 1`);
       if (!((r as any[])[0]?.gpu_enabled)) {
         return c.json({
           error: 'GPU passthrough is not enabled for this org. Contact an admin (POST /internal/admin/orgs/:id/gpu-enabled).',

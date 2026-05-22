@@ -1,102 +1,19 @@
 // AegentCloud — control plane Postgres schema (Drizzle).
 // Reference: BUILD.md §7.3.
+//
+// Auth schema (user / org / session / etc.) lives in src/auth/schema.ts and
+// is owned by Better Auth. Everything that used to live here as `users`,
+// `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
+// was migrated to bauth_* in migrations/bauth_cutover.sql.
 
 import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, boolean } from 'drizzle-orm/pg-core';
-
-export const orgs = pgTable('orgs', {
-  id: text('id').primaryKey(),
-  name: text('name').notNull(),
-  // null for legacy orgs; otherwise the user who created it (org_owner row also marks them owner)
-  ownerUserId: text('owner_user_id'),
-  // Personal orgs are auto-created on signup and can't be left or renamed via the UI.
-  personal: integer('personal').notNull().default(0),
-  // GPU-passthrough feature flag. 0 = sandbox POST refuses gpus>0 (403). 1 =
-  // org may request up to the schema cap (max=8 per sandbox); the scheduler
-  // still gates on cluster-wide gpu_total - gpu_allocated. Toggle via
-  // POST /internal/admin/orgs/:id/gpu-enabled {enabled:true}. Single int
-  // instead of a jsonb features blob to keep the index + check trivial —
-  // promote to jsonb when a second flag lands.
-  gpuEnabled: integer('gpu_enabled').notNull().default(0),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
-
-export const users = pgTable('users', {
-  id: text('id').primaryKey(),                          // user_<ulid>
-  email: text('email').notNull().unique(),
-  passwordHash: text('password_hash').notNull(),        // PHC-string from Bun.password.hash (argon2id)
-  name: text('name'),
-  defaultOrgId: text('default_org_id').references(() => orgs.id, { onDelete: 'set null' }),
-  // Super-admin flag — same authority as the env ADMIN_TOKEN. Lets a human
-  // log into the dashboard with email + password and reach /internal/* +
-  // every org's data. Default 0 so signups never auto-promote.
-  isSuperAdmin: integer('is_super_admin').notNull().default(0),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
-
-// Pending org invitations. Single-use opaque token (sha256-hashed at rest);
-// inviter sees the plaintext once and shares it out-of-band (email/Slack).
-// Unaccepted invites expire after 7 days; accepted ones stay as audit history.
-export const orgInvites = pgTable('org_invites', {
-  id:         text('id').primaryKey(),
-  orgId:      text('org_id').notNull().references(() => orgs.id),
-  email:      text('email').notNull(),
-  role:       text('role').notNull(),  // admin | member  (not 'owner' — only ownership transfer can mint owner)
-  codeHash:   text('code_hash').notNull().unique(),
-  invitedBy:  text('invited_by').notNull().references(() => users.id),
-  expiresAt:  timestamp('expires_at', { withTimezone: true }).notNull(),
-  acceptedAt: timestamp('accepted_at', { withTimezone: true }),
-  acceptedBy: text('accepted_by').references(() => users.id),
-  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-}, (t) => ({
-  orgIdx:   index('org_invites_org_idx').on(t.orgId),
-  emailIdx: index('org_invites_email_idx').on(t.email),
-}));
-
-// Many-to-many: a user belongs to one or more orgs with a role.
-export const orgMembers = pgTable('org_members', {
-  orgId:  text('org_id').notNull().references(() => orgs.id, { onDelete: 'cascade' }),
-  userId: text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  role:   text('role').notNull(),  // owner | admin | member
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-}, (t) => ({
-  pk: primaryKey({ columns: [t.orgId, t.userId] }),
-  userIdx: index('org_members_user_idx').on(t.userId),
-}));
-
-// One-shot password reset codes. The plaintext is shown ONCE (in dev: in
-// the response body; in prod: would be emailed). Hashed at rest. 30-min
-// TTL by default. Consuming is atomic — set consumed_at + delete other
-// open codes for the user in the same tx so a leaked code can't be reused.
-export const passwordResets = pgTable('password_resets', {
-  id:         text('id').primaryKey(),
-  userId:     text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  codeHash:   text('code_hash').notNull().unique(),
-  expiresAt:  timestamp('expires_at', { withTimezone: true }).notNull(),
-  consumedAt: timestamp('consumed_at', { withTimezone: true }),
-  ip:         text('ip'),
-  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-}, (t) => ({ userIdx: index('password_resets_user_idx').on(t.userId) }));
-
-// Browser-session table — opaque random tokens. Hashed at rest.
-// Not to be confused with `sessions` (in-VM shell sessions, see below).
-export const userSessions = pgTable('user_sessions', {
-  id:        text('id').primaryKey(),                                  // sess_<ulid>
-  tokenHash: text('token_hash').notNull().unique(),                    // sha256(token)
-  userId:    text('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  // The org this session is currently scoped to. Switching orgs updates this row.
-  activeOrgId: text('active_org_id').notNull().references(() => orgs.id, { onDelete: 'cascade' }),
-  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-  lastSeenAt: timestamp('last_seen_at', { withTimezone: true }),
-  userAgent: text('user_agent'),
-  ip:        text('ip'),
-}, (t) => ({ userIdx: index('user_sessions_user_idx').on(t.userId) }));
+import { bauthOrganization, bauthUser } from '../auth/schema';
 
 export const apiKeys = pgTable('api_keys', {
   id: text('id').primaryKey(),
-  orgId: text('org_id').notNull().references(() => orgs.id),
-  // Attribution: which user minted this key. Null = legacy / system-issued.
-  userId: text('user_id').references(() => users.id),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  // Attribution: which user minted this key. Null = system-issued.
+  userId: text('user_id').references(() => bauthUser.id, { onDelete: 'set null' }),
   prefix: text('prefix').notNull().unique(),
   hash: text('hash').notNull(),
   scopes: jsonb('scopes').notNull().$type<string[]>(),
@@ -200,7 +117,7 @@ export const cloudProviders = pgTable('cloud_providers', {
 
 export const templates = pgTable('templates', {
   id: text('id').primaryKey(),
-  orgId: text('org_id').references(() => orgs.id), // null = global
+  orgId: text('org_id').references(() => bauthOrganization.id), // null = global
   name: text('name').notNull(),
   version: text('version').notNull(),
   // Region pin: null = anywhere; otherwise templates can only be built / used
@@ -241,7 +158,7 @@ export const templates = pgTable('templates', {
 // the JSON body with `secret`, header `x-dnah-signature: sha256=<hex>`.
 export const webhooks = pgTable('webhooks', {
   id:        text('id').primaryKey(),
-  orgId:     text('org_id').notNull().references(() => orgs.id),
+  orgId:     text('org_id').notNull().references(() => bauthOrganization.id),
   url:       text('url').notNull(),
   secret:    text('secret').notNull(),
   events:    jsonb('events').$type<string[]>().notNull().default([]),
@@ -289,7 +206,7 @@ export const tokenRevocations = pgTable('token_revocations', {
 
 export const sandboxes = pgTable('sandboxes', {
   id: text('id').primaryKey(),
-  orgId: text('org_id').notNull().references(() => orgs.id),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   templateId: text('template_id').notNull().references(() => templates.id),
   // ON DELETE SET NULL: soft-deleted sandbox rows live on for audit/billing
   // trail; the FK shouldn't pin the hosts row when an operator removes the
@@ -406,7 +323,7 @@ export const hostCommands = pgTable('host_commands', {
 
 export const volumes = pgTable('volumes', {
   id: text('id').primaryKey(),
-  orgId: text('org_id').notNull().references(() => orgs.id),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   // ON DELETE SET NULL: a soft-deleted volume still references its host
   // via FK; SET NULL keeps the audit row intact when the host is removed.
   // Live volumes block the host delete via the API handler's volume_count check.
@@ -440,7 +357,7 @@ export const snapshots = pgTable('snapshots', {
 
 export const auditEvents = pgTable('audit_events', {
   id: text('id').primaryKey(),
-  orgId: text('org_id').references(() => orgs.id),
+  orgId: text('org_id').references(() => bauthOrganization.id),
   apiKeyId: text('api_key_id'),
   action: text('action').notNull(),
   resourceType: text('resource_type'),
@@ -454,7 +371,7 @@ export const auditEvents = pgTable('audit_events', {
 
 export const billingEvents = pgTable('billing_events', {
   id: text('id').primaryKey(),
-  orgId: text('org_id').notNull().references(() => orgs.id),
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   sandboxId: text('sandbox_id'),
   eventType: text('event_type').notNull(),
   sizeClass: text('size_class'),
