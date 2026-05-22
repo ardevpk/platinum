@@ -55,7 +55,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
     const q = (c.req.query('q') ?? '').trim().toLowerCase();
     const filters = sql`true ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(coalesce(base_image,'')) LIKE ${'%' + q + '%'})` : sql``}`;
-    const rows = await db.execute(sql`SELECT * FROM templates WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
+    // Excludes build_logs (multi-KB blob, list view doesn't render it).
+    const rows = await db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
+                                             default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
+                                             image, entrypoint, ready_cmd, build_spec, created_at
+                                        FROM templates WHERE ${filters} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`);
     const cnt  = await db.execute(sql`SELECT count(*)::int AS count FROM templates WHERE ${filters}`);
     const total = Number((cnt as any[])[0]?.count ?? 0);
     return c.json({ rows: camelizeAll(rows as any[]), total, offset, limit, has_more: offset + (rows as any[]).length < total });
@@ -290,7 +294,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         SELECT state, count(*)::int AS n FROM sandboxes
          WHERE deleted_at IS NULL
          GROUP BY state`),
-      db.execute(sql`SELECT * FROM templates ORDER BY created_at DESC LIMIT 50`),
+      // Exclude build_logs — multi-KB blob each, ~60 KiB total wasted on a
+      // 50-row list view that doesn't render it. /v1/templates does the same.
+      db.execute(sql`SELECT id, org_id, name, version, region, kernel_path, rootfs_path,
+                            default_cpu, default_ram_mb, default_disk_gb, state, content_hash,
+                            image, entrypoint, ready_cmd, build_spec, created_at
+                       FROM templates ORDER BY created_at DESC LIMIT 50`),
       db.execute(sql`SELECT * FROM host_commands ORDER BY created_at DESC LIMIT 50`),
     ]);
     const stats: Record<string, number> = {};

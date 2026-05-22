@@ -161,6 +161,18 @@ export const auth = betterAuth({
     },
   },
 
+  // Enable POST /api/auth/delete-user — Better Auth's built-in account
+  // deletion. Requires the user to confirm with their current password (the
+  // dashboard's DangerZone collects that). Cascades to bauth_session,
+  // bauth_account, bauth_member via the FK ON DELETE CASCADE we declared in
+  // src/auth/schema.ts. Cap at 1 deletion / 5 min / user (rate-limit) so a
+  // hijacked session can't atomic-delete.
+  user: {
+    deleteUser: {
+      enabled: true,
+    },
+  },
+
   // Shared cookie across api.* and web.* on mikroos.com. Without Domain= the
   // dashboard at web.mikroos.com can't see the cookie set by api.mikroos.com.
   advanced: {

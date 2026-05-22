@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { apiKeys } from '../db/schema';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession } from '../auth/schema';
-import { eq, and, isNull, desc } from 'drizzle-orm';
+import { eq, and, isNull, desc, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, randomToken, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
@@ -36,14 +36,31 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Identity probe — what is the current caller? Used by every dashboard tab
   // to decide which controls to render. Returns auth-ctx + user + active org
-  // + feature flags.
+  // + ALL the user's orgs + feature flags. The dashboard sidebar's org
+  // switcher reads `orgs[]` + `activeOrgId` so missing either field breaks
+  // org-switching silently.
   .get('/me', async (c) => {
     const auth = c.get('auth');
     let user: any = null;
     let activeOrg: any = null;
+    let orgs: any[] = [];
     if (auth.userId) {
       const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
       if (u) user = { id: u.id, email: u.email, name: u.name, role: u.role, emailVerified: u.emailVerified };
+      // Every org the caller is a member of — one round-trip so the sidebar
+      // dropdown populates without N+1.
+      const rows = await db.execute<any>(sql`
+        SELECT o.id, o.name, o.slug, m.role
+          FROM bauth_organization o
+          JOIN bauth_member m ON m.organization_id = o.id
+         WHERE m.user_id = ${auth.userId}
+         ORDER BY o.created_at`);
+      orgs = (rows as any[]).map(r => ({
+        id: r.id, name: r.name, slug: r.slug, role: r.role,
+        // Personal orgs are auto-created on signup; the sidebar tags them.
+        // Detected via slug pattern `<email-local>-<6-char-ulid-suffix>`.
+        personal: /^[a-z0-9-]+-[a-z0-9]{6}$/.test(r.slug ?? ''),
+      }));
     }
     const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
     if (org) activeOrg = { id: org.id, name: org.name, slug: org.slug };
@@ -53,13 +70,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       gpuEnabled: !!(org?.metadata as any)?.gpuEnabled,
     };
     return c.json({
-      userId: auth.userId ?? null,
-      orgId:  auth.orgId,
-      role:   auth.role,
-      orgRole: auth.orgRole,
-      apiKeyId: auth.apiKeyId,
+      userId:       auth.userId ?? null,
+      orgId:        auth.orgId,
+      activeOrgId:  auth.orgId,         // alias — sidebar reads this name
+      role:         auth.role,
+      orgRole:      auth.orgRole,
+      apiKeyId:     auth.apiKeyId,
       user,
       activeOrg,
+      orgs,
       features,
     });
   })

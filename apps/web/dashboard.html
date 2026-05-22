@@ -3197,7 +3197,15 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
     setPwMsg('');
     if (pwNew.length < 8) { setPwMsg('New password must be ≥ 8 chars.'); return; }
     try {
-      await api.post('/v1/auth/change-password', { currentPassword: pwCur, newPassword: pwNew });
+      // Better Auth: POST /api/auth/change-password expects camelCase
+      // {newPassword, currentPassword, revokeOtherSessions?}. Direct fetch
+      // (not via useApi) so we can attach Origin for the CSRF check.
+      const r = await fetch(API + '/api/auth/change-password', {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ newPassword: pwNew, currentPassword: pwCur, revokeOtherSessions: true }),
+      });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.message || ('HTTP ' + r.status)); }
       setPwCur(''); setPwNew(''); setPwMsg('Password updated. Other sessions signed out.');
     } catch (e) { setPwMsg('Failed: ' + String(e?.message || e)); }
   };
@@ -3401,7 +3409,18 @@ function DangerZone({ api, me, onLogout }) {
     if (!canSubmit) return;
     setBusy(true); setErr('');
     try {
-      await api.post('/v1/auth/delete-account', { currentPassword: pw, confirmEmail: email });
+      // Better Auth: POST /api/auth/delete-user takes {password} and the
+      // current session is destroyed on success. Direct fetch so we can
+      // attach Origin (CSRF) — useApi adds the bearer header, not Origin.
+      const r = await fetch(API + '/api/auth/delete-user', {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ password: pw }),
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.message || ('HTTP ' + r.status));
+      }
       toast.success('Account deleted.');
       onLogout();
     } catch (e) { setErr(String(e?.message || e)); }
