@@ -81,7 +81,9 @@ spawn_wait() {
   # Total wait budget: up to ~90 s. Warm-pool claims hit "running" in
   # <2 s; cold-boot (volume attach, snapshot restore, fresh template)
   # can take 30–60 s especially when virtio-fs needs to mount.
-  for i in 1 1 1 2 2 3 3 5 5 10 10 15 15; do
+  # Budget: ~120s. Volume cold-boot + virtio-fs mount can climb past 60s
+  # under contention (warm pool refill is in flight, etc.).
+  for i in 1 1 1 2 2 3 3 5 5 10 10 15 15 20 20; do
     local st
     st=$(api GET "/v1/sandboxes/$sid" '' "$jarh" | jget '["state"]')
     [ "$st" = "running" ] && { echo "$sid"; return; }
@@ -288,15 +290,12 @@ if [ -n "$SBX_F" ]; then
                               *) bad "F.1 PUT small file to share" "$PUT_R" ;;
   esac
 
-  # Verify visible inside guest. KNOWN GAP: the pt-base rootfs we ship today
-  # doesn't mount the virtio-fs share at /mnt/dnah-share — the dnah-init
-  # logic loads virtiofs.ko but the mount step is conditional on having
-  # the fuse module available + the share tag advertised by virtiofsd. On
-  # this specific rootfs build, /mnt/dnah-share stays empty. The host side
-  # (GET /share/get below) reads via the host-agent share dir so user-facing
-  # file ops still work — only the in-guest path is broken.
+  # Verify file is visible inside the guest at /mnt/dnah-share/. virtiofsd
+  # exports <jailDir>/share with the FS tag `dnah-share`; the rootfs's
+  # dnah-init insmods virtiofs.ko + `mount -t virtiofs dnah-share …` so
+  # the same file you PUT via the host-side share API is readable in-guest.
   CONTENT=$(api POST "/v1/sandboxes/$SBX_F/exec" '{"cmd":["cat","/mnt/dnah-share/hello.txt"],"timeout_ms":5000}' "$JAR" | jget '["result"]["stdout"]')
-  [ "$CONTENT" = "hello from w14" ] && ok "F.2 share visible inside guest" "" || bug "F.2 share visible inside guest (pt-base rootfs needs virtio-fs mount fix)" "got: $CONTENT"
+  [ "$CONTENT" = "hello from w14" ] && ok "F.2 share visible inside guest" "" || bad "F.2 share visible inside guest" "got: $CONTENT"
 
   # Read it back via /share/get
   GOT=$(curl -sS --max-time 10 -b "$JAR" "$API/v1/sandboxes/$SBX_F/share/get?path=hello.txt")

@@ -417,6 +417,20 @@ case "$CMDLINE" in
     ;;
 esac
 
+# virtio-fs share: mount the host-side jail dir at /mnt/dnah-share. The
+# virtiofsd daemon on the host exports <jailDir>/share with the FS tag
+# "dnah-share" (see host-agent's launchCH args). Without this mount, the
+# /v1/sandboxes/:id/share/* file ops still work because the host-agent reads
+# the share dir directly, but the guest can't see uploaded files at
+# /mnt/dnah-share.
+#
+# busybox's modprobe in slim Alpine rootfs is fussy with manually-injected
+# .ko files (modules.dep isn't regenerated); fall back to explicit insmod
+# against the .ko path so virtiofs always loads.
+mkdir -p /mnt/dnah-share
+modprobe virtiofs 2>/dev/null || insmod /lib/modules/$(uname -r)/kernel/fs/fuse/virtiofs.ko 2>/dev/null
+mount -t virtiofs dnah-share /mnt/dnah-share 2>/dev/null || true
+
 mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
 ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
