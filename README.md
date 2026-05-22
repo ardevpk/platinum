@@ -6,12 +6,14 @@
 
 <p align="center">
   <b>Hardware-isolated sandboxes for developers and AI agents.</b><br/>
-  Bare-metal · self-hosted · one Cloud Hypervisor microVM per sandbox.
+  Bare-metal · self-hosted · one Cloud Hypervisor microVM per sandbox.<br/>
+  <i>CPU sandboxes spawn in ~98 ms (~22 ms warm). GPU sandboxes get a real NVIDIA card via VFIO — 882 imgs/s ResNet50 fp16 on T4 inside the microVM.</i>
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
   <a href="#performance">Performance</a> ·
+  <a href="#gpu-sandboxes-preview">GPU</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="DEPLOY.md">Deploy</a> ·
   <a href="SECURITY.md">Security</a>
