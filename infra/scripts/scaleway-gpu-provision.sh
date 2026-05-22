@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provision a Scaleway GPU instance + register it as an AegentCloud sandbox host.
+# Provision a Scaleway GPU instance + register it as an Platinum sandbox host.
 #
 # IMPORTANT — Scaleway GPU SKUs split into TWO product families:
 #   * Instance (instance/v1)   — L4, L40S, H100-PCIe, H100-SXM. VIRTUALIZED.
@@ -31,8 +31,8 @@
 set -euo pipefail
 : "${SCW_SECRET_KEY:?set SCW_SECRET_KEY}"
 : "${SCW_PROJECT_ID:?set SCW_PROJECT_ID}"
-: "${AEC_API_URL:=https://api.mikroos.com}"
-: "${AEC_ADMIN_TOKEN:?set AEC_ADMIN_TOKEN (CP's ADMIN_TOKEN — for bootstrap-token mint + final unit override)}"
+: "${PT_API_URL:=https://api.mikroos.com}"
+: "${PT_ADMIN_TOKEN:?set PT_ADMIN_TOKEN (CP's ADMIN_TOKEN — for bootstrap-token mint + final unit override)}"
 
 COMMERCIAL_TYPE="${1:-L4-1-24G}"
 ZONE="${2:-fr-par-2}"
@@ -94,9 +94,9 @@ ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/scw_known_hos
 "
 
 log "5/5 mint bootstrap token + register host"
-HTOK=$(curl -fsS -X POST -H "Authorization: Bearer $AEC_ADMIN_TOKEN" -H "Content-Type: application/json" \
+HTOK=$(curl -fsS -X POST -H "Authorization: Bearer $PT_ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d "{\"label\":\"$NAME\",\"region\":\"${ZONE%-*}\",\"ttl_seconds\":3600}" \
-  "$AEC_API_URL/v1/admin/hosts/bootstrap-tokens" |
+  "$PT_API_URL/v1/admin/hosts/bootstrap-tokens" |
   python3 -c 'import json,sys;print(json.load(sys.stdin)["token_returned_once"])')
 echo "  bootstrap_token=$HTOK"
 

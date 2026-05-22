@@ -1,16 +1,16 @@
 [project]
-name = "aegent-cloud"
+name = "platinum"
 version = "0.1.0"
-description = "AegentCloud Python SDK"
+description = "Platinum Python SDK"
 requires-python = ">=3.9"
 dependencies = ["httpx>=0.25"]
 
 [project.urls]
-Homepage = "https://github.com/kubet/aegent-cloud"
+Homepage = "https://github.com/kubet/platinum"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["aegent_cloud"]
+packages = ["platinum"]

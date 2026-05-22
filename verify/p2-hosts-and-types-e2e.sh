@@ -4,10 +4,10 @@
 # happy paths — every section has at least one "this would normally
 # silently succeed if our validation was broken" case.
 
-API="${AEC_API_URL:-https://api.mikroos.com}"
-TOK="${AEC_TOKEN:?set AEC_TOKEN to a super-admin bearer}"
-SSH="${AEC_CP_SSH:-daytonah-cp}"
-PGPW="${AEC_PG_PW:-7a8101c9d53bb3611e4e1bb7a1c1a0a8cfe0a71c35a12498}"
+API="${PT_API_URL:-https://api.mikroos.com}"
+TOK="${PT_TOKEN:?set PT_TOKEN to a super-admin bearer}"
+SSH="${PT_CP_SSH:-daytonah-cp}"
+PGPW="${PT_PG_PW:-7a8101c9d53bb3611e4e1bb7a1c1a0a8cfe0a71c35a12498}"
 RUN="$(date +%s)$$"   # unique per-run nonce so test rows can't collide
 H="Authorization: Bearer $TOK"; J="Content-Type: application/json"
 
@@ -92,7 +92,7 @@ detail()   { curl -s -H "$H" "$API/v1/sandboxes/$1"; }
 field()    { python3 -c "import sys,json;d=json.load(sys.stdin);print(d.get('$2'))" <<<"$1"; }
 state_of() { detail "$1" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("state"))'; }
 
-echo "AegentCloud deep e2e — $(date -u +%Y-%m-%dT%H:%M:%SZ)  (run id $RUN)"
+echo "Platinum deep e2e — $(date -u +%Y-%m-%dT%H:%M:%SZ)  (run id $RUN)"
 echo "API: $API · CP: $SSH"
 
 # ════════════════════════════════════════════════════════════════════
@@ -128,7 +128,7 @@ LIST=$(curl -s -H "$H" "$API/v1/admin/hosts/bootstrap-tokens")
 echo "$LIST" | grep -q "$HSEC" && nope "A5 list leaks plaintext" "in response" || ok "A5 list does NOT leak plaintext"
 echo "$LIST" | grep -q "token_hash" && nope "A5 list exposes hash" "in response" || ok "A5 list does NOT expose token_hash"
 
-NO=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer dnah_live_FAKEFAKE_FAKE_FAKE_X" "$API/v1/admin/hosts")
+NO=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer pt_live_FAKEFAKE_FAKE_FAKE_X" "$API/v1/admin/hosts")
 [ "$NO" = "401" ] && ok "A6 fake bearer → 401" || nope "A6 fake bearer" "got $NO"
 NA=$(curl -s -o /dev/null -w "%{http_code}" "$API/v1/admin/hosts")
 [ "$NA" = "401" ] && ok "A6 no auth → 401" || nope "A6 no auth" "got $NA"

@@ -1,4 +1,4 @@
-// AegentCloud host agent.
+// Platinum host agent.
 // Registers with control plane, polls for commands, manages local Cloud Hypervisor VMs.
 //
 // Architecture (BUILD.md §2.5, §10):
@@ -29,7 +29,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/kubet/aegent-cloud/hosts/host-agent/internal/s3"
+	"github.com/kubet/platinum/hosts/host-agent/internal/s3"
 )
 
 
@@ -90,7 +90,7 @@ var (
 	// also there.
 
 	// S3 client for cross-host archive offload (Scaleway / R2 / AWS / MinIO).
-	// nil when AEC_S3_* env vars aren't set — in that case archive falls back
+	// nil when PT_S3_* env vars aren't set — in that case archive falls back
 	// to local-only and unarchive cross-host fails fast with a clear error.
 	s3Client *s3.Client
 )
@@ -159,7 +159,7 @@ func main() {
 				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
 		}
 	} else {
-		log.Printf("[host-agent] s3: disabled (no AEC_S3_ENDPOINT/BUCKET/ACCESS_KEY) — archive is local-only")
+		log.Printf("[host-agent] s3: disabled (no PT_S3_ENDPOINT/BUCKET/ACCESS_KEY) — archive is local-only")
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -221,17 +221,17 @@ func main() {
 
 	// 2. Vsock-RPC HTTPS proxy. Lets a control plane on a different machine
 	//    reach the per-sandbox vsock socket (which is a unix path on THIS
-	//    host). Set AEC_VSOCK_RPC_LISTEN=:18048 to enable; an unset value
+	//    host). Set PT_VSOCK_RPC_LISTEN=:18048 to enable; an unset value
 	//    keeps the same-box deployment (control plane dials unix socket
 	//    directly via the chmod-0666'd path). Defence in depth:
 	//      - this listener should be reachable only from the CP IP (nft +
 	//        Scaleway security group),
-	//      - TLS with a pinned self-signed cert (AEC_VSOCK_RPC_TLS_CERT /
+	//      - TLS with a pinned self-signed cert (PT_VSOCK_RPC_TLS_CERT /
 	//        _KEY) terminates here,
 	//      - Bearer ADMIN_TOKEN required per request,
 	//      - URL is scoped to a single sandboxId; the proxy refuses anything
 	//        that doesn't have a matching local vsock socket.
-	if addr := os.Getenv("AEC_VSOCK_RPC_LISTEN"); addr != "" {
+	if addr := os.Getenv("PT_VSOCK_RPC_LISTEN"); addr != "" {
 		go startVsockRPCProxy(addr)
 	}
 
@@ -643,7 +643,7 @@ func handle(ctx context.Context, c hostCommand) {
 		var p struct{ SandboxID string `json:"sandboxId"` }
 		_ = json.Unmarshal(c.Payload, &p)
 		if s3Client == nil {
-			errMsg = "sandbox.backup needs AEC_S3_* configured (no point taking a backup that can't survive host loss)"
+			errMsg = "sandbox.backup needs PT_S3_* configured (no point taking a backup that can't survive host loss)"
 			break
 		}
 		vmsMu.Lock(); v, ok := vms[p.SandboxID]; vmsMu.Unlock()
@@ -733,7 +733,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if s3Client == nil || p.S3Key == "" {
-			errMsg = "restore_from_backup needs AEC_S3_* configured AND a backup s3Key on the sandbox"
+			errMsg = "restore_from_backup needs PT_S3_* configured AND a backup s3Key on the sandbox"
 			break
 		}
 		bkDir := filepath.Join(dataRoot, "backups")
@@ -1153,11 +1153,11 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	}
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)
-	// Serial console capture — when AEC_SERIAL_LOG=1 we keep kernel + early
+	// Serial console capture — when PT_SERIAL_LOG=1 we keep kernel + early
 	// userspace dmesg in <jail>/console.log. Useful for debugging hung first
 	// boots on heavy custom templates. Off by default — costs ~30 KB/sandbox.
 	serialArg := "off"
-	if os.Getenv("AEC_SERIAL_LOG") == "1" {
+	if os.Getenv("PT_SERIAL_LOG") == "1" {
 		serialArg = "file=" + filepath.Join(jailDir, "console.log")
 	}
 	// shared=on is REQUIRED when we attach --fs (virtio-fs uses vhost-user
@@ -1222,7 +1222,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	// Open up the vsock unix socket so the control-plane (running as a
 	// different uid than CH) can dial it. CH binds with rwx-by-owner only;
 	// without this the control plane gets ECONNREFUSED. Long-term we should
-	// scope this to a aegent-cloud group and chmod 660 — chmod 666 is the
+	// scope this to a platinum group and chmod 660 — chmod 666 is the
 	// minimum-viable fix for the security migration.
 	go func(sock string) {
 		for tries := 0; tries < 100; tries++ {
@@ -1528,11 +1528,11 @@ func postJSON(path string, body, out any) error {
 }
 
 // guestReadyTimeout — how long we'll wait for the in-VM agent on first boot.
-// Defaults to 15 s for small templates; bumped via AEC_GUEST_READY_TIMEOUT_S
+// Defaults to 15 s for small templates; bumped via PT_GUEST_READY_TIMEOUT_S
 // (parsed seconds) for heavy images like Kortix Suna (~13 GB ext4 rootfs, s6
 // service supervisor with 30+ start-up units; first cold boot takes 30–60 s).
 func guestReadyTimeout() time.Duration {
-	if v := os.Getenv("AEC_GUEST_READY_TIMEOUT_S"); v != "" {
+	if v := os.Getenv("PT_GUEST_READY_TIMEOUT_S"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 600 {
 			return time.Duration(n) * time.Second
 		}
@@ -1597,8 +1597,8 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 	}()
 	// Idle sandbox VMs barely touch their vCPU. Default to a 20× overcommit so that
 	// burst load (50+ concurrent /sandboxes) doesn't hit "no capacity" 503s on a small
-	// host. Override with AEC_CPU_OVERCOMMIT=N — 1 disables.
-	oc := os.Getenv("AEC_CPU_OVERCOMMIT")
+	// host. Override with PT_CPU_OVERCOMMIT=N — 1 disables.
+	oc := os.Getenv("PT_CPU_OVERCOMMIT")
 	overcommit := 20
 	if oc != "" { if n, err := strconv.Atoi(oc); err == nil && n >= 1 { overcommit = n } }
 	cpu *= overcommit

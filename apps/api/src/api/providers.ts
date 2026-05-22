@@ -1,7 +1,7 @@
 // Cloud-provider credentials + provisioning endpoints. Admin-only (mounted
 // under /internal/admin/ which the global server.ts middleware already gates
 // on auth.role === 'admin'). Plaintext credentials enter via POST body and
-// are encrypted (AES-256-GCM, AEC_SECRETS_KEY) before INSERT — nothing sits
+// are encrypted (AES-256-GCM, PT_SECRETS_KEY) before INSERT — nothing sits
 // at rest in plaintext, nothing logs the secret.
 //
 // Provisioning is one shot per click: decrypt creds, mint a bootstrap token,
@@ -119,7 +119,7 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const region = body.region ?? p.defaultRegion ?? creds.region ?? '';
     if (!region) return c.json({ error: 'no region — supply body.region or set provider.default_region' }, 400);
 
-    const apiUrl = process.env.AEC_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
+    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
     const adminToken = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 
     // Mint a bootstrap token first so we can pass it to the script that
@@ -153,8 +153,8 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       PROVIDER_KIND: p.kind, PROVIDER_ID: p.id,
-      AEC_API_URL: apiUrl, AEC_ADMIN_TOKEN: adminToken,
-      AEC_BOOTSTRAP_TOKEN: btSecret,
+      PT_API_URL: apiUrl, PT_ADMIN_TOKEN: adminToken,
+      PT_BOOTSTRAP_TOKEN: btSecret,
       PROVIDER_REGION: region, PROVIDER_SKU: body.sku,
       ...credsToEnv(p.kind as Kind, creds),
     };

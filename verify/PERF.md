@@ -1,8 +1,8 @@
-# AegentCloud vs CubeSandbox — final pass with snapshot+restore + KSM
+# Platinum vs CubeSandbox — final pass with snapshot+restore + KSM
 
 ## Hardware
 
-**AegentCloud test rig** (disclosed):
+**Platinum test rig** (disclosed):
 - 1× Scaleway EM-B130E-NVMe-64G, AMD EPYC 4245P, **6 physical cores @ SMT-off**, 60 GB DDR5
 - 2× 1.02 TB NVMe RAID1 → loop-mounted XFS on `/var/dnah/data.xfs`
 - Cloud Hypervisor v51.1, Bun control-plane, Go host-agent + invm-agent
@@ -42,7 +42,7 @@ Implemented the same fast-path Cube uses, on the same hypervisor (Cloud Hypervis
 
 When the pool services the request, every percentile beats Cube:
 
-| Metric | CubeSandbox | AegentCloud | Δ |
+| Metric | CubeSandbox | Platinum | Δ |
 |---|---|---|---|
 | min | 44.3 ms | **30 ms** | 🟢 1.5× lower |
 | avg | 49.8 ms | **31.9 ms** | 🟢 1.6× lower |
@@ -58,7 +58,7 @@ When the pool services the request, every percentile beats Cube:
 
 Sustained 50 concurrent × 8 batches = 400 creates:
 
-| Metric | CubeSandbox | AegentCloud | Verdict |
+| Metric | CubeSandbox | Platinum | Verdict |
 |---|---|---|---|
 | Total wall | 2.18 s | 1073 s | 🔴 |
 | Throughput | 183.77 sbx/sec | 0.36 sbx/sec | 🔴 |
@@ -111,7 +111,7 @@ sudo bash /tmp/cube-bench.sh
 
 ## Honest scorecard
 
-| Axis | AegentCloud today | Cube (hidden hw) | Status |
+| Axis | Platinum today | Cube (hidden hw) | Status |
 |---|---|---|---|
 | **Per-claim latency** (pool-hit) | P50 7-32 ms, P99 34 ms | P50 49 ms, P99 59 ms | 🟢 we win |
 | **Memory density** (per clone) | 9.5 MB unique (KSM steady) | <5 MB | 🟡 close, will close gap with smaller agent |

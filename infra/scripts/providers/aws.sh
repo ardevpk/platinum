@@ -7,30 +7,30 @@
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION
 #   PROVIDER_SKU            (e.g. g4dn.metal)
 #   PROVIDER_REGION         (e.g. us-east-2 — overrides AWS_REGION)
-#   AEC_API_URL, AEC_BOOTSTRAP_TOKEN, AEC_ADMIN_TOKEN, PROVIDER_ID
-#   AEC_AWS_KEY_NAME        (EC2 key-pair name to attach for ssh)
-#   AEC_AWS_PEM_PATH        (local path to the .pem matching AEC_AWS_KEY_NAME)
-#   AEC_AWS_SG_ID           (optional; default = launch-wizard auto)
+#   PT_API_URL, PT_BOOTSTRAP_TOKEN, PT_ADMIN_TOKEN, PROVIDER_ID
+#   PT_AWS_KEY_NAME        (EC2 key-pair name to attach for ssh)
+#   PT_AWS_PEM_PATH        (local path to the .pem matching PT_AWS_KEY_NAME)
+#   PT_AWS_SG_ID           (optional; default = launch-wizard auto)
 #
 # Stdout (last line, parsed by providers.ts):
 #   {"instance_id":"i-...","public_ip":"x.y.z.w","region":"us-east-2","provider":"aws"}
 #
 # Pre-reqs the operator must have done ONCE:
 #   - EC2 quota for "Running On-Demand G and VT instances" raised to ≥96
-#   - Key-pair "AEC_AWS_KEY_NAME" exists in the region
-#   - Local .pem at AEC_AWS_PEM_PATH (chmod 600)
+#   - Key-pair "PT_AWS_KEY_NAME" exists in the region
+#   - Local .pem at PT_AWS_PEM_PATH (chmod 600)
 #
 # Out-of-scope for v1: VPC/subnet creation, security-group creation, AMI
 # search-by-name. We assume the default VPC + auto-SG. If you need custom
-# networking, set AEC_AWS_SUBNET_ID + AEC_AWS_SG_ID env vars.
+# networking, set PT_AWS_SUBNET_ID + PT_AWS_SG_ID env vars.
 set -euo pipefail
 : "${AWS_ACCESS_KEY_ID:?}"; : "${AWS_SECRET_ACCESS_KEY:?}"
 : "${PROVIDER_SKU:?}"
-: "${AEC_API_URL:?}"; : "${AEC_BOOTSTRAP_TOKEN:?}"
+: "${PT_API_URL:?}"; : "${PT_BOOTSTRAP_TOKEN:?}"
 REGION="${PROVIDER_REGION:-${AWS_REGION:-us-east-2}}"
 SKU="$PROVIDER_SKU"
-KEY_NAME="${AEC_AWS_KEY_NAME:?set AEC_AWS_KEY_NAME to a key-pair you control}"
-PEM="${AEC_AWS_PEM_PATH:?set AEC_AWS_PEM_PATH to local .pem path}"
+KEY_NAME="${PT_AWS_KEY_NAME:?set PT_AWS_KEY_NAME to a key-pair you control}"
+PEM="${PT_AWS_PEM_PATH:?set PT_AWS_PEM_PATH to local .pem path}"
 [ -f "$PEM" ] || { echo "PEM not at $PEM" >&2; exit 1; }
 chmod 600 "$PEM" 2>/dev/null || true
 
@@ -58,8 +58,8 @@ log "2/5 launch $SKU in $REGION (200GB gp3 root, key=$KEY_NAME)"
 RUN=$(aws ec2 run-instances \
   --image-id "$AMI" --instance-type "$SKU" --count 1 \
   --key-name "$KEY_NAME" \
-  ${AEC_AWS_SUBNET_ID:+--subnet-id "$AEC_AWS_SUBNET_ID"} \
-  ${AEC_AWS_SG_ID:+--security-group-ids "$AEC_AWS_SG_ID"} \
+  ${PT_AWS_SUBNET_ID:+--subnet-id "$PT_AWS_SUBNET_ID"} \
+  ${PT_AWS_SG_ID:+--security-group-ids "$PT_AWS_SG_ID"} \
   --block-device-mappings '[{"DeviceName":"/dev/sda1","Ebs":{"VolumeSize":200,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
   --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=aec-${SKU//./-}-$(date +%s)},{Key=aec-provider-id,Value=${PROVIDER_ID:-}}]" \
   --output json)
@@ -122,7 +122,7 @@ rsync -az --delete -e "ssh -i $PEM -o StrictHostKeyChecking=accept-new -o UserKn
 ssh -i "$PEM" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec_aws_known_hosts ubuntu@"$PUBLIC_IP" \
   "sudo rm -rf /opt/daytonah && sudo mv /tmp/aec-repo /opt/daytonah && \
    sudo PROVIDER=aws PROVIDER_INSTANCE_ID=$INSTANCE_ID PROVIDER_REGION=$REGION PROVIDER_ID=${PROVIDER_ID:-} \
-        AEC_API_URL=$AEC_API_URL AEC_BOOTSTRAP_TOKEN=$AEC_BOOTSTRAP_TOKEN AEC_ADMIN_TOKEN=${AEC_ADMIN_TOKEN:-} \
+        PT_API_URL=$PT_API_URL PT_BOOTSTRAP_TOKEN=$PT_BOOTSTRAP_TOKEN PT_ADMIN_TOKEN=${PT_ADMIN_TOKEN:-} \
         bash /opt/daytonah/infra/scripts/host-install.sh > /tmp/install.log 2>&1 &
    echo install started" >&2
 

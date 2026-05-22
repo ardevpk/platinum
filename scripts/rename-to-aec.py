@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-Project rename: DaytoNah/daytonah/dnah → Aegent Cloud / aegent-cloud / aec.
+Project rename: DaytoNah/daytonah/dnah → Platinum / platinum / aec.
 
 Tier 1 (renamed):
-  DaytoNah / Daytonah / daytonah → Aegent Cloud / aegent-cloud
-  DNAH_X env var names           → AEC_X (code reads both for back-compat)
+  DaytoNah / Daytonah / daytonah → Platinum / platinum
+  DNAH_X env var names           → PT_X (code reads both for back-compat)
   dnah                           → aec (in PROSE / identifiers)
 
 Tier 2 (PRESERVED verbatim — runtime-bound to the live cluster):
   dnah-br0, dnah-tap-, dnah-clo-, dnah-fork-, dnah-vm-  (kernel ifaces / cgroups)
   dnah-init, dnah-app, dnah-share, /mnt/dnah-share       (guest-baked names)
   dnah-base                                              (live template name in DB)
-  dnah_live_                                             (issued token prefix)
+  pt_live_                                             (issued token prefix)
   dnah_filter, dnah_nat, daytonah_filter, daytonah_nat   (live nft tables)
   daytonah-*.service                                     (live systemd units)
   /var/dnah, /etc/dnah, /opt/daytonah                    (live disk paths)
@@ -43,7 +43,7 @@ FROZEN_PATTERNS = [
     r'dnah-init', r'dnah-app', r'dnah-share', r'dnah-netconf', r'dnah-ip',
     r'/mnt/dnah-share',
     r'dnah-base',
-    r'dnah_live_',
+    r'pt_live_',
     r'dnah_filter', r'dnah_nat',
     r'/var/dnah', r'/etc/dnah', r'dnah\.env',
     r'/var/lib/daytonah',                    # host-id persistence dir on prod hosts
@@ -65,10 +65,10 @@ FROZEN_PATTERNS = [
     r'host\s+daytonah\s+daytonah_admin',     # pg_hba HBA entry (DB + user)
     r'grep\s+-q\s+"daytonah"',               # pg_hba existence check
     # Wire-protocol identifiers — HTTP headers passed CP→edge, CP→webhooks
-    # (user-facing — customers handle x-dnah-event in their webhook handlers),
-    # CP→guest-init (x-dnah-mode). Rebranding requires coordinated multi-component
+    # (user-facing — customers handle x-pt-event in their webhook handlers),
+    # CP→guest-init (x-pt-mode). Rebranding requires coordinated multi-component
     # upgrade and a customer migration window, so freeze for now.
-    r'x-dnah-',                              # all x-dnah-* request/response headers
+    r'x-pt-',                              # all x-pt-* request/response headers
     r'X-Dnah-',                              # case-insensitive HTTP header variants
     # System user `daytonah` — created by bootstrap, used by systemd User=
     # directives. Renaming on a live host requires usermod + chown of all
@@ -84,25 +84,25 @@ FROZEN_PATTERNS = [
 ]
 
 # Renames applied AFTER freezing.
-# DaytoNah / Daytonah → AegentCloud (PascalCase, NO SPACE) — these are code
+# DaytoNah / Daytonah → Platinum (PascalCase, NO SPACE) — these are code
 # identifiers (TS/Python class names, type names). A space would produce
-# invalid syntax. The brand-with-space "Aegent Cloud" is only used in a
+# invalid syntax. The brand-with-space "Platinum" is only used in a
 # handful of prose headers, which we fix by hand after the bulk rename.
 RENAMES = [
     # NO trailing \b — match compounds too (DaytoNahError, DaytoNahLike,
-    # DaytoNahOptions → AegentCloud{Error,Like,Options}). The leading \b
+    # DaytoNahOptions → Platinum{Error,Like,Options}). The leading \b
     # still prevents matching inside an unrelated identifier.
-    (re.compile(r'\bDaytoNah'),     'AegentCloud'),
-    (re.compile(r'\bDaytonah\b'),   'AegentCloud'),
+    (re.compile(r'\bDaytoNah'),     'Platinum'),
+    (re.compile(r'\bDaytonah\b'),   'Platinum'),
     # Python module import context — module name must be a valid Python
     # identifier (underscore, not hyphen). Match BEFORE the general lowercase
-    # rule so `from daytonah import X` becomes `from aegent_cloud import X`,
-    # not the invalid `from aegent-cloud import X`.
-    (re.compile(r'\bfrom\s+daytonah\b'),   'from aegent_cloud'),
-    (re.compile(r'\bimport\s+daytonah\b'), 'import aegent_cloud'),
-    (re.compile(r'\bdaytonah/__init__'),   'aegent_cloud/__init__'),
-    (re.compile(r'sdk-py/daytonah\b'),     'sdk-py/aegent_cloud'),
-    (re.compile(r'\bdaytonah\b'),   'aegent-cloud'),
+    # rule so `from daytonah import X` becomes `from platinum import X`,
+    # not the invalid `from platinum import X`.
+    (re.compile(r'\bfrom\s+daytonah\b'),   'from platinum'),
+    (re.compile(r'\bimport\s+daytonah\b'), 'import platinum'),
+    (re.compile(r'\bdaytonah/__init__'),   'platinum/__init__'),
+    (re.compile(r'sdk-py/daytonah\b'),     'sdk-py/platinum'),
+    (re.compile(r'\bdaytonah\b'),   'platinum'),
     (re.compile(r'\bDNAH_'),        'AEC_'),
     (re.compile(r'\bDNAH\b'),       'AEC'),
     (re.compile(r'\bdnah\b'),       'aec'),

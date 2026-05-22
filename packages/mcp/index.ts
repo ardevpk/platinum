@@ -1,25 +1,25 @@
-// AegentCloud MCP server — exposes sandbox lifecycle, exec, files, run-code, git
+// Platinum MCP server — exposes sandbox lifecycle, exec, files, run-code, git
 // and fork as tools over the Model Context Protocol (stdio transport).
 //
 // Usage:
-//   AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=<token> bun mcp-server/index.ts
+//   PT_API_URL=http://51.159.202.231:3000 PT_TOKEN=<token> bun mcp-server/index.ts
 //
 // Or via the CLI:  aec mcp        (runs this script)
 //
 // Wire into Claude Desktop / Cursor / Windsurf by adding to their MCP config:
 //   {"mcpServers": {"aec": {"command": "aec", "args": ["mcp"], "env": {
-//      "AEC_API_URL": "http://...", "AEC_TOKEN": "..."}}}}
+//      "PT_API_URL": "http://...", "PT_TOKEN": "..."}}}}
 //
 // Protocol: JSON-RPC 2.0 over line-delimited JSON on stdio.
 
-const API = process.env.AEC_API_URL ?? 'http://127.0.0.1:3000';
-const TOKEN = process.env.AEC_TOKEN;
+const API = process.env.PT_API_URL ?? 'http://127.0.0.1:3000';
+const TOKEN = process.env.PT_TOKEN;
 if (!TOKEN) {
   // Fail loud, not silent. A hardcoded dev fallback in an MCP server that ends
   // up in a user's Claude Desktop config could quietly authenticate against a
   // production cluster if the operator forgot to rotate the dev token.
-  console.error('[aec-mcp] AEC_TOKEN env var is required — refusing to start.');
-  console.error('[aec-mcp] Mint one in the dashboard → Account → API keys, then set AEC_TOKEN in your MCP server config.');
+  console.error('[aec-mcp] PT_TOKEN env var is required — refusing to start.');
+  console.error('[aec-mcp] Mint one in the dashboard → Account → API keys, then set PT_TOKEN in your MCP server config.');
   process.exit(2);
 }
 

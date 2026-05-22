@@ -32,13 +32,13 @@
 import { sql } from './db/client';
 import { connect as bunConnect, type Socket } from 'bun';
 
-// Hostname suffix the gateway responds to. Set AEC_SBX_DOMAIN=sbx.your.dom.
+// Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.
-const SBX_DOMAIN = (process.env.AEC_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+const SBX_DOMAIN = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
 
 // Where each sandbox host's edge-proxy lives. The default `:80` matches the
 // systemd unit. Override only if you remap.
-const EDGE_PORT = parseInt(process.env.AEC_EDGE_PORT ?? '80');
+const EDGE_PORT = parseInt(process.env.PT_EDGE_PORT ?? '80');
 
 export function sandboxDomainConfigured(): string { return SBX_DOMAIN; }
 
@@ -184,8 +184,8 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
   // (the CP's Postgres is bound to localhost, not reachable from sandbox hosts).
   const hint = await buildRouteHint(route);
   if (hint) {
-    fwdHeaders.set('x-dnah-route', hint.payload);
-    fwdHeaders.set('x-dnah-route-sig', hint.sig);
+    fwdHeaders.set('x-pt-route', hint.payload);
+    fwdHeaders.set('x-pt-route-sig', hint.sig);
   }
 
   // Build the HTTP/1.1 request line + header block. We force `Connection:

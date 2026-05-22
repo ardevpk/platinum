@@ -1,14 +1,14 @@
 """Python SDK E2E. Run with:
-    AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=dev_admin_token_change_me \
+    PT_API_URL=http://51.159.202.231:3000 PT_TOKEN=dev_admin_token_change_me \
       python sdk-py/test_e2e.py
 """
 import os
 import sys
 import urllib.request
 sys.path.insert(0, os.path.dirname(__file__))
-from aegent_cloud import AegentCloud
+from platinum import Platinum
 
-dn = AegentCloud()
+dn = Platinum()
 print("health:", dn.health())
 
 sbx = dn.sandboxes.create(template="dnah-base", ram_mb=768)

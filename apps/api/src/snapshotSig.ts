@@ -9,17 +9,17 @@
 //
 // On restore, the CP fetches the stored signature, verifies it (plus
 // optional rehash via host-agent), and refuses if invalid. Behaviour gated
-// by AEC_SIG_REQUIRED:
+// by PT_SIG_REQUIRED:
 //   1 (default in prod) → reject unsigned + invalid
 //   0                   → warn-only (dev convenience; logs to journal)
 //
-// Key material: AEC_SIG_PRIVATE_KEY env (32-byte Ed25519 seed, base64url).
+// Key material: PT_SIG_PRIVATE_KEY env (32-byte Ed25519 seed, base64url).
 // If absent, an EPHEMERAL key is generated at boot — every CP restart
 // invalidates prior signatures. Production must pin the seed.
 //
 // Rotation: KID is sha256(publicKey)[:16] — old signatures can be
 // recognised post-rotation by adding the retired pubkey to
-// AEC_SIG_RETIRED_KEYS (comma-separated base64url pubkeys, kid auto-derived).
+// PT_SIG_RETIRED_KEYS (comma-separated base64url pubkeys, kid auto-derived).
 
 import { createHash, sign as nodeSign, verify as nodeVerify, generateKeyPairSync, KeyObject, createPrivateKey, createPublicKey } from 'node:crypto';
 
@@ -64,7 +64,7 @@ function kidOf(pub: KeyObject): string {
 
 function loadPriv(seedB64: string): KeyObject {
   const seed = unb64url(seedB64);
-  if (seed.length !== 32) throw new Error(`AEC_SIG_PRIVATE_KEY must be a 32-byte base64url seed (got ${seed.length})`);
+  if (seed.length !== 32) throw new Error(`PT_SIG_PRIVATE_KEY must be a 32-byte base64url seed (got ${seed.length})`);
   // Ed25519 PKCS#8 wrapping for a raw seed — assemble the DER manually.
   const prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
   const der = Buffer.concat([prefix, seed]);
@@ -72,7 +72,7 @@ function loadPriv(seedB64: string): KeyObject {
 }
 
 export function init(): void {
-  const seedEnv = process.env.AEC_SIG_PRIVATE_KEY;
+  const seedEnv = process.env.PT_SIG_PRIVATE_KEY;
   if (seedEnv) {
     activePriv = loadPriv(seedEnv);
     activePub  = createPublicKey(activePriv);
@@ -81,8 +81,8 @@ export function init(): void {
     const kp = generateKeyPairSync('ed25519');
     activePriv = kp.privateKey;
     activePub  = kp.publicKey;
-    if (process.env.AEC_PRODUCTION === '1') {
-      console.error('[snapshot-sig] WARN: AEC_SIG_PRIVATE_KEY not set — using ephemeral key. Restart will invalidate every signed snapshot. Pin a seed in prod.');
+    if (process.env.PT_PRODUCTION === '1') {
+      console.error('[snapshot-sig] WARN: PT_SIG_PRIVATE_KEY not set — using ephemeral key. Restart will invalidate every signed snapshot. Pin a seed in prod.');
     } else {
       console.log('[snapshot-sig] dev mode — generated ephemeral signing key');
     }
@@ -91,7 +91,7 @@ export function init(): void {
   knownPubs.set(activeKid, activePub!);
 
   // Retired keys for rotation: still valid for verify, never used to sign.
-  const retired = (process.env.AEC_SIG_RETIRED_KEYS ?? '').split(',').map(s => s.trim()).filter(Boolean);
+  const retired = (process.env.PT_SIG_RETIRED_KEYS ?? '').split(',').map(s => s.trim()).filter(Boolean);
   for (const pubB64 of retired) {
     try {
       const raw = unb64url(pubB64);
@@ -135,7 +135,7 @@ export function verify(payload: ManifestPayload, env: SignatureEnvelope): { ok: 
   if (env.alg !== 'ed25519') return { ok: false, reason: `unsupported alg: ${env.alg}` };
   if (env.payload_v !== 1)   return { ok: false, reason: `unsupported payload version: ${env.payload_v}` };
   const pub = knownPubs.get(env.kid);
-  if (!pub) return { ok: false, reason: `unknown kid: ${env.kid} (rotated? add to AEC_SIG_RETIRED_KEYS)` };
+  if (!pub) return { ok: false, reason: `unknown kid: ${env.kid} (rotated? add to PT_SIG_RETIRED_KEYS)` };
   try {
     const ok = nodeVerify(null, canonical(payload), pub, unb64url(env.sig));
     return ok ? { ok: true } : { ok: false, reason: 'signature mismatch (tampered or wrong key)' };
@@ -153,7 +153,7 @@ export function publicKeyJwk(): { kid: string; alg: 'ed25519'; jwk: any; trusted
 
 export function isRequired(): boolean {
   // Default to required in prod, lenient in dev. Operators can override.
-  if (process.env.AEC_SIG_REQUIRED === '1') return true;
-  if (process.env.AEC_SIG_REQUIRED === '0') return false;
-  return process.env.AEC_PRODUCTION === '1';
+  if (process.env.PT_SIG_REQUIRED === '1') return true;
+  if (process.env.PT_SIG_REQUIRED === '0') return false;
+  return process.env.PT_PRODUCTION === '1';
 }

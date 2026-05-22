@@ -1,11 +1,11 @@
 // Auth middleware. Three credential paths, in priority order:
 //
-//   1. Better Auth session  (cookie `aec.session_token` OR Authorization:
+//   1. Better Auth session  (cookie `pt.session_token` OR Authorization:
 //                            Bearer <session-token>) — set by /api/auth/sign-in/*
-//   2. API key header       (`Authorization: Bearer dnah_live_…`) — minted
+//   2. API key header       (`Authorization: Bearer pt_live_…`) — minted
 //                            via the api-keys route (programmatic clients)
 //   3. ADMIN_TOKEN env      — ops super-admin bypass; refuses to use the
-//                            dev default in AEC_PRODUCTION mode.
+//                            dev default in PT_PRODUCTION mode.
 //   4. Host bootstrap token (`htok_…`) — single-use, short-lived, lets a
 //                            fresh sandbox host self-register without
 //                            SSH-pasting ADMIN_TOKEN into systemd.
@@ -23,8 +23,8 @@ import { sha256Hex } from './crypto';
 
 const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
-if (process.env.AEC_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
-  throw new Error('refusing to start: ADMIN_TOKEN is the dev default but AEC_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
+if (process.env.PT_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
+  throw new Error('refusing to start: ADMIN_TOKEN is the dev default but PT_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
 }
 
 // admin org id is resolved from bauth_organization. We pick the row tagged
@@ -95,12 +95,12 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
   if (token === ADMIN_TOKEN) {
     return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
   }
-  // Token shape: `dnah_live_<base32-public>_<base32-secret>`. Prefix is the
+  // Token shape: `pt_live_<base32-public>_<base32-secret>`. Prefix is the
   // public part — split on the SECOND underscore to handle variable widths.
   const u2 = token.indexOf('_', token.indexOf('_') + 1);
   const u3 = u2 > 0 ? token.indexOf('_', u2 + 1) : -1;
   const prefix = u3 > 0 ? token.substring(0, u3) : '';
-  if (prefix.startsWith('dnah_live_')) {
+  if (prefix.startsWith('pt_live_')) {
     const [key] = await db.select().from(apiKeys).where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
     if (!key) return null;
     const hash = await sha256Hex(token);
@@ -173,7 +173,7 @@ async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
     const role: 'admin' | 'org' = user.role === 'admin' ? 'admin' : 'org';
     return { orgId: resolvedOrgId, apiKeyId: null, userId: user.id, sessionId: session.id, role, orgRole };
   } catch (e: any) {
-    if (process.env.AEC_AUTH_DEBUG === '1') console.warn('[bauth] getSession err:', e?.message);
+    if (process.env.PT_AUTH_DEBUG === '1') console.warn('[bauth] getSession err:', e?.message);
     return null;
   }
 }

@@ -1,12 +1,12 @@
 // Declarative template builder — E2B Template() / Daytona Image() parity.
 //
-//   import { Template, AegentCloud } from "@aegent-cloud/sdk";
+//   import { Template, Platinum } from "@platinum/sdk";
 //
-//   const dn = new AegentCloud({ url, token });
+//   const dn = new Platinum({ url, token });
 //   const tpl = await Template.fromPythonImage("3.13-slim")
 //     .pipInstall(["pandas", "fastapi"])
 //     .aptInstall(["curl"])
-//     .env("AEC_AGENT", "yes")
+//     .env("PT_AGENT", "yes")
 //     .workdir("/app")
 //     .copy("app.py", "/app/app.py")   // local file
 //     .entrypoint("uvicorn app:app --host 0.0.0.0 --port 8000")
@@ -46,7 +46,7 @@ export interface BuildResult {
   content_hash?: string;
 }
 
-interface AegentCloudLike {
+interface PlatinumLike {
   url: string;
   token: string;
 }
@@ -104,7 +104,7 @@ export class Template {
     };
   }
 
-  async build(dn: AegentCloudLike, opts: BuildOpts): Promise<BuildResult> {
+  async build(dn: PlatinumLike, opts: BuildOpts): Promise<BuildResult> {
     const r = await fetch(`${dn.url}/v1/templates/from-spec`, {
       method: 'POST',
       headers: { 'Authorization': 'Bearer ' + dn.token, 'Content-Type': 'application/json' },

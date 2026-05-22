@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a AegentCloud template from any Docker/OCI image.
+# Build a Platinum template from any Docker/OCI image.
 # Pulls the image with podman, extracts the rootfs, injects our in-VM agent +
 # dnah-init + kernel modules, mkfs.ext4, returns path that can be registered as a template.
 #
@@ -353,27 +353,27 @@ for mod in \
 done
 
 CMDLINE=$(cat /proc/cmdline)
-AEC_IP=""; AEC_GW=""; AEC_MASK="24"
+PT_IP=""; PT_GW=""; PT_MASK="24"
 for tok in $CMDLINE; do
   case "$tok" in
-    dnah_ip=*)   AEC_IP="${tok#dnah_ip=}";;
-    dnah_gw=*)   AEC_GW="${tok#dnah_gw=}";;
-    dnah_mask=*) AEC_MASK="${tok#dnah_mask=}";;
+    dnah_ip=*)   PT_IP="${tok#dnah_ip=}";;
+    dnah_gw=*)   PT_GW="${tok#dnah_gw=}";;
+    dnah_mask=*) PT_MASK="${tok#dnah_mask=}";;
   esac
 done
-if [ -n "$AEC_IP" ]; then
+if [ -n "$PT_IP" ]; then
   for _ in 1 2 3 4 5; do
     if [ -e /sys/class/net/eth0 ]; then
       if [ -n "$IP" ]; then
         $IP link set eth0 up
-        $IP addr add "${AEC_IP}/${AEC_MASK}" dev eth0
-        [ -n "$AEC_GW" ] && $IP route add default via "$AEC_GW"
+        $IP addr add "${PT_IP}/${PT_MASK}" dev eth0
+        [ -n "$PT_GW" ] && $IP route add default via "$PT_GW"
       elif [ -n "$NETCONF" ]; then
-        $NETCONF eth0 "$AEC_IP" "$AEC_MASK" 2>/dev/null
+        $NETCONF eth0 "$PT_IP" "$PT_MASK" 2>/dev/null
         # Default route via the Python helper uses NETLINK_ROUTE (RTM_NEWROUTE)
         # so guests without iproute2 still get internet egress. Without this,
         # `pip install` and any HTTP outbound from minimal images failed.
-        [ -n "$AEC_GW" ] && $NETCONF route default via "$AEC_GW" eth0 2>/dev/null
+        [ -n "$PT_GW" ] && $NETCONF route default via "$PT_GW" eth0 2>/dev/null
       fi
       break
     fi
@@ -469,7 +469,7 @@ install -D -m 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
 # Resolve the image's intended ENTRYPOINT + CMD (Docker-style), then bake a
 # /sbin/dnah-app script that re-runs it. invm-agent starts this in the background
 # at boot so the image's daemon (postgres, redis, python app, ...) is up by the
-# time a user opens a shell. Set AEC_APP_CMD env in the guest to override.
+# time a user opens a shell. Set PT_APP_CMD env in the guest to override.
 case "$ENTRYPOINT_MODE" in
   none)
     log "Entrypoint: NONE (pure code-runner mode)"
@@ -486,7 +486,7 @@ case "$ENTRYPOINT_MODE" in
 # Auto-generated from the OCI image's ENTRYPOINT + CMD. dnah-init execs us, so
 # we inherit PID 1 — exactly what s6 / systemd / dockerd / etc. expect.
 cd "$WORKDIR" 2>/dev/null || true
-exec \${AEC_APP_CMD:-$EP}
+exec \${PT_APP_CMD:-$EP}
 EOF
       chmod +x "$WORK/rfs/sbin/dnah-app"
     else

@@ -45,11 +45,11 @@ sec "§A · multi-tenant isolation"
 
 # Provision two non-admin orgs + api keys via direct DB. ADMIN_TOKEN bypasses
 # org scoping; for these tests we need actual scoped tokens.
-# Token format (auth.ts:191-194): dnah_live_<pub>_<secret>, prefix = first 3 underscore-separated chunks, hash = sha256(full token).
+# Token format (auth.ts:191-194): pt_live_<pub>_<secret>, prefix = first 3 underscore-separated chunks, hash = sha256(full token).
 mint_key() {
   local orgid=$1 keyid=$2 pub=$3 secret=$4
-  local token="dnah_live_${pub}_${secret}"
-  local prefix="dnah_live_${pub}"
+  local token="pt_live_${pub}_${secret}"
+  local prefix="pt_live_${pub}"
   local hash=$(printf '%s' "$token" | shasum -a 256 | cut -d' ' -f1)
   ssh daytonah-cp "sudo -u postgres psql -d daytonah -c \"
     INSERT INTO orgs (id, name) VALUES ('$orgid','QA') ON CONFLICT DO NOTHING;
@@ -353,15 +353,15 @@ fi
 # ────────────────────────────────────────────────────────────────────
 sec "§G · capacity edge / scheduler"
 
-# G.1: verify scheduler refuses when AEC_HOST_CPU_REFUSE_PCT exceeded (one-shot)
+# G.1: verify scheduler refuses when PT_HOST_CPU_REFUSE_PCT exceeded (one-shot)
 # Temporarily set gate very low, spawn cold (disk_gb=3 bypasses pool), expect 503.
 # Use gate=0 — `COALESCE((metadata->>'cpu_used_pct')::float, 0) < 0` is never
 # true, so EVERY ready host refuses regardless of actual load. Setting it to
 # a low-but-nonzero value (e.g. 5) was fine when the cluster only had loaded
 # hosts, but a brand-new idle host (gpu host coming up cold, cpu_used_pct≈0)
 # legitimately passes the gate and the test reports a false "BUG".
-ORIG_GATE=$(ssh daytonah-cp "sudo grep -oE 'AEC_HOST_CPU_REFUSE_PCT=.*' /etc/dnah.env | cut -d= -f2")
-ssh daytonah-cp "sudo sed -i 's/AEC_HOST_CPU_REFUSE_PCT=.*/AEC_HOST_CPU_REFUSE_PCT=0/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
+ORIG_GATE=$(ssh daytonah-cp "sudo grep -oE 'PT_HOST_CPU_REFUSE_PCT=.*' /etc/dnah.env | cut -d= -f2")
+ssh daytonah-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=0/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
 sleep 8
 R=$(api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":3}')
 ERR=$(echo "$R" | jq -r '.error // ""')
@@ -374,7 +374,7 @@ elif [ -n "$ID" ]; then
 else
   fail "G.1 scheduler refuse" "got: $R"
 fi
-ssh daytonah-cp "sudo sed -i 's/AEC_HOST_CPU_REFUSE_PCT=.*/AEC_HOST_CPU_REFUSE_PCT=${ORIG_GATE:-85}/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
+ssh daytonah-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=${ORIG_GATE:-85}/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
 sleep 4
 
 # G.2: spawn until 503 to check no oversold past advertised

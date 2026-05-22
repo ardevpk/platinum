@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AegentCloud — host bootstrap. Idempotent, safe to re-run.
+# Platinum — host bootstrap. Idempotent, safe to re-run.
 # Targets Ubuntu 24.04 LTS on AMD EPYC bare metal.
 
 set -euo pipefail
@@ -25,7 +25,7 @@ apt-get install -y -q \
 ok "packages installed"
 
 log "2/10 KSPP-recommended sysctls"
-cat > /etc/sysctl.d/99-aegent-cloud-kspp.conf << 'EOF'
+cat > /etc/sysctl.d/99-platinum-kspp.conf << 'EOF'
 # Kernel Self-Protection Project recommended settings
 kernel.kptr_restrict = 2
 kernel.dmesg_restrict = 1
@@ -66,13 +66,13 @@ sysctl --system >/dev/null 2>&1 || true
 ok "sysctls applied"
 
 log "3/10 hugepages reserve (8 GB worth of 2 MB pages)"
-echo "vm.nr_hugepages = 4096" > /etc/sysctl.d/99-aegent-cloud-hugepages.conf
-sysctl -p /etc/sysctl.d/99-aegent-cloud-hugepages.conf >/dev/null
+echo "vm.nr_hugepages = 4096" > /etc/sysctl.d/99-platinum-hugepages.conf
+sysctl -p /etc/sysctl.d/99-platinum-hugepages.conf >/dev/null
 ok "hugepages reserved (will fully apply on reboot)"
 
 log "4/10 GRUB cmdline (SMT off, IOMMU on, lockdown, mitigations)"
 mkdir -p /etc/default/grub.d
-cat > /etc/default/grub.d/aegent-cloud.cfg << 'EOF'
+cat > /etc/default/grub.d/platinum.cfg << 'EOF'
 GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT \
   nosmt \
   amd_iommu=on iommu=pt \

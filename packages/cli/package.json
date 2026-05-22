@@ -1,5 +1,5 @@
 {
-  "name": "@aegent-cloud/cli",
+  "name": "@platinum/cli",
   "version": "0.1.0",
   "type": "module",
   "bin": { "aec": "./dist/aec.js" },

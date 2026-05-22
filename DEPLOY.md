@@ -1,4 +1,4 @@
-# DEPLOY.md — provisioning AegentCloud
+# DEPLOY.md — provisioning Platinum
 
 End-to-end deploy guide. Two topologies are supported:
 
@@ -27,9 +27,9 @@ Pick any bare-metal provider with KVM access. Ubuntu 24.04 LTS is what we run on
 
 ```sh
 # from the box, as root
-git clone https://github.com/kubet/aegent-cloud /opt/daytonah
+git clone https://github.com/kubet/platinum /opt/daytonah
 cd /opt/daytonah/infra
-sudo ./01-bootstrap.sh   # KSPP sysctls, GRUB cmdline, XFS loop file, aegent-cloud user, Postgres 16
+sudo ./01-bootstrap.sh   # KSPP sysctls, GRUB cmdline, XFS loop file, platinum user, Postgres 16
 sudo reboot              # apply nosmt, lockdown=integrity, hugepages
 ```
 
@@ -108,7 +108,7 @@ echo 1    | sudo tee /sys/kernel/mm/ksm/run
 echo 1000 | sudo tee /sys/kernel/mm/ksm/pages_to_scan
 echo 100  | sudo tee /sys/kernel/mm/ksm/sleep_millisecs
 # Persist:
-cat <<EOF | sudo tee /etc/tmpfiles.d/aegent-cloud-ksm.conf
+cat <<EOF | sudo tee /etc/tmpfiles.d/platinum-ksm.conf
 w /sys/kernel/mm/ksm/run - - - - 1
 w /sys/kernel/mm/ksm/pages_to_scan - - - - 1000
 w /sys/kernel/mm/ksm/sleep_millisecs - - - - 100
@@ -120,10 +120,10 @@ EOF
 ```sh
 curl http://127.0.0.1:3000/health
 
-# create a sandbox — set AEC_ADMIN_TOKEN from your env first
-export AEC_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' /etc/systemd/system/daytonah-control-plane.service.d/*.conf 2>/dev/null | head -1 | cut -d= -f3- | tr -d ' \"')"
+# create a sandbox — set PT_ADMIN_TOKEN from your env first
+export PT_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' /etc/systemd/system/daytonah-control-plane.service.d/*.conf 2>/dev/null | head -1 | cut -d= -f3- | tr -d ' \"')"
 curl -X POST http://127.0.0.1:3000/v1/sandboxes \
-  -H "Authorization: Bearer $AEC_ADMIN_TOKEN" \
+  -H "Authorization: Bearer $PT_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"template":"dnah-base","ram_mb":256}'
 
@@ -138,8 +138,8 @@ bash verify/p1-features-e2e.sh
 bash verify/p1-wave2-e2e.sh
 bash verify/p1-wave3-e2e.sh
 bash verify/p1-wave4-security-e2e.sh
-bash verify/p1-wave5-tenant-isolation-e2e.sh    # needs AEC_PSQL (psql to CP DB)
-bash verify/p1-wave6-s3-archive-e2e.sh           # needs AEC_S3_* env
+bash verify/p1-wave5-tenant-isolation-e2e.sh    # needs PT_PSQL (psql to CP DB)
+bash verify/p1-wave6-s3-archive-e2e.sh           # needs PT_S3_* env
 bash verify/p1-wave7-continuous-backup-e2e.sh    # needs psql + sudo on a sandbox host
 bash verify/p1-wave8-bounty-audit.sh             # from outside the cluster
 bash verify/perf-quick.sh                        # P50/P95 numbers
@@ -160,7 +160,7 @@ Same steps 1-3 + 6 on the new host. For step 4-5, configure the host agent to po
 
 ### Configuration
 
-The same control-plane binary works in either mode — `AEC_VSOCK_PROXY_URL` toggles. Unset → dial local unix sockets (single-box). Set → POST framed-JSON RPCs to the named HTTPS proxy. Same wire format on both paths so the rest of the code is naive.
+The same control-plane binary works in either mode — `PT_VSOCK_PROXY_URL` toggles. Unset → dial local unix sockets (single-box). Set → POST framed-JSON RPCs to the named HTTPS proxy. Same wire format on both paths so the rest of the code is naive.
 
 ### Provisioning the CP box
 
@@ -188,8 +188,8 @@ iptables -I INPUT -p tcp --dport 5432 -s 127.0.0.1 -j ACCEPT
 
 # (4) Bring schema across from any existing single-box deploy
 # (single-box → split-box migration)
-sudo -u postgres pg_dump --schema-only aegent-cloud > schema.sql
-sudo -u postgres pg_dump --data-only --table=templates --table=orgs --table=api_keys aegent-cloud > essential.sql
+sudo -u postgres pg_dump --schema-only platinum > schema.sql
+sudo -u postgres pg_dump --data-only --table=templates --table=orgs --table=api_keys platinum > essential.sql
 # ship to new CP box, restore there.
 
 # (5) Pin the sandbox-host's vsock-rpc cert. (Generate it on the sandbox
@@ -199,12 +199,12 @@ chmod 644 /etc/dnah-host-vsock-proxy.crt
 
 # (6) systemd unit — production env, fail-closed
 cat > /etc/dnah.env <<EOF
-AEC_PRODUCTION=1
+PT_PRODUCTION=1
 ADMIN_TOKEN=$(openssl rand -hex 32)
 EDGE_HMAC_SECRET=$(openssl rand -hex 32)
 DATABASE_URL=postgres://daytonah_admin:$DB_PASS@127.0.0.1:5432/daytonah
-AEC_VSOCK_PROXY_URL=https://<SANDBOX_HOST_IP>:18048
-AEC_VSOCK_PROXY_CA=/etc/dnah-host-vsock-proxy.crt
+PT_VSOCK_PROXY_URL=https://<SANDBOX_HOST_IP>:18048
+PT_VSOCK_PROXY_CA=/etc/dnah-host-vsock-proxy.crt
 PUBLIC_HOST_IP=<SANDBOX_HOST_IP>
 EDGE_PORT=80
 # … S3 creds as in the single-box section
@@ -213,7 +213,7 @@ chmod 600 /etc/dnah.env
 
 cat > /etc/systemd/system/daytonah-control-plane.service <<'EOF'
 [Unit]
-Description=AegentCloud control plane (Bun)
+Description=Platinum control plane (Bun)
 After=network-online.target postgresql.service
 Wants=network-online.target
 [Service]
@@ -240,13 +240,13 @@ mkdir -p /etc/dnah/tls
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
   -keyout /etc/dnah/tls/vsock-proxy.key \
   -out    /etc/dnah/tls/vsock-proxy.crt \
-  -subj '/CN=aegent-cloud-host-vsock-proxy' \
+  -subj '/CN=platinum-host-vsock-proxy' \
   -addext "subjectAltName=IP:$(curl -fsS https://api.ipify.org),IP:127.0.0.1" \
   -days 825
 chmod 600 /etc/dnah/tls/vsock-proxy.key
 chmod 644 /etc/dnah/tls/vsock-proxy.crt
 
-# (b) systemd drop-in turns the proxy on. AEC_VSOCK_RPC_CLIENT_CA flips it
+# (b) systemd drop-in turns the proxy on. PT_VSOCK_RPC_CLIENT_CA flips it
 #     into mTLS-mode — the host-agent then rejects connections that don't
 #     present a client cert signed by the named CA (the CP's CA). Drop this
 #     line on a single-box deploy or you'd need to also generate a client
@@ -254,10 +254,10 @@ chmod 644 /etc/dnah/tls/vsock-proxy.crt
 mkdir -p /etc/systemd/system/daytonah-host-agent.service.d
 cat > /etc/systemd/system/daytonah-host-agent.service.d/20-vsock-proxy.conf <<EOF
 [Service]
-Environment=AEC_VSOCK_RPC_LISTEN=:18048
-Environment=AEC_VSOCK_RPC_TLS_CERT=/etc/dnah/tls/vsock-proxy.crt
-Environment=AEC_VSOCK_RPC_TLS_KEY=/etc/dnah/tls/vsock-proxy.key
-Environment=AEC_VSOCK_RPC_CLIENT_CA=/etc/dnah/tls/cp-vsock-client-ca.crt
+Environment=PT_VSOCK_RPC_LISTEN=:18048
+Environment=PT_VSOCK_RPC_TLS_CERT=/etc/dnah/tls/vsock-proxy.crt
+Environment=PT_VSOCK_RPC_TLS_KEY=/etc/dnah/tls/vsock-proxy.key
+Environment=PT_VSOCK_RPC_CLIENT_CA=/etc/dnah/tls/cp-vsock-client-ca.crt
 EOF
 
 # (c) Point host-agent at the CP box; same ADMIN_TOKEN as the CP's /etc/dnah.env
@@ -293,8 +293,8 @@ systemctl disable --now daytonah-control-plane
 The HTTPS endpoint at `:18048` is the most powerful API in the cluster — anyone with valid creds can `/exec` any guest. Five layers protect it:
 
 1. **L4 firewall (nft)** — only the CP box's IP can SYN to `:18048`. Everyone else gets dropped (timeout, no info leak).
-2. **TLS with pinned cert** — the CP only trusts the SAN-matched, self-signed cert from `/etc/dnah/tls/vsock-proxy.crt` (PEM pinned in `AEC_VSOCK_PROXY_CA`). MITM with an attacker-supplied cert is rejected.
-3. **mTLS client cert** — when `AEC_VSOCK_RPC_CLIENT_CA` is set on the host-agent, the proxy refuses callers that don't present a cert signed by that CA. The CP authenticates as itself via `AEC_VSOCK_PROXY_CLIENT_CERT` / `_KEY`. Pure-TLS without client cert no longer reaches the bearer-check layer. (See "Generating the mTLS keypair" below.)
+2. **TLS with pinned cert** — the CP only trusts the SAN-matched, self-signed cert from `/etc/dnah/tls/vsock-proxy.crt` (PEM pinned in `PT_VSOCK_PROXY_CA`). MITM with an attacker-supplied cert is rejected.
+3. **mTLS client cert** — when `PT_VSOCK_RPC_CLIENT_CA` is set on the host-agent, the proxy refuses callers that don't present a cert signed by that CA. The CP authenticates as itself via `PT_VSOCK_PROXY_CLIENT_CERT` / `_KEY`. Pure-TLS without client cert no longer reaches the bearer-check layer. (See "Generating the mTLS keypair" below.)
 4. **Bearer ADMIN_TOKEN** — same value on both boxes. Rotated by editing both `/etc/dnah.env` (CP) and the systemd drop-in (sandbox host).
 5. **Per-request `sandboxId` scope** — proxy refuses paths that don't match a `sbx_` ULID; refuses to dial a vsock socket that doesn't exist locally.
 
@@ -328,8 +328,8 @@ sudo cat /etc/dnah/tls/cp-vsock-ca.crt | ssh host-N \
 Then add to `/etc/dnah.env` on the CP:
 
 ```
-AEC_VSOCK_PROXY_CLIENT_CERT=/etc/dnah/tls/cp-vsock-client.crt
-AEC_VSOCK_PROXY_CLIENT_KEY=/etc/dnah/tls/cp-vsock-client.key
+PT_VSOCK_PROXY_CLIENT_CERT=/etc/dnah/tls/cp-vsock-client.crt
+PT_VSOCK_PROXY_CLIENT_KEY=/etc/dnah/tls/cp-vsock-client.key
 ```
 
 ### HTTPS for the public API (Caddy)
@@ -340,7 +340,7 @@ The Bun control plane listens cleartext on `:3000`. Front it with Caddy on `:443
 sudo apt-get install -y caddy
 sudo install -m 644 /opt/daytonah/infra/caddy/Caddyfile /etc/caddy/Caddyfile
 # Replace the IP in the Caddyfile with your CP box's public IP, or swap the
-# `https://<IP>` site address for `{$AEC_DOMAIN}` and drop `tls internal`.
+# `https://<IP>` site address for `{$PT_DOMAIN}` and drop `tls internal`.
 # Caddy will auto-issue a Let's Encrypt cert once the domain resolves.
 sudo systemctl enable --now caddy
 ```
@@ -364,7 +364,7 @@ sudo systemctl enable --now caddy
 
 ## GPU support (VFIO passthrough)
 
-AegentCloud supports per-sandbox GPU passthrough via Cloud Hypervisor's `--device` flag.
+Platinum supports per-sandbox GPU passthrough via Cloud Hypervisor's `--device` flag.
 Mechanism is wired (scheduler accounts for `gpu_total/gpu_allocated`, `host-agent`
 detects + assigns), but requires host prep.
 
@@ -439,7 +439,7 @@ No Scaleway-specific code path in the CP — once the GPU is vfio-bound and
 
 ## Production hardening checklist
 
-- [ ] Override `ADMIN_TOKEN` (the dev default refuses to start when `AEC_PRODUCTION=1`). Generate with `openssl rand -hex 32`.
+- [ ] Override `ADMIN_TOKEN` (the dev default refuses to start when `PT_PRODUCTION=1`). Generate with `openssl rand -hex 32`.
 - [ ] Override `EDGE_HMAC_SECRET` (same hard-stop rule). Generate with `openssl rand -hex 32`.
 - [ ] Override `DATABASE_URL` so it doesn't include the `devpass_change_me` placeholder.
 - [ ] Front the edge proxy with Caddy / nginx + Let's Encrypt for TLS.
@@ -461,7 +461,7 @@ sudo journalctl -u daytonah-control-plane -f
 sudo journalctl -u daytonah-host-agent -f
 
 # DB
-sudo -u postgres psql aegent-cloud
+sudo -u postgres psql platinum
 
 # KSM dedup status
 echo "$(($(cat /sys/kernel/mm/ksm/pages_sharing) * 4 / 1024)) MB merged"

@@ -3,9 +3,9 @@
 # after the per-provider provision script has rsync'd /opt/daytonah.
 #
 # Usage (typical, called automatically from infra/scripts/providers/<kind>.sh):
-#   AEC_BOOTSTRAP_TOKEN=htok_... \
-#   AEC_API_URL=https://api.mikroos.com \
-#   AEC_ADMIN_TOKEN=...  \
+#   PT_BOOTSTRAP_TOKEN=htok_... \
+#   PT_API_URL=https://api.mikroos.com \
+#   PT_ADMIN_TOKEN=...  \
 #   PROVIDER=aws  PROVIDER_INSTANCE_ID=i-...  PROVIDER_REGION=us-east-2 \
 #   bash infra/scripts/host-install.sh
 #
@@ -22,20 +22,20 @@
 # handle GPU prep before calling us, since the right vfio recipe varies by
 # hypervisor exposure (bare-metal vs virtualized noiommu fallback).
 set -euo pipefail
-: "${AEC_BOOTSTRAP_TOKEN:?set AEC_BOOTSTRAP_TOKEN}"
-: "${AEC_API_URL:=https://api.mikroos.com}"
+: "${PT_BOOTSTRAP_TOKEN:?set PT_BOOTSTRAP_TOKEN}"
+: "${PT_API_URL:=https://api.mikroos.com}"
 PROVIDER="${PROVIDER:-manual}"
 PROVIDER_INSTANCE_ID="${PROVIDER_INSTANCE_ID:-}"
 PROVIDER_REGION="${PROVIDER_REGION:-}"
 PROVIDER_ID="${PROVIDER_ID:-}"
 REGION="${PROVIDER_REGION:-fr-par}"
-ZONE="${AEC_ZONE:-${REGION}-1}"
+ZONE="${PT_ZONE:-${REGION}-1}"
 
 log() { printf '\033[36m▶\033[0m %s\n' "$*"; }
 need_root() { [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }; }
 need_root
 
-REPO_DIR="${AEC_REPO:-/opt/daytonah}"
+REPO_DIR="${PT_REPO:-/opt/daytonah}"
 [ -d "$REPO_DIR/hosts/host-agent" ] || { echo "repo not at $REPO_DIR — rsync it first"; exit 1; }
 
 log "1/7 apt deps (go, virtiofsd, nft, qemu, build deps)"
@@ -89,9 +89,9 @@ cd "$REPO_DIR"
 (cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
 
 log "5/7 /etc/dnah/host.env (provider tags survive reboots → host-agent re-registers w/ same provenance)"
-ADMIN_TOKEN="${AEC_ADMIN_TOKEN:-$AEC_BOOTSTRAP_TOKEN}"
+ADMIN_TOKEN="${PT_ADMIN_TOKEN:-$PT_BOOTSTRAP_TOKEN}"
 cat > /etc/dnah/host.env <<HOSTENV
-CONTROL_PLANE_URL=$AEC_API_URL
+CONTROL_PLANE_URL=$PT_API_URL
 ADMIN_TOKEN=$ADMIN_TOKEN
 REGION=$REGION
 ZONE=$ZONE
@@ -117,9 +117,9 @@ systemctl enable --now daytonah-host-agent
 # separately, swap it after first /register so the agent uses the long-lived
 # token from then on. (When the caller passes ADMIN_TOKEN already, this is
 # a no-op — the file already had the right value.)
-if [ -n "${AEC_ADMIN_TOKEN:-}" ] && [ "$AEC_ADMIN_TOKEN" != "$AEC_BOOTSTRAP_TOKEN" ]; then
+if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" ]; then
   sleep 3
-  sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$AEC_ADMIN_TOKEN|" /etc/dnah/host.env
+  sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$PT_ADMIN_TOKEN|" /etc/dnah/host.env
   systemctl restart daytonah-host-agent
 fi
 

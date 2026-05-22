@@ -1,4 +1,4 @@
-// AegentCloud edge proxy — Bun.serve.
+// Platinum edge proxy — Bun.serve.
 // Routes  http(s)://<port>-<sbx_short_id>.<host_ip>.nip.io  →  internal VM ip:port
 // Source of truth: Postgres `sandboxes` table (internalIp + exposedPorts).
 //
@@ -234,8 +234,8 @@ const server = Bun.serve<WSData>({
     // the host edge — Postgres is bound to the CP's localhost). Falls back to
     // direct DB lookup when the gateway isn't in front of us (single-host dev).
     let route = await routeFromHint(
-      req.headers.get('x-dnah-route'),
-      req.headers.get('x-dnah-route-sig'),
+      req.headers.get('x-pt-route'),
+      req.headers.get('x-pt-route-sig'),
     );
     if (!route) route = await lookup(parsed.shortId);
     if (!route || route.deleted) return notFound('no-such-sandbox');
@@ -255,7 +255,7 @@ const server = Bun.serve<WSData>({
     // HMAC token check (default-private). Public exposures skip this.
     const portCfg = route.exposures[String(parsed.port)] ?? { public: false, has_token: true };
     if (!portCfg.public) {
-      const token = url.searchParams.get('t') ?? req.headers.get('x-dnah-token');
+      const token = url.searchParams.get('t') ?? req.headers.get('x-pt-token');
       if (!token) return notFound('token-required');
       const portGen = (route.exposures[String(parsed.port)] as any)?.generation ?? 0;
       if (!(await verifyHmac(token, route.fullId, parsed.port, portGen))) {

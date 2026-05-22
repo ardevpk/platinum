@@ -1,4 +1,4 @@
-// Better Auth instance for AegentCloud.
+// Better Auth instance for Platinum.
 //
 // Mounts at `/api/auth/*` (Better Auth convention). The legacy `/v1/auth/*`
 // route tree stays for now so existing API-key callers don't break — only
@@ -17,23 +17,23 @@ import { eq } from 'drizzle-orm';
 import { db } from '../db/client';
 import * as schema from './schema';
 
-const isProd = process.env.AEC_PRODUCTION === '1';
+const isProd = process.env.PT_PRODUCTION === '1';
 
 // Resolved baseURL: api.mikroos.com in prod, localhost:3000 in dev. Used by
 // Better Auth to build absolute callback URLs for OAuth + to set cookie domain.
-const BASE_URL = process.env.AEC_AUTH_BASE_URL
+const BASE_URL = process.env.PT_AUTH_BASE_URL
   ?? (isProd ? 'https://api.mikroos.com' : 'http://localhost:3000');
 
 // Shared cookie domain so the dashboard at web.mikroos.com can read the
-// session cookie set by api.mikroos.com. Matches the legacy AEC_COOKIE_DOMAIN.
-const COOKIE_DOMAIN = process.env.AEC_COOKIE_DOMAIN || undefined;
+// session cookie set by api.mikroos.com. Matches the legacy PT_COOKIE_DOMAIN.
+const COOKIE_DOMAIN = process.env.PT_COOKIE_DOMAIN || undefined;
 
 // Cross-origin secrets the SDK needs at sign-up.
-// AEC_BAUTH_SECRET must be set in prod — Better Auth uses it for JWT signing
+// PT_BAUTH_SECRET must be set in prod — Better Auth uses it for JWT signing
 // + state encryption. Generate with `openssl rand -hex 32`.
-const SECRET = process.env.AEC_BAUTH_SECRET
+const SECRET = process.env.PT_BAUTH_SECRET
   ?? (isProd
-        ? (() => { throw new Error('AEC_BAUTH_SECRET unset in production'); })()
+        ? (() => { throw new Error('PT_BAUTH_SECRET unset in production'); })()
         : 'dev_bauth_secret_change_me_in_prod_please_xxxxxxxxxxxxxxxxxxxx');
 
 // Trusted origins — browser apps that may call /api/auth/* and receive
@@ -43,7 +43,7 @@ const TRUSTED_ORIGINS = [
   'https://api.mikroos.com',
   'http://localhost:3000',
   'http://localhost:5173',
-  ...(process.env.AEC_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
+  ...(process.env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
 ];
 
 export const auth = betterAuth({
@@ -77,7 +77,7 @@ export const auth = betterAuth({
     maxPasswordLength: 256,
     autoSignIn: true,
     requireEmailVerification: false,
-    disableSignUp: ['closed', 'invite-only'].includes((process.env.AEC_SIGNUP_MODE ?? 'open').toLowerCase()),
+    disableSignUp: ['closed', 'invite-only'].includes((process.env.PT_SIGNUP_MODE ?? 'open').toLowerCase()),
     password: {
       // @ts-ignore — Bun-only API
       hash:   async (pw: string)            => Bun.password.hash(pw, { algorithm: 'argon2id', timeCost: 2, memoryCost: 19 * 1024 }),
@@ -158,7 +158,7 @@ export const auth = betterAuth({
   // Shared cookie across api.* and web.* on mikroos.com. Without Domain= the
   // dashboard at web.mikroos.com can't see the cookie set by api.mikroos.com.
   advanced: {
-    cookiePrefix: 'aec',                  // cookies: aec.session_token, aec.session_data
+    cookiePrefix: 'pt',                  // cookies: pt.session_token, pt.session_data
     crossSubDomainCookies: COOKIE_DOMAIN ? {
       enabled: true,
       domain:  COOKIE_DOMAIN,             // e.g. ".mikroos.com"
@@ -196,7 +196,7 @@ export const auth = betterAuth({
 
     // Bearer-token auth (Authorization: Bearer <session-token>) so SDKs +
     // CLIs can authenticate without browser cookies. Falls through to our
-    // legacy dnah_live_* API-key path for programmatic clients.
+    // legacy pt_live_* API-key path for programmatic clients.
     bearer(),
   ],
 });

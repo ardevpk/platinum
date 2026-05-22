@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AegentCloud — hardware-isolated sandboxes for AI agents</title>
+<title>Platinum — hardware-isolated sandboxes for AI agents</title>
 <meta name="description" content="Bare-metal sandbox cloud for AI agents. Cloud Hypervisor microVM per sandbox. 14ms warm-start. E2B + Daytona drop-in. Apache 2.0, self-hostable.">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ctext y='20' font-size='20' font-family='monospace' fill='%23a78bfa'%3E%E2%AC%A2%3C/text%3E%3C/svg%3E">
 <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230a0a0a'/%3E%3Ctext y='19' x='2' font-size='20' font-family='monospace' fill='%23a78bfa'%3E%E2%AC%A2%3C/text%3E%3C/svg%3E">
-<meta property="og:title" content="AegentCloud — hardware-isolated sandboxes">
+<meta property="og:title" content="Platinum — hardware-isolated sandboxes">
 <meta property="og:description" content="One Cloud Hypervisor microVM per sandbox. KVM-backed. 14ms warm-start. Drop-in for the E2B and Daytona SDKs.">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://aegent-cloud.com/">
+<meta property="og:url" content="https://platinum.com/">
 <meta property="og:image" content="/aec-cover.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="AegentCloud — hardware-isolated sandboxes for AI agents">
+<meta name="twitter:title" content="Platinum — hardware-isolated sandboxes for AI agents">
 <meta name="twitter:description" content="Apache 2.0 · self-hostable · 14ms warm-start">
 <meta name="twitter:image" content="/aec-cover.png">
 <meta name="theme-color" content="#0a0a0a">
@@ -51,13 +51,13 @@
   <div class="max-w-6xl mx-auto px-6 h-14 flex items-center justify-between text-[14px]">
     <a href="/" class="flex items-center gap-2.5 font-medium">
       <span class="text-brand-500 text-lg">⬢</span>
-      <span>AegentCloud</span>
+      <span>Platinum</span>
     </a>
     <div class="flex items-center gap-6 text-zinc-400">
       <a href="/docs"                       class="hover:text-zinc-100">Docs</a>
       <a href="/openapi.json"               class="hover:text-zinc-100">API</a>
       <a href="/llms.txt"                   class="hover:text-zinc-100">llms.txt</a>
-      <a href="https://github.com/kubet/aegent-cloud" class="hover:text-zinc-100">GitHub</a>
+      <a href="https://github.com/kubet/platinum" class="hover:text-zinc-100">GitHub</a>
       <a href="/dashboard#login"            class="px-3 py-1.5 frame frame-hover bg-brand-600/10 text-zinc-100">Sign in →</a>
     </div>
   </div>
@@ -77,7 +77,7 @@
     <div class="flex flex-wrap items-center gap-3" id="hero-cta">
       <a href="/dashboard#login" class="px-5 py-2.5 bg-brand-600 hover:bg-brand-500 text-zinc-50 font-medium text-[15px] transition">Sign in</a>
       <a id="hero-signup" href="/dashboard#signup" class="hidden px-5 py-2.5 frame frame-hover text-[15px]">Create an account</a>
-      <a href="https://github.com/kubet/aegent-cloud" class="text-[14px] text-zinc-400 hover:text-zinc-100 ml-1">↗ GitHub</a>
+      <a href="https://github.com/kubet/platinum" class="text-[14px] text-zinc-400 hover:text-zinc-100 ml-1">↗ GitHub</a>
       <span class="text-zinc-700">·</span>
       <a href="/docs/quickstart" class="text-[14px] text-zinc-400 hover:text-zinc-100">Quickstart</a>
     </div>
@@ -95,9 +95,9 @@
       <div class="px-3 h-8 flex items-center justify-between border-b border-zinc-900 text-[11px] text-zinc-500">
         <span>spawn.ts</span><span>TypeScript</span>
       </div>
-<pre class="text-[12.5px] px-4 py-4 leading-relaxed"><code><span class="text-zinc-500">import</span> { AegentCloud } <span class="text-zinc-500">from</span> <span class="text-brand-400">"@aegent-cloud/sdk"</span>;
+<pre class="text-[12.5px] px-4 py-4 leading-relaxed"><code><span class="text-zinc-500">import</span> { Platinum } <span class="text-zinc-500">from</span> <span class="text-brand-400">"@platinum/sdk"</span>;
 
-<span class="text-zinc-500">const</span> dn  = <span class="text-zinc-500">new</span> AegentCloud({ token: <span class="text-zinc-500">process.env.</span>AEC_TOKEN });
+<span class="text-zinc-500">const</span> dn  = <span class="text-zinc-500">new</span> Platinum({ token: <span class="text-zinc-500">process.env.</span>PT_TOKEN });
 <span class="text-zinc-500">const</span> sbx = <span class="text-zinc-500">await</span> dn.sandboxes.create({
   template: <span class="text-brand-400">"dnah-base"</span>,
   type:     <span class="text-brand-400">"ephemeral"</span>,
@@ -114,7 +114,7 @@
 <!-- ── why ─────────────────────────────────────────────────────────── -->
 <section class="border-t border-zinc-900/80">
   <div class="max-w-6xl mx-auto px-5 py-20">
-    <h2 class="text-[13px] font-medium uppercase tracking-wider text-zinc-400 mb-8">Why AegentCloud</h2>
+    <h2 class="text-[13px] font-medium uppercase tracking-wider text-zinc-400 mb-8">Why Platinum</h2>
     <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-px bg-zinc-900 frame">
 
       <div class="bg-black p-5">
@@ -298,7 +298,7 @@
           <rect x="40" y="40" width="220" height="92" rx="6" fill="#0d0d10" stroke="#27272a" stroke-width="1"/>
           <text x="56" y="62" fill="#71717a" font-size="10" letter-spacing="1.2">CLIENT</text>
           <text x="56" y="88" fill="#e4e4e7" font-size="14">SDK · CLI · MCP</text>
-          <text x="56" y="110" fill="#a1a1aa" font-size="11">curl · @aegent-cloud/sdk · skill</text>
+          <text x="56" y="110" fill="#a1a1aa" font-size="11">curl · @platinum/sdk · skill</text>
         </g>
 
         <!-- ── CONTROL PLANE (top right) ── -->
@@ -439,12 +439,12 @@
 <!-- ── footer ──────────────────────────────────────────────────────── -->
 <footer class="border-t border-zinc-900 py-10">
   <div class="max-w-6xl mx-auto px-5 flex flex-wrap items-center justify-between gap-4 text-[12px] text-zinc-500">
-    <div>AegentCloud · Apache 2.0 · <a class="link" href="https://github.com/kubet/aegent-cloud">github.com/kubet/aegent-cloud</a></div>
+    <div>Platinum · Apache 2.0 · <a class="link" href="https://github.com/kubet/platinum">github.com/kubet/platinum</a></div>
     <div class="flex gap-5 flex-wrap">
-      <a class="hover:text-zinc-200" href="https://github.com/kubet/aegent-cloud/blob/main/docs/POSITIONING.md">Positioning</a>
-      <a class="hover:text-zinc-200" href="https://github.com/kubet/aegent-cloud/blob/main/SECURITY.md">Security</a>
-      <a class="hover:text-zinc-200" href="https://github.com/kubet/aegent-cloud/blob/main/docs/LIMITATIONS.md">Limitations</a>
-      <a class="hover:text-zinc-200" href="https://github.com/kubet/aegent-cloud/blob/main/DEPLOY.md">Deploy</a>
+      <a class="hover:text-zinc-200" href="https://github.com/kubet/platinum/blob/main/docs/POSITIONING.md">Positioning</a>
+      <a class="hover:text-zinc-200" href="https://github.com/kubet/platinum/blob/main/SECURITY.md">Security</a>
+      <a class="hover:text-zinc-200" href="https://github.com/kubet/platinum/blob/main/docs/LIMITATIONS.md">Limitations</a>
+      <a class="hover:text-zinc-200" href="https://github.com/kubet/platinum/blob/main/DEPLOY.md">Deploy</a>
       <a class="hover:text-zinc-200" href="/openapi.json">OpenAPI</a>
       <a class="hover:text-zinc-200" href="/dashboard">Dashboard</a>
     </div>

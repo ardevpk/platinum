@@ -5,22 +5,22 @@
 # snapshots/archive + volumes + concurrent burst.
 #
 # Required env:
-#   AEC_API_URL    — defaults to https://api.mikroos.com
-#   AEC_ADMIN_TOK  — bearer ADMIN_TOKEN; used for the bulk of flows
+#   PT_API_URL    — defaults to https://api.mikroos.com
+#   PT_ADMIN_TOK  — bearer ADMIN_TOKEN; used for the bulk of flows
 #
 # Optional:
-#   AEC_TEMPLATE   — default 'kortix-computer' (has warm pool)
-#   AEC_SMALL_TPL  — default 'dnah-base'       (small cold-boot path)
+#   PT_TEMPLATE   — default 'kortix-computer' (has warm pool)
+#   PT_SMALL_TPL  — default 'dnah-base'       (small cold-boot path)
 #
 # Each flow prints ✓ or ✗ + duration. Final summary table at bottom.
 # Exit 0 if all pass, 1 if any failed.
 
 set -uo pipefail
 
-API="${AEC_API_URL:-https://api.mikroos.com}"
-TOK="${AEC_ADMIN_TOK:?set AEC_ADMIN_TOK to the prod ADMIN_TOKEN}"
-TPL="${AEC_TEMPLATE:-kortix-computer}"
-SMALL_TPL="${AEC_SMALL_TPL:-dnah-base}"
+API="${PT_API_URL:-https://api.mikroos.com}"
+TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK to the prod ADMIN_TOKEN}"
+TPL="${PT_TEMPLATE:-kortix-computer}"
+SMALL_TPL="${PT_SMALL_TPL:-dnah-base}"
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
 RUN="e2e30-$(date +%s)-$$"

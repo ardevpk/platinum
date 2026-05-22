@@ -13,14 +13,14 @@
 # Runs as the operator (admin token). Mints + tears down a temporary
 # non-admin API key for the negative paths.
 #
-# Required env: AEC_ADMIN_TOK
-# Optional:     AEC_API_URL (default https://api.mikroos.com)
-#               AEC_CP_SSH  (default daytonah-cp — needed for the SQL mint)
+# Required env: PT_ADMIN_TOK
+# Optional:     PT_API_URL (default https://api.mikroos.com)
+#               PT_CP_SSH  (default daytonah-cp — needed for the SQL mint)
 
 set -uo pipefail
-API="${AEC_API_URL:-https://api.mikroos.com}"
-TOK="${AEC_ADMIN_TOK:?set AEC_ADMIN_TOK}"
-CP_SSH="${AEC_CP_SSH:-daytonah-cp}"
+API="${PT_API_URL:-https://api.mikroos.com}"
+TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
+CP_SSH="${PT_CP_SSH:-daytonah-cp}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
@@ -44,11 +44,11 @@ trap cleanup EXIT
 # Fixture: an isolated test org with one non-admin API key.
 hr "0. fixture: ephemeral org + non-admin api key"
 psql_cp "INSERT INTO orgs (id, name, personal, gpu_enabled) VALUES ('$ORG', 'GPU-flag-test', 0, 0) ON CONFLICT (id) DO UPDATE SET gpu_enabled = 0" >/dev/null
-TOK_NA="dnah_live_testaecgpu_abcdefghijklmnopqrstuvwxyz234567abcdefgh"
+TOK_NA="pt_live_testaecgpu_abcdefghijklmnopqrstuvwxyz234567abcdefgh"
 HASH=$(printf '%s' "$TOK_NA" | shasum -a 256 | awk '{print $1}')
 psql_cp "INSERT INTO api_keys (id, org_id, user_id, prefix, hash, scopes, name, created_at)
-         VALUES ('key_test_gpu_flag', '$ORG', NULL, 'dnah_live_testaecgpu', '$HASH', '{}', 'gpu-flag-test', now())
-         ON CONFLICT (id) DO UPDATE SET prefix = 'dnah_live_testaecgpu', hash = '$HASH', org_id = '$ORG'" >/dev/null
+         VALUES ('key_test_gpu_flag', '$ORG', NULL, 'pt_live_testaecgpu', '$HASH', '{}', 'gpu-flag-test', now())
+         ON CONFLICT (id) DO UPDATE SET prefix = 'pt_live_testaecgpu', hash = '$HASH', org_id = '$ORG'" >/dev/null
 echo "  org=$ORG  non-admin key minted"
 
 hr "1. baseline: flag OFF"

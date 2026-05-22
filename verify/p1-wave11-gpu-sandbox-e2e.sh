@@ -8,14 +8,14 @@
 # T4s and a (N+1)-th request returns 503 'no capacity'.
 #
 # Required env:
-#   AEC_ADMIN_TOK   admin token (matches /etc/dnah.env on CP)
+#   PT_ADMIN_TOK   admin token (matches /etc/dnah.env on CP)
 # Optional:
-#   AEC_API_URL     default https://api.mikroos.com
-#   AEC_GPU_TPL     default 'dnah-base' (any template with NVIDIA userspace works)
+#   PT_API_URL     default https://api.mikroos.com
+#   PT_GPU_TPL     default 'dnah-base' (any template with NVIDIA userspace works)
 set -uo pipefail
-API="${AEC_API_URL:-https://api.mikroos.com}"
-TOK="${AEC_ADMIN_TOK:?set AEC_ADMIN_TOK}"
-TPL="${AEC_GPU_TPL:-dnah-base}"
+API="${PT_API_URL:-https://api.mikroos.com}"
+TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
+TPL="${PT_GPU_TPL:-dnah-base}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
@@ -113,9 +113,9 @@ for r in json.load(sys.stdin):
     if r.get('id') == '$HOST_ID': print(r.get('publicIp', r.get('public_ip',''))); break
 ")
 echo "  host_ip=$HOST_IP"
-# Read the CH cmdline from /proc/ on the host (need ssh access; only check if AEC_AWS_PEM_PATH set)
-if [ -n "${AEC_AWS_PEM_PATH:-}" ] && [ -f "${AEC_AWS_PEM_PATH:-}" ]; then
-  CH_DEVICES=$(ssh -i "$AEC_AWS_PEM_PATH" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec_known_hosts ubuntu@"$HOST_IP" "ps -eo args 2>/dev/null | grep cloud-hypervisor | grep $SBX | head -1 | tr ' ' '\n' | grep -A1 device | grep iommu" 2>/dev/null | head -1)
+# Read the CH cmdline from /proc/ on the host (need ssh access; only check if PT_AWS_PEM_PATH set)
+if [ -n "${PT_AWS_PEM_PATH:-}" ] && [ -f "${PT_AWS_PEM_PATH:-}" ]; then
+  CH_DEVICES=$(ssh -i "$PT_AWS_PEM_PATH" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec_known_hosts ubuntu@"$HOST_IP" "ps -eo args 2>/dev/null | grep cloud-hypervisor | grep $SBX | head -1 | tr ' ' '\n' | grep -A1 device | grep iommu" 2>/dev/null | head -1)
   if echo "$CH_DEVICES" | grep -q "path=/sys/bus/pci/devices/.*iommu=on"; then
     ok "CH cmdline has --device path=...,iommu=on ($CH_DEVICES)"
   else
@@ -123,7 +123,7 @@ if [ -n "${AEC_AWS_PEM_PATH:-}" ] && [ -f "${AEC_AWS_PEM_PATH:-}" ]; then
     ok "host-agent placement OK (cmdline check skipped for restore path)"
   fi
 else
-  echo "  (set AEC_AWS_PEM_PATH to enable host-side cmdline verification)"
+  echo "  (set PT_AWS_PEM_PATH to enable host-side cmdline verification)"
   ok "skipped host-side CH cmdline check (no ssh key)"
 fi
 

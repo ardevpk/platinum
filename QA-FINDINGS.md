@@ -85,7 +85,7 @@ C.3 is the load-bearing one — that's `OPS.md` invariant #1. It holds under con
 
 | Test | Result | Notes |
 |---|---|---|
-| G.1 lower `AEC_HOST_CPU_REFUSE_PCT` to 5 → spawn 503 | PASS | Real-CPU gate works end-to-end |
+| G.1 lower `PT_HOST_CPU_REFUSE_PCT` to 5 → spawn 503 | PASS | Real-CPU gate works end-to-end |
 | G.2 burst-spawn 8c sandboxes until 503 | PASS | 37 spawned, no host oversold past `cpu_total` |
 | G.3 spawn `cpu=300` (above any host's advertised) | PASS | Refused at request validation (zod) |
 
@@ -142,13 +142,13 @@ Things I didn't test this round but would catch real bugs:
 
 - **Egress firewall**: set `egress_mode: 'deny'`, verify guest can't reach 1.1.1.1; flip to `'allow'` with specific CIDR, verify behaviour matches.
 - **Volume hot-attach**: attach a volume to a running sandbox, write to it, detach, re-attach to a different sandbox, verify data integrity.
-- **Snapshot signature**: with `AEC_SIG_REQUIRED=1`, try to restore an unsigned snapshot — must refuse.
+- **Snapshot signature**: with `PT_SIG_REQUIRED=1`, try to restore an unsigned snapshot — must refuse.
 - **S3 archive corruption**: corrupt a byte in an S3-archived rootfs, try restore — must fail clean, not panic the host-agent.
 - **Pause + long-running exec**: pause a sandbox mid-exec, resume, verify the exec response either completes or returns a clean error (no zombie host_command).
 - **WebSocket through preview URL**: open a WS over `https://<port>-<sbx>...`, verify proxy upgrades correctly and frames roundtrip.
 - **Multi-host fork**: fork a sandbox from h2 onto h1 (cross-host clone via S3), verify the clone boots and exec works.
-- **Quota / billing**: hit `AEC_ORG_MAX_SANDBOXES`, verify 429 with usage in body.
+- **Quota / billing**: hit `PT_ORG_MAX_SANDBOXES`, verify 429 with usage in body.
 - **Reconciler edge**: kill a CH process directly with `kill -9`, verify reconciler flips state to `failed-start` within ≤150 s with capacity released.
-- **DB pool exhaustion**: open `AEC_DB_POOL_MAX + 1` long-running queries, verify the request returns 503 not 500 and `[db-pool]` saturation log fires.
+- **DB pool exhaustion**: open `PT_DB_POOL_MAX + 1` long-running queries, verify the request returns 503 not 500 and `[db-pool]` saturation log fires.
 
 Each of those is a 5-minute test against prod. Worth a separate round when the immediate trial fires are out.

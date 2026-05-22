@@ -5,7 +5,7 @@
 //
 // Events fire via fireWebhook() which lives in webhookEmitter.ts and is called
 // from /internal/hosts/:id/commands/complete and other state-transition paths.
-// Signature: header `x-dnah-signature: sha256=<hex>` of HMAC-SHA-256 over the
+// Signature: header `x-pt-signature: sha256=<hex>` of HMAC-SHA-256 over the
 // JSON body with the webhook secret as the key.
 
 import { Hono } from 'hono';

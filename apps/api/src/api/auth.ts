@@ -20,7 +20,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Public — drives the login form's signup gating + OAuth button rendering.
   // Mirrors what apps/api/src/auth/index.ts wires into Better Auth.
   .get('/config', async (c) => {
-    const mode = (process.env.AEC_SIGNUP_MODE ?? 'open').toLowerCase();
+    const mode = (process.env.PT_SIGNUP_MODE ?? 'open').toLowerCase();
     const oauthProviders: string[] = [];
     if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) oauthProviders.push('google');
     if (process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET) oauthProviders.push('github');
@@ -29,7 +29,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       signupsOpen: mode === 'open' || mode === 'allowlist',
       // No SMTP wired → no password reset codes can be delivered. Dashboard
       // hides "Forgot password?" when this is false.
-      passwordResetEnabled: !!process.env.AEC_SMTP_URL,
+      passwordResetEnabled: !!process.env.PT_SMTP_URL,
       oauthProviders,
     });
   })
@@ -190,7 +190,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
-  // ── API keys (`dnah_live_*`) — programmatic SDK credentials ──────────────
+  // ── API keys (`pt_live_*`) — programmatic SDK credentials ──────────────
   // Kept as our own table because Better Auth doesn't ship a built-in
   // long-lived API-key plugin (its `bearer` plugin reuses session tokens).
   // Hash at rest, plaintext shown ONCE at mint time.
@@ -211,12 +211,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       name:   z.string().min(1).max(120),
       scopes: z.array(z.string()).default(['*']),
     }).parse(await c.req.json());
-    // Token shape: dnah_live_<8-char-prefix>_<32-char-secret>
+    // Token shape: pt_live_<8-char-prefix>_<32-char-secret>
     const id = `key_${ulid()}`;
     const pub = b32(8).toLowerCase();
     const sec = b32(32).toLowerCase();
-    const token = `dnah_live_${pub}_${sec}`;
-    const prefix = `dnah_live_${pub}`;
+    const token = `pt_live_${pub}_${sec}`;
+    const prefix = `pt_live_${pub}`;
     const hash = await sha256Hex(token);
     await db.insert(apiKeys).values({
       id, orgId: auth.orgId, userId: auth.userId ?? null,

@@ -5,8 +5,8 @@
 #   SCW_SECRET_KEY, SCW_PROJECT_ID
 #   PROVIDER_SKU            (e.g. L4-1-24G)
 #   PROVIDER_REGION         (e.g. fr-par-2)
-#   AEC_API_URL, AEC_BOOTSTRAP_TOKEN, AEC_ADMIN_TOKEN, PROVIDER_ID
-#   AEC_SCW_SSH_KEY_PATH    (local .pem-or-ed25519 path, default ~/.ssh/daytonah_ed25519)
+#   PT_API_URL, PT_BOOTSTRAP_TOKEN, PT_ADMIN_TOKEN, PROVIDER_ID
+#   PT_SCW_SSH_KEY_PATH    (local .pem-or-ed25519 path, default ~/.ssh/daytonah_ed25519)
 #
 # Stdout (last line): {"instance_id":"...","public_ip":"...","region":"...","provider":"scaleway"}
 #
@@ -18,11 +18,11 @@
 set -euo pipefail
 : "${SCW_SECRET_KEY:?}"; : "${SCW_PROJECT_ID:?}"
 : "${PROVIDER_SKU:?}"
-: "${AEC_API_URL:?}"; : "${AEC_BOOTSTRAP_TOKEN:?}"
+: "${PT_API_URL:?}"; : "${PT_BOOTSTRAP_TOKEN:?}"
 ZONE="${PROVIDER_REGION:-fr-par-2}"
 SKU="$PROVIDER_SKU"
-KEY="${AEC_SCW_SSH_KEY_PATH:-$HOME/.ssh/daytonah_ed25519}"
-[ -f "$KEY" ] || { echo "ssh key not at $KEY — set AEC_SCW_SSH_KEY_PATH" >&2; exit 1; }
+KEY="${PT_SCW_SSH_KEY_PATH:-$HOME/.ssh/daytonah_ed25519}"
+[ -f "$KEY" ] || { echo "ssh key not at $KEY — set PT_SCW_SSH_KEY_PATH" >&2; exit 1; }
 log() { printf '\033[36m▶\033[0m %s\n' "$*" >&2; }
 
 scw() {
@@ -85,7 +85,7 @@ rsync -az --delete -e "ssh -i $KEY -o StrictHostKeyChecking=accept-new -o UserKn
 ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec_scw_known_hosts root@"$PUBLIC_IP" \
   "rm -rf /opt/daytonah && mv /tmp/aec-repo /opt/daytonah && \
    PROVIDER=scaleway PROVIDER_INSTANCE_ID=$SRV PROVIDER_REGION=$ZONE PROVIDER_ID=${PROVIDER_ID:-} \
-   AEC_API_URL=$AEC_API_URL AEC_BOOTSTRAP_TOKEN=$AEC_BOOTSTRAP_TOKEN AEC_ADMIN_TOKEN=${AEC_ADMIN_TOKEN:-} \
+   PT_API_URL=$PT_API_URL PT_BOOTSTRAP_TOKEN=$PT_BOOTSTRAP_TOKEN PT_ADMIN_TOKEN=${PT_ADMIN_TOKEN:-} \
    bash /opt/daytonah/infra/scripts/host-install.sh > /tmp/install.log 2>&1 &
    echo install started" >&2
 

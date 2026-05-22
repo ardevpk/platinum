@@ -113,8 +113,8 @@ sec "§I · per-org sandbox cap (429)"
 # Mint a non-admin org+key, spawn until cap, check 429 + response shape.
 mint_key() {
   local orgid=$1 keyid=$2 pub=$3 secret=$4
-  local token="dnah_live_${pub}_${secret}"
-  local prefix="dnah_live_${pub}"
+  local token="pt_live_${pub}_${secret}"
+  local prefix="pt_live_${pub}"
   local hash=$(printf '%s' "$token" | shasum -a 256 | cut -d' ' -f1)
   ssh daytonah-cp "sudo -u postgres psql -d daytonah -c \"
     INSERT INTO orgs (id, name) VALUES ('$orgid','QA-cap') ON CONFLICT DO NOTHING;

@@ -14,8 +14,8 @@ import { open } from 'node:fs/promises';
 // MAX_SIZE_MB caps the on-disk ext4 image — keeps a single tenant from blowing up
 // host disk. Admins build the cluster-wide images (dnah-base, kortix-computer)
 // without these limits.
-const ORG_MAX_TEMPLATES_DEFAULT = parseInt(process.env.AEC_ORG_MAX_TEMPLATES ?? '10');
-const ORG_MAX_SIZE_MB           = parseInt(process.env.AEC_ORG_MAX_TEMPLATE_MB ?? '8192');
+const ORG_MAX_TEMPLATES_DEFAULT = parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10');
+const ORG_MAX_SIZE_MB           = parseInt(process.env.PT_ORG_MAX_TEMPLATE_MB ?? '8192');
 
 // Tags that mean "give me whatever's current" — they re-resolve over time and
 // destroy build reproducibility. We reject both the template version and the

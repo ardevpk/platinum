@@ -186,8 +186,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Headroom: how many more "standard" 256MB-1c sandboxes fit cluster-wide
     // and per-host. Standard size is operator-tunable via env var.
-    const std_ram_mb = parseInt(process.env.AEC_STD_SANDBOX_RAM_MB ?? '256');
-    const std_cpu    = parseInt(process.env.AEC_STD_SANDBOX_CPU   ?? '1');
+    const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
+    const std_cpu    = parseInt(process.env.PT_STD_SANDBOX_CPU   ?? '1');
     const ramFree    = ram_total_mb - ram_allocated_mb;
     const cpuFree    = cpu_total - cpu_allocated;
     const headroom_std = Math.min(

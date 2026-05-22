@@ -1,6 +1,6 @@
 # aec MCP server
 
-Exposes AegentCloud's sandbox API as Model Context Protocol tools.
+Exposes Platinum's sandbox API as Model Context Protocol tools.
 Drop into Claude Desktop / Cursor / Windsurf / any MCP-capable agent.
 
 ## Tools shipped (18)
@@ -17,7 +17,7 @@ Drop into Claude Desktop / Cursor / Windsurf / any MCP-capable agent.
 
 ```sh
 cp .mcp.config.example.json ~/.cursor/mcp.json    # or wherever your agent reads MCP config
-# edit AEC_TOKEN and AEC_API_URL inside
+# edit PT_TOKEN and PT_API_URL inside
 ```
 
 Or via the CLI: `aec mcp` runs this server.
@@ -25,7 +25,7 @@ Or via the CLI: `aec mcp` runs this server.
 ## Run manually for testing
 
 ```sh
-AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=dev_admin_token_change_me \
+PT_API_URL=http://51.159.202.231:3000 PT_TOKEN=dev_admin_token_change_me \
   bun mcp-server/index.ts
 ```
 
@@ -44,10 +44,10 @@ Then pipe JSON-RPC lines on stdin:
   "mcpServers": {
     "aec": {
       "command": "bun",
-      "args": ["/path/to/aegent-cloud/mcp-server/index.ts"],
+      "args": ["/path/to/platinum/mcp-server/index.ts"],
       "env": {
-        "AEC_API_URL": "http://51.159.202.231:3000",
-        "AEC_TOKEN":   "your-token-here"
+        "PT_API_URL": "http://51.159.202.231:3000",
+        "PT_TOKEN":   "your-token-here"
       }
     }
   }

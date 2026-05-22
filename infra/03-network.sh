@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AegentCloud host networking: bridge + NAT for sandbox VMs.
+# Platinum host networking: bridge + NAT for sandbox VMs.
 # Each sandbox gets a TAP attached to dnah-br0 (10.42.0.1/16, ~65k usable IPs).
 # Outbound NAT via masquerade. IP forwarding already on (sysctl).
 # Idempotent — safe to re-run.
@@ -63,7 +63,7 @@ ok "forward chain set"
 # Persist via systemd unit so it survives reboot
 cat > /etc/systemd/system/daytonah-network.service << EOF
 [Unit]
-Description=AegentCloud host networking (bridge + NAT)
+Description=Platinum host networking (bridge + NAT)
 After=network-online.target nftables.service
 Wants=network-online.target
 

@@ -57,7 +57,7 @@ async function reconcileHostCapacity(): Promise<void> {
   `);
 }
 
-// Real-CPU saturation guard. `AEC_HOST_CPU_REFUSE_PCT` (default 85) refuses
+// Real-CPU saturation guard. `PT_HOST_CPU_REFUSE_PCT` (default 85) refuses
 // placement on any host whose host-agent-reported cpu_used_pct exceeds it.
 // Without this, the ticket-count check above lets you keep selling vCPU
 // even on a host that's already at 95% measured load — the very thing the
@@ -65,7 +65,7 @@ async function reconcileHostCapacity(): Promise<void> {
 // metadata.cpu_used_pct ships with every 5-s heartbeat (host-agent main.go
 // readCPUUsedPct). When the field is absent (older host-agents, stale
 // heartbeats), the gate is permissive — fail-open, not closed.
-const HOST_CPU_REFUSE_PCT = parseInt(process.env.AEC_HOST_CPU_REFUSE_PCT ?? '85');
+const HOST_CPU_REFUSE_PCT = parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85');
 
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
 // weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×

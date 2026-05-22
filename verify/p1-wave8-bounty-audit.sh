@@ -132,7 +132,7 @@ done
 # ───────────────────────────────────────────────────────────────────────
 H1 "3. authentication weaknesses — common token-related shortcuts"
 
-H2 "Dev defaults must be rejected when AEC_PRODUCTION=1 is set on the box."
+H2 "Dev defaults must be rejected when PT_PRODUCTION=1 is set on the box."
 for tok in dev_admin_token_change_me admin password "" "Bearer null"; do
   code=$($CURL -o /dev/null -w '%{http_code}' -m 5 \
     -H "Authorization: Bearer $tok" "$API_BASE/v1/sandboxes")

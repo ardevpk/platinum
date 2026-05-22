@@ -1,14 +1,14 @@
 // SDK smoke test against the live host (or local control plane).
-// Run with: AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=... bun test
+// Run with: PT_API_URL=http://51.159.202.231:3000 PT_TOKEN=... bun test
 import { describe, test, expect } from 'bun:test';
-import { AegentCloud } from '../src/index';
+import { Platinum } from '../src/index';
 
-const apiUrl = process.env.AEC_API_URL ?? 'http://127.0.0.1:3000';
-const token  = process.env.AEC_TOKEN ?? 'dev_admin_token_change_me';
-const tpl    = process.env.AEC_TEMPLATE ?? 'dnah-base';
+const apiUrl = process.env.PT_API_URL ?? 'http://127.0.0.1:3000';
+const token  = process.env.PT_TOKEN ?? 'dev_admin_token_change_me';
+const tpl    = process.env.PT_TEMPLATE ?? 'dnah-base';
 
-describe('AegentCloud SDK e2e', () => {
-  const dn = new AegentCloud({ apiUrl, token });
+describe('Platinum SDK e2e', () => {
+  const dn = new Platinum({ apiUrl, token });
 
   test('health', async () => {
     const r = await dn.health.check();

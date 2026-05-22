@@ -1,4 +1,4 @@
-// AegentCloud — control plane Postgres schema (Drizzle).
+// Platinum — control plane Postgres schema (Drizzle).
 // Reference: BUILD.md §7.3.
 //
 // Auth schema (user / org / session / etc.) lives in src/auth/schema.ts and
@@ -155,7 +155,7 @@ export const templates = pgTable('templates', {
 
 // Outbound webhooks per org — same shape Daytona / E2B publish. Events fire on
 // every sandbox state transition + template/volume lifecycle. HMAC-SHA256 over
-// the JSON body with `secret`, header `x-dnah-signature: sha256=<hex>`.
+// the JSON body with `secret`, header `x-pt-signature: sha256=<hex>`.
 export const webhooks = pgTable('webhooks', {
   id:        text('id').primaryKey(),
   orgId:     text('org_id').notNull().references(() => bauthOrganization.id),

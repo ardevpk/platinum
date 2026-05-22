@@ -25,7 +25,7 @@ SPEC=$(cat <<JSON
   "name": "$TPLNAME",
   "base_image": "alpine:3.20",
   "steps": [
-    { "op":"env",  "key":"AEC_BUILT_VIA", "value":"spec" },
+    { "op":"env",  "key":"PT_BUILT_VIA", "value":"spec" },
     { "op":"run",  "cmd":"echo built-via-spec > /etc/dnah-built-marker" },
     { "op":"apt",  "packages": [] }
   ],
@@ -71,7 +71,7 @@ H1 "4. skills/aec/SKILL.md exists"
 [ -f skills/aec/SKILL.md ] && ok "skills file present" || nok "skills file missing"
 
 H1 "5. SDK Template class exported"
-grep -q "export { Template }" packages/sdk-ts/src/index.ts && ok "Template exported from @aegent-cloud/sdk" || nok "Template not exported"
+grep -q "export { Template }" packages/sdk-ts/src/index.ts && ok "Template exported from @platinum/sdk" || nok "Template not exported"
 
 echo
 echo "═══ result ═══"

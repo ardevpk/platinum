@@ -1,4 +1,4 @@
-// AegentCloud control plane — Bun + Hono entry.
+// Platinum control plane — Bun + Hono entry.
 
 import { Hono } from 'hono';
 import { db, sql } from './db/client';
@@ -75,23 +75,23 @@ app.onError((err: any, c: any) => {
 // on a fresh Ubuntu 24.04 bare-metal box and the box joins the cluster.
 // Script is generated server-side so the hard-coded URLs match this CP.
 app.get('/install.sh', async (c) => {
-  const apiUrl = process.env.AEC_PUBLIC_API_URL
+  const apiUrl = process.env.PT_PUBLIC_API_URL
     ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
-  const repoUrl = process.env.AEC_REPO_URL ?? 'https://github.com/kubet/aegent-cloud';
-  const repoBranch = process.env.AEC_REPO_BRANCH ?? 'main';
+  const repoUrl = process.env.PT_REPO_URL ?? 'https://github.com/kubet/platinum';
+  const repoBranch = process.env.PT_REPO_BRANCH ?? 'main';
   const body = `#!/usr/bin/env bash
-# AegentCloud host installer. Idempotent. Targets Ubuntu 24.04 LTS bare metal.
+# Platinum host installer. Idempotent. Targets Ubuntu 24.04 LTS bare metal.
 # Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
-REPO_URL="\${AEC_REPO_URL:-${repoUrl}}"
-REPO_BRANCH="\${AEC_REPO_BRANCH:-${repoBranch}}"
-INSTALL_DIR="\${AEC_INSTALL_DIR:-/opt/daytonah}"
+REPO_URL="\${PT_REPO_URL:-${repoUrl}}"
+REPO_BRANCH="\${PT_REPO_BRANCH:-${repoBranch}}"
+INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/daytonah}"
 
-echo "[install] AegentCloud host installer"
+echo "[install] Platinum host installer"
 echo "[install]   API_URL = $API_URL"
 echo "[install]   repo    = $REPO_URL @ $REPO_BRANCH"
 echo "[install]   token   = \${TOKEN:0:12}…"
@@ -184,7 +184,7 @@ app.get('/.well-known/aec-snapshot-key.json', (c) => {
 });
 
 // CORS for browser fetches from the dashboard (web.<your-domain> by default)
-// → api.<your-domain>. EXPLICIT allowlist via AEC_DASHBOARD_ORIGINS — never
+// → api.<your-domain>. EXPLICIT allowlist via PT_DASHBOARD_ORIGINS — never
 // trust the cookie domain alone, because *.sbx.<your-domain> is a sandbox
 // preview URL serving untrusted user code. Without an explicit allowlist, a
 // malicious sandbox could `fetch('https://api.<your-domain>/v1/sandboxes',
@@ -193,7 +193,7 @@ app.get('/.well-known/aec-snapshot-key.json', (c) => {
 //
 // Origins listed here are matched verbatim (scheme + host + optional :port).
 // The sandbox-proxy (`/v1/sbx/*` host) is intentionally never in this list.
-const DASHBOARD_ORIGINS = (process.env.AEC_DASHBOARD_ORIGINS ?? '')
+const DASHBOARD_ORIGINS = (process.env.PT_DASHBOARD_ORIGINS ?? '')
   .split(',').map(s => s.trim()).filter(Boolean);
 function isDashboardOrigin(origin: string): boolean {
   if (!DASHBOARD_ORIGINS.length) return false;
@@ -242,7 +242,7 @@ const authMiddleware = async (c: any, next: any) => {
 // BEFORE the authMiddleware so its routes (sign-in, sign-up, OAuth callbacks,
 // session lookup) reach the library directly without going through our
 // legacy authenticate(). The library reads/writes its own httpOnly cookie
-// `aec.session_token` (cookiePrefix='aec'); legacy `dnah_session` cookie
+// `pt.session_token` (cookiePrefix='aec'); legacy `dnah_session` cookie
 // stays valid for old tabs but the dashboard will cut over fully.
 app.all('/api/auth/*', async (c: any) => betterAuth.handler(c.req.raw));
 
@@ -392,7 +392,7 @@ app.get('/metrics', async (c) => {
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
   // operator the only signal that distinguishes "sold a lot of tickets" from
   // "passengers are actually flying" — without it the scheduler-refusal at
-  // AEC_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
+  // PT_HOST_CPU_REFUSE_PCT is invisible until you check the DB.
   const perHost = await db.execute(sqlExpr`
     SELECT id, public_ip, state, cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
            COALESCE((metadata->>'cpu_used_pct')::float, -1) AS cpu_used_pct,
@@ -512,18 +512,18 @@ async function serveWebFile(filename: string, contentType?: string) {
 app.get('/', async (c) => {
   if ((c.req.header('accept') ?? '').includes('application/json')) {
     return c.json({
-      name: 'AegentCloud',
+      name: 'Platinum',
       description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
       version: '0.1',
       routes: {
         health: '/health', openapi: '/openapi.json', llms: '/llms.txt',
         metrics: '/metrics', dashboard: '/dashboard', sandboxes: '/v1/sandboxes',
       },
-      docs: 'https://github.com/kubet/aegent-cloud',
+      docs: 'https://github.com/kubet/platinum',
     });
   }
   const r = await serveWebFile('landing.html');
-  return r ?? c.text('AegentCloud landing page missing — check apps/web/landing.html', 500);
+  return r ?? c.text('Platinum landing page missing — check apps/web/landing.html', 500);
 });
 
 // LLM context — single file with every endpoint + example. Inspired by
@@ -633,12 +633,12 @@ const server = Bun.serve({
     // value of the same header. clientIp() trusts this header inside handlers.
     const peerIP = srv.requestIP(req)?.address ?? '';
     const headers = new Headers(req.headers);
-    headers.delete('x-dnah-peer-ip');
-    if (peerIP) headers.set('x-dnah-peer-ip', peerIP);
+    headers.delete('x-pt-peer-ip');
+    if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
 
-    // Sandbox preview-URL gateway. When AEC_SBX_DOMAIN is set and the Host
-    // header matches `<port>-<shortid>.<AEC_SBX_DOMAIN>`, fan out to the
+    // Sandbox preview-URL gateway. When PT_SBX_DOMAIN is set and the Host
+    // header matches `<port>-<shortid>.<PT_SBX_DOMAIN>`, fan out to the
     // sandbox host that currently owns the sandbox (lookup via Postgres).
     // Falls through to the regular API on a non-matching Host.
     if (sandboxDomainConfigured()) {
@@ -820,7 +820,7 @@ const server = Bun.serve({
 //      drain. Cheap; returns a Promise we don't have to await.
 //   3. Poll the inFlight counter until it hits 0 or DRAIN_TIMEOUT_MS elapses.
 //   4. Close the Postgres pool, exit(0).
-const DRAIN_TIMEOUT_MS = parseInt(process.env.AEC_DRAIN_TIMEOUT_MS ?? '30000');
+const DRAIN_TIMEOUT_MS = parseInt(process.env.PT_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;

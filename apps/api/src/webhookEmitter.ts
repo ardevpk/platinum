@@ -45,9 +45,9 @@ async function deliver(
       method: 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-dnah-event': event,
-        'x-dnah-delivery-webhook-id': webhookId,
-        'x-dnah-signature': `sha256=${sig}`,
+        'x-pt-event': event,
+        'x-pt-delivery-webhook-id': webhookId,
+        'x-pt-signature': `sha256=${sig}`,
       },
       body, signal: ctrl.signal,
     });

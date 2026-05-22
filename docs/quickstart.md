@@ -9,8 +9,8 @@ From the dashboard at **[web.mikroos.com/dashboard](https://web.mikroos.com/dash
 Tokens are **org-scoped**. Every API call must include `Authorization: Bearer <token>`.
 
 ```bash
-export AEC_API_URL=https://api.mikroos.com
-export AEC_TOKEN=dnah_live_…
+export PT_API_URL=https://api.mikroos.com
+export PT_TOKEN=pt_live_…
 ```
 
 ## 2. Spawn a sandbox, exec, delete
@@ -19,32 +19,32 @@ export AEC_TOKEN=dnah_live_…
 
 ```bash
 # create — claims a warm pool VM in ~14 ms
-SBX=$(curl -sS -X POST $AEC_API_URL/v1/sandboxes \
-  -H "Authorization: Bearer $AEC_TOKEN" \
+SBX=$(curl -sS -X POST $PT_API_URL/v1/sandboxes \
+  -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"template":"dnah-base","ram_mb":256,"auto_stop_minutes":30}' \
   | jq -r .id)
 echo "spawned $SBX"
 
 # wait for state=running (usually instant for warm; up to 100 ms cold)
-until [ "$(curl -sS $AEC_API_URL/v1/sandboxes/$SBX -H "Authorization: Bearer $AEC_TOKEN" | jq -r .state)" = "running" ]; do sleep 0.1; done
+until [ "$(curl -sS $PT_API_URL/v1/sandboxes/$SBX -H "Authorization: Bearer $PT_TOKEN" | jq -r .state)" = "running" ]; do sleep 0.1; done
 
 # exec — framed JSON over the in-VM vsock agent, ~4 ms roundtrip
-curl -sS -X POST $AEC_API_URL/v1/sandboxes/$SBX/exec \
-  -H "Authorization: Bearer $AEC_TOKEN" \
+curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/exec \
+  -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"cmd":["uname","-a"]}' | jq -r .result.stdout
 
 # clean up
-curl -sS -X DELETE $AEC_API_URL/v1/sandboxes/$SBX -H "Authorization: Bearer $AEC_TOKEN"
+curl -sS -X DELETE $PT_API_URL/v1/sandboxes/$SBX -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 ### TypeScript
 
 ```ts
-import { AegentCloud } from "@aegent-cloud/sdk";
+import { Platinum } from "@platinum/sdk";
 
-const dn = new AegentCloud({ url: process.env.AEC_API_URL!, token: process.env.AEC_TOKEN! });
+const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 
 const sbx = await dn.sandboxes.create({
   template: "dnah-base",
@@ -62,9 +62,9 @@ await sbx.delete();
 ### Python
 
 ```python
-from aegent_cloud import AegentCloud
+from platinum import Platinum
 
-dn = AegentCloud(url="https://api.mikroos.com", token=os.environ["AEC_TOKEN"])
+dn = Platinum(url="https://api.mikroos.com", token=os.environ["PT_TOKEN"])
 
 sbx = dn.sandboxes.create(template="dnah-base", ram_mb=256, auto_stop_minutes=30)
 sbx.wait_running()
@@ -113,7 +113,7 @@ Already using the E2B SDK? Point it at us — no code change needed.
 
 ```bash
 export E2B_API_URL=https://api.mikroos.com
-export E2B_API_KEY=$AEC_TOKEN
+export E2B_API_KEY=$PT_TOKEN
 ```
 
 ```python

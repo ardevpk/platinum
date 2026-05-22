@@ -3,8 +3,8 @@
 # Non-destructive: spawns sandboxes under our own auth, then deletes them.
 #
 # Two modes:
-#   API=http://127.0.0.1:3000 AEC_ADMIN_TOK=... bash verify/stress-and-isolation.sh
-#   API=https://api.mikroos.com AEC_ADMIN_TOK=...  (slower — WAN RTT)
+#   API=http://127.0.0.1:3000 PT_ADMIN_TOK=... bash verify/stress-and-isolation.sh
+#   API=https://api.mikroos.com PT_ADMIN_TOK=...  (slower — WAN RTT)
 #
 # What it proves:
 #   §1  Functional sweep — spawn, exec, files, share, snapshot, restore,
@@ -20,7 +20,7 @@
 
 set -uo pipefail
 API="${API:-https://api.mikroos.com}"
-TOK="${AEC_ADMIN_TOK:?set AEC_ADMIN_TOK}"
+TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
@@ -320,7 +320,7 @@ else
   # Mint an api key via the session cookie
   KEY_RESP=$(curl -fsS -X POST "$API/v1/auth/api-keys" -H "$J" -b /tmp/iso-cookie \
     -d '{"name":"iso-test","scopes":["*"]}' 2>/dev/null)
-  ORG_KEY=$(echo "$KEY_RESP" | grep -oE '"token":"dnah_live_[^"]+"' | head -1 | cut -d'"' -f4)
+  ORG_KEY=$(echo "$KEY_RESP" | grep -oE '"token":"pt_live_[^"]+"' | head -1 | cut -d'"' -f4)
   if [ -n "$ORG_KEY" ]; then
     # 5.4: real org key works for /v1
     C=$(curl -fsS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ORG_KEY" "$API/v1/sandboxes" 2>/dev/null)

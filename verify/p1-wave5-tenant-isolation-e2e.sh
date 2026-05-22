@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # verify/p1-wave5-tenant-isolation-e2e.sh
 #
-# Multi-tenancy in AegentCloud is enforced at the application layer — every query
+# Multi-tenancy in Platinum is enforced at the application layer — every query
 # carries `WHERE org_id = $auth.orgId`. This test proves that boundary holds
 # for every sandbox-touching operation: Org A's API key cannot read, exec,
 # expose, fork, snapshot, pause, resume, or delete Org B's sandbox, and
@@ -16,7 +16,7 @@ set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H_ADMIN="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
-PSQL_RUN() { ${AEC_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc} "$1"; }
+PSQL_RUN() { ${PT_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc} "$1"; }
 
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }
@@ -29,11 +29,11 @@ ORG_A_ID="org_tenant_iso_a_${STAMP}"
 ORG_B_ID="org_tenant_iso_b_${STAMP}"
 
 # Mint two API keys directly in the DB. Format mimics what a real
-# admin-CLI mint flow would produce: `dnah_live_<32-rand-base32>`. We need
+# admin-CLI mint flow would produce: `pt_live_<32-rand-base32>`. We need
 # the hash to match what auth.ts checks (SHA-256 of the full token).
 mint_key() {
   local org="$1"
-  local raw="dnah_live_$(openssl rand -hex 16)"
+  local raw="pt_live_$(openssl rand -hex 16)"
   local prefix="${raw:0:16}"
   local hash=$(printf '%s' "$raw" | shasum -a 256 | awk '{print $1}' 2>/dev/null \
                || printf '%s' "$raw" | sha256sum | awk '{print $1}')

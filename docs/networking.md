@@ -107,8 +107,8 @@ Out of the box:
 
 The control plane talks to in-VM agents through the host-agent's vsock-rpc proxy on `:18048`:
 
-- TLS (server cert pinned in CP via `AEC_VSOCK_PROXY_CA`)
-- **mTLS** — host-agent verifies CP's client cert against `AEC_VSOCK_RPC_CLIENT_CA`
+- TLS (server cert pinned in CP via `PT_VSOCK_PROXY_CA`)
+- **mTLS** — host-agent verifies CP's client cert against `PT_VSOCK_RPC_CLIENT_CA`
 - Bearer `ADMIN_TOKEN`
 - Per-request `sbx_<ULID>` path scope (refuses paths that don't match)
 - `:18048` listens to the CP box IP only (`nft saddr <CP_IP> accept; … drop`)

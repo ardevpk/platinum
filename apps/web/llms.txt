@@ -1,4 +1,4 @@
-# AegentCloud
+# Platinum
 
 > Sandbox cloud for AI agents on bare metal. Cloud Hypervisor microVMs, one process per sandbox, hardware isolation. SDKs in TypeScript/Python plus a compiled `aec` CLI. E2B SDK is drop-in compatible — just point `E2B_API_URL` at us.
 
@@ -71,7 +71,7 @@ All `/v1/*` endpoints require `Authorization: Bearer <token>`. Token comes from 
 - POST /v1/webhooks — body: `{url, events: ["*"|"sandbox.state_updated"|"template.state_updated"|...], secret?}`. Returns `{id, secret_returned_once}`.
 - GET /v1/webhooks — list (secrets redacted).
 - DELETE /v1/webhooks/:id.
-Headers on each delivery: `x-dnah-event`, `x-dnah-delivery-id`, `x-dnah-signature: sha256=<hex>` (HMAC-SHA-256 of body with the secret).
+Headers on each delivery: `x-pt-event`, `x-pt-delivery-id`, `x-pt-signature: sha256=<hex>` (HMAC-SHA-256 of body with the secret).
 
 ## Billing / observability
 - GET /v1/billing/usage[?since_ms&org_id] — per-org roll-up: units, micros, USD.
@@ -84,8 +84,8 @@ Headers on each delivery: `x-dnah-event`, `x-dnah-delivery-id`, `x-dnah-signatur
 
 ## TS SDK example
 ```ts
-import { AegentCloud } from "@aegent-cloud/sdk";
-const dn = new AegentCloud({ url: "http://51.159.202.231:3000", token: "<token>" });
+import { Platinum } from "@platinum/sdk";
+const dn = new Platinum({ url: "http://51.159.202.231:3000", token: "<token>" });
 const sbx = await dn.sandboxes.create({
   template: "dnah-base", ram_mb: 256, language: "bash",
   env: { OPENAI_API_KEY: process.env.OPENAI_API_KEY! },
@@ -113,6 +113,6 @@ bash    verify/p0-features-e2e.sh          # all P0 features green
 ```
 
 ## More
-- Repo: https://github.com/kubet/aegent-cloud
+- Repo: https://github.com/kubet/platinum
 - Research: research/daytona-features.md, research/e2b-features.md, research/gap-analysis.md
 - Spec audit: bash verify/spec-audit.sh  (75 PASS · 1 PARTIAL · 1 FAIL)

@@ -1,5 +1,5 @@
 #!/bin/bash
-# perf-saturate.sh — push h2 until cpu_used_pct crosses AEC_HOST_CPU_REFUSE_PCT
+# perf-saturate.sh — push h2 until cpu_used_pct crosses PT_HOST_CPU_REFUSE_PCT
 # and verify the scheduler refuses new placements.
 #
 # 1. Spawn 20 dnah-base on h2, each running the Python real-app from

@@ -1,4 +1,4 @@
-# AegentCloud perf report — CPU overcommit under realistic mixed load
+# Platinum perf report — CPU overcommit under realistic mixed load
 
 **Date:** 2026-05-21
 **Cluster:** prod (api.mikroos.com) — 2 sandbox hosts, no GPU.
@@ -39,7 +39,7 @@ host 51.158.253.240 (h1) cpu_total=160  cpu_alloc=19
 ```
 
 Physical CPU on each box (`nproc`): **h2 = 12 cores**, **h1 = 8 cores**.
-Advertised vCPU = physical × `AEC_CPU_OVERCOMMIT` (default 20). So h2
+Advertised vCPU = physical × `PT_CPU_OVERCOMMIT` (default 20). So h2
 advertises 240 logical vCPU on 12 physical cores → max possible oversell
 20×.
 
@@ -161,7 +161,7 @@ them.
 | Metric                                     | h2 value             | meaning |
 |--------------------------------------------|---------------------:|---|
 | Physical cores                             |                   12 | hardware ceiling |
-| `AEC_CPU_OVERCOMMIT`                      |                  20× | ticket multiplier |
+| `PT_CPU_OVERCOMMIT`                      |                  20× | ticket multiplier |
 | Advertised vCPU (cpu_total)                |                  240 | what scheduler sees |
 | Declared vCPU sold (cpu_allocated)         |                   69 | what users requested |
 | Sandboxes running                          |                   45 | passengers booked |
@@ -246,7 +246,7 @@ Outputs land in `/tmp/perf-out-*/raw.tsv` and `/tmp/perf-fair-*/cpu_per_vm.txt`.
   tickets at much higher than 1:1 against physical, because the median
   customer's VM is idle 95 %+ of the time.
 - **Default 20× ceiling is generous** but only safe because of CFS +
-  cgroup CPUWeight, not because of physics. Tune `AEC_CPU_OVERCOMMIT`
+  cgroup CPUWeight, not because of physics. Tune `PT_CPU_OVERCOMMIT`
   per region/workload if you start running fewer-but-bigger customers
   (e.g. kortix-only workloads are ~3× heavier per VM than dnah-base).
 - **Add per-host CPU utilization to your dashboard**. The `/v1/admin/hosts`

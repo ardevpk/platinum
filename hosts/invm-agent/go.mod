@@ -1,4 +1,4 @@
-module github.com/kubet/aegent-cloud/hosts/invm-agent
+module github.com/kubet/platinum/hosts/invm-agent
 
 go 1.22
 

@@ -2,24 +2,24 @@
 
 TypeScript, Python, and a compiled `aec` CLI. All three thin wrappers over the same REST API — anything not in an SDK can be hit with `fetch` / `requests` directly.
 
-## TypeScript — `@aegent-cloud/sdk`
+## TypeScript — `@platinum/sdk`
 
 ### Install
 
 ```bash
-npm i @aegent-cloud/sdk
+npm i @platinum/sdk
 # or
-bun add @aegent-cloud/sdk
+bun add @platinum/sdk
 ```
 
 ### Initialize
 
 ```ts
-import { AegentCloud } from "@aegent-cloud/sdk";
+import { Platinum } from "@platinum/sdk";
 
-const dn = new AegentCloud({
-  url:   process.env.AEC_API_URL ?? "https://api.mikroos.com",
-  token: process.env.AEC_TOKEN!,
+const dn = new Platinum({
+  url:   process.env.PT_API_URL ?? "https://api.mikroos.com",
+  token: process.env.PT_TOKEN!,
 });
 ```
 
@@ -57,7 +57,7 @@ await sbx.delete();
 ### Templates (declarative builder)
 
 ```ts
-import { Template } from "@aegent-cloud/sdk";
+import { Template } from "@platinum/sdk";
 
 const tpl = await Template
   .fromPythonImage("3.13-slim")
@@ -73,12 +73,12 @@ See **[templates.md](templates.md)** for the full builder surface.
 ### Errors
 
 ```ts
-import { AegentCloudError } from "@aegent-cloud/sdk";
+import { PlatinumError } from "@platinum/sdk";
 
 try {
   await dn.sandboxes.create({ template: "doesnt-exist", ram_mb: 1024*1024 });
 } catch (e) {
-  if (e instanceof AegentCloudError) {
+  if (e instanceof PlatinumError) {
     console.log(e.status, e.body);   // → 404 { error: "template not found" }
   }
 }
@@ -96,23 +96,23 @@ const r = await fetch(`${dn.apiUrl}/v1/sandboxes/${sbx.id}/run-code`, {
 }).then(r => r.json());
 ```
 
-## Python — `aegent-cloud`
+## Python — `platinum`
 
 ### Install
 
 ```bash
-pip install aegent-cloud
+pip install platinum
 ```
 
 ### Initialize
 
 ```python
 import os
-from aegent_cloud import AegentCloud
+from platinum import Platinum
 
-dn = AegentCloud(
-    url   = os.environ.get("AEC_API_URL", "https://api.mikroos.com"),
-    token = os.environ["AEC_TOKEN"],
+dn = Platinum(
+    url   = os.environ.get("PT_API_URL", "https://api.mikroos.com"),
+    token = os.environ["PT_TOKEN"],
 )
 ```
 
@@ -162,7 +162,7 @@ with dn.sandboxes.create(template="dnah-base") as sbx:
 # point E2B SDK at us — no code change needed
 import os
 os.environ["E2B_API_URL"] = "https://api.mikroos.com"
-os.environ["E2B_API_KEY"] = os.environ["AEC_TOKEN"]
+os.environ["E2B_API_KEY"] = os.environ["PT_TOKEN"]
 
 from e2b_code_interpreter import Sandbox
 with Sandbox() as sbx:
@@ -176,22 +176,22 @@ A compiled Go binary — single-file, no runtime deps. Handy for ad-hoc operator
 ### Install
 
 ```bash
-go install github.com/kubet/aegent-cloud/packages/cli/cmd/aec@latest
+go install github.com/kubet/platinum/packages/cli/cmd/aec@latest
 # or pull a release binary from GitHub
 ```
 
 ### Configure
 
 ```bash
-export AEC_API_URL=https://api.mikroos.com
-export AEC_TOKEN=dnah_live_…
+export PT_API_URL=https://api.mikroos.com
+export PT_TOKEN=pt_live_…
 ```
 
 Or `~/.aec/config.toml`:
 
 ```toml
 api_url = "https://api.mikroos.com"
-token   = "dnah_live_…"
+token   = "pt_live_…"
 ```
 
 ### Common commands

@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="aec-cover.png" alt="Aegent Cloud" width="100%" />
+  <img src="aec-cover.png" alt="Platinum" width="100%" />
 </p>
 
-<h1 align="center">Aegent Cloud</h1>
+<h1 align="center">Platinum</h1>
 
 <p align="center">
   <b>Hardware-isolated sandboxes for developers and AI agents.</b><br/>
@@ -57,8 +57,8 @@ Two-layer cap, so the ticket inventory and the actual cabin pressure are indepen
 
 | Knob | Default | Job |
 |---|---:|---|
-| `AEC_CPU_OVERCOMMIT` | `20` | ticket ceiling — `cpu_total = physical × 20`. How many `cpu=1` tickets we'll sell. |
-| `AEC_HOST_CPU_REFUSE_PCT` | `85` | failsafe — scheduler refuses placement when host-agent-reported `cpu_used_pct` (from `/proc/stat`, sent every 5 s heartbeat) is above this. Fail-open if metadata missing. |
+| `PT_CPU_OVERCOMMIT` | `20` | ticket ceiling — `cpu_total = physical × 20`. How many `cpu=1` tickets we'll sell. |
+| `PT_HOST_CPU_REFUSE_PCT` | `85` | failsafe — scheduler refuses placement when host-agent-reported `cpu_used_pct` (from `/proc/stat`, sent every 5 s heartbeat) is above this. Fail-open if metadata missing. |
 
 Empirics from `verify/perf-realapp.sh` + `perf-saturate.sh` (12-core host, 30 sandboxes each running a Python `ThreadingHTTPServer` doing 50 KiB alloc + 200 SHA-256 rounds/req — representative of a "small API endpoint" workload):
 
@@ -92,7 +92,7 @@ const sbx = await dn.sandboxes.create({
 
 The scheduler exposes free capacity at `/v1/gpu/capacity` and `/v1/regions`, and the dashboard's spawn form gates the GPU input on this discovery (so users in regions without GPU hosts never see a knob that would 503). Each sandbox gets the GPU via Cloud Hypervisor's `--device path=/sys/bus/pci/devices/<bdf>,iommu=on` — real PCI passthrough with IOMMU isolation, not vGPU partitioning.
 
-**Verified end-to-end on AWS g4dn.metal** (8× Tesla T4, bare-metal x86, true IOMMU, PyTorch 2.5.1 + CUDA 12.1 baked into the `aec-cuda` template). Numbers from a single sandbox running [`verify/megabench.py`](verify/megabench.py); reproduce with `AEC_GPU_TPL=aec-cuda verify/p1-wave12-gpu-real-ml.sh`.
+**Verified end-to-end on AWS g4dn.metal** (8× Tesla T4, bare-metal x86, true IOMMU, PyTorch 2.5.1 + CUDA 12.1 baked into the `aec-cuda` template). Numbers from a single sandbox running [`verify/megabench.py`](verify/megabench.py); reproduce with `PT_GPU_TPL=aec-cuda verify/p1-wave12-gpu-real-ml.sh`.
 
 | Workload | Result | vs T4 spec |
 |---|---:|---|
@@ -115,12 +115,12 @@ The scheduler exposes free capacity at `/v1/gpu/capacity` and `/v1/regions`, and
 ## Quick start
 
 ```bash
-npm i @aegent-cloud/sdk          # or:  pip install aegent-cloud-sdk
+npm i @platinum/sdk          # or:  pip install platinum-sdk
 ```
 
 ```ts
-import { AegentCloud } from "@aegent-cloud/sdk";
-const dn = new AegentCloud({ url: process.env.AEC_API_URL!, token: process.env.AEC_TOKEN! });
+import { Platinum } from "@platinum/sdk";
+const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 
 const sbx = await dn.sandboxes.create({ template: "dnah-base", type: "ephemeral" });
 await sbx.exec(["uname", "-a"]);
@@ -128,7 +128,7 @@ await sbx.fork();                                            // ~66 ms
 await sbx.delete();
 ```
 
-**E2B drop-in:** `E2B_API_URL=$AEC_API_URL E2B_API_KEY=$AEC_TOKEN` — upstream `@e2b/code-interpreter` works unchanged.
+**E2B drop-in:** `E2B_API_URL=$PT_API_URL E2B_API_KEY=$PT_TOKEN` — upstream `@e2b/code-interpreter` works unchanged.
 
 ## Architecture
 
@@ -154,16 +154,16 @@ await sbx.delete();
 
 - **Guest plane:** `virtio-blk` rootfs + hot-attach volumes, `virtio-net` on `dnah-br0`, `virtio-fs` per-sandbox share at `/mnt/dnah-share`, `AF_VSOCK :18047` for control RPC.
 - **Storage:** XFS reflinks → O(1) per-VM rootfs; KSM dedupes guest pages.
-- **Scale:** per-host warm pools, per-region scheduler with two-layer cap (`AEC_CPU_OVERCOMMIT=20` ticket ceiling + `AEC_HOST_CPU_REFUSE_PCT=85` real-CPU failsafe — see Capacity above), S3-backed cross-host archive.
+- **Scale:** per-host warm pools, per-region scheduler with two-layer cap (`PT_CPU_OVERCOMMIT=20` ticket ceiling + `PT_HOST_CPU_REFUSE_PCT=85` real-CPU failsafe — see Capacity above), S3-backed cross-host archive.
 
 ## Deploy
 
 ```bash
-git clone https://github.com/kubet/aegent-cloud /opt/daytonah && cd /opt/daytonah
+git clone https://github.com/kubet/platinum /opt/daytonah && cd /opt/daytonah
 sudo bash infra/01-bootstrap.sh && sudo reboot                          # Postgres + KVM + Bun + hardening
 sudo bash infra/{02-verify,03-network,ch/install,migrate}.sh            # network + CH + schema
 sudo cp infra/systemd/*.service /etc/systemd/system/ && sudo systemctl daemon-reload
-sudo systemctl enable --now aegent-cloud-{network,control-plane,host-agent,edge-proxy}
+sudo systemctl enable --now platinum-{network,control-plane,host-agent,edge-proxy}
 ```
 
 Add a sandbox host from the dashboard (super-admin → **Cluster → + add host**):

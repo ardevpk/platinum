@@ -1,9 +1,9 @@
-// @aegent-cloud/sdk — typed TypeScript client.
+// @platinum/sdk — typed TypeScript client.
 //
 // Usage:
-//   import { AegentCloud } from '@aegent-cloud/sdk';
+//   import { Platinum } from '@platinum/sdk';
 //
-//   const dn = new AegentCloud({ token: process.env.AEC_TOKEN! });
+//   const dn = new Platinum({ token: process.env.PT_TOKEN! });
 //
 //   const sbx = await dn.sandboxes.create({
 //     template: 'kortix-computer',
@@ -24,9 +24,9 @@
 
 // ───────────────────────── types ─────────────────────────
 
-export interface AegentCloudOptions {
-  apiUrl?: string;       // default: process.env.AEC_API_URL ?? 'http://127.0.0.1:3000'
-  token: string;         // API key (dnah_live_…) OR admin token
+export interface PlatinumOptions {
+  apiUrl?: string;       // default: process.env.PT_API_URL ?? 'http://127.0.0.1:3000'
+  token: string;         // API key (pt_live_…) OR admin token
   fetch?: typeof fetch;  // override (for tests)
   timeoutMs?: number;    // per-request default; share I/O overrides per call
 }
@@ -130,25 +130,25 @@ export interface ShareInfo       { guest_mount: string; sandbox_id: string; fs_t
 
 export interface RegionInfo { region: string; hosts: number; }
 
-class AegentCloudError extends Error {
+class PlatinumError extends Error {
   constructor(public readonly status: number, public readonly body: unknown, message: string) {
     super(message);
-    this.name = 'AegentCloudError';
+    this.name = 'PlatinumError';
   }
 }
-export { AegentCloudError };
+export { PlatinumError };
 
 // ───────────────────────── client ─────────────────────────
 
-export class AegentCloud {
+export class Platinum {
   readonly apiUrl: string;
   readonly token: string;
   private readonly _fetch: typeof fetch;
   readonly timeoutMs: number;
 
-  constructor(opts: AegentCloudOptions) {
+  constructor(opts: PlatinumOptions) {
     this.apiUrl = (opts.apiUrl
-      ?? (typeof process !== 'undefined' ? process.env?.AEC_API_URL : '')
+      ?? (typeof process !== 'undefined' ? process.env?.PT_API_URL : '')
       ?? 'http://127.0.0.1:3000').replace(/\/+$/, '');
     this.token = opts.token;
     this._fetch = opts.fetch ?? fetch;
@@ -187,7 +187,7 @@ export class AegentCloud {
       const text = await res.text();
       const parsed = text ? safeParse(text) : null;
       if (!res.ok) {
-        throw new AegentCloudError(res.status, parsed ?? text, `${method} ${path} → ${res.status}`);
+        throw new PlatinumError(res.status, parsed ?? text, `${method} ${path} → ${res.status}`);
       }
       return parsed as T;
     } finally {
@@ -244,7 +244,7 @@ export class Sandbox {
   /** Host that runs this sandbox — may change on cross-host resume. */
   hostId: string | null;
 
-  constructor(public readonly client: AegentCloud, public readonly id: string, init: SandboxInit = {}) {
+  constructor(public readonly client: Platinum, public readonly id: string, init: SandboxInit = {}) {
     this.warm = !!init.warm;
     this.hostId = init.hostId ?? null;
   }
@@ -266,11 +266,11 @@ export class Sandbox {
       last = await this.refresh();
       if (last.state === 'running') return last;
       if (last.state.startsWith('failed') || last.state === 'lost' || last.state === 'deleted') {
-        throw new AegentCloudError(0, last, `sandbox ${this.id} entered terminal state: ${last.state}`);
+        throw new PlatinumError(0, last, `sandbox ${this.id} entered terminal state: ${last.state}`);
       }
       await sleep(intervalMs);
     }
-    throw new AegentCloudError(0, last!, `timeout waiting for running (last: ${last!.state})`);
+    throw new PlatinumError(0, last!, `timeout waiting for running (last: ${last!.state})`);
   }
 
   async delete(): Promise<void> { await this.client.sandboxes.delete(this.id); }
@@ -293,7 +293,7 @@ export class Sandbox {
       { cmd, timeout_ms: opts?.timeoutMs ?? 30_000 },
       { timeoutMs: (opts?.timeoutMs ?? 30_000) + 5_000 },
     );
-    if (r.error) throw new AegentCloudError(0, r, r.error);
+    if (r.error) throw new PlatinumError(0, r, r.error);
     return r.result;
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
@@ -318,7 +318,7 @@ export class Sandbox {
   readonly files = {
     read:  async (path: string): Promise<Uint8Array> => {
       const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined, { query: { path }, rawResponse: true });
-      if (!res.ok) throw new AegentCloudError(res.status, await res.text(), `read ${path}: ${res.status}`);
+      if (!res.ok) throw new PlatinumError(res.status, await res.text(), `read ${path}: ${res.status}`);
       return new Uint8Array(await res.arrayBuffer());
     },
     write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob): Promise<void> => {
@@ -346,7 +346,7 @@ export class Sandbox {
     get:   async (path: string, opts?: { timeoutMs?: number }): Promise<Uint8Array> => {
       const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/share/get`, undefined,
         { query: { path }, rawResponse: true, timeoutMs: opts?.timeoutMs ?? 5 * 60_000 });
-      if (!res.ok) throw new AegentCloudError(res.status, await res.text(), `share get ${path}: ${res.status}`);
+      if (!res.ok) throw new PlatinumError(res.status, await res.text(), `share get ${path}: ${res.status}`);
       return new Uint8Array(await res.arrayBuffer());
     },
     put:   async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number }): Promise<SharePutResult> =>

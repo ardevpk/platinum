@@ -23,7 +23,7 @@ H1()   { echo; echo "═══ $* ═══"; }
 H1 "1. create sandbox with env + language=bash + auto_stop=5min"
 SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{
   "template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2,
-  "env":{"AEC_TEST":"e2e","TIER":"prod"},
+  "env":{"PT_TEST":"e2e","TIER":"prod"},
   "language":"bash","auto_stop_minutes":5
 }' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 [ -n "$SBX" ] && ok "created $SBX" || { nok "could not create sandbox"; exit 1; }
@@ -36,9 +36,9 @@ for i in $(seq 1 30); do
 done
 
 H1 "2. /run-code default language (omit lang → bash from sandbox.language)"
-RC=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/run-code -H "$H" -H "$J" -d '{"code":"echo lang=$0 env=$AEC_TEST"}')
+RC=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/run-code -H "$H" -H "$J" -d '{"code":"echo lang=$0 env=$PT_TEST"}')
 echo "$RC" | grep -q '"lang":"bash"' && ok "lang resolved to bash" || nok "expected lang=bash, got: $RC"
-echo "$RC" | grep -q 'env=e2e' && ok "env var AEC_TEST=e2e visible in guest" || nok "env var missing: $RC"
+echo "$RC" | grep -q 'env=e2e' && ok "env var PT_TEST=e2e visible in guest" || nok "env var missing: $RC"
 
 H1 "3. metrics"
 M=$(curl -fsS $API/v1/sandboxes/$SBX/metrics -H "$H")
@@ -114,8 +114,8 @@ class H(http.server.BaseHTTPRequestHandler):
   def do_POST(self):
     ln = int(self.headers.get('content-length', 0))
     body = self.rfile.read(ln)
-    sig = self.headers.get('x-dnah-signature', '')
-    ev  = self.headers.get('x-dnah-event', '')
+    sig = self.headers.get('x-pt-signature', '')
+    ev  = self.headers.get('x-pt-event', '')
     open(target,'a').write(f'{ev}|{sig}|{body.decode()}\n')
     self.send_response(204); self.end_headers()
   def log_message(self,*a): pass
@@ -138,8 +138,8 @@ class H(http.server.BaseHTTPRequestHandler):
   def do_POST(self):
     ln = int(self.headers.get("content-length", 0))
     body = self.rfile.read(ln).decode("utf-8","replace")
-    sig = self.headers.get("x-dnah-signature","")
-    ev  = self.headers.get("x-dnah-event","")
+    sig = self.headers.get("x-pt-signature","")
+    ev  = self.headers.get("x-pt-event","")
     open("/tmp/wh.log","a").write(f"{ev}|{sig}|{body}\n")
     self.send_response(204); self.end_headers()
   def log_message(self,*a): pass
@@ -173,7 +173,7 @@ http.server.HTTPServer(("0.0.0.0",7777),H).serve_forever()
   # Optional sanity ping at the expose URL — informational only. If this 5s
   # probe times out it usually just means the proxy hadn't picked up the
   # exposure yet; the webhook delivery 8 s later will still hit it.
-  curl -sSk -o /dev/null -w 'ping=%{http_code}\n' -m 5 -X POST "$EXPOSE" -H 'x-dnah-event:test' -H 'x-dnah-signature:sha256=ping' -d 'ping' 2>/dev/null || true
+  curl -sSk -o /dev/null -w 'ping=%{http_code}\n' -m 5 -X POST "$EXPOSE" -H 'x-pt-event:test' -H 'x-pt-signature:sha256=ping' -d 'ping' 2>/dev/null || true
   WH=$(curl -fsS -X POST $API/v1/webhooks -H "$H" -H "$J" -d "{\"url\":\"$EXPOSE\",\"events\":[\"sandbox.state_updated\"]}")
   WHID=$(echo "$WH" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
   [ -n "$WHID" ] && ok "webhook registered $WHID (target=$EXPOSE)" || nok "webhook create failed: $WH"

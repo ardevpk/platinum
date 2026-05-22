@@ -1,7 +1,7 @@
 {
-  "name": "@aegent-cloud/sdk",
+  "name": "@platinum/sdk",
   "version": "0.2.0",
-  "description": "AegentCloud TypeScript SDK — typed client for hardware-isolated sandbox microVMs.",
+  "description": "Platinum TypeScript SDK — typed client for hardware-isolated sandbox microVMs.",
   "type": "module",
   "main": "dist/index.js",
   "module": "dist/index.js",

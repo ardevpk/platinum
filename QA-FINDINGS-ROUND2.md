@@ -165,13 +165,13 @@ verify/qa-adversarial-round2.sh              new file     21 tests, ~430 lines
 QA-FINDINGS-ROUND2.md                        new file     this report
 ```
 
-The egress fix is **live on both prod hosts** (h1, h2). `br_netfilter` is now persisted via `/etc/modules-load.d/daytonah.conf` + `/etc/sysctl.d/99-aegent-cloud-bridge.conf` (defence-in-depth even though the new code doesn't strictly need it).
+The egress fix is **live on both prod hosts** (h1, h2). `br_netfilter` is now persisted via `/etc/modules-load.d/daytonah.conf` + `/etc/sysctl.d/99-platinum-bridge.conf` (defence-in-depth even though the new code doesn't strictly need it).
 
 ## What's left for a round 3
 
 The original "next round" list from round 1 had 10 items. Round 2 covered 6. Remaining:
 
-1. **Snapshot signature enforcement** (`AEC_SIG_REQUIRED=1`, restore unsigned should refuse) — requires env flip on prod.
+1. **Snapshot signature enforcement** (`PT_SIG_REQUIRED=1`, restore unsigned should refuse) — requires env flip on prod.
 2. **S3 archive corruption** — destructive, do in staging.
 3. **Multi-host fork** — currently blocked by the dnah-base snapshot/restore regression; revisit once that's fixed.
 4. **DB pool exhaustion** — moderate disruption risk on prod, do off-peak.

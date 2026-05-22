@@ -1,6 +1,6 @@
 # Agents
 
-AegentCloud ships first-class hooks for AI agents — MCP server, agent skill, `llms.txt`, OpenAPI 3.1. Drop in one line; the model gets a sandbox.
+Platinum ships first-class hooks for AI agents — MCP server, agent skill, `llms.txt`, OpenAPI 3.1. Drop in one line; the model gets a sandbox.
 
 ## MCP server (Claude Code, Cursor, Windsurf, …)
 
@@ -12,12 +12,12 @@ The MCP server is a stdio JSON-RPC process that exposes 20 sandbox tools to any 
 # ~/.mcp.config.json or .mcp.config.json in your project root
 {
   "mcpServers": {
-    "aegent-cloud": {
+    "platinum": {
       "command": "bun",
       "args":    ["run", "<repo>/packages/mcp/index.ts"],
       "env":     {
-        "AEC_API_URL": "https://api.mikroos.com",
-        "AEC_TOKEN":   "dnah_live_…"
+        "PT_API_URL": "https://api.mikroos.com",
+        "PT_TOKEN":   "pt_live_…"
       }
     }
   }
@@ -42,7 +42,7 @@ Each tool's JSON schema is in `packages/mcp/index.ts` and reflected in the MCP `
 
 ```bash
 # from outside Claude, just to smoke-test
-AEC_API_URL=https://api.mikroos.com AEC_TOKEN=dnah_live_… \
+PT_API_URL=https://api.mikroos.com PT_TOKEN=pt_live_… \
   bun run packages/mcp/index.ts <<EOF
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
@@ -52,11 +52,11 @@ EOF
 
 ## Agent skill (npx skills add)
 
-Skills are short, model-facing instructions that tell an agent how to use a tool. AegentCloud ships one at `skills/aec/SKILL.md`.
+Skills are short, model-facing instructions that tell an agent how to use a tool. Platinum ships one at `skills/aec/SKILL.md`.
 
 ```bash
 # from your project root
-npx skills add aegent-cloud/aec
+npx skills add platinum/aec
 ```
 
 Drops `SKILL.md` into wherever your agent reads from (typically `.claude/skills/` or `skills/`). The agent now knows when to use sandboxes, how to format the calls, and what to expect back.
@@ -94,7 +94,7 @@ For agents already wired against the E2B SDK (`@e2b/code-interpreter`, `e2b_code
 
 ```bash
 export E2B_API_URL=https://api.mikroos.com
-export E2B_API_KEY=$AEC_TOKEN
+export E2B_API_KEY=$PT_TOKEN
 ```
 
 ```python

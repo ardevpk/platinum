@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
-// aec — AegentCloud CLI. Single binary via `bun build --compile`.
+// aec — Platinum CLI. Single binary via `bun build --compile`.
 // Reads creds from env or ~/.aec/config.json
-//   AEC_API_URL  (default http://127.0.0.1:3000)
-//   AEC_TOKEN    (required)
+//   PT_API_URL  (default http://127.0.0.1:3000)
+//   PT_TOKEN    (required)
 //
 // Commands:
 //   aec health
@@ -15,12 +15,12 @@
 //   aec sandbox delete <id>
 //   aec template list
 
-import { AegentCloud, AegentCloudError } from '../../sdk-ts/src/index';
+import { Platinum, PlatinumError } from '../../sdk-ts/src/index';
 
-const API   = process.env.AEC_API_URL ?? 'http://127.0.0.1:3000';
-const TOKEN = process.env.AEC_TOKEN;
-if (!TOKEN) die('AEC_TOKEN env var required');
-const dn = new AegentCloud({ apiUrl: API, token: TOKEN });
+const API   = process.env.PT_API_URL ?? 'http://127.0.0.1:3000';
+const TOKEN = process.env.PT_TOKEN;
+if (!TOKEN) die('PT_TOKEN env var required');
+const dn = new Platinum({ apiUrl: API, token: TOKEN });
 
 const argv = Bun.argv.slice(2);
 const cmd  = argv[0];
@@ -100,7 +100,7 @@ try {
     help(); process.exit(2);
   }
 } catch (e: any) {
-  if (e instanceof AegentCloudError) {
+  if (e instanceof PlatinumError) {
     log(`${ANSI.r}✗ ${e.status} ${e.message}${ANSI.reset}`);
     if (e.body) console.error(typeof e.body === 'string' ? e.body : JSON.stringify(e.body, null, 2));
   } else {
@@ -127,7 +127,7 @@ function parseFlags(args: string[], defaults: Record<string,string>) {
 }
 
 function help() {
-  process.stderr.write(`aec — AegentCloud CLI
+  process.stderr.write(`aec — Platinum CLI
 
 Usage:
   aec health
@@ -140,11 +140,11 @@ Usage:
   aec template list
 
 Env:
-  AEC_API_URL   ${API}
-  AEC_TOKEN     ${TOKEN ? '<set>' : ANSI.r + '<UNSET>' + ANSI.reset}
+  PT_API_URL   ${API}
+  PT_TOKEN     ${TOKEN ? '<set>' : ANSI.r + '<UNSET>' + ANSI.reset}
 
 Example:
-  AEC_API_URL=http://51.159.202.231:3000 AEC_TOKEN=dev_admin_token_change_me \\
+  PT_API_URL=http://51.159.202.231:3000 PT_TOKEN=dev_admin_token_change_me \\
     aec sandbox create --template dnah-base --ram 512
 `);
 }

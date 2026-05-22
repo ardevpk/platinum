@@ -62,22 +62,22 @@ modprobe virtiofs 2>/dev/null
 
 # Parse cmdline once
 CMDLINE=$(cat /proc/cmdline)
-AEC_IP=""; AEC_GW=""; AEC_MASK="24"
+PT_IP=""; PT_GW=""; PT_MASK="24"
 for tok in $CMDLINE; do
   case "$tok" in
-    dnah_ip=*)   AEC_IP="${tok#dnah_ip=}";;
-    dnah_gw=*)   AEC_GW="${tok#dnah_gw=}";;
-    dnah_mask=*) AEC_MASK="${tok#dnah_mask=}";;
+    dnah_ip=*)   PT_IP="${tok#dnah_ip=}";;
+    dnah_gw=*)   PT_GW="${tok#dnah_gw=}";;
+    dnah_mask=*) PT_MASK="${tok#dnah_mask=}";;
   esac
 done
 
 # Configure eth0 (try immediately; if device hasn't appeared yet, brief retry)
-if [ -n "$AEC_IP" ]; then
+if [ -n "$PT_IP" ]; then
   for _ in 1 2 3 4 5; do
     if [ -e /sys/class/net/eth0 ]; then
       ip link set eth0 up
-      ip addr add "${AEC_IP}/${AEC_MASK}" dev eth0
-      [ -n "$AEC_GW" ] && ip route add default via "$AEC_GW"
+      ip addr add "${PT_IP}/${PT_MASK}" dev eth0
+      [ -n "$PT_GW" ] && ip route add default via "$PT_GW"
       break
     fi
     sleep 0.02

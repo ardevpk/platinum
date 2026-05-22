@@ -15,25 +15,25 @@
 # the API alone can't tell us.
 #
 # Required env:
-#   AEC_ADMIN_TOK   — bearer ADMIN_TOKEN
+#   PT_ADMIN_TOK   — bearer ADMIN_TOKEN
 #
 # Optional:
-#   AEC_API_URL     — default https://api.mikroos.com
-#   AEC_CP_SSH      — default daytonah-cp
-#   AEC_HOST_SSH    — default dnah-h1
-#   AEC_TEMPLATE    — default kortix-computer
-#   AEC_SMALL_TPL   — default dnah-base
+#   PT_API_URL     — default https://api.mikroos.com
+#   PT_CP_SSH      — default daytonah-cp
+#   PT_HOST_SSH    — default dnah-h1
+#   PT_TEMPLATE    — default kortix-computer
+#   PT_SMALL_TPL   — default dnah-base
 #
 # Each finding prints ✓ (pass), ✗ (fail = bug), or ~ (skip).
 
 set -uo pipefail
 
-API="${AEC_API_URL:-https://api.mikroos.com}"
-TOK="${AEC_ADMIN_TOK:?set AEC_ADMIN_TOK}"
-CP_SSH="${AEC_CP_SSH:-daytonah-cp}"
-HOST_SSH="${AEC_HOST_SSH:-dnah-h1}"
-TPL="${AEC_TEMPLATE:-kortix-computer}"
-SMALL_TPL="${AEC_SMALL_TPL:-dnah-base}"
+API="${PT_API_URL:-https://api.mikroos.com}"
+TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
+CP_SSH="${PT_CP_SSH:-daytonah-cp}"
+HOST_SSH="${PT_HOST_SSH:-dnah-h1}"
+TPL="${PT_TEMPLATE:-kortix-computer}"
+SMALL_TPL="${PT_SMALL_TPL:-dnah-base}"
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
 RUN="deep-$(date +%s)-$$"
@@ -72,7 +72,7 @@ http_body_code() {
   local code; code=$(curl -sSL -o "$f" -w '%{http_code}' "$@")
   cat "$f"; echo "|||CODE=$code"; rm -f "$f"
 }
-PGPW="${AEC_DB_PW:-}"
+PGPW="${PT_DB_PW:-}"
 psql_q() {
   if [ -z "$PGPW" ]; then
     PGPW=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/dnah.env" 2>/dev/null)
@@ -94,7 +94,7 @@ code=$(http_code -H "Authorization: Bearer thisisnotatoken-deadbeef" "$API/v1/sa
 [ "$code" = "401" ] && ok "2. bad-token GET /v1/sandboxes → 401" || nope "2. bad-token GET /v1/sandboxes → 401" "got $code"
 
 # 3. /internal/* hidden from non-admin (just check it's 401 without admin token)
-code=$(http_code -H "Authorization: Bearer dnah_live_aaaaaaaa_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$API/internal/hosts/foo/heartbeat")
+code=$(http_code -H "Authorization: Bearer pt_live_aaaaaaaa_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "$API/internal/hosts/foo/heartbeat")
 if [ "$code" = "401" ] || [ "$code" = "403" ]; then
   ok "3. /internal/* rejects non-admin (401|403)" "code=$code"
 else

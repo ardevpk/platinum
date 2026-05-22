@@ -593,7 +593,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	// several seconds to mmap on a cold page cache; the dnah-base 256 MB
 	// snapshot was always sub-second.
 	postRestoreTimeout := 5 * time.Second
-	if v := os.Getenv("AEC_POST_RESTORE_TIMEOUT_S"); v != "" {
+	if v := os.Getenv("PT_POST_RESTORE_TIMEOUT_S"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 120 {
 			postRestoreTimeout = time.Duration(n) * time.Second
 		}
@@ -686,7 +686,7 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 		}
 	}
 	// Serial / debug-console / console: snapshot carries the BUILDER's host
-	// paths (e.g. serial.file=.../sbx_builder/console.log when AEC_SERIAL_LOG=1).
+	// paths (e.g. serial.file=.../sbx_builder/console.log when PT_SERIAL_LOG=1).
 	// On clone restore CH tries to open those paths and fails with NotFound.
 	//
 	// Critical: only PRESERVE the device's existing mode (don't promote Off→File).

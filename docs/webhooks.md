@@ -69,8 +69,8 @@ The signature is `HMAC-SHA-256(secret, timestamp || "." || raw_body)`, hex-encod
 import crypto from "node:crypto";
 
 function verify(req, secret) {
-  const sig    = req.headers["x-dnah-signature"];               // "sha256=<hex>"
-  const ts     = req.headers["x-dnah-timestamp"];
+  const sig    = req.headers["x-pt-signature"];               // "sha256=<hex>"
+  const ts     = req.headers["x-pt-timestamp"];
   const raw    = req.rawBody.toString();                        // NOT JSON.parsed
   const expect = "sha256=" + crypto.createHmac("sha256", secret)
                                    .update(ts + "." + raw)
@@ -87,8 +87,8 @@ function verify(req, secret) {
 import hmac, hashlib, time
 
 def verify(headers, raw_body: bytes, secret: str) -> bool:
-    sig = headers["x-dnah-signature"]
-    ts  = headers["x-dnah-timestamp"]
+    sig = headers["x-pt-signature"]
+    ts  = headers["x-pt-timestamp"]
     if abs(time.time() - int(ts)) > 300:
         return False
     expect = "sha256=" + hmac.new(

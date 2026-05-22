@@ -2,7 +2,7 @@
 // (right now: cloud-provider credentials per cloud_providers row). The key
 // lives outside the DB so that a DB compromise alone doesn't disclose creds.
 //
-// AEC_SECRETS_KEY format: 64 hex chars (32 bytes). If unset on boot we
+// PT_SECRETS_KEY format: 64 hex chars (32 bytes). If unset on boot we
 // generate one and fail loud — operator must commit it to /etc/dnah.env so
 // it survives restarts (rotating the key means re-encrypting every row,
 // handled by a one-off migration if/when needed).
@@ -15,18 +15,18 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 
 function loadKey(): Buffer {
-  const raw = process.env.AEC_SECRETS_KEY;
+  const raw = process.env.PT_SECRETS_KEY;
   if (!raw) {
     // Fail loud with a generated example so the operator can paste it in.
     const sample = randomBytes(32).toString('hex');
     throw new Error(
-      `AEC_SECRETS_KEY is required for stored-secret encryption. Add to /etc/dnah.env:\n` +
-      `  AEC_SECRETS_KEY=${sample}\n` +
+      `PT_SECRETS_KEY is required for stored-secret encryption. Add to /etc/dnah.env:\n` +
+      `  PT_SECRETS_KEY=${sample}\n` +
       `and restart the control plane. Rotating this key invalidates every existing cloud_providers row.`
     );
   }
   if (!/^[0-9a-f]{64}$/i.test(raw)) {
-    throw new Error('AEC_SECRETS_KEY must be 64 hex chars (32 bytes). Generate with: openssl rand -hex 32');
+    throw new Error('PT_SECRETS_KEY must be 64 hex chars (32 bytes). Generate with: openssl rand -hex 32');
   }
   return Buffer.from(raw, 'hex');
 }

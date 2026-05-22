@@ -13,12 +13,12 @@
 # Verifies the on-disk dispatcher contract too — checks that
 # infra/scripts/providers/{aws,scaleway,hetzner}.sh exist and are executable.
 #
-# Required env: AEC_ADMIN_TOK, AEC_CP_SSH (defaults daytonah-cp), AEC_API_URL
+# Required env: PT_ADMIN_TOK, PT_CP_SSH (defaults daytonah-cp), PT_API_URL
 # (default https://api.mikroos.com)
 set -uo pipefail
-API="${AEC_API_URL:-https://api.mikroos.com}"
-TOK="${AEC_ADMIN_TOK:?set AEC_ADMIN_TOK}"
-CP_SSH="${AEC_CP_SSH:-daytonah-cp}"
+API="${PT_API_URL:-https://api.mikroos.com}"
+TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
+CP_SSH="${PT_CP_SSH:-daytonah-cp}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
@@ -97,11 +97,11 @@ CODE=$(curl -sS -o /dev/null -w "%{http_code}" -X POST -H "$H" -H "$J" -d '{
 hr "7. non-admin token → 403"
 # Mint an ephemeral non-admin key via SQL (same fixture as wave9)
 psql_cp "INSERT INTO orgs (id, name, personal, gpu_enabled) VALUES ('org_qa_provider', 'qa-provider', 0, 0) ON CONFLICT DO NOTHING" >/dev/null
-TOK_NA="dnah_live_testprovider_abcdefghijklmnopqrstuvwxyz234567abcdefgh"
+TOK_NA="pt_live_testprovider_abcdefghijklmnopqrstuvwxyz234567abcdefgh"
 HASH=$(printf '%s' "$TOK_NA" | shasum -a 256 | awk '{print $1}')
 psql_cp "INSERT INTO api_keys (id, org_id, user_id, prefix, hash, scopes, name, created_at)
-         VALUES ('key_test_provider', 'org_qa_provider', NULL, 'dnah_live_testprovider', '$HASH', '{}', 'wave10', now())
-         ON CONFLICT (id) DO UPDATE SET prefix='dnah_live_testprovider', hash='$HASH'" >/dev/null
+         VALUES ('key_test_provider', 'org_qa_provider', NULL, 'pt_live_testprovider', '$HASH', '{}', 'wave10', now())
+         ON CONFLICT (id) DO UPDATE SET prefix='pt_live_testprovider', hash='$HASH'" >/dev/null
 CODE=$(curl -sS -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOK_NA" "$API/internal/admin/providers")
 [ "$CODE" = "403" ] && ok "non-admin GET → 403" || nok "non-admin got HTTP $CODE"
 psql_cp "DELETE FROM api_keys WHERE id = 'key_test_provider'; DELETE FROM orgs WHERE id = 'org_qa_provider'" >/dev/null

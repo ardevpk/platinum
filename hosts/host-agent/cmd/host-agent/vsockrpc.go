@@ -54,28 +54,28 @@ import (
 //
 // Auth layers, outermost to innermost:
 //   1. nftables on the host: only CP-box source IP can SYN to :18048
-//   2. TLS terminates here (AEC_VSOCK_RPC_TLS_CERT/_KEY)
-//   3. Optional mTLS — when AEC_VSOCK_RPC_CLIENT_CA is set, the client must
+//   2. TLS terminates here (PT_VSOCK_RPC_TLS_CERT/_KEY)
+//   3. Optional mTLS — when PT_VSOCK_RPC_CLIENT_CA is set, the client must
 //      present a cert signed by that CA, verified by ClientAuth=Require
 //   4. Bearer ADMIN_TOKEN
 //   5. Sandbox-id allowlist (sbx_<ulid>, no path tricks)
 func startVsockRPCProxy(addr string) {
 	expectedToken := strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
 	if expectedToken == "" {
-		log.Fatalf("[vsock-rpc] ADMIN_TOKEN must be set when AEC_VSOCK_RPC_LISTEN is set")
+		log.Fatalf("[vsock-rpc] ADMIN_TOKEN must be set when PT_VSOCK_RPC_LISTEN is set")
 	}
-	certFile := os.Getenv("AEC_VSOCK_RPC_TLS_CERT")
-	keyFile  := os.Getenv("AEC_VSOCK_RPC_TLS_KEY")
+	certFile := os.Getenv("PT_VSOCK_RPC_TLS_CERT")
+	keyFile  := os.Getenv("PT_VSOCK_RPC_TLS_KEY")
 	if certFile == "" || keyFile == "" {
-		log.Fatalf("[vsock-rpc] AEC_VSOCK_RPC_TLS_CERT and _KEY must be set — refusing to serve cleartext")
+		log.Fatalf("[vsock-rpc] PT_VSOCK_RPC_TLS_CERT and _KEY must be set — refusing to serve cleartext")
 	}
 
-	// mTLS: when AEC_VSOCK_RPC_CLIENT_CA is set we require the caller to
+	// mTLS: when PT_VSOCK_RPC_CLIENT_CA is set we require the caller to
 	// present a client cert signed by that CA. We use VerifyClientCertIfGiven
 	// off — we want hard-required. This is layer 3 of the defence stack
 	// (firewall → TLS server cert → client cert → bearer).
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if caFile := os.Getenv("AEC_VSOCK_RPC_CLIENT_CA"); caFile != "" {
+	if caFile := os.Getenv("PT_VSOCK_RPC_CLIENT_CA"); caFile != "" {
 		caPEM, err := os.ReadFile(caFile)
 		if err != nil {
 			log.Fatalf("[vsock-rpc] read client CA %s: %v", caFile, err)

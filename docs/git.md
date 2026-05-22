@@ -23,7 +23,7 @@ For SSH URLs, push an SSH key into the sandbox first via `/v1/sandboxes/:id/ssh-
 
 ```bash
 POST /v1/sandboxes/:id/git/add         { "path": "/workspace/repo", "paths": [".", "src/"] }
-POST /v1/sandboxes/:id/git/commit      { "path": "/workspace/repo", "message": "agent: refactor", "author": { "name": "AegentCloud Agent", "email": "agent@aec" } }
+POST /v1/sandboxes/:id/git/commit      { "path": "/workspace/repo", "message": "agent: refactor", "author": { "name": "Platinum Agent", "email": "agent@aec" } }
 POST /v1/sandboxes/:id/git/push        { "path": "/workspace/repo", "remote": "origin", "branch": "main", "force": false }
 POST /v1/sandboxes/:id/git/pull        { "path": "/workspace/repo", "remote": "origin", "branch": "main" }
 POST /v1/sandboxes/:id/git/checkout    { "path": "/workspace/repo", "ref": "feat-x", "create": false }

@@ -1,4 +1,4 @@
-# AegentCloud docs
+# Platinum docs
 
 Hardware-isolated sandboxes for AI agents — one Cloud Hypervisor microVM per sandbox. **14 ms warm-start, 4 ms exec roundtrip.** Drop-in for the E2B and Daytona SDKs.
 

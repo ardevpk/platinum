@@ -5,7 +5,7 @@ Every `/v1/*` call requires `Authorization: Bearer <token>`. Tokens are **org-sc
 ## Token format
 
 ```
-dnah_live_<32-char hex>
+pt_live_<32-char hex>
 ```
 
 The first 16 characters are the **prefix** (visible in the dashboard for identification). The full token is hashed with SHA-256 in Postgres — we never store plaintext.
@@ -21,7 +21,7 @@ Dashboard → **Account** → **Generate API token** → copy. The token is show
 For programmatic provisioning. Admin token required:
 
 ```bash
-curl -X POST $AEC_API_URL/internal/admin/api-keys \
+curl -X POST $PT_API_URL/internal/admin/api-keys \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -29,7 +29,7 @@ curl -X POST $AEC_API_URL/internal/admin/api-keys \
         "name":    "ci-bot",
         "scopes":  ["sandbox:*", "template:read"]
       }'
-# → { "id": "key_…", "token": "dnah_live_…", "prefix": "dnah_live_abcd…" }
+# → { "id": "key_…", "token": "pt_live_…", "prefix": "pt_live_abcd…" }
 ```
 
 Save the `token` immediately — it's shown only on the response.
@@ -63,14 +63,14 @@ Sets `revoked_at = NOW()`. Subsequent requests fail with `401 invalid token`. Ef
 ## Header conventions
 
 ```http
-Authorization: Bearer dnah_live_…
+Authorization: Bearer pt_live_…
 ```
 
 We **do not** accept tokens in query strings (e.g. `?token=`) — they leak via reverse-proxy logs. The only exception is the WebSocket upgrade endpoints (`/terminal`, `/files/watch`) where the browser can't set headers; there we accept `?token=` and rotate-friendly by design.
 
 ## Fail-closed posture
 
-When `AEC_PRODUCTION=1` is set on the control plane, the process refuses to start with any of:
+When `PT_PRODUCTION=1` is set on the control plane, the process refuses to start with any of:
 
 - `ADMIN_TOKEN` still on its dev default (`dev_admin_token_change_me`)
 - `EDGE_HMAC_SECRET` on its dev default

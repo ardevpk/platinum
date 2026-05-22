@@ -68,8 +68,8 @@ func redactSecrets(s string) string {
 // well-known location if INFRA_DIR isn't exported.
 func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
 	scriptCandidates := []string{
-		os.Getenv("AEC_TEMPLATE_BUILDER"),
-		"/home/ubuntu/aegent-cloud/infra/scripts/template-from-docker.sh",
+		os.Getenv("PT_TEMPLATE_BUILDER"),
+		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
 		"/opt/daytonah/infra/scripts/template-from-docker.sh",
 	}
 	var script string
@@ -78,7 +78,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 		if _, err := os.Stat(p); err == nil { script = p; break }
 	}
 	if script == "" {
-		return "", fmt.Errorf("template-from-docker.sh not found (set AEC_TEMPLATE_BUILDER)")
+		return "", fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
@@ -189,13 +189,13 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// Hand off to template-from-docker.sh. Re-uses every code path: extract,
 	// inject invm-agent, mkfs.ext4, install at rootfsPath.
 	scriptCandidates := []string{
-		os.Getenv("AEC_TEMPLATE_BUILDER"),
-		"/home/ubuntu/aegent-cloud/infra/scripts/template-from-docker.sh",
+		os.Getenv("PT_TEMPLATE_BUILDER"),
+		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
 		"/opt/daytonah/infra/scripts/template-from-docker.sh",
 	}
 	var script string
 	for _, p := range scriptCandidates { if p == "" { continue }; if _, err := os.Stat(p); err == nil { script = p; break } }
-	if script == "" { return logs, fmt.Errorf("template-from-docker.sh not found (set AEC_TEMPLATE_BUILDER)") }
+	if script == "" { return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)") }
 	sargs := []string{"bash", script, localTag, name, "--size-mb", strconv.Itoa(sizeMb), "--skip-pull"}
 	if entrypoint != "" { sargs = append(sargs, "--entrypoint", entrypoint) }
 	if os.Geteuid() != 0 { sargs = append([]string{"sudo"}, sargs...) }
