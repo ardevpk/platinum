@@ -35,7 +35,7 @@ const TOOLS: Record<string, { description: string; inputSchema: any; handler: (a
     inputSchema: {
       type: 'object',
       properties: {
-        template: { type: 'string', description: 'Template name, e.g. "dnah-base" or "aec-python".', default: 'dnah-base' },
+        template: { type: 'string', description: 'Template name, e.g. "pt-base" or "aec-python".', default: 'pt-base' },
         cpu:    { type: 'integer', minimum: 1, maximum: 16, default: 1 },
         ram_mb: { type: 'integer', minimum: 128, maximum: 32768, default: 256 },
         disk_gb:{ type: 'integer', minimum: 1, maximum: 100, default: 1 },

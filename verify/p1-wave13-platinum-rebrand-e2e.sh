@@ -202,7 +202,7 @@ AFTER_REVOKE=$(api_status GET /v1/me '' '' "Authorization: Bearer $KEY_TOK")
 
 hr "§G · sandboxes via session vs key"
 SPAWN=$(api POST /v1/sandboxes \
-  '{"template":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral"}' "$JAR_A")
+  '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral"}' "$JAR_A")
 SBX_A=$(echo "$SPAWN" | jget '["id"]')
 case "$SBX_A" in sbx_*) ok "G.1 spawn via session cookie" "$SBX_A" ;;
                     *) bad "G.1 spawn via session cookie" "got: $SPAWN" ;;
@@ -294,7 +294,7 @@ F2=$(api_status GET /v1/sandboxes)
 
 # Body too big — Better Auth caps signup at 16KB-ish, but our /v1/sandboxes should also bound
 HUGE=$(python3 -c 'print("x" * 200_000)')
-F3=$(api_status POST /v1/sandboxes "{\"template\":\"dnah-base\",\"metadata\":{\"x\":\"$HUGE\"}}" "$JAR_A")
+F3=$(api_status POST /v1/sandboxes "{\"template\":\"pt-base\",\"metadata\":{\"x\":\"$HUGE\"}}" "$JAR_A")
 case "$F3" in 4*) ok "J.3 200k payload rejected (4xx)" "$F3" ;;
                *) bug "J.3 200k payload rejected (4xx)" "got: $F3" ;;
 esac
@@ -346,3 +346,5 @@ printf "════════════════════════
 printf "  PASS: %-3d  FAIL: %-3d  BUG: %-3d\n" "$PASS" "$FAIL" "$BUG"
 printf "════════════════════════════════════════════════════════════════\n"
 [ "$FAIL" -eq 0 ] || exit 1
+
+# (additional account-tab smoke tests added after the rebrand polish pass)

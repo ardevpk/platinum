@@ -35,7 +35,7 @@ try {
   }
   else if (cmd === 'sandbox' || cmd === 'sbx') {
     if (sub === 'create') {
-      const opts = parseFlags(rest, { template: 'dnah-base', cpu: '1', ram: '512', disk: '2' });
+      const opts = parseFlags(rest, { template: 'pt-base', cpu: '1', ram: '512', disk: '2' });
       const sbx = await dn.sandboxes.create({
         template: opts.template, cpu: +opts.cpu, ram_mb: +opts.ram, disk_gb: +opts.disk,
       });
@@ -145,6 +145,6 @@ Env:
 
 Example:
   PT_API_URL=http://51.159.202.231:3000 PT_TOKEN=dev_admin_token_change_me \\
-    aec sandbox create --template dnah-base --ram 512
+    aec sandbox create --template pt-base --ram 512
 `);
 }

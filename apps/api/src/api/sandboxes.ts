@@ -75,7 +75,7 @@ const CreateBody = z.object({
   const d = b.type === 'ephemeral' ? ephemeralDefaults : persistentDefaults;
   return {
     ...b,
-    template: b.template ?? b.templateID ?? 'dnah-base',
+    template: b.template ?? b.templateID ?? 'pt-base',
     ram_mb:  b.ram_mb  ?? b.ramMb,
     disk_gb: b.disk_gb ?? b.diskGb,
     envVars: { ...(b.env || {}), ...b.envVars },
@@ -1525,7 +1525,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // POST /:id/run-code — code-interpreter convenience. Pipes source to `python3 -c`
   // (or `node -e`, or `bash -c`) via exec. Returns { stdout, stderr, exit_code, duration_ms }.
   // Match for Cube's pre-baked code-interpreter template — works on any template that has
-  // the interpreter installed (dnah-base ships python3/bash; node optional).
+  // the interpreter installed (pt-base ships python3/bash; node optional).
   .post('/:id/run-code', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');

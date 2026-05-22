@@ -5,7 +5,7 @@ import { Platinum } from '../src/index';
 
 const apiUrl = process.env.PT_API_URL ?? 'http://127.0.0.1:3000';
 const token  = process.env.PT_TOKEN ?? 'dev_admin_token_change_me';
-const tpl    = process.env.PT_TEMPLATE ?? 'dnah-base';
+const tpl    = process.env.PT_TEMPLATE ?? 'pt-base';
 
 describe('Platinum SDK e2e', () => {
   const dn = new Platinum({ apiUrl, token });

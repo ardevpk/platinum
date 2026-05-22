@@ -11,7 +11,7 @@ from platinum import Platinum
 dn = Platinum()
 print("health:", dn.health())
 
-sbx = dn.sandboxes.create(template="dnah-base", ram_mb=768)
+sbx = dn.sandboxes.create(template="pt-base", ram_mb=768)
 print("created:", sbx.id)
 state = sbx.wait_running(timeout=30)
 print("running on host", state["hostId"], "ip", state["internalIp"])
