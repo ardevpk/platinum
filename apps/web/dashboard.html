@@ -2731,17 +2731,37 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
 function Cluster({ api, me, authedAt }) {
   const [hosts, setHosts]     = useState(null);
   const [tokens, setTokens]   = useState(null);
+  const [spend, setSpend]     = useState(null);
   const [err, setErr]         = useState('');
   const [addOpen, setAddOpen] = useState(false);
+  // Per-host "editing pricing" state — keyed by host id, holds the in-flight
+  // form values. null = read-only display. Saves via PATCH then refresh.
+  const [editPrice, setEditPrice] = useState({});
   const refresh = useCallback(async () => {
     try {
-      const [h, t] = await Promise.all([
+      const [h, t, s] = await Promise.all([
         api.get('/v1/admin/hosts'),
         api.get('/v1/admin/hosts/bootstrap-tokens'),
+        api.get('/v1/admin/spend').catch(() => null),
       ]);
-      setHosts(h); setTokens(t); setErr('');
+      setHosts(h); setTokens(t); setSpend(s); setErr('');
     } catch (e) { setErr(String(e?.message || e)); }
   }, [api]);
+  const savePrice = async (id) => {
+    const e = editPrice[id]; if (!e) return;
+    try {
+      // $/h → cents. Empty SKU is allowed (clears it).
+      const cents = Math.round(parseFloat(e.usdPerHour || '0') * 100);
+      await api.patch(`/v1/admin/hosts/${id}/pricing`, {
+        pricePerHourCents: Math.max(0, cents),
+        providerSku: e.sku ?? '',
+        ...(e.reset ? { resetLifetime: true } : {}),
+      });
+      toast.success('pricing updated');
+      setEditPrice(p => { const n = { ...p }; delete n[id]; return n; });
+      refresh();
+    } catch {/* toasted */}
+  };
   useEffect(() => { setHosts(null); setTokens(null); refresh(); }, [api, authedAt, refresh]);
   usePolling(refresh, 5000, [refresh]);
 
@@ -2777,6 +2797,29 @@ function Cluster({ api, me, authedAt }) {
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
 
+    // ── Fleet spend summary ─────────────────────────────────────────────
+    // One glance answer to "how much is this fleet costing me right now".
+    // Pulled from /v1/admin/spend, which the billing sampler updates every 60 s.
+    spend && h('div', { className: 'frame px-4 py-3 mb-6 grid grid-cols-3 gap-6 text-[12px]' },
+      h('div', null,
+        h('div', { className: 'text-zinc-500 text-[10px] uppercase tracking-wider' }, 'Lifetime spend'),
+        h('div', { className: 'text-zinc-100 text-[20px] tabular-nums font-semibold' }, '$', (spend.total_lifetime_usd ?? 0).toFixed(2)),
+        h('div', { className: 'text-zinc-600 text-[10px]' }, 'cumulative since each host first joined'),
+      ),
+      h('div', null,
+        h('div', { className: 'text-zinc-500 text-[10px] uppercase tracking-wider' }, 'Current burn rate'),
+        h('div', { className: 'text-amber-300 text-[20px] tabular-nums font-semibold' }, '$', (spend.current_burn_rate_usd_per_hour ?? 0).toFixed(2), '/h'),
+        h('div', { className: 'text-zinc-600 text-[10px]' }, '$', (spend.current_burn_rate_usd_per_day ?? 0).toFixed(2), '/day across ready hosts'),
+      ),
+      h('div', null,
+        h('div', { className: 'text-zinc-500 text-[10px] uppercase tracking-wider' }, 'Hosts billing'),
+        h('div', { className: 'text-zinc-100 text-[20px] tabular-nums font-semibold' },
+          (spend.hosts || []).filter(x => x.price_per_hour_usd > 0).length,
+          ' of ', (spend.hosts || []).length),
+        h('div', { className: 'text-zinc-600 text-[10px]' }, 'hosts with $/h set · others billed as on-prem'),
+      ),
+    ),
+
     h('div', { className: 'text-[12px] text-zinc-500 mb-2' }, 'Hosts'),
     h('div', { className: 'frame overflow-x-auto mb-6' },
       h('table', { className: 'w-full data-table' },
@@ -2784,12 +2827,14 @@ function Cluster({ api, me, authedAt }) {
           h('tr', null,
             h('th', null, 'id'), h('th', null, 'state'), h('th', null, 'region/zone'),
             h('th', null, 'public ip'), h('th', null, 'capacity'), h('th', null, 'allocated'),
-            h('th', null, 'actual cpu'), h('th', null, 'sandboxes'), h('th', null, 'last hb'),
+            h('th', null, 'actual cpu'), h('th', null, 'sandboxes'),
+            h('th', null, 'pricing · spend'),
+            h('th', null, 'last hb'),
             h('th', { className: 'text-right' }, 'actions'),
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          hosts == null ? h('tr', null, h('td', { colSpan: 10, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
-          : hosts.length === 0 ? h('tr', null, h('td', { colSpan: 10, className: 'py-12 text-center text-zinc-500' },
+          hosts == null ? h('tr', null, h('td', { colSpan: 11, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+          : hosts.length === 0 ? h('tr', null, h('td', { colSpan: 11, className: 'py-12 text-center text-zinc-500' },
               h('div', { className: 'mb-2 text-zinc-400' }, 'No hosts in this cluster yet.'),
               h('div', { className: 'text-[12px]' }, 'Click + add host to mint a bootstrap token + installer.')))
           : hosts.map(host => h('tr', { key: host.id },
@@ -2820,6 +2865,50 @@ function Cluster({ api, me, authedAt }) {
                 );
               })()),
               h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' }, host.sandbox_count ?? '—'),
+              // ── Pricing + spend column (admin editable) ─────────────
+              h('td', { className: 'text-[12px] whitespace-nowrap' }, (() => {
+                const pphCents = host.pricePerHourCents ?? host.price_per_hour_cents ?? 0;
+                const lifetime = (host.lifetimeCostCents ?? host.lifetime_cost_cents ?? 0) / 100;
+                const sku      = host.providerSku ?? host.provider_sku ?? '';
+                const isEditing = !!editPrice[host.id];
+                if (isEditing) {
+                  const e = editPrice[host.id];
+                  return h('div', { className: 'flex flex-col gap-1' },
+                    h('div', { className: 'flex items-center gap-1' },
+                      h('span', { className: 'text-zinc-600 text-[10px]' }, '$'),
+                      h('input', {
+                        type: 'number', step: '0.01', min: '0',
+                        value: e.usdPerHour, onChange: ev => setEditPrice(p => ({ ...p, [host.id]: { ...p[host.id], usdPerHour: ev.target.value } })),
+                        className: 'input w-20 text-right py-0.5', title: 'USD per hour',
+                      }),
+                      h('span', { className: 'text-zinc-600 text-[10px]' }, '/h'),
+                    ),
+                    h('input', {
+                      type: 'text', placeholder: 'SKU',
+                      value: e.sku, onChange: ev => setEditPrice(p => ({ ...p, [host.id]: { ...p[host.id], sku: ev.target.value } })),
+                      className: 'input w-32 py-0.5 text-[11px]',
+                    }),
+                    h('label', { className: 'flex items-center gap-1 text-[10px] text-zinc-500' },
+                      h('input', { type: 'checkbox', checked: !!e.reset, onChange: ev => setEditPrice(p => ({ ...p, [host.id]: { ...p[host.id], reset: ev.target.checked } })) }),
+                      'reset lifetime'),
+                    h('div', { className: 'flex gap-1' },
+                      h('button', { className: 'btn-primary text-[10px] px-2 py-0.5', onClick: () => savePrice(host.id) }, 'save'),
+                      h('button', { className: 'btn-ghost text-[10px] px-2 py-0.5',
+                        onClick: () => setEditPrice(p => { const n = { ...p }; delete n[host.id]; return n; }) }, 'cancel'),
+                    ),
+                  );
+                }
+                return h('div', { className: 'flex flex-col leading-tight cursor-pointer hover:bg-zinc-900/30 -mx-2 px-2 py-0.5 rounded',
+                  onClick: () => setEditPrice(p => ({ ...p, [host.id]: { usdPerHour: (pphCents/100).toString(), sku, reset: false } })),
+                  title: 'click to edit pricing'
+                },
+                  pphCents > 0
+                    ? h('span', { className: 'text-emerald-400 tabular-nums' }, '$', (pphCents/100).toFixed(2), '/h')
+                    : h('span', { className: 'text-zinc-600' }, 'on-prem · $0'),
+                  sku && h('span', { className: 'text-zinc-500 text-[10px]' }, sku),
+                  pphCents > 0 && h('span', { className: 'text-zinc-500 text-[10px]' }, 'spent $', lifetime.toFixed(2)),
+                );
+              })()),
               h('td', { className: 'text-zinc-500 text-[12px]' },
                 (host.hb_age_s == null) ? '—' :
                 host.hb_age_s < 60  ? h('span', { className: 'text-emerald-500' }, host.hb_age_s, 's ago') :

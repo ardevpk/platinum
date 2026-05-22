@@ -98,6 +98,36 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(r[0]);
   })
 
+  // Admin-editable host pricing. Lets ops set the real $/h cost when a host
+  // joined without provider metadata (legacy on-prem boxes, or a cloud host
+  // whose provision script didn't carry SKU pricing). Used by the billing
+  // sampler to accrue lifetime_cost_cents.
+  // SKU is purely informational; price is the source of truth for spend.
+  .patch('/hosts/:id/pricing', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const body = z.object({
+      // price_per_hour_cents — integer USD cents. 0 = unknown/on-prem,
+      // billing sampler skips. Cap at 100 USD/h ($876k/yr) for sanity.
+      pricePerHourCents: z.number().int().min(0).max(10_000).optional(),
+      // SKU label as the provider names it ("g4dn.metal", "L4-1-24G").
+      providerSku:       z.string().max(120).optional(),
+      // Whether to reset lifetime_cost_cents to 0 (useful after switching
+      // pricing tiers — start the meter fresh from this point).
+      resetLifetime:     z.boolean().optional(),
+    }).parse(await c.req.json());
+    const updates: any = {};
+    if (body.pricePerHourCents !== undefined) updates.pricePerHourCents = body.pricePerHourCents;
+    if (body.providerSku       !== undefined) updates.providerSku       = body.providerSku;
+    if (body.resetLifetime) updates.lifetimeCostCents = 0;
+    if (Object.keys(updates).length === 0) return c.json({ error: 'no fields to update' }, 400);
+    const r = await db.update(hosts).set(updates).where(eq(hosts.id, c.req.param('id'))).returning({
+      id: hosts.id, pricePerHourCents: hosts.pricePerHourCents,
+      providerSku: hosts.providerSku, lifetimeCostCents: hosts.lifetimeCostCents,
+    });
+    if (!r[0]) return c.json({ error: 'host not found' }, 404);
+    return c.json(r[0]);
+  })
+
   // Hard-remove a host from the registry. Refuses if any live sandbox OR
   // any live volume still references the host — operator must drain those
   // first. host_commands cascade away (queue, not audit). Without the
