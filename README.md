@@ -90,22 +90,25 @@ const sbx = await dn.sandboxes.create({
 
 The scheduler exposes free capacity at `/v1/gpu/capacity` and `/v1/regions`, and the dashboard's spawn form gates the GPU input on this discovery (so users in regions without GPU hosts never see a knob that would 503). Each sandbox gets the GPU via Cloud Hypervisor's `--device path=/sys/bus/pci/devices/<bdf>,iommu=on` — real PCI passthrough with IOMMU isolation, not vGPU partitioning.
 
-**Verified end-to-end on AWS g4dn.metal** (8× Tesla T4, bare-metal x86, true IOMMU):
+**Verified end-to-end on AWS g4dn.metal** (8× Tesla T4, bare-metal x86, true IOMMU, PyTorch 2.5.1 + CUDA 12.1 baked into the `aec-cuda` template). Numbers from a single sandbox running [`verify/megabench.py`](verify/megabench.py); reproduce with `AEC_GPU_TPL=aec-cuda verify/p1-wave12-gpu-real-ml.sh`.
 
-| Workload | Measured |
-|---|---|
-| Cold-boot of GPU sandbox (16 GB rootfs, stock 6.8.0-117 kernel + CUDA 12.2 driver baked in) | **~66 s** |
-| `nvidia-smi -L` inside microVM | Tesla T4 (UUID, 15.5 GB free) |
-| `torch.cuda.is_available()` / `device_count()` | `True` / `1` |
-| PyTorch 2.5.1 + cu121 matmul (1024×1024 fp16) | **127 ms** first run incl. CUDA init |
-| Concurrent GPU-sandbox bin-packing | 8 sandboxes × 1 GPU each (wave11: 9/9 pass) |
-| Provisioning a fresh GPU host from CP | `POST /internal/admin/providers/:id/provision-host` → host ready in ~10 min |
+| Workload | Result | vs T4 spec |
+|---|---:|---|
+| Cold-boot incl. nvidia driver + CUDA init | **~66 s + 432 ms** | one-time |
+| `matmul 4096² fp16` (CUDA cores, not Tensor Cores) | **25.9 TFLOPS** | 40% of 65 TF TC peak |
+| `matmul 4096² fp32` | 4.5 TFLOPS | 55% of 8.1 TF peak |
+| `memcopy d2d 1 GiB` | **245 GB/s** | 76% of 320 GB/s peak |
+| **ResNet50 fp16 inference @ batch=64** | **883 imgs/s** (72 ms/batch) | matches A100-class throughput-per-$ |
+| ResNet50 fp16 @ batch=1 (latency) | 163 imgs/s (6.1 ms) | |
+| Attention `Q@Kᵀ + softmax + @V` seq=1024, batch=4, fp16 | 3.92 ms | |
+| Concurrent GPU-sandbox bin-packing | 8 × 1-GPU sandboxes (`verify/p1-wave11`: 9/9 pass) | |
+| Provisioning a fresh GPU host via CP | `POST /internal/admin/providers/:id/provision-host` → ready in ~10 min | |
 
 **Provider abstraction** — `cloud_providers` table holds AES-256-GCM-encrypted IAM creds; `infra/scripts/providers/{aws,scaleway,hetzner}.sh` are the per-cloud dispatchers. The unified `infra/scripts/host-install.sh` brings any provider's bare-metal box into the fleet with one command.
 
 **Spend tracking** — `GET /v1/admin/spend` returns per-host lifetime cost and the fleet's current $/hour and $/day burn rate, sampled every 60 s from each host's `price_per_hour_cents`. Recorded at provision time; for an AWS g4dn.metal box it's $7.82/hour ($187.68/day) on-demand.
 
-**Known gap** — heavy sustained CUDA inference on T4 passthrough hits NVRM `Xid 140` (uncorrectable ECC) after the first workload finishes. Requires host-side `unbind` + `bind` of the GPU to vfio-pci to recover. The fix path is the standard T4-VFIO tuning set (`nvidia.NVreg_RegisterPCIDriver=0`, `disable_idle_d3=1`, `pcie_acs_override=downstream` on the host kernel cmdline) plus an auto-rebind sweep on Xid in the host-agent. H100/A100 hosts on Voltage Park / Lambda / CoreWeave don't exhibit this — T4 is the cheapest VFIO-supported card to verify the integration.
+**Reaper interaction** — the CP's phantom-running reaper used to kill GPU sandboxes mid-CUDA-init when invm-agent took too long to answer a ping (cuBLAS/cuDNN loading hogs the guest vsock for 5–10 s). Fixed in `apps/api/src/reconciler.ts:198` + `apps/api/src/invmAgent.ts:103` — every in-flight `execInvm` short-circuits the phantom check to "alive", and `last_activity_at` bumps **before** the call so a hanging exec still counts as "user is here." Without this, the CUDA context never tore down cleanly and subsequent sandboxes hit NVRM Xid 140 on init.
 
 ## Quick start
 

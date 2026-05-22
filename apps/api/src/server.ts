@@ -311,6 +311,46 @@ app.get('/v1/gpu/capacity', async (c) => {
   });
 });
 
+// Fleet-wide capacity for ALL resources, not just GPU. Used by the spawn-modal
+// so users see "12 GiB free RAM of 256 GiB · 28 CPU free of 240" before they
+// pick a shape. Returns BOTH the ticket-aware free pool (cpu_total uses the
+// overcommit multiplier) AND the max-per-sandbox cap on each host — that cap
+// is what scheduler.refusePlacement compares to, so a user who knows the
+// largest single-host slot can size accordingly.
+app.get('/v1/capacity', async (c) => {
+  const { sql: sqlExpr } = await import('drizzle-orm');
+  const r = await db.execute(sqlExpr`
+    SELECT
+      COUNT(*) FILTER (WHERE state='ready')::int  AS hosts,
+      COALESCE(SUM(cpu_total),0)::int             AS cpu_total,
+      COALESCE(SUM(cpu_allocated),0)::int         AS cpu_alloc,
+      COALESCE(SUM(ram_total_mb),0)::bigint       AS ram_total_mb,
+      COALESCE(SUM(ram_allocated_mb),0)::bigint   AS ram_alloc_mb,
+      COALESCE(SUM(disk_total_gb),0)::int         AS disk_total_gb,
+      COALESCE(SUM(disk_allocated_gb),0)::int     AS disk_alloc_gb,
+      COALESCE(SUM(gpu_total),0)::int             AS gpu_total,
+      COALESCE(SUM(gpu_allocated),0)::int         AS gpu_alloc,
+      COUNT(*) FILTER (WHERE state='ready' AND gpu_total > 0)::int AS gpu_hosts,
+      -- Largest single-host headroom per resource — what the scheduler will
+      -- actually fit. Sum-based "free" is misleading when capacity is split
+      -- across hosts (5 + 5 = "10 free" but no single host fits cpu=10).
+      COALESCE(MAX(cpu_total - cpu_allocated) FILTER (WHERE state='ready'),0)::int     AS cpu_max_one_host,
+      COALESCE(MAX(ram_total_mb - ram_allocated_mb) FILTER (WHERE state='ready'),0)::bigint AS ram_max_one_host_mb,
+      COALESCE(MAX(disk_total_gb - disk_allocated_gb) FILTER (WHERE state='ready'),0)::int  AS disk_max_one_host_gb,
+      COALESCE(MAX(gpu_total - gpu_allocated) FILTER (WHERE state='ready'),0)::int   AS gpu_max_one_host
+    FROM hosts
+  `);
+  const row = (r as any[])[0] ?? {};
+  const toN = (v: any) => Number(v ?? 0);
+  return c.json({
+    hosts: toN(row.hosts),
+    cpu:  { total: toN(row.cpu_total),  free: Math.max(toN(row.cpu_total)  - toN(row.cpu_alloc),  0), maxOneHost: toN(row.cpu_max_one_host) },
+    ramMb:{ total: toN(row.ram_total_mb), free: Math.max(toN(row.ram_total_mb) - toN(row.ram_alloc_mb), 0), maxOneHost: toN(row.ram_max_one_host_mb) },
+    diskGb:{ total: toN(row.disk_total_gb), free: Math.max(toN(row.disk_total_gb) - toN(row.disk_alloc_gb), 0), maxOneHost: toN(row.disk_max_one_host_gb) },
+    gpu:  { total: toN(row.gpu_total), free: Math.max(toN(row.gpu_total) - toN(row.gpu_alloc), 0), maxOneHost: toN(row.gpu_max_one_host), hosts: toN(row.gpu_hosts) },
+  });
+});
+
 // Billing roll-up. Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
 app.get('/v1/billing/usage', async (c) => {
   const auth = c.get('auth');

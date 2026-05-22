@@ -934,14 +934,31 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // so unentitled users don't see a knob they can't use.
   const [gpus, setGpus]       = useState(0);
   const gpuEnabled = !!me?.features?.gpuEnabled;
-  // Cluster-wide GPU capacity (free/total across all ready hosts).
-  // Drives the helper-line under the GPUs input so users see "8 free of 8"
-  // before they pick a number — and the input clamps at gpuFree so they
-  // don't burn a request that scheduler-side returns 503.
-  const [gpuCap, setGpuCap] = useState({ gpuTotal: 0, gpuFree: 0, gpuHosts: 0 });
+  // Fleet capacity for ALL resources (cpu/ram/disk/gpu). One round-trip drives
+  // the live "free / maxOneHost" badge next to every input in the spawn modal,
+  // and the inputs clamp at maxOneHost so a user can't request a shape no
+  // single host can fit (5+5 free across 2 hosts ≠ a sandbox with cpu=10).
+  // Includes legacy gpuCap shape via `cap.gpu` for callers that hadn't migrated.
+  const [cap, setCap] = useState({
+    hosts: 0,
+    cpu:    { total: 0, free: 0, maxOneHost: 0 },
+    ramMb:  { total: 0, free: 0, maxOneHost: 0 },
+    diskGb: { total: 0, free: 0, maxOneHost: 0 },
+    gpu:    { total: 0, free: 0, maxOneHost: 0, hosts: 0 },
+  });
   useEffect(() => {
-    api.get('/v1/gpu/capacity').then(r => setGpuCap(r || { gpuTotal: 0, gpuFree: 0, gpuHosts: 0 })).catch(() => {});
+    let alive = true;
+    const load = () => api.get('/v1/capacity').then(r => alive && r && setCap(r)).catch(() => {});
+    load();
+    // Re-poll every 15 s so users see live updates if someone else lands a
+    // sandbox between when they opened the spawn form and when they hit submit.
+    // Cheap one-row query, no auth, very low traffic — not worth the
+    // open/close logic to scope it tighter.
+    const t = setInterval(load, 15_000);
+    return () => { alive = false; clearInterval(t); };
   }, [api, authedAt]);
+  // Legacy shape for older code paths reading `gpuCap.*`.
+  const gpuCap = { gpuTotal: cap.gpu.total, gpuFree: cap.gpu.free, gpuHosts: cap.gpu.hosts };
   // Region pin (optional). Blank = scheduler picks any region. Choices
   // come from /v1/regions which lists regions with at least one ready host.
   const [region, setRegion]   = useState('');
@@ -1114,8 +1131,54 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 
   // Spawn modal — all create options behind one button so the toolbar stays
   // clean. Template/type/specs/region/env/metadata all live in here.
+  // Helper to render the live "free of total" badge next to a resource label.
+  // Three colors: green (plenty), amber (tight), red (oversubscribed by your
+  // requested value). Compact + glanceable so users can size without thinking.
+  const capBadge = (label, free, total, requested, unit) => {
+    if (total <= 0) return h('span', { className: 'text-[10px] text-zinc-600' }, '· no capacity');
+    const pctFree = free / total;
+    const color = requested > free ? 'text-red-400' : pctFree < 0.15 ? 'text-amber-400' : 'text-emerald-400/80';
+    const human = (n) => unit === 'GiB' ? `${n} GiB` : unit === 'MiB' ? `${(n/1024).toFixed(1)} GiB` : String(n);
+    return h('span', { className: `text-[10px] ${color}`, title: `${free} of ${total} ${unit||''} free across fleet` },
+      `· ${human(free)} free of ${human(total)}`);
+  };
+
+  // One row = label + free/total badge + numeric input. Clamps at the
+  // single-host max so a request that no host can fit is impossible to even
+  // type. The fleet "free" is informational; "maxOneHost" is the actual ceiling.
+  const ResourceField = ({ label, value, setValue, unit, free, total, maxOneHost, step, min, hardMax, suffix, disabled, disabledHint }) => {
+    const reqN = Number(value) || 0;
+    const max = Math.max(min, Math.min(hardMax ?? maxOneHost ?? total, maxOneHost ?? total));
+    return h('div', { className: 'flex items-center justify-between gap-3 py-1.5' },
+      h('div', { className: 'flex flex-col gap-0.5 flex-1 min-w-0' },
+        h('div', { className: 'flex items-center gap-2' },
+          h('span', { className: 'text-[12px] text-zinc-300' }, label),
+          disabled
+            ? h('span', { className: 'text-[10px] text-zinc-600' }, '· ' + (disabledHint || 'locked'))
+            : capBadge(label, free, total, reqN, unit),
+        ),
+        maxOneHost != null && total > 0 && !disabled && h('span', { className: 'text-[10px] text-zinc-600' },
+          `largest single host: ${unit === 'MiB' ? (maxOneHost/1024).toFixed(1) + ' GiB' : maxOneHost + ' ' + (unit||'')}`),
+      ),
+      h('input', {
+        type: 'number', min, max, step,
+        value, onChange: e => setValue(e.target.value),
+        disabled,
+        className: 'input w-28 text-right ' + (disabled ? 'opacity-50 cursor-not-allowed' : reqN > max ? 'border-red-700/60' : ''),
+      }),
+      suffix && h('span', { className: 'text-[11px] text-zinc-500 w-10' }, suffix),
+    );
+  };
+
+  // Optional fields fold (env + metadata). Hidden by default — most spawns
+  // don't need them and they're what made the modal feel like a wall of inputs.
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
   const spawnModal = spawnOpen && h(Modal, {
-    title: 'Spawn sandbox', subtitle: 'New Cloud Hypervisor microVM — typically up in ~1 s on a warm pool.',
+    title: 'Spawn sandbox',
+    subtitle: cap.hosts > 0
+      ? `Fleet: ${cap.hosts} ready hosts · ${cap.cpu.free}/${cap.cpu.total} vCPU · ${(cap.ramMb.free/1024).toFixed(0)}/${(cap.ramMb.total/1024).toFixed(0)} GiB RAM · ${cap.gpu.free}/${cap.gpu.total} GPU free`
+      : 'New Cloud Hypervisor microVM — typically up in ~1 s on a warm pool.',
     onClose: () => !creating && setSpawnOpen(false), wide: true,
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', onClick: () => setSpawnOpen(false), disabled: creating }, 'Cancel'),
@@ -1127,8 +1190,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       }, creating ? 'spawning…' : 'Spawn sandbox'),
     ),
   },
-    h('div', { className: 'grid grid-cols-2 gap-4' },
-      h('label', { className: 'flex flex-col gap-1 col-span-2' },
+    h('div', { className: 'flex flex-col gap-4' },
+      // ── 1. Template (one-line picker + helper) ───────────────────────────
+      h('div', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Template'),
         h('select', {
           value: tpl, onChange: e => setTpl(e.target.value), className: 'input',
@@ -1140,82 +1204,63 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                 t.name + (t.orgId ? ' (org)' : ' (global)') + (t.region ? ' · ' + t.region : ''),
               )),
         ),
-        h('span', { className: 'text-[11px] text-zinc-600' }, 'CPU / RAM / disk default to this template; you can override below.'),
       ),
 
-      h('label', { className: 'flex flex-col gap-1 col-span-2' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Lifecycle type'),
-        h('div', { className: 'flex gap-2' },
-          h('button', {
-            type: 'button',
-            onClick: () => setSbxType('persistent'),
-            className: 'flex-1 frame px-3 py-2 text-left text-[12px] ' + (sbxType === 'persistent' ? 'border-brand-500 bg-brand-500/10' : 'frame-hover'),
+      // ── 2. Lifecycle (segmented toggle, single row) ──────────────────────
+      h('div', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Lifecycle'),
+        h('div', { className: 'flex gap-0 rounded overflow-hidden border border-zinc-800' },
+          ['persistent','ephemeral'].map(t => h('button', {
+            key: t, type: 'button', onClick: () => setSbxType(t),
+            className: 'flex-1 px-3 py-2 text-[12px] transition ' +
+              (sbxType === t
+                ? (t === 'persistent' ? 'bg-brand-500/15 text-brand-300' : 'bg-amber-500/15 text-amber-300')
+                : 'bg-zinc-950 text-zinc-500 hover:text-zinc-300'),
           },
-            h('div', { className: 'text-zinc-100 text-[13px]' }, 'persistent'),
-            h('div', { className: 'text-zinc-500' }, 'Stays around until you delete it. No auto-stop.'),
-          ),
-          h('button', {
-            type: 'button',
-            onClick: () => setSbxType('ephemeral'),
-            className: 'flex-1 frame px-3 py-2 text-left text-[12px] ' + (sbxType === 'ephemeral' ? 'border-amber-500 bg-amber-500/10' : 'frame-hover'),
-          },
-            h('div', { className: 'text-zinc-100 text-[13px]' }, 'ephemeral'),
-            h('div', { className: 'text-zinc-500' }, 'Auto-stop 15 min idle · archive 7 d · delete 30 d.'),
-          ),
+            h('span', { className: 'font-medium' }, t),
+            h('span', { className: 'ml-2 opacity-60' },
+              t === 'persistent' ? '· no auto-stop' : '· auto-stop 15 min · delete 30 d'),
+          )),
         ),
       ),
 
-      h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'CPU'),
-        h('input', { type: 'number', min: 1, max: 64, step: 1, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' }),
-      ),
-      h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'RAM (MiB)'),
-        h('input', { type: 'number', min: 64, max: 32768, step: 64, value: ram, onChange: e => setRam(e.target.value), className: 'input' }),
-      ),
-      h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Disk (GiB)'),
-        h('input', { type: 'number', min: 1, max: 100, step: 1, value: disk, onChange: e => setDisk(e.target.value), className: 'input' }),
-      ),
-      // GPU input — always rendered for discoverability. Three states:
-      //   1. org has flag + cluster has free GPUs   → enabled, shows "N free of M"
-      //   2. org has flag + cluster has no GPUs     → enabled but capped at 0, shows "no GPU hosts in fleet"
-      //   3. org doesn't have flag                  → disabled, shows "ask admin to enable"
-      // Always visible so users know GPU is a thing here (instead of hiding).
-      h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 flex items-center gap-2' },
-          'GPUs',
-          !gpuEnabled
-            ? h('span', { className: 'text-[10px] text-zinc-600' }, '· locked — ask admin to enable')
-            : gpuCap.gpuTotal === 0
-              ? h('span', { className: 'text-[10px] text-amber-400/80' }, '· no GPU hosts in fleet')
-              : h('span', { className: 'text-[10px] text-emerald-400/80' },
-                  `· ${gpuCap.gpuFree} free of ${gpuCap.gpuTotal} (${gpuCap.gpuHosts} host${gpuCap.gpuHosts === 1 ? '' : 's'})`),
-        ),
-        h('input', {
-          type: 'number', min: 0,
-          max: gpuEnabled && gpuCap.gpuTotal > 0 ? Math.min(gpuCap.gpuFree || gpuCap.gpuTotal, 8) : 0,
-          step: 1, value: gpus,
-          disabled: !gpuEnabled || gpuCap.gpuTotal === 0,
-          onChange: e => setGpus(e.target.value),
-          className: 'input ' + (gpuEnabled && gpuCap.gpuTotal > 0 ? '' : 'opacity-50 cursor-not-allowed'),
-          title: gpuEnabled
-            ? 'Per-sandbox NVIDIA GPU via VFIO passthrough. Scheduler picks a host with free GPU capacity.'
-            : 'GPU passthrough is gated per-org. Admin enables via POST /internal/admin/orgs/:id/gpu-enabled.',
+      // ── 3. Resources — one compact row per resource w/ live capacity ─────
+      h('div', { className: 'frame px-3 py-1 divide-y divide-zinc-900' },
+        h(ResourceField, {
+          label: 'CPU', unit: '', value: cpu, setValue: setCpu, step: 1, min: 1, hardMax: 64,
+          free: cap.cpu.free, total: cap.cpu.total, maxOneHost: cap.cpu.maxOneHost, suffix: 'cores',
+        }),
+        h(ResourceField, {
+          label: 'RAM', unit: 'MiB', value: ram, setValue: setRam, step: 256, min: 64, hardMax: 32768,
+          free: cap.ramMb.free, total: cap.ramMb.total, maxOneHost: cap.ramMb.maxOneHost, suffix: 'MiB',
+        }),
+        h(ResourceField, {
+          label: 'Disk', unit: 'GiB', value: disk, setValue: setDisk, step: 1, min: 1, hardMax: 100,
+          free: cap.diskGb.free, total: cap.diskGb.total, maxOneHost: cap.diskGb.maxOneHost, suffix: 'GiB',
+        }),
+        h(ResourceField, {
+          label: 'GPUs', unit: '', value: gpus, setValue: setGpus, step: 1, min: 0, hardMax: 8,
+          free: cap.gpu.free, total: cap.gpu.total, maxOneHost: cap.gpu.maxOneHost, suffix: 'GPU',
+          disabled: !gpuEnabled,
+          disabledHint: !gpuEnabled ? 'admin must enable for your org' : '',
         }),
       ),
-      h('label', { className: 'flex flex-col gap-1' },
+
+      // ── 4. Region pin ────────────────────────────────────────────────────
+      h('div', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Region'),
         regions.length === 0
           ? h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2' },
               'No regions with ready hosts. Ask your admin — host fleet is managed from the operator panel.')
           : h('select', { value: region, onChange: e => setRegion(e.target.value), className: 'input' },
-              h('option', { value: '' }, 'any (scheduler picks)'),
-              regions.map(r => h('option', { key: r.region, value: r.region }, r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'))),
-            ),
+              h('option', { value: '' }, `any (scheduler picks the best fit)`),
+              regions.map(r => h('option', { key: r.region, value: r.region },
+                r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's') +
+                (r.gpuTotal > 0 ? ` · ${r.gpuTotal - r.gpuAllocated}/${r.gpuTotal} GPU free` : '')))),
       ),
 
-      vols.length > 0 && h('div', { className: 'flex flex-col gap-1 col-span-2' },
+      // ── 5. Volumes (only when present) ──────────────────────────────────
+      vols.length > 0 && h('div', { className: 'flex flex-col gap-1' },
         h('div', { className: 'flex items-center justify-between' },
           h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
             `Volumes (${volIds.length} of ${vols.length} selected)`),
@@ -1232,37 +1277,34 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                 (disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/40'),
               title: disabled ? 'volume on a different host than your other selection' : '',
             },
-              h('input', {
-                type: 'checkbox', checked, disabled,
-                onChange: () => !disabled && toggleVol(v.id),
-                className: 'accent-brand-500',
-              }),
+              h('input', { type: 'checkbox', checked, disabled,
+                onChange: () => !disabled && toggleVol(v.id), className: 'accent-brand-500' }),
               h('span', { className: 'font-mono text-zinc-200 flex-1 truncate' }, v.id),
               h('span', { className: 'text-zinc-500' }, `${v.sizeGb ?? v.size_gb} GiB`),
               h('span', { className: 'text-zinc-600' }, v.mountPath ?? v.mount_path ?? '/mnt/data'),
             );
           })
         ),
-        h('span', { className: 'text-[11px] text-zinc-600' },
-          'Cold-attach at create. Sandbox lands on the volume\'s host. Manage volumes in the Volumes tab.'),
       ),
 
-      h('label', { className: 'flex flex-col gap-1 col-span-2' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Env vars (optional)'),
-        h('textarea', {
-          value: envRaw, onChange: e => setEnvRaw(e.target.value),
-          placeholder: '{}  // JSON object · e.g. {"API_KEY": "..."}',
-          className: 'input font-mono', rows: 2,
-        }),
-      ),
-
-      h('label', { className: 'flex flex-col gap-1 col-span-2' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Metadata (optional)'),
-        h('textarea', {
-          value: metadataRaw, onChange: e => setMetadataRaw(e.target.value),
-          placeholder: '{}  // any JSON object — surfaced on /v1/sandboxes/:id',
-          className: 'input font-mono', rows: 2,
-        }),
+      // ── 6. Advanced (env + metadata) — collapsed by default ─────────────
+      h('div', { className: 'flex flex-col gap-1' },
+        h('button', {
+          type: 'button', onClick: () => setAdvancedOpen(o => !o),
+          className: 'text-[11px] uppercase tracking-wider text-zinc-500 hover:text-zinc-300 self-start flex items-center gap-1',
+        }, advancedOpen ? '▾' : '▸', 'Advanced (env vars · metadata)'),
+        advancedOpen && h('div', { className: 'flex flex-col gap-3 mt-1' },
+          h('label', { className: 'flex flex-col gap-1' },
+            h('span', { className: 'text-[10px] text-zinc-500' }, 'Env vars · JSON'),
+            h('textarea', { value: envRaw, onChange: e => setEnvRaw(e.target.value),
+              placeholder: '{"API_KEY": "..."}', className: 'input font-mono', rows: 2 }),
+          ),
+          h('label', { className: 'flex flex-col gap-1' },
+            h('span', { className: 'text-[10px] text-zinc-500' }, 'Metadata · JSON, surfaced on /v1/sandboxes/:id'),
+            h('textarea', { value: metadataRaw, onChange: e => setMetadataRaw(e.target.value),
+              placeholder: '{"name": "my-experiment"}', className: 'input font-mono', rows: 2 }),
+          ),
+        ),
       ),
     ),
   );
