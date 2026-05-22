@@ -296,6 +296,69 @@ function ToastHost() {
     )),
   );
 }
+// ── confirm modal ─────────────────────────────────────────────────
+// Drop-in replacement for window.confirm() — returns a Promise<boolean>.
+// Native confirm() is jarring (system-default styling, blocks every event
+// loop, looks unstyled). This uses our Modal infra + supports a "danger"
+// variant for destructive actions (red Confirm button) plus an optional
+// "type the resource name to confirm" guard for high-stakes deletes.
+//
+// Usage:
+//   if (!await confirm({ title: 'Delete sandbox?', danger: true })) return;
+//   if (!await confirm({ title: 'Drop database?', body: 'Type DROP to confirm',
+//                        confirmWord: 'DROP', danger: true })) return;
+const _confirmSubs = new Set();
+let _confirmSeq = 0;
+function confirm(opts) {
+  // Accept a string shorthand: confirm("Delete?")
+  if (typeof opts === 'string') opts = { title: opts };
+  return new Promise((resolve) => {
+    const id = ++_confirmSeq;
+    _confirmSubs.forEach(fn => fn({ type: 'open', id, opts, resolve }));
+  });
+}
+function ConfirmHost() {
+  const [active, setActive] = useState(null);   // {id, opts, resolve}
+  const [typed, setTyped] = useState('');
+  useEffect(() => {
+    const sub = (e) => {
+      if (e.type === 'open') { setTyped(''); setActive(e); }
+    };
+    _confirmSubs.add(sub);
+    return () => { _confirmSubs.delete(sub); };
+  }, []);
+  if (!active) return null;
+  const { opts, resolve } = active;
+  const wordOk = !opts.confirmWord || typed.trim() === opts.confirmWord;
+  const close = (val) => { setActive(null); resolve(val); };
+  const danger = !!opts.danger;
+  return h(Modal, {
+    title: opts.title || 'Confirm',
+    subtitle: opts.subtitle,
+    onClose: () => close(false),
+    footer: h(React.Fragment, null,
+      h('button', { className: 'btn-ghost', onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
+      h('button', {
+        className: danger ? 'btn-danger' : 'btn-primary',
+        disabled: !wordOk,
+        onClick: () => close(true),
+      }, opts.confirmLabel || (danger ? 'Delete' : 'Confirm')),
+    ),
+  },
+    opts.body && h('div', { className: 'text-[13px] text-zinc-300 whitespace-pre-line' }, opts.body),
+    opts.confirmWord && h('div', { className: 'mt-4 flex flex-col gap-1' },
+      h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
+        'Type ', h('code', { className: 'text-zinc-300' }, opts.confirmWord), ' to confirm'),
+      h('input', {
+        autoFocus: true,
+        value: typed, onChange: e => setTyped(e.target.value),
+        onKeyDown: e => { if (e.key === 'Enter' && wordOk) close(true); },
+        className: 'input',
+      }),
+    ),
+  );
+}
+
 function CopyButton({ value, label = 'copy' }) {
   const [hit, setHit] = useState(false);
   return h('button', {
@@ -1186,7 +1249,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 
   const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
   const sweepFailed = async () => {
-    if (!confirm(`Clear ${failedCount} failed-start sandbox${failedCount === 1 ? '' : 'es'}? They never started so this just hides the rows.`)) return;
+    if (!await confirm({
+      title: `Clear ${failedCount} failed-start sandbox${failedCount === 1 ? '' : 'es'}?`,
+      body: 'They never started so this just hides the rows. Compute capacity was already released.',
+      confirmLabel: 'Clear', danger: true,
+    })) return;
     try {
       const r = await api.post('/v1/sandboxes/sweep-failed', {});
       toast.success(`cleared ${r.swept} failed sandbox${r.swept === 1 ? '' : 'es'}`);
@@ -1613,7 +1680,10 @@ function ShareFilesModal({ api, sandbox, onClose }) {
   };
   const del = async (entry) => {
     const p = u.childPath(entry.name);
-    if (!confirm(`Delete ${entry.is_dir ? 'directory tree' : 'file'} "${p}"?`)) return;
+    if (!await confirm({
+      title: `Delete ${entry.is_dir ? 'directory tree' : 'file'}?`,
+      body: p, confirmLabel: 'Delete', danger: true,
+    })) return;
     try {
       await api.del(u.delUrl(p, entry.is_dir));
       await refresh();
@@ -1735,12 +1805,19 @@ function SnapshotsModal({ api, sandbox, onClose }) {
     } catch { /* toasted */ } finally { setBusy(false); }
   };
   const del = async (sid) => {
-    if (!confirm(`Delete snapshot ${sid}? Frees ~size on the host.`)) return;
+    if (!await confirm({
+      title: 'Delete snapshot?', body: sid + '\nFrees the underlying disk on the host.',
+      confirmLabel: 'Delete', danger: true,
+    })) return;
     try { await api.del(`/v1/sandboxes/${sandbox.id}/snapshots/${sid}`); toast.success('deleted'); await refresh(); }
     catch { /* toasted */ }
   };
   const restore = async (sid) => {
-    if (!confirm(`Restore ${sandbox.id} from snapshot ${sid}? Live state will be replaced.`)) return;
+    if (!await confirm({
+      title: 'Restore from snapshot?',
+      body: `Sandbox ${sandbox.id}\nfrom snapshot ${sid}\n\nLive in-VM state (RAM, running processes, scratch files) will be REPLACED with the snapshot. Volumes stay attached.`,
+      confirmLabel: 'Restore', danger: true,
+    })) return;
     try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); onClose(); }
     catch { /* toasted */ }
   };
@@ -1839,7 +1916,7 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
   };
 
   const revoke = async (p) => {
-    if (!confirm(`Revoke port ${p}?`)) return;
+    if (!await confirm({ title: `Revoke port ${p}?`, body: 'Any clients on this signed URL will start getting 401.', confirmLabel: 'Revoke', danger: true })) return;
     setBusy(true); setErr('');
     try {
       await api.del(`/v1/sandboxes/${sandbox.id}/expose/${p}`);
@@ -2105,7 +2182,11 @@ function Templates({ api, me, authedAt }) {
   const [editFor, setEditFor] = useState(null);
 
   const del = async (id, name) => {
-    if (!confirm(`Delete template "${name}"? Sandboxes already running on it keep working; new spawns from this template will fail.`)) return;
+    if (!await confirm({
+      title: `Delete template "${name}"?`,
+      body: 'Sandboxes already running on it keep working; new spawns from this template will fail.',
+      confirmWord: name, confirmLabel: 'Delete', danger: true,
+    })) return;
     try { await api.del(`/v1/templates/${id}`); setTick(x => x + 1); }
     catch (e) { setErr(String(e?.message || e)); }
   };
@@ -2461,7 +2542,10 @@ function Webhooks({ api, authedAt }) {
       setUrl(''); refresh();
     } catch (e) { setErr(String(e?.message || e)); }
   };
-  const del = async (id) => { if (confirm('Delete webhook?')) { try { await api.del(`/v1/webhooks/${id}`); refresh(); } catch (e) { setErr(String(e?.message || e)); } } };
+  const del = async (id) => {
+    if (!await confirm({ title: 'Delete webhook?', body: 'Any in-flight events stop firing. Retry queue is dropped.', confirmLabel: 'Delete', danger: true })) return;
+    try { await api.del(`/v1/webhooks/${id}`); refresh(); } catch (e) { setErr(String(e?.message || e)); }
+  };
   const { sorted, sort, onSort } = useSorted(rows || []);
   return h(React.Fragment, null,
     h('div', { className: 'frame bg-zinc-950/40 p-4 mb-5 flex flex-wrap items-end gap-3' },
@@ -2613,12 +2697,16 @@ function Volumes({ api, me, authedAt }) {
   }, [api]);
   useEffect(() => { loadSbxs(); }, [loadSbxs, authedAt]);
   const detach = async (id) => {
-    if (!confirm('Detach this volume?\n\nIn-flight writes are flushed through the host page cache first (a few seconds). The volume stays allocated and can be re-attached.')) return;
+    if (!await confirm({
+      title: 'Detach volume?',
+      body: 'In-flight writes are flushed through the host page cache first (a few seconds). The volume stays allocated and can be re-attached.',
+      confirmLabel: 'Detach',
+    })) return;
     try { await api.post(`/v1/volumes/${id}/detach`, {}); toast.success('detached'); await refresh(); }
     catch { /* toasted */ }
   };
   const del = async (id) => {
-    if (!confirm('Delete this volume? Backing file is freed.')) return;
+    if (!await confirm({ title: 'Delete volume?', body: 'Backing file is freed on the host. This is not reversible.', confirmLabel: 'Delete', danger: true })) return;
     try { await api.del(`/v1/volumes/${id}`); toast.success('deleted'); await refresh(); }
     catch { /* toasted */ }
   };
@@ -2836,12 +2924,20 @@ function Cluster({ api, me, authedAt }) {
   };
   const delHost = async (id, sandboxCount) => {
     if (sandboxCount > 0) { toast.error(`drain + delete ${sandboxCount} sandbox(es) first`); return; }
-    if (!confirm(`Remove host ${id} from the registry? Underlying machine is NOT shut down.`)) return;
+    if (!await confirm({
+      title: 'Remove host from registry?',
+      body: `${id}\n\nUnderlying machine is NOT shut down. Refuses if any sandbox or volume still references it.`,
+      confirmLabel: 'Remove', danger: true,
+    })) return;
     try { await api.del(`/v1/admin/hosts/${id}`); toast.success('removed'); refresh(); }
     catch { /* toasted */ }
   };
   const delTok = async (id) => {
-    if (!confirm('Revoke this bootstrap token? Unused tokens become unusable; already-used ones are unchanged.')) return;
+    if (!await confirm({
+      title: 'Revoke bootstrap token?',
+      body: 'Unused tokens become unusable. Already-used ones (host already registered) are unaffected.',
+      confirmLabel: 'Revoke', danger: true,
+    })) return;
     try { await api.del(`/v1/admin/hosts/bootstrap-tokens/${id}`); refresh(); }
     catch { /* toasted */ }
   };
@@ -3133,7 +3229,11 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
     finally { setBusy(false); }
   };
   const revokeKey = async (id) => {
-    if (!confirm('Revoke this key? Any client using it will start failing immediately.')) return;
+    if (!await confirm({
+      title: 'Revoke API key?',
+      body: 'Any client using it will start getting 401 on the next request. This is not reversible — mint a new key if needed.',
+      confirmLabel: 'Revoke', danger: true,
+    })) return;
     await api.del('/v1/auth/api-keys/' + id);
     refreshKeys();
   };
@@ -3161,19 +3261,21 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
       setCreatedInvite(r);
       setInviteEmail('');
       refreshInvites();
-    } catch (e) { alert(String(e?.message || e)); }
+    } catch (e) { toast.error(String(e?.message || e)); }
   };
   const revokeInvite = async (id) => {
-    if (!confirm('Revoke this invite code?')) return;
+    if (!await confirm({ title: 'Revoke invite?', body: 'The invitee can no longer accept this code.', confirmLabel: 'Revoke', danger: true })) return;
     await api.del('/v1/auth/orgs/invites/' + id);
     refreshInvites();
   };
   const removeMember = async (userId, email) => {
     const self = userId === me?.user?.id;
-    const msg = self ? 'Leave this org? You can be re-invited later.' : `Remove ${email} from the org?`;
-    if (!confirm(msg)) return;
+    const ok = await confirm(self
+      ? { title: 'Leave this organization?', body: 'You can be re-invited later by any owner or admin.', confirmLabel: 'Leave', danger: true }
+      : { title: `Remove ${email}?`, body: 'They lose access to every sandbox + key scoped to this org.', confirmLabel: 'Remove', danger: true });
+    if (!ok) return;
     try { await api.del('/v1/auth/orgs/members/' + userId); }
-    catch (e) { alert(String(e?.message || e)); return; }
+    catch (e) { toast.error(String(e?.message || e)); return; }
     if (self) { location.href = '/dashboard'; return; }
     refreshMembers();
   };
@@ -3181,7 +3283,7 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
     try {
       await api.patch('/v1/auth/orgs/members/' + userId, { role: newRole });
       refreshMembers();
-    } catch (e) { alert(String(e?.message || e)); }
+    } catch (e) { toast.error(String(e?.message || e)); }
   };
   const acceptInvite = async () => {
     if (!acceptCode.trim()) return;
@@ -3565,6 +3667,7 @@ function App() {
     ),
     terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
     h(ToastHost, null),
+    h(ConfirmHost, null),
   );
 }
 
