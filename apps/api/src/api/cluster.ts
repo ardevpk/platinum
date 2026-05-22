@@ -36,6 +36,44 @@ function requireAdmin(c: any) {
 
 export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
+  // Fleet spend roll-up. Per-host cumulative cost ($) since the host was
+  // registered, plus a fleet total. Sampled every 60s by billing.sampleHostSpend
+  // — no live AWS/Scaleway billing-API scraping needed. Hosts with price=0
+  // (on-prem) report 0.00 and are skipped from the rate calc.
+  .get('/spend', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const rows = await db.execute(sql`
+      SELECT id, provider, provider_sku, provider_region, state,
+             price_per_hour_cents,
+             lifetime_cost_cents,
+             extract(epoch from now() - created_at)::bigint AS uptime_s
+        FROM ${hosts}
+       ORDER BY lifetime_cost_cents DESC NULLS LAST, created_at
+    `) as any[];
+    let totalCents = 0;
+    let rateCentsPerHour = 0;
+    const per: any[] = [];
+    for (const r of rows) {
+      const c2 = Number(r.lifetime_cost_cents ?? 0);
+      const pph = Number(r.price_per_hour_cents ?? 0);
+      totalCents += c2;
+      if (r.state !== 'lost' && r.state !== 'gone') rateCentsPerHour += pph;
+      per.push({
+        id: r.id, provider: r.provider, sku: r.provider_sku,
+        region: r.provider_region, state: r.state,
+        price_per_hour_usd: pph / 100,
+        lifetime_cost_usd: c2 / 100,
+        uptime_hours: Number(r.uptime_s ?? 0) / 3600,
+      });
+    }
+    return c.json({
+      hosts: per,
+      total_lifetime_usd: totalCents / 100,
+      current_burn_rate_usd_per_hour: rateCentsPerHour / 100,
+      current_burn_rate_usd_per_day: (rateCentsPerHour / 100) * 24,
+    });
+  })
+
   // ── Hosts CRUD (admin only) ──────────────────────────────────────────
   .get('/hosts', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;

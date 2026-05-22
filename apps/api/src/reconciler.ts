@@ -19,7 +19,7 @@
 import { db } from './db/client';
 import { sandboxes, hostCommands, volumes } from './db/schema';
 import { sql, eq } from 'drizzle-orm';
-import { pingInvm } from './invmAgent';
+import { pingInvm, hasInFlightExec } from './invmAgent';
 import { POOL_ORG_ID } from './warmPool';
 import { releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
@@ -181,6 +181,13 @@ async function cycle(): Promise<void> {
              ${userPingTick ? sql`OR s.started_at < NOW() - INTERVAL '60 seconds'` : sql`AND false`} )
        AND s.started_at IS NOT NULL
        AND s.started_at < NOW() - INTERVAL '30 seconds'
+       -- Recent successful exec / file-op proves the guest is alive even when
+       -- invm-agent is briefly unresponsive to a fresh ping (heavy CUDA init,
+       -- multi-GB pip install, long-running ML inference). Without this the
+       -- phantom counter ratchets to 3 while torch.cuda is busy loading
+       -- cuBLAS/cuDNN, and we reap a perfectly healthy GPU sandbox.
+       AND ( s.last_activity_at IS NULL
+             OR s.last_activity_at < NOW() - INTERVAL '90 seconds' )
        AND NOT EXISTS (
          SELECT 1 FROM ${hostCommands} hc
           WHERE hc.sandbox_id = s.id
@@ -195,7 +202,18 @@ async function cycle(): Promise<void> {
   const results: boolean[] = new Array(rows.length);
   for (let i = 0; i < rows.length; i += CONCURRENCY) {
     const batch = rows.slice(i, i + CONCURRENCY);
-    const r = await Promise.all(batch.map(row => pingInvm(row.id, 1500).catch(() => false)));
+    // 5 s ping window — generous enough that heavy GPU init (CUDA context
+    // creation, cudnn cache warmup), large dlopens, fsync-heavy installs,
+    // or in-VM short stalls don't trip a phantom miss. The 3-miss threshold
+    // below + 50 s userPingTick cadence still gives a hung-guest a ceiling
+    // of ~2.5–3 min before reaping, which is the right SLA.
+    // In-flight exec means user is actively driving the guest right now —
+    // even if ping times out (CUDA loading cuBLAS, ML inference, big pip
+    // install holding vsock), the sandbox is provably alive. Short-circuit
+    // those without spending a vsock round-trip.
+    const r = await Promise.all(batch.map(row =>
+      hasInFlightExec(row.id) ? Promise.resolve(true) : pingInvm(row.id, 5000).catch(() => false)
+    ));
     for (let j = 0; j < r.length; j++) results[i + j] = r[j];
   }
   for (let i = 0; i < rows.length; i++) {

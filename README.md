@@ -76,6 +76,37 @@ dnah_host_cpu_alloc_ratio{ip="51.159.214.43"} 0.16 # tickets sold
 
 Full methodology + per-VM cgroup fairness numbers + saturation timeline in [`PERF-REPORT-REALAPP.md`](PERF-REPORT-REALAPP.md).
 
+### GPU sandboxes (preview)
+
+Spawn a sandbox with one or more passthrough GPUs by setting `gpus`:
+
+```ts
+const sbx = await dn.sandboxes.create({
+  template: "aec-cuda",
+  cpu: 8, ram_mb: 16384, disk_gb: 20,
+  gpus: 1,                        // claims one VFIO-bound GPU; scheduler bin-packs across hosts
+});
+```
+
+The scheduler exposes free capacity at `/v1/gpu/capacity` and `/v1/regions`, and the dashboard's spawn form gates the GPU input on this discovery (so users in regions without GPU hosts never see a knob that would 503). Each sandbox gets the GPU via Cloud Hypervisor's `--device path=/sys/bus/pci/devices/<bdf>,iommu=on` — real PCI passthrough with IOMMU isolation, not vGPU partitioning.
+
+**Verified end-to-end on AWS g4dn.metal** (8× Tesla T4, bare-metal x86, true IOMMU):
+
+| Workload | Measured |
+|---|---|
+| Cold-boot of GPU sandbox (16 GB rootfs, stock 6.8.0-117 kernel + CUDA 12.2 driver baked in) | **~66 s** |
+| `nvidia-smi -L` inside microVM | Tesla T4 (UUID, 15.5 GB free) |
+| `torch.cuda.is_available()` / `device_count()` | `True` / `1` |
+| PyTorch 2.5.1 + cu121 matmul (1024×1024 fp16) | **127 ms** first run incl. CUDA init |
+| Concurrent GPU-sandbox bin-packing | 8 sandboxes × 1 GPU each (wave11: 9/9 pass) |
+| Provisioning a fresh GPU host from CP | `POST /internal/admin/providers/:id/provision-host` → host ready in ~10 min |
+
+**Provider abstraction** — `cloud_providers` table holds AES-256-GCM-encrypted IAM creds; `infra/scripts/providers/{aws,scaleway,hetzner}.sh` are the per-cloud dispatchers. The unified `infra/scripts/host-install.sh` brings any provider's bare-metal box into the fleet with one command.
+
+**Spend tracking** — `GET /v1/admin/spend` returns per-host lifetime cost and the fleet's current $/hour and $/day burn rate, sampled every 60 s from each host's `price_per_hour_cents`. Recorded at provision time; for an AWS g4dn.metal box it's $7.82/hour ($187.68/day) on-demand.
+
+**Known gap** — heavy sustained CUDA inference on T4 passthrough hits NVRM `Xid 140` (uncorrectable ECC) after the first workload finishes. Requires host-side `unbind` + `bind` of the GPU to vfio-pci to recover. The fix path is the standard T4-VFIO tuning set (`nvidia.NVreg_RegisterPCIDriver=0`, `disable_idle_d3=1`, `pcie_acs_override=downstream` on the host kernel cmdline) plus an auto-rebind sweep on Xid in the host-agent. H100/A100 hosts on Voltage Park / Lambda / CoreWeave don't exhibit this — T4 is the cheapest VFIO-supported card to verify the integration.
+
 ## Quick start
 
 ```bash

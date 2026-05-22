@@ -672,9 +672,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Direct vsock to in-VM agent — skip the host_commands queue. p50 ~5-30ms vs 500ms queued.
     if (sbx.internalIp) {
+      // Bump activity BEFORE the call so a long-running exec (heavy CUDA
+      // init, ML inference) is treated as "user is here" by the phantom
+      // reaper even while invm-agent is too busy to answer pingInvm. Without
+      // this, a 90-s torch.cuda.init() returning slowly leads to no activity
+      // bump until completion, and the reaper kills the live sandbox mid-call.
+      db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
       try {
         const result = await execInvm(sbx.id, cmdToRun, body.timeout_ms);
-        // Fire-and-forget audit + activity touch — neither blocks the response.
+        // Fire-and-forget audit + final activity touch on success.
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
         db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
         return c.json({ result, error: result.ok ? undefined : result.error });

@@ -99,8 +99,26 @@ export const vsockProxyPort: () => number = () => PROXY_PORT;
 
 type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string };
 
+// In-flight exec counter per sandbox. The phantom-running reaper in
+// reconciler.ts queries this to skip sandboxes that are mid-call (e.g.
+// long CUDA inference, multi-GB pip install) — invm-agent legitimately
+// can't answer a fresh ping while a heavy exec is hogging vsock.
+const _inFlightExecs = new Map<string, number>();
+export function inFlightExecCount(sandboxId: string): number {
+  return _inFlightExecs.get(sandboxId) ?? 0;
+}
+export function hasInFlightExec(sandboxId: string): boolean {
+  return (_inFlightExecs.get(sandboxId) ?? 0) > 0;
+}
+
 export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000): Promise<ExecResult> {
-  return await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs }, timeoutMs + 2000);
+  _inFlightExecs.set(sandboxId, (_inFlightExecs.get(sandboxId) ?? 0) + 1);
+  try {
+    return await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs }, timeoutMs + 2000);
+  } finally {
+    const c = (_inFlightExecs.get(sandboxId) ?? 1) - 1;
+    if (c <= 0) _inFlightExecs.delete(sandboxId); else _inFlightExecs.set(sandboxId, c);
+  }
 }
 
 export async function pingInvm(sandboxId: string, timeoutMs = 1000): Promise<boolean> {

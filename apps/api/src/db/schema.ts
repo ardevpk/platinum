@@ -151,6 +151,20 @@ export const hosts = pgTable('hosts', {
   providerInstanceId: text('provider_instance_id').notNull().default(''),
   providerRegion:     text('provider_region').notNull().default(''),
   providerId:         text('provider_id').references(() => cloudProviders.id, { onDelete: 'set null' }),
+  // Cost tracking. Per-hour list price in USD cents (1¢ resolution is fine
+  // for hosts costing $0.10–$50/h). Recorded at provision time from the
+  // provider's pricing table (see infra/scripts/providers/*.sh `--print-price`)
+  // so the billing sampler can attribute spend to a real source of truth
+  // without scraping the cloud API every minute. 0 = unknown / on-prem.
+  pricePerHourCents:  integer('price_per_hour_cents').notNull().default(0),
+  // Lifetime cumulative cost (USD cents) — updated each minute by the
+  // billing sampler: cents += (uptime_seconds / 3600) * pricePerHourCents.
+  // Lets `/v1/admin/spend` answer "what did this fleet cost since
+  // first registration?" without joining heartbeats.
+  lifetimeCostCents:  integer('lifetime_cost_cents').notNull().default(0),
+  // SKU label as the provider returned it ("g4dn.metal", "L4-1-24G", "GEX44").
+  // Pure metadata; the price column is the source of truth for billing.
+  providerSku:        text('provider_sku').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),

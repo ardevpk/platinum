@@ -34,9 +34,24 @@ export function startBillingSampler(): void {
   (async () => {
     while (true) {
       try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
+      try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       await Bun.sleep(60_000);
     }
   })();
+}
+
+// Per-cycle host spend roll-up. Every 60 s, each ready host accumulates
+// (60 / 3600) * price_per_hour_cents into lifetime_cost_cents. The number
+// surfaces in /v1/admin/spend so the admin panel can show "you've burned
+// $X on cloud hosts since they were provisioned" without scraping AWS / Scaleway
+// billing APIs. Hosts with price=0 (on-prem / unknown) are skipped silently.
+async function sampleHostSpend(): Promise<void> {
+  await db.execute(sql`
+    UPDATE hosts
+       SET lifetime_cost_cents = lifetime_cost_cents + (price_per_hour_cents / 60)
+     WHERE price_per_hour_cents > 0
+       AND state NOT IN ('lost', 'gone')
+  `);
 }
 
 // Called from POST /v1/sandboxes when a fresh sandbox is materialized
