@@ -45,3 +45,4 @@ tmp/
 *.snap
 vmlinux
 initramfs.cpio*
+.claude/
