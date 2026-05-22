@@ -355,16 +355,21 @@ sec "§G · capacity edge / scheduler"
 
 # G.1: verify scheduler refuses when AEC_HOST_CPU_REFUSE_PCT exceeded (one-shot)
 # Temporarily set gate very low, spawn cold (disk_gb=3 bypasses pool), expect 503.
+# Use gate=0 — `COALESCE((metadata->>'cpu_used_pct')::float, 0) < 0` is never
+# true, so EVERY ready host refuses regardless of actual load. Setting it to
+# a low-but-nonzero value (e.g. 5) was fine when the cluster only had loaded
+# hosts, but a brand-new idle host (gpu host coming up cold, cpu_used_pct≈0)
+# legitimately passes the gate and the test reports a false "BUG".
 ORIG_GATE=$(ssh daytonah-cp "sudo grep -oE 'AEC_HOST_CPU_REFUSE_PCT=.*' /etc/dnah.env | cut -d= -f2")
-ssh daytonah-cp "sudo sed -i 's/AEC_HOST_CPU_REFUSE_PCT=.*/AEC_HOST_CPU_REFUSE_PCT=5/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
+ssh daytonah-cp "sudo sed -i 's/AEC_HOST_CPU_REFUSE_PCT=.*/AEC_HOST_CPU_REFUSE_PCT=0/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
 sleep 8
 R=$(api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":3}')
 ERR=$(echo "$R" | jq -r '.error // ""')
 ID=$(echo "$R" | jq -r '.id // empty')
 if [ -z "$ID" ] && echo "$ERR" | grep -qi "no capacity"; then
-  pass "G.1 scheduler refuses when CPU gate=5%" "503: $ERR"
+  pass "G.1 scheduler refuses when CPU gate=0%" "503: $ERR"
 elif [ -n "$ID" ]; then
-  bug "G.1 scheduler did NOT refuse with gate=5%" "spawn succeeded ($ID)"
+  bug "G.1 scheduler did NOT refuse with gate=0%" "spawn succeeded ($ID)"
   echo "$ID" >> "$DEL_FILE"
 else
   fail "G.1 scheduler refuse" "got: $R"
