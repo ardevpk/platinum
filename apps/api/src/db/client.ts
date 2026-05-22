@@ -2,7 +2,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 import * as schema from './schema';
 
-const DEFAULT_URL = 'postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah';
+const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 const url = process.env.DATABASE_URL ?? DEFAULT_URL;
 if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
   throw new Error('refusing to start: DATABASE_URL still has the dev "devpass_change_me" placeholder but PT_PRODUCTION=1');
@@ -31,7 +31,7 @@ export const sql = postgres(url, {
   // is a numeric PG GUC. Cast through the option bag to dodge the strict-mode mismatch.
   connection: {
     statement_timeout: 30000,
-    application_name: `daytonah-cp-${process.pid}`,
+    application_name: `platinum-cp-${process.pid}`,
   } as any,
 });
 export const db = drizzle(sql, { schema });

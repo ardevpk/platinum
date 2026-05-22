@@ -140,10 +140,10 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
 
     // Locate the provider script. Two candidate paths so this works in dev
-    // (./infra/scripts/...) and on prod (/opt/daytonah/infra/scripts/...).
+    // (./infra/scripts/...) and on prod (/opt/platinum/infra/scripts/...).
     const scriptCandidates = [
       `${process.cwd()}/../../infra/scripts/providers/${p.kind}.sh`,
-      `/opt/daytonah/infra/scripts/providers/${p.kind}.sh`,
+      `/opt/platinum/infra/scripts/providers/${p.kind}.sh`,
     ];
     const script = scriptCandidates.find(existsSync);
     if (!script) return c.json({ error: `provider script not found for kind=${p.kind}`, looked_at: scriptCandidates }, 500);

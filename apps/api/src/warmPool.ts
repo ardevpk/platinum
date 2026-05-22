@@ -33,7 +33,7 @@ type PoolConfig = {
   envVars?: Record<string, string>;
   // Optional: an HTTP path inside the guest that must return 2xx before the
   // builder VM is snapshotted. Without this, the snapshot happens as soon as
-  // vsock RPC is up — which is fine for dnah-base but NOT for images like
+  // vsock RPC is up — which is fine for pt-base but NOT for images like
   // Kortix where the user-facing service (s6 → opencode → kortix-master) needs
   // an extra ~30 s before /kortix/health flips to runtimeReady=true.
   readyHttp?:  { port: number; path: string; timeoutSec: number };
@@ -55,7 +55,7 @@ export const POOL_CONFIGS: PoolConfig[] = [
   // disk_gb MUST match the API default in apps/api/src/api/sandboxes.ts
   // (`disk_gb: z.number().default(2)`). If they drift, tryClaim() will never
   // match a pool sandbox and every create silently goes cold-boot.
-  { template: "dnah-base",       cpu: 1, ramMb: 256,  diskGb: 2, size: 25, snapshotName: "warm-base-256" },
+  { template: "pt-base",       cpu: 1, ramMb: 256,  diskGb: 2, size: 25, snapshotName: "warm-base-256" },
   // Kortix Suna warm pool — pre-snapshot a fully-booted /kortix/health=200 VM,
   // claim a clone in ~1-2 s. The host-agent's patchSnapshotConfig rewrites the
   // CH serial backend to /dev/null on every clone so the guest's tty queue
@@ -89,7 +89,7 @@ const snapshotsBuiltPerHost = new Map<string, boolean>();
 // After each failed build, back off [10s, 30s, 2m, 5m] then 5m forever — fast
 // retry on transient blips, slow retry on persistent breakage. Flat 5-min
 // cooldown left the pool empty for too long after any first failure (verified
-// during the May 21 dnah-base virtio-fs rollback; pool stayed at 1/25 for
+// during the May 21 pt-base virtio-fs rollback; pool stayed at 1/25 for
 // the full 5-min window despite the underlying issue clearing in ~30 s).
 const lastBuildFailure = new Map<string, number>();
 const buildFailCount   = new Map<string, number>();

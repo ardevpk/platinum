@@ -5,7 +5,7 @@ Quick start:
     from platinum import Platinum
     dn = Platinum(token="pt_live_...", api_url="https://api.platinum.xyz")
 
-    sbx = dn.sandboxes.create(template="dnah-base")
+    sbx = dn.sandboxes.create(template="pt-base")
     sbx.wait_running()
     print(sbx.exec(["uname", "-a"]).stdout)
     print(sbx.expose(8000)["url"])

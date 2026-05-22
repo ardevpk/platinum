@@ -39,7 +39,13 @@ const CreateBody = z.object({
   disk_gb: z.number().int().min(1).max(100).optional(),
   diskGb:  z.number().int().min(1).max(100).optional(),
   gpus: z.number().int().min(0).max(8).default(0),
-  metadata: z.record(z.unknown()).default({}),
+  // metadata serialized capped at 16 KiB so callers can't slip arbitrary blobs
+  // (50 MiB JSON would land in sandboxes.metadata jsonb + pollute listings).
+  // Use the share filesystem for anything larger.
+  metadata: z.record(z.unknown()).default({}).refine(
+    (m) => JSON.stringify(m).length <= 16 * 1024,
+    { message: 'metadata too large (16 KiB max — use the share filesystem)' },
+  ),
   envVars: z.record(z.string()).default({}),
   env: z.record(z.string()).optional(),   // E2B-style key
   volume_ids: z.array(z.string()).default([]),

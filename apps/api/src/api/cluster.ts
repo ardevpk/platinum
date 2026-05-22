@@ -1,6 +1,6 @@
 // Cluster admin — super-admin-only routes for managing the host fleet from
 // the dashboard. Before this lived, adding a host meant:
-//   ssh root@new-box, edit /etc/systemd/.../daytonah-host-agent.service,
+//   ssh root@new-box, edit /etc/systemd/.../platinum-host-agent.service,
 //   paste ADMIN_TOKEN, systemctl daemon-reload && start.
 //
 // Now: mint a one-time bootstrap token, run `curl /install.sh | sudo bash

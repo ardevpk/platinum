@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@daytonah/cli",
+      "name": "@platinum/cli",
       "devDependencies": {
         "@types/bun": "latest",
       },

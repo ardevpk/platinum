@@ -90,9 +90,14 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id, name: body.name, slug, my_role: 'owner' });
   })
 
-  // Switch the session's active organization. Browser sees the cookie still
-  // works on the next page load — Better Auth's session lookup picks up the
-  // new active_organization_id immediately.
+  // Switch the session's active organization. Direct DB UPDATE on
+  // bauth_session — server-side state is correct immediately. Better Auth's
+  // session-data cookie cache (30 s TTL, set in src/auth/index.ts) serves
+  // the OLD activeOrg for up to ~30 s after the switch; that's acceptable
+  // eventual consistency and avoids the session-loss footgun routing through
+  // Better Auth's setActiveOrganization API directly (which issues a Set-Cookie
+  // that, when forwarded via Hono's c.header(), can clobber the existing
+  // session cookie).
   .post('/orgs/switch', async (c) => {
     const auth = c.get('auth');
     if (!auth.sessionId) return c.json({ error: 'session-scoped tokens only' }, 403);

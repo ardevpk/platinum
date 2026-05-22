@@ -8,7 +8,7 @@
 import postgres from 'postgres';
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
-const DB = postgres(process.env.DATABASE_URL ?? 'postgres://daytonah_admin:devpass_change_me@127.0.0.1:5432/daytonah');
+const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum');
 const CACHE_TTL_MS = 200;
 
 type Route = {
@@ -134,7 +134,7 @@ async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null
 const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? 'dev-hmac-secret-change-in-production-please';
 
 // In-memory revocation set. Refreshed on startup + whenever the CP emits a
-// `dnah_token_revoked` LISTEN/NOTIFY (it does that inside the revoke handler).
+// `pt_token_revoked` LISTEN/NOTIFY (it does that inside the revoke handler).
 // One slow safety-net poll (5 min) catches any missed notifications — pg
 // LISTEN drops the queue if the connection goes away. The previous design
 // polled every 5 s on every sandbox host, which was 17 280 unnecessary DB
@@ -152,14 +152,14 @@ async function refreshRevoked() {
 refreshRevoked();
 setInterval(refreshRevoked, 5 * 60 * 1000);    // safety net only — push is via LISTEN below
 // Push-based refresh. CP's POST /:id/revoke-token emits
-//   NOTIFY dnah_token_revoked, '<token>'
+//   NOTIFY pt_token_revoked, '<token>'
 // after each insert. The payload could just be empty (we refresh the full
 // set anyway) but carrying the token lets us skip the round-trip — we add
 // it to the Set immediately AND fire the full refresh to stay consistent.
-DB.listen('dnah_token_revoked', (payload?: string) => {
+DB.listen('pt_token_revoked', (payload?: string) => {
   if (payload) revokedTokens.add(payload);
   refreshRevoked();
-}).catch((e) => console.warn('[edge] LISTEN dnah_token_revoked failed:', e?.message));
+}).catch((e) => console.warn('[edge] LISTEN pt_token_revoked failed:', e?.message));
 
 async function verifyHmac(token: string, sandboxId: string, port: number, expectGeneration = 0): Promise<boolean> {
   if (revokedTokens.has(token)) return false;

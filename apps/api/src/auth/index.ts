@@ -151,7 +151,13 @@ export const auth = betterAuth({
     updateAge: 60 * 60 * 24,              // refresh expiresAt at most 1×/day
     cookieCache: {
       enabled: true,
-      maxAge: 60 * 5,                     // 5 min in-memory cache (cuts DB hits)
+      // 30 s — short enough that an org-switch reflects in /v1/me within a
+      // half-minute, long enough to cut steady /exec traffic from hammering
+      // the DB. (5 min meant active-org changes were eventually consistent
+      // over 5 min — confusing UX. The cookie cache is per-cookie signed
+      // payload that Better Auth otherwise can't proactively invalidate when
+      // our /v1/auth/orgs/switch handler updates activeOrganizationId.)
+      maxAge: 30,
     },
   },
 

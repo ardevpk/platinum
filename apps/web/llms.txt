@@ -87,7 +87,7 @@ Headers on each delivery: `x-pt-event`, `x-pt-delivery-id`, `x-pt-signature: sha
 import { Platinum } from "@platinum/sdk";
 const dn = new Platinum({ url: "http://51.159.202.231:3000", token: "<token>" });
 const sbx = await dn.sandboxes.create({
-  template: "dnah-base", ram_mb: 256, language: "bash",
+  template: "pt-base", ram_mb: 256, language: "bash",
   env: { OPENAI_API_KEY: process.env.OPENAI_API_KEY! },
   auto_stop_minutes: 30,
 });

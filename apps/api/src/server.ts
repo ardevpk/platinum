@@ -89,7 +89,7 @@ TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstra
 API_URL="\${2:-${apiUrl}}"
 REPO_URL="\${PT_REPO_URL:-${repoUrl}}"
 REPO_BRANCH="\${PT_REPO_BRANCH:-${repoBranch}}"
-INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/daytonah}"
+INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 
 echo "[install] Platinum host installer"
 echo "[install]   API_URL = $API_URL"
@@ -141,19 +141,19 @@ chmod 0600 /etc/dnah/host.env
 
 # systemd unit — overlay our env file on top of the shipped unit so the
 # default dev token in infra/systemd/* is bypassed.
-install -m 0644 infra/systemd/daytonah-host-agent.service /etc/systemd/system/
-mkdir -p /etc/systemd/system/daytonah-host-agent.service.d
-cat > /etc/systemd/system/daytonah-host-agent.service.d/override.conf <<'EOF'
+install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/platinum-host-agent.service.d
+cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'EOF'
 [Service]
 Environment=
 EnvironmentFile=/etc/dnah/host.env
 EOF
 
 systemctl daemon-reload
-systemctl enable --now daytonah-host-agent
+systemctl enable --now platinum-host-agent
 
 echo "[install] done. Tailing the agent for 5s to confirm registration…"
-journalctl -u daytonah-host-agent --since '5 seconds ago' --no-pager | tail -20
+journalctl -u platinum-host-agent --since '5 seconds ago' --no-pager | tail -20
 echo "[install] check https://web.\${API_URL#https://api.}/dashboard → Cluster tab"
 `;
   return new Response(body, {
@@ -808,7 +808,7 @@ const server = Bun.serve({
   },
 });
 
-// Graceful shutdown. Without this a `systemctl restart daytonah-control-plane`
+// Graceful shutdown. Without this a `systemctl restart platinum-control-plane`
 // SIGKILLs every in-flight request after the systemd grace period; clients see
 // 502s for ops the host-agent actually completed (snapshot/restore/backup all
 // hit this). Sequence on SIGTERM / SIGINT:

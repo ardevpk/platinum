@@ -69,9 +69,9 @@ const BUILD = 'v6 · 2026-05-16 · ui sweep · spawn modal · sticky sidebar';
 
 // ── token store ──────────────────────────────────────────────────────────
 const tokenStore = {
-  get:   () => localStorage.getItem('dnah_admin_token') || sessionStorage.getItem('dnah_admin_token') || '',
-  set:   (t, p) => (p ? localStorage : sessionStorage).setItem('dnah_admin_token', t),
-  clear: () => { localStorage.removeItem('dnah_admin_token'); sessionStorage.removeItem('dnah_admin_token'); },
+  get:   () => localStorage.getItem('pt_admin_token') || sessionStorage.getItem('pt_admin_token') || '',
+  set:   (t, p) => (p ? localStorage : sessionStorage).setItem('pt_admin_token', t),
+  clear: () => { localStorage.removeItem('pt_admin_token'); sessionStorage.removeItem('pt_admin_token'); },
 };
 
 async function apiFetch(path, token, opts = {}) {
@@ -462,7 +462,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
 // ── NEW SANDBOX modal ────────────────────────────────────────────────────
 const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
   const ready = (templates || []).filter(t => t.state === 'ready');
-  const [tpl, setTpl]       = useState(ready[0]?.name || 'dnah-base');
+  const [tpl, setTpl]       = useState(ready[0]?.name || 'pt-base');
   const [sbxType, setType]  = useState('persistent');
   const [cpu, setCpu]       = useState(1);
   const [ram, setRam]       = useState(256);

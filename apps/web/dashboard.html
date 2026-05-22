@@ -101,7 +101,7 @@ const h = React.createElement;
 // users sign in with email + password (cookie); SDK / CLI use API keys
 // minted under Account, never the dashboard. clearToken() stays as a no-op
 // shim so we don't have to chase its references through the file.
-const clearToken = () => { try { localStorage.removeItem('dnah_org_token'); } catch {} };
+const clearToken = () => { try { localStorage.removeItem('pt_org_token'); } catch {} };
 
 const API = ''; // same-origin
 const stateColour = (s) => ({
@@ -335,7 +335,7 @@ function NewKeyResult({ token, onDismiss }) {
   const curlExample = `curl -X POST ${apiUrl}/v1/sandboxes \\
   -H "Authorization: Bearer ${token}" \\
   -H "Content-Type: application/json" \\
-  -d '{"template":"dnah-base"}'`;
+  -d '{"template":"pt-base"}'`;
   const envExport = `export PT_API_URL="${apiUrl}"\nexport PT_TOKEN="${token}"`;
   // Plain fetch — works out of the box in any modern runtime (Bun, Node 18+,
   // Deno, browsers). No npm install. The typed SDK at packages/sdk-ts is
@@ -346,7 +346,7 @@ function NewKeyResult({ token, onDismiss }) {
     "Authorization": "Bearer ${token}",
     "Content-Type":  "application/json",
   },
-  body: JSON.stringify({ template: "dnah-base" }),
+  body: JSON.stringify({ template: "pt-base" }),
 });
 const sbx = await r.json();
 console.log(sbx.id, sbx.state);`;
@@ -354,7 +354,7 @@ console.log(sbx.id, sbx.state);`;
 
 r = httpx.post("${apiUrl}/v1/sandboxes",
   headers={"Authorization": "Bearer ${token}"},
-  json={"template": "dnah-base"})
+  json={"template": "pt-base"})
 sbx = r.json()
 print(sbx["id"], sbx["state"])`;
   const tab = (id, label) => h('button', {
@@ -709,9 +709,9 @@ function Login({ onAuthed }) {
         tab('login', 'Sign in'),
         signupsOpen && tab('signup', 'Sign up'),
         !signupsOpen && h('span', {
-          className: 'px-3 py-1.5 text-[11px] uppercase tracking-wider text-zinc-600',
-          title: 'New signups disabled by the operator. Ask for an invite to join an existing org.',
-        }, '· signups closed'),
+          className: 'px-3 py-1.5 text-[11px] uppercase tracking-wider text-amber-400/80 flex items-center gap-1.5',
+          title: 'New signups are temporarily paused. Existing users can still sign in.',
+        }, h('span', { className: 'inline-block w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse' }), 'Sign up · coming soon'),
       ),
 
       fld('Email', 'email', email, setEmail, {
@@ -776,8 +776,9 @@ function Login({ onAuthed }) {
           className: 'text-zinc-300 hover:text-zinc-100',
         }, 'Create an account'),
       ),
-      mode === 'login' && !signupsOpen && h('div', { className: 'text-center text-[12px] text-zinc-600 mt-4' },
-        'Signups are currently closed. Ask an org owner for an invite.',
+      mode === 'login' && !signupsOpen && h('div', { className: 'text-center text-[12px] mt-4 frame border-amber-900/40 bg-amber-950/20 px-3 py-2' },
+        h('div', { className: 'text-amber-300' }, '✨ Sign-ups coming soon'),
+        h('div', { className: 'text-zinc-500 mt-1' }, 'We\'re onboarding teams in waves. Already invited? Sign in above.'),
       ),
       mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
         'Have one? ',
@@ -1057,10 +1058,10 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       const ready = (rows || []).filter(t => t.state === 'ready');
       setTpls(ready);
       // Default selection: prefer kortix-computer (the marquee template),
-      // then dnah-base, then the first ready template.
+      // then pt-base, then the first ready template.
       if (!tpl) {
         const pick = ready.find(t => t.name === 'kortix-computer')
-                  ?? ready.find(t => t.name === 'dnah-base')
+                  ?? ready.find(t => t.name === 'pt-base')
                   ?? ready[0];
         if (pick) setTpl(pick.name);
       }
@@ -1997,7 +1998,7 @@ function TerminalModal({ sandbox, onClose }) {
         term.open(containerRef.current);
         fit.fit();
 
-        // Cookie-only auth: the browser auto-attaches dnah_session on the WS
+        // Cookie-only auth: the browser auto-attaches pt session_token on the WS
         // upgrade since same-origin. No query token needed.
         const wsUrl = `${location.origin.replace(/^http/, 'ws')}/v1/sandboxes/${sandbox.id}/terminal`;
         ws = new WebSocket(wsUrl);

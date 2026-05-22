@@ -5,7 +5,7 @@ if (!process.env.DATABASE_URL) {
   // finding (operator on the wrong DB, or running migrations against
   // production with a default password they assumed wasn't real).
   // Read /etc/dnah/postgres-password if you ran infra/01-bootstrap.sh:
-  //   DATABASE_URL=postgres://daytonah_admin:$(sudo cat /etc/dnah/postgres-password)@127.0.0.1:5432/daytonah
+  //   DATABASE_URL=postgres://platinum_admin:$(sudo cat /etc/dnah/postgres-password)@127.0.0.1:5432/platinum
   //   bunx drizzle-kit push
   console.error('[drizzle] DATABASE_URL is required. See apps/api/drizzle.config.ts for the format.');
   process.exit(2);
