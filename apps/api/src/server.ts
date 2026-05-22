@@ -8,6 +8,7 @@ import { sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
+import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
@@ -383,6 +384,7 @@ app.get('/metrics', async (c) => {
 });
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
+app.route('/internal/admin', providersRoute);
 
 // Mini panel static files. Two layers of admin posture here:
 //

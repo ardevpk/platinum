@@ -22,6 +22,12 @@ const RegisterBody = z.object({
   agentVersion: z.string(),
   metadata: z.record(z.unknown()).default({}),
   gpuTotal: z.number().int().default(0),
+  // Provider provenance — host-agent sets these from its env when booted
+  // via the unified host-install.sh. Empty for manually-deployed hosts.
+  provider:           z.string().optional(),
+  providerInstanceId: z.string().optional(),
+  providerRegion:     z.string().optional(),
+  providerId:         z.string().optional(),
 });
 
 const HeartbeatBody = z.object({
@@ -78,6 +84,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       lastHeartbeat: new Date(),
       agentVersion: body.agentVersion,
       metadata: body.metadata as any,
+      provider:           body.provider           ?? '',
+      providerInstanceId: body.providerInstanceId ?? '',
+      providerRegion:     body.providerRegion     ?? '',
+      providerId:         body.providerId         ?? null,
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
@@ -87,6 +97,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         state: 'ready', agentVersion: body.agentVersion,
         lastHeartbeat: new Date(),
         metadata: body.metadata as any,
+        // Only update provider* fields if the agent reports them — preserves
+        // the existing label for re-registered manual hosts that don't ship
+        // PROVIDER env vars.
+        ...(body.provider           ? { provider:           body.provider }           : {}),
+        ...(body.providerInstanceId ? { providerInstanceId: body.providerInstanceId } : {}),
+        ...(body.providerRegion     ? { providerRegion:     body.providerRegion }     : {}),
+        ...(body.providerId         ? { providerId:         body.providerId }         : {}),
       },
     });
     // If this register was authenticated by a bootstrap token (apiKeyId =

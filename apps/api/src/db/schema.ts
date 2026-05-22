@@ -142,9 +142,46 @@ export const hosts = pgTable('hosts', {
   metadata: jsonb('metadata').$type<{ dataRoot?: string; gpuTotal?: number }>().default({}),
   gpuTotal: integer('gpu_total').notNull().default(0),
   gpuAllocated: integer('gpu_allocated').notNull().default(0),
+  // Provider provenance — populated by host-agent at /register time from its
+  // PROVIDER, PROVIDER_INSTANCE_ID, PROVIDER_REGION env vars (set by the
+  // unified host-install.sh). Empty for legacy hosts registered before the
+  // provider abstraction landed. cloud_providers.id links back to the row
+  // that holds the encrypted creds we'd use to terminate / reboot the box.
+  provider:           text('provider').notNull().default(''),
+  providerInstanceId: text('provider_instance_id').notNull().default(''),
+  providerRegion:     text('provider_region').notNull().default(''),
+  providerId:         text('provider_id').references(() => cloudProviders.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),
+  providerIdx: index('hosts_provider_idx').on(t.provider, t.providerInstanceId),
+}));
+
+// Provider credentials, stored encrypted at rest (AES-256-GCM via apps/api/src/secrets.ts).
+// One row per (provider, account/label) pair. We do NOT keep plaintext anywhere
+// — the secrets_enc field is decrypted only inside CP and only at provision time,
+// then passed to the provider script via env vars within a single process scope.
+//
+// `kind` is the discriminator the provision dispatcher uses to pick which script:
+//   aws       → infra/scripts/providers/aws.sh
+//   scaleway  → infra/scripts/providers/scaleway.sh
+//   hetzner   → infra/scripts/providers/hetzner.sh
+//
+// Plaintext shape per kind (encrypted into secrets_enc):
+//   aws      → {accessKeyId, secretAccessKey, region}
+//   scaleway → {accessKey, secretKey, projectId, orgId}
+//   hetzner  → {apiToken}            -- robot API uses Basic Auth: stored as token
+export const cloudProviders = pgTable('cloud_providers', {
+  id:          text('id').primaryKey(),
+  kind:        text('kind').notNull(),
+  name:        text('name').notNull(),
+  defaultRegion: text('default_region'),
+  // {nonce, ciphertext} base64-encoded; decrypted via secrets.ts decrypt()
+  secretsEnc:  jsonb('secrets_enc').$type<{ n: string; c: string }>().notNull(),
+  createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  createdBy:   text('created_by'),
+}, (t) => ({
+  kindNameIdx: index('cloud_providers_kind_name_idx').on(t.kind, t.name),
 }));
 
 export const templates = pgTable('templates', {

@@ -259,6 +259,14 @@ func register() (string, error) {
 		"agentVersion": agentVersion,
 		"metadata":     map[string]any{"dataRoot": dataRoot, "gpuPCIs": gpuPCIs},
 	}
+	// Provider provenance — populated by host-install.sh from the cloud
+	// provider that booted this host. Empty for manually-deployed hosts, in
+	// which case the CP just stores empty strings and the host shows up as
+	// 'provider=' in admin views (no FK link to cloud_providers).
+	if v := os.Getenv("PROVIDER");             v != "" { body["provider"]           = v }
+	if v := os.Getenv("PROVIDER_INSTANCE_ID"); v != "" { body["providerInstanceId"] = v }
+	if v := os.Getenv("PROVIDER_REGION");      v != "" { body["providerRegion"]     = v }
+	if v := os.Getenv("PROVIDER_ID");          v != "" { body["providerId"]         = v }
 	if hostID == "" { delete(body, "id") }
 	var resp struct{ ID string `json:"id"` }
 	if err := postJSON("/internal/hosts/register", body, &resp); err != nil { return "", err }
