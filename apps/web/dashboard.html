@@ -618,21 +618,63 @@ function Login({ onAuthed }) {
     }).catch(() => {});
   }, []);
 
+  // Better Auth backend. Sign-up at /api/auth/sign-up/email, sign-in at
+  // /api/auth/sign-in/email. Returns {token, user} on success — cookie
+  // (`__Secure-aec.session_token`) is set by the server with Domain=.mikroos.com
+  // so api.mikroos.com and web.mikroos.com share the session.
   const submitCreds = async (path) => {
     setBusy(true); setErr('');
     try {
       const body = mode === 'signup' ? { email, password, name: name || undefined } : { email, password };
-      const r = await fetch(API + '/v1/auth/' + path, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        credentials: 'include', body: JSON.stringify(body),
+      const r = await fetch(API + '/api/auth/' + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(body),
       });
       const txt = await r.text(); let j; try { j = JSON.parse(txt); } catch { j = { error: txt }; }
-      if (!r.ok) { setErr(j.error || ('HTTP ' + r.status)); return; }
+      if (!r.ok) {
+        // Better Auth surfaces { message, code }. Fall back to .error for older shapes.
+        setErr(j.message || j.error || ('HTTP ' + r.status));
+        return;
+      }
       // Cookie set by server. Subsequent requests use credentials:'include'.
       onAuthed();
     } catch (e) { setErr(String(e?.message || e)); }
     finally { setBusy(false); }
   };
+
+  // OAuth sign-in. Better Auth's social-providers plugin handles the full
+  // redirect dance — we POST to /api/auth/sign-in/social and follow the
+  // returned URL. Browser then bounces back to /api/auth/callback/<provider>
+  // and the redirect URL lands the user back on our dashboard authenticated.
+  const oauthSignIn = async (provider) => {
+    setBusy(true); setErr('');
+    try {
+      const r = await fetch(API + '/api/auth/sign-in/social', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          provider,
+          callbackURL: window.location.origin + '/dashboard',
+        }),
+      });
+      const j = await r.json();
+      if (j?.url) { window.location.href = j.url; return; }
+      setErr(j?.message || j?.error || 'oauth init failed');
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+
+  // Discover which OAuth providers the backend has configured (env-gated).
+  // Drives which buttons render below the email form. Empty array = none.
+  const [oauthProviders, setOauthProviders] = useState([]);
+  useEffect(() => {
+    fetch(API + '/v1/auth/config').then(r => r.ok ? r.json() : null).then(j => {
+      if (j?.oauthProviders) setOauthProviders(j.oauthProviders);
+    }).catch(() => {});
+  }, []);
 
   const tab = (id, label) => h('button', {
     onClick: () => { setMode(id); setErr(''); window.location.hash = id; },
@@ -700,9 +742,29 @@ function Login({ onAuthed }) {
 
       mode !== 'forgot' && h('button', {
         disabled: !canCreds || busy,
-        onClick: () => submitCreds(mode === 'signup' ? 'signup' : 'login'),
+        onClick: () => submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
         className: 'w-full bg-brand-600 hover:bg-brand-500 disabled:opacity-40 text-zinc-50 text-sm py-2 transition',
       }, busy ? 'working…' : (mode === 'signup' ? 'create account' : 'sign in')),
+
+      // OAuth providers — rendered only when the backend has the
+      // GOOGLE_CLIENT_ID / GITHUB_CLIENT_ID env vars set. Better Auth's
+      // social plugin handles the full redirect flow; we just kick it off.
+      mode !== 'forgot' && oauthProviders.length > 0 && h(React.Fragment, null,
+        h('div', { className: 'flex items-center gap-3 my-4 text-[11px] uppercase tracking-wider text-zinc-600' },
+          h('div', { className: 'flex-1 border-t border-zinc-900' }), 'or',
+          h('div', { className: 'flex-1 border-t border-zinc-900' }),
+        ),
+        h('div', { className: 'flex flex-col gap-2' },
+          oauthProviders.includes('google') && h('button', {
+            disabled: busy, onClick: () => oauthSignIn('google'),
+            className: 'frame frame-hover px-3 py-2 text-[13px] flex items-center justify-center gap-2',
+          }, h('span', { className: 'text-zinc-300' }, '🔑 Continue with Google')),
+          oauthProviders.includes('github') && h('button', {
+            disabled: busy, onClick: () => oauthSignIn('github'),
+            className: 'frame frame-hover px-3 py-2 text-[13px] flex items-center justify-center gap-2',
+          }, h('span', { className: 'text-zinc-300' }, '⌥ Continue with GitHub')),
+        ),
+      ),
 
       mode === 'forgot' && h(ForgotPassword, { email, onBack: () => setMode('login') }),
 
@@ -3411,7 +3473,15 @@ function App() {
 
   const logout = async () => {
     try {
-      const r = await fetch(API + '/v1/auth/logout', { method: 'POST', credentials: 'include' });
+      // Better Auth: POST /api/auth/sign-out with proper headers (Origin
+      // required for CSRF; Content-Type required so the server doesn't 415
+      // on the empty body). Server clears `__Secure-aec.session_token` via
+      // Set-Cookie and the session row from DB.
+      const r = await fetch(API + '/api/auth/sign-out', {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
       if (r.ok) toast.info('Signed out');
       else      toast.error('Server-side logout failed — clearing local session anyway');
     } catch { toast.error('Network error during logout — local session cleared'); }

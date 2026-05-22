@@ -101,10 +101,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       process.env.AEC_SIGNUP_MODE_DEV_EXPOSE_PW_CODE === '1' ||
       !!process.env.AEC_SMTP_URL ||
       !!process.env.AEC_EMAIL_QUEUE_URL;
+    // OAuth providers — match what Better Auth (apps/api/src/auth/index.ts)
+    // enables based on env. Empty array when no provider has its CLIENT_ID/
+    // SECRET set; the dashboard then hides the OAuth buttons entirely.
+    const oauthProviders: string[] = [];
+    if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) oauthProviders.push('google');
+    if (process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET) oauthProviders.push('github');
     return c.json({
       signupMode: mode,
       signupsOpen: mode === 'open' || mode === 'allowlist',
       passwordResetEnabled,
+      oauthProviders,
     });
   })
 

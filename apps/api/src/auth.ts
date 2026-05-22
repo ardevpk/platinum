@@ -210,7 +210,7 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
 }
 
 // Pulled out so server.ts can run cookie auth without importing auth.ts circular deps.
-export async function authenticateRequest(authHeader: string | undefined, cookieHeader: string | undefined): Promise<AuthCtx | null> {
+export async function authenticateRequest(authHeader: string | undefined, cookieHeader: string | undefined, rawReq?: Request): Promise<AuthCtx | null> {
   // Bearer token takes priority — programmatic clients use this even when a
   // browser cookie is also present.
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.substring(7).trim() : undefined;
@@ -218,11 +218,61 @@ export async function authenticateRequest(authHeader: string | undefined, cookie
     const a = await authenticate(bearer);
     if (a) return a;
   }
-  // Then session cookie (browser-side dashboard).
+  // Better Auth session first (new path, cookie `aec.session_token`). Falls
+  // through to legacy `dnah_session` for old tabs / SDKs that haven't cut over.
+  if (rawReq) {
+    const ba = await authBetterAuth(rawReq);
+    if (ba) return ba;
+  }
+  // Legacy session cookie (browser-side dashboard pre-Better-Auth).
   const sess = getSessionCookieFromHeader(cookieHeader);
   if (sess) {
     const a = await authBySessionToken(sess);
     if (a) return a;
   }
   return null;
+}
+
+// Better Auth session resolver. Reads the cookie OR Authorization: Bearer
+// <session-token> via Better Auth's getSession() — same call the library
+// exposes to its own handlers. Returns null if no valid session.
+async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
+  try {
+    const { auth } = await import('./auth/index');
+    const sess = await auth.api.getSession({ headers: req.headers });
+    if (!sess?.user) return null;
+    // Map Better Auth session → our AuthCtx shape so the rest of the codebase
+    // doesn't need to know about Better Auth specifically.
+    const user = sess.user as any;
+    const session = sess.session as any;
+    const orgId = session.activeOrganizationId ?? null;
+    // If user has no active org, look up their first membership. Better Auth's
+    // organization plugin defaults to no activeOrg on fresh signup — but our
+    // routes need an org id to scope. The personal org auto-created at signup
+    // covers this case in practice.
+    let resolvedOrgId = orgId;
+    let orgRole: AuthCtx['orgRole'] | undefined;
+    if (resolvedOrgId) {
+      // Look up the member row for the active org so we can surface orgRole.
+      const { bauthMember } = await import('./auth/schema');
+      const [m] = await db.select().from(bauthMember).where(and(
+        eq(bauthMember.organizationId, resolvedOrgId),
+        eq(bauthMember.userId, user.id),
+      )).limit(1);
+      orgRole = m?.role as AuthCtx['orgRole'];
+    } else {
+      // Fall back to first membership.
+      const { bauthMember } = await import('./auth/schema');
+      const [m] = await db.select().from(bauthMember).where(eq(bauthMember.userId, user.id)).limit(1);
+      if (m) { resolvedOrgId = m.organizationId; orgRole = m.role as AuthCtx['orgRole']; }
+    }
+    if (!resolvedOrgId) return null;  // user has no org yet — refuse rather than 500 downstream
+    const role: 'admin' | 'org' = user.role === 'admin' ? 'admin' : 'org';
+    return { orgId: resolvedOrgId, apiKeyId: null, userId: user.id, sessionId: session.id, role, orgRole };
+  } catch (e: any) {
+    // Better Auth returns null/throws on invalid sessions; don't surface
+    // as auth failure if it's an unrelated parse/network issue.
+    if (process.env.AEC_AUTH_DEBUG === '1') console.warn('[bauth] getSession err:', e?.message);
+    return null;
+  }
 }

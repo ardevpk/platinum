@@ -3,6 +3,7 @@
 import { Hono } from 'hono';
 import { db, sql } from './db/client';
 import { authenticate, authenticateRequest, startSessionGc, type AuthCtx } from './auth';
+import { auth as betterAuth } from './auth/index';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
@@ -231,11 +232,20 @@ const PUBLIC_AUTH_PATHS = new Set([
 ]);
 const authMiddleware = async (c: any, next: any) => {
   if (PUBLIC_AUTH_PATHS.has(new URL(c.req.url).pathname)) return next();
-  const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'));
+  const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
   if (!auth) return c.json({ error: 'unauthorized' }, 401);
   c.set('auth', auth);
   await next();
 };
+// ── Better Auth mount ──────────────────────────────────────────────────
+// Self-hosted Better Auth handles its own routes at /api/auth/*. Mounted
+// BEFORE the authMiddleware so its routes (sign-in, sign-up, OAuth callbacks,
+// session lookup) reach the library directly without going through our
+// legacy authenticate(). The library reads/writes its own httpOnly cookie
+// `aec.session_token` (cookiePrefix='aec'); legacy `dnah_session` cookie
+// stays valid for old tabs but the dashboard will cut over fully.
+app.all('/api/auth/*', async (c: any) => betterAuth.handler(c.req.raw));
+
 app.use('/v1/*', authMiddleware);
 app.use('/internal/*', authMiddleware);
 // /internal/* must additionally be admin-role (host-agent uses ADMIN_TOKEN).
@@ -648,6 +658,7 @@ const server = Bun.serve({
       const auth = await authenticateRequest(
         req.headers.get('authorization') ?? undefined,
         req.headers.get('cookie') ?? undefined,
+        req,
       ) ?? (url.searchParams.get('token') ? await authenticate(url.searchParams.get('token')!) : null);
       if (!auth) return new Response('unauthorized', { status: 401 });
       // Sandbox ownership check — org callers can only terminal into their own
