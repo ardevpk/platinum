@@ -281,10 +281,69 @@ async function cycle(): Promise<void> {
            attempts      = attempts + 1
      WHERE status = 'in_progress'
        AND COALESCE(picked_at, created_at) < NOW() - (visibility_timeout_s || ' seconds')::INTERVAL
-     RETURNING id
+     RETURNING id, op, sandbox_id
   `);
   if ((stuckCmds as any[]).length) {
     console.log(`[reconciler] reaped ${(stuckCmds as any[]).length} stuck in_progress commands (max_attempts exhausted)`);
+  }
+
+  // 3.1a) Orphan provisioning rows — sandbox is 'provisioning' but every
+  // host_command for it is finished (failed or even succeeded but state
+  // never flipped). These can pile up after a host-agent crash + restart:
+  // commands get auto-failed at 7d TTL but our 5-min stuck-provisioning
+  // sweep was the only thing watching the sandbox row. Catch them now at
+  // 60-s age so warm-pool refill unsticks within a minute, not 5.
+  const orphanProv = await db.execute(sql`
+    UPDATE ${sandboxes} s
+       SET state = 'failed-start',
+           error_message = COALESCE(error_message, 'reconcile: provisioning row with no live host_command'),
+           deleted_at = NOW()
+     WHERE s.state = 'provisioning'
+       AND s.deleted_at IS NULL
+       AND s.created_at < NOW() - INTERVAL '60 seconds'
+       AND NOT EXISTS (
+         SELECT 1 FROM ${hostCommands} hc
+          WHERE hc.sandbox_id = s.id
+            AND hc.status IN ('pending', 'in_progress')
+       )
+     RETURNING id, host_id, cpu, ram_mb, disk_gb, gpus
+  `);
+  for (const row of (orphanProv as any[])) {
+    if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+  }
+  if ((orphanProv as any[]).length) {
+    console.log(`[reconciler] orphan-provisioning → failed-start: ${(orphanProv as any[]).length} rows`);
+  }
+
+  // 3.1b) When a sandbox-creating command is reaped (host-agent crashed mid-
+  // create, restore_clone exhausted retries, etc.), the sandbox row stays
+  // 'provisioning' until the separate stuck-provisioning sweep at 5 min.
+  // That's an extra 4+ minutes the row + capacity are wasted. Propagate
+  // immediately: flip those rows to failed-start now + release capacity.
+  // Without this, the warm-pool stays at "have=N" for full 5 min after a
+  // bulk failure (like the rootfs-swap cascade) and refill never runs.
+  const lifeCreatingOps = new Set(['sandbox.create', 'sandbox.restore_clone', 'sandbox.restore_from_backup', 'sandbox.fork']);
+  const orphanedSbxIds = (stuckCmds as any[])
+    .filter(c => c.sandbox_id && lifeCreatingOps.has(c.op))
+    .map(c => c.sandbox_id);
+  if (orphanedSbxIds.length) {
+    const arrLit = `{${orphanedSbxIds.join(',')}}`;
+    const flipped = await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET state = 'failed-start',
+             error_message = COALESCE(error_message, 'reconcile: spawn command exhausted retries'),
+             deleted_at = NOW()
+       WHERE id = ANY(${arrLit}::text[])
+         AND state = 'provisioning'
+         AND deleted_at IS NULL
+       RETURNING id, host_id, cpu, ram_mb, disk_gb, gpus
+    `);
+    for (const row of (flipped as any[])) {
+      if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+    }
+    if ((flipped as any[]).length) {
+      console.log(`[reconciler] propagated command-reap → failed-start for ${(flipped as any[]).length} sandboxes`);
+    }
   }
 
   // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
