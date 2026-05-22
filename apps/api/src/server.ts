@@ -277,13 +277,38 @@ app.get('/v1/me', (c) => {
 app.get('/v1/regions', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
   const r = await db.execute(sqlExpr`
-    SELECT region, COUNT(*)::int AS hosts
+    SELECT region,
+           COUNT(*)::int                                AS hosts,
+           COALESCE(SUM(gpu_total), 0)::int             AS gpu_total,
+           COALESCE(SUM(gpu_allocated), 0)::int         AS gpu_allocated
       FROM hosts
      WHERE state = 'ready' AND region IS NOT NULL
      GROUP BY region
      ORDER BY region ASC
   `);
-  return c.json((r as any[]).map(row => ({ region: row.region, hosts: row.hosts })));
+  return c.json((r as any[]).map(row => ({
+    region: row.region, hosts: row.hosts,
+    gpuTotal: row.gpu_total, gpuAllocated: row.gpu_allocated,
+  })));
+});
+
+// Cluster GPU capacity summary — used by the dashboard to show users what's
+// available before they pick gpus>0. Cheap, no auth, single row.
+app.get('/v1/gpu/capacity', async (c) => {
+  const { sql: sqlExpr } = await import('drizzle-orm');
+  const r = await db.execute(sqlExpr`
+    SELECT COALESCE(SUM(gpu_total),0)::int       AS gpu_total,
+           COALESCE(SUM(gpu_allocated),0)::int   AS gpu_allocated,
+           COUNT(*) FILTER (WHERE gpu_total > 0)::int AS gpu_hosts
+      FROM hosts
+     WHERE state = 'ready'
+  `);
+  const row = (r as any[])[0] ?? { gpu_total: 0, gpu_allocated: 0, gpu_hosts: 0 };
+  return c.json({
+    gpuTotal: row.gpu_total, gpuAllocated: row.gpu_allocated,
+    gpuFree: Math.max(row.gpu_total - row.gpu_allocated, 0),
+    gpuHosts: row.gpu_hosts,
+  });
 });
 
 // Billing roll-up. Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.

@@ -934,6 +934,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // so unentitled users don't see a knob they can't use.
   const [gpus, setGpus]       = useState(0);
   const gpuEnabled = !!me?.features?.gpuEnabled;
+  // Cluster-wide GPU capacity (free/total across all ready hosts).
+  // Drives the helper-line under the GPUs input so users see "8 free of 8"
+  // before they pick a number — and the input clamps at gpuFree so they
+  // don't burn a request that scheduler-side returns 503.
+  const [gpuCap, setGpuCap] = useState({ gpuTotal: 0, gpuFree: 0, gpuHosts: 0 });
+  useEffect(() => {
+    api.get('/v1/gpu/capacity').then(r => setGpuCap(r || { gpuTotal: 0, gpuFree: 0, gpuHosts: 0 })).catch(() => {});
+  }, [api, authedAt]);
   // Region pin (optional). Blank = scheduler picks any region. Choices
   // come from /v1/regions which lists regions with at least one ready host.
   const [region, setRegion]   = useState('');
@@ -1169,9 +1177,32 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Disk (GiB)'),
         h('input', { type: 'number', min: 1, max: 100, step: 1, value: disk, onChange: e => setDisk(e.target.value), className: 'input' }),
       ),
-      gpuEnabled && h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'GPUs'),
-        h('input', { type: 'number', min: 0, max: 8, step: 1, value: gpus, onChange: e => setGpus(e.target.value), className: 'input', title: 'VFIO passthrough — scheduler picks a host with free GPU capacity' }),
+      // GPU input — always rendered for discoverability. Three states:
+      //   1. org has flag + cluster has free GPUs   → enabled, shows "N free of M"
+      //   2. org has flag + cluster has no GPUs     → enabled but capped at 0, shows "no GPU hosts in fleet"
+      //   3. org doesn't have flag                  → disabled, shows "ask admin to enable"
+      // Always visible so users know GPU is a thing here (instead of hiding).
+      h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 flex items-center gap-2' },
+          'GPUs',
+          !gpuEnabled
+            ? h('span', { className: 'text-[10px] text-zinc-600' }, '· locked — ask admin to enable')
+            : gpuCap.gpuTotal === 0
+              ? h('span', { className: 'text-[10px] text-amber-400/80' }, '· no GPU hosts in fleet')
+              : h('span', { className: 'text-[10px] text-emerald-400/80' },
+                  `· ${gpuCap.gpuFree} free of ${gpuCap.gpuTotal} (${gpuCap.gpuHosts} host${gpuCap.gpuHosts === 1 ? '' : 's'})`),
+        ),
+        h('input', {
+          type: 'number', min: 0,
+          max: gpuEnabled && gpuCap.gpuTotal > 0 ? Math.min(gpuCap.gpuFree || gpuCap.gpuTotal, 8) : 0,
+          step: 1, value: gpus,
+          disabled: !gpuEnabled || gpuCap.gpuTotal === 0,
+          onChange: e => setGpus(e.target.value),
+          className: 'input ' + (gpuEnabled && gpuCap.gpuTotal > 0 ? '' : 'opacity-50 cursor-not-allowed'),
+          title: gpuEnabled
+            ? 'Per-sandbox NVIDIA GPU via VFIO passthrough. Scheduler picks a host with free GPU capacity.'
+            : 'GPU passthrough is gated per-org. Admin enables via POST /internal/admin/orgs/:id/gpu-enabled.',
+        }),
       ),
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Region'),
