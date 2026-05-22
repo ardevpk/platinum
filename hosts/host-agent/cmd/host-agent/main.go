@@ -363,6 +363,17 @@ func reapStaleVM(sandboxID string) {
 		}
 	}
 	if v.tapName != "" { _ = exec.Command("sudo", "ip", "link", "del", v.tapName).Run() }
+	// Release any GPUs the reaped VM was holding back to the pool. Without this,
+	// VFIO group stayed busy in /dev/vfio/<n> (open fd on the dead CH process)
+	// AND gpuInUse still pointed at the sandbox — so the next spawn requesting
+	// gpus>=1 hit "Resource busy" on the VFIO open AND "no free GPU" on the
+	// pool check. releaseGPUs also triggers the rebind sweep to clear any
+	// dangling CUDA context on the silicon.
+	vmGpuAssignmentsMu.Lock()
+	bdfs, hadGpus := vmGpuAssignments[sandboxID]
+	if hadGpus { delete(vmGpuAssignments, sandboxID) }
+	vmGpuAssignmentsMu.Unlock()
+	if hadGpus { releaseGPUs(bdfs) }
 	_ = os.RemoveAll(v.jailDir)
 }
 

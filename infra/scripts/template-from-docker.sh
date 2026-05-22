@@ -126,15 +126,38 @@ fi
 # version mismatch). Python ships in nearly every modern image.
 cat > "$WORK/rfs/sbin/dnah-netconf" << 'NETEOF'
 #!/usr/bin/env python3
-"""Fallback network bring-up: configure lo + eth0 via raw ioctl.
-Used by dnah-init when neither /sbin/ip nor /sbin/dnah-ip is runnable."""
-import fcntl, socket, struct, sys, ipaddress
+"""Fallback network bring-up: configure lo + eth0 via raw ioctl + netlink.
+Used by dnah-init when neither /sbin/ip nor /sbin/dnah-ip is runnable.
+
+Two modes:
+  dnah-netconf <iface> <ip> <prefix>          # bring up + assign IPv4
+  dnah-netconf route default via <gw> <iface> # add default route
+
+The route mode uses NETLINK_ROUTE (RTM_NEWROUTE) so it works without
+iproute2 installed in the guest. Without this, GUEST→INTERNET breaks
+on minimal images (no `ip` → no default route → pip install fails)."""
+import fcntl, socket, struct, sys, ipaddress, os
 
 SIOCSIFADDR    = 0x8916
 SIOCSIFNETMASK = 0x891C
 SIOCSIFFLAGS   = 0x8914
 IFF_UP         = 0x1
 IFF_RUNNING    = 0x40
+
+# netlink constants — values from <linux/netlink.h>, <linux/rtnetlink.h>
+NETLINK_ROUTE  = 0
+RTM_NEWROUTE   = 24
+NLM_F_REQUEST  = 0x01
+NLM_F_CREATE   = 0x400
+NLM_F_EXCL     = 0x200
+NLM_F_ACK      = 0x04
+RT_TABLE_MAIN  = 254
+RT_SCOPE_UNIVERSE = 0
+RTPROT_BOOT    = 3
+RTN_UNICAST    = 1
+RTA_DST        = 1
+RTA_OIF        = 4
+RTA_GATEWAY    = 5
 
 def _pack_sockaddr(ip):
     return struct.pack("16sH2s4s8s", b"", socket.AF_INET, b"\0\0",
@@ -161,11 +184,62 @@ def setaddr(iface, ip, prefix):
     finally:
         s.close()
 
+def _iface_index(iface):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        SIOCGIFINDEX = 0x8933
+        ifr = struct.pack("16si", iface.encode()[:15].ljust(16, b"\0"), 0)
+        return struct.unpack("16si", fcntl.ioctl(s.fileno(), SIOCGIFINDEX, ifr))[1]
+    finally:
+        s.close()
+
+def add_default_route(gw, iface):
+    """RTM_NEWROUTE for 0.0.0.0/0 via gw, dev iface. Idempotent — EEXIST OK."""
+    ifindex = _iface_index(iface)
+    # rtmsg struct (sz=12): family u8, dst_len u8, src_len u8, tos u8,
+    # table u8, protocol u8, scope u8, type u8, flags u32
+    rtmsg = struct.pack("BBBBBBBBI",
+        socket.AF_INET, 0, 0, 0,
+        RT_TABLE_MAIN, RTPROT_BOOT, RT_SCOPE_UNIVERSE, RTN_UNICAST, 0)
+    def attr(typ, payload):
+        # rtattr: u16 len, u16 type, payload, padded to 4 bytes
+        a = struct.pack("HH", 4 + len(payload), typ) + payload
+        pad = (-len(a)) & 3
+        return a + b"\0" * pad
+    gw_attr  = attr(RTA_GATEWAY, socket.inet_aton(gw))
+    oif_attr = attr(RTA_OIF, struct.pack("I", ifindex))
+    payload = rtmsg + gw_attr + oif_attr
+    # nlmsghdr: u32 len, u16 type, u16 flags, u32 seq, u32 pid
+    hdr = struct.pack("IHHII",
+        16 + len(payload), RTM_NEWROUTE,
+        NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK,
+        1, os.getpid())
+    msg = hdr + payload
+    s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_ROUTE)
+    try:
+        s.bind((os.getpid(), 0))
+        s.send(msg)
+        # Read ack — single nlmsghdr + nlmsgerr(error i32, orig nlmsghdr).
+        # error == 0 means ok; -EEXIST (-17) means route already there — ok too.
+        resp = s.recv(4096)
+        if len(resp) >= 20:
+            err = struct.unpack("i", resp[16:20])[0]
+            if err and err != -17:
+                raise OSError(-err, f"RTM_NEWROUTE failed: {os.strerror(-err)}")
+    finally:
+        s.close()
+
 if __name__ == "__main__":
-    # usage: dnah-netconf <iface> <ip> <prefix>
-    iface, ip, prefix = sys.argv[1], sys.argv[2], int(sys.argv[3])
-    setaddr(iface, ip, prefix)
-    setflags(iface, IFF_UP | IFF_RUNNING)
+    args = sys.argv[1:]
+    if len(args) >= 4 and args[0] == "route" and args[1] == "default" and args[2] == "via":
+        # dnah-netconf route default via <gw> <iface>
+        gw = args[3]; iface = args[4] if len(args) > 4 else "eth0"
+        add_default_route(gw, iface)
+    else:
+        # dnah-netconf <iface> <ip> <prefix>
+        iface, ip, prefix = args[0], args[1], int(args[2])
+        setaddr(iface, ip, prefix)
+        setflags(iface, IFF_UP | IFF_RUNNING)
 NETEOF
 chmod +x "$WORK/rfs/sbin/dnah-netconf"
 
@@ -296,14 +370,37 @@ if [ -n "$AEC_IP" ]; then
         [ -n "$AEC_GW" ] && $IP route add default via "$AEC_GW"
       elif [ -n "$NETCONF" ]; then
         $NETCONF eth0 "$AEC_IP" "$AEC_MASK" 2>/dev/null
-        # default route via the Python helper would need raw netlink — skip;
-        # in-VM agent can dial out via the bridge once eth0 has an address,
-        # and most reverse-proxy paths are CP→sandbox not sandbox→internet.
+        # Default route via the Python helper uses NETLINK_ROUTE (RTM_NEWROUTE)
+        # so guests without iproute2 still get internet egress. Without this,
+        # `pip install` and any HTTP outbound from minimal images failed.
+        [ -n "$AEC_GW" ] && $NETCONF route default via "$AEC_GW" eth0 2>/dev/null
       fi
       break
     fi
     sleep 0.02
   done
+fi
+
+# ── GPU passthrough hook ────────────────────────────────────────────────
+# When the scheduler attached one or more NVIDIA GPUs via VFIO, the guest sees
+# the PCI device but has no /dev/nvidia* nodes (we run a minimal init — no udev).
+# Without these, nvidia-smi + every CUDA app fails with "No devices were found"
+# even though the driver loaded fine. Auto-create the canonical set when a
+# 10de: PCI device is present. Idempotent + no-op on non-GPU sandboxes.
+if grep -q '^[0-9a-f]\+	10de' /proc/bus/pci/devices 2>/dev/null; then
+  modprobe nvidia        2>/dev/null
+  modprobe nvidia_uvm    2>/dev/null
+  modprobe nvidia_modeset 2>/dev/null
+  # nvidia.ko registers char major 195; uvm picks a dynamic major listed in
+  # /proc/devices. Driver caps live under /dev/nvidia-caps (auto-created by
+  # the driver via /sys/module/nvidia/.../numvfs — but only when /dev/nvidiactl
+  # exists first).
+  [ -e /dev/nvidia0 ]    || mknod -m 666 /dev/nvidia0   c 195 0   2>/dev/null
+  [ -e /dev/nvidiactl ]  || mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null
+  UVM_MAJ=$(awk '/nvidia-uvm/{print $1; exit}' /proc/devices 2>/dev/null)
+  if [ -n "$UVM_MAJ" ] && [ ! -e /dev/nvidia-uvm ]; then
+    mknod -m 666 /dev/nvidia-uvm c "$UVM_MAJ" 0 2>/dev/null
+  fi
 fi
 
 case "$CMDLINE" in

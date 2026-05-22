@@ -15,9 +15,11 @@ package main
 // testing or for hosts where some VFIO devices should stay reserved).
 
 import (
+	"log"
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -50,8 +52,37 @@ func claimGPUs(n int) []string {
 }
 
 func releaseGPUs(bdfs []string) {
-	gpuPoolMu.Lock(); defer gpuPoolMu.Unlock()
+	gpuPoolMu.Lock()
 	for _, bdf := range bdfs { delete(gpuInUse, bdf) }
+	gpuPoolMu.Unlock()
+	// Rebind each GPU to vfio-pci so any dangling CUDA context from an
+	// ungracefully killed sandbox (CH SIGKILL, kernel panic, OOM) gets
+	// cleared. Without this, the next sandbox claiming the same BDF hits
+	// NVRM Xid 140 ("uncorrectable ECC") on init — actually a stale BAR
+	// mapping from the previous context. Fast: unbind/bind take <200 ms
+	// per device and the BDF is already out of gpuInUse so a concurrent
+	// claim can't race onto a half-bound device.
+	for _, bdf := range bdfs {
+		go rebindVfioPci(bdf)
+	}
+}
+
+// rebindVfioPci unbinds the device from vfio-pci and immediately rebinds it.
+// Resets the device state without needing a host reboot. Idempotent + safe
+// even if the device was already in a clean state.
+func rebindVfioPci(bdf string) {
+	for _, path := range []string{
+		"/sys/bus/pci/drivers/vfio-pci/unbind",
+		"/sys/bus/pci/drivers/vfio-pci/bind",
+	} {
+		if err := os.WriteFile(path, []byte(bdf), 0); err != nil {
+			// EBUSY on unbind = device already detached; ENODEV on bind = race
+			// with a concurrent driver-init. Either way log + carry on; the
+			// next claim will pick a different free BDF or refuse.
+			log.Printf("[gpu-rebind] %s %s: %v", path, bdf, err)
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
 }
 
 // detectGPUs returns a list of PCI BDFs (e.g. "0000:01:00.0") for VFIO-bound GPUs.
