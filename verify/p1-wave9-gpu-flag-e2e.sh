@@ -14,11 +14,11 @@
 # non-admin API key for the negative paths.
 #
 # Required env: PT_ADMIN_TOK
-# Optional:     PT_API_URL (default https://api.mikroos.com)
+# Optional:     PT_API_URL (default https://api.platinum.dev)
 #               PT_CP_SSH  (default daytonah-cp — needed for the SQL mint)
 
 set -uo pipefail
-API="${PT_API_URL:-https://api.mikroos.com}"
+API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 CP_SSH="${PT_CP_SSH:-daytonah-cp}"
 H="Authorization: Bearer $TOK"

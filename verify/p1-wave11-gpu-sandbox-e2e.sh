@@ -10,10 +10,10 @@
 # Required env:
 #   PT_ADMIN_TOK   admin token (matches /etc/dnah.env on CP)
 # Optional:
-#   PT_API_URL     default https://api.mikroos.com
+#   PT_API_URL     default https://api.platinum.dev
 #   PT_GPU_TPL     default 'dnah-base' (any template with NVIDIA userspace works)
 set -uo pipefail
-API="${PT_API_URL:-https://api.mikroos.com}"
+API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 TPL="${PT_GPU_TPL:-dnah-base}"
 H="Authorization: Bearer $TOK"

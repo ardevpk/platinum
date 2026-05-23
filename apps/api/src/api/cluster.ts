@@ -188,7 +188,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Build the install command the operator copy-pastes onto the new box.
     // Single curl + bash, token + control plane URL as args so the script
     // never has to ship an embedded secret.
-    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
+    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
     const installCmd = `curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}`;
     return c.json({
       id, expires_at: expiresAt.toISOString(),

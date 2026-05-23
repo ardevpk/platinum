@@ -76,7 +76,7 @@ app.onError((err: any, c: any) => {
 // Script is generated server-side so the hard-coded URLs match this CP.
 app.get('/install.sh', async (c) => {
   const apiUrl = process.env.PT_PUBLIC_API_URL
-    ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
+    ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
   const repoUrl = process.env.PT_REPO_URL ?? 'https://github.com/kortix-ai/platinum';
   const repoBranch = process.env.PT_REPO_BRANCH ?? 'main';
   const body = `#!/usr/bin/env bash
@@ -154,7 +154,7 @@ systemctl enable --now platinum-host-agent
 
 echo "[install] done. Tailing the agent for 5s to confirm registration…"
 journalctl -u platinum-host-agent --since '5 seconds ago' --no-pager | tail -20
-echo "[install] check https://web.\${API_URL#https://api.}/dashboard → Cluster tab"
+echo "[install] check https://\${API_URL#https://api.}/dashboard → Cluster tab"
 `;
   return new Response(body, {
     status: 200,
@@ -602,7 +602,7 @@ app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
 // served at all (operators can still talk to the API directly).
 if (process.env.ENABLE_ADMIN_PANEL !== 'false') {
   app.get('/_admin/*', async (c) => {
-    const p = c.req.path.replace('/_admin/', '') || 'index.html';
+    const p = c.req.path.replace('/_admin/', '') || 'admin.html';
     // No directory traversal — operator HTML lives in apps/web only.
     if (p.includes('..') || p.includes('\\')) return c.notFound();
     const r = await serveWebFile(p);

@@ -160,7 +160,7 @@ HTTP/1.1 503
 { "error": "no capacity" }
 ```
 
-The rejection is logged to `audit_events` as `sandbox.create.no_capacity` with the requested shape (`1c/4096m/2g`). The admin **[capacity dashboard](https://web.mikroos.com/_admin/)** counts these in real time — if you're seeing buy-now banners, that's why.
+The rejection is logged to `audit_events` as `sandbox.create.no_capacity` with the requested shape (`1c/4096m/2g`). The admin **[capacity dashboard](https://platinum.dev/_admin/)** counts these in real time — if you're seeing buy-now banners, that's why.
 
 ## See also
 

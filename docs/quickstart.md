@@ -4,12 +4,12 @@ You'll have a sandbox running code in under 60 seconds.
 
 ## 1. Get an API token
 
-From the dashboard at **[web.mikroos.com/dashboard](https://web.mikroos.com/dashboard)** → **Account** → copy. Or mint via admin CLI (operator-only).
+From the dashboard at **[platinum.dev/dashboard](https://platinum.dev/dashboard)** → **Account** → copy. Or mint via admin CLI (operator-only).
 
 Tokens are **org-scoped**. Every API call must include `Authorization: Bearer <token>`.
 
 ```bash
-export PT_API_URL=https://api.mikroos.com
+export PT_API_URL=https://api.platinum.dev
 export PT_TOKEN=pt_live_…
 ```
 
@@ -64,7 +64,7 @@ await sbx.delete();
 ```python
 from platinum import Platinum
 
-dn = Platinum(url="https://api.mikroos.com", token=os.environ["PT_TOKEN"])
+dn = Platinum(url="https://api.platinum.dev", token=os.environ["PT_TOKEN"])
 
 sbx = dn.sandboxes.create(template="dnah-base", ram_mb=256, auto_stop_minutes=30)
 sbx.wait_running()
@@ -102,7 +102,7 @@ const { url } = await fetch(`${dn.apiUrl}/v1/sandboxes/${sbx.id}/expose`, {
   body: JSON.stringify({ port: 8000, public: true }),  // public:false = HMAC-token URL
 }).then(r => r.json());
 
-console.log(url);  // → https://8000-<sbxid>.sbx.mikroos.com/
+console.log(url);  // → https://8000-<sbxid>.sbx.platinum.dev/
 ```
 
 Preview URLs route through the API — they keep working when a sandbox migrates between hosts.
@@ -112,7 +112,7 @@ Preview URLs route through the API — they keep working when a sandbox migrates
 Already using the E2B SDK? Point it at us — no code change needed.
 
 ```bash
-export E2B_API_URL=https://api.mikroos.com
+export E2B_API_URL=https://api.platinum.dev
 export E2B_API_KEY=$PT_TOKEN
 ```
 

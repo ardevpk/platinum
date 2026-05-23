@@ -368,12 +368,18 @@ function CopyButton({ value, label = 'copy' }) {
   }, hit ? '✓ copied' : label);
 }
 
-// Public API URL the user's SDK / CLI should hit. Browser is on
-// web.<root>; SDK uses api.<root>. Fallback to current origin for dev boxes.
+// Public API URL the user's SDK / CLI should hit. Browser is on the apex
+// (or a www subdomain); SDK uses api.<root>. Fallback to current origin
+// when there's no clear "apex → api" mapping (dev boxes, localhost).
 function publicApiUrl() {
   try {
     const u = new URL(window.location.href);
-    if (u.hostname.startsWith('web.')) return u.origin.replace(/\/\/web\./, '//api.');
+    if (u.hostname.startsWith('api.')) return u.origin;                            // already API
+    if (u.hostname.startsWith('www.')) return u.origin.replace(/\/\/www\./, '//api.');
+    // apex domain → prepend api.
+    if (u.hostname.split('.').length >= 2 && !u.hostname.includes('localhost')) {
+      return `${u.protocol}//api.${u.hostname}${u.port ? ':' + u.port : ''}`;
+    }
     return u.origin;
   } catch { return ''; }
 }
@@ -683,8 +689,8 @@ function Login({ onAuthed }) {
 
   // Better Auth backend. Sign-up at /api/auth/sign-up/email, sign-in at
   // /api/auth/sign-in/email. Returns {token, user} on success — cookie
-  // (`__Secure-pt.session_token`) is set by the server with Domain=.mikroos.com
-  // so api.mikroos.com and web.mikroos.com share the session.
+  // (`__Secure-pt.session_token`) is set by the server with Domain=.platinum.dev
+  // so api.platinum.dev and platinum.dev share the session.
   const submitCreds = async (path) => {
     setBusy(true); setErr('');
     try {

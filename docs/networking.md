@@ -17,7 +17,7 @@ Content-Type: application/json
 
 ```jsonc
 {
-  "url":          "https://8000-<sbxid>.sbx.mikroos.com/?t=<hmac>",
+  "url":          "https://8000-<sbxid>.sbx.platinum.dev/?t=<hmac>",
   "port":         8000,
   "sandbox_id":   "sbx_…",
   "public":       false,
@@ -50,7 +50,7 @@ DELETE /v1/sandboxes/:id/expose/:port
 ## Preview URL shape
 
 ```
-https://<port>-<sbxid-short>.sbx.mikroos.com/<path>?t=<hmac>
+https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
 ```
 
 - `<sbxid-short>` is the lowercase ULID tail of `sbx_<ULID>` (drop the `sbx_` prefix).

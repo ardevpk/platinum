@@ -19,13 +19,13 @@ import * as schema from './schema';
 
 const isProd = process.env.PT_PRODUCTION === '1';
 
-// Resolved baseURL: api.mikroos.com in prod, localhost:3000 in dev. Used by
+// Resolved baseURL: api.platinum.dev in prod, localhost:3000 in dev. Used by
 // Better Auth to build absolute callback URLs for OAuth + to set cookie domain.
 const BASE_URL = process.env.PT_AUTH_BASE_URL
-  ?? (isProd ? 'https://api.mikroos.com' : 'http://localhost:3000');
+  ?? (isProd ? 'https://api.platinum.dev' : 'http://localhost:3000');
 
-// Shared cookie domain so the dashboard at web.mikroos.com can read the
-// session cookie set by api.mikroos.com. Matches the legacy PT_COOKIE_DOMAIN.
+// Shared cookie domain so the dashboard at platinum.dev can read the
+// session cookie set by api.platinum.dev. Matches the legacy PT_COOKIE_DOMAIN.
 const COOKIE_DOMAIN = process.env.PT_COOKIE_DOMAIN || undefined;
 
 // Cross-origin secrets the SDK needs at sign-up.
@@ -39,8 +39,8 @@ const SECRET = process.env.PT_BAUTH_SECRET
 // Trusted origins — browser apps that may call /api/auth/* and receive
 // the session cookie. Add new dashboard hosts here.
 const TRUSTED_ORIGINS = [
-  'https://web.mikroos.com',
-  'https://api.mikroos.com',
+  'https://platinum.dev',
+  'https://api.platinum.dev',
   'http://localhost:3000',
   'http://localhost:5173',
   ...(process.env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
@@ -187,13 +187,13 @@ export const auth = betterAuth({
     },
   },
 
-  // Shared cookie across api.* and web.* on mikroos.com. Without Domain= the
-  // dashboard at web.mikroos.com can't see the cookie set by api.mikroos.com.
+  // Shared cookie across api.* and web.* on platinum.dev. Without Domain= the
+  // dashboard at platinum.dev can't see the cookie set by api.platinum.dev.
   advanced: {
     cookiePrefix: 'pt',                  // cookies: pt.session_token, pt.session_data
     crossSubDomainCookies: COOKIE_DOMAIN ? {
       enabled: true,
-      domain:  COOKIE_DOMAIN,             // e.g. ".mikroos.com"
+      domain:  COOKIE_DOMAIN,             // e.g. ".platinum.dev"
     } : { enabled: false },
     defaultCookieAttributes: {
       sameSite: 'lax',

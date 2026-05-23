@@ -16,7 +16,7 @@ The MCP server is a stdio JSON-RPC process that exposes 20 sandbox tools to any 
       "command": "bun",
       "args":    ["run", "<repo>/packages/mcp/index.ts"],
       "env":     {
-        "PT_API_URL": "https://api.mikroos.com",
+        "PT_API_URL": "https://api.platinum.dev",
         "PT_TOKEN":   "pt_live_…"
       }
     }
@@ -42,7 +42,7 @@ Each tool's JSON schema is in `packages/mcp/index.ts` and reflected in the MCP `
 
 ```bash
 # from outside Claude, just to smoke-test
-PT_API_URL=https://api.mikroos.com PT_TOKEN=pt_live_… \
+PT_API_URL=https://api.platinum.dev PT_TOKEN=pt_live_… \
   bun run packages/mcp/index.ts <<EOF
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}
@@ -66,7 +66,7 @@ The skill covers: when to spawn, when to fork instead of re-create, expose-URL s
 ## `llms.txt` — single-file API summary
 
 ```bash
-GET https://api.mikroos.com/llms.txt
+GET https://api.platinum.dev/llms.txt
 ```
 
 LLM-tuned API reference — every endpoint, body shape, one-line description, parameter notes. ~6 KB plaintext. Inspired by Anthropic + Daytona's `llms.txt` convention.
@@ -76,14 +76,14 @@ Drop the URL into your agent's system prompt or use Anthropic's `<resource>` tag
 ## OpenAPI 3.1 spec
 
 ```bash
-GET https://api.mikroos.com/openapi.json
+GET https://api.platinum.dev/openapi.json
 ```
 
 Full schema — 51 paths, request/response bodies, auth scheme. Use with `openapi-generator-cli` to mint clients in any language:
 
 ```bash
 openapi-generator-cli generate \
-  -i https://api.mikroos.com/openapi.json \
+  -i https://api.platinum.dev/openapi.json \
   -g rust \
   -o ./rust-client
 ```
@@ -93,7 +93,7 @@ openapi-generator-cli generate \
 For agents already wired against the E2B SDK (`@e2b/code-interpreter`, `e2b_code_interpreter`):
 
 ```bash
-export E2B_API_URL=https://api.mikroos.com
+export E2B_API_URL=https://api.platinum.dev
 export E2B_API_KEY=$PT_TOKEN
 ```
 

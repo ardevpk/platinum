@@ -4,7 +4,7 @@
 # happy paths — every section has at least one "this would normally
 # silently succeed if our validation was broken" case.
 
-API="${PT_API_URL:-https://api.mikroos.com}"
+API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_TOKEN:?set PT_TOKEN to a super-admin bearer}"
 SSH="${PT_CP_SSH:-daytonah-cp}"
 PGPW="${PT_PG_PW:-7a8101c9d53bb3611e4e1bb7a1c1a0a8cfe0a71c35a12498}"

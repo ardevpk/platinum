@@ -12,7 +12,7 @@ Sections:
 """
 import argparse, concurrent.futures, json, os, ssl, statistics, sys, time, urllib.request
 
-API   = os.environ.get("API", "https://api.mikroos.com")
+API   = os.environ.get("API", "https://api.platinum.dev")
 TOKEN = os.environ["ADMIN_TOKEN"]
 HDR   = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
 CTX   = ssl._create_unverified_context()

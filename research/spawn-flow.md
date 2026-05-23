@@ -281,7 +281,7 @@ changes (org_id, started_at, etc).
 
 The SDK call:
 ```ts
-const dn = new AegentCloud({ url: 'https://api.mikroos.com',
+const dn = new AegentCloud({ url: 'https://api.platinum.dev',
                           token: 'dnah_live_…' });
 
 const sbx = await dn.sandboxes.create({
@@ -317,8 +317,8 @@ sbx.delete()                                         // releases capacity, reaps
 ## 6. End-to-end latency budget (warm path, from prod)
 
 ```
-laptop → api.mikroos.com (WAN, TLS resumed): ~140 ms RTT
-api.mikroos.com → CP localhost (loopback):     ~0 ms
+laptop → api.platinum.dev (WAN, TLS resumed): ~140 ms RTT
+api.platinum.dev → CP localhost (loopback):     ~0 ms
 CP /v1/sandboxes handler:                       ~10 ms  (auth + cache + tryClaim + return)
 CP localhost → user laptop reply:               ~140 ms (same WAN)
                                               ─────────

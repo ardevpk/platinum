@@ -91,7 +91,7 @@ The admin token is the operator's god-mode key. Keep it in `/etc/dnah.env` (0600
 
 ## Two-layer auth (dev period)
 
-For the trial / dev deployment we run an **HTTP basic-auth** gate at the edge (Caddy) in front of `web.mikroos.com`. That's a coarse "is this a real human" gate before the dashboard HTML is even served. Inside the dashboard, you still sign in with your Bearer token. The API and sandbox-preview URLs are **not** basic-auth-gated — they're Bearer-only (API) or HMAC-token-only (preview URLs).
+For the trial / dev deployment we run an **HTTP basic-auth** gate at the edge (Caddy) in front of `platinum.dev`. That's a coarse "is this a real human" gate before the dashboard HTML is even served. Inside the dashboard, you still sign in with your Bearer token. The API and sandbox-preview URLs are **not** basic-auth-gated — they're Bearer-only (API) or HMAC-token-only (preview URLs).
 
 To rotate the basic-auth pw:
 

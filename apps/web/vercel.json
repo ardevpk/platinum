@@ -11,8 +11,8 @@
     { "source": "/dashboard",          "destination": "/dashboard.html" },
     { "source": "/dashboard/:path*",   "destination": "/dashboard.html" },
     { "source": "/docs",               "destination": "/docs.html"      },
-    { "source": "/_admin",             "destination": "/index.html"     },
-    { "source": "/_admin/:path*",      "destination": "/index.html"     },
+    { "source": "/_admin",             "destination": "/admin.html"     },
+    { "source": "/_admin/:path*",      "destination": "/admin.html"     },
     { "source": "/",                   "destination": "/landing.html"   }
   ]
 }

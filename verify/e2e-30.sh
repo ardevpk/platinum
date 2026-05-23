@@ -5,7 +5,7 @@
 # snapshots/archive + volumes + concurrent burst.
 #
 # Required env:
-#   PT_API_URL    — defaults to https://api.mikroos.com
+#   PT_API_URL    — defaults to https://api.platinum.dev
 #   PT_ADMIN_TOK  — bearer ADMIN_TOKEN; used for the bulk of flows
 #
 # Optional:
@@ -17,7 +17,7 @@
 
 set -uo pipefail
 
-API="${PT_API_URL:-https://api.mikroos.com}"
+API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK to the prod ADMIN_TOKEN}"
 TPL="${PT_TEMPLATE:-kortix-computer}"
 SMALL_TPL="${PT_SMALL_TPL:-dnah-base}"

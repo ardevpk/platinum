@@ -5,7 +5,7 @@
 # from the brand rename + signup-disable + Better Auth cutover.
 #
 # Hard requirements before running:
-#   PT_API_URL    base API url (https://api.mikroos.com)
+#   PT_API_URL    base API url (https://api.platinum.dev)
 #   PT_ADMIN_TOK  super-admin bearer token (the env ADMIN_TOKEN value)
 #
 # Section legend:
@@ -24,7 +24,7 @@
 # Output is a tabular PASS/FAIL with the failing assertion's expected vs actual.
 
 set -uo pipefail
-API="${PT_API_URL:-https://api.mikroos.com}"
+API="${PT_API_URL:-https://api.platinum.dev}"
 ADMIN="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 TS=$(date +%s)
 RUN_ID="${TS}-$(openssl rand -hex 3)"
@@ -61,7 +61,7 @@ jget() { python3 -c "import json,sys;d=json.load(sys.stdin);print(d$1 if d$1 is 
 # Args:  METHOD PATH BODY_OR_EMPTY JAR_OR_EMPTY [extra-header]
 api() {
   local m="$1" p="$2" b="${3:-}" j="${4:-}" h="${5:-}"
-  local args=(-sS -X "$m" -H 'Origin: https://web.mikroos.com')
+  local args=(-sS -X "$m" -H 'Origin: https://platinum.dev')
   [ -n "$b" ] && args+=(-H 'Content-Type: application/json' -d "$b")
   [ -n "$j" ] && args+=(-b "$j" -c "$j")
   [ -n "$h" ] && args+=(-H "$h")
@@ -70,7 +70,7 @@ api() {
 
 # Header-only curl (returns status code) — for assertions that don't need body.
 api_status() { local m="$1" p="$2" b="${3:-}" j="${4:-}" h="${5:-}"
-  local args=(-sS -X "$m" -H 'Origin: https://web.mikroos.com' -o /dev/null -w '%{http_code}')
+  local args=(-sS -X "$m" -H 'Origin: https://platinum.dev' -o /dev/null -w '%{http_code}')
   [ -n "$b" ] && args+=(-H 'Content-Type: application/json' -d "$b")
   [ -n "$j" ] && args+=(-b "$j" -c "$j")
   [ -n "$h" ] && args+=(-H "$h")

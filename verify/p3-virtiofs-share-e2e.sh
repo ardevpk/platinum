@@ -11,7 +11,7 @@
 #   6. share routes work while paused (host-side dir, no vsock needed)
 #   7. delete · mkdir · stat · list semantics match the docs
 
-API="${PT_API_URL:-https://api.mikroos.com}"
+API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_TOKEN:?set PT_TOKEN to a non-admin bearer (or admin — either works)}"
 H="Authorization: Bearer $TOK"
 RUN="$(date +%s)$$"

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 BOOTSTRAP_TOKEN="$1"
-API_URL="${2:-https://api.mikroos.com}"
+API_URL="${2:-https://api.platinum.dev}"
 log() { printf '\033[36m▶\033[0m %s\n' "$*"; }
 
 log "1/7 apt deps (go, virtiofsd, nft, qemu-utils, build deps)"

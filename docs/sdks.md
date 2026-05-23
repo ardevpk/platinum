@@ -18,7 +18,7 @@ bun add @platinum/sdk
 import { Platinum } from "@platinum/sdk";
 
 const dn = new Platinum({
-  url:   process.env.PT_API_URL ?? "https://api.mikroos.com",
+  url:   process.env.PT_API_URL ?? "https://api.platinum.dev",
   token: process.env.PT_TOKEN!,
 });
 ```
@@ -111,7 +111,7 @@ import os
 from platinum import Platinum
 
 dn = Platinum(
-    url   = os.environ.get("PT_API_URL", "https://api.mikroos.com"),
+    url   = os.environ.get("PT_API_URL", "https://api.platinum.dev"),
     token = os.environ["PT_TOKEN"],
 )
 ```
@@ -161,7 +161,7 @@ with dn.sandboxes.create(template="dnah-base") as sbx:
 ```python
 # point E2B SDK at us — no code change needed
 import os
-os.environ["E2B_API_URL"] = "https://api.mikroos.com"
+os.environ["E2B_API_URL"] = "https://api.platinum.dev"
 os.environ["E2B_API_KEY"] = os.environ["PT_TOKEN"]
 
 from e2b_code_interpreter import Sandbox
@@ -183,14 +183,14 @@ go install github.com/kortix-ai/platinum/packages/cli/cmd/aec@latest
 ### Configure
 
 ```bash
-export PT_API_URL=https://api.mikroos.com
+export PT_API_URL=https://api.platinum.dev
 export PT_TOKEN=pt_live_…
 ```
 
 Or `~/.aec/config.toml`:
 
 ```toml
-api_url = "https://api.mikroos.com"
+api_url = "https://api.platinum.dev"
 token   = "pt_live_…"
 ```
 
@@ -219,7 +219,7 @@ aec sandbox terminal sbx_01K…                                 # interactive PT
 | E2B JS SDK | `E2B_API_URL`, `E2B_API_KEY` | use `@e2b/code-interpreter` unchanged |
 | E2B Python SDK | same as above | use `e2b_code_interpreter` unchanged |
 | Daytona SDK | (work in progress) | use ours directly for now |
-| OpenAPI generator | — | `openapi-generator-cli generate -i https://api.mikroos.com/openapi.json -g <lang>` |
+| OpenAPI generator | — | `openapi-generator-cli generate -i https://api.platinum.dev/openapi.json -g <lang>` |
 
 ## See also
 

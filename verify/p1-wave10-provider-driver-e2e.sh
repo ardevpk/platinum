@@ -14,9 +14,9 @@
 # infra/scripts/providers/{aws,scaleway,hetzner}.sh exist and are executable.
 #
 # Required env: PT_ADMIN_TOK, PT_CP_SSH (defaults daytonah-cp), PT_API_URL
-# (default https://api.mikroos.com)
+# (default https://api.platinum.dev)
 set -uo pipefail
-API="${PT_API_URL:-https://api.mikroos.com}"
+API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 CP_SSH="${PT_CP_SSH:-daytonah-cp}"
 H="Authorization: Bearer $TOK"

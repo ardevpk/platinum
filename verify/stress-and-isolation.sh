@@ -4,7 +4,7 @@
 #
 # Two modes:
 #   API=http://127.0.0.1:3000 PT_ADMIN_TOK=... bash verify/stress-and-isolation.sh
-#   API=https://api.mikroos.com PT_ADMIN_TOK=...  (slower — WAN RTT)
+#   API=https://api.platinum.dev PT_ADMIN_TOK=...  (slower — WAN RTT)
 #
 # What it proves:
 #   §1  Functional sweep — spawn, exec, files, share, snapshot, restore,
@@ -19,7 +19,7 @@
 # Exit code = number of failures.
 
 set -uo pipefail
-API="${API:-https://api.mikroos.com}"
+API="${API:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"

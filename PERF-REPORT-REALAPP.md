@@ -1,7 +1,7 @@
 # Platinum perf report — real Python web service across 30 sandboxes
 
 **Date:** 2026-05-21
-**Cluster:** prod (api.mikroos.com), h2 (12 physical cores, 240 advertised vCPU, 193 GiB RAM)
+**Cluster:** prod (api.platinum.dev), h2 (12 physical cores, 240 advertised vCPU, 193 GiB RAM)
 **Workload:** A Python ThreadingHTTPServer that allocates 50 KiB and runs 200
 SHA-256 rounds per request (~5 ms CPU on 1 core) and returns JSON. This is
 representative of a typical "small API endpoint that does a little real work

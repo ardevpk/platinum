@@ -4,7 +4,7 @@
 #
 # Usage (typical, called automatically from infra/scripts/providers/<kind>.sh):
 #   PT_BOOTSTRAP_TOKEN=htok_... \
-#   PT_API_URL=https://api.mikroos.com \
+#   PT_API_URL=https://api.platinum.dev \
 #   PT_ADMIN_TOKEN=...  \
 #   PROVIDER=aws  PROVIDER_INSTANCE_ID=i-...  PROVIDER_REGION=us-east-2 \
 #   bash infra/scripts/host-install.sh
@@ -23,7 +23,7 @@
 # hypervisor exposure (bare-metal vs virtualized noiommu fallback).
 set -euo pipefail
 : "${PT_BOOTSTRAP_TOKEN:?set PT_BOOTSTRAP_TOKEN}"
-: "${PT_API_URL:=https://api.mikroos.com}"
+: "${PT_API_URL:=https://api.platinum.dev}"
 PROVIDER="${PROVIDER:-manual}"
 PROVIDER_INSTANCE_ID="${PROVIDER_INSTANCE_ID:-}"
 PROVIDER_REGION="${PROVIDER_REGION:-}"

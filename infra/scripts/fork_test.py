@@ -3,7 +3,7 @@ import concurrent.futures, json, ssl, sys, time, urllib.request
 ctx = ssl._create_unverified_context()
 TOKEN='d20b335bfd6764557b1c010e3ba72e1aca5cf4ce6cba2eafc1e4e588bf31f3e3'
 HDR={'Authorization':f'Bearer {TOKEN}','Content-Type':'application/json'}
-API='https://api.mikroos.com'
+API='https://api.platinum.dev'
 def req(method, path, body=None, timeout=90):
   data=json.dumps(body).encode() if body is not None else None
   r=urllib.request.Request(API+path,data=data,headers=HDR,method=method)

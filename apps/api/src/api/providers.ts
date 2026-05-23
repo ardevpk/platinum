@@ -119,7 +119,7 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const region = body.region ?? p.defaultRegion ?? creds.region ?? '';
     if (!region) return c.json({ error: 'no region — supply body.region or set provider.default_region' }, 400);
 
-    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
+    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
     const adminToken = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 
     // Mint a bootstrap token first so we can pass it to the script that

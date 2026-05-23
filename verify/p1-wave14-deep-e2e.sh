@@ -8,14 +8,14 @@
 # host state, pricing).
 #
 # Requirements:
-#   PT_API_URL    base API url (default https://api.mikroos.com)
+#   PT_API_URL    base API url (default https://api.platinum.dev)
 #   PT_ADMIN_TOK  ADMIN_TOKEN bearer
 #
 # Tests labelled BUG? are failures from a known gap we want to surface
 # without breaking the run.
 
 set -uo pipefail
-API="${PT_API_URL:-https://api.mikroos.com}"
+API="${PT_API_URL:-https://api.platinum.dev}"
 ADMIN="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 TS=$(date +%s)
 RUN_ID="${TS}-$(openssl rand -hex 3)"
@@ -42,14 +42,14 @@ except: v=None
 print(v if v is not None else '')" 2>/dev/null; }
 
 api() { local m="$1" p="$2" b="${3:-}" j="${4:-}" h="${5:-}"
-  local args=(-sS -X "$m" -H 'Origin: https://web.mikroos.com')
+  local args=(-sS -X "$m" -H 'Origin: https://platinum.dev')
   [ -n "$b" ] && args+=(-H 'Content-Type: application/json' -d "$b")
   [ -n "$j" ] && args+=(-b "$j" -c "$j")
   [ -n "$h" ] && args+=(-H "$h")
   curl --max-time 30 "${args[@]}" "$API$p"
 }
 api_status() { local m="$1" p="$2" b="${3:-}" j="${4:-}" h="${5:-}"
-  local args=(-sS -X "$m" -H 'Origin: https://web.mikroos.com' -o /dev/null -w '%{http_code}')
+  local args=(-sS -X "$m" -H 'Origin: https://platinum.dev' -o /dev/null -w '%{http_code}')
   [ -n "$b" ] && args+=(-H 'Content-Type: application/json' -d "$b")
   [ -n "$j" ] && args+=(-b "$j" -c "$j")
   [ -n "$h" ] && args+=(-H "$h")
@@ -284,7 +284,7 @@ hr "§F · files/share API"
 SBX_F=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral","skipWarmPool":true}')
 if [ -n "$SBX_F" ]; then
   # Upload via POST /share/put (not PUT — Hono routes it as POST).
-  PUT_R=$(curl -sS --max-time 10 -X POST -H 'Origin: https://web.mikroos.com' -H 'Content-Type: text/plain' \
+  PUT_R=$(curl -sS --max-time 10 -X POST -H 'Origin: https://platinum.dev' -H 'Content-Type: text/plain' \
     -b "$JAR" -c "$JAR" --data-binary 'hello from w14' \
     -o /dev/null -w '%{http_code}' \
     "$API/v1/sandboxes/$SBX_F/share/put?path=hello.txt")

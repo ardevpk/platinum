@@ -1,7 +1,7 @@
 # QA adversarial sweep — findings
 
 **Date:** 2026-05-21
-**Driver:** `verify/qa-adversarial.sh`, run from a workstation through an ssh tunnel to `daytonah-cp` on api.mikroos.com prod.
+**Driver:** `verify/qa-adversarial.sh`, run from a workstation through an ssh tunnel to `daytonah-cp` on api.platinum.dev prod.
 **Scope:** 30 focused tests across 7 categories, each one a thing a real (sometimes malicious) user could try.
 
 ## Final tally

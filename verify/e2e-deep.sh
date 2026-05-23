@@ -18,7 +18,7 @@
 #   PT_ADMIN_TOK   — bearer ADMIN_TOKEN
 #
 # Optional:
-#   PT_API_URL     — default https://api.mikroos.com
+#   PT_API_URL     — default https://api.platinum.dev
 #   PT_CP_SSH      — default daytonah-cp
 #   PT_HOST_SSH    — default dnah-h1
 #   PT_TEMPLATE    — default kortix-computer
@@ -28,7 +28,7 @@
 
 set -uo pipefail
 
-API="${PT_API_URL:-https://api.mikroos.com}"
+API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 CP_SSH="${PT_CP_SSH:-daytonah-cp}"
 HOST_SSH="${PT_HOST_SSH:-dnah-h1}"

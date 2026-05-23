@@ -1,7 +1,7 @@
 # Platinum perf report — CPU overcommit under realistic mixed load
 
 **Date:** 2026-05-21
-**Cluster:** prod (api.mikroos.com) — 2 sandbox hosts, no GPU.
+**Cluster:** prod (api.platinum.dev) — 2 sandbox hosts, no GPU.
 **Workload:** 20 fresh `dnah-base` sandboxes spawned on top of existing prod
 load (kortix Suna sandboxes + warm pool). Each fresh sandbox declares
 `cpu=1, ram_mb=256, disk_gb=2`. Sustained 1-core burner = `while :; do dd

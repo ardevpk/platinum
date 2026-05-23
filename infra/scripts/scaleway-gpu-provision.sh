@@ -31,7 +31,7 @@
 set -euo pipefail
 : "${SCW_SECRET_KEY:?set SCW_SECRET_KEY}"
 : "${SCW_PROJECT_ID:?set SCW_PROJECT_ID}"
-: "${PT_API_URL:=https://api.mikroos.com}"
+: "${PT_API_URL:=https://api.platinum.dev}"
 : "${PT_ADMIN_TOKEN:?set PT_ADMIN_TOKEN (CP's ADMIN_TOKEN — for bootstrap-token mint + final unit override)}"
 
 COMMERCIAL_TYPE="${1:-L4-1-24G}"

@@ -34,7 +34,7 @@ Hardware-isolated sandboxes for AI agents — one Cloud Hypervisor microVM per s
 
 ## API reference
 
-The canonical reference is the generated **[OpenAPI 3.1 spec](https://api.mikroos.com/openapi.json)** — 51 endpoints. Useful subset:
+The canonical reference is the generated **[OpenAPI 3.1 spec](https://api.platinum.dev/openapi.json)** — 51 endpoints. Useful subset:
 
 | Surface | Path |
 |---|---|
@@ -49,4 +49,4 @@ The canonical reference is the generated **[OpenAPI 3.1 spec](https://api.mikroo
 | Webhooks | `GET\|POST\|DELETE /v1/webhooks` |
 | Billing | `GET /v1/billing/usage` |
 
-For LLM/agent context: **[GET /llms.txt](https://api.mikroos.com/llms.txt)** — single-file API summary tuned for LLM ingestion.
+For LLM/agent context: **[GET /llms.txt](https://api.platinum.dev/llms.txt)** — single-file API summary tuned for LLM ingestion.
