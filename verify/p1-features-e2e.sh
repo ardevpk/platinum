@@ -43,7 +43,7 @@ echo "$OUT" | sed -n '3p' | python3 -c 'import json,sys;d=json.load(sys.stdin);a
 
 H1 "4. auto-resume on inbound HTTP (edge-proxy wakes a paused sandbox)"
 # Boot, expose a port serving HTTP, pause, then hit the exposed URL.
-SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"language":"bash"}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"language":"bash"}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 sleep 3
 # Bring up a tiny HTTP server inside the sandbox on :8080 (BusyBox httpd works on Alpine; fall back to python3 if not present).
 # Start a tiny HTTP server inside the sandbox. python3 -m http.server is universally

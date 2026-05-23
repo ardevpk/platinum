@@ -1,18 +1,29 @@
-// Reconciliation worker — runs in the control plane every 30s.
+// Reconciliation worker — runs in the control plane every 10s.
 //
-// Reconciles drift between DB state and the world. Three concrete checks:
+// Reconciles drift between DB state and the world. The model is causal,
+// not time-based: sandbox state follows the terminal status of its driving
+// host_command. If the host-agent's completion stateUpdate is lost (CP
+// restart race, network blip), the next reconcile cycle reads the cmd's
+// terminal status and propagates it to the sandbox row.
 //
-//   1) Stuck provisioning: a sandbox sits in state='provisioning' for >5min
-//      means the host-agent never reported back. Mark as failed-start so the
-//      slot gets freed and the user doesn't wait forever.
+// Concrete checks:
 //
-//   2) Phantom running: a sandbox is state='running' but invm-agent doesn't
-//      answer ping on the recorded internal_ip for >2 consecutive probes
-//      (each probe spaced by one reconcile cycle). Mark as failed-start and
-//      release capacity.
+//   1) Causal state propagation: if a 'provisioning' sandbox's latest
+//      creating cmd is terminal (done/failed/timeout/cancelled) → mark
+//      failed-start. If a 'snapshotBuilder' sandbox's latest snapshot
+//      cmd is terminal → mark deleted. Either case releases capacity
+//      and enqueues a sandbox.delete to reap any stray CH on the host.
 //
-//   3) Orphan host_commands: pending commands older than 10 minutes whose
-//      target sandbox is already deleted/failed. Mark them failed.
+//   2) Phantom running: state='running' but invm-agent doesn't answer
+//      ping on the recorded internal_ip for >2 consecutive probes. Mark
+//      failed-start and release capacity.
+//
+//   3) Host-loss auto-failover: if a host has been state='lost' for
+//      >grace-period AND a sandbox on it has backup_s3_key set, schedule
+//      onto a fresh host + queue sandbox.restore_from_backup. Else mark
+//      failed-start. Heartbeat-period based by definition.
+//
+//   4) Lifecycle: auto-stop, auto-archive, auto-delete per row's policy.
 //
 // Each pass is idempotent and logs what it changed.
 
@@ -20,14 +31,15 @@ import { db } from './db/client';
 import { sandboxes, hostCommands, volumes } from './db/schema';
 import { sql, eq } from 'drizzle-orm';
 import { pingInvm, hasInFlightExec } from './invmAgent';
-import { POOL_ORG_ID } from './warmPool';
+import { POOL_ORG_ID, inflightBuilders } from './warmPool';
 import { releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
-const PROVISIONING_STUCK_MS = 5 * 60 * 1000;
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
+const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.restore_from_backup','sandbox.fork')`;
+const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
 
 // Per-sandbox consecutive-failure counter so a single transient ping miss
 // doesn't trip a reconcile.
@@ -57,25 +69,21 @@ async function cycle(): Promise<void> {
        AND (last_heartbeat IS NULL OR last_heartbeat < NOW() - INTERVAL '5 minutes')
   `);
 
-  // 1) Stuck provisioning → failed-start.
-  const stuck = await db.execute(sql`
-    UPDATE ${sandboxes}
-       SET state = 'failed-start',
-           error_message = COALESCE(error_message, 'reconcile: stuck in provisioning >5min'),
-           deleted_at = NOW()
-     WHERE state = 'provisioning'
-       AND created_at < NOW() - (${PROVISIONING_STUCK_MS / 1000} || ' seconds')::INTERVAL
-       AND deleted_at IS NULL
-     RETURNING id, cpu, ram_mb, disk_gb, gpus, host_id
-  `);
-  for (const row of (stuck as any[])) {
-    if (row.host_id) {
-      // releaseCapacity has `gpus = 0` default — passing the row's gpus
-      // explicitly so GPU-using sandboxes don't leak their VFIO allocation.
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-    }
-    console.log(`[reconciler] stuck provisioning → failed-start: ${row.id}`);
-  }
+  // 1) Causal state propagation: if a sandbox's driving cmd reached a
+  // terminal status but the host-agent's completion stateUpdate never
+  // landed (CP killed mid-POST, network blip, etc.), the row state is
+  // out of sync with reality. Drive the row from the cmd. No time-based
+  // grace — cmd visibility_timeout (per-op, hostCommandPolicy.ts) bounds
+  // how long it takes for an in_progress cmd to reach 'failed'; this
+  // sweep then propagates the terminal status within the next cycle.
+  //
+  // (a) Provisioning rows whose latest creating cmd is terminal → failed.
+  await reconcileProvisioningRows();
+  // (b) Pool snapshot-builder rows whose latest template.snapshot cmd is
+  // terminal → deleted. (They stop being useful once the snapshot is
+  // taken — host-agent kills the CH locally, this just brings the DB
+  // row + capacity in line.)
+  await reconcileSnapshotBuilderRows();
 
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
@@ -287,64 +295,8 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] reaped ${(stuckCmds as any[]).length} stuck in_progress commands (max_attempts exhausted)`);
   }
 
-  // 3.1a) Orphan provisioning rows — sandbox is 'provisioning' but every
-  // host_command for it is finished (failed or even succeeded but state
-  // never flipped). These can pile up after a host-agent crash + restart:
-  // commands get auto-failed at 7d TTL but our 5-min stuck-provisioning
-  // sweep was the only thing watching the sandbox row. Catch them now at
-  // 60-s age so warm-pool refill unsticks within a minute, not 5.
-  const orphanProv = await db.execute(sql`
-    UPDATE ${sandboxes} s
-       SET state = 'failed-start',
-           error_message = COALESCE(error_message, 'reconcile: provisioning row with no live host_command'),
-           deleted_at = NOW()
-     WHERE s.state = 'provisioning'
-       AND s.deleted_at IS NULL
-       AND s.created_at < NOW() - INTERVAL '60 seconds'
-       AND NOT EXISTS (
-         SELECT 1 FROM ${hostCommands} hc
-          WHERE hc.sandbox_id = s.id
-            AND hc.status IN ('pending', 'in_progress')
-       )
-     RETURNING id, host_id, cpu, ram_mb, disk_gb, gpus
-  `);
-  for (const row of (orphanProv as any[])) {
-    if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-  }
-  if ((orphanProv as any[]).length) {
-    console.log(`[reconciler] orphan-provisioning → failed-start: ${(orphanProv as any[]).length} rows`);
-  }
-
-  // 3.1b) When a sandbox-creating command is reaped (host-agent crashed mid-
-  // create, restore_clone exhausted retries, etc.), the sandbox row stays
-  // 'provisioning' until the separate stuck-provisioning sweep at 5 min.
-  // That's an extra 4+ minutes the row + capacity are wasted. Propagate
-  // immediately: flip those rows to failed-start now + release capacity.
-  // Without this, the warm-pool stays at "have=N" for full 5 min after a
-  // bulk failure (like the rootfs-swap cascade) and refill never runs.
-  const lifeCreatingOps = new Set(['sandbox.create', 'sandbox.restore_clone', 'sandbox.restore_from_backup', 'sandbox.fork']);
-  const orphanedSbxIds = (stuckCmds as any[])
-    .filter(c => c.sandbox_id && lifeCreatingOps.has(c.op))
-    .map(c => c.sandbox_id);
-  if (orphanedSbxIds.length) {
-    const arrLit = `{${orphanedSbxIds.join(',')}}`;
-    const flipped = await db.execute(sql`
-      UPDATE ${sandboxes}
-         SET state = 'failed-start',
-             error_message = COALESCE(error_message, 'reconcile: spawn command exhausted retries'),
-             deleted_at = NOW()
-       WHERE id = ANY(${arrLit}::text[])
-         AND state = 'provisioning'
-         AND deleted_at IS NULL
-       RETURNING id, host_id, cpu, ram_mb, disk_gb, gpus
-    `);
-    for (const row of (flipped as any[])) {
-      if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-    }
-    if ((flipped as any[]).length) {
-      console.log(`[reconciler] propagated command-reap → failed-start for ${(flipped as any[]).length} sandboxes`);
-    }
-  }
+  // (sandbox-state ⇆ cmd-status reconciliation lives in cycle's §1 — see
+  // reconcileProvisioningRows / reconcileSnapshotBuilderRows below.)
 
   // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
   // data path). The DB integrity migration scrubbed existing ones; this
@@ -569,4 +521,86 @@ async function cycle(): Promise<void> {
      )
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
   `);
+}
+
+// Drive 'provisioning' rows from their driving cmd. If the latest creating
+// cmd (sandbox.create / restore_clone / restore_from_backup / fork) reached
+// a terminal status but the row never transitioned, the stateUpdate POST
+// from the host-agent was lost (or the cmd genuinely failed). Either way
+// mark failed-start, release capacity, and enqueue a sandbox.delete so any
+// stray CH process on the host gets reaped.
+async function reconcileProvisioningRows(): Promise<void> {
+  const flipped = await db.execute(sql`
+    WITH latest AS (
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, status
+        FROM ${hostCommands}
+       WHERE sandbox_id IS NOT NULL
+         AND op IN ${CREATE_OPS_SQL}
+       ORDER BY sandbox_id, created_at DESC
+    )
+    UPDATE ${sandboxes} s
+       SET state = 'failed-start',
+           error_message = COALESCE(error_message, 'reconcile: creating cmd terminal, state never transitioned'),
+           deleted_at = NOW(), stopped_at = NOW()
+      FROM latest l
+     WHERE s.id = l.sandbox_id
+       AND s.state = 'provisioning'
+       AND s.deleted_at IS NULL
+       AND l.status IN ${TERMINAL_STATUS_SQL}
+    RETURNING s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus
+  `);
+  for (const row of (flipped as any[])) {
+    if (row.host_id) {
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: row.id,
+        op: 'sandbox.delete', payload: { sandboxId: row.id },
+      }).catch(() => {});
+    }
+  }
+  if ((flipped as any[]).length) {
+    console.log(`[reconciler] propagated cmd-terminal → failed-start for ${(flipped as any[]).length} sandbox(es)`);
+  }
+}
+
+// Pool snapshot-builder rows where no host_command is still in flight AND
+// this CP isn't actively building them. Two failure modes are caught:
+//   (a) template.snapshot completed but the deleted-state stateUpdate was
+//       lost — row sits at 'running' forever.
+//   (b) Previous CP died mid-build (between sandbox.create completion and
+//       template.snapshot enqueue) — no snapshot cmd ever exists; the
+//       inflightBuilders set from the dead process is gone too, so the
+//       new CP's reconciler safely sweeps.
+// Active builds in *this* process are excluded via inflightBuilders so we
+// don't race a healthy build during the microsecond gap between its two
+// cmd enqueues.
+async function reconcileSnapshotBuilderRows(): Promise<void> {
+  const active = [...inflightBuilders];
+  const activeArr = active.length ? `{${active.join(',')}}` : '{}';
+  const flipped = await db.execute(sql`
+    UPDATE ${sandboxes} s
+       SET state = 'deleted', deleted_at = NOW(), stopped_at = NOW()
+     WHERE s.metadata->>'snapshotBuilder' = 'true'
+       AND s.state IN ('running', 'provisioning')
+       AND s.deleted_at IS NULL
+       AND s.id <> ALL(${activeArr}::text[])
+       AND NOT EXISTS (
+         SELECT 1 FROM ${hostCommands} hc
+          WHERE hc.sandbox_id = s.id
+            AND hc.status IN ('pending', 'in_progress')
+       )
+    RETURNING s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus
+  `);
+  for (const row of (flipped as any[])) {
+    if (row.host_id) {
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: row.id,
+        op: 'sandbox.delete', payload: { sandboxId: row.id },
+      }).catch(() => {});
+    }
+  }
+  if ((flipped as any[]).length) {
+    console.log(`[reconciler] reaped ${(flipped as any[]).length} orphan snapshot-builder row(s)`);
+  }
 }

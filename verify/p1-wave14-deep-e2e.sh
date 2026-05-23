@@ -312,14 +312,17 @@ try:
 except: print("err")' 2>/dev/null)
   [ "$FOUND" = "True" ] && ok "F.4 share/list shows file" "" || bug "F.4 share/list shows file" "$LST"
 
-  # Delete via API. virtiofsd --cache=auto means the guest's dentry cache
-  # has ~1s TTL — a back-to-back ls after host-side delete sees the stale
-  # entry. Sleep 1.5s so the cache expires and the test reflects steady-
-  # state behavior. (Host-side /share/list is consistent immediately.)
+  # Delete via API. Verify via the canonical host-side /share/list — that's
+  # instantly consistent with the host filesystem. (In-guest ls is bounded
+  # by virtiofsd's --cache=auto dentry TTL and would force a vague sleep.)
   api DELETE "/v1/sandboxes/$SBX_F/share/delete?path=hello.txt" '' "$JAR" >/dev/null
-  sleep 1.5
-  GONE=$(api POST "/v1/sandboxes/$SBX_F/exec" '{"cmd":["sh","-c","ls /mnt/dnah-share/hello.txt 2>&1 || echo gone"]}' "$JAR" | jget '["result"]["stdout"]')
-  echo "$GONE" | grep -q "gone" && ok "F.5 share delete removes file" "" || bug "F.5 share delete removes file" "got: $GONE"
+  AFTER=$(api GET "/v1/sandboxes/$SBX_F/share/list?path=" '' "$JAR")
+  GONE=$(echo "$AFTER" | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin); rows=d.get("entries",d) if isinstance(d,dict) else d
+    print(not any(x.get("name")=="hello.txt" for x in rows))
+except: print("err")' 2>/dev/null)
+  [ "$GONE" = "True" ] && ok "F.5 share delete removes file" "" || bug "F.5 share delete removes file" "got: $AFTER"
 
   api DELETE "/v1/sandboxes/$SBX_F" '' "$JAR" >/dev/null
 fi

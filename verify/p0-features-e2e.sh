@@ -22,7 +22,7 @@ H1()   { echo; echo "═══ $* ═══"; }
 
 H1 "1. create sandbox with env + language=bash + auto_stop=5min"
 SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{
-  "template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2,
+  "template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2,
   "env":{"PT_TEST":"e2e","TIER":"prod"},
   "language":"bash","auto_stop_minutes":5
 }' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
@@ -88,7 +88,7 @@ AFTER=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-bin
 H1 "6. git: clone a tiny public repo and read log"
 HAS_GIT=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","which git || true"]}' | python3 -c 'import json,sys;print(json.load(sys.stdin).get("result",{}).get("stdout","").strip())')
 if [ -z "$HAS_GIT" ]; then
-  echo "  ⓘ skipping git tests — dnah-base doesn't ship git. Install it in your image: apk add git OR apt install git"
+  echo "  ⓘ skipping git tests — pt-base doesn't ship git. Install it in your image: apk add git OR apt install git"
 else
   CLONE=$(curl -fsS -X POST "$API/v1/sandboxes/$SBX/git/clone" -H "$H" -H "$J" -d '{"url":"https://github.com/octocat/Hello-World","path":"/tmp/hello","depth":1}')
   EXIT=$(echo "$CLONE" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("exit_code",-1))' 2>/dev/null || echo -1)
@@ -145,7 +145,7 @@ class H(http.server.BaseHTTPRequestHandler):
   def log_message(self,*a): pass
 http.server.HTTPServer(("0.0.0.0",7777),H).serve_forever()
 '
-  BIN_SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+  BIN_SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
   for i in 1 2 3 4 5 6 7 8 9 10; do
     ST=$(curl -fsS $API/v1/sandboxes/$BIN_SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
     [ "$ST" = "running" ] && break

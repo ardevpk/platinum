@@ -259,17 +259,57 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ ok: true, retry: true, attempts: attemptsAfter });
     }
 
-    await db.update(hostCommands).set({
-      status: body.status,
-      result: body.result,
-      errorMessage: body.errorMessage,
-      finishedAt: new Date(),
-      attempts: attemptsAfter,
-    }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
+    // Single tx: cmd finalize + sandbox state update. Without this, the
+    // reconciler can observe a window where the cmd is 'done' but the
+    // sandbox row hasn't transitioned yet, which trips the causal
+    // reconcileProvisioningRows / reconcileSnapshotBuilderRows sweeps as
+    // a false-positive orphan.
+    let webhookSbxRow: { orgId: string } | null = null;
+    await db.transaction(async (tx) => {
+      await tx.update(hostCommands).set({
+        status: body.status,
+        result: body.result,
+        errorMessage: body.errorMessage,
+        finishedAt: new Date(),
+        attempts: attemptsAfter,
+      }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
 
-    // Audit every host-agent VM lifecycle completion. Lets an operator answer
-    // "which host did what to my sandbox and when". Best-effort — never
-    // blocks the host-agent's complete RPC.
+      if (body.sandboxStateUpdate) {
+        const u = body.sandboxStateUpdate;
+        const upd: any = { state: u.state };
+        if (u.internalIp) upd.internalIp = u.internalIp;
+        if (u.errorMessage) upd.errorMessage = u.errorMessage;
+        if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
+        // Any terminal state must release capacity. Missing 'failed-start' here was the
+        // root cause of the 503 "no capacity" errors under burst load — failed creates
+        // kept their cpu/ram allocation forever.
+        if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
+          upd.stoppedAt = new Date();
+          const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+          if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
+          // On delete OR failed-start: detach any attached volumes.
+          if (u.state === 'deleted' || u.state === 'failed-start') {
+            const { volumes } = await import('../db/schema');
+            await tx.update(volumes).set({ attachedTo: null, state: 'available' })
+              .where(eq(volumes.attachedTo, u.sandboxId));
+          }
+        }
+        if (u.state === 'deleted') upd.deletedAt = new Date();
+        if (u.state === 'archived' && origCmd?.op === 'sandbox.archive') {
+          const r = (body.result ?? {}) as any;
+          if (r.s3Bucket) upd.archiveS3Bucket = r.s3Bucket;
+          if (r.s3Key)    upd.archiveS3Key    = r.s3Key;
+          if (r.s3ETag)   upd.archiveS3Etag   = r.s3ETag;
+          if (typeof r.sizeBytes === 'number') upd.archivedSizeBytes = r.sizeBytes;
+        }
+        await tx.update(sandboxes).set(upd).where(eq(sandboxes.id, u.sandboxId));
+        const [sbxRow] = await tx.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+        webhookSbxRow = sbxRow as any;
+      }
+    });
+
+    // Audit + webhook fire AFTER tx commits — they're best-effort side
+    // effects that must not roll the state change back.
     if (origCmd && origCmd.op?.startsWith('sandbox.')) {
       const [sbx] = origCmd.sandboxId
         ? await db.select().from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
@@ -281,64 +321,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         action: `host.${origCmd.op}.${body.status}`,
         resourceType: 'sandbox',
         resourceId: origCmd.sandboxId ?? null,
-        metadata: {
-          hostId,
-          commandId: origCmd.id,
-          op: origCmd.op,
-          errorMessage: body.errorMessage ?? null,
-        },
+        metadata: { hostId, commandId: origCmd.id, op: origCmd.op, errorMessage: body.errorMessage ?? null },
         ip: null,
       }).catch(() => {});
     }
 
-    if (body.sandboxStateUpdate) {
-      const u = body.sandboxStateUpdate;
-      const upd: any = { state: u.state };
-      if (u.internalIp) upd.internalIp = u.internalIp;
-      if (u.errorMessage) upd.errorMessage = u.errorMessage;
-      if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
-      // Any terminal state must release capacity. Missing 'failed-start' here was the
-      // root cause of the 503 "no capacity" errors under burst load — failed creates
-      // kept their cpu/ram allocation forever.
-      if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
-        upd.stoppedAt = new Date();
-        const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
-        if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0);
-        // On delete OR failed-start: detach any attached volumes (return to
-        // 'available'). Before this also covered failed-start, a cold-attached
-        // volume on a sandbox that never reached running would get stuck
-        // forever in state=attached, attachedTo=<dead sbx> — un-deletable
-        // (API rejects delete-while-attached) AND un-detachable (API rejects
-        // detach-while-not-running). The user had no recovery path.
-        if (u.state === 'deleted' || u.state === 'failed-start') {
-          const { volumes } = await import('../db/schema');
-          await db.update(volumes).set({ attachedTo: null, state: 'available' })
-            .where(eq(volumes.attachedTo, u.sandboxId));
-        }
-      }
-      if (u.state === 'deleted') upd.deletedAt = new Date();
-      // sandbox.archive completion carries the s3 coordinates on the result
-      // payload — record them on the row so a later cross-host unarchive can
-      // pull from object storage. Only persist when state actually flips to
-      // 'archived' so we don't accidentally clobber on other transitions.
-      if (u.state === 'archived' && origCmd?.op === 'sandbox.archive') {
-        const r = (body.result ?? {}) as any;
-        if (r.s3Bucket) upd.archiveS3Bucket = r.s3Bucket;
-        if (r.s3Key)    upd.archiveS3Key    = r.s3Key;
-        if (r.s3ETag)   upd.archiveS3Etag   = r.s3ETag;
-        if (typeof r.sizeBytes === 'number') upd.archivedSizeBytes = r.sizeBytes;
-      }
-      await db.update(sandboxes).set(upd).where(eq(sandboxes.id, u.sandboxId));
-
-      // Fire webhooks for every state transition. Best-effort, doesn't block.
+    if (body.sandboxStateUpdate && webhookSbxRow && webhookSbxRow.orgId !== 'org_pool_warm_internal') {
       try {
         const { fireWebhook } = await import('../webhookEmitter');
-        const [sbxRow] = await db.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
-        if (sbxRow && sbxRow.orgId !== 'org_pool_warm_internal') {
-          fireWebhook(sbxRow.orgId, 'sandbox.state_updated', {
-            sandbox_id: u.sandboxId, state: u.state, internal_ip: u.internalIp,
-          });
-        }
+        fireWebhook(webhookSbxRow.orgId, 'sandbox.state_updated', {
+          sandbox_id: body.sandboxStateUpdate.sandboxId,
+          state: body.sandboxStateUpdate.state,
+          internal_ip: body.sandboxStateUpdate.internalIp,
+        });
       } catch {}
     }
 

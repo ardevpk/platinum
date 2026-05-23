@@ -180,8 +180,8 @@ export async function allocVsockCid(hostId: string, tx?: DBOrTx): Promise<number
   throw new Error(`exhausted vsock cid pool on host ${hostId}`);
 }
 
-export async function releaseCapacity(hostId: string, cpu: number, ramMb: number, diskGb: number, gpus = 0) {
-  await db.execute(sql`
+export async function releaseCapacity(hostId: string, cpu: number, ramMb: number, diskGb: number, gpus = 0, tx?: DBOrTx) {
+  await (tx ?? db).execute(sql`
     UPDATE ${hosts}
        SET cpu_allocated = GREATEST(cpu_allocated - ${cpu}, 0),
            ram_allocated_mb = GREATEST(ram_allocated_mb - ${ramMb}, 0),

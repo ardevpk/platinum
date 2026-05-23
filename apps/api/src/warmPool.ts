@@ -15,7 +15,7 @@ import { db } from "./db/client";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { schedule, scheduleOnHost, releaseCapacity } from "./scheduler";
+import { schedule, scheduleOnHost } from "./scheduler";
 import { enqueueHostCommand } from "./hostCommandPolicy";
 
 export const POOL_ORG_ID = "org_pool_warm_internal";
@@ -84,6 +84,14 @@ let started = false;
 // side — the host writes meta.json + memory-ranges atomically, and an existing
 // dir is overwritten if re-built).
 const snapshotsBuiltPerHost = new Map<string, boolean>();
+
+// In-flight builder IDs the current CP process is actively managing. Lives
+// for the duration of buildSnapshotTemplate (add at start, delete in finally).
+// reconcileSnapshotBuilderRows reads this and skips IDs that are in here so
+// the brief gap between a build's two cmds (create done → snapshot enqueue)
+// doesn't get reaped as orphan. If the CP dies the set evaporates with the
+// process and the next CP's reconciler can safely sweep what remained.
+export const inflightBuilders = new Set<string>();
 
 // Per-(host,snapshotName) last-failure timestamp + consecutive-failure count.
 // After each failed build, back off [10s, 30s, 2m, 5m] then 5m forever — fast
@@ -226,35 +234,42 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
   if (!placement) return false;
 
   const builderId = `sbx_${ulid()}`;
-  await db.insert(sandboxes).values({
-    id: builderId,
-    orgId: POOL_ORG_ID,
-    templateId: tpl.id,
-    hostId: placement.hostId,
-    state: "provisioning",
-    cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
-    vsockCid: placement.vsockCid,
-    metadata: { pool: true, snapshotBuilder: true, snapshotName: cfg.snapshotName },
-  });
-  await enqueueHostCommand({
-    hostId: placement.hostId,
-    sandboxId: builderId,
-    op: "sandbox.create",
-    payload: {
-      sandboxId: builderId,
+  inflightBuilders.add(builderId);
+  try {
+  // INSERT row + enqueue cmd in one tx so the reconciler can never observe
+  // a builder row without its driving sandbox.create cmd (the causal
+  // reconcileSnapshotBuilderRows sweep would otherwise reap it instantly).
+  await db.transaction(async (tx) => {
+    await tx.insert(sandboxes).values({
+      id: builderId,
+      orgId: POOL_ORG_ID,
+      templateId: tpl.id,
+      hostId: placement.hostId,
+      state: "provisioning",
       cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
       vsockCid: placement.vsockCid,
-      kernelPath: tpl.kernelPath,
-      rootfsPath: tpl.rootfsPath,
-      volumes: [],
-      envVars: cfg.envVars ?? {},
-      // CH snapshot/restore can't replay the vhost-user virtio-fs handshake
-      // across processes — a snapshot taken with --fs hangs on restore.
-      // Builders boot without virtio-fs so restored clones come up clean.
-      // Trade-off: warm-claimed VMs don't have /mnt/dnah-share. Cold-boot
-      // VMs still get it.
-      skipVirtiofs: true,
-    },
+      metadata: { pool: true, snapshotBuilder: true, snapshotName: cfg.snapshotName },
+    });
+    await enqueueHostCommand({
+      hostId: placement.hostId,
+      sandboxId: builderId,
+      op: "sandbox.create",
+      payload: {
+        sandboxId: builderId,
+        cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb,
+        vsockCid: placement.vsockCid,
+        kernelPath: tpl.kernelPath,
+        rootfsPath: tpl.rootfsPath,
+        volumes: [],
+        envVars: cfg.envVars ?? {},
+        // CH snapshot/restore can't replay the vhost-user virtio-fs handshake
+        // across processes — a snapshot taken with --fs hangs on restore.
+        // Builders boot without virtio-fs so restored clones come up clean.
+        // Trade-off: warm-claimed VMs don't have /mnt/dnah-share. Cold-boot
+        // VMs still get it.
+        skipVirtiofs: true,
+      },
+    }, tx);
   });
   console.log(`[warm-pool] building snapshot template '${cfg.snapshotName}' via builder ${builderId}`);
 
@@ -299,6 +314,9 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
   }
   console.log(`[warm-pool] snapshot template '${cfg.snapshotName}' built`);
   return true;
+  } finally {
+    inflightBuilders.delete(builderId);
+  }
 }
 
 // Provision one pool VM via restore-clone (cheap path).
@@ -455,60 +473,16 @@ async function maintainOnce(): Promise<void> {
   `);
 }
 
-// Sweep snapshot-builder rows left behind by a CP restart mid-build. A
-// builder that reached 'running' and had its snapshot taken without the
-// completion's stateUpdate landing (CP killed before final UPDATE) is
-// indistinguishable from a builder still being snapshotted — but if the
-// matching host_commands rows are all 'done'/'failed' and the row is
-// older than 90 s, the snapshot op has either finished or won't ever
-// run. Either way we should release the row + capacity. Fires once at
-// startup and then every cycle; the >90 s age guard means live builders
-// are never touched.
-async function sweepStuckBuilders(): Promise<void> {
-  const stuck = await db.execute(sql`
-    UPDATE ${sandboxes} s
-       SET state = 'deleted', deleted_at = NOW(), stopped_at = NOW()
-     WHERE s.org_id = ${POOL_ORG_ID}
-       AND s.metadata->>'snapshotBuilder' = 'true'
-       AND s.state IN ('running', 'provisioning')
-       AND s.deleted_at IS NULL
-       AND s.created_at < NOW() - INTERVAL '90 seconds'
-       AND NOT EXISTS (
-         SELECT 1 FROM ${hostCommands} hc
-          WHERE hc.sandbox_id = s.id
-            AND hc.status IN ('pending', 'in_progress')
-       )
-     RETURNING id, host_id, cpu, ram_mb, disk_gb, gpus
-  `);
-  for (const row of (stuck as any[])) {
-    if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-    // Tell the host-agent to kill the CH (best-effort; the builder may already
-    // be dead but the process can linger after a missed stateUpdate).
-    if (row.host_id) {
-      await enqueueHostCommand({
-        hostId: row.host_id, sandboxId: row.id,
-        op: 'sandbox.delete', payload: { sandboxId: row.id },
-      }).catch(() => {});
-    }
-  }
-  if ((stuck as any[]).length) {
-    console.log(`[warm-pool] swept ${(stuck as any[]).length} orphan snapshot-builder rows`);
-  }
-}
+// Snapshot-builder leak cleanup lives in reconciler.ts
+// (reconcileSnapshotBuilderRows) — causal, no time threshold.
 
 export function startPoolMaintenance(): void {
   if (started) return;
   started = true;
   (async () => {
     await ensurePoolOrg();
-    await sweepStuckBuilders();
-    let tick = 0;
     while (true) {
       await maintainOnce();
-      tick++;
-      // Re-sweep every 30 cycles (~60 s) so any in-flight leak from a flaky
-      // host-agent restart or missed POST gets reclaimed within a minute.
-      if (tick % 30 === 0) await sweepStuckBuilders();
       await Bun.sleep(2000);
     }
   })().catch((e) => console.error(`[warm-pool] maintenance loop crashed: ${e}`));
