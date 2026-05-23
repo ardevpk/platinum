@@ -113,6 +113,22 @@ var (
 	pendingEnvVars  = map[string]map[string]string{}
 )
 
+// Warm-pool snapshot builders set skipVirtiofs=true on sandbox.create. Drained
+// in startVM, which then bypasses --fs / startVirtiofsd. Required because CH
+// snapshot/restore cannot replay a vhost-user virtio-fs handshake across
+// processes — restoring against a fresh virtiofsd hangs CH silently.
+var (
+	skipVirtiofsMu        sync.Mutex
+	skipVirtiofsForSandbox = map[string]bool{}
+)
+
+func consumeSkipVirtiofs(sandboxID string) bool {
+	skipVirtiofsMu.Lock(); defer skipVirtiofsMu.Unlock()
+	v := skipVirtiofsForSandbox[sandboxID]
+	delete(skipVirtiofsForSandbox, sandboxID)
+	return v
+}
+
 func consumePendingEnv(sandboxID string) string {
 	envVarsMu.Lock(); defer envVarsMu.Unlock()
 	m, ok := pendingEnvVars[sandboxID]
@@ -420,16 +436,17 @@ func handle(ctx context.Context, c hostCommand) {
 	switch c.Op {
 	case "sandbox.create":
 		var p struct {
-			SandboxID  string `json:"sandboxId"`
-			CPU        int    `json:"cpu"`
-			RamMb      int    `json:"ramMb"`
-			DiskGb     int    `json:"diskGb"`
-			Gpus       int    `json:"gpus"`
-			VsockCid   uint32 `json:"vsockCid"`
-			KernelPath string `json:"kernelPath"`
-			RootfsPath string `json:"rootfsPath"`
-			EnvVars    map[string]string `json:"envVars"`
-			Volumes    []struct {
+			SandboxID    string `json:"sandboxId"`
+			CPU          int    `json:"cpu"`
+			RamMb        int    `json:"ramMb"`
+			DiskGb       int    `json:"diskGb"`
+			Gpus         int    `json:"gpus"`
+			VsockCid     uint32 `json:"vsockCid"`
+			KernelPath   string `json:"kernelPath"`
+			RootfsPath   string `json:"rootfsPath"`
+			EnvVars      map[string]string `json:"envVars"`
+			SkipVirtiofs bool   `json:"skipVirtiofs,omitempty"`
+			Volumes      []struct {
 				ID          string `json:"id"`
 				BackingPath string `json:"backingPath"`
 				MountPath   string `json:"mountPath"`
@@ -443,6 +460,13 @@ func handle(ctx context.Context, c hostCommand) {
 		// Stash envVars for startVM to fold into the kernel cmdline.
 		if p.EnvVars != nil {
 			envVarsMu.Lock(); pendingEnvVars[p.SandboxID] = p.EnvVars; envVarsMu.Unlock()
+		}
+		// Warm-pool snapshot builders set skipVirtiofs=true. CH snapshot/restore
+		// cannot recover the vhost-user virtio-fs handshake state across
+		// processes — restoring against a fresh virtiofsd hangs CH silently.
+		// So pool-built snapshots must boot without --fs.
+		if p.SkipVirtiofs {
+			skipVirtiofsMu.Lock(); skipVirtiofsForSandbox[p.SandboxID] = true; skipVirtiofsMu.Unlock()
 		}
 		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
 		log.Printf("[perf] %s startVM=%dms", p.SandboxID, time.Since(t0).Milliseconds())
@@ -1185,13 +1209,23 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	// virtio-fs share. Spawned before CH so the socket exists when CH binds.
 	// num_queues=1 keeps the daemon small; queue_size=1024 is the CH default
 	// and matches what virtiofsd expects. Tag must match the guest mount.
-	vfsdCmd, vfsdSock, vfsdErr := startVirtiofsd(sandboxID, jailDir)
-	if vfsdErr != nil {
-		// Don't fail the whole spawn — virtio-fs is a feature, not the boot
-		// path. Log loudly so it shows up in ch.log review, but continue.
-		log.Printf("[host-agent] %s virtiofsd FAILED — sandbox will boot without share: %v", sandboxID, vfsdErr)
-	} else {
-		args = append(args, "--fs", fmt.Sprintf("tag=dnah-share,socket=%s,num_queues=1,queue_size=1024", vfsdSock))
+	//
+	// Warm-pool snapshot builders skip this — CH cannot snapshot/restore the
+	// vhost-user handshake state, so a snapshot taken with --fs attached can
+	// never be cleanly restored. Restored clones with stale virtio-fs state
+	// hang during resume.
+	var vfsdCmd *exec.Cmd
+	if !consumeSkipVirtiofs(sandboxID) {
+		var vfsdSock string
+		var vfsdErr error
+		vfsdCmd, vfsdSock, vfsdErr = startVirtiofsd(sandboxID, jailDir)
+		if vfsdErr != nil {
+			// Don't fail the whole spawn — virtio-fs is a feature, not the boot
+			// path. Log loudly so it shows up in ch.log review, but continue.
+			log.Printf("[host-agent] %s virtiofsd FAILED — sandbox will boot without share: %v", sandboxID, vfsdErr)
+		} else {
+			args = append(args, "--fs", fmt.Sprintf("tag=dnah-share,socket=%s,num_queues=1,queue_size=1024", vfsdSock))
+		}
 	}
 	// VFIO GPU passthrough: pass `gpus` PCI devices from the host's vfio-pci
 	// bound pool (detectGPUs() at register time). CH gets `--device path=/sys/bus/...`.

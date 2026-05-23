@@ -509,20 +509,11 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		releaseIP(ipOct); return "", fmt.Errorf("setupTAP: %w", err)
 	}
 
-	// Start virtio-fs daemon BEFORE CH restore — the snapshot config
-	// references an fs.socket path; CH connects to it during restore. If
-	// the daemon isn't listening, CH dies with "Cannot create virtio-fs
-	// device: Connection to socket failed". The patched config points fs
-	// at this clone's socket; here we make sure the daemon is there.
-	cloneVfsdSock := filepath.Join(jailDir, "virtiofs.sock")
-	if _, _, vfsdErr := startVirtiofsd(sandboxID, jailDir); vfsdErr != nil {
-		teardownTAP(tapName); releaseIP(ipOct); return "", fmt.Errorf("startVirtiofsd: %w", vfsdErr)
-	}
-
-	// Patch the snapshot's config.json: rewrite TAP, MAC, rootfs path,
-	// vsock socket, AND virtiofs socket → all clone-specific. CH reads the
-	// config inside the snap dir at restore time.
-	patched, err := patchSnapshotConfig(cfgBytes, meta.GuestMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"), cloneVfsdSock)
+	// Pool snapshots are built with skipVirtiofs=true (CH cannot snapshot/
+	// restore vhost-user state across processes). So the snapshot config has
+	// no fs device; we skip startVirtiofsd entirely. patchSnapshotConfig is
+	// resilient to a missing fs entry — it leaves it absent.
+	patched, err := patchSnapshotConfig(cfgBytes, meta.GuestMac, newMac, tapName, cloneRootfs, filepath.Join(jailDir, "vsock.sock"), "")
 	if err != nil { teardownTAP(tapName); releaseIP(ipOct); return "", err }
 	if err := os.WriteFile(filepath.Join(cloneSnapDir, "config.json"), patched, 0644); err != nil {
 		teardownTAP(tapName); releaseIP(ipOct); return "", err

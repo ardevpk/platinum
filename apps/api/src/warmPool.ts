@@ -248,6 +248,12 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
       rootfsPath: tpl.rootfsPath,
       volumes: [],
       envVars: cfg.envVars ?? {},
+      // CH snapshot/restore can't replay the vhost-user virtio-fs handshake
+      // across processes — a snapshot taken with --fs hangs on restore.
+      // Builders boot without virtio-fs so restored clones come up clean.
+      // Trade-off: warm-claimed VMs don't have /mnt/dnah-share. Cold-boot
+      // VMs still get it.
+      skipVirtiofs: true,
     },
   });
   console.log(`[warm-pool] building snapshot template '${cfg.snapshotName}' via builder ${builderId}`);
