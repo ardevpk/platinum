@@ -522,8 +522,8 @@ app.get('/', async (c) => {
       docs: 'https://github.com/kortix-ai/platinum',
     });
   }
-  const r = await serveWebFile('landing.html');
-  return r ?? c.text('Platinum landing page missing — check apps/web/landing.html', 500);
+  const r = await serveWebFile('index.html');
+  return r ?? c.text('Platinum landing page missing — check apps/web/index.html', 500);
 });
 
 // LLM context — single file with every endpoint + example. Inspired by
