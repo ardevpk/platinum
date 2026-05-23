@@ -1,4 +1,4 @@
-module github.com/kubet/platinum/hosts/invm-agent
+module github.com/kortix-ai/platinum/hosts/invm-agent
 
 go 1.22
 

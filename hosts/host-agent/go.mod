@@ -1,4 +1,4 @@
-module github.com/kubet/platinum/hosts/host-agent
+module github.com/kortix-ai/platinum/hosts/host-agent
 
 go 1.22
 

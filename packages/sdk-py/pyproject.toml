@@ -6,7 +6,7 @@ requires-python = ">=3.9"
 dependencies = ["httpx>=0.25"]
 
 [project.urls]
-Homepage = "https://github.com/kubet/platinum"
+Homepage = "https://github.com/kortix-ai/platinum"
 
 [build-system]
 requires = ["setuptools>=68"]

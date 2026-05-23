@@ -176,7 +176,7 @@ A compiled Go binary — single-file, no runtime deps. Handy for ad-hoc operator
 ### Install
 
 ```bash
-go install github.com/kubet/platinum/packages/cli/cmd/aec@latest
+go install github.com/kortix-ai/platinum/packages/cli/cmd/aec@latest
 # or pull a release binary from GitHub
 ```
 

@@ -135,12 +135,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/orgs/members', async (c) => {
     const auth = c.get('auth');
     const rows = await db.execute<any>(/* sql */ require('drizzle-orm').sql`
-      SELECT m.user_id AS id, u.email, u.name, m.role, m.created_at
+      SELECT m.user_id, u.id AS u_id, u.email, u.name, m.role, m.created_at
         FROM bauth_member m
         JOIN bauth_user u ON u.id = m.user_id
        WHERE m.organization_id = ${auth.orgId}
        ORDER BY m.created_at`);
-    return c.json(rows as any[]);
+    return c.json((rows as any[]).map(r => ({
+      userId:    r.user_id,
+      role:      r.role,
+      createdAt: r.created_at,
+      user:      { id: r.u_id, email: r.email, name: r.name },
+    })));
   })
 
   // Remove a member from the active org. Caller must be owner/admin AND not

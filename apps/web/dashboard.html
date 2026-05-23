@@ -771,10 +771,6 @@ function Login({ onAuthed }) {
       h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
         tab('login', 'Sign in'),
         signupsOpen && tab('signup', 'Sign up'),
-        !signupsOpen && h('span', {
-          className: 'px-3 py-1.5 text-[11px] uppercase tracking-wider text-amber-400/80 flex items-center gap-1.5',
-          title: 'New signups are temporarily paused. Existing users can still sign in.',
-        }, h('span', { className: 'inline-block w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse' }), 'Sign up · coming soon'),
       ),
 
       fld('Email', 'email', email, setEmail, {

@@ -58,7 +58,7 @@
       <a href="/openapi.json"               class="hover:text-zinc-100">API</a>
       <a href="/llms.txt"                   class="hover:text-zinc-100">llms.txt</a>
       <a href="https://github.com/kubet/platinum" class="hover:text-zinc-100">GitHub</a>
-      <a href="/dashboard#login"            class="px-3 py-1.5 frame frame-hover bg-brand-600/10 text-zinc-100">Sign in →</a>
+      <a id="nav-cta" href="/dashboard#login" class="px-3 py-1.5 frame frame-hover bg-brand-600/10 text-zinc-100">Sign in →</a>
     </div>
   </div>
 </nav>
@@ -75,7 +75,7 @@
     </p>
 
     <div class="flex flex-wrap items-center gap-3" id="hero-cta">
-      <a href="/dashboard#login" class="px-5 py-2.5 bg-brand-600 hover:bg-brand-500 text-zinc-50 font-medium text-[15px] transition">Sign in</a>
+      <a id="hero-cta-primary" href="/dashboard#login" class="px-5 py-2.5 bg-brand-600 hover:bg-brand-500 text-zinc-50 font-medium text-[15px] transition">Sign in</a>
       <a id="hero-signup" href="/dashboard#signup" class="hidden px-5 py-2.5 frame frame-hover text-[15px]">Create an account</a>
       <a href="https://github.com/kubet/platinum" class="text-[14px] text-zinc-400 hover:text-zinc-100 ml-1">↗ GitHub</a>
       <span class="text-zinc-700">·</span>
@@ -86,6 +86,20 @@
       fetch('/v1/auth/config').then(r => r.ok ? r.json() : null).then(j => {
         if (j && j.signupsOpen) document.getElementById('hero-signup')?.classList.remove('hidden');
       }).catch(() => {});
+      // If signed in (Better Auth session cookie valid), swap Sign-in CTAs to
+      // a direct Dashboard link so returning users skip the login screen.
+      fetch('/api/auth/get-session', { credentials: 'include' })
+        .then(r => r.ok ? r.json() : null)
+        .then(s => {
+          if (!s?.user) return;
+          const navCta = document.getElementById('nav-cta');
+          if (navCta) { navCta.textContent = 'Dashboard →'; navCta.href = '/dashboard'; }
+          const heroCta = document.getElementById('hero-cta-primary');
+          if (heroCta) { heroCta.textContent = 'Open dashboard'; heroCta.href = '/dashboard'; }
+          const heroSignup = document.getElementById('hero-signup');
+          if (heroSignup) heroSignup.classList.add('hidden');
+        })
+        .catch(() => {});
     </script>
   </div>
 

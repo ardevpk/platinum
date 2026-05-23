@@ -67,17 +67,21 @@ import {
 const html = htm.bind(React.createElement);
 const BUILD = 'v6 · 2026-05-16 · ui sweep · spawn modal · sticky sidebar';
 
-// ── token store ──────────────────────────────────────────────────────────
-const tokenStore = {
-  get:   () => localStorage.getItem('pt_admin_token') || sessionStorage.getItem('pt_admin_token') || '',
-  set:   (t, p) => (p ? localStorage : sessionStorage).setItem('pt_admin_token', t),
-  clear: () => { localStorage.removeItem('pt_admin_token'); sessionStorage.removeItem('pt_admin_token'); },
-};
+// ── auth ─────────────────────────────────────────────────────────────────
+// Admin panel auth is Google OAuth only — Better Auth `pt.session_token`
+// cookie (domain=.mikroos.com) issued by /api/auth/sign-in/social. The
+// backend then enforces bauth_user.role='admin' on /internal/admin/*.
+// The `token` prop threaded through components is a vestigial placeholder
+// (COOKIE_SENTINEL) — apiFetch always uses credentials:'include', no Bearer.
+// Note: the host-agent still uses ADMIN_TOKEN bearer auth on the wire — that
+// path lives in the backend, not in this UI.
+const COOKIE_SENTINEL = '__cookie__';
 
-async function apiFetch(path, token, opts = {}) {
+async function apiFetch(path, _token, opts = {}) {
   return fetch(path, {
     ...opts,
-    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
   });
 }
 async function apiJSON(path, token, opts = {}) {
@@ -262,19 +266,28 @@ const timeStr = (ts) => {
 };
 
 // ── LOGIN ────────────────────────────────────────────────────────────────
-const Login = ({ onLogin }) => {
-  const [t, setT] = useState('');
-  const [remember, setRemember] = useState(true);
-  const [err, setErr] = useState('');
+// Google OAuth only. The admin-role gate is enforced on the backend
+// (bauth_user.role='admin' check inside authBetterAuth → /internal/* gate).
+// Bearer-token paste was removed 2026-05-23 — host-agent still uses
+// ADMIN_TOKEN on the wire, but humans always go through Google.
+const API_BASE = ''; // same-origin — Caddy routes /api/auth/* + /internal/* to bun
+const Login = ({ hint }) => {
+  const [err, setErr] = useState(hint || '');
   const [busy, setBusy] = useState(false);
-  const submit = async (e) => {
-    e.preventDefault();
-    if (!t.trim()) { setErr('Token required.'); return; }
+  const oauthGoogle = async () => {
     setBusy(true); setErr('');
-    const r = await apiFetch('/internal/admin/overview.json', t.trim());
-    if (!r.ok) { setErr('Invalid token.'); setBusy(false); return; }
-    tokenStore.set(t.trim(), remember);
-    onLogin(t.trim());
+    try {
+      const r = await fetch(API_BASE + '/api/auth/sign-in/social', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'google', callbackURL: window.location.origin + '/_admin/' }),
+      });
+      const j = await r.json();
+      if (j?.url) { window.location.href = j.url; return; }
+      setErr(j?.message || j?.error || 'oauth init failed');
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
   };
   return html`
     <div class="min-h-screen grid-bg flex items-center justify-center px-4">
@@ -284,21 +297,13 @@ const Login = ({ onLogin }) => {
           <span class="text-sm font-medium">aec</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
         </div>
-        <form onSubmit=${submit} class="p-4">
-          <p class="text-[11px] text-zinc-500 mb-4">Sign in with your API token.</p>
-          <${Field} label="api token">
-            <${Input} type="password" autocomplete="off" autoFocus value=${t} onInput=${(e) => setT(e.target.value)} placeholder="••••••••••••••••" />
-          <//>
-          <label class="flex items-center gap-2 text-[11px] text-zinc-500 select-none cursor-pointer mb-3">
-            <input type="checkbox" checked=${remember} onChange=${(e) => setRemember(e.target.checked)}
-              class="border border-zinc-800 bg-black accent-purple-500" />
-            remember on this device
-          </label>
-          <${Btn} variant="primary" size="lg" type="submit" className="w-full" disabled=${busy}>
-            ${busy ? html`<${Spinner} /><span class="ml-2">verifying…</span>` : 'sign in →'}
+        <div class="p-5">
+          <p class="text-[11px] text-zinc-500 mb-4">Operator panel — staff only.</p>
+          <${Btn} variant="primary" size="lg" onClick=${oauthGoogle} className="w-full" disabled=${busy}>
+            ${busy ? html`<${Spinner} /><span class="ml-2">redirecting…</span>` : 'continue with Google'}
           <//>
           ${err && html`<p class="text-red-400 text-[11px] mt-3 text-center">${err}</p>`}
-        </form>
+        </div>
         <div class="px-4 py-2 border-t border-zinc-800 text-[10px] text-zinc-600 tracking-wider">${BUILD}</div>
       </div>
     </div>`;
@@ -1350,6 +1355,15 @@ const Shell = ({ token, onLogout }) => {
   const { data, err, loading, reload } = useFetch('/internal/admin/overview.json', token, 3000);
   useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
 
+  // Identity chip — Better Auth session is the only auth path for the panel UI.
+  const [identity, setIdentity] = useState(null);
+  useEffect(() => {
+    fetch('/api/auth/get-session', { credentials: 'include' })
+      .then(r => r.ok ? r.json() : null)
+      .then(s => setIdentity(s?.user ? { email: s.user.email, name: s.user.name } : null))
+      .catch(() => setIdentity(null));
+  }, []);
+
   if (loading && !data) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-xs">loading cluster…</span></div>`;
   if (err && !data) return html`<div class="min-h-screen flex items-center justify-center text-red-400 text-xs">${err}</div>`;
 
@@ -1418,6 +1432,16 @@ const Shell = ({ token, onLogout }) => {
           <span class="text-zinc-500">$</span>
           <span class="text-sm text-zinc-200">aec ${tab}</span>
           <span class="text-[10px] text-zinc-600 caret"></span>
+          <div class="ml-auto flex items-center gap-2">
+            ${identity?.email && html`
+              <span class="text-[11px] text-zinc-500">signed in as</span>
+              <span class="text-[11px] text-zinc-200 tabular-nums">${identity.email}</span>
+            `}
+            <button onClick=${onLogout}
+              class="text-[11px] text-zinc-300 hover:text-red-300 border border-zinc-800 hover:border-red-500/40 px-2 py-1 flex items-center gap-1.5 transition">
+              <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /> sign out
+            </button>
+          </div>
         </div>
         <div class="p-3">${Body()}</div>
       </main>
@@ -1431,20 +1455,28 @@ const Shell = ({ token, onLogout }) => {
 };
 
 // ── ROOT ─────────────────────────────────────────────────────────────────
+// Probe /internal/admin/overview.json with cookie only. 200 → signed in as
+// admin → render Shell. 403 → signed in but not admin → Login with hint.
+// 401 / network err → Login.
 const App = () => {
-  const [token, setToken] = useState(tokenStore.get());
-  const [validating, setValidating] = useState(!!tokenStore.get());
+  const [authed, setAuthed] = useState(false);
+  const [validating, setValidating] = useState(true);
+  const [hint, setHint] = useState('');
   useEffect(() => {
-    if (!token) { setValidating(false); return; }
     (async () => {
-      const r = await apiFetch('/internal/admin/overview.json', token).catch(() => null);
-      if (!r || !r.ok) { tokenStore.clear(); setToken(''); }
+      const r = await apiFetch('/internal/admin/overview.json', '').catch(() => null);
+      if (r && r.ok) { setAuthed(true); setValidating(false); return; }
+      if (r && r.status === 403) setHint('Signed in, but your account is not an admin. Ask vukasin@kortix.ai for access.');
       setValidating(false);
     })();
   }, []);
+  const logout = async () => {
+    try { await fetch(API_BASE + '/api/auth/sign-out', { method: 'POST', credentials: 'include' }); } catch {}
+    setAuthed(false);
+  };
   if (validating) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /></div>`;
-  if (!token) return html`<${Login} onLogin=${setToken} />`;
-  return html`<${Shell} token=${token} onLogout=${() => { tokenStore.clear(); setToken(''); }} />`;
+  if (!authed) return html`<${Login} hint=${hint} />`;
+  return html`<${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} />`;
 };
 
 createRoot(document.getElementById('root')).render(html`<${App} />`);

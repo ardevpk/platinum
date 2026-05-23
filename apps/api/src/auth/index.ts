@@ -115,6 +115,20 @@ export const auth = betterAuth({
   databaseHooks: {
     user: {
       create: {
+        // Domain allowlist — gate ALL signup paths (email/password AND OAuth
+        // first-time-signin) by email domain. Empty/unset = no restriction.
+        // Comma-separated, case-insensitive. Existing users sign in unaffected
+        // because this fires only on user.create, not on session create.
+        before: async (user) => {
+          const raw = (process.env.PT_SIGNUP_DOMAIN_ALLOWLIST ?? '').trim();
+          if (!raw) return { data: user };
+          const allowed = raw.toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
+          const domain = (user.email ?? '').toLowerCase().split('@')[1] ?? '';
+          if (!allowed.includes(domain)) {
+            throw new Error(`Signups are currently restricted. Contact the team if you need access.`);
+          }
+          return { data: user };
+        },
         after: async (user) => {
           try {
             const slugBase = (user.email?.split('@')[0] ?? 'user').toLowerCase()

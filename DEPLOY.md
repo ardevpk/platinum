@@ -27,7 +27,7 @@ Pick any bare-metal provider with KVM access. Ubuntu 24.04 LTS is what we run on
 
 ```sh
 # from the box, as root
-git clone https://github.com/kubet/platinum /opt/daytonah
+git clone https://github.com/kortix-ai/platinum /opt/daytonah
 cd /opt/daytonah/infra
 sudo ./01-bootstrap.sh   # KSPP sysctls, GRUB cmdline, XFS loop file, platinum user, Postgres 16
 sudo reboot              # apply nosmt, lockdown=integrity, hugepages

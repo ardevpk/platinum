@@ -77,7 +77,7 @@ app.onError((err: any, c: any) => {
 app.get('/install.sh', async (c) => {
   const apiUrl = process.env.PT_PUBLIC_API_URL
     ?? `https://${c.req.header('host') ?? 'api.mikroos.com'}`;
-  const repoUrl = process.env.PT_REPO_URL ?? 'https://github.com/kubet/platinum';
+  const repoUrl = process.env.PT_REPO_URL ?? 'https://github.com/kortix-ai/platinum';
   const repoBranch = process.env.PT_REPO_BRANCH ?? 'main';
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Targets Ubuntu 24.04 LTS bare metal.
@@ -519,7 +519,7 @@ app.get('/', async (c) => {
         health: '/health', openapi: '/openapi.json', llms: '/llms.txt',
         metrics: '/metrics', dashboard: '/dashboard', sandboxes: '/v1/sandboxes',
       },
-      docs: 'https://github.com/kubet/platinum',
+      docs: 'https://github.com/kortix-ai/platinum',
     });
   }
   const r = await serveWebFile('landing.html');
@@ -594,9 +594,12 @@ app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
   return c.notFound();
 });
 
-// /_admin/ → operator panel. Edge auth is enforced by Caddy (basic_auth on
-// /_admin/* in the Caddyfile). ENABLE_ADMIN_PANEL=false to kill the route
-// outright if you don't want it served at all.
+// /_admin/ → operator panel. The HTML itself is public — the real gate is
+// app-level: /internal/admin/* requires auth.role==='admin' (Better Auth
+// session with bauth_user.role='admin', or a legacy ADMIN_TOKEN bearer).
+// Unauth users land on the panel's Login screen which offers Google OAuth.
+// ENABLE_ADMIN_PANEL=false kills the route outright if you don't want HTML
+// served at all (operators can still talk to the API directly).
 if (process.env.ENABLE_ADMIN_PANEL !== 'false') {
   app.get('/_admin/*', async (c) => {
     const p = c.req.path.replace('/_admin/', '') || 'index.html';

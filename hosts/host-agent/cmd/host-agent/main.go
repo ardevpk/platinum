@@ -29,7 +29,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/kubet/platinum/hosts/host-agent/internal/s3"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 
