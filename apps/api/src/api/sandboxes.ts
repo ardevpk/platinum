@@ -67,6 +67,11 @@ const CreateBody = z.object({
   //   persistent → auto* default to 0 (never auto-stop)
   //   ephemeral  → auto* default to (15min, 7d, 30d) unless caller overrides
   type:               z.enum(['persistent', 'ephemeral']).default('persistent'),
+  // Force cold-boot (skip warm-pool claim). Default false. Used by callers who
+  // need virtio-fs in-VM (`/mnt/dnah-share`) — warm-pool snapshots can't ship
+  // with virtio-fs because CH can't replay the vhost-user handshake across
+  // processes. Also useful for predictable startup timing in benchmarks.
+  skipWarmPool:       z.boolean().default(false),
 }).transform((b) => {
   // Resolve effective auto* based on type, but ALWAYS prefer an explicit
   // caller value (zero counts as explicit since the schema is optional).
@@ -380,8 +385,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
 
       // Fast path: claim a pre-booted VM from the warm pool. Skipped when the
-      // user wants volumes (pool VMs have none) or GPUs (pool VMs have none).
-      if (body.volume_ids.length === 0 && body.gpus === 0) {
+      // user wants volumes (pool VMs have none), GPUs (pool VMs have none),
+      // or explicitly asks for cold-boot via skipWarmPool=true (e.g. callers
+      // who need virtio-fs at /mnt/dnah-share, which warm-pool VMs lack).
+      if (body.volume_ids.length === 0 && body.gpus === 0 && !body.skipWarmPool) {
         const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb, effectiveRegion, tx);
         if (claimed) {
           // Propagate user-supplied lifecycle / language / env / type to the
@@ -462,11 +469,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Choose op: if a snapshot template exists for this exact config, use
       // restore_clone (~50-150ms with KSM-shared memory); else cold-boot create
       // (~1.1s). Restore-clone is skipped when volumes are attached (the
-      // snapshot template doesn't carry user volumes).
+      // snapshot template doesn't carry user volumes), or when the caller
+      // explicitly requested skipWarmPool (snapshots are built without
+      // virtio-fs, so restore_clone would inherit that limitation).
       const cfg = POOL_CONFIGS.find((c) =>
         c.template === tpl.name && c.cpu === body.cpu && c.ramMb === body.ram_mb && c.diskGb === body.disk_gb
       );
-      const useRestore = !!cfg && body.volume_ids.length === 0;
+      const useRestore = !!cfg && body.volume_ids.length === 0 && !body.skipWarmPool;
       await enqueueHostCommand({
         hostId: placement.hostId,
         sandboxId: sbxId,

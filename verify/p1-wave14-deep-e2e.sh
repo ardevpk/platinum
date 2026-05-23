@@ -22,7 +22,7 @@ RUN_ID="${TS}-$(openssl rand -hex 3)"
 EMAIL_U="w14-u-${RUN_ID}@dnah.test"
 PW="Correctbatterystaple1!"
 
-ssh daytonah-cp 'sudo sed -i "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=open/" /etc/dnah.env && sudo systemctl restart daytonah-control-plane' >/dev/null 2>&1
+ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=open/" -e "s/^PT_SIGNUP_DOMAIN_ALLOWLIST=/#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart daytonah-control-plane' >/dev/null 2>&1
 sleep 3
 
 PASS=0; FAIL=0; BUG=0
@@ -279,7 +279,9 @@ fi
 
 # ──────────────────────────────────────────────────────────────────────
 hr "§F · files/share API"
-SBX_F=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral"}')
+# skipWarmPool=true forces cold-boot so virtio-fs is attached (the warm-pool
+# trade-off is no in-VM /mnt/dnah-share; this section needs it).
+SBX_F=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral","skipWarmPool":true}')
 if [ -n "$SBX_F" ]; then
   # Upload via POST /share/put (not PUT — Hono routes it as POST).
   PUT_R=$(curl -sS --max-time 10 -X POST -H 'Origin: https://web.mikroos.com' -H 'Content-Type: text/plain' \
@@ -310,8 +312,12 @@ try:
 except: print("err")' 2>/dev/null)
   [ "$FOUND" = "True" ] && ok "F.4 share/list shows file" "" || bug "F.4 share/list shows file" "$LST"
 
-  # Delete via API
+  # Delete via API. virtiofsd --cache=auto means the guest's dentry cache
+  # has ~1s TTL — a back-to-back ls after host-side delete sees the stale
+  # entry. Sleep 1.5s so the cache expires and the test reflects steady-
+  # state behavior. (Host-side /share/list is consistent immediately.)
   api DELETE "/v1/sandboxes/$SBX_F/share/delete?path=hello.txt" '' "$JAR" >/dev/null
+  sleep 1.5
   GONE=$(api POST "/v1/sandboxes/$SBX_F/exec" '{"cmd":["sh","-c","ls /mnt/dnah-share/hello.txt 2>&1 || echo gone"]}' "$JAR" | jget '["result"]["stdout"]')
   echo "$GONE" | grep -q "gone" && ok "F.5 share delete removes file" "" || bug "F.5 share delete removes file" "got: $GONE"
 
@@ -448,8 +454,8 @@ hr "cleanup"
 # org_pool; that's by design.)
 api POST /api/auth/delete-user "{\"password\":\"$PW\"}" "$JAR" >/dev/null
 
-echo "▶ re-closing signups"
-ssh daytonah-cp 'sudo sed -i "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=closed/" /etc/dnah.env && sudo systemctl restart daytonah-control-plane' >/dev/null 2>&1
+echo "▶ re-closing signups + restoring domain allowlist"
+ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=closed/" -e "s/^#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart daytonah-control-plane' >/dev/null 2>&1
 
 echo
 printf "════════════════════════════════════════════════════════════════\n"
