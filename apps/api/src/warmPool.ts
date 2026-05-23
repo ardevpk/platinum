@@ -15,7 +15,7 @@ import { db } from "./db/client";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { schedule, scheduleOnHost } from "./scheduler";
+import { schedule, scheduleOnHost, releaseCapacity } from "./scheduler";
 import { enqueueHostCommand } from "./hostCommandPolicy";
 
 export const POOL_ORG_ID = "org_pool_warm_internal";
@@ -455,13 +455,60 @@ async function maintainOnce(): Promise<void> {
   `);
 }
 
+// Sweep snapshot-builder rows left behind by a CP restart mid-build. A
+// builder that reached 'running' and had its snapshot taken without the
+// completion's stateUpdate landing (CP killed before final UPDATE) is
+// indistinguishable from a builder still being snapshotted — but if the
+// matching host_commands rows are all 'done'/'failed' and the row is
+// older than 90 s, the snapshot op has either finished or won't ever
+// run. Either way we should release the row + capacity. Fires once at
+// startup and then every cycle; the >90 s age guard means live builders
+// are never touched.
+async function sweepStuckBuilders(): Promise<void> {
+  const stuck = await db.execute(sql`
+    UPDATE ${sandboxes} s
+       SET state = 'deleted', deleted_at = NOW(), stopped_at = NOW()
+     WHERE s.org_id = ${POOL_ORG_ID}
+       AND s.metadata->>'snapshotBuilder' = 'true'
+       AND s.state IN ('running', 'provisioning')
+       AND s.deleted_at IS NULL
+       AND s.created_at < NOW() - INTERVAL '90 seconds'
+       AND NOT EXISTS (
+         SELECT 1 FROM ${hostCommands} hc
+          WHERE hc.sandbox_id = s.id
+            AND hc.status IN ('pending', 'in_progress')
+       )
+     RETURNING id, host_id, cpu, ram_mb, disk_gb, gpus
+  `);
+  for (const row of (stuck as any[])) {
+    if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+    // Tell the host-agent to kill the CH (best-effort; the builder may already
+    // be dead but the process can linger after a missed stateUpdate).
+    if (row.host_id) {
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: row.id,
+        op: 'sandbox.delete', payload: { sandboxId: row.id },
+      }).catch(() => {});
+    }
+  }
+  if ((stuck as any[]).length) {
+    console.log(`[warm-pool] swept ${(stuck as any[]).length} orphan snapshot-builder rows`);
+  }
+}
+
 export function startPoolMaintenance(): void {
   if (started) return;
   started = true;
   (async () => {
     await ensurePoolOrg();
+    await sweepStuckBuilders();
+    let tick = 0;
     while (true) {
       await maintainOnce();
+      tick++;
+      // Re-sweep every 30 cycles (~60 s) so any in-flight leak from a flaky
+      // host-agent restart or missed POST gets reclaimed within a minute.
+      if (tick % 30 === 0) await sweepStuckBuilders();
       await Bun.sleep(2000);
     }
   })().catch((e) => console.error(`[warm-pool] maintenance loop crashed: ${e}`));
