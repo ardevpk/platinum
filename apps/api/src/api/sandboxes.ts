@@ -238,8 +238,16 @@ async function lookupTemplate(key: string) {
   const cacheKey = k.toLowerCase();
   const hit = tplCache.get(cacheKey);
   if (hit && hit.expires > Date.now()) return hit.row;
+  // Multiple templates can share a name as rebuilds happen (v1 → v2 → v3,
+  // older ones marked `deprecated`). Prefer ready/building, fall back to
+  // newest, never silently hand the caller a `deprecated` template or the
+  // ext4 build (`failed`) artifact. Without this ORDER BY, the unindexed
+  // scan returns rows in physical order — frequently the oldest deprecated
+  // row, which then 409s with "template not ready, state=deprecated".
   const [row] = await db.select().from(templates)
-    .where(sqlExpr`LOWER(name) = LOWER(${k}) OR id = ${k}`).limit(1);
+    .where(sqlExpr`(LOWER(name) = LOWER(${k}) OR id = ${k}) AND state IN ('ready', 'building')`)
+    .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
+    .limit(1);
   tplCache.set(cacheKey, { row, expires: Date.now() + TPL_CACHE_TTL_MS });
   return row;
 }
@@ -659,33 +667,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         via: useRestore ? 'restore' : 'cold-boot',
       })));
     const finalState = await maybeWait(c, sbxId, 'provisioning');
-    // After VM is up: push envVars via vsock to /etc/environment. Cold-boot
-    // doesn't put env on the kernel cmdline (would hit the 1KB ceiling), so
-    // this is where the user env first becomes visible inside the guest. Runs
-    // in the foreground (not fire-and-forget) so callers using wait_for_state
-    // see env-available semantics: by the time we return, /etc/environment
-    // exists. Mirrors the warm-claim path's writeFile at l. 599-608.
-    //
-    // KNOWN GAP: services started by s6/init at boot started BEFORE this write,
-    // so they see empty env. For templates with a pool-config postClaimExec
-    // hook (kortix-computer bounces s6 to pick up new env), we run that too —
-    // matches the warm-pool behavior. Templates without a postClaimExec hook
-    // (alpine inline-image, ad-hoc images) are unaffected because they don't
-    // auto-start env-dependent services. The proper fix is an env file written
-    // INTO the rootfs overlay before CH boots (fly.io's `/fly/run.json`
-    // pattern) — TODO in host-agent.
-    if (finalState === 'running' && Object.keys(body.envVars).length) {
-      const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-      const lines = Object.entries(body.envVars)
-        .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v))
-        .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
-      await writeFile(sbxId, '/etc/environment', new TextEncoder().encode(lines), 0o644)
-        .catch((e) => console.warn(`[/etc/environment cold-boot write] ${sbxId}:`, e?.message ?? e));
-      const pcfg = poolConfigForTemplate(tpl.name);
-      if (pcfg?.postClaimExec) {
-        fireForget('postClaimExec.cold', execInvm(sbxId, pcfg.postClaimExec, 5000));
-      }
-    }
+    // Cold-boot env arrives via the pre-boot overlay file (host-agent writes
+    // /etc/dnah-env via debugfs before CH starts; dnah-init reads it and
+    // exports into its exec env, so s6's init inherits the env into
+    // /run/s6/container_environment/ on first start). No post-boot fixup
+    // needed — services start with the right env on the first try.
     return c.json({ id: sbxId, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' }, 201);
   })
 
