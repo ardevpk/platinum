@@ -663,6 +663,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // in the foreground (not fire-and-forget) so callers using wait_for_state
     // see env-available semantics: by the time we return, /etc/environment
     // exists. Mirrors the warm-claim path's writeFile at l. 599-608.
+    //
+    // KNOWN GAP: services started by s6/init at boot started BEFORE this write,
+    // so they see empty env. For templates with a pool-config postClaimExec
+    // hook (kortix-computer bounces s6 to pick up new env), we run that too —
+    // matches the warm-pool behavior. Templates without a postClaimExec hook
+    // (alpine inline-image, ad-hoc images) are unaffected because they don't
+    // auto-start env-dependent services. The proper fix is an env file written
+    // INTO the rootfs overlay before CH boots (fly.io's `/fly/run.json`
+    // pattern) — TODO in host-agent.
     if (finalState === 'running' && Object.keys(body.envVars).length) {
       const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
       const lines = Object.entries(body.envVars)
@@ -670,6 +679,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
       await writeFile(sbxId, '/etc/environment', new TextEncoder().encode(lines), 0o644)
         .catch((e) => console.warn(`[/etc/environment cold-boot write] ${sbxId}:`, e?.message ?? e));
+      const pcfg = poolConfigForTemplate(tpl.name);
+      if (pcfg?.postClaimExec) {
+        fireForget('postClaimExec.cold', execInvm(sbxId, pcfg.postClaimExec, 5000));
+      }
     }
     return c.json({ id: sbxId, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' }, 201);
   })
