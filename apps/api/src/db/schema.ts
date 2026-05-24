@@ -146,6 +146,11 @@ export const templates = pgTable('templates', {
   // Declarative build spec (steps[]) if this template was produced via /from-spec.
   // Stored so we can rebuild deterministically + show the recipe in the panel.
   buildSpec: jsonb('build_spec').$type<unknown>(),
+  // Host pin for the on-disk rootfs (v1 has no cross-host replication). When
+  // set, sandboxes created from this template MUST schedule onto this host.
+  // Null for admin templates that are pre-baked across all hosts (kortix-base,
+  // pt-base, etc.) and can boot from any host's local copy.
+  hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

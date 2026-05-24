@@ -451,6 +451,19 @@ for tok in $CMDLINE; do
   esac
 done
 
+# Export the parsed env vars into dnah-init's own environment so the
+# image's entrypoint inherits them on exec — same contract as Docker's
+# `-e VAR=VALUE`. Without this, /etc/environment is only loaded by PAM
+# login shells, and long-running services (s6, systemd, raw daemons)
+# launched by the image entrypoint see an empty env. The image then
+# can't read INTERNAL_SERVICE_KEY / KORTIX_TOKEN / etc. and fails auth.
+if [ -f /etc/environment ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . /etc/environment
+  set +a
+fi
+
 # Background invm-agent. It loads vsock modules itself via init_module(2) and
 # binds AF_VSOCK :18047. Reparented to whoever takes PID 1 next (the image
 # entrypoint via the `exec` below, or invm-agent itself if no app baked in).

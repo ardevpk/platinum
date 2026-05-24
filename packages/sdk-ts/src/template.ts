@@ -104,6 +104,25 @@ export class Template {
     };
   }
 
+  /**
+   * Inline-image shape for `POST /v1/sandboxes`. Skips the explicit `name`/
+   * `version` — Platinum derives a deterministic `inline-<hash>` template
+   * name from the hashed spec, so identical specs from any caller dedupe to
+   * one row. Pass this directly via `sandboxes.create({ image: tpl, ... })`.
+   */
+  toImageSpec(opts?: { default_cpu?: number; default_ram_mb?: number; default_disk_gb?: number; size_mb?: number }): Record<string, unknown> {
+    return {
+      base_image: this.base,
+      steps: this.steps,
+      entrypoint: this._entrypoint,
+      ready_cmd: this._readyCmd,
+      default_cpu: opts?.default_cpu,
+      default_ram_mb: opts?.default_ram_mb,
+      default_disk_gb: opts?.default_disk_gb,
+      size_mb: opts?.size_mb,
+    };
+  }
+
   async build(dn: PlatinumLike, opts: BuildOpts): Promise<BuildResult> {
     const r = await fetch(`${dn.url}/v1/templates/from-spec`, {
       method: 'POST',

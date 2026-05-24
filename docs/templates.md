@@ -103,6 +103,41 @@ Available builder calls:
 
 The compiled spec is POSTed to `/v1/templates/from-spec`. Same async-build flow as `from-image`.
 
+## Inline on `POST /v1/sandboxes` — one call, build + boot
+
+For agents that want "give me a sandbox running my Dockerfile", skip the two-step dance. Pass `image: { ... }` inline to `POST /v1/sandboxes` and the control plane:
+
+1. Hashes the spec (deterministic; sorted JSON keys).
+2. Looks up `inline-<hash>` template. If `ready`, reuses it. If `building`, waits. If missing, builds it.
+3. Boots the sandbox from the resolved template.
+
+With `?wait_for_state=running`, the whole chain returns when the sandbox is up.
+
+```bash
+curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running&wait_timeout_ms=600000" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{
+    "image": {
+      "base_image": "alpine:3.20",
+      "steps": [
+        { "op": "run", "cmd": "apk add --no-cache curl jq" },
+        { "op": "env", "key": "GREETING", "value": "hi" },
+        { "op": "workdir", "path": "/workspace" }
+      ],
+      "size_mb": 256
+    }
+  }'
+```
+
+First call pays the build cost (~5-60 s for alpine, longer for big bases). Subsequent calls with identical specs hit the cache and only pay boot (~3 s for cold; <1 s if the spec matches a warm-pool template name).
+
+Notes:
+
+- `image` and `template` are mutually exclusive — supply one.
+- Same `steps[]` DSL as `/from-spec` (env, workdir, user, run, pip, npm, apt, copy).
+- User-built templates pin to the build host (rootfs is host-local in v1, no shared storage). The scheduler enforces this — `POST /v1/sandboxes` from the cached template always lands on the build host.
+- The same `?wait_for_state=running` works against pre-built templates too — useful for tight client loops that don't want to poll.
+
 ## `ready_cmd` — health gate
 
 When a sandbox boots, state goes:

@@ -1,10 +1,8 @@
 // @platinum/sdk — typed TypeScript client.
 //
-// Usage:
+// Pre-built template:
 //   import { Platinum } from '@platinum/sdk';
-//
 //   const dn = new Platinum({ token: process.env.PT_TOKEN! });
-//
 //   const sbx = await dn.sandboxes.create({
 //     template: 'kortix-computer',
 //     type:     'ephemeral',     // auto-stop 15m, archive 7d, delete 30d
@@ -13,12 +11,21 @@
 //   });
 //   await sbx.waitRunning();
 //
+// Inline declarative image — one call, build + boot (cache-hit on repeat):
+//   import { Template, Platinum } from '@platinum/sdk';
+//   const image = Template.fromPythonImage('3.12-slim')
+//     .pipInstall(['fastapi', 'uvicorn'])
+//     .workdir('/app');
+//   const sbx = await dn.sandboxes.create(
+//     { image, env: { PORT: '8080' } },
+//     { waitForRunning: true, waitTimeoutMs: 600_000 },
+//   );
+//   // sbx is already running here — no waitRunning() needed.
+//
+// Exec / files / share:
 //   const r = await sbx.exec(['uname','-a']);
 //   await sbx.runCode('print(2+2)', { lang: 'python' });
-//
 //   await sbx.share.put('inputs/data.parquet', fs.readFileSync('./local.parquet'));
-//   await sbx.exec(['python','train.py','--in','/mnt/dnah-share/inputs/data.parquet']);
-//
 //   const twin = await sbx.fork();
 //   await sbx.delete();
 
@@ -34,8 +41,29 @@ export interface PlatinumOptions {
 export type SandboxType = 'persistent' | 'ephemeral';
 export type ExecLang    = 'python' | 'bash' | 'node' | 'sh';
 
+/** Inline declarative image spec — alternative to `template`. Mirror of
+ *  `POST /v1/templates/from-spec` body, minus `name`/`version` (Platinum
+ *  derives `inline-<hash>` deterministically). Identical specs across any
+ *  caller dedupe to one cached template. */
+export interface SandboxImageSpec {
+  base_image:        string;
+  steps?:            Array<Record<string, unknown>>;
+  entrypoint?:       string;
+  ready_cmd?:        string;
+  default_cpu?:      number;
+  default_ram_mb?:   number;
+  default_disk_gb?:  number;
+  size_mb?:          number;
+}
+
 export interface SandboxSpec {
-  template:           string;
+  /** Pre-built template — name or `tpl_<ULID>`. Mutually exclusive with `image`. */
+  template?:          string;
+  /** Inline image — either a `Template` builder instance OR a raw `SandboxImageSpec`.
+   *  Platinum hashes the spec, cache-hits a prior build or materializes a new
+   *  template on-demand, then boots the sandbox in one call. With
+   *  `waitForRunning: true`, the create resolves when the VM is ready. */
+  image?:             SandboxImageSpec | { toImageSpec(): Record<string, unknown> };
   /** persistent (default) | ephemeral (auto-stop 15m, archive 7d, delete 30d). */
   type?:              SandboxType;
   /** Pin to a specific region (must have at least one ready host). */
@@ -197,8 +225,36 @@ export class Platinum {
 
   // ──────────── high-level: sandboxes ────────────
   readonly sandboxes = {
-    create: async (spec: SandboxSpec): Promise<Sandbox> => {
-      const created = await this.request<{ id: string; state: string; host_id: string; warm?: boolean }>('POST', '/v1/sandboxes', spec);
+    /**
+     * Create a sandbox. Pass `template` (pre-built name/id) or `image`
+     * (inline spec — either a `Template` builder or raw `SandboxImageSpec`).
+     *
+     * With `waitForRunning: true` (or `waitTimeoutMs` set), the server holds
+     * the POST open until the sandbox reaches `running` — single Atlantic
+     * RTT, no client-side polling. Inline-image creates pay the build cost
+     * the first time and cache-hit thereafter, so bump the timeout when you
+     * expect a fresh build (default 60s; recommend 600000 for inline).
+     */
+    create: async (
+      spec: SandboxSpec,
+      opts?: { waitForRunning?: boolean; waitTimeoutMs?: number },
+    ): Promise<Sandbox> => {
+      const body: Record<string, unknown> = { ...spec };
+      // Convert a Template builder into the wire shape Platinum expects.
+      if (spec.image && typeof (spec.image as { toImageSpec?: unknown }).toImageSpec === 'function') {
+        body.image = (spec.image as { toImageSpec(): Record<string, unknown> }).toImageSpec();
+      }
+      const wait = opts?.waitForRunning || opts?.waitTimeoutMs;
+      const query = wait
+        ? { wait_for_state: 'running', wait_timeout_ms: opts?.waitTimeoutMs ?? 60_000 }
+        : undefined;
+      // RPC timeout slightly above the server-side wait so the connection
+      // outlives the hold. Inline-image builds can run minutes — caller
+      // controls via waitTimeoutMs.
+      const rpcMs = wait ? (opts?.waitTimeoutMs ?? 60_000) + 30_000 : this.timeoutMs;
+      const created = await this.request<{ id: string; state: string; host_id: string; warm?: boolean }>(
+        'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs },
+      );
       return new Sandbox(this, created.id, { state: created.state, hostId: created.host_id, warm: created.warm });
     },
     get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${id}`),

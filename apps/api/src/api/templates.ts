@@ -90,6 +90,156 @@ const CreateBody = z.object({
   region: z.string().min(1).max(64).optional(),
 });
 
+// Shape callers pass when they want a template materialized from a spec.
+// Mirror of /from-spec body, plus an internal `name` override (auto-derived
+// from the spec hash for inline-image flows so identical specs dedupe).
+export interface ImageSpec {
+  base_image: string;
+  steps?: unknown[];
+  entrypoint?: string | null;
+  ready_cmd?: string | null;
+  default_cpu?: number;
+  default_ram_mb?: number;
+  default_disk_gb?: number;
+  size_mb?: number;
+  region?: string | null;
+}
+
+/**
+ * Deterministic 16-char hash of the build-affecting fields of a spec. Used as
+ * the cache key for inline-image flows: identical specs from any caller hit
+ * the same `inline-<hash>` template instead of triggering N parallel builds.
+ * Stable JSON via sorted-key replacer so `{a:1,b:2}` and `{b:2,a:1}` collide.
+ */
+export function hashImageSpec(spec: ImageSpec): string {
+  const normalized = {
+    base_image: spec.base_image,
+    steps: spec.steps ?? [],
+    entrypoint: spec.entrypoint ?? null,
+    ready_cmd: spec.ready_cmd ?? null,
+  };
+  const stable = JSON.stringify(normalized, (_k, v) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)))
+      : v);
+  return createHash('sha256').update(stable).digest('hex').slice(0, 16);
+}
+
+/**
+ * Resolve a declarative image spec to a ready template_id. Cache-by-content:
+ * specs that hash the same dedupe to one template row (`inline-<hash>`).
+ *
+ *   - ready    → return immediately
+ *   - building → wait (another request triggered the build)
+ *   - missing  → build it, wait
+ *   - failed   → throw (caller decides whether to retry by changing the spec)
+ *
+ * Used by:
+ *   - POST /v1/sandboxes when body.image is present (inline build+boot)
+ *   Could be used by future SDK calls that want fire-and-wait semantics.
+ */
+export async function resolveImageSpecToTemplate(
+  spec: ImageSpec,
+  auth: AuthCtx,
+  opts?: { waitTimeoutMs?: number },
+): Promise<{ templateId: string; built: boolean; hash: string }> {
+  const hash = hashImageSpec(spec);
+  const name = `inline-${hash}`;
+  const orgScope = auth.role === 'admin' ? null : auth.orgId;
+
+  // Cache lookup: same org + same hash-derived name.
+  const [existing] = await db.select().from(templates).where(and(
+    eq(templates.name, name),
+    orgScope ? eq(templates.orgId, orgScope) : sqlExpr`${templates.orgId} IS NULL`,
+  )).limit(1);
+
+  const waitMs = opts?.waitTimeoutMs ?? 300_000;
+  if (existing) {
+    if (existing.state === 'ready') return { templateId: existing.id, built: false, hash };
+    if (existing.state === 'building') {
+      const ok = await waitForTemplateReady(existing.id, waitMs);
+      if (ok) return { templateId: existing.id, built: true, hash };
+      throw new Error(`Template ${existing.id} did not reach ready within ${waitMs}ms`);
+    }
+    if (existing.state === 'failed') {
+      // Transient build failures (mirror outage, podman flake) shouldn't trap
+      // callers forever. Drop the failed row and fall through to rebuild — if
+      // the spec is genuinely broken the rebuild will fail the same way and
+      // the next call will see the new failed row.
+      await db.delete(templates).where(eq(templates.id, existing.id));
+    }
+  }
+
+  // Build it.
+  const hostOrErr = await pickBuildHost(auth, {
+    name, version: '1.0.0', image: spec.base_image,
+    sizeMb: spec.size_mb ?? 1024,
+    region: spec.region ?? undefined,
+  });
+  if (hostOrErr instanceof Response) {
+    throw new Error(`No build host: ${await hostOrErr.text()}`);
+  }
+  const host = hostOrErr;
+
+  const tplId = `tpl_${ulid()}`;
+  // Lowercase the dir name — podman uses it as part of the image tag and
+  // rejects uppercase (orgId ULIDs are uppercase by convention). ULIDs are
+  // case-insensitive in semantics so this stays unique.
+  const tplDirName = auth.role === 'admin' ? name : `${auth.orgId}__${name}`.toLowerCase();
+  const rootfsPath = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
+
+  await db.insert(templates).values({
+    id: tplId,
+    orgId: orgScope,
+    name, version: '1.0.0',
+    region: spec.region ?? host.region ?? null,
+    kernelPath: '/var/dnah/data/templates/_kernel/vmlinux',
+    rootfsPath,
+    // Pin to the build host — rootfs is host-local (v1, no shared storage).
+    // Sandboxes from this template MUST schedule onto this host or the boot
+    // will fail-start trying to mount a rootfs that isn't there.
+    hostId: host.id,
+    defaultCpu: spec.default_cpu ?? 1,
+    defaultRamMb: spec.default_ram_mb ?? 512,
+    defaultDiskGb: spec.default_disk_gb ?? 2,
+    state: 'building',
+    image: spec.base_image,
+    entrypoint: spec.entrypoint ?? null,
+    readyCmd: spec.ready_cmd ?? null,
+    buildSpec: spec as unknown,
+    buildLogs: '',
+  });
+
+  await enqueueHostCommand({
+    hostId: host.id, sandboxId: null,
+    op: 'template.build_from_spec',
+    payload: {
+      templateId: tplId, templateName: tplDirName,
+      baseImage: spec.base_image, steps: spec.steps ?? [],
+      entrypoint: spec.entrypoint ?? null, readyCmd: spec.ready_cmd ?? null,
+      sizeMb: spec.size_mb ?? 1024, rootfsPath,
+    },
+  });
+
+  const ok = await waitForTemplateReady(tplId, waitMs);
+  if (!ok) throw new Error(`Template ${tplId} did not reach ready within ${waitMs}ms`);
+  return { templateId: tplId, built: true, hash };
+}
+
+/** Local-DB poll until template reaches `ready` or `failed`. 500ms tick is
+ *  fine here — builds take 30s+ so polling cost is negligible. */
+async function waitForTemplateReady(tplId: string, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const [row] = await db.select({ state: templates.state }).from(templates).where(eq(templates.id, tplId)).limit(1);
+    if (!row) return false;
+    if (row.state === 'ready') return true;
+    if (row.state === 'failed') return false;
+    await Bun.sleep(500);
+  }
+  return false;
+}
+
 // Compute SHA-256 of a file by streaming chunks. Used to fingerprint rootfs
 // images so callers can verify a template is byte-identical to what they expect.
 async function fileSha256(path: string): Promise<string | null> {
@@ -210,7 +360,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Org-scoped templates land under org-prefixed dirs so two orgs can't
     // collide on the same template name. Admin/global templates keep the flat
     // /var/dnah/data/templates/<name>/ layout for backwards compat.
-    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`;
+    // Lowercased because podman uses this as the image tag and rejects upper
+    // (orgId ULIDs are uppercase). ULIDs are case-insensitive, stays unique.
+    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
     const expectedRootfs = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
     const expectedKernel = '/var/dnah/data/templates/_kernel/vmlinux';
 
@@ -304,7 +456,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const host = hostOrErr;
 
     const tplId = `tpl_${ulid()}`;
-    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`;
+    // Lowercased — see /from-image comment. podman image tags reject uppercase.
+    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
     const rootfsPath = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
     await db.insert(templates).values({
       id: tplId,

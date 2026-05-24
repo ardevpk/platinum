@@ -63,7 +63,7 @@ export const POOL_CONFIGS: PoolConfig[] = [
   // and TCP accepts but never serves — see main.go patchSnapshotConfig).
   // With that fix in place, the snapshotted Bun resumes a working event loop
   // immediately on restore and serves /kortix/health within a second of claim.
-  { template: "kortix-computer", cpu: 4, ramMb: 8192, diskGb: 4, size: 3,
+  { template: "kortix-computer", cpu: 4, ramMb: 8192, diskGb: 4, size: 6,
     snapshotName: "warm-kortix-8g",
     envVars:   { KORTIX_ENABLE_INNER_DOCKER: "0", PUID: "911", PGID: "911", TZ: "UTC" },
     readyHttp: { port: 8000, path: "/kortix/health", timeoutSec: 180 } },
@@ -140,7 +140,16 @@ export async function tryClaim(
          -- kortix-8g builder.
          AND COALESCE(s.metadata->>'snapshotBuilder','') <> 'true'
          AND s.org_id = ${POOL_ORG_ID}
-         AND s.template_id = ${templateId}
+         -- Match by template NAME, not id. Pool config (POOL_CONFIGS) keys on
+         -- name and a single image (e.g. "kortix-computer") often has many
+         -- template_id versions over time as rebuilds happen — they're all
+         -- functionally equivalent, so a v1 pool VM is a fine claim for a v2
+         -- request. Without this, callers pinning the latest template_id
+         -- always cold-boot while the pool sits full of older-id VMs.
+         AND s.template_id IN (
+           SELECT id FROM ${templates}
+            WHERE name = (SELECT name FROM ${templates} WHERE id = ${templateId})
+         )
          AND s.cpu = ${cpu}
          AND s.ram_mb = ${ramMb}
          AND s.disk_gb = ${diskGb}

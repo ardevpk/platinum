@@ -56,9 +56,27 @@ await sbx.delete();
 
 ### Templates (declarative builder)
 
-```ts
-import { Template } from "@platinum/sdk";
+Two patterns. Both produce the same ext4 template under the hood.
 
+**(a) Inline image — one call, build + boot.** The hashed spec dedupes across callers, so a re-run with identical steps is a cache hit (no rebuild).
+
+```ts
+import { Platinum, Template } from "@platinum/sdk";
+
+const image = Template.fromPythonImage("3.12-slim")
+  .pipInstall(["fastapi", "uvicorn"])
+  .workdir("/app");
+
+const sbx = await dn.sandboxes.create(
+  { image, env: { PORT: "8080" } },
+  { waitForRunning: true, waitTimeoutMs: 600_000 },   // first build can take minutes
+);
+// sbx is running — no waitRunning() needed.
+```
+
+**(b) Standalone build, reuse later.** Useful when you want to share a named template across many sandboxes.
+
+```ts
 const tpl = await Template
   .fromPythonImage("3.13-slim")
   .pipInstall(["pandas", "fastapi"])
@@ -66,6 +84,8 @@ const tpl = await Template
   .entrypoint("uvicorn app:app --host 0.0.0.0 --port 8000")
   .readyCmd("curl -fsS http://127.0.0.1:8000/health")
   .build(dn, { name: "my-agent" });
+
+const sbx = await dn.sandboxes.create({ template: tpl.id });
 ```
 
 See **[templates.md](templates.md)** for the full builder surface.

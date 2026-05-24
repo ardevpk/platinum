@@ -9,7 +9,7 @@ import { sandboxes, templates, hosts, hostCommands, auditEvents, snapshots, volu
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, shareRequest } from '../invmAgent';
-import { tryClaim as tryWarmClaim, POOL_CONFIGS } from '../warmPool';
+import { tryClaim as tryWarmClaim, POOL_CONFIGS, poolConfigForTemplate } from '../warmPool';
 import { emitCreate, emitDelete } from '../billing';
 import { migrateSandbox } from '../migration';
 import { schedule, scheduleOnHost, allocVsockCid } from '../scheduler';
@@ -24,9 +24,27 @@ import type { AuthCtx } from '../auth';
 // JS/Py clients work against our endpoint by swapping E2B_API_URL alone. E2B sends:
 //   { templateID, metadata, envVars, autoPause, timeout }
 // We map templateID → template, leave the rest passthrough.
+// Declarative image spec — inline alternative to `template`. When set, the
+// handler hashes the spec, looks up a cached `inline-<hash>` template, and
+// either reuses it (instant) or builds it on-demand before continuing with
+// the normal sandbox-create flow. Lets agents ship "one HTTP call: here's
+// my Dockerfile-as-code, give me a sandbox" instead of the prior 2-call
+// dance (POST /v1/templates/from-spec → poll → POST /v1/sandboxes).
+const ImageSpecZ = z.object({
+  base_image:      z.string().min(1).max(256),
+  steps:           z.array(z.record(z.unknown())).default([]),
+  entrypoint:      z.string().optional(),
+  ready_cmd:       z.string().optional(),
+  default_cpu:     z.number().int().min(1).max(16).optional(),
+  default_ram_mb:  z.number().int().min(128).max(32768).optional(),
+  default_disk_gb: z.number().int().min(1).max(100).optional(),
+  size_mb:         z.number().int().min(128).max(20480).optional(),
+});
+
 const CreateBody = z.object({
   template: z.string().optional(),
   templateID: z.string().optional(),
+  image: ImageSpecZ.optional(),
   // All three (cpu / ram_mb / disk_gb) accept both snake & camel case AND
   // are optional — if the caller doesn't send them, the route handler falls
   // back to the TEMPLATE's defaults, not a hardcoded floor. Without this,
@@ -78,9 +96,12 @@ const CreateBody = z.object({
   const ephemeralDefaults = { stop: 15, archive: 7, del: 30 };
   const persistentDefaults = { stop: 0, archive: 0, del: 0 };
   const d = b.type === 'ephemeral' ? ephemeralDefaults : persistentDefaults;
+  // template defaults to 'pt-base' only when no inline `image` was supplied.
+  // When `image` is present, the handler resolves it to a freshly-built (or
+  // cache-hit) template_id and rewrites this field before the lookup runs.
   return {
     ...b,
-    template: b.template ?? b.templateID ?? 'pt-base',
+    template: b.template ?? b.templateID ?? (b.image ? null : 'pt-base'),
     ram_mb:  b.ram_mb  ?? b.ramMb,
     disk_gb: b.disk_gb ?? b.diskGb,
     envVars: { ...(b.env || {}), ...b.envVars },
@@ -158,6 +179,28 @@ function bumpActivity(sandboxId: string): void {
 // — silent swallow was hiding broken audit logging + missed webhook deliveries.
 function fireForget(label: string, p: Promise<unknown>): void {
   p.catch((e) => console.warn(`[${label}] failed:`, e?.message ?? e));
+}
+
+// Server-side wait for `POST /v1/sandboxes?wait_for_state=running` (and
+// /start, /stop, /archive could opt in too). Holds the HTTP response until
+// the row reaches `target`, a terminal-failure state, or `wait_timeout_ms`
+// elapses (capped at 60s). Local DB reads are ~1ms so a 50ms tick is fine
+// and removes the cross-Atlantic poll loop from every caller.
+const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
+async function maybeWait(c: any, sbxId: string, currentState: string): Promise<string> {
+  const target = c.req.query('wait_for_state');
+  if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
+  const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
+  const deadline = Date.now() + timeoutMs;
+  let state = currentState;
+  while (Date.now() < deadline) {
+    const [s] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+    if (!s) return state;
+    state = s.state;
+    if (state === target || TERMINAL_FAIL_STATES.has(state)) return state;
+    await Bun.sleep(50);
+  }
+  return state;
 }
 
 // Owner-scoped fetch — admins see everything, normal callers see only their org.
@@ -270,6 +313,26 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const raw = CreateBody.parse(await c.req.json());
 
+    // Inline-image flow: build (or cache-hit) the template first, then fall
+    // through to the normal sandbox-create path with the resolved template_id.
+    // resolveImageSpecToTemplate hashes the spec → if `inline-<hash>` exists
+    // and is ready, returns instantly; if building, waits; if missing, builds.
+    if (raw.image) {
+      if (raw.template) {
+        return c.json({ error: 'pass either `template` or `image`, not both' }, 400);
+      }
+      const { resolveImageSpecToTemplate } = await import('./templates');
+      try {
+        const { templateId } = await resolveImageSpecToTemplate(raw.image, auth);
+        raw.template = templateId;
+      } catch (e) {
+        return c.json({ error: 'inline-image build failed', detail: (e as Error).message }, 502);
+      }
+    }
+    if (!raw.template) {
+      return c.json({ error: 'one of `template`, `templateID`, or `image` is required' }, 400);
+    }
+
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
     const tpl = await lookupTemplate(raw.template);
     if (!tpl) return c.json({ error: 'template not found', template: raw.template }, 404);
@@ -281,17 +344,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'template not found', template: raw.template }, 404);
     }
 
-    // Spec defaulting: if the caller didn't send cpu/ram_mb/disk_gb, use the
-    // TEMPLATE's defaults — not the schema-level fallback of 1c/512m/2g, which
-    // is too small for big templates like kortix-computer (8 GiB minimum).
-    // Caught a real bug: a `POST {template:"kortix-computer"}` with no specs
-    // was getting a 512 MB box that 502'd the gateway 35s later because
-    // kortix-master OOM'd. Now defaults to whatever the template documents.
+    // Spec defaulting: if the caller didn't send cpu/ram_mb/disk_gb, prefer
+    // the warm-pool spec for this template name (so creates default into the
+    // pool's claimable shape and skip cold-boot), then template defaults, then
+    // the schema-level 1c/512m/2g floor. Without this, callers that omit specs
+    // always cold-boot even when a pool is sitting full of exact-match VMs —
+    // verified: `POST {template:"kortix-computer"}` was getting 1c/512m/2g and
+    // missing the 4c/8g/4g pool entirely (and OOMing kortix-master 35s later).
+    const pool = poolConfigForTemplate(tpl.name);
     const body = {
       ...raw,
-      cpu:     raw.cpu     ?? tpl.defaultCpu     ?? 1,
-      ram_mb:  raw.ram_mb  ?? tpl.defaultRamMb   ?? 512,
-      disk_gb: raw.disk_gb ?? tpl.defaultDiskGb  ?? 2,
+      cpu:     raw.cpu     ?? tpl.defaultCpu     ?? pool?.cpu   ?? 1,
+      ram_mb:  raw.ram_mb  ?? tpl.defaultRamMb   ?? pool?.ramMb ?? 512,
+      disk_gb: raw.disk_gb ?? tpl.defaultDiskGb  ?? pool?.diskGb ?? 2,
     };
     // Refuse if the requested specs are below the template's minimums — we'd
     // rather 400 with a clear message than start something that immediately
@@ -429,6 +494,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         pinnedHostId = volHosts.values().next().value ?? null;
       }
 
+      // Template host pin: user-built templates store rootfs on the build host
+      // (no cross-host replication in v1). If the template has a host_id set,
+      // we MUST schedule there or the boot will fail-start with "rootfs
+      // missing". A volume pin to a different host is incompatible.
+      if (tpl.hostId) {
+        if (pinnedHostId && pinnedHostId !== tpl.hostId) {
+          outcome = { kind: 'no_capacity', pinnedHostId };
+          return;
+        }
+        pinnedHostId = tpl.hostId;
+      }
+
       const placement = pinnedHostId
         ? await scheduleOnHost(pinnedHostId, { cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus }, tx)
         : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion }, tx);
@@ -476,6 +553,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         c.template === tpl.name && c.cpu === body.cpu && c.ramMb === body.ram_mb && c.diskGb === body.disk_gb
       );
       const useRestore = !!cfg && body.volume_ids.length === 0 && !body.skipWarmPool;
+      // Cold-boot deliberately does NOT include envVars in the payload — the
+      // host-agent would forward them onto the kernel cmdline, which has a
+      // ~1KB ceiling. Anything above silently truncates → dnah-init garbles
+      // its env parse → invm-agent never inits → 90s "in-VM agent didn't
+      // respond" failed-start. Instead, after maybeWait sees state=running
+      // we writeFile /etc/environment via vsock (same as warm-pool claim,
+      // l. 599-608). Cold-boot init only sees the kernel's hardcoded basics;
+      // user env arrives a fraction of a second after the VM is up.
       await enqueueHostCommand({
         hostId: placement.hostId,
         sandboxId: sbxId,
@@ -484,7 +569,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
               vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
-              envVars: body.envVars, volumes: vols },
+              volumes: vols },
       }, tx);
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
@@ -540,7 +625,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
           cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, warm: true,
         })));
-      return c.json({ id: claimed.id, state: claimed.state, host_id: claimed.hostId, warm: true }, 201);
+      const finalState = await maybeWait(c, claimed.id, claimed.state);
+      return c.json({ id: claimed.id, state: finalState, host_id: claimed.hostId, warm: true }, 201);
     }
 
     // cold-boot post-tx side effects
@@ -570,7 +656,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
         via: useRestore ? 'restore' : 'cold-boot',
       })));
-    return c.json({ id: sbxId, state: 'provisioning', host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' }, 201);
+    const finalState = await maybeWait(c, sbxId, 'provisioning');
+    // After VM is up: push envVars via vsock to /etc/environment. Cold-boot
+    // doesn't put env on the kernel cmdline (would hit the 1KB ceiling), so
+    // this is where the user env first becomes visible inside the guest. Runs
+    // in the foreground (not fire-and-forget) so callers using wait_for_state
+    // see env-available semantics: by the time we return, /etc/environment
+    // exists. Mirrors the warm-claim path's writeFile at l. 599-608.
+    if (finalState === 'running' && Object.keys(body.envVars).length) {
+      const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+      const lines = Object.entries(body.envVars)
+        .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v))
+        .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+      await writeFile(sbxId, '/etc/environment', new TextEncoder().encode(lines), 0o644)
+        .catch((e) => console.warn(`[/etc/environment cold-boot write] ${sbxId}:`, e?.message ?? e));
+    }
+    return c.json({ id: sbxId, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' }, 201);
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
@@ -1737,10 +1838,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // without changing the URL, and clients only ever see one hostname pattern.
     // Falls back to <host_ip>.nip.io when PT_SBX_DOMAIN is unset (single-box dev).
     const sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
-    const edgePort = parseInt(process.env.EDGE_PORT ?? '443');
-    const isStdPort = edgePort === 443 || edgePort === 80;
-    const portSuffix = isStdPort ? '' : `:${edgePort}`;
-    const scheme = edgePort === 80 ? 'http' : 'https';
+    // Public-facing scheme/port for the expose URL — *not* the internal
+    // CP→host-edge port (that lives in PT_EDGE_PORT, used by sandboxProxy.ts).
+    // Defaults: https/443 in prod, override via PT_SBX_PUBLIC_PORT for setups
+    // that terminate sandbox preview traffic on a non-standard port.
+    const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
+    const isStdPort = publicPort === 443 || publicPort === 80;
+    const portSuffix = isStdPort ? '' : `:${publicPort}`;
+    const scheme = publicPort === 80 ? 'http' : 'https';
 
     let token: string | undefined;
     let url: string;
