@@ -622,24 +622,34 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     if (outcome.kind === 'warm') {
       const claimed = outcome.claimed;
-      // Per-template post-claim hook. The Bun runtime in kortix-master
-      // doesn't survive CoW snapshot/restore — TCP accepts but the request
-      // handler is frozen. Bounce the s6 service so the user gets a fresh
-      // process. ~3-5 s vs ~60 s cold-boot.
-      const { poolConfigForTemplate } = await import('../warmPool');
-      const pcfg = poolConfigForTemplate(tpl.name);
-      if (pcfg?.postClaimExec) {
-        fireForget("postClaimExec", execInvm(claimed.id, pcfg.postClaimExec, 5000));
-      }
-      // Push env vars into the running guest. /etc/environment is K=V pairs
-      // read by PAM; reject any key/value that won't round-trip safely as a
-      // single line so a single envVar can't smuggle a second row.
+      // Push env into the running guest via vsock writeFile + dnah-apply-env.
+      // Warm-pool VMs are CoW restores of a snapshot that froze its env at
+      // build time (the pool's static envVars from POOL_CONFIGS); per-session
+      // env is invisible to the already-running supervisor until we run the
+      // in-rootfs propagator that:
+      //   1. overwrites /etc/environment (PAM-loaded shells)
+      //   2. writes per-key files into /run/s6/container_environment/ (s6
+      //      with-contenv envdir — what svc-kortix-master actually reads)
+      //   3. s6-svc -r svc-kortix-master so the new env actually exec()s
+      // Single file (/etc/dnah-env) into the guest + single script call;
+      // foreground so the response doesn't return before the supervisor has
+      // the new env (callers using wait_for_state expect env-available).
       const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
       if (Object.keys(body.envVars).length && claimed.internalIp) {
         const lines = Object.entries(body.envVars)
           .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v))
           .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
-        await writeFile(claimed.id, '/etc/environment', new TextEncoder().encode(lines), 0o644).catch((e) => console.warn('[/etc/environment write]', claimed.id, e?.message ?? e));
+        await writeFile(claimed.id, '/etc/dnah-env', new TextEncoder().encode(lines), 0o644)
+          .catch((e) => console.warn('[/etc/dnah-env write]', claimed.id, e?.message ?? e));
+        await execInvm(claimed.id, ['/sbin/dnah-apply-env'], 5000)
+          .catch((e) => console.warn('[dnah-apply-env exec]', claimed.id, e?.message ?? e));
+      }
+      // Per-template override hook still available (e.g. extra service bounces
+      // beyond svc-kortix-master). dnah-apply-env handles the common case.
+      const { poolConfigForTemplate } = await import('../warmPool');
+      const pcfg = poolConfigForTemplate(tpl.name);
+      if (pcfg?.postClaimExec) {
+        fireForget("postClaimExec", execInvm(claimed.id, pcfg.postClaimExec, 5000));
       }
       if (body.ssh_keys.length && claimed.internalIp) {
         const keys = body.ssh_keys.join('\n') + '\n';

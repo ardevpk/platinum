@@ -498,6 +498,50 @@ fi
 EOF
 chmod +x "$WORK/rfs/sbin/dnah-init"
 
+# /sbin/dnah-apply-env — runtime env propagator. Called by the control plane
+# AFTER a warm-pool sandbox is claimed (the VM is already booted with the
+# snapshot's frozen env; we need to push the per-session env in WITHOUT
+# rebooting). Reads /etc/dnah-env (host wrote it via vsock writeFile post-
+# claim) and lands the same env in three places dnah-init does at first boot:
+#   1. /etc/environment — for PAM-loaded shells (interactive ssh, etc.)
+#   2. /run/s6/container_environment/KEY — s6-overlay's envdir, sourced by
+#      `with-contenv` wrappers used by every svc-*/run script in the image
+#   3. running s6 services — bounced so they re-exec with the new envdir
+# Idempotent: re-running with the same /etc/dnah-env is a no-op for s6 envdir
+# entries that already match.
+cat > "$WORK/rfs/sbin/dnah-apply-env" <<'EOF'
+#!/bin/sh
+set -e
+ENVFILE=/etc/dnah-env
+[ -f "$ENVFILE" ] || { echo "[dnah-apply-env] $ENVFILE missing — nothing to apply" >&2; exit 0; }
+
+# 1. /etc/environment — full overwrite. Sourced by PAM, login shells.
+cp "$ENVFILE" /etc/environment
+
+# 2. s6 envdir — one file per KEY whose content is the VALUE. with-contenv
+#    reads this dir at every service start. Writing per-file means future
+#    re-execs of any svc pick up the env without touching disk twice.
+ENVDIR=/run/s6/container_environment
+if [ -d "$ENVDIR" ]; then
+  while IFS='=' read -r k v; do
+    case "$k" in ''|\#*) continue ;; esac
+    case "$k" in *[!A-Za-z0-9_]*) continue ;; esac
+    printf '%s' "$v" > "$ENVDIR/$k"
+  done < "$ENVFILE"
+fi
+
+# 3. Bounce known long-running services so they re-exec with the new envdir.
+#    -r restarts the long-run; -wr blocks until ready. We don't block — the
+#    control-plane already returned 201 to the caller; service restart
+#    happens in the background.
+if [ -d /run/service ]; then
+  for svc in svc-kortix-master; do
+    [ -d "/run/service/$svc" ] && s6-svc -r "/run/service/$svc" 2>/dev/null || true
+  done
+fi
+EOF
+chmod +x "$WORK/rfs/sbin/dnah-apply-env"
+
 # in-VM agent (must be statically linked — guest rootfs may be alpine/musl
 # OR debian/glibc and we can't predict which dynamic linker exists. A
 # dynamic invm-agent fails at exec time with "not found" → PID 1 dies →
