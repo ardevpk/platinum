@@ -417,11 +417,31 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (m) contentHash = m[1];
         } catch {}
       }
-      await db.update(templates).set({
+      // Chunked-CAS manifest fields: host-agent uploads the rootfs to S3
+      // as content-addressed 1 MiB chunks after a successful build, then
+      // hands back the manifest key + size metadata here. We persist them
+      // so any future spawn on a host that doesn't yet hold the rootfs
+      // file can materialize it from S3. Legacy host-pinned templates
+      // (where host-agent had no S3 configured) leave these undefined and
+      // keep working via the hostId pin.
+      const updateSet: Record<string, unknown> = {
         state: isDone ? 'ready' : 'failed',
         buildLogs: (r.buildLogs as string) ?? body.errorMessage ?? null,
         contentHash: contentHash ?? null,
-      }).where(eq(templates.id, r.templateId));
+      };
+      if (isDone && typeof r.manifestS3Key === 'string' && r.manifestS3Key.length > 0) {
+        updateSet.manifestS3Key  = r.manifestS3Key;
+        updateSet.manifestSha256 = r.manifestSha256 ?? null;
+        updateSet.chunkSize      = r.chunkSize     ?? null;
+        updateSet.totalSizeBytes = r.totalSizeBytes ?? null;
+        updateSet.chunkCount     = r.chunkCount    ?? null;
+        // The host pin is no longer needed: the template is reachable
+        // from S3, so any host in the same region (or any host at all
+        // for global S3) can spawn it. Clearing hostId is what flips the
+        // scheduler from "must place on builder host" to "place anywhere".
+        updateSet.hostId         = null;
+      }
+      await db.update(templates).set(updateSet).where(eq(templates.id, r.templateId));
       try {
         const { fireWebhook } = await import('../webhookEmitter');
         const [t] = await db.select().from(templates).where(eq(templates.id, r.templateId)).limit(1);

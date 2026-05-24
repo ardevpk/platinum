@@ -1,0 +1,138 @@
+// Package cas implements chunked content-addressed storage for template
+// rootfs files. Templates are split into fixed 1 MiB chunks; each chunk is
+// SHA-256-keyed and stored in S3 at chunks/<sha256>. A small JSON manifest
+// lists the chunk shas in order and lives at manifests/<templateID>.json.
+//
+// Any host can materialize the rootfs by fetching the manifest then pulling
+// only chunks it doesn't already have under /var/dnah/data/cas-chunks/.
+// Chunks dedupe automatically across templates that share base bytes
+// (e.g. an Ubuntu base layer reused by five derived templates).
+//
+// Why fixed-size chunks instead of buzhash content-defined chunks:
+// the source files are ext4 disk images that mkfs.ext4 lays out in
+// block-aligned regions; fixed 1 MiB boundaries match those naturally
+// and give a stable manifest layout. Buzhash would save a few percent
+// on cross-version dedup at the cost of a much more complex manifest.
+package cas
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+// ChunkSize is the fixed chunk granularity. 1 MiB is the sweet spot for
+// S3 range GETs (HTTP round-trip amortized over enough bytes) and aligns
+// with typical ext4 block-group boundaries. Changing this is a breaking
+// manifest format change — bump ManifestVersion if you ever do.
+const ChunkSize = 1 << 20
+
+// ManifestVersion identifies the on-wire format. Manifests written by
+// host-agent always carry this version; readers reject anything else.
+const ManifestVersion = 1
+
+// Manifest is the JSON blob uploaded to S3 alongside the chunks. Kept
+// intentionally simple: a fixed chunk size + an ordered list of chunk
+// SHA-256 hex digests. The last chunk may be shorter than ChunkSize
+// (TotalSize % ChunkSize); readers infer this from TotalSize.
+type Manifest struct {
+	Version    int      `json:"version"`
+	ChunkSize  int      `json:"chunkSize"`
+	TotalSize  int64    `json:"totalSize"`
+	ChunkCount int      `json:"chunkCount"`
+	HashAlgo   string   `json:"hashAlgo"`   // always "sha256" for now
+	Chunks     []string `json:"chunks"`     // hex SHA-256, length == ChunkCount
+}
+
+// Validate sanity-checks a manifest read from S3. Returns an error
+// describing the first inconsistency. Callers should refuse to use a
+// manifest that fails validation rather than start partial materialization.
+func (m *Manifest) Validate() error {
+	if m.Version != ManifestVersion {
+		return fmt.Errorf("unsupported manifest version %d (want %d)", m.Version, ManifestVersion)
+	}
+	if m.ChunkSize <= 0 {
+		return fmt.Errorf("invalid chunkSize %d", m.ChunkSize)
+	}
+	if m.HashAlgo != "sha256" {
+		return fmt.Errorf("unsupported hashAlgo %q", m.HashAlgo)
+	}
+	if m.TotalSize < 0 {
+		return fmt.Errorf("invalid totalSize %d", m.TotalSize)
+	}
+	expected := int((m.TotalSize + int64(m.ChunkSize) - 1) / int64(m.ChunkSize))
+	if expected != m.ChunkCount {
+		return fmt.Errorf("chunkCount %d doesn't match totalSize/chunkSize (expected %d)", m.ChunkCount, expected)
+	}
+	if len(m.Chunks) != m.ChunkCount {
+		return fmt.Errorf("chunks length %d doesn't match chunkCount %d", len(m.Chunks), m.ChunkCount)
+	}
+	for i, sha := range m.Chunks {
+		if len(sha) != 64 {
+			return fmt.Errorf("chunk %d has invalid sha length %d", i, len(sha))
+		}
+	}
+	return nil
+}
+
+// chunkSizeFor returns the actual byte size of chunk i, accounting for the
+// possibly-short tail.
+func (m *Manifest) chunkSizeFor(i int) int {
+	if i < m.ChunkCount-1 {
+		return m.ChunkSize
+	}
+	tail := int(m.TotalSize % int64(m.ChunkSize))
+	if tail == 0 {
+		return m.ChunkSize
+	}
+	return tail
+}
+
+// Encode marshals the manifest as canonical JSON (sorted keys via the
+// struct field order). Returns the bytes + sha256 of those bytes so
+// callers can record both in the DB.
+func (m *Manifest) Encode() (body []byte, sha string, err error) {
+	body, err = json.Marshal(m)
+	if err != nil {
+		return nil, "", err
+	}
+	h := sha256.Sum256(body)
+	return body, hex.EncodeToString(h[:]), nil
+}
+
+// DecodeManifest unmarshals + validates a manifest read from S3.
+func DecodeManifest(body []byte) (*Manifest, error) {
+	var m Manifest
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, fmt.Errorf("manifest unmarshal: %w", err)
+	}
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// SHA256File computes the sha256 of an entire file by streaming chunks.
+// Used as a sanity check after materialization completes so we know the
+// resulting rootfs is identical to what the builder produced.
+func SHA256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	buf := make([]byte, 1<<20)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+		}
+		if err != nil {
+			break
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}

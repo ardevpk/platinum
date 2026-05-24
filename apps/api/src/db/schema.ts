@@ -146,11 +146,30 @@ export const templates = pgTable('templates', {
   // Declarative build spec (steps[]) if this template was produced via /from-spec.
   // Stored so we can rebuild deterministically + show the recipe in the panel.
   buildSpec: jsonb('build_spec').$type<unknown>(),
-  // Host pin for the on-disk rootfs (v1 has no cross-host replication). When
-  // set, sandboxes created from this template MUST schedule onto this host.
-  // Null for admin templates that are pre-baked across all hosts (kortix-base,
-  // pt-base, etc.) and can boot from any host's local copy.
+  // Host pin for the on-disk rootfs (legacy path: no cross-host replication).
+  // When set, sandboxes created from this template MUST schedule onto this
+  // host. Null for admin templates that are pre-baked across all hosts (e.g.
+  // kortix-base, pt-base) and can boot from any host's local copy. Chunked
+  // templates (manifestS3Key != null) clear hostId — they're location-
+  // independent because any host can materialize the rootfs from S3.
   hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),
+  // Chunked content-addressed template distribution (CAS).
+  //
+  // When manifestS3Key is set, the template's rootfs.ext4 is stored in S3 as
+  // a flat list of 1 MiB SHA-256-keyed chunks plus a small JSON manifest at
+  // manifestS3Key. Any host that doesn't already hold rootfsPath locally
+  // materializes it by fetching the manifest + missing chunks (most chunks
+  // are typically already in /var/dnah/data/cas-chunks/ from prior templates
+  // — automatic per-host dedup across Ubuntu-based images).
+  //
+  // Legacy templates keep manifestS3Key NULL and behave exactly as before:
+  // host-pinned rootfsPath, no S3 dependency. Migration is lazy — old
+  // templates work unchanged until they're rebuilt.
+  manifestS3Key:    text('manifest_s3_key'),
+  manifestSha256:   text('manifest_sha256'),         // integrity check for manifest JSON
+  chunkSize:        integer('chunk_size'),           // bytes; null = legacy, expected 1048576 for chunked
+  totalSizeBytes:   bigint('total_size_bytes', { mode: 'number' }), // source rootfs byte count
+  chunkCount:       integer('chunk_count'),          // total chunks in manifest
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

@@ -29,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
@@ -93,6 +94,11 @@ var (
 	// nil when PT_S3_* env vars aren't set — in that case archive falls back
 	// to local-only and unarchive cross-host fails fast with a clear error.
 	s3Client *s3.Client
+
+	// Chunked content-addressed template materializer. Initialized alongside
+	// s3Client when S3 is configured. nil ⇒ chunked templates are unsupported
+	// on this host (legacy host-pinned templates still work).
+	casMat *cas.Materializer
 )
 
 func parseEnvInt(k string, dflt int) int {
@@ -220,11 +226,12 @@ func main() {
 			log.Printf("[host-agent] s3: init failed (%v) — archive will be local-only", err)
 		} else {
 			s3Client = c
-			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q",
+			casMat = cas.NewMaterializer(c.Mc(), c.Bucket(), c.KeyPrefix())
+			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer ready)",
 				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
 		}
 	} else {
-		log.Printf("[host-agent] s3: disabled (no PT_S3_ENDPOINT/BUCKET/ACCESS_KEY) — archive is local-only")
+		log.Printf("[host-agent] s3: disabled (no PT_S3_ENDPOINT/BUCKET/ACCESS_KEY) — archive is local-only; chunked templates unsupported")
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -495,6 +502,13 @@ func handle(ctx context.Context, c hostCommand) {
 			RootfsPath   string `json:"rootfsPath"`
 			EnvVars      map[string]string `json:"envVars"`
 			SkipVirtiofs bool   `json:"skipVirtiofs,omitempty"`
+			// Chunked-template materialization: when control plane has chunked the
+			// template into S3, it sends the manifest key + expected size so the
+			// host-agent can fetch it on demand. Legacy templates leave these
+			// empty and rely on rootfsPath being present locally (host-pinned).
+			TemplateID     string `json:"templateId,omitempty"`
+			ManifestS3Key  string `json:"manifestS3Key,omitempty"`
+			TotalSizeBytes int64  `json:"totalSizeBytes,omitempty"`
 			Volumes      []struct {
 				ID          string `json:"id"`
 				BackingPath string `json:"backingPath"`
@@ -502,6 +516,18 @@ func handle(ctx context.Context, c hostCommand) {
 			} `json:"volumes"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Chunked-template fetch (no-op if file already present locally or
+		// if no manifest was supplied). Runs BEFORE startVM so the existing
+		// pre-flight stat check + reflink-clone path see a normal file.
+		if p.ManifestS3Key != "" && casMat != nil {
+			tMat := time.Now()
+			if err := casMat.Materialize(ctx, p.TemplateID, p.ManifestS3Key, p.RootfsPath, p.TotalSizeBytes); err != nil {
+				errMsg = fmt.Sprintf("template materialize failed: %v", err)
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				break
+			}
+			log.Printf("[perf] %s materialize=%dms (template=%s)", p.SandboxID, time.Since(tMat).Milliseconds(), p.TemplateID)
+		}
 		vols := make([]volumeAttach, 0, len(p.Volumes))
 		for _, v := range p.Volumes {
 			vols = append(vols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
@@ -995,6 +1021,9 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
 		} else {
 			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
+				for k, v := range extra { result.(map[string]any)[k] = v }
+			}
 		}
 
 	case "template.build_from_image":
@@ -1013,6 +1042,12 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
 		} else {
 			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+			// Optionally upload to S3 as chunked CAS so other hosts can spawn
+			// from this template without it being pinned here. Best-effort —
+			// if it fails the template still works on THIS host (legacy path).
+			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
+				for k, v := range extra { result.(map[string]any)[k] = v }
+			}
 		}
 
 	case "sandbox.restore_clone":

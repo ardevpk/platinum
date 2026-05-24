@@ -17,6 +17,7 @@ package main
 // surfaces a real credential we'd rather drop the log line than ship it.
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"log"
@@ -26,6 +27,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 )
 
 // redactSecrets best-effort masks credentials that podman / docker / git
@@ -60,6 +64,58 @@ func redactSecrets(s string) string {
 		}
 	}
 	return s
+}
+
+// maybeChunkUpload pushes the freshly-built rootfs into chunked content-
+// addressed storage on S3 so other hosts can spawn from this template
+// without it being pinned here. Best-effort: if S3 isn't configured, or
+// if the upload fails, we return nil and the template stays host-pinned
+// (legacy behaviour). Returns the manifest metadata keys to merge into
+// the template.build_from_image result payload, which the control plane
+// persists on the templates row.
+//
+// We deliberately upload AFTER the local file is written, not as a stream
+// during build, so a partial S3 state never claims the template is ready.
+// On any S3 failure the local rootfs is still good — the spawn path on
+// THIS host falls back to legacy host-pinned behaviour.
+func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[string]any {
+	if s3Client == nil {
+		log.Printf("[host-agent] chunk-upload skipped: S3 not configured (template stays host-pinned)")
+		return nil
+	}
+	if templateID == "" {
+		log.Printf("[host-agent] chunk-upload skipped: missing templateId")
+		return nil
+	}
+	// Independent timeout from the build's. Hashing+upload of a 13 GiB
+	// rootfs at 100 MiB/s is ~2 min; the 30-min ceiling guards against
+	// pathologically slow links without ever serving as the normal cap.
+	uctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+
+	tStart := time.Now()
+	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{})
+	if err != nil {
+		log.Printf("[host-agent] chunk-upload failed for template=%s (%v) — template stays host-pinned", templateID, err)
+		return nil
+	}
+	// Re-encode purely to record the manifest's content sha for the DB —
+	// lets the control plane verify integrity if it ever re-fetches the
+	// manifest. Cheap (~50 KB for typical chunk counts).
+	_, manSha, err := manifest.Encode()
+	if err != nil {
+		log.Printf("[host-agent] chunk-upload manifest sha compute failed: %v", err)
+		return nil
+	}
+	log.Printf("[host-agent] chunk-upload done template=%s chunks=%d totalSize=%d elapsed=%s",
+		templateID, manifest.ChunkCount, manifest.TotalSize, time.Since(tStart))
+	return map[string]any{
+		"manifestS3Key":  cas.ManifestKey(s3Client.KeyPrefix(), templateID),
+		"manifestSha256": manSha,
+		"chunkSize":      manifest.ChunkSize,
+		"totalSizeBytes": manifest.TotalSize,
+		"chunkCount":     manifest.ChunkCount,
+	}
 }
 
 // buildTemplateFromImage runs infra/scripts/template-from-docker.sh to materialise

@@ -1,0 +1,203 @@
+package cas
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/minio/minio-go/v7"
+)
+
+// S3Uploader is the minimal slice of an S3 client we need. The host-agent's
+// internal/s3 package implements GetObject/PutObject/StatObject via minio-go;
+// we depend on the underlying mc directly here to avoid hauling our wrapper
+// into a circular import. The wrapper-level *s3.Client gives us .Mc() below.
+type S3Uploader interface {
+	Bucket() string
+	KeyPrefix() string
+	Mc() *minio.Client
+}
+
+// ChunkKeyPrefix is the S3 key prefix where chunks live. Format:
+// <root-prefix>/chunks/<first-2-of-sha>/<full-sha>. The two-char shard
+// keeps any single S3 LIST page manageable (256 sub-prefixes).
+const ChunkKeyPrefix = "chunks"
+
+// ManifestKeyPrefix is the S3 key prefix for manifests. Format:
+// <root-prefix>/templates/<template-id>/manifest.json.
+const ManifestKeyPrefix = "templates"
+
+// ChunkKey returns the S3 key for a chunk by its hex sha256.
+func ChunkKey(prefix, sha string) string {
+	// Shard by first 2 hex chars (256 buckets). Keeps LIST cardinality
+	// bounded and avoids the "single prefix gets hammered" S3 throttle
+	// failure mode on very busy templates.
+	return path.Join(prefix, ChunkKeyPrefix, sha[:2], sha)
+}
+
+// ManifestKey returns the S3 key for a template's manifest.
+func ManifestKey(prefix, templateID string) string {
+	return path.Join(prefix, ManifestKeyPrefix, templateID, "manifest.json")
+}
+
+// UploadOptions tweaks chunkAndUpload behaviour. Zero values give sensible defaults.
+type UploadOptions struct {
+	// Parallelism is the maximum number of in-flight chunk uploads.
+	// Default: 8. Bumping higher fills the host's S3-bandwidth ceiling
+	// faster but each PUT holds a fresh minio HTTP connection.
+	Parallelism int
+	// SkipExistenceCheck causes us to PUT every chunk unconditionally
+	// instead of HEAD-then-PUT. Useful when you know a template is
+	// completely new (saves one round-trip per chunk); not the default
+	// because re-uploads of similar templates would re-PUT 80%+ of
+	// chunks that S3 already holds.
+	SkipExistenceCheck bool
+}
+
+// ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
+// any chunks not already in S3, and writes the manifest. Returns the
+// manifest so the caller can persist its key + sha256 + chunk count to
+// the DB.
+//
+// Idempotent: re-running with the same input is safe — chunks key off
+// content, so identical chunks just hit "object exists" and skip. The
+// manifest PUT is also content-stable (canonical JSON) so re-uploads
+// produce the same bytes.
+//
+// Cost model for a 13 GB template, 8-way parallel, 100 MB/s sustained
+// per connection: about 20 s wall-clock of which most is hashing (CPU)
+// and PUTs. Re-uploads of a near-duplicate template (e.g. version bump
+// that touched a few packages): typically <5 s because 95%+ of chunks
+// HEAD-hit.
+func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID string, opts UploadOptions) (*Manifest, error) {
+	if opts.Parallelism <= 0 {
+		opts.Parallelism = 8
+	}
+
+	f, err := os.Open(localPath)
+	if err != nil {
+		return nil, fmt.Errorf("cas.upload open: %w", err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("cas.upload stat: %w", err)
+	}
+	totalSize := fi.Size()
+	if totalSize == 0 {
+		return nil, errors.New("cas.upload: empty file")
+	}
+
+	chunkCount := int((totalSize + int64(ChunkSize) - 1) / int64(ChunkSize))
+	manifest := &Manifest{
+		Version:    ManifestVersion,
+		ChunkSize:  ChunkSize,
+		TotalSize:  totalSize,
+		ChunkCount: chunkCount,
+		HashAlgo:   "sha256",
+		Chunks:     make([]string, chunkCount),
+	}
+
+	tStart := time.Now()
+	var uploaded atomic.Int64    // count of chunks we actually PUT (not dedup-skipped)
+	var bytesUploaded atomic.Int64
+	var firstErr atomic.Value    // first error encountered, returned to caller
+
+	sem := make(chan struct{}, opts.Parallelism)
+	var wg sync.WaitGroup
+
+	for i := 0; i < chunkCount; i++ {
+		if e := firstErr.Load(); e != nil {
+			break
+		}
+		// Read the chunk on the producer goroutine so f.ReadAt's serial
+		// behaviour doesn't bottleneck the workers. Each goroutine gets
+		// its own slice.
+		buf := make([]byte, ChunkSize)
+		offset := int64(i) * int64(ChunkSize)
+		n, rerr := f.ReadAt(buf, offset)
+		if rerr != nil && rerr != io.EOF {
+			return nil, fmt.Errorf("cas.upload read chunk %d: %w", i, rerr)
+		}
+		chunk := buf[:n]
+		if len(chunk) == 0 {
+			// Should never happen given the chunkCount math, but guard.
+			continue
+		}
+
+		h := sha256.Sum256(chunk)
+		shaHex := hex.EncodeToString(h[:])
+		manifest.Chunks[i] = shaHex
+
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, sha string, data []byte) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			key := ChunkKey(s3.KeyPrefix(), sha)
+			mc := s3.Mc()
+			bucket := s3.Bucket()
+
+			// HEAD first to avoid re-uploading existing chunks. ~80%
+			// hit rate in practice on derived templates.
+			if !opts.SkipExistenceCheck {
+				sctx, scancel := context.WithTimeout(ctx, 5*time.Second)
+				_, serr := mc.StatObject(sctx, bucket, key, minio.StatObjectOptions{})
+				scancel()
+				if serr == nil {
+					return // already exists
+				}
+			}
+
+			pctx, pcancel := context.WithTimeout(ctx, 60*time.Second)
+			defer pcancel()
+			_, perr := mc.PutObject(pctx, bucket, key,
+				bytes.NewReader(data), int64(len(data)),
+				minio.PutObjectOptions{ContentType: "application/octet-stream"})
+			if perr != nil {
+				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s) PUT: %w", idx, sha, perr))
+				return
+			}
+			uploaded.Add(1)
+			bytesUploaded.Add(int64(len(data)))
+		}(i, shaHex, chunk)
+	}
+
+	wg.Wait()
+	if e := firstErr.Load(); e != nil {
+		return nil, e.(error)
+	}
+
+	// Upload manifest. Canonical JSON, content-hashed so the caller can
+	// verify integrity when fetching it back.
+	body, _, err := manifest.Encode()
+	if err != nil {
+		return nil, fmt.Errorf("cas.upload manifest encode: %w", err)
+	}
+	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
+	defer mcancel()
+	mkey := ManifestKey(s3.KeyPrefix(), templateID)
+	_, err = s3.Mc().PutObject(mctx, s3.Bucket(), mkey,
+		bytes.NewReader(body), int64(len(body)),
+		minio.PutObjectOptions{ContentType: "application/json"})
+	if err != nil {
+		return nil, fmt.Errorf("cas.upload manifest PUT: %w", err)
+	}
+
+	dur := time.Since(tStart)
+	log.Printf("[cas] uploaded template=%s chunks=%d new=%d bytes_new=%d elapsed=%s manifest=%s",
+		templateID, chunkCount, uploaded.Load(), bytesUploaded.Load(), dur, mkey)
+	return manifest, nil
+}

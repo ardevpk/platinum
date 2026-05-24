@@ -1,0 +1,318 @@
+package cas
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/minio/minio-go/v7"
+)
+
+// LocalChunkDir is where chunks live on each host's disk. Multiple
+// templates referencing the same SHA share one file here — that's the
+// per-host dedup win. The directory is created by infra/01-bootstrap.sh
+// (mkdir -p /var/dnah/data/cas-chunks); host-agent verifies on startup.
+const LocalChunkDir = "/var/dnah/data/cas-chunks"
+
+// LocalChunkPath returns the on-disk path for a chunk by sha. Mirrors
+// ChunkKey's two-char shard so directory entry counts stay bounded
+// (256 sub-dirs * a few thousand files each instead of one fat dir).
+func LocalChunkPath(sha string) string {
+	return path.Join(LocalChunkDir, sha[:2], sha)
+}
+
+// MaterializeOptions tweaks materialize behaviour. Zero values give defaults.
+type MaterializeOptions struct {
+	// Parallelism is the max in-flight S3 GETs. Default 8. Same trade-off
+	// as the uploader: higher fills the pipe faster but each GET holds a
+	// minio HTTP connection.
+	Parallelism int
+}
+
+// Materializer fetches templates from S3 to local disk. One instance per
+// host-agent process. The internal singleflight collapses concurrent
+// materialize calls for the same templateID into a single S3 fetch
+// sequence — without it a 200-sandbox burst on a fresh host would issue
+// 200 redundant GET storms for every chunk.
+type Materializer struct {
+	mc       *minio.Client
+	bucket   string
+	prefix   string
+	parallel int
+
+	// Singleflight: per-templateID in-flight materialize. The second
+	// caller blocks on the first's WaitGroup and reads the shared error.
+	mu      sync.Mutex
+	inflight map[string]*materializeJob
+}
+
+type materializeJob struct {
+	wg  sync.WaitGroup
+	err error
+}
+
+// NewMaterializer wires the fetch side to an S3 client. The returned
+// Materializer is safe for concurrent use across many spawn goroutines.
+func NewMaterializer(mc *minio.Client, bucket, prefix string) *Materializer {
+	return &Materializer{
+		mc:       mc,
+		bucket:   bucket,
+		prefix:   prefix,
+		parallel: 8,
+		inflight: make(map[string]*materializeJob),
+	}
+}
+
+// Materialize ensures the rootfs at rootfsPath exists on local disk by
+// fetching the template's manifest + chunks from S3. Idempotent: if the
+// file already exists at rootfsPath with the right size, it's a no-op.
+// Concurrent calls for the same templateID share one fetch.
+//
+// On success, rootfsPath is a complete ext4 file ready for the existing
+// XFS-reflink-then-startVM path. We deliberately don't change the path
+// or its semantics — chunked is a purely additive download mechanism.
+func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
+	// Fast path: already materialized at the correct size.
+	if fi, err := os.Stat(rootfsPath); err == nil {
+		if expectedSize == 0 || fi.Size() == expectedSize {
+			return nil
+		}
+		// Wrong size — likely an interrupted prior attempt that left a
+		// truncated file. Remove and re-materialize.
+		log.Printf("[cas] template=%s rootfs at %s has wrong size (%d, want %d) — re-materializing",
+			templateID, rootfsPath, fi.Size(), expectedSize)
+		_ = os.Remove(rootfsPath)
+	}
+
+	// Singleflight by templateID. A second caller arriving here while a
+	// first is in flight just waits.
+	m.mu.Lock()
+	if existing := m.inflight[templateID]; existing != nil {
+		m.mu.Unlock()
+		existing.wg.Wait()
+		return existing.err
+	}
+	job := &materializeJob{}
+	job.wg.Add(1)
+	m.inflight[templateID] = job
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.inflight, templateID)
+		m.mu.Unlock()
+		job.wg.Done()
+	}()
+
+	job.err = m.doMaterialize(ctx, templateID, manifestS3Key, rootfsPath)
+	return job.err
+}
+
+func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3Key, rootfsPath string) error {
+	tStart := time.Now()
+
+	// 1. Fetch + validate manifest.
+	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
+	defer mcancel()
+	mObj, err := m.mc.GetObject(mctx, m.bucket, manifestS3Key, minio.GetObjectOptions{})
+	if err != nil {
+		return fmt.Errorf("cas.materialize manifest GET: %w", err)
+	}
+	defer mObj.Close()
+	body, err := io.ReadAll(mObj)
+	if err != nil {
+		return fmt.Errorf("cas.materialize manifest read: %w", err)
+	}
+	manifest, err := DecodeManifest(body)
+	if err != nil {
+		return fmt.Errorf("cas.materialize manifest decode (%s): %w", manifestS3Key, err)
+	}
+
+	// 2. Pre-flight disk space — refuse to start materialization if we
+	// can't fit it. Better to fail-start the sandbox now than leak a
+	// partial .tmp file.
+	if err := checkDiskSpace(rootfsPath, manifest.TotalSize); err != nil {
+		return fmt.Errorf("cas.materialize disk check: %w", err)
+	}
+
+	// 3. Open the target as a sparse .tmp file. Truncate to full size up
+	// front so concurrent WriteAt calls don't grow the file in arbitrary
+	// orders. The file is sparse until we write to it — backing storage
+	// only commits on actual writes.
+	if err := os.MkdirAll(filepath.Dir(rootfsPath), 0o755); err != nil {
+		return fmt.Errorf("cas.materialize mkdir: %w", err)
+	}
+	tmpPath := rootfsPath + ".tmp"
+	// Remove any stale .tmp from a previous interrupted run.
+	_ = os.Remove(tmpPath)
+	out, err := os.Create(tmpPath)
+	if err != nil {
+		return fmt.Errorf("cas.materialize create tmp: %w", err)
+	}
+	defer func() {
+		_ = out.Close()
+		// If we return without an os.Rename below, the .tmp is garbage.
+		// The defer guards every error path.
+		_ = os.Remove(tmpPath)
+	}()
+	if err := out.Truncate(manifest.TotalSize); err != nil {
+		return fmt.Errorf("cas.materialize truncate tmp: %w", err)
+	}
+
+	// 4. Ensure the local chunk dir exists. infra/01-bootstrap.sh creates
+	// /var/dnah/data/cas-chunks; if the host predates that change, create
+	// it here defensively so we don't fail on first write.
+	if err := os.MkdirAll(LocalChunkDir, 0o755); err != nil {
+		return fmt.Errorf("cas.materialize chunk dir: %w", err)
+	}
+
+	// 5. Parallel chunk fetch. Each worker: try local cache → if miss,
+	// pull from S3 + verify sha + write to local cache → pwrite into the
+	// .tmp file at the right offset.
+	parallel := m.parallel
+	if parallel <= 0 {
+		parallel = 8
+	}
+	sem := make(chan struct{}, parallel)
+	var wg sync.WaitGroup
+	var firstErr atomic.Value
+	var localHits, s3Hits atomic.Int64
+	var bytesFetched atomic.Int64
+
+	for i := 0; i < manifest.ChunkCount; i++ {
+		if e := firstErr.Load(); e != nil {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			sha := manifest.Chunks[idx]
+			expectedLen := manifest.chunkSizeFor(idx)
+
+			data, fromS3, err := m.fetchChunk(ctx, sha, expectedLen)
+			if err != nil {
+				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s): %w", idx, sha, err))
+				return
+			}
+			if fromS3 {
+				s3Hits.Add(1)
+				bytesFetched.Add(int64(len(data)))
+			} else {
+				localHits.Add(1)
+			}
+
+			offset := int64(idx) * int64(manifest.ChunkSize)
+			if _, err := out.WriteAt(data, offset); err != nil {
+				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d pwrite: %w", idx, err))
+				return
+			}
+		}(i)
+	}
+	wg.Wait()
+	if e := firstErr.Load(); e != nil {
+		return e.(error)
+	}
+
+	// 6. Close + atomic rename.
+	if err := out.Sync(); err != nil {
+		return fmt.Errorf("cas.materialize fsync: %w", err)
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("cas.materialize close: %w", err)
+	}
+	if err := os.Rename(tmpPath, rootfsPath); err != nil {
+		return fmt.Errorf("cas.materialize rename: %w", err)
+	}
+	// The deferred os.Remove(tmpPath) above is now a no-op (path moved).
+	// We can't unset the defer, but Remove on a non-existent file is
+	// harmless (logs nothing, returns ENOENT we ignore).
+
+	dur := time.Since(tStart)
+	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d s3_hit=%d bytes_fetched=%d elapsed=%s path=%s",
+		templateID, manifest.ChunkCount, localHits.Load(), s3Hits.Load(),
+		bytesFetched.Load(), dur, rootfsPath)
+	return nil
+}
+
+// fetchChunk returns the chunk's bytes. Tries local cache first, falls
+// back to S3 with one retry on sha mismatch. Caches successful S3 fetches
+// to /var/dnah/data/cas-chunks/<2>/<sha> via atomic write-then-rename.
+//
+// Returned `fromS3` is true when we hit S3 (for metrics); false when local
+// cache served the bytes.
+func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen int) ([]byte, bool, error) {
+	localPath := LocalChunkPath(sha)
+
+	// Local cache hit. We trust the local file — it was sha-verified the
+	// first time it was written. (If the disk corrupts it, the next
+	// sandbox boot sees a bad rootfs; that's a separate disk-integrity
+	// concern not specific to chunked CAS.)
+	if data, err := os.ReadFile(localPath); err == nil {
+		if len(data) == expectedLen {
+			return data, false, nil
+		}
+		// Length mismatch — local cache is corrupt. Fall through to S3
+		// and rewrite.
+		log.Printf("[cas] local chunk %s has wrong length (%d, want %d) — refetching", sha, len(data), expectedLen)
+		_ = os.Remove(localPath)
+	}
+
+	// S3 fetch with retry on hash mismatch.
+	key := path.Join(m.prefix, ChunkKeyPrefix, sha[:2], sha)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		data, err := m.s3GetChunk(ctx, key, expectedLen)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		// Verify content matches its key.
+		h := sha256.Sum256(data)
+		got := hex.EncodeToString(h[:])
+		if got != sha {
+			lastErr = fmt.Errorf("hash mismatch for %s: got %s", sha, got)
+			continue
+		}
+		// Cache locally. Best-effort — a failed write here just means
+		// the next sandbox refetches. We DON'T return an error.
+		if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err == nil {
+			tmp := localPath + ".tmp." + got[:8]
+			if werr := os.WriteFile(tmp, data, 0o644); werr == nil {
+				_ = os.Rename(tmp, localPath)
+			} else {
+				_ = os.Remove(tmp)
+			}
+		}
+		return data, true, nil
+	}
+	return nil, false, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
+}
+
+func (m *Materializer) s3GetChunk(ctx context.Context, key string, expectedLen int) ([]byte, error) {
+	gctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	obj, err := m.mc.GetObject(gctx, m.bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	defer obj.Close()
+	data, err := io.ReadAll(obj)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) != expectedLen {
+		return nil, fmt.Errorf("chunk size mismatch: got %d, want %d", len(data), expectedLen)
+	}
+	return data, nil
+}

@@ -519,11 +519,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         pinnedHostId = volHosts.values().next().value ?? null;
       }
 
-      // Template host pin: user-built templates store rootfs on the build host
-      // (no cross-host replication in v1). If the template has a host_id set,
-      // we MUST schedule there or the boot will fail-start with "rootfs
-      // missing". A volume pin to a different host is incompatible.
-      if (tpl.hostId) {
+      // Template host pin: legacy user-built templates store the rootfs on
+      // ONE host (no cross-host replication). If the template has a host_id
+      // set, we MUST schedule there or the boot will fail-start with
+      // "rootfs missing". A volume pin to a different host is incompatible.
+      //
+      // Chunked templates (manifestS3Key != null) intentionally clear
+      // hostId at build-complete time — the rootfs is reachable from S3 by
+      // any host in the same region, so the scheduler is free to place
+      // anywhere. Skip the pin assignment for them.
+      if (tpl.hostId && !tpl.manifestS3Key) {
         if (pinnedHostId && pinnedHostId !== tpl.hostId) {
           outcome = { kind: 'no_capacity', pinnedHostId };
           return;
@@ -596,7 +601,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
               vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
-              envVars: body.envVars, volumes: vols },
+              envVars: body.envVars, volumes: vols,
+              // Chunked-template materialization. When the template was
+              // pushed to S3 as content-addressed chunks, send the manifest
+              // key + expected size so host-agent fetches it on demand if
+              // the rootfs file isn't already present locally. Legacy
+              // templates leave these undefined and rely on the host pin.
+              templateId:     tpl.id,
+              manifestS3Key:  tpl.manifestS3Key ?? undefined,
+              totalSizeBytes: tpl.totalSizeBytes ?? undefined },
       }, tx);
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };

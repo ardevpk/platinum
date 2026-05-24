@@ -84,6 +84,17 @@ func (c *Client) Key(parts ...string) string {
 // Bucket returns the configured bucket name (handy for log lines / DB rows).
 func (c *Client) Bucket() string { return c.cfg.Bucket }
 
+// KeyPrefix returns the configured object-key prefix (trailing slash trimmed).
+// Other packages (e.g. internal/cas) use it to build their own keys without
+// reimplementing prefix handling.
+func (c *Client) KeyPrefix() string { return strings.TrimSuffix(c.cfg.Prefix, "/") }
+
+// Mc returns the underlying minio client. Exposed for packages that need
+// the low-level GetObject/PutObject/StatObject APIs (range GETs, header-
+// only HEADs, custom timeouts) that this wrapper's narrow surface doesn't
+// cover. Treat the returned client as read-only — don't reconfigure it.
+func (c *Client) Mc() *minio.Client { return c.mc }
+
 // Upload streams a local file to s3://<bucket>/<key>. Returns the etag and
 // size. We pass the file size up-front so minio uses a single PUT (cheap)
 // instead of multipart for small archives.
