@@ -435,21 +435,38 @@ mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
 ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 
-# Sandbox env vars from dnah_env=<base64-of-K=V&K2=V2> in cmdline.
-for tok in $CMDLINE; do
-  case "$tok" in
-    dnah_env=*)
-      enc="${tok#dnah_env=}"
-      decoded=$(echo "$enc" | base64 -d 2>/dev/null || echo "$enc" | base64 --decode 2>/dev/null)
-      if [ -n "$decoded" ]; then
-        : > /etc/environment
-        IFS='&'
-        for pair in $decoded; do echo "$pair" >> /etc/environment; done
-        unset IFS
-      fi
-      ;;
-  esac
-done
+# Sandbox env vars.
+#
+# Two sources, in priority order:
+#   1. /etc/dnah-env (file) — written by the host-agent INTO the rootfs
+#      overlay via debugfs BEFORE CH boots. No size limit, no race with
+#      service start. This is the canonical path going forward.
+#   2. dnah_env=<base64> kernel cmdline token — legacy fallback for old
+#      host-agents (~1KB cmdline ceiling, silently truncates above that).
+#
+# Either way the result is appended to /etc/environment so PAM-style
+# loaders see it, and exported into dnah-init's own env below so the
+# entrypoint inherits it on exec.
+if [ -f /etc/dnah-env ]; then
+  # Already KEY=VALUE per line — copy as-is.
+  : > /etc/environment
+  cat /etc/dnah-env > /etc/environment
+else
+  for tok in $CMDLINE; do
+    case "$tok" in
+      dnah_env=*)
+        enc="${tok#dnah_env=}"
+        decoded=$(echo "$enc" | base64 -d 2>/dev/null || echo "$enc" | base64 --decode 2>/dev/null)
+        if [ -n "$decoded" ]; then
+          : > /etc/environment
+          IFS='&'
+          for pair in $decoded; do echo "$pair" >> /etc/environment; done
+          unset IFS
+        fi
+        ;;
+    esac
+  done
+fi
 
 # Export the parsed env vars into dnah-init's own environment so the
 # image's entrypoint inherits them on exec — same contract as Docker's

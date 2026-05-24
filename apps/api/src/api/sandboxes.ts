@@ -553,14 +553,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         c.template === tpl.name && c.cpu === body.cpu && c.ramMb === body.ram_mb && c.diskGb === body.disk_gb
       );
       const useRestore = !!cfg && body.volume_ids.length === 0 && !body.skipWarmPool;
-      // Cold-boot deliberately does NOT include envVars in the payload — the
-      // host-agent would forward them onto the kernel cmdline, which has a
-      // ~1KB ceiling. Anything above silently truncates → dnah-init garbles
-      // its env parse → invm-agent never inits → 90s "in-VM agent didn't
-      // respond" failed-start. Instead, after maybeWait sees state=running
-      // we writeFile /etc/environment via vsock (same as warm-pool claim,
-      // l. 599-608). Cold-boot init only sees the kernel's hardcoded basics;
-      // user env arrives a fraction of a second after the VM is up.
+      // Cold-boot envVars: host-agent writes them as KEY=VALUE into the
+      // overlay rootfs at /etc/dnah-env via debugfs BEFORE CH boots. New
+      // dnah-init reads that file and seeds /etc/environment + its exec
+      // env, so the image entrypoint + any auto-started services see env
+      // on first start (Docker `-e VAR=VALUE` semantics, no boot race, no
+      // 1KB cmdline ceiling). Legacy host-agent falls back to base64 on
+      // cmdline — old templates' dnah-init parses that path; new templates
+      // prefer the file. The post-boot vsock writeFile + postClaimExec at
+      // l. ~666 is a separate belt-and-braces for templates still on the
+      // legacy dnah-init that's about to be retired.
       await enqueueHostCommand({
         hostId: placement.hostId,
         sandboxId: sbxId,
@@ -569,7 +571,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,
               vsockCid: placement.vsockCid, kernelPath: tpl.kernelPath, rootfsPath: tpl.rootfsPath,
-              volumes: vols },
+              envVars: body.envVars, volumes: vols },
       }, tx);
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };

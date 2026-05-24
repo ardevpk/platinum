@@ -12,7 +12,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +22,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,8 +106,12 @@ func parseEnvInt(k string, dflt int) int {
 // Network constants + allocIP/releaseIP/encodeIP moved to network.go.
 
 // Env vars stashed per-sandbox between the sandbox.create command arriving and
-// startVM running. Drained on use. dnah-init in the guest decodes them and
-// writes to /etc/environment.
+// startVM running. Drained on use. startVM writes them as KEY=VALUE lines into
+// the overlay rootfs at /etc/dnah-env via debugfs, BEFORE CH boots — dnah-init
+// reads that file and seeds /etc/environment + its own exec env so the image
+// entrypoint and any auto-started services (s6, systemd, kortix-supervisor)
+// see the env on first start. Replaces the prior base64-on-cmdline trick that
+// silently truncated past the ~1KB Linux COMMAND_LINE_SIZE ceiling.
 var (
 	envVarsMu       sync.Mutex
 	pendingEnvVars  = map[string]map[string]string{}
@@ -129,19 +133,64 @@ func consumeSkipVirtiofs(sandboxID string) bool {
 	return v
 }
 
-func consumePendingEnv(sandboxID string) string {
+// consumePendingEnv drains and returns the per-sandbox env map. Caller is
+// responsible for writing it into the overlay rootfs before CH boots.
+func consumePendingEnv(sandboxID string) map[string]string {
 	envVarsMu.Lock(); defer envVarsMu.Unlock()
 	m, ok := pendingEnvVars[sandboxID]
-	if !ok || len(m) == 0 { return "" }
+	if !ok || len(m) == 0 { return nil }
 	delete(pendingEnvVars, sandboxID)
-	pairs := make([]string, 0, len(m))
-	for k, v := range m {
-		// Skip anything with '&' or NUL that would corrupt the encoding.
-		if strings.ContainsAny(k+v, "&\x00") { continue }
-		pairs = append(pairs, k+"="+v)
+	return m
+}
+
+// Valid POSIX env key: starts with [A-Za-z_], rest is [A-Za-z0-9_]. Same check
+// dnah-init does implicitly via shell `export` — reject anything that would
+// confuse the parser before it ever reaches the guest.
+var envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// writeEnvIntoOverlay drops a KEY=VALUE file into the cloned overlay's
+// /etc/dnah-env via debugfs (no mount needed — debugfs ships with e2fsprogs
+// and operates on the raw ext4 image). dnah-init reads this BEFORE exec'ing
+// the image entrypoint, so user env is in the initial process environment
+// just like Docker's `-e VAR=VALUE`.
+//
+// Why a file in the overlay instead of kernel cmdline:
+//   - cmdline has a ~1KB ceiling on Linux x86 (COMMAND_LINE_SIZE)
+//   - cmdline truncation is silent — dnah-init's parse just sees garbage
+//   - real envs (Kortix session env ≈ 1.5KB) blow past it routinely
+// Why a file in the overlay instead of post-boot vsock writeFile:
+//   - services started by s6/init at boot would already be running with
+//     empty env by the time the post-boot write lands → permanent broken
+//     state unless the supervisor restarts
+// fly.io's `/fly/run.json` and superfly/init-snapshot do exactly this.
+func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir string) error {
+	if len(env) == 0 { return nil }
+	var b strings.Builder
+	for k, v := range env {
+		if !envKeyRE.MatchString(k) { continue }
+		if strings.ContainsAny(v, "\n\x00") { continue }
+		b.WriteString(k); b.WriteByte('='); b.WriteString(v); b.WriteByte('\n')
 	}
-	if len(pairs) == 0 { return "" }
-	return base64.StdEncoding.EncodeToString([]byte(strings.Join(pairs, "&")))
+	if b.Len() == 0 { return nil }
+	// Stage the env contents on the host filesystem — debugfs `write` copies
+	// from a host path into the ext4 image. Live in jailDir so cleanup tracks
+	// the sandbox lifecycle.
+	stagedPath := filepath.Join(jailDir, "env")
+	if err := os.WriteFile(stagedPath, []byte(b.String()), 0644); err != nil {
+		return fmt.Errorf("stage env file: %w", err)
+	}
+	defer os.Remove(stagedPath)
+	// debugfs script: remove any prior file (idempotent — fresh overlay
+	// shouldn't have one, but pool-restore paths might), then write the
+	// staged file at /etc/dnah-env. /etc always exists on every base image.
+	script := fmt.Sprintf("rm /etc/dnah-env\nwrite %s /etc/dnah-env\n", stagedPath)
+	cmd := exec.Command("debugfs", "-w", "-f", "-", overlayPath)
+	cmd.Stdin = strings.NewReader(script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("debugfs write env: %w: %s", err, out)
+	}
+	return nil
 }
 
 // setupTAP / teardownTAP moved to network.go.
@@ -1133,6 +1182,13 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	if out, err := clone.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
 	}
+	// Inject user env into the freshly-cloned overlay BEFORE CH boots — see
+	// writeEnvIntoOverlay docs for the why. ~10ms on a fresh ext4 via debugfs.
+	if env := consumePendingEnv(sandboxID); env != nil {
+		if err := writeEnvIntoOverlay(overlayPath, env, jailDir); err != nil {
+			log.Printf("[env] %s failed to inject env into overlay (continuing with empty env): %v", sandboxID, err)
+		}
+	}
 	log.Printf("[perf] %s cloneRootfs=%dms", sandboxID, time.Since(tSV).Milliseconds())
 	tClone := time.Now()
 
@@ -1157,13 +1213,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 		volCmdline += fmt.Sprintf(" dnah_vol%d=/dev/vd%s:%s", i, devLetter, v.MountPath)
 	}
 
-	// User-supplied env vars from the create body — base64-encoded so we don't
-	// have to escape & or spaces on the cmdline. dnah-init decodes them into
-	// /etc/environment before launching the image's app.
-	envCmdline := ""
-	if enc := consumePendingEnv(sandboxID); enc != "" {
-		envCmdline = " dnah_env=" + enc
-	}
+	// User env is injected via overlay file (above, just after rootfs clone),
+	// NOT via kernel cmdline — see writeEnvIntoOverlay. No env-related cmdline
+	// token needed here anymore.
 
 	args := []string{
 		"--api-socket", apiSock,
@@ -1190,7 +1242,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	// always pass shared=on so the same args work whether virtiofsd starts
 	// or not — perf cost is negligible (still THP + KSM-mergeable).
 	args = append(args,
-		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init "+netCmdline+volCmdline+envCmdline,
+		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init "+netCmdline+volCmdline,
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
 		"--memory", fmt.Sprintf("size=%dM,thp=on,mergeable=on,shared=on", ramMb),
 		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
