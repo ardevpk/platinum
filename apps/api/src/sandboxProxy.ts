@@ -154,6 +154,141 @@ const HOP_BY_HOP = new Set([
   'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]);
 
+/**
+ * Shape stashed on the Bun WebSocket's `data` field for sandbox-proxy WS
+ * tunnels. The server.ts websocket handler reads `kind` and dispatches:
+ *   - terminal     → existing vsock-pty flow (untouched)
+ *   - sandbox-proxy → this module's upstream-WS pump (open/message/close
+ *     below); kept here so all sandbox-routing knowledge stays in one file.
+ */
+export type SandboxProxyWSData = {
+  kind: 'sandbox-proxy';
+  upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>
+  upstreamHeaders: Record<string, string>;
+  // Buffered client→upstream messages that arrive before the upstream WS
+  // handshake completes. Drained in upstream's `onopen`.
+  pendingFromClient: (string | Uint8Array)[];
+  upstream?: WebSocket;
+};
+
+/**
+ * WebSocket upgrade for sandbox preview URLs. Mirrors the HTTP path in
+ * `proxySandboxRequest` for routing (Host parsing + route lookup + route
+ * hint), then bridges the client→CP WS to a CP→host-edge WS. Both ends
+ * speak Bun WebSocket, so framing is handled natively — we just pump
+ * messages bidirectionally in server.ts's `websocket: {open,message,close}`.
+ *
+ * Returns:
+ *   - `Response`: caller should return it (404/503 — sandbox not routable)
+ *   - `{ data: SandboxProxyWSData }`: caller does `srv.upgrade(req, {data})`
+ *     and then returns `undefined`. Letting the call site own the upgrade
+ *     keeps Bun's server reference (`srv`) out of this module.
+ */
+export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
+  | { kind: 'response'; response: Response }
+  | { kind: 'upgrade'; data: SandboxProxyWSData }
+> {
+  const url = new URL(req.url);
+  const incomingHost = req.headers.get('host') ?? '';
+  const parsed = matchSandboxHost(incomingHost);
+  if (!parsed) return { kind: 'response', response: notFound('host-format') };
+
+  const route = await lookupRoute(parsed.shortId);
+  if (!route)          return { kind: 'response', response: notFound('no-such-sandbox') };
+  if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
+
+  // Forward only the headers that influence WS routing / negotiation. Stripping
+  // by allowlist (vs HOP_BY_HOP denylist used on the HTTP path) keeps the
+  // upstream-WS handshake small and predictable — the host edge only needs
+  // Host/origin/cookie/protocol/x-forwarded-* to route + the x-pt-route hint
+  // pair to skip its own DB lookup. `sec-websocket-key`/`-version` are added
+  // by Bun's WebSocket client itself.
+  const fwd: Record<string, string> = {};
+  for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent']) {
+    const v = req.headers.get(h); if (v) fwd[h] = v;
+  }
+  fwd['host'] = incomingHost;
+  fwd['x-forwarded-for']   = req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '';
+  fwd['x-forwarded-host']  = incomingHost;
+  fwd['x-forwarded-proto'] = url.protocol.replace(':', '');
+
+  // Pre-resolved route hint (same shape the HTTP path uses; host edge
+  // verifies sig with shared EDGE_HINT_SECRET).
+  const hint = await buildRouteHint(route);
+  if (hint) {
+    fwd['x-pt-route']     = hint.payload;
+    fwd['x-pt-route-sig'] = hint.sig;
+  }
+
+  // Upstream URL: ws://<host-public-ip>:<edge-port><path-with-query>. We
+  // re-emit the path so the host edge sees the original request line; its
+  // matchSandboxHost regex keys on Host, so it doesn't care that the
+  // upstream URL's hostname is an IP rather than the sbx-domain pattern.
+  const upstreamUrl = `ws://${route.publicIp}:${EDGE_PORT}${url.pathname}${url.search}`;
+
+  return {
+    kind: 'upgrade',
+    data: { kind: 'sandbox-proxy', upstreamUrl, upstreamHeaders: fwd, pendingFromClient: [] },
+  };
+}
+
+/**
+ * Open the upstream WS to the host edge + wire bidi forwarding. Called from
+ * server.ts's `websocket.open` when ws.data is a SandboxProxyWSData.
+ *
+ * Buffering rationale: messages from the client can arrive between the
+ * client→CP handshake completing and the CP→edge handshake completing
+ * (typically tens of ms but more under load). Without the queue, those
+ * messages silently disappear — same trick the edge proxy uses (server.ts
+ * websocket open for terminals also does pendingWrites).
+ */
+export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>): void {
+  const data = ws.data;
+  const upstream = new WebSocket(data.upstreamUrl, { headers: data.upstreamHeaders } as any);
+  upstream.binaryType = 'arraybuffer';
+  data.upstream = upstream;
+  upstream.onopen = () => {
+    for (const msg of data.pendingFromClient) {
+      try { upstream.send(msg as any); } catch {}
+    }
+    data.pendingFromClient = [];
+  };
+  upstream.onmessage = (e: MessageEvent) => {
+    try {
+      // ArrayBuffer (binary) → forward as-is; string → forward as text.
+      ws.send(e.data as any);
+    } catch {}
+  };
+  upstream.onclose = (e: CloseEvent) => {
+    try { ws.close(e.code || 1000, e.reason || ''); } catch {}
+  };
+  upstream.onerror = () => {
+    try { ws.close(1011, 'upstream error'); } catch {}
+  };
+}
+
+export function forwardSandboxProxyMessage(
+  ws: import('bun').ServerWebSocket<SandboxProxyWSData>,
+  msg: string | Buffer | ArrayBuffer | Uint8Array,
+): void {
+  const upstream = ws.data.upstream;
+  // Normalize: Bun delivers strings as-is; binary as Buffer/ArrayBuffer.
+  // Upstream WebSocket.send accepts string | ArrayBuffer | TypedArray.
+  if (!upstream || upstream.readyState !== WebSocket.OPEN) {
+    ws.data.pendingFromClient.push(typeof msg === 'string' ? msg : new Uint8Array(msg as any));
+    return;
+  }
+  try { upstream.send(msg as any); } catch {}
+}
+
+export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>, code?: number, reason?: string): void {
+  const upstream = ws.data.upstream;
+  if (!upstream) return;
+  if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
+    try { upstream.close(code ?? 1000, reason ?? ''); } catch {}
+  }
+}
+
 export async function proxySandboxRequest(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';

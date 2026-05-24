@@ -18,7 +18,11 @@ import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage } from './billing';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
-import { matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured } from './sandboxProxy';
+import {
+  matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured,
+  resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
+  type SandboxProxyWSData,
+} from './sandboxProxy';
 
 type Variables = { auth: AuthCtx };
 
@@ -647,6 +651,25 @@ const server = Bun.serve({
     if (sandboxDomainConfigured()) {
       const incomingHost = req.headers.get('host') ?? '';
       if (matchSandboxHost(incomingHost)) {
+        // WebSocket upgrade — must be done from the Bun.serve fetch handler
+        // (only `srv.upgrade()` has the raw connection). HTTP path
+        // (proxySandboxRequest) opens a fresh TCP socket to the host edge
+        // and can't carry a WS upgrade through. So branch here: ws → call
+        // resolveSandboxWebSocketUpgrade and use srv.upgrade; everything
+        // else continues through the existing HTTP proxy.
+        if (req.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+          // srv.upgrade() needs the ORIGINAL Request — reconstructed ones lose
+          // Bun's internal socket reference (verified: passing reqWithPeer
+          // returns false, passing req works). Same pattern as the terminal
+          // upgrade below. Header parsing inside resolveSandboxWebSocketUpgrade
+          // can still use reqWithPeer to see the stamped x-pt-peer-ip.
+          const r = await resolveSandboxWebSocketUpgrade(reqWithPeer);
+          if (r.kind === 'response') return r.response;
+          // Bun's type for `data` is too narrow vs runtime — same `as any` cast
+          // the terminal upgrade below uses. Runtime accepts arbitrary object.
+          const ok = srv.upgrade(req, { data: r.data as any });
+          return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
+        }
         return proxySandboxRequest(reqWithPeer);
       }
     }
@@ -673,6 +696,13 @@ const server = Bun.serve({
   },
   websocket: {
     async open(ws) {
+      // Sandbox-proxy WS tunnel (preview URLs): delegate the whole flow to
+      // sandboxProxy.ts. Returning early avoids touching the terminal state
+      // machine below.
+      if ((ws.data as any)?.kind === 'sandbox-proxy') {
+        openSandboxProxyUpstream(ws as any);
+        return;
+      }
       const { sandboxId, authRole, authOrgId } = (ws.data as any);
       // Buffer keystrokes that arrive before the in-VM TCP socket is ready.
       // Without this, the user types as soon as they see "connected" (WS handshake
@@ -793,6 +823,10 @@ const server = Bun.serve({
       }
     },
     message(ws, message) {
+      if ((ws.data as any)?.kind === 'sandbox-proxy') {
+        forwardSandboxProxyMessage(ws as any, message);
+        return;
+      }
       const bytes = typeof message === 'string'
         ? new TextEncoder().encode(message)
         : (message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message as any));
@@ -805,7 +839,11 @@ const server = Bun.serve({
         if (pending) pending.push(bytes);
       }
     },
-    close(ws) {
+    close(ws, code, reason) {
+      if ((ws.data as any)?.kind === 'sandbox-proxy') {
+        closeSandboxProxyUpstream(ws as any, code, reason);
+        return;
+      }
       try { (ws.data as any).sock?.end(); } catch {}
     },
   },
