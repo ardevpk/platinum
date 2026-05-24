@@ -13,7 +13,7 @@
 
 import { db } from "./db/client";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
 import { enqueueHostCommand } from "./hostCommandPolicy";
@@ -235,8 +235,14 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
 // only built once (on whichever host the scheduler picked) and other hosts
 // were stuck 500'ing on restore_clone forever.
 async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Promise<boolean> {
-  const [tpl] = await db.select().from(templates).where(eq(templates.name, cfg.template)).limit(1);
-  if (!tpl || tpl.state !== "ready") return false;
+  // Multiple templates can share a name across rebuilds. Without a state
+  // filter the unindexed scan can return a `deprecated` row first → silent
+  // skip of the whole snapshot build → warm pool stays empty forever.
+  const [tpl] = await db.select().from(templates)
+    .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
+    .orderBy(sql`created_at DESC`)
+    .limit(1);
+  if (!tpl) return false;
   const placement = targetHostId
     ? await scheduleOnHost(targetHostId, { cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb })
     : await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb });
@@ -330,8 +336,11 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
 
 // Provision one pool VM via restore-clone (cheap path).
 async function provisionPoolVM(cfg: PoolConfig): Promise<void> {
-  const [tpl] = await db.select().from(templates).where(eq(templates.name, cfg.template)).limit(1);
-  if (!tpl || tpl.state !== "ready") return;
+  const [tpl] = await db.select().from(templates)
+    .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
+    .orderBy(sql`created_at DESC`)
+    .limit(1);
+  if (!tpl) return;
   const placement = await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb });
   if (!placement) return;
 
@@ -360,7 +369,13 @@ async function provisionPoolVM(cfg: PoolConfig): Promise<void> {
 }
 
 async function poolSize(cfg: PoolConfig): Promise<number> {
-  const [tpl] = await db.select().from(templates).where(eq(templates.name, cfg.template)).limit(1);
+  // Same name-collision issue as buildSnapshotTemplate: rebuilds leave
+  // deprecated rows alongside ready ones. Counting against a deprecated
+  // template_id returns 0 → maintenance keeps trying to refill above target.
+  const [tpl] = await db.select().from(templates)
+    .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
+    .orderBy(sql`created_at DESC`)
+    .limit(1);
   if (!tpl) return 0;
   const r = await db.execute(sql`
     SELECT COUNT(*)::int AS n FROM ${sandboxes}
@@ -421,7 +436,10 @@ async function maintainOnce(): Promise<void> {
         // pool unexpectedly. Delete the excess (oldest first, queue real
         // sandbox.delete commands so the host-agent reaps the CH process).
         const excess = have - cfg.size;
-        const [tpl] = await db.select().from(templates).where(eq(templates.name, cfg.template)).limit(1);
+        const [tpl] = await db.select().from(templates)
+          .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
+          .orderBy(sql`created_at DESC`)
+          .limit(1);
         if (tpl) {
           const r = await db.execute(sql`
             SELECT id, host_id FROM ${sandboxes}
