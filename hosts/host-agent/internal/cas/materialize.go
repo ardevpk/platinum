@@ -182,6 +182,10 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 	if parallel <= 0 {
 		parallel = 8
 	}
+	// Derive chunk prefix from the manifest key (NOT the local host's
+	// m.prefix). Lets a host with a different PT_S3_PREFIX still find
+	// chunks written by the original builder. See chunkKeyPrefixFromManifest.
+	chunkPrefix := chunkKeyPrefixFromManifest(manifestS3Key)
 	sem := make(chan struct{}, parallel)
 	var wg sync.WaitGroup
 	var firstErr atomic.Value
@@ -200,7 +204,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 			sha := manifest.Chunks[idx]
 			expectedLen := manifest.chunkSizeFor(idx)
 
-			data, fromS3, err := m.fetchChunk(ctx, sha, expectedLen)
+			data, fromS3, err := m.fetchChunk(ctx, sha, expectedLen, chunkPrefix)
 			if err != nil {
 				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s): %w", idx, sha, err))
 				return
@@ -245,13 +249,34 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 	return nil
 }
 
+// chunkKeyPrefixFromManifest extracts the bucket-internal prefix from a
+// manifest's S3 key. The key shape is "<prefix>/templates/<tplID>/manifest.json"
+// (possibly with empty prefix); chunks live at "<prefix>/chunks/<sha[:2]>/<sha>".
+//
+// Why we derive this instead of using the local host's PT_S3_PREFIX:
+// the prefix gets baked into the manifest's key at build time on host A.
+// If host B has a different (or empty) PT_S3_PREFIX, using the local
+// value to build chunk keys would 404 every chunk. Deriving from the
+// manifest key guarantees chunk lookups match whatever the builder used.
+func chunkKeyPrefixFromManifest(manifestKey string) string {
+	// Expect ".../templates/<id>/manifest.json" — strip the last 3
+	// components and we have the prefix (possibly empty).
+	d1 := path.Dir(manifestKey)            // .../templates/<id>
+	d2 := path.Dir(d1)                     // .../templates
+	d3 := path.Dir(d2)                     // .../<prefix> or "."
+	if d3 == "." || d3 == "/" {
+		return ""
+	}
+	return d3
+}
+
 // fetchChunk returns the chunk's bytes. Tries local cache first, falls
 // back to S3 with one retry on sha mismatch. Caches successful S3 fetches
 // to /var/dnah/data/cas-chunks/<2>/<sha> via atomic write-then-rename.
 //
 // Returned `fromS3` is true when we hit S3 (for metrics); false when local
 // cache served the bytes.
-func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen int) ([]byte, bool, error) {
+func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen int, chunkPrefix string) ([]byte, bool, error) {
 	localPath := LocalChunkPath(sha)
 
 	// Local cache hit. We trust the local file — it was sha-verified the
@@ -268,8 +293,10 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 		_ = os.Remove(localPath)
 	}
 
-	// S3 fetch with retry on hash mismatch.
-	key := path.Join(m.prefix, ChunkKeyPrefix, sha[:2], sha)
+	// S3 fetch with retry on hash mismatch. Prefix comes from the
+	// manifest key (not the local host's m.prefix) so cross-prefix
+	// deployments still resolve the chunks correctly.
+	key := path.Join(chunkPrefix, ChunkKeyPrefix, sha[:2], sha)
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		data, err := m.s3GetChunk(ctx, key, expectedLen)

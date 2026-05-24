@@ -110,6 +110,23 @@ func TestManifestKeyShape(t *testing.T) {
 	}
 }
 
+func TestChunkKeyPrefixFromManifest(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"prod/templates/tpl_01H8/manifest.json", "prod"},
+		{"templates/tpl_01H8/manifest.json", ""},
+		{"prefix/inner/templates/tpl_01H8/manifest.json", "prefix/inner"},
+		{"/leading-slash/templates/tpl_01H8/manifest.json", "/leading-slash"},
+	}
+	for _, c := range cases {
+		got := chunkKeyPrefixFromManifest(c.in)
+		if got != c.want {
+			t.Errorf("chunkKeyPrefixFromManifest(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
 func makeSha(seed byte) string {
 	b := make([]byte, 32)
 	for i := range b {
