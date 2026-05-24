@@ -368,18 +368,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     // Spec defaulting: if the caller didn't send cpu/ram_mb/disk_gb, prefer
-    // the warm-pool spec for this template name (so creates default into the
-    // pool's claimable shape and skip cold-boot), then template defaults, then
-    // the schema-level 1c/512m/2g floor. Without this, callers that omit specs
-    // always cold-boot even when a pool is sitting full of exact-match VMs —
-    // verified: `POST {template:"kortix-computer"}` was getting 1c/512m/2g and
-    // missing the 4c/8g/4g pool entirely (and OOMing kortix-master 35s later).
+    // the WARM-POOL spec for this template name above the template's own
+    // defaults. Rationale: pool VMs are built to one exact spec; if defaults
+    // don't match, tryClaim never hits and every spawn cold-boots through
+    // a 15-20s in-image startup — verified after a kortix-computer rebuild
+    // bumped default_disk_gb to 8 (build-time ext4 sizing) while pool stays
+    // at 4 (runtime), and every spawn missed the 6 warm VMs sitting full.
+    // Template defaults remain authoritative for templates that don't have
+    // a pool config, and any explicit caller spec always wins.
     const pool = poolConfigForTemplate(tpl.name);
     const body = {
       ...raw,
-      cpu:     raw.cpu     ?? tpl.defaultCpu     ?? pool?.cpu   ?? 1,
-      ram_mb:  raw.ram_mb  ?? tpl.defaultRamMb   ?? pool?.ramMb ?? 512,
-      disk_gb: raw.disk_gb ?? tpl.defaultDiskGb  ?? pool?.diskGb ?? 2,
+      cpu:     raw.cpu     ?? pool?.cpu   ?? tpl.defaultCpu     ?? 1,
+      ram_mb:  raw.ram_mb  ?? pool?.ramMb ?? tpl.defaultRamMb   ?? 512,
+      disk_gb: raw.disk_gb ?? pool?.diskGb ?? tpl.defaultDiskGb ?? 2,
     };
     // Refuse if the requested specs are below the template's minimums — we'd
     // rather 400 with a clear message than start something that immediately
