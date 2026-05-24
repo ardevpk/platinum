@@ -239,15 +239,30 @@ async function lookupTemplate(key: string) {
   const hit = tplCache.get(cacheKey);
   if (hit && hit.expires > Date.now()) return hit.row;
   // Multiple templates can share a name as rebuilds happen (v1 → v2 → v3,
-  // older ones marked `deprecated`). Prefer ready/building, fall back to
-  // newest, never silently hand the caller a `deprecated` template or the
-  // ext4 build (`failed`) artifact. Without this ORDER BY, the unindexed
-  // scan returns rows in physical order — frequently the oldest deprecated
-  // row, which then 409s with "template not ready, state=deprecated".
-  const [row] = await db.select().from(templates)
+  // older marked `deprecated`). The lookup wants:
+  //   - by name: most-recent ready template with that name
+  //   - by id: that specific row, BUT if it's deprecated transparently swap
+  //     in the most-recent ready sibling with the same name (callers usually
+  //     pin an id once in a config and don't want to chase rebuilds)
+  // Without this redirect, a deprecated-id lookup 409s with "template not
+  // ready" — surprising and forces every consumer to track template lineage.
+  const [direct] = await db.select().from(templates)
     .where(sqlExpr`(LOWER(name) = LOWER(${k}) OR id = ${k}) AND state IN ('ready', 'building')`)
     .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
     .limit(1);
+  let row = direct;
+  if (!row) {
+    // Fallback: maybe the caller pinned an id that's now deprecated. Pull
+    // that row, find a ready sibling under the same name.
+    const [deprecated] = await db.select().from(templates).where(eq(templates.id, k)).limit(1);
+    if (deprecated) {
+      const [sibling] = await db.select().from(templates)
+        .where(sqlExpr`name = ${deprecated.name} AND state IN ('ready', 'building')`)
+        .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END`, sqlExpr`created_at DESC`)
+        .limit(1);
+      row = sibling;
+    }
+  }
   tplCache.set(cacheKey, { row, expires: Date.now() + TPL_CACHE_TTL_MS });
   return row;
 }
