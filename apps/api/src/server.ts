@@ -402,6 +402,21 @@ CONTROL_PLANE_URL=$API_URL
 ADMIN_TOKEN=$TOKEN
 HOST_ID=$HOST_ID
 HOST_ID_FILE=/etc/platinum/host-id
+${[
+  // S3 credentials propagated FROM THE CP at install-time. Without these
+  // the host-agent's cas materializer is off and the host can't fetch
+  // chunked templates from S3 — i.e. cannot host ANY sandbox built on a
+  // different host. Verified bug on the first waw-3 install: scheduler
+  // placed warm-pool sandboxes on the new host, every one failed-start
+  // with "template kernel missing on this host" because there was no
+  // way to pull the rootfs across regions.
+  ['PT_S3_ENDPOINT',   process.env.PT_S3_ENDPOINT],
+  ['PT_S3_REGION',     process.env.PT_S3_REGION],
+  ['PT_S3_BUCKET',     process.env.PT_S3_BUCKET],
+  ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
+  ['PT_S3_SECRET_KEY', process.env.PT_S3_SECRET_KEY],
+  ['PT_S3_PREFIX',     process.env.PT_S3_PREFIX],
+].filter(([_, v]) => v).map(([k, v]) => `${k}=${v}`).join('\n')}
 EOF
 chmod 0600 /etc/platinum/host.env
 umask 022
