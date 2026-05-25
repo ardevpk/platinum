@@ -145,6 +145,11 @@ const Badge = ({ state, children }) => {
     verifying:   'text-amber-300 border-amber-500/40',
     draining:    'text-amber-300 border-amber-500/40',
     quarantined: 'text-red-300 border-red-500/40',
+    // 'installing' fires from install.sh's announce — the host appears in
+    // the dashboard the moment the operator pastes curl|bash, well before
+    // the post-reboot host-agent register. Cyan so it visually pops out as
+    // "in-progress, monitor me" rather than just amber-pending.
+    installing:  'text-cyan-300 border-cyan-500/40',
   }[state] || 'text-zinc-400 border-zinc-700';
   return html`<span class=${`inline-flex items-center px-1.5 py-0.5 text-[10px] tracking-wider uppercase border ${c}`}>${children ?? state}</span>`;
 };
@@ -555,6 +560,8 @@ const HostsView = ({ hosts, onAction }) => {
                 <div class="min-w-0">
                   <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
                   <div class="text-[10px] text-zinc-500 mt-0.5">${h.region}/${h.zone}</div>
+                  ${h.state === 'installing' && h.metadata?.installStage && html`
+                    <div class="text-[10px] text-cyan-300 mt-0.5 font-mono">→ ${h.metadata.installStage}</div>`}
                 </div>
                 <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
               </div>

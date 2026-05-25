@@ -405,7 +405,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                   AND deleted_at IS NULL
                   AND state NOT IN ('deleted','archived')) AS sandbox_count
         FROM hosts
-       WHERE state IN ('ready','draining','quarantined','lost')
+       WHERE state IN ('ready','draining','quarantined','lost','installing','verifying')
        ORDER BY region, zone, public_ip
     `);
 

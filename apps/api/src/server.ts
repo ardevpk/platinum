@@ -239,9 +239,89 @@ echo "[install]   target   = $INSTALL_DIR"
 [ -e /dev/kvm ] || { echo "[install] /dev/kvm not present — enable virtualisation in BIOS"; exit 2; }
 command -v apt-get >/dev/null || { echo "[install] needs apt (Ubuntu/Debian)"; exit 3; }
 
+# ── Immediate announce ───────────────────────────────────────────────────
+# Phone home to the CP BEFORE doing any heavy install work so the operator
+# sees the host appear in the dashboard the moment they paste curl|bash.
+# Without this the host is invisible for ~5-8 min while apt + GRUB + kernel
+# headers churn — and operators (rightly) think nothing's happening.
+#
+# announce() is idempotent: re-calling with a new stage just refreshes
+# metadata.installStage so the dashboard shows progress. The bootstrap
+# token isn't consumed here; that happens later when host-agent registers
+# post-reboot. Designed to never block the install — connect/operation
+# both 5 s, and we tolerate failure (|| true) since the post-reboot
+# register will eventually create the row anyway.
+detect_hostname() { hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo unknown; }
+detect_public_ip() {
+  curl -fsSL --max-time 5 https://api.ipify.org 2>/dev/null \\
+    || curl -fsSL --max-time 5 https://ifconfig.me 2>/dev/null \\
+    || echo ""
+}
+detect_cpu_total()  { nproc 2>/dev/null || echo 1; }
+detect_ram_total_mb() { awk '/MemTotal:/{print int(\$2/1024)}' /proc/meminfo 2>/dev/null || echo 0; }
+detect_disk_total_gb() {
+  df -BG --output=size / 2>/dev/null | tail -1 | tr -d 'G '  || echo 0
+}
+
+# Pre-allocate the host id so the same row gets updated on every
+# announce + on the post-reboot register. Lives under /etc/platinum/
+# alongside install-version + host.env (host-agent loadHostID also reads
+# from /var/lib/daytonah/host-id by default; we point HOST_ID_FILE there
+# via /etc/platinum/host.env later).
+mkdir -p /etc/platinum
+HOST_ID_FILE=/etc/platinum/host-id
+if [ ! -s "\$HOST_ID_FILE" ]; then
+  python3 -c "import secrets; print('host_' + ''.join(secrets.choice('0123456789ABCDEFGHJKMNPQRSTVWXYZ') for _ in range(26)))" > "\$HOST_ID_FILE"
+fi
+HOST_ID=\$(cat "\$HOST_ID_FILE")
+
+announce() {
+  local stage="\${1:-starting}"
+  curl -fsS --max-time 5 -o /dev/null \\
+    -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" \\
+    -X POST "\$API_URL/internal/hosts/register" \\
+    -d "\$(cat <<JSON
+{
+  "id":"\$HOST_ID",
+  "phase":"installing",
+  "installStage":"\$stage",
+  "region":"\${PT_REGION:-fr-par}",
+  "zone":"\${PT_ZONE:-fr-par-2}",
+  "publicIp":"\$(detect_public_ip)",
+  "cpuTotal":\$(detect_cpu_total),
+  "ramTotalMb":\$(detect_ram_total_mb),
+  "diskTotalGb":\$(detect_disk_total_gb),
+  "agentVersion":"installing",
+  "metadata":{"hostname":"\$(detect_hostname)"}
+}
+JSON
+)" || true
+}
+
+# Background pinger: refreshes installStage + last_heartbeat every 20s so
+# the reconciler doesn't mark the host as 'lost' during a long install
+# (5-8 min on a fresh Ubuntu 26.04 with apt + kernel-headers download).
+# Killed on EXIT (any path out of the script).
+PT_INSTALL_STAGE_FILE=/run/platinum-install-stage
+echo "init" > "\$PT_INSTALL_STAGE_FILE"
+announce "0/10 announcing"
+echo "[install] announced as \$HOST_ID — visible in dashboard now"
+(
+  while true; do
+    sleep 20
+    STAGE=\$(cat "\$PT_INSTALL_STAGE_FILE" 2>/dev/null || echo "?")
+    announce "\$STAGE"
+  done
+) &
+ANNOUNCE_PID=\$!
+trap 'kill \$ANNOUNCE_PID 2>/dev/null || true' EXIT
+
+stage()  { echo "\$1" > "\$PT_INSTALL_STAGE_FILE"; echo "[install] stage \$1"; }
+
 # Pre-built host bundle: binaries + infra scripts only. No source code, no
 # Go toolchain needed on this host. Authenticated by the bootstrap token;
-# token gets consumed later by /register.
+# token gets consumed later by /register (post-reboot, host-agent).
+stage "1/10 apt + bundle download"
 apt-get update -qq
 apt-get install -y -q curl tar gzip
 mkdir -p "$INSTALL_DIR"
@@ -271,39 +351,55 @@ cd "$INSTALL_DIR"
 # PT_HOST_ROLE=sandbox skips Postgres + Bun installation — this script
 # only ever runs on sandbox hosts; the CP is provisioned separately and
 # would set PT_HOST_ROLE=cp (or unset, which defaults to "all").
+stage "2/10 bootstrap (apt + sysctls + XFS + GRUB)"
 PT_HOST_ROLE=sandbox infra/01-bootstrap.sh
 # Phase 2: bridge + NAT + persistent systemd unit
+stage "3/10 network (bridge + NAT)"
 infra/03-network.sh
 # Phase 3: Cloud Hypervisor + virtiofsd
+stage "4/10 cloud-hypervisor + virtiofsd"
 infra/ch/install.sh
 # Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
 # after the reboot at the end of this script). The post-reboot service
 # will rerun in strict mode and refuse to start host-agent if hardening
 # didn't take. Skip the CP-only Postgres check on sandbox hosts.
+stage "5/10 hardening verify (lenient)"
 PT_VERIFY_LENIENT=1 PT_VERIFY_ROLE=sandbox infra/02-verify.sh || true
 
 # Per-host env. The bootstrap token doubles as the long-lived ADMIN_TOKEN
 # the host-agent uses to call the CP — rotate it via /v1/admin/hosts later
 # if you want stricter separation. Path matches what platinum-host-agent.service
-# reads from (EnvironmentFile=-/etc/platinum/host.env).
+# reads from (EnvironmentFile=-/etc/platinum/host.env). HOST_ID points at
+# the pre-allocated id from the announce step so the post-reboot register
+# updates the same row (state='installing' → state='verifying') instead
+# of creating a duplicate.
+stage "6/10 writing /etc/platinum/host.env"
 mkdir -p /etc/platinum
 chmod 0750 /etc/platinum
 umask 077
 cat > /etc/platinum/host.env <<EOF
 CONTROL_PLANE_URL=$API_URL
 ADMIN_TOKEN=$TOKEN
+HOST_ID=$HOST_ID
+HOST_ID_FILE=/etc/platinum/host-id
 EOF
 chmod 0600 /etc/platinum/host.env
 umask 022
 
 # Install the shipped unit. No drop-in override needed — the unit already
 # points at /etc/platinum/host.env.
+stage "7/10 systemd unit + enable"
 install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
 systemctl daemon-reload
 # Enable (so it auto-starts on the post-reboot boot) but don't start now —
 # GRUB hardening only applies after reboot, and we don't want to register
 # the host until SMT-off / lockdown=integrity have actually landed.
 systemctl enable platinum-host-agent
+
+stage "8/10 install complete, awaiting reboot"
+announce "8/10 install complete, awaiting reboot"
+# Final announce flushes the stage; the background pinger trap will be
+# fired by EXIT before we hand off to systemctl reboot below.
 
 # Final step: reboot to apply GRUB cmdline (SMT off, lockdown=integrity,
 # IOMMU, mitigations). The host-agent starts automatically on the next

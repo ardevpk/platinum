@@ -30,6 +30,19 @@ const RegisterBody = z.object({
   providerInstanceId: z.string().optional(),
   providerRegion:     z.string().optional(),
   providerId:         z.string().optional(),
+  // Lifecycle phase. install.sh fires `installing` BEFORE running the
+  // bootstrap stages — the host appears in the dashboard immediately
+  // so the operator can see "yes, my command is being executed". Doesn't
+  // consume the bootstrap token or mint a host api key (those happen
+  // when host-agent later POSTs without `phase` after reboot). install.sh
+  // can post `installing` repeatedly with the same token to update
+  // metadata.installStage as it progresses through stages 1..10.
+  // Omit for the normal host-agent register (back-compat, default flow).
+  phase: z.enum(['installing']).optional(),
+  // Free-form progress hint when phase='installing' — install.sh posts
+  // "1/10 apt", "4/10 grub", etc. Surfaced in the dashboard so operators
+  // see what step the install is on rather than just "installing for 4 min".
+  installStage: z.string().max(120).optional(),
 });
 
 const HeartbeatBody = z.object({
@@ -128,13 +141,65 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/register', async (c) => {
     const body = RegisterBody.parse(await c.req.json());
     const id = body.id ?? `host_${ulid()}`;
+    const auth = c.get('auth');
+    const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
+
+    // ── Early-install ping ──────────────────────────────────────────────
+    // install.sh fires phase='installing' BEFORE doing the heavy bootstrap
+    // work, so the operator sees the host appear in the dashboard the
+    // moment they paste the curl|bash command — not 5-8 minutes later
+    // after the post-reboot host-agent finally registers.
+    //
+    // This branch does NOT consume the bootstrap token and does NOT mint
+    // an api key; it just lands the row with state='installing'. The real
+    // register (no `phase`) fires after reboot, transitions installing →
+    // verifying, consumes the token, mints the host api key (existing
+    // logic below). Re-posting `installing` updates installStage so the
+    // dashboard shows "4/10 grub" etc.
+    if (body.phase === 'installing') {
+      if (!bs) return c.json({ error: 'phase=installing requires bootstrap token' }, 403);
+      const md = {
+        ...(body.metadata as any ?? {}),
+        installStage: body.installStage ?? '',
+        installStageAt: new Date().toISOString(),
+      };
+      await db.insert(hosts).values({
+        id,
+        region: body.region, zone: body.zone,
+        publicIp: body.publicIp, internalIp: body.internalIp,
+        state: 'installing',
+        cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
+        gpuTotal: body.gpuTotal,
+        lastHeartbeat: new Date(),
+        agentVersion: body.agentVersion,
+        metadata: md as any,
+        provider:           body.provider           ?? '',
+        providerInstanceId: body.providerInstanceId ?? '',
+        providerRegion:     body.providerRegion     ?? '',
+        providerId:         body.providerId         ?? null,
+      }).onConflictDoUpdate({
+        target: hosts.id,
+        // Re-ping during the same install: refresh heartbeat + stage hint,
+        // keep specs current (a disk grow during install would be picked up).
+        set: {
+          publicIp:        body.publicIp,
+          internalIp:      body.internalIp,
+          cpuTotal:        body.cpuTotal,
+          ramTotalMb:      body.ramTotalMb,
+          diskTotalGb:     body.diskTotalGb,
+          lastHeartbeat:   new Date(),
+          metadata:        md as any,
+        },
+      });
+      return c.json({ id });
+    }
+
+    // ── Normal register (post-reboot, host-agent boot) ───────────────────
     // Bootstrap-token-authed registers are FIRST-TIME inserts from a brand-
     // new host. We park them at state='verifying' so the scheduler doesn't
     // hand them sandboxes before the host-agent finishes self-test + flips
     // itself to 'ready' via /state. ADMIN_TOKEN registers (CP-local
     // host-agent, manual provisioning) land 'ready' as before.
-    const auth = c.get('auth');
-    const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
     const initialState = bs ? 'verifying' : 'ready';
     await db.insert(hosts).values({
       id,
@@ -156,9 +221,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         publicIp: body.publicIp, internalIp: body.internalIp,
         cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
         gpuTotal: body.gpuTotal,
-        // Re-registration of an EXISTING host preserves whatever state it
-        // was in (ready / draining / quarantined). We don't bounce a busy
-        // host back to verifying just because the host-agent restarted.
+        // Transition installing → verifying when host-agent finally
+        // registers post-reboot. Other states (ready/draining/quarantined)
+        // are preserved — don't bounce a busy host back to verifying just
+        // because the host-agent restarted.
+        state: sql`CASE WHEN ${hosts.state} = 'installing' THEN ${initialState}::text ELSE ${hosts.state} END`,
         agentVersion: body.agentVersion,
         lastHeartbeat: new Date(),
         metadata: body.metadata as any,
@@ -168,15 +235,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(body.providerId         ? { providerId:         body.providerId }         : {}),
       },
     });
-    // If this register was authenticated by a bootstrap token (apiKeyId =
-    // 'bootstrap:<id>'), mark it consumed so the same token can't be
-    // replayed on a second host, AND mint a long-lived host api key that
-    // the host-agent will store + use for every subsequent CP call. Without
-    // this the host would 401 on the next /commands/poll because the
-    // bootstrap token is now `usedAt != null` and won't authenticate.
-    //
-    // ADMIN_TOKEN-authed registrations (CP-local + manually-bootstrapped
-    // hosts) skip this — they're already using a long-lived credential.
     if (bs) {
       const { hostBootstrapTokens } = await import('../db/schema');
       await db.update(hostBootstrapTokens)
