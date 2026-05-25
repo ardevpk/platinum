@@ -229,6 +229,238 @@ const PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
 // in-VM service while still giving slow cold-starts room.
 const UPSTREAM_WS_CONNECT_TIMEOUT_MS = 10_000;
 
+// HTTP forward: max response-headers section size from in-VM service.
+// Bun's `fetch()` rejects responses with too many/too-big headers
+// ("Malformed_HTTP_Response"); to avoid that the edge talks to the in-VM
+// service over raw TCP and parses HTTP/1.1 manually. 1 MiB matches Caddy's
+// default and accommodates any sane real-world app (1500+ Set-Cookie +
+// CSP + Link/preload + caching headers verified). Override via
+// PT_EDGE_MAX_HEADERS_BYTES if a future workload needs more.
+const EDGE_MAX_HEADER_BYTES = parseInt(process.env.PT_EDGE_MAX_HEADERS_BYTES ?? String(1024 * 1024));
+const EDGE_HTTP_DIAL_TIMEOUT_MS = 5_000;
+const EDGE_HOP_BY_HOP = new Set([
+  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+  'te', 'trailer', 'transfer-encoding', 'upgrade',
+]);
+
+// indexOf for the \r\n\r\n header/body delimiter in a Uint8Array.
+function indexOfCRLFCRLF(buf: Uint8Array): number {
+  for (let i = 0; i + 3 < buf.length; i++) {
+    if (buf[i] === 0x0d && buf[i + 1] === 0x0a && buf[i + 2] === 0x0d && buf[i + 3] === 0x0a) return i;
+  }
+  return -1;
+}
+function indexOfCRLF(buf: Uint8Array, from = 0): number {
+  for (let i = from; i + 1 < buf.length; i++) {
+    if (buf[i] === 0x0d && buf[i + 1] === 0x0a) return i;
+  }
+  return -1;
+}
+
+// Forward an HTTP/1.1 request to upstream over a raw TCP socket. Returns a
+// streaming Response. Bypasses Bun's `fetch()` entirely so we can handle
+// responses with headers larger than Bun's internal cap (~16 KiB).
+//
+// Body framing handled: Transfer-Encoding: chunked, Content-Length, and
+// close-delimited identity. Hop-by-hop headers stripped both directions
+// per RFC 7230 §6.1. We send `Connection: close` so the upstream signals
+// EOF by closing — simpler than keeping a connection pool alive here.
+async function forwardViaRawSocket(opts: {
+  method: string;
+  hostname: string;
+  port: number;
+  pathAndQs: string;
+  headers: Headers;
+  body: ReadableStream<Uint8Array> | null;
+}): Promise<Response> {
+  // Build the HTTP/1.1 request preamble. Headers come from the caller already
+  // stripped of hop-by-hop entries; we add Connection: close + Host (caller
+  // gave us a Host header already, we just keep it).
+  let reqText = `${opts.method} ${opts.pathAndQs} HTTP/1.1\r\n`;
+  let sawHost = false;
+  let sawContentLength = false;
+  for (const [k, v] of opts.headers) {
+    const lk = k.toLowerCase();
+    if (EDGE_HOP_BY_HOP.has(lk)) continue;
+    if (lk === 'host') sawHost = true;
+    if (lk === 'content-length') sawContentLength = true;
+    reqText += `${k}: ${v}\r\n`;
+  }
+  if (!sawHost) reqText += `Host: ${opts.hostname}\r\n`;
+  reqText += 'Connection: close\r\n';
+  // Body: drain into a buffer first so we can set Content-Length. For
+  // sandbox previews this is fine — request bodies are small (form posts,
+  // API calls). Streaming-large-uploads can be added later if needed.
+  let reqBodyBytes: Uint8Array | null = null;
+  if (opts.body) {
+    const chunks: Uint8Array[] = [];
+    const reader = opts.body.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) chunks.push(value);
+    }
+    const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+    reqBodyBytes = new Uint8Array(total);
+    let o = 0;
+    for (const c of chunks) { reqBodyBytes.set(c, o); o += c.byteLength; }
+    if (!sawContentLength) reqText += `Content-Length: ${total}\r\n`;
+  }
+  reqText += '\r\n';
+  const reqBytes = new TextEncoder().encode(reqText);
+
+  return await new Promise<Response>((resolve, reject) => {
+    let headerBuf = new Uint8Array(0);
+    let headersDone = false;
+    let resolved = false;
+    let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let chunked = false;
+    let identityRemaining = -1;     // -1 = unknown / close-delimited
+    let chunkBuf = new Uint8Array(0);
+    let chunkRemaining = 0;
+    let chunkExpectSize = true;
+
+    const dialTimer = setTimeout(() => {
+      if (!resolved) {
+        resolved = true;
+        resolve(new Response(`Upstream connect timeout (>${EDGE_HTTP_DIAL_TIMEOUT_MS}ms)`, { status: 504 }));
+        try { sock.end(); } catch {}
+      }
+    }, EDGE_HTTP_DIAL_TIMEOUT_MS);
+
+    const feedBody = (data: Uint8Array) => {
+      if (!chunked) {
+        if (identityRemaining === 0) return;
+        if (identityRemaining > 0) {
+          const take = Math.min(identityRemaining, data.length);
+          bodyController?.enqueue(take === data.length ? data : data.subarray(0, take));
+          identityRemaining -= take;
+          if (identityRemaining === 0) {
+            try { bodyController?.close(); } catch {}
+            try { sock.end(); } catch {}
+          }
+          return;
+        }
+        bodyController?.enqueue(data);
+        return;
+      }
+      const merged = new Uint8Array(chunkBuf.length + data.length);
+      merged.set(chunkBuf, 0); merged.set(data, chunkBuf.length);
+      chunkBuf = merged;
+      while (chunkBuf.length > 0) {
+        if (chunkExpectSize) {
+          const nl = indexOfCRLF(chunkBuf);
+          if (nl < 0) return;
+          const line = new TextDecoder('latin1').decode(chunkBuf.subarray(0, nl));
+          const sizeHex = line.split(';')[0].trim();
+          chunkRemaining = parseInt(sizeHex, 16);
+          chunkBuf = chunkBuf.subarray(nl + 2);
+          chunkExpectSize = false;
+          if (chunkRemaining === 0) {
+            try { bodyController?.close(); } catch {}
+            try { sock.end(); } catch {}
+            return;
+          }
+        } else {
+          if (chunkRemaining > 0) {
+            const take = Math.min(chunkRemaining, chunkBuf.length);
+            bodyController?.enqueue(chunkBuf.subarray(0, take));
+            chunkBuf = chunkBuf.subarray(take);
+            chunkRemaining -= take;
+            if (chunkRemaining > 0) return;
+          }
+          if (chunkBuf.length < 2) return;
+          chunkBuf = chunkBuf.subarray(2);
+          chunkExpectSize = true;
+        }
+      }
+    };
+
+    const finishHeaders = (raw: Uint8Array): boolean => {
+      const end = indexOfCRLFCRLF(raw);
+      if (end < 0) return false;
+      const headBytes = raw.subarray(0, end);
+      const rest = raw.subarray(end + 4);
+      const headText = new TextDecoder('latin1').decode(headBytes);
+      const lines = headText.split('\r\n');
+      const status = parseInt((lines[0].split(' ')[1] ?? '502').trim()) || 502;
+      const respHeaders = new Headers();
+      let upstreamChunked = false;
+      let upstreamContentLength = -1;
+      for (let i = 1; i < lines.length; i++) {
+        const idx = lines[i].indexOf(':');
+        if (idx < 0) continue;
+        const k = lines[i].slice(0, idx).trim().toLowerCase();
+        const v = lines[i].slice(idx + 1).trim();
+        if (k === 'transfer-encoding' && v.toLowerCase().includes('chunked')) { upstreamChunked = true; continue; }
+        if (k === 'content-length') {
+          const n = parseInt(v);
+          if (Number.isFinite(n) && n >= 0) upstreamContentLength = n;
+        }
+        if (EDGE_HOP_BY_HOP.has(k)) continue;
+        respHeaders.append(k, v);
+      }
+      chunked = upstreamChunked;
+      if (!chunked && upstreamContentLength >= 0) identityRemaining = upstreamContentLength;
+      const body = new ReadableStream<Uint8Array>({
+        start(c) { bodyController = c; },
+        cancel() { try { sock.end(); } catch {} },
+      });
+      headersDone = true;
+      resolved = true;
+      clearTimeout(dialTimer);
+      resolve(new Response(body, { status, headers: respHeaders }));
+      if (!chunked && identityRemaining === 0) {
+        try { bodyController?.close(); } catch {}
+        try { sock.end(); } catch {}
+      } else if (rest.length) {
+        feedBody(rest);
+      }
+      return true;
+    };
+
+    const sock = Bun.connect({
+      hostname: opts.hostname,
+      port: opts.port,
+      socket: {
+        open(s) {
+          s.write(reqBytes);
+          if (reqBodyBytes) s.write(reqBodyBytes);
+        },
+        data(_s, chunk) {
+          if (headersDone) { feedBody(new Uint8Array(chunk)); return; }
+          const merged = new Uint8Array(headerBuf.length + chunk.length);
+          merged.set(headerBuf, 0); merged.set(chunk, headerBuf.length);
+          headerBuf = merged;
+          if (headerBuf.length > EDGE_MAX_HEADER_BYTES) {
+            if (!resolved) {
+              resolved = true; clearTimeout(dialTimer);
+              resolve(new Response(`upstream-headers-too-large (>${EDGE_MAX_HEADER_BYTES} bytes)`, { status: 502 }));
+            }
+            try { sock.end(); } catch {}
+            return;
+          }
+          finishHeaders(headerBuf);
+        },
+        close() {
+          if (bodyController) try { bodyController.close(); } catch {}
+          else if (!resolved) {
+            resolved = true; clearTimeout(dialTimer);
+            resolve(new Response('upstream-closed-before-headers', { status: 502 }));
+          }
+        },
+        error(_s, e) {
+          if (bodyController) try { bodyController.error(e); } catch {}
+          else if (!resolved) {
+            resolved = true; clearTimeout(dialTimer);
+            resolve(new Response(`upstream-error: ${e?.message ?? e}`, { status: 502 }));
+          }
+        },
+      },
+    });
+  });
+}
+
 const server = Bun.serve<WSData>({
   port: PORT,
   // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
@@ -304,53 +536,35 @@ const server = Bun.serve<WSData>({
       return undefined as any;
     }
 
-    // ── HTTP forward ──
-    const upstream = `http://${route.internalIp}:${parsed.port}${pathAndQs}`;
+    // ── HTTP forward (raw TCP, NOT fetch) ──
+    // Bun's `fetch()` rejects responses with too many/too-big headers
+    // (`Malformed_HTTP_Response`) — its internal HTTP parser caps the
+    // headers section. To pass 1500+ Set-Cookie / large CSP / Link-preload
+    // responses unchanged we open a raw TCP socket and parse HTTP/1.1
+    // manually (same approach as apps/api/src/sandboxProxy.ts on the CP
+    // gateway side). Hop-by-hop stripping + manual redirect handling lives
+    // inside forwardViaRawSocket.
     const fwHeaders = new Headers(req.headers);
     fwHeaders.set('host', `${parsed.port}-${parsed.shortId}.aec.local`);
     fwHeaders.set('x-forwarded-for', srv.requestIP(req)?.address ?? '');
     fwHeaders.set('x-forwarded-host', host);
     fwHeaders.set('x-forwarded-proto', 'http');
-    // Hop-by-hop headers must not be forwarded — RFC 7230 §6.1. Most
-    // matter very little in practice (fetch strips them), but `connection`
-    // and `upgrade` can confuse upstreams when we already routed WS via
-    // the dedicated branch above.
-    for (const h of ['connection', 'keep-alive', 'proxy-authenticate',
-                     'proxy-authorization', 'te', 'trailer',
-                     'transfer-encoding', 'upgrade']) {
-      fwHeaders.delete(h);
-    }
 
     try {
-      const resp = await fetch(upstream, {
-        method: req.method,
-        headers: fwHeaders,
-        body: ['GET', 'HEAD'].includes(req.method) ? undefined : req.body,
-        // @ts-ignore — Bun-specific
-        verbose: false,
-        // redirect: 'manual' is critical — without it Bun's fetch follows
-        // 3xx automatically, which swallows redirects to external hosts
-        // (e.g. presigned S3 URLs, audio CDN handoffs). 'manual' makes the
-        // 3xx + Location header pass through to the client, which is what
-        // a proxy is supposed to do.
-        redirect: 'manual',
+      const resp = await forwardViaRawSocket({
+        method:    req.method,
+        hostname:  route.internalIp,
+        port:      parsed.port,
+        pathAndQs,
+        headers:   fwHeaders,
+        body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
       });
       const dur = (performance.now() - start).toFixed(1);
       console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);
-      // Strip hop-by-hop on the way back too. `content-encoding` stays —
-      // upstream chose it, client negotiated it. `transfer-encoding`
-      // gets recomputed by the runtime so re-using upstream's value
-      // produces double-chunked responses.
-      const respHeaders = new Headers(resp.headers);
-      for (const h of ['connection', 'keep-alive', 'proxy-authenticate',
-                       'proxy-authorization', 'te', 'trailer',
-                       'transfer-encoding', 'upgrade']) {
-        respHeaders.delete(h);
-      }
-      return new Response(resp.body, { status: resp.status, headers: respHeaders });
+      return resp;
     } catch (e: any) {
-      console.log(`[edge] ${req.method} ${host} ERR ${e.message}`);
-      return new Response(`Upstream error: ${e.message}`, { status: 502 });
+      console.log(`[edge] ${req.method} ${host} ERR ${e?.message ?? e}`);
+      return new Response(`Upstream error: ${e?.message ?? e}`, { status: 502 });
     }
   },
 
