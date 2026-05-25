@@ -80,6 +80,20 @@ const HeartbeatBody = z.object({
   // os.Stat per chunk), so the CP will briefly re-send a warm list it
   // doesn't need to. Safe + self-clearing.
   warmedTemplates: z.array(z.string()).optional(),
+  // Per-host storage breakdown for the dashboard's macOS-style storage
+  // panel. Categories list is fixed by the host-agent (templates /
+  // cas-chunks / vms / snapshots / volumes / builds / logs) so colour
+  // assignment on the UI side is stable.
+  diskUsage: z.object({
+    dataRoot:      z.string(),
+    fsTotalBytes:  z.number().int().nonnegative(),
+    fsAvailBytes:  z.number().int().nonnegative(),
+    categories:    z.array(z.object({
+      name:  z.string(),
+      bytes: z.number().int().nonnegative(),
+      count: z.number().int().nonnegative(),
+    })),
+  }).optional(),
   // Source version the host was installed with (e.g. "git:abc123def456"
   // or "v0.2.0"). install.sh writes this to /etc/platinum/install-version
   // from the VERSION file shipped inside install/source.tar.gz. host-agent
@@ -216,7 +230,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.cpuUsedPct !== undefined) md.cpu_used_pct = Math.round(body.cpuUsedPct * 10) / 10;
@@ -232,6 +246,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // is read below to decide what to put in the `warm` response field.
       if (body.warmedTemplates !== undefined) {
         md.warmedTemplates = body.warmedTemplates;
+      }
+      // Per-host storage breakdown for the dashboard's storage panel.
+      // Same cadence as templatePresence (~30 s) so a single round-trip
+      // refreshes both.
+      if (body.diskUsage !== undefined) {
+        md.diskUsage   = body.diskUsage;
+        md.diskUsageAt = new Date().toISOString();
       }
       // Source version stamp written by install.sh. Immutable per install
       // so we only record it once (the first time it shows up); subsequent

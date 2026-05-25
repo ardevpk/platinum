@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 )
 
 // presenceEntry mirrors one row of the topology matrix: a template
@@ -29,6 +30,73 @@ type presenceSnapshot struct {
 	CasChunksCount  int             `json:"casChunksCount"`  // file count in cas-chunks/, recursive
 	CasChunksBytes  int64           `json:"casChunksBytes"`  // total bytes in cas-chunks/
 	KernelPresent   bool            `json:"kernelPresent"`   // /var/dnah/data/templates/_kernel/vmlinux exists
+}
+
+// diskBreakdownCategory is one row in the per-host storage panel. `bytes`
+// is the apparent (du-like) size — XFS-reflinked files (e.g. per-sandbox
+// disks reflinked from a template rootfs) report their full nominal size
+// even though they share blocks with the source, because the dashboard
+// uses these numbers to answer "if I delete X, how much do I reclaim?"
+// which (modulo unique blocks) is roughly the apparent size.
+type diskBreakdownCategory struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+	Count int    `json:"count"`
+}
+
+// diskUsageSnapshot is the per-host storage panel shipped on every
+// heartbeat alongside templatePresence. The dashboard renders this as a
+// macOS-style stacked bar + breakdown list. Total disk + free come from
+// statfs(dataRoot); category sizes are recursive du walks of each
+// subdir.
+type diskUsageSnapshot struct {
+	DataRoot      string                  `json:"dataRoot"`      // /var/dnah/data
+	FsTotalBytes  int64                   `json:"fsTotalBytes"`  // statfs.Blocks * statfs.Bsize
+	FsAvailBytes  int64                   `json:"fsAvailBytes"`  // statfs.Bavail * statfs.Bsize
+	Categories    []diskBreakdownCategory `json:"categories"`    // templates / cas-chunks / vms / snapshots / volumes / builds / logs
+}
+
+// walkSize sums file sizes under root, recursive. Returns (bytes, file count).
+// Best-effort: any I/O error in a single entry skips that entry but keeps
+// walking — better an under-report than a missing category entirely.
+func walkSize(root string) (int64, int) {
+	var bytes int64
+	var count int
+	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+		if err != nil || info == nil { return nil }
+		if !info.Mode().IsRegular() { return nil }
+		bytes += info.Size()
+		count++
+		return nil
+	})
+	return bytes, count
+}
+
+// scanDiskUsage builds the per-host storage panel snapshot. The category
+// list is fixed (matches the on-disk layout 01-bootstrap.sh provisions)
+// rather than dynamically enumerated, so the dashboard renderer can
+// assign each one a stable colour without having to handle new arbitrary
+// subdirs that some operator's manual debugging left behind.
+func scanDiskUsage() diskUsageSnapshot {
+	out := diskUsageSnapshot{DataRoot: dataRoot}
+
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dataRoot, &st); err == nil {
+		out.FsTotalBytes = int64(st.Blocks) * int64(st.Bsize)
+		out.FsAvailBytes = int64(st.Bavail) * int64(st.Bsize)
+	}
+
+	// Stable order — dashboard relies on this for colour assignment.
+	for _, name := range []string{"templates", "cas-chunks", "vms", "snapshots", "volumes", "builds", "logs"} {
+		path := filepath.Join(dataRoot, name)
+		if _, err := os.Stat(path); err != nil {
+			out.Categories = append(out.Categories, diskBreakdownCategory{Name: name})
+			continue
+		}
+		b, c := walkSize(path)
+		out.Categories = append(out.Categories, diskBreakdownCategory{Name: name, Bytes: b, Count: c})
+	}
+	return out
 }
 
 // scanPresence walks the templates dir + cas-chunks dir. Cheap (one

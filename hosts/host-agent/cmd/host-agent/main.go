@@ -542,6 +542,12 @@ func heartbeatLoop(ctx context.Context) {
 				// `templatePresence` to keep the top-level heartbeat shape
 				// untouched for older CPs.
 				body["templatePresence"] = scanPresence()
+				// Per-host storage breakdown (macOS-style "where did all my
+				// disk go" panel). Walks each /var/dnah/data/* subdir
+				// recursively + statfs for fs total/avail. On a host with
+				// many sandboxes the walk is the dominant cost (~10ms per
+				// 1000 files); 30 s cadence keeps it well off the hot path.
+				body["diskUsage"] = scanDiskUsage()
 			}
 			// Chunk-warmer: tell CP which templates we've pre-cached chunks
 			// for. CP responds with the list of templates we should still
