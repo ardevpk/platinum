@@ -21,8 +21,9 @@
 #   T10  Chunk corruption: SHA verify catches + auto-recovers from S3
 #   T11  Host-agent restart mid-materialize: live sandboxes survive
 #   T12  S3 outage: spawn fails fast with clear error, no hang
-#   T13  Cleanup: every mock_stress=1 sandbox + template deleted/deprecated
-#   T14  Final: live sandbox count == baseline, no stuck commands, CP healthy
+#   T13  Sustained load: 20 spawns over ~30 s, p95 cold-spawn latency < 60 s
+#   T14  Cleanup: every mock_stress=1 sandbox + template deleted/deprecated
+#   T15  Final: live sandbox count == baseline, no stuck commands, CP healthy
 #
 # Usage:
 #   ssh dnah-cp 'verify/cas-stress.sh' 2>&1 | tee stress.log
@@ -573,7 +574,101 @@ else
 fi
 
 # ─────────────────────────────────────────────────────────────────────
-H1 "T13  cleanup: every mock_stress=1 sandbox + template torn down"
+H1 "T13  sustained load: 20 hot-template spawns, cold-spawn latency p50/p95/p99"
+
+# Real prod SLO check. We measure end-to-end cold-spawn latency (from the
+# POST that creates the sandbox to the moment its state flips to running)
+# under a realistic-ish load: 20 spawns dispatched at ~1.5s intervals over
+# ~30 s, all from the same hot template. The CP spreads them across both
+# ready hosts; the warmer should keep chunks hot so most materializes are
+# either cache-hits or singleflight-collapsed.
+#
+# Pass criteria:
+#   - all 20 reach running (no failed-start)
+#   - p95 cold-spawn latency < 60 s (we use chunked rootfs, materialize ≤ 5 s)
+N_LOAD=20
+LOAD_INTERVAL_S=1
+rm -f /tmp/cas-stress-load-*.json /tmp/cas-stress-load-*.time
+
+T_LOAD_START=$(date +%s)
+for i in $(seq 1 $N_LOAD); do
+  (
+    t0=$(date +%s)
+    spawn "load-$i" "$HOT_NAME" > /tmp/cas-stress-load-$i.json
+    echo "$t0" > /tmp/cas-stress-load-$i.t0
+  ) &
+  sleep "$LOAD_INTERVAL_S"
+done
+wait
+
+# Each spawn has its own dispatch time. Now poll each sandbox until running
+# (or timeout) and record the moment-of-running. Stagger the polling so we
+# don't hammer the API.
+LOAD_IDS=$(python3 -c "
+import json, glob
+for f in sorted(glob.glob('/tmp/cas-stress-load-*.json')):
+    try:
+        with open(f) as fh: d = json.load(fh)
+        if isinstance(d, dict) and d.get('id'): print(d['id'])
+    except Exception: pass
+")
+N_GOT=$(printf '%s\n' "$LOAD_IDS" | grep -c sbx_ || true)
+expect_eq "load: $N_LOAD spawns issued" "$N_LOAD" "$N_GOT"
+
+declare -a LAT_RUNNING=()
+N_OK=0
+for sbx in $LOAD_IDS; do
+  # Find the dispatch time for this sandbox (we tagged dispatch t0 next to
+  # the JSON file). We can't directly correlate sbx→file without parsing,
+  # so we cheat: each load-$i.json has one id; load-$i.t0 has the time.
+  # Just iterate files in order.
+  :
+done
+
+# Easier loop: walk the indexed files.
+for i in $(seq 1 $N_LOAD); do
+  [ -f /tmp/cas-stress-load-$i.json ] || continue
+  sbx=$(python3 -c "
+import json
+try:
+    with open('/tmp/cas-stress-load-$i.json') as fh: d = json.load(fh)
+    print(d.get('id','') if isinstance(d,dict) else '')
+except Exception: pass
+" 2>/dev/null)
+  t0=$(cat /tmp/cas-stress-load-$i.t0 2>/dev/null || echo "")
+  [ -z "$sbx" ] || [ -z "$t0" ] && continue
+  state=$(wait_running "$sbx" 180)
+  t1=$(date +%s)
+  if [ "$state" = "running" ]; then
+    LAT_RUNNING+=( "$((t1-t0))" )
+    N_OK=$((N_OK+1))
+  fi
+done
+
+expect_eq "all $N_LOAD load spawns reach running" "$N_LOAD" "$N_OK"
+
+if [ "${#LAT_RUNNING[@]}" -gt 0 ]; then
+  P_OUT=$(printf '%s\n' "${LAT_RUNNING[@]}" | python3 -c "
+import sys, statistics
+nums = sorted(int(x) for x in sys.stdin.read().split() if x)
+n = len(nums)
+def pct(p):
+    if not nums: return 0
+    k = max(0, min(n-1, int(round((p/100)*(n-1)))))
+    return nums[k]
+print(f'min={nums[0]}s p50={pct(50)}s p95={pct(95)}s p99={pct(99)}s max={nums[-1]}s mean={int(statistics.mean(nums))}s n={n}')
+")
+  note "cold-spawn latency: $P_OUT"
+  P95=$(echo "$P_OUT" | sed -nE 's/.*p95=([0-9]+)s.*/\1/p')
+  if [ -n "$P95" ] && [ "$P95" -lt 60 ] 2>/dev/null; then
+    ok "load test p95 < 60s (= ${P95}s)"
+  else
+    nok "load test p95 too high: ${P95:-?}s (want < 60s)"
+  fi
+fi
+
+# ─────────────────────────────────────────────────────────────────────
+H1 "T14  cleanup: every mock_stress=1 sandbox + template torn down"
 
 # Delete all mock_stress sandboxes
 SBX_IDS=$(PSQL "SELECT id FROM sandboxes WHERE deleted_at IS NULL AND (metadata->>'mock_stress' = '1')")
@@ -592,7 +687,7 @@ done
 ok "templates marked deprecated"
 
 # ─────────────────────────────────────────────────────────────────────
-H1 "T14  final sanity"
+H1 "T15  final sanity"
 
 END_SBX=$(PSQL "SELECT count(*) FROM sandboxes WHERE deleted_at IS NULL AND state = 'running'")
 expect_eq "live sandbox count restored to baseline" "$BASELINE_SBX" "$END_SBX"
