@@ -222,12 +222,18 @@ app.get('/install.sh', async (c) => {
     ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
-# Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
+# Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
+# Region/zone via positional args — sudo strips env vars by default, so
+# \`PT_REGION=foo sudo bash ...\` silently lands the host as fr-par. Passing
+# them after API_URL is sudo-safe. Env vars still work if set INSIDE the
+# remote shell (e.g. sudo with env_keep configured).
+PT_REGION="\${3:-\${PT_REGION:-fr-par}}"
+PT_ZONE="\${4:-\${PT_ZONE:-fr-par-2}}"
 INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 
 echo "[install] Platinum host installer"

@@ -193,9 +193,13 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     // Build the install command the operator copy-pastes onto the new box.
     // Single curl + bash, token + control plane URL as args so the script
-    // never has to ship an embedded secret.
+    // never has to ship an embedded secret. Region/zone go as positional
+    // args (sudo strips env vars by default — see install.sh comment).
     const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
-    const installCmd = `curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}`;
+    const rgnSuffix = body.region
+      ? ` ${body.region} ${body.region}` // zone defaults to region name (e.g. waw-3 → waw-3 if no separate zone in scaleway's flat naming)
+      : '';
+    const installCmd = `curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
     return c.json({
       id, expires_at: expiresAt.toISOString(),
       label: body.label ?? null, region: body.region ?? null,
