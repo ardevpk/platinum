@@ -42,14 +42,20 @@
 
 (proxy_to_bun) {
 	reverse_proxy 127.0.0.1:3000 {
-		# Forwarded-* headers carry the real client info into Bun. Host pass-
-		# through is essential — without it Caddy rewrites Host to 127.0.0.1
-		# and the backend can't route by Host header (e.g. our sandbox preview
-		# `<port>-<id>.<domain>` matcher in apps/api/src/server.ts).
-		header_up Host                {host}
-		header_up X-Real-IP           {client_ip}
-		header_up X-Forwarded-For     {client_ip}
-		header_up X-Forwarded-Proto   {scheme}
+		# Forwarded-* headers carry the real client info into Bun.
+		# - Host: passthrough so the backend can route by Host header
+		#   (sandbox preview matcher needs the original `<port>-<id>.<domain>`).
+		# - X-Real-IP: immediate peer IP for handlers that want just the
+		#   one-hop ID rather than the full chain.
+		# - We deliberately DON'T set X-Forwarded-For here. Caddy 2 appends
+		#   remote_host to whatever the upstream sent by default, which
+		#   preserves chains like `Vercel→Caddy→Bun` (XFF[0] = real client).
+		#   Explicitly setting it would REPLACE the chain and hide the
+		#   real client behind whatever proxy is in front of Caddy.
+		# - X-Forwarded-Proto + -Host are auto-forwarded by Caddy; setting
+		#   them again triggers "Unnecessary header_up" validate warnings.
+		header_up Host      {host}
+		header_up X-Real-IP {remote_host}
 
 		# WebSocket reliability: pin upstream to HTTP/1.1. Caddy 2.7+ supports
 		# RFC 8441 (WS over HTTP/2) but the h2c → h1 upgrade translation has
