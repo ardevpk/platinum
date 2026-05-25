@@ -268,10 +268,16 @@ detect_disk_total_gb() {
 # alongside install-version + host.env (host-agent loadHostID also reads
 # from /var/lib/daytonah/host-id by default; we point HOST_ID_FILE there
 # via /etc/platinum/host.env later).
+#
+# ID format: host_<26 base32 chars from urandom>. Pure shell — don't bet
+# the install on python3 being present (it is on stock Ubuntu, but the
+# whole install pipeline shouldn't depend on it). Crockford base32
+# alphabet (no I/L/O/U) for case-safe parsing later.
 mkdir -p /etc/platinum
 HOST_ID_FILE=/etc/platinum/host-id
 if [ ! -s "\$HOST_ID_FILE" ]; then
-  python3 -c "import secrets; print('host_' + ''.join(secrets.choice('0123456789ABCDEFGHJKMNPQRSTVWXYZ') for _ in range(26)))" > "\$HOST_ID_FILE"
+  RAND=\$(tr -dc '0123456789ABCDEFGHJKMNPQRSTVWXYZ' < /dev/urandom | head -c 26)
+  printf 'host_%s\\n' "\$RAND" > "\$HOST_ID_FILE"
 fi
 HOST_ID=\$(cat "\$HOST_ID_FILE")
 
