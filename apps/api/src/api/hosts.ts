@@ -259,15 +259,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     // Chunk-warmer feed: which chunked templates should this host pre-fetch?
-    // Filter to (a) state=ready, (b) has manifestS3Key, (c) region matches
-    // host OR is global (null region), (d) host doesn't already have the
-    // rootfs file locally (per its last templatePresence heartbeat), and
-    // (e) host hasn't already reported it as warmed.
     //
-    // Capped at 8 entries per heartbeat to bound the response size. The
-    // warmer drains its queue between heartbeats, so any deferred entries
-    // come back next tick. Send empty list when S3 isn't configured for
-    // the cluster (PT_S3_* unset) — there's nothing to warm.
+    // Popularity filter: only pre-warm templates that are demonstrably USED.
+    // A template counts as popular if any of:
+    //   (a) at least one sandbox is currently active on it
+    //       (running|provisioning|stopped|paused)
+    //   (b) at least one sandbox was created from it in the last 7 days
+    //       (including soft-deleted ones — recent activity counts)
+    //
+    // Cold/unused chunked templates are left alone — the spawn path can
+    // still materialize them on demand if anyone actually tries to use
+    // them. Without this filter the warmer would proactively cache every
+    // template's chunks on every host, which scales poorly past ~50
+    // templates per region (we'd thrash local disk caching things nobody
+    // uses). With it, hot templates remain warm-everywhere; long-tail
+    // templates stay on their builder host until demand spreads.
+    //
+    // Further filters:
+    //   - state=ready and manifest_s3_key NOT NULL (chunked)
+    //   - region matches host's region OR is global (null region)
+    //   - host doesn't already have the rootfs materialized locally
+    //   - host hasn't reported the template as warmed in metadata
+    //
+    // Capped at 8 entries per heartbeat to bound the response size.
+    // Skipped entirely when PT_S3_* isn't configured (nothing to warm).
     let warm: Array<{ templateId: string; manifestS3Key: string; totalSizeBytes: number }> = [];
     if (process.env.PT_S3_BUCKET) {
       const [hostRow] = await db.select({ region: hosts.region, metadata: hosts.metadata })
@@ -281,16 +296,28 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const alreadyWarmed = new Set<string>((md?.warmedTemplates as string[]) ?? []);
         const { templates: tplT } = await import('../db/schema');
         const cand = await db.execute(sql`
-          SELECT id, name, rootfs_path, manifest_s3_key, total_size_bytes
-            FROM ${tplT}
-           WHERE state = 'ready'
-             AND manifest_s3_key IS NOT NULL
-             AND (region IS NULL OR region = ${hostRow.region})
-           ORDER BY created_at DESC
+          SELECT t.id, t.name, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
+                 -- live: any sandbox currently using it
+                 (SELECT count(*)::int FROM sandboxes s
+                    WHERE s.template_id = t.id
+                      AND s.deleted_at IS NULL
+                      AND s.state IN ('running','provisioning','stopped','paused')) AS live_sbx,
+                 -- recent: last sandbox referencing it (including deleted)
+                 (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used
+            FROM ${tplT} t
+           WHERE t.state = 'ready'
+             AND t.manifest_s3_key IS NOT NULL
+             AND (t.region IS NULL OR t.region = ${hostRow.region})
+           ORDER BY t.created_at DESC
            LIMIT 64
         `) as any[];
         for (const t of cand) {
           if (alreadyWarmed.has(t.id)) continue;
+          // Popularity gate: skip unused templates.
+          const liveSbx = Number(t.live_sbx ?? 0);
+          const lastUsedMs = t.last_used ? new Date(t.last_used as any).getTime() : 0;
+          const recent = lastUsedMs > Date.now() - 7 * 24 * 3600 * 1000;
+          if (liveSbx === 0 && !recent) continue;
           // Pull the on-disk dir name out of rootfs_path so we can match
           // against the host's templatePresence heartbeat.
           const m = String(t.rootfs_path || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
