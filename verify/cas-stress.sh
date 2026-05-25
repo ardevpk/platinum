@@ -150,13 +150,17 @@ spawn() {  # spawn <tag> <template> [cpu=1] [ram=256] [disk=2] [skipWarmPool=tru
 }
 
 wait_running() {  # wait_running <sbx_id> [timeout_s=60]
-  local sbx="$1" t="${2:-60}" state=""
+  local sbx="$1" t="${2:-60}" state="" sticky=""
   for _ in $(seq 1 "$t"); do
     state=$(curl -sS -H "$H_AUTH" "$API/v1/sandboxes/$sbx" | JQ_GET state)
+    # Keep the last NON-EMPTY state. A transient curl/API hiccup that
+    # produces '' on the last iteration shouldn't make the helper return
+    # empty when the sandbox was visibly progressing through real states.
+    [ -n "$state" ] && sticky="$state"
     case "$state" in running) echo "$state"; return 0 ;; failed-start) echo "$state"; return 0 ;; esac
     sleep 1
   done
-  echo "$state"
+  echo "$sticky"
 }
 
 exec_in() {  # exec_in <sbx_id> <shell-cmd> — returns stdout
