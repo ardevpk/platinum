@@ -5,24 +5,38 @@
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root (sudo)"; exit 1; }
 
-log() { printf "\n\033[36m▶ %s\033[0m\n" "$*"; }
-ok()  { printf "\033[32m✓ %s\033[0m\n" "$*"; }
+log()  { printf "\n\033[36m▶ %s\033[0m\n" "$*"; }
+ok()   { printf "\033[32m✓ %s\033[0m\n" "$*"; }
+warn() { printf "\033[33m⚠ %s\033[0m\n" "$*"; }
 
 log "1/10 apt update + install base packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
+# Core packages (load-bearing — install must succeed).
 apt-get install -y -q \
   qemu-utils xfsprogs nftables wireguard \
   build-essential pkg-config git curl wget jq htop tmux unzip ca-certificates \
   prometheus-node-exporter chrony \
   python3 python3-pip python3-venv \
-  cgroup-tools linux-headers-$(uname -r) \
-  clang llvm libbpf-dev linux-tools-common linux-tools-$(uname -r) \
+  cgroup-tools \
+  clang llvm libbpf-dev linux-tools-common \
   podman buildah skopeo debootstrap \
   golang-go rustc cargo \
   postgresql-16 postgresql-contrib \
   bridge-utils iproute2 iputils-ping
-ok "packages installed"
+ok "core packages installed"
+
+# Kernel-version-specific packages (linux-headers / linux-tools). On stock
+# Ubuntu metal these resolve cleanly; on custom or non-Ubuntu kernels
+# (e.g. OrbStack, third-party rescue images) they aren't in apt and the
+# install fails. They're only used by eBPF debugging tools and perf —
+# treat as best-effort.
+KREL=$(uname -r)
+if apt-get install -y -q "linux-headers-$KREL" "linux-tools-$KREL" 2>/dev/null; then
+  ok "kernel headers + tools for $KREL installed"
+else
+  warn "linux-headers/linux-tools for $KREL not in apt — skipping (perf/bpf debug tools won't be available)"
+fi
 
 log "2/10 KSPP-recommended sysctls"
 cat > /etc/sysctl.d/99-platinum-kspp.conf << 'EOF'

@@ -1,10 +1,27 @@
 #!/usr/bin/env bash
-# Platinum — verify host hardening took effect after reboot.
+# Platinum — verify host hardening took effect AFTER reboot.
+#
+# Run modes (env-controlled):
+#   default        — full check, exits 1 on any err (use post-reboot)
+#   PT_VERIFY_LENIENT=1 — every err becomes a warn, exits 0 always
+#                        (use during install BEFORE reboot, or on
+#                        sandbox-only hosts that don't run Postgres)
+#   PT_VERIFY_ROLE=sandbox — skip CP-specific checks (Postgres, DB roles)
 
 set -euo pipefail
+LENIENT="${PT_VERIFY_LENIENT:-0}"
+ROLE="${PT_VERIFY_ROLE:-host}"   # host | sandbox | cp
+
 ok()   { printf "\033[32m✓\033[0m %s\n" "$*"; }
 warn() { printf "\033[33m⚠\033[0m %s\n" "$*"; }
-err()  { printf "\033[31m✗\033[0m %s\n" "$*"; FAIL=1; }
+err()  {
+  if [ "$LENIENT" = "1" ]; then
+    printf "\033[33m⚠\033[0m %s (would-fail; lenient mode)\n" "$*"
+  else
+    printf "\033[31m✗\033[0m %s\n" "$*"
+    FAIL=1
+  fi
+}
 FAIL=0
 
 echo "═════ Platinum host verify ═════"
@@ -63,15 +80,21 @@ for f in /sys/devices/system/cpu/vulnerabilities/*; do
   esac
 done
 
-# 9. platinum user + group
-id daytonah >/dev/null 2>&1 && ok "user 'daytonah' exists" || err "user 'daytonah' missing"
-groups platinum 2>/dev/null | grep -qw kvm && ok "platinum in kvm group" || err "platinum NOT in kvm group"
+# 9. Service user + kvm membership (Unix user is still named `daytonah` —
+# load-bearing identifier owned by /var/dnah/data/ etc., rename is a
+# separate migration). The kvm-group check is on the SAME user.
+id daytonah >/dev/null 2>&1 && ok "service user 'daytonah' exists" || err "service user 'daytonah' missing"
+groups daytonah 2>/dev/null | grep -qw kvm && ok "'daytonah' is in kvm group" || err "'daytonah' NOT in kvm group"
 
-# 10. Postgres
-if pg_isready -h 127.0.0.1 -U daytonah_admin -d daytonah -t 3 >/dev/null 2>&1; then
-  ok "Postgres reachable"
+# 10. Postgres — CP-only. Skip on sandbox hosts (PT_VERIFY_ROLE=sandbox).
+if [ "$ROLE" != "sandbox" ]; then
+  if pg_isready -h 127.0.0.1 -U daytonah_admin -d daytonah -t 3 >/dev/null 2>&1; then
+    ok "Postgres reachable"
+  else
+    warn "Postgres not reachable (run bootstrap, or check service)"
+  fi
 else
-  warn "Postgres not reachable (run bootstrap, or check service)"
+  ok "Postgres check skipped (PT_VERIFY_ROLE=sandbox)"
 fi
 
 # 11. nftables

@@ -267,45 +267,65 @@ echo "[install] binaries installed"
 
 cd "$INSTALL_DIR"
 
-# Phase 1: base packages, XFS, KSM, sysctls, Postgres. (Go is also pulled in
-# by 01-bootstrap for podman template builds — kept even though we don't
-# build host-agent here anymore.)
+# Phase 1: base packages, XFS, KSM, sysctls, GRUB hardening. Postgres is
+# only useful on the CP, but 01-bootstrap installs it everywhere — harmless
+# (the service stays idle on sandbox hosts).
 infra/01-bootstrap.sh
-# Phase 2: hardening verify (SMT off, lockdown, /dev/kvm). Loud fail if any
-# of those didn't take — we'd rather refuse to install than silently boot
-# sandboxes on an insecure host.
-infra/02-verify.sh || { echo "[install] 02-verify failed — host not safe to run sandboxes"; exit 4; }
-# Phase 3: bridge + NAT
+# Phase 2: bridge + NAT + persistent systemd unit
 infra/03-network.sh
-# Phase 4: Cloud Hypervisor + virtiofsd
+# Phase 3: Cloud Hypervisor + virtiofsd
 infra/ch/install.sh
+# Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
+# after the reboot at the end of this script). The post-reboot service
+# will rerun in strict mode and refuse to start host-agent if hardening
+# didn't take. Skip the CP-only Postgres check on sandbox hosts.
+PT_VERIFY_LENIENT=1 PT_VERIFY_ROLE=sandbox infra/02-verify.sh || true
 
-# Per-host env. Bootstrap token used once for /register; from then on the
-# host-agent uses it as ADMIN_TOKEN until rotated. Generate a real
-# ADMIN_TOKEN per-host in a follow-up.
-mkdir -p /etc/dnah
-cat > /etc/dnah/host.env <<EOF
+# Per-host env. The bootstrap token doubles as the long-lived ADMIN_TOKEN
+# the host-agent uses to call the CP — rotate it via /v1/admin/hosts later
+# if you want stricter separation. Path matches what platinum-host-agent.service
+# reads from (EnvironmentFile=-/etc/platinum/host.env).
+mkdir -p /etc/platinum
+chmod 0750 /etc/platinum
+umask 077
+cat > /etc/platinum/host.env <<EOF
 CONTROL_PLANE_URL=$API_URL
 ADMIN_TOKEN=$TOKEN
 EOF
-chmod 0600 /etc/dnah/host.env
+chmod 0600 /etc/platinum/host.env
+umask 022
 
-# systemd unit — overlay our env file on top of the shipped unit so the
-# default dev token in infra/systemd/* is bypassed.
+# Install the shipped unit. No drop-in override needed — the unit already
+# points at /etc/platinum/host.env.
 install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
-mkdir -p /etc/systemd/system/platinum-host-agent.service.d
-cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'EOF'
-[Service]
-Environment=
-EnvironmentFile=/etc/dnah/host.env
-EOF
-
 systemctl daemon-reload
-systemctl enable --now platinum-host-agent
+# Enable (so it auto-starts on the post-reboot boot) but don't start now —
+# GRUB hardening only applies after reboot, and we don't want to register
+# the host until SMT-off / lockdown=integrity have actually landed.
+systemctl enable platinum-host-agent
 
-echo "[install] done. Tailing the agent for 5s to confirm registration…"
-journalctl -u platinum-host-agent --since '5 seconds ago' --no-pager | tail -20
-echo "[install] check https://\${API_URL#https://api.}/dashboard → Cluster tab"
+# Final step: reboot to apply GRUB cmdline (SMT off, lockdown=integrity,
+# IOMMU, mitigations). The host-agent starts automatically on the next
+# boot and registers itself with the control plane.
+#
+# Opt out with PT_INSTALL_REBOOT=0 if you want to inspect first — but the
+# host won't be safe to spawn sandboxes on until you reboot it yourself.
+if [ "\${PT_INSTALL_REBOOT:-1}" = "1" ]; then
+  echo ""
+  echo "═══════════════════════════════════════════════════════════════════════"
+  echo " ✅ Bundle installed, GRUB updated. Rebooting in 8 s to apply hardening."
+  echo "    After reboot, platinum-host-agent will start automatically and"
+  echo "    register with $API_URL."
+  echo "    Watch:  https://\${API_URL#https://api.}/admin → topology"
+  echo "═══════════════════════════════════════════════════════════════════════"
+  sleep 8
+  systemctl reboot
+else
+  echo ""
+  echo "[install] PT_INSTALL_REBOOT=0 — skipping auto-reboot."
+  echo "[install] Reboot manually:    sudo systemctl reboot"
+  echo "[install] After reboot:       systemctl status platinum-host-agent"
+fi
 `;
   return new Response(body, {
     status: 200,
