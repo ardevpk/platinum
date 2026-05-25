@@ -282,7 +282,7 @@ cat <<EOF
    Then write /etc/dnah/control-plane.env (template in
    infra/systemd/platinum-control-plane.service) using:
 
-      DATABASE_URL=postgres://daytonah_admin:$PG_PW@127.0.0.1:5432/daytonah
+      DATABASE_URL=postgres://daytonah_admin:${PG_PW:-<see-/etc/dnah/postgres-password>}@127.0.0.1:5432/daytonah
 
    …then enable the services:
 
