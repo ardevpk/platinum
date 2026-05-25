@@ -32,7 +32,7 @@ if (process.env.PT_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
 // org migrated from the old `orgs` table keeps its name='admin'). One cached
 // lookup per process boot.
 let cachedAdminOrgId: string | null = null;
-async function getAdminOrgId(): Promise<string> {
+export async function getAdminOrgId(): Promise<string> {
   if (cachedAdminOrgId) return cachedAdminOrgId;
   const { bauthOrganization } = await import('./auth/schema');
   const [org] = await db.select({ id: bauthOrganization.id }).from(bauthOrganization)
