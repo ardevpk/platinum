@@ -118,7 +118,20 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
       )).limit(1);
       orgRole = m?.role as AuthCtx['orgRole'];
     }
-    return { orgId: key.orgId, apiKeyId: key.id, userId: key.userId ?? undefined, role: 'org', orgRole };
+    // Host-bound keys (minted by /register when authed by a bootstrap token,
+    // scoped to ['host:*']) carry admin role — they hit the same internal
+    // /commands/poll, /heartbeat, /complete handlers the CP-local host-agent
+    // does. Without admin role those endpoints return 403 and the host
+    // can't drain its command queue.
+    const scopes = (key.scopes ?? []) as string[];
+    const isHostKey = scopes.includes('host:*') || scopes.includes('host');
+    return {
+      orgId: key.orgId,
+      apiKeyId: key.id,
+      userId: key.userId ?? undefined,
+      role: isHostKey ? 'admin' : 'org',
+      orgRole,
+    };
   }
   return null;
 }
