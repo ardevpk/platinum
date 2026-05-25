@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -284,11 +285,15 @@ func main() {
 			// real spawns. The heartbeat already polls readCPUUsedPct(); use
 			// the most recent sample. Above 70% real-CPU we pause warming
 			// — the warmer's 5 s outer tick will re-check.
+			// Throttle callback reads the atomic snapshot the heartbeat
+			// publishes — NOT readCPUUsedPct() — because the warmer fires
+			// many times per second during a fetch loop, and every call to
+			// readCPUUsedPct mutates the prev-counters shared with the
+			// heartbeat. Pre-fix that caused cpu_used_pct to oscillate
+			// 99→5→99 in the dashboard. Now the heartbeat owns the sample
+			// and broadcasts; the warmer just reads. 70% threshold unchanged.
 			casWarm = cas.NewWarmer(c.Mc(), c.Bucket(), func() bool {
-				if pct, _, ok := readCPUUsedPct(); ok && pct > 70 {
-					return true
-				}
-				return false
+				return latestCPUUsedPct() > 70
 			})
 			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready)",
 				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
@@ -1906,23 +1911,33 @@ func primeCPUStat() {
 	}
 }
 
-// readCPUUsedPct returns the host's non-idle CPU% (including steal) and
-// load1 over the interval since the last call. The "including steal"
-// semantic is deliberate: when a VPS host's hypervisor saturates and
-// steal-time spikes, *our* processes are blocked waiting for CPU just as
-// surely as if we were saturating ourselves — the scheduler should treat
-// the host as full either way.
+// readCPUUsedAndStealPct returns non-idle CPU% (incl. steal) + steal-only %
+// + load1 over the interval since the last call. MUST be called by exactly
+// ONE goroutine — it mutates prevCPU* globals. The heartbeatLoop is the
+// sole owner. Other consumers (warmer throttle) read latestCPUUsedPct
+// instead.
 //
-// readCPUStealPct exposes the steal slice separately so the dashboard can
-// show operators WHY a host is hot (our load vs noisy-neighbour hypervisor)
-// without confusing the scheduler's binary "is it saturated" decision.
-func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
-	pct, _, loadAvg, ok = readCPUUsedAndStealPct()
-	return
-}
+// Why one owner: the function computes a per-call delta on /proc/stat
+// cumulative counters. Multiple callers racing on the same prev state
+// produced random sub-second windows ("CPU 99% on host A, then 5% next
+// reading"), because each readCPUUsedPct call clobbers prev so the next
+// caller's delta covers an unpredictable interval. Symptom: dashboard
+// shows cpu_real bouncing between high and low values on the same host
+// even when load is steady. Industry-standard fix: one canonical sampler
+// at a fixed cadence, atomic-broadcast the latest value to other
+// consumers.
+var atomicCPUUsedPct atomic.Int64  // stored as percent × 100 to keep 2 decimals
+
+// readCPUUsedAndStealPctOwned is heartbeatLoop's caller. After computing
+// the new value it atomically publishes used% to atomicCPUUsedPct so the
+// warmer's throttle callback can read it without touching /proc/stat.
 func readCPUUsedAndStealPct() (used float64, steal float64, loadAvg float64, ok bool) {
 	total, idle, stealNow, gotStat := readCPUStat()
-	if !gotStat || prevCPUTotal == 0 { return 0, 0, 0, false }
+	if !gotStat || prevCPUTotal == 0 {
+		// Prime call — establish baseline, return not-ok.
+		prevCPUTotal, prevCPUIdle, prevCPUSteal = total, idle, stealNow
+		return 0, 0, 0, false
+	}
 	dt := total - prevCPUTotal
 	di := idle  - prevCPUIdle
 	ds := stealNow - prevCPUSteal
@@ -1930,10 +1945,26 @@ func readCPUUsedAndStealPct() (used float64, steal float64, loadAvg float64, ok 
 	if dt <= 0 { return 0, 0, 0, false }
 	used  = 100.0 * float64(dt - di) / float64(dt)
 	steal = 100.0 * float64(ds)      / float64(dt)
+	atomicCPUUsedPct.Store(int64(used * 100))
 	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
 		fmt.Sscanf(string(b), "%f", &loadAvg)
 	}
 	return used, steal, loadAvg, true
+}
+
+// readCPUUsedPct preserves the old single-return shape for legacy callers.
+// Same single-owner constraint applies — DON'T call from goroutines other
+// than heartbeatLoop. For throttle-style polling use latestCPUUsedPct().
+func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
+	pct, _, loadAvg, ok = readCPUUsedAndStealPct()
+	return
+}
+
+// latestCPUUsedPct is the lock-free read for non-owner consumers (warmer
+// throttle, snapshot pacing, …). Returns the most recently sampled
+// cpu_used_pct, or 0 before the first heartbeat tick completes.
+func latestCPUUsedPct() float64 {
+	return float64(atomicCPUUsedPct.Load()) / 100.0
 }
 func readCPUStat() (total, idle, steal int64, ok bool) {
 	b, err := os.ReadFile("/proc/stat")
