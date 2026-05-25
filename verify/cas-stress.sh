@@ -294,15 +294,21 @@ spawn_resp=$(spawn "warm-rootfs" "$HOT_NAME")
 sbx=$(echo "$spawn_resp" | JQ_GET id)
 host=$(echo "$spawn_resp" | JQ_GET host_id)
 expect_ne "spawn id non-empty" "" "$sbx"
-state=$(wait_running "$sbx" 30)
+# 60s instead of 30s — when the scheduler places the spawn on a host that
+# hasn't seen this template yet, materialize + VM boot can take 20-30s
+# under load. 30s left no headroom and caused intermittent T04 failures.
+state=$(wait_running "$sbx" 60)
 expect_eq "first spawn reaches running" "running" "$state"
 
 # Re-spawn the SAME template on the same host — second spawn must hit
-# the warm fast-path (materialize=0ms in journal).
+# the warm fast-path (materialize=0ms in journal). If the scheduler lands
+# us on a different host though, this becomes another cold spawn — still
+# fine for the test, just doesn't exercise the warm path. Hence the
+# host-equality guard further down.
 spawn_resp2=$(spawn "warm-rootfs-2" "$HOT_NAME")
 sbx2=$(echo "$spawn_resp2" | JQ_GET id)
 host2=$(echo "$spawn_resp2" | JQ_GET host_id)
-state2=$(wait_running "$sbx2" 30)
+state2=$(wait_running "$sbx2" 60)
 expect_eq "second spawn reaches running" "running" "$state2"
 
 if [ "$host" = "$host2" ] && [ -n "$SSH_TARGET" ]; then
