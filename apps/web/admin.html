@@ -1345,8 +1345,9 @@ const StuckView = ({ token }) => {
 // Health summary at the top is the at-a-glance "are we healthy?" — counts
 // of chunked-OK, legacy-needs-migration, deprecated-clutter.
 
-const STATUS_PRESENT = '◉';
-const STATUS_ABSENT  = '·';
+const STATUS_PRESENT = '◉'; // rootfs.ext4 materialized — sub-second spawn
+const STATUS_WARM    = '◐'; // chunks cached, no rootfs — ~800 ms cold materialize then spawn
+const STATUS_ABSENT  = '·'; // nothing local — full S3 fetch on next spawn
 
 const fmtBytes = (n) => {
   if (!n && n !== 0) return '—';
@@ -1358,16 +1359,22 @@ const fmtBytes = (n) => {
 };
 
 // Derive per-host presence by template dir name (parsed from rootfsPath).
-// Returns array aligned with the hosts array: presence[i] is true if host[i]
-// holds the rootfs file locally for this template.
+// Returns array aligned with the hosts array, each entry one of:
+//   'rootfs' — full rootfs.ext4 materialized locally (sub-second spawn)
+//   'warm'   — chunks pre-fetched in cas-chunks/ but no rootfs yet
+//              (~800 ms materialize then sub-second spawn)
+//   'absent' — neither rootfs nor warmed chunks (full S3 fetch on next spawn)
 const templatePresenceByHost = (template, hosts) => {
   const rootfsPath = template.rootfsPath || '';
   const m = rootfsPath.match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
   const dirName = m ? m[1] : null;
   return hosts.map(h => {
-    if (!dirName) return false;
+    if (!dirName) return 'absent';
     const entries = h?.metadata?.templatePresence?.templates ?? [];
-    return entries.some(e => e.name === dirName && e.hasRootfs);
+    if (entries.some(e => e.name === dirName && e.hasRootfs)) return 'rootfs';
+    const warmed = h?.metadata?.warmedTemplates ?? [];
+    if (Array.isArray(warmed) && warmed.includes(template.id)) return 'warm';
+    return 'absent';
   });
 };
 
@@ -1385,14 +1392,21 @@ const ageStr2 = (iso) => {
 //   ok            chunked, manifest set, S3-reachable from any host
 //   needs_chunk   ready legacy (no manifestS3Key) — every cross-host spawn risks fail-start
 //   unused        ready but zero live sandboxes — safe to deprecate
-//   missing       ready but file isn't on ANY reporting host — broken (latent)
+//   missing       ready but file isn't on ANY reporting host AND not in S3 — broken (latent)
 const classifyTemplate = (t, hosts) => {
   const presence = templatePresenceByHost(t, hosts);
-  const anyHost  = presence.some(Boolean);
-  if (!anyHost) return { tag: 'missing', tone: 'red',     label: 'file missing on every host' };
-  if (t.manifestS3Key) return { tag: 'ok',  tone: 'emerald', label: 'chunked + S3-distributed' };
+  const anyRootfs = presence.some(p => p === 'rootfs');
+  if (!anyRootfs && !t.manifestS3Key) return { tag: 'missing', tone: 'red', label: 'file missing on every host, no S3 fallback' };
+  if (t.manifestS3Key) return { tag: 'ok', tone: 'emerald', label: 'chunked + S3-distributed' };
   if ((t.liveSbx ?? 0) === 0) return { tag: 'unused', tone: 'zinc', label: 'no live sandboxes — deletable' };
   return { tag: 'needs_chunk', tone: 'amber', label: 'legacy, host-pinned — chunkify to fix' };
+};
+
+// Map presence state → glyph + Tailwind class for the per-host cell.
+const PRESENCE_STYLE = {
+  rootfs: { sym: STATUS_PRESENT, cls: 'text-emerald-400 bg-emerald-950/30', tip: 'rootfs present — sub-second spawn' },
+  warm:   { sym: STATUS_WARM,    cls: 'text-cyan-300 bg-cyan-950/30',       tip: 'chunks pre-warmed — ~800 ms materialize on next spawn' },
+  absent: { sym: STATUS_ABSENT,  cls: 'text-zinc-700 bg-zinc-950/30',       tip: 'nothing local — full S3 fetch on next spawn' },
 };
 
 const ToneCls = {
@@ -1445,11 +1459,14 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
       </div>
       <span class=${`text-[8px] uppercase tracking-wider tabular-nums ${tone.text}`}>${tpl.manifestS3Key ? 'cas' : 'legacy'}</span>
       <div class="min-w-0 flex items-center gap-1 text-[9px]">
-        ${hosts.map((h,i) => html`
-          <span key=${h.id} class=${`px-1 py-0.5 tabular-nums ${presence[i] ? 'text-emerald-400 bg-emerald-950/30' : 'text-zinc-700 bg-zinc-950/30'}`}
-            title=${`${h.publicIp}: ${presence[i] ? STATUS_PRESENT + ' present' : STATUS_ABSENT + ' absent'}`}>
-            ${h.publicIp.split('.').slice(-1)[0]} ${presence[i] ? STATUS_PRESENT : STATUS_ABSENT}
-          </span>`)}
+        ${hosts.map((h,i) => {
+          const st = PRESENCE_STYLE[presence[i]] || PRESENCE_STYLE.absent;
+          return html`
+            <span key=${h.id} class=${`px-1 py-0.5 tabular-nums ${st.cls}`}
+              title=${`${h.publicIp}: ${st.tip}`}>
+              ${h.publicIp.split('.').slice(-1)[0]} ${st.sym}
+            </span>`;
+        })}
       </div>
       <span class="text-zinc-300 tabular-nums text-right">${live}</span>
       <span class="text-zinc-600 tabular-nums text-right">${total}</span>
@@ -1534,6 +1551,17 @@ const TopologyView = ({ token }) => {
   const totalLiveSbx = tagged.reduce((acc, t) => acc + (t.liveSbx ?? 0), 0);
   const totalCasBytes = hosts.reduce((acc, h) => acc + (h.metadata?.templatePresence?.casChunksBytes || 0), 0);
 
+  // Coverage roll-up: for each chunked template, count how many hosts have
+  // it in rootfs vs warm vs absent. Drives the "fully covered" indicator at
+  // the top — green when every chunked template is rootfs OR warm on every
+  // host (= every spawn is at worst ~800 ms).
+  let fullyCoveredChunked = 0;
+  for (const t of tagged) {
+    if (t._cls.tag !== 'ok') continue;
+    const p = templatePresenceByHost(t, hosts);
+    if (p.every(s => s === 'rootfs' || s === 'warm')) fullyCoveredChunked++;
+  }
+
   let visible = tagged;
   if (filter === 'active') visible = tagged.filter(t => (t.liveSbx ?? 0) > 0 || t._cls.tag === 'needs_chunk' || t._cls.tag === 'missing');
   if (filter === 'needs-attention') visible = tagged.filter(t => t._cls.tag === 'needs_chunk' || t._cls.tag === 'missing');
@@ -1556,11 +1584,12 @@ const TopologyView = ({ token }) => {
       ${toast && html`<div class="border border-purple-700/40 bg-purple-950/20 px-3 py-1.5 text-[11px] text-purple-200">${toast}</div>`}
 
       <!-- Cluster health header -->
-      <div class="border border-zinc-800 bg-black p-3 grid gap-3 items-center" style=${{gridTemplateColumns: 'minmax(0,1fr) auto auto auto auto'}}>
+      <div class="border border-zinc-800 bg-black p-3 grid gap-3 items-center" style=${{gridTemplateColumns: 'minmax(0,1.4fr) auto auto auto auto auto'}}>
         <div class="min-w-0">
           <div class="text-[11px] text-zinc-200 font-medium">cluster topology</div>
           <div class="text-[9px] text-zinc-600 font-mono truncate">S3: ${s3.endpoint || '—'}/${s3.bucket || '—'}/${s3.prefix || ''}</div>
         </div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.emerald.text}`}>${fullyCoveredChunked}/${sum.ok ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">warm-everywhere</div></div>
         <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.emerald.text}`}>${sum.ok ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">chunked ok</div></div>
         <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.amber.text}`}>${sum.needs_chunk ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">needs chunk</div></div>
         <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.red.text}`}>${sum.missing ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">file missing</div></div>
@@ -1614,12 +1643,19 @@ const TopologyView = ({ token }) => {
         <${ActivityStrip} rows=${activity || []} />
       </div>
 
-      <div class="text-[9px] text-zinc-700 px-3">
-        <span class=${ToneCls.emerald.text}>■</span> chunked OK ·
-        <span class=${ToneCls.amber.text}>■</span> legacy needs chunkify ·
-        <span class=${ToneCls.red.text}>■</span> file missing (broken — sandbox spawns fail) ·
-        <span class=${ToneCls.zinc.text}>■</span> ready but unused (safe to delete) ·
-        polls every 3 s · presence heartbeat is 30 s.
+      <div class="text-[9px] text-zinc-700 px-3 space-y-0.5">
+        <div>
+          template health: <span class=${ToneCls.emerald.text}>■</span> chunked OK ·
+          <span class=${ToneCls.amber.text}>■</span> legacy needs chunkify ·
+          <span class=${ToneCls.red.text}>■</span> file missing (broken) ·
+          <span class=${ToneCls.zinc.text}>■</span> ready but unused
+        </div>
+        <div>
+          per-host presence: <span class="text-emerald-400">${STATUS_PRESENT}</span> rootfs (sub-second spawn) ·
+          <span class="text-cyan-300">${STATUS_WARM}</span> chunks pre-warmed (~800 ms cold) ·
+          <span class="text-zinc-700">${STATUS_ABSENT}</span> not local (full S3 fetch)
+        </div>
+        <div>polls every 3 s · presence + warmer heartbeat every 30 s.</div>
       </div>
     </div>`;
 };

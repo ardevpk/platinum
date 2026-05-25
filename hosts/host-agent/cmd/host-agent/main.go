@@ -99,6 +99,11 @@ var (
 	// s3Client when S3 is configured. nil ⇒ chunked templates are unsupported
 	// on this host (legacy host-pinned templates still work).
 	casMat *cas.Materializer
+	// Background chunk pre-warmer. Pulls the chunks of region-matched
+	// chunked templates that this host hasn't already materialized, so
+	// the next cold spawn hits the chunks-cached fast path (~800 ms)
+	// instead of the cold path (5-100 s). Throttled by CPU%.
+	casWarm *cas.Warmer
 )
 
 func parseEnvInt(k string, dflt int) int {
@@ -227,7 +232,17 @@ func main() {
 		} else {
 			s3Client = c
 			casMat = cas.NewMaterializer(c.Mc(), c.Bucket(), c.KeyPrefix())
-			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer ready)",
+			// Throttle the warmer when the host is genuinely busy serving
+			// real spawns. The heartbeat already polls readCPUUsedPct(); use
+			// the most recent sample. Above 70% real-CPU we pause warming
+			// — the warmer's 5 s outer tick will re-check.
+			casWarm = cas.NewWarmer(c.Mc(), c.Bucket(), func() bool {
+				if pct, _, ok := readCPUUsedPct(); ok && pct > 70 {
+					return true
+				}
+				return false
+			})
+			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready)",
 				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
 		}
 	} else {
@@ -307,10 +322,18 @@ func main() {
 		go startVsockRPCProxy(addr)
 	}
 
-	// 3. Heartbeat loop
+	// 3. Background chunk pre-warmer. Pulls chunks for region-matched
+	// chunked templates this host hasn't materialized, so the next cold
+	// spawn hits the chunks-cached materialize fast-path. CP feeds it
+	// targets via the heartbeat response (`warm` field).
+	if casWarm != nil {
+		go casWarm.Run(ctx)
+	}
+
+	// 4. Heartbeat loop
 	go heartbeatLoop(ctx)
 
-	// 4. Command poll loop
+	// 5. Command poll loop
 	pollLoop(ctx)
 }
 
@@ -384,11 +407,32 @@ func heartbeatLoop(ctx context.Context) {
 				// untouched for older CPs.
 				body["templatePresence"] = scanPresence()
 			}
+			// Chunk-warmer: tell CP which templates we've pre-cached chunks
+			// for. CP responds with the list of templates we should still
+			// be warming. Both sides idempotent — if the warmer hasn't
+			// initialized yet (S3 disabled), this is just an empty array.
+			if casWarm != nil {
+				body["warmedTemplates"] = casWarm.Warmed()
+			}
 			var resp struct{
 				Stale     []string `json:"stale"`
 				ReapDisk  []string `json:"reapDisk"`
+				Warm      []struct{
+					TemplateID    string `json:"templateId"`
+					ManifestS3Key string `json:"manifestS3Key"`
+					TotalSize     int64  `json:"totalSizeBytes"`
+				} `json:"warm"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil { continue }
+			if casWarm != nil && len(resp.Warm) > 0 {
+				targets := make([]cas.WarmTarget, 0, len(resp.Warm))
+				for _, w := range resp.Warm {
+					targets = append(targets, cas.WarmTarget{
+						TemplateID: w.TemplateID, ManifestS3Key: w.ManifestS3Key, TotalSize: w.TotalSize,
+					})
+				}
+				casWarm.Enqueue(targets)
+			}
 			for _, sid := range resp.Stale {
 				log.Printf("[host-agent] heartbeat: control plane says %s is stale — reaping", sid)
 				reapStaleVM(sid)

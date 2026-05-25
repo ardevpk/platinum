@@ -70,6 +70,14 @@ const HeartbeatBody = z.object({
     casChunksBytes: z.number().int().nonnegative(),
     kernelPresent:  z.boolean(),
   }).optional(),
+  // Set of template_ids the host-agent's chunk-warmer has finished
+  // pre-fetching since its last process start. The CP uses this to know
+  // which chunked templates DON'T need to appear in the response's
+  // `warm` list — closes the loop. After a host-agent restart this set
+  // resets to empty and the warmer re-verifies (no S3 fetches, just
+  // os.Stat per chunk), so the CP will briefly re-send a warm list it
+  // doesn't need to. Safe + self-clearing.
+  warmedTemplates: z.array(z.string()).optional(),
 });
 
 const CompleteBody = z.object({
@@ -170,7 +178,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.cpuUsedPct !== undefined) md.cpu_used_pct = Math.round(body.cpuUsedPct * 10) / 10;
@@ -180,6 +188,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.templatePresence !== undefined) {
         md.templatePresence    = body.templatePresence;
         md.templatePresenceAt  = new Date().toISOString();
+      }
+      // Set of templates whose chunks the host has pre-warmed since its
+      // process start. Drives the cyan ◐ glyph in the topology view AND
+      // is read below to decide what to put in the `warm` response field.
+      if (body.warmedTemplates !== undefined) {
+        md.warmedTemplates = body.warmedTemplates;
       }
       md.cpu_used_at = new Date().toISOString();
       upd.metadata = md;
@@ -232,7 +246,55 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         reapDisk = dirs.filter(d => !keep.has(d));
       }
     }
-    return c.json({ ok: true, stale, reapDisk });
+    // Chunk-warmer feed: which chunked templates should this host pre-fetch?
+    // Filter to (a) state=ready, (b) has manifestS3Key, (c) region matches
+    // host OR is global (null region), (d) host doesn't already have the
+    // rootfs file locally (per its last templatePresence heartbeat), and
+    // (e) host hasn't already reported it as warmed.
+    //
+    // Capped at 8 entries per heartbeat to bound the response size. The
+    // warmer drains its queue between heartbeats, so any deferred entries
+    // come back next tick. Send empty list when S3 isn't configured for
+    // the cluster (PT_S3_* unset) — there's nothing to warm.
+    let warm: Array<{ templateId: string; manifestS3Key: string; totalSizeBytes: number }> = [];
+    if (process.env.PT_S3_BUCKET) {
+      const [hostRow] = await db.select({ region: hosts.region, metadata: hosts.metadata })
+        .from(hosts).where(eq(hosts.id, id)).limit(1);
+      if (hostRow) {
+        const md: any = hostRow.metadata ?? {};
+        const presence = md?.templatePresence?.templates ?? [];
+        const alreadyMaterialized = new Set<string>(
+          (presence as any[]).filter(p => p.hasRootfs).map(p => p.name),
+        );
+        const alreadyWarmed = new Set<string>((md?.warmedTemplates as string[]) ?? []);
+        const { templates: tplT } = await import('../db/schema');
+        const cand = await db.execute(sql`
+          SELECT id, name, rootfs_path, manifest_s3_key, total_size_bytes
+            FROM ${tplT}
+           WHERE state = 'ready'
+             AND manifest_s3_key IS NOT NULL
+             AND (region IS NULL OR region = ${hostRow.region})
+           ORDER BY created_at DESC
+           LIMIT 64
+        `) as any[];
+        for (const t of cand) {
+          if (alreadyWarmed.has(t.id)) continue;
+          // Pull the on-disk dir name out of rootfs_path so we can match
+          // against the host's templatePresence heartbeat.
+          const m = String(t.rootfs_path || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
+          const dirName = m ? m[1] : null;
+          if (dirName && alreadyMaterialized.has(dirName)) continue;
+          warm.push({
+            templateId:    t.id,
+            manifestS3Key: t.manifest_s3_key,
+            totalSizeBytes: Number(t.total_size_bytes ?? 0),
+          });
+          if (warm.length >= 8) break;
+        }
+      }
+    }
+
+    return c.json({ ok: true, stale, reapDisk, warm });
   })
 
   // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.
