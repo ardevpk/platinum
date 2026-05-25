@@ -12,6 +12,20 @@ warn() { printf "\033[33m⚠ %s\033[0m\n" "$*"; }
 log "1/10 apt update + install base packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
+# Role split: sandbox hosts don't need Postgres (only the control plane
+# does). Skip the DB packages + setup when PT_HOST_ROLE=sandbox. Default
+# stays "all" so existing operators don't get a behaviour change.
+HOST_ROLE="${PT_HOST_ROLE:-all}"
+case "$HOST_ROLE" in
+  sandbox|cp|all) ;;
+  *) echo "PT_HOST_ROLE must be one of sandbox|cp|all (got: $HOST_ROLE)"; exit 1 ;;
+esac
+PG_PKGS="postgresql-16 postgresql-contrib"
+if [ "$HOST_ROLE" = "sandbox" ]; then
+  PG_PKGS=""
+  log "PT_HOST_ROLE=sandbox — skipping Postgres install + setup"
+fi
+
 # Core packages (load-bearing — install must succeed).
 apt-get install -y -q \
   qemu-utils xfsprogs nftables wireguard \
@@ -22,9 +36,9 @@ apt-get install -y -q \
   clang llvm libbpf-dev linux-tools-common \
   podman buildah skopeo debootstrap \
   golang-go rustc cargo \
-  postgresql-16 postgresql-contrib \
+  $PG_PKGS \
   bridge-utils iproute2 iputils-ping
-ok "core packages installed"
+ok "core packages installed (role=$HOST_ROLE)"
 
 # Kernel-version-specific packages (linux-headers / linux-tools). On stock
 # Ubuntu metal these resolve cleanly; on custom or non-Ubuntu kernels
@@ -197,43 +211,51 @@ systemctl enable --now nftables >/dev/null 2>&1
 nft -f /etc/nftables.conf
 ok "nftables base rules loaded"
 
-log "10/11 local Postgres for dev (managed Postgres can replace later)"
-# Generate a fresh DB password if /etc/dnah/postgres-password doesn't exist.
-# Lives outside /opt/platinum so re-running bootstrap doesn't rotate it.
-install -d -m 0750 -o root -g root /etc/dnah
-PG_PW_FILE=/etc/dnah/postgres-password
-if [ ! -f "$PG_PW_FILE" ]; then
-  install -m 0600 -o root -g root /dev/null "$PG_PW_FILE"
-  openssl rand -hex 32 > "$PG_PW_FILE"
-  ok "Postgres password generated → $PG_PW_FILE"
-fi
-PG_PW=$(cat "$PG_PW_FILE")
-if ! sudo -u postgres psql -lqt | cut -d\| -f1 | grep -qw daytonah; then
-  sudo -u postgres psql -c "CREATE USER daytonah_admin WITH PASSWORD '$PG_PW';"
-  sudo -u postgres psql -c "CREATE DATABASE daytonah OWNER daytonah_admin;"
-  sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE daytonah TO daytonah_admin;"
-  ok "Postgres DB 'daytonah' created (user daytonah_admin)"
+if [ "$HOST_ROLE" = "sandbox" ]; then
+  log "10/11 Postgres skipped (PT_HOST_ROLE=sandbox)"
 else
-  # Reset the password to the file in case it was rotated externally.
-  sudo -u postgres psql -c "ALTER USER daytonah_admin WITH PASSWORD '$PG_PW';" >/dev/null
+  log "10/11 local Postgres for dev (managed Postgres can replace later)"
+  # Generate a fresh DB password if /etc/dnah/postgres-password doesn't exist.
+  # Lives outside /opt/platinum so re-running bootstrap doesn't rotate it.
+  install -d -m 0750 -o root -g root /etc/dnah
+  PG_PW_FILE=/etc/dnah/postgres-password
+  if [ ! -f "$PG_PW_FILE" ]; then
+    install -m 0600 -o root -g root /dev/null "$PG_PW_FILE"
+    openssl rand -hex 32 > "$PG_PW_FILE"
+    ok "Postgres password generated → $PG_PW_FILE"
+  fi
+  PG_PW=$(cat "$PG_PW_FILE")
+  if ! sudo -u postgres psql -lqt | cut -d\| -f1 | grep -qw daytonah; then
+    sudo -u postgres psql -c "CREATE USER daytonah_admin WITH PASSWORD '$PG_PW';"
+    sudo -u postgres psql -c "CREATE DATABASE daytonah OWNER daytonah_admin;"
+    sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE daytonah TO daytonah_admin;"
+    ok "Postgres DB 'daytonah' created (user daytonah_admin)"
+  else
+    # Reset the password to the file in case it was rotated externally.
+    sudo -u postgres psql -c "ALTER USER daytonah_admin WITH PASSWORD '$PG_PW';" >/dev/null
+  fi
+  PG_HBA=$(ls /etc/postgresql/*/main/pg_hba.conf 2>/dev/null | head -1)
+  if [ -n "$PG_HBA" ] && ! grep -q "daytonah" "$PG_HBA"; then
+    echo "host    daytonah  daytonah_admin  127.0.0.1/32  scram-sha-256" >> "$PG_HBA"
+    systemctl reload postgresql || true
+  fi
+  ok "Postgres reachable on 127.0.0.1:5432"
 fi
-PG_HBA=$(ls /etc/postgresql/*/main/pg_hba.conf 2>/dev/null | head -1)
-if [ -n "$PG_HBA" ] && ! grep -q "daytonah" "$PG_HBA"; then
-  echo "host    daytonah  daytonah_admin  127.0.0.1/32  scram-sha-256" >> "$PG_HBA"
-  systemctl reload postgresql || true
-fi
-ok "Postgres reachable on 127.0.0.1:5432"
 
-log "11/11 install Bun (control plane + edge proxy runtime)"
-if ! command -v bun >/dev/null 2>&1; then
-  curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || {
-    echo "[!] Bun install failed — install manually: https://bun.sh/install"; exit 4;
-  }
-  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
-  ok "Bun installed → /usr/local/bin/bun ($(/usr/local/bin/bun --version))"
+if [ "$HOST_ROLE" = "sandbox" ]; then
+  log "11/11 Bun skipped (PT_HOST_ROLE=sandbox — bun only used by CP + edge-proxy)"
 else
-  ln -sf "$(command -v bun)" /usr/local/bin/bun 2>/dev/null || true
-  ok "Bun already present ($(bun --version))"
+  log "11/11 install Bun (control plane + edge proxy runtime)"
+  if ! command -v bun >/dev/null 2>&1; then
+    curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || {
+      echo "[!] Bun install failed — install manually: https://bun.sh/install"; exit 4;
+    }
+    install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
+    ok "Bun installed → /usr/local/bin/bun ($(/usr/local/bin/bun --version))"
+  else
+    ln -sf "$(command -v bun)" /usr/local/bin/bun 2>/dev/null || true
+    ok "Bun already present ($(bun --version))"
+  fi
 fi
 
 cat <<EOF

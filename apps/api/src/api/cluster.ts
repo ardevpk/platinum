@@ -16,8 +16,14 @@ import { hosts, hostBootstrapTokens, sandboxes } from '../db/schema';
 import { sha256Hex } from '../crypto';
 import type { AuthCtx } from '../auth';
 
-const TOKEN_TTL_MS = 60 * 60 * 1000;   // 1h default
-const TOKEN_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+// Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
+// case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
+// token expired before the host was even SSH-reachable, and the user had
+// to mint a new one. 24h covers realistic "I'll set up this host later
+// today" flows without weakening single-use security (token still spent
+// by the FIRST /register call). MAX bumped to 7d for fleet-rollout scripts.
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;          // 24h default
+const TOKEN_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;  // 7d ceiling
 
 function b32(n: number): string {
   // base32-ish — alphanumeric, URL-safe, 5 bits/char. Crypto-random.

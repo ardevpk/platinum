@@ -267,10 +267,11 @@ echo "[install] binaries installed"
 
 cd "$INSTALL_DIR"
 
-# Phase 1: base packages, XFS, KSM, sysctls, GRUB hardening. Postgres is
-# only useful on the CP, but 01-bootstrap installs it everywhere — harmless
-# (the service stays idle on sandbox hosts).
-infra/01-bootstrap.sh
+# Phase 1: base packages, XFS, KSM, sysctls, GRUB hardening.
+# PT_HOST_ROLE=sandbox skips Postgres + Bun installation — this script
+# only ever runs on sandbox hosts; the CP is provisioned separately and
+# would set PT_HOST_ROLE=cp (or unset, which defaults to "all").
+PT_HOST_ROLE=sandbox infra/01-bootstrap.sh
 # Phase 2: bridge + NAT + persistent systemd unit
 infra/03-network.sh
 # Phase 3: Cloud Hypervisor + virtiofsd
