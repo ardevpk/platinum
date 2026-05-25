@@ -315,6 +315,18 @@ func main() {
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
 
+	// 1.1. Self-test, then flip to 'ready'. /register parked us at
+	// state='verifying' (for bootstrap-token-authed registers), so the CP
+	// scheduler is currently skipping us. We won't get any sandbox.create
+	// commands until we POST /state {state:'ready'}. If self-test fails the
+	// host stays 'verifying' indefinitely (visible in the dashboard, no
+	// user impact) until the operator fixes the issue and restarts.
+	if err := runSelfTestAndMarkReady(); err != nil {
+		log.Printf("[host-agent] self-test FAILED: %v — staying in 'verifying' state; scheduler will not place sandboxes here", err)
+		// Don't exit — heartbeats keep flowing so the operator can see the
+		// host + drain/delete it from the dashboard.
+	}
+
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
@@ -393,6 +405,47 @@ func main() {
 }
 
 // ───────────────────────── Control plane RPC ─────────────────────────
+
+// runSelfTestAndMarkReady performs the minimum checks that prove this host
+// can actually launch sandboxes, then POSTs /state {state:'ready'} so the
+// scheduler starts placing sandboxes here. If any check fails we return
+// an error — the caller logs it and we stay in 'verifying' state until
+// the next host-agent restart.
+//
+// The checks are deliberately cheap (no real VM spawn) so they don't
+// burn time on every restart. The 2 things that matter for the
+// scheduler-routes-sandbox-here decision:
+//
+//  1. /dev/kvm exists (otherwise CH cannot start any VM)
+//  2. data root is writable (otherwise rootfs reflinks fail)
+//
+// We do NOT actually start a probe sandbox — those involve network setup,
+// bridge attach, etc. that have side effects and are themselves tested by
+// the first real spawn the scheduler hands us.
+func runSelfTestAndMarkReady() error {
+	if _, err := os.Stat("/dev/kvm"); err != nil {
+		return fmt.Errorf("/dev/kvm not present: %w (this host can't run sandboxes — install on bare metal with VT-x/AMD-V enabled)", err)
+	}
+	if err := os.MkdirAll(dataRoot, 0755); err != nil {
+		return fmt.Errorf("data root %s not writable: %w", dataRoot, err)
+	}
+	probe := filepath.Join(dataRoot, ".self-test-write")
+	if err := os.WriteFile(probe, []byte("ok"), 0644); err != nil {
+		return fmt.Errorf("can't write to %s: %w", dataRoot, err)
+	}
+	_ = os.Remove(probe)
+
+	// Flip state → ready. The state endpoint requires admin; our host
+	// api key carries 'host:*' scope which authenticate() upgrades to
+	// admin role.
+	body := map[string]any{"state": "ready"}
+	var resp any
+	if err := postJSON("/internal/hosts/"+hostID+"/state", body, &resp); err != nil {
+		return fmt.Errorf("POST /state ready: %w", err)
+	}
+	log.Printf("[host-agent] self-test passed → state=ready")
+	return nil
+}
 
 func register() (string, error) {
 	cpu, ram, disk := hostCapacity()

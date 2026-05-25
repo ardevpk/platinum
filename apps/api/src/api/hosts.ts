@@ -107,11 +107,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/register', async (c) => {
     const body = RegisterBody.parse(await c.req.json());
     const id = body.id ?? `host_${ulid()}`;
+    // Bootstrap-token-authed registers are FIRST-TIME inserts from a brand-
+    // new host. We park them at state='verifying' so the scheduler doesn't
+    // hand them sandboxes before the host-agent finishes self-test + flips
+    // itself to 'ready' via /state. ADMIN_TOKEN registers (CP-local
+    // host-agent, manual provisioning) land 'ready' as before.
+    const auth = c.get('auth');
+    const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
+    const initialState = bs ? 'verifying' : 'ready';
     await db.insert(hosts).values({
       id,
       region: body.region, zone: body.zone,
       publicIp: body.publicIp, internalIp: body.internalIp,
-      state: 'ready',
+      state: initialState,
       cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
       gpuTotal: body.gpuTotal,
       lastHeartbeat: new Date(),
@@ -127,12 +135,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         publicIp: body.publicIp, internalIp: body.internalIp,
         cpuTotal: body.cpuTotal, ramTotalMb: body.ramTotalMb, diskTotalGb: body.diskTotalGb,
         gpuTotal: body.gpuTotal,
-        state: 'ready', agentVersion: body.agentVersion,
+        // Re-registration of an EXISTING host preserves whatever state it
+        // was in (ready / draining / quarantined). We don't bounce a busy
+        // host back to verifying just because the host-agent restarted.
+        agentVersion: body.agentVersion,
         lastHeartbeat: new Date(),
         metadata: body.metadata as any,
-        // Only update provider* fields if the agent reports them — preserves
-        // the existing label for re-registered manual hosts that don't ship
-        // PROVIDER env vars.
         ...(body.provider           ? { provider:           body.provider }           : {}),
         ...(body.providerInstanceId ? { providerInstanceId: body.providerInstanceId } : {}),
         ...(body.providerRegion     ? { providerRegion:     body.providerRegion }     : {}),
@@ -148,8 +156,6 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //
     // ADMIN_TOKEN-authed registrations (CP-local + manually-bootstrapped
     // hosts) skip this — they're already using a long-lived credential.
-    const auth = c.get('auth');
-    const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
     if (bs) {
       const { hostBootstrapTokens } = await import('../db/schema');
       await db.update(hostBootstrapTokens)

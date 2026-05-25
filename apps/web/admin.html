@@ -62,6 +62,7 @@ import {
   Server, Box, FileBox, Activity, ClipboardList, DollarSign, LogOut, RefreshCw,
   Plus, ChevronRight, Cpu, MemoryStick, HardDrive, Network,
   Gauge, TrendingUp, AlertTriangle, AlertCircle, CheckCircle2, Users, Clock,
+  ShieldOff,
 } from 'https://esm.sh/lucide-react@0.395.0?deps=react@18.3.1';
 
 const html = htm.bind(React.createElement);
@@ -138,6 +139,12 @@ const Badge = ({ state, children }) => {
     'failed-start':'text-red-300 border-red-500/40',
     failed: 'text-red-300 border-red-500/40',
     lost:   'text-red-300 border-red-500/40',
+    // New host parked at verifying until host-agent self-test passes. The
+    // scheduler treats it the same as draining (skip) — surface it amber
+    // so the operator sees something's pending.
+    verifying:   'text-amber-300 border-amber-500/40',
+    draining:    'text-amber-300 border-amber-500/40',
+    quarantined: 'text-red-300 border-red-500/40',
   }[state] || 'text-zinc-400 border-zinc-700';
   return html`<span class=${`inline-flex items-center px-1.5 py-0.5 text-[10px] tracking-wider uppercase border ${c}`}>${children ?? state}</span>`;
 };
@@ -331,7 +338,65 @@ const OverviewBar = ({ data }) => {
 };
 
 // ── HOSTS ────────────────────────────────────────────────────────────────
-const HostsView = ({ hosts }) => {
+// Host action buttons — enable / drain / quarantine / delete.
+// Hits /v1/admin/hosts/:id/state for state changes, DELETE for removal.
+// State machine (host-agent + scheduler enforce these):
+//   verifying    → set by /register for new bootstrap-token hosts;
+//                  host-agent flips → ready after self-test
+//   ready        → scheduler places sandboxes here
+//   draining     → scheduler skips; existing sandboxes keep running
+//   quarantined  → scheduler skips; operator must promote back to ready
+//   lost         → set by reconciler after 5 min of no heartbeat (auto-recovers
+//                  on next heartbeat). Not directly settable.
+const HostActions = ({ host, onAction }) => {
+  const [busy, setBusy] = useState(null);
+  const setState = async (state, opts = {}) => {
+    const label = host.id.slice(0, 24);
+    if (opts.confirm && !confirm(`${state.toUpperCase()} ${label}?\n\n${opts.warning || ''}`)) return;
+    setBusy(state);
+    try {
+      const r = await fetch(`/v1/admin/hosts/${host.id}/state`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ state }),
+      });
+      if (!r.ok) {
+        const txt = await r.text();
+        alert(`set state=${state} failed: ${r.status} ${txt}`);
+      } else {
+        onAction?.(`${label} → ${state}`);
+      }
+    } finally { setBusy(null); }
+  };
+  const remove = async () => {
+    const label = host.id.slice(0, 24);
+    if (!confirm(`DELETE ${label}?\n\nIrreversible. The host's row + apiKey are removed from the DB. Any sandboxes still on it must be drained first or the delete will be refused.`)) return;
+    setBusy('delete');
+    try {
+      const r = await fetch(`/v1/admin/hosts/${host.id}`, { method: 'DELETE', credentials: 'include' });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) alert(`delete failed: ${r.status} ${j.error || ''}${j.sandbox_count ? ` (${j.sandbox_count} sandbox(es) — drain first)` : ''}`);
+      else onAction?.(`${label} deleted`);
+    } finally { setBusy(null); }
+  };
+  // Build the set of available actions based on current state.
+  const st = host.state;
+  return html`
+    <div class="flex items-center gap-0.5">
+      ${st !== 'ready' && st !== 'lost' && html`
+        <${IconBtn} icon=${Play} label=${st === 'verifying' ? 'force ready (skip self-test)' : 'enable (scheduler will place sandboxes)'} tone="success" loading=${busy === 'ready'} onClick=${() => setState('ready', {confirm: st === 'verifying', warning: 'self-test has not signalled ready yet. Force only if you trust this host.'})} />
+      `}
+      ${st === 'ready' && html`
+        <${IconBtn} icon=${Pause} label="drain (existing sandboxes keep running, no new placements)" loading=${busy === 'draining'} onClick=${() => setState('draining')} />
+      `}
+      ${st !== 'quarantined' && st !== 'verifying' && html`
+        <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing sandboxes here. Operator must re-enable manually.'})} />
+      `}
+      <${IconBtn} icon=${Trash2} label="delete host (irreversible)" tone="danger" loading=${busy === 'delete'} onClick=${remove} />
+    </div>`;
+};
+
+const HostsView = ({ hosts, onAction }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
   if (hosts.length <= 12) {
     return html`
@@ -359,9 +424,9 @@ const HostsView = ({ hosts }) => {
                   <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-emerald-500" style=${{width:`${ramPct}%`}}/></div>
                 </div>
               </div>
-              <div class="mt-3 flex items-center justify-between text-[10px] text-zinc-600">
-                <span>${ageStr(h.lastHeartbeat)} ago</span>
-                <span>${h.agentVersion || ''}</span>
+              <div class="mt-3 flex items-center justify-between gap-2 text-[10px] text-zinc-600">
+                <span>${ageStr(h.lastHeartbeat)} ago · ${h.agentVersion || ''}</span>
+                <${HostActions} host=${h} onAction=${onAction} />
               </div>
             </div>`;
         })}
@@ -371,7 +436,7 @@ const HostsView = ({ hosts }) => {
     <table class="w-full text-xs">
       <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
         <th class="py-2 px-3">id</th><th>region/zone</th><th>state</th>
-        <th>cpu</th><th>ram</th><th>disk</th><th>heartbeat</th><th class="px-3">agent</th>
+        <th>cpu</th><th>ram</th><th>disk</th><th>heartbeat</th><th>agent</th><th class="px-3"></th>
       </tr></thead>
       <tbody>${hosts.map(h => html`
         <tr key=${h.id} class="border-b border-zinc-900">
@@ -382,7 +447,8 @@ const HostsView = ({ hosts }) => {
           <td class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</td>
           <td class="tabular-nums">${h.diskAllocatedGb}/${h.diskTotalGb}g</td>
           <td class="text-zinc-500">${ageStr(h.lastHeartbeat)}</td>
-          <td class="px-3 text-zinc-600">${h.agentVersion || ''}</td>
+          <td class="text-zinc-600">${h.agentVersion || ''}</td>
+          <td class="px-3"><${HostActions} host=${h} onAction=${onAction} /></td>
         </tr>`)}</tbody></table>`;
 };
 
@@ -812,6 +878,12 @@ const ScalewayProvisionModal = ({ token, onClose }) => {
 
 // ── HOSTS TAB WRAPPER (adds the action buttons over HostsView) ──────────
 const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
+  const [toast, setToast] = useState(null);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [toast]);
   return html`
     <div>
       <div class="flex items-center gap-2 px-3 py-2 border-b border-zinc-800">
@@ -823,7 +895,8 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
         <${Btn} variant="ghost"   onClick=${onScaleway}>buy scaleway host<//>
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
-      <${HostsView} hosts=${hosts} />
+      ${toast && html`<div class="border-b border-purple-700/40 bg-purple-950/20 px-3 py-1.5 text-[11px] text-purple-200">${toast}</div>`}
+      <${HostsView} hosts=${hosts} onAction=${setToast} />
     </div>`;
 };
 
