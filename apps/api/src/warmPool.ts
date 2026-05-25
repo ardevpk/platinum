@@ -277,6 +277,17 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
         rootfsPath: tpl.rootfsPath,
         volumes: [],
         envVars: cfg.envVars ?? {},
+        // Chunked-template materialization. Mirror of the field set in
+        // /v1/sandboxes (sandboxes.ts) — without these the host-agent's
+        // CAS materializer is bypassed on the builder spawn. If the
+        // target host doesn't already have the rootfs locally (which is
+        // the common case the moment a third host joins the cluster),
+        // startVM's pre-flight stat fails and we get a fast failed-start.
+        // That's what blocked every warm-pool refill on waw-3 until the
+        // template was manually copied over.
+        templateId:     tpl.id,
+        manifestS3Key:  tpl.manifestS3Key ?? undefined,
+        totalSizeBytes: tpl.totalSizeBytes ?? undefined,
         // CH snapshot/restore can't replay the vhost-user virtio-fs handshake
         // across processes — a snapshot taken with --fs hangs on restore.
         // Builders boot without virtio-fs so restored clones come up clean.
@@ -286,15 +297,31 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
       },
     }, tx);
   });
-  console.log(`[warm-pool] building snapshot template '${cfg.snapshotName}' via builder ${builderId}`);
+  console.log(`[warm-pool] building snapshot template '${cfg.snapshotName}' via builder ${builderId} on host=${placement.hostId}`);
 
-  // Kortix cold-boot takes 30-60 s in practice (8 GiB rootfs + s6 service
-  // tree). 30 s timeout was too tight — it failed almost every time on
-  // kortix-computer, leaving the snapshot-template never built on at
-  // least one host. Bump to 120 s with the per-host failure backoff in
-  // maintainOnce to throttle re-attempts.
-  if (!await waitState(builderId, "running", 120000)) {
-    console.warn(`[warm-pool] builder ${builderId} did not reach running within 120s`);
+  // Wait for the builder to reach 'running' OR 'failed-start' — whichever
+  // comes first. waitState short-circuits on failed-start (no time-based
+  // wait there), so a missing-rootfs / vsock-timeout / OOM dies fast and
+  // the per-host backoff kicks in. The deadline below is the WORST case
+  // (cold-boot 8 GiB kortix-computer with first-time CAS materialize from
+  // S3 on a slow link) — under normal conditions waitState returns much
+  // sooner. PT_WARM_BUILDER_DEADLINE_S lets the operator raise it for
+  // exceptionally large templates without a redeploy.
+  const builderDeadlineMs = Math.max(60, parseInt(process.env.PT_WARM_BUILDER_DEADLINE_S ?? '300')) * 1000;
+  const tStart = Date.now();
+  if (!await waitState(builderId, "running", builderDeadlineMs)) {
+    const elapsed = Date.now() - tStart;
+    // Pull the actual reason (failed-start with error_message vs hit
+    // deadline) so the log line points the operator at the real problem
+    // — was it "template rootfs missing", "in-VM agent didn't respond",
+    // or genuinely "took >5 min and we gave up"?
+    const r = await db.execute(sql`
+      SELECT state, error_message FROM ${sandboxes} WHERE id = ${builderId} LIMIT 1`);
+    const row = (r as any[])[0];
+    const reason = row?.state === 'failed-start'
+      ? `failed-start: ${row.error_message ?? '(no error_message)'}`
+      : `deadline ${builderDeadlineMs/1000}s exceeded (state=${row?.state ?? 'unknown'})`;
+    console.warn(`[warm-pool] builder ${builderId} on host=${placement.hostId} did not reach running after ${elapsed}ms — ${reason}`);
     return false;
   }
 
