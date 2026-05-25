@@ -91,7 +91,22 @@ async function tryAllocateOnAnyHost(
         AND ${region ? sql`region = ${region}` : sql`true`}
         AND extract(epoch from now() - last_heartbeat) < 30
         AND COALESCE((metadata->>'cpu_used_pct')::float, 0) < ${HOST_CPU_REFUSE_PCT}
-      ORDER BY (GREATEST(ram_total_mb - ram_allocated_mb, 0) + 1)::float * random() DESC
+      -- Weighted-random lottery: each host's weight is (real-CPU-free × free-RAM).
+      -- Previously we weighted by RAM alone, which preferentially channelled
+      -- placements to the biggest-RAM host even when its actual CPU was
+      -- saturated (steal=93%, real cpu=99%, but RAM still mostly free → kept
+      -- winning the lottery). Adding the (100 - cpu_used_pct) multiplier
+      -- means a host running hot drops to ~1/N of its previous weight, so
+      -- the next-most-loaded host wins by default. Bias toward big hosts
+      -- still applies when both are idle; it just doesn't override actual
+      -- saturation. GREATEST(..., 1) keeps factors from underflowing to 0
+      -- (which would zero the product and exclude the host entirely even
+      -- when it's the only option left).
+      ORDER BY (
+          GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 0), 1)::float
+        * GREATEST(ram_total_mb - ram_allocated_mb, 1)::float
+        * random()
+      ) DESC
       LIMIT 1
       FOR UPDATE
     )

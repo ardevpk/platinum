@@ -528,9 +528,10 @@ func heartbeatLoop(ctx context.Context) {
 			// to read /proc/stat) and gives the CP a number it can alert on
 			// without needing per-host Prometheus scraping. Sent every tick
 			// because it's tiny (one int) and rapidly-changing.
-			if pct, loadAvg, ok := readCPUUsedPct(); ok {
-				body["cpuUsedPct"] = pct
-				body["loadAvg1"]   = loadAvg
+			if pct, steal, loadAvg, ok := readCPUUsedAndStealPct(); ok {
+				body["cpuUsedPct"]  = pct
+				body["cpuStealPct"] = steal
+				body["loadAvg1"]    = loadAvg
 			}
 			if tick % 6 == 0 {
 				if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
@@ -1895,43 +1896,62 @@ func guestReadyTimeout() time.Duration {
 var (
 	prevCPUTotal int64
 	prevCPUIdle  int64
+	prevCPUSteal int64
 )
 func primeCPUStat() {
-	if total, idle, ok := readCPUStat(); ok {
+	if total, idle, steal, ok := readCPUStat(); ok {
 		prevCPUTotal = total
 		prevCPUIdle  = idle
+		prevCPUSteal = steal
 	}
 }
+
+// readCPUUsedPct returns the host's non-idle CPU% (including steal) and
+// load1 over the interval since the last call. The "including steal"
+// semantic is deliberate: when a VPS host's hypervisor saturates and
+// steal-time spikes, *our* processes are blocked waiting for CPU just as
+// surely as if we were saturating ourselves — the scheduler should treat
+// the host as full either way.
+//
+// readCPUStealPct exposes the steal slice separately so the dashboard can
+// show operators WHY a host is hot (our load vs noisy-neighbour hypervisor)
+// without confusing the scheduler's binary "is it saturated" decision.
 func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
-	total, idle, gotStat := readCPUStat()
-	if !gotStat || prevCPUTotal == 0 { return 0, 0, false }
+	pct, _, loadAvg, ok = readCPUUsedAndStealPct()
+	return
+}
+func readCPUUsedAndStealPct() (used float64, steal float64, loadAvg float64, ok bool) {
+	total, idle, stealNow, gotStat := readCPUStat()
+	if !gotStat || prevCPUTotal == 0 { return 0, 0, 0, false }
 	dt := total - prevCPUTotal
 	di := idle  - prevCPUIdle
-	prevCPUTotal, prevCPUIdle = total, idle
-	if dt <= 0 { return 0, 0, false }
-	pct = 100.0 * float64(dt - di) / float64(dt)
-	// Read /proc/loadavg first field
+	ds := stealNow - prevCPUSteal
+	prevCPUTotal, prevCPUIdle, prevCPUSteal = total, idle, stealNow
+	if dt <= 0 { return 0, 0, 0, false }
+	used  = 100.0 * float64(dt - di) / float64(dt)
+	steal = 100.0 * float64(ds)      / float64(dt)
 	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
 		fmt.Sscanf(string(b), "%f", &loadAvg)
 	}
-	return pct, loadAvg, true
+	return used, steal, loadAvg, true
 }
-func readCPUStat() (total, idle int64, ok bool) {
+func readCPUStat() (total, idle, steal int64, ok bool) {
 	b, err := os.ReadFile("/proc/stat")
-	if err != nil { return 0, 0, false }
+	if err != nil { return 0, 0, 0, false }
 	// First line: "cpu  user nice sys idle iowait irq softirq steal guest guest_nice"
 	line := strings.SplitN(string(b), "\n", 2)[0]
 	fields := strings.Fields(line)
-	if len(fields) < 5 || fields[0] != "cpu" { return 0, 0, false }
+	if len(fields) < 5 || fields[0] != "cpu" { return 0, 0, 0, false }
 	var sum int64
-	var idleVal int64
+	var idleVal, stealVal int64
 	for i := 1; i < len(fields); i++ {
 		v, err := strconv.ParseInt(fields[i], 10, 64)
-		if err != nil { return 0, 0, false }
+		if err != nil { return 0, 0, 0, false }
 		sum += v
-		if i == 4 { idleVal = v }       // /proc/stat field 4 = idle (post-cpu-name shift = index 3 of fields[1:])
+		if i == 4 { idleVal  = v }   // /proc/stat columns 1..N; field 4 (1-indexed) = idle
+		if i == 8 { stealVal = v }   // field 8 = steal
 	}
-	return sum, idleVal, true
+	return sum, idleVal, stealVal, true
 }
 
 func hostCapacity() (cpu, ramMb, diskGb int) {

@@ -54,6 +54,13 @@ const HeartbeatBody = z.object({
   // The scheduler uses it to refuse new placements when the host is
   // genuinely saturated, regardless of overcommit math.
   cpuUsedPct: z.number().min(0).max(100).optional(),
+  // Steal slice of cpu_used_pct, reported separately so the dashboard can
+  // show "99% on this host, BUT 93 of those points are hypervisor steal
+  // (noisy neighbour)" rather than letting an operator misread it as
+  // "our processes are saturating the box". Scheduler still uses
+  // cpuUsedPct (which includes steal) for its refuse-gate — when steal
+  // is high our processes are stuck waiting anyway.
+  cpuStealPct: z.number().min(0).max(100).optional(),
   loadAvg1:   z.number().min(0).optional(),
   // Per-host template materialization snapshot. Sent every ~30s alongside
   // diskJailDirs (same cadence — both are bounded-cost dir walks). Stashed
@@ -230,11 +237,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
-      if (body.cpuUsedPct !== undefined) md.cpu_used_pct = Math.round(body.cpuUsedPct * 10) / 10;
-      if (body.loadAvg1   !== undefined) md.load1        = Math.round(body.loadAvg1   * 100) / 100;
+      if (body.cpuUsedPct  !== undefined) md.cpu_used_pct  = Math.round(body.cpuUsedPct  * 10) / 10;
+      if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
+      if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
       // Template-presence snapshot. Stamped with its own timestamp so the
       // dashboard can dim stale entries (e.g. if host stopped reporting).
       if (body.templatePresence !== undefined) {
