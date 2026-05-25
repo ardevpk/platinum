@@ -354,6 +354,58 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         stale = owned.filter(sid => !live.has(sid));
       }
     }
+    // Inverse direction: reap PHANTOMS — sandboxes the DB thinks are running
+    // on THIS host but the host's owned set doesn't include. That row is a
+    // ghost from a dead CH process (h1 restart with no recovery, OOM-kill,
+    // orphan-sweep race, etc.) and Kortix would otherwise keep talking to a
+    // listener that doesn't exist (it just hit this — 25 rows from yesterday
+    // were still 'running' even though the VMs were long gone). Event-driven:
+    // the heartbeat IS the signal. 60 s grace window so fresh starts (which
+    // get the 'running' state set BEFORE the host's next heartbeat ticks)
+    // don't get false-positive reaped. Only fires when ownedSandboxes is
+    // present in the payload — old host-agents that don't send it stay
+    // unaffected so a partial roll-out can't reap everything.
+    let phantoms: string[] = [];
+    if (body.ownedSandboxes !== undefined) {
+      const owned = (body.ownedSandboxes || []).slice(0, 2000)
+        .filter(s => /^sbx_[A-Z0-9]+$/.test(s));
+      const ownedLit = owned.length ? `{${owned.join(',')}}` : '{}';
+      const rows = await db.execute(sql`
+        SELECT id FROM ${sandboxes}
+         WHERE host_id = ${id}
+           AND deleted_at IS NULL
+           AND state = 'running'
+           AND started_at < NOW() - INTERVAL '60 seconds'
+           AND NOT (id = ANY(${ownedLit}::text[]))
+      `);
+      phantoms = (rows as any[]).map(r => r.id);
+      if (phantoms.length) {
+        const phLit = `{${phantoms.join(',')}}`;
+        // Mark failed-start so capacity releases via the same path normal
+        // failures take. Don't delete — preserves audit/billing trail and
+        // lets the operator inspect via the dashboard.
+        await db.execute(sql`
+          UPDATE ${sandboxes}
+             SET state='failed-start',
+                 stopped_at=NOW(),
+                 error_message='reaped: VM not in host ownedSandboxes for >60s (host=' || ${id} || ')'
+           WHERE id = ANY(${phLit}::text[])
+        `);
+        // Release the capacity each phantom was holding.
+        const sumRow = (await db.execute(sql`
+          SELECT
+            COALESCE(SUM(cpu), 0)::int     AS cpu,
+            COALESCE(SUM(ram_mb), 0)::int  AS ram,
+            COALESCE(SUM(disk_gb), 0)::int AS disk,
+            COALESCE(SUM(gpus), 0)::int    AS gpus
+            FROM ${sandboxes} WHERE id = ANY(${phLit}::text[])
+        `) as any[])[0];
+        if (sumRow && (sumRow.cpu || sumRow.ram || sumRow.disk || sumRow.gpus)) {
+          await releaseCapacity(id, Number(sumRow.cpu), Number(sumRow.ram), Number(sumRow.disk), Number(sumRow.gpus));
+        }
+        console.warn(`[reaper] host=${id} reaped ${phantoms.length} phantom(s): ${phantoms.slice(0, 5).join(',')}${phantoms.length > 5 ? '…' : ''}`);
+      }
+    }
     // Reapable disk dirs — any jaildir on disk that's not in vms[] AND not in
     // any "we still need this" DB state. Safe-to-reap = sandbox row absent OR
     // (state in deleted/failed-start AND deleted_at > 30 min ago). Stopped/
