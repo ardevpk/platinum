@@ -560,9 +560,36 @@ const HostsView = ({ hosts, onAction }) => {
               </div>
               <div class="space-y-1.5 text-[11px]">
                 <div>
-                  <div class="flex justify-between text-zinc-500"><span><${Cpu} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu</span><span class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</span></div>
+                  <div class="flex justify-between text-zinc-500">
+                    <span><${Cpu} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu sold</span>
+                    <span class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</span>
+                  </div>
                   <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-purple-500" style=${{width:`${cpuPct}%`}}/></div>
                 </div>
+                ${(() => {
+                  // Real CPU% (host-agent /proc/stat delta) + steal slice.
+                  // Surfacing both lets the operator distinguish "the box is
+                  // saturated by our load" (drain it) from "noisy neighbour
+                  // on a VPS host" (the scheduler already refuses placement,
+                  // operator can't fix the underlying steal).
+                  const realPct  = h.metadata?.cpu_used_pct;
+                  const stealPct = h.metadata?.cpu_steal_pct ?? 0;
+                  if (realPct == null) return null;
+                  const ourPct = Math.max(0, realPct - stealPct);
+                  // Red when real CPU is past the scheduler's refuse threshold (85).
+                  const barColor = realPct >= 85 ? 'bg-red-500' : realPct >= 60 ? 'bg-amber-500' : 'bg-emerald-500';
+                  return html`
+                    <div>
+                      <div class="flex justify-between text-zinc-500">
+                        <span><${Gauge} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu real</span>
+                        <span class="tabular-nums">${realPct.toFixed(0)}%${stealPct >= 5 ? ` · ${stealPct.toFixed(0)}% steal` : ''}</span>
+                      </div>
+                      <div class="h-1 mt-1 bg-zinc-900 flex">
+                        <div class=${`h-full ${barColor}`} style=${{width: `${ourPct}%`}}/>
+                        ${stealPct >= 1 && html`<div class="h-full bg-zinc-500" style=${{width:`${stealPct}%`}} title="hypervisor steal"/>`}
+                      </div>
+                    </div>`;
+                })()}
                 <div>
                   <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram</span><span class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</span></div>
                   <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-emerald-500" style=${{width:`${ramPct}%`}}/></div>
