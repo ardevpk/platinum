@@ -42,12 +42,40 @@
 
 (proxy_to_bun) {
 	reverse_proxy 127.0.0.1:3000 {
-		header_up X-Real-IP {remote_host}
-		header_up X-Forwarded-For {remote_host}
+		# Forwarded-* headers carry the real client info into Bun. Host pass-
+		# through is essential — without it Caddy rewrites Host to 127.0.0.1
+		# and the backend can't route by Host header (e.g. our sandbox preview
+		# `<port>-<id>.<domain>` matcher in apps/api/src/server.ts).
+		header_up Host                {host}
+		header_up X-Real-IP           {client_ip}
+		header_up X-Forwarded-For     {client_ip}
+		header_up X-Forwarded-Proto   {scheme}
+
+		# WebSocket reliability: pin upstream to HTTP/1.1. Caddy 2.7+ supports
+		# RFC 8441 (WS over HTTP/2) but the h2c → h1 upgrade translation has
+		# intermittent failure modes that produce HTTP/2 502s to the client.
+		# Forcing 1.1 means every Upgrade hits Bun.serve as a standard
+		# HTTP/1.1 WS handshake — the one path Bun's WS implementation is
+		# best-exercised on. Keepalive holds the upstream conn open across
+		# many requests; idle_conns caps memory under load.
+		#
+		# dial_timeout: short so a wedged Bun is detected fast (5xx, not hang)
+		# response_header_timeout: longer because SSE / long-poll handlers can
+		#                          legitimately take 30s+ before first byte
 		transport http {
-			read_buffer 65536
-			write_buffer 65536
+			versions               1.1
+			dial_timeout           5s
+			response_header_timeout 30s
+			keepalive              2m
+			keepalive_idle_conns   32
 		}
+
+		# Flush every write immediately. Default Caddy proxy buffers up to
+		# `read_buffer` bytes before flushing — that's how the old config
+		# wedged WS frames + SSE streams behind a 64 KiB write buffer.
+		# -1 means "flush as soon as a chunk lands" which is what every
+		# streaming protocol (WS, SSE, chunked HTTP, audio) actually needs.
+		flush_interval -1
 	}
 }
 

@@ -215,7 +215,19 @@ type WSData = {
   upstreamHeaders: Record<string, string>;
   upstream?: WebSocket;      // populated in open()
   pendingFromClient: (string | Uint8Array)[]; // buffered before upstream opens
+  pendingBytes: number;      // running byte total so we can cap the buffer
+  connectTimer?: ReturnType<typeof setTimeout>; // cleared once upstream opens
 };
+
+// Bound the pre-open buffer. If the upstream is genuinely down, the client
+// might shovel a lot of frames at us before the connect timer fires —
+// without a cap a misbehaving client could pin RAM. 4 MiB is generous for
+// any realistic warm-up burst and small enough to be irrelevant.
+const PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
+// Hard ceiling on how long we wait for the upstream WS to accept a connect.
+// Real WS servers respond in tens of milliseconds; 10 s catches a wedged
+// in-VM service while still giving slow cold-starts room.
+const UPSTREAM_WS_CONNECT_TIMEOUT_MS = 10_000;
 
 const server = Bun.serve<WSData>({
   port: PORT,
@@ -281,7 +293,12 @@ const server = Bun.serve<WSData>({
       fwHeaders['x-forwarded-host'] = host;
 
       const ok = srv.upgrade<WSData>(req, {
-        data: { upstreamUrl, upstreamHeaders: fwHeaders, pendingFromClient: [] },
+        data: {
+          upstreamUrl,
+          upstreamHeaders: fwHeaders,
+          pendingFromClient: [],
+          pendingBytes: 0,
+        },
       });
       if (!ok) return new Response('upgrade failed', { status: 500 });
       return undefined as any;
@@ -294,6 +311,15 @@ const server = Bun.serve<WSData>({
     fwHeaders.set('x-forwarded-for', srv.requestIP(req)?.address ?? '');
     fwHeaders.set('x-forwarded-host', host);
     fwHeaders.set('x-forwarded-proto', 'http');
+    // Hop-by-hop headers must not be forwarded — RFC 7230 §6.1. Most
+    // matter very little in practice (fetch strips them), but `connection`
+    // and `upgrade` can confuse upstreams when we already routed WS via
+    // the dedicated branch above.
+    for (const h of ['connection', 'keep-alive', 'proxy-authenticate',
+                     'proxy-authorization', 'te', 'trailer',
+                     'transfer-encoding', 'upgrade']) {
+      fwHeaders.delete(h);
+    }
 
     try {
       const resp = await fetch(upstream, {
@@ -302,10 +328,26 @@ const server = Bun.serve<WSData>({
         body: ['GET', 'HEAD'].includes(req.method) ? undefined : req.body,
         // @ts-ignore — Bun-specific
         verbose: false,
+        // redirect: 'manual' is critical — without it Bun's fetch follows
+        // 3xx automatically, which swallows redirects to external hosts
+        // (e.g. presigned S3 URLs, audio CDN handoffs). 'manual' makes the
+        // 3xx + Location header pass through to the client, which is what
+        // a proxy is supposed to do.
+        redirect: 'manual',
       });
       const dur = (performance.now() - start).toFixed(1);
       console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);
-      return new Response(resp.body, { status: resp.status, headers: resp.headers });
+      // Strip hop-by-hop on the way back too. `content-encoding` stays —
+      // upstream chose it, client negotiated it. `transfer-encoding`
+      // gets recomputed by the runtime so re-using upstream's value
+      // produces double-chunked responses.
+      const respHeaders = new Headers(resp.headers);
+      for (const h of ['connection', 'keep-alive', 'proxy-authenticate',
+                       'proxy-authorization', 'te', 'trailer',
+                       'transfer-encoding', 'upgrade']) {
+        respHeaders.delete(h);
+      }
+      return new Response(resp.body, { status: resp.status, headers: respHeaders });
     } catch (e: any) {
       console.log(`[edge] ${req.method} ${host} ERR ${e.message}`);
       return new Response(`Upstream error: ${e.message}`, { status: 502 });
@@ -316,19 +358,47 @@ const server = Bun.serve<WSData>({
     open(ws) {
       const data = ws.data;
       console.log(`[edge-ws] open → ${data.upstreamUrl}`);
-      // Open client WebSocket to upstream. Bun's WebSocket constructor accepts an
-      // options object with `headers` for forwarding the original auth/cookie.
-      const upstream = new WebSocket(data.upstreamUrl, {
-        // @ts-ignore — Bun-specific extension
-        headers: data.upstreamHeaders,
-      });
+      // Open client WebSocket to upstream. WS constructors can throw
+      // synchronously for malformed URLs / DNS / refused TCP — without this
+      // try/catch a bad upstreamUrl would crash the whole edge proxy.
+      let upstream: WebSocket;
+      try {
+        upstream = new WebSocket(data.upstreamUrl, {
+          // @ts-ignore — Bun-specific extension
+          headers: data.upstreamHeaders,
+        });
+      } catch (e: any) {
+        console.log(`[edge-ws] upstream ctor failed: ${e?.message ?? e}`);
+        try { ws.close(1011, 'upstream unavailable'); } catch {}
+        return;
+      }
       data.upstream = upstream;
       upstream.binaryType = 'arraybuffer';
 
+      // Bounded connect timer — if upstream never sends an `open` event
+      // (in-VM service wedged, network blackhole, wrong port), tear down
+      // the client side rather than leaving them on a half-open channel
+      // forever. Cleared on first `open` / `error` / `close`.
+      data.connectTimer = setTimeout(() => {
+        if (upstream.readyState !== WebSocket.OPEN) {
+          console.log(`[edge-ws] upstream connect timeout (${UPSTREAM_WS_CONNECT_TIMEOUT_MS}ms) → ${data.upstreamUrl}`);
+          try { upstream.close(); } catch {}
+          try { ws.close(1011, 'upstream connect timeout'); } catch {}
+        }
+      }, UPSTREAM_WS_CONNECT_TIMEOUT_MS);
+      const cancelConnectTimer = () => {
+        if (data.connectTimer) { clearTimeout(data.connectTimer); data.connectTimer = undefined; }
+      };
+
       upstream.addEventListener('open', () => {
+        cancelConnectTimer();
         // Drain any pending client messages that arrived before upstream connected.
-        for (const m of data.pendingFromClient) upstream.send(m as any);
+        for (const m of data.pendingFromClient) {
+          try { upstream.send(m as any); }
+          catch (e: any) { console.log(`[edge-ws] drain err: ${e.message}`); }
+        }
         data.pendingFromClient = [];
+        data.pendingBytes = 0;
       });
       upstream.addEventListener('message', (ev) => {
         try {
@@ -337,9 +407,11 @@ const server = Bun.serve<WSData>({
         } catch (e: any) { console.log(`[edge-ws] client send err: ${e.message}`); }
       });
       upstream.addEventListener('close', (ev) => {
+        cancelConnectTimer();
         try { ws.close(ev.code || 1000, ev.reason || 'upstream closed'); } catch {}
       });
       upstream.addEventListener('error', (ev: any) => {
+        cancelConnectTimer();
         console.log(`[edge-ws] upstream err: ${ev?.message ?? 'unknown'}`);
         try { ws.close(1011, 'upstream error'); } catch {}
       });
@@ -351,12 +423,23 @@ const server = Bun.serve<WSData>({
           if (typeof message === 'string') u.send(message);
           else u.send(message);
         } catch (e: any) { console.log(`[edge-ws] upstream send err: ${e.message}`); }
-      } else {
-        // Buffer until open
-        ws.data.pendingFromClient.push(message);
+        return;
       }
+      // Upstream not open yet — buffer briefly. Cap memory so a chatty
+      // client can't OOM the edge by sending megabytes during the connect
+      // window.
+      const size = typeof message === 'string' ? message.length : message.byteLength;
+      if (ws.data.pendingBytes + size > PENDING_BUFFER_BYTES) {
+        console.log(`[edge-ws] pre-open buffer cap reached (${ws.data.pendingBytes} + ${size} > ${PENDING_BUFFER_BYTES}) — closing`);
+        try { ws.close(1009, 'pre-open buffer overflow'); } catch {}
+        try { u?.close(); } catch {}
+        return;
+      }
+      ws.data.pendingFromClient.push(message);
+      ws.data.pendingBytes += size;
     },
     close(ws, code, reason) {
+      if (ws.data.connectTimer) { clearTimeout(ws.data.connectTimer); ws.data.connectTimer = undefined; }
       const u = ws.data.upstream;
       if (u && u.readyState <= WebSocket.OPEN) {
         try { u.close(code || 1000, reason || 'client closed'); } catch {}

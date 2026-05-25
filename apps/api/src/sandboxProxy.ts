@@ -166,10 +166,17 @@ export type SandboxProxyWSData = {
   upstreamUrl: string;          // ws://<host-public-ip>:<edge-port>/<path>
   upstreamHeaders: Record<string, string>;
   // Buffered client→upstream messages that arrive before the upstream WS
-  // handshake completes. Drained in upstream's `onopen`.
+  // handshake completes. Drained in upstream's `onopen`. `pendingBytes`
+  // caps memory so a chatty client can't OOM the CP while we wait.
   pendingFromClient: (string | Uint8Array)[];
+  pendingBytes: number;
   upstream?: WebSocket;
+  connectTimer?: ReturnType<typeof setTimeout>;
 };
+
+// Same constants as the host edge — keep them in sync if you tune one.
+const SANDBOX_PROXY_PENDING_BUFFER_BYTES   = 4 * 1024 * 1024;
+const SANDBOX_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 
 /**
  * WebSocket upgrade for sandbox preview URLs. Mirrors the HTTP path in
@@ -228,7 +235,13 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 
   return {
     kind: 'upgrade',
-    data: { kind: 'sandbox-proxy', upstreamUrl, upstreamHeaders: fwd, pendingFromClient: [] },
+    data: {
+      kind: 'sandbox-proxy',
+      upstreamUrl,
+      upstreamHeaders: fwd,
+      pendingFromClient: [],
+      pendingBytes: 0,
+    },
   };
 }
 
@@ -244,14 +257,40 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
  */
 export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>): void {
   const data = ws.data;
-  const upstream = new WebSocket(data.upstreamUrl, { headers: data.upstreamHeaders } as any);
+  // Synchronous WebSocket ctor failure (bad URL, refused TCP) would otherwise
+  // crash the CP — catch + close the client cleanly with 1011.
+  let upstream: WebSocket;
+  try {
+    upstream = new WebSocket(data.upstreamUrl, { headers: data.upstreamHeaders } as any);
+  } catch (e: any) {
+    console.log(`[sbx-proxy-ws] upstream ctor failed: ${e?.message ?? e}`);
+    try { ws.close(1011, 'upstream unavailable'); } catch {}
+    return;
+  }
   upstream.binaryType = 'arraybuffer';
   data.upstream = upstream;
+
+  // Connect-timeout guard: tear down the client side if the upstream WS
+  // never reaches OPEN. Without this a wedged host edge leaves the
+  // browser holding a half-open WS forever.
+  data.connectTimer = setTimeout(() => {
+    if (upstream.readyState !== WebSocket.OPEN) {
+      console.log(`[sbx-proxy-ws] upstream connect timeout → ${data.upstreamUrl}`);
+      try { upstream.close(); } catch {}
+      try { ws.close(1011, 'upstream connect timeout'); } catch {}
+    }
+  }, SANDBOX_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS);
+  const cancelTimer = () => {
+    if (data.connectTimer) { clearTimeout(data.connectTimer); data.connectTimer = undefined; }
+  };
+
   upstream.onopen = () => {
+    cancelTimer();
     for (const msg of data.pendingFromClient) {
       try { upstream.send(msg as any); } catch {}
     }
     data.pendingFromClient = [];
+    data.pendingBytes = 0;
   };
   upstream.onmessage = (e: MessageEvent) => {
     try {
@@ -260,9 +299,11 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     } catch {}
   };
   upstream.onclose = (e: CloseEvent) => {
+    cancelTimer();
     try { ws.close(e.code || 1000, e.reason || ''); } catch {}
   };
   upstream.onerror = () => {
+    cancelTimer();
     try { ws.close(1011, 'upstream error'); } catch {}
   };
 }
@@ -272,16 +313,26 @@ export function forwardSandboxProxyMessage(
   msg: string | Buffer | ArrayBuffer | Uint8Array,
 ): void {
   const upstream = ws.data.upstream;
-  // Normalize: Bun delivers strings as-is; binary as Buffer/ArrayBuffer.
-  // Upstream WebSocket.send accepts string | ArrayBuffer | TypedArray.
-  if (!upstream || upstream.readyState !== WebSocket.OPEN) {
-    ws.data.pendingFromClient.push(typeof msg === 'string' ? msg : new Uint8Array(msg as any));
+  if (upstream && upstream.readyState === WebSocket.OPEN) {
+    try { upstream.send(msg as any); } catch {}
     return;
   }
-  try { upstream.send(msg as any); } catch {}
+  // Upstream not open yet — buffer with a hard cap so a misbehaving
+  // client can't grow CP RAM unbounded during the connect window.
+  const normalized = typeof msg === 'string' ? msg : new Uint8Array(msg as any);
+  const size = typeof normalized === 'string' ? normalized.length : normalized.byteLength;
+  if (ws.data.pendingBytes + size > SANDBOX_PROXY_PENDING_BUFFER_BYTES) {
+    console.log(`[sbx-proxy-ws] pre-open buffer cap reached — closing client`);
+    try { ws.close(1009, 'pre-open buffer overflow'); } catch {}
+    try { upstream?.close(); } catch {}
+    return;
+  }
+  ws.data.pendingFromClient.push(normalized);
+  ws.data.pendingBytes += size;
 }
 
 export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>, code?: number, reason?: string): void {
+  if (ws.data.connectTimer) { clearTimeout(ws.data.connectTimer); ws.data.connectTimer = undefined; }
   const upstream = ws.data.upstream;
   if (!upstream) return;
   if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
