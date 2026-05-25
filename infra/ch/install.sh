@@ -33,22 +33,23 @@ mv cloud-hypervisor ch-remote ${INSTALL_DIR}/
 log "Granting CAP_NET_ADMIN to cloud-hypervisor for TAP creation"
 setcap cap_net_admin+ep ${INSTALL_DIR}/cloud-hypervisor
 
-log "Downloading virtiofsd ${VIRTIOFSD_VERSION}"
-VFSD_ZIP="/tmp/virtiofsd-${VIRTIOFSD_VERSION}.zip"
-curl -fL --retry 3 --retry-delay 2 \
-  "https://gitlab.com/virtio-fs/virtiofsd/-/releases/${VIRTIOFSD_VERSION}/downloads/virtiofsd-${VIRTIOFSD_VERSION}.zip" \
-  -o "${VFSD_ZIP}"
-[ -s "${VFSD_ZIP}" ] || { echo "[!] virtiofsd download failed — release ${VIRTIOFSD_VERSION} unreachable?"; exit 2; }
-VFSD_DIR=$(mktemp -d)
-unzip -o -q "${VFSD_ZIP}" -d "${VFSD_DIR}"
-VFSD_BIN=$(find "${VFSD_DIR}" -maxdepth 6 -type f -name 'virtiofsd' -executable | head -1)
-[ -n "$VFSD_BIN" ] || { echo "virtiofsd binary not found inside ${VFSD_ZIP}"; exit 1; }
-install -m 0755 "$VFSD_BIN" "${INSTALL_DIR}/virtiofsd"
-rm -rf "${VFSD_ZIP}" "${VFSD_DIR}"
+log "Installing virtiofsd via apt"
+# Used to download from gitlab.com/virtio-fs/virtiofsd/releases but that
+# URL pattern broke (404) at some point. virtiofsd is now packaged in
+# Ubuntu 24.04+ (path: /usr/libexec/virtiofsd) so let apt handle it —
+# distro-managed binary survives security updates without us re-running
+# the installer. host-agent self-test checks both /usr/libexec and
+# /usr/lib for the binary so the new path works without any other change.
+DEBIAN_FRONTEND=noninteractive apt-get install -y -q virtiofsd
+# Symlink into /usr/local/bin so older code paths that exec'd
+# /usr/local/bin/virtiofsd directly keep working.
+VFSD_REAL=$(command -v virtiofsd || find /usr/libexec /usr/lib -maxdepth 2 -name virtiofsd -executable 2>/dev/null | head -1)
+[ -n "$VFSD_REAL" ] || { echo "[!] virtiofsd not on PATH after apt install"; exit 2; }
+ln -sf "$VFSD_REAL" "${INSTALL_DIR}/virtiofsd"
 
 log "Verifying"
 ${INSTALL_DIR}/cloud-hypervisor --version
 ${INSTALL_DIR}/ch-remote --version
-${INSTALL_DIR}/virtiofsd --version
+"$VFSD_REAL" --version
 
 ok "Cloud Hypervisor ${CH_VERSION} + virtiofsd ${VIRTIOFSD_VERSION} installed"
