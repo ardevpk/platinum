@@ -426,7 +426,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
           identityRemaining -= take;
           if (identityRemaining === 0) {
             try { bodyController?.close(); } catch {}
-            try { sock.end(); } catch {}
+            try { sock?.end?.(); } catch {}
           }
           return;
         }
@@ -451,7 +451,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
             // Last chunk — followed by trailers + CRLF CRLF. We don't forward
             // trailers; just close the body once we see the final CRLF.
             try { bodyController?.close(); } catch {}
-            try { sock.end(); } catch {}
+            try { sock?.end?.(); } catch {}
             return;
           }
         } else {
@@ -506,7 +506,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
 
       const body = new ReadableStream<Uint8Array>({
         start(c) { bodyController = c; },
-        cancel() { try { sock.end(); } catch {} },
+        cancel() { try { sock?.end?.(); } catch {} },
       });
       headersDone = true;
       resolved = true;
@@ -514,14 +514,29 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
       // CL=0 → close immediately; nothing in `rest` for the body.
       if (!chunked && identityRemaining === 0) {
         try { bodyController?.close(); } catch {}
-        try { sock.end(); } catch {}
+        try { sock?.end?.(); } catch {}
       } else if (rest.length) {
         feedBody(rest);
       }
       return true;
     };
 
-    const sock: Socket = bunConnect({
+    // `Bun.connect` returns Promise<Socket>. If the TCP connect itself fails
+    // (ECONNREFUSED / EHOSTUNREACH / DNS) the Promise rejects BEFORE any of
+    // the socket callbacks fire, so the `error` handler below doesn't catch
+    // it. Without an explicit .catch the rejection becomes an unhandled
+    // promise rejection and Bun exits the process — taking the whole CP
+    // down. This was the 502 we saw at 21:57:01 (host-agent on a sandbox
+    // host was briefly unreachable, CP crashed, systemd restarted us 3 s
+    // later, and Cloudflare 502'd every request in that window).
+    //
+    // Tracked as a single dummy `sock` reference too: code below calls
+    // `sock.end()` on resolution paths — even though the cast types it as
+    // Socket, at runtime it's a Promise. Catching synchronous-reject
+    // failures here protects us regardless of whether Bun.connect returns
+    // a sync Socket or an async Promise in any given build.
+    let sock: any;
+    const connectPromise = Promise.resolve(bunConnect({
       hostname: route.publicIp!,
       port: EDGE_PORT,
       socket: {
@@ -542,7 +557,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
               resolved = true;
               resolve(notFound(`upstream-headers-too-large (>${SANDBOX_PROXY_MAX_HEADER_BYTES} bytes — raise PT_SANDBOX_PROXY_MAX_HEADERS_BYTES)`, 502));
             }
-            try { sock.end(); } catch {}
+            try { sock?.end?.(); } catch {}
             return;
           }
           finishHeaders(headerBuf);
@@ -567,7 +582,13 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
           else if (!resolved) { resolved = true; resolve(notFound(`upstream-error: ${msg}`, 502)); }
         },
       },
-    }) as unknown as Socket;
+    }));
+    connectPromise.then(s => { sock = s; }).catch(e => {
+      const msg = e?.message ?? String(e);
+      const code = e?.code ? ` (${e.code})` : '';
+      console.error(`[sbx-proxy] connect failed ${route.publicIp}:${EDGE_PORT} ${msg}${code}`);
+      if (!resolved) { resolved = true; resolve(notFound(`upstream-connect-failed: ${msg}${code}`, 502)); }
+    });
   });
 }
 

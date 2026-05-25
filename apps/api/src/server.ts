@@ -1225,4 +1225,19 @@ async function gracefulShutdown(signal: string) {
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT',  () => gracefulShutdown('SIGINT'));
 
+// Defense-in-depth: any unhandled promise rejection or uncaught exception
+// should be logged with a stack, NOT take the whole CP down. A stray
+// ECONNREFUSED inside the sandbox-proxy crashed the process at 21:57:01
+// (every Cloudflare request 502'd for 3 s while systemd restarted us).
+// Bun's default is variable across versions — pin the safe behavior here.
+// We still want crashes for genuinely fatal problems (db pool exhausted in
+// startup, OOM); those raise via different paths and aren't masked.
+process.on('unhandledRejection', (reason, p) => {
+  const msg = (reason as any)?.stack ?? (reason as any)?.message ?? String(reason);
+  console.error('[control-plane] unhandledRejection — keeping process alive:', msg);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[control-plane] uncaughtException — keeping process alive:', err?.stack ?? err);
+});
+
 export default server;
