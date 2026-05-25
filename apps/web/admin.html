@@ -737,7 +737,6 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
 const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
   const ready = (templates || []).filter(t => t.state === 'ready');
   const [tpl, setTpl]       = useState(ready[0]?.name || 'pt-base');
-  const [sbxType, setType]  = useState('persistent');
   const [cpu, setCpu]       = useState(1);
   const [ram, setRam]       = useState(256);
   const [disk, setDisk]     = useState(1);
@@ -747,6 +746,25 @@ const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
   const [metaRaw, setMetaRaw] = useState('');
   const [busy, setBusy]       = useState(false);
   const [err, setErr]         = useState('');
+  // Lifecycle knobs. 0 = "never" (sandbox runs 24/7 until you delete it).
+  // Three independent stages mirror the cost tiers:
+  //   running  → compute + disk        (auto_stop_minutes after idle)
+  //   stopped  → disk only             (auto_archive_days after stop)
+  //   archived → S3 storage bytes only (auto_delete_days after archive)
+  //   deleted  → nothing
+  // "Activity" that resets the auto-stop timer = preview-URL HTTP/WS
+  // traffic, exec calls, fs ops, terminal sessions. Background processes
+  // inside the VM do NOT count (intentional — matches Daytona, otherwise
+  // a polling cron would defeat auto-stop).
+  const [autoStopMin,    setAutoStopMin]    = useState(0);
+  const [autoArchiveDay, setAutoArchiveDay] = useState(0);
+  const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
+  // Ephemeral preset: Daytona's defaults (15 min / 7 d / 30 d). Toggle
+  // just sets the three numeric fields; nothing magic — the user can
+  // adjust any of them afterwards. Unchecking the box does NOT zero
+  // them (we don't want to clobber a value the user just typed).
+  const ephemeral =
+    autoStopMin === 15 && autoArchiveDay === 7 && autoDeleteDay === 30;
 
   // Snap CPU/RAM/disk to chosen template defaults whenever it changes.
   useEffect(() => {
@@ -774,7 +792,16 @@ const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
       const r = await apiFetch('/v1/sandboxes', token, {
         method: 'POST',
         body: JSON.stringify({
-          template: tpl, type: sbxType, cpu, ram_mb: ram, disk_gb: disk,
+          template: tpl, cpu, ram_mb: ram, disk_gb: disk,
+          // Send explicit values for all three lifecycle knobs so the
+          // backend's per-type defaulting is bypassed and what the user
+          // sees in the UI is exactly what gets stored. `type` is the
+          // legacy convenience field — keep at 'persistent' since the
+          // raw values now drive behaviour.
+          type: 'persistent',
+          auto_stop_minutes:  autoStopMin,
+          auto_archive_days:  autoArchiveDay,
+          auto_delete_days:   autoDeleteDay,
           ...(region ? { region } : {}),
           ...(env ? { env } : {}),
           ...(metadata ? { metadata } : {}),
@@ -795,18 +822,46 @@ const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
             ${ready.map(t => html`<option key=${t.id} value=${t.name}>${t.name} · ${t.version}${t.region ? ' · ' + t.region : ''}</option>`)}
           <//>
         <//>
-        <${Field} label="type">
-          <div class="grid grid-cols-2 gap-2">
-            <button type="button" onClick=${() => setType('persistent')}
-                    class=${`text-left px-2.5 py-1.5 border text-[11px] ${sbxType === 'persistent' ? 'border-purple-500 bg-purple-500/10' : 'border-zinc-800 hover:border-zinc-700'}`}>
-              <div class="text-zinc-100 text-[12px]">persistent</div>
-              <div class="text-zinc-500">no auto-stop · delete by hand</div>
-            </button>
-            <button type="button" onClick=${() => setType('ephemeral')}
-                    class=${`text-left px-2.5 py-1.5 border text-[11px] ${sbxType === 'ephemeral' ? 'border-amber-500 bg-amber-500/10' : 'border-zinc-800 hover:border-zinc-700'}`}>
-              <div class="text-zinc-100 text-[12px]">ephemeral</div>
-              <div class="text-zinc-500">stop 15m · archive 7d · delete 30d</div>
-            </button>
+        <${Field} label="lifecycle" hint=${html`<span>0 anywhere = never. activity = preview HTTP, exec, terminal, fs ops (NOT background processes).</span>`}>
+          <div class="border border-zinc-800 p-2 space-y-2">
+            <label class="flex items-start gap-2 text-[11px] cursor-pointer hover:bg-zinc-950 -mx-2 px-2 py-1">
+              <input type="checkbox" checked=${ephemeral}
+                     onChange=${(e) => {
+                       if (e.target.checked) {
+                         setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30);
+                       } else {
+                         setAutoStopMin(0); setAutoArchiveDay(0); setAutoDeleteDay(0);
+                       }
+                     }}
+                     class="mt-0.5 accent-amber-500" />
+              <span class="flex-1">
+                <span class="text-zinc-200">ephemeral preset</span>
+                <span class="text-zinc-500"> · stop 15min · archive 7d · delete 30d (Daytona defaults)</span>
+              </span>
+            </label>
+            <div class="grid grid-cols-3 gap-2">
+              <div>
+                <div class="text-[9px] uppercase tracking-wider text-zinc-600 mb-0.5">stop · idle min</div>
+                <${Input} type="number" min="0" max="43200" value=${autoStopMin}
+                          onChange=${(e) => setAutoStopMin(parseInt(e.target.value)||0)} />
+              </div>
+              <div>
+                <div class="text-[9px] uppercase tracking-wider text-zinc-600 mb-0.5">archive · stopped d</div>
+                <${Input} type="number" min="0" max="365" value=${autoArchiveDay}
+                          onChange=${(e) => setAutoArchiveDay(parseInt(e.target.value)||0)} />
+              </div>
+              <div>
+                <div class="text-[9px] uppercase tracking-wider text-zinc-600 mb-0.5">delete · archived d</div>
+                <${Input} type="number" min="0" max="365" value=${autoDeleteDay}
+                          onChange=${(e) => setAutoDeleteDay(parseInt(e.target.value)||0)} />
+              </div>
+            </div>
+            <div class="text-[10px] text-zinc-600 leading-snug">
+              running → ${autoStopMin>0 ? `idle ${autoStopMin}m → ` : 'manual stop → '}
+              stopped (disk only) → ${autoArchiveDay>0 ? `${autoArchiveDay}d → ` : 'manual archive → '}
+              archived (S3 only) → ${autoDeleteDay>0 ? `${autoDeleteDay}d → ` : 'manual delete → '}
+              deleted
+            </div>
           </div>
         <//>
         <div class="grid grid-cols-3 gap-2 mb-3">

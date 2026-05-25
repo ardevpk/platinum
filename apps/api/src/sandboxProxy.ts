@@ -30,6 +30,9 @@
 // we open the TCP socket ourselves and speak HTTP/1.1 directly.
 
 import { sql } from './db/client';
+import { db } from './db/client';
+import { sandboxes as sandboxesT } from './db/schema';
+import { sql as sqlExpr } from 'drizzle-orm';
 import { connect as bunConnect, type Socket } from 'bun';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
@@ -346,6 +349,14 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   // State filtering (deleted, archived, etc.) is the edge-proxy's job — it
   // also handles auto-resume on inbound HTTP. We just route.
+
+  // Touch last_activity_at so the reconciler's auto-stop timer resets on
+  // preview-URL HTTP traffic. Matches Daytona's contract that proxied
+  // requests count as activity (Modal doesn't, and Modal users complain).
+  // Fire-and-forget: a failed UPDATE here mustn't block the proxy hot
+  // path. ~5 µs in pg under steady load on the (id) PK.
+  db.execute(sqlExpr`UPDATE ${sandboxesT} SET last_activity_at = NOW() WHERE id = ${route.sbxId}`)
+    .catch(() => {});
 
   // Build forwarded headers. Preserve original Host so the downstream
   // edge-proxy's regex (`<port>-<shortid>.<anything>`) keeps matching.
