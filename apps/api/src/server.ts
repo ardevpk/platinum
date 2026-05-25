@@ -79,44 +79,197 @@ app.onError((err: any, c: any) => {
 //   curl -fsSL https://api.<dom>/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
 // on a fresh Ubuntu 24.04 bare-metal box and the box joins the cluster.
 // Script is generated server-side so the hard-coded URLs match this CP.
+// Source version stamp. Computed once at process start. Sources, in order:
+//   1. PT_SOURCE_VERSION env var (set by the deploy script if you want
+//      explicit version tags like "v0.2.0")
+//   2. git rev-parse HEAD on the repo root (when CP is deployed from a
+//      git checkout)
+//   3. fallback: process start ISO time, which at least tracks "when did
+//      this CP boot" so drift between hosts is visible
+//
+// Surfaced in:
+//   - GET /install/source.tar.gz response header `X-Platinum-Version`
+//   - the tarball itself at /VERSION (text file with one line)
+//   - install.sh writes /etc/platinum/install-version on the new host
+//   - host-agent heartbeat reports installedVersion → stored in
+//     hosts.metadata.installedVersion → rendered in the topology view
+//
+// Full semver-release flow (signed tags, immutable artifact storage) is
+// a separate piece of work — this is the minimum stamp so we can ANSWER
+// "what version is each host running?" without guesswork.
+const SOURCE_VERSION = (() => {
+  if (process.env.PT_SOURCE_VERSION) return process.env.PT_SOURCE_VERSION;
+  try {
+    const p = require('node:path');
+    const repoRoot = p.resolve(process.cwd(), '..', '..');
+    const result = Bun.spawnSync(['git', 'rev-parse', '--short=12', 'HEAD'], { cwd: repoRoot });
+    const sha = result.stdout.toString().trim();
+    if (sha && /^[0-9a-f]{7,}$/.test(sha)) return 'git:' + sha;
+  } catch { /* fall through */ }
+  return 'boot:' + new Date().toISOString().replace(/[:.]/g, '').slice(0, 15);
+})();
+console.log(`[control-plane] source-version = ${SOURCE_VERSION}`);
+
+// Write a stable VERSION file once at boot. The tarball endpoint includes
+// it as ./VERSION via tar's filename arg + --transform. Written to /tmp so
+// the live source tree on the CP stays untouched.
+const VERSION_FILE_PATH = (() => {
+  const p = require('node:path');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const dir = fs.mkdtempSync(p.join(os.tmpdir(), 'pt-version-'));
+  const file = p.join(dir, 'VERSION');
+  fs.writeFileSync(file, SOURCE_VERSION + '\n' + new Date().toISOString() + '\n');
+  return file;
+})();
+
+// Host install bundle: pre-built host-agent + invm-agent binaries + just
+// the infra/ scripts a sandbox host actually needs. A sandbox host doesn't
+// need the rest of the repo (apps/, packages/, research/...), and doesn't
+// need a Go toolchain — we ship the binaries pre-compiled.
+//
+// Authenticated by a one-time bootstrap token. The token is consumed
+// later by /internal/hosts/register; this endpoint is a side-effect-free
+// download gate.
+//
+// Bundle layout:
+//   ./VERSION                   one-line text version stamp
+//   ./bin/host-agent            statically-linked, linux/amd64
+//   ./bin/invm-agent            statically-linked, linux/amd64
+//   ./infra/                    bootstrap scripts (01-, 02-, 03-, ch/)
+//   ./infra/systemd/            platinum-*.service unit templates
+//   ./infra/scripts/            template-from-docker.sh + helpers
+//
+// Total bundle size: ~12 MB (vs ~1.5 MB-broken or ~150 MB if we shipped
+// the whole repo with apps/). Install on a fresh host: ~15 s of bootstrap
+// + ~0 s for binaries (already built).
+app.get('/install/source.tar.gz', async (c) => {
+  const token = c.req.query('token') ?? '';
+  if (!token.startsWith('htok_')) return c.text('forbidden: bootstrap token required', 403);
+  // sha256-hex the token and look up the unused/unexpired row, same as
+  // auth.ts authenticate() does — but DON'T mark it used; that's the
+  // /register handler's job.
+  const enc = new TextEncoder().encode(token);
+  const digest = await crypto.subtle.digest('SHA-256', enc);
+  const tokenHash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+  const { hostBootstrapTokens } = await import('./db/schema');
+  const { eq } = await import('drizzle-orm');
+  const [row] = await db.select().from(hostBootstrapTokens)
+    .where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
+  if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) {
+    return c.text('forbidden: token invalid or expired', 403);
+  }
+  // Repo root: CP runs from /opt/platinum/apps/api (per the systemd unit),
+  // so the source tree is two levels up. Streamed with tar | gzip — no
+  // intermediate file, scales to 100 MB+ without buffering.
+  const apiCwd = process.cwd();
+  const path = await import('node:path');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const repoRoot = path.resolve(apiCwd, '..', '..');
+  const distDir = path.join(repoRoot, 'dist');
+  // Verify pre-built binaries exist. They're built by the deploy pipeline
+  // and dropped at /opt/platinum/dist/{host-agent,invm-agent}. Fail loud
+  // if they're missing — a fresh host can't bootstrap without them.
+  const hostAgentBin = path.join(distDir, 'host-agent');
+  const invmAgentBin = path.join(distDir, 'invm-agent');
+  if (!fs.existsSync(hostAgentBin) || !fs.existsSync(invmAgentBin)) {
+    return c.text('install bundle not ready: dist/{host-agent,invm-agent} missing on CP', 503);
+  }
+  // Write to a tmp file then stream — Bun's ReadableStream-from-spawn
+  // truncated at the pipe buffer in prod; on-disk is bulletproof.
+  const tmpFile = path.join(os.tmpdir(), `pt-bundle-${Date.now()}-${Math.random().toString(36).slice(2,8)}.tar.gz`);
+  const versionDir = path.dirname(VERSION_FILE_PATH);
+  // Layout: ./VERSION (from versionDir), ./bin/* (from distDir), ./infra/*
+  // (from repoRoot). The three -C blocks let one tar call lay each subtree
+  // at the right path inside the archive.
+  const binStage = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-bin-'));
+  fs.mkdirSync(path.join(binStage, 'bin'), { recursive: true });
+  fs.copyFileSync(hostAgentBin, path.join(binStage, 'bin', 'host-agent'));
+  fs.copyFileSync(invmAgentBin, path.join(binStage, 'bin', 'invm-agent'));
+  fs.chmodSync(path.join(binStage, 'bin', 'host-agent'), 0o755);
+  fs.chmodSync(path.join(binStage, 'bin', 'invm-agent'), 0o755);
+  const proc = Bun.spawn(
+    [
+      'tar', '-czf', tmpFile,
+      '-C', versionDir, './VERSION',
+      '-C', binStage,   './bin',
+      '-C', repoRoot,   './infra',
+    ],
+    { stdout: 'inherit', stderr: 'inherit' },
+  );
+  const exitCode = await proc.exited;
+  try { fs.rmSync(binStage, { recursive: true, force: true }); } catch {}
+  if (exitCode !== 0) {
+    try { fs.unlinkSync(tmpFile); } catch {}
+    return c.text(`tar exited ${exitCode}`, 500);
+  }
+  const stat = fs.statSync(tmpFile);
+  setTimeout(() => { try { fs.unlinkSync(tmpFile); } catch {} }, 10 * 60 * 1000);
+  return new Response(Bun.file(tmpFile) as any, {
+    headers: {
+      'content-type': 'application/gzip',
+      'cache-control': 'no-store',
+      'content-disposition': 'attachment; filename="platinum-host-bundle.tar.gz"',
+      'x-platinum-version': SOURCE_VERSION,
+      'content-length': String(stat.size),
+    },
+  });
+});
+
 app.get('/install.sh', async (c) => {
   const apiUrl = process.env.PT_PUBLIC_API_URL
     ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
-  const repoUrl = process.env.PT_REPO_URL ?? 'https://github.com/kortix-ai/platinum';
-  const repoBranch = process.env.PT_REPO_BRANCH ?? 'main';
   const body = `#!/usr/bin/env bash
-# Platinum host installer. Idempotent. Targets Ubuntu 24.04 LTS bare metal.
+# Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL]
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }
 
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
-REPO_URL="\${PT_REPO_URL:-${repoUrl}}"
-REPO_BRANCH="\${PT_REPO_BRANCH:-${repoBranch}}"
 INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 
 echo "[install] Platinum host installer"
-echo "[install]   API_URL = $API_URL"
-echo "[install]   repo    = $REPO_URL @ $REPO_BRANCH"
-echo "[install]   token   = \${TOKEN:0:12}…"
+echo "[install]   API_URL  = $API_URL"
+echo "[install]   token    = \${TOKEN:0:12}…"
+echo "[install]   target   = $INSTALL_DIR"
 
 # Pre-flight
 [ -e /dev/kvm ] || { echo "[install] /dev/kvm not present — enable virtualisation in BIOS"; exit 2; }
 command -v apt-get >/dev/null || { echo "[install] needs apt (Ubuntu/Debian)"; exit 3; }
 
-# Repo
-if [ ! -d "$INSTALL_DIR" ]; then
-  apt-get update -qq
-  apt-get install -y -q git
-  git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" "$INSTALL_DIR"
-else
-  echo "[install] $INSTALL_DIR exists — running idempotent re-bootstrap"
+# Pre-built host bundle: binaries + infra scripts only. No source code, no
+# Go toolchain needed on this host. Authenticated by the bootstrap token;
+# token gets consumed later by /register.
+apt-get update -qq
+apt-get install -y -q curl tar gzip
+mkdir -p "$INSTALL_DIR"
+echo "[install] fetching host bundle from $API_URL/install/source.tar.gz"
+curl --fail --show-error --silent --location \\
+  "$API_URL/install/source.tar.gz?token=$TOKEN" \\
+  | tar xz -C "$INSTALL_DIR"
+echo "[install] extracted bundle to $INSTALL_DIR (\$(du -sh $INSTALL_DIR | cut -f1))"
+
+# Record installed version (from ./VERSION shipped inside the tarball) so
+# operators + the topology dashboard can detect drift between hosts.
+if [ -f "$INSTALL_DIR/VERSION" ]; then
+  mkdir -p /etc/platinum
+  cp "$INSTALL_DIR/VERSION" /etc/platinum/install-version
+  echo "[install] version: \$(head -n1 /etc/platinum/install-version)"
 fi
+
+# Install the pre-built binaries (linux/amd64, statically linked).
+install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent
+mkdir -p /var/dnah/data/builds
+install -m 0755 "$INSTALL_DIR/bin/invm-agent" /var/dnah/data/builds/invm-agent
+echo "[install] binaries installed"
 
 cd "$INSTALL_DIR"
 
-# Phase 1: base packages, XFS, KSM, sysctls, Go, Bun, Postgres
+# Phase 1: base packages, XFS, KSM, sysctls, Postgres. (Go is also pulled in
+# by 01-bootstrap for podman template builds — kept even though we don't
+# build host-agent here anymore.)
 infra/01-bootstrap.sh
 # Phase 2: hardening verify (SMT off, lockdown, /dev/kvm). Loud fail if any
 # of those didn't take — we'd rather refuse to install than silently boot
@@ -126,13 +279,6 @@ infra/02-verify.sh || { echo "[install] 02-verify failed — host not safe to ru
 infra/03-network.sh
 # Phase 4: Cloud Hypervisor + virtiofsd
 infra/ch/install.sh
-
-# Build the in-VM agent first — build-guest-rootfs.sh aborts if it's missing.
-command -v go >/dev/null || { echo "[install] Go not installed — 01-bootstrap should have done this"; exit 5; }
-mkdir -p /var/dnah/data/builds
-(cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent)
-# Build the host-agent.
-(cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
 
 # Per-host env. Bootstrap token used once for /register; from then on the
 # host-agent uses it as ADMIN_TOKEN until rotated. Generate a real

@@ -1506,6 +1506,7 @@ const HostsStrip = ({ hosts }) => {
               <div><span class="text-zinc-600">cpu</span> ${h.metadata?.cpu_used_pct ?? '—'}%</div>
               <div><span class="text-zinc-600">tpl</span> ${presentCount}</div>
               <div><span class="text-zinc-600">cas</span> ${presence ? fmtBytes(presence.casChunksBytes || 0) : '—'}</div>
+              <div class="col-span-2 truncate" title=${h.metadata?.installedVersion || ''}><span class="text-zinc-600">ver</span> <span class="text-zinc-400 font-mono">${h.metadata?.installedVersion?.slice(0, 16) || '—'}</span></div>
             </div>
           </div>`;
       })}

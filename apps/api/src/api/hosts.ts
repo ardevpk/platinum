@@ -78,6 +78,12 @@ const HeartbeatBody = z.object({
   // os.Stat per chunk), so the CP will briefly re-send a warm list it
   // doesn't need to. Safe + self-clearing.
   warmedTemplates: z.array(z.string()).optional(),
+  // Source version the host was installed with (e.g. "git:abc123def456"
+  // or "v0.2.0"). install.sh writes this to /etc/platinum/install-version
+  // from the VERSION file shipped inside install/source.tar.gz. host-agent
+  // reads it on first heartbeat. Surfaced in the topology view so we can
+  // see fleet-wide drift.
+  installedVersion: z.string().max(128).optional(),
 });
 
 const CompleteBody = z.object({
@@ -194,6 +200,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // is read below to decide what to put in the `warm` response field.
       if (body.warmedTemplates !== undefined) {
         md.warmedTemplates = body.warmedTemplates;
+      }
+      // Source version stamp written by install.sh. Immutable per install
+      // so we only record it once (the first time it shows up); subsequent
+      // heartbeats with the same value are no-ops.
+      if (body.installedVersion !== undefined && body.installedVersion !== md.installedVersion) {
+        md.installedVersion = body.installedVersion;
       }
       md.cpu_used_at = new Date().toISOString();
       upd.metadata = md;

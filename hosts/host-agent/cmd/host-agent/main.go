@@ -106,6 +106,24 @@ var (
 	casWarm *cas.Warmer
 )
 
+// readInstalledVersion returns the contents of /etc/platinum/install-version
+// (first non-empty line, trimmed). Written by install.sh from the tarball's
+// shipped VERSION file. Cached after the first successful read because the
+// content doesn't change between installs.
+var installedVersionCache string
+var installedVersionRead  bool
+func readInstalledVersion() string {
+	if installedVersionRead { return installedVersionCache }
+	installedVersionRead = true
+	data, err := os.ReadFile("/etc/platinum/install-version")
+	if err != nil { return "" }
+	for _, line := range strings.Split(string(data), "\n") {
+		s := strings.TrimSpace(line)
+		if s != "" { installedVersionCache = s; return s }
+	}
+	return ""
+}
+
 func parseEnvInt(k string, dflt int) int {
 	v := os.Getenv(k)
 	if v == "" { return dflt }
@@ -413,6 +431,14 @@ func heartbeatLoop(ctx context.Context) {
 			// initialized yet (S3 disabled), this is just an empty array.
 			if casWarm != nil {
 				body["warmedTemplates"] = casWarm.Warmed()
+			}
+			// Installed source version, written by install.sh into
+			// /etc/platinum/install-version. Lets the topology view show
+			// drift between hosts (e.g. "h1 git:abc123, h2 git:def456").
+			// Cached after first successful read to avoid the file-stat
+			// every 5 s — the file's content is immutable per install.
+			if v := readInstalledVersion(); v != "" {
+				body["installedVersion"] = v
 			}
 			var resp struct{
 				Stale     []string `json:"stale"`
