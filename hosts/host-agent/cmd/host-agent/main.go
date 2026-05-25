@@ -48,6 +48,12 @@ var (
 	publicIP    = envOr("PUBLIC_IP", "")
 	dataRoot    = envOr("DATA_ROOT", "/var/dnah/data")
 	hostIDFile  = envOr("HOST_ID_FILE", "/var/lib/daytonah/host-id")
+	// Long-lived host api key persisted across restarts. Written the first
+	// time /register returns one (i.e. when we registered via a bootstrap
+	// token). On every subsequent restart we load it and use it as the
+	// Authorization bearer — the bootstrap token is single-use and would
+	// 401 on the first /commands/poll if we kept using it.
+	hostKeyFile = envOr("HOST_API_KEY_FILE", "/var/lib/daytonah/host-api-key")
 )
 
 // loadOrInitHostID reads /var/lib/daytonah/host-id (persisted across restarts)
@@ -60,6 +66,30 @@ func loadHostID() string {
 func saveHostID(id string) {
 	_ = os.MkdirAll(filepath.Dir(hostIDFile), 0755)
 	_ = os.WriteFile(hostIDFile, []byte(id), 0644)
+}
+
+// loadHostKey returns the persisted long-lived host api key (minted by the
+// CP at first /register) if it exists, otherwise "". When non-empty it
+// supersedes whatever ADMIN_TOKEN env says — relevant on the post-register
+// restart and on every restart after that.
+func loadHostKey() string {
+	if b, err := os.ReadFile(hostKeyFile); err == nil {
+		return strings.TrimSpace(string(b))
+	}
+	return ""
+}
+
+// saveHostKey persists the api key returned by /register. Mode 0600 — only
+// root reads it. Best-effort: a write failure is logged but doesn't abort
+// startup (the in-memory adminToken still works for this process's lifetime).
+func saveHostKey(token string) {
+	if err := os.MkdirAll(filepath.Dir(hostKeyFile), 0700); err != nil {
+		log.Printf("[host-agent] could not mkdir for host key: %v", err)
+		return
+	}
+	if err := os.WriteFile(hostKeyFile, []byte(token), 0600); err != nil {
+		log.Printf("[host-agent] could not persist host key: %v", err)
+	}
 }
 
 // In-memory registry of running VM processes (by sandbox id).
@@ -270,8 +300,15 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	// 1. Register (reuse persisted host id if any)
+	// 1. Register (reuse persisted host id if any). If we have a persisted
+	// host api key from a prior register, prefer it over the env-provided
+	// token — the env one is the bootstrap token, which gets consumed on
+	// first register and is no longer valid.
 	hostID = loadHostID()
+	if k := loadHostKey(); k != "" {
+		adminToken = k
+		log.Printf("[host-agent] using persisted host api key from %s", hostKeyFile)
+	}
 	id, err := register()
 	if err != nil { log.Fatalf("register: %v", err) }
 	hostID = id
@@ -381,8 +418,19 @@ func register() (string, error) {
 	if v := os.Getenv("PROVIDER_REGION");      v != "" { body["providerRegion"]     = v }
 	if v := os.Getenv("PROVIDER_ID");          v != "" { body["providerId"]         = v }
 	if hostID == "" { delete(body, "id") }
-	var resp struct{ ID string `json:"id"` }
+	var resp struct {
+		ID     string `json:"id"`
+		ApiKey string `json:"api_key"`  // returned only on bootstrap-token-authed registers
+	}
 	if err := postJSON("/internal/hosts/register", body, &resp); err != nil { return "", err }
+	// Swap in the long-lived key for every subsequent request. The bootstrap
+	// token we used to call /register has just been marked usedAt and would
+	// 401 on the next /commands/poll. Persist + adopt the new key.
+	if resp.ApiKey != "" {
+		adminToken = resp.ApiKey
+		saveHostKey(resp.ApiKey)
+		log.Printf("[host-agent] received + stored long-lived host api key (replacing one-shot bootstrap token)")
+	}
 	return resp.ID, nil
 }
 

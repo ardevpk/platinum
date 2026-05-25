@@ -4,11 +4,13 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, hostCommands, sandboxes, auditEvents } from '../db/schema';
+import { hosts, hostCommands, sandboxes, auditEvents, apiKeys } from '../db/schema';
 import { eq, and, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
+import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
+import { getAdminOrgId } from '../auth';
 
 const RegisterBody = z.object({
   id: z.string().optional(),
@@ -139,8 +141,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     // If this register was authenticated by a bootstrap token (apiKeyId =
     // 'bootstrap:<id>'), mark it consumed so the same token can't be
-    // replayed on a second host. ADMIN_TOKEN registrations carry no
-    // bootstrap reference and skip this.
+    // replayed on a second host, AND mint a long-lived host api key that
+    // the host-agent will store + use for every subsequent CP call. Without
+    // this the host would 401 on the next /commands/poll because the
+    // bootstrap token is now `usedAt != null` and won't authenticate.
+    //
+    // ADMIN_TOKEN-authed registrations (CP-local + manually-bootstrapped
+    // hosts) skip this — they're already using a long-lived credential.
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
     if (bs) {
@@ -149,6 +156,25 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .set({ usedAt: new Date(), usedByHostId: id })
         .where(eq(hostBootstrapTokens.id, bs))
         .catch(() => {});
+      // Mint a pt_live_… key scoped to this host. Same token shape the rest
+      // of the CP issues, so authenticate() recognises it without any new
+      // code path. Returned exactly once in the response — host-agent must
+      // persist it to /var/lib/daytonah/host-api-key.
+      const keyId = `key_${ulid()}`;
+      const pub = b32(8).toLowerCase();
+      const sec = b32(32).toLowerCase();
+      const token = `pt_live_${pub}_${sec}`;
+      const prefix = `pt_live_${pub}`;
+      const hash = await sha256Hex(token);
+      await db.insert(apiKeys).values({
+        id: keyId,
+        orgId: await getAdminOrgId(),
+        userId: null,
+        prefix, hash,
+        scopes: ['host:*'],
+        name: `host:${id}`,
+      });
+      return c.json({ id, api_key: token });
     }
     return c.json({ id });
   })
