@@ -282,9 +282,15 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Hide lost hosts (no heartbeat for >5 min, marked by the reconciler).
       // The dashboard should show the live cluster, not historical dev runs.
       // Opt-in via ?include_lost=true if anyone really wants to audit the graveyard.
+      // Stable ordering: region, zone, then host id (immutable). Previously
+      // ordered by last_heartbeat DESC which shuffled every refresh — each
+      // host heartbeats at its own 5-s offset, so whichever ticked most
+      // recently sorted first and the row order ping-ponged in the
+      // dashboard every poll. last_heartbeat freshness is still visible
+      // in each row's hb_age field; row position now stays put.
       (c.req.query('include_lost') === 'true'
-        ? db.execute(sql`SELECT * FROM hosts ORDER BY last_heartbeat DESC NULLS LAST, region, zone`)
-        : db.execute(sql`SELECT * FROM hosts WHERE state != 'lost' ORDER BY last_heartbeat DESC NULLS LAST, region, zone`)),
+        ? db.execute(sql`SELECT * FROM hosts ORDER BY region, zone, id`)
+        : db.execute(sql`SELECT * FROM hosts WHERE state != 'lost' ORDER BY region, zone, id`)),
       db.execute(sql`
         SELECT * FROM sandboxes
          WHERE deleted_at IS NULL
