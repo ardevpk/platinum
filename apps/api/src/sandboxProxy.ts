@@ -552,9 +552,19 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
           else if (!resolved) { resolved = true; resolve(notFound('upstream-closed-before-headers', 502)); }
         },
         error(_s, e) {
-          console.error(`[sbx-proxy] upstream error ${route.publicIp}:${EDGE_PORT} ${e?.message ?? e}`);
+          // Suppress the "Controller is already closed" race-log: it fires
+          // when the response consumer (Caddy/client) hung up before the
+          // upstream's last packet — bodyController.enqueue in feedBody then
+          // throws, which surfaces here as a socket error. It's the expected
+          // teardown signal, not actionable for operators. During a CP
+          // SIGTERM-drain we saw 30+ of these per second; the genuinely
+          // useful upstream-failure cases (refused, reset, DNS) keep logging.
+          const msg = e?.message ?? String(e);
+          if (!/Controller is already closed|Invalid state/.test(msg)) {
+            console.error(`[sbx-proxy] upstream error ${route.publicIp}:${EDGE_PORT} ${msg}`);
+          }
           if (bodyController) try { bodyController.error(e); } catch {}
-          else if (!resolved) { resolved = true; resolve(notFound(`upstream-error: ${e?.message ?? e}`, 502)); }
+          else if (!resolved) { resolved = true; resolve(notFound(`upstream-error: ${msg}`, 502)); }
         },
       },
     }) as unknown as Socket;
