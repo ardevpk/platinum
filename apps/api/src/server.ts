@@ -369,19 +369,22 @@ cd "$INSTALL_DIR"
 # only ever runs on sandbox hosts; the CP is provisioned separately and
 # would set PT_HOST_ROLE=cp (or unset, which defaults to "all").
 stage "2/10 bootstrap (apt + sysctls + XFS + GRUB)"
-PT_HOST_ROLE=sandbox infra/01-bootstrap.sh
+PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh
 # Phase 2: bridge + NAT + persistent systemd unit
 stage "3/10 network (bridge + NAT)"
-infra/03-network.sh
+bash infra/03-network.sh
 # Phase 3: Cloud Hypervisor + virtiofsd
 stage "4/10 cloud-hypervisor + virtiofsd"
-infra/ch/install.sh
+bash infra/ch/install.sh
 # Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
 # after the reboot at the end of this script). The post-reboot service
 # will rerun in strict mode and refuse to start host-agent if hardening
 # didn't take. Skip the CP-only Postgres check on sandbox hosts.
+# Explicit \`bash\` invocations sidestep the requirement that each
+# infra/*.sh shipped in the tarball have its +x bit preserved — files
+# routinely lose it via git/rsync/tar permission quirks.
 stage "5/10 hardening verify (lenient)"
-PT_VERIFY_LENIENT=1 PT_VERIFY_ROLE=sandbox infra/02-verify.sh || true
+PT_VERIFY_LENIENT=1 PT_VERIFY_ROLE=sandbox bash infra/02-verify.sh || true
 
 # Per-host env. The bootstrap token doubles as the long-lived ADMIN_TOKEN
 # the host-agent uses to call the CP — rotate it via /v1/admin/hosts later
