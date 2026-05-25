@@ -166,6 +166,32 @@ copy_mod 'virtio_net.ko'
 copy_mod 'fuse.ko'
 copy_mod 'virtiofs.ko'
 
+# Decompress any .ko.zst we just copied. Alpine's busybox insmod (the only
+# in-guest loader available in our slim init) cannot read .ko.zst even when
+# zstd is installed. Without this step, vsock.ko.zst lands compressed, the
+# guest insmod fails, invm-agent never binds AF_VSOCK, and the host-agent
+# times out with "in-VM agent didn't respond within 15s". Match the same
+# step template-from-docker.sh already does for non-alpine templates — it's
+# the difference between "8 GiB kortix rootfs works on every host" and
+# "dnah-base only works on hosts with the SAME host kernel as the builder
+# (because the modules.dep.bin then happens to match)".
+log "Decompressing kernel modules (.ko.zst → .ko)"
+if command -v unzstd >/dev/null 2>&1; then
+  find "$GUEST_MOD_DIR" -name '*.ko.zst' -print0 | while IFS= read -r -d '' zst; do
+    out="${zst%.zst}"
+    unzstd -q -o "$out" "$zst" 2>/dev/null && rm -f "$zst"
+  done
+elif command -v zstd >/dev/null 2>&1; then
+  find "$GUEST_MOD_DIR" -name '*.ko.zst' -print0 | while IFS= read -r -d '' zst; do
+    out="${zst%.zst}"
+    zstd -d -q -o "$out" "$zst" 2>/dev/null && rm -f "$zst"
+  done
+else
+  echo "[!] FATAL: no zstd/unzstd on build host — the rootfs would ship .ko.zst" \
+       "which the guest can't load. install zstd: apt-get install -y zstd"
+  exit 4
+fi
+
 # Copy modules.* metadata files so depmod/modprobe work
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
          modules.symbols modules.symbols.bin modules.builtin \
