@@ -81,7 +81,7 @@ type UploadOptions struct {
 // HEAD-hit.
 func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID string, opts UploadOptions) (*Manifest, error) {
 	if opts.Parallelism <= 0 {
-		opts.Parallelism = 8
+		opts.Parallelism = defaultParallelism
 	}
 
 	f, err := os.Open(localPath)

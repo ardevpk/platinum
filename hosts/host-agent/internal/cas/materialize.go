@@ -62,12 +62,13 @@ type materializeJob struct {
 
 // NewMaterializer wires the fetch side to an S3 client. The returned
 // Materializer is safe for concurrent use across many spawn goroutines.
+// Parallelism comes from PT_CAS_PARALLELISM (default 16, see manifest.go).
 func NewMaterializer(mc *minio.Client, bucket, prefix string) *Materializer {
 	return &Materializer{
 		mc:       mc,
 		bucket:   bucket,
 		prefix:   prefix,
-		parallel: 8,
+		parallel: defaultParallelism,
 		inflight: make(map[string]*materializeJob),
 	}
 }

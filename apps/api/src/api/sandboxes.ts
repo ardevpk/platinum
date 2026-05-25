@@ -593,10 +593,30 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // prefer the file. The post-boot vsock writeFile + postClaimExec at
       // l. ~666 is a separate belt-and-braces for templates still on the
       // legacy dnah-init that's about to be retired.
+      //
+      // Visibility timeout: chunked templates whose rootfs has to be
+      // materialized from S3 on a cold host can take minutes for the big
+      // ones — kortix-computer 8 GiB ≈ 3 min at the default 16-way
+      // parallel S3 fetch. The op's default 180 s visibility timeout
+      // (hostCommandPolicy.ts) then reaps the in-flight command as if
+      // the host-agent had crashed, and we enqueue sandbox.delete on a
+      // VM that's about to come up. Override the timeout when we KNOW
+      // the request might take that long: scale linearly with size at
+      // a conservative 5 MiB/s effective rate, with a 60 s startup
+      // headroom + 180 s floor. For a 16 GiB template that lands at
+      // ~3380 s ≈ 56 min, which is the right order of magnitude for
+      // worst-case cross-region or very-slow-link scenarios.
+      let createVisTimeoutS: number | undefined;
+      if (!useRestore && tpl.manifestS3Key && (tpl.totalSizeBytes ?? 0) > 0) {
+        const sizeBytes = Number(tpl.totalSizeBytes);
+        const estS = 60 + Math.ceil(sizeBytes / (5 * 1024 * 1024));
+        createVisTimeoutS = Math.max(180, estS);
+      }
       await enqueueHostCommand({
         hostId: placement.hostId,
         sandboxId: sbxId,
         op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create',
+        ...(createVisTimeoutS !== undefined ? { visibilityTimeoutS: createVisTimeoutS } : {}),
         payload: useRestore
           ? { sandboxId: sbxId, templateName: cfg!.snapshotName, cpu: body.cpu, ramMb: body.ram_mb }
           : { sandboxId: sbxId, cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus,

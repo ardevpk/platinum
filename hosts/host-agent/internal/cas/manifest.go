@@ -20,8 +20,39 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
+	"strconv"
 )
+
+// defaultParallelism is the in-flight S3 request count used by both the
+// uploader and the materializer when no per-call override is given. Each
+// in-flight request holds one HTTP connection + a transient 1 MiB buffer,
+// so the cost is bounded (~16 MiB transient at default). Bumping higher
+// fills the pipe faster but yields diminishing returns past ~32 because
+// the S3 round-trip dominates over bandwidth at 1 MiB chunks.
+//
+// Read once at package init from PT_CAS_PARALLELISM. The value drives:
+//   - ChunkAndUpload's default if UploadOptions.Parallelism is zero
+//   - Materializer's m.parallel default in NewMaterializer
+//
+// Empirically 8 → 16 halved cold-spawn latency for kortix-computer (8 GiB,
+// ~4k unique chunks) on the prod fr-par cluster. 32 is the safe ceiling
+// before S3 starts returning 503 SlowDown under burst — at our scale
+// (sub-200 hosts) we never get close to that.
+var defaultParallelism = func() int {
+	if v := os.Getenv("PT_CAS_PARALLELISM"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 256 {
+			log.Printf("[cas] parallelism = %d (from PT_CAS_PARALLELISM)", n)
+			return n
+		}
+	}
+	return 16
+}()
+
+// DefaultParallelism is exposed for tests + callers that want the same
+// value the package itself uses.
+func DefaultParallelism() int { return defaultParallelism }
 
 // ChunkSize is the fixed chunk granularity. 1 MiB is the sweet spot for
 // S3 range GETs (HTTP round-trip amortized over enough bytes) and aligns
