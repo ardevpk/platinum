@@ -276,7 +276,12 @@ detect_disk_total_gb() {
 mkdir -p /etc/platinum
 HOST_ID_FILE=/etc/platinum/host-id
 if [ ! -s "\$HOST_ID_FILE" ]; then
-  RAND=\$(tr -dc '0123456789ABCDEFGHJKMNPQRSTVWXYZ' < /dev/urandom | head -c 26)
+  # \`tr ... | head -c 26\` triggers SIGPIPE on tr (head closes after 26 bytes),
+  # which with \`set -o pipefail\` makes the whole pipeline fail → set -e then
+  # kills the script. Disable pipefail inside the subshell so SIGPIPE is
+  # harmless. /dev/urandom is bottomless so 64 bytes of input gives plenty
+  # of room for tr to filter down to 26 base32 chars.
+  RAND=\$( set +o pipefail; LC_ALL=C tr -dc '0123456789ABCDEFGHJKMNPQRSTVWXYZ' < /dev/urandom | head -c 26 )
   printf 'host_%s\\n' "\$RAND" > "\$HOST_ID_FILE"
 fi
 HOST_ID=\$(cat "\$HOST_ID_FILE")
