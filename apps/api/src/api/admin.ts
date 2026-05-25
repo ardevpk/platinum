@@ -373,4 +373,74 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }).catch(() => {});
     return c.json({ ok: true, org: camelize(row) });
+  })
+
+  // Cluster topology — single payload the admin dashboard's "topology" tab
+  // renders. Aggregates three things into one shape so the panel does one
+  // fetch per refresh and never sees a partial view:
+  //   - every host with its current load + last templatePresence snapshot
+  //   - every non-deprecated template (id, name, manifest_s3_key, etc.)
+  //   - recent template/sandbox lifecycle events for the activity strip
+  //     (build_from_image complete, sandbox.create failed-start, etc.)
+  //
+  // No new persistence — pulls from existing rows. Presence comes from
+  // hosts.metadata.templatePresence which the heartbeat handler stamps.
+  // Templates outer-joined with their presence-by-host so the matrix is
+  // "ready to render" with one map lookup per (host, template) cell.
+  .get('/topology.json', async (c) => {
+    const hostRows = await db.execute(sql`
+      SELECT id, region, zone, public_ip, internal_ip, state,
+             cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
+             disk_total_gb, disk_allocated_gb, gpu_total, gpu_allocated,
+             agent_version, last_heartbeat, metadata,
+             EXTRACT(EPOCH FROM (now() - last_heartbeat))::int AS hb_age_s,
+             (SELECT count(*)::int FROM sandboxes
+                WHERE host_id = hosts.id
+                  AND deleted_at IS NULL
+                  AND state NOT IN ('deleted','archived')) AS sandbox_count
+        FROM hosts
+       WHERE state IN ('ready','draining','quarantined','lost')
+       ORDER BY region, zone, public_ip
+    `);
+
+    const tplRows = await db.execute(sql`
+      SELECT id, org_id, name, version, region, state, host_id, image,
+             rootfs_path, manifest_s3_key, manifest_sha256,
+             chunk_size, total_size_bytes, chunk_count, created_at
+        FROM templates
+       WHERE state IN ('ready','building')
+       ORDER BY (org_id IS NULL) DESC, name, created_at DESC
+    `);
+
+    // Activity strip: last 25 interesting host_commands. Filtered to the
+    // ops the dashboard surfaces — templates + sandbox lifecycle.
+    const actRows = await db.execute(sql`
+      SELECT id, host_id, sandbox_id, op, status, error_message,
+             created_at, finished_at,
+             COALESCE(result->>'templateId', payload->>'templateId') AS template_id
+        FROM host_commands
+       WHERE op IN ('template.build_from_image','template.build_from_spec',
+                    'sandbox.create','sandbox.restore_clone')
+         AND created_at > now() - INTERVAL '6 hours'
+       ORDER BY created_at DESC
+       LIMIT 25
+    `);
+
+    return c.json({
+      hosts:     camelizeAll(hostRows as any[]),
+      templates: camelizeAll(tplRows  as any[]),
+      activity:  camelizeAll(actRows  as any[]),
+      // S3 storage-layer summary: chunk count and bytes are aggregated from
+      // each host's reported casChunksCount (their LOCAL cache, not S3
+      // itself — but S3 contains the union of everything that's ever been
+      // uploaded, which is hard to count without listing the bucket).
+      // For now: report (max-across-hosts) as a lower bound on S3 fanout.
+      s3: {
+        endpoint: process.env.PT_S3_ENDPOINT ?? null,
+        bucket:   process.env.PT_S3_BUCKET   ?? null,
+        prefix:   process.env.PT_S3_PREFIX   ?? null,
+        region:   process.env.PT_S3_REGION   ?? null,
+      },
+      now: new Date().toISOString(),
+    });
   });

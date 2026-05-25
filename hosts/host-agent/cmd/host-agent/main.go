@@ -377,6 +377,12 @@ func heartbeatLoop(ctx context.Context) {
 				if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
 					body["diskJailDirs"] = dirs
 				}
+				// Template-presence snapshot for the admin dashboard's
+				// topology view. Cheap (one stat per template + walk of
+				// cas-chunks shards) so 30 s cadence is plenty. Sent under
+				// `templatePresence` to keep the top-level heartbeat shape
+				// untouched for older CPs.
+				body["templatePresence"] = scanPresence()
 			}
 			var resp struct{
 				Stale     []string `json:"stale"`

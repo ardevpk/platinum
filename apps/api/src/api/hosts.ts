@@ -53,6 +53,23 @@ const HeartbeatBody = z.object({
   // genuinely saturated, regardless of overcommit math.
   cpuUsedPct: z.number().min(0).max(100).optional(),
   loadAvg1:   z.number().min(0).optional(),
+  // Per-host template materialization snapshot. Sent every ~30s alongside
+  // diskJailDirs (same cadence — both are bounded-cost dir walks). Stashed
+  // into hosts.metadata so the admin dashboard's topology view can render
+  // "which hosts have which templates' rootfs files locally" without us
+  // having to add a new table. Schema:
+  //   { templates: [{name, hasRootfs, sizeBytes}],
+  //     casChunksCount, casChunksBytes, kernelPresent }
+  templatePresence: z.object({
+    templates: z.array(z.object({
+      name: z.string(),
+      hasRootfs: z.boolean(),
+      sizeBytes: z.number().int().nonnegative(),
+    })),
+    casChunksCount: z.number().int().nonnegative(),
+    casChunksBytes: z.number().int().nonnegative(),
+    kernelPresent:  z.boolean(),
+  }).optional(),
 });
 
 const CompleteBody = z.object({
@@ -153,11 +170,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.cpuUsedPct !== undefined) md.cpu_used_pct = Math.round(body.cpuUsedPct * 10) / 10;
       if (body.loadAvg1   !== undefined) md.load1        = Math.round(body.loadAvg1   * 100) / 100;
+      // Template-presence snapshot. Stamped with its own timestamp so the
+      // dashboard can dim stale entries (e.g. if host stopped reporting).
+      if (body.templatePresence !== undefined) {
+        md.templatePresence    = body.templatePresence;
+        md.templatePresenceAt  = new Date().toISOString();
+      }
       md.cpu_used_at = new Date().toISOString();
       upd.metadata = md;
     }
