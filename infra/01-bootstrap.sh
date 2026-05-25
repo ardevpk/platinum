@@ -95,8 +95,16 @@ ok "sysctls applied"
 
 log "3/10 hugepages reserve (8 GB worth of 2 MB pages)"
 echo "vm.nr_hugepages = 4096" > /etc/sysctl.d/99-platinum-hugepages.conf
-sysctl -p /etc/sysctl.d/99-platinum-hugepages.conf >/dev/null
-ok "hugepages reserved (will fully apply on reboot)"
+# The /etc/sysctl.d entry is what matters at boot. The live `sysctl -p` only
+# applies the new value to the running kernel — that fails in unprivileged
+# / containerised environments because /proc/sys/vm/nr_hugepages isn't
+# exposed. On real bare metal the file always exists and this succeeds.
+if [ -e /proc/sys/vm/nr_hugepages ]; then
+  sysctl -p /etc/sysctl.d/99-platinum-hugepages.conf >/dev/null
+  ok "hugepages reserved (will fully apply on reboot)"
+else
+  warn "/proc/sys/vm/nr_hugepages absent (containerised env?) — sysctl.d entry written for next boot"
+fi
 
 log "4/10 GRUB cmdline (SMT off, IOMMU on, lockdown, mitigations)"
 mkdir -p /etc/default/grub.d
