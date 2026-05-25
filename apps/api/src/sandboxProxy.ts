@@ -178,6 +178,17 @@ export type SandboxProxyWSData = {
 const SANDBOX_PROXY_PENDING_BUFFER_BYTES   = 4 * 1024 * 1024;
 const SANDBOX_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 
+// Max response-header section size from upstream sandboxes (the bytes up
+// to the first \r\n\r\n that separates headers from body). 64 KiB was
+// the original cap and too tight — apps with many Set-Cookie + CSP +
+// Link/preload + cache headers can blow past it and we 502'd them with
+// "upstream-headers-too-large". 1 MiB matches Caddy's default and is
+// well above what any real-world app legitimately emits. Override via
+// PT_SANDBOX_PROXY_MAX_HEADERS_BYTES if some future workload needs more.
+const SANDBOX_PROXY_MAX_HEADER_BYTES = parseInt(
+  process.env.PT_SANDBOX_PROXY_MAX_HEADERS_BYTES ?? String(1024 * 1024)
+);
+
 /**
  * WebSocket upgrade for sandbox preview URLs. Mirrors the HTTP path in
  * `proxySandboxRequest` for routing (Host parsing + route lookup + route
@@ -531,8 +542,11 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
           const merged = new Uint8Array(headerBuf.length + chunk.length);
           merged.set(headerBuf, 0); merged.set(chunk, headerBuf.length);
           headerBuf = merged;
-          if (headerBuf.length > 64 * 1024) {
-            if (!resolved) { resolved = true; resolve(notFound('upstream-headers-too-large', 502)); }
+          if (headerBuf.length > SANDBOX_PROXY_MAX_HEADER_BYTES) {
+            if (!resolved) {
+              resolved = true;
+              resolve(notFound(`upstream-headers-too-large (>${SANDBOX_PROXY_MAX_HEADER_BYTES} bytes — raise PT_SANDBOX_PROXY_MAX_HEADERS_BYTES)`, 502));
+            }
             try { sock.end(); } catch {}
             return;
           }
