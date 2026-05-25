@@ -412,20 +412,17 @@ func main() {
 // an error — the caller logs it and we stay in 'verifying' state until
 // the next host-agent restart.
 //
-// The checks are deliberately cheap (no real VM spawn) so they don't
-// burn time on every restart. The 2 things that matter for the
-// scheduler-routes-sandbox-here decision:
-//
-//  1. /dev/kvm exists (otherwise CH cannot start any VM)
-//  2. data root is writable (otherwise rootfs reflinks fail)
-//
-// We do NOT actually start a probe sandbox — those involve network setup,
-// bridge attach, etc. that have side effects and are themselves tested by
-// the first real spawn the scheduler hands us.
+// We deliberately do NOT spawn a probe sandbox — that involves network
+// setup, bridge attach, and DB rows that would need cleanup. The checks
+// below cover the failure modes that would have left a real sandbox
+// stuck in 'provisioning' (broken binary, missing kvm, unwritable disk).
+// First-real-spawn validates the rest of the path.
 func runSelfTestAndMarkReady() error {
+	// 1. /dev/kvm — required for cloud-hypervisor to start any VM.
 	if _, err := os.Stat("/dev/kvm"); err != nil {
-		return fmt.Errorf("/dev/kvm not present: %w (this host can't run sandboxes — install on bare metal with VT-x/AMD-V enabled)", err)
+		return fmt.Errorf("/dev/kvm not present: %w (install on bare metal with VT-x/AMD-V enabled)", err)
 	}
+	// 2. Data root writeable — rootfs reflinks land here.
 	if err := os.MkdirAll(dataRoot, 0755); err != nil {
 		return fmt.Errorf("data root %s not writable: %w", dataRoot, err)
 	}
@@ -434,16 +431,36 @@ func runSelfTestAndMarkReady() error {
 		return fmt.Errorf("can't write to %s: %w", dataRoot, err)
 	}
 	_ = os.Remove(probe)
+	// 3. cloud-hypervisor binary present + can print its version. This
+	// catches a broken install (e.g. infra/ch/install.sh failed silently)
+	// before the scheduler hands us a real spawn that would fail-start.
+	if out, err := exec.Command("cloud-hypervisor", "--version").CombinedOutput(); err != nil {
+		return fmt.Errorf("cloud-hypervisor not runnable: %w (output: %s)", err, strings.TrimSpace(string(out)))
+	}
+	// 4. virtiofsd present — without it the per-sandbox share fails.
+	// Path varies by distro; check both /usr/libexec (Ubuntu 24.04 default)
+	// and the legacy /usr/lib/virtiofsd location.
+	if _, err1 := os.Stat("/usr/libexec/virtiofsd"); err1 != nil {
+		if _, err2 := os.Stat("/usr/lib/virtiofsd"); err2 != nil {
+			return fmt.Errorf("virtiofsd missing: not at /usr/libexec/virtiofsd or /usr/lib/virtiofsd (sandbox /mnt/dnah-share won't mount)")
+		}
+	}
+	// 5. invm-agent present at the path host-agent stages from. It's
+	// shipped in the install bundle to /var/dnah/data/builds/invm-agent.
+	invm := filepath.Join(dataRoot, "builds", "invm-agent")
+	if _, err := os.Stat(invm); err != nil {
+		return fmt.Errorf("invm-agent missing at %s: %w (the in-VM init is needed to bring up the guest)", invm, err)
+	}
 
-	// Flip state → ready. The state endpoint requires admin; our host
-	// api key carries 'host:*' scope which authenticate() upgrades to
-	// admin role.
+	// All checks passed — flip state → ready. The state endpoint requires
+	// admin; our host api key carries 'host:*' scope which authenticate()
+	// upgrades to admin role.
 	body := map[string]any{"state": "ready"}
 	var resp any
 	if err := postJSON("/internal/hosts/"+hostID+"/state", body, &resp); err != nil {
 		return fmt.Errorf("POST /state ready: %w", err)
 	}
-	log.Printf("[host-agent] self-test passed → state=ready")
+	log.Printf("[host-agent] self-test passed (kvm + data + cloud-hypervisor + virtiofsd + invm-agent) → state=ready")
 	return nil
 }
 
