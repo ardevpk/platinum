@@ -1056,6 +1056,30 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "template.chunkify":
+		// Migrate a legacy host-pinned template to chunked CAS without
+		// rebuilding from the source image. Reads the existing rootfs.ext4
+		// at rootfsPath, chunk-uploads to S3, returns manifest fields. The
+		// CP's complete handler persists those fields the same way it does
+		// for template.build_from_image — and clears hostId so the template
+		// becomes any-host-spawnable.
+		var p struct {
+			TemplateID string `json:"templateId"`
+			RootfsPath string `json:"rootfsPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if p.TemplateID == "" || p.RootfsPath == "" {
+			errMsg = "chunkify: templateId + rootfsPath required"
+		} else if _, err := os.Stat(p.RootfsPath); err != nil {
+			errMsg = fmt.Sprintf("chunkify: rootfs %s not on this host: %v", p.RootfsPath, err)
+		} else if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra == nil {
+			errMsg = "chunkify: upload failed (S3 not configured or upload error — see host-agent logs)"
+			result = map[string]any{"templateId": p.TemplateID}
+		} else {
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath}
+			for k, v := range extra { result.(map[string]any)[k] = v }
+		}
+
 	case "sandbox.restore_clone":
 		var p struct {
 			SandboxID    string `json:"sandboxId"`

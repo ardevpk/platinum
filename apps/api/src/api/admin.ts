@@ -403,13 +403,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        ORDER BY region, zone, public_ip
     `);
 
+    // Templates with per-template usage stats so the dashboard can sort by
+    // "most-used" and surface "deletable orphans". live_sbx = active sandboxes
+    // (excludes archived/deleted/failed-start). total_sbx = lifetime including
+    // soft-deleted — useful for "kortix-computer 0.8.44 had 5618 sandboxes ever
+    // but 0 today" deprecation context.
     const tplRows = await db.execute(sql`
-      SELECT id, org_id, name, version, region, state, host_id, image,
-             rootfs_path, manifest_s3_key, manifest_sha256,
-             chunk_size, total_size_bytes, chunk_count, created_at
-        FROM templates
-       WHERE state IN ('ready','building')
-       ORDER BY (org_id IS NULL) DESC, name, created_at DESC
+      SELECT t.id, t.org_id, t.name, t.version, t.region, t.state, t.host_id, t.image,
+             t.rootfs_path, t.manifest_s3_key, t.manifest_sha256,
+             t.chunk_size, t.total_size_bytes, t.chunk_count, t.created_at,
+             (SELECT count(*)::int FROM sandboxes s
+                WHERE s.template_id = t.id AND s.deleted_at IS NULL
+                  AND s.state IN ('running','provisioning','stopped','paused')) AS live_sbx,
+             (SELECT count(*)::int FROM sandboxes s WHERE s.template_id = t.id) AS total_sbx,
+             (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used_at
+        FROM templates t
+       WHERE t.state IN ('ready','building')
+       ORDER BY (t.org_id IS NULL) DESC, t.name, t.created_at DESC
     `);
 
     // Activity strip: last 25 interesting host_commands. Filtered to the
@@ -443,4 +453,66 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       },
       now: new Date().toISOString(),
     });
+  })
+
+  // POST /internal/admin/templates/:id/chunkify — migrate a legacy template
+  // to chunked CAS without rebuilding from the source image. Runs against the
+  // host that currently holds rootfs.ext4 locally (either templates.host_id
+  // if the build pinned, or any host whose templatePresence heartbeat shows
+  // hasRootfs=true for this template).
+  //
+  // The host-agent's template.chunkify op reads the existing file, chunks +
+  // SHA-256-uploads to S3, returns the manifest fields. Bun's existing
+  // hosts.ts complete-handler picks up the manifest fields from the result
+  // payload (same code path the build endpoint uses) and writes them onto
+  // the templates row + clears host_id. Result: legacy template becomes
+  // any-host-spawnable with zero rebuild.
+  .post('/templates/:id/chunkify', async (c) => {
+    const id = c.req.param('id');
+    const { templates, hosts: hostsT } = await import('../db/schema');
+    const { eq } = await import('drizzle-orm');
+    const { enqueueHostCommand } = await import('../hostCommandPolicy');
+
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    if (!tpl)                    return c.json({ error: 'template not found' }, 404);
+    if (tpl.state !== 'ready')   return c.json({ error: `template not ready (state=${tpl.state})` }, 409);
+    if (tpl.manifestS3Key)       return c.json({ error: 'already chunked', manifestS3Key: tpl.manifestS3Key }, 409);
+
+    // Pick a host that actually holds the file. Try the build-host pin first;
+    // fall back to any host whose latest templatePresence reports hasRootfs.
+    let targetHostId = tpl.hostId ?? null;
+    if (!targetHostId) {
+      const dirName = (tpl.rootfsPath || '').split('/').slice(-2, -1)[0] || '';
+      if (!dirName) return c.json({ error: 'could not derive template dir from rootfsPath' }, 400);
+      const hostList = await db.execute(sql`
+        SELECT id, metadata FROM hosts
+         WHERE state = 'ready'
+           AND last_heartbeat > now() - INTERVAL '60 seconds'
+      `) as any[];
+      for (const h of hostList) {
+        const presence = (h.metadata as any)?.templatePresence;
+        const entries = (presence?.templates as any[]) ?? [];
+        if (entries.some(e => e.name === dirName && e.hasRootfs)) {
+          targetHostId = h.id;
+          break;
+        }
+      }
+    }
+    if (!targetHostId) {
+      return c.json({ error: 'no host currently holds this template locally — heartbeat presence empty' }, 503);
+    }
+
+    await enqueueHostCommand({
+      hostId: targetHostId,
+      sandboxId: null,
+      op: 'template.chunkify',
+      payload: { templateId: tpl.id, rootfsPath: tpl.rootfsPath },
+    });
+
+    return c.json({
+      id: tpl.id,
+      name: tpl.name,
+      host_id: targetHostId,
+      message: 'chunkify queued — poll GET /v1/templates/' + tpl.id + ' for manifestS3Key',
+    }, 202);
   });

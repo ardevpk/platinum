@@ -1331,20 +1331,22 @@ const StuckView = ({ token }) => {
 };
 
 // ── TOPOLOGY VIEW ────────────────────────────────────────────────────────
-// One-screen answer to "where does each template live, and what's healing
-// right now?". Three rows: S3 origin → host columns → recent activity strip.
-// All data from /internal/admin/topology.json (3s poll, matches other tabs).
+// Template-first: each template is one row showing what matters operationally
+// — usage (live + lifetime sandboxes), storage kind (chunked CAS vs legacy
+// host-pinned), and per-host presence collapsed to a short tag bar. The
+// previous design (host × template matrix) was visually noisy + buried the
+// real signal (which templates need migration, which are unused dead weight).
 //
-// Status glyph per (host, template) cell:
-//   ◉ = rootfs.ext4 present locally (full materialization, ready to spawn)
-//   ◑ = no rootfs but local cas-chunks/ has some chunks of this template
-//        (rare partial state — interrupted materialize or warm-up in progress)
-//   ○ = nothing here — would need to materialize from S3 on next spawn
-//        (red if the template is LEGACY, since legacy can't be recovered)
+// Action column gives the operator two one-click fixes for the two states
+// that show up as bugs in the matrix:
+//   - "chunkify" for legacy templates (uploads to S3 + makes any-host)
+//   - "delete"   for ready templates with zero live sandboxes (deprecate)
+//
+// Health summary at the top is the at-a-glance "are we healthy?" — counts
+// of chunked-OK, legacy-needs-migration, deprecated-clutter.
 
 const STATUS_PRESENT = '◉';
-const STATUS_PARTIAL = '◑';
-const STATUS_ABSENT  = '○';
+const STATUS_ABSENT  = '·';
 
 const fmtBytes = (n) => {
   if (!n && n !== 0) return '—';
@@ -1355,73 +1357,141 @@ const fmtBytes = (n) => {
   return (n/1024**4).toFixed(2) + ' TiB';
 };
 
-// For each (host, template) cell, derive presence status from the host's
-// last templatePresence heartbeat snapshot. Cheap O(N×M) — both N and M
-// are small in practice (handful of hosts, dozens of templates).
-const cellStatus = (host, template) => {
-  // Templates land on disk under either:
-  //   - org-scoped: /var/dnah/data/templates/<orgId>__<name>/
-  //   - admin/global: /var/dnah/data/templates/<name>/
-  // The heartbeat reports the directory name; derive from rootfsPath.
-  const presence = host?.metadata?.templatePresence;
-  if (!presence) return { sym: STATUS_ABSENT, tone: 'zinc', note: 'no presence heartbeat yet' };
+// Derive per-host presence by template dir name (parsed from rootfsPath).
+// Returns array aligned with the hosts array: presence[i] is true if host[i]
+// holds the rootfs file locally for this template.
+const templatePresenceByHost = (template, hosts) => {
   const rootfsPath = template.rootfsPath || '';
   const m = rootfsPath.match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
   const dirName = m ? m[1] : null;
-  if (!dirName) return { sym: STATUS_ABSENT, tone: 'zinc', note: 'unknown rootfs path' };
-  const entry = (presence.templates || []).find(e => e.name === dirName);
-  if (entry?.hasRootfs) {
-    return { sym: STATUS_PRESENT, tone: 'emerald', note: `${fmtBytes(entry.sizeBytes)} on disk` };
-  }
-  // No local rootfs.
-  // Legacy templates (no manifestS3Key) on a host that doesn't hold the
-  // file are stuck — they CAN'T be recovered from S3. Highlight red.
-  const legacy = !template.manifestS3Key;
-  if (legacy) return { sym: STATUS_ABSENT, tone: 'red',  note: 'legacy template, file not here, no S3 fallback' };
-  // Chunked template — would materialize from S3 on next spawn.
-  return   { sym: STATUS_ABSENT, tone: 'amber', note: 'chunked: will materialize from S3 on first spawn' };
+  return hosts.map(h => {
+    if (!dirName) return false;
+    const entries = h?.metadata?.templatePresence?.templates ?? [];
+    return entries.some(e => e.name === dirName && e.hasRootfs);
+  });
 };
 
-const TopologyHostCard = ({ host, templates }) => {
-  const beat = host.lastHeartbeat && (Date.now() - new Date(host.lastHeartbeat).getTime() < 60_000);
-  const presence = host.metadata?.templatePresence;
-  const presentCount = (presence?.templates || []).filter(t => t.hasRootfs).length;
+const ageStr2 = (iso) => {
+  if (!iso) return '—';
+  const d = Math.max(0, Date.now() - new Date(iso).getTime());
+  const m = Math.floor(d / 60000);
+  if (m < 60) return m + 'm';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + 'h';
+  return Math.floor(h / 24) + 'd';
+};
+
+// Health classification per template — the operator sees this colour first.
+//   ok            chunked, manifest set, S3-reachable from any host
+//   needs_chunk   ready legacy (no manifestS3Key) — every cross-host spawn risks fail-start
+//   unused        ready but zero live sandboxes — safe to deprecate
+//   missing       ready but file isn't on ANY reporting host — broken (latent)
+const classifyTemplate = (t, hosts) => {
+  const presence = templatePresenceByHost(t, hosts);
+  const anyHost  = presence.some(Boolean);
+  if (!anyHost) return { tag: 'missing', tone: 'red',     label: 'file missing on every host' };
+  if (t.manifestS3Key) return { tag: 'ok',  tone: 'emerald', label: 'chunked + S3-distributed' };
+  if ((t.liveSbx ?? 0) === 0) return { tag: 'unused', tone: 'zinc', label: 'no live sandboxes — deletable' };
+  return { tag: 'needs_chunk', tone: 'amber', label: 'legacy, host-pinned — chunkify to fix' };
+};
+
+const ToneCls = {
+  emerald: { bar: 'bg-emerald-500/70', text: 'text-emerald-400', dot: 'bg-emerald-500' },
+  amber:   { bar: 'bg-amber-500/70',   text: 'text-amber-400',   dot: 'bg-amber-500' },
+  red:     { bar: 'bg-red-500/70',     text: 'text-red-400',     dot: 'bg-red-500' },
+  zinc:    { bar: 'bg-zinc-700',       text: 'text-zinc-500',    dot: 'bg-zinc-600' },
+  purple:  { bar: 'bg-purple-500/70',  text: 'text-purple-400',  dot: 'bg-purple-500' },
+};
+
+// Per-template row. The whole information density of the previous matrix
+// view collapses to one line each.
+const TemplateRow = ({ tpl, hosts, token, onAction }) => {
+  const presence = templatePresenceByHost(tpl, hosts);
+  const cls = classifyTemplate(tpl, hosts);
+  const tone = ToneCls[cls.tone];
+  const live  = tpl.liveSbx ?? 0;
+  const total = tpl.totalSbx ?? 0;
+  const sizeStr = tpl.totalSizeBytes ? fmtBytes(tpl.totalSizeBytes) : (tpl.image ? '' : '?');
+  const lastUsed = tpl.lastUsedAt ? ageStr2(tpl.lastUsedAt) : '—';
+
+  const onChunkify = async () => {
+    if (!confirm(`Chunkify template "${tpl.name}" v${tpl.version}? Uploads its rootfs to S3 so any host can spawn it.`)) return;
+    try {
+      const r = await apiJSON(`/internal/admin/templates/${tpl.id}/chunkify`, token, { method: 'POST' });
+      onAction(`Chunkify queued for ${tpl.name} on ${r.host_id?.slice(0,18) ?? '?'}.`);
+    } catch (e) {
+      onAction(`Chunkify failed: ${e.message}`);
+    }
+  };
+  const onDelete = async () => {
+    if (!confirm(`Deprecate template "${tpl.name}" v${tpl.version}? Soft-delete only — historical sandboxes keep working.`)) return;
+    try {
+      const r = await fetch(`/v1/templates/${tpl.id}`, { method: 'DELETE', credentials: 'include' });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || `${r.status}`);
+      onAction(`Deprecated ${tpl.name}.`);
+    } catch (e) {
+      onAction(`Deprecate failed: ${e.message}`);
+    }
+  };
+
   return html`
-    <div class="border border-zinc-800 bg-black/40">
-      <div class="border-b border-zinc-900 px-3 py-2 flex items-center gap-2">
-        <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
-        <span class="text-[11px] text-zinc-200 truncate" title=${host.id}>${host.id.slice(0, 28)}</span>
-        <span class=${`text-[9px] px-1.5 ${beat ? 'text-emerald-400' : 'text-red-400'}`}>${beat ? host.state : 'no hb'}</span>
+    <div class="grid items-center gap-2 px-3 py-1.5 text-[10px] hover:bg-zinc-950 border-l-2 border-l-transparent" style=${{ gridTemplateColumns: '6px minmax(0,1.4fr) minmax(60px,80px) minmax(80px,1fr) 64px 64px 56px minmax(0,140px) auto' }}>
+      <span class=${`h-3 w-1 ${tone.dot}`} title=${cls.label}></span>
+      <div class="min-w-0 flex items-center gap-2">
+        <span class="text-zinc-200 truncate" title=${tpl.id}>${tpl.name}</span>
+        <span class="text-zinc-600 text-[9px] tabular-nums shrink-0">v${tpl.version}</span>
+        ${tpl.orgId ? html`<span class="text-zinc-700 text-[8px] tabular-nums shrink-0">${tpl.orgId.slice(0,14)}</span>` : html`<span class="text-purple-400 text-[8px] uppercase tracking-wider shrink-0">global</span>`}
       </div>
-      <div class="grid grid-cols-3 gap-2 px-3 py-1.5 text-[9px] text-zinc-500 border-b border-zinc-900 tabular-nums">
-        <div><span class="text-zinc-600">sbx</span> ${host.sandboxCount ?? 0}</div>
-        <div><span class="text-zinc-600">cpu</span> ${host.metadata?.cpu_used_pct ?? '—'}%</div>
-        <div><span class="text-zinc-600">hb</span> ${host.hbAgeS ?? '?'}s</div>
-        <div><span class="text-zinc-600">ip</span> ${host.publicIp}</div>
-        <div><span class="text-zinc-600">have</span> ${presentCount}/${templates.length}</div>
-        <div><span class="text-zinc-600">cas</span> ${presence ? fmtBytes(presence.casChunksBytes || 0) : '—'}</div>
+      <span class=${`text-[8px] uppercase tracking-wider tabular-nums ${tone.text}`}>${tpl.manifestS3Key ? 'cas' : 'legacy'}</span>
+      <div class="min-w-0 flex items-center gap-1 text-[9px]">
+        ${hosts.map((h,i) => html`
+          <span key=${h.id} class=${`px-1 py-0.5 tabular-nums ${presence[i] ? 'text-emerald-400 bg-emerald-950/30' : 'text-zinc-700 bg-zinc-950/30'}`}
+            title=${`${h.publicIp}: ${presence[i] ? STATUS_PRESENT + ' present' : STATUS_ABSENT + ' absent'}`}>
+            ${h.publicIp.split('.').slice(-1)[0]} ${presence[i] ? STATUS_PRESENT : STATUS_ABSENT}
+          </span>`)}
       </div>
-      <div class="divide-y divide-zinc-900">
-        ${templates.map(t => {
-          const s = cellStatus(host, t);
-          const toneCls = {
-            emerald: 'text-emerald-400',
-            amber:   'text-amber-400',
-            red:     'text-red-400',
-            zinc:    'text-zinc-600',
-          }[s.tone];
-          const kind = t.manifestS3Key ? 'cas' : 'legacy';
-          const kindCls = t.manifestS3Key ? 'text-purple-400' : 'text-zinc-500';
-          return html`
-            <div key=${t.id} class="flex items-center gap-2 px-3 py-1 text-[10px] hover:bg-zinc-950" title=${s.note}>
-              <span class=${`${toneCls} text-sm leading-none w-4 shrink-0`}>${s.sym}</span>
-              <span class="text-zinc-200 truncate flex-1">${t.name}</span>
-              <span class=${`${kindCls} text-[8px] uppercase tracking-wider`}>${kind}</span>
-              <span class="text-zinc-600 tabular-nums w-14 text-right">${t.totalSizeBytes ? fmtBytes(t.totalSizeBytes) : ''}</span>
-            </div>`;
-        })}
-        ${templates.length === 0 && html`<div class="px-3 py-3 text-[10px] text-zinc-600 text-center">no templates</div>`}
+      <span class="text-zinc-300 tabular-nums text-right">${live}</span>
+      <span class="text-zinc-600 tabular-nums text-right">${total}</span>
+      <span class="text-zinc-600 tabular-nums text-right">${sizeStr}</span>
+      <span class="text-zinc-500 text-[9px] truncate">last ${lastUsed} · age ${ageStr2(tpl.createdAt)}</span>
+      <div class="flex items-center gap-1 shrink-0 justify-end">
+        ${!tpl.manifestS3Key && live > 0 && html`
+          <button onClick=${onChunkify} class="text-[9px] px-2 py-0.5 border border-amber-700/50 text-amber-400 hover:bg-amber-950/30">chunkify</button>`}
+        ${!tpl.manifestS3Key && live === 0 && html`
+          <button onClick=${onChunkify} class="text-[9px] px-2 py-0.5 border border-zinc-800 text-zinc-500 hover:bg-zinc-900 hover:text-amber-400">chunkify</button>`}
+        ${live === 0 && html`
+          <button onClick=${onDelete} class="text-[9px] px-2 py-0.5 border border-zinc-800 text-zinc-500 hover:bg-red-950/30 hover:text-red-400">delete</button>`}
       </div>
+    </div>`;
+};
+
+// Compact horizontal host strip — full host details live on the hosts tab,
+// here we just show the operator the per-host load + cas cache state so they
+// can correlate "host X is hot" with "template Y is on host X only".
+const HostsStrip = ({ hosts }) => {
+  if (!hosts?.length) return html`<div class="text-[10px] text-zinc-600 px-3 py-2">no hosts</div>`;
+  return html`
+    <div class="grid gap-2 px-3 py-2" style=${{gridTemplateColumns: `repeat(${Math.min(hosts.length,4)}, minmax(0,1fr))`}}>
+      ${hosts.map(h => {
+        const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
+        const presence = h.metadata?.templatePresence;
+        const presentCount = (presence?.templates || []).filter(t => t.hasRootfs).length;
+        return html`
+          <div key=${h.id} class="border border-zinc-900 bg-black/40 px-3 py-2 text-[10px]">
+            <div class="flex items-center gap-2 mb-1">
+              <span class=${`w-1.5 h-1.5 ${beat ? 'bg-emerald-500' : 'bg-red-500'}`}></span>
+              <span class="text-zinc-300 truncate" title=${h.id}>${h.id.slice(0,24)}</span>
+              <span class="text-[9px] text-zinc-600 ml-auto">${h.publicIp}</span>
+            </div>
+            <div class="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[9px] text-zinc-500 tabular-nums">
+              <div><span class="text-zinc-600">sbx</span> ${h.sandboxCount ?? 0}</div>
+              <div><span class="text-zinc-600">cpu</span> ${h.metadata?.cpu_used_pct ?? '—'}%</div>
+              <div><span class="text-zinc-600">tpl</span> ${presentCount}</div>
+              <div><span class="text-zinc-600">cas</span> ${presence ? fmtBytes(presence.casChunksBytes || 0) : '—'}</div>
+            </div>
+          </div>`;
+      })}
     </div>`;
 };
 
@@ -1429,16 +1499,16 @@ const ActivityStrip = ({ rows }) => {
   if (!rows?.length) return html`<div class="text-[10px] text-zinc-600 px-3 py-2">no recent activity</div>`;
   return html`
     <div class="divide-y divide-zinc-900">
-      ${rows.map(r => {
+      ${rows.slice(0,12).map(r => {
         const ts = r.createdAt ? new Date(r.createdAt).toISOString().slice(11, 19) : '—';
         const tone = r.status === 'failed' ? 'text-red-400' : r.status === 'done' ? 'text-emerald-400' : 'text-zinc-400';
         return html`
           <div key=${r.id} class="flex items-center gap-2 px-3 py-1 text-[10px]">
             <span class="text-zinc-600 tabular-nums w-16 shrink-0">${ts}</span>
-            <span class=${`${tone} w-14 uppercase tracking-wider text-[9px]`}>${r.status}</span>
-            <span class="text-zinc-300 w-56 truncate">${r.op}</span>
-            <span class="text-zinc-500 truncate text-[9px]">${r.templateId || r.sandboxId || r.hostId || ''}</span>
-            ${r.errorMessage && html`<span class="text-red-400 truncate flex-1 text-[9px]" title=${r.errorMessage}>${r.errorMessage}</span>`}
+            <span class=${`${tone} w-12 uppercase tracking-wider text-[9px]`}>${r.status}</span>
+            <span class="text-zinc-300 w-44 truncate">${r.op}</span>
+            <span class="text-zinc-500 truncate text-[9px] flex-1">${r.templateId || r.sandboxId || r.hostId || ''}</span>
+            ${r.errorMessage && html`<span class="text-red-400 truncate text-[9px] max-w-md" title=${r.errorMessage}>${r.errorMessage}</span>`}
           </div>`;
       })}
     </div>`;
@@ -1446,48 +1516,110 @@ const ActivityStrip = ({ rows }) => {
 
 const TopologyView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/topology.json', token, 3000);
+  const [toast, setToast] = useState(null);
+  const [filter, setFilter] = useState('active'); // active | all | needs-attention
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4000);
+    return () => clearTimeout(t);
+  }, [toast]);
   if (loading && !data) return html`<div class="p-10 text-center text-zinc-500 text-xs"><${Spinner} /> loading topology…</div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data) return null;
   const { hosts, templates, activity, s3 } = data;
-  const totalChunkBytes = hosts.reduce((acc, h) => Math.max(acc, h.metadata?.templatePresence?.casChunksBytes || 0), 0);
-  const chunkedCount = templates.filter(t => t.manifestS3Key).length;
-  const legacyCount  = templates.length - chunkedCount;
+
+  // Classify everything once so the summary header + the filter agree.
+  const tagged = (templates ?? []).map(t => ({ ...t, _cls: classifyTemplate(t, hosts) }));
+  const sum = tagged.reduce((acc, t) => { acc[t._cls.tag] = (acc[t._cls.tag] ?? 0) + 1; return acc; }, {});
+  const totalLiveSbx = tagged.reduce((acc, t) => acc + (t.liveSbx ?? 0), 0);
+  const totalCasBytes = hosts.reduce((acc, h) => acc + (h.metadata?.templatePresence?.casChunksBytes || 0), 0);
+
+  let visible = tagged;
+  if (filter === 'active') visible = tagged.filter(t => (t.liveSbx ?? 0) > 0 || t._cls.tag === 'needs_chunk' || t._cls.tag === 'missing');
+  if (filter === 'needs-attention') visible = tagged.filter(t => t._cls.tag === 'needs_chunk' || t._cls.tag === 'missing');
+
+  // Sort: missing first, then needs_chunk, then ok by liveSbx desc, then unused.
+  const order = { missing: 0, needs_chunk: 1, ok: 2, unused: 3 };
+  visible = [...visible].sort((a, b) => {
+    if (order[a._cls.tag] !== order[b._cls.tag]) return order[a._cls.tag] - order[b._cls.tag];
+    return (b.liveSbx ?? 0) - (a.liveSbx ?? 0);
+  });
+
+  const FilterBtn = ({ id, label, count }) => html`
+    <button onClick=${() => setFilter(id)}
+      class=${`text-[10px] px-2 py-1 border ${filter===id ? 'border-purple-700 text-purple-200 bg-purple-950/30' : 'border-zinc-800 text-zinc-500 hover:text-zinc-200 hover:border-zinc-700'}`}>
+      ${label} <span class="text-zinc-600 tabular-nums">${count}</span>
+    </button>`;
+
   return html`
     <div class="p-3 space-y-3">
-      <div class="border border-zinc-800 bg-gradient-to-b from-purple-950/30 to-black p-3">
-        <div class="flex items-center gap-3 mb-2">
-          <${HardDrive} className="w-4 h-4 text-purple-400" strokeWidth=${1.5}/>
-          <span class="text-xs text-zinc-200 font-medium">S3 origin</span>
-          <span class="text-[10px] text-zinc-500 font-mono">${s3.endpoint || '—'}/${s3.bucket || '—'}/${s3.prefix || ''}</span>
-          <span class="ml-auto text-[10px] text-zinc-500 tabular-nums">${chunkedCount} chunked · ${legacyCount} legacy templates</span>
+      ${toast && html`<div class="border border-purple-700/40 bg-purple-950/20 px-3 py-1.5 text-[11px] text-purple-200">${toast}</div>`}
+
+      <!-- Cluster health header -->
+      <div class="border border-zinc-800 bg-black p-3 grid gap-3 items-center" style=${{gridTemplateColumns: 'minmax(0,1fr) auto auto auto auto'}}>
+        <div class="min-w-0">
+          <div class="text-[11px] text-zinc-200 font-medium">cluster topology</div>
+          <div class="text-[9px] text-zinc-600 font-mono truncate">S3: ${s3.endpoint || '—'}/${s3.bucket || '—'}/${s3.prefix || ''}</div>
         </div>
-        <div class="text-[10px] text-zinc-500">
-          Hosts pull manifests + chunks from here on first cross-host spawn.
-          Local cas-chunks cache size (max across hosts): <span class="text-zinc-300 tabular-nums">${fmtBytes(totalChunkBytes)}</span>
-        </div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.emerald.text}`}>${sum.ok ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">chunked ok</div></div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.amber.text}`}>${sum.needs_chunk ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">needs chunk</div></div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.red.text}`}>${sum.missing ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">file missing</div></div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.zinc.text}`}>${sum.unused ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">unused</div></div>
       </div>
 
-      <div class="grid gap-3" style=${{gridTemplateColumns: `repeat(${Math.min(hosts.length, 3)}, minmax(0, 1fr))`}}>
-        ${hosts.map(h => html`<${TopologyHostCard} key=${h.id} host=${h} templates=${templates} />`)}
-      </div>
-
+      <!-- Hosts strip (compact, click "hosts" tab for full detail) -->
       <div class="border border-zinc-800 bg-black/40">
-        <div class="border-b border-zinc-900 px-3 py-2 flex items-center gap-2">
+        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
+          <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+          <span class="text-[11px] text-zinc-200">${hosts.length} hosts</span>
+          <span class="text-[9px] text-zinc-600 ml-auto tabular-nums">${totalLiveSbx} live sbx · ${fmtBytes(totalCasBytes)} cas cached</span>
+        </div>
+        <${HostsStrip} hosts=${hosts} />
+      </div>
+
+      <!-- Templates table — the actual content -->
+      <div class="border border-zinc-800 bg-black/40">
+        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
+          <${FileBox} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+          <span class="text-[11px] text-zinc-200">templates · ${visible.length}/${tagged.length}</span>
+          <div class="flex gap-1 ml-auto">
+            <${FilterBtn} id="needs-attention" label="needs attention" count=${(sum.needs_chunk ?? 0) + (sum.missing ?? 0)} />
+            <${FilterBtn} id="active"          label="active"          count=${tagged.filter(t => (t.liveSbx ?? 0) > 0 || t._cls.tag !== 'unused').length} />
+            <${FilterBtn} id="all"             label="all (ready)"     count=${tagged.length} />
+          </div>
+        </div>
+        <!-- Column header -->
+        <div class="grid items-center gap-2 px-3 py-1.5 text-[8px] text-zinc-600 uppercase tracking-wider border-b border-zinc-900" style=${{ gridTemplateColumns: '6px minmax(0,1.4fr) minmax(60px,80px) minmax(80px,1fr) 64px 64px 56px minmax(0,140px) auto' }}>
+          <span></span>
+          <span>name · version</span>
+          <span>kind</span>
+          <span>hosts (xff IP last octet)</span>
+          <span class="text-right">live</span>
+          <span class="text-right">total</span>
+          <span class="text-right">size</span>
+          <span>used / age</span>
+          <span></span>
+        </div>
+        ${visible.length === 0 ? html`<div class="px-3 py-6 text-[10px] text-zinc-600 text-center">no templates in this view</div>` : null}
+        ${visible.map(t => html`<${TemplateRow} key=${t.id} tpl=${t} hosts=${hosts} token=${token} onAction=${m => setToast(m)} />`)}
+      </div>
+
+      <!-- Activity strip (compact) -->
+      <div class="border border-zinc-800 bg-black/40">
+        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
           <${Activity} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
           <span class="text-[11px] text-zinc-200">recent activity</span>
-          <span class="text-[9px] text-zinc-600 ml-auto">last 6h · 25 most recent</span>
+          <span class="text-[9px] text-zinc-600 ml-auto">last 6h</span>
         </div>
         <${ActivityStrip} rows=${activity || []} />
       </div>
 
       <div class="text-[9px] text-zinc-700 px-3">
-        legend: <span class="text-emerald-400">◉</span> rootfs present ·
-        <span class="text-amber-400">○</span> chunked, will materialize from S3 ·
-        <span class="text-red-400">○</span> legacy, file missing (latent bug) ·
-        <span class="text-purple-400">CAS</span> chunked template ·
-        <span class="text-zinc-500">LEGACY</span> host-pinned template.
-        Polls every 3 s. Presence heartbeat is every 30 s.
+        <span class=${ToneCls.emerald.text}>■</span> chunked OK ·
+        <span class=${ToneCls.amber.text}>■</span> legacy needs chunkify ·
+        <span class=${ToneCls.red.text}>■</span> file missing (broken — sandbox spawns fail) ·
+        <span class=${ToneCls.zinc.text}>■</span> ready but unused (safe to delete) ·
+        polls every 3 s · presence heartbeat is 30 s.
       </div>
     </div>`;
 };
