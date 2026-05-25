@@ -888,6 +888,20 @@ app.get('/openapi.json', async (c) => {
 app.get('/dashboard', async (c) => (await serveWebFile('dashboard.html')) ?? c.notFound());
 app.get('/dashboard/*', async (c) => (await serveWebFile('dashboard.html')) ?? c.notFound());
 
+// /shared/*.js — shared ES modules imported by both /dashboard and /_admin.
+// Single source of truth for components used in both panels (spawn modal,
+// etc.). Static files served from apps/web/shared/. On Vercel, the static
+// hosting layer already serves these directly; this route is the equivalent
+// for the bare-metal CP and local dev.
+app.get('/shared/:slug{[a-zA-Z0-9_\\-.]+\\.(js|mjs|css)}', async (c) => {
+  const slug = c.req.param('slug');
+  const ct = slug.endsWith('.css')
+    ? 'text/css; charset=utf-8'
+    : 'application/javascript; charset=utf-8';
+  const r = await serveWebFile(`shared/${slug}`, ct);
+  return r ?? c.notFound();
+});
+
 // /docs → docs SPA. Markdown files live at apps/web/docs/<slug>.md and the
 // SPA fetches them on demand. The plain /docs URL serves the wrapper HTML;
 // /docs/<slug>.md serves the raw markdown for the SPA to render.

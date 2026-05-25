@@ -64,6 +64,10 @@ import {
   Gauge, TrendingUp, AlertTriangle, AlertCircle, CheckCircle2, Users, Clock,
   ShieldOff,
 } from 'https://esm.sh/lucide-react@0.395.0?deps=react@18.3.1';
+// Shared spawn-sandbox modal — single source of truth shared with the user
+// dashboard. Any change to lifecycle knobs / resource fields / wire shape
+// lives in apps/web/shared/spawn-sandbox-modal.js and propagates to both.
+import { SpawnSandboxModal } from '/shared/spawn-sandbox-modal.js';
 
 const html = htm.bind(React.createElement);
 const BUILD = 'v6 · 2026-05-16 · ui sweep · spawn modal · sticky sidebar';
@@ -734,170 +738,41 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
 };
 
 // ── NEW SANDBOX modal ────────────────────────────────────────────────────
+// Thin adapter — the form itself lives in the shared module so the user
+// dashboard and operator panel render identical UI from one source. Here
+// we only adapt the call shape (apiFetch + cookie auth → apiPost) and
+// load the regions list the modal needs.
 const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
-  const ready = (templates || []).filter(t => t.state === 'ready');
-  const [tpl, setTpl]       = useState(ready[0]?.name || 'pt-base');
-  const [cpu, setCpu]       = useState(1);
-  const [ram, setRam]       = useState(256);
-  const [disk, setDisk]     = useState(1);
-  const [region, setRegion] = useState('');
   const [regions, setRegions] = useState([]);
-  const [envRaw, setEnvRaw]   = useState('');
-  const [metaRaw, setMetaRaw] = useState('');
-  const [busy, setBusy]       = useState(false);
-  const [err, setErr]         = useState('');
-  // Lifecycle knobs. 0 = "never" (sandbox runs 24/7 until you delete it).
-  // Three independent stages mirror the cost tiers:
-  //   running  → compute + disk        (auto_stop_minutes after idle)
-  //   stopped  → disk only             (auto_archive_days after stop)
-  //   archived → S3 storage bytes only (auto_delete_days after archive)
-  //   deleted  → nothing
-  // "Activity" that resets the auto-stop timer = preview-URL HTTP/WS
-  // traffic, exec calls, fs ops, terminal sessions. Background processes
-  // inside the VM do NOT count (intentional — matches Daytona, otherwise
-  // a polling cron would defeat auto-stop).
-  const [autoStopMin,    setAutoStopMin]    = useState(0);
-  const [autoArchiveDay, setAutoArchiveDay] = useState(0);
-  const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
-  // Ephemeral preset: Daytona's defaults (15 min / 7 d / 30 d). Toggle
-  // just sets the three numeric fields; nothing magic — the user can
-  // adjust any of them afterwards. Unchecking the box does NOT zero
-  // them (we don't want to clobber a value the user just typed).
-  const ephemeral =
-    autoStopMin === 15 && autoArchiveDay === 7 && autoDeleteDay === 30;
-
-  // Snap CPU/RAM/disk to chosen template defaults whenever it changes.
-  useEffect(() => {
-    const t = ready.find(x => x.name === tpl);
-    if (!t) return;
-    setCpu(t.defaultCpu ?? 1);
-    setRam(t.defaultRamMb ?? 256);
-    setDisk(t.defaultDiskGb ?? 1);
-  }, [tpl]);
-
-  // Load regions for the dropdown.
   useEffect(() => {
     apiFetch('/v1/regions', token).then(r => r.ok ? r.json() : []).then(setRegions).catch(() => {});
   }, [token]);
 
-  const submit = async (e) => {
-    e.preventDefault(); setErr('');
-    let env, metadata;
-    try { env = envRaw.trim() ? JSON.parse(envRaw) : undefined; }
-    catch { setErr('env: invalid JSON'); return; }
-    try { metadata = metaRaw.trim() ? JSON.parse(metaRaw) : undefined; }
-    catch { setErr('metadata: invalid JSON'); return; }
-    setBusy(true);
-    try {
-      const r = await apiFetch('/v1/sandboxes', token, {
-        method: 'POST',
-        body: JSON.stringify({
-          template: tpl, cpu, ram_mb: ram, disk_gb: disk,
-          // Send explicit values for all three lifecycle knobs so the
-          // backend's per-type defaulting is bypassed and what the user
-          // sees in the UI is exactly what gets stored. `type` is the
-          // legacy convenience field — keep at 'persistent' since the
-          // raw values now drive behaviour.
-          type: 'persistent',
-          auto_stop_minutes:  autoStopMin,
-          auto_archive_days:  autoArchiveDay,
-          auto_delete_days:   autoDeleteDay,
-          ...(region ? { region } : {}),
-          ...(env ? { env } : {}),
-          ...(metadata ? { metadata } : {}),
-        }),
-      });
-      const j = await r.json();
-      if (!r.ok) { setErr(j.error || `${r.status}`); setBusy(false); return; }
-      onCreated?.(j); onClose();
-    } catch (e) { setErr(e.message); setBusy(false); }
+  // The shared modal expects `apiPost(path, body) => json`. On non-2xx
+  // we surface the server's `error` field (the canonical shape for our
+  // 4xx responses) so the modal's inline error reads "size_mb exceeds
+  // per-org cap of 8192 MB" instead of the raw response body string.
+  const apiPost = async (path, body) => {
+    const r = await apiFetch(path, token, { method: 'POST', body: JSON.stringify(body) });
+    let j;
+    try { j = await r.json(); } catch { j = null; }
+    if (!r.ok) throw new Error(j?.error ?? `${r.status}`);
+    return j;
   };
 
-  return html`
-    <${Modal} title="new sandbox" onClose=${onClose}>
-      <form onSubmit=${submit}>
-        <${Field} label="template" hint="cpu / ram / disk default to this template; override below">
-          <${Select} value=${tpl} onChange=${(e) => setTpl(e.target.value)}>
-            ${ready.length === 0 && html`<option value="">(no ready templates — create one first)</option>`}
-            ${ready.map(t => html`<option key=${t.id} value=${t.name}>${t.name} · ${t.version}${t.region ? ' · ' + t.region : ''}</option>`)}
-          <//>
-        <//>
-        <${Field} label="lifecycle" hint=${html`<span>0 anywhere = never. activity = preview HTTP, exec, terminal, fs ops (NOT background processes).</span>`}>
-          <div class="border border-zinc-800 p-2 space-y-2">
-            <label class="flex items-start gap-2 text-[11px] cursor-pointer hover:bg-zinc-950 -mx-2 px-2 py-1">
-              <input type="checkbox" checked=${ephemeral}
-                     onChange=${(e) => {
-                       if (e.target.checked) {
-                         setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30);
-                       } else {
-                         setAutoStopMin(0); setAutoArchiveDay(0); setAutoDeleteDay(0);
-                       }
-                     }}
-                     class="mt-0.5 accent-amber-500" />
-              <span class="flex-1">
-                <span class="text-zinc-200">ephemeral preset</span>
-                <span class="text-zinc-500"> · stop 15min · archive 7d · delete 30d (Daytona defaults)</span>
-              </span>
-            </label>
-            <div class="grid grid-cols-3 gap-2">
-              <div>
-                <div class="text-[9px] uppercase tracking-wider text-zinc-600 mb-0.5">stop · idle min</div>
-                <${Input} type="number" min="0" max="43200" value=${autoStopMin}
-                          onChange=${(e) => setAutoStopMin(parseInt(e.target.value)||0)} />
-              </div>
-              <div>
-                <div class="text-[9px] uppercase tracking-wider text-zinc-600 mb-0.5">archive · stopped d</div>
-                <${Input} type="number" min="0" max="365" value=${autoArchiveDay}
-                          onChange=${(e) => setAutoArchiveDay(parseInt(e.target.value)||0)} />
-              </div>
-              <div>
-                <div class="text-[9px] uppercase tracking-wider text-zinc-600 mb-0.5">delete · archived d</div>
-                <${Input} type="number" min="0" max="365" value=${autoDeleteDay}
-                          onChange=${(e) => setAutoDeleteDay(parseInt(e.target.value)||0)} />
-              </div>
-            </div>
-            <div class="text-[10px] text-zinc-600 leading-snug">
-              running → ${autoStopMin>0 ? `idle ${autoStopMin}m → ` : 'manual stop → '}
-              stopped (disk only) → ${autoArchiveDay>0 ? `${autoArchiveDay}d → ` : 'manual archive → '}
-              archived (S3 only) → ${autoDeleteDay>0 ? `${autoDeleteDay}d → ` : 'manual delete → '}
-              deleted
-            </div>
-          </div>
-        <//>
-        <div class="grid grid-cols-3 gap-2 mb-3">
-          <${Field} label="cpu">
-            <${Input} type="number" min="1" max="16" value=${cpu} onChange=${(e) => setCpu(parseInt(e.target.value)||1)} />
-          <//>
-          <${Field} label="ram (mb)">
-            <${Input} type="number" min="128" max="32768" step="128" value=${ram} onChange=${(e) => setRam(parseInt(e.target.value)||256)} />
-          <//>
-          <${Field} label="disk (gb)">
-            <${Input} type="number" min="1" max="100" value=${disk} onChange=${(e) => setDisk(parseInt(e.target.value)||1)} />
-          <//>
-        </div>
-        <${Field} label="region">
-          <${Select} value=${region} onChange=${(e) => setRegion(e.target.value)}>
-            <option value="">any (scheduler picks)</option>
-            ${regions.map(r => html`<option key=${r.region} value=${r.region}>${r.region} · ${r.hosts} host${r.hosts === 1 ? '' : 's'}</option>`)}
-          <//>
-        <//>
-        <${Field} label="env vars (optional · JSON object)">
-          <textarea value=${envRaw} onInput=${(e) => setEnvRaw(e.target.value)} rows="2"
-                    placeholder=${'{"OPENAI_API_KEY":"sk-…"}'}
-                    class="w-full bg-black border border-zinc-800 px-2 py-1 text-[11px] font-mono"></textarea>
-        <//>
-        <${Field} label="metadata (optional · JSON object)">
-          <textarea value=${metaRaw} onInput=${(e) => setMetaRaw(e.target.value)} rows="2"
-                    placeholder=${'{"runId":"…"}'}
-                    class="w-full bg-black border border-zinc-800 px-2 py-1 text-[11px] font-mono"></textarea>
-        <//>
-        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
-        <div class="flex gap-2 justify-end">
-          <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
-          <${Btn} variant="primary" type="submit" disabled=${busy || !tpl}>${busy ? html`<${Spinner} /><span class="ml-2">creating…</span>` : 'create →'}<//>
-        </div>
-      </form>
-    <//>`;
+  // React.createElement directly instead of htm template literals — the
+  // shared module is built with createElement, so passing it through htm
+  // would add a hop for nothing.
+  return React.createElement(SpawnSandboxModal, {
+    open: true,
+    onClose,
+    onCreated,
+    apiPost,
+    templates,
+    regions,
+    volumes: [],   // admin panel doesn't surface the org's volumes here
+    gpuEnabled: true,  // admins can request GPU on any spawn (backend gates)
+  });
 };
 
 // ── TEMPLATES ────────────────────────────────────────────────────────────

@@ -94,6 +94,10 @@
 <script type="module">
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'https://esm.sh/react@18.3.1';
 import { createRoot } from 'https://esm.sh/react-dom@18.3.1/client';
+// Shared modal — single source of truth shared with /_admin. Any change to
+// the spawn form lives in apps/web/shared/spawn-sandbox-modal.js and
+// propagates to both panels.
+import { SpawnSandboxModal } from '/shared/spawn-sandbox-modal.js';
 
 const h = React.createElement;
 
@@ -1050,52 +1054,17 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [data, setData]       = useState({ rows: [], total: 0, has_more: false });
   const [loading, setLoading] = useState(true);
   const [err, setErr]         = useState('');
-  const [creating, setCreating] = useState(false);
-  // Template list drives the picker; specs default to the chosen template's
-  // defaults (no more guessing whether kortix wants 8 GB or 256 MB).
-  const [tpls, setTpls]       = useState([]);
-  const [tpl, setTpl]         = useState('');
-  const [cpu, setCpu]         = useState(1);
-  const [ram, setRam]         = useState(256);
-  const [disk, setDisk]       = useState(2);
-  // GPU passthrough — only rendered when the org has gpu_enabled. We don't
-  // surface "your org can't" in the UI; if the user does have it enabled in
-  // /v1/auth/me, they see the input — otherwise the row never renders.
-  const [gpus, setGpus]       = useState(0);
-  const gpuEnabled = !!me?.features?.gpuEnabled;
-  // Region pin (optional). Blank = scheduler picks any region. Choices
-  // come from /v1/regions which lists regions with at least one ready host.
-  const [region, setRegion]   = useState('');
-  const [regions, setRegions] = useState([]);
-  // Volume cold-attach: pick zero or more available volumes at spawn time.
-  // Backend pins host to volume's host and rejects volumes from multiple hosts.
-  // We filter the picker to one host at a time to make that constraint obvious.
-  const [vols, setVols]       = useState([]);
-  const [volIds, setVolIds]   = useState([]);
-  // Lifecycle — three independent stages mirroring the cost tiers:
-  //   running  → compute + disk        (auto_stop_minutes after idle)
-  //   stopped  → disk only             (auto_archive_days after stop)
-  //   archived → S3 storage bytes only (auto_delete_days after archive)
-  //   deleted  → nothing
-  // 0 = never (the stage transition is manual). Mirrors the admin panel modal
-  // so user and admin see the same shape. "Ephemeral" is a checkbox preset
-  // that sets the trio to Daytona defaults (15 / 7 / 30) — not a separate
-  // sandbox type. Activity that resets the auto-stop timer = preview HTTP/WS,
-  // exec, fs ops, terminal sessions; background processes inside the VM
-  // intentionally don't reset it (otherwise a polling cron defeats auto-stop).
-  const [autoStopMin,    setAutoStopMin]    = useState(0);
-  const [autoArchiveDay, setAutoArchiveDay] = useState(0);
-  const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
-  const ephemeral =
-    autoStopMin === 15 && autoArchiveDay === 7 && autoDeleteDay === 30;
-  // Spawn modal — all create options live behind this so the top toolbar
-  // stays simple (search · state · +spawn) and doesn't leak template/region/
-  // cpu/ram/disk into the listing view.
+  // Spawn modal is shared with /_admin (apps/web/shared/spawn-sandbox-modal.js).
+  // Caller (this view) owns: visibility, the data the modal selects from
+  // (templates / regions / volumes), and what to do post-create (refresh +
+  // toast). The form state, lifecycle knobs, and submit wiring live inside
+  // the shared module so the two panels can't drift.
   const [spawnOpen, setSpawnOpen] = useState(false);
-  // Optional metadata + env (parsed as JSON on submit). The API has no
-  // dedicated `name` field; put a friendly label in metadata.name if needed.
-  const [metadataRaw, setMetadataRaw] = useState('');
-  const [envRaw, setEnvRaw]     = useState('');
+  const [tpls,     setTpls]       = useState([]);
+  const [regions,  setRegions]    = useState([]);
+  const [vols,     setVols]       = useState([]);
+  const gpuEnabled = !!me?.features?.gpuEnabled;
+
   const [query, setQuery]     = useState('');
   const debouncedQuery        = useDebounced(query, 300);
   const [stateFilter, setStateFilter] = useState('all');
@@ -1103,40 +1072,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [offset, setOffset]   = useState(0);
   const { sorted, sort, onSort } = useSorted(data.rows);
 
-  // Load available templates + regions once + on org switch.
+  // Load templates + regions + volumes once + on org switch. Three independent
+  // GETs run in parallel — none blocks the others.
   useEffect(() => {
-    api.get('/v1/templates').then(rows => {
-      const ready = (rows || []).filter(t => t.state === 'ready');
-      setTpls(ready);
-      // Default selection: prefer kortix-computer (the marquee template),
-      // then pt-base, then the first ready template.
-      if (!tpl) {
-        const pick = ready.find(t => t.name === 'kortix-computer')
-                  ?? ready.find(t => t.name === 'pt-base')
-                  ?? ready[0];
-        if (pick) setTpl(pick.name);
-      }
-    }).catch(() => {});
+    api.get('/v1/templates').then(rows => setTpls((rows || []).filter(t => t.state === 'ready'))).catch(() => {});
     api.get('/v1/regions').then(rows => setRegions(rows || [])).catch(() => {});
     api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
   }, [api, authedAt]);
-
-  // Volume picker constraint: backend rejects volumes from different hosts.
-  // Compute the host pin once any volume is selected so we can grey-out others.
-  const pinnedVolHost = volIds.length === 0 ? null
-    : vols.find(v => v.id === volIds[0])?.hostId ?? null;
-  const toggleVol = (id) => setVolIds(curr =>
-    curr.includes(id) ? curr.filter(x => x !== id) : [...curr, id]);
-
-  // Whenever the selected template changes, snap specs to its defaults so the
-  // user doesn't have to know that kortix wants 4 cores / 8 GiB / 4 GiB disk.
-  useEffect(() => {
-    const t = tpls.find(x => x.name === tpl);
-    if (!t) return;
-    setCpu(t.defaultCpu  ?? t.default_cpu     ?? 1);
-    setRam(t.defaultRamMb?? t.default_ram_mb  ?? 256);
-    setDisk(t.defaultDiskGb ?? t.default_disk_gb ?? 2);
-  }, [tpl, tpls]);
 
   // Reset to page 1 when filters change.
   useEffect(() => { setOffset(0); }, [debouncedQuery, stateFilter, limit]);
@@ -1169,40 +1111,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // Pauses while tab is hidden (no wasted fetches; re-fires on focus).
   usePolling(refresh, 4000, [refresh]);
 
-  const create = async () => {
-    // Lightweight JSON validation for the optional fields so we don't push
-    // a bad blob to the server and get a confusing 400 back.
-    let env, metadata;
-    try { env = envRaw.trim() ? JSON.parse(envRaw) : undefined; }
-    catch { toast.error('env: invalid JSON (use {"KEY":"value"})'); return; }
-    try { metadata = metadataRaw.trim() ? JSON.parse(metadataRaw) : undefined; }
-    catch { toast.error('metadata: invalid JSON'); return; }
-    setCreating(true);
-    try {
-      const r = await api.post('/v1/sandboxes', {
-        template: tpl, cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
-        // Send explicit values for all three lifecycle knobs so the backend's
-        // per-type defaulting is bypassed and what the user sees in the UI is
-        // exactly what's stored. `type` stays 'persistent' for the legacy field
-        // — the raw values now drive behaviour.
-        type: 'persistent',
-        auto_stop_minutes: Number(autoStopMin)    || 0,
-        auto_archive_days: Number(autoArchiveDay) || 0,
-        auto_delete_days:  Number(autoDeleteDay)  || 0,
-        ...(region.trim() ? { region: region.trim() } : {}),
-        ...(volIds.length ? { volume_ids: volIds } : {}),
-        ...(gpuEnabled && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
-        ...(env      ? { env } : {}),
-        ...(metadata ? { metadata } : {}),
-      });
-      toast.success(`spawning ${r.id} (${tpl}${r.warm ? ' · warm' : ''}${volIds.length ? ` · ${volIds.length} vol` : ''})`);
-      setSpawnOpen(false);
-      setVolIds([]);
-      // Refresh volume list — selected ones flipped to 'attached'
-      api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
-      setOffset(0); await refresh();
-    } catch { /* useApi already toasted the error */ }
-    finally { setCreating(false); }
+  // Wired into the shared modal. The modal owns the form's submitting state +
+  // error rendering; our job is to refresh the list + toast on success.
+  const onSpawnCreated = (r) => {
+    toast.success(`spawning ${r.id}${r.warm ? ' · warm' : ''}`);
+    // Volume list may have flipped 'available' → 'attached'.
+    api.get('/v1/volumes').then(rows => setVols((rows || []).filter(v => v.state === 'available'))).catch(() => {});
+    setOffset(0); refresh();
   };
   const act = async (id, op) => {
     // Optimistic state hint — the API returns immediately but the actual
@@ -1256,205 +1171,20 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     } catch { /* toasted */ }
   };
 
-  // Optional fields fold (env + metadata). Hidden by default — most spawns
-  // don't need them and they're what made the modal feel like a wall of inputs.
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-
-  // Spawn modal. Mirrors admin.html's NewSandboxModal one-for-one so user and
-  // admin see the same shape — no inventory hints ("Fleet 427/480 vCPU",
-  // "largest single host: 197", "admin must enable for your org"). The
-  // backend's per-resource caps + scheduler refusals are the source of truth;
-  // any "too big" / "no capacity" / "not entitled" surfaces as a toast from
-  // the create() catch path. Showing aggregate fleet numbers leaked tenant-
-  // invisible state and made the form feel like a control panel.
-  const spawnModal = spawnOpen && h(Modal, {
-    title: 'Spawn sandbox',
-    subtitle: 'Cloud Hypervisor microVM · typically up in ~1 s on a warm pool',
-    onClose: () => !creating && setSpawnOpen(false), wide: true,
-    footer: h(React.Fragment, null,
-      h('button', { className: 'btn-ghost', onClick: () => setSpawnOpen(false), disabled: creating }, 'Cancel'),
-      h('button', {
-        className: 'btn-primary',
-        onClick: create,
-        disabled: creating || !tpl,
-      }, creating ? 'spawning…' : 'Spawn sandbox'),
-    ),
-  },
-    h('div', { className: 'flex flex-col gap-4' },
-      // ── 1. Template ──────────────────────────────────────────────────────
-      h('div', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Template'),
-        h('select', {
-          value: tpl, onChange: e => setTpl(e.target.value), className: 'input',
-          disabled: tpls.length === 0,
-        },
-          tpls.length === 0
-            ? h('option', { value: '' }, 'loading templates…')
-            : tpls.map(t => h('option', { key: t.id, value: t.name },
-                t.name + (t.orgId ? ' (org)' : ' (global)') + (t.region ? ' · ' + t.region : ''),
-              )),
-        ),
-      ),
-
-      // ── 2. Lifecycle ─────────────────────────────────────────────────────
-      // Ephemeral preset checkbox + three time-based numeric inputs. 0
-      // anywhere = the stage transition is manual. Matches admin.html.
-      h('div', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Lifecycle'),
-        h('div', { className: 'frame px-3 py-2 flex flex-col gap-2' },
-          h('label', {
-            className: 'flex items-start gap-2 text-[12px] cursor-pointer -mx-2 px-2 py-1 hover:bg-zinc-950',
-          },
-            h('input', {
-              type: 'checkbox', checked: ephemeral,
-              onChange: e => {
-                if (e.target.checked) { setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30); }
-                else                  { setAutoStopMin(0);  setAutoArchiveDay(0); setAutoDeleteDay(0); }
-              },
-              className: 'mt-0.5 accent-amber-500',
-            }),
-            h('span', { className: 'flex-1' },
-              h('span', { className: 'text-zinc-200' }, 'ephemeral preset'),
-              h('span', { className: 'text-zinc-500' }, ' · stop 15min · archive 7d · delete 30d'),
-            ),
-          ),
-          h('div', { className: 'grid grid-cols-3 gap-2' },
-            h('label', { className: 'flex flex-col gap-0.5' },
-              h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'stop · idle min'),
-              h('input', {
-                type: 'number', min: 0, max: 43200, value: autoStopMin,
-                onChange: e => setAutoStopMin(parseInt(e.target.value) || 0),
-                className: 'input text-right',
-              }),
-            ),
-            h('label', { className: 'flex flex-col gap-0.5' },
-              h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'archive · stopped d'),
-              h('input', {
-                type: 'number', min: 0, max: 365, value: autoArchiveDay,
-                onChange: e => setAutoArchiveDay(parseInt(e.target.value) || 0),
-                className: 'input text-right',
-              }),
-            ),
-            h('label', { className: 'flex flex-col gap-0.5' },
-              h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'delete · archived d'),
-              h('input', {
-                type: 'number', min: 0, max: 365, value: autoDeleteDay,
-                onChange: e => setAutoDeleteDay(parseInt(e.target.value) || 0),
-                className: 'input text-right',
-              }),
-            ),
-          ),
-          h('div', { className: 'text-[10px] text-zinc-600 leading-snug' },
-            'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
-            'stopped (disk only) → ',
-            autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
-            'archived (S3 only) → ',
-            autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
-            'deleted',
-          ),
-          h('div', { className: 'text-[10px] text-zinc-700 leading-snug' },
-            'activity that resets the auto-stop timer: preview HTTP/WS, exec, terminal, fs ops · not background processes',
-          ),
-        ),
-      ),
-
-      // ── 3. Resources — plain numeric inputs, no inventory hints. The
-      //     backend rejects with a 4xx + message if the requested shape is
-      //     too large or no host can host it.
-      h('div', { className: 'grid grid-cols-' + (gpuEnabled ? '4' : '3') + ' gap-2' },
-        h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'CPU · cores'),
-          h('input', {
-            type: 'number', min: 1, max: 64, value: cpu,
-            onChange: e => setCpu(e.target.value),
-            className: 'input text-right',
-          }),
-        ),
-        h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'RAM · MiB'),
-          h('input', {
-            type: 'number', min: 64, max: 32768, step: 256, value: ram,
-            onChange: e => setRam(e.target.value),
-            className: 'input text-right',
-          }),
-        ),
-        h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Disk · GiB'),
-          h('input', {
-            type: 'number', min: 1, max: 100, value: disk,
-            onChange: e => setDisk(e.target.value),
-            className: 'input text-right',
-          }),
-        ),
-        gpuEnabled && h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'GPUs'),
-          h('input', {
-            type: 'number', min: 0, max: 8, value: gpus,
-            onChange: e => setGpus(e.target.value),
-            className: 'input text-right',
-          }),
-        ),
-      ),
-
-      // ── 4. Region pin ────────────────────────────────────────────────────
-      h('div', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Region'),
-        h('select', { value: region, onChange: e => setRegion(e.target.value), className: 'input' },
-          h('option', { value: '' }, 'any (scheduler picks the best fit)'),
-          regions.map(r => h('option', { key: r.region, value: r.region },
-            r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'))),
-        ),
-      ),
-
-      // ── 5. Volumes (only when the org has any available) ────────────────
-      vols.length > 0 && h('div', { className: 'flex flex-col gap-1' },
-        h('div', { className: 'flex items-center justify-between' },
-          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
-            `Volumes (${volIds.length} of ${vols.length} selected)`),
-          pinnedVolHost && h('span', { className: 'text-[10px] text-amber-400' },
-            `host pinned: ${pinnedVolHost.slice(0, 22)}`),
-        ),
-        h('div', { className: 'frame max-h-40 overflow-auto divide-y divide-zinc-900' },
-          vols.map(v => {
-            const disabled = pinnedVolHost && v.hostId !== pinnedVolHost;
-            const checked  = volIds.includes(v.id);
-            return h('label', {
-              key: v.id,
-              className: 'flex items-center gap-2 px-3 py-1.5 text-[12px] ' +
-                (disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-zinc-900/40'),
-              title: disabled ? 'volume on a different host than your other selection' : '',
-            },
-              h('input', { type: 'checkbox', checked, disabled,
-                onChange: () => !disabled && toggleVol(v.id), className: 'accent-brand-500' }),
-              h('span', { className: 'font-mono text-zinc-200 flex-1 truncate' }, v.id),
-              h('span', { className: 'text-zinc-500' }, `${v.sizeGb ?? v.size_gb} GiB`),
-              h('span', { className: 'text-zinc-600' }, v.mountPath ?? v.mount_path ?? '/mnt/data'),
-            );
-          })
-        ),
-      ),
-
-      // ── 6. Advanced (env + metadata) — collapsed by default ─────────────
-      h('div', { className: 'flex flex-col gap-1' },
-        h('button', {
-          type: 'button', onClick: () => setAdvancedOpen(o => !o),
-          className: 'text-[11px] uppercase tracking-wider text-zinc-500 hover:text-zinc-300 self-start flex items-center gap-1',
-        }, advancedOpen ? '▾' : '▸', 'Advanced (env vars · metadata)'),
-        advancedOpen && h('div', { className: 'flex flex-col gap-3 mt-1' },
-          h('label', { className: 'flex flex-col gap-1' },
-            h('span', { className: 'text-[10px] text-zinc-500' }, 'Env vars · JSON'),
-            h('textarea', { value: envRaw, onChange: e => setEnvRaw(e.target.value),
-              placeholder: '{"API_KEY": "..."}', className: 'input font-mono', rows: 2 }),
-          ),
-          h('label', { className: 'flex flex-col gap-1' },
-            h('span', { className: 'text-[10px] text-zinc-500' }, 'Metadata · JSON, surfaced on /v1/sandboxes/:id'),
-            h('textarea', { value: metadataRaw, onChange: e => setMetadataRaw(e.target.value),
-              placeholder: '{"name": "my-experiment"}', className: 'input font-mono', rows: 2 }),
-          ),
-        ),
-      ),
-    ),
-  );
+  // Spawn modal is rendered via the shared component (see import at the top
+  // of this file). Caller threads data + handlers; the modal owns its own
+  // form state, submit, and error-rendering. This replaced ~200 lines of
+  // inline JSX previously duplicated between this file and admin.html.
+  const spawnModal = h(SpawnSandboxModal, {
+    open: spawnOpen,
+    onClose: () => setSpawnOpen(false),
+    onCreated: onSpawnCreated,
+    apiPost: (path, body) => api.post(path, body),
+    templates: tpls,
+    regions,
+    volumes: vols,
+    gpuEnabled,
+  });
 
   return h(React.Fragment, null,
     // Clean toolbar — search · state filter · spawn (opens modal).
