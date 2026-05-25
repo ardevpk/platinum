@@ -147,7 +147,27 @@ bash verify/perf-quick.sh                        # P50/P95 numbers
 
 ## Adding a second host (multi-host cluster)
 
-Same steps 1-3 + 6 on the new host. For step 4-5, configure the host agent to point at the existing control plane's DATABASE_URL and the same `dnah-br0` subnet (different IP range allocated by your scheduler). The new host registers itself into the `hosts` table on first heartbeat; the scheduler picks it up automatically.
+**Modern flow (recommended).** Use the bundled one-line installer rather than steps 1-3:
+
+```sh
+# super-admin on the CP:
+curl -X POST "$API_URL/v1/admin/hosts/bootstrap-tokens" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"region":"fr-par","zone":"fr-par-2"}'
+# copy the `install_command` from the response, run it on the new box:
+curl -fsSL $API_URL/install.sh | sudo bash -s -- htok_… $API_URL fr-par fr-par-2
+# auto-reboots, host-agent comes up on the post-reboot boot and self-tests:
+#   kvm, data root, cloud-hypervisor, virtiofsd, invm-agent (static),
+#   guest kernel (vmlinux), template-from-docker.sh, podman, zstd,
+#   /lib/modules/$(uname -r) has vsock + virtiofs.
+# On success the host flips to state=ready and the scheduler starts placing
+# sandboxes. Failure: host stays in 'verifying' — `journalctl -u
+# platinum-host-agent` for the specific reason.
+```
+
+For sandbox→CP RPC over an untrusted network you still need the vsock-rpc TLS cert + nft rules from the "Split-box deployment" section below; bake those into a systemd drop-in AFTER the installer's reboot, then `systemctl restart platinum-host-agent`.
+
+**Legacy / manual flow.** Same steps 1-3 + 6 on the new host. For step 4-5, configure the host agent to point at the existing control plane's DATABASE_URL and the same `dnah-br0` subnet (different IP range allocated by your scheduler). The new host registers itself into the `hosts` table on first heartbeat; the scheduler picks it up automatically.
 
 ## Split-box deployment (control plane ↔ sandbox hosts)
 

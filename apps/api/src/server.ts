@@ -376,6 +376,17 @@ bash infra/03-network.sh
 # Phase 3: Cloud Hypervisor + virtiofsd
 stage "4/10 cloud-hypervisor + virtiofsd"
 bash infra/ch/install.sh
+# Phase 3b: guest kernel. Without /var/dnah/data/templates/_kernel/vmlinux on
+# disk, the first sandbox spawn fails-start with
+# "template kernel /var/dnah/data/templates/_kernel/vmlinux missing on this
+# host" — pre-flighted in host-agent startVM. The fetcher curls a small
+# (~15 MB) prebuilt vmlinux from upstream Cloud Hypervisor's image mirror;
+# if that URL is unreachable it falls back to copying /boot/vmlinuz-\$(uname -r).
+# Failure here is fatal: the host can't host sandboxes without a guest kernel,
+# so we don't want to march on and let the post-reboot self-test be the
+# discovery surface.
+stage "4b/10 guest kernel (vmlinux)"
+bash infra/scripts/get-vmlinux.sh /var/dnah/data/templates/_kernel/vmlinux
 # Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
 # after the reboot at the end of this script). The post-reboot service
 # will rerun in strict mode and refuse to start host-agent if hardening

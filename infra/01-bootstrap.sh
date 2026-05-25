@@ -27,6 +27,14 @@ if [ "$HOST_ROLE" = "sandbox" ]; then
 fi
 
 # Core packages (load-bearing — install must succeed).
+# zstd is non-obvious but mandatory: template-from-docker.sh uses it to
+# decompress the host's `.ko.zst` kernel modules into plain `.ko` before
+# baking them into the guest rootfs. Without it the guest ships compressed
+# modules, dnah-init's `insmod` of vsock.ko fails silently, invm-agent
+# never binds AF_VSOCK, and the host-agent times out with "in-VM agent
+# didn't respond within 15s" on every first spawn. kmod gives us
+# modprobe + depmod for the same path; e2fsprogs ships debugfs which
+# host-agent uses to inject /etc/dnah-env into the overlay rootfs.
 apt-get install -y -q \
   qemu-utils xfsprogs nftables wireguard \
   build-essential pkg-config git curl wget jq htop tmux unzip ca-certificates \
@@ -36,6 +44,7 @@ apt-get install -y -q \
   clang llvm libbpf-dev linux-tools-common \
   podman buildah skopeo debootstrap \
   golang-go rustc cargo \
+  zstd kmod e2fsprogs \
   $PG_PKGS \
   bridge-utils iproute2 iputils-ping
 ok "core packages installed (role=$HOST_ROLE)"

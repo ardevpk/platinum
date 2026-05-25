@@ -456,6 +456,81 @@ func runSelfTestAndMarkReady() error {
 	if _, err := os.Stat(invm); err != nil {
 		return fmt.Errorf("invm-agent missing at %s: %w (the in-VM init is needed to bring up the guest)", invm, err)
 	}
+	// 5a. invm-agent must be statically linked. A glibc-dynamic binary
+	// fails at exec time inside the alpine/musl rootfs with "not found"
+	// (no /lib64/ld-linux-x86-64.so.2), dnah-init panics as PID 1, the
+	// kernel panics. From outside this looks identical to the 15-s vsock
+	// timeout. Catch at self-test instead of every first-spawn.
+	if out, err := exec.Command("file", invm).CombinedOutput(); err == nil &&
+		strings.Contains(string(out), "dynamically linked") {
+		return fmt.Errorf("invm-agent at %s is dynamically linked — must be CGO_ENABLED=0 static build", invm)
+	}
+	// 6. Guest kernel image present. The host-agent's startVM pre-flights
+	// this too, but doing the check here surfaces it at register-time so
+	// the operator sees the misconfig in the dashboard instead of every
+	// first user spawn landing in 'failed-start'. Path is fixed by the
+	// templates table — every template row that resolveImageSpecToTemplate
+	// inserts hard-codes /var/dnah/data/templates/_kernel/vmlinux.
+	kernelPath := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
+	if fi, err := os.Stat(kernelPath); err != nil || fi.Size() < 1024*1024 {
+		return fmt.Errorf("guest kernel %s missing or implausibly small: run `bash /opt/platinum/infra/scripts/get-vmlinux.sh %s` to fetch it", kernelPath, kernelPath)
+	}
+	// 7. Template builder script reachable. host-agent's buildTemplateFromImage
+	// stats /opt/platinum/infra/scripts/template-from-docker.sh (and a couple
+	// of fallbacks). Without it every inline-image spawn fails to produce a
+	// rootfs and the user sees "template build failed".
+	builderCandidates := []string{
+		os.Getenv("PT_TEMPLATE_BUILDER"),
+		"/opt/platinum/infra/scripts/template-from-docker.sh",
+		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
+	}
+	var builderOk bool
+	for _, p := range builderCandidates {
+		if p == "" { continue }
+		if _, err := os.Stat(p); err == nil { builderOk = true; break }
+	}
+	if !builderOk {
+		return fmt.Errorf("template-from-docker.sh not found at /opt/platinum/infra/scripts/ or $PT_TEMPLATE_BUILDER — install bundle incomplete")
+	}
+	// 8. podman runnable. Used by template-from-docker.sh to pull + extract
+	// the OCI image. apt-installed via 01-bootstrap.sh on every fresh host.
+	if out, err := exec.Command("podman", "--version").CombinedOutput(); err != nil {
+		return fmt.Errorf("podman not runnable: %w (output: %s) — needed by template build", err, strings.TrimSpace(string(out)))
+	}
+	// 9. zstd OR unzstd runnable. template-from-docker.sh uses it to
+	// decompress the host's `.ko.zst` kernel modules into plain `.ko`
+	// before mkfs.ext4. Without it the rootfs ships `.ko.zst` files,
+	// dnah-init's `insmod` of vsock.ko silently fails, invm-agent never
+	// binds AF_VSOCK, and every first-spawn dies with "in-VM agent didn't
+	// respond within 15s". Burned a half-day on this on em-sharp-banzai.
+	if _, err1 := exec.LookPath("zstd"); err1 != nil {
+		if _, err2 := exec.LookPath("unzstd"); err2 != nil {
+			return fmt.Errorf("neither zstd nor unzstd is on PATH — guest kernel modules would ship compressed and vsock wouldn't load (`apt-get install -y zstd`)")
+		}
+	}
+	// 10. Host kernel modules present for the in-guest stack: vsock + virtio
+	// chain + virtiofs. template-from-docker.sh copies these by glob from
+	// /lib/modules/$(uname -r)/kernel/ into the guest rootfs. A host whose
+	// linux-modules-extra-* package was removed (rare but possible on rescue
+	// images / DIY kernels) would silently produce rootfses missing vsock,
+	// and we'd be back at the "didn't respond within 15s" symptom.
+	hostKver, _ := exec.Command("uname", "-r").Output()
+	kver := strings.TrimSpace(string(hostKver))
+	if kver != "" {
+		modBase := "/lib/modules/" + kver + "/kernel"
+		// Look for either .ko or .ko.zst — zstd will decompress at build time.
+		mustHave := []struct{ subdir, base string }{
+			{"net/vmw_vsock",   "vsock"},
+			{"net/vmw_vsock",   "vmw_vsock_virtio_transport"},
+			{"fs/fuse",         "virtiofs"},
+		}
+		for _, m := range mustHave {
+			hits, _ := filepath.Glob(filepath.Join(modBase, m.subdir, m.base+".ko*"))
+			if len(hits) == 0 {
+				return fmt.Errorf("guest kernel module %s/%s.ko* missing under %s — install linux-modules-extra-%s", m.subdir, m.base, modBase, kver)
+			}
+		}
+	}
 
 	// All checks passed — flip state → ready. The state endpoint requires
 	// admin; our host api key carries 'host:*' scope which authenticate()
@@ -465,7 +540,7 @@ func runSelfTestAndMarkReady() error {
 	if err := postJSON("/internal/hosts/"+hostID+"/state", body, &resp); err != nil {
 		return fmt.Errorf("POST /state ready: %w", err)
 	}
-	log.Printf("[host-agent] self-test passed (kvm + data + cloud-hypervisor + virtiofsd + invm-agent) → state=ready")
+	log.Printf("[host-agent] self-test passed (kvm + data + cloud-hypervisor + virtiofsd + invm-agent + kernel + builder + podman + zstd + host modules) → state=ready")
 	return nil
 }
 
