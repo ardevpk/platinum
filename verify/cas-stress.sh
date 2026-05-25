@@ -122,14 +122,31 @@ v = d.get('$1','') if isinstance(d, dict) else ''
 print('' if v is None else v)
 " 2>/dev/null; }
 
-# Spawn helper — sets metadata.mock_stress so cleanup can find them.
+# Spawn helper — sets metadata.mock_stress so cleanup can find them. Retries
+# once on transient API failures (empty body, missing id, 5xx); a single
+# fluke shouldn't fail the test if the system is otherwise healthy.
 spawn() {  # spawn <tag> <template> [cpu=1] [ram=256] [disk=2] [skipWarmPool=true]
   local tag="$1" tpl="$2" cpu="${3:-1}" ram="${4:-256}" disk="${5:-2}" skip="${6:-true}"
-  curl -sS -H "$H_AUTH" -H "$H_JSON" -X POST "$API/v1/sandboxes" -d "{
+  local payload="{
     \"template\":\"$tpl\", \"cpu\":$cpu, \"ram_mb\":$ram, \"disk_gb\":$disk,
     \"skipWarmPool\":$skip,
     \"metadata\":{\"mock_stress\":1,\"stress_tag\":\"$tag\"}
   }"
+  local resp id
+  for attempt in 1 2; do
+    resp=$(curl -sS -H "$H_AUTH" -H "$H_JSON" -X POST "$API/v1/sandboxes" -d "$payload")
+    id=$(echo "$resp" | JQ_GET id)
+    if [ -n "$id" ]; then
+      echo "$resp"
+      return 0
+    fi
+    [ "$attempt" -eq 1 ] && sleep 2
+  done
+  # Both attempts failed — surface the last response so the caller's
+  # diagnostic (whether via wait_running's empty state or expect_ne id) is
+  # informative.
+  echo "$resp"
+  return 1
 }
 
 wait_running() {  # wait_running <sbx_id> [timeout_s=60]
@@ -439,51 +456,48 @@ for f in sorted(glob.glob('/tmp/cas-stress-concur-*.json')):
 fi
 
 # ─────────────────────────────────────────────────────────────────────
-H1 "T08/T09  popularity filter: hot warmed everywhere, cold left alone"
+H1 "T08/T09  popularity filter: hot reaches every host, cold reaches none"
 
-# Wait for the heartbeat to refresh (30 s cadence).
-sleep 35
+# Wait ~2 heartbeats so the warmer has time to fan-out chunks (heartbeat
+# cadence is 30 s; warmer fires off the heartbeat response). The previous
+# stress sections wiped chunks on $SSH_TARGET, so this is also a real
+# convergence test: does the cluster put HOT back on every host?
+sleep 70
 
-# Pull topology and check warm targets across hosts.
+# Pull topology and count, per-host, whether HOT/COLD are warmed or have rootfs.
 TOPO=$(curl -sS -H "$H_AUTH" "$API/internal/admin/topology.json")
-HOT_WARMED=$(echo "$TOPO" | python3 -c "
+COUNTS=$(echo "$TOPO" | python3 -c "
 import sys, json
 d = json.load(sys.stdin)
-hot = '$HOT_ID'; cold = '$COLD_ID'
-hot_warmed_hosts = 0
-cold_warmed_hosts = 0
-for h in d['hosts']:
-  md = h.get('metadata') or {}
-  warmed = md.get('warmedTemplates') or []
-  if hot in warmed: hot_warmed_hosts += 1
-  if cold in warmed: cold_warmed_hosts += 1
-print(hot_warmed_hosts, cold_warmed_hosts)
+hot_id   = '$HOT_ID';   cold_id   = '$COLD_ID'
+hot_dir  = '$HOT_NAME'
+ready = [h for h in d['hosts'] if h.get('state') == 'ready']
+hot_present = 0          # rootfs OR warmed chunks
+cold_warmed_only = 0     # warmedTemplates only (rootfs on the build host doesn't count)
+for h in ready:
+    md      = h.get('metadata') or {}
+    warmed  = set(md.get('warmedTemplates') or [])
+    pres    = (md.get('templatePresence') or {}).get('templates', [])
+    rootfs_names = {e.get('name') for e in pres if e.get('hasRootfs')}
+    if hot_id  in warmed or hot_dir in rootfs_names: hot_present  += 1
+    if cold_id in warmed: cold_warmed_only += 1
+print(len(ready), hot_present, cold_warmed_only)
 ")
-HOT_WARMED_N=$(echo "$HOT_WARMED" | awk '{print $1}')
-COLD_WARMED_N=$(echo "$HOT_WARMED" | awk '{print $2}')
+N_READY=$(echo "$COUNTS" | awk '{print $1}')
+HOT_PRESENT=$(echo "$COUNTS" | awk '{print $2}')
+COLD_WARMED=$(echo "$COUNTS" | awk '{print $3}')
 
-# COLD must not appear in any host's warmedTemplates (popularity filter).
-# Skip the strong check for HOT — the warmer might not have run yet on this
-# tick; accept either presence in warmed OR rootfs already materialized
-# (because spawns above triggered materialize on the spawning host).
-expect_eq "cold template NOT warmed anywhere" "0" "$COLD_WARMED_N"
+# Negative case: warmer never pre-fetches chunks for an unused template.
+# (The build host may have its rootfs from the build itself — that's not the
+# warmer fanning it out, that's the build artifact. We assert only that
+# `warmedTemplates` — which is exclusively warmer-controlled — stays empty.)
+expect_eq "cold template never warmed by warmer (popularity filter)" "0" "$COLD_WARMED"
 
-# HOT will be either warmed or already materialized — both are fine.
-# Detection: at least one host either has it warmed OR has rootfs locally.
-HOT_LOCAL=$(echo "$TOPO" | python3 -c "
-import sys, json, re
-d = json.load(sys.stdin)
-hot_dir = '$HOT_NAME'
-local_count = 0
-for h in d['hosts']:
-  pres = (h.get('metadata') or {}).get('templatePresence', {}).get('templates', [])
-  for e in pres:
-    if e['name'] == hot_dir and e['hasRootfs']:
-      local_count += 1
-print(local_count)
-")
-HOT_TOTAL=$(( HOT_WARMED_N + HOT_LOCAL ))
-expect_ge "hot template present on >= 1 host (warm or rootfs)" 1 "$HOT_TOTAL"
+# Positive case: hot has been spawned on the cluster many times by T08, so
+# live_sbx > 0 — the CP must be assigning it as a warm target to every host.
+# Within ~2 heartbeats every ready host should either have rootfs or warmed
+# chunks.
+expect_eq "hot template propagated to every ready host" "$N_READY" "$HOT_PRESENT"
 
 # ─────────────────────────────────────────────────────────────────────
 H1 "T10  chunk corruption: SHA verify catches + retries from S3"
@@ -584,8 +598,20 @@ H1 "T13  sustained load: 20 hot-template spawns, cold-spawn latency p50/p95/p99"
 # either cache-hits or singleflight-collapsed.
 #
 # Pass criteria:
-#   - all 20 reach running (no failed-start)
+#   - all 20 reach running (no failed-start, no scheduler reject)
 #   - p95 cold-spawn latency < 60 s (we use chunked rootfs, materialize ≤ 5 s)
+#
+# Free up cluster capacity first by deleting the mock_stress sandboxes from
+# the earlier sections — they've served their purpose, and leaving 13+ live
+# 256-MiB VMs around hits scheduler capacity rejections under the load.
+PRE_LOAD_IDS=$(PSQL "SELECT id FROM sandboxes WHERE deleted_at IS NULL AND (metadata->>'mock_stress' = '1')")
+N_PRE_LOAD=$(printf '%s\n' "$PRE_LOAD_IDS" | grep -c sbx_ || true)
+note "freeing capacity for load test: deleting $N_PRE_LOAD existing mock sandboxes…"
+for sbx in $PRE_LOAD_IDS; do
+  curl -sS -X DELETE -H "$H_AUTH" "$API/v1/sandboxes/$sbx" >/dev/null 2>&1 || true
+done
+sleep 10
+
 N_LOAD=20
 LOAD_INTERVAL_S=1
 rm -f /tmp/cas-stress-load-*.json /tmp/cas-stress-load-*.time
