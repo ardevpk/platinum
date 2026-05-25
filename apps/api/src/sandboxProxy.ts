@@ -171,12 +171,14 @@ export type SandboxProxyWSData = {
   pendingFromClient: (string | Uint8Array)[];
   pendingBytes: number;
   upstream?: WebSocket;
-  connectTimer?: ReturnType<typeof setTimeout>;
 };
 
-// Same constants as the host edge — keep them in sync if you tune one.
-const SANDBOX_PROXY_PENDING_BUFFER_BYTES   = 4 * 1024 * 1024;
-const SANDBOX_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
+const SANDBOX_PROXY_PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
+// No wall-clock dial timer on the CP → host-edge WS leg either. The
+// client's WS close propagates here via the outer ws's `close` handler,
+// which closes the upstream WS in turn. TCP RTO bounds the worst-case
+// connect at ~75 s if both ends stay silent. App-level timers here just
+// added false-negative 1011 closes on real users during host CPU bursts.
 
 // Max response-header section size from upstream sandboxes (the bytes up
 // to the first \r\n\r\n that separates headers from body). 64 KiB was
@@ -281,22 +283,7 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
   upstream.binaryType = 'arraybuffer';
   data.upstream = upstream;
 
-  // Connect-timeout guard: tear down the client side if the upstream WS
-  // never reaches OPEN. Without this a wedged host edge leaves the
-  // browser holding a half-open WS forever.
-  data.connectTimer = setTimeout(() => {
-    if (upstream.readyState !== WebSocket.OPEN) {
-      console.log(`[sbx-proxy-ws] upstream connect timeout → ${data.upstreamUrl}`);
-      try { upstream.close(); } catch {}
-      try { ws.close(1011, 'upstream connect timeout'); } catch {}
-    }
-  }, SANDBOX_PROXY_UPSTREAM_CONNECT_TIMEOUT_MS);
-  const cancelTimer = () => {
-    if (data.connectTimer) { clearTimeout(data.connectTimer); data.connectTimer = undefined; }
-  };
-
   upstream.onopen = () => {
-    cancelTimer();
     for (const msg of data.pendingFromClient) {
       try { upstream.send(msg as any); } catch {}
     }
@@ -310,11 +297,9 @@ export function openSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sandb
     } catch {}
   };
   upstream.onclose = (e: CloseEvent) => {
-    cancelTimer();
     try { ws.close(e.code || 1000, e.reason || ''); } catch {}
   };
   upstream.onerror = () => {
-    cancelTimer();
     try { ws.close(1011, 'upstream error'); } catch {}
   };
 }
@@ -343,7 +328,6 @@ export function forwardSandboxProxyMessage(
 }
 
 export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<SandboxProxyWSData>, code?: number, reason?: string): void {
-  if (ws.data.connectTimer) { clearTimeout(ws.data.connectTimer); ws.data.connectTimer = undefined; }
   const upstream = ws.data.upstream;
   if (!upstream) return;
   if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {

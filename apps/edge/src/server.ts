@@ -216,7 +216,6 @@ type WSData = {
   upstream?: WebSocket;      // populated in open()
   pendingFromClient: (string | Uint8Array)[]; // buffered before upstream opens
   pendingBytes: number;      // running byte total so we can cap the buffer
-  connectTimer?: ReturnType<typeof setTimeout>; // cleared once upstream opens
 };
 
 // Bound the pre-open buffer. If the upstream is genuinely down, the client
@@ -224,10 +223,15 @@ type WSData = {
 // without a cap a misbehaving client could pin RAM. 4 MiB is generous for
 // any realistic warm-up burst and small enough to be irrelevant.
 const PENDING_BUFFER_BYTES = 4 * 1024 * 1024;
-// Hard ceiling on how long we wait for the upstream WS to accept a connect.
-// Real WS servers respond in tens of milliseconds; 10 s catches a wedged
-// in-VM service while still giving slow cold-starts room.
-const UPSTREAM_WS_CONNECT_TIMEOUT_MS = 10_000;
+// Bun.connect doesn't expose its own timeout, and we deliberately don't
+// impose one ourselves on the WS upgrade — the previous 10 s wall-clock
+// guard was firing false-negative 1011 closes on the user's bot under
+// CPU load, and bumping it to 30 s would just push the cliff out. The
+// client (browser) holds the real deadline: if it gives up the WS
+// `close` callback fires and we close upstream. Bun.connect's own
+// `error`/`close` callbacks cover the "upstream gone / refused" case.
+// The kernel's TCP RTO retries (1-3-7-15-31 s = ~75 s max) cap the
+// wait if both ends hang silent. No app-level timer needed.
 
 // HTTP forward: max response-headers section size from in-VM service.
 // Bun's `fetch()` rejects responses with too many/too-big headers
@@ -237,7 +241,16 @@ const UPSTREAM_WS_CONNECT_TIMEOUT_MS = 10_000;
 // CSP + Link/preload + caching headers verified). Override via
 // PT_EDGE_MAX_HEADERS_BYTES if a future workload needs more.
 const EDGE_MAX_HEADER_BYTES = parseInt(process.env.PT_EDGE_MAX_HEADERS_BYTES ?? String(1024 * 1024));
-const EDGE_HTTP_DIAL_TIMEOUT_MS = 5_000;
+// No wall-clock dial / first-byte timeout on the HTTP forward path. An
+// app-level deadline here just biases against slow-but-legit upstreams
+// during host CPU pressure (user-reported false-negative 5xx pattern).
+// What bounds the wait instead:
+//   1. The client's own AbortSignal (req.signal) — when the browser /
+//      curl gives up we close the upstream socket immediately.
+//   2. Kernel TCP retransmit budget — ~75 s max (1+3+7+15+31+kernel
+//      timeout) before SYN retries give up and the socket errors.
+//   3. The upstream eventually responding or closing.
+// All three are real signals from the system — none are arbitrary.
 const EDGE_HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade',
@@ -272,6 +285,7 @@ async function forwardViaRawSocket(opts: {
   pathAndQs: string;
   headers: Headers;
   body: ReadableStream<Uint8Array> | null;
+  signal?: AbortSignal;  // client gave up → close upstream
 }): Promise<Response> {
   // Build the HTTP/1.1 request preamble. Headers come from the caller already
   // stripped of hop-by-hop entries; we add Connection: close + Host (caller
@@ -309,7 +323,7 @@ async function forwardViaRawSocket(opts: {
   reqText += '\r\n';
   const reqBytes = new TextEncoder().encode(reqText);
 
-  return await new Promise<Response>((resolve, reject) => {
+  return await new Promise<Response>((resolve, _reject) => {
     let headerBuf = new Uint8Array(0);
     let headersDone = false;
     let resolved = false;
@@ -319,14 +333,6 @@ async function forwardViaRawSocket(opts: {
     let chunkBuf = new Uint8Array(0);
     let chunkRemaining = 0;
     let chunkExpectSize = true;
-
-    const dialTimer = setTimeout(() => {
-      if (!resolved) {
-        resolved = true;
-        resolve(new Response(`Upstream connect timeout (>${EDGE_HTTP_DIAL_TIMEOUT_MS}ms)`, { status: 504 }));
-        try { sock.end(); } catch {}
-      }
-    }, EDGE_HTTP_DIAL_TIMEOUT_MS);
 
     const feedBody = (data: Uint8Array) => {
       if (!chunked) {
@@ -408,7 +414,6 @@ async function forwardViaRawSocket(opts: {
       });
       headersDone = true;
       resolved = true;
-      clearTimeout(dialTimer);
       resolve(new Response(body, { status, headers: respHeaders }));
       if (!chunked && identityRemaining === 0) {
         try { bodyController?.close(); } catch {}
@@ -426,6 +431,12 @@ async function forwardViaRawSocket(opts: {
         open(s) {
           s.write(reqBytes);
           if (reqBodyBytes) s.write(reqBodyBytes);
+          // If the client (browser / curl) gives up while we're still
+          // waiting on the upstream, propagate by closing the socket.
+          // No app-level timer — the client's own deadline is the only
+          // honest one. Listener attaches AFTER `Bun.connect` returns
+          // (so `sock` is in scope here, not in the outer body).
+          opts.signal?.addEventListener('abort', () => { try { s.end(); } catch {} });
         },
         data(_s, chunk) {
           if (headersDone) { feedBody(new Uint8Array(chunk)); return; }
@@ -434,7 +445,7 @@ async function forwardViaRawSocket(opts: {
           headerBuf = merged;
           if (headerBuf.length > EDGE_MAX_HEADER_BYTES) {
             if (!resolved) {
-              resolved = true; clearTimeout(dialTimer);
+              resolved = true;
               resolve(new Response(`upstream-headers-too-large (>${EDGE_MAX_HEADER_BYTES} bytes)`, { status: 502 }));
             }
             try { sock.end(); } catch {}
@@ -445,14 +456,14 @@ async function forwardViaRawSocket(opts: {
         close() {
           if (bodyController) try { bodyController.close(); } catch {}
           else if (!resolved) {
-            resolved = true; clearTimeout(dialTimer);
+            resolved = true;
             resolve(new Response('upstream-closed-before-headers', { status: 502 }));
           }
         },
         error(_s, e) {
           if (bodyController) try { bodyController.error(e); } catch {}
           else if (!resolved) {
-            resolved = true; clearTimeout(dialTimer);
+            resolved = true;
             resolve(new Response(`upstream-error: ${e?.message ?? e}`, { status: 502 }));
           }
         },
@@ -558,6 +569,7 @@ const server = Bun.serve<WSData>({
         pathAndQs,
         headers:   fwHeaders,
         body:      ['GET', 'HEAD'].includes(req.method) ? null : (req.body ?? null),
+        signal:    req.signal,
       });
       const dur = (performance.now() - start).toFixed(1);
       console.log(`[edge] ${req.method} ${host}${url.pathname} → ${route.internalIp}:${parsed.port} ${resp.status} ${dur}ms`);
@@ -589,23 +601,13 @@ const server = Bun.serve<WSData>({
       data.upstream = upstream;
       upstream.binaryType = 'arraybuffer';
 
-      // Bounded connect timer — if upstream never sends an `open` event
-      // (in-VM service wedged, network blackhole, wrong port), tear down
-      // the client side rather than leaving them on a half-open channel
-      // forever. Cleared on first `open` / `error` / `close`.
-      data.connectTimer = setTimeout(() => {
-        if (upstream.readyState !== WebSocket.OPEN) {
-          console.log(`[edge-ws] upstream connect timeout (${UPSTREAM_WS_CONNECT_TIMEOUT_MS}ms) → ${data.upstreamUrl}`);
-          try { upstream.close(); } catch {}
-          try { ws.close(1011, 'upstream connect timeout'); } catch {}
-        }
-      }, UPSTREAM_WS_CONNECT_TIMEOUT_MS);
-      const cancelConnectTimer = () => {
-        if (data.connectTimer) { clearTimeout(data.connectTimer); data.connectTimer = undefined; }
-      };
-
+      // No wall-clock dial timer. The bot's WS upstream is reached over a
+      // local bridge — TCP RTO retries cap the worst-case connect wait at
+      // ~75 s, and the client's own deadline closes our `close` handler
+      // sooner if they give up. An arbitrary 10-30 s app-level timer
+      // would just bias against legit slow connects during host CPU
+      // saturation (the false-negative pattern the user reported).
       upstream.addEventListener('open', () => {
-        cancelConnectTimer();
         // Drain any pending client messages that arrived before upstream connected.
         for (const m of data.pendingFromClient) {
           try { upstream.send(m as any); }
@@ -621,11 +623,9 @@ const server = Bun.serve<WSData>({
         } catch (e: any) { console.log(`[edge-ws] client send err: ${e.message}`); }
       });
       upstream.addEventListener('close', (ev) => {
-        cancelConnectTimer();
         try { ws.close(ev.code || 1000, ev.reason || 'upstream closed'); } catch {}
       });
       upstream.addEventListener('error', (ev: any) => {
-        cancelConnectTimer();
         console.log(`[edge-ws] upstream err: ${ev?.message ?? 'unknown'}`);
         try { ws.close(1011, 'upstream error'); } catch {}
       });
@@ -653,7 +653,6 @@ const server = Bun.serve<WSData>({
       ws.data.pendingBytes += size;
     },
     close(ws, code, reason) {
-      if (ws.data.connectTimer) { clearTimeout(ws.data.connectTimer); ws.data.connectTimer = undefined; }
       const u = ws.data.upstream;
       if (u && u.readyState <= WebSocket.OPEN) {
         try { u.close(code || 1000, reason || 'client closed'); } catch {}
