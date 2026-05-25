@@ -9,7 +9,7 @@ Type=simple
 # installed under a different account.
 User=daytonah
 Group=daytonah
-WorkingDirectory=/opt/daytonah/apps/api
+WorkingDirectory=/opt/platinum/apps/api
 
 # Secrets + per-deployment config live in a drop-in env file that the operator
 # writes ONCE. This unit ships with NO defaults so nothing leaks in git.

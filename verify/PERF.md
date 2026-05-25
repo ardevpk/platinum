@@ -95,7 +95,7 @@ ssh daytonah-host-01
 
 # 1. Force snapshot template rebuild (uses mergeable=on)
 sudo rm -rf /var/dnah/data/snapshot-templates
-sudo systemctl restart daytonah-control-plane
+sudo systemctl restart platinum-control-plane
 
 # 2. Wait for pool fill (~10 s)
 watch 'PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah \

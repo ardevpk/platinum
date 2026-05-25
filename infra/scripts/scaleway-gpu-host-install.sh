@@ -51,7 +51,7 @@ nft add rule inet daytonah_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" 
 
 log "5/7 build invm-agent + host-agent"
 mkdir -p /var/dnah/data/builds /etc/dnah /var/lib/daytonah
-cd /opt/daytonah
+cd /opt/platinum
 (cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent)
 (cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
 
@@ -64,19 +64,19 @@ ZONE=fr-par-2
 HOSTENV
 chmod 0600 /etc/dnah/host.env
 
-install -m 0644 infra/systemd/daytonah-host-agent.service /etc/systemd/system/
-mkdir -p /etc/systemd/system/daytonah-host-agent.service.d
-cat > /etc/systemd/system/daytonah-host-agent.service.d/override.conf <<'OVR'
+install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/platinum-host-agent.service.d
+cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'OVR'
 [Service]
 Environment=
 EnvironmentFile=/etc/dnah/host.env
 OVR
 
 systemctl daemon-reload
-systemctl enable --now daytonah-host-agent
+systemctl enable --now platinum-host-agent
 
 log "7/7 logs"
 sleep 4
-journalctl -u daytonah-host-agent --since '15 seconds ago' --no-pager | tail -25
+journalctl -u platinum-host-agent --since '15 seconds ago' --no-pager | tail -25
 log "vfio devices:"
 ls /sys/bus/pci/drivers/vfio-pci/ 2>&1 | grep '^0000:' || echo '(none)'

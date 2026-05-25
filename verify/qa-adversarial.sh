@@ -361,7 +361,7 @@ sec "§G · capacity edge / scheduler"
 # hosts, but a brand-new idle host (gpu host coming up cold, cpu_used_pct≈0)
 # legitimately passes the gate and the test reports a false "BUG".
 ORIG_GATE=$(ssh daytonah-cp "sudo grep -oE 'PT_HOST_CPU_REFUSE_PCT=.*' /etc/dnah.env | cut -d= -f2")
-ssh daytonah-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=0/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
+ssh daytonah-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=0/' /etc/dnah.env && sudo systemctl restart platinum-control-plane" >/dev/null
 sleep 8
 R=$(api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":3}')
 ERR=$(echo "$R" | jq -r '.error // ""')
@@ -374,7 +374,7 @@ elif [ -n "$ID" ]; then
 else
   fail "G.1 scheduler refuse" "got: $R"
 fi
-ssh daytonah-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=${ORIG_GATE:-85}/' /etc/dnah.env && sudo systemctl restart daytonah-control-plane" >/dev/null
+ssh daytonah-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=${ORIG_GATE:-85}/' /etc/dnah.env && sudo systemctl restart platinum-control-plane" >/dev/null
 sleep 4
 
 # G.2: spawn until 503 to check no oversold past advertised

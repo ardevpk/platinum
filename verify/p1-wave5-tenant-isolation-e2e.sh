@@ -10,7 +10,7 @@
 # Runs on the host (needs psql to bootstrap two non-admin orgs + their API
 # keys directly; no public org-create endpoint exists yet).
 #
-#   ssh dnah-h1 bash /opt/daytonah/verify/p1-wave5-tenant-isolation-e2e.sh
+#   ssh dnah-h1 bash /opt/platinum/verify/p1-wave5-tenant-isolation-e2e.sh
 #
 set -uo pipefail
 API=${API:-http://127.0.0.1:3000}

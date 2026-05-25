@@ -126,7 +126,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
-		"/opt/daytonah/infra/scripts/template-from-docker.sh",
+		"/opt/platinum/infra/scripts/template-from-docker.sh",
 	}
 	var script string
 	for _, p := range scriptCandidates {
@@ -247,7 +247,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
-		"/opt/daytonah/infra/scripts/template-from-docker.sh",
+		"/opt/platinum/infra/scripts/template-from-docker.sh",
 	}
 	var script string
 	for _, p := range scriptCandidates { if p == "" { continue }; if _, err := os.Stat(p); err == nil { script = p; break } }

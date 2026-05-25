@@ -1,9 +1,9 @@
 ---
-name: aec
-description: AegentCloud is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork running state, host↔guest virtio-fs share, manage templates from Docker images.
+name: platinum
+description: Platinum is a sandbox cloud for AI agents. Spawn hardware-isolated microVM sandboxes, exec code, read/write files, fork running state, host↔guest virtio-fs share, manage templates from Docker images.
 ---
 
-# aec — AegentCloud sandbox cloud skill
+# platinum — Platinum sandbox cloud skill
 
 Use this skill when the user wants to spin up an isolated Linux environment to:
 - run Python / Bash / Node code without affecting their machine
@@ -16,9 +16,9 @@ Use this skill when the user wants to spin up an isolated Linux environment to:
 ## Quickstart (TypeScript SDK)
 
 ```ts
-import { AegentCloud, Template } from "@aegent-cloud/sdk";
+import { Platinum, Template } from "@platinum/sdk";
 
-const dn = new AegentCloud({
+const dn = new Platinum({
   url:   process.env.AEC_API_URL!,
   token: process.env.AEC_TOKEN!,
 });
@@ -84,7 +84,7 @@ console.log(built.state);   // "ready" or "failed"
   "mcpServers": {
     "aec": {
       "command": "bun",
-      "args": ["/path/to/aegent-cloud/mcp-server/index.ts"],
+      "args": ["/path/to/platinum/mcp-server/index.ts"],
       "env": {
         "AEC_API_URL": "http://51.159.202.231:3000",
         "AEC_TOKEN":   "your-token-here"

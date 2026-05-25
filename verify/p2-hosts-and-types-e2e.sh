@@ -193,13 +193,13 @@ echo "$SH" | head -1 | grep -q '^#!/usr/bin/env bash' && ok "B1 shebang" || nope
 echo "$SH" | grep -q 'set -euo pipefail' && ok "B2 strict mode" || nope "B2 strict" "missing"
 echo "$SH" | grep -q '\[ -e /dev/kvm \]' && ok "B3 /dev/kvm check" || nope "B3 kvm" "missing"
 echo "$SH" | grep -q 'bootstrap token required' && ok "B4 token arg required" || nope "B4 arg" "missing"
-echo "$SH" | grep -q 'systemctl enable --now daytonah-host-agent' && ok "B5 starts systemd" || nope "B5 systemd" "missing"
+echo "$SH" | grep -q 'systemctl enable --now platinum-host-agent' && ok "B5 starts systemd" || nope "B5 systemd" "missing"
 CT=$(curl -sI "$API/install.sh" | grep -i 'content-type' | tr -d '\r')
 echo "$CT" | grep -qi 'shellscript\|x-sh\|text/plain' && ok "B6 content-type ok" || nope "B6 ct" "$CT"
 PCODE=$(curl -s -o /dev/null -w "%{http_code}" "$API/install.sh")
 [ "$PCODE" = "200" ] && ok "B7 install.sh public (no auth)" || nope "B7 public" "$PCODE"
 
-# B8 — install.sh is idempotent-shaped: doesn't re-clone if /opt/daytonah exists
+# B8 — install.sh is idempotent-shaped: doesn't re-clone if /opt/platinum exists
 echo "$SH" | grep -q 'INSTALL_DIR.*exists.*re-bootstrap' && ok "B8 idempotent re-bootstrap branch" || nope "B8 idempotent" "missing"
 
 # B9 — sb -c options pass-through preserved (the script accepts API_URL as $2)
@@ -398,7 +398,7 @@ else
   nope "F3 no-pool" "no pool VM"
 fi
 
-LOG=$(ssh -o LogLevel=quiet "$SSH" "journalctl -u daytonah-control-plane --since '90 seconds ago' --no-pager 2>/dev/null | grep -c 'auto-stop: $SF1'")
+LOG=$(ssh -o LogLevel=quiet "$SSH" "journalctl -u platinum-control-plane --since '90 seconds ago' --no-pager 2>/dev/null | grep -c 'auto-stop: $SF1'")
 [ "$LOG" -ge 1 ] && ok "F4 reconciler logged auto-stop: $SF1" || nope "F4 log" "no log line"
 
 # F5 — auto-stop excludes archived/archiving rows (no point stopping what's offline)
@@ -703,9 +703,9 @@ M=$(curl -s "$API/metrics" | grep -c '^aec_')
 # grep -c always outputs a single line ("0" if no match). The `|| echo 0`
 # made it "0\n0" when grep matched 0 — `[ "0\n0" = "0" ]` is false. Drop
 # the fallback; grep -c on an empty input still emits "0".
-ERRS=$(ssh -o LogLevel=quiet "$SSH" "journalctl -u daytonah-control-plane --since '5 minutes ago' --no-pager 2>/dev/null | grep -ciE 'panic:|TypeError:|ReferenceError:|Uncaught'" | tr -d '\n')
+ERRS=$(ssh -o LogLevel=quiet "$SSH" "journalctl -u platinum-control-plane --since '5 minutes ago' --no-pager 2>/dev/null | grep -ciE 'panic:|TypeError:|ReferenceError:|Uncaught'" | tr -d '\n')
 [ "$ERRS" = "0" ] && ok "J4 CP log clean (no panic/TypeError/ReferenceError 5min)" || nope "J4 cp-errors" "$ERRS"
-HE=$(ssh -o LogLevel=quiet dnah-h2 "sudo journalctl -u daytonah-host-agent --since '5 minutes ago' --no-pager 2>/dev/null | grep -ciE 'panic|fatal error'" | tr -d '\n')
+HE=$(ssh -o LogLevel=quiet dnah-h2 "sudo journalctl -u platinum-host-agent --since '5 minutes ago' --no-pager 2>/dev/null | grep -ciE 'panic|fatal error'" | tr -d '\n')
 [ "$HE" = "0" ] && ok "J5 h2 host-agent log clean" || nope "J5 host-agent" "$HE"
 
 # ════════════════════════════════════════════════════════════════════

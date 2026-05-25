@@ -28,7 +28,7 @@ H1()  { echo; echo "═══ $* ═══"; }
 # directly. Pull them from the systemd drop-in (mode 0600 root-only — sudo
 # needed) when not set in env.
 if [ -z "${PT_S3_ACCESS_KEY:-}" ]; then
-  CONF=/etc/systemd/system/daytonah-host-agent.service.d/10-s3.conf
+  CONF=/etc/systemd/system/platinum-host-agent.service.d/10-s3.conf
   if sudo -n test -r "$CONF" 2>/dev/null; then
     set -a
     eval "$(sudo cat "$CONF" | grep '^Environment=' | sed 's/^Environment=//')"

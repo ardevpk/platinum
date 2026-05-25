@@ -27,8 +27,8 @@ Pick any bare-metal provider with KVM access. Ubuntu 24.04 LTS is what we run on
 
 ```sh
 # from the box, as root
-git clone https://github.com/kortix-ai/platinum /opt/daytonah
-cd /opt/daytonah/infra
+git clone https://github.com/kortix-ai/platinum /opt/platinum
+cd /opt/platinum/infra
 sudo ./01-bootstrap.sh   # KSPP sysctls, GRUB cmdline, XFS loop file, platinum user, Postgres 16
 sudo reboot              # apply nosmt, lockdown=integrity, hugepages
 ```
@@ -36,15 +36,15 @@ sudo reboot              # apply nosmt, lockdown=integrity, hugepages
 After reboot:
 
 ```sh
-sudo /opt/daytonah/infra/02-verify.sh   # confirm SMT off, KSM available, /dev/kvm present
-sudo /opt/daytonah/infra/03-network.sh  # creates dnah-br0 (10.42.0.1/16), nftables NAT, persistence
-sudo /opt/daytonah/infra/ch/install.sh  # installs cloud-hypervisor v51.1 + ch-remote
+sudo /opt/platinum/infra/02-verify.sh   # confirm SMT off, KSM available, /dev/kvm present
+sudo /opt/platinum/infra/03-network.sh  # creates dnah-br0 (10.42.0.1/16), nftables NAT, persistence
+sudo /opt/platinum/infra/ch/install.sh  # installs cloud-hypervisor v51.1 + ch-remote
 ```
 
 ### 2. Build the base template
 
 ```sh
-cd /opt/daytonah/infra/scripts
+cd /opt/platinum/infra/scripts
 sudo ./get-vmlinux.sh                # uses the host kernel as the guest vmlinux
 sudo ./build-guest-rootfs.sh         # alpine 3.20 + invm-agent + sshd + dnah-init
 ```
@@ -58,10 +58,10 @@ sudo ./template-from-docker.sh python:3.13-slim aec-python --size-mb 768
 ### 3. Build the Go agents
 
 ```sh
-cd /opt/daytonah/hosts/host-agent
+cd /opt/platinum/hosts/host-agent
 go build -o /usr/local/bin/host-agent ./cmd/host-agent
 
-cd /opt/daytonah/hosts/invm-agent
+cd /opt/platinum/hosts/invm-agent
 CGO_ENABLED=0 GOOS=linux go build -ldflags='-s -w' -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent
 # Bake invm-agent into the rootfs (see template-from-docker.sh / build-guest-rootfs.sh
 # for the mount-loop-and-cp pattern).
@@ -70,12 +70,12 @@ CGO_ENABLED=0 GOOS=linux go build -ldflags='-s -w' -o /var/dnah/data/builds/invm
 ### 4. Install the control-plane and edge-proxy
 
 ```sh
-cd /opt/daytonah/apps/api
+cd /opt/platinum/apps/api
 bun install
 # DB migrations:
 bunx drizzle-kit push   # creates orgs, hosts, sandboxes, etc. in the local Postgres
 
-cd /opt/daytonah/apps/edge
+cd /opt/platinum/apps/edge
 bun install
 ```
 
@@ -83,21 +83,21 @@ bun install
 
 The bootstrap script writes `/etc/systemd/system/daytonah-*.service` for:
 
-- `daytonah-network.service`     — bridge + NAT (Type=oneshot, applied at boot)
-- `daytonah-control-plane.service` — Bun API on :3000
-- `daytonah-host-agent.service`  — Go agent (runs as root, polls control plane)
-- `daytonah-edge-proxy.service`  — Bun reverse proxy on :80
+- `platinum-network.service`     — bridge + NAT (Type=oneshot, applied at boot)
+- `platinum-control-plane.service` — Bun API on :3000
+- `platinum-host-agent.service`  — Go agent (runs as root, polls control plane)
+- `platinum-edge-proxy.service`  — Bun reverse proxy on :80
 
 Enable + start:
 
 ```sh
-sudo systemctl enable --now daytonah-network daytonah-control-plane daytonah-host-agent daytonah-edge-proxy
+sudo systemctl enable --now platinum-network platinum-control-plane platinum-host-agent platinum-edge-proxy
 ```
 
 Verify:
 
 ```sh
-sudo systemctl status daytonah-control-plane daytonah-host-agent daytonah-edge-proxy
+sudo systemctl status platinum-control-plane platinum-host-agent platinum-edge-proxy
 curl http://127.0.0.1:3000/health
 ```
 
@@ -121,7 +121,7 @@ EOF
 curl http://127.0.0.1:3000/health
 
 # create a sandbox — set PT_ADMIN_TOKEN from your env first
-export PT_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' /etc/systemd/system/daytonah-control-plane.service.d/*.conf 2>/dev/null | head -1 | cut -d= -f3- | tr -d ' \"')"
+export PT_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' /etc/systemd/system/platinum-control-plane.service.d/*.conf 2>/dev/null | head -1 | cut -d= -f3- | tr -d ' \"')"
 curl -X POST http://127.0.0.1:3000/v1/sandboxes \
   -H "Authorization: Bearer $PT_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
@@ -211,7 +211,7 @@ EDGE_PORT=80
 EOF
 chmod 600 /etc/dnah.env
 
-cat > /etc/systemd/system/daytonah-control-plane.service <<'EOF'
+cat > /etc/systemd/system/platinum-control-plane.service <<'EOF'
 [Unit]
 Description=Platinum control plane (Bun)
 After=network-online.target postgresql.service
@@ -219,14 +219,14 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/dnah.env
-WorkingDirectory=/opt/daytonah/apps/api
+WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/usr/local/bin/bun run src/server.ts
 Restart=always
 RestartSec=2
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl enable --now daytonah-control-plane
+systemctl enable --now platinum-control-plane
 ```
 
 ### Provisioning the sandbox host(s)
@@ -251,8 +251,8 @@ chmod 644 /etc/dnah/tls/vsock-proxy.crt
 #     present a client cert signed by the named CA (the CP's CA). Drop this
 #     line on a single-box deploy or you'd need to also generate a client
 #     cert for the local CP process.
-mkdir -p /etc/systemd/system/daytonah-host-agent.service.d
-cat > /etc/systemd/system/daytonah-host-agent.service.d/20-vsock-proxy.conf <<EOF
+mkdir -p /etc/systemd/system/platinum-host-agent.service.d
+cat > /etc/systemd/system/platinum-host-agent.service.d/20-vsock-proxy.conf <<EOF
 [Service]
 Environment=PT_VSOCK_RPC_LISTEN=:18048
 Environment=PT_VSOCK_RPC_TLS_CERT=/etc/dnah/tls/vsock-proxy.crt
@@ -261,15 +261,15 @@ Environment=PT_VSOCK_RPC_CLIENT_CA=/etc/dnah/tls/cp-vsock-client-ca.crt
 EOF
 
 # (c) Point host-agent at the CP box; same ADMIN_TOKEN as the CP's /etc/dnah.env
-cat > /etc/systemd/system/daytonah-host-agent.service.d/30-cp-prod.conf <<EOF
+cat > /etc/systemd/system/platinum-host-agent.service.d/30-cp-prod.conf <<EOF
 [Service]
 Environment=ADMIN_TOKEN=<MATCHING_ADMIN_TOKEN>
 Environment=CONTROL_PLANE_URL=http://<CP_BOX_IP>:3000
 EOF
 
 # (d) Edge-proxy points at CP box's Postgres and inherits the CP's ADMIN_TOKEN
-mkdir -p /etc/systemd/system/daytonah-edge-proxy.service.d
-cat > /etc/systemd/system/daytonah-edge-proxy.service.d/20-cp-url.conf <<EOF
+mkdir -p /etc/systemd/system/platinum-edge-proxy.service.d
+cat > /etc/systemd/system/platinum-edge-proxy.service.d/20-cp-url.conf <<EOF
 [Service]
 Environment=DATABASE_URL=postgres://daytonah_admin:<DB_PASS>@<CP_BOX_IP>:5432/daytonah
 Environment=EDGE_HMAC_SECRET=<MATCHING_HMAC>
@@ -283,9 +283,9 @@ nft "add rule inet daytonah_filter input tcp dport 18048 ip saddr <CP_BOX_IP> ac
 nft "add rule inet daytonah_filter input tcp dport 18048 drop"
 
 systemctl daemon-reload
-systemctl restart daytonah-host-agent daytonah-edge-proxy
+systemctl restart platinum-host-agent platinum-edge-proxy
 # Stop the bundled CP — the new CP box is in charge now
-systemctl disable --now daytonah-control-plane
+systemctl disable --now platinum-control-plane
 ```
 
 ### Defence-in-depth on the vsock-rpc proxy
@@ -338,7 +338,7 @@ The Bun control plane listens cleartext on `:3000`. Front it with Caddy on `:443
 
 ```sh
 sudo apt-get install -y caddy
-sudo install -m 644 /opt/daytonah/infra/caddy/Caddyfile /etc/caddy/Caddyfile
+sudo install -m 644 /opt/platinum/infra/caddy/Caddyfile /etc/caddy/Caddyfile
 # Replace the IP in the Caddyfile with your CP box's public IP, or swap the
 # `https://<IP>` site address for `{$PT_DOMAIN}` and drop `tls internal`.
 # Caddy will auto-issue a Let's Encrypt cert once the domain resolves.
@@ -349,10 +349,10 @@ sudo systemctl enable --now caddy
 
 | Service | CP box | Sandbox host |
 |---|:-:|:-:|
-| `daytonah-control-plane` (Bun + Hono + Drizzle) | ✅ | — |
+| `platinum-control-plane` (Bun + Hono + Drizzle) | ✅ | — |
 | Postgres | ✅ | — |
-| `daytonah-host-agent` (Go) — runs CH children, manages TAPs, polls CP | — | ✅ |
-| `daytonah-edge-proxy` (Bun) — `<port>-<sbx>.<host_ip>.nip.io` URLs | — | ✅ |
+| `platinum-host-agent` (Go) — runs CH children, manages TAPs, polls CP | — | ✅ |
+| `platinum-edge-proxy` (Bun) — `<port>-<sbx>.<host_ip>.nip.io` URLs | — | ✅ |
 | `vsock-rpc-proxy` (inside host-agent, HTTPS :18048) | — | ✅ |
 | `invm-agent` (Go, PID 1 inside each sandbox, AF_VSOCK only) | — | ✅ |
 
@@ -454,11 +454,11 @@ No Scaleway-specific code path in the CP — once the GPU is vfio-bound and
 
 ```sh
 # Status
-sudo systemctl status daytonah-control-plane daytonah-host-agent daytonah-edge-proxy
+sudo systemctl status platinum-control-plane platinum-host-agent platinum-edge-proxy
 
 # Logs
-sudo journalctl -u daytonah-control-plane -f
-sudo journalctl -u daytonah-host-agent -f
+sudo journalctl -u platinum-control-plane -f
+sudo journalctl -u platinum-host-agent -f
 
 # DB
 sudo -u postgres psql platinum
@@ -467,11 +467,11 @@ sudo -u postgres psql platinum
 echo "$(($(cat /sys/kernel/mm/ksm/pages_sharing) * 4 / 1024)) MB merged"
 
 # Force snapshot template rebuild
-sudo rm -rf /var/dnah/data/snapshot-templates && sudo systemctl restart daytonah-control-plane
+sudo rm -rf /var/dnah/data/snapshot-templates && sudo systemctl restart platinum-control-plane
 
 # Drain a sandbox manually
 curl -X DELETE http://127.0.0.1:3000/v1/sandboxes/sbx_xxx -H 'Authorization: Bearer ...'
 
 # Restart everything
-sudo systemctl restart daytonah-control-plane daytonah-host-agent daytonah-edge-proxy
+sudo systemctl restart platinum-control-plane platinum-host-agent platinum-edge-proxy
 ```

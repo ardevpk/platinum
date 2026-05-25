@@ -7,7 +7,7 @@
 # Run on the host (the script reads host-agent's [perf] log lines to pull the
 # spawn-phase numbers; running off-box won't have access to journalctl).
 #
-#   ssh dnah-h1 bash /opt/daytonah/verify/perf-breakdown.sh
+#   ssh dnah-h1 bash /opt/platinum/verify/perf-breakdown.sh
 #
 set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
@@ -38,7 +38,7 @@ now_ms() { date +%s%3N; }
 # `waitGuestReady` or `chStart` or `cloneRootfs` or `startVM`.
 ha_perf() {
   local sbx="$1" field="$2"
-  sudo journalctl -u daytonah-host-agent --since '5 minutes ago' --no-pager 2>/dev/null \
+  sudo journalctl -u platinum-host-agent --since '5 minutes ago' --no-pager 2>/dev/null \
     | grep -E "\[perf\] $sbx $field=" \
     | head -1 \
     | grep -oE "$field=[0-9]+ms" \

@@ -185,7 +185,7 @@ ok "nftables base rules loaded"
 
 log "10/11 local Postgres for dev (managed Postgres can replace later)"
 # Generate a fresh DB password if /etc/dnah/postgres-password doesn't exist.
-# Lives outside /opt/daytonah so re-running bootstrap doesn't rotate it.
+# Lives outside /opt/platinum so re-running bootstrap doesn't rotate it.
 install -d -m 0750 -o root -g root /etc/dnah
 PG_PW_FILE=/etc/dnah/postgres-password
 if [ ! -f "$PG_PW_FILE" ]; then
@@ -236,7 +236,7 @@ cat <<EOF
       sudo bash infra/ch/install.sh       # cloud-hypervisor + virtiofsd
 
    Then write /etc/dnah/control-plane.env (template in
-   infra/systemd/daytonah-control-plane.service) using:
+   infra/systemd/platinum-control-plane.service) using:
 
       DATABASE_URL=postgres://daytonah_admin:$PG_PW@127.0.0.1:5432/daytonah
 
@@ -244,7 +244,7 @@ cat <<EOF
 
       sudo cp infra/systemd/*.service /etc/systemd/system/
       sudo systemctl daemon-reload
-      sudo systemctl enable --now daytonah-network daytonah-control-plane \\
-                                  daytonah-host-agent daytonah-edge-proxy
+      sudo systemctl enable --now platinum-network platinum-control-plane \\
+                                  platinum-host-agent platinum-edge-proxy
 ═══════════════════════════════════════════════════════════════════════════════
 EOF

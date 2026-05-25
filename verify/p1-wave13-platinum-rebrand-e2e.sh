@@ -40,7 +40,7 @@ curl -sS -X POST -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application
   -d '{"signupMode":"open"}' "$API/internal/admin/signup-mode" >/dev/null 2>&1 || true
 # Fall back: SSH to CP if the route doesn't exist yet. Also suspend the
 # domain allowlist (the prod gate is @kortix.ai only; tests use @dnah.test).
-ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=open/" -e "s/^PT_SIGNUP_DOMAIN_ALLOWLIST=/#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart daytonah-control-plane' >/dev/null 2>&1
+ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=open/" -e "s/^PT_SIGNUP_DOMAIN_ALLOWLIST=/#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
 sleep 3
 
 PASS=0; FAIL=0; BUG=0
@@ -337,7 +337,7 @@ api POST /api/auth/sign-out '{}' "$JAR_B" -H >/dev/null
 
 echo
 echo "▶ Re-closing signups (PT_SIGNUP_MODE=closed) + restoring domain allowlist"
-ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=closed/" -e "s/^#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart daytonah-control-plane' >/dev/null 2>&1
+ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=closed/" -e "s/^#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
 sleep 2
 CFG_AFTER=$(api GET /v1/auth/config | jget '["signupsOpen"]')
 [ "$CFG_AFTER" = "False" ] && echo "  ✓ signups re-closed" || echo "  ! signups did NOT re-close — fix manually"

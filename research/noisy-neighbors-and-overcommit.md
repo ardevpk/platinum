@@ -6,7 +6,7 @@
   8-core host reports 160 schedulable cores. The scheduler trusts this
   count; the kernel never enforces it.
 - **No per-sandbox cgroup isolation.** Every Cloud Hypervisor process
-  runs in `/system.slice/daytonah-host-agent.service` — they share one
+  runs in `/system.slice/platinum-host-agent.service` — they share one
   memory cgroup, one CPU controller, one I/O controller. An OOM in any
   sandbox kills "the service" (could be any VM, the host-agent itself,
   or both). One sandbox running `stress -c 64` slows every other.
@@ -76,9 +76,9 @@ Every CH spawned today:
 
 ```
 $ pgrep -f cloud-hypervisor | head -3 | xargs -I{} cat /proc/{}/cgroup
-0::/system.slice/daytonah-host-agent.service
-0::/system.slice/daytonah-host-agent.service
-0::/system.slice/daytonah-host-agent.service
+0::/system.slice/platinum-host-agent.service
+0::/system.slice/platinum-host-agent.service
+0::/system.slice/platinum-host-agent.service
 ```
 
 They all live in the host-agent's own cgroup. That cgroup inherits the

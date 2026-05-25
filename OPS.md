@@ -148,9 +148,9 @@ Known gaps to prod-ready (none blocking trial):
 
 **Clean a stuck sandbox:** `DELETE /v1/sandboxes/:id` is always safe; idempotent on terminal states.
 
-**Restart CP cleanly:** `systemctl restart daytonah-control-plane` — SIGTERM-drain handles in-flight requests up to `PT_DRAIN_TIMEOUT_MS`. For planned restarts during big snapshots, bump to 120000.
+**Restart CP cleanly:** `systemctl restart platinum-control-plane` — SIGTERM-drain handles in-flight requests up to `PT_DRAIN_TIMEOUT_MS`. For planned restarts during big snapshots, bump to 120000.
 
-**Re-deploy host-agent without losing VMs:** `systemctl restart daytonah-host-agent`. CHs keep running across the bounce (they're not host-agent children). `recoverRunningVMs` rebuilds the vms[] map on start (parallel, 2s timeout per VM).
+**Re-deploy host-agent without losing VMs:** `systemctl restart platinum-host-agent`. CHs keep running across the bounce (they're not host-agent children). `recoverRunningVMs` rebuilds the vms[] map on start (parallel, 2s timeout per VM).
 
 **Disk-fill on a host:** `du -shx /var/dnah/data/*` to identify; `archive` old stopped sandboxes; the orphan-jaildir reaper runs every 30s via heartbeat (commit `dd5d1a9`).
 
@@ -177,7 +177,7 @@ In order of how often, in this session:
 ## 7. What to read when
 
 - "How does feature X actually work end-to-end?" → `research/spawn-flow.md` (kortix path traced live).
-- "What's broken in prod right now?" → look at `/metrics` then `journalctl -u daytonah-control-plane`.
+- "What's broken in prod right now?" → look at `/metrics` then `journalctl -u platinum-control-plane`.
 - "What state can a sandbox be in?" → §2 above.
 - "What's tunable?" → §4 above.
 - "How do I add/remove a host?" → §5 above.

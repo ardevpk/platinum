@@ -9,6 +9,7 @@ import { sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
+import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
 import { webhooksRoute } from './api/webhooks';
@@ -261,6 +262,21 @@ app.use('/internal/*', async (c: any, next: any) => {
   if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
   await next();
 });
+
+// IP allowlist + audit hit log for /internal/admin/*. Belt-and-braces on
+// top of the role check above: even if an admin session cookie leaks,
+// the attacker still has to be on an allowlisted network to use it.
+// Set PT_ADMIN_IP_ALLOWLIST="ip1,ip2,cidr/24,..." to activate.
+// Empty/unset = no IP gate (current behaviour preserved). The host-agent's
+// own /internal/hosts/* + /internal/admin/* doesn't sit behind /internal/admin —
+// it lives at /internal/hosts. So narrow this gate to /internal/admin/* only
+// to keep host-agent calls from the sandbox hosts working.
+app.use('/internal/admin/*', makeAdminGate({ logHits: true }));
+if (adminAllowlistEnabled()) {
+  console.log('[admin-gate] IP allowlist active for /_admin/* + /internal/admin/* (PT_ADMIN_IP_ALLOWLIST set)');
+} else {
+  console.log('[admin-gate] IP allowlist NOT set (PT_ADMIN_IP_ALLOWLIST empty) — relying on role check only');
+}
 
 app.route('/v1/auth', authRoute);
 // Discoverability aliases — top-level nouns (/v1/orgs, /v1/api-keys) 308 to
@@ -598,13 +614,17 @@ app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
   return c.notFound();
 });
 
-// /_admin/ → operator panel. The HTML itself is public — the real gate is
-// app-level: /internal/admin/* requires auth.role==='admin' (Better Auth
-// session with bauth_user.role='admin', or a legacy ADMIN_TOKEN bearer).
-// Unauth users land on the panel's Login screen which offers Google OAuth.
-// ENABLE_ADMIN_PANEL=false kills the route outright if you don't want HTML
-// served at all (operators can still talk to the API directly).
+// /_admin/ → operator panel. Two layers of defence on the HTML:
+//   1. PT_ADMIN_IP_ALLOWLIST  — if set, only matching IPs get past 403.
+//   2. App-level role gate    — /internal/admin/* requires role='admin'.
+// The HTML itself doesn't carry secrets, but exposing it publicly (a) tells
+// every probe we have an admin panel and (b) shows the tab/endpoint shape.
+// Layer 1 stops the probe at the door; layer 2 is the deep gate. Layer 1
+// is opt-in (empty env = no IP gate, current behaviour). Set the env to
+// activate. ENABLE_ADMIN_PANEL=false still kills the route outright if
+// you want the HTML never served (operators can still talk to the API).
 if (process.env.ENABLE_ADMIN_PANEL !== 'false') {
+  app.use('/_admin/*', makeAdminGate({ logHits: true }));
   app.get('/_admin/*', async (c) => {
     const p = c.req.path.replace('/_admin/', '') || 'admin.html';
     // No directory traversal — operator HTML lives in apps/web only.

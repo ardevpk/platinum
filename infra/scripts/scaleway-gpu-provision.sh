@@ -108,7 +108,7 @@ server_id=$SRV  bootstrap_token=$HTOK
 
 Next steps (manual, until host-agent install is wired here):
   1. ssh root@$PUBLIC_IP
-  2. rsync /opt/daytonah from another host or 'git clone' if repo is public
+  2. rsync /opt/platinum from another host or 'git clone' if repo is public
   3. Run infra/scripts/scaleway-gpu-host-install.sh <bootstrap_token>
      OR follow DEPLOY.md → 'GPU support (VFIO passthrough)'
 

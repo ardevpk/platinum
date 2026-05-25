@@ -61,7 +61,7 @@ fi
 ok "forward chain set"
 
 # Persist via systemd unit so it survives reboot
-cat > /etc/systemd/system/daytonah-network.service << EOF
+cat > /etc/systemd/system/platinum-network.service << EOF
 [Unit]
 Description=Platinum host networking (bridge + NAT)
 After=network-online.target nftables.service
@@ -78,7 +78,7 @@ WantedBy=multi-user.target
 EOF
 
 # aec-network-up is a self-contained script — DON'T call back into
-# 03-network.sh from here because /opt/daytonah might not exist on boot
+# 03-network.sh from here because /opt/platinum might not exist on boot
 # (think: rsync deploy mid-update) and the call chain becomes brittle.
 # Inline the bridge + NAT setup so the unit works as long as ip + nft are
 # in the path. Idempotent (matches 03-network.sh semantics).
@@ -109,7 +109,7 @@ EOF
 chmod +x /usr/local/bin/aec-network-down
 
 systemctl daemon-reload
-systemctl enable daytonah-network.service >/dev/null 2>&1
+systemctl enable platinum-network.service >/dev/null 2>&1
 
 ok "Done. Bridge: $BRIDGE ($HOST_IP/16), NAT via $EXT_IF, persistent across reboots."
 echo ""

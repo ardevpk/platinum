@@ -24,7 +24,7 @@ detect_root() {
     d=$(dirname "$d")
   done
   # fallback common locations
-  for c in /home/ubuntu/platinum /opt/daytonah; do
+  for c in /home/ubuntu/platinum /opt/platinum; do
     [ -f "$c/apps/api/src/server.ts" ] && echo "$c" && return
   done
   echo ""

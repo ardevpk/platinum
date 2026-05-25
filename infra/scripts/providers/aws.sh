@@ -111,7 +111,7 @@ BIND
 fi
 
 log "5/5 rsync repo + run host-install.sh"
-# rsync the local checkout. Caller (providers.ts) runs us from /opt/daytonah
+# rsync the local checkout. Caller (providers.ts) runs us from /opt/platinum
 # on CP, so SCRIPT_REPO is two levels up from this file.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
@@ -120,10 +120,10 @@ rsync -az --delete -e "ssh -i $PEM -o StrictHostKeyChecking=accept-new -o UserKn
   "$SCRIPT_REPO/apps" "$SCRIPT_REPO/packages" "$SCRIPT_REPO/hosts" "$SCRIPT_REPO/infra" "$SCRIPT_REPO/scripts" \
   ubuntu@"$PUBLIC_IP":/tmp/aec-repo/ >&2
 ssh -i "$PEM" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec_aws_known_hosts ubuntu@"$PUBLIC_IP" \
-  "sudo rm -rf /opt/daytonah && sudo mv /tmp/aec-repo /opt/daytonah && \
+  "sudo rm -rf /opt/platinum && sudo mv /tmp/aec-repo /opt/platinum && \
    sudo PROVIDER=aws PROVIDER_INSTANCE_ID=$INSTANCE_ID PROVIDER_REGION=$REGION PROVIDER_ID=${PROVIDER_ID:-} \
         PT_API_URL=$PT_API_URL PT_BOOTSTRAP_TOKEN=$PT_BOOTSTRAP_TOKEN PT_ADMIN_TOKEN=${PT_ADMIN_TOKEN:-} \
-        bash /opt/daytonah/infra/scripts/host-install.sh > /tmp/install.log 2>&1 &
+        bash /opt/platinum/infra/scripts/host-install.sh > /tmp/install.log 2>&1 &
    echo install started" >&2
 
 # Final JSON envelope — last line of stdout. providers.ts parses this.

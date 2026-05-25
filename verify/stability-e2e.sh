@@ -5,7 +5,7 @@
 #      → Boot N, ping every 30s for the configured DURATION, count survivors.
 #
 #   2. CONTROL-PLANE RECOVERY: do sandboxes survive a control-plane restart?
-#      → systemctl restart daytonah-control-plane; assert sandboxes still pingable
+#      → systemctl restart platinum-control-plane; assert sandboxes still pingable
 #        and that the new control-plane can still exec into them.
 #
 #   3. HOST-AGENT RECOVERY: do sandboxes survive a host-agent restart?
@@ -99,7 +99,7 @@ echo "  total dead-detections during liveness: $LIVE_FAIL"
 # ── Section 3: control-plane restart recovery ──
 echo
 echo "── 3. control-plane restart recovery ──"
-sudo systemctl restart daytonah-control-plane
+sudo systemctl restart platinum-control-plane
 # Poll up to 30 s for health (Bun cold-start + reconciler init can be 5-15 s).
 for i in $(seq 1 30); do
   HE=$(curl -fsS --max-time 2 "$API/health" 2>/dev/null | grep -c '"status":"ok"' || echo 0)
@@ -114,7 +114,7 @@ echo "  control-plane recovery  ✓"
 # ── Section 4: host-agent restart recovery ──
 echo
 echo "── 4. host-agent restart recovery ──"
-sudo systemctl restart daytonah-host-agent
+sudo systemctl restart platinum-host-agent
 sleep 4
 d=$(probe_all)
 [ "$d" = "0" ] || fail "$d sandboxes unreachable after host-agent restart"

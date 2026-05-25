@@ -83,10 +83,10 @@ rsync -az --delete -e "ssh -i $KEY -o StrictHostKeyChecking=accept-new -o UserKn
   "$SCRIPT_REPO/apps" "$SCRIPT_REPO/packages" "$SCRIPT_REPO/hosts" "$SCRIPT_REPO/infra" "$SCRIPT_REPO/scripts" \
   root@"$PUBLIC_IP":/tmp/aec-repo/ >&2
 ssh -i "$KEY" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec_scw_known_hosts root@"$PUBLIC_IP" \
-  "rm -rf /opt/daytonah && mv /tmp/aec-repo /opt/daytonah && \
+  "rm -rf /opt/platinum && mv /tmp/aec-repo /opt/platinum && \
    PROVIDER=scaleway PROVIDER_INSTANCE_ID=$SRV PROVIDER_REGION=$ZONE PROVIDER_ID=${PROVIDER_ID:-} \
    PT_API_URL=$PT_API_URL PT_BOOTSTRAP_TOKEN=$PT_BOOTSTRAP_TOKEN PT_ADMIN_TOKEN=${PT_ADMIN_TOKEN:-} \
-   bash /opt/daytonah/infra/scripts/host-install.sh > /tmp/install.log 2>&1 &
+   bash /opt/platinum/infra/scripts/host-install.sh > /tmp/install.log 2>&1 &
    echo install started" >&2
 
 printf '{"instance_id":"%s","public_ip":"%s","region":"%s","provider":"scaleway","image":"%s","sku":"%s"}\n' \

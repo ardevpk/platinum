@@ -39,10 +39,10 @@ psql_cp() { ssh -o LogLevel=quiet "$CP_SSH" "sudo -u postgres psql -d daytonah -
 
 hr "1. provider scripts exist + executable on CP"
 for kind in aws scaleway hetzner; do
-  RES=$(ssh -o LogLevel=quiet "$CP_SSH" "test -x /opt/daytonah/infra/scripts/providers/$kind.sh && echo ok" 2>/dev/null)
+  RES=$(ssh -o LogLevel=quiet "$CP_SSH" "test -x /opt/platinum/infra/scripts/providers/$kind.sh && echo ok" 2>/dev/null)
   [ "$RES" = "ok" ] && ok "providers/$kind.sh present + +x" || nok "providers/$kind.sh missing"
 done
-RES=$(ssh -o LogLevel=quiet "$CP_SSH" "test -x /opt/daytonah/infra/scripts/host-install.sh && echo ok" 2>/dev/null)
+RES=$(ssh -o LogLevel=quiet "$CP_SSH" "test -x /opt/platinum/infra/scripts/host-install.sh && echo ok" 2>/dev/null)
 [ "$RES" = "ok" ] && ok "host-install.sh present + +x" || nok "host-install.sh missing"
 
 hr "2. POST /providers (aws) — zod-validated, returns id, no secrets in body"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Provider-agnostic sandbox-host installer. Run on a fresh Ubuntu 24.04 box
-# after the per-provider provision script has rsync'd /opt/daytonah.
+# after the per-provider provision script has rsync'd /opt/platinum.
 #
 # Usage (typical, called automatically from infra/scripts/providers/<kind>.sh):
 #   PT_BOOTSTRAP_TOKEN=htok_... \
@@ -35,7 +35,7 @@ log() { printf '\033[36m▶\033[0m %s\n' "$*"; }
 need_root() { [ "$(id -u)" -eq 0 ] || { echo "run as root (sudo)"; exit 1; }; }
 need_root
 
-REPO_DIR="${PT_REPO:-/opt/daytonah}"
+REPO_DIR="${PT_REPO:-/opt/platinum}"
 [ -d "$REPO_DIR/hosts/host-agent" ] || { echo "repo not at $REPO_DIR — rsync it first"; exit 1; }
 
 log "1/7 apt deps (go, virtiofsd, nft, qemu, build deps)"
@@ -103,15 +103,15 @@ HOSTENV
 chmod 0600 /etc/dnah/host.env
 
 log "6/7 systemd unit + start"
-install -m 0644 infra/systemd/daytonah-host-agent.service /etc/systemd/system/
-mkdir -p /etc/systemd/system/daytonah-host-agent.service.d
-cat > /etc/systemd/system/daytonah-host-agent.service.d/override.conf <<'OVR'
+install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
+mkdir -p /etc/systemd/system/platinum-host-agent.service.d
+cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'OVR'
 [Service]
 Environment=
 EnvironmentFile=/etc/dnah/host.env
 OVR
 systemctl daemon-reload
-systemctl enable --now daytonah-host-agent
+systemctl enable --now platinum-host-agent
 
 # If the agent started with the bootstrap token but ADMIN_TOKEN was supplied
 # separately, swap it after first /register so the agent uses the long-lived
@@ -120,12 +120,12 @@ systemctl enable --now daytonah-host-agent
 if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" ]; then
   sleep 3
   sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$PT_ADMIN_TOKEN|" /etc/dnah/host.env
-  systemctl restart daytonah-host-agent
+  systemctl restart platinum-host-agent
 fi
 
 log "7/7 tail agent logs (15s)"
 sleep 4
-journalctl -u daytonah-host-agent --since '20 seconds ago' --no-pager | tail -20
+journalctl -u platinum-host-agent --since '20 seconds ago' --no-pager | tail -20
 
 log "done. provider=$PROVIDER instance=$PROVIDER_INSTANCE_ID region=$PROVIDER_REGION"
 ls /sys/bus/pci/drivers/vfio-pci/ 2>&1 | grep '^0000:' || echo '(no vfio-pci devices — gpu_total=0)'

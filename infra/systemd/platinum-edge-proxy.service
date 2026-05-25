@@ -1,13 +1,13 @@
 [Unit]
 Description=Platinum edge proxy (Bun)
-After=network-online.target daytonah-control-plane.service
+After=network-online.target platinum-control-plane.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=daytonah
 Group=daytonah
-WorkingDirectory=/opt/daytonah/apps/edge
+WorkingDirectory=/opt/platinum/apps/edge
 
 # Drop-in env file. Create like this (mode 0600, root-owned):
 #

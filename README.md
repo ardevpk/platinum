@@ -159,7 +159,7 @@ await sbx.delete();
 ## Deploy
 
 ```bash
-git clone https://github.com/kortix-ai/platinum /opt/daytonah && cd /opt/daytonah
+git clone https://github.com/kortix-ai/platinum /opt/platinum && cd /opt/platinum
 sudo bash infra/01-bootstrap.sh && sudo reboot                          # Postgres + KVM + Bun + hardening
 sudo bash infra/{02-verify,03-network,ch/install,migrate}.sh            # network + CH + schema
 sudo cp infra/systemd/*.service /etc/systemd/system/ && sudo systemctl daemon-reload

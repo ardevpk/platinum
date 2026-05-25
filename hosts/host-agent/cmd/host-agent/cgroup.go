@@ -2,7 +2,7 @@ package main
 
 // Per-VM cgroup isolation via systemd-run --scope inside dnah-vms.slice.
 // Before this code shipped, every CH process lived in the host-agent's
-// own cgroup (/system.slice/daytonah-host-agent.service): a memory OOM
+// own cgroup (/system.slice/platinum-host-agent.service): a memory OOM
 // in one VM could kill the host-agent or any sibling VM, and there
 // was no CPU/IO weight per sandbox.
 //
