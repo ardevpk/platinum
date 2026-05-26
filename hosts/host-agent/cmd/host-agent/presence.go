@@ -10,8 +10,10 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 // presenceEntry mirrors one row of the topology matrix: a template
@@ -72,11 +74,32 @@ func walkSize(root string) (int64, int) {
 	return bytes, count
 }
 
+// Cache per-category result keyed on (path mtime + dirEntryCount). A
+// recursive walk of /var/dnah/data/cas-chunks (which can hold 50k+ files
+// when warm pools spread across many templates) was the dominant cost in
+// the heartbeat — 30-100 ms per category × 7 categories on a busy host.
+// Now we short-circuit when nothing has changed at the immediate-children
+// level. False negative (cached result drifts a few seconds when a deep
+// inner file changes but the top dir's mtime stays the same) is fine for
+// a dashboard panel — exactness isn't the contract.
+type diskCategoryCacheEntry struct {
+	mtime    int64
+	count    int   // shallow entry count
+	bytes    int64 // cached recursive sum
+	files    int   // cached recursive file count
+	stampSec int64 // wall-clock seconds when cached (TTL ceiling)
+}
+var diskCategoryCache sync.Map // string (category name) → diskCategoryCacheEntry
+
 // scanDiskUsage builds the per-host storage panel snapshot. The category
 // list is fixed (matches the on-disk layout 01-bootstrap.sh provisions)
 // rather than dynamically enumerated, so the dashboard renderer can
 // assign each one a stable colour without having to handle new arbitrary
 // subdirs that some operator's manual debugging left behind.
+//
+// The heartbeat caller only invokes this every 60th tick (5 min); each
+// invocation additionally checks per-category mtimes + entry counts and
+// returns cached numbers when nothing's changed.
 func scanDiskUsage() diskUsageSnapshot {
 	out := diskUsageSnapshot{DataRoot: dataRoot}
 
@@ -86,14 +109,38 @@ func scanDiskUsage() diskUsageSnapshot {
 		out.FsAvailBytes = int64(st.Bavail) * int64(st.Bsize)
 	}
 
+	now := time.Now().Unix()
 	// Stable order — dashboard relies on this for colour assignment.
 	for _, name := range []string{"templates", "cas-chunks", "vms", "snapshots", "volumes", "builds", "logs"} {
-		path := filepath.Join(dataRoot, name)
-		if _, err := os.Stat(path); err != nil {
+		p := filepath.Join(dataRoot, name)
+		fi, err := os.Stat(p)
+		if err != nil {
 			out.Categories = append(out.Categories, diskBreakdownCategory{Name: name})
 			continue
 		}
-		b, c := walkSize(path)
+		mtime := fi.ModTime().UnixNano()
+		// Cheap fingerprint: parent mtime + number of immediate children.
+		// Detects "something added or removed at this level" without
+		// walking the subtree. Inner changes don't invalidate the cache
+		// unless they bubble up via mtime, but for storage-panel UX that's
+		// acceptable (next heartbeat tick picks it up within 5 min).
+		entries, _ := os.ReadDir(p)
+		count := len(entries)
+		if v, ok := diskCategoryCache.Load(name); ok {
+			e := v.(diskCategoryCacheEntry)
+			// 1 h hard ceiling so the cache eventually re-walks even if
+			// mtimes happen to hold steady (defensive against fs quirks).
+			if e.mtime == mtime && e.count == count && now-e.stampSec < 3600 {
+				out.Categories = append(out.Categories, diskBreakdownCategory{
+					Name: name, Bytes: e.bytes, Count: e.files,
+				})
+				continue
+			}
+		}
+		b, c := walkSize(p)
+		diskCategoryCache.Store(name, diskCategoryCacheEntry{
+			mtime: mtime, count: count, bytes: b, files: c, stampSec: now,
+		})
 		out.Categories = append(out.Categories, diskBreakdownCategory{Name: name, Bytes: b, Count: c})
 	}
 	return out

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -82,16 +83,47 @@ func NewMaterializer(mc *minio.Client, bucket, prefix string) *Materializer {
 // XFS-reflink-then-startVM path. We deliberately don't change the path
 // or its semantics — chunked is a purely additive download mechanism.
 func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Key, rootfsPath string, expectedSize int64) error {
-	// Fast path: already materialized at the correct size.
+	// Fast path: already materialized AND the manifest hasn't changed since.
+	// Size alone isn't enough — re-chunkify of a same-size rootfs (common
+	// after a build-script bugfix) produces a new manifest pointing at new
+	// chunk bytes but our cached local file still has size==expectedSize.
+	// We persist the materialized manifest's S3 ETag as a sidecar; if the
+	// HEAD on the manifest object now reports a different ETag, the bytes
+	// behind manifestS3Key changed and we must re-materialize. Without this
+	// check, every host with a stale cache silently keeps the buggy rootfs
+	// even after the operator re-uploads — verified on waw-3 with the
+	// pt-base .ko.zst → .ko fix 2026-05-26.
+	sidecarPath := rootfsPath + ".manifest-etag"
 	if fi, err := os.Stat(rootfsPath); err == nil {
 		if expectedSize == 0 || fi.Size() == expectedSize {
-			return nil
+			cached, _ := os.ReadFile(sidecarPath)
+			cachedEtag := strings.TrimSpace(string(cached))
+			// HEAD the current manifest object — cheap (~80 ms) round-trip;
+			// runs once per spawn placement, not per chunk.
+			hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
+			cur, herr := m.mc.StatObject(hctx, m.bucket, manifestS3Key, minio.StatObjectOptions{})
+			hcancel()
+			if herr == nil && cur.ETag != "" && cur.ETag == cachedEtag {
+				return nil
+			}
+			if herr != nil {
+				// HEAD failed — fall back to size-only check (better to use
+				// the cached rootfs than fail the spawn entirely).
+				log.Printf("[cas] template=%s manifest HEAD failed (%v) — using local cache by size", templateID, herr)
+				return nil
+			}
+			log.Printf("[cas] template=%s manifest changed (etag %q → %q) — re-materializing",
+				templateID, cachedEtag, cur.ETag)
+			_ = os.Remove(rootfsPath)
+			_ = os.Remove(sidecarPath)
+		} else {
+			// Wrong size — likely an interrupted prior attempt that left a
+			// truncated file. Remove and re-materialize.
+			log.Printf("[cas] template=%s rootfs at %s has wrong size (%d, want %d) — re-materializing",
+				templateID, rootfsPath, fi.Size(), expectedSize)
+			_ = os.Remove(rootfsPath)
+			_ = os.Remove(sidecarPath)
 		}
-		// Wrong size — likely an interrupted prior attempt that left a
-		// truncated file. Remove and re-materialize.
-		log.Printf("[cas] template=%s rootfs at %s has wrong size (%d, want %d) — re-materializing",
-			templateID, rootfsPath, fi.Size(), expectedSize)
-		_ = os.Remove(rootfsPath)
 	}
 
 	// Singleflight by templateID. A second caller arriving here while a
@@ -242,6 +274,19 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 	// The deferred os.Remove(tmpPath) above is now a no-op (path moved).
 	// We can't unset the defer, but Remove on a non-existent file is
 	// harmless (logs nothing, returns ENOENT we ignore).
+
+	// Persist the manifest's S3 ETag so subsequent Materialize calls can
+	// detect when the manifest behind manifestS3Key has been replaced
+	// (e.g. operator re-chunkifies after a build-script bugfix) and re-
+	// materialize instead of using a now-stale cached rootfs.
+	{
+		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
+		cur, herr := m.mc.StatObject(hctx, m.bucket, manifestS3Key, minio.StatObjectOptions{})
+		hcancel()
+		if herr == nil && cur.ETag != "" {
+			_ = os.WriteFile(rootfsPath+".manifest-etag", []byte(cur.ETag), 0o644)
+		}
+	}
 
 	dur := time.Since(tStart)
 	log.Printf("[cas] materialized template=%s chunks=%d local_hit=%d s3_hit=%d bytes_fetched=%d elapsed=%s path=%s",

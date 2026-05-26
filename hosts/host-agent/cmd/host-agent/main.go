@@ -623,11 +623,21 @@ func heartbeatLoop(ctx context.Context) {
 				// `templatePresence` to keep the top-level heartbeat shape
 				// untouched for older CPs.
 				body["templatePresence"] = scanPresence()
-				// Per-host storage breakdown (macOS-style "where did all my
-				// disk go" panel). Walks each /var/dnah/data/* subdir
-				// recursively + statfs for fs total/avail. On a host with
-				// many sandboxes the walk is the dominant cost (~10ms per
-				// 1000 files); 30 s cadence keeps it well off the hot path.
+			}
+			// Per-host storage breakdown (macOS-style storage panel).
+			// Decoupled from the 30 s tick above because the recursive
+			// walk is the dominant cost on a busy host (cas-chunks can
+			// be 50k+ files). Default cadence is every 60th tick = 5 min;
+			// scanDiskUsage's per-category mtime cache makes most of
+			// those a no-op anyway when nothing changed at the immediate-
+			// children level. Operator can override via PT_DISK_USAGE_TICKS.
+			diskUsageEveryN := 60
+			if v := os.Getenv("PT_DISK_USAGE_TICKS"); v != "" {
+				if n, err := strconv.Atoi(v); err == nil && n > 0 {
+					diskUsageEveryN = n
+				}
+			}
+			if tick % diskUsageEveryN == 0 {
 				body["diskUsage"] = scanDiskUsage()
 			}
 			// Chunk-warmer: tell CP which templates we've pre-cached chunks
