@@ -673,6 +673,46 @@ func heartbeatLoop(ctx context.Context) {
 			if tick % diskUsageEveryN == 0 {
 				body["diskUsage"] = scanDiskUsage()
 			}
+			// Per-sandbox in-VM rootfs % (statfs over vsock). Sampled every
+			// 6th tick (~30 s) so the CP can detect a guest going ENOSPC well
+			// before in-VM SQLite/log writers start failing. Cheap (one
+			// vsock RPC per running VM, single statfs syscall on the other
+			// side) but we still cap concurrency to avoid hammering CH's
+			// vsock buffer when a host has hundreds of VMs.
+			vmDiskEveryN := 6
+			if v := os.Getenv("PT_VM_DISK_TICKS"); v != "" {
+				if n, err := strconv.Atoi(v); err == nil && n > 0 {
+					vmDiskEveryN = n
+				}
+			}
+			if tick % vmDiskEveryN == 0 && len(owned) > 0 {
+				type sbxDiskEntry struct {
+					SandboxID  string `json:"sandboxId"`
+					TotalBytes int64  `json:"totalBytes"`
+					AvailBytes int64  `json:"availBytes"`
+					UsedPct    int    `json:"usedPct"`
+				}
+				const concurrency = 8
+				sem := make(chan struct{}, concurrency)
+				results := make(chan sbxDiskEntry, len(owned))
+				var wg sync.WaitGroup
+				for _, sid := range owned {
+					wg.Add(1)
+					sem <- struct{}{}
+					go func(id string) {
+						defer wg.Done()
+						defer func() { <-sem }()
+						d, err := guestDiskStatsFor(id)
+						if err != nil || d == nil { return }
+						results <- sbxDiskEntry{SandboxID: id, TotalBytes: d.TotalBytes, AvailBytes: d.AvailBytes, UsedPct: d.UsedPct}
+					}(sid)
+				}
+				wg.Wait()
+				close(results)
+				out := make([]sbxDiskEntry, 0, len(owned))
+				for r := range results { out = append(out, r) }
+				body["sandboxDiskStats"] = out
+			}
 			// Chunk-warmer: tell CP which templates we've pre-cached chunks
 			// for. CP responds with the list of templates we should still
 			// be warming. Both sides idempotent — if the warmer hasn't

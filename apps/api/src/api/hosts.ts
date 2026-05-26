@@ -129,6 +129,19 @@ const HeartbeatBody = z.object({
   // reads it on first heartbeat. Surfaced in the topology view so we can
   // see fleet-wide drift.
   installedVersion: z.string().max(128).optional(),
+  // Per-sandbox in-VM rootfs % from the guest's statfs("/"). Polled by
+  // host-agent over vsock every ~30 s (PT_VM_DISK_TICKS). Without this the
+  // CP is blind to "guest disk full" — every in-VM service (opencode SQLite,
+  // kortix-master, log writers) starts ENOSPC-failing but the sandbox row
+  // still shows state='running' green. The reconciler emits vm_disk_pressure
+  // when usedPct crosses configurable thresholds, and (at critical) fires
+  // the in-VM free_temp_space self-heal RPC.
+  sandboxDiskStats: z.array(z.object({
+    sandboxId:  z.string(),
+    totalBytes: z.number().int().nonnegative(),
+    availBytes: z.number().int().nonnegative(),
+    usedPct:    z.number().int().min(0).max(100),
+  })).optional(),
 });
 
 const CompleteBody = z.object({
@@ -354,6 +367,33 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       upd.metadata = md;
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
+
+    // Per-sandbox in-VM rootfs %. Single UPDATE merges the per-row patch
+    // via `metadata || $jsonb` so concurrent writers (warm-pool claim,
+    // restore-retry, ssh injection) on the same row don't get clobbered.
+    // Only sandboxes the host actually reports are touched; sandboxes
+    // migrated off this host between heartbeats are left alone.
+    if (body.sandboxDiskStats && body.sandboxDiskStats.length) {
+      const valuesSql = body.sandboxDiskStats
+        .map((s) => sql`(${s.sandboxId}, ${JSON.stringify({ vmDisk: {
+          totalBytes: s.totalBytes,
+          availBytes: s.availBytes,
+          usedPct: s.usedPct,
+          at: new Date().toISOString(),
+        } })}::jsonb)`);
+      const valuesList = sql.join(valuesSql, sql`, `);
+      await db.execute(sql`
+        UPDATE ${sandboxes} s
+           SET metadata = COALESCE(s.metadata, '{}'::jsonb) || v.patch
+          FROM (VALUES ${valuesList}) AS v(id, patch)
+         WHERE s.id = v.id
+           AND s.host_id = ${id}
+           AND s.deleted_at IS NULL
+      `).catch((e: any) => {
+        // Best-effort: missing sandbox rows shouldn't fail the heartbeat.
+        console.warn(`[heartbeat] sandbox-disk-stats write failed: ${e?.message ?? e}`);
+      });
+    }
 
     // host_recovered: emitted on the lost → ready edge so the operator gets
     // a paired event in the timeline (host_lost @T0 / host_recovered @T1).

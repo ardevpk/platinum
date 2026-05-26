@@ -133,6 +133,15 @@ export async function mkdir(sandboxId: string, path: string, mode = 0o755) {
   return await rpcJSON<{ ok: boolean; error?: string }>(sandboxId, { op: "mkdir", path, mode }, 5000);
 }
 
+// Self-heal: invokes the invm-agent's free_temp_space sweep over vsock.
+// Used by the reconciler when a sandbox's reported vmDisk.usedPct crosses
+// the critical band. Conservative cleanup; safe to call repeatedly.
+export async function freeTempSpaceInvm(sandboxId: string): Promise<{ ok: boolean; freed_bytes?: number; error?: string }> {
+  return await rpcJSON<{ ok: boolean; freed_bytes?: number; error?: string }>(
+    sandboxId, { op: "free_temp_space" }, 30000,
+  );
+}
+
 // readFile reads the file from the guest and returns its bytes as a single Uint8Array.
 // Caps at MAX_BUFFERED_FILE_BYTES — for larger files, callers should add a streaming
 // path (see GAPS.md).

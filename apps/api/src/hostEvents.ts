@@ -31,7 +31,9 @@ export type HostEventKind =
   | 'host_recovered'          // host came back after host_lost
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
-  | 'restore_stale_backup';   // refused failover restore because backup is too stale
+  | 'restore_stale_backup'    // refused failover restore because backup is too stale
+  | 'vm_disk_pressure'        // in-VM rootfs %used crossed the warning threshold (default 85)
+  | 'vm_disk_freed';          // self-heal RPC ran inside the guest and freed N bytes
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
 

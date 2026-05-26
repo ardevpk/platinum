@@ -586,6 +586,75 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] auto-delete: ${row.id}`);
   }
 
+  // 3.55) In-VM disk pressure. host-agent polls each running sandbox's
+  // statfs("/") every ~30 s and ships it in heartbeat as sandboxDiskStats[].
+  // We persist that onto sandboxes.metadata.vmDisk (see hosts.ts heartbeat
+  // handler). Here we read it back and emit graduated events.
+  //
+  // This closes the gap that wedged the kortix-computer Suna flow today:
+  // /tmp leaked bun-PTY .so files to 100% rootfs → opencode SQLite hit
+  // ENOSPC → 500 on every endpoint → kortix-master proxy stuck "starting"
+  // → admin saw a green "running" badge for hours. With this step the
+  // operator sees vm_disk_pressure in the events tab before the cascade.
+  const vmWarnPct = parseInt(process.env.PT_VM_DISK_WARN_PCT ?? '85');
+  const vmCritPct = parseInt(process.env.PT_VM_DISK_CRIT_PCT ?? '95');
+  const vmPressureRows = await db.execute(sql`
+    SELECT id, host_id,
+           (metadata->'vmDisk'->>'usedPct')::int    AS used_pct,
+           (metadata->'vmDisk'->>'availBytes')::bigint AS avail_bytes
+      FROM ${sandboxes}
+     WHERE state = 'running'
+       AND deleted_at IS NULL
+       AND (metadata->'vmDisk'->>'usedPct')::int >= ${vmWarnPct}
+     LIMIT 100
+  `);
+  if ((vmPressureRows as any[]).length) {
+    const { recordHostEvent } = await import('./hostEvents');
+    const { freeTempSpaceInvm } = await import('./invmAgent');
+    for (const r of (vmPressureRows as any[])) {
+      const used = r.used_pct as number;
+      const critical = used >= vmCritPct;
+      // dedupeWithinMinutes=60: each band only emits once per hour per
+      // sandbox so a long-stuck guest doesn't bury the events feed.
+      recordHostEvent({
+        hostId: r.host_id,
+        sandboxId: r.id,
+        kind: 'vm_disk_pressure',
+        severity: critical ? 'error' : 'warn',
+        message: `in-VM rootfs ${used}% used${critical ? ' (critical)' : ''}`,
+        context: { usedPct: used, availBytes: r.avail_bytes, threshold: critical ? vmCritPct : vmWarnPct },
+        dedupeWithinMinutes: 60,
+      });
+      // Self-heal at critical only. Rate-limited by the same dedup logic
+      // on vm_disk_freed: we don't fire free_temp_space more than once per
+      // hour per sandbox, so a permanently-leaking service doesn't get
+      // its /tmp wiped every 10 s.
+      if (critical) {
+        const recent = await db.execute(sql`
+          SELECT 1 FROM host_events
+           WHERE sandbox_id = ${r.id} AND kind = 'vm_disk_freed'
+             AND ts > NOW() - INTERVAL '1 hour' LIMIT 1
+        `);
+        if (!(recent as any[]).length) {
+          try {
+            const res = await freeTempSpaceInvm(r.id);
+            const freed = res?.freed_bytes ?? 0;
+            recordHostEvent({
+              hostId: r.host_id,
+              sandboxId: r.id,
+              kind: 'vm_disk_freed',
+              severity: 'info',
+              message: `self-heal freed ${(freed / (1024 * 1024)).toFixed(1)} MiB`,
+              context: { freedBytes: freed, usedPctBefore: used },
+            });
+          } catch (e: any) {
+            console.warn(`[reconciler] free_temp_space failed for ${r.id}: ${e?.message ?? e}`);
+          }
+        }
+      }
+    }
+  }
+
   // 3.6) Disk-pressure emergency archive. When a host's filesystem fills
   // past PT_HOST_DISK_PRESSURE_PCT (default 85), force-archive its oldest
   // stopped sandbox to free local jail-dir bytes. Rate-limited to one per

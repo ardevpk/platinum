@@ -35,11 +35,68 @@ type guestReq struct {
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
 }
 type guestResp struct {
-	OK       bool   `json:"ok"`
-	Stdout   string `json:"stdout,omitempty"`
-	Stderr   string `json:"stderr,omitempty"`
-	ExitCode int    `json:"exit_code"`
-	Error    string `json:"error,omitempty"`
+	OK         bool          `json:"ok"`
+	Stdout     string        `json:"stdout,omitempty"`
+	Stderr     string        `json:"stderr,omitempty"`
+	ExitCode   int           `json:"exit_code"`
+	Error      string        `json:"error,omitempty"`
+	Disk       *guestDiskStats `json:"disk,omitempty"`
+	FreedBytes int64         `json:"freed_bytes,omitempty"`
+}
+
+// guestDiskStats mirrors the diskStats type in invm-agent. Reported by the
+// disk_stats op and forwarded to the CP via heartbeat so admins see the
+// in-VM rootfs % without having to /exec a df.
+type guestDiskStats struct {
+	TotalBytes int64 `json:"total_bytes"`
+	AvailBytes int64 `json:"avail_bytes"`
+	UsedPct    int   `json:"used_pct"`
+}
+
+// guestDiskStats polls the in-VM agent for a statfs("/") snapshot. Used by
+// the heartbeat loop to attach a per-sandbox vmDisk entry; the CP then
+// emits vm_disk_pressure events when usedPct crosses configurable bands.
+// Times out fast (2 s) so a stuck guest doesn't drag the heartbeat under.
+func guestDiskStatsFor(sandboxID string) (*guestDiskStats, error) {
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if err := writeJSON(conn, guestReq{Op: "disk_stats"}); err != nil {
+		return nil, err
+	}
+	var r guestResp
+	if err := readJSON(conn, &r, 2*time.Second); err != nil {
+		return nil, err
+	}
+	if !r.OK {
+		return nil, fmt.Errorf("disk_stats: %s", r.Error)
+	}
+	return r.Disk, nil
+}
+
+// guestFreeTempSpace asks the in-VM agent to run its safe-cleanup sweep.
+// Invoked by the reconciler-side self-heal trigger when in-VM disk usage
+// crosses critical. 30 s ceiling — the cleanup is mostly Remove() calls but
+// large bun-pty piles can take a few seconds.
+func guestFreeTempSpace(sandboxID string) (int64, error) {
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	if err := writeJSON(conn, guestReq{Op: "free_temp_space"}); err != nil {
+		return 0, err
+	}
+	var r guestResp
+	if err := readJSON(conn, &r, 30*time.Second); err != nil {
+		return 0, err
+	}
+	if !r.OK {
+		return 0, fmt.Errorf("free_temp_space: %s", r.Error)
+	}
+	return r.FreedBytes, nil
 }
 
 // dialGuestVsock dials the in-VM agent via Cloud Hypervisor's vsock unix

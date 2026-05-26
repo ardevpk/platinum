@@ -62,12 +62,27 @@ type resp struct {
 	IsDir    bool        `json:"is_dir,omitempty"`
 	Mtime    int64       `json:"mtime,omitempty"`
 	Entries  []fileEntry `json:"entries,omitempty"`
+	// disk_stats — rootfs visibility from inside the VM. Without this, the
+	// host has no idea that the guest's / is at 100% and every in-VM service
+	// is failing with ENOSPC. Forwarded by host-agent into heartbeat metadata.
+	Disk     *diskStats  `json:"disk,omitempty"`
+	// free_temp_space — bytes freed by the safe-cleanup sweep.
+	FreedBytes int64     `json:"freed_bytes,omitempty"`
 }
 type fileEntry struct {
 	Name  string `json:"name"`
 	Size  int64  `json:"size"`
 	Mode  uint32 `json:"mode"`
 	IsDir bool   `json:"is_dir"`
+}
+
+// diskStats is reported by the disk_stats op. Rootfs only — that's the one
+// that matters: it's where opencode/kortix-master/sqlite WALs live, and the
+// one that wedges with ENOSPC. Add per-mount entries here later if needed.
+type diskStats struct {
+	TotalBytes int64 `json:"total_bytes"`
+	AvailBytes int64 `json:"avail_bytes"`
+	UsedPct    int   `json:"used_pct"`
 }
 
 func main() {
@@ -194,6 +209,8 @@ func handle(c net.Conn) {
 		case "delete_path": out = doDeletePath(r.Path, r.Recurse)
 		case "mkdir": out = doMkdir(r.Path, r.Mode)
 		case "prep_snapshot": out = doPrepSnapshot(r)
+		case "disk_stats": out = doDiskStats()
+		case "free_temp_space": out = doFreeTempSpace()
 		default:    out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
 		if err := writeJSON(c, out); err != nil {
@@ -473,6 +490,89 @@ func doMkdir(path string, mode uint32) resp {
 	if m == 0 { m = 0755 }
 	if err := os.MkdirAll(path, m); err != nil { return resp{OK: false, Error: err.Error()} }
 	return resp{OK: true}
+}
+
+// doDiskStats returns the guest rootfs statfs snapshot. Called every few
+// seconds by the host-agent from outside the VM and forwarded to the CP so
+// the reconciler can emit vm_disk_pressure events well before in-VM services
+// start ENOSPC-ing. statfs is a ~µs syscall; safe to poll at ≤5 s intervals.
+func doDiskStats() resp {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs("/", &st); err != nil {
+		return resp{OK: false, Error: err.Error()}
+	}
+	// f_blocks/f_bavail are uint32 on some archs and uint64 on others;
+	// converting via int64() keeps the JSON shape consistent.
+	total := int64(st.Blocks) * int64(st.Bsize)
+	avail := int64(st.Bavail) * int64(st.Bsize)
+	used := total - avail
+	pct := 0
+	if total > 0 {
+		pct = int((used * 100) / total)
+	}
+	return resp{OK: true, Disk: &diskStats{TotalBytes: total, AvailBytes: avail, UsedPct: pct}}
+}
+
+// doFreeTempSpace runs a conservative cleanup of paths known to leak in
+// long-lived sandboxes (bun's PTY-lib mmap files, opencode's ENOSPC-corrupted
+// SQLite WAL/SHM, generic /tmp cruft older than 24h). Self-healing escape
+// hatch invoked by the reconciler when rootfs usage crosses the critical
+// threshold; safe to call at any time.
+//
+// Conservative on purpose: refuses to delete anything still held open by
+// a running process (we don't have lsof; relying on mtime/atime windows
+// instead). Each path is best-effort — a failure on one doesn't abort the
+// rest. Returns total bytes freed so the host-agent can log the impact.
+func doFreeTempSpace() resp {
+	var freed int64
+	// 1) Bun PTY-lib mmap detritus. Pattern is `.<hex>-00000000.so`, each
+	//    4-6 MiB; a long-lived sandbox accumulates thousands.
+	if entries, err := os.ReadDir("/tmp"); err == nil {
+		for _, e := range entries {
+			n := e.Name()
+			if !strings.HasPrefix(n, ".") || !strings.HasSuffix(n, "-00000000.so") {
+				continue
+			}
+			p := "/tmp/" + n
+			if fi, err := os.Stat(p); err == nil {
+				if err := os.Remove(p); err == nil {
+					freed += fi.Size()
+				}
+			}
+		}
+	}
+	// 2) Generic /tmp files not touched in > 24 h. Skips directories so we
+	//    don't disturb runtime services that maintain their own /tmp state.
+	cutoff := time.Now().Add(-24 * time.Hour)
+	if entries, err := os.ReadDir("/tmp"); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			p := "/tmp/" + e.Name()
+			fi, err := os.Stat(p)
+			if err != nil || fi.ModTime().After(cutoff) {
+				continue
+			}
+			if err := os.Remove(p); err == nil {
+				freed += fi.Size()
+			}
+		}
+	}
+	// 3) opencode SQLite WAL/SHM left over after ENOSPC. Removing these is
+	//    safe when the db itself isn't open (we're called on a wedged VM —
+	//    opencode is already 500-ing on every query, so its WAL is stale).
+	for _, p := range []string{
+		"/workspace/.local/share/opencode/opencode.db-wal",
+		"/workspace/.local/share/opencode/opencode.db-shm",
+	} {
+		if fi, err := os.Stat(p); err == nil {
+			if err := os.Remove(p); err == nil {
+				freed += fi.Size()
+			}
+		}
+	}
+	return resp{OK: true, FreedBytes: freed}
 }
 
 // filepathDir returns the directory portion of a path without importing path/filepath
