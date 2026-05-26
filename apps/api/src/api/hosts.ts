@@ -100,6 +100,15 @@ const HeartbeatBody = z.object({
   // os.Stat per chunk), so the CP will briefly re-send a warm list it
   // doesn't need to. Safe + self-clearing.
   warmedTemplates: z.array(z.string()).optional(),
+  // Snapshot-template inventory: which warm-pool snapshots this host has
+  // built locally (meta.json present in /var/dnah/data/snapshot-templates/
+  // <name>/). The CP's warmPool.provisionPoolVM uses this to avoid
+  // enqueueing restore_clone on a host that doesn't have the snapshot yet,
+  // which used to surface as "snapshot-template warm-base-256 missing meta"
+  // failed-starts. Cheap (stat + readdir), sent every 30 s.
+  snapshotTemplates: z.array(z.object({
+    name: z.string(),
+  })).optional(),
   // Per-host storage breakdown for the dashboard's macOS-style storage
   // panel. Categories list is fixed by the host-agent (templates /
   // cas-chunks / vms / snapshots / volumes / builds / logs) so colour
@@ -295,7 +304,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.cpuUsedPct  !== undefined) md.cpu_used_pct  = Math.round(body.cpuUsedPct  * 10) / 10;
@@ -306,6 +315,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (body.templatePresence !== undefined) {
         md.templatePresence    = body.templatePresence;
         md.templatePresenceAt  = new Date().toISOString();
+      }
+      // Snapshot-template inventory (warm-pool readiness). Drives
+      // provisionPoolVM's per-host eligibility check.
+      if (body.snapshotTemplates !== undefined) {
+        md.snapshotTemplates = body.snapshotTemplates;
       }
       // Set of templates whose chunks the host has pre-warmed since its
       // process start. Drives the cyan ◐ glyph in the topology view AND
