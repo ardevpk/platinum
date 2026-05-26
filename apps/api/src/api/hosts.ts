@@ -289,6 +289,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
     const body = HeartbeatBody.parse(await c.req.json());
+    // Detect the lost → ready transition BEFORE the UPDATE so we can record
+    // a host_recovered event with the precise duration we were down. Read
+    // before mutate; the timestamp comparison is on the freshly-updated row.
+    const [prevStateRow] = await db.select({ state: hosts.state, lastHeartbeat: hosts.lastHeartbeat })
+      .from(hosts).where(eq(hosts.id, id)).limit(1);
     // Auto-revert from 'lost' on a fresh heartbeat. Reconciler step 0 flips
     // hosts.state → 'lost' after 5 min of silence; without this the operator
     // has to manually un-lost the host once it comes back. 'draining' and
@@ -298,6 +303,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       lastHeartbeat: new Date(),
       state: sql`CASE WHEN state = 'lost' THEN 'ready' ELSE state END`,
     };
+    // host_recovered event on the lost → ready transition. Fired AFTER the
+    // UPDATE lands (deferred to bottom of handler) so the row is committed
+    // before we log. Capturing the previous row state here so we know to
+    // emit one even if the bottom of the handler is interrupted.
+    const wasLost = prevStateRow?.state === 'lost';
     if (body.cpuAllocated !== undefined) upd.cpuAllocated = body.cpuAllocated;
     if (body.ramAllocatedMb !== undefined) upd.ramAllocatedMb = body.ramAllocatedMb;
     if (body.diskAllocatedGb !== undefined) upd.diskAllocatedGb = body.diskAllocatedGb;
@@ -344,6 +354,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       upd.metadata = md;
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
+
+    // host_recovered: emitted on the lost → ready edge so the operator gets
+    // a paired event in the timeline (host_lost @T0 / host_recovered @T1).
+    // Down-duration sits in context so dashboards can sum outage minutes.
+    if (wasLost) {
+      const downMs = prevStateRow?.lastHeartbeat
+        ? Date.now() - new Date(prevStateRow.lastHeartbeat as any).getTime()
+        : null;
+      const { recordHostEvent } = await import('../hostEvents');
+      recordHostEvent({
+        hostId: id,
+        kind: 'host_recovered',
+        severity: 'info',
+        message: `host heartbeat resumed after being lost`,
+        context: { downMs },
+      });
+    }
 
     // Reconcile reported CHs against the DB. Any sandbox the host says it owns
     // but the DB no longer has (or has reassigned) is "stale" — host-agent

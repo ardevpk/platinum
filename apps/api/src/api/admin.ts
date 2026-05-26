@@ -114,15 +114,24 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [hostRows, statsRows, noCapRows, hourlyRows, poolRows] = await Promise.all([
       // Live hosts only — `lost` ones haven't heart-beated for >5 min and
       // shouldn't count toward capacity.
+      // Health score: count of error-severity host_events in the last 5 min.
+      // Surfaced so the admin UI can highlight unhealthy hosts (red badge)
+      // before they accumulate enough failures to need draining. The 5-min
+      // window matches the host-lost threshold — anything older is either
+      // stale or already actioned by the failover path.
       db.execute(sql`
-        SELECT id, region, zone, state, public_ip, last_heartbeat, agent_version,
-               cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
-               disk_total_gb, disk_allocated_gb,
-               (metadata->>'cpu_used_pct')::float AS cpu_used_pct,
-               (metadata->>'load1')::float AS load1
-          FROM hosts
-         WHERE state != 'lost'
-         ORDER BY ram_allocated_mb::float / NULLIF(ram_total_mb, 0) DESC NULLS LAST
+        SELECT h.id, h.region, h.zone, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
+               h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
+               h.disk_total_gb, h.disk_allocated_gb,
+               (h.metadata->>'cpu_used_pct')::float AS cpu_used_pct,
+               (h.metadata->>'load1')::float AS load1,
+               COALESCE((SELECT count(*)::int FROM host_events e
+                          WHERE e.host_id = h.id
+                            AND e.severity = 'error'
+                            AND e.ts > NOW() - INTERVAL '5 minutes'), 0) AS error_count_5m
+          FROM hosts h
+         WHERE h.state != 'lost'
+         ORDER BY h.ram_allocated_mb::float / NULLIF(h.ram_total_mb, 0) DESC NULLS LAST
       `),
       db.execute(sql`
         SELECT state, count(*)::int AS n

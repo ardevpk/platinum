@@ -342,10 +342,32 @@ async function shareDispatch(
   return new Response(r.body, { status: r.status, headers });
 }
 
+// Spawn rate-limit knobs. Hit per (ip, route) — the typical attack is one
+// abusive script burning a stolen token. Defaults are operator-loose:
+// 5 spawns/s sustained, 20-burst. Operators can tighten with env knobs.
+// Disable entirely by setting PT_SPAWN_RATE_PER_S=0.
+const SPAWN_RATE_PER_S = parseFloat(process.env.PT_SPAWN_RATE_PER_S ?? '5');
+const SPAWN_BURST      = parseInt(process.env.PT_SPAWN_BURST       ?? '20');
+
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
     const auth = c.get('auth');
+    // Rate-limit before parsing body — cheaper than zod-validating a
+    // spam request. Admins (ADMIN_TOKEN bearer) skip the limit entirely
+    // since their automation drives e.g. chaos-tests + warm-pool refills
+    // that are intentionally bursty. Per-org caps (PT_ORG_MAX_INFLIGHT)
+    // still apply to admin spawns.
+    if (SPAWN_RATE_PER_S > 0 && auth.role !== 'admin') {
+      const { rateAllow, clientIpFromHeaders } = await import('../rateLimit');
+      const ip = clientIpFromHeaders(c.req.raw.headers);
+      if (!rateAllow(`spawn:${ip}`, SPAWN_RATE_PER_S, SPAWN_BURST)) {
+        return c.json(
+          { error: 'spawn rate limit exceeded', limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
+          429,
+        );
+      }
+    }
     const raw = CreateBody.parse(await c.req.json());
 
     // Inline-image flow: build (or cache-hit) the template first, then fall

@@ -62,12 +62,28 @@ export function startReconciler(): void {
 
 async function cycle(): Promise<void> {
   // 0) Mark hosts as 'lost' when no heartbeat for >5 min. Lets the admin panel
-  // hide them and the scheduler skip them.
-  await db.execute(sql`
+  // hide them and the scheduler skip them. We capture the transition as a
+  // host_event so the operator can see "host went down at 14:32" in the
+  // timeline — without this, host-loss is invisible until the failover step
+  // (1.5) actually moves a sandbox 10 minutes later.
+  const justLost = await db.execute(sql`
     UPDATE hosts SET state = 'lost'
      WHERE state != 'lost'
        AND (last_heartbeat IS NULL OR last_heartbeat < NOW() - INTERVAL '5 minutes')
+     RETURNING id, last_heartbeat
   `);
+  if ((justLost as any[]).length) {
+    const { recordHostEvent } = await import('./hostEvents');
+    for (const h of (justLost as any[])) {
+      recordHostEvent({
+        hostId: h.id,
+        kind: 'host_lost',
+        severity: 'error',
+        message: `host went silent — no heartbeat for >5 min`,
+        context: { lastHeartbeat: h.last_heartbeat },
+      });
+    }
+  }
 
   // 1) Causal state propagation: if a sandbox's driving cmd reached a
   // terminal status but the host-agent's completion stateUpdate never
@@ -518,6 +534,43 @@ async function cycle(): Promise<void> {
     await db.execute(sql`
       DELETE FROM host_events WHERE ts < NOW() - (${retentionDays} || ' days')::interval
     `);
+  }
+
+  // 3.8) Health-based auto-drain. When a host has had more than
+  // PT_HOST_HEALTH_AUTO_DRAIN_ERRORS error-severity events in the last
+  // 5 min, flip it to 'draining' so the scheduler stops placing new work.
+  // Sticky: requires operator un-drain (intentional — repeated errors mean
+  // something needs investigation, not just "wait it out"). Default 10
+  // errors / 5 min; disable by setting to 0.
+  const autoDrainThr = parseInt(process.env.PT_HOST_HEALTH_AUTO_DRAIN_ERRORS ?? '10');
+  if (autoDrainThr > 0) {
+    const drained = await db.execute(sql`
+      WITH bad AS (
+        SELECT host_id, count(*) AS n
+          FROM host_events
+         WHERE severity = 'error'
+           AND ts > NOW() - INTERVAL '5 minutes'
+         GROUP BY host_id
+        HAVING count(*) >= ${autoDrainThr}
+      )
+      UPDATE hosts h SET state = 'draining'
+        FROM bad
+       WHERE h.id = bad.host_id
+         AND h.state = 'ready'
+      RETURNING h.id, bad.n
+    `);
+    if ((drained as any[]).length) {
+      const { recordHostEvent } = await import('./hostEvents');
+      for (const r of (drained as any[])) {
+        recordHostEvent({
+          hostId: r.id,
+          kind: 'host_lost',  // closest matching kind for "auto-drain due to errors"
+          severity: 'error',
+          message: `auto-drained: ${r.n} error events in last 5 min (threshold=${autoDrainThr})`,
+          context: { autoDrain: true, errorCount: r.n, threshold: autoDrainThr },
+        });
+      }
+    }
   }
 
   // 3.6) Continuous backup of running sandboxes (Daytona-equivalent).
