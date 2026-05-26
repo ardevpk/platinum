@@ -90,6 +90,18 @@ const CreateBody = z.object({
   // with virtio-fs because CH can't replay the vhost-user handshake across
   // processes. Also useful for predictable startup timing in benchmarks.
   skipWarmPool:       z.boolean().default(false),
+  // Inline expose: do the work that POST /v1/sandboxes/:id/expose does, but
+  // in the same round-trip as create. Saves one EU↔caller RTT (~50-200 ms)
+  // and removes the awkward "running but not yet reachable" window where
+  // /kortix/health 503s because the proxy route isn't wired yet. Each entry
+  // is treated exactly the same as the standalone endpoint — same HMAC
+  // token, same generation tracking, same metadata.exposures shape — so
+  // SDKs can mix-and-match. Capped at 8 ports per spawn (abuse guard).
+  expose: z.array(z.object({
+    port:        z.number().int().min(1).max(65535),
+    public:      z.boolean().default(false),
+    ttl_seconds: z.number().int().positive().max(31536000).optional(),
+  })).max(8).optional(),
 }).transform((b) => {
   // Resolve effective auto* based on type, but ALWAYS prefer an explicit
   // caller value (zero counts as explicit since the schema is optional).
@@ -191,6 +203,57 @@ function bumpActivity(sandboxId: string): void {
 // — silent swallow was hiding broken audit logging + missed webhook deliveries.
 function fireForget(label: string, p: Promise<unknown>): void {
   p.catch((e) => console.warn(`[${label}] failed:`, e?.message ?? e));
+}
+
+// Shared expose logic. Called both from POST /v1/sandboxes (when caller
+// passes `expose: [...]`) and POST /v1/sandboxes/:id/expose. Keeps the
+// HMAC-token / generation / metadata.exposures contract identical across
+// both paths so SDKs can swap freely.
+type ExposeReq = { port: number; public: boolean; ttl_seconds?: number };
+type ExposedPort = { port: number; url: string; token?: string; public: boolean };
+async function exposePorts(
+  sbxId: string,
+  sbxMetadata: any,
+  sbxExposedPorts: number[] | null,
+  reqs: ExposeReq[],
+): Promise<ExposedPort[]> {
+  if (reqs.length === 0) return [];
+  const sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+  const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
+  const isStdPort = publicPort === 443 || publicPort === 80;
+  const portSuffix = isStdPort ? '' : `:${publicPort}`;
+  const scheme = publicPort === 80 ? 'http' : 'https';
+  const shortId = sbxId.replace(/^sbx_/, '').toLowerCase();
+  const meta: any = { ...(sbxMetadata ?? {}) };
+  meta.exposures = { ...(meta.exposures ?? {}) };
+  const ports = new Set<number>(sbxExposedPorts ?? []);
+  const out: ExposedPort[] = [];
+  for (const req of reqs) {
+    ports.add(req.port);
+    const prev = meta.exposures[String(req.port)] ?? {};
+    const revokedGen = meta.revoked_generations?.[String(req.port)] ?? 0;
+    const generation = Math.max(prev.generation ?? 0, revokedGen);
+    let url: string;
+    if (sbxDomain) {
+      url = `${scheme}://${req.port}-${shortId}.${sbxDomain}${portSuffix}/`;
+    } else {
+      const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
+      url = `http://${req.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
+    }
+    let token: string | undefined;
+    if (!req.public) {
+      token = await mintHmacToken(sbxId, req.port, req.ttl_seconds ?? 86400, generation);
+      url = `${url}?t=${token}`;
+    }
+    meta.exposures[String(req.port)] = { public: req.public, has_token: !req.public, generation };
+    out.push({ port: req.port, url, token, public: req.public });
+  }
+  // One UPDATE covers exposedPorts + metadata for all requested ports.
+  await db.update(sandboxes).set({
+    exposedPorts: Array.from(ports),
+    metadata: meta,
+  }).where(eq(sandboxes.id, sbxId));
+  return out;
 }
 
 // Server-side wait for `POST /v1/sandboxes?wait_for_state=running` (and
@@ -770,7 +833,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, warm: true,
         })));
       const finalState = await maybeWait(c, claimed.id, claimed.state);
-      return c.json({ id: claimed.id, state: finalState, host_id: claimed.hostId, warm: true }, 201);
+      // Inline expose, same-RTT as create. Only when caller asked AND we're
+      // actually running — if maybeWait timed out at a transient state, the
+      // proxy route wouldn't be wired yet, so let the caller hit the
+      // standalone /expose once they see state=running themselves.
+      let exposed: ExposedPort[] | undefined;
+      if (body.expose && body.expose.length && finalState === 'running') {
+        const [latest] = await db.select({ metadata: sandboxes.metadata, exposedPorts: sandboxes.exposedPorts })
+          .from(sandboxes).where(eq(sandboxes.id, claimed.id)).limit(1);
+        exposed = await exposePorts(claimed.id, latest?.metadata, latest?.exposedPorts ?? null, body.expose);
+      }
+      return c.json({ id: claimed.id, state: finalState, host_id: claimed.hostId, warm: true, ...(exposed ? { exposed } : {}) }, 201);
     }
 
     // cold-boot post-tx side effects
@@ -806,7 +879,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // exports into its exec env, so s6's init inherits the env into
     // /run/s6/container_environment/ on first start). No post-boot fixup
     // needed — services start with the right env on the first try.
-    return c.json({ id: sbxId, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' }, 201);
+    let exposed: ExposedPort[] | undefined;
+    if (body.expose && body.expose.length && finalState === 'running') {
+      const [latest] = await db.select({ metadata: sandboxes.metadata, exposedPorts: sandboxes.exposedPorts })
+        .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+      exposed = await exposePorts(sbxId, latest?.metadata, latest?.exposedPorts ?? null, body.expose);
+    }
+    return c.json({ id: sbxId, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot', ...(exposed ? { exposed } : {}) }, 201);
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
@@ -1959,56 +2038,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
 
-    // Add port to exposed_ports
-    const ports = sbx.exposedPorts ?? [];
-    if (!ports.includes(body.port)) {
-      ports.push(body.port);
-      await db.update(sandboxes).set({ exposedPorts: ports }).where(eq(sandboxes.id, id));
-    }
-
-    const shortId = id.replace(/^sbx_/, '').toLowerCase();
-    // Stable, host-independent URL: <port>-<sbxid>.<sbx-domain>. The CP gateway
-    // (sandboxProxy.ts) looks the sandbox up by shortId and forwards to whichever
-    // host currently owns it — sandboxes can migrate between hosts mid-session
-    // without changing the URL, and clients only ever see one hostname pattern.
-    // Falls back to <host_ip>.nip.io when PT_SBX_DOMAIN is unset (single-box dev).
-    const sbxDomain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
-    // Public-facing scheme/port for the expose URL — *not* the internal
-    // CP→host-edge port (that lives in PT_EDGE_PORT, used by sandboxProxy.ts).
-    // Defaults: https/443 in prod, override via PT_SBX_PUBLIC_PORT for setups
-    // that terminate sandbox preview traffic on a non-standard port.
-    const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
-    const isStdPort = publicPort === 443 || publicPort === 80;
-    const portSuffix = isStdPort ? '' : `:${publicPort}`;
-    const scheme = publicPort === 80 ? 'http' : 'https';
-
-    let token: string | undefined;
-    let url: string;
-    if (sbxDomain) {
-      url = `${scheme}://${body.port}-${shortId}.${sbxDomain}${portSuffix}/`;
-    } else {
-      const publicHost = process.env.PUBLIC_HOST_IP ?? '127.0.0.1';
-      url = `http://${body.port}-${shortId}.${publicHost}.nip.io${portSuffix}/`;
-    }
-    // Per-(sandbox,port) generation counter. Bumped on revoke so prior tokens
-    // (which carry the old generation in their HMAC payload) verify-fail.
-    // Re-expose on a previously-revoked port picks up at the post-revoke
-    // generation, NOT 0 — otherwise the leaked old token (g=0) would silently
-    // re-validate against the new exposure.
-    const meta = (sbx.metadata ?? {}) as any;
-    meta.exposures = meta.exposures ?? {};
-    const prev = meta.exposures[String(body.port)] ?? {};
-    const revokedGen = meta.revoked_generations?.[String(body.port)] ?? 0;
-    const generation = Math.max(prev.generation ?? 0, revokedGen);
-    if (!body.public) {
-      token = await mintHmacToken(id, body.port, body.ttl_seconds ?? 86400, generation);
-      url = `${url}?t=${token}`;
-    }
-    meta.exposures[String(body.port)] = { public: body.public, has_token: !body.public, generation };
-    await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
-
+    const [out] = await exposePorts(id, sbx.metadata, sbx.exposedPorts ?? null, [body]);
     await audit(auth, 'sandbox.expose', id, c);
-    return c.json({ url, port: body.port, sandbox_id: id, token, public: body.public });
+    return c.json({ url: out.url, port: out.port, sandbox_id: id, token: out.token, public: out.public });
   })
 
   // Revoke a previously-exposed port. Removes the port from exposed_ports + removes
