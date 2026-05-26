@@ -322,6 +322,25 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
       ? `failed-start: ${row.error_message ?? '(no error_message)'}`
       : `deadline ${builderDeadlineMs/1000}s exceeded (state=${row?.state ?? 'unknown'})`;
     console.warn(`[warm-pool] builder ${builderId} on host=${placement.hostId} did not reach running after ${elapsed}ms — ${reason}`);
+    // CRITICAL: if waitState returned false due to deadline (state still
+    // 'provisioning'), the CH process is STILL ALIVE on the host eating
+    // CPU. Just bailing out leaks the VM and the next maintenance tick
+    // fires a fresh builder — within ~30 min a single saturated host
+    // accumulates 4-8 stuck 100%-CPU CH processes (verified on waw-3
+    // 2026-05-26). Enqueue sandbox.delete so host-agent kills the
+    // process + frees the jaildir before we return. For 'failed-start'
+    // rows the host-agent already cleaned up; the delete is a no-op
+    // but harmless (idempotent at the host-agent's command processor).
+    try {
+      await enqueueHostCommand({
+        hostId: placement.hostId,
+        sandboxId: builderId,
+        op: 'sandbox.delete',
+        payload: { sandboxId: builderId },
+      });
+    } catch (e: any) {
+      console.warn(`[warm-pool] failed to enqueue cleanup-delete for ${builderId}: ${e?.message ?? e}`);
+    }
     return false;
   }
 
