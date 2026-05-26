@@ -664,9 +664,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       //   2. writes per-key files into /run/s6/container_environment/ (s6
       //      with-contenv envdir — what svc-kortix-master actually reads)
       //   3. s6-svc -r svc-kortix-master so the new env actually exec()s
-      // Single file (/etc/dnah-env) into the guest + single script call;
-      // foreground so the response doesn't return before the supervisor has
-      // the new env (callers using wait_for_state expect env-available).
+      //
+      // writeFile stays foreground — the file MUST land before apply-env runs.
+      // dnah-apply-env is now fired-and-forgotten: the script's last step
+      // (s6-svc -r) is non-blocking on the in-guest side already, so waiting
+      // for the exec to return doesn't buy us "service has the new env" — it
+      // only adds a vsock RTT (~200-500 ms) to the 201 response. Callers that
+      // need the service to be actually-ready poll the in-VM health endpoint
+      // anyway (e.g. Kortix's /kortix/health gate), so the 201 isn't a
+      // "service ready" signal — it's a "VM running, env staged" one.
       const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
       if (Object.keys(body.envVars).length && claimed.internalIp) {
         const lines = Object.entries(body.envVars)
@@ -674,8 +680,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
         await writeFile(claimed.id, '/etc/dnah-env', new TextEncoder().encode(lines), 0o644)
           .catch((e) => console.warn('[/etc/dnah-env write]', claimed.id, e?.message ?? e));
-        await execInvm(claimed.id, ['/sbin/dnah-apply-env'], 5000)
-          .catch((e) => console.warn('[dnah-apply-env exec]', claimed.id, e?.message ?? e));
+        fireForget('dnah-apply-env',
+          execInvm(claimed.id, ['/sbin/dnah-apply-env'], 5000)
+            .catch((e) => console.warn('[dnah-apply-env exec]', claimed.id, e?.message ?? e))
+            .then(() => undefined),
+        );
       }
       // Per-template override hook still available (e.g. extra service bounces
       // beyond svc-kortix-master). dnah-apply-env handles the common case.
