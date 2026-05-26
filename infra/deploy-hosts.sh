@@ -1,112 +1,93 @@
 #!/usr/bin/env bash
-# Roll the latest host-agent + invm-agent + infra/scripts/ onto every
-# registered host. Run from the operator's laptop AFTER infra/deploy-bundle.sh
-# has updated the CP — this is the second half of a full code roll.
+# Roll the latest /opt/platinum/ + dist/{host,invm}-agent onto every host.
+# Run from the operator's laptop AFTER `infra/deploy-bundle.sh` has updated
+# the CP — this is the second half of a full code roll.
 #
-# Why this is a separate script:
-#   - deploy-bundle.sh updates the CP's /opt/platinum/ but does NOT push to
-#     hosts. Hosts have their own /opt/platinum/ (copied at install.sh time)
-#     and never auto-refresh.
-#   - For a code change that lives in scripts the host runs (e.g.
-#     template-from-docker.sh's dnah-init wrapper, or invm-agent the host
-#     stages into builds), the host needs the new bits on disk.
-#   - Without this, a fix like "/tmp tmpfs in dnah-init" sits dormant on CP
-#     and every template rebuild bakes the OLD dnah-init.
+# Why this is separate from deploy-bundle.sh:
+#   - deploy-bundle.sh syncs to the CP only.
+#   - Anything the host runs locally — template-from-docker.sh,
+#     /var/dnah/data/builds/invm-agent — needs a separate push.
+#   - Without this, fixes like "/tmp tmpfs in dnah-init" sit dormant on CP
+#     while every template rebuild bakes the OLD wrapper.
+#
+# Why rsync from the operator's laptop (not from CP):
+#   - The operator's ~/.ssh/config has aliases (`dnah-h1`, `dnah-h2`, …)
+#     with the right IdentityFile per host. CP→host SSH isn't wired up.
+#   - The CP also doesn't have the latest dirty bits an operator may want
+#     to test before merging; rsync from their working tree is the canonical
+#     "this is what's on prod" check.
 #
 # Usage:
-#   infra/deploy-hosts.sh                  # roll every ready host
-#   infra/deploy-hosts.sh host_01KRH0E...  # roll a single host id
-#   PT_HOST_SSH_USER=root infra/deploy-hosts.sh
+#   infra/deploy-hosts.sh                    # every host alias matching dnah-h*
+#   infra/deploy-hosts.sh dnah-h1 dnah-h2    # explicit subset
 #
-# Requires:
-#   - Operator's ssh-agent has keys for each host's publicIp
-#   - PT_ADMIN_TOKEN env var set (or fall back to the daytonah-cp ssh path)
-#   - infra/deploy-bundle.sh has already updated the CP
+# Resolution:
+#   - With no args: discovers from `~/.ssh/config` (any Host alias matching
+#     ^dnah-h[0-9]+$).
+#   - With args: uses them as ssh aliases verbatim.
 #
-# Idempotent. Re-running on an up-to-date host is a fast no-op.
+# Idempotent. Re-running on an up-to-date host is a fast rsync no-op.
 
 set -euo pipefail
 
-API_URL="${PT_API_URL:-https://api.platinum.dev}"
-SSH_USER="${PT_HOST_SSH_USER:-root}"
-ONLY_HOST="${1:-}"
-
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
 log() { printf "\033[36m▶ %s\033[0m\n" "$*"; }
 ok()  { printf "\033[32m✓ %s\033[0m\n" "$*"; }
 warn(){ printf "\033[33m! %s\033[0m\n" "$*"; }
 
-# Resolve admin token. Two paths: env var, or sudo-grep from the CP host
-# (works when the operator runs this from a laptop that can ssh to the CP).
-TOK="${PT_ADMIN_TOKEN:-}"
-if [ -z "$TOK" ]; then
-  CP_HOST="${PT_CP_HOST:-daytonah-cp}"
-  log "fetching admin token from $CP_HOST:/etc/dnah.env"
-  TOK=$(ssh "$CP_HOST" "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/dnah.env | cut -d= -f2" 2>/dev/null) || true
+# Auto-discover host aliases from ssh config if no args given.
+if [ "$#" -gt 0 ]; then
+  HOSTS=("$@")
+else
+  mapfile -t HOSTS < <(grep -E '^Host dnah-h[0-9]+' ~/.ssh/config 2>/dev/null \
+    | awk '{print $2}' | sort -u)
 fi
-[ -n "$TOK" ] || { echo "PT_ADMIN_TOKEN required (or ssh-reachable CP at PT_CP_HOST)"; exit 1; }
+[ "${#HOSTS[@]}" -gt 0 ] || { echo "no dnah-h* hosts in ~/.ssh/config (or no args given)"; exit 1; }
+log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 
-# Pull host list. Filter to ready hosts only — touching a host in
-# 'installing' or 'lost' state is asking for split-brain.
-log "listing hosts via $API_URL/internal/admin/hosts.json"
-HOSTS_JSON=$(curl -sS "$API_URL/internal/admin/hosts.json" -H "Authorization: Bearer $TOK")
-ROW_COUNT=$(printf '%s' "$HOSTS_JSON" | python3 -c "
-import json,sys
-rows = json.load(sys.stdin)
-rows = rows.get('rows', rows) if isinstance(rows, dict) else rows
-out = []
-for h in rows:
-    if h.get('state') != 'ready': continue
-    if '${ONLY_HOST}' and h.get('id') != '${ONLY_HOST}': continue
-    out.append(f\"{h.get('id')}|{h.get('publicIp')}|{h.get('region') or ''}\")
-print('\\n'.join(out))
-print(f'__COUNT__{len(out)}', file=sys.stderr)
-" 2>&1 1>/tmp/pt-hosts.list)
-TOTAL=$(grep -c . /tmp/pt-hosts.list || echo 0)
-ok "found $TOTAL ready host(s)"
-[ "$TOTAL" -eq 0 ] && { warn "no hosts to update"; exit 0; }
+# Pre-flight: dist binaries must be the linux/amd64 ones that
+# deploy-bundle.sh built. If they're missing or wrong-arch, refuse —
+# shipping a Darwin binary to a Linux host is the kind of silent failure
+# we want loud.
+[ -x dist/host-agent ] && [ -x dist/invm-agent ] \
+  || { echo "dist/{host,invm}-agent missing — run infra/deploy-bundle.sh first"; exit 2; }
+file dist/host-agent | grep -q "ELF.*x86-64" \
+  || { echo "dist/host-agent is not linux/amd64 — run infra/deploy-bundle.sh first"; exit 2; }
 
-# Source version stamp the CP currently advertises — hosts whose
-# installedVersion already matches can skip the work.
-WANT_VERSION=$(ssh "${PT_CP_HOST:-daytonah-cp}" "sudo grep -oE '^PT_SOURCE_VERSION=.*' /etc/platinum.env | cut -d= -f2" 2>/dev/null || echo "")
-log "CP advertises PT_SOURCE_VERSION=$WANT_VERSION"
-
-# Per-host: ssh in, rsync /opt/platinum from CP source-tarball, restage
-# invm-agent under /var/dnah/data/builds/, restart platinum-host-agent.
-# We pull the install tarball through CP rather than copying from this
-# laptop so the host always lands the canonical bundle the CP serves —
-# no drift between operators' laptops.
-while IFS='|' read -r HID IP REGION; do
-  [ -z "$IP" ] && continue
-  log "rolling $HID ($IP, $REGION)"
-  ssh -o ConnectTimeout=8 -o BatchMode=yes "$SSH_USER@$IP" "
+for H in "${HOSTS[@]}"; do
+  echo "▶▶ $H"
+  rsync -aqz --delete \
+    --exclude '.git/' \
+    --exclude 'node_modules/' \
+    --exclude 'apps/web/.next/' \
+    --exclude '*.log' \
+    --exclude 'reports/' \
+    --exclude 'verify/' \
+    "$REPO_ROOT/" "$H:/tmp/pt-staging/" \
+    || { warn "$H rsync FAILED — skipping"; continue; }
+  ssh "$H" "
     set -e
-    cd /tmp
-    curl -fsSL -H 'Authorization: Bearer $TOK' \
-      '$API_URL/install/source.tar.gz?token=$TOK' -o pt-bundle.tar.gz
-    sudo mkdir -p /opt/platinum-staging
-    sudo tar -xzf pt-bundle.tar.gz -C /opt/platinum-staging
-    # Sync scripts + binaries; preserve node_modules + dist on /opt/platinum
-    sudo rsync -aq --delete \
+    sudo rsync -aq \
       --filter='protect node_modules' \
       --filter='protect dist' \
-      /opt/platinum-staging/ /opt/platinum/
-    # invm-agent is built into the bundle; restage it where the host-agent
-    # self-test + template-from-docker.sh both look for it.
-    if [ -s /opt/platinum-staging/dist/invm-agent ]; then
-      sudo install -m 0755 /opt/platinum-staging/dist/invm-agent /var/dnah/data/builds/invm-agent
+      /tmp/pt-staging/ /opt/platinum/
+    if [ -s /opt/platinum/dist/invm-agent ]; then
+      sudo install -m 0755 /opt/platinum/dist/invm-agent /var/dnah/data/builds/invm-agent
     fi
-    if [ -s /opt/platinum-staging/dist/host-agent ]; then
-      sudo install -m 0755 /opt/platinum-staging/dist/host-agent /opt/platinum/dist/host-agent
-    fi
-    sudo rm -rf /opt/platinum-staging /tmp/pt-bundle.tar.gz
+    # Loud assertion: the tmpfs fix is actually present in the template
+    # build scripts. If count==0 this host will bake the old wrapper.
+    tmpfs_a=\$(sudo grep -c 'mount -t tmpfs -o size=50' /opt/platinum/infra/scripts/template-from-docker.sh)
+    tmpfs_b=\$(sudo grep -c 'mount -t tmpfs -o size=50' /opt/platinum/infra/scripts/build-guest-rootfs.sh)
+    echo \"    tmpfs in template-from-docker.sh: \$tmpfs_a\"
+    echo \"    tmpfs in build-guest-rootfs.sh:  \$tmpfs_b\"
+    sudo rm -rf /tmp/pt-staging
     sudo systemctl restart platinum-host-agent
     sleep 2
-    sudo systemctl is-active platinum-host-agent >/dev/null && echo '  host-agent active'
-  " && ok "$HID rolled" || warn "$HID FAILED — check ssh keys + manual recover"
-done < /tmp/pt-hosts.list
-rm -f /tmp/pt-hosts.list
+    sudo systemctl is-active platinum-host-agent && echo '    host-agent active'
+  " || warn "$H ssh action FAILED"
+  echo
+done
 
-echo
-ok "host roll complete. Verify with:"
-echo "  curl -s '$API_URL/internal/admin/hosts.json' -H 'Authorization: Bearer \$TOK' | jq '.[]|{id,state,installedVersion}'"
+ok "deploy-hosts.sh complete"
