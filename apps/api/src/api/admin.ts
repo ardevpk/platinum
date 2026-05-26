@@ -478,11 +478,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { templates, hosts: hostsT } = await import('../db/schema');
     const { eq } = await import('drizzle-orm');
     const { enqueueHostCommand } = await import('../hostCommandPolicy');
+    // `?force=1` re-chunks an already-chunked template — needed after we
+    // patch the rootfs on a build host and want every other host to pull
+    // the new bytes from S3 on next materialize. Without force, refuses
+    // re-chunk so a sleepy operator doesn't blow away a working manifest.
+    const force = c.req.query('force') === '1';
 
     const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
     if (!tpl)                    return c.json({ error: 'template not found' }, 404);
     if (tpl.state !== 'ready')   return c.json({ error: `template not ready (state=${tpl.state})` }, 409);
-    if (tpl.manifestS3Key)       return c.json({ error: 'already chunked', manifestS3Key: tpl.manifestS3Key }, 409);
+    if (tpl.manifestS3Key && !force) {
+      return c.json({ error: 'already chunked — pass ?force=1 to re-chunk (e.g. after a rootfs patch)', manifestS3Key: tpl.manifestS3Key }, 409);
+    }
 
     // Pick a host that actually holds the file. Try the build-host pin first;
     // fall back to any host whose latest templatePresence reports hasRootfs.
