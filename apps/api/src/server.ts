@@ -356,11 +356,9 @@ if [ -f "$INSTALL_DIR/VERSION" ]; then
   echo "[install] version: \$(head -n1 /etc/platinum/install-version)"
 fi
 
-# Install the pre-built binaries (linux/amd64, statically linked).
+# host-agent goes to /usr/local/bin — outside the XFS mount, install it now.
 install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent
-mkdir -p /var/dnah/data/builds
-install -m 0755 "$INSTALL_DIR/bin/invm-agent" /var/dnah/data/builds/invm-agent
-echo "[install] binaries installed"
+echo "[install] host-agent installed at /usr/local/bin/host-agent"
 
 cd "$INSTALL_DIR"
 
@@ -370,6 +368,17 @@ cd "$INSTALL_DIR"
 # would set PT_HOST_ROLE=cp (or unset, which defaults to "all").
 stage "2/10 bootstrap (apt + sysctls + XFS + GRUB)"
 PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh
+
+# invm-agent MUST land AFTER 01-bootstrap.sh because that's the script that
+# creates /var/dnah/data.xfs + mounts it over /var/dnah/data. If we drop the
+# binary into /var/dnah/data/builds/ BEFORE the mount, the file lands on the
+# parent filesystem; the subsequent XFS mount shadows it; host-agent's
+# self-test on the first boot fails with "invm-agent missing at
+# /var/dnah/data/builds/invm-agent" and the host stays in 'verifying'
+# forever. Burned a full e2e install verification on this exact ordering.
+mkdir -p /var/dnah/data/builds
+install -m 0755 "$INSTALL_DIR/bin/invm-agent" /var/dnah/data/builds/invm-agent
+echo "[install] invm-agent installed at /var/dnah/data/builds/invm-agent (inside XFS mount)"
 # Phase 2: bridge + NAT + persistent systemd unit
 stage "3/10 network (bridge + NAT)"
 bash infra/03-network.sh
