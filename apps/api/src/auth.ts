@@ -57,8 +57,18 @@ export async function getAdminOrgId(): Promise<string> {
 // Without throttle, a hot key (e.g. an SDK hitting /v1/sandboxes 100×/sec)
 // generates 100 UPDATEs/sec on the same row; we showed up in pg_stat_statements
 // top-10 before.
+//
+// Eviction: keys that haven't been seen in 30 min are dropped. Without this,
+// the map grew monotonically at ~10k keys per active rotation cycle. The
+// sweep is cheap (single Map iteration every 5 min) and .unref() so it
+// doesn't keep the process alive during a graceful shutdown.
 const lastTouched = new Map<string, number>();
 const LAST_TOUCH_TTL_MS = 60_000;
+const LAST_TOUCH_IDLE_EVICT_MS = 30 * 60_000;
+setInterval(() => {
+  const cutoff = Date.now() - LAST_TOUCH_IDLE_EVICT_MS;
+  for (const [k, v] of lastTouched) if (v < cutoff) lastTouched.delete(k);
+}, 5 * 60_000).unref();
 function shouldTouch(key: string): boolean {
   const now = Date.now();
   const prev = lastTouched.get(key) ?? 0;
@@ -143,8 +153,20 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
 // (ip, route-prefix) so each ops script logs once a minute per route group,
 // which is plenty for incident forensics ("which IPs used ADMIN_TOKEN today
 // against which surface?") without burying the signal.
+//
+// Eviction strategy: a periodic sweep clears entries older than the TTL.
+// We do NOT inline-evict on insert — the prior `[...entries].sort()` was
+// O(n log n) inside the auth hot path; the same key gets re-touched every
+// minute so the sweep keeps the table at steady-state automatically. Map
+// is capped at 256 keys as a belt-and-suspenders guard against a flood of
+// unique (ip, route) pairs in a single tick — eviction then picks ONE
+// arbitrary stale entry to free a slot (single iteration, O(n)).
 const adminTokenAuditTouch = new Map<string, number>();
 const ADMIN_TOKEN_AUDIT_TTL_MS = 60_000;
+setInterval(() => {
+  const cutoff = Date.now() - ADMIN_TOKEN_AUDIT_TTL_MS;
+  for (const [k, v] of adminTokenAuditTouch) if (v < cutoff) adminTokenAuditTouch.delete(k);
+}, ADMIN_TOKEN_AUDIT_TTL_MS).unref();
 function logAdminTokenUse(req: Request | undefined): void {
   if (!req) return;
   const ip = req.headers.get('x-pt-peer-ip')
@@ -164,10 +186,18 @@ function logAdminTokenUse(req: Request | undefined): void {
   const last = adminTokenAuditTouch.get(key) ?? 0;
   if (now - last < ADMIN_TOKEN_AUDIT_TTL_MS) return;
   adminTokenAuditTouch.set(key, now);
-  // Capped size: 256 keys = 256 × ~80 B ≈ 20 KB. Evict the oldest when full.
+  // Belt-and-suspenders cap. O(n) single-pass to find one stale or oldest
+  // entry — no sort, no array materialization. Fires only when a burst of
+  // unique callers outpaces the periodic sweep.
   if (adminTokenAuditTouch.size > 256) {
-    const oldest = [...adminTokenAuditTouch.entries()].sort((a, b) => a[1] - b[1])[0]?.[0];
-    if (oldest) adminTokenAuditTouch.delete(oldest);
+    const cutoff = now - ADMIN_TOKEN_AUDIT_TTL_MS;
+    let oldestKey: string | undefined;
+    let oldestTs = Infinity;
+    for (const [k, v] of adminTokenAuditTouch) {
+      if (v < cutoff) { oldestKey = k; break; }
+      if (v < oldestTs) { oldestTs = v; oldestKey = k; }
+    }
+    if (oldestKey) adminTokenAuditTouch.delete(oldestKey);
   }
   // Fire-and-forget; we can't (and shouldn't) block auth on an audit row.
   getAdminOrgId().then((orgId) =>

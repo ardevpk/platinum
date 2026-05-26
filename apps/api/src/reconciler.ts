@@ -195,12 +195,28 @@ async function cycle(): Promise<void> {
       const lastBackup = row.last_backup_at ? new Date(row.last_backup_at as any).getTime() : 0;
       const ageMs = Date.now() - lastBackup;
       if (lastBackup === 0 || ageMs > intervalMs * BACKUP_STALE_MULTIPLIER) {
-        await db.update(sandboxes).set({
-          state: 'failed-start',
-          errorMessage: `backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min)`,
-          deletedAt: new Date(),
-          stoppedAt: new Date(),
-        }).where(eq(sandboxes.id, sbxId));
+        // Re-check last_backup_at INSIDE the UPDATE so a concurrent
+        // sandbox.backup completion (which writes last_backup_at = NOW())
+        // can't be clobbered by this stale read. If a backup landed between
+        // our SELECT and this UPDATE, the AND last_backup_at filter fails
+        // and the row is left alone — the next cycle will see fresh data
+        // and take the regular failover path.
+        const upd = await db.execute(sql`
+          UPDATE ${sandboxes}
+             SET state = 'failed-start',
+                 error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min)`},
+                 deleted_at = NOW(),
+                 stopped_at = NOW()
+           WHERE id = ${sbxId}
+             AND state IN ('running', 'starting', 'resuming')
+             AND deleted_at IS NULL
+             AND (
+               last_backup_at IS NULL
+               OR last_backup_at < NOW() - (${(intervalMs * BACKUP_STALE_MULTIPLIER) / 1000} || ' seconds')::INTERVAL
+             )
+           RETURNING id
+        `);
+        if (!(upd as any[]).length) continue; // concurrent backup landed; let next cycle decide
         await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
         const { recordHostEvent } = await import('./hostEvents');
         recordHostEvent({
@@ -498,6 +514,23 @@ async function cycle(): Promise<void> {
     `);
     if ((reapedSbxs as any[]).length > 100) {
       console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>30d)`);
+    }
+
+    // failed-start: a tighter TTL on terminal-failure rows. The general 30 d
+    // sweep above still applies, but failed-start rows have no UX value past
+    // a day (the user's SDK has reacted long before), and at scale they
+    // accumulate in admin views + GET /v1/sandboxes responses. Tunable via
+    // PT_FAILED_START_TTL_HOURS (default 24).
+    const failedStartTTL = Math.max(1, parseInt(process.env.PT_FAILED_START_TTL_HOURS ?? '24'));
+    const reapedFailedStart = await db.execute(sql`
+      DELETE FROM ${sandboxes}
+       WHERE state = 'failed-start'
+         AND deleted_at IS NOT NULL
+         AND deleted_at < NOW() - (${failedStartTTL} || ' hours')::INTERVAL
+       RETURNING id
+    `);
+    if ((reapedFailedStart as any[]).length > 0) {
+      console.log(`[reconciler] purged ${(reapedFailedStart as any[]).length} failed-start rows (>${failedStartTTL}h)`);
     }
   }
 
@@ -814,17 +847,29 @@ async function reconcileRestoringFailures(): Promise<void> {
     const failedHosts: string[] = Array.isArray(md.restoreFailedHosts) ? md.restoreFailedHosts : [];
     if (row.host_id && !failedHosts.includes(row.host_id)) failedHosts.push(row.host_id);
     const lastError = row.error_message ?? '(no error_message)';
+    // `metadata || $jsonb` merges atomically in Postgres — preserves any
+    // other fields a concurrent writer set on this row (tags, last_activity,
+    // pool flags, etc.) while we overwrite only restoreFailedHosts. Read-
+    // mutate-write would clobber those concurrent writes silently.
+    const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts });
 
     if (failedHosts.length >= maxAttempts) {
-      await db.update(sandboxes).set({
-        state: 'failed-start',
-        errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`,
-        deletedAt: new Date(),
-        stoppedAt: new Date(),
-        metadata: { ...md, restoreFailedHosts: failedHosts },
-      }).where(eq(sandboxes.id, row.id));
-      if (row.host_id) {
-        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      try {
+        await db.transaction(async (tx) => {
+          await tx.update(sandboxes).set({
+            state: 'failed-start',
+            errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`,
+            deletedAt: new Date(),
+            stoppedAt: new Date(),
+            metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
+          }).where(eq(sandboxes.id, row.id));
+          if (row.host_id) {
+            await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+          }
+        });
+      } catch (e: any) {
+        console.warn(`[reconciler] restore-terminal for ${row.id} failed: ${e?.message ?? e}`);
+        continue;
       }
       recordHostEvent({
         hostId: row.host_id ?? 'unknown',
@@ -845,29 +890,38 @@ async function reconcileRestoringFailures(): Promise<void> {
     if (!sched) continue;
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) continue;
-    // Release the failed host's capacity before retargeting; the host either
-    // wedged or never got far enough to allocate, but the row was counted.
-    if (row.host_id) {
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-    }
     const prevHostId = row.host_id;
-    await db.update(sandboxes).set({
-      hostId: sched.hostId,
-      vsockCid: sched.vsockCid,
-      internalIp: null,
-      errorMessage: null,
-      metadata: { ...md, restoreFailedHosts: failedHosts },
-    }).where(eq(sandboxes.id, row.id));
-    await enqueueHostCommand({
-      hostId: sched.hostId,
-      sandboxId: row.id,
-      op: 'sandbox.restore_from_backup',
-      payload: {
-        sandboxId: row.id, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
-        kernelPath: (tplRow as any).kernelPath,
-      },
-    });
+    // Atomic: release old capacity, retarget the row, enqueue the new cmd.
+    // If anything throws, the tx rolls back so we don't end up with split
+    // bookkeeping (old host's capacity released but row still pointing at
+    // it; or a pending cmd on a host the row no longer references).
+    try {
+      await db.transaction(async (tx) => {
+        if (prevHostId) {
+          await releaseCapacity(prevHostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        }
+        await tx.update(sandboxes).set({
+          hostId: sched.hostId,
+          vsockCid: sched.vsockCid,
+          internalIp: null,
+          errorMessage: null,
+          metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
+        }).where(eq(sandboxes.id, row.id));
+        await enqueueHostCommand({
+          hostId: sched.hostId,
+          sandboxId: row.id,
+          op: 'sandbox.restore_from_backup',
+          payload: {
+            sandboxId: row.id, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            kernelPath: (tplRow as any).kernelPath,
+          },
+        }, tx);
+      });
+    } catch (e: any) {
+      console.warn(`[reconciler] restore-retry for ${row.id} failed: ${e?.message ?? e}`);
+      continue;
+    }
     recordHostEvent({
       hostId: sched.hostId,
       sandboxId: row.id,
