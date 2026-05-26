@@ -322,6 +322,15 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
       ? `failed-start: ${row.error_message ?? '(no error_message)'}`
       : `deadline ${builderDeadlineMs/1000}s exceeded (state=${row?.state ?? 'unknown'})`;
     console.warn(`[warm-pool] builder ${builderId} on host=${placement.hostId} did not reach running after ${elapsed}ms — ${reason}`);
+    const { recordHostEvent } = await import('./hostEvents');
+    recordHostEvent({
+      hostId: placement.hostId,
+      sandboxId: builderId,
+      kind: 'warm_pool_fail',
+      severity: 'error',
+      message: `warm-pool builder for ${cfg.snapshotName} failed: ${reason}`,
+      context: { snapshotName: cfg.snapshotName, elapsedMs: elapsed, deadlineMs: builderDeadlineMs },
+    });
     // CRITICAL: if waitState returned false due to deadline (state still
     // 'provisioning'), the CH process is STILL ALIVE on the host eating
     // CPU. Just bailing out leaks the VM and the next maintenance tick
@@ -381,13 +390,50 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
 }
 
 // Provision one pool VM via restore-clone (cheap path).
+//
+// Hosts only get pool VMs for snapshots they've actually built. The naive
+// version of this function would schedule onto whichever host won the
+// scheduler lottery, then enqueue sandbox.restore_clone with the snapshot
+// name — but if the chosen host hasn't yet built that snapshot, restore_clone
+// fails-start with "snapshot-template warm-base-256 missing meta: ... no such
+// file or directory" (caught live 2026-05-26 on waw-3 right after install).
+// The maintainOnce loop normally builds snapshots before provisioning, but
+// races exist (host registers between snapshot-build pass and provision pass,
+// or a previous build failed and we proceed anyway).
+//
+// Filter the scheduler candidates to hosts whose heartbeat'd metadata says
+// they hold the snapshot. If no host qualifies, skip provisioning this
+// cycle — maintainOnce will retry next tick once a build lands.
 async function provisionPoolVM(cfg: PoolConfig): Promise<void> {
   const [tpl] = await db.select().from(templates)
     .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
     .orderBy(sql`created_at DESC`)
     .limit(1);
   if (!tpl) return;
-  const placement = await schedule({ cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb });
+  // Find a host that already has cfg.snapshotName locally. The host-agent's
+  // heartbeat publishes metadata.snapshotTemplates[].name for every
+  // snapshot-template dir under /var/dnah/data/snapshot-templates/. We
+  // prefer those over scheduling-then-hoping.
+  const candidateRow = (await db.execute(sql`
+    SELECT id FROM hosts
+     WHERE state = 'ready'
+       AND extract(epoch from now() - last_heartbeat) < 60
+       AND (cpu_total - cpu_allocated) >= ${cfg.cpu}
+       AND (ram_total_mb - ram_allocated_mb) >= ${cfg.ramMb}
+       AND EXISTS (
+         SELECT 1 FROM jsonb_array_elements(
+                   COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+                 ) s
+          WHERE s->>'name' = ${cfg.snapshotName}
+       )
+     ORDER BY ram_total_mb - ram_allocated_mb DESC
+     LIMIT 1
+  `) as any[])[0];
+  if (!candidateRow) {
+    // No host has this snapshot yet — let buildSnapshotTemplate land first.
+    return;
+  }
+  const placement = await scheduleOnHost(candidateRow.id, { cpu: cfg.cpu, ramMb: cfg.ramMb, diskGb: cfg.diskGb });
   if (!placement) return;
 
   const sbxId = `sbx_${ulid()}`;

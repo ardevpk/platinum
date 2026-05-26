@@ -238,7 +238,18 @@ async function cycle(): Promise<void> {
                deleted_at = NOW()
          WHERE id = ${id} AND deleted_at IS NULL
       `);
-      if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      if (row.host_id) {
+        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        const { recordHostEvent } = await import('./hostEvents');
+        recordHostEvent({
+          hostId: row.host_id,
+          sandboxId: id,
+          kind: 'invm_unreachable',
+          severity: 'error',
+          message: `invm-agent didn't respond after 3 consecutive pings — sandbox marked failed-start`,
+          context: { internalIp: row.internal_ip, misses },
+        });
+      }
       phantomMisses.delete(id);
       console.log(`[reconciler] phantom running → failed-start: ${id} (${row.internal_ip})`);
     }
@@ -487,7 +498,26 @@ async function cycle(): Promise<void> {
         payload: { sandboxId: victRow.id },
       });
       console.warn(`[reconciler] disk-pressure: archived ${victRow.id} on host ${h.id} (>=${pressureThreshold * 100}% full)`);
+      const { recordHostEvent } = await import('./hostEvents');
+      recordHostEvent({
+        hostId: h.id,
+        sandboxId: victRow.id,
+        kind: 'disk_pressure_archive',
+        severity: 'warn',
+        message: `host fs ≥ ${pressureThreshold * 100}% full — force-archived oldest stopped sandbox`,
+        context: { threshold: pressureThreshold },
+      });
     }
+  }
+
+  // 3.7) host_events retention purge. Bounded — at 10k events/day × 7 days
+  // we're talking ~70k rows / 14 MB max, but a long-running deploy with
+  // chatty hosts could push higher. Keep the table from growing unbounded.
+  const retentionDays = parseInt(process.env.PT_HOST_EVENTS_RETENTION_DAYS ?? '7');
+  if (retentionDays > 0) {
+    await db.execute(sql`
+      DELETE FROM host_events WHERE ts < NOW() - (${retentionDays} || ' days')::interval
+    `);
   }
 
   // 3.6) Continuous backup of running sandboxes (Daytona-equivalent).

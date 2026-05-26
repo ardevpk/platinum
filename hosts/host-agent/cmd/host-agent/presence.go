@@ -146,6 +146,33 @@ func scanDiskUsage() diskUsageSnapshot {
 	return out
 }
 
+// scanSnapshotTemplates lists snapshot-template directory names. These
+// are warm-pool CH-snapshot artefacts (config.json + state.json + rootfs.ext4
+// per snapshot). The CP's warmPool.provisionPoolVM uses this list to only
+// enqueue restore_clone on a host that actually has the snapshot — without
+// it, a freshly-installed host gets restore_clone commands targeting a
+// snapshot it hasn't built yet and the sandbox fails-start with
+// "snapshot-template warm-base-256 missing meta".
+type snapshotTemplateEntry struct {
+	Name string `json:"name"`
+}
+func scanSnapshotTemplates() []snapshotTemplateEntry {
+	dir := filepath.Join(dataRoot, "snapshot-templates")
+	entries, err := os.ReadDir(dir)
+	if err != nil { return []snapshotTemplateEntry{} }
+	out := make([]snapshotTemplateEntry, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() { continue }
+		// Treat a dir as a valid snapshot-template only if its meta.json
+		// exists — the host-agent writes meta.json AT THE END of the
+		// snapshot-build pipeline, so its presence is a reliable
+		// "snapshot is usable" signal even mid-build.
+		if _, err := os.Stat(filepath.Join(dir, e.Name(), "meta.json")); err != nil { continue }
+		out = append(out, snapshotTemplateEntry{Name: e.Name()})
+	}
+	return out
+}
+
 // scanPresence walks the templates dir + cas-chunks dir. Cheap (one
 // stat per template + recursive du-like walk of the chunk shards).
 // We skip the kernel subdir from the template list (it's not a template).

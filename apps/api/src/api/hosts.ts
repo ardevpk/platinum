@@ -404,6 +404,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await releaseCapacity(id, Number(sumRow.cpu), Number(sumRow.ram), Number(sumRow.disk), Number(sumRow.gpus));
         }
         console.warn(`[reaper] host=${id} reaped ${phantoms.length} phantom(s): ${phantoms.slice(0, 5).join(',')}${phantoms.length > 5 ? '…' : ''}`);
+        const { recordHostEvent } = await import('../hostEvents');
+        for (const sbxId of phantoms) {
+          recordHostEvent({
+            hostId: id,
+            sandboxId: sbxId,
+            kind: 'phantom_reaped',
+            severity: 'warn',
+            message: `sandbox row was 'running' but host did not report ownership for >60s — marked failed-start`,
+            context: { ownedCount: owned.length },
+          });
+        }
       }
     }
     // Reapable disk dirs — any jaildir on disk that's not in vms[] AND not in
@@ -602,6 +613,33 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         webhookSbxRow = sbxRow as any;
       }
     });
+
+    // host_events: record failed commands + sandbox failures to the
+    // unified host-event timeline so operators can see "what happened
+    // on host X over the last hour" in one place, tied to a sandbox
+    // when applicable. Non-blocking — never delays the response.
+    if (origCmd && body.status === 'failed') {
+      const { recordHostEvent } = await import('../hostEvents');
+      recordHostEvent({
+        hostId,
+        sandboxId: origCmd.sandboxId,
+        kind: 'cmd_failed',
+        severity: 'error',
+        message: `${origCmd.op}: ${body.errorMessage ?? 'no error message'}`,
+        context: { commandId: origCmd.id, op: origCmd.op, attempts: attemptsAfter, errorMessage: body.errorMessage },
+      });
+    }
+    if (body.sandboxStateUpdate?.state === 'failed-start') {
+      const { recordHostEvent } = await import('../hostEvents');
+      recordHostEvent({
+        hostId,
+        sandboxId: body.sandboxStateUpdate.sandboxId,
+        kind: 'failed_start',
+        severity: 'error',
+        message: body.sandboxStateUpdate.errorMessage ?? 'sandbox failed to start (no detail)',
+        context: { op: origCmd?.op, commandId: origCmd?.id },
+      });
+    }
 
     // Audit + webhook fire AFTER tx commits — they're best-effort side
     // effects that must not roll the state change back.

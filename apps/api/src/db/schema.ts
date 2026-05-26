@@ -393,6 +393,28 @@ export const auditEvents = pgTable('audit_events', {
   orgTimeIdx: index('audit_org_time_idx').on(t.orgId, t.createdAt),
 }));
 
+// Per-host event timeline. Single source of truth for "what happened on
+// this host / to this sandbox", written non-blockingly from every CP-side
+// failure point. NOT a general logging stream — only structured events
+// that an operator can act on (failed_start, ch_died, self_test_fail,
+// phantom_reap, disk_pressure_archive, warm_pool_fail, invm_unreachable).
+// Retention via the reconciler: rows older than PT_HOST_EVENTS_RETENTION_DAYS
+// (default 7) are purged each cycle. Cost: ~14 MB at 10k events/day.
+export const hostEvents = pgTable('host_events', {
+  id:         text('id').primaryKey(),
+  ts:         timestamp('ts', { withTimezone: true }).defaultNow().notNull(),
+  hostId:     text('host_id').notNull(),
+  sandboxId:  text('sandbox_id'),
+  kind:       text('kind').notNull(),
+  severity:   text('severity').notNull(),
+  message:    text('message').notNull(),
+  context:    jsonb('context'),
+}, (t) => ({
+  hostTimeIdx:    index('host_events_host_time_idx').on(t.hostId, t.ts),
+  sbxTimeIdx:     index('host_events_sbx_time_idx').on(t.sandboxId, t.ts),
+  kindTimeIdx:    index('host_events_kind_time_idx').on(t.kind, t.ts),
+}));
+
 export const billingEvents = pgTable('billing_events', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),

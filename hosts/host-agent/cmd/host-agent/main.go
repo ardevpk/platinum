@@ -635,6 +635,12 @@ func heartbeatLoop(ctx context.Context) {
 				// `templatePresence` to keep the top-level heartbeat shape
 				// untouched for older CPs.
 				body["templatePresence"] = scanPresence()
+				// Snapshot-template inventory for the warm-pool provisioner.
+				// Without this, the CP can't tell whether a host has built
+				// e.g. warm-base-256 yet — it would enqueue restore_clone on
+				// any candidate, causing failed-start when the snapshot
+				// isn't there. Cheap: stat + readdir of one shallow dir.
+				body["snapshotTemplates"] = scanSnapshotTemplates()
 			}
 			// Per-host storage breakdown (macOS-style storage panel).
 			// Decoupled from the 30 s tick above because the recursive

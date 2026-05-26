@@ -528,4 +528,62 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       host_id: targetHostId,
       message: 'chunkify queued — poll GET /v1/templates/' + tpl.id + ' for manifestS3Key',
     }, 202);
+  })
+
+  // GET /internal/admin/hosts/:id/events — per-host timeline of failures,
+  // reaps, disk-pressure archives, etc. Lightweight (one indexed SELECT).
+  // Operator hits this when investigating a host they suspect is bad.
+  // Filters: ?kind=cmd_failed&severity=error&limit=50&since=2h
+  .get('/hosts/:id/events', async (c) => {
+    const id      = c.req.param('id');
+    const limit   = Math.min(parseInt(c.req.query('limit') ?? '50'), 500);
+    const kind    = c.req.query('kind');     // optional
+    const sevFlt  = c.req.query('severity'); // optional
+    const sinceHr = parseFloat(c.req.query('since_hours') ?? '24');
+    const rows = await db.execute(sql`
+      SELECT id, ts, host_id, sandbox_id, kind, severity, message, context
+        FROM host_events
+       WHERE host_id = ${id}
+         AND ts > NOW() - (${sinceHr} || ' hours')::interval
+         ${kind   ? sql`AND kind     = ${kind}`   : sql``}
+         ${sevFlt ? sql`AND severity = ${sevFlt}` : sql``}
+       ORDER BY ts DESC
+       LIMIT ${limit}
+    `);
+    return c.json(rows);
+  })
+  // GET /internal/admin/sandboxes/:id/events — per-sandbox timeline.
+  // Useful for "why did this sandbox fail" investigations — joins the
+  // failed_start + invm_unreachable + phantom_reaped events in one place.
+  .get('/sandboxes/:id/events', async (c) => {
+    const id = c.req.param('id');
+    const rows = await db.execute(sql`
+      SELECT id, ts, host_id, sandbox_id, kind, severity, message, context
+        FROM host_events
+       WHERE sandbox_id = ${id}
+       ORDER BY ts DESC
+       LIMIT 200
+    `);
+    return c.json(rows);
+  })
+  // GET /internal/admin/events — fleet-wide event search. Same filters as
+  // per-host, plus host_id and severity. Use this for "what's broken right
+  // now across the fleet" dashboards or alerting probes.
+  .get('/events', async (c) => {
+    const limit   = Math.min(parseInt(c.req.query('limit') ?? '100'), 1000);
+    const kind    = c.req.query('kind');
+    const sevFlt  = c.req.query('severity');
+    const hostFlt = c.req.query('host_id');
+    const sinceHr = parseFloat(c.req.query('since_hours') ?? '24');
+    const rows = await db.execute(sql`
+      SELECT id, ts, host_id, sandbox_id, kind, severity, message, context
+        FROM host_events
+       WHERE ts > NOW() - (${sinceHr} || ' hours')::interval
+         ${kind    ? sql`AND kind     = ${kind}`    : sql``}
+         ${sevFlt  ? sql`AND severity = ${sevFlt}`  : sql``}
+         ${hostFlt ? sql`AND host_id  = ${hostFlt}` : sql``}
+       ORDER BY ts DESC
+       LIMIT ${limit}
+    `);
+    return c.json(rows);
   });
