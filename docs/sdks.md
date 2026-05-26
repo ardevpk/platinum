@@ -1,6 +1,6 @@
 # SDKs
 
-TypeScript, Python, and a compiled `aec` CLI. All three thin wrappers over the same REST API — anything not in an SDK can be hit with `fetch` / `requests` directly.
+TypeScript, Python, and a compiled `pt` CLI. All three thin wrappers over the same REST API — anything not in an SDK can be hit with `fetch` / `requests` directly.
 
 ## TypeScript — `@platinum/sdk`
 
@@ -189,14 +189,14 @@ with Sandbox() as sbx:
     print(sbx.run_code("print(2+2)").results)
 ```
 
-## `aec` CLI
+## `pt` CLI
 
 A compiled Go binary — single-file, no runtime deps. Handy for ad-hoc operator tasks and CI hooks.
 
 ### Install
 
 ```bash
-go install github.com/kortix-ai/platinum/packages/cli/cmd/aec@latest
+go install github.com/kortix-ai/platinum/packages/cli/cmd/pt@latest
 # or pull a release binary from GitHub
 ```
 
@@ -207,7 +207,7 @@ export PT_API_URL=https://api.platinum.dev
 export PT_TOKEN=pt_live_…
 ```
 
-Or `~/.aec/config.toml`:
+Or `~/.pt/config.toml`:
 
 ```toml
 api_url = "https://api.platinum.dev"
@@ -217,20 +217,20 @@ token   = "pt_live_…"
 ### Common commands
 
 ```bash
-aec sandbox list                                              # list yours
-aec sandbox create --template dnah-base --ram 256             # create
-aec sandbox exec sbx_01K… -- python3 -c 'print(2+2)'          # run
-aec sandbox sh sbx_01K… 'date && uname'                       # shell shorthand
-aec sandbox files put sbx_01K… /workspace/app.py < app.py     # upload a file
-aec sandbox files get sbx_01K… /workspace/output.csv > out    # download
-aec sandbox expose sbx_01K… --port 8000 --public              # mint URL
-aec sandbox fork sbx_01K…                                     # snapshot+clone
-aec sandbox pause sbx_01K…   /   resume sbx_01K…              # lifecycle
-aec sandbox delete sbx_01K…
-aec sandbox terminal sbx_01K…                                 # interactive PTY
+pt sandbox list                                              # list yours
+pt sandbox create --template dnah-base --ram 256             # create
+pt sandbox exec sbx_01K… -- python3 -c 'print(2+2)'          # run
+pt sandbox sh sbx_01K… 'date && uname'                       # shell shorthand
+pt sandbox files put sbx_01K… /workspace/app.py < app.py     # upload a file
+pt sandbox files get sbx_01K… /workspace/output.csv > out    # download
+pt sandbox expose sbx_01K… --port 8000 --public              # mint URL
+pt sandbox fork sbx_01K…                                     # snapshot+clone
+pt sandbox pause sbx_01K…   /   resume sbx_01K…              # lifecycle
+pt sandbox delete sbx_01K…
+pt sandbox terminal sbx_01K…                                 # interactive PTY
 ```
 
-`aec --help` for the full command list. Output is JSON by default — pipe to `jq`.
+`pt --help` for the full command list. Output is JSON by default — pipe to `jq`.
 
 ## Drop-in for other ecosystems
 

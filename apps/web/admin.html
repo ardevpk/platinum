@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>aec · admin</title>
+<title>platinum · admin</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ctext y='20' font-size='20' font-family='monospace'%3E%E2%AC%A2%3C/text%3E%3C/svg%3E">
 <script src="https://cdn.tailwindcss.com"></script>
 <script>
@@ -310,7 +310,7 @@ const Login = ({ hint }) => {
       <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
         <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
           <span class="text-purple-400">⬢</span>
-          <span class="text-sm font-medium">aec</span>
+          <span class="text-sm font-medium">platinum</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
         </div>
         <div class="p-5">
@@ -849,8 +849,8 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
   return html`
     <${Modal} title="new template (from docker image)" onClose=${onClose} wide=${true}>
       <form onSubmit=${submit}>
-        <${Field} label="template name" hint="lowercase, e.g. aec-python — used in client SDKs to reference this template">
-          <${Input} required value=${name} onInput=${(e) => setName(e.target.value)} placeholder="aec-python" />
+        <${Field} label="template name" hint="lowercase, e.g. pt-python — used in client SDKs to reference this template">
+          <${Input} required value=${name} onInput=${(e) => setName(e.target.value)} placeholder="pt-python" />
         <//>
         <${Field} label="docker image" hint='must include a pinned tag (e.g. "ubuntu:22.04") or a digest (e.g. "@sha256:..."). ":latest" is rejected'>
           <${Input} required value=${image} onInput=${(e) => setImage(e.target.value)} placeholder="ubuntu:22.04 · python:3.13-slim · postgres:16-alpine" />
@@ -916,7 +916,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
         expires ${new Date(minted.expires_at).toLocaleString()}.
         the installer clones the repo, runs <span class="text-zinc-400">infra/01-bootstrap.sh</span> +
         <span class="text-zinc-400">03-network.sh</span> + <span class="text-zinc-400">ch/install.sh</span>,
-        builds the host-agent, writes <span class="text-zinc-400">/etc/dnah/host.env</span>, starts systemd.
+        builds the host-agent, writes <span class="text-zinc-400">/etc/platinum/host.env</span>, starts systemd.
       </div>
       <div class="flex justify-end">
         <${Btn} variant="primary" onClick=${() => onMinted?.()}>done<//>
@@ -1933,7 +1933,7 @@ const Shell = ({ token, onLogout }) => {
       <aside class="w-52 border-r border-zinc-800 bg-[#070707] flex flex-col flex-shrink-0 h-screen overflow-y-auto">
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0">
           <span class="text-purple-400 text-lg leading-none">⬢</span>
-          <span class="text-sm font-medium">aec</span>
+          <span class="text-sm font-medium">platinum</span>
           <span class="text-zinc-700">·</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
         </div>
@@ -1969,7 +1969,7 @@ const Shell = ({ token, onLogout }) => {
       <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm">
           <span class="text-zinc-500">$</span>
-          <span class="text-sm text-zinc-200">aec ${tab}</span>
+          <span class="text-sm text-zinc-200">pt ${tab}</span>
           <span class="text-[10px] text-zinc-600 caret"></span>
           <div class="ml-auto flex items-center gap-2">
             ${identity?.email && html`

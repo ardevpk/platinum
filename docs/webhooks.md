@@ -9,7 +9,7 @@ POST /v1/webhooks
 Content-Type: application/json
 
 {
-  "url":      "https://your.app/webhooks/aec",
+  "url":      "https://your.app/webhooks/platinum",
   "events":   ["sandbox.created", "sandbox.stopped", "sandbox.deleted"],
   "metadata": { "env": "prod" }
 }
@@ -39,7 +39,7 @@ Pass `events: ["*"]` to subscribe to everything. Otherwise list specific events:
 ## Delivery shape
 
 ```http
-POST /webhooks/aec HTTP/1.1
+POST /webhooks/platinum HTTP/1.1
 Content-Type:      application/json
 X-Dnah-Event:      sandbox.running
 X-Dnah-Sandbox:    sbx_01K…

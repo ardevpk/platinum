@@ -2298,7 +2298,7 @@ function Webhooks({ api, authedAt }) {
         h('div', { className: 'label' }, 'webhook URL'),
         h('input', { value: url, onChange: e => setUrl(e.target.value),
           onKeyDown: e => { if (e.key === 'Enter' && url.trim()) create(); },
-          placeholder: 'https://your.app/webhooks/aec', className: 'input' }),
+          placeholder: 'https://your.app/webhooks/platinum', className: 'input' }),
       ),
       h('button', { onClick: create, className: 'btn-primary' }, '+ add webhook'),
     ),

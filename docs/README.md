@@ -24,7 +24,7 @@ Hardware-isolated sandboxes for AI agents — one Cloud Hypervisor microVM per s
 
 - **[Agents](agents.md)** — MCP server (Claude / Cursor / Windsurf) · `llms.txt` · agent skill
 - **[Webhooks](webhooks.md)** — HMAC-SHA-256 signed lifecycle events
-- **[SDKs](sdks.md)** — TypeScript · Python · `aec` CLI
+- **[SDKs](sdks.md)** — TypeScript · Python · `pt` CLI
 
 ## Self-host & operate
 

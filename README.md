@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="aec-cover.png" alt="Platinum" width="100%" />
+  <img src="pt-cover.png" alt="Platinum" width="100%" />
 </p>
 
 <h1 align="center">Platinum</h1>
