@@ -189,6 +189,19 @@ app.get('/install/source.tar.gz', async (c) => {
   fs.copyFileSync(invmAgentBin, path.join(binStage, 'bin', 'invm-agent'));
   fs.chmodSync(path.join(binStage, 'bin', 'host-agent'), 0o755);
   fs.chmodSync(path.join(binStage, 'bin', 'invm-agent'), 0o755);
+  // Ship the guest vmlinux INSIDE the bundle when present. install.sh
+  // prefers this over running get-vmlinux.sh (which 404'd on the upstream
+  // azureedge URL during the waw-3 install and silently fell back to the
+  // local host kernel — version mismatch with the rootfs's baked modules
+  // → vsock-timeout on every cold boot). The vmlinux file is cached at
+  // /opt/platinum/dist/vmlinux on the CP; ~15 MB so the bundle grows from
+  // ~12 MB → ~27 MB which is fine. If the file isn't present on the CP
+  // (cold deploy), install.sh falls back to get-vmlinux.sh.
+  const vmlinuxBin = path.join(distDir, 'vmlinux');
+  if (fs.existsSync(vmlinuxBin)) {
+    fs.copyFileSync(vmlinuxBin, path.join(binStage, 'bin', 'vmlinux'));
+    fs.chmodSync(path.join(binStage, 'bin', 'vmlinux'), 0o644);
+  }
   const proc = Bun.spawn(
     [
       'tar', '-czf', tmpFile,
@@ -386,16 +399,24 @@ bash infra/03-network.sh
 stage "4/10 cloud-hypervisor + virtiofsd"
 bash infra/ch/install.sh
 # Phase 3b: guest kernel. Without /var/dnah/data/templates/_kernel/vmlinux on
-# disk, the first sandbox spawn fails-start with
-# "template kernel /var/dnah/data/templates/_kernel/vmlinux missing on this
-# host" — pre-flighted in host-agent startVM. The fetcher curls a small
-# (~15 MB) prebuilt vmlinux from upstream Cloud Hypervisor's image mirror;
-# if that URL is unreachable it falls back to copying /boot/vmlinuz-\$(uname -r).
-# Failure here is fatal: the host can't host sandboxes without a guest kernel,
-# so we don't want to march on and let the post-reboot self-test be the
-# discovery surface.
+# disk, the first sandbox spawn fails-start with "template kernel missing".
+# Prefer the vmlinux shipped INSIDE the bundle (we baked the same 6.8.0-88
+# Ubuntu kernel every fleet host runs, so module-version matches across
+# all hosts). If the bundle didn't carry one (cold-deploy CP that hasn't
+# cached vmlinux yet), fall back to get-vmlinux.sh which tries the public
+# Cloud Hypervisor image mirror — but that mirror has 404'd before, and
+# its fallback (copy local /boot/vmlinuz-\$(uname -r)) yields a different
+# kernel version than pt-base's rootfs has modules for, which surfaces as
+# vsock-timeout on every cold boot. Bundle path is the canonical one.
 stage "4b/10 guest kernel (vmlinux)"
-bash infra/scripts/get-vmlinux.sh /var/dnah/data/templates/_kernel/vmlinux
+mkdir -p /var/dnah/data/templates/_kernel
+if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
+  install -m 0644 "$INSTALL_DIR/bin/vmlinux" /var/dnah/data/templates/_kernel/vmlinux
+  echo "[install] vmlinux from bundle: \$(file /var/dnah/data/templates/_kernel/vmlinux | head -1)"
+else
+  echo "[install] vmlinux missing from bundle (CP hasn't cached one yet) — falling back to get-vmlinux.sh"
+  bash infra/scripts/get-vmlinux.sh /var/dnah/data/templates/_kernel/vmlinux
+fi
 # Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
 # after the reboot at the end of this script). The post-reboot service
 # will rerun in strict mode and refuse to start host-agent if hardening
