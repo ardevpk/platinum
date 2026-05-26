@@ -91,18 +91,27 @@ Supported `lang`: `python` (default), `bash`, `node`.
 
 ## 4. Expose a port to the internet
 
-Spawn an HTTP server inside, then call `/expose` to get a public preview URL.
+Two ways — pick based on whether you know the port at create time.
+
+**(a) Inline at create (one round-trip).** Best for agent-style boots that *always* expose a known port. URL comes back in the spawn response.
+
+```ts
+const sbx = await dn.sandboxes.create(
+  {
+    template: "pt-base",
+    expose:   [{ port: 8000, public: true }],     // public:false = HMAC-token URL
+  },
+  { waitForRunning: true },                       // server holds until reachable
+);
+console.log(sbx.exposedUrl(8000));   // → https://8000-<sbxid>.sbx.platinum.dev/
+```
+
+**(b) After the fact.** Spawn first, exec a server, then expose.
 
 ```ts
 await sbx.exec(["sh","-c","cd /tmp && echo hi > index.html && python3 -m http.server 8000 >/tmp/srv.log 2>&1 &"]);
-
-const { url } = await fetch(`${dn.apiUrl}/v1/sandboxes/${sbx.id}/expose`, {
-  method: "POST",
-  headers: { authorization: `Bearer ${dn.token}`, "content-type": "application/json" },
-  body: JSON.stringify({ port: 8000, public: true }),  // public:false = HMAC-token URL
-}).then(r => r.json());
-
-console.log(url);  // → https://8000-<sbxid>.sbx.platinum.dev/
+const { url } = await sbx.expose(8000);  // public defaults to false (HMAC-token URL)
+console.log(url);
 ```
 
 Preview URLs route through the API — they keep working when a sandbox migrates between hosts.

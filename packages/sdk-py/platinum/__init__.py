@@ -53,12 +53,32 @@ class _Sandboxes:
         self._c = client
 
     def create(self, template: str, cpu: int = 1, ram_mb: int = 512, disk_gb: int = 2,
-               metadata: Optional[dict] = None) -> "Sandbox":
-        body = {"template": template, "cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb}
+               metadata: Optional[dict] = None,
+               env: Optional[dict] = None,
+               expose: Optional[list] = None,
+               wait_for_running: bool = False,
+               wait_timeout_ms: int = 60_000) -> "Sandbox":
+        """Create a sandbox.
+
+        With expose=[{"port": 8000}] (and wait_for_running=True), the public
+        URL comes back in the same response — one round-trip vs the legacy
+        create→wait→expose flow. Each expose entry: {"port": int,
+        "public": bool=False, "ttl_seconds": int?}. Max 8 entries.
+        """
+        body: dict = {"template": template, "cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb}
         if metadata is not None:
             body["metadata"] = metadata
-        r = self._c._req("POST", "/v1/sandboxes", json=body)
-        return Sandbox(self._c, r["id"])
+        if env is not None:
+            body["env"] = env
+        if expose is not None:
+            body["expose"] = expose
+        path = "/v1/sandboxes"
+        if wait_for_running:
+            path += f"?wait_for_state=running&wait_timeout_ms={wait_timeout_ms}"
+        r = self._c._req("POST", path, json=body)
+        sbx = Sandbox(self._c, r["id"])
+        sbx.exposed = r.get("exposed") or []
+        return sbx
 
     def get(self, sandbox_id: str) -> dict:
         return self._c._req("GET", f"/v1/sandboxes/{sandbox_id}")
@@ -109,6 +129,18 @@ class Sandbox:
     def __init__(self, client: Platinum, sandbox_id: str):
         self._c = client
         self.id = sandbox_id
+        # Populated by Platinum.sandboxes.create() when the request used the
+        # inline `expose:` field — list of dicts with keys {port, url,
+        # token?, public}. Empty list if the spawn was not expose-on-create.
+        self.exposed: list = []
+
+    def exposed_url(self, port: int) -> Optional[str]:
+        """URL of a port pre-exposed at create-time, or None. For ports
+        added later, call .expose()."""
+        for e in self.exposed:
+            if e.get("port") == port:
+                return e.get("url")
+        return None
 
     def refresh(self) -> dict:
         return self._c.sandboxes.get(self.id)

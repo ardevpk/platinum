@@ -10,7 +10,7 @@ POST /v1/sandboxes
 
 ```jsonc
 {
-  "template":          "dnah-base",     // or any org-readable template id/name
+  "template":          "pt-base",       // or any org-readable template id/name
   "cpu":               1,                // 1-16, default 1
   "ram_mb":            256,              // 64-16384, default per template (commonly 512)
   "disk_gb":           2,                // 1-100, default 2
@@ -22,14 +22,35 @@ POST /v1/sandboxes
   "auto_delete_days":  30,               // delete after N days archived
   "ssh_keys":          ["ssh-ed25519 AAA…"],
   "volume_ids":        ["vol_…"],        // mount persistent volumes (same host)
-  "metadata":          { "user_id": 42 } // arbitrary, returned on read
+  "metadata":          { "user_id": 42 },// arbitrary, returned on read
+
+  // OPTIONAL inline expose — saves one RTT vs the dedicated /expose
+  // endpoint. Each entry is the same shape POST /v1/sandboxes/:id/expose
+  // would have returned. Max 8 ports per spawn.
+  "expose":            [{ "port": 8000 }]
 }
 ```
 
-Returns the new sandbox immediately — state will be `provisioning` (cold spawn) or `running` (warm-pool claim).
+### `?wait_for_state=running`
+
+Add `?wait_for_state=running&wait_timeout_ms=60000` to the spawn URL and the response is held open until the sandbox is reachable. One server-side wait instead of a cross-Atlantic poll loop — the warm-claim fast path then completes in **one round-trip total**. Combined with `expose`, that's `POST /v1/sandboxes` → `{id, state:'running', host_id, exposed: [{url, …}]}` in a single ~300 ms call.
+
+### Response
 
 ```jsonc
-{ "id": "sbx_01K…", "state": "running", "host_id": "host_01K…", "warm": true }
+{
+  "id":      "sbx_01K…",
+  "state":   "running",
+  "host_id": "host_01K…",
+  "warm":    true,
+  // Present iff the request body included `expose: […]` AND state reached
+  // `running` within the wait window. Omitted on cold-boot timeouts so the
+  // caller can fall back to POST /v1/sandboxes/:id/expose once they see
+  // the sandbox running.
+  "exposed": [
+    { "port": 8000, "url": "https://8000-01k….sbx.platinum.dev/?t=…", "token": "…", "public": false }
+  ]
+}
 ```
 
 ### E2B-compatible body

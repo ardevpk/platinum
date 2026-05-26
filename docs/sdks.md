@@ -54,6 +54,29 @@ const { url } = await sbx.expose(8000);    // private by default
 await sbx.delete();
 ```
 
+### One-RTT spawn + expose
+
+For agent-style boot flows that *always* expose a port, fold the expose
+into the create request — saves one transatlantic RTT (~50–200 ms) and
+gets you a reachable URL in a single response.
+
+```ts
+const sbx = await dn.sandboxes.create(
+  {
+    template: "kortix-computer",
+    cpu: 4, ram_mb: 8192, disk_gb: 4,
+    env: { OPENAI_API_KEY: "sk-…" },
+    expose: [{ port: 8000 }],            // ← inline expose
+  },
+  { waitForRunning: true },              // server holds until state=running
+);
+
+const url = sbx.exposedUrl(8000);        // direct accessor
+// or: sbx.exposed[0].url
+```
+
+`expose` accepts up to 8 ports per spawn. Each entry: `{ port, public?, ttl_seconds? }` — same shape as `POST /v1/sandboxes/:id/expose`.
+
 ### Templates (declarative builder)
 
 Two patterns. Both produce the same ext4 template under the hood.
@@ -140,10 +163,9 @@ dn = Platinum(
 
 ```python
 sbx = dn.sandboxes.create(
-    template="dnah-base",
+    template="pt-base",
     cpu=1,
     ram_mb=256,
-    auto_stop_minutes=30,
 )
 sbx.wait_running()
 
@@ -156,6 +178,19 @@ url = sbx.expose(port=8000)["url"]
 print(url)
 
 sbx.delete()
+```
+
+### One-RTT spawn + expose
+
+```python
+sbx = dn.sandboxes.create(
+    template="kortix-computer",
+    cpu=4, ram_mb=8192, disk_gb=4,
+    env={"OPENAI_API_KEY": "sk-…"},
+    expose=[{"port": 8000}],          # ← inline expose
+    wait_for_running=True,            # one server-side wait
+)
+print(sbx.exposed_url(8000))          # ready, no extra round-trip
 ```
 
 ### List / get

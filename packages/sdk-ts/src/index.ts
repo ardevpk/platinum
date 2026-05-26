@@ -88,6 +88,10 @@ export interface SandboxSpec {
   auto_delete_days?:   number;
   /** Arbitrary metadata — surfaced on GET /v1/sandboxes/:id. */
   metadata?:          Record<string, unknown>;
+  /** Inline expose: same as POST /v1/sandboxes/:id/expose but folded into
+   *  the create response, saving one round-trip. With `waitForRunning`,
+   *  the spawn → reachable URL is a single Atlantic RTT. Max 8 entries. */
+  expose?:            Array<{ port: number; public?: boolean; ttl_seconds?: number }>;
 }
 
 export interface SandboxState {
@@ -252,10 +256,16 @@ export class Platinum {
       // outlives the hold. Inline-image builds can run minutes — caller
       // controls via waitTimeoutMs.
       const rpcMs = wait ? (opts?.waitTimeoutMs ?? 60_000) + 30_000 : this.timeoutMs;
-      const created = await this.request<{ id: string; state: string; host_id: string; warm?: boolean }>(
+      const created = await this.request<{
+        id: string; state: string; host_id: string; warm?: boolean;
+        exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
+      }>(
         'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs },
       );
-      return new Sandbox(this, created.id, { state: created.state, hostId: created.host_id, warm: created.warm });
+      return new Sandbox(this, created.id, {
+        state: created.state, hostId: created.host_id, warm: created.warm,
+        exposed: created.exposed,
+      });
     },
     get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${id}`),
     list:   async (opts?: { limit?: number; offset?: number; state?: string }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
@@ -292,6 +302,9 @@ export interface SandboxInit {
   state?: string;
   hostId?: string | null;
   warm?:  boolean;
+  /** Ports the create() call already exposed via the inline `expose:` field
+   *  on the spawn request. Skips a follow-up POST /v1/sandboxes/:id/expose. */
+  exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
 }
 
 export class Sandbox {
@@ -299,10 +312,20 @@ export class Sandbox {
   readonly warm: boolean;
   /** Host that runs this sandbox — may change on cross-host resume. */
   hostId: string | null;
+  /** Ports that came pre-exposed in the create response (inline `expose:`).
+   *  Populated only when spec.expose was set AND state reached `running`. */
+  readonly exposed: ReadonlyArray<{ port: number; url: string; token?: string; public: boolean }>;
 
   constructor(public readonly client: Platinum, public readonly id: string, init: SandboxInit = {}) {
     this.warm = !!init.warm;
     this.hostId = init.hostId ?? null;
+    this.exposed = init.exposed ?? [];
+  }
+
+  /** Convenience: URL of a port from the inline expose, or null if it
+   *  wasn't pre-exposed. For ports added after create, call .expose(). */
+  exposedUrl(port: number): string | null {
+    return this.exposed.find((e) => e.port === port)?.url ?? null;
   }
 
   // ── lifecycle ──
