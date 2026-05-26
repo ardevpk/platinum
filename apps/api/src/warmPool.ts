@@ -340,13 +340,26 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
     // process + frees the jaildir before we return. For 'failed-start'
     // rows the host-agent already cleaned up; the delete is a no-op
     // but harmless (idempotent at the host-agent's command processor).
+    //
+    // We AWAIT the delete completion — fire-and-forget left the next
+    // maintain cycle racing the cleanup; if it lost, a fresh builder was
+    // queued onto a host still holding the old CH process. 60 s is
+    // comfortably above the host-agent's actual delete latency (~2 s on
+    // hot hosts, ~10 s if jaildir teardown hits I/O contention). On
+    // timeout we fall through anyway — the orphan reaper will mop up,
+    // but the next maintain tick is paced by our backoff so the leak
+    // stays bounded.
     try {
-      await enqueueHostCommand({
+      const delCmd = await enqueueHostCommand({
         hostId: placement.hostId,
         sandboxId: builderId,
         op: 'sandbox.delete',
         payload: { sandboxId: builderId },
       });
+      const delStatus = await waitCommand(delCmd, 60_000);
+      if (delStatus !== 'done') {
+        console.warn(`[warm-pool] cleanup-delete for ${builderId} did not finish (${delStatus}); orphan reaper will sweep`);
+      }
     } catch (e: any) {
       console.warn(`[warm-pool] failed to enqueue cleanup-delete for ${builderId}: ${e?.message ?? e}`);
     }

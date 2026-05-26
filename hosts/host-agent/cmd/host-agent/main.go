@@ -155,6 +155,21 @@ func readInstalledVersion() string {
 	return ""
 }
 
+// s3RestoreCtx returns a context bounded by PT_S3_RESTORE_TIMEOUT_S (default
+// 600 s = 10 min). Without this, a hung S3 backend wedges restore_from_backup
+// / sandbox.unarchive forever: the visibility_timeout on the CP eventually
+// reaps the command, but the goroutine on this host stays blocked on the
+// underlying TCP read holding the temp file open. 10 min is comfortably
+// above an 8 GiB backup tar over a slow link; tighten with the env var when
+// you know your bucket is local.
+func s3RestoreCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	secs := parseEnvInt("PT_S3_RESTORE_TIMEOUT_S", 600)
+	if secs <= 0 {
+		secs = 600
+	}
+	return context.WithTimeout(parent, time.Duration(secs)*time.Second)
+}
+
 func parseEnvInt(k string, dflt int) int {
 	v := os.Getenv(k)
 	if v == "" { return dflt }
@@ -1016,7 +1031,9 @@ func handle(ctx context.Context, c hostCommand) {
 				break
 			}
 			t0 := time.Now()
-			n, derr := s3Client.Download(context.Background(), p.S3Key, archPath)
+			s3Ctx, s3Cancel := s3RestoreCtx(ctx)
+			n, derr := s3Client.Download(s3Ctx, p.S3Key, archPath)
+			s3Cancel()
 			if derr != nil {
 				errMsg = fmt.Sprintf("archive s3 download: %v", derr)
 				break
@@ -1148,7 +1165,9 @@ func handle(ctx context.Context, c hostCommand) {
 		_ = os.MkdirAll(bkDir, 0o755)
 		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
 		t0 := time.Now()
-		nb, derr := s3Client.Download(context.Background(), p.S3Key, bkPath)
+		s3Ctx, s3Cancel := s3RestoreCtx(ctx)
+		nb, derr := s3Client.Download(s3Ctx, p.S3Key, bkPath)
+		s3Cancel()
 		if derr != nil {
 			errMsg = fmt.Sprintf("restore_from_backup s3 download: %v", derr)
 			break

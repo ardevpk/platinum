@@ -1171,6 +1171,74 @@ const AuditView = ({ token }) => {
     </div>`;
 };
 
+// EventsView — fleet-wide host_events timeline. Drives the on-call playbook:
+//   - failed_start / restore_retry / restore_failed_terminal → spawn/failover health
+//   - host_lost / host_recovered                              → fleet health
+//   - disk_pressure_archive / phantom_reaped                  → host pressure
+//   - restore_stale_backup                                    → data-loss-risk warning
+// Filters: kind, severity, time window. Polls every 5 s.
+const EVENT_KINDS = [
+  '', 'cmd_failed', 'failed_start', 'ch_died', 'self_test_fail',
+  'phantom_reaped', 'disk_pressure_archive', 'invm_unreachable',
+  'warm_pool_fail', 'host_lost', 'host_recovered',
+  'restore_retry', 'restore_failed_terminal', 'restore_stale_backup',
+];
+const SEVERITY_COLORS = { error: 'text-red-400', warn: 'text-amber-300', info: 'text-zinc-400' };
+
+const EventsView = ({ token }) => {
+  const [kind, setKind]       = useState('');
+  const [severity, setSev]    = useState('');
+  const [sinceHours, setHrs]  = useState(24);
+  const params = new URLSearchParams({ since_hours: String(sinceHours), limit: '200' });
+  if (kind)     params.set('kind', kind);
+  if (severity) params.set('severity', severity);
+  const { data, err, loading } = useFetch(`/internal/admin/events?${params}`, token, 5000);
+  const rows = Array.isArray(data) ? data : [];
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex items-center gap-3 text-[12px]">
+        <select value=${kind} onChange=${e => setKind(e.target.value)}
+                class="bg-black border border-zinc-800 px-2 py-1 text-zinc-200">
+          ${EVENT_KINDS.map(k => html`<option key=${k} value=${k}>${k || 'all kinds'}</option>`)}
+        </select>
+        <select value=${severity} onChange=${e => setSev(e.target.value)}
+                class="bg-black border border-zinc-800 px-2 py-1 text-zinc-200">
+          <option value="">all severity</option>
+          <option value="error">error</option>
+          <option value="warn">warn</option>
+          <option value="info">info</option>
+        </select>
+        <select value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))}
+                class="bg-black border border-zinc-800 px-2 py-1 text-zinc-200">
+          <option value=${1}>last 1h</option>
+          <option value=${6}>last 6h</option>
+          <option value=${24}>last 24h</option>
+          <option value=${72}>last 3d</option>
+          <option value=${168}>last 7d</option>
+        </select>
+        <span class="text-zinc-600">${rows.length} event${rows.length === 1 ? '' : 's'}</span>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no events match.</div>` : html`
+        <table class="w-full text-xs">
+          <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+            <th class="py-2 px-3">time</th><th>sev</th><th>kind</th>
+            <th>host</th><th>sandbox</th><th class="pr-3">message</th>
+          </tr></thead>
+          <tbody>${rows.map((e, i) => html`
+            <tr key=${i} class="border-b border-zinc-900 align-top">
+              <td class="py-1.5 px-3 text-zinc-500 tabular-nums whitespace-nowrap">${timeStr(e.ts)}</td>
+              <td class=${`font-mono ${SEVERITY_COLORS[e.severity] ?? 'text-zinc-400'}`}>${e.severity}</td>
+              <td class="text-zinc-200 font-mono">${e.kind}</td>
+              <td class="text-zinc-500 font-mono">${(e.host_id || '').slice(0, 20)}</td>
+              <td class="text-zinc-500 font-mono">${(e.sandbox_id || '').slice(0, 20)}</td>
+              <td class="pr-3 text-zinc-300">${e.message}</td>
+            </tr>`)}</tbody>
+        </table>`}
+    </div>`;
+};
+
 const BillingView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 30000);
   if (loading && !data) return html`<div class="p-6 text-center"><${Spinner} /></div>`;
@@ -1879,6 +1947,7 @@ const NAV = [
   { id: 'stuck',     label: 'stuck',     icon: Clock },
   { id: 'templates', label: 'templates', icon: FileBox },
   { id: 'commands',  label: 'commands',  icon: ClipboardList },
+  { id: 'events',    label: 'events',    icon: AlertTriangle },
   { id: 'audit',     label: 'audit',     icon: ClipboardList },
   { id: 'billing',   label: 'billing',   icon: DollarSign },
 ];
@@ -1922,6 +1991,7 @@ const Shell = ({ token, onLogout }) => {
       case 'stuck':     return html`<${Card} title="stuck host-commands (older than 2 min, not done)"><${StuckView} token=${token} /><//>`;
       case 'templates': return html`<${Card} title="templates"><${TemplatesView} templates=${data?.templates || []} onCreate=${() => setShowNewTpl(true)} /><//>`;
       case 'commands':  return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
+      case 'events':    return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
       case 'audit':     return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
       case 'billing':   return html`<${Card} title="billing"><${BillingView} token=${token} /><//>`;
     }

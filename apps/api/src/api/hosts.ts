@@ -369,6 +369,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         severity: 'info',
         message: `host heartbeat resumed after being lost`,
         context: { downMs },
+        // Dedupe within 60 min so duplicate heartbeats around the lost→ready
+        // edge can't double-stamp the timeline. Also makes a reconciler-side
+        // safety net (below) idempotent — if /heartbeat's fire-and-forget
+        // insert silently dropped, the next reconciler cycle re-emits and
+        // this NOT-EXISTS check makes the duplicate a no-op when it didn't.
+        dedupeWithinMinutes: 60,
       });
     }
 

@@ -16,10 +16,11 @@
 // else. Per-org role (owner/admin/member) lives in `orgRole`.
 
 import { db } from './db/client';
-import { apiKeys, hostBootstrapTokens } from './db/schema';
+import { apiKeys, hostBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember } from './auth/schema';
 import { eq, and, isNull } from 'drizzle-orm';
 import { sha256Hex } from './crypto';
+import { ulid } from 'ulid';
 
 const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
@@ -136,6 +137,53 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
   return null;
 }
 
+// Throttled audit log for ADMIN_TOKEN. Ops automation (chaos tests, warm-pool
+// refills, panel polling) hits this path at >1 RPS sustained — one row per
+// call would dominate audit_events and bloat the table. Throttle by
+// (ip, route-prefix) so each ops script logs once a minute per route group,
+// which is plenty for incident forensics ("which IPs used ADMIN_TOKEN today
+// against which surface?") without burying the signal.
+const adminTokenAuditTouch = new Map<string, number>();
+const ADMIN_TOKEN_AUDIT_TTL_MS = 60_000;
+function logAdminTokenUse(req: Request | undefined): void {
+  if (!req) return;
+  const ip = req.headers.get('x-pt-peer-ip')
+    ?? req.headers.get('cf-connecting-ip')
+    ?? req.headers.get('x-real-ip')
+    ?? 'unknown';
+  // Route prefix only — `/v1/sandboxes/sbx_…/exec` collapses to
+  // `/v1/sandboxes` so the audit bucket doesn't explode per sandbox id.
+  let routePrefix = 'unknown';
+  try {
+    const path = new URL(req.url).pathname;
+    const segs = path.split('/').filter(Boolean);
+    routePrefix = '/' + segs.slice(0, 2).join('/');
+  } catch { /* leave as 'unknown' */ }
+  const key = `${ip}|${routePrefix}`;
+  const now = Date.now();
+  const last = adminTokenAuditTouch.get(key) ?? 0;
+  if (now - last < ADMIN_TOKEN_AUDIT_TTL_MS) return;
+  adminTokenAuditTouch.set(key, now);
+  // Capped size: 256 keys = 256 × ~80 B ≈ 20 KB. Evict the oldest when full.
+  if (adminTokenAuditTouch.size > 256) {
+    const oldest = [...adminTokenAuditTouch.entries()].sort((a, b) => a[1] - b[1])[0]?.[0];
+    if (oldest) adminTokenAuditTouch.delete(oldest);
+  }
+  // Fire-and-forget; we can't (and shouldn't) block auth on an audit row.
+  getAdminOrgId().then((orgId) =>
+    db.insert(auditEvents).values({
+      id: `aud_${ulid()}`,
+      orgId,
+      apiKeyId: null,
+      action: 'auth.admin_token_used',
+      resourceType: 'auth',
+      resourceId: null,
+      metadata: { routePrefix, method: req.method },
+      ip,
+    }),
+  ).catch(() => {});
+}
+
 // authenticateRequest is the single entry-point the middleware uses. It tries
 // (in priority): Bearer token → Better Auth session (cookie or bearer) →
 // nothing. Returns null if no path resolves to a valid AuthCtx.
@@ -145,7 +193,13 @@ export async function authenticateRequest(authHeader: string | undefined, _cooki
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.substring(7).trim() : undefined;
   if (bearer) {
     const a = await authenticate(bearer);
-    if (a) return a;
+    if (a) {
+      // ADMIN_TOKEN bypasses orgScope and has cross-tenant reach; record
+      // its use so an incident responder can answer "which IP did what
+      // with ADMIN_TOKEN today?" without scrubbing access logs.
+      if (bearer === ADMIN_TOKEN) logAdminTokenUse(rawReq);
+      return a;
+    }
   }
   // Better Auth session (cookie). Falls through to the bearer path if the
   // header doesn't carry one we recognise.

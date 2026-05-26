@@ -49,13 +49,24 @@ export function rateAllow(key: string, ratePerS: number, burst: number): boolean
 }
 
 /**
- * Extract caller IP from Hono context headers. Trusts x-real-ip /
- * x-forwarded-for from the immediate upstream (Caddy / Cloudflare).
- * Falls back to "unknown" so the bucket key is still consistent —
- * better to share-limit unknown callers than to silently disable.
+ * Extract caller IP from Hono context headers.
+ *
+ * x-pt-peer-ip is stamped by Bun.serve at the request entry (server.ts) from
+ * `srv.requestIP(req)`. That's the actual TCP peer — can't be spoofed by a
+ * client because Bun overwrites whatever the client sent. Prefer it.
+ *
+ * The other headers are upstream-supplied: cf-connecting-ip (Cloudflare),
+ * x-real-ip (Caddy), x-forwarded-for (general). Trusted only as a fallback
+ * for when CP runs behind a chain that does NOT carry the x-pt-peer-ip we
+ * stamp ourselves — practically: dev mode talking direct to Bun without the
+ * server.ts wrapper, which shouldn't happen in prod.
+ *
+ * Falls back to "unknown" so the bucket key stays consistent — better to
+ * share-limit unknown callers than to silently disable.
  */
 export function clientIpFromHeaders(headers: Headers): string {
   return (
+    headers.get('x-pt-peer-ip') ??
     headers.get('cf-connecting-ip') ??
     headers.get('x-real-ip') ??
     (headers.get('x-forwarded-for') ?? '').split(',')[0].trim() ??

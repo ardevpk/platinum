@@ -51,10 +51,6 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   _proxyCache.set(sandboxId, { url, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
-// Public so reschedule paths (host-loss → restore on different host) can
-// invalidate the cache and force a re-lookup.
-export function invalidateVsockProxyURL(sandboxId: string) { _proxyCache.delete(sandboxId); }
-
 // shareRequest forwards an HTTP request to the per-host-agent /v1/share/<sbx>/<op>
 // endpoint. It bypasses vsock — the file ops operate directly on the host-side
 // virtio-fs share directory (<jailDir>/share), which is mirrored into the guest
@@ -104,9 +100,6 @@ type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: n
 // long CUDA inference, multi-GB pip install) — invm-agent legitimately
 // can't answer a fresh ping while a heavy exec is hogging vsock.
 const _inFlightExecs = new Map<string, number>();
-export function inFlightExecCount(sandboxId: string): number {
-  return _inFlightExecs.get(sandboxId) ?? 0;
-}
 export function hasInFlightExec(sandboxId: string): boolean {
   return (_inFlightExecs.get(sandboxId) ?? 0) > 0;
 }

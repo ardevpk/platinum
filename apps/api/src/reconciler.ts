@@ -85,6 +85,45 @@ async function cycle(): Promise<void> {
     }
   }
 
+  // 0.5) Safety-net for host_recovered. /heartbeat is supposed to emit the
+  // recovered edge directly, but recordHostEvent is fire-and-forget — a
+  // transient DB hiccup at insert time silently drops the row and the
+  // operator sees a host_lost with no matching host_recovered. This step
+  // re-emits when state='ready' has a recent host_lost with no recovery
+  // following it. recordHostEvent's dedupeWithinMinutes makes the call a
+  // no-op when /heartbeat already wrote one, so this only fires when the
+  // primary path actually dropped its insert.
+  const stranded = await db.execute(sql`
+    SELECT h.id AS id, last_lost.ts AS lost_ts
+      FROM hosts h
+      JOIN LATERAL (
+        SELECT ts FROM host_events
+         WHERE host_id = h.id AND kind = 'host_lost'
+           AND ts > NOW() - INTERVAL '1 hour'
+         ORDER BY ts DESC LIMIT 1
+      ) AS last_lost ON TRUE
+     WHERE h.state = 'ready'
+       AND NOT EXISTS (
+         SELECT 1 FROM host_events r
+          WHERE r.host_id = h.id AND r.kind = 'host_recovered'
+            AND r.ts > last_lost.ts
+       )
+     LIMIT 50
+  `);
+  if ((stranded as any[]).length) {
+    const { recordHostEvent } = await import('./hostEvents');
+    for (const row of (stranded as any[])) {
+      recordHostEvent({
+        hostId: row.id,
+        kind: 'host_recovered',
+        severity: 'info',
+        message: `host heartbeat resumed (reconciler safety-net)`,
+        context: { reEmittedFromReconciler: true, lostAt: row.lost_ts },
+        dedupeWithinMinutes: 60,
+      });
+    }
+  }
+
   // 1) Causal state propagation: if a sandbox's driving cmd reached a
   // terminal status but the host-agent's completion stateUpdate never
   // landed (CP killed mid-POST, network blip, etc.), the row state is
@@ -100,6 +139,11 @@ async function cycle(): Promise<void> {
   // taken — host-agent kills the CH locally, this just brings the DB
   // row + capacity in line.)
   await reconcileSnapshotBuilderRows();
+  // (c) Restoring rows whose restore_from_backup failed. Retry on a
+  // different host up to PT_RESTORE_MAX_ATTEMPTS (default 3); after that,
+  // mark terminal failed-start. Otherwise the sandbox would sit at
+  // 'restoring' forever after one host-side failure (e.g. kernel missing).
+  await reconcileRestoringFailures();
 
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
@@ -116,9 +160,18 @@ async function cycle(): Promise<void> {
   // the 5 min "mark host lost" threshold so a brief network blip doesn't
   // trigger a destructive failover.
   const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+  // Refuse to restore from a backup older than this multiplier × the
+  // sandbox's configured backup_interval_min. A stale backup means the
+  // user's last N minutes of state are lost, AND the restore quietly
+  // succeeds — that's silent data corruption. Default 1.5 = restore is
+  // OK up to half-an-interval past schedule (covers normal queue latency
+  // and one missed cycle); past that we flip to failed-start with a clear
+  // message so the user/SDK can react.
+  const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const lostSbx = await db.execute(sql`
     SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.org_id, s.backup_s3_key, s.vsock_cid
+           s.gpus, s.org_id, s.backup_s3_key, s.vsock_cid,
+           s.last_backup_at, s.backup_interval_min
       FROM ${sandboxes} s
       JOIN hosts h ON h.id = s.host_id
      WHERE s.state IN ('running', 'starting', 'resuming')
@@ -131,6 +184,37 @@ async function cycle(): Promise<void> {
   for (const row of (lostSbx as any[])) {
     const sbxId = row.id as string;
     const hasBackup = !!row.backup_s3_key;
+    // Staleness gate: only fires when the sandbox is configured for periodic
+    // backups (backup_interval_min > 0). One-shot backups (interval = 0, set
+    // explicitly by the user) don't have a "staleness" concept — they were
+    // taken once on purpose. last_backup_at is only written when the host-
+    // agent reports the backup completed (hosts.ts:767), so it's a true
+    // "last-good" timestamp rather than "last attempted".
+    if (hasBackup && row.backup_interval_min && row.backup_interval_min > 0) {
+      const intervalMs = (row.backup_interval_min as number) * 60_000;
+      const lastBackup = row.last_backup_at ? new Date(row.last_backup_at as any).getTime() : 0;
+      const ageMs = Date.now() - lastBackup;
+      if (lastBackup === 0 || ageMs > intervalMs * BACKUP_STALE_MULTIPLIER) {
+        await db.update(sandboxes).set({
+          state: 'failed-start',
+          errorMessage: `backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min)`,
+          deletedAt: new Date(),
+          stoppedAt: new Date(),
+        }).where(eq(sandboxes.id, sbxId));
+        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        const { recordHostEvent } = await import('./hostEvents');
+        recordHostEvent({
+          hostId: row.host_id,
+          sandboxId: sbxId,
+          kind: 'restore_stale_backup',
+          severity: 'error',
+          message: `refused failover: backup ${lastBackup ? Math.floor(ageMs / 60_000) + ' min stale' : 'never completed'}`,
+          context: { ageMs, intervalMin: row.backup_interval_min, lastBackupAt: row.last_backup_at },
+        });
+        console.log(`[reconciler] auto-failover ${sbxId}: backup too stale (${Math.floor(ageMs / 60_000)} min, interval ${row.backup_interval_min} min) — flipped to failed-start`);
+        continue;
+      }
+    }
     if (hasBackup) {
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
@@ -691,6 +775,107 @@ async function reconcileProvisioningRows(): Promise<void> {
   }
   if ((flipped as any[]).length) {
     console.log(`[reconciler] propagated cmd-terminal → failed-start for ${(flipped as any[]).length} sandbox(es)`);
+  }
+}
+
+// Retry-or-terminate handler for sandboxes stuck in state='restoring' after
+// the host-side sandbox.restore_from_backup failed. Each failed host is
+// appended to metadata.restoreFailedHosts; while that list is shorter than
+// PT_RESTORE_MAX_ATTEMPTS (default 3), pick a different host and re-enqueue;
+// once exhausted, flip to terminal failed-start so the row stops occupying
+// scheduler capacity and surfaces clearly to the user.
+async function reconcileRestoringFailures(): Promise<void> {
+  const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
+  const rows = await db.execute(sql`
+    WITH latest AS (
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, status, error_message
+        FROM ${hostCommands}
+       WHERE sandbox_id IS NOT NULL
+         AND op = 'sandbox.restore_from_backup'
+       ORDER BY sandbox_id, created_at DESC
+    )
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus,
+           s.template_id, s.backup_s3_key, s.metadata, l.error_message
+      FROM ${sandboxes} s
+      JOIN latest l ON l.sandbox_id = s.id
+     WHERE s.state = 'restoring'
+       AND s.deleted_at IS NULL
+       AND l.status IN ${TERMINAL_STATUS_SQL}
+     LIMIT 50
+  `);
+  if (!(rows as any[]).length) return;
+
+  const { recordHostEvent } = await import('./hostEvents');
+  const { schedule } = await import('./scheduler');
+  const { templates: tpl } = await import('./db/schema');
+
+  for (const row of (rows as any[])) {
+    const md = (row.metadata ?? {}) as any;
+    const failedHosts: string[] = Array.isArray(md.restoreFailedHosts) ? md.restoreFailedHosts : [];
+    if (row.host_id && !failedHosts.includes(row.host_id)) failedHosts.push(row.host_id);
+    const lastError = row.error_message ?? '(no error_message)';
+
+    if (failedHosts.length >= maxAttempts) {
+      await db.update(sandboxes).set({
+        state: 'failed-start',
+        errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`,
+        deletedAt: new Date(),
+        stoppedAt: new Date(),
+        metadata: { ...md, restoreFailedHosts: failedHosts },
+      }).where(eq(sandboxes.id, row.id));
+      if (row.host_id) {
+        await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      }
+      recordHostEvent({
+        hostId: row.host_id ?? 'unknown',
+        sandboxId: row.id,
+        kind: 'restore_failed_terminal',
+        severity: 'error',
+        message: `restore exhausted ${failedHosts.length} hosts`,
+        context: { failedHosts, lastError },
+      });
+      continue;
+    }
+
+    // Pick a fresh host. Skip if none available; we'll try next cycle.
+    const sched = await schedule({
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      excludeHostIds: failedHosts,
+    });
+    if (!sched) continue;
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) continue;
+    // Release the failed host's capacity before retargeting; the host either
+    // wedged or never got far enough to allocate, but the row was counted.
+    if (row.host_id) {
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+    }
+    const prevHostId = row.host_id;
+    await db.update(sandboxes).set({
+      hostId: sched.hostId,
+      vsockCid: sched.vsockCid,
+      internalIp: null,
+      errorMessage: null,
+      metadata: { ...md, restoreFailedHosts: failedHosts },
+    }).where(eq(sandboxes.id, row.id));
+    await enqueueHostCommand({
+      hostId: sched.hostId,
+      sandboxId: row.id,
+      op: 'sandbox.restore_from_backup',
+      payload: {
+        sandboxId: row.id, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
+        cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+        kernelPath: (tplRow as any).kernelPath,
+      },
+    });
+    recordHostEvent({
+      hostId: sched.hostId,
+      sandboxId: row.id,
+      kind: 'restore_retry',
+      severity: 'warn',
+      message: `restore failed on ${prevHostId} (attempt ${failedHosts.length}/${maxAttempts}); retrying on ${sched.hostId}`,
+      context: { prevHostId, failedHosts, attempt: failedHosts.length, maxAttempts, lastError },
+    });
   }
 }
 

@@ -80,7 +80,9 @@ async function tryAllocateOnAnyHost(
   gpus: number,
   region: string | null,
   preferTemplateDir: string | null,
+  excludeHostIds: string[] | null = null,
 ): Promise<{ id: string } | undefined> {
+  const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
     WITH cand AS (
       SELECT id FROM ${hosts}
@@ -90,8 +92,14 @@ async function tryAllocateOnAnyHost(
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${region ? sql`region = ${region}` : sql`true`}
+        AND ${exclude ? sql`id <> ALL(${exclude}::text[])` : sql`true`}
         AND extract(epoch from now() - last_heartbeat) < 30
-        AND COALESCE((metadata->>'cpu_used_pct')::float, 0) < ${HOST_CPU_REFUSE_PCT}
+        -- Fail-CLOSED on missing/stale metadata: a host that didn't ship
+        -- cpu_used_pct in its last heartbeat is treated as saturated.
+        -- Old/broken agents stop winning bids until they're upgraded — the
+        -- 30 s heartbeat-age check above already requires a fresh heartbeat,
+        -- so this only excludes hosts whose agent literally omits the field.
+        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${HOST_CPU_REFUSE_PCT}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true
@@ -120,7 +128,7 @@ async function tryAllocateOnAnyHost(
             ) DESC,`
           : sql``}
         (
-            GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 0), 1)::float
+            GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
           * GREATEST(ram_total_mb - ram_allocated_mb, 1)::float
           * random()
         ) DESC
@@ -151,6 +159,10 @@ export async function schedule(
     // materialized — see tryAllocateOnAnyHost. Omit for non-template
     // placements (warm-pool snapshot builders, manual scheduleOnHost).
     preferTemplateDir?: string | null;
+    // Skip these hosts entirely. Used by the auto-failover retry loop so a
+    // restore_from_backup that already failed on host A doesn't land on
+    // host A again on the next attempt. Empty/omitted = no exclusion.
+    excludeHostIds?: string[] | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -160,8 +172,9 @@ export async function schedule(
   // pass-through doesn't accidentally require ''.
   const region = req.region && req.region.length ? req.region : null;
   const preferTpl = req.preferTemplateDir && req.preferTemplateDir.length ? req.preferTemplateDir : null;
+  const exclude = req.excludeHostIds && req.excludeHostIds.length ? req.excludeHostIds : null;
 
-  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl);
+  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl, exclude);
   if (!row) {
     // Catch the burst case where capacity was just released but
     // cpu_allocated hadn't been zeroed yet — reconcile, then retry the SAME
@@ -170,7 +183,7 @@ export async function schedule(
     // reconcileHostCapacity uses the global db (committed reads); running
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity().catch(() => {});
-    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl);
+    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl, exclude);
     if (!row) return null;
   }
   const vsockCid = await allocVsockCid(row.id, tx);
@@ -197,7 +210,7 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
-       AND COALESCE((metadata->>'cpu_used_pct')::float, 0) < ${HOST_CPU_REFUSE_PCT}
+       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${HOST_CPU_REFUSE_PCT}
      RETURNING id
   `);
   if (!(upd as any[])[0]) return null;
@@ -206,14 +219,16 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
 }
 
 // Allocate a vsockCid that's free on the chosen host. Random pick + collision
-// re-roll. Birthday math: ~370 active sandboxes / host before a single random
-// in [100, 100100) hits 50% chance; this keeps allocation correct even in the
-// extreme. Bounded to 50 tries — past that the host is hopelessly saturated
-// and the create call should 503 anyway.
+// re-roll. Birthday math: with a 1 M-wide pool ([100, 1000100)), the 50%
+// collision point is ~1180 active sandboxes / host — well above any realistic
+// per-host density. The previous 100 K window collided at ~370, which under
+// burst (100+ spawns/s onto a single hot host) was hitting the retry ceiling
+// and 503-ing on a host that still had capacity. Bounded to 50 tries — past
+// that the host is hopelessly saturated and the create call should 503 anyway.
 export async function allocVsockCid(hostId: string, tx?: DBOrTx): Promise<number> {
   const dbOrTx = tx ?? db;
   for (let i = 0; i < 50; i++) {
-    const cid = 100 + Math.floor(Math.random() * 100000);
+    const cid = 100 + Math.floor(Math.random() * 1000000);
     const r = await dbOrTx.execute(sql`
       SELECT 1 FROM ${sandboxes}
        WHERE host_id = ${hostId} AND vsock_cid = ${cid} AND deleted_at IS NULL

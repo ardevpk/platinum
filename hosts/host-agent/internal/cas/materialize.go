@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,18 @@ import (
 
 	"github.com/minio/minio-go/v7"
 )
+
+// followerWaitTimeout bounds how long a second caller waits on the first
+// singleflight materialize. Tuned for 8 GiB templates over a slow link —
+// override via PT_CAS_MATERIALIZE_FOLLOWER_TIMEOUT_S when warranted.
+func followerWaitTimeout() time.Duration {
+	if v := os.Getenv("PT_CAS_MATERIALIZE_FOLLOWER_TIMEOUT_S"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 600 * time.Second
+}
 
 // LocalChunkDir is where chunks live on each host's disk. Multiple
 // templates referencing the same SHA share one file here — that's the
@@ -128,11 +141,30 @@ func (m *Materializer) Materialize(ctx context.Context, templateID, manifestS3Ke
 
 	// Singleflight by templateID. A second caller arriving here while a
 	// first is in flight just waits.
+	//
+	// Bounded follower-wait: if the first caller wedges (S3 503 storm,
+	// network partition, or its own ctx with no deadline), an unbounded
+	// wg.Wait() would block every subsequent spawn on this host forever.
+	// We give followers PT_CAS_MATERIALIZE_FOLLOWER_TIMEOUT_S (default
+	// 600 s = comfortably above an 8 GiB chunked pull) before bailing
+	// with an error. The first caller is unaffected — it owns the slot
+	// and either completes or its own ctx eventually trips.
 	m.mu.Lock()
 	if existing := m.inflight[templateID]; existing != nil {
 		m.mu.Unlock()
-		existing.wg.Wait()
-		return existing.err
+		done := make(chan struct{})
+		go func() { existing.wg.Wait(); close(done) }()
+		followerTimeout := followerWaitTimeout()
+		t := time.NewTimer(followerTimeout)
+		defer t.Stop()
+		select {
+		case <-done:
+			return existing.err
+		case <-ctx.Done():
+			return fmt.Errorf("cas.materialize template=%s: follower ctx cancelled while waiting on first caller: %w", templateID, ctx.Err())
+		case <-t.C:
+			return fmt.Errorf("cas.materialize template=%s: follower wait timed out after %s (first caller still in flight)", templateID, followerTimeout)
+		}
 	}
 	job := &materializeJob{}
 	job.wg.Add(1)

@@ -353,6 +353,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
     const auth = c.get('auth');
+    // Spawn bodies are small JSON (the CreateBody schema caps metadata at
+    // 16 KiB and the realistic upper bound for the entire body is well
+    // under 64 KiB). Reject anything claiming more before we parse — keeps
+    // a single malicious 100 MiB JSON payload from getting parsed into a
+    // JS object and forcing the GC to walk it. The global Bun cap is the
+    // outer safety net; this is the inner one specific to JSON endpoints.
+    const SPAWN_BODY_MAX = 256 * 1024;
+    const declaredLen = parseInt(c.req.header('content-length') ?? '0');
+    if (Number.isFinite(declaredLen) && declaredLen > SPAWN_BODY_MAX) {
+      return c.json({ error: 'request body too large', max_bytes: SPAWN_BODY_MAX }, 413);
+    }
     // Rate-limit before parsing body — cheaper than zod-validating a
     // spam request. Admins (ADMIN_TOKEN bearer) skip the limit entirely
     // since their automation drives e.g. chaos-tests + warm-pool refills
@@ -362,6 +373,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const { rateAllow, clientIpFromHeaders } = await import('../rateLimit');
       const ip = clientIpFromHeaders(c.req.raw.headers);
       if (!rateAllow(`spawn:${ip}`, SPAWN_RATE_PER_S, SPAWN_BURST)) {
+        // Audit-log the 429 so the admin UI can build a leaderboard. Same
+        // schema as the rest of the handler's audit inserts.
+        fireForget('audit.spawn_rate_limit', db.insert(auditEvents).values({
+          id: `aud_${ulid()}`,
+          orgId: auth.orgId,
+          apiKeyId: auth.apiKeyId,
+          action: 'sandbox.create.rate_limited',
+          resourceType: 'sandbox',
+          resourceId: null,
+          metadata: { limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
+          ip,
+        }));
         return c.json(
           { error: 'spawn rate limit exceeded', limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
           429,

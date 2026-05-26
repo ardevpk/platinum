@@ -14,6 +14,7 @@
 // (in reconciler.ts) purges old rows each cycle.
 
 import { ulid } from 'ulid';
+import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hostEvents } from './db/schema';
 
@@ -27,7 +28,10 @@ export type HostEventKind =
   | 'invm_unreachable'        // reconciler can't ping invm-agent on a running sandbox
   | 'warm_pool_fail'          // warm-pool builder didn't reach 'running' before deadline
   | 'host_lost'               // host's last_heartbeat aged past the threshold
-  | 'host_recovered';         // host came back after host_lost
+  | 'host_recovered'          // host came back after host_lost
+  | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
+  | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
+  | 'restore_stale_backup';   // refused failover restore because backup is too stale
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
 
@@ -38,6 +42,12 @@ export interface HostEventInput {
   severity:   HostEventSeverity;
   message:    string;
   context?:   Record<string, unknown>;
+  // When set, the insert is a no-op if another event with the same
+  // (hostId, kind) already landed within this window. Use for transitions
+  // that may emit from multiple paths (e.g. /heartbeat + reconciler safety
+  // net for host_recovered) — keeps the timeline clean even if both fire.
+  // Window in minutes; null/undefined = always insert (default behaviour).
+  dedupeWithinMinutes?: number;
 }
 
 // Internal: actual insert. Catches everything so a DB hiccup doesn't bubble
@@ -46,6 +56,23 @@ export interface HostEventInput {
 async function insertEvent(e: HostEventInput): Promise<string | undefined> {
   const id = `evt_${ulid()}`;
   try {
+    if (e.dedupeWithinMinutes && e.dedupeWithinMinutes > 0) {
+      // INSERT ... WHERE NOT EXISTS. Same-(host, kind) within the window
+      // suppresses the duplicate; the row is committed atomically with the
+      // existence check so two concurrent callers can't both win.
+      const mins = Math.floor(e.dedupeWithinMinutes);
+      await db.execute(sql`
+        INSERT INTO host_events (id, host_id, sandbox_id, kind, severity, message, context, ts)
+        SELECT ${id}, ${e.hostId}, ${e.sandboxId ?? null}, ${e.kind}, ${e.severity},
+               ${e.message.slice(0, 1024)}, ${e.context ?? null}::jsonb, NOW()
+         WHERE NOT EXISTS (
+           SELECT 1 FROM host_events
+            WHERE host_id = ${e.hostId} AND kind = ${e.kind}
+              AND ts > NOW() - (${mins} || ' minutes')::interval
+         )
+      `);
+      return id;
+    }
     await db.insert(hostEvents).values({
       id,
       hostId:    e.hostId,
