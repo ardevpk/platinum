@@ -47,6 +47,13 @@ mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
+# /tmp on tmpfs (image-agnostic): keeps the rootfs ext4 from filling when
+# long-running guest services leak temp files (bun PTY mmap detritus,
+# browser caches, opencode logs, etc). Size capped at 50% of RAM — plenty
+# for normal usage, and tmpfs ENOSPC fails the leaking app instead of
+# wedging unrelated services via rootfs 100%. nosuid+nodev hardening.
+# E2B/Firecracker and most distros default to this; we make it explicit.
+mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
 ip link set lo up 2>/dev/null
 
 # virtio_net / virtio_pci are CONFIG_*=y built-in on Ubuntu's kernel — no

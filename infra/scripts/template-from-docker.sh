@@ -302,6 +302,19 @@ mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mkdir -p /tmp /run /var/log
+# /tmp on tmpfs (image-agnostic): the rootfs is a fixed-size ext4 (the
+# template image's natural size + whatever disk_gb the sandbox requested).
+# Long-running guest services that leak temp files (bun PTY mmap detritus,
+# browser caches, opencode logs, etc) used to fill that ext4 to 100% and
+# cascade-wedge every other service via SQLite ENOSPC. Mounting /tmp as
+# tmpfs caps the blast radius: a leaking app eventually ENOSPC's its own
+# tmpfs and fails, while the rootfs (and /workspace, /var) stay healthy.
+# Size = 50% of RAM (e.g. 4 GiB on an 8 GiB VM). nosuid+nodev hardening.
+# This applies to EVERY template built via this wrapper, regardless of
+# image (kortix-computer, suna, custom — all benefit by virtue of
+# dnah-init being our PID 1). The image's init can re-mount if it wants
+# different sizing; the 2>/dev/null silences the EBUSY in that case.
+mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
 
 # cgroups v2 unified hierarchy. Required by dockerd-in-dockerd (devices
 # controller lives here) and by systemd-as-payload images. Idempotent —

@@ -513,60 +513,38 @@ func doDiskStats() resp {
 	return resp{OK: true, Disk: &diskStats{TotalBytes: total, AvailBytes: avail, UsedPct: pct}}
 }
 
-// doFreeTempSpace runs a conservative cleanup of paths known to leak in
-// long-lived sandboxes (bun's PTY-lib mmap files, opencode's ENOSPC-corrupted
-// SQLite WAL/SHM, generic /tmp cruft older than 24h). Self-healing escape
-// hatch invoked by the reconciler when rootfs usage crosses the critical
-// threshold; safe to call at any time.
+// doFreeTempSpace runs a conservative, image-agnostic cleanup of paths
+// every Linux distro treats as ephemeral by convention: /tmp and /var/tmp.
 //
-// Conservative on purpose: refuses to delete anything still held open by
-// a running process (we don't have lsof; relying on mtime/atime windows
-// instead). Each path is best-effort — a failure on one doesn't abort the
-// rest. Returns total bytes freed so the host-agent can log the impact.
+// What we DO NOT do:
+//   - touch /workspace (user data — never)
+//   - pattern-match on specific runtime detritus (bun PTY .so, opencode
+//     WAL, browser caches, etc). Those are application bugs to fix in the
+//     image; coding their paths in here is hot-patch slop and only helps
+//     one image's flavor of leak. If a template repeatedly fills /tmp
+//     within the threshold, the right fix is on the template (mount /tmp
+//     as tmpfs in dnah-init — we do that since this commit) or on the
+//     leaking app.
+//
+// What we DO:
+//   - regular files (not directories) in /tmp and /var/tmp
+//   - that haven't been modified for > 24 h (tunable via env in dnah-init
+//     if a template ever wants a different window)
+//
+// Skipping directories is deliberate: many services keep per-run state
+// dirs in /tmp (s6 holders, X11 sockets, dnf locks). Conservative beats
+// clever for a self-heal triggered from outside the VM.
 func doFreeTempSpace() resp {
 	var freed int64
-	// 1) Bun PTY-lib mmap detritus. Pattern is `.<hex>-00000000.so`, each
-	//    4-6 MiB; a long-lived sandbox accumulates thousands.
-	if entries, err := os.ReadDir("/tmp"); err == nil {
-		for _, e := range entries {
-			n := e.Name()
-			if !strings.HasPrefix(n, ".") || !strings.HasSuffix(n, "-00000000.so") {
-				continue
-			}
-			p := "/tmp/" + n
-			if fi, err := os.Stat(p); err == nil {
-				if err := os.Remove(p); err == nil {
-					freed += fi.Size()
-				}
-			}
-		}
-	}
-	// 2) Generic /tmp files not touched in > 24 h. Skips directories so we
-	//    don't disturb runtime services that maintain their own /tmp state.
 	cutoff := time.Now().Add(-24 * time.Hour)
-	if entries, err := os.ReadDir("/tmp"); err == nil {
+	for _, dir := range []string{"/tmp", "/var/tmp"} {
+		entries, err := os.ReadDir(dir)
+		if err != nil { continue }
 		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			p := "/tmp/" + e.Name()
+			if e.IsDir() { continue }
+			p := dir + "/" + e.Name()
 			fi, err := os.Stat(p)
-			if err != nil || fi.ModTime().After(cutoff) {
-				continue
-			}
-			if err := os.Remove(p); err == nil {
-				freed += fi.Size()
-			}
-		}
-	}
-	// 3) opencode SQLite WAL/SHM left over after ENOSPC. Removing these is
-	//    safe when the db itself isn't open (we're called on a wedged VM —
-	//    opencode is already 500-ing on every query, so its WAL is stale).
-	for _, p := range []string{
-		"/workspace/.local/share/opencode/opencode.db-wal",
-		"/workspace/.local/share/opencode/opencode.db-shm",
-	} {
-		if fi, err := os.Stat(p); err == nil {
+			if err != nil || fi.ModTime().After(cutoff) { continue }
 			if err := os.Remove(p); err == nil {
 				freed += fi.Size()
 			}
