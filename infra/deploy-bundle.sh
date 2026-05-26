@@ -77,6 +77,14 @@ rsync -aq --delete \
   /tmp/platinum-deploy/ /opt/platinum/
 install -m 0755 /tmp/platinum-deploy/dist/host-agent /opt/platinum/dist/host-agent
 install -m 0755 /tmp/platinum-deploy/dist/invm-agent /opt/platinum/dist/invm-agent
+# vmlinux: optional in operator's local dist/. When present it bundles into
+# /install/source.tar.gz so fresh hosts get the canonical guest kernel
+# without depending on a public mirror (azureedge has 404'd). The --filter
+# 'protect dist' rsync above means new files in dist/ don't sync — install
+# it explicitly here so a re-deploy refreshes it.
+if [ -s /tmp/platinum-deploy/dist/vmlinux ]; then
+  install -m 0644 /tmp/platinum-deploy/dist/vmlinux /opt/platinum/dist/vmlinux
+fi
 
 # Reinstall node deps only if package.json changed (lockfile equality).
 if [ ! -d /opt/platinum/apps/api/node_modules ] || \\
