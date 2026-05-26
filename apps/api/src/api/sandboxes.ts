@@ -96,6 +96,18 @@ const CreateBody = z.object({
   const ephemeralDefaults = { stop: 15, archive: 7, del: 30 };
   const persistentDefaults = { stop: 0, archive: 0, del: 0 };
   const d = b.type === 'ephemeral' ? ephemeralDefaults : persistentDefaults;
+  let stop    = b.auto_stop_minutes ?? d.stop;
+  const archive = b.auto_archive_days ?? d.archive;
+  const del     = b.auto_delete_days  ?? d.del;
+  // Operator-enforced max idle cap. When PT_MAX_AUTO_STOP_MINUTES is set,
+  // we clamp the resolved auto_stop_minutes — including the 0 ("never")
+  // case — to the cap. Prevents zombie-VM accumulation at 10k-user scale
+  // where most users won't set auto_stop_minutes explicitly. Default 0
+  // (env unset) = no cap, preserving today's behaviour.
+  const maxStopCap = parseInt(process.env.PT_MAX_AUTO_STOP_MINUTES ?? '0');
+  if (maxStopCap > 0) {
+    if (stop === 0 || stop > maxStopCap) stop = maxStopCap;
+  }
   // template defaults to 'pt-base' only when no inline `image` was supplied.
   // When `image` is present, the handler resolves it to a freshly-built (or
   // cache-hit) template_id and rewrites this field before the lookup runs.
@@ -105,9 +117,9 @@ const CreateBody = z.object({
     ram_mb:  b.ram_mb  ?? b.ramMb,
     disk_gb: b.disk_gb ?? b.diskGb,
     envVars: { ...(b.env || {}), ...b.envVars },
-    auto_stop_minutes: b.auto_stop_minutes ?? d.stop,
-    auto_archive_days: b.auto_archive_days ?? d.archive,
-    auto_delete_days:  b.auto_delete_days  ?? d.del,
+    auto_stop_minutes: stop,
+    auto_archive_days: archive,
+    auto_delete_days:  del,
   };
 });
 
@@ -536,9 +548,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         pinnedHostId = tpl.hostId;
       }
 
+      // Template-locality hint: extract the on-disk dir name from the
+      // template's rootfsPath (".../<dirName>/rootfs.ext4") so the scheduler
+      // can prefer hosts that already have the rootfs materialized. Saves
+      // both the materialize delay AND replication storage cost across the
+      // fleet — popular templates stay clustered on the hosts already
+      // serving them; cold templates only land where actually needed.
+      const tplDirMatch = (tpl.rootfsPath || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
+      const preferTemplateDir = tplDirMatch ? tplDirMatch[1] : null;
       const placement = pinnedHostId
         ? await scheduleOnHost(pinnedHostId, { cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus }, tx)
-        : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion }, tx);
+        : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion, preferTemplateDir }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
       const [hostRow] = await tx.select({ region: hosts.region }).from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);

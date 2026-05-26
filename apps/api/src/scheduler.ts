@@ -79,6 +79,7 @@ async function tryAllocateOnAnyHost(
   req: { cpu: number; ramMb: number; diskGb: number },
   gpus: number,
   region: string | null,
+  preferTemplateDir: string | null,
 ): Promise<{ id: string } | undefined> {
   const result = await dbOrTx.execute(sql`
     WITH cand AS (
@@ -91,22 +92,38 @@ async function tryAllocateOnAnyHost(
         AND ${region ? sql`region = ${region}` : sql`true`}
         AND extract(epoch from now() - last_heartbeat) < 30
         AND COALESCE((metadata->>'cpu_used_pct')::float, 0) < ${HOST_CPU_REFUSE_PCT}
-      -- Weighted-random lottery: each host's weight is (real-CPU-free × free-RAM).
-      -- Previously we weighted by RAM alone, which preferentially channelled
-      -- placements to the biggest-RAM host even when its actual CPU was
-      -- saturated (steal=93%, real cpu=99%, but RAM still mostly free → kept
-      -- winning the lottery). Adding the (100 - cpu_used_pct) multiplier
-      -- means a host running hot drops to ~1/N of its previous weight, so
-      -- the next-most-loaded host wins by default. Bias toward big hosts
-      -- still applies when both are idle; it just doesn't override actual
-      -- saturation. GREATEST(..., 1) keeps factors from underflowing to 0
-      -- (which would zero the product and exclude the host entirely even
-      -- when it's the only option left).
-      ORDER BY (
-          GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 0), 1)::float
-        * GREATEST(ram_total_mb - ram_allocated_mb, 1)::float
-        * random()
-      ) DESC
+      -- Template-locality ORDER BY (primary), then weighted-random lottery
+      -- (secondary). When preferTemplateDir is set, every host whose
+      -- heartbeat'd templatePresence includes that dir with hasRootfs=true
+      -- gets a +1 boost, so the scheduler ALWAYS picks an already-local host
+      -- before materializing on a fresh one. Saves a) the ~1-3 s S3 fetch
+      -- and b) the storage cost of replicating popular templates onto every
+      -- host. Falls through to the random lottery when no host has the
+      -- template OR every local host is saturated.
+      --
+      -- The weighted-random part: weight = (100 - cpu_used_pct) × free-RAM.
+      -- Previously RAM-only — hottest-but-biggest host kept winning bursts
+      -- even at 99% real CPU because RAM stayed available. Adding the
+      -- (100 - cpu) multiplier means a host running hot drops to ~1/N of
+      -- its prior weight; idle hosts keep their bias toward bigness.
+      -- GREATEST(..., 1) prevents underflow to 0.
+      ORDER BY
+        ${preferTemplateDir
+          ? sql`(
+              CASE WHEN EXISTS (
+                SELECT 1 FROM jsonb_array_elements(
+                         COALESCE(metadata->'templatePresence'->'templates', '[]'::jsonb)
+                       ) p
+                 WHERE p->>'name' = ${preferTemplateDir}
+                   AND (p->>'hasRootfs')::boolean = true
+              ) THEN 1 ELSE 0 END
+            ) DESC,`
+          : sql``}
+        (
+            GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 0), 1)::float
+          * GREATEST(ram_total_mb - ram_allocated_mb, 1)::float
+          * random()
+        ) DESC
       LIMIT 1
       FOR UPDATE
     )
@@ -125,14 +142,26 @@ async function tryAllocateOnAnyHost(
   return (result as any[])[0];
 }
 
-export async function schedule(req: { cpu: number; ramMb: number; diskGb: number; gpus?: number; region?: string | null }, tx?: DBOrTx): Promise<Placement | null> {
+export async function schedule(
+  req: {
+    cpu: number; ramMb: number; diskGb: number;
+    gpus?: number; region?: string | null;
+    // Template's on-disk dir name (e.g. "kortix-computer" or "org_XYZ__inline-abc").
+    // When set, scheduler prefers hosts that already have this rootfs
+    // materialized — see tryAllocateOnAnyHost. Omit for non-template
+    // placements (warm-pool snapshot builders, manual scheduleOnHost).
+    preferTemplateDir?: string | null;
+  },
+  tx?: DBOrTx,
+): Promise<Placement | null> {
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
   // Region pin: empty string treated like 'anywhere' so the CreateBody
   // pass-through doesn't accidentally require ''.
   const region = req.region && req.region.length ? req.region : null;
+  const preferTpl = req.preferTemplateDir && req.preferTemplateDir.length ? req.preferTemplateDir : null;
 
-  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region);
+  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl);
   if (!row) {
     // Catch the burst case where capacity was just released but
     // cpu_allocated hadn't been zeroed yet — reconcile, then retry the SAME
@@ -141,7 +170,7 @@ export async function schedule(req: { cpu: number; ramMb: number; diskGb: number
     // reconcileHostCapacity uses the global db (committed reads); running
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity().catch(() => {});
-    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region);
+    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl);
     if (!row) return null;
   }
   const vsockCid = await allocVsockCid(row.id, tx);

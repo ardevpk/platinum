@@ -354,6 +354,18 @@ func main() {
 		t := time.NewTicker(5 * time.Minute)
 		for range t.C { sweepOrphanTaps() }
 	}()
+	// 1.8. Evict materialized template rootfs.ext4 files whose template
+	// hasn't been touched in PT_TEMPLATE_EVICT_AFTER_HOURS (default 72).
+	// Reclaims 256 MB - 8 GB per cold template; chunks stay local so the
+	// next spawn that needs the template re-stitches in ~100 ms. Without
+	// this, every host eventually ends up holding every template the
+	// fleet ever materialized — significant disk waste at 10k-user scale
+	// where most orgs only use 1-2 templates each. 1 h cadence is plenty
+	// (the threshold is measured in days).
+	go func() {
+		t := time.NewTicker(1 * time.Hour)
+		for range t.C { sweepUnusedTemplateRootfs() }
+	}()
 	// Fallback chmod for vsock.sock — the primary path is the per-spawn
 	// goroutine inside startVM (100×20 ms = 2 s of polling). This catches
 	// the rare cases where CH took longer than 2 s to bind (heavy host load)

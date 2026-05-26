@@ -28,7 +28,7 @@
 // Each pass is idempotent and logs what it changed.
 
 import { db } from './db/client';
-import { sandboxes, hostCommands, volumes } from './db/schema';
+import { sandboxes, hostCommands, volumes, hosts } from './db/schema';
 import { sql, eq } from 'drizzle-orm';
 import { pingInvm, hasInFlightExec } from './invmAgent';
 import { POOL_ORG_ID, inflightBuilders } from './warmPool';
@@ -440,6 +440,54 @@ async function cycle(): Promise<void> {
   `);
   for (const row of (delRows as any[])) {
     console.log(`[reconciler] auto-delete: ${row.id}`);
+  }
+
+  // 3.6) Disk-pressure emergency archive. When a host's filesystem fills
+  // past PT_HOST_DISK_PRESSURE_PCT (default 85), force-archive its oldest
+  // stopped sandbox to free local jail-dir bytes. Rate-limited to one per
+  // reconciler cycle per host so we don't tar-storm IO. Acts as a safety
+  // net for ops that don't set auto_archive_days; the primary lifecycle
+  // path stays time-based.
+  const pressureThreshold = parseFloat(process.env.PT_HOST_DISK_PRESSURE_PCT ?? '85') / 100;
+  const pressureRows = await db.execute(sql`
+    WITH stressed AS (
+      SELECT id,
+             (metadata->'diskUsage'->>'fsTotalBytes')::bigint AS total,
+             (metadata->'diskUsage'->>'fsAvailBytes')::bigint AS avail
+        FROM ${hosts}
+       WHERE state = 'ready'
+         AND extract(epoch from now() - last_heartbeat) < 60
+         AND (metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
+    )
+    SELECT id FROM stressed
+     WHERE total > 0
+       AND (total::float - avail::float) / total::float >= ${pressureThreshold}
+  `);
+  for (const h of (pressureRows as any[])) {
+    // One oldest stopped sandbox per pressured host per cycle. Skips pool
+    // sandboxes (they're managed by the warm-pool maintenance loop).
+    const victim = await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET state = 'archiving'
+       WHERE id = (
+         SELECT id FROM ${sandboxes}
+          WHERE host_id = ${h.id}
+            AND deleted_at IS NULL
+            AND state = 'stopped'
+            AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+          ORDER BY stopped_at NULLS FIRST, created_at
+          LIMIT 1
+       )
+       RETURNING id, host_id
+    `);
+    const victRow = (victim as any[])[0];
+    if (victRow) {
+      await enqueueHostCommand({
+        hostId: victRow.host_id, sandboxId: victRow.id, op: 'sandbox.archive',
+        payload: { sandboxId: victRow.id },
+      });
+      console.warn(`[reconciler] disk-pressure: archived ${victRow.id} on host ${h.id} (>=${pressureThreshold * 100}% full)`);
+    }
   }
 
   // 3.6) Continuous backup of running sandboxes (Daytona-equivalent).

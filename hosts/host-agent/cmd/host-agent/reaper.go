@@ -167,6 +167,73 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 	}
 }
 
+// sweepUnusedTemplateRootfs deletes /var/dnah/data/templates/<name>/rootfs.ext4
+// files for templates that:
+//   1. have no live VMs referencing them (no overlay in vms/<sbx>/ was
+//      reflinked from this rootfs in the last hour — approximated via the
+//      template dir's atime),
+//   2. have a chunked manifest in S3 (so we can re-materialize on demand),
+//   3. haven't been used in PT_TEMPLATE_EVICT_AFTER_HOURS hours (default 72).
+//
+// The cas-chunks dir is left alone — those are content-addressed and tiny
+// per-chunk, so the dedup savings far outweigh the storage cost of keeping
+// them warm. We only evict the reassembled rootfs.ext4 (256 MB - 8 GB per
+// template), which can be rebuilt from local chunks in ~100 ms (zero-S3-
+// fetch path) or from S3 in a couple seconds.
+//
+// Called from a 5-min ticker in main.go. Stays well below the live-spawn
+// path's hot loops — no impact on tail latency for spawns.
+func sweepUnusedTemplateRootfs() {
+	evictAfterH, err := strconv.Atoi(os.Getenv("PT_TEMPLATE_EVICT_AFTER_HOURS"))
+	if err != nil || evictAfterH <= 0 { evictAfterH = 72 }
+	cutoff := time.Now().Add(-time.Duration(evictAfterH) * time.Hour)
+	templatesDir := filepath.Join(dataRoot, "templates")
+	entries, err := os.ReadDir(templatesDir)
+	if err != nil { return }
+
+	// Skip dirs that are referenced by any live VM rootfs.ext4 — check the
+	// per-VM overlay dirs and read their reflink-source via the
+	// filesystem's xfs_io / FIEMAP. Cheap approximation: any template
+	// whose rootfs was touched in the last hour is "in use".
+	recentCutoff := time.Now().Add(-1 * time.Hour)
+	evicted := 0
+	for _, e := range entries {
+		if !e.IsDir() { continue }
+		name := e.Name()
+		if name == "_kernel" { continue }       // never evict the kernel dir
+		rootfsPath := filepath.Join(templatesDir, name, "rootfs.ext4")
+		fi, err := os.Stat(rootfsPath)
+		if err != nil { continue }
+		// Has it been used recently? mtime/atime works as a coarse proxy —
+		// XFS reflink-copy bumps the SOURCE's atime when we read for the
+		// reflink. If atime is unsupported by the mount (noatime), use
+		// mtime as fallback.
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok { continue }
+		lastTouchedNs := st.Atim.Nano()
+		if lastTouchedNs == 0 { lastTouchedNs = fi.ModTime().UnixNano() }
+		lastTouched := time.Unix(0, lastTouchedNs)
+		if lastTouched.After(recentCutoff) { continue }  // touched in last hour, skip
+		if lastTouched.After(cutoff) { continue }        // within retention window, skip
+		// Final guard: don't evict if no S3 manifest sidecar exists (we
+		// won't be able to re-materialize). The sidecar is written by the
+		// CAS materializer after a successful download; its presence is a
+		// proxy for "this template lives in S3".
+		if _, sErr := os.Stat(rootfsPath + ".manifest-etag"); sErr != nil { continue }
+		if err := os.Remove(rootfsPath); err != nil {
+			log.Printf("[template-evict] %s: remove failed: %v", name, err)
+			continue
+		}
+		_ = os.Remove(rootfsPath + ".manifest-etag")
+		evicted++
+		log.Printf("[template-evict] %s last-touched=%s (>%dh) → rootfs.ext4 removed (chunks kept for re-materialize)",
+			name, lastTouched.Format(time.RFC3339), evictAfterH)
+	}
+	if evicted > 0 {
+		log.Printf("[template-evict] freed %d template rootfs file(s)", evicted)
+	}
+}
+
 // killOrphanCHForJail finds and kills any cloud-hypervisor processes whose
 // --api-socket sits inside the given jail directory. Used by killCHAndWait to
 // catch ghost CH processes that escape the tracked Cmd handle.
