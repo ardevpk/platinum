@@ -12,7 +12,7 @@ import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, sh
 import { tryClaim as tryWarmClaim, POOL_CONFIGS, poolConfigForTemplate } from '../warmPool';
 import { emitCreate, emitDelete } from '../billing';
 import { migrateSandbox } from '../migration';
-import { schedule, scheduleOnHost, allocVsockCid } from '../scheduler';
+import { schedule, scheduleOnHost, allocVsockCid, HOST_CPU_REFUSE_PCT } from '../scheduler';
 import { POOL_ORG_ID } from '../warmPool';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -701,16 +701,37 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           .where(inArray(volumes.id, body.volume_ids));
       }
 
-      // Choose op: if a snapshot template exists for this exact config, use
-      // restore_clone (~50-150ms with KSM-shared memory); else cold-boot create
-      // (~1.1s). Restore-clone is skipped when volumes are attached (the
+      // Choose op: if a snapshot template exists for this exact config AND
+      // the placement host actually carries it, use restore_clone (~50-150ms
+      // with KSM-shared memory); else cold-boot create (~1.1s). The
+      // host-presence check matters because snapshot-templates are NOT
+      // replicated across hosts (no shared storage today). If the warm-pool
+      // builder couldn't run on the placement host yet (CPU-fail-closed,
+      // or just newly added), enqueueing restore_clone there used to wedge
+      // the sandbox with "snapshot-template <name> missing meta". Falling
+      // back to cold-boot keeps the customer spawn working — they pay
+      // ~1s extra but the sandbox boots instead of failed-start'ing.
+      // Restore-clone is also skipped when volumes are attached (the
       // snapshot template doesn't carry user volumes), or when the caller
       // explicitly requested skipWarmPool (snapshots are built without
       // virtio-fs, so restore_clone would inherit that limitation).
       const cfg = POOL_CONFIGS.find((c) =>
         c.template === tpl.name && c.cpu === body.cpu && c.ramMb === body.ram_mb && c.diskGb === body.disk_gb
       );
-      const useRestore = !!cfg && body.volume_ids.length === 0 && !body.skipWarmPool;
+      let hostHasSnapshot = false;
+      if (cfg) {
+        const presence = await tx.execute(sqlExpr`
+          SELECT EXISTS (
+            SELECT 1 FROM jsonb_array_elements(
+                       COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+                     ) s
+             WHERE s->>'name' = ${cfg.snapshotName}
+          ) AS present
+          FROM ${hosts} WHERE id = ${placement.hostId}
+        `) as any[];
+        hostHasSnapshot = !!presence[0]?.present;
+      }
+      const useRestore = !!cfg && hostHasSnapshot && body.volume_ids.length === 0 && !body.skipWarmPool;
       // Cold-boot envVars: host-agent writes them as KEY=VALUE into the
       // overlay rootfs at /etc/dnah-env via debugfs BEFORE CH boots. New
       // dnah-init reads that file and seeds /etc/environment + its exec
@@ -1964,6 +1985,39 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
       const cmd = await waitForCommand(unCmd, 60_000);
       if (cmd?.status === 'failed') return c.json({ error: 'unarchive failed' }, 500);
+    } else {
+      // stopped — if source host can't take the start (lost or out of
+      // capacity), kick off async migrate+start on an alternate host and
+      // return early. rsync of a multi-GB rootfs takes minutes, so we can't
+      // hold the HTTP response open for it; the dashboard / edge-proxy
+      // auto-resume both observe `state` so 'migrating' → 'starting' →
+      // 'running' is visible without polling /resume again.
+      const [srcHost] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
+      const cpuPct = (srcHost?.metadata as any)?.cpu_used_pct ?? 100;
+      const cantStartHere = !srcHost || srcHost.state !== 'ready'
+        || Date.now() - srcHost.lastHeartbeat.getTime() > 30_000
+        || (srcHost.cpuTotal    - srcHost.cpuAllocated)    < sbx.cpu
+        || (srcHost.ramTotalMb  - srcHost.ramAllocatedMb)  < sbx.ramMb
+        || (srcHost.diskTotalGb - srcHost.diskAllocatedGb) < sbx.diskGb
+        || cpuPct >= HOST_CPU_REFUSE_PCT;
+      if (cantStartHere) {
+        const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: sbx.region ?? undefined });
+        if (sched && sched.hostId !== sbx.hostId) {
+          await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, id));
+          (async () => {
+            try {
+              await migrateSandbox(id, { targetHostId: sched.hostId, keepStopped: true });
+              await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+              await enqueueHostCommand({ hostId: sched.hostId, sandboxId: id, op: 'sandbox.start', payload: { sandboxId: id } });
+            } catch (e: any) {
+              console.warn(`[resume] async migrate+start ${id}: ${e?.message ?? e}`);
+              await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
+            }
+          })();
+          await audit(auth, 'sandbox.resume', id, c);
+          return c.json({ id, state: 'migrating', host_id: sched.hostId });
+        }
+      }
     }
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));

@@ -65,7 +65,7 @@ async function reconcileHostCapacity(): Promise<void> {
 // metadata.cpu_used_pct ships with every 5-s heartbeat (host-agent main.go
 // readCPUUsedPct). When the field is absent (older host-agents, stale
 // heartbeats), the gate is permissive — fail-open, not closed.
-const HOST_CPU_REFUSE_PCT = parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85');
+export const HOST_CPU_REFUSE_PCT = parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85');
 
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
 // weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×

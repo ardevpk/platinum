@@ -220,6 +220,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!route)          return { kind: 'response', response: notFound('no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
+  // WS upgrade is activity — same contract as the HTTP path bump above.
+  db.execute(sqlExpr`UPDATE ${sandboxesT} SET last_activity_at = NOW() WHERE id = ${route.sbxId}`).catch(() => {});
+
   // Forward only the headers that influence WS routing / negotiation. Stripping
   // by allowlist (vs HOP_BY_HOP denylist used on the HTTP path) keeps the
   // upstream-WS handshake small and predictable — the host edge only needs

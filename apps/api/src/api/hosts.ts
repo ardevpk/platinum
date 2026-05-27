@@ -517,11 +517,22 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const keepRows = await db.execute(sql`
           SELECT id FROM ${sandboxes}
            WHERE id = ANY(${arrLit}::text[])
-             AND host_id = ${id}
+             AND deleted_at IS NULL
              AND (
-               (deleted_at IS NULL AND state NOT IN ('deleted'))
-               OR (state IN ('deleted', 'failed-start') AND deleted_at > NOW() - INTERVAL '30 minutes')
+               -- normal case: dir belongs to a sandbox assigned to this host
+               (host_id = ${id} AND state NOT IN ('deleted'))
+               -- migration in flight: keep the partial transfer alive on the
+               -- receiving host. host_id flips to target only AFTER step 3 of
+               -- migrateSandbox; without this clause the target's heartbeat
+               -- reaps the half-rsynced jaildir mid-transfer.
+               OR state = 'migrating'
              )
+           UNION
+          SELECT id FROM ${sandboxes}
+           WHERE id = ANY(${arrLit}::text[])
+             AND host_id = ${id}
+             AND state IN ('deleted', 'failed-start')
+             AND deleted_at > NOW() - INTERVAL '30 minutes'
         `);
         const keep = new Set((keepRows as any[]).map(r => r.id));
         reapDisk = dirs.filter(d => !keep.has(d));

@@ -1286,9 +1286,12 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 			out, err = exec.Command("cp", "-a", "--reflink=auto", src, p.TargetPath).CombinedOutput()
 		} else {
-			// Remote: rsync over ssh
+			// Remote: rsync over ssh. NO trailing slash on src — without that
+			// fix the SBX dir name strips and contents scatter into the parent
+			// /vms/. With src bare, rsync recreates /vms/SBX/ remotely (matching
+			// the same-box cp -a path).
 			dst := fmt.Sprintf("%s:%s/", p.TargetHost, p.TargetPath)
-			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new", src+"/", dst).CombinedOutput()
+			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new", src, dst).CombinedOutput()
 		}
 		if err != nil { errMsg = fmt.Sprintf("transfer: %v: %s", err, string(out)) } else { result = map[string]any{"ok": true} }
 

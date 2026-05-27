@@ -73,8 +73,21 @@ for H in "${HOSTS[@]}"; do
       --filter='protect node_modules' \
       --filter='protect dist' \
       /tmp/pt-staging/ /opt/platinum/
-    if [ -s /opt/platinum/dist/invm-agent ]; then
-      sudo install -m 0755 /opt/platinum/dist/invm-agent /var/dnah/data/builds/invm-agent
+    # Install from /tmp/pt-staging/dist, NOT /opt/platinum/dist. The rsync
+    # above carries --filter='protect dist' (to avoid wiping host-side dist
+    # cruft), which also means /opt/platinum/dist stays at whatever was
+    # there last — the freshly-built laptop binaries land in /tmp/pt-staging
+    # only. Reading from there is the only way the new binaries actually
+    # ship to the host.
+    if [ -s /tmp/pt-staging/dist/invm-agent ]; then
+      sudo install -m 0755 /tmp/pt-staging/dist/invm-agent /var/dnah/data/builds/invm-agent
+    fi
+    # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
+    # in lockstep with the source tree under /opt/platinum, otherwise the
+    # running daemon stays on an older build (silent drift) while every
+    # template rebuild bakes the new invm-agent into the rootfs.
+    if [ -s /tmp/pt-staging/dist/host-agent ]; then
+      sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/host-agent
     fi
     # Loud assertion: the tmpfs fix is actually present in the template
     # build scripts. If count==0 this host will bake the old wrapper.

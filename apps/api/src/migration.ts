@@ -24,7 +24,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
-  if (!['running', 'stopped'].includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
+  if (!['running', 'stopped', 'migrating'].includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
 
   const [src] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
@@ -64,7 +64,11 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       targetHost: sameBox ? '' : tgt.publicIp,
     },
   });
-  if (!await waitCommand(xferCmd, 60000)) throw new Error('transfer to target did not complete');
+  // 10 min: a 16 GB rootfs over a 200 Mbps inter-host link sits around 11
+  // min uncompressed, but rsync skips empty/sparse blocks so it's normally
+  // ~3 min for kortix-computer. 60s was the original default and immediately
+  // tripped on any sandbox bigger than ~1 GB.
+  if (!await waitCommand(xferCmd, 600000)) throw new Error('transfer to target did not complete');
 
   // Step 3: flip the host_id pointer.
   await db.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));

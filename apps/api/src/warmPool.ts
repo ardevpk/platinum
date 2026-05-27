@@ -63,8 +63,13 @@ export const POOL_CONFIGS: PoolConfig[] = [
   // and TCP accepts but never serves — see main.go patchSnapshotConfig).
   // With that fix in place, the snapshotted Bun resumes a working event loop
   // immediately on restore and serves /kortix/health within a second of claim.
-  { template: "kortix-computer", cpu: 4, ramMb: 8192, diskGb: 4, size: 6,
-    snapshotName: "warm-kortix-8g",
+  // 16 GB rootfs because the 4 GB pool VMs were ENOSPCing once an in-VM repo
+  // clone + npm install + opencode SQLite session piled on. Pool snapshotName
+  // bumps with the size so a stale 4 GB warm-kortix-8g snapshot on disk doesn't
+  // get reused at the new spec (warm pool tries to mount it as a 16 GB device,
+  // CH refuses — verified by lambda restart loop before the rename).
+  { template: "kortix-computer", cpu: 4, ramMb: 8192, diskGb: 16, size: 6,
+    snapshotName: "warm-kortix-16g",
     envVars:   { KORTIX_ENABLE_INNER_DOCKER: "0", PUID: "911", PGID: "911", TZ: "UTC" },
     readyHttp: { port: 8000, path: "/kortix/health", timeoutSec: 180 } },
 ];
