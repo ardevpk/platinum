@@ -44,6 +44,46 @@ func LocalChunkPath(sha string) string {
 	return path.Join(LocalChunkDir, sha[:2], sha)
 }
 
+// primeLocalCache writes `data` into /var/dnah/data/cas-chunks/<sha>
+// best-effort. Called from the uploader's worker goroutines for chunks
+// we either just PUT to S3 or HEAD-confirmed are already there — in
+// both cases the local cache should hold the bytes so a future
+// cross-host migration BACK to this host doesn't re-pull from S3.
+//
+// Best-effort: every error path is swallowed. The local cache is a
+// performance optimization; correctness comes from S3. atomic write-
+// then-rename (same pattern fetchChunk uses) avoids racing readers
+// seeing a half-written file.
+//
+// We skip the existence check before writing — a re-write of a chunk
+// already on disk is one extra fs.write but stays correct (content-
+// addressed → identical bytes). Cheaper than the os.Stat+open+close
+// the existence check would do.
+func primeLocalCache(sha string, data []byte) {
+	if len(sha) < 2 || len(data) == 0 {
+		return
+	}
+	dst := LocalChunkPath(sha)
+	// Fast skip when the cache already has the chunk. Cheap stat
+	// avoids 768 redundant 1 MiB writes when nothing changed since
+	// the previous pause of this sandbox — the dominant case once
+	// the cache is warm.
+	if _, err := os.Stat(dst); err == nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return
+	}
+	tmp := dst + ".tmp." + sha[:8]
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
 // MaterializeOptions tweaks materialize behaviour. Zero values give defaults.
 type MaterializeOptions struct {
 	// Parallelism is the max in-flight S3 GETs. Default 8. Same trade-off

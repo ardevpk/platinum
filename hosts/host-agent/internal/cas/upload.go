@@ -170,6 +170,22 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 				_, serr := mc.StatObject(sctx, bucket, key, minio.StatObjectOptions{})
 				scancel()
 				if serr == nil {
+					// Already in S3, but also drop a copy in the local
+					// chunk cache for the source host. Without this, a
+					// cross-host migration that lands BACK on the upload
+					// host (common during /resume bouncing) re-pulls
+					// this chunk from S3 even though we just produced
+					// the bytes ourselves. Measured impact: ~80 MB of
+					// avoidable S3 GET on the second pt-base migrate
+					// round-trip; scales with workload diff.
+					//
+					// Background goroutine: caching is best-effort and
+					// must not stall the upload worker. Holding the sem
+					// slot while writing 1 MiB to disk turned 7 s memory
+					// uploads into 28 s (768 sequential writes blocking
+					// the next round of S3 PUTs). Spawn a detached writer
+					// and release the upload slot immediately.
+					go primeLocalCache(sha, data)
 					return // already exists
 				}
 			}
@@ -185,6 +201,10 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			}
 			uploaded.Add(1)
 			bytesUploaded.Add(int64(len(data)))
+			// Same primer for newly-uploaded chunks. Background for the
+			// same reason as the HEAD-hit branch above: writing the chunk
+			// to local disk must not block the next round of S3 PUTs.
+			go primeLocalCache(sha, data)
 		}(i, shaHex, chunk)
 	}
 
