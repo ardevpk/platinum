@@ -24,6 +24,7 @@ package main
 //   5. CH --restore → resume → wait for guest ready
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -76,10 +77,50 @@ func pauseAndSave(sandboxID string) error {
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
 
+	// Capture jailDir before stopVMKeepDisk clears the vmEntry — we need it
+	// for the async S3 upload below.
+	jailDirSnap := v.jailDir
+
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
 	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
 	stopVMKeepDisk(sandboxID)
 	log.Printf("[host-agent] sandbox %s paused+saved in %dms (snap=%s)", sandboxID, time.Since(t).Milliseconds(), snapDir)
+
+	// Best-effort: ship rootfs + stop-snap to S3 via CAS so any host can
+	// cross-host /resume without rsync. Strictly async — the /stop API
+	// must not wait on S3 (multi-second for 8 GiB at the host's S3 link
+	// speed; user expects /stop ≈ 1 s).
+	//
+	// If upload fails, the local stop-snap stays canonical: same-host
+	// /resume works, and cross-host /resume falls back to the existing
+	// rsync path via the absence of snap_refs in the DB. Refs only land
+	// in the DB on full upload success.
+	//
+	// Feature-gated. Set PT_STOP_SNAP_S3=0 (or unset and ship no S3 env
+	// at all) to opt out per-host while the feature rolls out.
+	if s3Client != nil && os.Getenv("PT_STOP_SNAP_S3") != "0" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			defer cancel()
+			refs, err := uploadVMDirToS3(ctx, sandboxID, jailDirSnap)
+			if err != nil {
+				log.Printf("[host-agent] sandbox %s snap→S3 failed (cross-host /resume will rsync): %v", sandboxID, err)
+				return
+			}
+			// Only persist refs once BOTH the rootfs + memory manifests
+			// landed (HasRootfs && HasMemory). Anything partial would
+			// trick the migration path into thinking the sandbox can be
+			// fully resumed from S3 when it actually can't.
+			if !refs.HasRootfs() || !refs.HasMemory() {
+				log.Printf("[host-agent] sandbox %s snap→S3 partial (rootfs=%v mem=%v), not persisting refs",
+					sandboxID, refs.HasRootfs(), refs.HasMemory())
+				return
+			}
+			if perr := postSnapRefs(sandboxID, refs); perr != nil {
+				log.Printf("[host-agent] sandbox %s snap→S3 uploaded OK but CP POST failed: %v", sandboxID, perr)
+			}
+		}()
+	}
 	return nil
 }
 

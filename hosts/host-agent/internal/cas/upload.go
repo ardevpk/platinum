@@ -62,6 +62,19 @@ type UploadOptions struct {
 	// because re-uploads of similar templates would re-PUT 80%+ of
 	// chunks that S3 already holds.
 	SkipExistenceCheck bool
+	// ManifestKey overrides where the JSON manifest lands in S3. When
+	// empty the package builds the default templates/<id>/manifest.json
+	// key — that's the template path. Non-template callers (per-sandbox
+	// stop-snap memory dumps, per-sandbox rootfs) pass an explicit key
+	// like "vms/<sbxID>/memory.manifest" so the manifest doesn't collide
+	// with the templates namespace.
+	//
+	// Chunks are unaffected — they keep the global chunks/<sha>/ prefix
+	// so dedup spans templates and stop-snaps. A zero-page chunk in a
+	// kortix memory dump is the SAME content as a zero-page chunk in
+	// any template's rootfs.ext4, so they share one S3 object and one
+	// local-cache file.
+	ManifestKey string
 }
 
 // ChunkAndUpload reads localPath, splits it into 1 MiB chunks, uploads
@@ -188,7 +201,10 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
 	defer mcancel()
-	mkey := ManifestKey(s3.KeyPrefix(), templateID)
+	mkey := opts.ManifestKey
+	if mkey == "" {
+		mkey = ManifestKey(s3.KeyPrefix(), templateID)
+	}
 	_, err = s3.Mc().PutObject(mctx, s3.Bucket(), mkey,
 		bytes.NewReader(body), int64(len(body)),
 		minio.PutObjectOptions{ContentType: "application/json"})
@@ -197,7 +213,7 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	}
 
 	dur := time.Since(tStart)
-	log.Printf("[cas] uploaded template=%s chunks=%d new=%d bytes_new=%d elapsed=%s manifest=%s",
+	log.Printf("[cas] uploaded id=%s chunks=%d new=%d bytes_new=%d elapsed=%s manifest=%s",
 		templateID, chunkCount, uploaded.Load(), bytesUploaded.Load(), dur, mkey)
 	return manifest, nil
 }

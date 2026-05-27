@@ -45,35 +45,94 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     });
     await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, sandboxId));
     if (!await waitState(sandboxId, 'stopped', 30000)) throw new Error('stop on source did not complete');
+  } else {
+    // Stopped → cross-host transfer/fetch. The target host writes
+    // partial files to its jail during the transfer; if state stays
+    // 'stopped' and host_id still points at source, the target's
+    // heartbeat will report the half-filled dir in diskJailDirs and
+    // the CP's reap-query will tell the target to RemoveAll mid-write
+    // (the query only spares host_id=this_host OR state='migrating').
+    // Flip to migrating BEFORE the transfer so the reap-query keeps
+    // the dir; restored to 'stopped' (or 'starting') below.
+    await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, sandboxId));
   }
 
-  // Step 2: copy vms/<id>/ from source dataRoot to target dataRoot. The SOURCE
-  // host-agent does the copy (it runs as root and has the right permissions).
-  // Same physical box → cp; different box → rsync over ssh.
-  // Bug we hit: null === null is true, so two distinct hosts both lacking
-  // internalIp would have been classified as same-box. Only equate when both
-  // sides actually have an internal IP set.
-  const sameBox =
-    src.publicIp === tgt.publicIp ||
-    (!!src.internalIp && !!tgt.internalIp && src.internalIp === tgt.internalIp);
-  const xferCmd = await enqueueHostCommand({
-    hostId: src.id, sandboxId, op: 'sandbox.transfer',
-    payload: {
-      sandboxId,
-      targetPath: `${tgtRoot}/vms`,
-      targetHost: sameBox ? '' : tgt.publicIp,
-    },
-  });
-  // 10 min: a 16 GB rootfs over a 200 Mbps inter-host link sits around 11
-  // min uncompressed, but rsync skips empty/sparse blocks so it's normally
-  // ~3 min for kortix-computer. 60s was the original default and immediately
-  // tripped on any sandbox bigger than ~1 GB.
-  if (!await waitCommand(xferCmd, 600000)) throw new Error('transfer to target did not complete');
+  // Step 2: get the sandbox's bytes onto the target host.
+  //
+  // Fast path (CAS): if the source host already uploaded S3 refs after
+  // the last pause (sbx.snapRefs*Key columns populated, set via the
+  // /internal/hosts/:id/sandboxes/:sbxId/snap-refs endpoint), the
+  // target pulls rootfs + memory chunks from S3 in parallel. The
+  // per-host /var/dnah/data/cas-chunks cache means any chunk already
+  // on the target (zero pages, template-shared chunks, prior tenants)
+  // is free — typical kortix-computer cross-host pull moves ~1-2 GB
+  // over the wire vs. 17-25 GB for a full rsync.
+  //
+  // Slow path (rsync): everything else — sandbox built before the S3
+  // upload feature, S3 upload still in flight, or PT_STOP_SNAP_S3
+  // disabled on the source. The source host streams the bytes over
+  // ssh to the target via the existing sandbox.transfer command.
+  //
+  // We always prefer fast path when refs exist AND the target host is
+  // S3-capable. If fast path fails (S3 outage, target lacks S3 config),
+  // we fall back to rsync rather than fail migration.
+  const haveS3Refs = !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey);
+  const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
+  let fastPathOk = false;
+  if (haveS3Refs && tgtS3Capable) {
+    const fetchCmd = await enqueueHostCommand({
+      hostId: tgt.id, sandboxId, op: 'sandbox.fetch_snap',
+      payload: {
+        sandboxId,
+        refs: {
+          rootfsManifestKey: sbx.snapRefsRootfsKey,
+          rootfsSizeBytes:   sbx.snapRefsRootfsSize ?? 0,
+          memManifestKey:    sbx.snapRefsMemKey,
+          memSizeBytes:      sbx.snapRefsMemSize ?? 0,
+          sidecarS3Key:      sbx.snapRefsSidecarKey ?? '',
+          s3Bucket:          sbx.snapRefsBucket ?? '',
+        },
+      },
+    });
+    // 10 min cap: dominated by S3 GET throughput on the target, parallel
+    // chunk fetches at default parallelism=16 — a fully cold 8 GiB pull
+    // is ~30-60 s in a tight DC, way under the cap. The cap exists for
+    // unhealthy target hosts where the cmd never gets picked up.
+    fastPathOk = await waitCommand(fetchCmd, 600000);
+    if (!fastPathOk) {
+      console.warn(`[migrate] ${sandboxId}: S3 fast path failed (cmd=${fetchCmd}), falling back to rsync`);
+    }
+  }
+  if (!fastPathOk) {
+    // Same-box vs cross-box decision for rsync source. Bug we hit:
+    // null === null is true, so two distinct hosts both lacking
+    // internalIp would have been classified as same-box. Only equate
+    // when both sides actually have an internal IP set.
+    const sameBox =
+      src.publicIp === tgt.publicIp ||
+      (!!src.internalIp && !!tgt.internalIp && src.internalIp === tgt.internalIp);
+    const xferCmd = await enqueueHostCommand({
+      hostId: src.id, sandboxId, op: 'sandbox.transfer',
+      payload: {
+        sandboxId,
+        targetPath: `${tgtRoot}/vms`,
+        targetHost: sameBox ? '' : tgt.publicIp,
+      },
+    });
+    // 10 min: a 16 GB rootfs over a 200 Mbps inter-host link sits around 11
+    // min uncompressed, but rsync skips empty/sparse blocks so it's normally
+    // ~3 min for kortix-computer. 60s was the original default and immediately
+    // tripped on any sandbox bigger than ~1 GB.
+    if (!await waitCommand(xferCmd, 600000)) throw new Error('transfer to target did not complete');
+  }
 
   // Step 3: flip the host_id pointer.
   await db.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
 
-  // Step 4: start on target if it was running before.
+  // Step 4: start on target if it was running before. If the sandbox
+  // entered migration in state='stopped' (we forced 'migrating' for
+  // the duration), restore 'stopped' now so callers don't see a
+  // permanently-stuck 'migrating' row.
   if (startedRunning && !opts.keepStopped) {
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
     await enqueueHostCommand({
@@ -81,6 +140,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       payload: { sandboxId },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
+  } else if (!startedRunning) {
+    await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, sandboxId));
   }
 
   // Step 5: cleanup source's dir (best-effort). Queued on source host-agent

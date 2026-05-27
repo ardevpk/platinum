@@ -142,6 +142,12 @@ const HeartbeatBody = z.object({
     availBytes: z.number().int().nonnegative(),
     usedPct:    z.number().int().min(0).max(100),
   })).optional(),
+  // True when the host-agent has BOTH s3Client and casMat initialized
+  // (PT_S3_* env vars populated at startup). Stamped into hosts.metadata
+  // so the migration path can decide whether to enqueue sandbox.fetch_snap
+  // (S3 CAS pull on target) vs. fall back to sandbox.transfer (rsync from
+  // source). False = legacy host or S3 unconfigured → rsync only.
+  s3Configured: z.boolean().optional(),
 });
 
 const CompleteBody = z.object({
@@ -327,9 +333,10 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
+      if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
       if (body.cpuUsedPct  !== undefined) md.cpu_used_pct  = Math.round(body.cpuUsedPct  * 10) / 10;
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
@@ -882,5 +889,57 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       } catch {}
     }
 
+    return c.json({ ok: true });
+  })
+
+  // Cross-host fast-resume — host-agent reports S3 refs for a paused
+  // sandbox's rootfs + memory dump after async upload completes. The
+  // migration path reads these to skip rsync and pull the snap chunked
+  // from S3 instead. Strictly best-effort on the host side: a missing
+  // POST here means the sandbox's snap stays local-only and cross-host
+  // /resume falls back to the existing rsync transfer (no regression).
+  //
+  // Auth: same internal-host bearer the heartbeat + commands/complete
+  // routes use (host-bound api key with scopes ['host:*'], promoted to
+  // admin role by auth.ts:138). The :id in the path is the HOST id; we
+  // verify the sandbox actually belongs to that host before writing —
+  // otherwise a compromised host could overwrite snap pointers for
+  // sandboxes hosted elsewhere.
+  .post('/:id/sandboxes/:sbxId/snap-refs', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const sbxId = c.req.param('sbxId');
+    const body = (await c.req.json().catch(() => null)) as null | {
+      rootfsManifestKey?: string;
+      rootfsSizeBytes?: number;
+      memManifestKey?: string;
+      memSizeBytes?: number;
+      sidecarS3Key?: string;
+      sidecarSizeBytes?: number;
+      s3Bucket?: string;
+    };
+    if (!body) return c.json({ error: 'invalid json' }, 400);
+    // Verify host ownership. Cross-host write would corrupt the pointer:
+    // imagine host-A's bad heartbeat sneaking a snap-ref claim onto a
+    // sandbox that's actively running on host-B. The sandbox's hostId
+    // is authoritative for *where the sandbox is right now*; we accept
+    // the write only if the reporting host matches.
+    const [sbx] = await db.select({ hostId: sandboxes.hostId, state: sandboxes.state })
+      .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+    if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
+    if (sbx.hostId !== hostId) {
+      return c.json({ error: 'sandbox not on this host', hostId: sbx.hostId, state: sbx.state }, 409);
+    }
+    const upd: any = {
+      snapRefsBucket:     body.s3Bucket ?? null,
+      snapRefsRootfsKey:  body.rootfsManifestKey ?? null,
+      snapRefsRootfsSize: body.rootfsSizeBytes ?? null,
+      snapRefsMemKey:     body.memManifestKey ?? null,
+      snapRefsMemSize:    body.memSizeBytes ?? null,
+      snapRefsSidecarKey: body.sidecarS3Key ?? null,
+      snapRefsUploadedAt: new Date(),
+    };
+    await db.update(sandboxes).set(upd).where(eq(sandboxes.id, sbxId));
     return c.json({ ok: true });
   });

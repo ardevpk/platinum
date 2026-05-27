@@ -631,6 +631,14 @@ func heartbeatLoop(ctx context.Context) {
 			for id := range vms { owned = append(owned, id); inMap[id] = struct{}{} }
 			vmsMu.Unlock()
 			body := map[string]any{ "ownedSandboxes": owned }
+			// Advertise S3/CAS capability so the migration path knows whether
+			// the cross-host fast-resume CAS pull is available on this host.
+			// Without this, the CP can't tell if `sandbox.fetch_snap` would
+			// succeed on a target and would have to attempt + observe failure
+			// every time — wasted round-trip. True iff s3Client AND casMat
+			// are both non-nil (both are set together in main() when the
+			// PT_S3_* env vars are populated).
+			body["s3Configured"] = s3Client != nil && casMat != nil
 			// Actual host CPU% over the last heartbeat interval — cheap (~50 µs
 			// to read /proc/stat) and gives the CP a number it can alert on
 			// without needing per-host Prometheus scraping. Sent every tick
@@ -1301,6 +1309,46 @@ func handle(ctx context.Context, c hostCommand) {
 		_ = json.Unmarshal(c.Payload, &p)
 		_ = os.RemoveAll(filepath.Join(dataRoot, "vms", p.SandboxID))
 		result = map[string]any{"ok": true}
+
+	case "sandbox.fetch_snap":
+		// Cross-host fast resume: target host pulls rootfs + stop-snap from
+		// S3 via CAS (chunks hit the per-host /var/dnah/data/cas-chunks
+		// cache wherever they already exist) instead of rsync-from-source.
+		// Comparable to E2B's per-node NFS-cache wrapper + BuildBuddy's
+		// SHA-keyed chunk reuse — primitives #1 + #2 from competitor
+		// research (see git log).
+		//
+		// On any failure the cmd is marked failed and the CP-side migration
+		// path falls back to its existing rsync-over-ssh transfer. Never
+		// destroys local-disk state of a sandbox already on this host.
+		var p struct {
+			SandboxID string   `json:"sandboxId"`
+			Refs      SnapRefs `json:"refs"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if p.SandboxID == "" {
+			errMsg = "fetch_snap: missing sandboxId"
+			break
+		}
+		if !p.Refs.HasMemory() && !p.Refs.HasRootfs() {
+			errMsg = "fetch_snap: refs empty (no rootfs/memory pointer)"
+			break
+		}
+		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		t0 := time.Now()
+		fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		ferr := downloadVMDirFromS3(fctx, p.SandboxID, jailDir, p.Refs)
+		fcancel()
+		if ferr != nil {
+			errMsg = fmt.Sprintf("fetch_snap: %v", ferr)
+			break
+		}
+		result = map[string]any{
+			"ok":          true,
+			"took_ms":     time.Since(t0).Milliseconds(),
+			"rootfsBytes": p.Refs.RootfsSizeBytes,
+			"memBytes":    p.Refs.MemSizeBytes,
+		}
 
 	case "snapshot.delete":
 		// Remove an on-disk snapshot dir. Without this, snapshot DB rows could

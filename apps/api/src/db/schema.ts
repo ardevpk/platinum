@@ -298,6 +298,21 @@ export const sandboxes = pgTable('sandboxes', {
   // Set on /restore-from-backup so we can show lineage in the panel and
   // unwind a bad migration ("which host was this on before?").
   prevHostId:         text('prev_host_id'),
+  // Cross-host fast-resume — S3 refs for this sandbox's pause-time state.
+  // Set by the source host-agent's async upload after pauseAndSave. When
+  // present, the migration path enqueues sandbox.fetch_snap on the target
+  // (parallel CAS pull from S3) instead of sandbox.transfer (rsync over
+  // ssh from the source). Empty fields = fall back to rsync. snapRefsBucket
+  // is recorded explicitly so the target host can pull even if the global
+  // PT_S3_BUCKET moved between pause and resume — keys are absolute within
+  // whatever bucket is named.
+  snapRefsBucket:        text('snap_refs_bucket'),
+  snapRefsRootfsKey:     text('snap_refs_rootfs_key'),     // vms/<sbx>/rootfs.manifest
+  snapRefsRootfsSize:    bigint('snap_refs_rootfs_size', { mode: 'number' }),
+  snapRefsMemKey:        text('snap_refs_mem_key'),         // vms/<sbx>/memory.manifest
+  snapRefsMemSize:       bigint('snap_refs_mem_size', { mode: 'number' }),
+  snapRefsSidecarKey:    text('snap_refs_sidecar_key'),     // vms/<sbx>/sidecar.tar
+  snapRefsUploadedAt:    timestamp('snap_refs_uploaded_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }),
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
