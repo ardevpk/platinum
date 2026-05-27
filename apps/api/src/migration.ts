@@ -79,6 +79,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const haveS3Refs = !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey);
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
   let fastPathOk = false;
+  let fetchMs = 0;
+  let fetchResult: any = null;
   if (haveS3Refs && tgtS3Capable) {
     const fetchCmd = await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.fetch_snap',
@@ -98,9 +100,17 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // chunk fetches at default parallelism=16 — a fully cold 8 GiB pull
     // is ~30-60 s in a tight DC, way under the cap. The cap exists for
     // unhealthy target hosts where the cmd never gets picked up.
+    const tFetch = Date.now();
     fastPathOk = await waitCommand(fetchCmd, 600000);
+    fetchMs = Date.now() - tFetch;
     if (!fastPathOk) {
-      console.warn(`[migrate] ${sandboxId}: S3 fast path failed (cmd=${fetchCmd}), falling back to rsync`);
+      console.warn(`[migrate] ${sandboxId}: S3 fast path failed (cmd=${fetchCmd} after=${fetchMs}ms), falling back to rsync`);
+    } else {
+      // Pull the fetch_snap result for the warm-vs-cold breakdown.
+      // Used in the summary log line below + future Grafana panels.
+      const r = await db.execute(sql`SELECT result FROM ${hostCommands} WHERE id = ${fetchCmd} LIMIT 1`);
+      const row = (r as any[])[0];
+      fetchResult = row?.result ?? null;
     }
   }
   if (!fastPathOk) {
@@ -152,6 +162,19 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   });
 
   const [final] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+
+  // FAA observability: single summary line per migration. Operator + future
+  // metrics scraper can answer "is the fast path actually winning?" without
+  // join-grepping host-agent + CP logs. Keys: via=fast|rsync, fetch_ms,
+  // and the per-object byte breakdown for warm-vs-cold cache analysis
+  // (chunks-from-S3 vs chunks-from-local-cache; the host-agent's
+  // sandbox.fetch_snap result carries these).
+  const fr = (fetchResult ?? {}) as any;
+  const via = fastPathOk ? 'fast' : 'rsync';
+  console.log(
+    `[migrate] ${sandboxId}: ${src.id} → ${tgt.id} via=${via} fetch_ms=${fetchMs} ` +
+    `rootfs_bytes=${fr.rootfsBytes ?? 0} mem_bytes=${fr.memBytes ?? 0} final=${final!.state}`,
+  );
   return { ok: true, targetHostId: tgt.id, finalState: final!.state };
 }
 

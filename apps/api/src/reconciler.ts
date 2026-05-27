@@ -539,7 +539,9 @@ async function cycle(): Promise<void> {
       DELETE FROM ${sandboxes}
        WHERE deleted_at IS NOT NULL
          AND deleted_at < NOW() - INTERVAL '30 days'
-       RETURNING id, archive_s3_key, backup_s3_key
+       RETURNING id,
+                 archive_s3_key, backup_s3_key,
+                 snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key
     `);
     if ((reapedSbxs as any[]).length > 100) {
       console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>30d)`);
@@ -548,6 +550,17 @@ async function cycle(): Promise<void> {
     for (const r of (reapedSbxs as any[])) {
       if (r.archive_s3_key) s3Keys.push(r.archive_s3_key as string);
       if (r.backup_s3_key)  s3Keys.push(r.backup_s3_key as string);
+      // Cross-host fast-resume snap pointers. The MANIFESTS are
+      // per-sandbox and orphan immediately when the sandbox row is
+      // hard-deleted. The CHUNKS they reference are shared across
+      // sandboxes (CAS keyed by content hash), so deleting them here
+      // would silently break other sandboxes' snap restores — that's
+      // why we only reap the manifests + sidecar. Chunk-level GC is
+      // a separate sweeper (refcount walk) — out of scope for the
+      // per-sandbox reaper below.
+      if (r.snap_refs_rootfs_key)  s3Keys.push(r.snap_refs_rootfs_key  as string);
+      if (r.snap_refs_mem_key)     s3Keys.push(r.snap_refs_mem_key     as string);
+      if (r.snap_refs_sidecar_key) s3Keys.push(r.snap_refs_sidecar_key as string);
     }
     if (s3Keys.length) void reapS3Keys(s3Keys);
 
