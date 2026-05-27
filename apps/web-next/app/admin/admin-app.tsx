@@ -1,0 +1,2058 @@
+// @ts-nocheck — verbatim port of apps/web/admin.html (~2000 LOC of htm
+// templates + untyped React). Strict types come in the redesign pass.
+'use client';
+
+// Admin panel — 1:1 port of apps/web/admin.html. Same lift-and-rewrite as
+// dashboard: CDN ESM imports → npm; tagged-template htm preserved; createRoot
+// boot dropped because Next.js mounts the default-exported component.
+//
+// xterm.js used to be loaded via <script> tags so window.Terminal / FitAddon
+// were globals — we re-publish them from the npm imports below so the existing
+// `new window.Terminal(...)` references in TerminalModal keep working.
+
+/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
+
+import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import htm from 'htm';
+import {
+  Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
+  Server, Box, FileBox, Activity, ClipboardList, DollarSign, LogOut, RefreshCw,
+  Plus, ChevronRight, Cpu, MemoryStick, HardDrive, Network,
+  Gauge, TrendingUp, AlertTriangle, AlertCircle, CheckCircle2, Users, Clock,
+  ShieldOff,
+} from 'lucide-react';
+import { Terminal } from 'xterm';
+import { FitAddon } from 'xterm-addon-fit';
+import 'xterm/css/xterm.css';
+import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+
+// Re-publish xterm as globals so the original `new window.Terminal({...})` and
+// `new window.FitAddon.FitAddon()` code paths in TerminalModal still resolve.
+if (typeof window !== 'undefined') {
+  (window as any).Terminal = Terminal;
+  (window as any).FitAddon = { FitAddon };
+}
+
+const html = htm.bind(React.createElement as any) as any;
+
+
+const BUILD = 'v6 · 2026-05-16 · ui sweep · spawn modal · sticky sidebar';
+
+// ── auth ─────────────────────────────────────────────────────────────────
+// Admin panel auth is Google OAuth only — Better Auth `pt.session_token`
+// cookie (domain=.platinum.dev) issued by /api/auth/sign-in/social. The
+// backend then enforces bauth_user.role='admin' on /internal/admin/*.
+// The `token` prop threaded through components is a vestigial placeholder
+// (COOKIE_SENTINEL) — apiFetch always uses credentials:'include', no Bearer.
+// Note: the host-agent still uses ADMIN_TOKEN bearer auth on the wire — that
+// path lives in the backend, not in this UI.
+const COOKIE_SENTINEL = '__cookie__';
+
+async function apiFetch(path, _token, opts = {}) {
+  return fetch(path, {
+    ...opts,
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+  });
+}
+async function apiJSON(path, token, opts = {}) {
+  const r = await apiFetch(path, token, opts);
+  if (r.status === 401) { tokenStore.clear(); throw new Error('401'); }
+  if (!r.ok) throw new Error(`${r.status} ${await r.text().catch(() => '')}`);
+  return r.json();
+}
+
+// ── primitives ───────────────────────────────────────────────────────────
+const Btn = ({ variant = 'subtle', size = 'md', className = '', ...p }) => {
+  const v = {
+    primary: 'bg-purple-600 hover:bg-purple-500 text-white',
+    subtle:  'bg-transparent hover:bg-zinc-900 text-zinc-300 border border-zinc-800 hover:border-zinc-700',
+    ghost:   'bg-transparent hover:bg-zinc-900 text-zinc-300',
+    danger:  'bg-red-700 hover:bg-red-600 text-white',
+    accent:  'bg-zinc-900 hover:bg-zinc-800 text-purple-300 border border-zinc-800',
+  }[variant];
+  const s = { sm: 'px-2 py-1 text-[11px]', md: 'px-3 py-1.5 text-xs', lg: 'px-4 py-2 text-sm' }[size];
+  return html`<button class=${`${v} ${s} transition disabled:opacity-40 disabled:cursor-not-allowed ${className}`} ...${p} />`;
+};
+
+const IconBtn = ({ icon: Icon, label, onClick, tone = 'default', disabled, loading }) => {
+  const tones = {
+    default: 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900',
+    primary: 'text-purple-300 hover:text-purple-100 hover:bg-purple-900/30',
+    danger:  'text-red-300 hover:text-red-100 hover:bg-red-900/30',
+    success: 'text-emerald-300 hover:text-emerald-100 hover:bg-emerald-900/30',
+  };
+  return html`
+    <button title=${label} aria-label=${label} disabled=${disabled || loading} onClick=${onClick}
+      class=${`relative inline-flex items-center justify-center w-7 h-7 transition disabled:opacity-30 disabled:cursor-not-allowed ${tones[tone] || tones.default}`}>
+      ${loading ? html`<${Spinner} />` : html`<${Icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />`}
+    </button>`;
+};
+
+const Spinner = () => html`<svg class="animate-spin h-3.5 w-3.5 text-zinc-400 inline-block" viewBox="0 0 24 24" fill="none">
+  <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/>
+  <path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" class="opacity-75"/></svg>`;
+
+const Badge = ({ state, children }) => {
+  const c = {
+    running:'text-emerald-300 border-emerald-500/40',
+    ready:  'text-emerald-300 border-emerald-500/40',
+    done:   'text-emerald-300 border-emerald-500/40',
+    stopped:'text-zinc-300 border-zinc-700',
+    archived:'text-blue-300 border-blue-500/40',
+    provisioning:'text-amber-300 border-amber-500/40',
+    starting:'text-amber-300 border-amber-500/40',
+    stopping:'text-amber-300 border-amber-500/40',
+    resuming:'text-amber-300 border-amber-500/40',
+    unarchiving:'text-amber-300 border-amber-500/40',
+    pending:'text-amber-300 border-amber-500/40',
+    'failed-start':'text-red-300 border-red-500/40',
+    failed: 'text-red-300 border-red-500/40',
+    lost:   'text-red-300 border-red-500/40',
+    // New host parked at verifying until host-agent self-test passes. The
+    // scheduler treats it the same as draining (skip) — surface it amber
+    // so the operator sees something's pending.
+    verifying:   'text-amber-300 border-amber-500/40',
+    draining:    'text-amber-300 border-amber-500/40',
+    quarantined: 'text-red-300 border-red-500/40',
+    // 'installing' fires from install.sh's announce — the host appears in
+    // the dashboard the moment the operator pastes curl|bash, well before
+    // the post-reboot host-agent register. Cyan so it visually pops out as
+    // "in-progress, monitor me" rather than just amber-pending.
+    installing:  'text-cyan-300 border-cyan-500/40',
+  }[state] || 'text-zinc-400 border-zinc-700';
+  return html`<span class=${`inline-flex items-center px-1.5 py-0.5 text-[10px] tracking-wider uppercase border ${c}`}>${children ?? state}</span>`;
+};
+
+const Card = ({ className = '', title, action, children }) => html`
+  <div class=${`border border-zinc-800 bg-black/40 ${className}`}>
+    ${title && html`
+      <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
+        <span class="text-[11px] uppercase tracking-wider text-zinc-500">${title}</span>
+        ${action}
+      </div>`}
+    ${children}
+  </div>`;
+
+const Modal = ({ title, onClose, children, wide }) => html`
+  <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+    onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div class=${`w-full ${wide ? 'max-w-3xl' : 'max-w-md'} bg-[#0a0a0a] border border-zinc-800`}>
+      <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
+        <span class="text-[11px] uppercase tracking-wider text-zinc-400">${title}</span>
+        <button onClick=${onClose} class="w-7 h-7 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
+          <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+        </button>
+      </div>
+      <div class="p-4">${children}</div>
+    </div>
+  </div>`;
+
+const Field = ({ label, hint, children }) => html`
+  <label class="block mb-3">
+    <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">${label}</div>
+    ${children}
+    ${hint && html`<div class="text-[10px] text-zinc-600 mt-1">${hint}</div>`}
+  </label>`;
+
+const Input = ({ className = '', ...p }) => html`
+  <input class=${`w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-purple-500 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-purple-600/40 ${className}`} ...${p} />`;
+
+const Select = ({ className = '', children, ...p }) => html`
+  <select class=${`w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-purple-500 px-2 py-1.5 text-xs outline-none ${className}`} ...${p}>${children}</select>`;
+
+// ── hooks ─────────────────────────────────────────────────────────────────
+const useInterval = (fn, ms) => {
+  const ref = useRef(fn); ref.current = fn;
+  useEffect(() => { const id = setInterval(() => ref.current(), ms); return () => clearInterval(id); }, [ms]);
+};
+const useFetch = (path, token, ms) => {
+  const [data, setData] = useState(null);
+  const [err, setErr] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const load = useCallback(async () => {
+    try { setData(await apiJSON(path, token)); setErr(null); }
+    catch (e) { setErr(e.message); }
+    finally { setLoading(false); }
+  }, [path, token]);
+  useEffect(() => { load(); }, [load]);
+  useInterval(load, ms);
+  return { data, err, loading, reload: load };
+};
+
+// ── shared pager + paginated fetch hook ──────────────────────────────────
+const Pager = ({ total, offset, limit, has_more, onOffset, onLimit, sizes = [25, 50, 100, 200] }) => {
+  const start = total === 0 ? 0 : offset + 1;
+  const end   = Math.min(offset + limit, total);
+  const page  = Math.floor(offset / limit) + 1;
+  const pages = Math.max(1, Math.ceil(total / limit));
+  return html`
+    <div class="flex items-center justify-between gap-3 px-3 py-2 border-t border-zinc-800 text-[11px]">
+      <div class="text-zinc-500 tabular-nums">
+        ${total === 0 ? 'no rows' : `${start.toLocaleString()}–${end.toLocaleString()} of ${total.toLocaleString()}`}
+      </div>
+      <div class="flex items-center gap-3">
+        <span class="text-zinc-600">size</span>
+        <select value=${limit} onChange=${e => onLimit(parseInt(e.target.value))}
+                class="bg-black border border-zinc-800 px-1.5 py-0.5 text-[11px]">
+          ${sizes.map(s => html`<option key=${s} value=${s}>${s}</option>`)}
+        </select>
+        <span class="text-zinc-600 tabular-nums ml-2">page ${page} / ${pages}</span>
+        <button onClick=${() => onOffset(Math.max(0, offset - limit))} disabled=${offset === 0}
+                class="border border-zinc-800 px-2 py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">‹ prev</button>
+        <button onClick=${() => has_more && onOffset(offset + limit)} disabled=${!has_more}
+                class="border border-zinc-800 px-2 py-0.5 hover:bg-zinc-900 disabled:opacity-30 disabled:cursor-default">next ›</button>
+      </div>
+    </div>`;
+};
+
+const useDebounced = (value, ms = 300) => {
+  const [v, setV] = useState(value);
+  useEffect(() => { const t = setTimeout(() => setV(value), ms); return () => clearTimeout(t); }, [value, ms]);
+  return v;
+};
+
+const usePaginated = (baseUrl, token, { limit, offset, q, extra }, pollMs = 0) => {
+  const [data, setData] = useState({ rows: [], total: 0, has_more: false });
+  const [err, setErr]   = useState(null);
+  const [loading, setLoading] = useState(true);
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (q) params.set('q', q);
+  for (const [k, v] of Object.entries(extra || {})) if (v !== undefined && v !== '' && v !== 'all') params.set(k, String(v));
+  const url = `${baseUrl}?${params}`;
+  const load = useCallback(async () => {
+    try { setData(await apiJSON(url, token)); setErr(null); }
+    catch (e) { setErr(e.message); }
+    finally { setLoading(false); }
+  }, [url, token]);
+  useEffect(() => { load(); }, [load]);
+  useInterval(load, pollMs);
+  return { data, err, loading, reload: load };
+};
+
+// ── helpers ──────────────────────────────────────────────────────────────
+const ageStr = (ts) => {
+  if (!ts) return '—';
+  const t = new Date(ts).getTime();
+  if (!Number.isFinite(t)) return '—';
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.round(s/60)}m`;
+  if (s < 86400) return `${Math.round(s/3600)}h`;
+  return `${Math.round(s/86400)}d`;
+};
+const timeStr = (ts) => {
+  if (!ts) return '—';
+  const d = new Date(ts);
+  return Number.isFinite(d.getTime()) ? d.toISOString().slice(11, 19) : '—';
+};
+
+// ── LOGIN ────────────────────────────────────────────────────────────────
+// Google OAuth only. The admin-role gate is enforced on the backend
+// (bauth_user.role='admin' check inside authBetterAuth → /internal/* gate).
+// Bearer-token paste was removed 2026-05-23 — host-agent still uses
+// ADMIN_TOKEN on the wire, but humans always go through Google.
+const API_BASE = ''; // same-origin — Caddy routes /api/auth/* + /internal/* to bun
+const Login = ({ hint }) => {
+  const [err, setErr] = useState(hint || '');
+  const [busy, setBusy] = useState(false);
+  const oauthGoogle = async () => {
+    setBusy(true); setErr('');
+    try {
+      const r = await fetch(API_BASE + '/api/auth/sign-in/social', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'google', callbackURL: window.location.origin + '/_admin/' }),
+      });
+      const j = await r.json();
+      if (j?.url) { window.location.href = j.url; return; }
+      setErr(j?.message || j?.error || 'oauth init failed');
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  return html`
+    <div class="min-h-screen grid-bg flex items-center justify-center px-4">
+      <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
+        <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
+          <span class="text-purple-400">⬢</span>
+          <span class="text-sm font-medium">platinum</span>
+          <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
+        </div>
+        <div class="p-5">
+          <p class="text-[11px] text-zinc-500 mb-4">Operator panel — staff only.</p>
+          <${Btn} variant="primary" size="lg" onClick=${oauthGoogle} className="w-full" disabled=${busy}>
+            ${busy ? html`<${Spinner} /><span class="ml-2">redirecting…</span>` : 'continue with Google'}
+          <//>
+          ${err && html`<p class="text-red-400 text-[11px] mt-3 text-center">${err}</p>`}
+        </div>
+        <div class="px-4 py-2 border-t border-zinc-800 text-[10px] text-zinc-600 tracking-wider">${BUILD}</div>
+      </div>
+    </div>`;
+};
+
+// ── DASHBOARD STATS ──────────────────────────────────────────────────────
+const Stat = ({ label, value, sub }) => html`
+  <div class="border border-zinc-800 bg-black/40 px-3 py-3">
+    <div class="text-[10px] uppercase tracking-wider text-zinc-500">${label}</div>
+    <div class="text-2xl mt-1 tabular-nums">${value}</div>
+    <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
+  </div>`;
+
+const OverviewBar = ({ data }) => {
+  const stats = data?.stats || {};
+  const running = stats.running || 0;
+  const provisioning = (stats.provisioning || 0) + (stats.starting || 0) + (stats.resuming || 0) + (stats.unarchiving || 0);
+  return html`
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
+      <${Stat} label="hosts"        value=${(data?.hosts || []).length} sub=${`${(data?.hosts || []).filter(h => h.state === 'ready').length} ready`} />
+      <${Stat} label="running"      value=${running} sub="sandboxes" />
+      <${Stat} label="provisioning" value=${provisioning} sub="in flight" />
+      <${Stat} label="templates"    value=${(data?.templates || []).length} sub="available" />
+    </div>`;
+};
+
+// ── HOSTS ────────────────────────────────────────────────────────────────
+// Host action buttons — enable / drain / quarantine / delete.
+// Hits /v1/admin/hosts/:id/state for state changes, DELETE for removal.
+// State machine (host-agent + scheduler enforce these):
+//   verifying    → set by /register for new bootstrap-token hosts;
+//                  host-agent flips → ready after self-test
+//   ready        → scheduler places sandboxes here
+//   draining     → scheduler skips; existing sandboxes keep running
+//   quarantined  → scheduler skips; operator must promote back to ready
+//   lost         → set by reconciler after 5 min of no heartbeat (auto-recovers
+//                  on next heartbeat). Not directly settable.
+const HostActions = ({ host, onAction }) => {
+  const [busy, setBusy] = useState(null);
+  const setState = async (state, opts = {}) => {
+    const label = host.id.slice(0, 24);
+    if (opts.confirm && !confirm(`${state.toUpperCase()} ${label}?\n\n${opts.warning || ''}`)) return;
+    setBusy(state);
+    try {
+      const r = await fetch(`/v1/admin/hosts/${host.id}/state`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ state }),
+      });
+      if (!r.ok) {
+        const txt = await r.text();
+        alert(`set state=${state} failed: ${r.status} ${txt}`);
+      } else {
+        onAction?.(`${label} → ${state}`);
+      }
+    } finally { setBusy(null); }
+  };
+  const remove = async () => {
+    const label = host.id.slice(0, 24);
+    if (!confirm(`DELETE ${label}?\n\nIrreversible. The host's row + apiKey are removed from the DB. Any sandboxes still on it must be drained first or the delete will be refused.`)) return;
+    setBusy('delete');
+    try {
+      const r = await fetch(`/v1/admin/hosts/${host.id}`, { method: 'DELETE', credentials: 'include' });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) alert(`delete failed: ${r.status} ${j.error || ''}${j.sandbox_count ? ` (${j.sandbox_count} sandbox(es) — drain first)` : ''}`);
+      else onAction?.(`${label} deleted`);
+    } finally { setBusy(null); }
+  };
+  // Build the set of available actions based on current state.
+  const st = host.state;
+  return html`
+    <div class="flex items-center gap-0.5">
+      ${st !== 'ready' && st !== 'lost' && html`
+        <${IconBtn} icon=${Play} label=${st === 'verifying' ? 'force ready (skip self-test)' : 'enable (scheduler will place sandboxes)'} tone="success" loading=${busy === 'ready'} onClick=${() => setState('ready', {confirm: st === 'verifying', warning: 'self-test has not signalled ready yet. Force only if you trust this host.'})} />
+      `}
+      ${st === 'ready' && html`
+        <${IconBtn} icon=${Pause} label="drain (existing sandboxes keep running, no new placements)" loading=${busy === 'draining'} onClick=${() => setState('draining')} />
+      `}
+      ${st !== 'quarantined' && st !== 'verifying' && html`
+        <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing sandboxes here. Operator must re-enable manually.'})} />
+      `}
+      <${IconBtn} icon=${Trash2} label="delete host (irreversible)" tone="danger" loading=${busy === 'delete'} onClick=${remove} />
+    </div>`;
+};
+
+// macOS-style storage panel — stacked bar + click-to-expand per-category
+// breakdown. Reads from host.metadata.diskUsage (shipped every ~30 s by
+// host-agent presence.go scanDiskUsage). Falls back to a one-line text
+// hint when the heartbeat hasn't carried diskUsage yet (older host-agents
+// or fresh host that hasn't sent its 6th tick).
+//
+// Categories come pre-ordered from the host-agent. Colour assignment is
+// stable + indexed by position so a new category that gets added later
+// gets a deterministic colour without changing existing ones.
+const STORAGE_COLORS = [
+  'bg-red-500',     // templates    — biggest, most-changing
+  'bg-orange-500',  // cas-chunks
+  'bg-yellow-500',  // vms          — per-sandbox disks (reflinked, so usually small)
+  'bg-blue-500',    // snapshots
+  'bg-emerald-500', // volumes
+  'bg-cyan-500',    // builds
+  'bg-purple-500',  // logs
+];
+const STORAGE_TEXT = [
+  'text-red-300', 'text-orange-300', 'text-yellow-300', 'text-blue-300',
+  'text-emerald-300', 'text-cyan-300', 'text-purple-300',
+];
+const STORAGE_DOT = [
+  '●', // ●  — same dot for every category, color carries the meaning
+];
+
+// Templates detail rows for the click-to-expand inside the storage panel.
+// Re-uses host.metadata.templatePresence which the host-agent already
+// ships, so no new heartbeat field.
+const StorageTemplatesDetail = ({ host }) => {
+  const tpls = host?.metadata?.templatePresence?.templates ?? [];
+  if (!tpls.length) return html`<div class="text-[10px] text-zinc-600 px-3 py-2">no templates materialized</div>`;
+  const sorted = [...tpls].sort((a, b) => (b.sizeBytes||0) - (a.sizeBytes||0));
+  return html`
+    <div class="px-3 py-1.5 space-y-0.5">
+      ${sorted.map(t => html`
+        <div key=${t.name} class="flex justify-between text-[10px]">
+          <span class=${`truncate ${t.hasRootfs ? 'text-zinc-300' : 'text-zinc-600 italic'}`} title=${t.name}>
+            ${t.hasRootfs ? '●' : '○'} ${t.name}
+          </span>
+          <span class="tabular-nums text-zinc-500 shrink-0">${fmtBytes(t.sizeBytes || 0)}</span>
+        </div>`)}
+    </div>`;
+};
+
+// CAS chunks detail — just count + bytes from templatePresence (host-agent
+// reports both alongside the templates list).
+const StorageChunksDetail = ({ host }) => {
+  const tp = host?.metadata?.templatePresence;
+  if (!tp) return html`<div class="text-[10px] text-zinc-600 px-3 py-2">no chunk stats</div>`;
+  return html`
+    <div class="px-3 py-1.5 space-y-0.5 text-[10px]">
+      <div class="flex justify-between"><span class="text-zinc-500">chunks cached</span><span class="text-zinc-300 tabular-nums">${(tp.casChunksCount ?? 0).toLocaleString()}</span></div>
+      <div class="flex justify-between"><span class="text-zinc-500">bytes</span><span class="text-zinc-300 tabular-nums">${fmtBytes(tp.casChunksBytes ?? 0)}</span></div>
+      <div class="flex justify-between"><span class="text-zinc-500">avg chunk</span><span class="text-zinc-300 tabular-nums">${tp.casChunksCount ? fmtBytes((tp.casChunksBytes ?? 0) / tp.casChunksCount) : '—'}</span></div>
+    </div>`;
+};
+
+const HostStoragePanel = ({ host }) => {
+  const [expanded, setExpanded] = useState(null);  // category name or null
+  const du = host?.metadata?.diskUsage;
+  if (!du || !du.fsTotalBytes) {
+    return html`<div class="text-[10px] text-zinc-600 mt-2">storage breakdown not reported yet (host-agent < 30 s post-restart, or older version)</div>`;
+  }
+  // "Used by Platinum" = sum of category bytes. System overhead = whatever
+  // else fills the FS (Linux OS, /opt/platinum, /var/log, etc.) Calculated
+  // as (totalUsed - sumOfCategories), floored at 0.
+  const totalUsed = du.fsTotalBytes - du.fsAvailBytes;
+  const cats = du.categories ?? [];
+  const catSum = cats.reduce((s, c) => s + (c.bytes || 0), 0);
+  const other = Math.max(0, totalUsed - catSum);
+  const total = du.fsTotalBytes || 1;  // avoid divide-by-zero on a freshly-mounted host
+
+  // Build the segments for the stacked bar in display order.
+  const segments = cats.map((c, i) => ({
+    name: c.name, bytes: c.bytes || 0, count: c.count || 0,
+    cls: STORAGE_COLORS[i % STORAGE_COLORS.length],
+    txt: STORAGE_TEXT[i % STORAGE_TEXT.length],
+  })).concat([{ name: 'other', bytes: other, count: 0, cls: 'bg-zinc-600', txt: 'text-zinc-400' }]);
+
+  const renderDetail = (name) => {
+    if (name === 'templates')  return html`<${StorageTemplatesDetail} host=${host} />`;
+    if (name === 'cas-chunks') return html`<${StorageChunksDetail}    host=${host} />`;
+    // For the others, host-agent doesn't yet ship a per-item breakdown.
+    // Show the category total + filecount as a compact summary so the
+    // operator still gets actionable info from the click.
+    const seg = segments.find(s => s.name === name);
+    if (!seg) return null;
+    return html`
+      <div class="px-3 py-1.5 space-y-0.5 text-[10px]">
+        <div class="flex justify-between"><span class="text-zinc-500">bytes</span><span class="text-zinc-300 tabular-nums">${fmtBytes(seg.bytes)}</span></div>
+        ${seg.count ? html`<div class="flex justify-between"><span class="text-zinc-500">files</span><span class="text-zinc-300 tabular-nums">${seg.count.toLocaleString()}</span></div>` : null}
+        ${name === 'other'   ? html`<div class="text-zinc-600">space used by the OS + non-platinum data (Linux, /opt/platinum, /var/log, swap, …)</div>` : null}
+        ${name === 'vms'        ? html`<div class="text-zinc-600">per-sandbox disk + virtiofsd share. XFS reflinks: most of these bytes are shared with templates/${"<"}id${">"}/rootfs.ext4.</div>` : null}
+        ${name === 'snapshots'  ? html`<div class="text-zinc-600">cloud-hypervisor memory snapshots + manifest files per snapshotted sandbox.</div>` : null}
+        ${name === 'volumes'    ? html`<div class="text-zinc-600">long-lived attached volumes (per-org persistent disks).</div>` : null}
+        ${name === 'builds'     ? html`<div class="text-zinc-600">template build scratch + the invm-agent binary shipped by install.sh.</div>` : null}
+        ${name === 'logs'       ? html`<div class="text-zinc-600">per-sandbox stdout/stderr captures + chunked log archives.</div>` : null}
+      </div>`;
+  };
+
+  return html`
+    <div class="mt-3 border-t border-zinc-900 pt-3 space-y-2">
+      <!-- Header: "Macintosh HD ... GB of ... GB used" -->
+      <div class="flex items-center justify-between text-[10px]">
+        <span class="text-zinc-500">storage <span class="text-zinc-600">(${du.dataRoot})</span></span>
+        <span class="text-zinc-300 tabular-nums">${fmtBytes(totalUsed)} of ${fmtBytes(du.fsTotalBytes)} used</span>
+      </div>
+
+      <!-- Stacked bar -->
+      <div class="flex h-2 w-full overflow-hidden bg-zinc-900">
+        ${segments.filter(s => s.bytes > 0).map(s => html`
+          <div key=${s.name}
+               class=${`${s.cls} hover:brightness-125 cursor-pointer transition`}
+               style=${{ width: `${Math.max(0.5, (s.bytes / total) * 100)}%` }}
+               title=${`${s.name}: ${fmtBytes(s.bytes)} (${((s.bytes / total) * 100).toFixed(1)}%)`}
+               onClick=${() => setExpanded(expanded === s.name ? null : s.name)} />`)}
+      </div>
+
+      <!-- Legend + per-category breakdown -->
+      <div class="grid grid-cols-1 gap-0">
+        ${segments.map(s => html`
+          <div key=${s.name}>
+            <button class=${`w-full flex items-center justify-between py-0.5 text-[10px] hover:bg-zinc-950 transition ${expanded === s.name ? 'bg-zinc-950' : ''}`}
+                    onClick=${() => setExpanded(expanded === s.name ? null : s.name)}>
+              <span class="flex items-center gap-1.5 min-w-0">
+                <span class=${`inline-block h-2 w-2 ${s.cls} shrink-0`}/>
+                <span class=${`${expanded === s.name ? s.txt : 'text-zinc-400'} truncate`}>${s.name}</span>
+                ${s.count ? html`<span class="text-zinc-700 tabular-nums">${s.count.toLocaleString()}</span>` : null}
+                <span class=${`shrink-0 ${ChevronRight ? '' : ''} ${expanded === s.name ? 'rotate-90' : ''} transition-transform`}>
+                  <${ChevronRight} className="w-3 h-3 text-zinc-700" strokeWidth=${1.5} />
+                </span>
+              </span>
+              <span class="text-zinc-500 tabular-nums shrink-0">${fmtBytes(s.bytes)}</span>
+            </button>
+            ${expanded === s.name && html`
+              <div class="border-l-2 border-zinc-800 ml-1 my-1">
+                ${renderDetail(s.name)}
+              </div>`}
+          </div>`)}
+      </div>
+    </div>`;
+};
+
+const HostsView = ({ hosts, onAction }) => {
+  if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
+  if (hosts.length <= 12) {
+    return html`
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
+        ${hosts.map(h => {
+          const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
+          const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
+          const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
+          return html`
+            <div key=${h.id} class="border border-zinc-800 bg-black/40 p-3">
+              <div class="flex items-start justify-between gap-2 mb-3">
+                <div class="min-w-0">
+                  <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
+                  <div class="text-[10px] text-zinc-500 mt-0.5">${h.region}/${h.zone}</div>
+                  ${h.state === 'installing' && h.metadata?.installStage && html`
+                    <div class="text-[10px] text-cyan-300 mt-0.5 font-mono">→ ${h.metadata.installStage}</div>`}
+                </div>
+                <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
+              </div>
+              <div class="space-y-1.5 text-[11px]">
+                <div>
+                  <div class="flex justify-between text-zinc-500">
+                    <span><${Cpu} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu sold</span>
+                    <span class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</span>
+                  </div>
+                  <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-purple-500" style=${{width:`${cpuPct}%`}}/></div>
+                </div>
+                ${(() => {
+                  // Real CPU% (host-agent /proc/stat delta) + steal slice.
+                  // Surfacing both lets the operator distinguish "the box is
+                  // saturated by our load" (drain it) from "noisy neighbour
+                  // on a VPS host" (the scheduler already refuses placement,
+                  // operator can't fix the underlying steal).
+                  const realPct  = h.metadata?.cpu_used_pct;
+                  const stealPct = h.metadata?.cpu_steal_pct ?? 0;
+                  if (realPct == null) return null;
+                  const ourPct = Math.max(0, realPct - stealPct);
+                  // Red when real CPU is past the scheduler's refuse threshold (85).
+                  const barColor = realPct >= 85 ? 'bg-red-500' : realPct >= 60 ? 'bg-amber-500' : 'bg-emerald-500';
+                  return html`
+                    <div>
+                      <div class="flex justify-between text-zinc-500">
+                        <span><${Gauge} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu real</span>
+                        <span class="tabular-nums">${realPct.toFixed(0)}%${stealPct >= 5 ? ` · ${stealPct.toFixed(0)}% steal` : ''}</span>
+                      </div>
+                      <div class="h-1 mt-1 bg-zinc-900 flex">
+                        <div class=${`h-full ${barColor}`} style=${{width: `${ourPct}%`}}/>
+                        ${stealPct >= 1 && html`<div class="h-full bg-zinc-500" style=${{width:`${stealPct}%`}} title="hypervisor steal"/>`}
+                      </div>
+                    </div>`;
+                })()}
+                <div>
+                  <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram</span><span class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</span></div>
+                  <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-emerald-500" style=${{width:`${ramPct}%`}}/></div>
+                </div>
+              </div>
+              <div class="mt-3 flex items-center justify-between gap-2 text-[10px] text-zinc-600">
+                <span>${ageStr(h.lastHeartbeat)} ago · ${h.agentVersion || ''}</span>
+                <${HostActions} host=${h} onAction=${onAction} />
+              </div>
+              <${HostStoragePanel} host=${h} />
+            </div>`;
+        })}
+      </div>`;
+  }
+  // > 12 hosts: render as a table for density. Each row gets an expander
+  // button that opens the storage panel inline (so the user can drill into
+  // any one host without losing the rest of the table).
+  return html`
+    <${HostsTable} hosts=${hosts} onAction=${onAction} />`;
+};
+
+// Table view for high-host-count clusters. Same data as the card view but
+// the storage panel lives in a per-row expander rather than always-visible.
+const HostsTable = ({ hosts, onAction }) => {
+  const [openId, setOpenId] = useState(null);
+  return html`
+    <table class="w-full text-xs">
+      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 px-3"></th>
+        <th>id</th><th>region/zone</th><th>state</th>
+        <th>cpu</th><th>ram</th><th>disk</th><th>heartbeat</th><th>agent</th><th class="px-3"></th>
+      </tr></thead>
+      <tbody>${hosts.map(h => html`
+        <${React.Fragment} key=${h.id}>
+          <tr class="border-b border-zinc-900">
+            <td class="py-1.5 px-3">
+              <button class="text-zinc-500 hover:text-zinc-200" onClick=${() => setOpenId(openId === h.id ? null : h.id)}>
+                <${ChevronRight} className=${`w-3.5 h-3.5 transition-transform ${openId === h.id ? 'rotate-90' : ''}`} strokeWidth=${1.5}/>
+              </button>
+            </td>
+            <td class="text-zinc-300">${h.id.slice(0, 24)}</td>
+            <td class="text-zinc-400">${h.region}/${h.zone}</td>
+            <td><${Badge} state=${h.state} /></td>
+            <td class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</td>
+            <td class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</td>
+            <td class="tabular-nums">${h.diskAllocatedGb}/${h.diskTotalGb}g</td>
+            <td class="text-zinc-500">${ageStr(h.lastHeartbeat)}</td>
+            <td class="text-zinc-600">${h.agentVersion || ''}</td>
+            <td class="px-3"><${HostActions} host=${h} onAction=${onAction} /></td>
+          </tr>
+          ${openId === h.id && html`
+            <tr class="border-b border-zinc-900 bg-zinc-950/30">
+              <td></td>
+              <td colSpan="9" class="px-3 pb-3"><${HostStoragePanel} host=${h} /></td>
+            </tr>`}
+        <//>`)}</tbody></table>`;
+};
+
+// ── SANDBOXES ────────────────────────────────────────────────────────────
+const SandboxRow = ({ s, token, onAction, onShell }) => {
+  const [busy, setBusy] = useState(null);
+  const do_ = async (op, opts = {}) => {
+    if (opts.confirm && !confirm(`${op} on ${s.id.slice(0, 24)}?`)) return;
+    setBusy(op);
+    let path = `/v1/sandboxes/${s.id}`, method = 'POST';
+    if (op === 'delete') method = 'DELETE';
+    else if (op !== 'snapshot') path += '/' + op;
+    else path += '/snapshot';
+    try {
+      const r = await apiFetch(path, token, { method });
+      if (!r.ok) alert(`${op} failed: ${r.status} ${await r.text()}`);
+    } finally { setBusy(null); onAction?.(); }
+  };
+  const canShell = s.state === 'running' && s.internalIp;
+  return html`
+    <tr class="border-b border-zinc-900">
+      <td class="py-1.5 px-3 text-zinc-300">${s.id.slice(0, 28)}</td>
+      <td class="text-zinc-500">${s.orgId.slice(0, 12)}</td>
+      <td><${Badge} state=${s.state} /></td>
+      <td class="text-zinc-300 tabular-nums text-[11px]">${s.cpu}c·${(s.ramMb/1024).toFixed(1)}g${s.gpus?`·${s.gpus}gpu`:''}</td>
+      <td class="text-zinc-300 text-[11px]">${s.internalIp || '—'}</td>
+      <td class="text-zinc-500 text-[11px]">${ageStr(s.createdAt)}</td>
+      <td class="px-3">
+        <div class="flex items-center gap-0.5 justify-end">
+          <${IconBtn} icon=${TerminalIcon} label=${canShell ? 'open shell' : 'shell needs running sandbox + ip'} disabled=${!canShell} tone="primary" onClick=${() => onShell?.(s)} />
+          ${s.state === 'running' && html`
+            <${IconBtn} icon=${Pause}  label="pause"    loading=${busy === 'pause'}    onClick=${() => do_('pause')} />
+            <${IconBtn} icon=${Camera} label="snapshot" loading=${busy === 'snapshot'} onClick=${() => do_('snapshot')} />
+            <${IconBtn} icon=${GitFork} label="fork"    loading=${busy === 'fork'}     tone="primary" onClick=${() => do_('fork')} />
+          `}
+          ${s.state === 'stopped' && html`
+            <${IconBtn} icon=${Play}    label="resume"  loading=${busy === 'resume'}  tone="success" onClick=${() => do_('resume')} />
+            <${IconBtn} icon=${Archive} label="archive" loading=${busy === 'archive'} onClick=${() => do_('archive')} />
+          `}
+          ${s.state === 'archived' && html`
+            <${IconBtn} icon=${Play} label="unarchive" loading=${busy === 'start'} tone="success" onClick=${() => do_('start')} />
+          `}
+          <${IconBtn} icon=${Trash2} label="delete" tone="danger" loading=${busy === 'delete'} onClick=${() => do_('delete', {confirm: true})} />
+        </div>
+      </td>
+    </tr>`;
+};
+
+const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
+  const [filter, setFilter] = useState('all');
+  const list = data?.sandboxes || [];
+  const filtered = filter === 'all' ? list : list.filter(s => s.state === filter);
+  const counts = useMemo(() => list.reduce((a, s) => { a[s.state] = (a[s.state] || 0) + 1; return a; }, {}), [list]);
+  const filters = ['all', 'running', 'stopped', 'archived', 'provisioning', 'failed-start'];
+
+  return html`
+    <div>
+      <div class="flex items-center gap-2 p-3 border-b border-zinc-800">
+        <div class="flex items-center gap-1 flex-wrap">
+          ${filters.map(f => html`
+            <button key=${f} onClick=${() => setFilter(f)}
+              class=${`px-2 py-1 text-[11px] border transition ${filter===f ? 'border-purple-500/60 bg-purple-900/20 text-purple-300' : 'border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'}`}>
+              ${f}${f !== 'all' && counts[f] !== undefined ? html` <span class="text-zinc-500">${counts[f]}</span>` : ''}
+            </button>`)}
+        </div>
+        <div class="flex-1"></div>
+      </div>
+      ${filtered.length === 0
+        ? html`<div class="p-8 text-center text-xs text-zinc-500">${list.length === 0 ? 'no sandboxes yet. click "new sandbox" or POST /v1/sandboxes.' : `nothing in '${filter}' state.`}</div>`
+        : html`
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs">
+              <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+                <th class="py-2 px-3">id</th><th>org</th><th>state</th><th>spec</th><th>ip</th><th>age</th><th class="px-3 text-right">actions</th>
+              </tr></thead>
+              <tbody>${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} onShell=${onShell} />`)}</tbody>
+            </table>
+          </div>`}
+    </div>`;
+};
+
+// ── NEW SANDBOX modal ────────────────────────────────────────────────────
+// Thin adapter — the form itself lives in the shared module so the user
+// dashboard and operator panel render identical UI from one source. Here
+// we only adapt the call shape (apiFetch + cookie auth → apiPost) and
+// load the regions list the modal needs.
+const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
+  const [regions, setRegions] = useState([]);
+  useEffect(() => {
+    apiFetch('/v1/regions', token).then(r => r.ok ? r.json() : []).then(setRegions).catch(() => {});
+  }, [token]);
+
+  // The shared modal expects `apiPost(path, body) => json`. On non-2xx
+  // we surface the server's `error` field (the canonical shape for our
+  // 4xx responses) so the modal's inline error reads "size_mb exceeds
+  // per-org cap of 8192 MB" instead of the raw response body string.
+  const apiPost = async (path, body) => {
+    const r = await apiFetch(path, token, { method: 'POST', body: JSON.stringify(body) });
+    let j;
+    try { j = await r.json(); } catch { j = null; }
+    if (!r.ok) throw new Error(j?.error ?? `${r.status}`);
+    return j;
+  };
+
+  // React.createElement directly instead of htm template literals — the
+  // shared module is built with createElement, so passing it through htm
+  // would add a hop for nothing.
+  return React.createElement(SpawnSandboxModal, {
+    open: true,
+    onClose,
+    onCreated,
+    apiPost,
+    templates,
+    regions,
+    volumes: [],   // admin panel doesn't surface the org's volumes here
+    gpuEnabled: true,  // admins can request GPU on any spawn (backend gates)
+  });
+};
+
+// ── TEMPLATES ────────────────────────────────────────────────────────────
+const TemplatesView = ({ templates, onCreate }) => html`
+  <div>
+    <div class="flex items-center justify-between p-3 border-b border-zinc-800">
+      <div class="text-[11px] uppercase tracking-wider text-zinc-500">${(templates || []).length} templates</div>
+      <${Btn} variant="accent" size="sm" onClick=${onCreate}>
+        <${Plus} className="w-3 h-3 inline mr-1" strokeWidth=${1.5} />new template
+      <//>
+    </div>
+    ${(!templates || templates.length === 0)
+      ? html`<div class="p-8 text-center text-xs text-zinc-500">no templates yet. click "new template" or build one with infra/scripts/template-from-docker.sh, then register.</div>`
+      : (templates.length <= 6
+        ? html`
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-2 p-2">
+            ${templates.map(t => html`
+              <div key=${t.id} class="border border-zinc-800 bg-black/40 p-3">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="text-sm text-zinc-100 truncate">${t.name}</div>
+                    <div class="text-[10px] text-zinc-500 mt-0.5">v${t.version} · ${t.defaultCpu}c · ${(t.defaultRamMb/1024).toFixed(1)}g · ${t.defaultDiskGb}g</div>
+                  </div>
+                  <${Badge} state=${t.state} />
+                </div>
+                <div class="mt-2 text-[10px] text-zinc-600 truncate" title=${t.contentHash || ''}>
+                  hash: ${(t.contentHash || '').slice(0, 24) || '—'}${t.contentHash ? '…' : ''}
+                </div>
+              </div>`)}
+          </div>`
+        : html`
+          <table class="w-full text-xs">
+            <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+              <th class="py-2 px-3">id</th><th>name</th><th>version</th><th>state</th><th>defaults</th><th class="px-3">content hash</th>
+            </tr></thead>
+            <tbody>${templates.map(t => html`
+              <tr key=${t.id} class="border-b border-zinc-900">
+                <td class="py-1.5 px-3 text-zinc-400">${t.id.slice(0, 20)}</td>
+                <td class="text-zinc-200">${t.name}</td>
+                <td class="text-zinc-400">${t.version}</td>
+                <td><${Badge} state=${t.state} /></td>
+                <td class="text-zinc-300">${t.defaultCpu}c · ${(t.defaultRamMb/1024).toFixed(1)}g · ${t.defaultDiskGb}g</td>
+                <td class="px-3 text-zinc-500">${(t.contentHash || '').slice(0, 16) || '—'}</td>
+              </tr>`)}</tbody>
+          </table>`)}
+  </div>`;
+
+const NewTemplateModal = ({ token, onClose, onCreated }) => {
+  const [name, setName] = useState('');
+  const [image, setImage] = useState('ubuntu:22.04');
+  const [entrypoint, setEntrypoint] = useState('');
+  const [cpu, setCpu] = useState(1);
+  const [ram, setRam] = useState(512);
+  const [disk, setDisk] = useState(2);
+  const [sizeMb, setSizeMb] = useState(1024);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setErr('');
+    const r = await apiFetch('/v1/templates/from-image', token, {
+      method: 'POST',
+      body: JSON.stringify({
+        name, image,
+        entrypoint: entrypoint || undefined,
+        default_cpu: cpu, default_ram_mb: ram, default_disk_gb: disk,
+        size_mb: sizeMb,
+      }),
+    });
+    const j = await r.json();
+    setBusy(false);
+    if (!r.ok) { setErr(j.error || `${r.status}`); return; }
+    onCreated?.(j); onClose();
+  };
+  return html`
+    <${Modal} title="new template (from docker image)" onClose=${onClose} wide=${true}>
+      <form onSubmit=${submit}>
+        <${Field} label="template name" hint="lowercase, e.g. pt-python — used in client SDKs to reference this template">
+          <${Input} required value=${name} onInput=${(e) => setName(e.target.value)} placeholder="pt-python" />
+        <//>
+        <${Field} label="docker image" hint='must include a pinned tag (e.g. "ubuntu:22.04") or a digest (e.g. "@sha256:..."). ":latest" is rejected'>
+          <${Input} required value=${image} onInput=${(e) => setImage(e.target.value)} placeholder="ubuntu:22.04 · python:3.13-slim · postgres:16-alpine" />
+        <//>
+        <${Field} label="entrypoint (optional)" hint='shell command to run as the user app inside the sandbox. defaults to "sleep infinity" if omitted; for postgres/redis images this auto-discovers from CMD/ENTRYPOINT'>
+          <${Input} value=${entrypoint} onInput=${(e) => setEntrypoint(e.target.value)} placeholder="sleep infinity" />
+        <//>
+        <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 mt-4">resources</div>
+        <div class="grid grid-cols-4 gap-2 mb-1">
+          <${Field} label="cpu"><${Input} type="number" min="1" max="16" value=${cpu} onChange=${(e) => setCpu(+e.target.value)} /><//>
+          <${Field} label="ram (mb)"><${Input} type="number" min="128" step="128" value=${ram} onChange=${(e) => setRam(+e.target.value)} /><//>
+          <${Field} label="disk (gb)"><${Input} type="number" min="1" max="100" value=${disk} onChange=${(e) => setDisk(+e.target.value)} /><//>
+          <${Field} label="rootfs build size (mb)" hint="how big the ext4 we mkfs is"><${Input} type="number" min="128" step="128" value=${sizeMb} onChange=${(e) => setSizeMb(+e.target.value)} /><//>
+        </div>
+        <p class="text-[10px] text-zinc-600 mt-2 mb-3">
+          we'll <span class="text-zinc-400">podman pull</span> the image on a healthy host, extract the rootfs, inject our in-vm agent + kernel modules, and register the template. Build runs async — the templates tab will flip from "building" to "ready" (or "failed" with logs).
+        </p>
+        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <div class="flex gap-2 justify-end">
+          <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
+          <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? html`<${Spinner} /><span class="ml-2">queueing build…</span>` : 'build →'}<//>
+        </div>
+      </form>
+    <//>`;
+};
+
+// ── ADD HOST · BOOTSTRAP TOKEN ──────────────────────────────────────────
+// Mints a single-use htok_… token + shows the install command an operator
+// runs on a fresh Ubuntu bare-metal box. The box self-registers via the
+// token and shows up in the hosts grid within ~5 s. Mirrors the dashboard's
+// AddHostModal — same backend.
+const NewHostModal = ({ token, onClose, onMinted }) => {
+  const [label, setLabel] = useState('');
+  const [region, setRegion] = useState('');
+  const [ttl, setTtl] = useState(3600);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [minted, setMinted] = useState(null);
+  const submit = async (e) => {
+    e?.preventDefault?.(); setBusy(true); setErr('');
+    const body = { ttl_seconds: +ttl };
+    if (label.trim())  body.label  = label.trim();
+    if (region.trim()) body.region = region.trim();
+    const r = await apiFetch('/v1/admin/hosts/bootstrap-tokens', token, { method: 'POST', body: JSON.stringify(body) });
+    const j = await r.json(); setBusy(false);
+    if (!r.ok) { setErr(j.error || `${r.status}`); return; }
+    setMinted(j);
+  };
+  const copy = (s) => navigator.clipboard?.writeText(s);
+  if (minted) return html`
+    <${Modal} title="bootstrap token · run on the new host" onClose=${() => { onMinted?.(); }} wide=${true}>
+      <div class="text-[11px] text-amber-300/80 bg-amber-950/30 border border-amber-900/60 p-2 mb-3">
+        ⚠ copy this now — token plaintext is shown once. closing forfeits it.
+      </div>
+      <${Field} label="install command (paste on the new box as root)">
+        <div class="relative">
+          <textarea readonly class="w-full bg-zinc-950 border border-zinc-800 text-zinc-200 text-[11px] font-mono p-2 h-24 resize-none" onClick=${(e) => e.target.select()}>${minted.install_command}</textarea>
+          <button onClick=${() => copy(minted.install_command)} class="absolute top-1 right-1 text-[10px] text-zinc-400 hover:text-zinc-100 bg-zinc-900 px-2 py-0.5 border border-zinc-800">copy</button>
+        </div>
+      <//>
+      <div class="text-[10px] text-zinc-500 mb-3">
+        bootstrap token: <span class="text-zinc-300 font-mono">${minted.token_returned_once}</span> ·
+        expires ${new Date(minted.expires_at).toLocaleString()}.
+        the installer clones the repo, runs <span class="text-zinc-400">infra/01-bootstrap.sh</span> +
+        <span class="text-zinc-400">03-network.sh</span> + <span class="text-zinc-400">ch/install.sh</span>,
+        builds the host-agent, writes <span class="text-zinc-400">/etc/platinum/host.env</span>, starts systemd.
+      </div>
+      <div class="flex justify-end">
+        <${Btn} variant="primary" onClick=${() => onMinted?.()}>done<//>
+      </div>
+    <//>`;
+  return html`
+    <${Modal} title="add host · mint bootstrap token" onClose=${onClose}>
+      <form onSubmit=${submit}>
+        <${Field} label="label (optional)" hint="shown in the bootstrap-tokens list">
+          <${Input} value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="us-east-1 expansion" />
+        <//>
+        <${Field} label="region hint (optional)" hint="just a label here; the new host registers with its own region from infra/01-bootstrap.sh">
+          <${Input} value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
+        <//>
+        <${Field} label="token lifetime (seconds, 60–86400)">
+          <${Input} type="number" min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
+        <//>
+        <p class="text-[10px] text-zinc-600 mt-2 mb-3">
+          single-use. mint → copy install command → run on new box as root. host self-registers.
+        </p>
+        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        <div class="flex gap-2 justify-end">
+          <${Btn} variant="ghost" onClick=${onClose} type="button">cancel<//>
+          <${Btn} variant="primary" type="submit" disabled=${busy}>${busy ? html`<${Spinner} /><span class="ml-2">minting…</span>` : 'mint token'}<//>
+        </div>
+      </form>
+    <//>`;
+};
+
+// ── BUY SCALEWAY HOST ────────────────────────────────────────────────────
+// Stub UI that hits the planned endpoint. Backend currently returns 501 +
+// the design doc reference (docs/SCALEWAY-INTEGRATION.md). Once the backend
+// lands, this form is already wired.
+const ScalewayProvisionModal = ({ token, onClose }) => {
+  const [zone, setZone] = useState('fr-par-2');
+  const [commercialType, setCt] = useState('EM-B130E-NVMe-64G');
+  const [key, setKey] = useState('');
+  const [label, setLabel] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [resp, setResp] = useState(null);
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setErr('');
+    const r = await apiFetch('/v1/admin/hosts/providers/scaleway/provision', token, {
+      method: 'POST',
+      body: JSON.stringify({ zone, commercial_type: commercialType, scaleway_api_key: key, label: label || undefined }),
+    });
+    const j = await r.json(); setBusy(false);
+    if (r.status === 501) { setResp(j); return; }
+    if (!r.ok) { setErr(j.error || `${r.status}`); return; }
+    setResp(j);
+  };
+  return html`
+    <${Modal} title="provision scaleway bare-metal host" onClose=${onClose} wide=${true}>
+      <form onSubmit=${submit}>
+        <div class="grid grid-cols-2 gap-2 mb-3">
+          <${Field} label="zone">
+            <select value=${zone} onChange=${(e) => setZone(e.target.value)} class="w-full bg-zinc-950 border border-zinc-800 px-2 py-1 text-xs">
+              ${['fr-par-1','fr-par-2','fr-par-3','nl-ams-1','nl-ams-2','pl-waw-1','pl-waw-2','pl-waw-3'].map(z => html`<option key=${z} value=${z}>${z}</option>`)}
+            </select>
+          <//>
+          <${Field} label="commercial_type" hint="scaleway offer name">
+            <${Input} value=${commercialType} onInput=${(e) => setCt(e.target.value)} placeholder="EM-B130E-NVMe-64G" />
+          <//>
+        </div>
+        <${Field} label="scaleway secret_key (SCW_SECRET_KEY)" hint="we encrypt this at rest with the CP signing key">
+          <${Input} type="password" value=${key} onInput=${(e) => setKey(e.target.value)} placeholder="••••••••-••••-••••-••••-••••••••••••" />
+        <//>
+        <${Field} label="label (optional)">
+          <${Input} value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="us-east-1 expansion" />
+        <//>
+        <p class="text-[10px] text-zinc-600 mt-2 mb-3">
+          flow: cp encrypts your scaleway key per-org · POST baremetal/v1/zones/&lt;zone&gt;/servers
+          with cloud-init that runs /install.sh + a freshly-minted bootstrap token ·
+          polls until status=ready (~3–8 min) · host self-registers.
+          full design in <span class="text-zinc-400">docs/SCALEWAY-INTEGRATION.md</span>.
+        </p>
+        ${err && html`<p class="text-red-400 text-[11px] mb-3">${err}</p>`}
+        ${resp && html`
+          <div class="border border-amber-900/60 bg-amber-950/20 text-amber-200 text-[11px] p-2 mb-3">
+            <div class="font-medium mb-1">${resp.error || 'response'}</div>
+            <pre class="font-mono text-[10px] whitespace-pre-wrap text-amber-300/80">${JSON.stringify(resp.planned_shape || resp, null, 2)}</pre>
+            ${resp.flow && html`<div class="text-[10px] text-zinc-400 mt-2">flow: ${resp.flow.join(' → ')}</div>`}
+          </div>`}
+        <div class="flex gap-2 justify-end">
+          <${Btn} variant="ghost" onClick=${onClose} type="button">close<//>
+          <${Btn} variant="primary" type="submit" disabled=${busy || !key}>${busy ? html`<${Spinner} /><span class="ml-2">provisioning…</span>` : 'provision →'}<//>
+        </div>
+      </form>
+    <//>`;
+};
+
+// ── HOSTS TAB WRAPPER (adds the action buttons over HostsView) ──────────
+const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
+  const [toast, setToast] = useState(null);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3500);
+    return () => clearTimeout(t);
+  }, [toast]);
+  return html`
+    <div>
+      <div class="flex items-center gap-2 px-3 py-2 border-b border-zinc-800">
+        <div class="text-[11px] text-zinc-500 mr-auto">
+          ${hosts?.length || 0} host${(hosts?.length || 0) === 1 ? '' : 's'} ·
+          adding capacity: <span class="text-zinc-400">+ add host</span> mints a one-time install token to paste on a fresh bare-metal box;
+          <span class="text-zinc-400">buy scaleway</span> provisions one for you.
+        </div>
+        <${Btn} variant="ghost"   onClick=${onScaleway}>buy scaleway host<//>
+        <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
+      </div>
+      ${toast && html`<div class="border-b border-purple-700/40 bg-purple-950/20 px-3 py-1.5 text-[11px] text-purple-200">${toast}</div>`}
+      <${HostsView} hosts=${hosts} onAction=${setToast} />
+    </div>`;
+};
+
+// ── COMMANDS / AUDIT / BILLING ───────────────────────────────────────────
+// CommandsView — small inline peek used by the dashboard tab (top N).
+const CommandsView = ({ commands }) => {
+  if (!commands?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no recent commands.</div>`;
+  return html`
+    <table class="w-full text-xs">
+      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 px-3">time</th><th>op</th><th>sandbox</th><th>host</th><th>status</th><th class="px-3">error</th>
+      </tr></thead>
+      <tbody>${commands.map(c => html`
+        <tr key=${c.id} class="border-b border-zinc-900">
+          <td class="py-1.5 px-3 text-zinc-500">${timeStr(c.createdAt)}</td>
+          <td class="text-zinc-200 font-mono">${c.op}</td>
+          <td class="text-zinc-400 font-mono">${c.sandboxId?.slice(0, 22) || '—'}</td>
+          <td class="text-zinc-400 font-mono">${c.hostId?.slice(0, 12) || '—'}</td>
+          <td><${Badge} state=${c.status} /></td>
+          <td class="px-3 text-red-400">${c.errorMessage || ''}</td>
+        </tr>`)}</tbody></table>`;
+};
+
+// CommandsTab — dedicated tab with search + status filter + pagination.
+const CommandsTab = ({ token }) => {
+  const [q, setQ]               = useState('');
+  const dq                      = useDebounced(q, 300);
+  const [status, setStatus]     = useState('all');
+  const [limit, setLimit]       = useState(50);
+  const [offset, setOffset]     = useState(0);
+  useEffect(() => { setOffset(0); }, [dq, status, limit]);
+  const { data, err, loading } = usePaginated('/internal/admin/commands.json', token,
+    { limit, offset, q: dq, extra: { status: status === 'all' ? '' : status } }, 5000);
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+        <div class="relative flex-1 max-w-md min-w-[240px]">
+          <input value=${q} onChange=${e => setQ(e.target.value)}
+                 placeholder="search op · sandbox · host · error…"
+                 class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
+          <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
+        </div>
+        <select value=${status} onChange=${e => setStatus(e.target.value)}
+                class="bg-black border border-zinc-800 px-2 py-1 text-[12px]">
+          ${['all', 'pending', 'in_progress', 'done', 'failed'].map(s =>
+            html`<option key=${s} value=${s}>${s}</option>`)}
+        </select>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && data.rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no commands match.</div>` : html`
+        <table class="w-full text-xs">
+          <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+            <th class="py-2 px-3">time</th><th>op</th><th>sandbox</th><th>host</th><th>status</th><th class="px-3">error</th>
+          </tr></thead>
+          <tbody>${data.rows.map(c => html`
+            <tr key=${c.id} class="border-b border-zinc-900">
+              <td class="py-1.5 px-3 text-zinc-500">${timeStr(c.createdAt)}</td>
+              <td class="text-zinc-200 font-mono">${c.op}</td>
+              <td class="text-zinc-400 font-mono">${c.sandboxId?.slice(0, 22) || '—'}</td>
+              <td class="text-zinc-400 font-mono">${c.hostId?.slice(0, 12) || '—'}</td>
+              <td><${Badge} state=${c.status} /></td>
+              <td class="px-3 text-red-400">${c.errorMessage || ''}</td>
+            </tr>`)}</tbody>
+        </table>`}
+      <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
+    </div>`;
+};
+
+// SandboxesTab — paginated full-fleet sandbox listing for admin
+const SandboxesTab = ({ token, onShell, onCreate }) => {
+  const [q, setQ]             = useState('');
+  const dq                    = useDebounced(q, 300);
+  const [state, setState]     = useState('all');
+  const [limit, setLimit]     = useState(50);
+  const [offset, setOffset]   = useState(0);
+  useEffect(() => { setOffset(0); }, [dq, state, limit]);
+  const { data, err, loading, reload } = usePaginated('/internal/admin/sandboxes.json', token,
+    { limit, offset, q: dq, extra: { state: state === 'all' ? '' : state } }, 5000);
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+        <div class="relative flex-1 max-w-md min-w-[240px]">
+          <input value=${q} onChange=${e => setQ(e.target.value)}
+                 placeholder="search id · template · ip · org…"
+                 class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
+          <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
+        </div>
+        <select value=${state} onChange=${e => setState(e.target.value)}
+                class="bg-black border border-zinc-800 px-2 py-1 text-[12px]">
+          ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
+            html`<option key=${s} value=${s}>${s}</option>`)}
+        </select>
+        ${onCreate && html`<button onClick=${onCreate} class="ml-auto bg-purple-700 hover:bg-purple-600 px-3 py-1 text-[12px]">+ create</button>`}
+      </div>
+      <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
+      <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
+    </div>`;
+};
+
+const AuditView = ({ token }) => {
+  const [q, setQ]         = useState('');
+  const dq                = useDebounced(q, 300);
+  const [limit, setLimit] = useState(50);
+  const [offset, setOffset] = useState(0);
+  useEffect(() => { setOffset(0); }, [dq, limit]);
+  const { data, err, loading } = usePaginated('/internal/admin/audit.json', token,
+    { limit, offset, q: dq }, 5000);
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
+        <div class="relative flex-1 max-w-md">
+          <input value=${q} onChange=${e => setQ(e.target.value)}
+                 placeholder="search action · resource · org · ip…"
+                 class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
+          <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
+        </div>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && data.rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no audit events match.</div>` : html`
+        <table class="w-full text-xs">
+          <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+            <th class="py-2 px-3">time</th><th>action</th><th>resource</th><th>org</th><th class="px-3">ip</th>
+          </tr></thead>
+          <tbody>${data.rows.map((e, i) => html`
+            <tr key=${i} class="border-b border-zinc-900">
+              <td class="py-1.5 px-3 text-zinc-500">${timeStr(e.createdAt)}</td>
+              <td class="text-zinc-200 font-mono">${e.action}</td>
+              <td class="text-zinc-400 font-mono">${e.resourceId || ''}</td>
+              <td class="text-zinc-500 font-mono">${e.orgId?.slice(0, 14) || ''}</td>
+              <td class="px-3 text-zinc-600 font-mono">${e.ip || ''}</td>
+            </tr>`)}</tbody>
+        </table>`}
+      <${Pager} total=${data.total} offset=${offset} limit=${limit}
+                has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
+    </div>`;
+};
+
+// EventsView — fleet-wide host_events timeline. Drives the on-call playbook:
+//   - failed_start / restore_retry / restore_failed_terminal → spawn/failover health
+//   - host_lost / host_recovered                              → fleet health
+//   - disk_pressure_archive / phantom_reaped                  → host pressure
+//   - restore_stale_backup                                    → data-loss-risk warning
+// Filters: kind, severity, time window. Polls every 5 s.
+const EVENT_KINDS = [
+  '', 'cmd_failed', 'failed_start', 'ch_died', 'self_test_fail',
+  'phantom_reaped', 'disk_pressure_archive', 'invm_unreachable',
+  'warm_pool_fail', 'host_lost', 'host_recovered',
+  'restore_retry', 'restore_failed_terminal', 'restore_stale_backup',
+];
+const SEVERITY_COLORS = { error: 'text-red-400', warn: 'text-amber-300', info: 'text-zinc-400' };
+
+const EventsView = ({ token }) => {
+  const [kind, setKind]       = useState('');
+  const [severity, setSev]    = useState('');
+  const [sinceHours, setHrs]  = useState(24);
+  const params = new URLSearchParams({ since_hours: String(sinceHours), limit: '200' });
+  if (kind)     params.set('kind', kind);
+  if (severity) params.set('severity', severity);
+  const { data, err, loading } = useFetch(`/internal/admin/events?${params}`, token, 5000);
+  const rows = Array.isArray(data) ? data : [];
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex items-center gap-3 text-[12px]">
+        <select value=${kind} onChange=${e => setKind(e.target.value)}
+                class="bg-black border border-zinc-800 px-2 py-1 text-zinc-200">
+          ${EVENT_KINDS.map(k => html`<option key=${k} value=${k}>${k || 'all kinds'}</option>`)}
+        </select>
+        <select value=${severity} onChange=${e => setSev(e.target.value)}
+                class="bg-black border border-zinc-800 px-2 py-1 text-zinc-200">
+          <option value="">all severity</option>
+          <option value="error">error</option>
+          <option value="warn">warn</option>
+          <option value="info">info</option>
+        </select>
+        <select value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))}
+                class="bg-black border border-zinc-800 px-2 py-1 text-zinc-200">
+          <option value=${1}>last 1h</option>
+          <option value=${6}>last 6h</option>
+          <option value=${24}>last 24h</option>
+          <option value=${72}>last 3d</option>
+          <option value=${168}>last 7d</option>
+        </select>
+        <span class="text-zinc-600">${rows.length} event${rows.length === 1 ? '' : 's'}</span>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no events match.</div>` : html`
+        <table class="w-full text-xs">
+          <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+            <th class="py-2 px-3">time</th><th>sev</th><th>kind</th>
+            <th>host</th><th>sandbox</th><th class="pr-3">message</th>
+          </tr></thead>
+          <tbody>${rows.map((e, i) => html`
+            <tr key=${i} class="border-b border-zinc-900 align-top">
+              <td class="py-1.5 px-3 text-zinc-500 tabular-nums whitespace-nowrap">${timeStr(e.ts)}</td>
+              <td class=${`font-mono ${SEVERITY_COLORS[e.severity] ?? 'text-zinc-400'}`}>${e.severity}</td>
+              <td class="text-zinc-200 font-mono">${e.kind}</td>
+              <td class="text-zinc-500 font-mono">${(e.host_id || '').slice(0, 20)}</td>
+              <td class="text-zinc-500 font-mono">${(e.sandbox_id || '').slice(0, 20)}</td>
+              <td class="pr-3 text-zinc-300">${e.message}</td>
+            </tr>`)}</tbody>
+        </table>`}
+    </div>`;
+};
+
+const BillingView = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 30000);
+  if (loading && !data) return html`<div class="p-6 text-center"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
+  const rows = data || [];
+  return html`
+    <div>
+      <div class="px-3 py-2 border-b border-zinc-800 text-[11px] text-zinc-500">last 24 h · all orgs</div>
+      ${rows.length === 0
+        ? html`<div class="p-8 text-center text-xs text-zinc-500">no billing events recorded yet.</div>`
+        : html`
+          <table class="w-full text-xs">
+            <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+              <th class="py-2 px-3">org</th><th>cpu·s</th><th>ram·mb·s</th><th class="px-3">usd</th>
+            </tr></thead>
+            <tbody>${rows.map((b, i) => html`
+              <tr key=${i} class="border-b border-zinc-900">
+                <td class="py-1.5 px-3 text-zinc-300">${(b.orgId || b.org_id || '').slice(0, 24)}</td>
+                <td class="tabular-nums text-zinc-300">${Number(b.cpuSeconds || b.cpu_seconds || 0).toLocaleString()}</td>
+                <td class="tabular-nums text-zinc-300">${Number(b.ramMbSeconds || b.ram_mb_seconds || 0).toLocaleString()}</td>
+                <td class="px-3 tabular-nums text-emerald-300">$${(Number(b.microsTotal || b.micros_total || 0)/1_000_000).toFixed(6)}</td>
+              </tr>`)}</tbody></table>`}
+    </div>`;
+};
+
+// ── TERMINAL modal ───────────────────────────────────────────────────────
+const TerminalModal = ({ sandbox, token, onClose }) => {
+  const [status, setStatus] = useState('connecting…');
+  const containerRef = useRef(null);
+  useEffect(() => {
+    const term = new Terminal({
+      cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
+      theme: { background: '#000', foreground: '#e4e4e7', cursor: '#a78bfa' }, convertEol: true,
+    });
+    const fit = new FitAddon.FitAddon();
+    term.loadAddon(fit);
+    term.open(containerRef.current);
+    fit.fit();
+    const onResize = () => { try { fit.fit(); } catch {} };
+    window.addEventListener('resize', onResize);
+
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${location.host}/v1/sandboxes/${sandbox.id}/terminal?token=${encodeURIComponent(token)}`;
+    const ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    let firstFrame = true;
+    ws.onopen = () => { setStatus(`connected · ${sandbox.internalIp}`); term.focus(); };
+    ws.onmessage = (e) => {
+      let buf = typeof e.data === 'string' ? new TextEncoder().encode(e.data) : new Uint8Array(e.data);
+      if (firstFrame && buf.length >= 4) {
+        const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0);
+        if (len > 0 && len < 256 && buf.length >= 4 + len) buf = buf.subarray(4 + len);
+        firstFrame = false;
+      }
+      if (buf.length) term.write(buf);
+    };
+    ws.onclose = (e) => setStatus(`closed · code ${e.code}${e.reason ? ` · ${e.reason}` : ''}`);
+    ws.onerror = () => setStatus('error');
+    const dispose = term.onData((d) => { if (ws.readyState === 1) ws.send(d); });
+
+    return () => {
+      window.removeEventListener('resize', onResize);
+      try { dispose.dispose(); } catch {}
+      try { ws.close(); } catch {}
+      try { term.dispose(); } catch {}
+    };
+  }, [sandbox.id, token]);
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  return html`
+    <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+      onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="w-full max-w-4xl bg-[#0a0a0a] border border-zinc-800 flex flex-col overflow-hidden">
+        <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
+          <div class="flex items-center gap-2 min-w-0">
+            <${TerminalIcon} className="w-3.5 h-3.5 text-purple-400 flex-shrink-0" strokeWidth=${1.5} />
+            <div class="min-w-0">
+              <div class="text-xs text-zinc-200 truncate">${sandbox.id}</div>
+              <div class="text-[10px] text-zinc-500 truncate">${status}</div>
+            </div>
+          </div>
+          <button onClick=${onClose} class="w-7 h-7 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
+            <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+          </button>
+        </div>
+        <div class="bg-black p-2"><div ref=${containerRef} style=${{ height: '60vh', minHeight: '420px' }}></div></div>
+        <div class="px-3 py-1.5 border-t border-zinc-800 text-[10px] text-zinc-600 flex items-center justify-between">
+          <span>type to interact · <kbd class="px-1 bg-zinc-900 border border-zinc-800">esc</kbd> to close</span>
+          <span>${sandbox.cpu}c · ${(sandbox.ramMb/1024).toFixed(1)} gb</span>
+        </div>
+      </div>
+    </div>`;
+};
+
+// ── CAPACITY ─────────────────────────────────────────────────────────────
+// Cluster capacity dashboard. The one operators look at to answer "do we
+// need to buy more hosts?". Three layers:
+//   1. Recommendation banner — 🟢 / 🟡 / 🔴 + one-line reason
+//   2. Numbers — CPU%, RAM%, hosts ready, running, pool, headroom, fails/h
+//   3. Per-host utilization bars + 24-h sandbox-creation sparkline +
+//      recent no-capacity rejections
+//
+// All numbers come from /internal/admin/capacity.json which is recomputed
+// per request (cheap queries, no caching). Polled every 5 s here.
+
+const fmtBytesMB = (mb) => {
+  if (!mb && mb !== 0) return '—';
+  if (mb < 1024) return mb.toFixed(0) + ' MiB';
+  if (mb < 1024 * 1024) return (mb / 1024).toFixed(1) + ' GiB';
+  return (mb / 1024 / 1024).toFixed(2) + ' TiB';
+};
+
+const RecBanner = ({ rec }) => {
+  if (!rec) return null;
+  const tone = {
+    ok:       { cls: 'border-emerald-700/40 bg-emerald-950/30 text-emerald-300', Icon: CheckCircle2,   tag: 'cluster ok' },
+    consider: { cls: 'border-amber-700/40   bg-amber-950/30   text-amber-300',   Icon: AlertTriangle,  tag: 'consider buying' },
+    buy_now:  { cls: 'border-red-700/40     bg-red-950/30     text-red-300',     Icon: AlertCircle,    tag: 'add capacity now' },
+  }[rec.action] || { cls: 'border-zinc-800 bg-black text-zinc-400', Icon: AlertCircle, tag: rec.action };
+  return html`
+    <div class=${`flex items-center gap-3 border px-4 py-3 ${tone.cls}`}>
+      <${tone.Icon} className="w-4 h-4 shrink-0" strokeWidth=${1.5} />
+      <div class="text-[11px] uppercase tracking-wider font-medium">${tone.tag}</div>
+      <div class="text-xs opacity-80">${rec.reason || ''}</div>
+    </div>`;
+};
+
+const Sparkline = ({ points }) => {
+  if (!points?.length) return html`<div class="text-[11px] text-zinc-600">no data yet</div>`;
+  // 24 buckets — pad missing hours with zero so the line covers a full day.
+  const now = new Date();
+  const hours = [];
+  for (let i = 23; i >= 0; i--) {
+    const t = new Date(now.getTime() - i * 3600_000);
+    t.setMinutes(0, 0, 0);
+    const key = t.toISOString().slice(0, 13);
+    const hit = points.find(p => new Date(p.hour).toISOString().startsWith(key));
+    hours.push({ t, n: hit?.n || 0 });
+  }
+  const max = Math.max(1, ...hours.map(h => h.n));
+  const w = 100 / hours.length;
+  return html`
+    <svg viewBox="0 0 100 30" preserveAspectRatio="none" class="w-full h-16">
+      ${hours.map((h, i) => {
+        const bh = max ? (h.n / max) * 28 : 0;
+        return html`<rect key=${i} x=${i * w} y=${30 - bh} width=${w - 0.5} height=${bh} fill="rgba(168,85,247,0.65)" />`;
+      })}
+    </svg>
+    <div class="flex justify-between text-[9px] text-zinc-600 mt-1 px-0.5">
+      <span>24h ago</span><span>peak ${max}/h</span><span>now</span>
+    </div>`;
+};
+
+// One horizontal RAM bar per host, sorted by % allocated. Color shifts amber
+// → red as we approach saturation so the operator's eye lands on the worst
+// host first.
+const HostBars = ({ hosts }) => {
+  if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no live hosts</div>`;
+  return html`
+    <div class="space-y-2 p-2">
+      ${hosts.map(h => {
+        const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
+        const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
+        // Actual host CPU% from /proc/stat in the heartbeat. NULL if the
+        // host-agent on this box predates the cpu_used_pct field — fall back
+        // gracefully (the bar just shows declared, like before).
+        const realPct = typeof h.cpuUsedPct === 'number' ? h.cpuUsedPct : null;
+        const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
+        const ramColor  = ramPct  > 85 ? 'bg-red-500' : ramPct  > 70 ? 'bg-amber-500' : 'bg-emerald-500';
+        const cpuColor  = cpuPct  > 85 ? 'bg-red-500' : cpuPct  > 70 ? 'bg-amber-500' : 'bg-purple-500';
+        const realColor = realPct == null ? 'bg-zinc-700'
+                        : realPct > 85 ? 'bg-red-500' : realPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
+        return html`
+          <div key=${h.id} class="border border-zinc-900 p-2.5 bg-black/40">
+            <div class="flex items-center justify-between mb-2 gap-3">
+              <div class="min-w-0 flex items-center gap-2">
+                <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+                <span class="text-[11px] text-zinc-300 truncate" title=${h.id}>${h.id.slice(0, 24)}</span>
+                <span class="text-[9px] text-zinc-600">${h.region}/${h.zone}</span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
+                <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)}</span>
+              </div>
+            </div>
+            <div class="grid grid-cols-3 gap-3 text-[10px]">
+              <div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">RAM</span><span class="text-zinc-300 tabular-nums">${ramPct}% · ${(h.ramAllocatedMb/1024).toFixed(1)} / ${(h.ramTotalMb/1024).toFixed(1)} GiB</span></div>
+                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${ramColor}`} style=${{width:`${ramPct}%`}}/></div>
+              </div>
+              <div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU sold</span><span class="text-zinc-300 tabular-nums">${cpuPct}% · ${h.cpuAllocated}/${h.cpuTotal}</span></div>
+                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${cpuColor}`} style=${{width:`${cpuPct}%`}}/></div>
+              </div>
+              <div>
+                <div class="flex justify-between mb-1"><span class="text-zinc-500">CPU real</span><span class="text-zinc-300 tabular-nums">${realPct == null ? '— · n/a' : `${realPct.toFixed(0)}% · ld ${h.load1?.toFixed(1) ?? '—'}`}</span></div>
+                <div class="h-1.5 bg-zinc-900"><div class=${`h-full ${realColor}`} style=${{width:`${realPct ?? 0}%`}}/></div>
+              </div>
+            </div>
+          </div>`;
+      })}
+    </div>`;
+};
+
+const CapacityView = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/capacity.json', token, 5000);
+  if (loading && !data) return html`<div class="p-10 text-center text-zinc-500 text-xs"><${Spinner} /> loading capacity…</div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data) return null;
+  const { cluster: cc, hosts, recent_no_capacity: nc, hourly_created, recommendation } = data;
+  const ramPctColor = cc.ram_pct > 85 ? 'text-red-400' : cc.ram_pct > 70 ? 'text-amber-400' : 'text-emerald-400';
+  const cpuPctColor = cc.cpu_pct > 85 ? 'text-red-400' : cc.cpu_pct > 70 ? 'text-amber-400' : 'text-emerald-400';
+  // Real CPU% averaged across hosts (from /proc/stat in heartbeat). Distinct
+  // from `cpu_pct` (which is declared-vCPU / advertised), this measures actual
+  // saturation. Color thresholds match PT_HOST_CPU_REFUSE_PCT (default 85).
+  const realCpu = cc.cpu_used_pct_avg;
+  const realCpuColor = realCpu == null ? 'text-zinc-600' : realCpu > 85 ? 'text-red-400' : realCpu > 70 ? 'text-amber-400' : 'text-emerald-400';
+
+  return html`
+    <div class="space-y-3">
+      <${RecBanner} rec=${recommendation} />
+
+      <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2">
+        <${Stat} label="cluster RAM" value=${html`<span class=${ramPctColor}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
+        <${Stat} label="CPU tickets" value=${html`<span class=${cpuPctColor}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
+        <${Stat} label="CPU actual"  value=${html`<span class=${realCpuColor}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
+        <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
+        <${Stat} label="running"      value=${cc.running_sbx} sub="sandboxes" />
+        <${Stat} label="warm pool"    value=${cc.warm_pool_current} sub="ready to claim" />
+        <${Stat} label="headroom"     value=${cc.headroom_std} sub=${`× ${cc.std_ram_mb} MiB sandboxes`} />
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-[1.4fr_1fr] gap-2">
+        <${Card} title="hosts — sorted by RAM utilization">
+          <${HostBars} hosts=${hosts} />
+        <//>
+        <${Card} title="sandboxes created · last 24h">
+          <div class="p-3">
+            <${Sparkline} points=${hourly_created} />
+          </div>
+        <//>
+      </div>
+
+      <${Card} title="recent &quot;no capacity&quot; rejections · last hour">
+        ${(nc || []).length === 0
+          ? html`<div class="p-4 text-[11px] text-zinc-600">no schedule failures — every create has placed cleanly</div>`
+          : html`
+            <table class="w-full text-[11px]">
+              <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+                <th class="py-1.5 px-3">when</th><th>org</th><th>requested shape</th><th class="px-3">source IP</th>
+              </tr></thead>
+              <tbody>${nc.map((r, i) => html`
+                <tr key=${i} class="border-b border-zinc-900">
+                  <td class="py-1 px-3 text-zinc-500 tabular-nums">${new Date(r.createdAt).toISOString().slice(11,19)}</td>
+                  <td class="font-mono text-zinc-400">${(r.orgId || '').slice(0, 18)}</td>
+                  <td class="font-mono text-amber-400">${r.resourceId || ''}</td>
+                  <td class="text-zinc-500">${r.ip || ''}</td>
+                </tr>`)}
+              </tbody>
+            </table>`}
+      <//>
+    </div>`;
+};
+
+// ── TOP ORGS — who's driving load right now ──────────────────────────────
+const TopOrgsView = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/top-orgs.json', token, 10000);
+  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs with activity yet</div>`;
+  return html`
+    <table class="w-full text-xs">
+      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 px-3">org</th><th>running</th><th>created · 1h</th><th>created · 24h</th><th class="px-3">live RAM</th>
+      </tr></thead>
+      <tbody>${data.map(o => html`
+        <tr key=${o.orgId} class="border-b border-zinc-900">
+          <td class="py-1.5 px-3 font-mono text-zinc-300">${o.orgId}</td>
+          <td class="tabular-nums">${o.running}</td>
+          <td class="tabular-nums">${o.created_1h ?? o.created1h ?? 0}</td>
+          <td class="tabular-nums">${o.created_24h ?? o.created24h ?? 0}</td>
+          <td class="tabular-nums px-3">${fmtBytesMB(Number(o.ramMbLive))}</td>
+        </tr>`)}
+      </tbody>
+    </table>`;
+};
+
+// ── ORGS — feature flags (currently just gpu_enabled) ───────────────────
+const OrgsView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/orgs.json', token, 15000);
+  const [busyOrgId, setBusyOrgId] = useState(null);
+  const toggle = async (org, enabled) => {
+    setBusyOrgId(org.id);
+    try {
+      const r = await fetch(API + '/internal/admin/orgs/' + org.id + '/gpu-enabled', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      reload?.();
+    } catch (e) {
+      alert('toggle failed: ' + e.message);
+    } finally {
+      setBusyOrgId(null);
+    }
+  };
+  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
+  return html`
+    <table class="w-full text-xs">
+      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 px-3">org</th><th>name</th><th>kind</th>
+        <th class="px-3">active</th><th>gpus in use</th><th class="px-3">gpu access</th>
+      </tr></thead>
+      <tbody>${data.map(o => html`
+        <tr key=${o.id} class="border-b border-zinc-900">
+          <td class="py-1.5 px-3 font-mono text-zinc-300">${o.id}</td>
+          <td class="text-zinc-200">${o.name || '—'}</td>
+          <td class="text-zinc-500">${o.personal ? 'personal' : 'team'}</td>
+          <td class="tabular-nums px-3 text-zinc-400">${o.activeSandboxes ?? 0}</td>
+          <td class="tabular-nums text-zinc-400">${o.gpusInUse ?? 0}</td>
+          <td class="px-3">
+            <button
+              class=${"px-2 py-0.5 rounded text-[11px] font-medium " + (o.gpuEnabled
+                ? "bg-emerald-900/40 text-emerald-300 hover:bg-emerald-900/60"
+                : "bg-zinc-900 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300")}
+              disabled=${busyOrgId === o.id}
+              onClick=${() => toggle(o, !o.gpuEnabled)}
+            >${busyOrgId === o.id ? '…' : (o.gpuEnabled ? 'enabled · click to disable' : 'disabled · click to enable')}</button>
+          </td>
+        </tr>`)}
+      </tbody>
+    </table>`;
+};
+
+// ── STUCK COMMANDS — host-agent hiccups ──────────────────────────────────
+const StuckView = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/stuck.json', token, 10000);
+  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data?.length) return html`<div class="p-6 text-center text-xs text-emerald-400/70">no stuck commands · every dispatch resolved</div>`;
+  return html`
+    <table class="w-full text-xs">
+      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
+        <th class="py-2 px-3">started</th><th>op</th><th>sandbox</th><th>host</th><th class="px-3">status</th>
+      </tr></thead>
+      <tbody>${data.map(r => html`
+        <tr key=${r.id} class="border-b border-zinc-900">
+          <td class="py-1.5 px-3 text-zinc-500 tabular-nums">${ageStr(r.createdAt)} ago</td>
+          <td class="font-mono">${r.op}</td>
+          <td class="font-mono text-zinc-400">${(r.sandboxId || '').slice(0, 18)}</td>
+          <td class="font-mono text-zinc-500">${r.hostId.slice(0, 14)}</td>
+          <td class=${`px-3 ${r.status === 'pending' ? 'text-amber-400' : 'text-blue-400'}`}>${r.status}</td>
+        </tr>`)}
+      </tbody>
+    </table>`;
+};
+
+// ── TOPOLOGY VIEW ────────────────────────────────────────────────────────
+// Template-first: each template is one row showing what matters operationally
+// — usage (live + lifetime sandboxes), storage kind (chunked CAS vs legacy
+// host-pinned), and per-host presence collapsed to a short tag bar. The
+// previous design (host × template matrix) was visually noisy + buried the
+// real signal (which templates need migration, which are unused dead weight).
+//
+// Action column gives the operator two one-click fixes for the two states
+// that show up as bugs in the matrix:
+//   - "chunkify" for legacy templates (uploads to S3 + makes any-host)
+//   - "delete"   for ready templates with zero live sandboxes (deprecate)
+//
+// Health summary at the top is the at-a-glance "are we healthy?" — counts
+// of chunked-OK, legacy-needs-migration, deprecated-clutter.
+
+const STATUS_PRESENT = '◉'; // rootfs.ext4 materialized — sub-second spawn
+const STATUS_WARM    = '◐'; // chunks cached, no rootfs — ~800 ms cold materialize then spawn
+const STATUS_ABSENT  = '·'; // nothing local — full S3 fetch on next spawn
+
+const fmtBytes = (n) => {
+  if (!n && n !== 0) return '—';
+  if (n < 1024) return n + ' B';
+  if (n < 1024**2) return (n/1024).toFixed(1) + ' KiB';
+  if (n < 1024**3) return (n/1024**2).toFixed(1) + ' MiB';
+  if (n < 1024**4) return (n/1024**3).toFixed(2) + ' GiB';
+  return (n/1024**4).toFixed(2) + ' TiB';
+};
+
+// Derive per-host presence by template dir name (parsed from rootfsPath).
+// Returns array aligned with the hosts array, each entry one of:
+//   'rootfs' — full rootfs.ext4 materialized locally (sub-second spawn)
+//   'warm'   — chunks pre-fetched in cas-chunks/ but no rootfs yet
+//              (~800 ms materialize then sub-second spawn)
+//   'absent' — neither rootfs nor warmed chunks (full S3 fetch on next spawn)
+const templatePresenceByHost = (template, hosts) => {
+  const rootfsPath = template.rootfsPath || '';
+  const m = rootfsPath.match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
+  const dirName = m ? m[1] : null;
+  return hosts.map(h => {
+    if (!dirName) return 'absent';
+    const entries = h?.metadata?.templatePresence?.templates ?? [];
+    if (entries.some(e => e.name === dirName && e.hasRootfs)) return 'rootfs';
+    const warmed = h?.metadata?.warmedTemplates ?? [];
+    if (Array.isArray(warmed) && warmed.includes(template.id)) return 'warm';
+    return 'absent';
+  });
+};
+
+const ageStr2 = (iso) => {
+  if (!iso) return '—';
+  const d = Math.max(0, Date.now() - new Date(iso).getTime());
+  const m = Math.floor(d / 60000);
+  if (m < 60) return m + 'm';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + 'h';
+  return Math.floor(h / 24) + 'd';
+};
+
+// Health classification per template — the operator sees this colour first.
+//   ok            chunked, manifest set, S3-reachable from any host
+//   needs_chunk   ready legacy (no manifestS3Key) — every cross-host spawn risks fail-start
+//   unused        ready but zero live sandboxes — safe to deprecate
+//   missing       ready but file isn't on ANY reporting host AND not in S3 — broken (latent)
+const classifyTemplate = (t, hosts) => {
+  const presence = templatePresenceByHost(t, hosts);
+  const anyRootfs = presence.some(p => p === 'rootfs');
+  if (!anyRootfs && !t.manifestS3Key) return { tag: 'missing', tone: 'red', label: 'file missing on every host, no S3 fallback' };
+  if (t.manifestS3Key) return { tag: 'ok', tone: 'emerald', label: 'chunked + S3-distributed' };
+  if ((t.liveSbx ?? 0) === 0) return { tag: 'unused', tone: 'zinc', label: 'no live sandboxes — deletable' };
+  return { tag: 'needs_chunk', tone: 'amber', label: 'legacy, host-pinned — chunkify to fix' };
+};
+
+// Map presence state → glyph + Tailwind class for the per-host cell.
+const PRESENCE_STYLE = {
+  rootfs: { sym: STATUS_PRESENT, cls: 'text-emerald-400 bg-emerald-950/30', tip: 'rootfs present — sub-second spawn' },
+  warm:   { sym: STATUS_WARM,    cls: 'text-cyan-300 bg-cyan-950/30',       tip: 'chunks pre-warmed — ~800 ms materialize on next spawn' },
+  absent: { sym: STATUS_ABSENT,  cls: 'text-zinc-700 bg-zinc-950/30',       tip: 'nothing local — full S3 fetch on next spawn' },
+};
+
+const ToneCls = {
+  emerald: { bar: 'bg-emerald-500/70', text: 'text-emerald-400', dot: 'bg-emerald-500' },
+  amber:   { bar: 'bg-amber-500/70',   text: 'text-amber-400',   dot: 'bg-amber-500' },
+  red:     { bar: 'bg-red-500/70',     text: 'text-red-400',     dot: 'bg-red-500' },
+  zinc:    { bar: 'bg-zinc-700',       text: 'text-zinc-500',    dot: 'bg-zinc-600' },
+  purple:  { bar: 'bg-purple-500/70',  text: 'text-purple-400',  dot: 'bg-purple-500' },
+};
+
+// Per-template row. The whole information density of the previous matrix
+// view collapses to one line each.
+const TemplateRow = ({ tpl, hosts, token, onAction }) => {
+  const presence = templatePresenceByHost(tpl, hosts);
+  const cls = classifyTemplate(tpl, hosts);
+  const tone = ToneCls[cls.tone];
+  const live  = tpl.liveSbx ?? 0;
+  const total = tpl.totalSbx ?? 0;
+  const sizeStr = tpl.totalSizeBytes ? fmtBytes(tpl.totalSizeBytes) : (tpl.image ? '' : '?');
+  const lastUsed = tpl.lastUsedAt ? ageStr2(tpl.lastUsedAt) : '—';
+
+  const onChunkify = async () => {
+    if (!confirm(`Chunkify template "${tpl.name}" v${tpl.version}? Uploads its rootfs to S3 so any host can spawn it.`)) return;
+    try {
+      const r = await apiJSON(`/internal/admin/templates/${tpl.id}/chunkify`, token, { method: 'POST' });
+      onAction(`Chunkify queued for ${tpl.name} on ${r.host_id?.slice(0,18) ?? '?'}.`);
+    } catch (e) {
+      onAction(`Chunkify failed: ${e.message}`);
+    }
+  };
+  const onDelete = async () => {
+    if (!confirm(`Deprecate template "${tpl.name}" v${tpl.version}? Soft-delete only — historical sandboxes keep working.`)) return;
+    try {
+      const r = await fetch(`/v1/templates/${tpl.id}`, { method: 'DELETE', credentials: 'include' });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || `${r.status}`);
+      onAction(`Deprecated ${tpl.name}.`);
+    } catch (e) {
+      onAction(`Deprecate failed: ${e.message}`);
+    }
+  };
+
+  return html`
+    <div class="grid items-center gap-2 px-3 py-1.5 text-[10px] hover:bg-zinc-950 border-l-2 border-l-transparent" style=${{ gridTemplateColumns: '6px minmax(0,1.4fr) minmax(60px,80px) minmax(80px,1fr) 64px 64px 56px minmax(0,140px) auto' }}>
+      <span class=${`h-3 w-1 ${tone.dot}`} title=${cls.label}></span>
+      <div class="min-w-0 flex items-center gap-2">
+        <span class="text-zinc-200 truncate" title=${tpl.id}>${tpl.name}</span>
+        <span class="text-zinc-600 text-[9px] tabular-nums shrink-0">v${tpl.version}</span>
+        ${tpl.orgId ? html`<span class="text-zinc-700 text-[8px] tabular-nums shrink-0">${tpl.orgId.slice(0,14)}</span>` : html`<span class="text-purple-400 text-[8px] uppercase tracking-wider shrink-0">global</span>`}
+      </div>
+      <span class=${`text-[8px] uppercase tracking-wider tabular-nums ${tone.text}`}>${tpl.manifestS3Key ? 'cas' : 'legacy'}</span>
+      <div class="min-w-0 flex items-center gap-1 text-[9px]">
+        ${hosts.map((h,i) => {
+          const st = PRESENCE_STYLE[presence[i]] || PRESENCE_STYLE.absent;
+          return html`
+            <span key=${h.id} class=${`px-1 py-0.5 tabular-nums ${st.cls}`}
+              title=${`${h.publicIp}: ${st.tip}`}>
+              ${h.publicIp.split('.').slice(-1)[0]} ${st.sym}
+            </span>`;
+        })}
+      </div>
+      <span class="text-zinc-300 tabular-nums text-right">${live}</span>
+      <span class="text-zinc-600 tabular-nums text-right">${total}</span>
+      <span class="text-zinc-600 tabular-nums text-right">${sizeStr}</span>
+      <span class="text-zinc-500 text-[9px] truncate">last ${lastUsed} · age ${ageStr2(tpl.createdAt)}</span>
+      <div class="flex items-center gap-1 shrink-0 justify-end">
+        ${!tpl.manifestS3Key && live > 0 && html`
+          <button onClick=${onChunkify} class="text-[9px] px-2 py-0.5 border border-amber-700/50 text-amber-400 hover:bg-amber-950/30">chunkify</button>`}
+        ${!tpl.manifestS3Key && live === 0 && html`
+          <button onClick=${onChunkify} class="text-[9px] px-2 py-0.5 border border-zinc-800 text-zinc-500 hover:bg-zinc-900 hover:text-amber-400">chunkify</button>`}
+        ${live === 0 && html`
+          <button onClick=${onDelete} class="text-[9px] px-2 py-0.5 border border-zinc-800 text-zinc-500 hover:bg-red-950/30 hover:text-red-400">delete</button>`}
+      </div>
+    </div>`;
+};
+
+// Compact horizontal host strip — full host details live on the hosts tab,
+// here we just show the operator the per-host load + cas cache state so they
+// can correlate "host X is hot" with "template Y is on host X only".
+const HostsStrip = ({ hosts }) => {
+  if (!hosts?.length) return html`<div class="text-[10px] text-zinc-600 px-3 py-2">no hosts</div>`;
+  return html`
+    <div class="grid gap-2 px-3 py-2" style=${{gridTemplateColumns: `repeat(${Math.min(hosts.length,4)}, minmax(0,1fr))`}}>
+      ${hosts.map(h => {
+        const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
+        const presence = h.metadata?.templatePresence;
+        const presentCount = (presence?.templates || []).filter(t => t.hasRootfs).length;
+        return html`
+          <div key=${h.id} class="border border-zinc-900 bg-black/40 px-3 py-2 text-[10px]">
+            <div class="flex items-center gap-2 mb-1">
+              <span class=${`w-1.5 h-1.5 ${beat ? 'bg-emerald-500' : 'bg-red-500'}`}></span>
+              <span class="text-zinc-300 truncate" title=${h.id}>${h.id.slice(0,24)}</span>
+              <span class="text-[9px] text-zinc-600 ml-auto">${h.publicIp}</span>
+            </div>
+            <div class="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[9px] text-zinc-500 tabular-nums">
+              <div><span class="text-zinc-600">sbx</span> ${h.sandboxCount ?? 0}</div>
+              <div><span class="text-zinc-600">cpu</span> ${h.metadata?.cpu_used_pct ?? '—'}%</div>
+              <div><span class="text-zinc-600">tpl</span> ${presentCount}</div>
+              <div><span class="text-zinc-600">cas</span> ${presence ? fmtBytes(presence.casChunksBytes || 0) : '—'}</div>
+              <div class="col-span-2 truncate" title=${h.metadata?.installedVersion || ''}><span class="text-zinc-600">ver</span> <span class="text-zinc-400 font-mono">${h.metadata?.installedVersion?.slice(0, 16) || '—'}</span></div>
+            </div>
+          </div>`;
+      })}
+    </div>`;
+};
+
+const ActivityStrip = ({ rows }) => {
+  if (!rows?.length) return html`<div class="text-[10px] text-zinc-600 px-3 py-2">no recent activity</div>`;
+  return html`
+    <div class="divide-y divide-zinc-900">
+      ${rows.slice(0,12).map(r => {
+        const ts = r.createdAt ? new Date(r.createdAt).toISOString().slice(11, 19) : '—';
+        const tone = r.status === 'failed' ? 'text-red-400' : r.status === 'done' ? 'text-emerald-400' : 'text-zinc-400';
+        return html`
+          <div key=${r.id} class="flex items-center gap-2 px-3 py-1 text-[10px]">
+            <span class="text-zinc-600 tabular-nums w-16 shrink-0">${ts}</span>
+            <span class=${`${tone} w-12 uppercase tracking-wider text-[9px]`}>${r.status}</span>
+            <span class="text-zinc-300 w-44 truncate">${r.op}</span>
+            <span class="text-zinc-500 truncate text-[9px] flex-1">${r.templateId || r.sandboxId || r.hostId || ''}</span>
+            ${r.errorMessage && html`<span class="text-red-400 truncate text-[9px] max-w-md" title=${r.errorMessage}>${r.errorMessage}</span>`}
+          </div>`;
+      })}
+    </div>`;
+};
+
+const TopologyView = ({ token }) => {
+  const { data, err, loading } = useFetch('/internal/admin/topology.json', token, 3000);
+  const [toast, setToast] = useState(null);
+  const [filter, setFilter] = useState('active'); // active | all | needs-attention
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4000);
+    return () => clearTimeout(t);
+  }, [toast]);
+  if (loading && !data) return html`<div class="p-10 text-center text-zinc-500 text-xs"><${Spinner} /> loading topology…</div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data) return null;
+  const { hosts, templates, activity, s3 } = data;
+
+  // Classify everything once so the summary header + the filter agree.
+  const tagged = (templates ?? []).map(t => ({ ...t, _cls: classifyTemplate(t, hosts) }));
+  const sum = tagged.reduce((acc, t) => { acc[t._cls.tag] = (acc[t._cls.tag] ?? 0) + 1; return acc; }, {});
+  const totalLiveSbx = tagged.reduce((acc, t) => acc + (t.liveSbx ?? 0), 0);
+  const totalCasBytes = hosts.reduce((acc, h) => acc + (h.metadata?.templatePresence?.casChunksBytes || 0), 0);
+
+  // Coverage roll-up: for each chunked template, count how many hosts have
+  // it in rootfs vs warm vs absent. Drives the "fully covered" indicator at
+  // the top — green when every chunked template is rootfs OR warm on every
+  // host (= every spawn is at worst ~800 ms).
+  let fullyCoveredChunked = 0;
+  for (const t of tagged) {
+    if (t._cls.tag !== 'ok') continue;
+    const p = templatePresenceByHost(t, hosts);
+    if (p.every(s => s === 'rootfs' || s === 'warm')) fullyCoveredChunked++;
+  }
+
+  let visible = tagged;
+  if (filter === 'active') visible = tagged.filter(t => (t.liveSbx ?? 0) > 0 || t._cls.tag === 'needs_chunk' || t._cls.tag === 'missing');
+  if (filter === 'needs-attention') visible = tagged.filter(t => t._cls.tag === 'needs_chunk' || t._cls.tag === 'missing');
+
+  // Sort: missing first, then needs_chunk, then ok by liveSbx desc, then unused.
+  const order = { missing: 0, needs_chunk: 1, ok: 2, unused: 3 };
+  visible = [...visible].sort((a, b) => {
+    if (order[a._cls.tag] !== order[b._cls.tag]) return order[a._cls.tag] - order[b._cls.tag];
+    return (b.liveSbx ?? 0) - (a.liveSbx ?? 0);
+  });
+
+  const FilterBtn = ({ id, label, count }) => html`
+    <button onClick=${() => setFilter(id)}
+      class=${`text-[10px] px-2 py-1 border ${filter===id ? 'border-purple-700 text-purple-200 bg-purple-950/30' : 'border-zinc-800 text-zinc-500 hover:text-zinc-200 hover:border-zinc-700'}`}>
+      ${label} <span class="text-zinc-600 tabular-nums">${count}</span>
+    </button>`;
+
+  return html`
+    <div class="p-3 space-y-3">
+      ${toast && html`<div class="border border-purple-700/40 bg-purple-950/20 px-3 py-1.5 text-[11px] text-purple-200">${toast}</div>`}
+
+      <!-- Cluster health header -->
+      <div class="border border-zinc-800 bg-black p-3 grid gap-3 items-center" style=${{gridTemplateColumns: 'minmax(0,1.4fr) auto auto auto auto auto'}}>
+        <div class="min-w-0">
+          <div class="text-[11px] text-zinc-200 font-medium">cluster topology</div>
+          <div class="text-[9px] text-zinc-600 font-mono truncate">S3: ${s3.endpoint || '—'}/${s3.bucket || '—'}/${s3.prefix || ''}</div>
+        </div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.emerald.text}`}>${fullyCoveredChunked}/${sum.ok ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">warm-everywhere</div></div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.emerald.text}`}>${sum.ok ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">chunked ok</div></div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.amber.text}`}>${sum.needs_chunk ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">needs chunk</div></div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.red.text}`}>${sum.missing ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">file missing</div></div>
+        <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.zinc.text}`}>${sum.unused ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">unused</div></div>
+      </div>
+
+      <!-- Hosts strip (compact, click "hosts" tab for full detail) -->
+      <div class="border border-zinc-800 bg-black/40">
+        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
+          <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+          <span class="text-[11px] text-zinc-200">${hosts.length} hosts</span>
+          <span class="text-[9px] text-zinc-600 ml-auto tabular-nums">${totalLiveSbx} live sbx · ${fmtBytes(totalCasBytes)} cas cached</span>
+        </div>
+        <${HostsStrip} hosts=${hosts} />
+      </div>
+
+      <!-- Templates table — the actual content -->
+      <div class="border border-zinc-800 bg-black/40">
+        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
+          <${FileBox} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+          <span class="text-[11px] text-zinc-200">templates · ${visible.length}/${tagged.length}</span>
+          <div class="flex gap-1 ml-auto">
+            <${FilterBtn} id="needs-attention" label="needs attention" count=${(sum.needs_chunk ?? 0) + (sum.missing ?? 0)} />
+            <${FilterBtn} id="active"          label="active"          count=${tagged.filter(t => (t.liveSbx ?? 0) > 0 || t._cls.tag !== 'unused').length} />
+            <${FilterBtn} id="all"             label="all (ready)"     count=${tagged.length} />
+          </div>
+        </div>
+        <!-- Column header -->
+        <div class="grid items-center gap-2 px-3 py-1.5 text-[8px] text-zinc-600 uppercase tracking-wider border-b border-zinc-900" style=${{ gridTemplateColumns: '6px minmax(0,1.4fr) minmax(60px,80px) minmax(80px,1fr) 64px 64px 56px minmax(0,140px) auto' }}>
+          <span></span>
+          <span>name · version</span>
+          <span>kind</span>
+          <span>hosts (xff IP last octet)</span>
+          <span class="text-right">live</span>
+          <span class="text-right">total</span>
+          <span class="text-right">size</span>
+          <span>used / age</span>
+          <span></span>
+        </div>
+        ${visible.length === 0 ? html`<div class="px-3 py-6 text-[10px] text-zinc-600 text-center">no templates in this view</div>` : null}
+        ${visible.map(t => html`<${TemplateRow} key=${t.id} tpl=${t} hosts=${hosts} token=${token} onAction=${m => setToast(m)} />`)}
+      </div>
+
+      <!-- Activity strip (compact) -->
+      <div class="border border-zinc-800 bg-black/40">
+        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
+          <${Activity} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+          <span class="text-[11px] text-zinc-200">recent activity</span>
+          <span class="text-[9px] text-zinc-600 ml-auto">last 6h</span>
+        </div>
+        <${ActivityStrip} rows=${activity || []} />
+      </div>
+
+      <div class="text-[9px] text-zinc-700 px-3 space-y-0.5">
+        <div>
+          template health: <span class=${ToneCls.emerald.text}>■</span> chunked OK ·
+          <span class=${ToneCls.amber.text}>■</span> legacy needs chunkify ·
+          <span class=${ToneCls.red.text}>■</span> file missing (broken) ·
+          <span class=${ToneCls.zinc.text}>■</span> ready but unused
+        </div>
+        <div>
+          per-host presence: <span class="text-emerald-400">${STATUS_PRESENT}</span> rootfs (sub-second spawn) ·
+          <span class="text-cyan-300">${STATUS_WARM}</span> chunks pre-warmed (~800 ms cold) ·
+          <span class="text-zinc-700">${STATUS_ABSENT}</span> not local (full S3 fetch)
+        </div>
+        <div>polls every 3 s · presence + warmer heartbeat every 30 s.</div>
+      </div>
+    </div>`;
+};
+
+// ── SHELL with SIDEBAR ───────────────────────────────────────────────────
+const NAV = [
+  { id: 'capacity',  label: 'capacity',  icon: Gauge },
+  { id: 'dashboard', label: 'dashboard', icon: Activity },
+  { id: 'topology',  label: 'topology',  icon: Network },
+  { id: 'sandboxes', label: 'sandboxes', icon: Box },
+  { id: 'hosts',     label: 'hosts',     icon: Server },
+  { id: 'top-orgs',  label: 'top orgs',  icon: Users },
+  { id: 'orgs',      label: 'orgs · flags', icon: Users },
+  { id: 'stuck',     label: 'stuck',     icon: Clock },
+  { id: 'templates', label: 'templates', icon: FileBox },
+  { id: 'commands',  label: 'commands',  icon: ClipboardList },
+  { id: 'events',    label: 'events',    icon: AlertTriangle },
+  { id: 'audit',     label: 'audit',     icon: ClipboardList },
+  { id: 'billing',   label: 'billing',   icon: DollarSign },
+];
+
+const Shell = ({ token, onLogout }) => {
+  const [tab, setTab] = useState('capacity');
+  const [shellTarget, setShellTarget] = useState(null);
+  const [showNewSbx, setShowNewSbx] = useState(false);
+  const [showNewTpl, setShowNewTpl] = useState(false);
+  const [showAddHost,  setShowAddHost]  = useState(false);
+  const [showScaleway, setShowScaleway] = useState(false);
+  const { data, err, loading, reload } = useFetch('/internal/admin/overview.json', token, 3000);
+  useEffect(() => { if (err === '401') onLogout(); }, [err, onLogout]);
+
+  // Identity chip — Better Auth session is the only auth path for the panel UI.
+  const [identity, setIdentity] = useState(null);
+  useEffect(() => {
+    fetch('/api/auth/get-session', { credentials: 'include' })
+      .then(r => r.ok ? r.json() : null)
+      .then(s => setIdentity(s?.user ? { email: s.user.email, name: s.user.name } : null))
+      .catch(() => setIdentity(null));
+  }, []);
+
+  if (loading && !data) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-xs">loading cluster…</span></div>`;
+  if (err && !data) return html`<div class="min-h-screen flex items-center justify-center text-red-400 text-xs">${err}</div>`;
+
+  const Body = () => {
+    switch (tab) {
+      case 'capacity':  return html`<${CapacityView} token=${token} />`;
+      case 'topology':  return html`<${TopologyView} token=${token} />`;
+      case 'dashboard': return html`
+        <div class="space-y-2">
+          <${OverviewBar} data=${data} />
+          <${Card} title="hosts"><${HostsView} hosts=${data?.hosts || []} /><//>
+          <${Card} title="recent commands"><${CommandsView} commands=${(data?.commands || []).slice(0, 10)} /><//>
+        </div>`;
+      case 'sandboxes': return html`<${Card} title="sandboxes · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
+      case 'hosts':     return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
+      case 'top-orgs':  return html`<${Card} title="top orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
+      case 'orgs':      return html`<${Card} title="orgs · feature flags (gpu_enabled)"><${OrgsView} token=${token} /><//>`;
+      case 'stuck':     return html`<${Card} title="stuck host-commands (older than 2 min, not done)"><${StuckView} token=${token} /><//>`;
+      case 'templates': return html`<${Card} title="templates"><${TemplatesView} templates=${data?.templates || []} onCreate=${() => setShowNewTpl(true)} /><//>`;
+      case 'commands':  return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
+      case 'events':    return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
+      case 'audit':     return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
+      case 'billing':   return html`<${Card} title="billing"><${BillingView} token=${token} /><//>`;
+    }
+  };
+
+  return html`
+    <div class="h-screen flex overflow-hidden">
+      <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
+      <aside class="w-52 border-r border-zinc-800 bg-[#070707] flex flex-col flex-shrink-0 h-screen overflow-y-auto">
+        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0">
+          <span class="text-purple-400 text-lg leading-none">⬢</span>
+          <span class="text-sm font-medium">platinum</span>
+          <span class="text-zinc-700">·</span>
+          <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
+        </div>
+        <nav class="flex-1 py-2">
+          ${NAV.map(n => {
+            const active = tab === n.id;
+            return html`
+              <button key=${n.id} onClick=${() => setTab(n.id)}
+                class=${`w-full px-4 py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-purple-900/20 border-purple-500 text-purple-200' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
+                <${n.icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+                <span>${n.label}</span>
+                ${active && html`<${ChevronRight} className="w-3 h-3 ml-auto opacity-50" strokeWidth=${1.5} />`}
+              </button>`;
+          })}
+        </nav>
+        <div class="border-t border-zinc-800 p-3 space-y-1.5">
+          <div class="flex items-center gap-2 text-[10px] text-zinc-600">
+            <span class="w-1.5 h-1.5 bg-emerald-500"></span>
+            <span class="tabular-nums">${data?.now?.slice(11, 19) || ''}</span>
+            <span class="ml-auto">3s poll</span>
+          </div>
+          <button onClick=${reload} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1">
+            <${RefreshCw} className="w-3 h-3" strokeWidth=${1.5} /> refresh
+          </button>
+          <button onClick=${onLogout} class="w-full text-[10px] text-zinc-500 hover:text-zinc-200 flex items-center gap-1.5 px-1">
+            <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /> sign out
+          </button>
+          <div class="text-[9px] text-zinc-700 tracking-wider mt-2">${BUILD}</div>
+        </div>
+      </aside>
+
+      <!-- main — the only thing that scrolls -->
+      <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
+        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm">
+          <span class="text-zinc-500">$</span>
+          <span class="text-sm text-zinc-200">pt ${tab}</span>
+          <span class="text-[10px] text-zinc-600 caret"></span>
+          <div class="ml-auto flex items-center gap-2">
+            ${identity?.email && html`
+              <span class="text-[11px] text-zinc-500">signed in as</span>
+              <span class="text-[11px] text-zinc-200 tabular-nums">${identity.email}</span>
+            `}
+            <button onClick=${onLogout}
+              class="text-[11px] text-zinc-300 hover:text-red-300 border border-zinc-800 hover:border-red-500/40 px-2 py-1 flex items-center gap-1.5 transition">
+              <${LogOut} className="w-3 h-3" strokeWidth=${1.5} /> sign out
+            </button>
+          </div>
+        </div>
+        <div class="p-3">${Body()}</div>
+      </main>
+
+      ${shellTarget && html`<${TerminalModal} sandbox=${shellTarget} token=${token} onClose=${() => setShellTarget(null)} />`}
+      ${showNewSbx && html`<${NewSandboxModal} token=${token} templates=${data?.templates} onClose=${() => setShowNewSbx(false)} onCreated=${reload} />`}
+      ${showNewTpl && html`<${NewTemplateModal} token=${token} onClose=${() => setShowNewTpl(false)} onCreated=${reload} />`}
+      ${showAddHost && html`<${NewHostModal} token=${token} onClose=${() => setShowAddHost(false)} onMinted=${() => { setShowAddHost(false); reload(); }} />`}
+      ${showScaleway && html`<${ScalewayProvisionModal} token=${token} onClose=${() => setShowScaleway(false)} />`}
+    </div>`;
+};
+
+// ── ROOT ─────────────────────────────────────────────────────────────────
+// Probe /internal/admin/overview.json with cookie only. 200 → signed in as
+// admin → render Shell. 403 → signed in but not admin → Login with hint.
+// 401 / network err → Login.
+const App = () => {
+  const [authed, setAuthed] = useState(false);
+  const [validating, setValidating] = useState(true);
+  const [hint, setHint] = useState('');
+  useEffect(() => {
+    (async () => {
+      const r = await apiFetch('/internal/admin/overview.json', '').catch(() => null);
+      if (r && r.ok) { setAuthed(true); setValidating(false); return; }
+      if (r && r.status === 403) setHint('Signed in, but your account is not an admin. Ask vukasin@kortix.ai for access.');
+      setValidating(false);
+    })();
+  }, []);
+  const logout = async () => {
+    try { await fetch(API_BASE + '/api/auth/sign-out', { method: 'POST', credentials: 'include' }); } catch {}
+    setAuthed(false);
+  };
+  if (validating) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /></div>`;
+  if (!authed) return html`<${Login} hint=${hint} />`;
+  return html`<${Shell} token=${COOKIE_SENTINEL} onLogout=${logout} />`;
+};
+
+
+export default App;
