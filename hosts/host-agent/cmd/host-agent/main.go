@@ -1674,7 +1674,13 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	args = append(args,
 		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init "+netCmdline+volCmdline,
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
-		"--memory", fmt.Sprintf("size=%dM,thp=on,mergeable=on,shared=on", ramMb),
+		// shared=on required for snapshot/restore (UFFD-backed lazy restore in
+		// CH v52 needs the memory region to be mmap'd shared). mergeable=on
+		// would enable KSM page dedup but CH v52 explicitly rejects the
+		// combination — KSM merges identical pages across processes, which
+		// breaks shared-mmap semantics. We pick shared (real correctness for
+		// fast resume) and lose KSM (modest memory-dedup nice-to-have).
+		"--memory", fmt.Sprintf("size=%dM,thp=on,shared=on", ramMb),
 		"--net", fmt.Sprintf("tap=%s,mac=%s", tapName, mac),
 		"--serial", serialArg, "--console", "off",
 		"--seccomp", "true",
