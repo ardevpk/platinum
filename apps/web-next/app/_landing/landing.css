@@ -1,0 +1,234 @@
+/* ───────────────────────────────────────────────────────────────────────
+ * Platinum landing — design tokens + utility classes.
+ *
+ * Scoped under .landing-root so the existing dashboard/admin styles in
+ * globals.css (which use the same names: .frame, .btn-primary, etc.) stay
+ * untouched. Don't promote any of this to globals.css until the dashboard
+ * is redesigned to match.
+ *
+ * Theme: sharp edges (radius 0), off-white metallic for headlines + accents,
+ * purple reserved for tiny moments only (the "new" pill bullet, code keywords,
+ * one inset on the 3D hex). Mono everywhere.
+ * ─────────────────────────────────────────────────────────────────────── */
+
+.landing-root {
+  /* ── tonal palette ─────────────────────────────────────────────────── */
+  --pt-50:  #fafafb;
+  --pt-100: #f4f4f7;   /* high-key platinum highlight */
+  --pt-200: #e8e8ec;   /* primary text */
+  --pt-300: #c8c8ce;   /* dim platinum */
+  --pt-400: #a8a8af;   /* secondary text */
+  --pt-500: #86868d;
+  --pt-600: #5e5e64;
+  --pt-700: #3c3c42;
+  --pt-800: #1e1e22;   /* hairline border */
+  --pt-850: #16161a;
+  --pt-900: #0e0e11;   /* surface */
+  --pt-950: #0a0a0c;   /* deep bg */
+
+  --pt-machined: #36363c;  /* border on hover */
+  --pt-purple:   #a78bfa;  /* rare accent — use sparingly */
+  --pt-purple-dim: #6b21a8;
+
+  /* hairlines */
+  --pt-hair: 1px solid var(--pt-800);
+  --pt-hair-hover: 1px solid var(--pt-machined);
+
+  background: var(--pt-950);
+  color: var(--pt-200);
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  -webkit-font-smoothing: antialiased;
+  letter-spacing: -0.005em;
+}
+
+/* Force sharp edges on EVERYTHING inside the landing — the brand is
+ * machined-metal, anything rounded breaks it. */
+.landing-root *,
+.landing-root *::before,
+.landing-root *::after { border-radius: 0 !important; }
+
+/* ── metallic text — platinum sheen via gradient ─────────────────────── */
+.landing-root .pt-metal {
+  background: linear-gradient(180deg,
+    #fafafb 0%,
+    #e4e4e8 28%,
+    #b8b8bc 58%,
+    #d8d8de 78%,
+    #f4f4f7 100%);
+  -webkit-background-clip: text;
+          background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+/* a faint horizontal sheen sweep — for hero headline only */
+.landing-root .pt-sheen {
+  position: relative;
+  isolation: isolate;
+}
+.landing-root .pt-sheen::after {
+  content: '';
+  position: absolute; inset: 0;
+  background: linear-gradient(110deg,
+    transparent 35%,
+    rgba(255, 255, 255, 0.18) 50%,
+    transparent 65%);
+  mix-blend-mode: overlay;
+  pointer-events: none;
+  animation: pt-sweep 6s ease-in-out infinite;
+}
+@keyframes pt-sweep {
+  0%, 100% { transform: translateX(-15%); opacity: 0; }
+  50%      { transform: translateX(15%);  opacity: 0.6; }
+}
+
+/* ── hairline frames ─────────────────────────────────────────────────── */
+.landing-root .pt-frame   { border: var(--pt-hair); }
+.landing-root .pt-frame-t { border-top:    var(--pt-hair); }
+.landing-root .pt-frame-b { border-bottom: var(--pt-hair); }
+.landing-root .pt-frame-l { border-left:   var(--pt-hair); }
+.landing-root .pt-frame-r { border-right:  var(--pt-hair); }
+.landing-root .pt-frame:hover,
+.landing-root .pt-frame-hover:hover { border-color: var(--pt-machined); }
+
+/* ── machined corner ticks ───────────────────────────────────────────── */
+.landing-root .pt-corners {
+  position: relative;
+}
+.landing-root .pt-corners::before,
+.landing-root .pt-corners::after,
+.landing-root .pt-corners > .pt-tick-bl,
+.landing-root .pt-corners > .pt-tick-br {
+  content: '+';
+  position: absolute;
+  color: var(--pt-700);
+  font-size: 10px;
+  line-height: 1;
+  pointer-events: none;
+  font-weight: 400;
+}
+.landing-root .pt-corners::before { top: -5px; left:  -5px; }
+.landing-root .pt-corners::after  { top: -5px; right: -5px; }
+.landing-root .pt-corners > .pt-tick-bl { bottom: -5px; left:  -5px; }
+.landing-root .pt-corners > .pt-tick-br { bottom: -5px; right: -5px; }
+
+/* ── buttons — sharp, mono, no surprises ─────────────────────────────── */
+.landing-root .pt-btn-primary {
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: 0.4rem; height: 40px; padding: 0 1.1rem;
+  background: var(--pt-100);
+  color: var(--pt-950);
+  font-size: 13px; font-weight: 500;
+  letter-spacing: -0.01em;
+  transition: background 0.16s ease, transform 0.16s ease;
+  cursor: pointer;
+}
+.landing-root .pt-btn-primary:hover { background: var(--pt-50); transform: translateY(-1px); }
+
+.landing-root .pt-btn-secondary {
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: 0.4rem; height: 40px; padding: 0 1.1rem;
+  background: transparent;
+  color: var(--pt-200);
+  border: var(--pt-hair);
+  font-size: 13px; font-weight: 500;
+  transition: border-color 0.16s ease, color 0.16s ease;
+  cursor: pointer;
+}
+.landing-root .pt-btn-secondary:hover { border-color: var(--pt-machined); color: var(--pt-100); }
+
+/* ── tab bar (right column header) ───────────────────────────────────── */
+.landing-root .pt-tab {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 60px; flex: 1;
+  font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase;
+  color: var(--pt-500);
+  border-bottom: 1px solid transparent;
+  transition: color 0.14s ease, border-color 0.14s ease;
+  cursor: pointer;
+}
+.landing-root .pt-tab:hover { color: var(--pt-200); }
+.landing-root .pt-tab[data-active='true'] {
+  color: var(--pt-100);
+  border-bottom-color: var(--pt-100);
+}
+
+/* ── section label (uppercase mono caption) ──────────────────────────── */
+.landing-root .pt-label {
+  font-size: 10px; letter-spacing: 0.22em; text-transform: uppercase;
+  color: var(--pt-500); font-weight: 500;
+}
+
+/* ── grain — sits over the 3D hex, gives the metal that micro-scratch
+ *    feel. Inline SVG so no extra request, just a few KB. ────────────── */
+.landing-root .pt-grain {
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 200'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.92' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.6 0'/></filter><rect width='200' height='200' filter='url(%23n)' opacity='0.4'/></svg>");
+  background-size: 200px 200px;
+  mix-blend-mode: overlay;
+  opacity: 0.22;
+  pointer-events: none;
+}
+
+/* ── radial fade behind the 3D hex (subtle vignette + glow) ──────────── */
+.landing-root .pt-vignette {
+  background:
+    radial-gradient(ellipse at 50% 45%, rgba(167, 139, 250, 0.06) 0%, transparent 55%),
+    radial-gradient(ellipse at 50% 50%, rgba(255, 255, 255, 0.04) 0%, transparent 65%);
+}
+
+/* ── periodic-table-style element badge (Pt 78 195.08) ───────────────── */
+.landing-root .pt-element {
+  display: inline-flex; flex-direction: column; align-items: center;
+  width: 56px; padding: 4px 6px 5px;
+  border: 1px solid var(--pt-800);
+  background: linear-gradient(180deg, var(--pt-900) 0%, var(--pt-950) 100%);
+  line-height: 1;
+}
+.landing-root .pt-element-num { font-size: 9px; color: var(--pt-500); margin-bottom: 3px; align-self: flex-end; }
+.landing-root .pt-element-sym { font-size: 18px; color: var(--pt-100); font-weight: 600; margin: 1px 0 3px; }
+.landing-root .pt-element-mass { font-size: 8px; color: var(--pt-500); }
+
+/* ── code block (right column install snippets) ──────────────────────── */
+.landing-root .pt-code {
+  background: var(--pt-900);
+  border: var(--pt-hair);
+  padding: 18px 20px;
+  font-size: 13px;
+  color: var(--pt-200);
+  font-family: var(--font-mono), ui-monospace, Menlo, monospace;
+  overflow-x: auto;
+}
+.landing-root .pt-code .pt-kw { color: var(--pt-purple); }   /* the one purple moment */
+.landing-root .pt-code .pt-mute { color: var(--pt-500); }
+
+/* ── feature grid cell (3x3 on the right) ────────────────────────────── */
+.landing-root .pt-cell {
+  position: relative;
+  background: var(--pt-950);
+  padding: 26px 22px 22px;
+  min-height: 180px;
+  transition: background 0.16s ease;
+}
+.landing-root .pt-cell:hover { background: var(--pt-900); }
+.landing-root .pt-cell-num {
+  position: absolute; top: 10px; right: 14px;
+  font-size: 10px; color: var(--pt-700); letter-spacing: 0.08em;
+}
+.landing-root .pt-cell-title {
+  color: var(--pt-100); font-size: 14px; font-weight: 500; margin-bottom: 8px;
+  letter-spacing: -0.005em;
+}
+.landing-root .pt-cell-body { color: var(--pt-400); font-size: 12.5px; line-height: 1.55; }
+
+/* ── scrollbar inside the right pane ─────────────────────────────────── */
+.landing-root .pt-scroll::-webkit-scrollbar { width: 6px; }
+.landing-root .pt-scroll::-webkit-scrollbar-track { background: transparent; }
+.landing-root .pt-scroll::-webkit-scrollbar-thumb { background: var(--pt-800); }
+.landing-root .pt-scroll::-webkit-scrollbar-thumb:hover { background: var(--pt-machined); }
+
+/* ── responsive: collapse the split layout on tablet/phone ───────────── */
+@media (max-width: 1023px) {
+  .landing-root .pt-left  { position: static !important; width: 100% !important; min-height: auto !important; }
+  .landing-root .pt-right { width: 100% !important; height: auto !important; overflow: visible !important; }
+  .landing-root .pt-hex-stage { height: 280px !important; }
+}

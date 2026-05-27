@@ -1,0 +1,35 @@
+import type { NextConfig } from "next";
+
+// All API traffic proxies to the control-plane (api.platinum.dev) on the same
+// origin so Better Auth's `pt.session_token` cookie (Domain=.platinum.dev) is
+// sent automatically. Mirrors the existing apps/web/vercel.json rewrites 1:1.
+const API_ORIGIN =
+  process.env.NEXT_PUBLIC_API_ORIGIN ?? "https://api.platinum.dev";
+
+const nextConfig: NextConfig = {
+  // Pin Turbopack's workspace root to this app — the repo also has a stray
+  // bun.lock at /Users/vukasinkubet/dev/platinum-dev/ which makes Turbopack
+  // log a "multiple lockfiles" warning and walk a much larger tree.
+  turbopack: { root: __dirname },
+
+  async rewrites() {
+    return [
+      // /_admin/* → /admin/* — Next's filesystem router treats _-prefixed
+      // folders as private (non-routable), so the public URL stays /_admin
+      // while the file lives at app/admin/page.tsx.
+      { source: "/_admin", destination: "/admin" },
+      { source: "/_admin/", destination: "/admin" },
+      { source: "/_admin/:path*", destination: "/admin/:path*" },
+
+      { source: "/api/:path*", destination: `${API_ORIGIN}/api/:path*` },
+      { source: "/internal/:path*", destination: `${API_ORIGIN}/internal/:path*` },
+      { source: "/v1/:path*", destination: `${API_ORIGIN}/v1/:path*` },
+      { source: "/openapi.json", destination: `${API_ORIGIN}/openapi.json` },
+      // The regex constraint only matches paths ending in .md; the captured
+      // :slug (e.g. "quickstart.md") passes through unchanged to the API.
+      { source: "/docs/:slug(.+\\.md)", destination: `${API_ORIGIN}/docs/:slug` },
+    ];
+  },
+};
+
+export default nextConfig;

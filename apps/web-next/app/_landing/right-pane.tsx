@@ -1,0 +1,36 @@
+'use client';
+
+// Right-side scrollable pane — owns its own scroll container so the left
+// aside stays fixed on desktop. The sticky tab bar tracks the current
+// section via IntersectionObserver against this scroll root.
+
+import { useRef } from 'react';
+import ScrollSpyTabs, { type Tab } from './scroll-spy-tabs';
+
+const TABS: Tab[] = [
+  { id: 'readme',       label: 'README'       },
+  { id: 'features',     label: 'Features'     },
+  { id: 'benchmarks',   label: 'Benchmarks'   },
+  { id: 'architecture', label: 'Architecture' },
+  { id: 'cta',          label: 'Dashboard',  href: '/dashboard' },
+];
+
+export default function RightPane({ children }: { children: React.ReactNode }) {
+  const scrollRef = useRef<HTMLElement | null>(null);
+
+  return (
+    <main
+      ref={scrollRef}
+      className="pt-right pt-scroll"
+      style={{
+        flex: '1 1 auto',
+        height: '100vh',
+        overflowY: 'auto',
+        overflowX: 'hidden',
+      }}
+    >
+      <ScrollSpyTabs tabs={TABS} scrollRoot={scrollRef} />
+      {children}
+    </main>
+  );
+}
