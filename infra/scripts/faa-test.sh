@@ -70,21 +70,51 @@ wait_state() {
 
 cleanup() {
   [ "$#" -eq 0 ] && return
-  for sbx in "$@"; do
+  local sbxs=("$@")
+  for sbx in "${sbxs[@]}"; do
     [[ "$sbx" =~ ^sbx_ ]] && api DELETE "/v1/sandboxes/$sbx" > /dev/null 2>&1 &
   done
   wait 2>/dev/null
+  # DELETE returns 200 with state=stopping; the host-agent then asynchronously
+  # tears down CH + virtiofsd + tap + IP slot and reports `deleted` back to
+  # the CP, which decrements host.cpu_allocated/ram_allocated. A subsequent
+  # spawn in the same region can race that release. Poll each sandbox until
+  # the API returns 404 (or state=deleted), cap at 20 s per cleanup batch.
+  local deadline=$(( $(date +%s) + 20 ))
+  for sbx in "${sbxs[@]}"; do
+    [[ "$sbx" =~ ^sbx_ ]] || continue
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      local code
+      code=$(curl -sS -o /dev/null -w '%{http_code}' "$API/v1/sandboxes/$sbx" -H "Authorization: Bearer $TOKEN" 2>&1)
+      [ "$code" = "404" ] && break
+      local st
+      st=$(state "$sbx" 2>/dev/null)
+      [ "$st" = "deleted" ] && break
+      sleep 0.3
+    done
+  done
+  # The scheduler's saturation guard (HOST_CPU_REFUSE_PCT) reads
+  # metadata.cpu_used_pct from the host's most recent heartbeat (5 s
+  # cadence). After tearing down N sandboxes the host's real CPU stays
+  # elevated for a beat before the next heartbeat reports it as cool,
+  # so an immediate spawn can still bounce with 'no_capacity'. Burn
+  # one heartbeat cycle so the saturation gate sees fresh numbers.
+  sleep 6
 }
 
 # ── budgets (ms) ──────────────────────────────────────────────────────
-# v51-baseline budgets — generous enough to pass with the current CH
-# snapshot restore being eager. Tighten when UFFD lazy restore ships.
+# v52 copy-mode budgets. Tracking measured E2E (CP RTT + state polling
+# included), not host-agent layer. ~2× headroom over the best-observed
+# numbers so transient load on the host doesn't false-alarm. UFFD
+# ondemand is faster on big VMs (3×) but CH v52 has a re-snapshot bug
+# (see pause.go) that wedges the guest on subsequent cycles — disabled
+# until upstream fix.
 BUDGET_COLD_BOOT_PTBASE=3000
 BUDGET_COLD_BOOT_KORTIX=5000
-BUDGET_STOP_PTBASE=8000
-BUDGET_STOP_KORTIX=35000
-BUDGET_RESUME_PTBASE=4000
-BUDGET_RESUME_KORTIX=25000
+BUDGET_STOP_PTBASE=2500     # observed 700-900 ms
+BUDGET_STOP_KORTIX=4000     # observed 1100-1400 ms
+BUDGET_RESUME_PTBASE=2500   # observed 700-850 ms
+BUDGET_RESUME_KORTIX=4000   # observed 1100-1600 ms
 BUDGET_CONCURRENT_SPAWN=8000
 
 assert_le() {
