@@ -65,7 +65,7 @@ async function apiJSON(path, token, opts = {}) {
 // ── primitives ───────────────────────────────────────────────────────────
 const Btn = ({ variant = 'subtle', size = 'md', className = '', ...p }) => {
   const v = {
-    primary: 'bg-zinc-100 hover:bg-zinc-50 text-white',
+    primary: 'bg-zinc-100 hover:bg-zinc-50 text-zinc-950 font-medium',
     subtle:  'bg-transparent hover:bg-zinc-900 text-zinc-300 border border-zinc-800 hover:border-zinc-700',
     ghost:   'bg-transparent hover:bg-zinc-900 text-zinc-300',
     danger:  'bg-red-700 hover:bg-red-600 text-white',
@@ -1090,7 +1090,7 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
           ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
             html`<option key=${s} value=${s}>${s}</option>`)}
         </select>
-        ${onCreate && html`<button onClick=${onCreate} class="ml-auto bg-zinc-100 hover:bg-zinc-50 px-3 py-1 text-[12px]">+ create</button>`}
+        ${onCreate && html`<button onClick=${onCreate} class="ml-auto bg-zinc-100 hover:bg-zinc-50 text-zinc-950 font-medium px-3 py-1 text-[12px]">+ create</button>`}
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
       <${Pager} total=${data.total} offset=${offset} limit=${limit}

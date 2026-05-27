@@ -100,29 +100,40 @@ input:focus, select:focus, textarea:focus {
 details > summary { cursor: pointer; list-style: none; }
 details > summary::-webkit-details-marker { display: none; }
 
+/* ── form controls — every interactive control lines up on one baseline.
+ *    --ctl-h is the single source of truth for height; everything that sits
+ *    inline (buttons, inputs, selects) consumes it so nothing is "a few
+ *    pixels taller than the dropdown beside it" ever again.
+ *
+ *    select.input also gets appearance:none — without it browsers paint
+ *    selects with their native chrome height, ignoring the declared height
+ *    and producing the kind of mismatch you'd see if .input said 32px and
+ *    Chrome rendered the select at 36 anyway. */
+:root { --ctl-h: 36px; }
+
 .btn-primary {
-  display: inline-flex; align-items: center; justify-content: center; gap: .35rem;
-  background: #f0f0f3; color: #0a0a0c; padding: 0 .9rem; height: 32px;
+  display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+  background: #f0f0f3; color: #0a0a0c; padding: 0 1rem; height: var(--ctl-h);
   font-size: 13px; font-weight: 500; border: 0; cursor: pointer;
-  transition: background .12s;
+  box-sizing: border-box; transition: background .12s;
 }
 .btn-primary:hover:not(:disabled) { background: #fafafb; }
 .btn-primary:disabled { opacity: .35; cursor: not-allowed; }
 
 .btn-secondary {
-  display: inline-flex; align-items: center; justify-content: center; gap: .35rem;
-  background: transparent; color: #a1a1aa; padding: 0 .8rem; height: 32px;
+  display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+  background: transparent; color: #a1a1aa; padding: 0 .9rem; height: var(--ctl-h);
   font-size: 13px; border: 1px solid #27272a; cursor: pointer;
-  transition: color .12s, border-color .12s;
+  box-sizing: border-box; transition: color .12s, border-color .12s;
 }
-.btn-secondary:hover:not(:disabled) { color: #e4e4e7; border-color: #3f3f46; }
+.btn-secondary:hover:not(:disabled) { color: #e8e8ec; border-color: #3f3f46; }
 .btn-secondary:disabled { opacity: .35; cursor: not-allowed; }
 
 .btn-danger {
-  display: inline-flex; align-items: center; justify-content: center; gap: .35rem;
-  background: transparent; color: #f87171; padding: 0 .8rem; height: 32px;
+  display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+  background: transparent; color: #f87171; padding: 0 .9rem; height: var(--ctl-h);
   font-size: 13px; border: 1px solid #7f1d1d; cursor: pointer;
-  transition: color .12s, border-color .12s;
+  box-sizing: border-box; transition: color .12s, border-color .12s;
 }
 .btn-danger:hover:not(:disabled) { color: #fca5a5; border-color: #b91c1c; }
 
@@ -135,11 +146,23 @@ details > summary::-webkit-details-marker { display: none; }
 .btn-ghost.danger:hover { color: #fca5a5; }
 
 .input {
-  background: #000; border: 1px solid #27272a; color: #e4e4e7;
-  padding: 0 .65rem; font-size: 13px; font-family: inherit; width: 100%;
-  height: 32px; line-height: 32px; box-sizing: border-box;
+  background: #000; border: 1px solid #27272a; color: #e8e8ec;
+  padding: 0 .75rem; font-size: 13px; font-family: inherit; width: 100%;
+  height: var(--ctl-h); line-height: calc(var(--ctl-h) - 2px); box-sizing: border-box;
 }
 .input:focus { outline: 1px solid #e8e8ec; outline-offset: -1px; }
+
+/* native select chrome ignores declared height — strip it and paint our own
+ * caret so .input on a <select> is the same 36px tall as a <button>. */
+select.input {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 2rem;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>");
+  background-repeat: no-repeat;
+  background-position: right .65rem center;
+  background-size: 12px;
+}
 
 .label {
   display: block; font-size: 10px; color: #71717a;
