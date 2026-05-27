@@ -12,8 +12,9 @@ const TABS: Tab[] = [
   { id: 'features',     label: 'Features'     },
   { id: 'benchmarks',   label: 'Benchmarks'   },
   { id: 'architecture', label: 'Architecture' },
-  { id: 'cta',          label: 'Dashboard',  href: '/dashboard' },
 ];
+
+const CTA = { label: 'Get Started', href: '/dashboard#login' };
 
 export default function RightPane({ children }: { children: React.ReactNode }) {
   const scrollRef = useRef<HTMLElement | null>(null);
@@ -29,7 +30,7 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
         overflowX: 'hidden',
       }}
     >
-      <ScrollSpyTabs tabs={TABS} scrollRoot={scrollRef} />
+      <ScrollSpyTabs tabs={TABS} cta={CTA} scrollRoot={scrollRef} />
       {children}
     </main>
   );

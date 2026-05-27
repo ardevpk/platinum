@@ -20,7 +20,8 @@ const nextConfig: NextConfig = {
   // skip Next's build-time TS/lint gate to avoid blocking deploys on the
   // lifted code.
   typescript: { ignoreBuildErrors: true },
-  eslint:     { ignoreDuringBuilds: true },
+  // (Next 16 dropped `next lint` so there's no eslint config field here —
+  // we run eslint as its own check via `bun run lint`.)
 
   async rewrites() {
     return [

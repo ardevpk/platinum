@@ -10,15 +10,18 @@ import { useEffect, useState } from 'react';
 export interface Tab {
   id: string;
   label: string;
-  href?: string;       // external (only the "SIGN-IN" / "DASHBOARD" tab uses this)
+  href?: string;       // external — opens in same tab as a hard nav
 }
 
 interface Props {
   tabs: Tab[];
+  // Optional primary CTA that sits at the far right of the tab bar.
+  // Renders as a filled platinum button, not a section tab.
+  cta?: { label: string; href: string };
   scrollRoot: React.RefObject<HTMLElement | null>;
 }
 
-export default function ScrollSpyTabs({ tabs, scrollRoot }: Props) {
+export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
   const [active, setActive] = useState<string>(tabs[0]?.id ?? '');
 
   useEffect(() => {
@@ -60,19 +63,45 @@ export default function ScrollSpyTabs({ tabs, scrollRoot }: Props) {
   };
 
   return (
-    <div className="pt-frame-b flex sticky top-0 z-20" style={{ background: 'rgba(10,10,12,0.92)', backdropFilter: 'blur(8px)' }}>
+    <div
+      className="pt-frame-b flex sticky top-0 z-20"
+      style={{ background: 'rgba(10,10,12,0.92)', backdropFilter: 'blur(8px)' }}
+    >
       {tabs.map(t => (
         <button
           key={t.id}
           onClick={() => jump(t)}
           data-active={active === t.id}
           className="pt-tab pt-frame-r"
-          style={{ borderRightColor: 'var(--pt-800)' }}
+          style={{ borderRightColor: 'var(--pt-800)', flex: '0 0 auto', padding: '0 28px' }}
         >
           {t.label}
-          {t.href && <span style={{ marginLeft: 6, color: 'var(--pt-700)' }}>↗</span>}
         </button>
       ))}
+      {/* spacer pushes the primary CTA to the right edge of the bar */}
+      <div style={{ flex: '1 1 auto' }} />
+      {cta && (
+        <a
+          href={cta.href}
+          className="inline-flex items-center justify-center"
+          style={{
+            height: 60,
+            padding: '0 26px',
+            background: 'var(--pt-100)',
+            color: 'var(--pt-950)',
+            fontSize: 11,
+            fontWeight: 500,
+            letterSpacing: '0.18em',
+            textTransform: 'uppercase',
+            transition: 'background 0.16s ease',
+          }}
+          onMouseEnter={e => { (e.currentTarget as HTMLElement).style.background = 'var(--pt-50)'; }}
+          onMouseLeave={e => { (e.currentTarget as HTMLElement).style.background = 'var(--pt-100)'; }}
+        >
+          {cta.label}
+          <span style={{ marginLeft: 10 }}>→</span>
+        </a>
+      )}
     </div>
   );
 }

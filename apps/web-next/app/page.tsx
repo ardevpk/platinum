@@ -1,31 +1,41 @@
 // Platinum landing — split-screen, sharp edges, off-white metallic primary.
 // Server component; interactive bits live in /_landing/* client components.
 
+import dynamic from 'next/dynamic';
 import './_landing/landing.css';
 import LandingCtaProbe from './_landing/cta-probe';
-import MetallicHex from './_landing/metallic-hex';
 import RightPane from './_landing/right-pane';
 import InstallCode from './_landing/install-code';
 
+// Three.js scene — client-only, lazy-loaded so its ~600 KB never enters
+// the initial HTML payload and so its module-load `self` references can't
+// crash Node SSR.
+const Hex3D = dynamic(() => import('./_landing/hex-3d'), {
+  ssr: false,
+  loading: () => <div style={{ flex: '1 1 auto', minHeight: 0 }} />,
+});
+
 export default function Home() {
   return (
-    <div className="landing-root" style={{ display: 'flex', minHeight: '100vh' }}>
+    <div
+      className="landing-root"
+      style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}
+    >
       {/* ─────────────────────────── LEFT (fixed) ─────────────────────────── */}
       <aside
         className="pt-left pt-frame-r"
         style={{
           width: '42%',
           height: '100vh',
-          position: 'sticky',
-          top: 0,
           display: 'flex',
           flexDirection: 'column',
           flexShrink: 0,
+          overflow: 'hidden',
         }}
       >
-        {/* header strip: wordmark + Pt element badge */}
+        {/* header: just the wordmark */}
         <header
-          className="pt-frame-b flex items-center justify-between px-6"
+          className="pt-frame-b flex items-center px-8"
           style={{ height: 60, flexShrink: 0 }}
         >
           <a href="/" className="flex items-center gap-3">
@@ -34,20 +44,13 @@ export default function Home() {
               PLATINUM
             </span>
           </a>
-          {/* periodic-table-style element marker — element 78 is platinum */}
-          <div className="pt-element" title="Platinum · element 78 · 195.08 u">
-            <div className="pt-element-num">78</div>
-            <div className="pt-element-sym">Pt</div>
-            <div className="pt-element-mass">195.08</div>
-          </div>
         </header>
 
-        {/* the 3D piece — fills the empty space between header and body */}
-        <MetallicHex />
+        {/* the WebGL piece fills the available space */}
+        <Hex3D />
 
-        {/* body: pill + headline + CTAs */}
-        <div className="px-8 pb-10 pt-2" style={{ flexShrink: 0 }}>
-          {/* announcement pill */}
+        {/* body: announcement pill + headline + CTAs */}
+        <div className="px-10 pb-12 pt-2" style={{ flexShrink: 0 }}>
           <a
             href="/docs#persistence"
             className="pt-frame inline-flex items-center gap-3 mb-7"
@@ -61,9 +64,9 @@ export default function Home() {
           </a>
 
           <h1
-            className="pt-metal pt-sheen"
+            className="pt-metal"
             style={{
-              fontSize: 'clamp(36px, 4vw, 52px)',
+              fontSize: 'clamp(34px, 3.8vw, 52px)',
               lineHeight: 1.0,
               letterSpacing: '-0.025em',
               fontWeight: 500,
@@ -95,29 +98,18 @@ export default function Home() {
             <a id="hero-signup" href="/dashboard#signup" className="pt-btn-secondary hidden">
               Create account
             </a>
-            <a href="https://github.com/kubet/platinum"
-               className="pt-btn-secondary"
-               style={{ background: 'transparent' }}>
-              ↗ GitHub
-            </a>
           </div>
         </div>
 
         {/* footer strip */}
         <footer
-          className="pt-frame-t flex items-center justify-between px-6"
+          className="pt-frame-t flex items-center justify-between px-8"
           style={{ height: 44, flexShrink: 0, fontSize: 11, color: 'var(--pt-500)' }}
         >
           <div className="flex gap-5">
-            <a href="https://github.com/kubet/platinum/blob/main/SECURITY.md" className="hover:text-white" style={{ transition: 'color .12s' }}>Security</a>
-            <a href="https://github.com/kubet/platinum/blob/main/docs/LIMITATIONS.md" className="hover:text-white">Limits</a>
-            <a href="/llms.txt" className="hover:text-white">llms.txt</a>
+            <a href="/docs" className="hover:text-white" style={{ transition: 'color .12s' }}>Docs</a>
             <a href="/openapi.json" className="hover:text-white">OpenAPI</a>
-          </div>
-          <div className="flex gap-4" style={{ color: 'var(--pt-600)' }}>
-            <a href="https://github.com/kubet/platinum">github</a>
-            <span>·</span>
-            <span>Apache 2.0</span>
+            <a href="/llms.txt" className="hover:text-white">llms.txt</a>
           </div>
         </footer>
 
@@ -127,8 +119,8 @@ export default function Home() {
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
       <RightPane>
         {/* ── README ───────────────────────────────────────────────────── */}
-        <section id="readme" className="px-12 py-14" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-5">README</div>
+        <section id="readme" className="px-14 py-16" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-label mb-6">README</div>
 
           <p style={{
             color: 'var(--pt-200)',
@@ -136,7 +128,7 @@ export default function Home() {
             lineHeight: 1.45,
             letterSpacing: '-0.012em',
             maxWidth: 720,
-            marginBottom: 38,
+            marginBottom: 40,
           }}>
             Sandboxes that live <strong className="pt-metal" style={{ fontWeight: 600 }}>inside KVM</strong>.
             One Cloud Hypervisor microVM per sandbox — built for{' '}
@@ -144,45 +136,14 @@ export default function Home() {
             and the largest enterprise platforms.
           </p>
 
-          {/* tabbed install code */}
-          <div className="pt-corners pt-frame" style={{ maxWidth: 760 }}>
-            <span className="pt-tick-bl" />
-            <span className="pt-tick-br" />
+          <div className="pt-frame" style={{ maxWidth: 760 }}>
             <InstallCode />
-          </div>
-
-          {/* "Built on" tech stack strip */}
-          <div className="mt-14">
-            <div className="pt-label mb-4">Built on</div>
-            <div
-              className="pt-frame flex flex-wrap items-center"
-              style={{ background: 'var(--pt-900)', maxWidth: 760 }}
-            >
-              {['KVM', 'Cloud Hypervisor', 'virtio-fs', 'XFS reflink', 'Caddy', 'Bun', 'Postgres', 'Ed25519'].map(t => (
-                <div
-                  key={t}
-                  className="pt-frame-r px-5 py-3"
-                  style={{
-                    fontSize: 11,
-                    letterSpacing: '0.06em',
-                    color: 'var(--pt-300)',
-                    flex: '1 1 auto',
-                    textAlign: 'center',
-                  }}
-                >
-                  {t}
-                </div>
-              ))}
-            </div>
           </div>
         </section>
 
         {/* ── FEATURES (3×3) ───────────────────────────────────────────── */}
-        <section id="features" className="px-12 py-14 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-2">Features</div>
-          <h2 className="pt-metal mb-10" style={{ fontSize: 28, letterSpacing: '-0.018em', fontWeight: 500 }}>
-            Every primitive, machined.
-          </h2>
+        <section id="features" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-label mb-8">Features</div>
 
           <div
             className="pt-frame grid"
@@ -214,15 +175,8 @@ export default function Home() {
         </section>
 
         {/* ── BENCHMARKS (perf + lifecycle) ────────────────────────────── */}
-        <section id="benchmarks" className="px-12 py-14 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-2">Benchmarks</div>
-          <h2 className="pt-metal mb-3" style={{ fontSize: 28, letterSpacing: '-0.018em', fontWeight: 500 }}>
-            Production numbers.
-          </h2>
-          <p className="mb-8" style={{ color: 'var(--pt-400)', fontSize: 13, maxWidth: 620, lineHeight: 1.6 }}>
-            Measured on 3-host fr-par bare-metal cluster (Intel Xeon Gold, 256 GiB RAM, NVMe XFS).
-            Warm pool of 50 microVMs per host. p50 from 10k runs; p95 from 1k.
-          </p>
+        <section id="benchmarks" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-label mb-8">Benchmarks</div>
 
           <div className="pt-frame overflow-x-auto" style={{ maxWidth: 880 }}>
             <table className="w-full" style={{ fontSize: 13 }}>
@@ -256,7 +210,7 @@ export default function Home() {
             </table>
           </div>
 
-          <div className="pt-label mt-12 mb-3">Lifecycle</div>
+          <div className="pt-label mt-12 mb-4">Lifecycle</div>
           <div className="pt-frame overflow-x-auto" style={{ maxWidth: 880 }}>
             <table className="w-full" style={{ fontSize: 13 }}>
               <thead>
@@ -289,15 +243,8 @@ export default function Home() {
         </section>
 
         {/* ── ARCHITECTURE ─────────────────────────────────────────────── */}
-        <section id="architecture" className="px-12 py-14 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-2">Architecture</div>
-          <h2 className="pt-metal mb-3" style={{ fontSize: 28, letterSpacing: '-0.018em', fontWeight: 500 }}>
-            Four planes into the guest.
-          </h2>
-          <p className="mb-8" style={{ color: 'var(--pt-400)', fontSize: 13, maxWidth: 620, lineHeight: 1.6 }}>
-            Control RPC on vsock. Bulk files on virtio-fs. Block on virtio-blk. Network on virtio-net.
-            Each plane is independently auditable.
-          </p>
+        <section id="architecture" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-label mb-8">Architecture</div>
 
           <div className="pt-frame p-4 sm:p-6" style={{ background: 'var(--pt-900)', maxWidth: 1080, overflowX: 'auto' }}>
             <svg
@@ -315,14 +262,12 @@ export default function Home() {
                 <marker id="lp-zinc"    viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#71717a"/></marker>
               </defs>
 
-              {/* CLIENT */}
               <g>
                 <rect x="40" y="40" width="220" height="92" fill="#0a0a0c" stroke="#27272a"/>
                 <text x="56" y="62"  fill="#71717a" fontSize="10" letterSpacing="1.2">CLIENT</text>
                 <text x="56" y="88"  fill="#e4e4e7" fontSize="14">SDK · CLI · MCP</text>
                 <text x="56" y="110" fill="#a1a1aa" fontSize="11">curl · @platinum/sdk · skill</text>
               </g>
-              {/* CONTROL PLANE */}
               <g>
                 <rect x="640" y="40" width="420" height="200" fill="#0a0a0c" stroke="#27272a"/>
                 <text x="656"  y="62"  fill="#71717a" fontSize="10" letterSpacing="1.2">CONTROL PLANE</text>
@@ -343,7 +288,6 @@ export default function Home() {
               <path d="M 260 86 C 380 86, 540 86, 640 86" stroke="#a78bfa" strokeWidth="1.5" fill="none" markerEnd="url(#lp-purple)"/>
               <text x="450" y="76" fill="#a78bfa" fontSize="11" textAnchor="middle">HTTPS · Bearer · cookie session</text>
 
-              {/* SANDBOX HOST */}
               <g>
                 <rect x="40" y="290" width="1020" height="200" fill="#0a0a0c" stroke="#27272a"/>
                 <text x="56"   y="312" fill="#71717a" fontSize="10" letterSpacing="1.2">SANDBOX HOST</text>
@@ -431,29 +375,14 @@ export default function Home() {
           </div>
         </section>
 
-        {/* ── CTA strip + footer ───────────────────────────────────────── */}
-        <section id="cta" className="px-12 py-14 pt-frame-t pt-corners" style={{ scrollMarginTop: 60 }}>
-          <span className="pt-tick-bl" />
-          <span className="pt-tick-br" />
-          <h2 className="pt-metal mb-3" style={{ fontSize: 36, letterSpacing: '-0.02em', fontWeight: 500 }}>
-            Run your first sandbox in 60 seconds.
-          </h2>
-          <p style={{ color: 'var(--pt-400)', fontSize: 13.5, maxWidth: 540, marginBottom: 26, lineHeight: 1.6 }}>
-            Apache 2.0. Self-hostable. Free tier on the managed cloud — no card needed.
-          </p>
-          <div className="flex gap-3 items-center mb-12">
-            <a href="/dashboard#login" className="pt-btn-primary">Open dashboard →</a>
-            <a href="/docs/quickstart" className="pt-btn-secondary">Read the quickstart</a>
-          </div>
-
-          <div className="pt-frame-t pt-4 flex flex-wrap items-center justify-between gap-3" style={{ fontSize: 11, color: 'var(--pt-500)' }}>
-            <div>Platinum · Apache 2.0 · <a className="hover:text-white" href="https://github.com/kubet/platinum">github.com/kubet/platinum</a></div>
-            <div className="flex gap-5">
-              <a className="hover:text-white" href="/docs">Docs</a>
-              <a className="hover:text-white" href="/openapi.json">OpenAPI</a>
-              <a className="hover:text-white" href="https://github.com/kubet/platinum/blob/main/DEPLOY.md">Deploy</a>
-              <a className="hover:text-white" href="/dashboard">Dashboard</a>
-            </div>
+        {/* ── final CTA strip (links only, no headline) ────────────────── */}
+        <section className="px-14 py-10 pt-frame-t flex flex-wrap items-center justify-between gap-3" style={{ fontSize: 12, color: 'var(--pt-500)' }}>
+          <a href="/dashboard#login" className="pt-btn-primary">Open dashboard →</a>
+          <div className="flex gap-5">
+            <a className="hover:text-white" href="/docs">Docs</a>
+            <a className="hover:text-white" href="/openapi.json">OpenAPI</a>
+            <a className="hover:text-white" href="https://github.com/kubet/platinum/blob/main/DEPLOY.md">Deploy</a>
+            <a className="hover:text-white" href="/dashboard">Dashboard</a>
           </div>
         </section>
       </RightPane>

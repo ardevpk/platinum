@@ -61,27 +61,6 @@
   -webkit-text-fill-color: transparent;
 }
 
-/* a faint horizontal sheen sweep — for hero headline only */
-.landing-root .pt-sheen {
-  position: relative;
-  isolation: isolate;
-}
-.landing-root .pt-sheen::after {
-  content: '';
-  position: absolute; inset: 0;
-  background: linear-gradient(110deg,
-    transparent 35%,
-    rgba(255, 255, 255, 0.18) 50%,
-    transparent 65%);
-  mix-blend-mode: overlay;
-  pointer-events: none;
-  animation: pt-sweep 6s ease-in-out infinite;
-}
-@keyframes pt-sweep {
-  0%, 100% { transform: translateX(-15%); opacity: 0; }
-  50%      { transform: translateX(15%);  opacity: 0.6; }
-}
-
 /* ── hairline frames ─────────────────────────────────────────────────── */
 .landing-root .pt-frame   { border: var(--pt-hair); }
 .landing-root .pt-frame-t { border-top:    var(--pt-hair); }
