@@ -65,11 +65,11 @@ async function apiJSON(path, token, opts = {}) {
 // ── primitives ───────────────────────────────────────────────────────────
 const Btn = ({ variant = 'subtle', size = 'md', className = '', ...p }) => {
   const v = {
-    primary: 'bg-purple-600 hover:bg-purple-500 text-white',
+    primary: 'bg-zinc-100 hover:bg-zinc-50 text-white',
     subtle:  'bg-transparent hover:bg-zinc-900 text-zinc-300 border border-zinc-800 hover:border-zinc-700',
     ghost:   'bg-transparent hover:bg-zinc-900 text-zinc-300',
     danger:  'bg-red-700 hover:bg-red-600 text-white',
-    accent:  'bg-zinc-900 hover:bg-zinc-800 text-purple-300 border border-zinc-800',
+    accent:  'bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-800',
   }[variant];
   const s = { sm: 'px-2 py-1 text-[11px]', md: 'px-3 py-1.5 text-xs', lg: 'px-4 py-2 text-sm' }[size];
   return html`<button class=${`${v} ${s} transition disabled:opacity-40 disabled:cursor-not-allowed ${className}`} ...${p} />`;
@@ -78,7 +78,7 @@ const Btn = ({ variant = 'subtle', size = 'md', className = '', ...p }) => {
 const IconBtn = ({ icon: Icon, label, onClick, tone = 'default', disabled, loading }) => {
   const tones = {
     default: 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900',
-    primary: 'text-purple-300 hover:text-purple-100 hover:bg-purple-900/30',
+    primary: 'text-zinc-200 hover:text-zinc-50 hover:bg-zinc-800',
     danger:  'text-red-300 hover:text-red-100 hover:bg-red-900/30',
     success: 'text-emerald-300 hover:text-emerald-100 hover:bg-emerald-900/30',
   };
@@ -156,10 +156,10 @@ const Field = ({ label, hint, children }) => html`
   </label>`;
 
 const Input = ({ className = '', ...p }) => html`
-  <input class=${`w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-purple-500 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-purple-600/40 ${className}`} ...${p} />`;
+  <input class=${`w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30 ${className}`} ...${p} />`;
 
 const Select = ({ className = '', children, ...p }) => html`
-  <select class=${`w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-purple-500 px-2 py-1.5 text-xs outline-none ${className}`} ...${p}>${children}</select>`;
+  <select class=${`w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2 py-1.5 text-xs outline-none ${className}`} ...${p}>${children}</select>`;
 
 // ── hooks ─────────────────────────────────────────────────────────────────
 const useInterval = (fn, ms) => {
@@ -275,7 +275,7 @@ const Login = ({ hint }) => {
     <div class="min-h-screen grid-bg flex items-center justify-center px-4">
       <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
         <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
-          <span class="text-purple-400">⬢</span>
+          <span class="text-zinc-200">⬢</span>
           <span class="text-sm font-medium">platinum</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
         </div>
@@ -387,11 +387,11 @@ const STORAGE_COLORS = [
   'bg-blue-500',    // snapshots
   'bg-emerald-500', // volumes
   'bg-cyan-500',    // builds
-  'bg-purple-500',  // logs
+  'bg-zinc-100',  // logs
 ];
 const STORAGE_TEXT = [
   'text-red-300', 'text-orange-300', 'text-yellow-300', 'text-blue-300',
-  'text-emerald-300', 'text-cyan-300', 'text-purple-300',
+  'text-emerald-300', 'text-cyan-300', 'text-zinc-200',
 ];
 const STORAGE_DOT = [
   '●', // ●  — same dot for every category, color carries the meaning
@@ -541,7 +541,7 @@ const HostsView = ({ hosts, onAction }) => {
                     <span><${Cpu} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu sold</span>
                     <span class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</span>
                   </div>
-                  <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-purple-500" style=${{width:`${cpuPct}%`}}/></div>
+                  <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-zinc-100" style=${{width:`${cpuPct}%`}}/></div>
                 </div>
                 ${(() => {
                   // Real CPU% (host-agent /proc/stat delta) + steal slice.
@@ -683,7 +683,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
         <div class="flex items-center gap-1 flex-wrap">
           ${filters.map(f => html`
             <button key=${f} onClick=${() => setFilter(f)}
-              class=${`px-2 py-1 text-[11px] border transition ${filter===f ? 'border-purple-500/60 bg-purple-900/20 text-purple-300' : 'border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'}`}>
+              class=${`px-2 py-1 text-[11px] border transition ${filter===f ? 'border-zinc-300/60 bg-zinc-100/10 text-zinc-200' : 'border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'}`}>
               ${f}${f !== 'all' && counts[f] !== undefined ? html` <span class="text-zinc-500">${counts[f]}</span>` : ''}
             </button>`)}
         </div>
@@ -994,7 +994,7 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
         <${Btn} variant="ghost"   onClick=${onScaleway}>buy scaleway host<//>
         <${Btn} variant="primary" onClick=${onAddHost}>+ add host<//>
       </div>
-      ${toast && html`<div class="border-b border-purple-700/40 bg-purple-950/20 px-3 py-1.5 text-[11px] text-purple-200">${toast}</div>`}
+      ${toast && html`<div class="border-b border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
       <${HostsView} hosts=${hosts} onAction=${setToast} />
     </div>`;
 };
@@ -1090,7 +1090,7 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
           ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
             html`<option key=${s} value=${s}>${s}</option>`)}
         </select>
-        ${onCreate && html`<button onClick=${onCreate} class="ml-auto bg-purple-700 hover:bg-purple-600 px-3 py-1 text-[12px]">+ create</button>`}
+        ${onCreate && html`<button onClick=${onCreate} class="ml-auto bg-zinc-100 hover:bg-zinc-50 px-3 py-1 text-[12px]">+ create</button>`}
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
@@ -1237,7 +1237,7 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
   useEffect(() => {
     const term = new Terminal({
       cursorBlink: true, fontSize: 13, fontFamily: 'JetBrains Mono,ui-monospace,Menlo,monospace',
-      theme: { background: '#000', foreground: '#e4e4e7', cursor: '#a78bfa' }, convertEol: true,
+      theme: { background: '#000', foreground: '#e8e8ec', cursor: '#e8e8ec' }, convertEol: true,
     });
     const fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
@@ -1285,7 +1285,7 @@ const TerminalModal = ({ sandbox, token, onClose }) => {
       <div class="w-full max-w-4xl bg-[#0a0a0a] border border-zinc-800 flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
           <div class="flex items-center gap-2 min-w-0">
-            <${TerminalIcon} className="w-3.5 h-3.5 text-purple-400 flex-shrink-0" strokeWidth=${1.5} />
+            <${TerminalIcon} className="w-3.5 h-3.5 text-zinc-200 flex-shrink-0" strokeWidth=${1.5} />
             <div class="min-w-0">
               <div class="text-xs text-zinc-200 truncate">${sandbox.id}</div>
               <div class="text-[10px] text-zinc-500 truncate">${status}</div>
@@ -1355,7 +1355,7 @@ const Sparkline = ({ points }) => {
     <svg viewBox="0 0 100 30" preserveAspectRatio="none" class="w-full h-16">
       ${hours.map((h, i) => {
         const bh = max ? (h.n / max) * 28 : 0;
-        return html`<rect key=${i} x=${i * w} y=${30 - bh} width=${w - 0.5} height=${bh} fill="rgba(168,85,247,0.65)" />`;
+        return html`<rect key=${i} x=${i * w} y=${30 - bh} width=${w - 0.5} height=${bh} fill="rgba(232,232,236,0.65)" />`;
       })}
     </svg>
     <div class="flex justify-between text-[9px] text-zinc-600 mt-1 px-0.5">
@@ -1379,7 +1379,7 @@ const HostBars = ({ hosts }) => {
         const realPct = typeof h.cpuUsedPct === 'number' ? h.cpuUsedPct : null;
         const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
         const ramColor  = ramPct  > 85 ? 'bg-red-500' : ramPct  > 70 ? 'bg-amber-500' : 'bg-emerald-500';
-        const cpuColor  = cpuPct  > 85 ? 'bg-red-500' : cpuPct  > 70 ? 'bg-amber-500' : 'bg-purple-500';
+        const cpuColor  = cpuPct  > 85 ? 'bg-red-500' : cpuPct  > 70 ? 'bg-amber-500' : 'bg-zinc-100';
         const realColor = realPct == null ? 'bg-zinc-700'
                         : realPct > 85 ? 'bg-red-500' : realPct > 70 ? 'bg-amber-500' : 'bg-emerald-500';
         return html`
@@ -1654,7 +1654,7 @@ const ToneCls = {
   amber:   { bar: 'bg-amber-500/70',   text: 'text-amber-400',   dot: 'bg-amber-500' },
   red:     { bar: 'bg-red-500/70',     text: 'text-red-400',     dot: 'bg-red-500' },
   zinc:    { bar: 'bg-zinc-700',       text: 'text-zinc-500',    dot: 'bg-zinc-600' },
-  purple:  { bar: 'bg-purple-500/70',  text: 'text-purple-400',  dot: 'bg-purple-500' },
+  purple:  { bar: 'bg-zinc-100/70',  text: 'text-zinc-200',  dot: 'bg-zinc-100' },
 };
 
 // Per-template row. The whole information density of the previous matrix
@@ -1695,7 +1695,7 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
       <div class="min-w-0 flex items-center gap-2">
         <span class="text-zinc-200 truncate" title=${tpl.id}>${tpl.name}</span>
         <span class="text-zinc-600 text-[9px] tabular-nums shrink-0">v${tpl.version}</span>
-        ${tpl.orgId ? html`<span class="text-zinc-700 text-[8px] tabular-nums shrink-0">${tpl.orgId.slice(0,14)}</span>` : html`<span class="text-purple-400 text-[8px] uppercase tracking-wider shrink-0">global</span>`}
+        ${tpl.orgId ? html`<span class="text-zinc-700 text-[8px] tabular-nums shrink-0">${tpl.orgId.slice(0,14)}</span>` : html`<span class="text-zinc-200 text-[8px] uppercase tracking-wider shrink-0">global</span>`}
       </div>
       <span class=${`text-[8px] uppercase tracking-wider tabular-nums ${tone.text}`}>${tpl.manifestS3Key ? 'cas' : 'legacy'}</span>
       <div class="min-w-0 flex items-center gap-1 text-[9px]">
@@ -1816,13 +1816,13 @@ const TopologyView = ({ token }) => {
 
   const FilterBtn = ({ id, label, count }) => html`
     <button onClick=${() => setFilter(id)}
-      class=${`text-[10px] px-2 py-1 border ${filter===id ? 'border-purple-700 text-purple-200 bg-purple-950/30' : 'border-zinc-800 text-zinc-500 hover:text-zinc-200 hover:border-zinc-700'}`}>
+      class=${`text-[10px] px-2 py-1 border ${filter===id ? 'border-zinc-300 text-zinc-100 bg-zinc-100/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-200 hover:border-zinc-700'}`}>
       ${label} <span class="text-zinc-600 tabular-nums">${count}</span>
     </button>`;
 
   return html`
     <div class="p-3 space-y-3">
-      ${toast && html`<div class="border border-purple-700/40 bg-purple-950/20 px-3 py-1.5 text-[11px] text-purple-200">${toast}</div>`}
+      ${toast && html`<div class="border border-zinc-700/40 bg-zinc-900/40 px-3 py-1.5 text-[11px] text-zinc-100">${toast}</div>`}
 
       <!-- Cluster health header -->
       <div class="border border-zinc-800 bg-black p-3 grid gap-3 items-center" style=${{gridTemplateColumns: 'minmax(0,1.4fr) auto auto auto auto auto'}}>
@@ -1968,7 +1968,7 @@ const Shell = ({ token, onLogout }) => {
       <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
       <aside class="w-52 border-r border-zinc-800 bg-[#070707] flex flex-col flex-shrink-0 h-screen overflow-y-auto">
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0">
-          <span class="text-purple-400 text-lg leading-none">⬢</span>
+          <span class="text-zinc-200 text-lg leading-none">⬢</span>
           <span class="text-sm font-medium">platinum</span>
           <span class="text-zinc-700">·</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
@@ -1978,7 +1978,7 @@ const Shell = ({ token, onLogout }) => {
             const active = tab === n.id;
             return html`
               <button key=${n.id} onClick=${() => setTab(n.id)}
-                class=${`w-full px-4 py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-purple-900/20 border-purple-500 text-purple-200' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
+                class=${`w-full px-4 py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-zinc-100/10 border-zinc-300 text-zinc-100' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
                 <${n.icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />
                 <span>${n.label}</span>
                 ${active && html`<${ChevronRight} className="w-3 h-3 ml-auto opacity-50" strokeWidth=${1.5} />`}

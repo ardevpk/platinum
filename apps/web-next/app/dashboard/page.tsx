@@ -1721,8 +1721,8 @@ function TerminalModal({ sandbox, onClose }) {
           fontFamily: 'JetBrains Mono, ui-monospace, Menlo, monospace',
           fontSize: 13,
           theme: {
-            background: '#0a0a0a', foreground: '#e4e4e7',
-            cursor: '#a78bfa', selectionBackground: '#a78bfa44',
+            background: '#0a0a0c', foreground: '#e8e8ec',
+            cursor: '#e8e8ec', selectionBackground: '#e8e8ec44',
             black: '#27272a', red: '#f87171', green: '#34d399', yellow: '#fbbf24',
             blue: '#60a5fa', magenta: '#c4b5fd', cyan: '#67e8f9', white: '#e4e4e7',
           },

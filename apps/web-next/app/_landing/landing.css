@@ -6,9 +6,9 @@
  * untouched. Don't promote any of this to globals.css until the dashboard
  * is redesigned to match.
  *
- * Theme: sharp edges (radius 0), off-white metallic for headlines + accents,
- * purple reserved for tiny moments only (the "new" pill bullet, code keywords,
- * one inset on the 3D hex). Mono everywhere.
+ * Theme: sharp edges (radius 0), off-white metallic for headlines + accents.
+ * Purple is reserved to a single moment: the rim light + env-map stripe on
+ * the 3D hex (defined inline in hex-3d.tsx). Nowhere else.
  * ─────────────────────────────────────────────────────────────────────── */
 
 .landing-root {
@@ -27,8 +27,7 @@
   --pt-950: #0a0a0c;   /* deep bg */
 
   --pt-machined: #36363c;  /* border on hover */
-  --pt-purple:   #a78bfa;  /* rare accent — use sparingly */
-  --pt-purple-dim: #6b21a8;
+  --pt-accent:   #a78bfa;  /* very rare — currently only the hex rim light */
 
   /* hairlines */
   --pt-hair: 1px solid var(--pt-800);
@@ -177,7 +176,7 @@
   font-family: var(--font-mono), ui-monospace, Menlo, monospace;
   overflow-x: auto;
 }
-.landing-root .pt-code .pt-kw { color: var(--pt-purple); }   /* the one purple moment */
+.landing-root .pt-code .pt-kw { color: var(--pt-100); font-weight: 500; }
 .landing-root .pt-code .pt-mute { color: var(--pt-500); }
 
 /* ── feature grid cell (3x3 on the right) ────────────────────────────── */

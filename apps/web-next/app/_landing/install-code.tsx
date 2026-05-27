@@ -14,9 +14,9 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
   sdk: {
     code: (
       <>
-        <span className="pt-kw">import</span> {'{'} Platinum {'}'} <span className="pt-kw">from</span> <span style={{ color: '#c4b5fd' }}>{'"@platinum/sdk"'}</span>;{'\n'}
+        <span className="pt-kw">import</span> {'{'} Platinum {'}'} <span className="pt-kw">from</span> <span style={{ color: 'var(--pt-400)' }}>{'"@platinum/sdk"'}</span>;{'\n'}
         <span className="pt-kw">const</span> dn  = <span className="pt-kw">new</span> Platinum({'{'} token: <span className="pt-mute">process.env.</span>PT_TOKEN {'}'});{'\n'}
-        <span className="pt-kw">const</span> sbx = <span className="pt-kw">await</span> dn.sandboxes.create({'{'} template: <span style={{ color: '#c4b5fd' }}>{'"pt-base"'}</span> {'}'});
+        <span className="pt-kw">const</span> sbx = <span className="pt-kw">await</span> dn.sandboxes.create({'{'} template: <span style={{ color: 'var(--pt-400)' }}>{'"pt-base"'}</span> {'}'});
       </>
     ),
     lang: 'typescript',
@@ -25,10 +25,10 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
     code: (
       <>
         {'{'}{'\n'}
-        {'  '}<span style={{ color: '#c4b5fd' }}>{'"mcpServers"'}</span>: {'{'}{'\n'}
-        {'    '}<span style={{ color: '#c4b5fd' }}>{'"platinum"'}</span>: {'{'}{'\n'}
-        {'      '}<span style={{ color: '#c4b5fd' }}>{'"command"'}</span>: <span style={{ color: '#c4b5fd' }}>{'"npx"'}</span>,{'\n'}
-        {'      '}<span style={{ color: '#c4b5fd' }}>{'"args"'}</span>: [<span style={{ color: '#c4b5fd' }}>{'"@platinum/mcp"'}</span>]{'\n'}
+        {'  '}<span style={{ color: 'var(--pt-400)' }}>{'"mcpServers"'}</span>: {'{'}{'\n'}
+        {'    '}<span style={{ color: 'var(--pt-400)' }}>{'"platinum"'}</span>: {'{'}{'\n'}
+        {'      '}<span style={{ color: 'var(--pt-400)' }}>{'"command"'}</span>: <span style={{ color: 'var(--pt-400)' }}>{'"npx"'}</span>,{'\n'}
+        {'      '}<span style={{ color: 'var(--pt-400)' }}>{'"args"'}</span>: [<span style={{ color: 'var(--pt-400)' }}>{'"@platinum/mcp"'}</span>]{'\n'}
         {'    '}{'}'}{'\n'}
         {'  '}{'}'}{'\n'}
         {'}'}

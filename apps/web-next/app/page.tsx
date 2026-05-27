@@ -179,14 +179,14 @@ export default function Home() {
               </thead>
               <tbody style={{ color: 'var(--pt-300)' }}>
                 <tr style={{ borderTop: '1px solid var(--pt-850)' }}>
-                  <td className="px-5 py-3"><code style={{ color: 'var(--pt-purple)' }}>persistent</code> <span style={{ color: 'var(--pt-600)', fontSize: 11, marginLeft: 6 }}>(default)</span></td>
+                  <td className="px-5 py-3"><code style={{ color: 'var(--pt-100)' }}>persistent</code> <span style={{ color: 'var(--pt-600)', fontSize: 11, marginLeft: 6 }}>(default)</span></td>
                   <td className="px-5 py-3 text-right" style={{ color: 'var(--pt-600)' }}>0</td>
                   <td className="px-5 py-3 text-right" style={{ color: 'var(--pt-600)' }}>0</td>
                   <td className="px-5 py-3 text-right" style={{ color: 'var(--pt-600)' }}>0</td>
                   <td className="px-5 py-3" style={{ color: 'var(--pt-400)' }}>Long-lived dev workspaces — never auto-anything.</td>
                 </tr>
                 <tr style={{ borderTop: '1px solid var(--pt-850)' }}>
-                  <td className="px-5 py-3"><code style={{ color: 'var(--pt-purple)' }}>ephemeral</code></td>
+                  <td className="px-5 py-3"><code style={{ color: 'var(--pt-100)' }}>ephemeral</code></td>
                   <td className="px-5 py-3 text-right pt-metal" style={{ fontWeight: 500 }}>15 min</td>
                   <td className="px-5 py-3 text-right pt-metal" style={{ fontWeight: 500 }}>7 d</td>
                   <td className="px-5 py-3 text-right pt-metal" style={{ fontWeight: 500 }}>30 d</td>
@@ -227,10 +227,10 @@ export default function Home() {
                 <rect x="640" y="40" width="420" height="200" fill="#0a0a0c" stroke="#27272a"/>
                 <text x="656"  y="62"  fill="#71717a" fontSize="10" letterSpacing="1.2">CONTROL PLANE</text>
                 <text x="1044" y="62"  fill="#52525b" fontSize="10" textAnchor="end">CP BOX</text>
-                <text x="656"  y="92"  fill="#a78bfa" fontSize="14">Caddy</text>
+                <text x="656"  y="92"  fill="#e8e8ec" fontSize="14">Caddy</text>
                 <text x="710"  y="92"  fill="#71717a" fontSize="12">:443</text>
                 <text x="752"  y="92"  fill="#52525b" fontSize="12">→</text>
-                <text x="772"  y="92"  fill="#a78bfa" fontSize="14">Bun</text>
+                <text x="772"  y="92"  fill="#e8e8ec" fontSize="14">Bun</text>
                 <text x="810"  y="92"  fill="#71717a" fontSize="12">:3000</text>
                 <text x="676"  y="118" fill="#a1a1aa" fontSize="12">scheduler · warm pool · reconciler</text>
                 <text x="676"  y="138" fill="#a1a1aa" fontSize="12">billing · audit · webhook retry</text>
@@ -240,8 +240,8 @@ export default function Home() {
                 <text x="724" y="200" fill="#71717a" fontSize="11">— orgs · sandboxes · audit · billing</text>
                 <text x="656" y="222" fill="#52525b" fontSize="10.5">single source of truth</text>
               </g>
-              <path d="M 260 86 C 380 86, 540 86, 640 86" stroke="#a78bfa" strokeWidth="1.5" fill="none" markerEnd="url(#lp-purple)"/>
-              <text x="450" y="76" fill="#a78bfa" fontSize="11" textAnchor="middle">HTTPS · Bearer · cookie session</text>
+              <path d="M 260 86 C 380 86, 540 86, 640 86" stroke="#71717a" strokeWidth="1.5" fill="none" markerEnd="url(#lp-zinc)"/>
+              <text x="450" y="76" fill="#a1a1aa" fontSize="11" textAnchor="middle">HTTPS · Bearer · cookie session</text>
 
               <g>
                 <rect x="40" y="290" width="1020" height="200" fill="#0a0a0c" stroke="#27272a"/>
@@ -259,7 +259,7 @@ export default function Home() {
                 <text x="68" y="458" fill="#a1a1aa" fontSize="11">&lt;jail&gt;/share via virtio-fs</text>
 
                 <rect x="356" y="330" width="404" height="140" fill="#08080a" stroke="#1a1a1d"/>
-                <text x="368" y="350" fill="#a78bfa" fontSize="12">host-agent</text>
+                <text x="368" y="350" fill="#e8e8ec" fontSize="12">host-agent</text>
                 <text x="438" y="350" fill="#52525b" fontSize="11">(Go, root)</text>
                 <text x="368" y="372" fill="#a1a1aa" fontSize="11">▸ spawns cloud-hypervisor per sandbox</text>
                 <text x="368" y="390" fill="#a1a1aa" fontSize="11">▸ TAP/IP allocator on dnah-br0 (10.42/16)</text>
@@ -268,10 +268,10 @@ export default function Home() {
                 <text x="368" y="444" fill="#a1a1aa" fontSize="11">▸ /v1/share/* — direct host FS ops, no vsock</text>
                 <text x="368" y="462" fill="#a1a1aa" fontSize="11">▸ GPU VFIO passthrough · hot volume attach</text>
 
-                <rect x="780" y="330" width="262" height="140" fill="#08080a" stroke="#7c3aed"/>
-                <text x="792"  y="350" fill="#c4b5fd" fontSize="12">CH microVM</text>
+                <rect x="780" y="330" width="262" height="140" fill="#08080a" stroke="#3c3c44"/>
+                <text x="792"  y="350" fill="#e8e8ec" fontSize="12">CH microVM</text>
                 <text x="1030" y="350" fill="#52525b" fontSize="10" textAnchor="end">per sandbox</text>
-                <text x="792" y="372" fill="#a78bfa" fontSize="11">invm-agent</text>
+                <text x="792" y="372" fill="#e8e8ec" fontSize="11">invm-agent</text>
                 <text x="868" y="372" fill="#52525b" fontSize="10">(Go, 2.8 MB)</text>
                 <text x="792" y="390" fill="#71717a" fontSize="10.5">listens on AF_VSOCK :18047</text>
                 <line x1="792" y1="402" x2="1030" y2="402" stroke="#18181b"/>

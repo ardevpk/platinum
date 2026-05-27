@@ -83,7 +83,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
   );
 }
 
-const inputCls   = 'w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-purple-500 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-purple-600/40';
+const inputCls   = 'w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30';
 const numericCls = inputCls + ' text-right font-mono';
 const labelCls   = 'text-[11px] uppercase tracking-wider text-zinc-500';
 const hintCls    = 'text-[10px] text-zinc-600 leading-snug';
@@ -201,7 +201,7 @@ export function SpawnSandboxModal({
         type: 'button',
         onClick: submit,
         disabled: busy || !tpl,
-        className: 'px-3 py-1.5 text-[12px] bg-purple-600 text-white hover:bg-purple-500 disabled:opacity-50 disabled:cursor-not-allowed',
+        className: 'px-3 py-1.5 text-[12px] bg-zinc-100 text-zinc-950 font-medium hover:bg-zinc-50 disabled:opacity-50 disabled:cursor-not-allowed',
       }, busy ? 'spawning…' : 'Spawn sandbox'),
     ),
   },
@@ -355,7 +355,7 @@ export function SpawnSandboxModal({
               h('input', {
                 type: 'checkbox', checked, disabled,
                 onChange: () => !disabled && toggleVol(v.id),
-                className: 'accent-purple-500',
+                className: 'accent-zinc-300',
               }),
               h('span', { className: 'font-mono text-zinc-200 flex-1 truncate' }, v.id),
               h('span', { className: 'text-zinc-500' }, `${v.sizeGb ?? v.size_gb} GiB`),
