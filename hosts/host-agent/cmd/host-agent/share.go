@@ -10,6 +10,7 @@ package main
 // semantics. --cache=auto trades a bit of host RAM for read throughput.
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -19,11 +20,48 @@ import (
 	"time"
 )
 
+// rewriteSnapFsSocket patches a CH snapshot config.json for restore:
+//   - fs[*].socket → newSock (dodges the virtiofsd Listener::Drop unlink
+//     race documented in startVirtiofsd; CH v52 + virtiofsd 1.x)
+//   - memory.mergeable → false (CH v52 rejects mergeable+shared with
+//     InvalidSharedMemoryWithMergeable; legacy stop-snaps from v51 host-
+//     agents had mergeable=true baked in, which would fail every restore
+//     until rewritten)
+// Atomic via tmp + rename. Idempotent. No-op fields are skipped silently.
+func rewriteSnapFsSocket(cfgPath, newSock string) error {
+	b, err := os.ReadFile(cfgPath)
+	if err != nil { return fmt.Errorf("read: %w", err) }
+	var c map[string]any
+	if err := json.Unmarshal(b, &c); err != nil { return fmt.Errorf("parse: %w", err) }
+	if mem, ok := c["memory"].(map[string]any); ok { mem["mergeable"] = false }
+	if fsList, ok := c["fs"].([]any); ok {
+		for _, e := range fsList {
+			if m, ok := e.(map[string]any); ok { m["socket"] = newSock }
+		}
+	}
+	out, err := json.Marshal(c)
+	if err != nil { return fmt.Errorf("encode: %w", err) }
+	tmp := cfgPath + ".new"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil { return fmt.Errorf("write tmp: %w", err) }
+	return os.Rename(tmp, cfgPath)
+}
+
 func startVirtiofsd(sandboxID, jailDir string) (*exec.Cmd, string, error) {
 	shareDir := filepath.Join(jailDir, "share")
 	if err := os.MkdirAll(shareDir, 0o775); err != nil { return nil, "", err }
-	sockPath := filepath.Join(jailDir, "virtiofs.sock")
-	_ = os.Remove(sockPath)
+	// Per-restart unique socket path. Avoids a vhost-user Listener::Drop race
+	// in CH v52 + virtiofsd 1.x: when v52 tears down the vhost-user channel
+	// during snapshot, the old daemon's async Drop runs `fs::remove_file()`
+	// on its bound path. If a *new* virtiofsd has already bound the same
+	// path by then, the unlink removes the live socket and CH's next restore
+	// hits SocketConnect(NotFound) for a full minute before timing out and
+	// dying. PR #7908 made the v52 snapshot path emit extra vhost-user
+	// traffic that virtiofsd 1.10 doesn't fully understand, which is what
+	// surfaces the latent race. Using a fresh filename per call sidesteps
+	// it without touching CH or virtiofsd. Caller MUST wire this path into
+	// either --fs (cold-boot) or the snapshot config's fs[*].socket field
+	// (restore) — otherwise CH won't know where to connect.
+	sockPath := filepath.Join(jailDir, fmt.Sprintf("virtiofs-%d.sock", time.Now().UnixNano()))
 	cmd := exec.Command("/usr/local/bin/virtiofsd",
 		"--socket-path", sockPath,
 		"--shared-dir", shareDir,

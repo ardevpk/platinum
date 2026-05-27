@@ -256,13 +256,19 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		snapDir = patchSnapDir
 	}
 
-	// Start virtio-fs daemon at the per-jail socket before CH restore — the
-	// patched snapshot config (above) points fs[*].socket at this clone's
-	// socket; CH connects during restore and dies if the daemon isn't
-	// listening. Same race we hit in restoreClone(). Best-effort: skip if
-	// the snapshot doesn't have --fs in its config (older builds).
-	if _, _, vfsdErr := startVirtiofsd(sandboxID, jailDir); vfsdErr != nil {
+	// Start virtio-fs daemon at a fresh per-restart socket path, then
+	// rewrite the patched config we just wrote so fs[*].socket points at
+	// it. Doing it after patchSnapshotConfig means a single rewrite hits
+	// both clone (line ~184) and non-clone (line ~245) branches above.
+	// Best-effort: snapshots without --fs have an empty fs[] and the
+	// rewrite is a no-op.
+	if _, sockPath, vfsdErr := startVirtiofsd(sandboxID, jailDir); vfsdErr != nil {
 		log.Printf("[host-agent] %s snapshot-restore virtiofsd start failed (proceeding without fs): %v", sandboxID, vfsdErr)
+	} else {
+		cloneCfg := filepath.Join(jailDir, "snap", "config.json")
+		if err := rewriteSnapFsSocket(cloneCfg, sockPath); err != nil {
+			log.Printf("[host-agent] %s snapshot-restore rewrite fs socket: %v", sandboxID, err)
+		}
 	}
 
 	// CH 51's --restore loads kernel/memory/disks/net/vsock from the snapshot's
@@ -630,16 +636,18 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 }
 
 // patchSnapshotConfig rewrites the net device's tap+mac and the disk path in a CH config.json.
-// Also forces memory.mergeable=true so KSM dedupes pages across all clones of this snapshot.
+// Forces memory.mergeable=false to override any mergeable=true value baked into
+// older snapshot config.json files. CH v52 rejects mergeable+shared with
+// InvalidSharedMemoryWithMergeable at parse time, so a single legacy snapshot
+// can fail every restore against it. Modest KSM-dedup loss for restore
+// correctness — the right trade.
 // `newVfsdSock` (optional) rewrites the virtio-fs vhost-user socket to point at the clone's
 // per-jail daemon instead of the builder's stale path (the snapshot bakes in absolute paths).
 func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVsockSock string, newVfsdSock ...string) ([]byte, error) {
 	var c map[string]any
 	if err := json.Unmarshal(cfg, &c); err != nil { return nil, fmt.Errorf("config json: %w", err) }
-	// memory.mergeable=true → CH calls madvise(MADV_MERGEABLE) on guest RAM,
-	// host KSM daemon then dedupes identical pages across all clones (10× → 1×).
 	if mem, ok := c["memory"].(map[string]any); ok {
-		mem["mergeable"] = true
+		mem["mergeable"] = false
 	}
 	if nets, ok := c["net"].([]any); ok {
 		for _, n := range nets {

@@ -92,6 +92,11 @@ func loadAndResume(sandboxID string) (string, error) {
 	if err := json.Unmarshal(mb, &meta); err != nil { return "", err }
 
 	t := time.Now()
+	// Per-step breadcrumb: each step logs elapsed-from-t0 so the next
+	// failure points at the exact stuck phase (TAP / vfsd / CH start /
+	// api.sock-ready / resume / guest-ready) without strace.
+	step := func(name string) { log.Printf("[host-agent] resume %s step=%s elapsed=%dms", sandboxID, name, time.Since(t).Milliseconds()) }
+
 	// Reserve the IP slot (it was released on stop).
 	var hi, lo int
 	if n, _ := fmt.Sscanf(meta.IP, "10.42.%d.%d", &hi, &lo); n == 2 {
@@ -102,6 +107,7 @@ func loadAndResume(sandboxID string) (string, error) {
 	if err := setupTAP(meta.Tap, meta.Mac); err != nil {
 		return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, err)
 	}
+	step("tap-ready")
 
 	apiSock := filepath.Join(jailDir, "api.sock")
 	// Unlink stale unix sockets left behind by the previous CH process.
@@ -113,20 +119,19 @@ func loadAndResume(sandboxID string) (string, error) {
 	_ = os.Remove(apiSock)
 	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
 
-	// Restart virtiofsd at the SAME socket path before CH --restore. The CH
-	// snapshot config references --fs socket=<jailDir>/virtiofs.sock; that
-	// socket was unlinked when pauseAndSave killed the prior virtiofsd. If we
-	// don't bring it back, CH starts then dies immediately with "VM could not
-	// resume" because the vhost-user device can't connect. The share dir itself
-	// is preserved across pause (stopVMKeepDisk doesn't remove jailDir/share).
-	vfsdCmd, _, vfsdErr := startVirtiofsd(sandboxID, jailDir)
+	// Restart virtiofsd at a fresh per-restart socket path (see share.go for
+	// why we don't reuse the old path). Then rewrite stop-snap/config.json's
+	// fs[*].socket to point CH at the new path — otherwise --restore would
+	// connect to the prior path and hit SocketConnect(NotFound).
+	vfsdCmd, vfsdSock, vfsdErr := startVirtiofsd(sandboxID, jailDir)
 	if vfsdErr != nil {
-		// Don't fail the whole resume — if the original sandbox was spawned by
-		// an older host-agent it might not have a share dir and the snapshot
-		// config might not include --fs at all. Let CH try; if it depended on
-		// virtiofsd it'll die and we'll surface the failed-start cleanly.
 		log.Printf("[host-agent] resume %s: virtiofsd restart failed (proceeding): %v", sandboxID, vfsdErr)
+	} else {
+		if err := rewriteSnapFsSocket(filepath.Join(snapDir, "config.json"), vfsdSock); err != nil {
+			log.Printf("[host-agent] resume %s: rewrite snap fs socket: %v", sandboxID, err)
+		}
 	}
+	step("vfsd-ready")
 
 	args := []string{
 		"--api-socket", apiSock,
@@ -141,21 +146,32 @@ func loadAndResume(sandboxID string) (string, error) {
 		teardownTAP(meta.Tap)
 		return "", fmt.Errorf("ch start: %w", err)
 	}
+	step("ch-spawned")
 	// Track immediately so sweepOrphanCH doesn't reap us during the
 	// api.sock-wait + resume window.
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd)
-	for i := 0; i < 200; i++ {
-		if _, err := os.Stat(apiSock); err == nil { break }
-		time.Sleep(2 * time.Millisecond)
+	// CH v52 binds api.sock several hundred ms before the HTTP server is
+	// ready to handle requests. A simple file-existence poll lets ch-remote
+	// connect into a half-initialized server and the client returns
+	// HttpApiClient(MissingProtocol). Poll with ping until 2xx, capped at 10 s.
+	{
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			if exec.Command("ch-remote", "--api-socket", apiSock, "ping").Run() == nil { break }
+			if time.Now().After(deadline) { return "", fmt.Errorf("ch api.sock never reached pingable state") }
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
+	step("api-pingable")
 	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
 		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
 			log.Printf("[host-agent] resume warn: %s", out)
 		}
 	}
+	step("ch-resumed")
 	if !waitForGuestReady(sandboxID, 30*time.Second) {
 		return "", fmt.Errorf("guest not ready post-resume")
 	}
