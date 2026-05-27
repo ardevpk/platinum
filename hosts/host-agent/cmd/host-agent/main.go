@@ -2156,11 +2156,16 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 		b, _ := os.ReadFile("/proc/cpuinfo")
 		return strings.Count(string(b), "processor\t:")
 	}()
-	// Idle sandbox VMs barely touch their vCPU. Default to a 20× overcommit so that
-	// burst load (50+ concurrent /sandboxes) doesn't hit "no capacity" 503s on a small
-	// host. Override with PT_CPU_OVERCOMMIT=N — 1 disables.
+	// CPU overcommit: how many vCPUs we sell per physical core. 20× was sized
+	// for sandboxes that sit idle waiting on LLM responses (~5% real per
+	// sandbox). Production Kortix agents run ~18% real per sandbox (opencode
+	// + browser + repo ops), and at 20× the host pins at 100% real CPU with
+	// only 25% of the sold capacity allocated. 5× matches observed reality
+	// with a small safety margin — combined with the per-VM CPUQuota cap
+	// in cgroup.go this keeps the noisy-neighbor blast radius bounded.
+	// Override with PT_CPU_OVERCOMMIT=N — 1 disables.
 	oc := os.Getenv("PT_CPU_OVERCOMMIT")
-	overcommit := 20
+	overcommit := 5
 	if oc != "" { if n, err := strconv.Atoi(oc); err == nil && n >= 1 { overcommit = n } }
 	cpu *= overcommit
 	ramMb = func() int {
