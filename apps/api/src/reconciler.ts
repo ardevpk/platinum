@@ -48,6 +48,32 @@ let phantomTickCounter = 0;
 
 let started = false;
 
+// Fire-and-forget S3 object delete via Bun's built-in S3 client. Called from
+// the 30 d soft-deleted-sandbox purge step to reap orphan archive/backup
+// objects whose source sandbox row is about to disappear. If S3 creds aren't
+// configured (dev) this is a no-op. Errors are logged, never thrown — the
+// reconciler must not crash because S3 had a hiccup; an operator can re-run
+// infra/scripts/cleanup-orphan-s3.sh against any objects we miss.
+async function reapS3Keys(keys: string[]): Promise<void> {
+  const bucket   = process.env.PT_S3_BUCKET;
+  const endpoint = process.env.PT_S3_ENDPOINT;
+  const access   = process.env.PT_S3_ACCESS_KEY;
+  const secret   = process.env.PT_S3_SECRET_KEY;
+  if (!bucket || !endpoint || !access || !secret) return;
+  // Bun.S3Client is the built-in. Avoids pulling @aws-sdk for a single op.
+  const s3 = new (Bun as any).S3Client({
+    bucket, endpoint: `https://${endpoint}`,
+    region: process.env.PT_S3_REGION ?? 'us-east-1',
+    accessKeyId: access, secretAccessKey: secret,
+  });
+  let ok = 0, fail = 0;
+  for (const key of keys) {
+    try { await s3.delete(key); ok++; }
+    catch (e: any) { fail++; console.warn(`[reconciler] s3-reap ${key}: ${e?.message ?? e}`); }
+  }
+  if (ok || fail) console.log(`[reconciler] s3-reap: ${ok} ok, ${fail} failed`);
+}
+
 export function startReconciler(): void {
   if (started) return;
   started = true;
@@ -505,16 +531,25 @@ async function cycle(): Promise<void> {
     }
 
     // sandboxes: hard-delete rows soft-deleted > 30 days. billing_events
-    // keeps the per-sandbox usage row independently.
+    // keeps the per-sandbox usage row independently. Capture S3 keys before
+    // DELETE so we can reap the corresponding archive/backup objects — once
+    // the row is gone we have no way to find them, and S3 doesn't reap
+    // anything on its own.
     const reapedSbxs = await db.execute(sql`
       DELETE FROM ${sandboxes}
        WHERE deleted_at IS NOT NULL
          AND deleted_at < NOW() - INTERVAL '30 days'
-       RETURNING id
+       RETURNING id, archive_s3_key, backup_s3_key
     `);
     if ((reapedSbxs as any[]).length > 100) {
       console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>30d)`);
     }
+    const s3Keys: string[] = [];
+    for (const r of (reapedSbxs as any[])) {
+      if (r.archive_s3_key) s3Keys.push(r.archive_s3_key as string);
+      if (r.backup_s3_key)  s3Keys.push(r.backup_s3_key as string);
+    }
+    if (s3Keys.length) void reapS3Keys(s3Keys);
 
     // failed-start: a tighter TTL on terminal-failure rows. The general 30 d
     // sweep above still applies, but failed-start rows have no UX value past
@@ -531,6 +566,24 @@ async function cycle(): Promise<void> {
     `);
     if ((reapedFailedStart as any[]).length > 0) {
       console.log(`[reconciler] purged ${(reapedFailedStart as any[]).length} failed-start rows (>${failedStartTTL}h)`);
+    }
+
+    // templates: hard-delete rows in state='deprecated' once zero sandboxes
+    // (live OR soft-deleted) reference them. By the time the sandbox purge
+    // above has drained, mock/inline/old-version templates have no FK refs
+    // left and can be dropped — keeping them around is just admin-view
+    // clutter and confusing for operators picking a template. On-disk
+    // rootfs.ext4 files stay until an operator runs the cleanup script;
+    // we don't auto-rm them from a reconciler because the wrong delete is
+    // unrecoverable.
+    const reapedTpls = await db.execute(sql`
+      DELETE FROM templates t
+       WHERE t.state = 'deprecated'
+         AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = t.id)
+       RETURNING id
+    `);
+    if ((reapedTpls as any[]).length > 0) {
+      console.log(`[reconciler] purged ${(reapedTpls as any[]).length} deprecated templates (0 sandbox refs)`);
     }
   }
 
