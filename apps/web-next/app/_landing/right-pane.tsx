@@ -22,6 +22,7 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
   return (
     <main
       ref={scrollRef}
+      data-pt-scroll-target
       className="pt-right pt-scroll"
       style={{
         flex: '1 1 auto',

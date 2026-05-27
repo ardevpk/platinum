@@ -6,6 +6,7 @@ import LandingCtaProbe from './_landing/cta-probe';
 import Hex3DMount from './_landing/hex-3d-mount';
 import RightPane from './_landing/right-pane';
 import InstallCode from './_landing/install-code';
+import WheelForwarder from './_landing/wheel-forwarder';
 
 export default function Home() {
   return (
@@ -67,6 +68,7 @@ export default function Home() {
         </div>
 
         <LandingCtaProbe />
+        <WheelForwarder />
       </aside>
 
       {/* ───────────────────────── RIGHT (scrollable) ─────────────────────── */}
