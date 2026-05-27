@@ -128,9 +128,16 @@ func loadAndResume(sandboxID string) (string, error) {
 		log.Printf("[host-agent] resume %s: virtiofsd restart failed (proceeding): %v", sandboxID, vfsdErr)
 	}
 
+	// CH v52 + memory_restore_mode=ondemand: userfaultfd-backed lazy restore.
+	// The memory file is mmap'd, pages fault in on demand from a CH-internal
+	// handler thread that also background-prefaults. resume=true skips the
+	// separate ch-remote resume call (which on v51 was the 13 s blocker for
+	// 8 GiB sandboxes; v51 eagerly read the whole memory file before
+	// responding). With ondemand, --restore returns within ~100 ms regardless
+	// of RAM size.
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + snapDir + ",prefault=off",
+		"--restore", "source_url=file://" + snapDir + ",memory_restore_mode=ondemand,resume=true",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
@@ -141,24 +148,20 @@ func loadAndResume(sandboxID string) (string, error) {
 		teardownTAP(meta.Tap)
 		return "", fmt.Errorf("ch start: %w", err)
 	}
-	// Track immediately so sweepOrphanCH doesn't reap us during the
-	// api.sock-wait + resume window.
+	// Track immediately so sweepOrphanCH doesn't reap us during the api.sock
+	// wait window below.
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock, tapName: meta.Tap, ip: meta.IP, mac: meta.Mac, cpu: meta.Cpu, ramMb: meta.RamMb}
 	vmsMu.Unlock()
 	go watchCHExit(sandboxID, cmd)
+	// Wait for api.sock — v52 ondemand restore is fast but not instantaneous.
 	for i := 0; i < 200; i++ {
 		if _, err := os.Stat(apiSock); err == nil { break }
 		time.Sleep(2 * time.Millisecond)
 	}
-	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
-		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
-			log.Printf("[host-agent] resume warn: %s", out)
-		}
-	}
 	if !waitForGuestReady(sandboxID, 30*time.Second) {
 		return "", fmt.Errorf("guest not ready post-resume")
 	}
-	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
+	log.Printf("[uffd-restore] %s resumed from stop-snap in %dms ram=%dM ip=%s mode=ondemand", sandboxID, time.Since(t).Milliseconds(), meta.RamMb, meta.IP)
 	return meta.IP, nil
 }

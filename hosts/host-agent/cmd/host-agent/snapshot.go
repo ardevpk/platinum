@@ -273,7 +273,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	// becomes unreachable; sandbox flips to failed-start after 1m30s).
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", fmt.Sprintf("source_url=file://%s", snapDir),
+		"--restore", fmt.Sprintf("source_url=file://%s,memory_restore_mode=ondemand,resume=true", snapDir),
 		"--seccomp", "true",
 	}
 	_ = vsockCid
@@ -530,9 +530,13 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	// patched config.json that CH loads via source_url=file://...
 	// CH process spawn itself does NOT need the snapshot mutex — only the brief window
 	// where the guest is alive at the snapshot's original IP needs serialization.
+	// CH v52 lazy restore: memory_restore_mode=ondemand + resume=true. Drops
+	// 13 s of eager memory load for 8 GiB warm-claim sandboxes (the "resume=…"
+	// in the legacy perf log) to ~50 ms. ch-remote resume call below is no
+	// longer needed because resume=true asks CH to come up Running directly.
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + cloneSnapDir + ",prefault=off",
+		"--restore", "source_url=file://" + cloneSnapDir + ",memory_restore_mode=ondemand,resume=true",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, cpu, ramMb, args)
@@ -541,9 +545,8 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	if err := cmd.Start(); err != nil {
 		teardownTAP(tapName); releaseIP(ipOct); return "", fmt.Errorf("ch restore start: %w", err)
 	}
-	// Track in vms[] IMMEDIATELY so sweepOrphanCH (60s ticker) doesn't kill us
-	// during the api.sock-wait + template-mutex + resume window below (can be
-	// hundreds of ms for 8 GB Kortix snapshots). watchCHExit also needs this
+	// Track in vms[] IMMEDIATELY so sweepOrphanCH doesn't kill us during the
+	// api.sock-wait + template-mutex window below. watchCHExit also needs this
 	// entry to publish failed-start if CH dies during setup.
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
@@ -555,26 +558,18 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	go watchCHExit(sandboxID, cmd)
 	tCh := time.Now()
 
-	// Wait for api.sock to exist (CH writes it once it's ready).
+	// Wait for api.sock — ondemand restore is fast (~50 ms) but not instant.
 	for i := 0; i < 200; i++ {
 		if _, err := os.Stat(apiSock); err == nil { break }
 		time.Sleep(2 * time.Millisecond)
 	}
 
 	// ── critical section: only one clone may be at snapshot.GuestIP at a time ──
-	// We hold the per-template mutex from JUST BEFORE resume to JUST AFTER reconfigure_net
-	// returns. Outside this window, multiple restores can run in parallel.
+	// We hold the per-template mutex from JUST BEFORE the IP is live to JUST
+	// AFTER reconfigure_net flushes it. Outside this window, multiple restores
+	// can run in parallel.
 	mu, release := snapTemplateLock(templateName)
 	mu.Lock()
-	// Per-template names stay live across cycles (warm-pool reuses), but
-	// the refcount keeps the entry pinned only while critical section runs.
-
-	// Resume: CH 51 restore comes up Paused (verified empirically).
-	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
-		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
-			log.Printf("[host-agent] resume warn: %s", out)
-		}
-	}
 	tResume := time.Now()
 
 	// Wait for invm-agent to be reachable on this clone's vsock socket.
