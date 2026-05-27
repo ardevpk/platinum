@@ -1,19 +1,11 @@
 // Platinum landing — split-screen, sharp edges, off-white metallic primary.
 // Server component; interactive bits live in /_landing/* client components.
 
-import dynamic from 'next/dynamic';
 import './_landing/landing.css';
 import LandingCtaProbe from './_landing/cta-probe';
+import Hex3DMount from './_landing/hex-3d-mount';
 import RightPane from './_landing/right-pane';
 import InstallCode from './_landing/install-code';
-
-// Three.js scene — client-only, lazy-loaded so its ~600 KB never enters
-// the initial HTML payload and so its module-load `self` references can't
-// crash Node SSR.
-const Hex3D = dynamic(() => import('./_landing/hex-3d'), {
-  ssr: false,
-  loading: () => <div style={{ flex: '1 1 auto', minHeight: 0 }} />,
-});
 
 export default function Home() {
   return (
@@ -47,7 +39,7 @@ export default function Home() {
         </header>
 
         {/* the WebGL piece fills the available space */}
-        <Hex3D />
+        <Hex3DMount />
 
         {/* body: announcement pill + headline + CTAs */}
         <div className="px-10 pb-12 pt-2" style={{ flexShrink: 0 }}>
