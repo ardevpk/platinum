@@ -4,10 +4,13 @@
   --font-mono: var(--font-jetbrains), 'IBM Plex Mono', ui-monospace, Menlo, monospace;
   --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, sans-serif;
 
-  --color-brand-400: #c4b5fd;
-  --color-brand-500: #a78bfa;
-  --color-brand-600: #8b5cf6;
-  --color-brand-700: #7c3aed;
+  /* `brand-*` is the platinum ramp now, not purple. Used by the dashboard +
+   * docs pages — re-coloring here reskins both at once without touching
+   * either source. Landing has its own `--pt-*` scale and is unaffected. */
+  --color-brand-400: #d4d4d8;
+  --color-brand-500: #e8e8ec;
+  --color-brand-600: #f0f0f3;
+  --color-brand-700: #fafafb;
 }
 
 :root { color-scheme: dark; }
@@ -19,8 +22,8 @@ html, body {
 }
 
 body {
-  background: #0a0a0a;
-  color: #e4e4e7;
+  background: #0a0a0c;
+  color: #e8e8ec;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -99,10 +102,11 @@ details > summary::-webkit-details-marker { display: none; }
 
 .btn-primary {
   display: inline-flex; align-items: center; justify-content: center; gap: .35rem;
-  background: #7c3aed; color: #fafafa; padding: 0 .9rem; height: 32px;
-  font-size: 13px; border: 0; cursor: pointer; transition: background .12s;
+  background: #f0f0f3; color: #0a0a0c; padding: 0 .9rem; height: 32px;
+  font-size: 13px; font-weight: 500; border: 0; cursor: pointer;
+  transition: background .12s;
 }
-.btn-primary:hover:not(:disabled) { background: #8b5cf6; }
+.btn-primary:hover:not(:disabled) { background: #fafafb; }
 .btn-primary:disabled { opacity: .35; cursor: not-allowed; }
 
 .btn-secondary {

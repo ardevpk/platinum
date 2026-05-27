@@ -41,28 +41,16 @@ export default function Home() {
         {/* the WebGL piece fills the available space */}
         <Hex3DMount />
 
-        {/* body: announcement pill + headline + CTAs */}
-        <div className="px-10 pb-12 pt-2" style={{ flexShrink: 0 }}>
-          <a
-            href="/docs#persistence"
-            className="pt-frame inline-flex items-center gap-3 mb-7"
-            style={{ padding: '6px 12px 6px 10px', fontSize: 11 }}
-          >
-            <span style={{ color: 'var(--pt-purple)' }}>●</span>
-            <span style={{ color: 'var(--pt-300)', letterSpacing: '0.04em' }}>New</span>
-            <span style={{ color: 'var(--pt-700)' }}>·</span>
-            <span style={{ color: 'var(--pt-200)' }}>Cross-host pause &amp; resume</span>
-            <span style={{ color: 'var(--pt-500)' }}>→</span>
-          </a>
-
+        {/* body: just the headline and one CTA. nothing else. */}
+        <div className="px-12 pb-14 pt-4" style={{ flexShrink: 0 }}>
           <h1
             className="pt-metal"
             style={{
-              fontSize: 'clamp(34px, 3.8vw, 52px)',
-              lineHeight: 1.0,
-              letterSpacing: '-0.025em',
+              fontSize: 'clamp(36px, 4.2vw, 58px)',
+              lineHeight: 0.98,
+              letterSpacing: '-0.028em',
               fontWeight: 500,
-              marginBottom: 18,
+              marginBottom: 32,
             }}
           >
             Hardware-isolated<br />
@@ -70,40 +58,13 @@ export default function Home() {
             for AI agents.
           </h1>
 
-          <p
-            style={{
-              color: 'var(--pt-400)',
-              fontSize: 13.5,
-              lineHeight: 1.6,
-              maxWidth: 440,
-              marginBottom: 26,
-            }}
-          >
-            One Cloud Hypervisor microVM per sandbox. KVM-backed. 14 ms warm-start.
-            Drop-in for the E2B and Daytona SDKs.
-          </p>
-
-          <div className="flex gap-3 items-center">
-            <a id="hero-cta-primary" href="/dashboard#login" className="pt-btn-primary">
-              Get Started
-            </a>
-            <a id="hero-signup" href="/dashboard#signup" className="pt-btn-secondary hidden">
-              Create account
-            </a>
-          </div>
+          <a id="hero-cta-primary" href="/dashboard#login" className="pt-btn-primary">
+            Get Started <span style={{ marginLeft: 6 }}>→</span>
+          </a>
+          {/* probe-managed CTA swap target — kept hidden so the probe's
+              classList toggle has something to grab without changing layout. */}
+          <a id="hero-signup" href="/dashboard#signup" className="hidden" />
         </div>
-
-        {/* footer strip */}
-        <footer
-          className="pt-frame-t flex items-center justify-between px-8"
-          style={{ height: 44, flexShrink: 0, fontSize: 11, color: 'var(--pt-500)' }}
-        >
-          <div className="flex gap-5">
-            <a href="/docs" className="hover:text-white" style={{ transition: 'color .12s' }}>Docs</a>
-            <a href="/openapi.json" className="hover:text-white">OpenAPI</a>
-            <a href="/llms.txt" className="hover:text-white">llms.txt</a>
-          </div>
-        </footer>
 
         <LandingCtaProbe />
       </aside>
