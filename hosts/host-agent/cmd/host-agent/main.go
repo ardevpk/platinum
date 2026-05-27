@@ -307,8 +307,21 @@ func main() {
 			// heartbeat. Pre-fix that caused cpu_used_pct to oscillate
 			// 99→5→99 in the dashboard. Now the heartbeat owns the sample
 			// and broadcasts; the warmer just reads. 70% threshold unchanged.
+			// Default 70% is conservative for shared-tenant hosts; on
+			// dedicated cross-host-resume targets (warm-pool victims,
+			// idle replicas) operators can bump it to 90+ via
+			// PT_WARMER_CPU_LIMIT_PCT to keep the warmer running even
+			// under template-build load. Lower bound 10 guards against
+			// "warmer never runs" misconfiguration.
+			warmerCpuLimit := 70.0
+			if v := os.Getenv("PT_WARMER_CPU_LIMIT_PCT"); v != "" {
+				if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 10 && n <= 99 {
+					warmerCpuLimit = n
+				}
+			}
+			log.Printf("[host-agent] warmer cpu-throttle threshold: >%.0f%%", warmerCpuLimit)
 			casWarm = cas.NewWarmer(c.Mc(), c.Bucket(), func() bool {
-				return latestCPUUsedPct() > 70
+				return latestCPUUsedPct() > warmerCpuLimit
 			})
 			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready)",
 				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
