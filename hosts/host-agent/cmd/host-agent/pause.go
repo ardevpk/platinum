@@ -133,17 +133,21 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	step("vfsd-ready")
 
-	// UFFD lazy restore: memory_restore_mode=ondemand maps guest RAM
-	// COW-lazy from the snapshot's memory-ranges file via userfaultfd
-	// instead of copying it all eagerly. ch-spawn for a 768 MB VM:
-	// ~70 ms copy vs ~170 ms ondemand on the wire, but for 8 GB the
-	// difference is multi-seconds → sub-second. resume=true folds the
-	// PAUSED→RUNNING transition into the same call so we skip the
-	// explicit `ch-remote resume` (kept below as a no-op safety net —
-	// it'll log "VM is not Paused" and we already swallow that).
+	// Restore mode is COPY (eager). UFFD (memory_restore_mode=ondemand)
+	// gives a ~3× speedup on 8 GB VMs but CH v52 has a race when the
+	// VM is snapshotted again after a UFFD restore: pages still pending
+	// from source at snapshot time get serialized inconsistently, and
+	// every subsequent restore wedges the guest at vsock-ready (100%
+	// reproducible on rapid /stop+/resume cycles). Alternating
+	// UFFD/copy also fails — even snapshotting a copy-restored VM
+	// after one prior UFFD cycle hits the same hang. Until upstream
+	// fixes it, copy mode is the reliability floor.
+	//
+	// resume=true folds the PAUSED→RUNNING transition into restore so
+	// the explicit `ch-remote resume` below is a no-op safety net.
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + snapDir + ",memory_restore_mode=ondemand,resume=true",
+		"--restore", "source_url=file://" + snapDir + ",resume=true",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
