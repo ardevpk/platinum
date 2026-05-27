@@ -133,9 +133,17 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	step("vfsd-ready")
 
+	// UFFD lazy restore: memory_restore_mode=ondemand maps guest RAM
+	// COW-lazy from the snapshot's memory-ranges file via userfaultfd
+	// instead of copying it all eagerly. ch-spawn for a 768 MB VM:
+	// ~70 ms copy vs ~170 ms ondemand on the wire, but for 8 GB the
+	// difference is multi-seconds → sub-second. resume=true folds the
+	// PAUSED→RUNNING transition into the same call so we skip the
+	// explicit `ch-remote resume` (kept below as a no-op safety net —
+	// it'll log "VM is not Paused" and we already swallow that).
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + snapDir + ",prefault=off",
+		"--restore", "source_url=file://" + snapDir + ",memory_restore_mode=ondemand,resume=true",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
