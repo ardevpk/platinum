@@ -262,7 +262,8 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	// both clone (line ~184) and non-clone (line ~245) branches above.
 	// Best-effort: snapshots without --fs have an empty fs[] and the
 	// rewrite is a no-op.
-	if _, sockPath, vfsdErr := startVirtiofsd(sandboxID, jailDir); vfsdErr != nil {
+	vfsdCmd, sockPath, vfsdErr := startVirtiofsd(sandboxID, jailDir)
+	if vfsdErr != nil {
 		log.Printf("[host-agent] %s snapshot-restore virtiofsd start failed (proceeding without fs): %v", sandboxID, vfsdErr)
 	} else {
 		cloneCfg := filepath.Join(jailDir, "snap", "config.json")
@@ -287,13 +288,14 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		killVirtiofsd(vfsdCmd)
 		if tapName != "" { teardownTAP(tapName); releaseIP(ipOct) }
 		return "", fmt.Errorf("ch restore start: %w", err)
 	}
 
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
-		cmd: cmd, jailDir: jailDir, apiSock: apiSock,
+		cmd: cmd, virtiofsdCmd: vfsdCmd, jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: snapCpu, ramMb: snapRamMb,
 	}
