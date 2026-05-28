@@ -642,7 +642,7 @@ app.get('/v1/me', (c) => {
 
 // Region list — drives the region dropdown on spawn/template UIs. Returns
 // every region with at least one ready host (so users can't pick a region
-// the scheduler can't serve). Cheap query, public, no auth needed.
+// the scheduler can't serve). Cheap query; requires auth like the rest of /v1.
 app.get('/v1/regions', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
   const r = await db.execute(sqlExpr`
@@ -662,7 +662,7 @@ app.get('/v1/regions', async (c) => {
 });
 
 // Cluster GPU capacity summary — used by the dashboard to show users what's
-// available before they pick gpus>0. Cheap, no auth, single row.
+// available before they pick gpus>0. Cheap, single row; requires auth like the rest of /v1.
 app.get('/v1/gpu/capacity', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
   const r = await db.execute(sqlExpr`
