@@ -133,6 +133,8 @@ export interface ExposeResult {
   url: string;
   port: number;
   sandbox_id: string;
+  token?: string;   // present when public:false; undefined for public exposures
+  public: boolean;
 }
 
 export interface SnapshotResult {
@@ -390,7 +392,7 @@ export class Sandbox {
     return this.client.request<ExposeResult>('POST', `/v1/sandboxes/${this.id}/expose`, { port });
   }
   async unexpose(port: number): Promise<void> {
-    await this.client.request('DELETE', `/v1/sandboxes/${this.id}/expose`, undefined, { query: { port } });
+    await this.client.request('DELETE', `/v1/sandboxes/${this.id}/expose/${port}`);
   }
 
   // ── files (vsock — small reads/writes anywhere in the guest FS) ──
