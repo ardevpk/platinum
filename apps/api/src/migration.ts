@@ -52,7 +52,17 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
 
   console.log(`[migrate] ${sandboxId}: ${src.id} (${srcRoot}) → ${tgt.id} (${tgtRoot})`);
   const startedRunning = sbx.state === 'running';
+  // Hoisted out of the try below so the post-migration summary log can read them.
+  let fastPathOk = false;
+  let fetchMs = 0;
+  let fetchResult: any = null;
 
+  // Wrap the byte-moving steps: any failure after we flip to a transient state
+  // ('migrating'/'starting') would otherwise strand the row there forever — no
+  // reconciler path repairs a stuck migration. On failure the VM is running
+  // nowhere and its data is intact under host_id, so 'stopped' is the truthful,
+  // /start-recoverable state.
+  try {
   // Step 1: stop on source if needed.
   if (startedRunning) {
     await enqueueHostCommand({
@@ -94,9 +104,6 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // we fall back to rsync rather than fail migration.
   const haveS3Refs = !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey);
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
-  let fastPathOk = false;
-  let fetchMs = 0;
-  let fetchResult: any = null;
   if (haveS3Refs && tgtS3Capable) {
     const fetchCmd = await enqueueHostCommand({
       hostId: tgt.id, sandboxId, op: 'sandbox.fetch_snap',
@@ -168,6 +175,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
   } else if (!startedRunning) {
     await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, sandboxId));
+  }
+  } catch (e) {
+    await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, sandboxId)).catch(() => {});
+    throw e;
   }
 
   // Step 5: cleanup source's dir (best-effort). Queued on source host-agent
