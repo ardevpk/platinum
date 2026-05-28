@@ -225,24 +225,26 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	step("vfsd-ready")
 
-	// UFFD ondemand: CH installs a userfaultfd handler over guest RAM
-	// and returns to userspace instantly; pages are served from
-	// memory-ranges on first guest touch + by a background prefault
-	// loop that drives all pages in within a few seconds. Sub-second
-	// restore on multi-GB VMs.
+	// Restore mode = COPY. UFFD ondemand was tested end-to-end on
+	// the patched CH (v52.0 + upstream 6ef9b586158e cherry-pick) and
+	// gave great resume latency (kortix 8 GiB ~632 ms e2e / 106 ms
+	// host-side) BUT the resulting VM consistently dies between
+	// 180-200 s of idle runtime. The prefault commit fixes the
+	// re-snapshot triple-fault but doesn't fix the underlying
+	// long-running-UFFD-VM crash. Reproducible 100% on kortix-class
+	// 8 GiB VMs; pt-base 768 MiB survives rapid cycles fine.
 	//
-	// Requires our patched cloud-hypervisor (v52.0 + upstream
-	// 6ef9b586158e — Prefault-snapshot-pages-in-background). Stock
-	// v52.0 has a race in the handler-shutdown path that triple-faults
-	// the guest on subsequent restores. The patched binary is fleet-
-	// wide as of 2026-05-28 (stock kept at .v520-stock.bak for
-	// rollback).
+	// Until upstream lands a complete fix, we stay on copy mode. The
+	// patched CH binary is fleet-wide and harmless for copy mode —
+	// it just doesn't run the broken UFFD code path. When upstream
+	// cuts a release with proper UFFD handler shutdown semantics,
+	// flip the line below back to add memory_restore_mode=ondemand.
 	//
 	// resume=true folds PAUSED→RUNNING into restore so the explicit
 	// `ch-remote resume` below is a no-op safety net.
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + snapDir + ",memory_restore_mode=ondemand,resume=true",
+		"--restore", "source_url=file://" + snapDir + ",resume=true",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
