@@ -510,7 +510,18 @@ const server = Bun.serve<WSData>({
     // HMAC token check (default-private). Public exposures skip this.
     const portCfg = route.exposures[String(parsed.port)] ?? { public: false, has_token: true };
     if (!portCfg.public) {
-      const token = url.searchParams.get('t') ?? req.headers.get('x-pt-token');
+      // Three accepted forms, same secret on all sides:
+      //   ?t=<token>                       query — what platinum mints into expose URLs
+      //   x-pt-token: <token>              header — platinum SDK / dashboard
+      //   x-daytona-preview-token: <token> header — kortix calls (we sit
+      //                                    behind the daytona-shaped preview
+      //                                    gateway in front of platinum sandboxes)
+      // Accepting all three lets us serve both audiences without minting
+      // distinct tokens per consumer. The signature payload + verify path
+      // is identical regardless of how it arrived.
+      const token = url.searchParams.get('t')
+        ?? req.headers.get('x-pt-token')
+        ?? req.headers.get('x-daytona-preview-token');
       if (!token) return notFound('token-required');
       const portGen = (route.exposures[String(parsed.port)] as any)?.generation ?? 0;
       if (!(await verifyHmac(token, route.fullId, parsed.port, portGen))) {
