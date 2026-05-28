@@ -174,21 +174,41 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	step("vfsd-ready")
 
-	// Restore mode is COPY (eager). UFFD (memory_restore_mode=ondemand)
-	// gives a ~3× speedup on 8 GB VMs but CH v52 has a race when the
-	// VM is snapshotted again after a UFFD restore: pages still pending
-	// from source at snapshot time get serialized inconsistently, and
-	// every subsequent restore wedges the guest at vsock-ready (100%
-	// reproducible on rapid /stop+/resume cycles). Alternating
-	// UFFD/copy also fails — even snapshotting a copy-restored VM
-	// after one prior UFFD cycle hits the same hang. Until upstream
-	// fixes it, copy mode is the reliability floor.
+	// Restore mode. Default = COPY (eager): CH reads memory-ranges
+	// from disk into guest RAM before flipping to running. Strong
+	// reliability; lower bound is local-disk read speed (~30 s on
+	// 8 GB).
 	//
-	// resume=true folds the PAUSED→RUNNING transition into restore so
-	// the explicit `ch-remote resume` below is a no-op safety net.
+	// With PT_CH_UFFD_ONDEMAND=1 we switch to ondemand. CH installs
+	// a userfaultfd handler over guest RAM, returns to userspace
+	// instantly, and serves page faults from memory-ranges as the
+	// guest touches them. Sub-second restore on multi-GB VMs.
+	//
+	// **CH v52.0 stock has a bug** (upstream fixed on master @
+	// 6ef9b586158e, awaiting next release): the UFFD handler runs
+	// forever, so re-snapshotting the VM serializes pages that are
+	// still UFFD-pending → triple-fault on next restore. We work
+	// around this by running a patched cloud-hypervisor build
+	// (v52.0 + 6ef9b586158e cherry-pick) — the prefault-in-background
+	// commit drives all pages in within a few seconds and stops the
+	// handler cleanly, so re-snapshot is consistent again.
+	//
+	// Feature-flagged so a fleet half-rolled to the patched CH can
+	// keep stock hosts on safe copy mode while patched hosts use
+	// UFFD. Flip per-host once the patched binary is verified.
+	//
+	// resume=true folds PAUSED→RUNNING into the restore so the
+	// `ch-remote resume` below is a no-op safety net.
+	restoreArg := "source_url=file://" + snapDir + ",resume=true"
+	mode := "copy"
+	if os.Getenv("PT_CH_UFFD_ONDEMAND") == "1" {
+		restoreArg += ",memory_restore_mode=ondemand"
+		mode = "ondemand"
+	}
+	log.Printf("[host-agent] resume %s mode=%s", sandboxID, mode)
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + snapDir + ",resume=true",
+		"--restore", restoreArg,
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
