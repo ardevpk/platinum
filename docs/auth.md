@@ -5,7 +5,7 @@ Every `/v1/*` call requires `Authorization: Bearer <token>`. Tokens are **org-sc
 ## Token format
 
 ```
-pt_live_<32-char hex>
+pt_live_<8-char>_<32-char>
 ```
 
 The first 16 characters are the **prefix** (visible in the dashboard for identification). The full token is hashed with SHA-256 in Postgres — we never store plaintext.
@@ -16,23 +16,24 @@ The first 16 characters are the **prefix** (visible in the dashboard for identif
 
 Dashboard → **Account** → **Generate API token** → copy. The token is shown **once** — store it immediately.
 
-### Operator-minted (`POST /internal/admin/api-keys`)
+### Programmatic (`POST /v1/auth/api-keys`)
 
-For programmatic provisioning. Admin token required:
+Mint a key in your own org with any valid org Bearer token:
 
 ```bash
-curl -X POST $PT_API_URL/internal/admin/api-keys \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+curl -X POST $PT_API_URL/v1/auth/api-keys \
+  -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-        "org_id":  "org_yourcompany",
         "name":    "ci-bot",
         "scopes":  ["sandbox:*", "template:read"]
       }'
-# → { "id": "key_…", "token": "pt_live_…", "prefix": "pt_live_abcd…" }
+# → { "id": "key_…", "name": "ci-bot", "prefix": "pt_live_abcd1234",
+#     "token": "pt_live_abcd1234_…", "scopes": ["sandbox:*","template:read"] }
 ```
 
-Save the `token` immediately — it's shown only on the response.
+The key is created in the caller's org — there is no `org_id` field; the org
+is taken from your token. Save the `token` immediately — it's returned only once.
 
 ## Scopes
 
@@ -55,7 +56,7 @@ Cross-org access is **always refused**, even with `*` — admin-only endpoints a
 ## Revoke
 
 ```bash
-DELETE /internal/admin/api-keys/:id
+DELETE /v1/auth/api-keys/:id
 ```
 
 Sets `revoked_at = NOW()`. Subsequent requests fail with `401 invalid token`. Effective within the auth-cache TTL (≤2 s).
