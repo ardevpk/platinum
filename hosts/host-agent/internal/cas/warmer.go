@@ -252,10 +252,18 @@ func (w *Warmer) fetchAndCache(ctx context.Context, chunkPrefix, sha string, exp
 	if err != nil {
 		return fmt.Errorf("chunk %s GET: %w", sha, err)
 	}
-	data, err := io.ReadAll(obj)
+	blob, err := io.ReadAll(obj)
 	_ = obj.Close()
 	if err != nil {
 		return fmt.Errorf("chunk %s read: %w", sha, err)
+	}
+	// S3 may hold a zstd-compressed (v2) chunk; the manifest length + SHA are
+	// over the RAW bytes and the local cache must store RAW (see codec.go), so
+	// decode first — same as Materializer.fetchChunk. Without this, every v2
+	// chunk fails the size check below and the warm cache silently no-ops.
+	data, err := decodeChunk(blob)
+	if err != nil {
+		return fmt.Errorf("chunk %s decode: %w", sha, err)
 	}
 	if len(data) != expectedLen {
 		return fmt.Errorf("chunk %s size mismatch: got %d want %d", sha, len(data), expectedLen)
