@@ -1,0 +1,2 @@
+# Build artifacts (binary at repo top of host-agent/, NOT cmd/host-agent/ source dir)
+/host-agent

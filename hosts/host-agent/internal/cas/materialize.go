@@ -417,12 +417,32 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 	key := path.Join(chunkPrefix, ChunkKeyPrefix, sha[:2], sha)
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		data, err := m.s3GetChunk(ctx, key, expectedLen)
+		blob, err := m.s3GetChunkBlob(ctx, key)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		// Verify content matches its key.
+		// Decode handles both v1 (raw, no envelope) and v2 (zstd-wrapped)
+		// formats. The codec auto-detects via 4-byte magic so the reader
+		// stays agnostic to whichever producer wrote the object. Manifest
+		// is unchanged across codec versions — the SHA is what binds the
+		// chunk identity, not its on-disk envelope.
+		data, derr := decodeChunk(blob)
+		if derr != nil {
+			lastErr = derr
+			continue
+		}
+		// Catch length mismatch AFTER decode: the manifest's expected
+		// length is in raw-bytes terms. For v1 this is identical to the
+		// transport length; for v2 the transport length is the compressed
+		// size and only post-decode comparison is meaningful.
+		if len(data) != expectedLen {
+			lastErr = fmt.Errorf("chunk size mismatch (post-decode): got %d, want %d", len(data), expectedLen)
+			continue
+		}
+		// Verify content matches its key. The SHA is over RAW bytes by
+		// construction (upload-side hashes before encoding), so this
+		// check works identically for v1 and v2 blobs.
 		h := sha256.Sum256(data)
 		got := hex.EncodeToString(h[:])
 		if got != sha {
@@ -444,7 +464,12 @@ func (m *Materializer) fetchChunk(ctx context.Context, sha string, expectedLen i
 	return nil, false, fmt.Errorf("chunk fetch (key=%s) after retry: %w", key, lastErr)
 }
 
-func (m *Materializer) s3GetChunk(ctx context.Context, key string, expectedLen int) ([]byte, error) {
+// s3GetChunkBlob fetches the chunk's transport bytes (the v2 envelope
+// or the legacy v1 raw payload) — the caller is responsible for decoding
+// and SHA-verifying. The length isn't validated here because for v2
+// blobs the transport length is the compressed size, which doesn't have
+// a tight a priori bound; only the post-decode raw size is meaningful.
+func (m *Materializer) s3GetChunkBlob(ctx context.Context, key string) ([]byte, error) {
 	gctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	obj, err := m.mc.GetObject(gctx, m.bucket, key, minio.GetObjectOptions{})
@@ -452,12 +477,5 @@ func (m *Materializer) s3GetChunk(ctx context.Context, key string, expectedLen i
 		return nil, err
 	}
 	defer obj.Close()
-	data, err := io.ReadAll(obj)
-	if err != nil {
-		return nil, err
-	}
-	if len(data) != expectedLen {
-		return nil, fmt.Errorf("chunk size mismatch: got %d, want %d", len(data), expectedLen)
-	}
-	return data, nil
+	return io.ReadAll(obj)
 }

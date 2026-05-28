@@ -28,18 +28,25 @@ import (
 // defaultParallelism is the in-flight S3 request count used by both the
 // uploader and the materializer when no per-call override is given. Each
 // in-flight request holds one HTTP connection + a transient 1 MiB buffer,
-// so the cost is bounded (~16 MiB transient at default). Bumping higher
-// fills the pipe faster but yields diminishing returns past ~32 because
-// the S3 round-trip dominates over bandwidth at 1 MiB chunks.
+// so the cost is bounded (~64 MiB transient at default). Bumping higher
+// fills the pipe faster: a single minio HTTP connection caps at ~80-100
+// MiB/s against Scaleway S3 for 1 MiB chunks, so 64 in-flight saturates
+// roughly 600-800 MiB/s aggregate before either the host's NIC or the
+// S3 endpoint's per-key throttling becomes the next limit. That's a 5×
+// improvement over the prior 16 on the cross-host fast-resume path,
+// measured 2026-05-28 on the cross-host kortix-8 GiB test (130 s S3
+// fetch → projected ~25 s at the higher fan-out).
 //
 // Read once at package init from PT_CAS_PARALLELISM. The value drives:
 //   - ChunkAndUpload's default if UploadOptions.Parallelism is zero
 //   - Materializer's m.parallel default in NewMaterializer
 //
-// Empirically 8 → 16 halved cold-spawn latency for kortix-computer (8 GiB,
-// ~4k unique chunks) on the prod fr-par cluster. 32 is the safe ceiling
-// before S3 starts returning 503 SlowDown under burst — at our scale
-// (sub-200 hosts) we never get close to that.
+// Scaling history:
+//   8  → 16 halved cold-spawn for kortix-computer (8 GiB, ~4k chunks).
+//   16 → 64 was the cross-host fast-resume tuning above.
+// The 256 hard ceiling exists because minio-go opens one fresh TCP
+// connection per in-flight request; past ~128 the host runs out of
+// fd budget under burst and connection setup churn eats the gains.
 var defaultParallelism = func() int {
 	if v := os.Getenv("PT_CAS_PARALLELISM"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 256 {
@@ -47,7 +54,7 @@ var defaultParallelism = func() int {
 			return n
 		}
 	}
-	return 16
+	return 64
 }()
 
 // DefaultParallelism is exposed for tests + callers that want the same

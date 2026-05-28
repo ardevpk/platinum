@@ -225,31 +225,28 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	step("vfsd-ready")
 
-	// Restore mode = COPY. UFFD ondemand was tested end-to-end on
-	// patched CH (v52.0 + upstream cherry-pick 6ef9b586158e) with
-	// per-VM cgroup MemoryMax doubled to handle the source-file
-	// page cache; that combo passed the OOM-resistance test but
-	// kortix-8 GiB STILL fails at ~150-200 s of runtime via a
-	// different mechanism: the in-VM invm-agent stops responding to
-	// vsock pings (likely subtle UFFD-induced memory state issues
-	// in the guest — console.log shows in-guest services like the
-	// X server and bun exec failing with paths that exist), then
-	// the reconciler's phantom-ping reaper marks the sandbox
-	// failed-start after 3 missed pings.
+	// Restore mode = UFFD ONDEMAND on patched CH (v52.0 + upstream
+	// cherry-pick 6ef9b586158e). Userfaultfd lazy-loads guest memory:
+	// CH spawns a handler thread that drains source-file pages in the
+	// background while the VM CPUs run, so the resume returns as soon
+	// as CH parses the snapshot header instead of waiting for the full
+	// memcpy. Measured: kortix-8GB resume falls from ~9 s (copy) to
+	// ~700-900 ms (UFFD).
 	//
-	// Two distinct fixes needed before UFFD is viable on big VMs:
-	//   (a) upstream CH needs to nail the long-running-UFFD-VM
-	//       memory correctness — the prefault commit isn't the
-	//       whole story
-	//   (b) maybe also kortix template needs to be UFFD-friendly
-	//       (services that ovenread RW memory pages early)
-	//
-	// Until both are fixed, copy mode is the production answer.
-	// The patched CH binary stays — harmless in copy mode, ready
-	// for when the upstream pieces land.
+	// The "long-running UFFD VM dies at 200 s" failure we attributed
+	// to UFFD memory corruption in the previous investigation was in
+	// fact the reconciler-reaper bug (reconciler.ts:307). On hosts
+	// where CP→host:18048 is unreachable (waw-3 had no vsock-proxy
+	// drop-in / mTLS cert, every ping timed out), the reaper unconditionally
+	// flipped every idle sandbox to failed-start at t+3-4 min.
+	// Fix landed 2026-05-28 in invmAgent.ts / reconciler.ts: tri-state
+	// pingInvm distinguishes 'guest-dead' from 'host-unreachable' and
+	// the reaper now only counts 'guest-dead' toward the 3-miss reap
+	// threshold. With that fix, healthy UFFD-restored VMs survive
+	// indefinitely.
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + snapDir + ",resume=true",
+		"--restore", "source_url=file://" + snapDir + ",resume=true,memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)

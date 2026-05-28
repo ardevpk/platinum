@@ -192,15 +192,26 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 
 			pctx, pcancel := context.WithTimeout(ctx, 60*time.Second)
 			defer pcancel()
+			// Optionally compress the chunk payload for transport. The
+			// SHA-256 key was computed over RAW bytes above, so dedup
+			// across compressed/uncompressed producers remains intact:
+			// a v1 chunk and a v2 chunk of the same plaintext keep
+			// the same S3 key and the readers' decode auto-detects
+			// the envelope. See cas/codec.go for the wire format and
+			// rollout invariants.
+			body := data
+			if compressEnabled {
+				body = encodeChunk(data)
+			}
 			_, perr := mc.PutObject(pctx, bucket, key,
-				bytes.NewReader(data), int64(len(data)),
+				bytes.NewReader(body), int64(len(body)),
 				minio.PutObjectOptions{ContentType: "application/octet-stream"})
 			if perr != nil {
 				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s) PUT: %w", idx, sha, perr))
 				return
 			}
 			uploaded.Add(1)
-			bytesUploaded.Add(int64(len(data)))
+			bytesUploaded.Add(int64(len(body)))
 			// Same primer for newly-uploaded chunks. Background for the
 			// same reason as the HEAD-hit branch above: writing the chunk
 			// to local disk must not block the next round of S3 PUTs.
