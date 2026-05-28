@@ -25,11 +25,11 @@ Drop-in for [E2B](https://e2b.dev/), [Daytona](https://daytona.io/) and [Modal](
 
 | Piece | Lines | Form |
 |---|---:|---|
-| Control plane (Bun + Hono + Drizzle + Postgres) | **8.4 k** TS | 1 process |
-| Host agent (Go, per sandbox host) | **4.1 k** Go | 1 binary, 10 files |
-| Edge proxy (HMAC preview URLs) | **0.4 k** TS | 1 binary |
+| Control plane (Bun + Hono + Drizzle + Postgres) | **12.7 k** TS | 1 process |
+| Host agent (Go, per sandbox host) | **7.9 k** Go | 1 binary, 24 files |
+| Edge proxy (HMAC preview URLs) | **0.7 k** TS | 1 binary |
 | In-VM agent (vsock RPC) | **0.5 k** Go | 1 binary, 2.8 MB static |
-| **Total product** | **≈ 13.4 k** | **4 binaries** |
+| **Total product** | **≈ 21.8 k** | **4 binaries** |
 
 Postgres is the queue. `cp --reflink=auto` is the storage layer. `systemd-run --scope` is the per-VM isolation. No broker, no service mesh, no Kubernetes.
 
@@ -181,10 +181,10 @@ Hypervisor boundary (KVM), per-org isolation on every endpoint (21/21 verified),
 ## Repo
 
 ```
-apps/api/          control plane            (26 files · 8.4 k TS)
-apps/edge/         per-host reverse proxy   (1 file  · 0.4 k TS)
+apps/api/          control plane            (33 files · 12.7 k TS)
+apps/edge/         per-host reverse proxy   (1 file  · 0.7 k TS)
 apps/web/          dashboard + admin panel  (single file, no build step)
-hosts/host-agent/  CH lifecycle · vsock-rpc proxy · archive · volumes · GPU (10 files · 4.1 k Go)
+hosts/host-agent/  CH lifecycle · vsock-rpc proxy · archive · volumes · GPU (24 files · 7.9 k Go)
 hosts/invm-agent/  in-VM RPC (exec · files · snapshot)                      (0.5 k Go)
 packages/          sdk-ts · sdk-py · cli · mcp
 infra/             bootstrap · network · CH install · systemd units
