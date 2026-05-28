@@ -9,7 +9,7 @@ package main
 // Now each CH spawn becomes a transient .scope under dnah-vms.slice,
 // carrying:
 //   CPUWeight = max(cpu * 100, 100)             proportional fair share
-//   MemoryMax = ram_mb + max(256, ram_mb/16)    hard OOM ceiling
+//   MemoryMax = ram_mb * 2 + 256 MiB           hard OOM ceiling (UFFD page-cache slack)
 //   MemoryHigh = MemoryMax - 64 MiB             kernel throttles before OOM
 //   IOWeight  = 100                              disk fair share
 //   TasksMax  = 1024                             vmexit-storm guard
@@ -48,8 +48,9 @@ func initLaunchMode() {
 
 // launchCH spawns Cloud Hypervisor for a sandbox. When useSystemdRun is true,
 // CH is placed in a per-VM transient .scope inside dnah-vms.slice with
-// MemoryMax = ram_mb + 128 MiB (hard cap), CPUWeight = max(cpu*100, 100)
-// (proportional fair share), IOWeight = 100 (default), TasksMax = 1024.
+// MemoryMax = ram_mb * 2 + 256 MiB (hard cap), CPUWeight = max(cpu*100, 100)
+// (proportional fair share), CPUQuota = cpu*100% (noisy-neighbor cap),
+// IOWeight = 100 (default), TasksMax = 1024.
 //
 // cpu / ramMb may be 0 — paths that don't carry the spec (recovery, older
 // snapshots) get the slice-level controls only.
