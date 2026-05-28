@@ -1,6 +1,17 @@
 # Git ops
 
-In-sandbox git, exposed as HTTP endpoints. Runs the `git` binary inside the guest (the `dnah-base` template has it; bring your own in custom templates).
+> **Status: not implemented.** The `/v1/sandboxes/:id/git/*` endpoints described
+> below are a planned convenience layer — the control plane does **not** serve
+> them today (no `git/*` routes exist in `apps/api/src`). Until they land, run
+> git directly inside the sandbox via `exec` / `run-code`; the `git` binary
+> ships in the base template:
+>
+> ```ts
+> await sbx.exec(["git", "-C", "/workspace/repo", "clone", url, "."]);
+> await sbx.exec(["git", "-C", "/workspace/repo", "commit", "-am", "msg"]);
+> ```
+
+In-sandbox git, exposed as HTTP endpoints. Runs the `git` binary inside the guest (the base template has it; bring your own in custom templates).
 
 ## Clone
 
