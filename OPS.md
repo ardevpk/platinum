@@ -9,7 +9,7 @@ Everything else is in the code; read this when you're paged or planning a change
 
 | Resource | Overcommit | Where set | Enforcement |
 |---|---|---|---|
-| **CPU** | **20×** (env `PT_CPU_OVERCOMMIT`) | `host-agent::hostCapacity` reports `physical_cores × 20` to the CP | per-VM `CPUWeight=cpu×100` via cgroup. Fair-share when bursts collide; idle VMs cost ~0% |
+| **CPU** | **5×** (env `PT_CPU_OVERCOMMIT`) | `host-agent::hostCapacity` reports `physical_cores × 5` to the CP | per-VM `CPUWeight=cpu×100` via cgroup. Fair-share when bursts collide; idle VMs cost ~0% |
 | **RAM** | **1× hard cap** | not overcommitted | per-VM cgroup `MemoryMax = ram_mb + max(256 MiB, ram_mb/16)`. Slack absorbs CH RSS + page tables + snapshot writeback |
 | **Disk** | **1× tracked** | `disk_allocated_gb = SUM(sandboxes.disk_gb)` | not enforced. Rootfs is sparse + reflinked, so apparent ≫ physical (live h2: 43 GiB logical / 493 GiB physical of 1 TiB) |
 | **GPU** | **1×** (exclusive) | VFIO passthrough; one BDF per VM | hard count in `vmGpuAssignments` |
@@ -93,7 +93,7 @@ Known gaps to prod-ready (none blocking trial):
 
 | Env | Default | What |
 |---|---|---|
-| `PT_CPU_OVERCOMMIT` | 20 | logical:physical vCPU ratio reported as `cpu_total` (ticket inventory ceiling) |
+| `PT_CPU_OVERCOMMIT` | 5 | logical:physical vCPU ratio reported as `cpu_total` (ticket inventory ceiling) |
 | `PT_POST_RESTORE_TIMEOUT_S` | 5 (env on prod: 30) | how long to wait for invm-agent after CH restore |
 | `PT_GUEST_READY_TIMEOUT_S` | 15 (env on prod: 90) | how long to wait for invm-agent after cold-boot |
 | `PT_VSOCK_RPC_LISTEN` | unset (single-box) | enables the host-agent's HTTPS vsock-rpc proxy |

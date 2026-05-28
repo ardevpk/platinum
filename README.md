@@ -57,7 +57,7 @@ Two-layer cap, so the ticket inventory and the actual cabin pressure are indepen
 
 | Knob | Default | Job |
 |---|---:|---|
-| `PT_CPU_OVERCOMMIT` | `20` | ticket ceiling — `cpu_total = physical × 20`. How many `cpu=1` tickets we'll sell. |
+| `PT_CPU_OVERCOMMIT` | `5` | ticket ceiling — `cpu_total = physical × 5`. How many `cpu=1` tickets we'll sell. (Was 20×; lowered to 5× after prod Kortix agents measured ~18% real CPU/sandbox.) |
 | `PT_HOST_CPU_REFUSE_PCT` | `85` | failsafe — scheduler refuses placement when host-agent-reported `cpu_used_pct` (from `/proc/stat`, sent every 5 s heartbeat) is above this. Fail-open if metadata missing. |
 
 Empirics from `verify/perf-realapp.sh` + `perf-saturate.sh` (12-core host, 30 sandboxes each running a Python `ThreadingHTTPServer` doing 50 KiB alloc + 200 SHA-256 rounds/req — representative of a "small API endpoint" workload):
@@ -69,11 +69,11 @@ Empirics from `verify/perf-realapp.sh` + `perf-saturate.sh` (12-core host, 30 sa
 | 66 % (19) | 37 | 11 ms | 27 ms | **97 ms** |
 | 100 % (29) | 31 | 11 ms | 27 ms | 98 ms |
 
-The 20× ticket ceiling is conservative for the agent-sandbox workload (typical active ratio 1–10 %). For always-on web-service customers the soft cliff is around 5–8× active. The 85% real-CPU failsafe protects against runaway mixes without changing the ticket math. Live numbers from `/metrics`:
+The 5× ticket ceiling is conservative for the agent-sandbox workload (typical active ratio 1–10 %). For always-on web-service customers the soft cliff is around 5–8× active. The 85% real-CPU failsafe protects against runaway mixes without changing the ticket math. Live numbers from `/metrics`:
 
 ```
-dnah_host_cpu_used_pct{ip="51.159.214.43"} 34.7    # actual
-dnah_host_cpu_alloc_ratio{ip="51.159.214.43"} 0.16 # tickets sold
+aec_host_cpu_used_pct{ip="51.159.214.43"} 34.7    # actual
+aec_host_cpu_alloc_ratio{ip="51.159.214.43"} 0.16 # tickets sold
 ```
 
 Full methodology + per-VM cgroup fairness numbers + saturation timeline in [`PERF-REPORT-REALAPP.md`](PERF-REPORT-REALAPP.md).
