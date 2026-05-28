@@ -1913,6 +1913,16 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
+		// The vmEntry isn't tracked until below, so watchCHExit() won't run to
+		// reap these — release everything startVM acquired above, or a failed CH
+		// start leaks the virtiofsd process and (worse) the GPU BDF forever.
+		killVirtiofsd(vfsdCmd)
+		vmGpuAssignmentsMu.Lock()
+		if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
+			releaseGPUs(bdfs)
+			delete(vmGpuAssignments, sandboxID)
+		}
+		vmGpuAssignmentsMu.Unlock()
 		teardownTAP(tapName); releaseIP(ipOct)
 		return "", fmt.Errorf("ch start: %w", err)
 	}
