@@ -30,7 +30,7 @@
 import { db } from './db/client';
 import { sandboxes, hostCommands, volumes, hosts } from './db/schema';
 import { sql, eq } from 'drizzle-orm';
-import { pingInvm, hasInFlightExec } from './invmAgent';
+import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { POOL_ORG_ID, inflightBuilders } from './warmPool';
 import { releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
@@ -349,7 +349,7 @@ async function cycle(): Promise<void> {
   `);
   const rows = candidates as any[];
   const CONCURRENCY = 32;
-  const results: boolean[] = new Array(rows.length);
+  const results: PingResult[] = new Array(rows.length);
   for (let i = 0; i < rows.length; i += CONCURRENCY) {
     const batch = rows.slice(i, i + CONCURRENCY);
     // 5 s ping window — generous enough that heavy GPU init (CUDA context
@@ -362,14 +362,41 @@ async function cycle(): Promise<void> {
     // install holding vsock), the sandbox is provably alive. Short-circuit
     // those without spending a vsock round-trip.
     const r = await Promise.all(batch.map(row =>
-      hasInFlightExec(row.id) ? Promise.resolve(true) : pingInvm(row.id, 5000).catch(() => false)
+      hasInFlightExec(row.id)
+        ? Promise.resolve<PingResult>('alive')
+        : pingInvm(row.id, 5000).catch(() => 'host-unreachable' as PingResult)
     ));
     for (let j = 0; j < r.length; j++) results[i + j] = r[j];
+  }
+  // Per-host tally: if a host's pings are ALL coming back as host-unreachable,
+  // that's a CP→host connectivity problem (firewall, TLS rotation, mTLS cert
+  // gap, network blip) — not a guest-side failure. We log it loudly so ops
+  // sees it, but we do NOT reap any sandbox on that host.
+  const hostStats = new Map<string, { unreach: number; total: number }>();
+  for (let i = 0; i < rows.length; i++) {
+    const h = rows[i].host_id as string | null;
+    if (!h) continue;
+    const s = hostStats.get(h) ?? { unreach: 0, total: 0 };
+    s.total++;
+    if (results[i] === 'host-unreachable') s.unreach++;
+    hostStats.set(h, s);
+  }
+  for (const [hostId, s] of hostStats) {
+    if (s.total >= 3 && s.unreach === s.total) {
+      console.log(`[reconciler] host ${hostId}: ${s.unreach}/${s.total} pings host-unreachable — CP→host comms broken, suppressing reaps on this host`);
+    }
   }
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     const id: string = row.id;
-    if (results[i]) { phantomMisses.delete(id); continue; }
+    const r = results[i];
+    if (r === 'alive') { phantomMisses.delete(id); continue; }
+    // 'host-unreachable': CP can't talk to the host-agent. No truth-source about
+    // the guest — must not reap. Leave the miss counter as-is so a transient
+    // blip doesn't reset progress against a genuinely hung guest.
+    if (r === 'host-unreachable') continue;
+    // 'guest-dead': host-agent reached, vsock socket missing or guest didn't
+    // reply. This IS a guest-side failure; count toward reaping.
     const misses = (phantomMisses.get(id) ?? 0) + 1;
     phantomMisses.set(id, misses);
     if (misses >= 3) {

@@ -114,8 +114,58 @@ export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 300
   }
 }
 
-export async function pingInvm(sandboxId: string, timeoutMs = 1000): Promise<boolean> {
-  try { return !!(await rpcJSON<{ ok: boolean }>(sandboxId, { op: "ping" }, timeoutMs)).ok; } catch { return false; }
+// Tri-state ping. The reconciler must distinguish "guest is dead" from
+// "I can't reach the host-agent at all", because reaping a sandbox on the
+// basis of an unreachable host-agent is the wrong outcome — the guest could
+// be perfectly healthy and we just lost CP→host connectivity (firewall
+// rollback, TLS cert rotation, network blip). Production incident
+// 2026-05-28: waw-3 missed a vsock-proxy systemd drop-in and its TLS cert
+// from the CP CA bundle, every CP→waw-3:18048 packet timed out at the
+// nft `ct state new drop`, and the reaper unconditionally killed every
+// idle sandbox at t+3-4 min — including pure cold-boot kortix that had
+// never been touched. The shape of the bug was bad enough that we spent a
+// week blaming UFFD before finding it. Belt-and-suspenders fix below: even
+// if the operational gap reopens, the reaper will not destroy data.
+//
+// Classification:
+//   - 'alive'            invm-agent replied {ok:true}
+//   - 'guest-dead'       host-agent reached, but vsock socket missing /
+//                        guest not replying / corrupt frame — proof the
+//                        guest side is broken
+//   - 'host-unreachable' anything else: TCP timeout, TLS handshake fail,
+//                        ECONNREFUSED, DNS, AbortError — CP has no signal
+//                        about the guest. Caller must NOT reap.
+//
+// FAA bias: when in doubt, return 'host-unreachable'. A false-negative on
+// reaping leaves an operator-visible "running" sandbox that ops can clean
+// up manually; a false-positive destroys user state irrecoverably.
+export type PingResult = 'alive' | 'guest-dead' | 'host-unreachable';
+
+export async function pingInvm(sandboxId: string, timeoutMs = 1000): Promise<PingResult> {
+  try {
+    const r = await rpcJSON<{ ok: boolean }>(sandboxId, { op: "ping" }, timeoutMs);
+    return r.ok ? 'alive' : 'guest-dead';
+  } catch (e: any) {
+    const msg = String(e?.message ?? e);
+    // Whitelist the error strings that prove the host-agent answered. Source
+    // of truth for these is hosts/host-agent/cmd/host-agent/vsockrpc.go's
+    // http.Error() calls in the /v1/vsock-rpc handler.
+    if (msg.includes('vsock-rpc proxy 502') && (
+        msg.includes('vsock dial') ||
+        msg.includes('vsock write') ||
+        msg.includes('vsock read') ||
+        msg.includes('oversized framed reply'))) {
+      return 'guest-dead';
+    }
+    // Local (no-proxy) path. ENOENT/ECONNREFUSED to the unix socket means
+    // CH is gone; vsock CONNECT failed means CH is up but the in-guest
+    // listener isn't.
+    if (msg.includes('vsock.sock') && (msg.includes('ENOENT') || msg.includes('ECONNREFUSED') || msg.includes('connect timeout'))) {
+      return 'guest-dead';
+    }
+    if (msg.includes('vsock CONNECT failed')) return 'guest-dead';
+    return 'host-unreachable';
+  }
 }
 
 export async function statFile(sandboxId: string, path: string) {
