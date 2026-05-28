@@ -225,23 +225,31 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	step("vfsd-ready")
 
-	// UFFD ondemand restore. CH registers a userfaultfd over guest
-	// RAM, returns to userspace instantly, and pages fault in from
-	// memory-ranges as the guest touches them — sub-second resume
-	// even on 8 GiB VMs. Uses our patched cloud-hypervisor (v52.0 +
-	// upstream cherry-pick 6ef9b586158e — prefault snapshot pages
-	// in background, fleet-wide as of 2026-05-28).
+	// Restore mode = COPY. UFFD ondemand was tested end-to-end on
+	// patched CH (v52.0 + upstream cherry-pick 6ef9b586158e) with
+	// per-VM cgroup MemoryMax doubled to handle the source-file
+	// page cache; that combo passed the OOM-resistance test but
+	// kortix-8 GiB STILL fails at ~150-200 s of runtime via a
+	// different mechanism: the in-VM invm-agent stops responding to
+	// vsock pings (likely subtle UFFD-induced memory state issues
+	// in the guest — console.log shows in-guest services like the
+	// X server and bun exec failing with paths that exist), then
+	// the reconciler's phantom-ping reaper marks the sandbox
+	// failed-start after 3 missed pings.
 	//
-	// Earlier failure observed (kortix-8GB dying at ~3 min runtime)
-	// root-caused to memcg OOM: the source memory-ranges file's
-	// page cache + guest shmem-rss double-charged the per-VM cgroup.
-	// Fixed by raising MemoryMax to ramMb × 2 + slack (cgroup.go).
+	// Two distinct fixes needed before UFFD is viable on big VMs:
+	//   (a) upstream CH needs to nail the long-running-UFFD-VM
+	//       memory correctness — the prefault commit isn't the
+	//       whole story
+	//   (b) maybe also kortix template needs to be UFFD-friendly
+	//       (services that ovenread RW memory pages early)
 	//
-	// resume=true folds PAUSED→RUNNING into restore so the explicit
-	// `ch-remote resume` below is a no-op safety net.
+	// Until both are fixed, copy mode is the production answer.
+	// The patched CH binary stays — harmless in copy mode, ready
+	// for when the upstream pieces land.
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + snapDir + ",memory_restore_mode=ondemand,resume=true",
+		"--restore", "source_url=file://" + snapDir + ",resume=true",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
