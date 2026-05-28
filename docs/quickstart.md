@@ -84,7 +84,7 @@ const r = await fetch(`${dn.apiUrl}/v1/sandboxes/${sbx.id}/run-code`, {
   headers: { authorization: `Bearer ${dn.token}`, "content-type": "application/json" },
   body: JSON.stringify({ code: "import math; print(math.pi)", lang: "python" }),
 }).then(r => r.json());
-// → { ok: true, stdout: "3.141592653589793\n", exit_code: 0 }
+// → { stdout: "3.141592653589793\n", stderr: "", exit_code: 0, duration_ms: 42, lang: "python" }
 ```
 
 Supported `lang`: `python` (default), `bash`, `node`.

@@ -11,7 +11,7 @@ Content-Type: application/json
 {
   "port":         8000,
   "public":       false,            // default — URL requires HMAC token
-  "ttl_seconds":  3600              // 0 = no expiry (default)
+  "ttl_seconds":  3600              // optional, 1..31536000; omitted → 86400 (1 day)
 }
 ```
 
@@ -20,8 +20,8 @@ Content-Type: application/json
   "url":          "https://8000-<sbxid>.sbx.platinum.dev/?t=<hmac>",
   "port":         8000,
   "sandbox_id":   "sbx_…",
-  "public":       false,
-  "expires_at":   "2026-…"
+  "token":        "<hmac>",         // the raw token; undefined when public:true
+  "public":       false
 }
 ```
 
