@@ -30,6 +30,22 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
+  // Snapshot-compatibility gate. CH's --restore performs a bitwise
+  // CPUID subset check at first VCPU init; mismatched vendors or
+  // distant SKU generations always fail with CpuidCheckCompatibility
+  // (observed 2026-05-28: waw-3 Intel Haswell → dnah-h1 AMD Epyc
+  // failed at t+130s after a full S3 fetch — the bytes had moved and
+  // the user had waited two minutes for nothing). Refuse up front when
+  // both sides have a known family and they disagree; an empty string
+  // on either side falls through to the legacy path because the host
+  // pre-dates this taxonomy and we don't have signal to refuse on.
+  if (src.family && tgt.family && src.family !== tgt.family) {
+    throw new Error(
+      `cross-family migration refused: source host ${src.id} family=${src.family} ` +
+      `but target ${tgt.id} family=${tgt.family} — CH /restore will fail at VCPU ` +
+      `init (CpuidCheckCompatibility). Pick a target in family ${src.family}.`,
+    );
+  }
   const srcRoot = (src.metadata as any)?.dataRoot ?? '/var/dnah/data';
   const tgtRoot = (tgt.metadata as any)?.dataRoot ?? '/var/dnah/data';
   if (Date.now() - tgt.lastHeartbeat.getTime() > 30000) throw new Error('target host unhealthy (heartbeat stale)');

@@ -4,10 +4,11 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { hosts, hostCommands, sandboxes, auditEvents, apiKeys } from '../db/schema';
-import { eq, and, sql } from 'drizzle-orm';
+import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys } from '../db/schema';
+import { eq, and, sql, ne } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
+import { enqueueHostCommand } from '../hostCommandPolicy';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { getAdminOrgId } from '../auth';
@@ -24,6 +25,14 @@ const RegisterBody = z.object({
   agentVersion: z.string(),
   metadata: z.record(z.unknown()).default({}),
   gpuTotal: z.number().int().default(0),
+  // Snapshot-compatibility family — host-agent-computed string that
+  // hashes (cpu_vendor, microarch, region) into a stable group. See
+  // hosts/host-agent/internal/family/. CP refuses cross-family
+  // migrations up front so we never start a fetch_snap to a target
+  // whose CPUID can't satisfy CH's bitwise-subset check. Empty for
+  // host-agents older than this column — those keep no-cross-host-
+  // migration legacy behaviour.
+  family: z.string().max(64).optional(),
   // Provider provenance — host-agent sets these from its env when booted
   // via the unified host-install.sh. Empty for manually-deployed hosts.
   provider:           z.string().optional(),
@@ -148,6 +157,13 @@ const HeartbeatBody = z.object({
   // (S3 CAS pull on target) vs. fall back to sandbox.transfer (rsync from
   // source). False = legacy host or S3 unconfigured → rsync only.
   s3Configured: z.boolean().optional(),
+  // In-place upgrade path for `family` — host-agent stamps every
+  // heartbeat so a host that registered before the column existed
+  // populates hosts.family on its next tick without operator action.
+  // The /register write is authoritative on bootstrap; heartbeat
+  // only writes when the column is currently empty so an operator
+  // override (manual UPDATE for testing) isn't clobbered.
+  family: z.string().max(64).optional(),
 });
 
 const CompleteBody = z.object({
@@ -243,6 +259,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       providerInstanceId: body.providerInstanceId ?? '',
       providerRegion:     body.providerRegion     ?? '',
       providerId:         body.providerId         ?? null,
+      family:             body.family             ?? '',
     }).onConflictDoUpdate({
       target: hosts.id,
       set: {
@@ -257,6 +274,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         agentVersion: body.agentVersion,
         lastHeartbeat: new Date(),
         metadata: body.metadata as any,
+        // Family only overwrites on register when the new value is
+        // non-empty. A host-agent that fails to classify its CPU sends
+        // '' — we don't want that to wipe a previously-stored family
+        // out of the row. Empty → keep what we have.
+        ...(body.family ? { family: body.family } : {}),
         ...(body.provider           ? { provider:           body.provider }           : {}),
         ...(body.providerInstanceId ? { providerInstanceId: body.providerInstanceId } : {}),
         ...(body.providerRegion     ? { providerRegion:     body.providerRegion }     : {}),
@@ -330,6 +352,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.cpuAllocated !== undefined) upd.cpuAllocated = body.cpuAllocated;
     if (body.ramAllocatedMb !== undefined) upd.ramAllocatedMb = body.ramAllocatedMb;
     if (body.diskAllocatedGb !== undefined) upd.diskAllocatedGb = body.diskAllocatedGb;
+    // Snapshot-compatibility family — heartbeat path is the in-place
+    // upgrade route for hosts that registered before this column
+    // existed. Only writes when the current value is empty so the
+    // /register write stays authoritative on bootstrap AND an
+    // operator override (manual UPDATE for testing a new taxonomy)
+    // doesn't get silently overwritten by the next tick.
+    if (body.family && body.family !== '') {
+      upd.family = sql`CASE WHEN family = '' THEN ${body.family}::text ELSE family END`;
+    }
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
@@ -540,6 +571,28 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              AND host_id = ${id}
              AND state IN ('deleted', 'failed-start')
              AND deleted_at > NOW() - INTERVAL '30 minutes'
+           UNION
+          -- Phase 2 warm replica: protect the jail dir of any sandbox this
+          -- host has registered as a replica for. Without this clause the
+          -- reaper deletes the warm-cache rootfs + memory files on the next
+          -- heartbeat after warm_chunks lands and the cross-host migrate
+          -- fast path silently regresses to a cold S3 fetch on every resume.
+          SELECT sandbox_id AS id FROM sandbox_replicas
+           WHERE sandbox_id = ANY(${arrLit}::text[])
+             AND host_id    = ${id}
+           UNION
+          -- Phase 2 warm in flight: warm_chunks creates the jail dir BEFORE
+          -- the replica row exists (the row only lands after a successful
+          -- materialize). The 165 s disk write straddles a heartbeat tick;
+          -- without this clause the reaper deletes the half-materialized
+          -- rootfs.ext4.tmp mid-write — observed 2026-05-28, surfaces as
+          -- "cas.materialize rename: ... no such file or directory" and a
+          -- failed sandbox.warm_chunks row.
+          SELECT sandbox_id AS id FROM ${hostCommands}
+           WHERE sandbox_id = ANY(${arrLit}::text[])
+             AND host_id    = ${id}
+             AND op         = 'sandbox.warm_chunks'
+             AND status     IN ('pending', 'in_progress')
         `);
         const keep = new Set((keepRows as any[]).map(r => r.id));
         reapDisk = dirs.filter(d => !keep.has(d));
@@ -998,15 +1051,125 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.hostId !== hostId) {
       return c.json({ error: 'sandbox not on this host', hostId: sbx.hostId, state: sbx.state }, 409);
     }
-    const upd: any = {
-      snapRefsBucket:     body.s3Bucket ?? null,
-      snapRefsRootfsKey:  body.rootfsManifestKey ?? null,
-      snapRefsRootfsSize: body.rootfsSizeBytes ?? null,
-      snapRefsMemKey:     body.memManifestKey ?? null,
-      snapRefsMemSize:    body.memSizeBytes ?? null,
-      snapRefsSidecarKey: body.sidecarS3Key ?? null,
-      snapRefsUploadedAt: new Date(),
-    };
-    await db.update(sandboxes).set(upd).where(eq(sandboxes.id, sbxId));
+    // Snap upload completed → bump snap_version atomically. Any prior
+    // sandbox_replicas rows for THIS sandbox at the prior snap_version
+    // remain (we don't delete them — they represent disk state that's
+    // still useful for de-duped chunks against future versions) but
+    // are filtered out by the /resume scheduler's `WHERE snap_version =
+    // sandboxes.snap_version` join, so they don't get picked as
+    // fast-resume targets. New replicas get registered against the
+    // newly-bumped version by the warm_chunks dispatch below.
+    const [updated] = await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET snap_refs_bucket       = ${body.s3Bucket ?? null},
+             snap_refs_rootfs_key   = ${body.rootfsManifestKey ?? null},
+             snap_refs_rootfs_size  = ${body.rootfsSizeBytes ?? null},
+             snap_refs_mem_key      = ${body.memManifestKey ?? null},
+             snap_refs_mem_size     = ${body.memSizeBytes ?? null},
+             snap_refs_sidecar_key  = ${body.sidecarS3Key ?? null},
+             snap_refs_uploaded_at  = NOW(),
+             snap_version           = snap_version + 1
+       WHERE id = ${sbxId}
+       RETURNING snap_version, host_id, snap_refs_bucket, snap_refs_rootfs_key, snap_refs_mem_key
+    `) as any[];
+    if (!updated) return c.json({ ok: true });
+    const snapVersion = Number(updated.snap_version);
+
+    // Phase 2 H2H dispatch: warm chunks on family peers. After the
+    // source host finishes its S3 upload, family peers download the
+    // chunks into their local CAS cache so a future /resume that
+    // re-homes the sandbox onto a peer hits warm disk instead of
+    // pulling 1+ GB through S3. Best-effort: a failed enqueue here
+    // doesn't fail the snap-refs write — the source-host /resume path
+    // still works regardless of replicas. Fire-and-forget on the
+    // request thread to keep the host-agent's post snappy.
+    (async () => {
+      try {
+        // Source host family — peers in the same family are the ones
+        // whose CPUID can satisfy CH /restore on this snap. Anything
+        // else is wasted bytes.
+        const [src] = await db.select({ family: hostsTable.family })
+          .from(hostsTable).where(eq(hostsTable.id, hostId)).limit(1);
+        if (!src || !src.family) return;
+        const peers = await db.select({ id: hostsTable.id })
+          .from(hostsTable)
+          .where(and(
+            eq(hostsTable.family, src.family),
+            ne(hostsTable.id, hostId),
+            eq(hostsTable.state, 'ready'),
+          ));
+        if (peers.length === 0) return; // single-host family; nothing to warm
+        // Cap fanout. N=2 is the sweet spot for a 3-5 box family: enough
+        // redundancy that one peer can serve fast-resume even if another
+        // is busy or rebooting, without amplifying S3 GET cost by the
+        // whole-family-count. Bigger fleets can lift this later — keep
+        // the default low so a 50-host family doesn't accidentally
+        // 50x the egress on every /stop.
+        const FAN = 2;
+        const targets = peers.slice(0, FAN);
+        for (const peer of targets) {
+          await enqueueHostCommand({
+            hostId: peer.id, sandboxId: sbxId, op: 'sandbox.warm_chunks',
+            payload: {
+              sandboxId:   sbxId,
+              snapVersion,
+              // Full SnapRefs payload so the peer can call downloadVMDirFromS3
+              // and end up with rootfs.ext4 + memory-ranges + sidecar on disk
+              // ready for an instant /resume. Sending only chunk manifests
+              // gives us a warm CAS cache but leaves the disk-write tail on
+              // /resume's critical path (165 s for kortix-8 GB).
+              refs: {
+                rootfsManifestKey: body.rootfsManifestKey ?? '',
+                rootfsSizeBytes:   body.rootfsSizeBytes   ?? 0,
+                memManifestKey:    body.memManifestKey    ?? '',
+                memSizeBytes:      body.memSizeBytes      ?? 0,
+                sidecarS3Key:      body.sidecarS3Key      ?? '',
+                s3Bucket:          body.s3Bucket          ?? '',
+              },
+            },
+          });
+        }
+        console.log(`[snap-refs] ${sbxId} v${snapVersion}: enqueued warm_chunks to ${targets.length} peer(s) in family=${src.family}`);
+      } catch (e: any) {
+        console.warn(`[snap-refs] ${sbxId}: warm dispatch failed (best-effort): ${e?.message ?? e}`);
+      }
+    })();
+
+    return c.json({ ok: true, snapVersion });
+  })
+
+  // Host-agent reports it has warmed a sandbox's chunks into local
+  // cache. UPSERT into sandbox_replicas keyed by (sandboxId, hostId).
+  // Idempotent: repeated arrivals just bump warmed_at; an older
+  // snap_version arrival is ignored (peer finished warming v3 after
+  // the sandbox already moved to v4 — that peer is no longer a
+  // fast-resume candidate). The /resume scheduler reads this table
+  // with `WHERE snap_version = sandboxes.snap_version` so the version
+  // check is enforced at read time too — defence in depth.
+  .post('/:id/sandboxes/:sbxId/replica-arrived', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    const hostId = c.req.param('id');
+    const sbxId = c.req.param('sbxId');
+    const body = (await c.req.json().catch(() => null)) as null | { snapVersion?: number };
+    if (!body || typeof body.snapVersion !== 'number') {
+      return c.json({ error: 'snapVersion required' }, 400);
+    }
+    // Don't accept arrivals for versions older than the current sandbox
+    // version — that peer warmed a stale snap (sandbox /stopped again
+    // before the warm finished) and isn't a fast-resume candidate.
+    const [sbx] = await db.select({ snapVersion: sandboxes.snapVersion })
+      .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
+    if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
+    if (body.snapVersion < Number(sbx.snapVersion)) {
+      return c.json({ ok: true, ignored: 'stale snap_version', current: sbx.snapVersion, arrived: body.snapVersion });
+    }
+    await db.execute(sql`
+      INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version, warmed_at)
+      VALUES (${sbxId}, ${hostId}, ${body.snapVersion}, NOW())
+      ON CONFLICT (sandbox_id, host_id)
+        DO UPDATE SET snap_version = EXCLUDED.snap_version,
+                      warmed_at    = NOW()
+    `);
     return c.json({ ok: true });
   });

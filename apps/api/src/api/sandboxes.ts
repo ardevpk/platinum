@@ -1439,8 +1439,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Re-pick a host. Pure scheduler call — we don't carry preference for
     // the original host because that's exactly the host we're trying to
-    // route around.
-    const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0 });
+    // route around. Snapshot-compatibility family is pinned: the backup
+    // we're about to restore was a CH snapshot taken on the source CPU
+    // and CH /restore enforces a bitwise-subset CPUID check.
+    const [origHost] = await db.select({ family: hosts.family })
+      .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
+    const family = origHost?.family || null;
+    const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, family });
     if (!sched) return c.json({ error: 'no capacity' }, 503);
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     if (!tpl) return c.json({ error: 'template missing' }, 500);
@@ -1968,7 +1973,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       let targetHostId = sbx.hostId!;
       if (sbx.archiveS3Key) {
         try {
-          const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0 });
+          // Same family pin as the /resume auto-migrate below — an archived
+          // sandbox's snap was taken on the source CPU and only restores on
+          // a compatible target. Read the source host's family up front
+          // (one row, already-cached via the load above wouldn't be — just
+          // fetch it explicitly).
+          const [srcHostForFamily] = await db.select({ family: hosts.family })
+            .from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
+          const family = srcHostForFamily?.family || null;
+          const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, family });
           if (sched) targetHostId = sched.hostId;
         } catch {}
         if (targetHostId !== sbx.hostId) {
@@ -2001,7 +2014,57 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || (srcHost.diskTotalGb - srcHost.diskAllocatedGb) < sbx.diskGb
         || cpuPct >= HOST_CPU_REFUSE_PCT;
       if (cantStartHere) {
-        const sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: sbx.region ?? undefined });
+        // Pin the auto-migrate target to the source's snapshot-compatibility
+        // family. Without this, /resume on a saturated source could re-home
+        // a stopped sandbox onto a host whose CPU can't restore the snap
+        // and the user would wait two minutes for an S3 fetch that ends in
+        // a CH /restore failure. Empty source-family (legacy host pre-
+        // taxonomy) → null, which the scheduler treats as no pin.
+        const family = srcHost?.family || null;
+
+        // Phase 2 replica-aware scheduling: before falling into the
+        // generic same-family scheduler, ask if any family peer already
+        // holds a warm cache of THIS sandbox's current snap_version.
+        // If so, that peer wins outright — restoring from local disk
+        // hits the same 154 ms host-side path as a same-host /resume
+        // (vs the cold-cache cross-host path's ~190 s disk-bound fetch
+        // measured 2026-05-28). Filter by capacity + freshness inline so
+        // we never pick a saturated or lost replica.
+        let sched: { hostId: string; vsockCid: number } | null = null;
+        if (family) {
+          const replicas = await db.execute(sqlExpr`
+            SELECT r.host_id AS "hostId"
+              FROM sandbox_replicas r
+              JOIN ${hosts} h ON h.id = r.host_id
+             WHERE r.sandbox_id   = ${id}
+               AND r.snap_version = (SELECT snap_version FROM ${sandboxes} WHERE id = ${id})
+               AND h.state        = 'ready'
+               AND h.family       = ${family}
+               AND h.id           <> ${srcHost?.id ?? ''}
+               AND extract(epoch from now() - h.last_heartbeat) < 30
+               AND (h.cpu_total      - h.cpu_allocated)      >= ${sbx.cpu}
+               AND (h.ram_total_mb   - h.ram_allocated_mb)   >= ${sbx.ramMb}
+               AND (h.disk_total_gb  - h.disk_allocated_gb)  >= ${sbx.diskGb}
+               AND COALESCE((h.metadata->>'cpu_used_pct')::float, 100) < ${HOST_CPU_REFUSE_PCT}
+             ORDER BY h.cpu_allocated ASC, r.warmed_at DESC
+             LIMIT 1
+          `) as Array<{ hostId: string }>;
+          if (replicas.length > 0) {
+            // Allocate capacity on the replica host so the scheduler's
+            // pool view stays consistent — same accounting the generic
+            // schedule() path performs.
+            const placement = await scheduleOnHost(replicas[0].hostId, {
+              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0,
+            });
+            if (placement) {
+              sched = placement;
+              console.log(`[resume] ${id}: replica-warm hit on host=${placement.hostId} family=${family}`);
+            }
+          }
+        }
+        if (!sched) {
+          sched = await schedule({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, gpus: sbx.gpus ?? 0, region: sbx.region ?? undefined, family });
+        }
         if (sched && sched.hostId !== sbx.hostId) {
           await db.update(sandboxes).set({ state: 'migrating' }).where(eq(sandboxes.id, id));
           (async () => {

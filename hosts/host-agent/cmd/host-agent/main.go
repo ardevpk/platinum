@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/family"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
@@ -46,6 +47,12 @@ var (
 	hostID      = envOr("HOST_ID", "")
 	region      = envOr("REGION", "fr-par")
 	zone        = envOr("ZONE", "fr-par-2")
+	// Snapshot-compatibility family. Computed once from /proc/cpuinfo +
+	// region (see family.go); never changes within a host-agent process
+	// lifetime. The empty-string default means "host predates this
+	// taxonomy" and the CP treats it as no-cross-host-migration —
+	// safe degradation, never silent misclassification.
+	hostFamily  = family.Detect(region)
 	publicIP    = envOr("PUBLIC_IP", "")
 	dataRoot    = envOr("DATA_ROOT", "/var/dnah/data")
 	hostIDFile  = envOr("HOST_ID_FILE", "/var/lib/daytonah/host-id")
@@ -282,7 +289,7 @@ func main() {
 	if publicIP == "" {
 		publicIP = detectPublicIP()
 	}
-	log.Printf("[host-agent] v%s host_id=%s region=%s/%s public_ip=%s", agentVersion, hostID, region, zone, publicIP)
+	log.Printf("[host-agent] v%s host_id=%s region=%s/%s public_ip=%s family=%q", agentVersion, hostID, region, zone, publicIP, hostFamily)
 	tuneKSM()
 	initLaunchMode()
 
@@ -325,6 +332,12 @@ func main() {
 			})
 			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready)",
 				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
+			codec := "v1-raw"
+			if cas.CompressEnabled() {
+				codec = "v2-zstd"
+			}
+			log.Printf("[host-agent] cas: parallelism=%d codec=%s (PT_CAS_COMPRESS controls writer; readers handle both formats)",
+				cas.DefaultParallelism(), codec)
 		}
 	} else {
 		log.Printf("[host-agent] s3: disabled (no PT_S3_ENDPOINT/BUCKET/ACCESS_KEY) — archive is local-only; chunked templates unsupported")
@@ -597,6 +610,7 @@ func register() (string, error) {
 		"diskTotalGb":  disk,
 		"gpuTotal":     len(gpuPCIs),
 		"agentVersion": agentVersion,
+		"family":       hostFamily,
 		"metadata":     map[string]any{"dataRoot": dataRoot, "gpuPCIs": gpuPCIs},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
@@ -644,6 +658,12 @@ func heartbeatLoop(ctx context.Context) {
 			for id := range vms { owned = append(owned, id); inMap[id] = struct{}{} }
 			vmsMu.Unlock()
 			body := map[string]any{ "ownedSandboxes": owned }
+			// Stamp the snapshot-compatibility family on every heartbeat. The
+			// register-time field is the canonical source on bootstrap; this
+			// line is the "in-place upgrade" path — a host that registered
+			// before family existed will populate hosts.family on its next
+			// heartbeat without operator action. Cheap (one short string).
+			if hostFamily != "" { body["family"] = hostFamily }
 			// Advertise S3/CAS capability so the migration path knows whether
 			// the cross-host fast-resume CAS pull is available on this host.
 			// Without this, the CP can't tell if `sandbox.fetch_snap` would
@@ -1435,6 +1455,85 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+		}
+
+	case "sandbox.warm_chunks":
+		// Phase 2 of the H2H replica architecture: the CP enqueues this
+		// to each family peer of the source host after a sandbox's
+		// stop-snap finishes uploading to S3. The peer downloads the
+		// SAME bytes the source has (rootfs.ext4 + stop-snap/memory-ranges
+		// + sidecar JSONs) and writes them into its jail dir, so when a
+		// subsequent /resume targets this peer, downloadVMDirFromS3 sees
+		// the files already exist at the right size + etag and short-
+		// circuits to a no-op. The /resume timeline then drops to "CH
+		// UFFD restore" (~150 ms host-side) instead of "S3 fetch + disk
+		// write" (165 s for kortix-8 GB cross-host, observed 2026-05-28).
+		//
+		// The earlier "chunks-only" variant of this op (kept chunks in
+		// /var/dnah/data/cas-chunks but didn't assemble files) won the
+		// network budget but left the 24 GiB disk write on /resume's
+		// critical path — net zero on wall-clock. FAA: if it doesn't
+		// move the user-visible latency, it's not done. Doing the
+		// disk write here, BEFORE the user's /resume, is the right
+		// trade: warm_chunks runs async after /stop, the user has
+		// already left, and the work is amortised across the warming
+		// window. Peer disk cost: one full snap per warmed sandbox
+		// (24 GiB for kortix). At fleet scale we'll add LRU eviction
+		// by snap_refs_uploaded_at age; for now the operator's manual
+		// cleanup of /var/dnah/data/vms is the safety valve.
+		//
+		// Failure model: best-effort. A failed materialize means /resume
+		// falls back to the existing fetch_snap path on the same peer
+		// (which re-runs the same materialize). No correctness risk.
+		var p struct {
+			SandboxID   string `json:"sandboxId"`
+			SnapVersion int64  `json:"snapVersion"`
+			Refs        struct {
+				RootfsManifestKey string `json:"rootfsManifestKey,omitempty"`
+				RootfsSizeBytes   int64  `json:"rootfsSizeBytes,omitempty"`
+				MemManifestKey    string `json:"memManifestKey,omitempty"`
+				MemSizeBytes      int64  `json:"memSizeBytes,omitempty"`
+				SidecarS3Key      string `json:"sidecarS3Key,omitempty"`
+				S3Bucket          string `json:"s3Bucket,omitempty"`
+			} `json:"refs"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if casMat == nil {
+			errMsg = "s3/cas not configured on this host"
+			break
+		}
+		if p.Refs.RootfsManifestKey == "" && p.Refs.MemManifestKey == "" {
+			errMsg = "warm_chunks: empty manifest refs"
+			break
+		}
+		refs := SnapRefs{
+			RootfsManifestKey: p.Refs.RootfsManifestKey,
+			RootfsSizeBytes:   p.Refs.RootfsSizeBytes,
+			MemManifestKey:    p.Refs.MemManifestKey,
+			MemSizeBytes:      p.Refs.MemSizeBytes,
+			SidecarS3Key:      p.Refs.SidecarS3Key,
+			S3Bucket:          p.Refs.S3Bucket,
+		}
+		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		// Generous timeout — 24 GiB cold fetch at our prior measured
+		// throughput is ~3-4 min, plus disk-write tail. The host_commands
+		// row's per-op visibility timeout cuts in around the same scale
+		// (1800 s default for background ops), so cap our context just
+		// under that.
+		wctx, wcancel := context.WithTimeout(context.Background(), 25*time.Minute)
+		ferr := downloadVMDirFromS3(wctx, p.SandboxID, jailDir, refs)
+		wcancel()
+		if ferr != nil {
+			errMsg = ferr.Error()
+			break
+		}
+		if rerr := postReplicaArrived(p.SandboxID, p.SnapVersion); rerr != nil {
+			log.Printf("[host-agent] sandbox %s: warm done but replica-arrived POST failed: %v", p.SandboxID, rerr)
+		}
+		result = map[string]any{
+			"snapVersion": p.SnapVersion,
+			"rootfsBytes": refs.RootfsSizeBytes,
+			"memBytes":    refs.MemSizeBytes,
 		}
 
 	case "template.snapshot":

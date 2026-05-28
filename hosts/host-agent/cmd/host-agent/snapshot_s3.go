@@ -359,3 +359,22 @@ func postSnapRefs(sandboxID string, refs SnapRefs) error {
 	return postJSON(path, refs, nil)
 }
 
+// postReplicaArrived notifies the CP that this host now holds a warm-cache
+// copy of the named sandbox's snap at the given snap_version. The CP
+// UPSERTs into sandbox_replicas so the /resume scheduler can prefer this
+// host as a fast-resume target for future migrations of that sandbox.
+// Phase 2 of the H2H replica architecture (see schema.ts sandbox_replicas).
+//
+// Idempotent on the CP — repeated arrivals with the same (sandboxID,
+// hostID) just bump warmed_at. A snap_version older than the row's
+// current snap_version is ignored on the CP side (a peer that finishes
+// warming v3 after we've already moved on to v4 isn't a fast-resume
+// candidate). Errors are surfaced to the warm_chunks handler which logs
+// + drops them — the chunks are on disk regardless, and the next CP
+// reconciler cycle can re-derive replica state if needed.
+func postReplicaArrived(sandboxID string, snapVersion int64) error {
+	path := fmt.Sprintf("/internal/hosts/%s/sandboxes/%s/replica-arrived", hostID, sandboxID)
+	body := map[string]any{"snapVersion": snapVersion}
+	return postJSON(path, body, nil)
+}
+

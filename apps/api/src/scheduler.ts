@@ -81,6 +81,7 @@ async function tryAllocateOnAnyHost(
   region: string | null,
   preferTemplateDir: string | null,
   excludeHostIds: string[] | null = null,
+  family: string | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
@@ -93,6 +94,16 @@ async function tryAllocateOnAnyHost(
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${region ? sql`region = ${region}` : sql`true`}
         AND ${exclude ? sql`id <> ALL(${exclude}::text[])` : sql`true`}
+        -- Snapshot-compatibility gate. When the caller pins a family
+        -- (auto-migrate from a stopped sandbox), refuse hosts in any
+        -- other family — CH /restore would fail at VCPU init. An empty
+        -- family means "I haven't been classified" → exclude rather
+        -- than match every empty-family host, because a misclassified
+        -- target is the worst outcome here (we'd ship 8 GiB of bytes
+        -- for nothing). The auto-migrate caller in /resume passes
+        -- src.family ?? null; legacy sandboxes whose source host has
+        -- empty family pass null and skip this clause entirely.
+        AND ${family ? sql`family = ${family}` : sql`true`}
         AND extract(epoch from now() - last_heartbeat) < 30
         -- Fail-CLOSED on missing/stale metadata: a host that didn't ship
         -- cpu_used_pct in its last heartbeat is treated as saturated.
@@ -163,6 +174,13 @@ export async function schedule(
     // restore_from_backup that already failed on host A doesn't land on
     // host A again on the next attempt. Empty/omitted = no exclusion.
     excludeHostIds?: string[] | null;
+    // Snapshot-compatibility constraint. When set, the scheduler refuses
+    // to place onto hosts whose family doesn't match — the auto-migrate
+    // path in /resume passes the source host's family so a stopped
+    // sandbox doesn't get re-homed onto a CPU that can't restore its
+    // snapshot. Empty/omitted = no family pin (legacy hosts, cold-boot
+    // placements where there's no snapshot to preserve).
+    family?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -173,8 +191,9 @@ export async function schedule(
   const region = req.region && req.region.length ? req.region : null;
   const preferTpl = req.preferTemplateDir && req.preferTemplateDir.length ? req.preferTemplateDir : null;
   const exclude = req.excludeHostIds && req.excludeHostIds.length ? req.excludeHostIds : null;
+  const family = req.family && req.family.length ? req.family : null;
 
-  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl, exclude);
+  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl, exclude, family);
   if (!row) {
     // Catch the burst case where capacity was just released but
     // cpu_allocated hadn't been zeroed yet — reconcile, then retry the SAME
@@ -183,7 +202,7 @@ export async function schedule(
     // reconcileHostCapacity uses the global db (committed reads); running
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity().catch(() => {});
-    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl, exclude);
+    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl, exclude, family);
     if (!row) return null;
   }
   const vsockCid = await allocVsockCid(row.id, tx);

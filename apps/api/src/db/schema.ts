@@ -82,10 +82,28 @@ export const hosts = pgTable('hosts', {
   // SKU label as the provider returned it ("g4dn.metal", "L4-1-24G", "GEX44").
   // Pure metadata; the price column is the source of truth for billing.
   providerSku:        text('provider_sku').notNull().default(''),
+  // Snapshot-compatibility family. CH /restore requires the destination's
+  // CPUID to be a bitwise-subset of the source's; mixing vendors (Intel ↔
+  // AMD) or distant SKU generations always fails at first VCPU init with
+  // a CpuidCheckCompatibility error (observed 2026-05-28 on waw-3
+  // Haswell → dnah-h1 Epyc). Family is the host-agent-computed string
+  // that hashes "vendor + cpu-model-class + region" into a stable group
+  // such that any two hosts with the same family are guaranteed to
+  // satisfy the subset test, and the CP refuses cross-family migrations
+  // up front instead of letting the host-agent surface CH's cryptic
+  // error after a 130-second S3 fetch. Empty string for hosts that
+  // registered before this column existed — those keep the legacy
+  // single-host-pin behaviour.
+  family: text('family').notNull().default(''),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),
   providerIdx: index('hosts_provider_idx').on(t.provider, t.providerInstanceId),
+  // Family is the scheduling-and-migration anchor: "give me other hosts
+  // I can move sandboxes to from this one." Indexed because the auto-
+  // migrate scheduler runs this lookup on every /resume that needs to
+  // re-home a sandbox away from a saturated source.
+  familyIdx: index('hosts_family_idx').on(t.family, t.state),
 }));
 
 // Provider credentials, stored encrypted at rest (AES-256-GCM via apps/api/src/secrets.ts).
@@ -313,6 +331,14 @@ export const sandboxes = pgTable('sandboxes', {
   snapRefsMemSize:       bigint('snap_refs_mem_size', { mode: 'number' }),
   snapRefsSidecarKey:    text('snap_refs_sidecar_key'),     // vms/<sbx>/sidecar.tar
   snapRefsUploadedAt:    timestamp('snap_refs_uploaded_at', { withTimezone: true }),
+  // Monotonic version number bumped on every /stop. The /internal/hosts/:hostId
+  // /sandboxes/:sbxId/snap-refs endpoint bumps this atomically when the source
+  // host reports its S3 upload completed — that's the moment a new snap is
+  // "the current truth." Replicas in sandbox_replicas reference the
+  // snap_version they hold; the /resume scheduler picks a peer whose
+  // recorded snap_version matches sandboxes.snap_version so we never
+  // restore from a stale warm copy when a newer one exists.
+  snapVersion: bigint('snap_version', { mode: 'number' }).notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   startedAt: timestamp('started_at', { withTimezone: true }),
   stoppedAt: timestamp('stopped_at', { withTimezone: true }),
@@ -324,6 +350,36 @@ export const sandboxes = pgTable('sandboxes', {
   // The backup-cron's hot path: "running sandboxes whose last backup is old".
   // Without this index it'd full-scan sandboxes every minute.
   backupDueIdx:   index('sbx_backup_due_idx').on(t.backupState, t.lastBackupAt),
+}));
+
+// Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes
+// uploading to S3, the CP enqueues `sandbox.warm_chunks` to each family
+// peer of the source host. The peer downloads the snap's chunks into its
+// local CAS cache (NOT into a rootfs.ext4 — chunks only, ~zero disk
+// write amplification) and then UPSERTs a row here. The /resume
+// scheduler reads this table to pick a peer whose snap_version matches
+// the current sandboxes.snap_version — that peer can restore with
+// near-zero S3 traffic (everything is already on its NVMe). Without
+// this layer, /resume on a saturated source host falls into the
+// 190-second cold cross-host fetch path we measured 2026-05-28.
+//
+// snap_version is the join key, not just metadata. A peer that warmed
+// the previous version of a sandbox's snap (because /stop ran twice in
+// short succession) is NOT a fast-resume candidate for the newer
+// version — the manifests don't match. Cascade on either sandbox or
+// host deletion: replicas are derived state, never load-bearing.
+export const sandboxReplicas = pgTable('sandbox_replicas', {
+  sandboxId:   text('sandbox_id').notNull().references(() => sandboxes.id, { onDelete: 'cascade' }),
+  hostId:      text('host_id').notNull().references(() => hosts.id, { onDelete: 'cascade' }),
+  snapVersion: bigint('snap_version', { mode: 'number' }).notNull(),
+  warmedAt:    timestamp('warmed_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.sandboxId, t.hostId] }),
+  // /resume's hot query: "give me healthy replicas of this sandbox's
+  // current snap_version, ordered by warmed_at." Indexed on
+  // (sandbox_id, snap_version) so the planner avoids a full table scan
+  // when there are thousands of sandboxes with replicas across the fleet.
+  sandboxVersionIdx: index('replicas_sandbox_version_idx').on(t.sandboxId, t.snapVersion),
 }));
 
 // Pending commands the host agent should execute. Host agent polls for new rows.
