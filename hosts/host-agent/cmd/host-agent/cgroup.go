@@ -96,20 +96,26 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	}
 	if ramMb > 0 {
 		// Slack absorbs CH's RSS (~30-50 MiB), page tables (~0.2% of RAM),
-		// kernel slab + struct-page overhead, AND writeback buffers during
-		// a snapshot — the snapshot path dirties its destination file as
-		// fast as the disk can absorb it, and that writeback is charged to
-		// the VM's scope. The previous flat 128 MiB was steady-state-safe
-		// but snapshot-fatal for 8 GiB VMs (9 OOM-kills/day observed on
-		// h2 → MissingProtocol errors from ch-remote when CH was reaped
-		// mid-snapshot). Formula: max(256, ram_mb/16) → 8 GiB VM gets
-		// 512 MiB slack (6% of guest RAM), small VMs get a 256 MiB floor.
-		// virtiofsd runs in a separate process tree and isn't counted here.
-		slack := ramMb / 16
-		if slack < 256 { slack = 256 }
+		// kernel slab + struct-page overhead, snapshot-write buffers, AND
+		// — when UFFD ondemand restore is in use — the source memory-ranges
+		// file's page cache. The UFFD handler reads from the snapshot file
+		// to fault pages in; those reads populate the page cache and
+		// charge it to the VM's memcg. Peak overlap during prefault: ~8
+		// GiB shmem-rss (guest RAM) + ~8 GiB page cache for the source
+		// file = ~2× guest RAM. The kernel WILL evict the page cache to
+		// stay within memcg limit, but file pages under active read
+		// resist eviction and the cgroup OOM-kills CH first
+		// (observed 2026-05-28 on kortix-8GB with patched CH).
+		//
+		// Formula: MemoryMax = ramMb × 2 + 256 MiB. Cgroup limits are
+		// caps, not reservations — non-UFFD VMs never reach the upper
+		// half, so this costs zero RAM at steady state. Covers UFFD's
+		// transient page-cache, copy-mode's snapshot-writeback spike,
+		// AND any future memory-restore-mode that doubles file I/O.
+		slack := 256
 		wrap = append(wrap,
-			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb+slack-64),
-			fmt.Sprintf("--property=MemoryMax=%dM", ramMb+slack),
+			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb*2+slack-64),
+			fmt.Sprintf("--property=MemoryMax=%dM", ramMb*2+slack),
 		)
 	}
 	args := append([]string{}, wrap...)
