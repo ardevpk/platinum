@@ -149,6 +149,7 @@ Trust levels (highest to lowest):
 |---|---|---|
 | Edge HMAC tokens | HMAC-SHA-256 | Per-port URL signing |
 | API keys | sha256 | Token-at-rest hashing |
+| Snapshot manifests | Ed25519 | Signs the (sandbox, template, …) tuple; `/restore` rejects unsigned/invalid in prod |
 | sshd inside VM | RSA-2048 / Ed25519 / ECDSA | Host keys + user keys |
 | TLS to public users | none yet | TODO: Let's Encrypt + Caddy in front |
 
