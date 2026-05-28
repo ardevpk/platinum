@@ -75,7 +75,7 @@ Trust levels (highest to lowest):
 **Threat**: a user-exposed port leaks credentials or sensitive data to anyone who guesses the URL.
 
 **Posture**:
-- **Default-private**: every `expose` returns an HMAC-signed token (`?t=...`). Edge proxy rejects requests without a valid token + a constant-time-ish 50 ms 404.
+- **Default-private**: every `expose` returns an HMAC-signed token (`?t=...`). Edge proxy rejects requests without a valid token with a 404.
 - HMAC tokens scope: `(sandbox_id, port, expiry)`. Rotating the secret invalidates everything.
 - nip.io URLs are predictable (port + sandbox_id). Token is the only secret.
 - WebSocket upgrade goes through the same auth path.
@@ -90,11 +90,11 @@ Trust levels (highest to lowest):
 **Threat**: stolen ssh key gives an attacker shell inside a sandbox.
 
 **Posture**:
-- sshd config: **no password auth, key only, root-allowed-only-with-key**.
 - Keys injected at create time via `ssh_keys[]`; rotated via POST /:id/ssh-keys.
-- All host keys generated at template-build time (no first-boot regeneration that could be spoofed).
+- sshd is only reachable on a sandbox once the user explicitly exposes :22 (the guest sits behind the bridge-isolated, outbound-NAT-only `dnah-br0`).
 
 **Gaps**:
+- sshd hardening (disable password auth, key-only, root-with-key-only, host keys baked at build time) is **not enforced by the repo's image build** — the guest's sshd posture is whatever the base template image ships. Harden it in your own template build.
 - We don't enforce a minimum key strength.
 - No 2FA / U2F.
 - No SSH session audit (who logged in when).
