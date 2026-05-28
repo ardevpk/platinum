@@ -183,12 +183,12 @@ Hypervisor boundary (KVM), per-org isolation on every endpoint (21/21 verified),
 ```
 apps/api/          control plane            (33 files · 12.7 k TS)
 apps/edge/         per-host reverse proxy   (1 file  · 0.7 k TS)
-apps/web/          dashboard + admin panel  (single file, no build step)
+apps/web/          dashboard + admin panel  (static HTML + JS, no build step)
 hosts/host-agent/  CH lifecycle · vsock-rpc proxy · archive · volumes · GPU (24 files · 7.9 k Go)
 hosts/invm-agent/  in-VM RPC (exec · files · snapshot)                      (0.5 k Go)
 packages/          sdk-ts · sdk-py · cli · mcp
 infra/             bootstrap · network · CH install · systemd units
-verify/            e2e + perf + security scripts (4.7 k bash, all reproducible)
+verify/            e2e + perf + security scripts (9.1 k bash, all reproducible)
 docs/              quickstart · sandboxes · templates · networking · sdks · LIMITATIONS
 ```
 
