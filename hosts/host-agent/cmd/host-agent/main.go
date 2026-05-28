@@ -1406,8 +1406,29 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "sandbox.start":
-		var p struct{ SandboxID string `json:"sandboxId"` }
+		var p struct {
+			SandboxID string    `json:"sandboxId"`
+			SnapRefs  *SnapRefs `json:"snapRefs,omitempty"`
+		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// If the local stop-snap is missing (host crash, manual cleanup,
+		// or cross-host resume to a host that never held the sandbox),
+		// fetch the bytes from S3 first using the snap_refs the CP
+		// carried over. Same path the cross-host migration uses; just
+		// triggered from /resume instead of /migrate. No-op when the
+		// local files are already present.
+		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		if _, statErr := os.Stat(filepath.Join(jailDir, "stop-snap", "stop-meta.json")); os.IsNotExist(statErr) && p.SnapRefs != nil && (p.SnapRefs.HasMemory() || p.SnapRefs.HasRootfs()) {
+			log.Printf("[host-agent] sandbox %s: local stop-snap missing; fetching from S3 via snap_refs", p.SandboxID)
+			fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			ferr := downloadVMDirFromS3(fctx, p.SandboxID, jailDir, *p.SnapRefs)
+			fcancel()
+			if ferr != nil {
+				errMsg = fmt.Sprintf("snap fetch before start: %v", ferr)
+				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+				break
+			}
+		}
 		ip, err := loadAndResume(p.SandboxID)
 		if err != nil {
 			errMsg = err.Error()

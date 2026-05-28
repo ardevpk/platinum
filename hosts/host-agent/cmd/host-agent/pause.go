@@ -33,8 +33,31 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"sync"
 	"time"
 )
+
+// snapUploadLocks: per-sandbox mutex serializing pauseAndSave +
+// its spawned S3-upload goroutine. Rapid /stop+/resume cycles
+// previously raced: pause N's async uploader was still reading
+// stop-snap/memory-ranges when pause N+1's `os.RemoveAll(snapDir)`
+// rmkdir'd the dir. The uploader saw half-written bytes; the new
+// snap was corrupted. With this mutex held from pause N's first
+// fs op through its uploader's completion, pause N+1 blocks at
+// its mu.Lock() until pause N's upload finishes (or fails). The
+// cost is rapid-cycle latency proportional to upload time — but
+// no data corruption, no orphan uploads.
+//
+// Mutex ownership is transferred: pauseAndSave acquires, then
+// hands the unlock to the upload goroutine via defer. Production
+// hibernation cycles (minutes-to-hours between stops) never
+// contend on this mutex.
+var snapUploadLocks sync.Map // sandboxID -> *sync.Mutex
+
+func getSnapUploadLock(sandboxID string) *sync.Mutex {
+	mu, _ := snapUploadLocks.LoadOrStore(sandboxID, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
 
 type stopSnapMeta struct {
 	IP     string `json:"ip"`
@@ -58,6 +81,32 @@ func pauseAndSave(sandboxID string) error {
 		if err != nil { return fmt.Errorf("sandbox %s not running on this host: %w", sandboxID, err) }
 		v = recovered
 	}
+
+	// Serialize with any in-flight S3 upload for this sandbox before we
+	// touch the snap dir. Without this, rapid /stop+/resume cycles race:
+	// the previous pause's async uploader is still reading
+	// stop-snap/memory-ranges when this pause's os.RemoveAll wipes it.
+	// Release happens in the upload goroutine's defer below (or in the
+	// !s3-configured branch at end of pauseAndSave).
+	mu := getSnapUploadLock(sandboxID)
+	mu.Lock()
+	holdsMu := true
+	defer func() { if holdsMu { mu.Unlock() } }()
+
+	// Wait for UFFD prefault to drain before invoking ch-remote pause.
+	// Calling pause on a CH whose handler thread is still actively
+	// faulting pages crashes the VMM (observed: CH process dies in
+	// ~1 s, the resulting sandbox is unresumable). The patched CH
+	// (v52.0 + upstream 6ef9b586158e) logs "UFFD handler: prefault
+	// done in …" once the bg loop has fully materialized memory and
+	// the handler can be torn down safely.
+	//
+	// 8 GiB takes ~60-120 s of prefault at typical S3 disk-read
+	// rates; pt-base 768 MiB is ~3-8 s. 240 s is a generous ceiling
+	// (covers up to 16 GiB) — if we hit it, the underlying CH is
+	// likely stuck for other reasons and we proceed anyway, knowing
+	// the snapshot may end up broken (which is no worse than today).
+	waitForUFFDPrefault(v.jailDir, 240*time.Second)
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	if err := os.RemoveAll(snapDir); err != nil { return err }
@@ -99,7 +148,9 @@ func pauseAndSave(sandboxID string) error {
 	// Feature-gated. Set PT_STOP_SNAP_S3=0 (or unset and ship no S3 env
 	// at all) to opt out per-host while the feature rolls out.
 	if s3Client != nil && os.Getenv("PT_STOP_SNAP_S3") != "0" {
+		holdsMu = false // transfer ownership of mu to the upload goroutine
 		go func() {
+			defer mu.Unlock()
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 			defer cancel()
 			refs, err := uploadVMDirToS3(ctx, sandboxID, jailDirSnap)
@@ -174,41 +225,24 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	step("vfsd-ready")
 
-	// Restore mode. Default = COPY (eager): CH reads memory-ranges
-	// from disk into guest RAM before flipping to running. Strong
-	// reliability; lower bound is local-disk read speed (~30 s on
-	// 8 GB).
+	// UFFD ondemand: CH installs a userfaultfd handler over guest RAM
+	// and returns to userspace instantly; pages are served from
+	// memory-ranges on first guest touch + by a background prefault
+	// loop that drives all pages in within a few seconds. Sub-second
+	// restore on multi-GB VMs.
 	//
-	// With PT_CH_UFFD_ONDEMAND=1 we switch to ondemand. CH installs
-	// a userfaultfd handler over guest RAM, returns to userspace
-	// instantly, and serves page faults from memory-ranges as the
-	// guest touches them. Sub-second restore on multi-GB VMs.
+	// Requires our patched cloud-hypervisor (v52.0 + upstream
+	// 6ef9b586158e — Prefault-snapshot-pages-in-background). Stock
+	// v52.0 has a race in the handler-shutdown path that triple-faults
+	// the guest on subsequent restores. The patched binary is fleet-
+	// wide as of 2026-05-28 (stock kept at .v520-stock.bak for
+	// rollback).
 	//
-	// **CH v52.0 stock has a bug** (upstream fixed on master @
-	// 6ef9b586158e, awaiting next release): the UFFD handler runs
-	// forever, so re-snapshotting the VM serializes pages that are
-	// still UFFD-pending → triple-fault on next restore. We work
-	// around this by running a patched cloud-hypervisor build
-	// (v52.0 + 6ef9b586158e cherry-pick) — the prefault-in-background
-	// commit drives all pages in within a few seconds and stops the
-	// handler cleanly, so re-snapshot is consistent again.
-	//
-	// Feature-flagged so a fleet half-rolled to the patched CH can
-	// keep stock hosts on safe copy mode while patched hosts use
-	// UFFD. Flip per-host once the patched binary is verified.
-	//
-	// resume=true folds PAUSED→RUNNING into the restore so the
+	// resume=true folds PAUSED→RUNNING into restore so the explicit
 	// `ch-remote resume` below is a no-op safety net.
-	restoreArg := "source_url=file://" + snapDir + ",resume=true"
-	mode := "copy"
-	if os.Getenv("PT_CH_UFFD_ONDEMAND") == "1" {
-		restoreArg += ",memory_restore_mode=ondemand"
-		mode = "ondemand"
-	}
-	log.Printf("[host-agent] resume %s mode=%s", sandboxID, mode)
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", restoreArg,
+		"--restore", "source_url=file://" + snapDir + ",memory_restore_mode=ondemand,resume=true",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, meta.Cpu, meta.RamMb, args)
@@ -250,4 +284,41 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
 	return meta.IP, nil
+}
+
+// waitForUFFDPrefault polls jailDir/ch.log until the patched CH's
+// "UFFD handler: prefault done in" line shows up — meaning the
+// background page-fault drain finished and the handler thread has
+// exited. Safe to call on any /resume path; cold-booted VMs never
+// wrote that marker so we just hit the timeout (and proceed).
+//
+// Cheap: one os.ReadFile of a small log per 200 ms, capped at the
+// caller's deadline. The log only grows on CH events so reads are
+// usually <2 KiB. Returns silently — caller proceeds either way;
+// missing prefault-done after timeout is treated as "either not a
+// UFFD restore" OR "CH is stuck" and we let downstream surface the
+// failure.
+func waitForUFFDPrefault(jailDir string, timeout time.Duration) {
+	chLog := filepath.Join(jailDir, "ch.log")
+	deadline := time.Now().Add(timeout)
+	tStart := time.Now()
+	for {
+		if data, err := os.ReadFile(chLog); err == nil {
+			if strings.Contains(string(data), "UFFD handler: prefault done") {
+				log.Printf("[host-agent] UFFD prefault drained in %dms (jail=%s)", time.Since(tStart).Milliseconds(), jailDir)
+				return
+			}
+			// Also exit early if there's no UFFD handler line at all
+			// AND the file is large enough that one should have been
+			// logged by now (>2 s in). Cold-boot CH never logs UFFD.
+			if !strings.Contains(string(data), "UFFD handler") && time.Since(tStart) > 2*time.Second {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			log.Printf("[host-agent] UFFD prefault wait timeout after %s (jail=%s) — proceeding anyway", timeout, jailDir)
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }

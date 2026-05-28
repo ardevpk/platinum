@@ -2021,9 +2021,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
+    // Carry snap_refs into the start command. Lets the host-agent
+    // fetch the rootfs + memory snapshot from S3 if the local
+    // stop-snap dir is missing (e.g. after a host restart that lost
+    // the jaildir, or after a cleanup script). Without this the host
+    // would hit "read stop-meta: ENOENT" and fail-start.
+    const snapRefs = (fresh!.snapRefsRootfsKey && fresh!.snapRefsMemKey) ? {
+      rootfsManifestKey: fresh!.snapRefsRootfsKey,
+      rootfsSizeBytes:   fresh!.snapRefsRootfsSize ?? 0,
+      memManifestKey:    fresh!.snapRefsMemKey,
+      memSizeBytes:      fresh!.snapRefsMemSize ?? 0,
+      sidecarS3Key:      fresh!.snapRefsSidecarKey ?? '',
+      s3Bucket:          fresh!.snapRefsBucket ?? '',
+    } : null;
     await enqueueHostCommand({
       hostId: fresh!.hostId!, sandboxId: id, op: 'sandbox.start',
-      payload: { sandboxId: id },
+      payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}) },
     });
     await audit(auth, 'sandbox.resume', id, c);
     return c.json({ id, state: 'starting', host_id: fresh!.hostId });
