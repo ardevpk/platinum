@@ -326,6 +326,23 @@ func startVsockRPCProxy(addr string) {
 		if !strings.HasPrefix(full, shareRoot) {        // belt-and-braces traversal check
 			http.Error(w, "path escapes share root", http.StatusBadRequest); return
 		}
+		// String cleaning above stops `..`, but a hostile guest can plant a
+		// symlink inside its own share pointing at a host path (e.g. /etc/shadow);
+		// os.Open/Stat here would follow it and leak host files. Resolve the
+		// deepest existing component and require it to stay under the share root.
+		// Legit symlinks that resolve within the share are still allowed.
+		if realRoot, err := filepath.EvalSymlinks(shareRoot); err == nil {
+			probe := full
+			for {
+				if r, e := filepath.EvalSymlinks(probe); e == nil { probe = r; break }
+				parent := filepath.Dir(probe)
+				if parent == probe { break }
+				probe = parent
+			}
+			if probe != realRoot && !strings.HasPrefix(probe, realRoot+string(os.PathSeparator)) {
+				http.Error(w, "path escapes share root (symlink)", http.StatusBadRequest); return
+			}
+		}
 
 		switch op {
 		case "list":
