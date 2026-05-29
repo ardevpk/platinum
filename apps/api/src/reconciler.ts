@@ -645,7 +645,13 @@ async function cycle(): Promise<void> {
        SET state = 'stopping'
      WHERE state = 'running'
        AND auto_stop_minutes > 0
-       AND COALESCE(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+       -- Idle clock = the most recent of (last user activity, last start,
+       -- creation). GREATEST not COALESCE: a sandbox resumed after being
+       -- stopped for days has a stale last_activity_at, and COALESCE picked
+       -- it — so the instant the resume reached 'running' this rule fired and
+       -- auto-stopped it again (~10s death-on-resume). started_at is bumped on
+       -- every start/resume, so GREATEST resets the idle window on resume.
+       AND GREATEST(last_activity_at, started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
      RETURNING id, host_id
   `);
