@@ -740,7 +740,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
-    return c.json({ ok: true, stale, reapDisk, warm });
+    // Orphaned-template reaping (mirrors reapDisk for jaildirs). A template
+    // dir the host holds that has NO DB row at all is unschedulable dead weight
+    // — test mock-*, a renamed-away base, a purged inline build. The host's 72h
+    // rootfs evictor only touches S3-backed templates, so these pin forever.
+    // A live template ALWAYS has a DB row (inserted at build, before any host
+    // materializes it), so "present on host but absent from DB" is a safe
+    // orphan signal. Fail-closed: only reap when the keep-set is non-empty, so
+    // a failed/empty query can never instruct a host to wipe live templates.
+    let reapTemplates: string[] = [];
+    try {
+      const present = (body.templatePresence?.templates ?? [])
+        .map(t => t.name)
+        .filter(n => n && n !== '_kernel' && n !== '..' && /^[a-zA-Z0-9._-]+$/.test(n));
+      if (present.length) {
+        const known = await db.execute(sql`
+          SELECT DISTINCT CASE WHEN org_id IS NULL THEN name
+                               ELSE lower(org_id) || '__' || name END AS dir
+            FROM templates`);
+        const keep = new Set((known as any[]).map((r: any) => r.dir));
+        if (keep.size > 0) reapTemplates = present.filter(n => !keep.has(n));
+      }
+    } catch { reapTemplates = []; }
+
+    return c.json({ ok: true, stale, reapDisk, reapTemplates, warm });
   })
 
   // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.

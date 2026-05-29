@@ -802,6 +802,7 @@ func heartbeatLoop(ctx context.Context) {
 			var resp struct{
 				Stale     []string `json:"stale"`
 				ReapDisk  []string `json:"reapDisk"`
+					ReapTemplates []string `json:"reapTemplates"`
 				Warm      []struct{
 					TemplateID    string `json:"templateId"`
 					ManifestS3Key string `json:"manifestS3Key"`
@@ -831,6 +832,15 @@ func heartbeatLoop(ctx context.Context) {
 			if n := len(resp.ReapDisk); n > 0 {
 				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", n)
 			}
+				for _, name := range resp.ReapTemplates {
+					if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") { continue }
+					if err := os.RemoveAll(filepath.Join(dataRoot, "templates", name)); err != nil {
+						log.Printf("[host-agent] heartbeat: reap-template %s failed: %v", name, err)
+					}
+				}
+				if n := len(resp.ReapTemplates); n > 0 {
+					log.Printf("[host-agent] heartbeat: reaped %d orphaned template dir(s)", n)
+				}
 		}
 	}
 }
