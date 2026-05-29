@@ -156,16 +156,35 @@ func dialGuestForSandbox(sandboxID string, port int, timeout time.Duration) (net
 }
 
 func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
-	conn, err := dialGuestForSandbox(sandboxID, guestPort, timeout)
-	if err != nil {
-		log.Printf("[host-agent] dial guest %s vsock failed: %v", sandboxID, err)
-		return false
+	// Retry dial+ping until the budget. A single 3 s ping was far too impatient:
+	// on a busy host an 8 GiB guest can vsock-CONNECT (listener up) but not get
+	// scheduled to answer the ping within 3 s, so a healthy-but-loaded resume
+	// flipped straight to failed-start. Keep probing — a dead guest still fails
+	// at the deadline; an alive-but-slow one succeeds the moment it answers.
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
+		if err == nil {
+			if werr := writeJSON(conn, guestReq{Op: "ping"}); werr == nil {
+				var r guestResp
+				rerr := readJSON(conn, &r, 3*time.Second)
+				conn.Close()
+				if rerr == nil && r.OK { return true }
+				lastErr = rerr
+			} else {
+				conn.Close()
+				lastErr = werr
+			}
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			log.Printf("[host-agent] guest %s not ready after %s (last: %v)", sandboxID, timeout, lastErr)
+			return false
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
-	defer conn.Close()
-	if err := writeJSON(conn, guestReq{Op: "ping"}); err != nil { return false }
-	var r guestResp
-	if err := readJSON(conn, &r, 3*time.Second); err != nil { return false }
-	return r.OK
 }
 
 func guestExec(sandboxID string, cmd []string, timeout time.Duration) (any, error) {
