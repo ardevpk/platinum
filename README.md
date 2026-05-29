@@ -122,7 +122,7 @@ npm i @platinum/sdk          # or:  pip install platinum-sdk
 import { Platinum } from "@platinum/sdk";
 const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 
-const sbx = await dn.sandboxes.create({ template: "dnah-base", type: "ephemeral" });
+const sbx = await dn.sandboxes.create({ template: "pt-base", type: "ephemeral" });
 await sbx.exec(["uname", "-a"]);
 await sbx.fork();                                            // ~66 ms
 await sbx.delete();

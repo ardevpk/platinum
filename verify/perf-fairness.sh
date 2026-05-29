@@ -12,7 +12,7 @@ SSH_H2=dnah-h2
 log() { printf "[fair %s] %s\n" "$(date +%H:%M:%S)" "$*" >&2; }
 spawn() {
   curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" \
-    -d '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}' 2>/dev/null | jq -r '.id // empty'
+    -d '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}' 2>/dev/null | jq -r '.id // empty'
 }
 state_of() { curl -fsS -H "$H" "$API/v1/sandboxes/$1" 2>/dev/null | jq -r '.state // "?"'; }
 host_id_of() { curl -fsS -H "$H" "$API/v1/sandboxes/$1" 2>/dev/null | jq -r '.hostId // "?"'; }

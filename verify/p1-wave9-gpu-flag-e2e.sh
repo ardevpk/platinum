@@ -57,7 +57,7 @@ ME=$(curl -sS -H "Authorization: Bearer $TOK_NA" "$API/v1/auth/me")
 echo "$ME" | grep -q '"gpuEnabled":false' && ok "/v1/auth/me features.gpuEnabled=false" || nok "me reports wrong flag: $ME"
 
 hr "2. non-admin: spawn WITHOUT gpus succeeds"
-RES=$(curl -sS -X POST -H "Authorization: Bearer $TOK_NA" -H "$J" -d '{"template":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}' "$API/v1/sandboxes")
+RES=$(curl -sS -X POST -H "Authorization: Bearer $TOK_NA" -H "$J" -d '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}' "$API/v1/sandboxes")
 SBX=$(echo "$RES" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
 if [[ "$SBX" == sbx_* ]]; then
   ok "spawned $SBX (no gpus)"
@@ -67,7 +67,7 @@ else
 fi
 
 hr "3. non-admin: spawn WITH gpus=1 — MUST 403 gpu_not_enabled"
-RES=$(curl -sS -w '|HTTP=%{http_code}' -X POST -H "Authorization: Bearer $TOK_NA" -H "$J" -d '{"template":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2,"gpus":1}' "$API/v1/sandboxes")
+RES=$(curl -sS -w '|HTTP=%{http_code}' -X POST -H "Authorization: Bearer $TOK_NA" -H "$J" -d '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"gpus":1}' "$API/v1/sandboxes")
 CODE=${RES##*|HTTP=}; BODY=${RES%|HTTP=*}
 if [ "$CODE" = "403" ] && echo "$BODY" | grep -q 'gpu_not_enabled'; then
   ok "403 with code=gpu_not_enabled"
@@ -84,7 +84,7 @@ ME=$(curl -sS -H "Authorization: Bearer $TOK_NA" "$API/v1/auth/me")
 echo "$ME" | grep -q '"gpuEnabled":true' && ok "/v1/auth/me features.gpuEnabled=true" || nok "me reports wrong flag post-toggle: $ME"
 
 hr "6. non-admin spawn WITH gpus=1 — gate is open (503 no-capacity OK, NOT 403)"
-RES=$(curl -sS -w '|HTTP=%{http_code}' -X POST -H "Authorization: Bearer $TOK_NA" -H "$J" -d '{"template":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2,"gpus":1}' "$API/v1/sandboxes")
+RES=$(curl -sS -w '|HTTP=%{http_code}' -X POST -H "Authorization: Bearer $TOK_NA" -H "$J" -d '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"gpus":1}' "$API/v1/sandboxes")
 CODE=${RES##*|HTTP=}; BODY=${RES%|HTTP=*}
 if [ "$CODE" = "403" ]; then
   nok "still 403 after enabling: $BODY"
@@ -98,7 +98,7 @@ fi
 
 hr "7. admin role bypasses the gate (flag back to false but admin always wins)"
 curl -sS -X POST -H "$H" -H "$J" -d '{"enabled":false}' "$API/internal/admin/orgs/$ORG/gpu-enabled" >/dev/null
-RES=$(curl -sS -w '|HTTP=%{http_code}' -X POST -H "$H" -H "$J" -d '{"template":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2,"gpus":1}' "$API/v1/sandboxes")
+RES=$(curl -sS -w '|HTTP=%{http_code}' -X POST -H "$H" -H "$J" -d '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"gpus":1}' "$API/v1/sandboxes")
 CODE=${RES##*|HTTP=}
 if [ "$CODE" = "403" ]; then
   nok "admin token got 403 — bypass broken: $RES"

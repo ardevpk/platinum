@@ -10,7 +10,7 @@
 #
 # Optional:
 #   PT_TEMPLATE   — default 'kortix-computer' (has warm pool)
-#   PT_SMALL_TPL  — default 'dnah-base'       (small cold-boot path)
+#   PT_SMALL_TPL  — default 'pt-base'       (small cold-boot path)
 #
 # Each flow prints ✓ or ✗ + duration. Final summary table at bottom.
 # Exit 0 if all pass, 1 if any failed.
@@ -20,7 +20,7 @@ set -uo pipefail
 API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK to the prod ADMIN_TOKEN}"
 TPL="${PT_TEMPLATE:-kortix-computer}"
-SMALL_TPL="${PT_SMALL_TPL:-dnah-base}"
+SMALL_TPL="${PT_SMALL_TPL:-pt-base}"
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
 RUN="e2e30-$(date +%s)-$$"

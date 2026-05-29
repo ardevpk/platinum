@@ -28,7 +28,7 @@ api_get_tok()  { curl -sS --max-time 10 -H "Authorization: Bearer $1" "$API$2"; 
 api_del()  { curl -sS --max-time 10 -X DELETE -H "$H" "$API$1"; }
 api_del_tok() { curl -sS --max-time 10 -X DELETE -H "Authorization: Bearer $1" "$API$2"; }
 
-spawn() { api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'; }
+spawn() { api_post /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'; }
 wait_running() {
   local s=$1
   for _ in $(seq 1 30); do
@@ -68,7 +68,7 @@ else
   pass "A.0 provision org A/B api keys" "${ORG_A_KEY:0:12}.../${ORG_B_KEY:0:12}..."
 
   # A.1: org A spawns a sandbox
-  SBX_A=$(api_post_tok "$ORG_A_KEY" /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty')
+  SBX_A=$(api_post_tok "$ORG_A_KEY" /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty')
   if [ -n "$SBX_A" ]; then
     pass "A.1 org A spawns sandbox" "$SBX_A"
     echo "$SBX_A" >> "$DEL_FILE"
@@ -363,7 +363,7 @@ sec "§G · capacity edge / scheduler"
 ORIG_GATE=$(ssh daytonah-cp "sudo grep -oE 'PT_HOST_CPU_REFUSE_PCT=.*' /etc/dnah.env | cut -d= -f2")
 ssh daytonah-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=0/' /etc/dnah.env && sudo systemctl restart platinum-control-plane" >/dev/null
 sleep 8
-R=$(api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":3}')
+R=$(api_post /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":3}')
 ERR=$(echo "$R" | jq -r '.error // ""')
 ID=$(echo "$R" | jq -r '.id // empty')
 if [ -z "$ID" ] && echo "$ERR" | grep -qi "no capacity"; then
@@ -381,7 +381,7 @@ sleep 4
 # Spawn 8c sandboxes (large) until exhaustion — count cpu_total/cpu_allocated.
 BIG_SPAWNS=$(mktemp)
 for i in $(seq 1 80); do
-  R=$(api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":8,"ram_mb":256,"disk_gb":2}')
+  R=$(api_post /v1/sandboxes '{"snapshot":"pt-base","cpu":8,"ram_mb":256,"disk_gb":2}')
   ID=$(echo "$R" | jq -r '.id // empty')
   if [ -n "$ID" ]; then echo "$ID" >> "$BIG_SPAWNS"
   else break; fi
@@ -398,7 +398,7 @@ while read -r s; do echo "$s" >> "$DEL_FILE"; done < "$BIG_SPAWNS"
 rm -f "$BIG_SPAWNS"
 
 # G.3: try a request bigger than physical (cpu=300 > advertised 240/160) → 503
-R=$(api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":300,"ram_mb":256,"disk_gb":2}')
+R=$(api_post /v1/sandboxes '{"snapshot":"pt-base","cpu":300,"ram_mb":256,"disk_gb":2}')
 ID=$(echo "$R" | jq -r '.id // empty')
 ERR=$(echo "$R" | jq -r '.error // ""')
 if [ -z "$ID" ]; then

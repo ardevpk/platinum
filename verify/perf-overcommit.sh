@@ -64,7 +64,7 @@ curl_api_delete() {
 
 # ── helpers ────────────────────────────────────────────────────────────
 spawn() {
-  curl_api_post "/v1/sandboxes" '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'
+  curl_api_post "/v1/sandboxes" '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'
 }
 state_of() { curl_api "/v1/sandboxes/$1" | jq -r '.state // "?"'; }
 host_id_of() { curl_api "/v1/sandboxes/$1" | jq -r '.hostId // "?"'; }

@@ -22,7 +22,7 @@ export PT_TOKEN=pt_live_…
 SBX=$(curl -sS -X POST $PT_API_URL/v1/sandboxes \
   -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"template":"dnah-base","ram_mb":256,"auto_stop_minutes":30}' \
+  -d '{"template":"pt-base","ram_mb":256,"auto_stop_minutes":30}' \
   | jq -r .id)
 echo "spawned $SBX"
 
@@ -47,7 +47,7 @@ import { Platinum } from "@platinum/sdk";
 const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 
 const sbx = await dn.sandboxes.create({
-  template: "dnah-base",
+  template: "pt-base",
   ram_mb: 256,
   auto_stop_minutes: 30,
 });
@@ -66,7 +66,7 @@ from platinum import Platinum
 
 dn = Platinum(url="https://api.platinum.dev", token=os.environ["PT_TOKEN"])
 
-sbx = dn.sandboxes.create(template="dnah-base", ram_mb=256, auto_stop_minutes=30)
+sbx = dn.sandboxes.create(template="pt-base", ram_mb=256, auto_stop_minutes=30)
 sbx.wait_running()
 
 print(sbx.exec(["uname", "-a"]).stdout)

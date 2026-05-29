@@ -11,11 +11,11 @@
 #   PT_ADMIN_TOK   admin token (matches /etc/dnah.env on CP)
 # Optional:
 #   PT_API_URL     default https://api.platinum.dev
-#   PT_GPU_TPL     default 'dnah-base' (any template with NVIDIA userspace works)
+#   PT_GPU_TPL     default 'pt-base' (any template with NVIDIA userspace works)
 set -uo pipefail
 API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
-TPL="${PT_GPU_TPL:-dnah-base}"
+TPL="${PT_GPU_TPL:-pt-base}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
@@ -95,13 +95,13 @@ echo "  exec result: $(echo $RES | head -c200)"
 if echo "$RES" | grep -q '/dev/nvidia'; then
   ok "/dev/nvidia* present in guest (VFIO device attached)"
 elif echo "$RES" | grep -q 'NO_CUDA'; then
-  # /dev/nvidia* requires the nvidia driver in the guest. dnah-base doesn't ship it;
+  # /dev/nvidia* requires the nvidia driver in the guest. pt-base doesn't ship it;
   # the pass criterion is the device file presence which needs the driver. Soft-pass:
   # if there's no /dev/nvidia but CH launched OK, the VFIO attach succeeded at the
   # hypervisor layer. To prove userspace CUDA works the template needs the nvidia
   # driver baked in (separate effort: build aec-cuda template).
-  echo "  (dnah-base has no nvidia userspace driver — VFIO attach OK at hypervisor, userspace test needs aec-cuda template)"
-  ok "VFIO device attached (no userspace driver — expected on dnah-base)"
+  echo "  (pt-base has no nvidia userspace driver — VFIO attach OK at hypervisor, userspace test needs aec-cuda template)"
+  ok "VFIO device attached (no userspace driver — expected on pt-base)"
 else
   nok "exec didn't return expected output: $RES"
 fi

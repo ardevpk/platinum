@@ -22,13 +22,13 @@ pct() {
 }
 mean() { printf "%s\n" "$@" | awk "{s+=\$1;c++}END{printf \"%.1f\",s/c}"; }
 
-echo "═══ warm-pool claim latency (dnah-base, n=20) ═══"
+echo "═══ warm-pool claim latency (pt-base, n=20) ═══"
 T=()
 SBX_TO_DEL=()
 for i in $(seq 1 20); do
   T1=$(python3 -c 'import time;print(int(time.time()*1000))')
   ID=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" \
-         -d '{"template":"dnah-base","type":"ephemeral","ram_mb":256,"cpu":1,"disk_gb":2}' \
+         -d '{"template":"pt-base","type":"ephemeral","ram_mb":256,"cpu":1,"disk_gb":2}' \
          2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d.get("id",""))' 2>/dev/null)
   T2=$(python3 -c 'import time;print(int(time.time()*1000))')
   if [ -n "$ID" ]; then

@@ -18,7 +18,7 @@ mean() { printf "%s\n" "$@" | awk "{s+=\$1;c++} END{printf \"%.1f\",s/c}"; }
 
 # Quick warm-up: a few claims to make sure pool path is active
 for i in 1 2 3; do
-  curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' | xargs -I{} curl -fsS -X DELETE $API/v1/sandboxes/{} -H "$H" >/dev/null
+  curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' | xargs -I{} curl -fsS -X DELETE $API/v1/sandboxes/{} -H "$H" >/dev/null
 done
 sleep 2
 
@@ -27,7 +27,7 @@ echo "═══ 1. SINGLE warm-pool create latency (n=30) ═══"
 T=()
 for i in $(seq 1 30); do
   T1=$(date +%s%N)
-  ID=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null)
+  ID=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null)
   T2=$(date +%s%N)
   if [ -n "$ID" ]; then
     T+=($((( T2 - T1 ) / 1000000 )))
@@ -45,7 +45,7 @@ TT=()
 START=$(date +%s%N)
 for i in $(seq 1 100); do
   T1=$(date +%s%N)
-  ID=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null || echo "")
+  ID=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null || echo "")
   T2=$(date +%s%N)
   [ -n "$ID" ] && { TT+=($((( T2 - T1 ) / 1000000 ))); curl -fsS -X DELETE $API/v1/sandboxes/$ID -H "$H" >/dev/null 2>&1; }
 done
@@ -65,7 +65,7 @@ TMPF=$(mktemp)
 START=$(date +%s%N)
 for i in $(seq 1 10); do
   ( T1=$(date +%s%N)
-    ID=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null || echo "")
+    ID=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])' 2>/dev/null || echo "")
     T2=$(date +%s%N)
     [ -n "$ID" ] && { echo "$((( T2 - T1 ) / 1000000 )) $ID" >> $TMPF; curl -fsS -X DELETE $API/v1/sandboxes/$ID -H "$H" >/dev/null 2>&1; }
   ) &
@@ -84,7 +84,7 @@ rm -f $TMPF
 
 echo
 echo "═══ 4. EXEC roundtrip latency (n=30) ═══"
-SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 for i in $(seq 1 30); do
   S=$(curl -fsS $API/v1/sandboxes/$SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
   [ "$S" = "running" ] && break; sleep 0.1
@@ -108,7 +108,7 @@ echo
 echo "═══ 5. STOP / START / ARCHIVE latency (n=3 each) ═══"
 for tag in stop_start archive_unarchive; do
   TS=(); for trial in 1 2 3; do
-    SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+    SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
     for i in $(seq 1 60); do
       S=$(curl -fsS $API/v1/sandboxes/$SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
       [ "$S" = "running" ] && break; sleep 0.1

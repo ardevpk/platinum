@@ -4,7 +4,7 @@ A template is an `ext4` rootfs + a default spec (CPU/RAM/disk). When you create 
 
 Two ways to build one: **from a Docker image** (closest to Daytona / E2B), or **declaratively** via the Template SDK (Dockerfile-as-code).
 
-The base `dnah-base` template is always available — minimal Alpine + busybox + Python 3 + the in-VM agent.
+The base `pt-base` template is always available — minimal Alpine + busybox + Python 3 + the in-VM agent.
 
 ## From a Docker image
 

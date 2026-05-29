@@ -34,7 +34,7 @@ api_get()  { curl -fsS --max-time 10 -H "$H" "$API$1" 2>/dev/null; }
 api_post() { curl -fsS --max-time 30 -X POST -H "$H" -H "$J" -d "$2" "$API$1" 2>/dev/null; }
 api_put_file() { curl -fsS --max-time 30 -X PUT -H "$H" --data-binary @"$2" "$API/v1/sandboxes/$1/files?path=$3" 2>/dev/null; }
 api_del()  { curl -fsS --max-time 10 -X DELETE -H "$H" "$API$1" 2>/dev/null; }
-spawn() { api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'; }
+spawn() { api_post /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'; }
 state_of() { api_get "/v1/sandboxes/$1" | jq -r '.state // "?"'; }
 ip_of()    { api_get "/v1/sandboxes/$1" | jq -r '.internalIp // empty'; }
 host_id_of(){ api_get "/v1/sandboxes/$1" | jq -r '.hostId // empty'; }

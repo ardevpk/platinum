@@ -22,7 +22,7 @@
 #   PT_CP_SSH      — default daytonah-cp
 #   PT_HOST_SSH    — default dnah-h1
 #   PT_TEMPLATE    — default kortix-computer
-#   PT_SMALL_TPL   — default dnah-base
+#   PT_SMALL_TPL   — default pt-base
 #
 # Each finding prints ✓ (pass), ✗ (fail = bug), or ~ (skip).
 
@@ -33,7 +33,7 @@ TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 CP_SSH="${PT_CP_SSH:-daytonah-cp}"
 HOST_SSH="${PT_HOST_SSH:-dnah-h1}"
 TPL="${PT_TEMPLATE:-kortix-computer}"
-SMALL_TPL="${PT_SMALL_TPL:-dnah-base}"
+SMALL_TPL="${PT_SMALL_TPL:-pt-base}"
 H="Authorization: Bearer $TOK"
 JSON="Content-Type: application/json"
 RUN="deep-$(date +%s)-$$"

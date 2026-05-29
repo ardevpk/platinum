@@ -33,7 +33,7 @@ api_post() { curl -sS --max-time 30 -X POST -H "$H" -H "$J" -d "$2" "$API$1"; }
 api_post_tok() { curl -sS --max-time 30 -X POST -H "Authorization: Bearer $1" -H "$J" -d "$3" "$API$2"; }
 api_del()  { curl -sS --max-time 10 -X DELETE -H "$H" "$API$1"; }
 
-spawn() { api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'; }
+spawn() { api_post /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'; }
 state_of() { api_get "/v1/sandboxes/$1" | jq -r '.state // "?"'; }
 ip_of()    { api_get "/v1/sandboxes/$1" | jq -r '.internalIp // empty'; }
 hostid_of(){ api_get "/v1/sandboxes/$1" | jq -r '.hostId // empty'; }
@@ -134,7 +134,7 @@ else
   CAP_SBX_FILE=$(mktemp)
   N_OK=0; N_429=0; RESP_429=""
   for i in $(seq 1 30); do
-    R=$(api_post_tok "$CAP_TOKEN" /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}')
+    R=$(api_post_tok "$CAP_TOKEN" /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}')
     ID=$(echo "$R" | jq -r '.id // empty')
     ERR=$(echo "$R" | jq -r '.error // empty')
     if [ -n "$ID" ]; then
@@ -182,7 +182,7 @@ else
       sleep 2
     done
     if [ "$FREED" = "true" ]; then
-      R=$(api_post_tok "$CAP_TOKEN" /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}')
+      R=$(api_post_tok "$CAP_TOKEN" /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}')
       ID=$(echo "$R" | jq -r '.id // empty')
       if [ -n "$ID" ]; then
         pass "I.3 delete-one → next spawn succeeds" "$ID (cap dropped to $N within $((90 - (DEADLINE - $(date +%s))))s)"
@@ -285,7 +285,7 @@ else
     skip "K.1+ volume not available" "state=$S"
   else
     # K.1 spawn sandbox A with volume attached
-    SBX_K1=$(api_post /v1/sandboxes "{\"snapshot\":\"dnah-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID\"]}" | jq -r '.id // empty')
+    SBX_K1=$(api_post /v1/sandboxes "{\"snapshot\":\"pt-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID\"]}" | jq -r '.id // empty')
     if [ -n "$SBX_K1" ]; then
       echo "$SBX_K1" >> "$DEL_FILE"
       if wait_running "$SBX_K1" >/dev/null; then
@@ -301,7 +301,7 @@ else
         fi
 
         # K.3 try to attach the same volume to another sandbox while still in use
-        SBX_K2_TRY=$(api_post /v1/sandboxes "{\"snapshot\":\"dnah-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID\"]}")
+        SBX_K2_TRY=$(api_post /v1/sandboxes "{\"snapshot\":\"pt-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID\"]}")
         ID2=$(echo "$SBX_K2_TRY" | jq -r '.id // empty')
         ERR2=$(echo "$SBX_K2_TRY" | jq -r '.error // empty')
         if [ -z "$ID2" ] && [ -n "$ERR2" ]; then
@@ -321,7 +321,7 @@ else
           sleep 1
         done
         if [ "$S" = "available" ]; then
-          SBX_K2=$(api_post /v1/sandboxes "{\"snapshot\":\"dnah-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID\"]}" | jq -r '.id // empty')
+          SBX_K2=$(api_post /v1/sandboxes "{\"snapshot\":\"pt-base\",\"cpu\":1,\"ram_mb\":256,\"disk_gb\":2,\"volume_ids\":[\"$VID\"]}" | jq -r '.id // empty')
           if [ -n "$SBX_K2" ]; then
             echo "$SBX_K2" >> "$DEL_FILE"
             wait_running "$SBX_K2" >/dev/null
@@ -413,7 +413,7 @@ SBX_M=$(spawn); echo "$SBX_M" >> "$DEL_FILE"
 if wait_running "$SBX_M" >/dev/null; then
   # M.1 install + start tiny WS echo server in guest (websockets pkg in stdlib? no — use socket-based)
   # Simpler: use Python tcp echo via http.server hijack isn't possible; we'll use a raw socket WS via aiohttp if installed, else skip.
-  # dnah-base has python3 (stdlib). Use the asyncio version of a minimal WS — but requires `websockets` pkg not in stdlib.
+  # pt-base has python3 (stdlib). Use the asyncio version of a minimal WS — but requires `websockets` pkg not in stdlib.
   # Instead test the HTTP/1.1 Upgrade: WebSocket roundtrip with the EDGE proxy returning 426 / 200 (handshake passes through?).
   # The /sandboxProxy uses Bun.serve with WS upgrade — if we get past handshake and immediately close, that's enough to prove the path.
   exec_in "$SBX_M" '["sh","-c","nohup python3 -m http.server 8765 >/tmp/ws.log 2>&1 & sleep 1; echo started"]' 8000 >/dev/null

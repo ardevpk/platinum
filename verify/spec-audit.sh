@@ -86,7 +86,7 @@ wait_state() {
 # Ensure a running sandbox exists; export $ID and $IP.
 ensure_sandbox() {
   local resp
-  resp=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":512,"cpu":1,"disk_gb":2}')
+  resp=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":512,"cpu":1,"disk_gb":2}')
   ID=$(echo "$resp" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
   wait_state "$ID" running 600 || { red "failed to create sandbox"; exit 1; }
   local info; info=$(curl -fsS "$API/v1/sandboxes/$ID" -H "$H")
@@ -197,8 +197,8 @@ section "TEMPLATES / IMAGES"
 
 # Base Linux templates
 TPLS=$(curl -fsS "$API/v1/templates" -H "$H")
-echo "$TPLS" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert any(t["name"]=="dnah-base" for t in d)' 2>/dev/null \
-  && pass "Base Linux template: dnah-base (Alpine 3.20)" \
+echo "$TPLS" | python3 -c 'import json,sys;d=json.load(sys.stdin);assert any(t["name"]=="pt-base" for t in d)' 2>/dev/null \
+  && pass "Base Linux template: pt-base (Alpine 3.20)" \
   || fail "Base template"
 
 # Developer/agent templates
@@ -233,7 +233,7 @@ code_grep apps/api/src/warmPool.ts "sub-50ms\|sub-10ms\|MAP_PRIVATE" \
   || fail "Warm pool"
 
 # Sub-1s start/resume
-RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256,"cpu":1,"disk_gb":2}')
+RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}')
 SUB_ID=$(echo "$RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 SUB_STATE=$(echo "$RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("state","?"))')
 [ "$SUB_STATE" = "running" ] \
@@ -321,7 +321,7 @@ section "ARCHIVE / OFFLOAD"
 # ═══════════════════════════════════════════════════════════════════
 
 # We use a separate test sandbox so we don't tear down the audit one mid-flow.
-A_RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":512,"cpu":1,"disk_gb":2}')
+A_RESP=$(curl -fsS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":512,"cpu":1,"disk_gb":2}')
 A_ID=$(echo "$A_RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 wait_state "$A_ID" running 600 && {
   echo -n "archive-marker-$(date +%s)" | curl -fsS -X PUT "$API/v1/sandboxes/$A_ID/files?path=/root/m.txt" -H "$H" --data-binary @- >/dev/null

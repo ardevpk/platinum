@@ -2,7 +2,7 @@
 # perf-saturate.sh — push h2 until cpu_used_pct crosses PT_HOST_CPU_REFUSE_PCT
 # and verify the scheduler refuses new placements.
 #
-# 1. Spawn 20 dnah-base on h2, each running the Python real-app from
+# 1. Spawn 20 pt-base on h2, each running the Python real-app from
 #    perf-realapp.sh.
 # 2. Launch 20 parallel hey processes on h2 (c=50 per target = 1000 concurrent).
 # 3. While the storm is running, try to cold-spawn one more sandbox every 2 s.
@@ -32,8 +32,8 @@ log() { printf "[sat %s] %s\n" "$(date +%H:%M:%S)" "$*" >&2; }
 api_get()  { curl -fsS --max-time 8 -H "$H" "$API$1" 2>/dev/null; }
 api_post() { curl -fsS --max-time 15 -X POST -H "$H" -H "$J" -d "$2" "$API$1" 2>/dev/null; }
 api_put_file() { curl -fsS --max-time 30 -X PUT -H "$H" --data-binary @"$2" "$API/v1/sandboxes/$1/files?path=$3" 2>/dev/null; }
-spawn() { api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'; }
-spawn_cold() { api_post /v1/sandboxes '{"snapshot":"dnah-base","cpu":1,"ram_mb":256,"disk_gb":3}'; }
+spawn() { api_post /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2}' | jq -r '.id // empty'; }
+spawn_cold() { api_post /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":3}'; }
 state_of() { api_get "/v1/sandboxes/$1" | jq -r '.state // "?"'; }
 host_id_of(){ api_get "/v1/sandboxes/$1" | jq -r '.hostId // empty'; }
 ip_of()    { api_get "/v1/sandboxes/$1" | jq -r '.internalIp // empty'; }

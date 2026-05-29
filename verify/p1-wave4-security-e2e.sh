@@ -19,7 +19,7 @@ nok() { echo "  ✗ $*"; FAIL=$((FAIL+1)); }
 H1()  { echo; echo "═══ $* ═══"; }
 
 H1 "0. provision a fresh sandbox to probe"
-SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 [ -n "$SBX" ] && ok "created $SBX" || { nok "create failed"; exit 1; }
 for i in $(seq 1 25); do
   ST=$(curl -fsS $API/v1/sandboxes/$SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')

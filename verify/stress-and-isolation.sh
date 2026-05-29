@@ -63,15 +63,15 @@ trap cleanup EXIT
 # ────────────────────────────────────────────────────────────────────
 # §1 FUNCTIONAL SWEEP
 # ────────────────────────────────────────────────────────────────────
-hr "§1 functional sweep (dnah-base)"
+hr "§1 functional sweep (pt-base)"
 
 # 1.1 spawn
-T1=$(date +%s%N); SBX=$(spawn dnah-base 1 256 2); T2=$(date +%s%N)
+T1=$(date +%s%N); SBX=$(spawn pt-base 1 256 2); T2=$(date +%s%N)
 if [ -n "$SBX" ]; then
-  pass "1.1 spawn dnah-base" "$SBX in $(( (T2-T1)/1000000 ))ms"
+  pass "1.1 spawn pt-base" "$SBX in $(( (T2-T1)/1000000 ))ms"
   SBX_TO_DEL+=("$SBX")
 else
-  fail "1.1 spawn dnah-base" "no id returned"
+  fail "1.1 spawn pt-base" "no id returned"
   exit 1
 fi
 
@@ -160,8 +160,8 @@ hr "§2 noisy neighbor — CPU"
 
 # Two VMs on the (probably) same host. VM_B measures /exec roundtrip
 # before, during, and after VM_A pegging CPU.
-NB_A=$(spawn dnah-base 1 256 2); SBX_TO_DEL+=("$NB_A")
-NB_B=$(spawn dnah-base 1 256 2); SBX_TO_DEL+=("$NB_B")
+NB_A=$(spawn pt-base 1 256 2); SBX_TO_DEL+=("$NB_A")
+NB_B=$(spawn pt-base 1 256 2); SBX_TO_DEL+=("$NB_B")
 [ -n "$NB_A" ] && [ -n "$NB_B" ] || { fail "2.0 spawn two neighbors" "missing"; }
 
 if [ -n "$NB_A" ] && [ -n "$NB_B" ]; then
@@ -223,11 +223,11 @@ hr "§3 noisy neighbor — memory (cgroup OOM)"
 
 # VM_A allocates more than its cgroup cap. The KERNEL should OOM-kill
 # inside VM_A's cgroup ONLY; VM_B (separate cgroup scope) keeps running.
-NB_M=$(spawn dnah-base 1 256 2); SBX_TO_DEL+=("$NB_M")
+NB_M=$(spawn pt-base 1 256 2); SBX_TO_DEL+=("$NB_M")
 if [ -n "$NB_M" ] && wait_ready "$NB_M" 60; then
   M_BEFORE=$(measure_b)
-  # python is in dnah-base; try malloc'ing 300 MiB (> 256 + slack ~ 512 cap)
-  # ... but dnah-base might not have python. Use dd to /dev/null with a big
+  # python is in pt-base; try malloc'ing 300 MiB (> 256 + slack ~ 512 cap)
+  # ... but pt-base might not have python. Use dd to /dev/null with a big
   # buffer, which forces a 300 MiB userspace alloc.
   R=$(exec_in "$NB_M" '["sh","-c","dd if=/dev/zero bs=300M count=1 of=/dev/null 2>&1 | head -c 200"]')
   HAS_DD=$(echo "$R" | grep -q "records out\|records in" && echo 1 || echo 0)
@@ -268,7 +268,7 @@ T1=$(date +%s%N)
 for i in 1 2 3 4 5 6 7 8 9 10; do
   f=$(mktemp); BURST_FILES+=("$f")
   ( curl -sS -X POST "$API/v1/sandboxes" -H "$H" -H "$J" \
-    -d '{"template":"dnah-base","type":"ephemeral","cpu":1,"ram_mb":256,"disk_gb":2}' > "$f" 2>/dev/null ) &
+    -d '{"template":"pt-base","type":"ephemeral","cpu":1,"ram_mb":256,"disk_gb":2}' > "$f" 2>/dev/null ) &
 done
 wait
 T2=$(date +%s%N)

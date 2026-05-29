@@ -57,8 +57,8 @@ SANITY=$(curl -sS -o /dev/null -w '%{http_code}' "$API/v1/sandboxes" -H "$H_A")
 [ "$SANITY" = "200" ] && ok "auth-as-A baseline (GET /v1/sandboxes returns 200)" || nok "auth broken for org A: http=$SANITY"
 
 H1 "1. create one sandbox per org"
-SBX_A=$(curl -fsS -X POST $API/v1/sandboxes -H "$H_A" -H "$J" -d '{"template":"dnah-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
-SBX_B=$(curl -fsS -X POST $API/v1/sandboxes -H "$H_B" -H "$J" -d '{"template":"dnah-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+SBX_A=$(curl -fsS -X POST $API/v1/sandboxes -H "$H_A" -H "$J" -d '{"template":"pt-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+SBX_B=$(curl -fsS -X POST $API/v1/sandboxes -H "$H_B" -H "$J" -d '{"template":"pt-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 [ -n "$SBX_A" ] && ok "A created $SBX_A" || nok "A create failed"
 [ -n "$SBX_B" ] && ok "B created $SBX_B" || nok "B create failed"
 # Wait for both to reach running so /exec actually tries the in-VM agent

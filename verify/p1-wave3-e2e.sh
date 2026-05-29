@@ -14,7 +14,7 @@ nok()  { echo "  ✗ $*"; FAIL=$((FAIL+1)); }
 H1()   { echo; echo "═══ $* ═══"; }
 
 H1 "0. provision sandbox"
-SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 [ -n "$SBX" ] && ok "created $SBX" || { nok "create failed"; exit 1; }
 # wait for running
 for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -38,7 +38,7 @@ sleep 6
 POST=$(curl -sSk -o /dev/null -w '%{http_code}' -m 5 "$URL")
 [ "$POST" = "404" ] && ok "token rejected post-revoke (http=$POST)" || nok "revoked token still accepted (http=$POST)"
 # Cross-sandbox revoke (different sandbox owns the token) should 403
-SBX2=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+SBX2=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 SCROSS=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$API/v1/sandboxes/$SBX2/expose/revoke" -H "$H" -H "$J" -d "{\"token\":\"$TOK\"}")
 [ "$SCROSS" = "403" ] && ok "cross-sandbox revoke rejected (403)" || nok "cross-sandbox revoke unexpectedly $SCROSS"
 curl -fsS -X DELETE $API/v1/sandboxes/$SBX2 -H "$H" >/dev/null
@@ -48,7 +48,7 @@ H1 "2. /files/watch SSE stream picks up a created file"
 # against $SBX (expose/revoke loop) and on a loaded host the warm-pool VM we
 # reused can be slow to settle. A separate sandbox makes the watch timing
 # deterministic.
-WSBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"dnah-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+WSBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
 for i in $(seq 1 15); do
   ST=$(curl -fsS $API/v1/sandboxes/$WSBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
   [ "$ST" = "running" ] && break
