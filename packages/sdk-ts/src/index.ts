@@ -33,6 +33,7 @@
 
 export interface PlatinumOptions {
   apiUrl?: string;       // default: process.env.PT_API_URL ?? 'http://127.0.0.1:3000'
+  url?: string;          // alias for apiUrl — the form the README/quickstart/docs use
   token: string;         // API key (pt_live_…) OR admin token
   fetch?: typeof fetch;  // override (for tests)
   timeoutMs?: number;    // per-request default; share I/O overrides per call
@@ -181,7 +182,11 @@ export class Platinum {
   readonly timeoutMs: number;
 
   constructor(opts: PlatinumOptions) {
+    // Accept both `apiUrl` and `url` — every doc/quickstart uses `url`, so
+    // honoring it stops a copy-pasted `new Platinum({url})` from silently
+    // falling back to localhost and never reaching prod.
     this.apiUrl = (opts.apiUrl
+      ?? opts.url
       ?? (typeof process !== 'undefined' ? process.env?.PT_API_URL : '')
       ?? 'http://127.0.0.1:3000').replace(/\/+$/, '');
     this.token = opts.token;
