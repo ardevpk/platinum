@@ -46,7 +46,7 @@ Server-side numbers from a `curl -w` run on the CP itself (Scaleway PAR2, `EM-B1
 | Cold spawn (reflink · TAP · CH boot · vsock up) | 98 ms | 98 ms |
 | First exec, warm path end-to-end | 22 ms | 32 ms |
 | Resume from stop-snap | 309 ms | 309 ms |
-| Fork (snapshot + clone) | 66 ms | 66 ms |
+| Fork (snapshot + clone) | ~2.5 s | ~2.5 s |
 | Sustained throughput | 26 sbx/s | 26 sbx/s |
 
 Suna `kortix/computer:0.8.44` (13.6 GB image): warm-claim → health 200 in **~860 ms** end-to-end. From a laptop add ~140 ms WAN RTT + TLS handshake.
@@ -124,7 +124,7 @@ const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TO
 
 const sbx = await dn.sandboxes.create({ template: "pt-base", type: "ephemeral" });
 await sbx.exec(["uname", "-a"]);
-await sbx.fork();                                            // ~66 ms
+await sbx.fork();                                            // ~2.5 s (snapshot + clone)
 await sbx.delete();
 ```
 

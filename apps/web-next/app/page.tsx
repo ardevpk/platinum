@@ -151,7 +151,7 @@ export default function Home() {
                   { p: '/exec roundtrip',         w: 'Framed-JSON RPC over vsock',                       p50: '4 ms',    p95: '5 ms' },
                   { p: 'Resume from stop-snap',   w: 'Memory + disk restore, identity preserved',        p50: '309 ms',  p95: '—' },
                   { p: 'Restore signed snapshot', w: 'Ed25519 verify · CH --restore · resume',           p50: '1.0 s',   p95: '—' },
-                  { p: 'Fork',                    w: 'Snapshot + clone in one call',                     p50: '66 ms',   p95: '—' },
+                  { p: 'Fork',                    w: 'Snapshot + clone in one call',                     p50: '~2.5 s',  p95: '—' },
                   { p: 'Sequential throughput',   w: '100× create+delete, pool refills',                 p50: '26.3 /s', p95: '—' },
                 ].map(r => (
                   <tr key={r.p} style={{ borderTop: '1px solid var(--pt-850)' }}>
