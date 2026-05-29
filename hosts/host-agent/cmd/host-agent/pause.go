@@ -272,7 +272,7 @@ func loadAndResume(sandboxID string) (string, error) {
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			if exec.Command("ch-remote", "--api-socket", apiSock, "ping").Run() == nil { break }
-			if time.Now().After(deadline) { return "", fmt.Errorf("ch api.sock never reached pingable state") }
+			if time.Now().After(deadline) { stopVMKeepDisk(sandboxID); return "", fmt.Errorf("ch api.sock never reached pingable state") }
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
@@ -284,6 +284,15 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	step("ch-resumed")
 	if !waitForGuestReady(sandboxID, 30*time.Second) {
+		// Kill the half-resumed VM. Otherwise CH keeps running headless —
+		// faulting in the full RAM image + running guest services, burning
+		// ~1.5 cores with nobody managing it: it's tracked in vms[] so
+		// sweepOrphanCH won't reap it, and watchCHExit never fires (CH never
+		// exits). On a busy host this starves the next resume, which then also
+		// times out and leaks another VM — a death spiral that saturates the
+		// host (observed: 5+ failed-start kortix VMs at 150% CPU each, load 23
+		// on a 12-core box). Keep the stop-snap on disk so /start can retry.
+		stopVMKeepDisk(sandboxID)
 		return "", fmt.Errorf("guest not ready post-resume")
 	}
 	log.Printf("[host-agent] sandbox %s resumed from stop-snap in %dms (ip=%s)", sandboxID, time.Since(t).Milliseconds(), meta.IP)
