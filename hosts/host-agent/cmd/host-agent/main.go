@@ -285,7 +285,37 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 // isn't writable (non-host environments).
 // tuneKSM moved to ksm.go
 
+// singletonLock is held for the whole process lifetime so the flock isn't
+// released. Never closed.
+var singletonLock *os.File
+
+// acquireSingletonLock takes an exclusive flock on <dataRoot>/.host-agent.lock
+// BEFORE we recover VMs or poll any commands. If another host-agent already
+// holds it — e.g. a leftover/duplicate systemd unit left behind by a rename
+// (daytonah-host-agent vs platinum-host-agent) — we refuse to start instead of
+// crash-looping and stealing commands out of the shared queue (which strands
+// sandboxes in stopping/starting). The lock is released automatically on
+// process exit, so a genuine restart/handoff still works. We idle before
+// exiting so a mis-deployed duplicate logs once a minute instead of
+// hot-spinning under Restart=always.
+func acquireSingletonLock() {
+	path := filepath.Join(dataRoot, ".host-agent.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		log.Fatalf("[host-agent] cannot open singleton lock %s: %v", path, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		log.Printf("[host-agent] REFUSING TO START: another host-agent already holds %s (%v). "+
+			"Only one host-agent per data root — remove the duplicate systemd unit. Idling 60s.", path, err)
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
+	}
+	singletonLock = f // keep open for process lifetime; never close
+	log.Printf("[host-agent] singleton lock acquired (%s)", path)
+}
+
 func main() {
+	acquireSingletonLock()
 	if publicIP == "" {
 		publicIP = detectPublicIP()
 	}
