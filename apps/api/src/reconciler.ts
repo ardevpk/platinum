@@ -40,6 +40,7 @@ const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast und
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.restore_from_backup','sandbox.fork')`;
 const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
+const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume')`;
 
 // Per-sandbox consecutive-failure counter so a single transient ping miss
 // doesn't trip a reconcile.
@@ -170,6 +171,13 @@ async function cycle(): Promise<void> {
   // mark terminal failed-start. Otherwise the sandbox would sit at
   // 'restoring' forever after one host-side failure (e.g. kernel missing).
   await reconcileRestoringFailures();
+  // (d) Sandboxes stranded in a transitional state (stopping/starting/
+  // resuming) because a lifecycle command was lost — host-agent crash/restart
+  // or a duplicate unit stealing it from the queue. The command reconciler
+  // marks the COMMAND terminal but nothing transitions the row, so it sits
+  // there forever (a sandbox was found stuck 'stopping' for a day). Converge
+  // it against the guest's actual liveness.
+  await reconcileStuckTransitions();
 
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
@@ -970,6 +978,66 @@ async function reconcileProvisioningRows(): Promise<void> {
   }
   if ((flipped as any[]).length) {
     console.log(`[reconciler] propagated cmd-terminal → failed-start for ${(flipped as any[]).length} sandbox(es)`);
+  }
+}
+
+// Self-heal sandboxes stranded in a transitional state. When a sandbox sits in
+// stopping/starting/resuming while its latest lifecycle command has already
+// reached a terminal status, the command completed/failed but the row never
+// followed (lost stateUpdate, host-agent crash mid-command, or a duplicate
+// unit grabbing the command then dying). Nothing else repairs these, so they
+// strand indefinitely. Truth-source the guest via pingInvm and converge:
+//   stopping  + guest alive → re-drive the stop (it never took effect)
+//   stopping  + guest dead  → stopped
+//   starting/resuming + alive → running
+//   starting/resuming + dead  → failed-start (release capacity, reap CH)
+// host-unreachable → leave it (fail-closed: no truth-source, don't guess).
+async function reconcileStuckTransitions(): Promise<void> {
+  const rows = await db.execute(sql`
+    WITH latest AS (
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, status
+        FROM ${hostCommands}
+       WHERE sandbox_id IS NOT NULL AND op IN ${LIFECYCLE_OPS_SQL}
+       ORDER BY sandbox_id, created_at DESC
+    )
+    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus
+      FROM ${sandboxes} s JOIN latest l ON l.sandbox_id = s.id
+     WHERE s.state IN ('stopping','starting','resuming')
+       AND s.deleted_at IS NULL
+       AND s.org_id <> ${POOL_ORG_ID}
+       AND l.status IN ${TERMINAL_STATUS_SQL}
+  `) as any[];
+  for (const row of rows) {
+    const id: string = row.id;
+    const ping: PingResult = await pingInvm(id, 5000).catch(() => 'host-unreachable' as PingResult);
+    if (ping === 'host-unreachable') continue; // no truth-source — don't guess
+    if (row.state === 'stopping') {
+      if (ping === 'alive') {
+        // The stop never took effect; re-drive it. The fresh (pending) cmd
+        // means we won't re-match next cycle until it too goes terminal.
+        if (row.host_id) await enqueueHostCommand({
+          hostId: row.host_id, sandboxId: id, op: 'sandbox.stop', payload: { sandboxId: id },
+        }).catch(() => {});
+        console.log(`[reconciler] stuck stopping (guest alive) → re-enqueued stop: ${id}`);
+      } else {
+        await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', stopped_at=NOW() WHERE id=${id} AND state='stopping'`);
+        if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        console.log(`[reconciler] stuck stopping (guest dead) → stopped: ${id}`);
+      }
+    } else { // starting | resuming
+      if (ping === 'alive') {
+        await db.execute(sql`UPDATE ${sandboxes} SET state='running' WHERE id=${id} AND state IN ('starting','resuming')`);
+        console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
+      } else {
+        const msg = `reconcile: stuck ${row.state}, guest dead`;
+        await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
+        if (row.host_id) {
+          await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+          await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }).catch(() => {});
+        }
+        console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
+      }
+    }
   }
 }
 
