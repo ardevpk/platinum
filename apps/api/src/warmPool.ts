@@ -68,7 +68,12 @@ export const POOL_CONFIGS: PoolConfig[] = [
   // bumps with the size so a stale 4 GB warm-kortix-8g snapshot on disk doesn't
   // get reused at the new spec (warm pool tries to mount it as a 16 GB device,
   // CH refuses — verified by lambda restart loop before the rename).
-  { template: "kortix-computer", cpu: 4, ramMb: 8192, diskGb: 16, size: 6,
+  // size: kortix warm spares are full Suna VMs (~2 real cores idle, 8 GiB) and
+  // can only land on the lone haswell-fr-par host (cross-family), so a size of 6
+  // consumed every core on a 12-core box and starved real resumes/active
+  // sandboxes (host pegged >90%, nothing left to bring a stopped kortix back).
+  // Keep a small buffer that leaves headroom; raise only as haswell host count grows.
+  { template: "kortix-computer", cpu: 4, ramMb: 8192, diskGb: 16, size: 2,
     snapshotName: "warm-kortix-16g",
     envVars:   { KORTIX_ENABLE_INNER_DOCKER: "0", PUID: "911", PGID: "911", TZ: "UTC" },
     readyHttp: { port: 8000, path: "/kortix/health", timeoutSec: 180 } },
