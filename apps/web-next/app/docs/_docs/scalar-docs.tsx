@@ -21,7 +21,7 @@ export default function ScalarDocs({ source }: { source: Source }) {
     <ApiReferenceReact
       configuration={{
         ...source,
-        theme: 'none',
+        theme: 'default',
         forceDarkModeState: 'dark',
         hideDarkModeToggle: true,
         withDefaultFonts: true,

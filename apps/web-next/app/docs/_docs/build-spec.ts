@@ -15,6 +15,18 @@ const REVALIDATE = 300; // 5 min — matches the spec's own cache-control
 // so nothing here can silently disappear.
 const CONCEPT = ['quickstart', 'auth', 'networking', 'persistence', 'virtio-fs', 'agents', 'sdks'] as const;
 
+// Short, clean sidebar labels for the concept guides — their own H1s are long
+// ("Persistence — pause/resume · fork · …") and clutter the nav.
+const CONCEPT_TITLE: Record<string, string> = {
+  quickstart: 'Quickstart',
+  auth: 'Authentication',
+  networking: 'Networking',
+  persistence: 'Persistence',
+  'virtio-fs': 'virtio-fs share',
+  agents: 'AI agents',
+  sdks: 'SDKs & CLI',
+};
+
 // Operation-bearing tags, in sidebar order, each optionally fronted by a guide
 // (`guide` = the docs/<slug>.md whose prose becomes the tag's section intro).
 // Every tag that carries operations MUST appear here and in a group below, or
@@ -60,6 +72,17 @@ function rewriteLinks(md: string): string {
   });
 }
 
+// README's lead paragraph only — its "## Start here / Sandboxes / …" link list
+// just duplicates the sidebar, so we drop it. Returns the prose under the H1.
+const lead = (readme: string) => readme.split(/\n## /)[0].replace(/^#\s+.*\r?\n+/, '').trim();
+
+// Replace a guide's first H1 with a clean title (keeps it as a sidebar entry).
+const retitle = (md: string, title: string) => md.replace(/^#\s+.*(\r?\n)/, `# ${title}$1`);
+
+// Drop a guide's leading H1 — used for tag descriptions, where the tag already
+// carries the section title, so the H1 would just repeat it.
+const stripH1 = (md: string) => md.replace(/^#\s+.*\r?\n+/, '');
+
 async function fetchText(path: string): Promise<string> {
   try {
     const r = await fetch(`${API}${path}`, { next: { revalidate: REVALIDATE } });
@@ -86,14 +109,17 @@ export async function buildSpec(): Promise<Source> {
       await Promise.all(slugs.map(async (s) => [s, rewriteLinks(await fetchText(`/docs/${s}.md`))] as const)),
     );
 
-    // intro = overview + the conceptual guides, each its own heading section
-    const intro = [md.README, ...CONCEPT.map((s) => md[s])].filter(Boolean).join('\n\n');
+    // intro = a tight overview, then each concept guide as its own clean section
+    const intro = [
+      lead(md.README),
+      ...CONCEPT.map((s) => (md[s] ? retitle(md[s], CONCEPT_TITLE[s]) : '')),
+    ].filter(Boolean).join('\n\n');
     if (intro) spec.info = { ...spec.info, description: intro };
 
     spec.tags = TAGS.map((t) => ({
       name: t.name,
       'x-displayName': t.display,
-      ...(t.guide && md[t.guide] ? { description: md[t.guide] } : {}),
+      ...(t.guide && md[t.guide] ? { description: stripH1(md[t.guide]) } : {}),
     }));
     spec['x-tagGroups'] = TAG_GROUPS;
 
