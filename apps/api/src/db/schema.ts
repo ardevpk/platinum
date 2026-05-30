@@ -347,6 +347,14 @@ export const sandboxes = pgTable('sandboxes', {
   orgStateIdx:    index('sbx_org_state_idx').on(t.orgId, t.state),
   hostStateIdx:   index('sbx_host_state_idx').on(t.hostId, t.state),
   forkedFromIdx:  index('sbx_forked_from_idx').on(t.forkedFromId),
+  // The heartbeat template-warm feed (hosts.ts) runs two correlated subqueries
+  // per ready template — `count(*) ... WHERE template_id = t.id` and
+  // `max(created_at) ... WHERE template_id = t.id`. The latter has no other
+  // filter, so without this index it full-scans sandboxes once per template
+  // per heartbeat. In prod that single query was 54% of all DB time
+  // (the seq scan dropped 2405→614 buffers, 7.96ms→2.72ms, once indexed).
+  // Created live via CREATE INDEX CONCURRENTLY; this keeps fresh deploys in sync.
+  templateIdIdx:  index('sbx_template_id_idx').on(t.templateId),
   // The backup-cron's hot path: "running sandboxes whose last backup is old".
   // Without this index it'd full-scan sandboxes every minute.
   backupDueIdx:   index('sbx_backup_due_idx').on(t.backupState, t.lastBackupAt),
