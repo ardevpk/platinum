@@ -12,7 +12,19 @@ import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, sh
 import { tryClaim as tryWarmClaim, POOL_CONFIGS, poolConfigForTemplate } from '../warmPool';
 import { emitCreate, emitDelete } from '../billing';
 import { migrateSandbox } from '../migration';
-import { schedule, scheduleOnHost, allocVsockCid, HOST_CPU_REFUSE_PCT } from '../scheduler';
+import { schedule, scheduleOnHost, reserveCapacity, allocVsockCid, HOST_CPU_REFUSE_PCT } from '../scheduler';
+
+// Re-place lifecycle paths (start / clone / fork) historically skipped the
+// atomic capacity reserve that cold-boot uses — they either added nothing
+// (start: capacity was released on stop, only re-summed by the 10s reconciler)
+// or did a blind unconditional `cpu_allocated += n` (clone/fork), neither of
+// which honours host headroom or the cpu_used_pct refuse gate. That lets a
+// stop→start storm or a fork loop physically overcommit a host (RAM is not
+// overcommittable → OOM) in the window before the reconciler heals the books.
+// Enabling this flag makes those paths use the same fail-closed reserveCapacity
+// the scheduler uses, 503-ing instead of overcommitting. Default OFF so the
+// behaviour change is opt-in and validated before it goes live.
+const ENFORCE_LIFECYCLE_CAPACITY = process.env.PT_ENFORCE_LIFECYCLE_CAPACITY === '1';
 import { POOL_ORG_ID } from '../warmPool';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -1568,6 +1580,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Re-load to pick up any host_id rebind from the unarchive branch above.
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    // Re-reserve the capacity that /stop released, fail-closed if the host is
+    // now full (otherwise the VM resumes and physically overcommits the host).
+    if (ENFORCE_LIFECYCLE_CAPACITY) {
+      const ok = await reserveCapacity(fresh!.hostId!, { cpu: fresh!.cpu, ramMb: fresh!.ramMb, diskGb: fresh!.diskGb, gpus: fresh!.gpus ?? 0 });
+      if (!ok) return c.json({ error: 'host saturated — cannot start sandbox right now', code: 'capacity', state: fresh!.state }, 503);
+    }
     await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, id));
     await enqueueHostCommand({
       hostId: fresh!.hostId!,
@@ -1781,6 +1799,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Schedule new sandbox with same shape on same host (later: any host)
     const newId = `sbx_${ulid()}`;
     const newCid = await allocVsockCid(sbx.hostId!);
+    // Reserve capacity BEFORE inserting the row — atomic + fail-closed when
+    // enforcing, so a clone can't blindly overcommit the source host. When the
+    // flag is off, keep the historical unconditional bump (below) so accounting
+    // is unchanged.
+    if (ENFORCE_LIFECYCLE_CAPACITY) {
+      const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
+      if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
+    }
     await db.insert(sandboxes).values({
       id: newId,
       orgId: auth.orgId,
@@ -1791,8 +1817,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       vsockCid: newCid,
       metadata: { clonedFrom: id, snapshotId: snapId },
     });
-    // Bump capacity on the host
-    await db.execute(sqlExpr`UPDATE ${hosts} SET cpu_allocated = cpu_allocated + ${sbx.cpu}, ram_allocated_mb = ram_allocated_mb + ${sbx.ramMb}, disk_allocated_gb = disk_allocated_gb + ${sbx.diskGb} WHERE id = ${sbx.hostId!}`);
+    // Bump capacity on the host (legacy unconditional path — only when not
+    // enforcing; the reserve above already accounted for it when enforcing).
+    if (!ENFORCE_LIFECYCLE_CAPACITY) {
+      await db.execute(sqlExpr`UPDATE ${hosts} SET cpu_allocated = cpu_allocated + ${sbx.cpu}, ram_allocated_mb = ram_allocated_mb + ${sbx.ramMb}, disk_allocated_gb = disk_allocated_gb + ${sbx.diskGb} WHERE id = ${sbx.hostId!}`);
+    }
 
     const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     await enqueueHostCommand({
@@ -1854,6 +1883,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // 2. clone into a new sandbox (same shape, same host for now)
     const newId = `sbx_${ulid()}`;
     const newCid = await allocVsockCid(sbx.hostId!);
+    // Reserve capacity fail-closed before placing the fork (same rationale as
+    // clone). Snapshot above is already taken; a 503 here leaves the user a
+    // usable snapshot to clone later rather than overcommitting the host.
+    if (ENFORCE_LIFECYCLE_CAPACITY) {
+      const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
+      if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
+    }
     await db.insert(sandboxes).values({
       id: newId, orgId: auth.orgId, templateId: sbx.templateId, hostId: sbx.hostId,
       state: 'resuming', cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: newCid,
@@ -1865,7 +1901,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       lastActivityAt: new Date(),
       metadata: { forkedFrom: id, snapshotId: snapId },
     });
-    await db.execute(sqlExpr`UPDATE ${hosts} SET cpu_allocated = cpu_allocated + ${sbx.cpu}, ram_allocated_mb = ram_allocated_mb + ${sbx.ramMb}, disk_allocated_gb = disk_allocated_gb + ${sbx.diskGb} WHERE id = ${sbx.hostId!}`);
+    if (!ENFORCE_LIFECYCLE_CAPACITY) {
+      await db.execute(sqlExpr`UPDATE ${hosts} SET cpu_allocated = cpu_allocated + ${sbx.cpu}, ram_allocated_mb = ram_allocated_mb + ${sbx.ramMb}, disk_allocated_gb = disk_allocated_gb + ${sbx.diskGb} WHERE id = ${sbx.hostId!}`);
+    }
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     await enqueueHostCommand({
       hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',
