@@ -1,58 +1,68 @@
-// Platinum skin for Scalar. We keep Scalar's curated `default` theme (it owns
-// the spacing, shadows, type scale that make it look good) and only repaint:
-// the deep-black platinum surfaces, a purple accent, brighter text for contrast,
-// and JetBrains Mono for code (prose stays on Scalar's Inter — forcing mono
-// everywhere is what made it read like a flat terminal). Sharp-ish small radius
-// nods to the landing without the harshness of pure 0.
+// Platinum skin for Scalar. Keeps Scalar's curated `default` theme (spacing,
+// type scale, shadows) and repaints it with the exact landing tokens from
+// app/_landing/landing.css: deep-black platinum surfaces, hairline borders,
+// off-white metallic text, purple used only as an accent — and the landing's
+// signature sharp corners (radius 0, forced). Prose stays on Scalar's Inter;
+// code is JetBrains Mono.
 
 export const PLATINUM_CSS = `
 :root {
   --scalar-font-code: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  --scalar-radius: 3px;
-  --scalar-radius-lg: 4px;
-  --scalar-radius-xl: 6px;
+  --scalar-radius: 0px;
+  --scalar-radius-lg: 0px;
+  --scalar-radius-xl: 0px;
 }
 .dark-mode {
-  --scalar-background-1: #0b0b0e;
-  --scalar-background-2: #111115;
-  --scalar-background-3: #1a1a20;
+  /* surfaces — pt-950 / pt-900 / pt-850, hairline pt-800 */
+  --scalar-background-1: #0a0a0c;
+  --scalar-background-2: #0e0e11;
+  --scalar-background-3: #16161a;
   --scalar-background-accent: #a78bfa1f;
-  --scalar-border-color: #26262d;
+  --scalar-border-color: #1e1e22;
 
-  --scalar-color-1: #f2f2f5;
-  --scalar-color-2: #b6b6be;
-  --scalar-color-3: #74747c;
-  --scalar-color-accent: #b9a3ff;
+  /* text — pt-100 / pt-300 / pt-600, purple accent */
+  --scalar-color-1: #f4f4f7;
+  --scalar-color-2: #c8c8ce;
+  --scalar-color-3: #5e5e64;
+  --scalar-color-accent: #a78bfa;
   --scalar-color-disabled: #3c3c42;
 
+  /* off-white metallic primary button (pt-btn-primary) */
   --scalar-button-1: #f4f4f7;
   --scalar-button-1-color: #0a0a0c;
   --scalar-button-1-hover: #ffffff;
 
-  --scalar-sidebar-background-1: #0a0a0d;
-  --scalar-sidebar-color-1: #d6d6dc;
-  --scalar-sidebar-color-2: #8a8a92;
-  --scalar-sidebar-border-color: #1b1b20;
-  --scalar-sidebar-item-hover-background: #18181d;
-  --scalar-sidebar-item-hover-color: #ffffff;
-  --scalar-sidebar-item-active-background: #18181d;
-  --scalar-sidebar-color-active: #ffffff;
-  --scalar-sidebar-search-background: #111115;
-  --scalar-sidebar-search-border-color: #26262d;
-  --scalar-sidebar-search-color: #8a8a92;
+  --scalar-sidebar-background-1: #0a0a0c;
+  --scalar-sidebar-color-1: #c8c8ce;
+  --scalar-sidebar-color-2: #86868d;
+  --scalar-sidebar-border-color: #1e1e22;
+  --scalar-sidebar-item-hover-background: #16161a;
+  --scalar-sidebar-item-hover-color: #f4f4f7;
+  --scalar-sidebar-item-active-background: #16161a;
+  --scalar-sidebar-color-active: #f4f4f7;
+  --scalar-sidebar-search-background: #0e0e11;
+  --scalar-sidebar-search-border-color: #1e1e22;
+  --scalar-sidebar-search-color: #86868d;
 
-  /* HTTP method + status accents */
-  --scalar-color-green: #6fcf97;
-  --scalar-color-red: #eb6f6f;
-  --scalar-color-yellow: #e0c068;
-  --scalar-color-blue: #6aa8f0;
-  --scalar-color-orange: #e09b5a;
-  --scalar-color-purple: #b9a3ff;
+  /* HTTP method + status accents — kept muted to fit the palette */
+  --scalar-color-green: #7ec99a;
+  --scalar-color-red: #d98a8a;
+  --scalar-color-yellow: #d6bd72;
+  --scalar-color-blue: #8ab0e0;
+  --scalar-color-orange: #d69a6a;
+  --scalar-color-purple: #a78bfa;
 }
 
-/* a little extra polish: purple active rail in the sidebar, tighter headings */
-.dark-mode .t-doc__sidebar .sidebar-group-item__folder.active-item,
-.dark-mode .t-doc__sidebar a.active-item {
+/* sharp corners everywhere — the landing forces border-radius:0; do the same */
+.scalar-app, .scalar-app *,
+.scalar-api-reference, .scalar-api-reference *,
+.scalar-api-client, .scalar-api-client * {
+  border-radius: 0 !important;
+}
+
+/* purple active rail in the sidebar + tighter platinum headings */
+.dark-mode .scalar-api-reference .sidebar a.active-item,
+.dark-mode .scalar-api-reference .sidebar .active-item {
   box-shadow: inset 2px 0 0 0 var(--scalar-color-accent);
 }
 .dark-mode h1, .dark-mode h2 { letter-spacing: -0.015em; }
