@@ -345,7 +345,12 @@ async function lookupTemplate(key: string) {
 async function loadSbxCached(c: any) {
   const auth = c.get('auth');
   const id = c.req.param('id');
-  const key = `${auth.role === 'admin' ? '*' : auth.orgId}:${id}`;
+  // Cache key MUST mirror orgScope()'s predicate exactly: only the bare
+  // ADMIN_TOKEN super-admin (no session) gets the cross-org '*' bucket. A
+  // SESSION super-admin is org-scoped by the query below, so sharing the '*'
+  // bucket would serve one org's sandbox row (and its internal_ip → execInvm)
+  // to a super-admin of a different org — cross-tenant command execution.
+  const key = `${auth.role === 'admin' && !auth.sessionId ? '*' : auth.orgId}:${id}`;
   const hit = sbxCache.get(key);
   if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
   const [sbx] = await db.select().from(sandboxes).where(and(
@@ -2225,7 +2230,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // so the edge can add it to its in-memory set immediately without
     // waiting on the follow-up refresh. Fire-and-forget; if NOTIFY fails
     // the 5-min safety-net poll on the edge catches up eventually.
-    db.execute(sqlExpr`SELECT pg_notify('dnah_token_revoked', ${body.token})`).catch(() => {});
+    db.execute(sqlExpr`SELECT pg_notify('pt_token_revoked', ${body.token})`).catch(() => {});
     await audit(auth, 'sandbox.revoke_token', id, c);
     return c.json({ ok: true });
   })
