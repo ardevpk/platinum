@@ -16,7 +16,7 @@ Migration target for the old static `apps/web/` (index/dashboard/admin/docs HTML
 | URL | File | Notes |
 |-----|------|-------|
 | `/` | `app/page.tsx` | Server component, new platinum-themed split landing |
-| `/docs` | `app/docs/page.tsx` | Hash-routed markdown SPA (`#slug[/heading]`). Renders `/docs/<slug>.md` via marked + hljs |
+| `/docs` | `app/docs/page.tsx` | Scalar API reference. Server-builds the live `/openapi.json` + repo `docs/*.md` guides into one document (`_docs/build-spec.ts`), themed platinum via `customCss` (`_docs/theme.ts`). Try-it rides the same-origin `/` proxy |
 | `/dashboard` | `app/dashboard/page.tsx` | Full SPA, ~3400 LOC, **@ts-nocheck** — lifted verbatim from `apps/web/dashboard.html` |
 | `/_admin` | rewritten to `/admin` → `app/admin/page.tsx` | **@ts-nocheck**, uses htm + xterm + lucide |
 
