@@ -17,26 +17,26 @@ const inter = Inter({
 });
 
 export const metadata: Metadata = {
-  title: "Platinum — hardware-isolated sandboxes for AI agents",
+  title: "Platinum — hardware-isolated compute units for AI agents",
   description:
-    "Bare-metal sandbox cloud for AI agents. Cloud Hypervisor microVM per sandbox. 14ms warm-start. E2B + Daytona drop-in. Apache 2.0, self-hostable.",
+    "Bare-metal compute cloud for AI agents. Cloud Hypervisor microVM per compute unit. 14ms warm-start. E2B + Daytona drop-in. Apache 2.0, self-hostable.",
   icons: {
     icon:
-      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ctext y='20' font-size='20' font-family='monospace' fill='%23fafafb'%3E%E2%AC%A2%3C/text%3E%3C/svg%3E",
+      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
     apple:
-      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230a0a0a'/%3E%3Ctext y='19' x='2' font-size='20' font-family='monospace' fill='%23fafafb'%3E%E2%AC%A2%3C/text%3E%3C/svg%3E",
+      "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' fill='%230a0a0a'/%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
   },
   openGraph: {
-    title: "Platinum — hardware-isolated sandboxes",
+    title: "Platinum — hardware-isolated compute units",
     description:
-      "One Cloud Hypervisor microVM per sandbox. KVM-backed. 14ms warm-start. Drop-in for the E2B and Daytona SDKs.",
+      "One Cloud Hypervisor microVM per compute unit. KVM-backed. 14ms warm-start. Drop-in for the E2B and Daytona SDKs.",
     type: "website",
     url: "https://platinum.com/",
     images: ["/aec-cover.png"],
   },
   twitter: {
     card: "summary_large_image",
-    title: "Platinum — hardware-isolated sandboxes for AI agents",
+    title: "Platinum — hardware-isolated compute units for AI agents",
     description: "Apache 2.0 · self-hostable · 14ms warm-start",
     images: ["/aec-cover.png"],
   },

@@ -685,7 +685,7 @@ function Login({ onAuthed }) {
   return h('div', { className: 'min-h-screen flex items-center justify-center px-5' },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
       h('div', { className: 'flex items-center gap-2 mb-1 text-brand-500' },
-        h('span', null, '⬢'),
+        h('span', { className: 'bg-brand-500 block', style: { width: 13, height: 13 } }),
         h('span', { className: 'text-zinc-100 font-medium' }, 'Platinum'),
       ),
       h('div', { className: 'text-[13px] text-zinc-500 mb-5' },
@@ -870,7 +870,7 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 // ── sidebar ────────────────────────────────────────────────────────
 function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
   const items = [
-    ['sandboxes', 'Sandboxes'],
+    ['sandboxes', 'Compute units'],
     ['templates', 'Templates'],
     ['volumes',   'Volumes'],
     ['billing',   'Billing'],
@@ -901,7 +901,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
   }, [orgMenuOpen]);
   return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-y-auto flex flex-col' },
     h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 gap-2 flex-shrink-0' },
-      h('span', { className: 'text-brand-500 text-[16px] leading-none' }, '⬢'),
+      h('span', { className: 'bg-brand-500 block', style: { width: 14, height: 14 } }),
       h('span', { className: 'text-zinc-100 font-medium text-[15px]' }, 'Platinum'),
     ),
     h('div', { className: 'p-4 border-b border-zinc-900 flex-shrink-0' },
@@ -1074,13 +1074,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
   const sweepFailed = async () => {
     if (!await confirm({
-      title: `Clear ${failedCount} failed-start sandbox${failedCount === 1 ? '' : 'es'}?`,
+      title: `Clear ${failedCount} failed-start compute unit${failedCount === 1 ? '' : 's'}?`,
       body: 'They never started so this just hides the rows. Compute capacity was already released.',
       confirmLabel: 'Clear', danger: true,
     })) return;
     try {
       const r = await api.post('/v1/sandboxes/sweep-failed', {});
-      toast.success(`cleared ${r.swept} failed sandbox${r.swept === 1 ? '' : 'es'}`);
+      toast.success(`cleared ${r.swept} failed compute unit${r.swept === 1 ? '' : 's'}`);
       await refresh();
     } catch { /* toasted */ }
   };
@@ -1115,7 +1115,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       ),
       h('button', {
         onClick: () => setSpawnOpen(true), className: 'btn-primary whitespace-nowrap',
-      }, '+ Spawn sandbox'),
+      }, '+ Spawn compute unit'),
     ),
     spawnModal,
 
@@ -1124,8 +1124,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // now it's an amber strip across the top of the list.
     failedCount > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-3 flex items-center justify-between gap-3' },
       h('span', { className: 'text-[12px] text-amber-300' },
-        '⚠ ', h('strong', { className: 'font-medium' }, failedCount), ' sandbox',
-        failedCount === 1 ? ' ' : 'es ', 'failed to start.',
+        '⚠ ', h('strong', { className: 'font-medium' }, failedCount), ' compute unit',
+        failedCount === 1 ? ' ' : 's ', 'failed to start.',
         h('span', { className: 'text-amber-500/70 ml-2' }, 'Capacity is held until they\'re cleared.'),
       ),
       h('button', { onClick: sweepFailed, className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap' },
@@ -1133,7 +1133,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     ),
 
     h('div', { className: 'flex items-center justify-between text-[11px] text-zinc-600 mb-3' },
-      h('span', null, data.total, ' sandbox', data.total === 1 ? '' : 'es', ' · auto-refresh 4 s · paused when tab hidden'),
+      h('span', null, data.total, ' compute unit', data.total === 1 ? '' : 's', ' · auto-refresh 4 s · paused when tab hidden'),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -1161,13 +1161,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
               ? h('tr', null, h('td', { colSpan: 10, className: 'py-16 text-center' },
                   data.total === 0
                     ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
-                        h('div', { className: 'text-[14px] text-zinc-400' }, 'No sandboxes yet.'),
+                        h('div', { className: 'text-[14px] text-zinc-400' }, 'No compute units yet.'),
                         h('div', { className: 'text-[12px] text-zinc-600 mb-2' },
                           'Spawn one in <1 s — it boots a Cloud Hypervisor microVM with the chosen template.'),
                         h('button', {
                           onClick: () => setSpawnOpen(true),
                           className: 'btn-primary',
-                        }, '+ Spawn sandbox'),
+                        }, '+ Spawn compute unit'),
                       )
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
@@ -1198,10 +1198,10 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     s.state === 'running' && h(IconBtn, { icon: 'shell',  label: 'open shell',             onClick: () => onTerminal(s) }),
                     h(IconBtn, { icon: 'files', label: 'browse share (virtio-fs)', onClick: () => setFilesFor(s) }),
                     s.state === 'running' && h(IconBtn, { icon: 'camera', label: 'snapshots',              onClick: () => setSnapsFor(s) }),
-                    s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause sandbox',          onClick: () => act(s.id, 'pause') }),
-                    s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume sandbox',         onClick: () => act(s.id, 'resume') }),
+                    s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause compute unit',     onClick: () => act(s.id, 'pause') }),
+                    s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume compute unit',    onClick: () => act(s.id, 'resume') }),
                     s.state === 'running' && h(IconBtn, { icon: 'fork',   label: 'fork (snapshot+clone)',  onClick: () => act(s.id, 'fork') }),
-                    h(IconBtn, { icon: 'trash', label: 'delete sandbox', onClick: () => del(s.id), danger: true }),
+                    h(IconBtn, { icon: 'trash', label: 'delete compute unit', onClick: () => del(s.id), danger: true }),
                   ),
                 );
               }),
@@ -1442,7 +1442,7 @@ function ShareFilesModal({ api, sandbox, onClose }) {
       h('div', { className: 'text-[11px] text-zinc-600' },
         mode === 'guest'
           ? 'Guest filesystem via vsock RPC — paths are absolute. Files written here land inside the running VM.'
-          : 'Bypasses vsock — file ops hit the host-side virtio-fs share directly. Works while the sandbox is paused too.'),
+          : 'Bypasses vsock — file ops hit the host-side virtio-fs share directly. Works while the compute unit is paused too.'),
     ),
   );
 }
@@ -1474,7 +1474,7 @@ function SnapshotsModal({ api, sandbox, onClose }) {
   const restore = async (sid) => {
     if (!await confirm({
       title: 'Restore from snapshot?',
-      body: `Sandbox ${sandbox.id}\nfrom snapshot ${sid}\n\nLive in-VM state (RAM, running processes, scratch files) will be REPLACED with the snapshot. Volumes stay attached.`,
+      body: `Compute unit ${sandbox.id}\nfrom snapshot ${sid}\n\nLive in-VM state (RAM, running processes, scratch files) will be REPLACED with the snapshot. Volumes stay attached.`,
       confirmLabel: 'Restore', danger: true,
     })) return;
     try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); onClose(); }
@@ -1843,7 +1843,7 @@ function Templates({ api, me, authedAt }) {
   const del = async (id, name) => {
     if (!await confirm({
       title: `Delete template "${name}"?`,
-      body: 'Sandboxes already running on it keep working; new spawns from this template will fail.',
+      body: 'Compute units already running on it keep working; new spawns from this template will fail.',
       confirmWord: name, confirmLabel: 'Delete', danger: true,
     })) return;
     try { await api.del(`/v1/templates/${id}`); setTick(x => x + 1); }
@@ -1984,7 +1984,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
           h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
       ),
       h('div', null,
-        h('div', { className: 'label' }, 'ready_cmd (optional shell — must exit 0 for sandbox to be considered ready)'),
+        h('div', { className: 'label' }, 'ready_cmd (optional shell — must exit 0 for the compute unit to be considered ready)'),
         h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -fsS http://localhost:8000/health', className: 'input font-mono' }),
       ),
       err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
@@ -2092,7 +2092,7 @@ function Billing({ api, authedAt }) {
   const totalUsd = usage.total_usd ?? usage.totalUsd ?? 0;
 
   const cards = [
-    ['Sandboxes created',       sbxCreated.toLocaleString()],
+    ['Compute units created',   sbxCreated.toLocaleString()],
     ['CPU · core-seconds',      cpuSec.toLocaleString()],
     ['RAM · GiB-seconds',       ramGibSec.toLocaleString(undefined, { maximumFractionDigits: 0 })],
     ['Billing rows',            totalRows.toLocaleString()],
@@ -2248,7 +2248,7 @@ function Webhooks({ api, authedAt }) {
               ? h('tr', null, h('td', { colSpan: 4, className: 'py-12 text-center text-zinc-500' },
                   h('div', { className: 'mb-1 text-zinc-400' }, 'No webhooks yet.'),
                   h('div', { className: 'text-[12px] text-zinc-600 max-w-md mx-auto' },
-                    'Add a URL above and Platinum will POST sandbox lifecycle events ',
+                    'Add a URL above and Platinum will POST compute unit lifecycle events ',
                     '(create / pause / resume / delete / fork / archive) so your service can react.'),
                 ))
               : sorted.map(w =>
@@ -2372,7 +2372,7 @@ function Volumes({ api, me, authedAt }) {
   return h(React.Fragment, null,
     h('div', { className: 'flex flex-wrap items-end gap-2 mb-4' },
       h('div', { className: 'text-[12px] text-zinc-500 mr-auto' },
-        'Persistent ext4 volumes. Attach to a running sandbox at /mnt/data (or any path). Survives sandbox stop / start / delete.'),
+        'Persistent ext4 volumes. Attach to a running compute unit at /mnt/data (or any path). Survives compute unit stop / start / delete.'),
       h('button', {
         onClick: () => { loadSbxs(); setCreateOpen(true); },
         className: 'btn-primary text-[12px]',
@@ -2439,7 +2439,7 @@ function VolumeCreateModal({ api, sbxs, onClose, onDone }) {
   };
   return h(Modal, {
     title: 'New volume',
-    subtitle: 'Allocates an ext4 file on the sandbox\'s host. If a sandbox is picked, the volume is also attached + mounted in one call.',
+    subtitle: 'Allocates an ext4 file on the compute unit\'s host. If a compute unit is picked, the volume is also attached + mounted in one call.',
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
@@ -2450,18 +2450,18 @@ function VolumeCreateModal({ api, sbxs, onClose, onDone }) {
   },
     h('div', { className: 'flex flex-col gap-4' },
       h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Attach to sandbox'),
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Attach to compute unit'),
         h('select', { value: sbxId, onChange: e => setSbxId(e.target.value), className: 'input' },
           h('option', { value: '' }, 'none — just allocate (manual attach later)'),
           sbxs.length === 0
-            ? h('option', { value: '', disabled: true }, '— no running sandboxes —')
+            ? h('option', { value: '', disabled: true }, '— no running compute units —')
             : sbxs.map(s => h('option', { key: s.id, value: s.id },
                 `${s.id.slice(0, 22)} · ${s.region ?? '—'}`)),
         ),
         h('span', { className: 'text-[11px] text-zinc-600' },
           sbxId
-            ? 'Volume will land on this sandbox\'s host and mount immediately.'
-            : 'No sandbox — you\'ll need to attach later via the table\'s "attach" button.'),
+            ? 'Volume will land on this compute unit\'s host and mount immediately.'
+            : 'No compute unit — you\'ll need to attach later via the table\'s "attach" button.'),
       ),
       h('div', { className: 'grid grid-cols-2 gap-3' },
         h('label', { className: 'flex flex-col gap-1' },
@@ -2508,14 +2508,14 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
   return h(Modal, { title: `Attach ${volume.id}`, onClose },
     h('div', { className: 'text-[12px] text-zinc-500 mb-3 leading-relaxed' },
       'Hot-attach via CH ', h('code', { className: 'text-zinc-400' }, 'virtio-blk add-disk'),
-      ' + guest mount (~300 ms). Volumes are host-local in v1, so the sandbox must be on the same host.',
+      ' + guest mount (~300 ms). Volumes are host-local in v1, so the compute unit must be on the same host.',
     ),
-    sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
+    sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading compute units…')
     : h(React.Fragment, null,
-        h('div', { className: 'label' }, `sandbox (${sameHostCount} on same host · others greyed out)`),
+        h('div', { className: 'label' }, `compute unit (${sameHostCount} on same host · others greyed out)`),
         h('select', { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
           sandboxes.length === 0
-            ? h('option', { value: '', disabled: true }, 'no running sandboxes — spawn one first')
+            ? h('option', { value: '', disabled: true }, 'no running compute units — spawn one first')
             : sandboxes.map(s => {
                 const sHost = s.hostId ?? s.host_id;
                 const sameHost = sHost === volHost;
@@ -2524,7 +2524,7 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
               }),
         ),
         sameHostCount === 0 && sandboxes.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' },
-          'All your running sandboxes are on a different host than this volume. Either delete + recreate the volume via "+ new volume" picking one of your sandboxes, or spawn a fresh sandbox on the volume\'s host.'),
+          'All your running compute units are on a different host than this volume. Either delete + recreate the volume via "+ new volume" picking one of your compute units, or spawn a fresh compute unit on the volume\'s host.'),
         h('div', { className: 'label' }, 'mount path'),
         h('input', { value: mount, onChange: e => setMount(e.target.value), className: 'input mb-4', placeholder: '/mnt/data' }),
         h('div', { className: 'flex justify-end gap-2' },
@@ -2582,10 +2582,10 @@ function Cluster({ api, me, authedAt }) {
     catch { /* toasted */ }
   };
   const delHost = async (id, sandboxCount) => {
-    if (sandboxCount > 0) { toast.error(`drain + delete ${sandboxCount} sandbox(es) first`); return; }
+    if (sandboxCount > 0) { toast.error(`drain + delete ${sandboxCount} compute unit(s) first`); return; }
     if (!await confirm({
       title: 'Remove host from registry?',
-      body: `${id}\n\nUnderlying machine is NOT shut down. Refuses if any sandbox or volume still references it.`,
+      body: `${id}\n\nUnderlying machine is NOT shut down. Refuses if any compute unit or volume still references it.`,
       confirmLabel: 'Remove', danger: true,
     })) return;
     try { await api.del(`/v1/admin/hosts/${id}`); toast.success('removed'); refresh(); }
@@ -2647,7 +2647,7 @@ function Cluster({ api, me, authedAt }) {
           h('tr', null,
             h('th', null, 'id'), h('th', null, 'state'), h('th', null, 'region/zone'),
             h('th', null, 'public ip'), h('th', null, 'capacity'), h('th', null, 'allocated'),
-            h('th', null, 'actual cpu'), h('th', null, 'sandboxes'),
+            h('th', null, 'actual cpu'), h('th', null, 'compute'),
             h('th', null, 'pricing · spend'),
             h('th', null, 'last hb'),
             h('th', { className: 'text-right' }, 'actions'),
@@ -2931,7 +2931,7 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
     const self = userId === me?.user?.id;
     const ok = await confirm(self
       ? { title: 'Leave this organization?', body: 'You can be re-invited later by any owner or admin.', confirmLabel: 'Leave', danger: true }
-      : { title: `Remove ${email}?`, body: 'They lose access to every sandbox + key scoped to this org.', confirmLabel: 'Remove', danger: true });
+      : { title: `Remove ${email}?`, body: 'They lose access to every compute unit + key scoped to this org.', confirmLabel: 'Remove', danger: true });
     if (!ok) return;
     try { await api.del('/v1/auth/orgs/members/' + userId); }
     catch (e) { toast.error(String(e?.message || e)); return; }
@@ -3111,7 +3111,7 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
         h(CopyButton, { value: publicApiUrl(), label: 'copy' }),
       ),
       h('div', { className: 'flex items-center gap-2 text-[12px]' },
-        h('span', { className: 'text-zinc-500 w-32' }, 'Sandbox URL pattern'),
+        h('span', { className: 'text-zinc-500 w-32' }, 'Compute unit URL pattern'),
         h('code', { className: 'flex-1 frame bg-black text-zinc-400 px-2 py-1' }, 'https://<port>-<sbxid>.sbx.' + (publicApiUrl().replace(/^https?:\/\/api\./, '').replace(/^https?:\/\//, ''))),
       ),
     ),

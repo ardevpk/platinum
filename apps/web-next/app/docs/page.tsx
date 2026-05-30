@@ -44,7 +44,7 @@ const NAV: { section: string; items: { slug: string; title: string }[] }[] = [
     { slug: 'quickstart',  title: 'Quickstart' },
     { slug: 'auth',        title: 'Authentication' },
   ]},
-  { section: 'Sandboxes', items: [
+  { section: 'Compute units', items: [
     { slug: 'sandboxes',   title: 'Lifecycle' },
     { slug: 'exec-files',  title: 'Exec & files' },
     { slug: 'virtio-fs',   title: 'virtio-fs share' },
@@ -187,7 +187,7 @@ export default function DocsPage() {
         <aside className="sidebar w-60 shrink-0 border-r border-zinc-900 min-h-screen sticky top-0">
           <div className="h-14 flex items-center px-5 border-b border-zinc-900">
             <a href="/" className="flex items-center gap-2 text-[13px]">
-              <span className="text-brand-500 text-lg">⬢</span>
+              <span className="bg-brand-500 block" style={{ width: 13, height: 13 }} />
               <span className="font-medium text-zinc-100">Platinum</span>
               <span className="text-zinc-600 text-[11px]">· docs</span>
             </a>

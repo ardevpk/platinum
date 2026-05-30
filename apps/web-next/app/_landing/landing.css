@@ -204,9 +204,75 @@
 .landing-root .pt-scroll::-webkit-scrollbar-thumb { background: var(--pt-800); }
 .landing-root .pt-scroll::-webkit-scrollbar-thumb:hover { background: var(--pt-machined); }
 
+/* ── WebGL journey stage + overlays (left pane) ──────────────────────── */
+.landing-root .pt-journey-stage {
+  background: transparent;
+  z-index: 1;
+}
+
+/* quiet CTA — understated underline link, not a loud button */
+.landing-root .pt-cta-quiet {
+  display: inline-flex; align-items: center;
+  font-size: 12px; letter-spacing: 0.02em; color: var(--pt-400);
+  border-bottom: 1px solid var(--pt-700); padding-bottom: 3px;
+  transition: color 0.16s ease, border-color 0.16s ease;
+}
+.landing-root .pt-cta-quiet:hover { color: var(--pt-100); border-color: var(--pt-300); }
+
+/* scene quote — bottom-right, muted, crossfades per scene (JS-driven opacity).
+ * Single line, never wraps. */
+.landing-root .pt-quote {
+  font-size: 15px;
+  letter-spacing: 0.005em;
+  color: var(--pt-300);
+  text-align: right;
+  white-space: nowrap;
+  line-height: 1.3;
+  pointer-events: none;
+  /* dark halo so the light text stays legible over the bright Planck foam */
+  text-shadow: 0 1px 6px rgba(7, 6, 13, 0.85), 0 0 2px rgba(7, 6, 13, 0.9);
+  transition: opacity 0.45s ease, transform 0.45s ease;
+}
+
+.landing-root .pt-hud {
+  position: absolute; inset: 0; z-index: 2; pointer-events: none;
+}
+/* readout sits in the same 60px top band as the left-pane wordmark and the
+ * right-pane nav, vertically centred and mirrored across the divider. */
+.landing-root .pt-hud-readout {
+  position: absolute; right: 28px; top: 0; height: 60px;
+  display: flex; flex-direction: column; justify-content: center; align-items: flex-end;
+  text-align: right;
+}
+.landing-root .pt-hud-value {
+  font-size: 15px; color: var(--pt-100); letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums; line-height: 1.2;
+}
+/* real digits raised via CSS — keeps every digit on the same baseline
+ * (the old Unicode superscripts mixed glyph blocks, so ¹ and ⁷ misaligned). */
+.landing-root .pt-hud-exp {
+  font-size: 0.66em; position: relative; top: -0.42em; letter-spacing: 0.04em;
+}
+.landing-root .pt-hud-unit { color: var(--pt-500); }
+
+.landing-root .pt-caption {
+  position: absolute; left: 34px; top: 88px; z-index: 2;
+  max-width: 64%; pointer-events: none;
+}
+.landing-root .pt-caption-index { font-size: 10px; letter-spacing: 0.22em; color: var(--pt-500); }
+.landing-root .pt-caption-title {
+  font-size: clamp(20px, 2.4vw, 28px); font-weight: 500;
+  margin-top: 7px; letter-spacing: -0.012em; line-height: 1.05;
+}
+.landing-root .pt-caption-sub { font-size: 12.5px; color: var(--pt-400); margin-top: 6px; line-height: 1.5; max-width: 34ch; }
+.landing-root .pt-caption-score {
+  margin-top: 14px; font-size: 10px; letter-spacing: 0.18em; text-transform: uppercase; color: var(--pt-500);
+}
+.landing-root .pt-caption-score span { color: var(--pt-accent); font-size: 15px; margin-left: 8px; letter-spacing: 0; }
+
 /* ── responsive: collapse the split layout on tablet/phone ───────────── */
 @media (max-width: 1023px) {
-  .landing-root .pt-left  { position: static !important; width: 100% !important; min-height: auto !important; }
+  .landing-root .pt-left  { position: relative !important; width: 100% !important; height: 64vh !important; min-height: 380px !important; }
   .landing-root .pt-right { width: 100% !important; height: auto !important; overflow: visible !important; }
   .landing-root .pt-hex-stage { height: 280px !important; }
 }

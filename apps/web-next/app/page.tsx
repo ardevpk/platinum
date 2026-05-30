@@ -3,7 +3,10 @@
 
 import './_landing/landing.css';
 import LandingCtaProbe from './_landing/cta-probe';
-import Hex3DMount from './_landing/hex-3d-mount';
+import JourneyMount from './_landing/journey-mount';
+import JourneyNoiseBg from './_landing/journey-noise-bg';
+import JourneyQuote from './_landing/journey-quote';
+import ScaleHud from './_landing/scale-hud';
 import RightPane from './_landing/right-pane';
 import InstallCode from './_landing/install-code';
 import WheelForwarder from './_landing/wheel-forwarder';
@@ -18,6 +21,7 @@ export default function Home() {
       <aside
         className="pt-left pt-frame-r"
         style={{
+          position: 'relative',
           width: '42%',
           height: '100vh',
           display: 'flex',
@@ -26,45 +30,46 @@ export default function Home() {
           overflow: 'hidden',
         }}
       >
+        {/* frosted-glass noise backdrop (ours, GrainGradient-based) */}
+        <JourneyNoiseBg />
+        {/* full-bleed WebGL journey — composites on top, transparent where empty */}
+        <JourneyMount />
+        {/* subtle depth vignette over the scene */}
+        <div className="pt-vignette" style={{ position: 'absolute', inset: 0, zIndex: 2, pointerEvents: 'none' }} />
+
+        {/* scale readout rail — the only on-canvas text */}
+        <ScaleHud />
+
         {/* header: just the wordmark */}
         <header
-          className="pt-frame-b flex items-center px-8"
-          style={{ height: 60, flexShrink: 0 }}
+          className="flex items-center px-8"
+          style={{ height: 60, flexShrink: 0, position: 'relative', zIndex: 3 }}
         >
           <a href="/" className="flex items-center gap-3">
-            <span style={{ color: 'var(--pt-100)', fontSize: 18 }}>⬢</span>
+            <span style={{ width: 12, height: 12, background: 'var(--pt-100)', display: 'block' }} />
             <span style={{ color: 'var(--pt-100)', letterSpacing: '0.22em', fontSize: 12 }}>
               PLATINUM
             </span>
           </a>
         </header>
 
-        {/* the WebGL piece fills the available space */}
-        <Hex3DMount />
+        {/* the journey owns the whole pane */}
+        <div style={{ flex: '1 1 auto', minHeight: 0 }} />
 
-        {/* body: just the headline and one CTA. nothing else. */}
-        <div className="px-12 pb-14 pt-4" style={{ flexShrink: 0 }}>
-          <h1
-            className="pt-metal"
-            style={{
-              fontSize: 'clamp(36px, 4.2vw, 58px)',
-              lineHeight: 0.98,
-              letterSpacing: '-0.028em',
-              fontWeight: 500,
-              marginBottom: 32,
-            }}
-          >
-            Hardware-isolated<br />
-            sandboxes<br />
-            for AI agents.
-          </h1>
-
-          <a id="hero-cta-primary" href="/dashboard#login" className="pt-btn-primary">
-            Get Started <span style={{ marginLeft: 6 }}>→</span>
-          </a>
-          {/* probe-managed CTA swap target — kept hidden so the probe's
-              classList toggle has something to grab without changing layout. */}
-          <a id="hero-signup" href="/dashboard#signup" className="hidden" />
+        {/* bottom bar — quiet CTA left, scene quote right (same baseline) */}
+        <div
+          className="px-12 pb-12 flex items-end justify-between"
+          style={{ flexShrink: 0, position: 'relative', zIndex: 3, gap: '1.5rem' }}
+        >
+          <div>
+            <a id="hero-cta-primary" href="/dashboard#login" className="pt-cta-quiet">
+              Get Started <span style={{ marginLeft: 5 }}>→</span>
+            </a>
+            {/* probe-managed CTA swap target — kept hidden so the probe's
+                classList toggle has something to grab without changing layout. */}
+            <a id="hero-signup" href="/dashboard#signup" className="hidden" />
+          </div>
+          <JourneyQuote />
         </div>
 
         <LandingCtaProbe />
@@ -85,8 +90,7 @@ export default function Home() {
             maxWidth: 720,
             marginBottom: 40,
           }}>
-            Sandboxes that live <strong className="pt-metal" style={{ fontWeight: 600 }}>inside KVM</strong>.
-            One Cloud Hypervisor microVM per sandbox — built for{' '}
+            Compute units that live <strong className="pt-metal" style={{ fontWeight: 600 }}>inside KVM</strong> — built for{' '}
             <strong className="pt-metal" style={{ fontWeight: 600 }}>consumer-scale agent fleets</strong>{' '}
             and the largest enterprise platforms.
           </p>
@@ -110,13 +114,13 @@ export default function Home() {
             }}
           >
             {[
-              { n: '01', t: 'Real isolation.',           b: 'One CH microVM per sandbox. KVM is the boundary — kernel-CVE blast radius stops at the VM.' },
-              { n: '02', t: 'vsock-only guest.',         b: 'In-VM agent listens on AF_VSOCK only. No TCP, no shared L2 between sandboxes.' },
+              { n: '01', t: 'Real isolation.',           b: 'One CH microVM per compute unit. KVM is the boundary — kernel-CVE blast radius stops at the VM.' },
+              { n: '02', t: 'vsock-only guest.',         b: 'In-VM agent listens on AF_VSOCK only. No TCP, no shared L2 between compute units.' },
               { n: '03', t: 'No kernel mods.',           b: 'Stock distro kernel. No DKMS, no out-of-tree drivers. Secure Boot on works fine.' },
               { n: '04', t: 'Cross-host by default.',    b: 'Pause in PAR1, resume in PAR2. S3 CAS for memory + rootfs. 4 ms pause window.' },
               { n: '05', t: 'API parity.',               b: 'Drop-in for the E2B and Daytona SDKs. Same templateID body, /pause, /resume, /files/watch.' },
               { n: '06', t: 'Agent-native.',             b: 'MCP server, llms.txt, OpenAPI 3.1, agent skill. One line into Claude Code, Cursor, Windsurf.' },
-              { n: '07', t: 'virtio-fs share.',          b: 'Every sandbox gets /mnt/dnah-share. Bulk file transfer through host page cache, not JSON.' },
+              { n: '07', t: 'virtio-fs share.',          b: 'Every compute unit gets /mnt/dnah-share. Bulk file transfer through host page cache, not JSON.' },
               { n: '08', t: 'Signed snapshots.',         b: 'Ed25519 over (sandbox_id, snapshot_id, manifest_hash, size, ts). Restore rejects tampered.' },
               { n: '09', t: 'Add hosts in 5 seconds.',   b: 'Mint a bootstrap token, run curl /install.sh | sudo bash on Ubuntu. Self-registers. No Ansible.' },
             ].map(c => (
@@ -237,7 +241,7 @@ export default function Home() {
                 <text x="676"  y="158" fill="#a1a1aa" fontSize="12">snapshot signer <tspan fill="#52525b">(Ed25519)</tspan></text>
                 <line x1="656" y1="178" x2="1044" y2="178" stroke="#1a1a1d"/>
                 <text x="656" y="200" fill="#fafafa" fontSize="13">Postgres</text>
-                <text x="724" y="200" fill="#71717a" fontSize="11">— orgs · sandboxes · audit · billing</text>
+                <text x="724" y="200" fill="#71717a" fontSize="11">— orgs · compute units · audit · billing</text>
                 <text x="656" y="222" fill="#52525b" fontSize="10.5">single source of truth</text>
               </g>
               <path d="M 260 86 C 380 86, 540 86, 640 86" stroke="#71717a" strokeWidth="1.5" fill="none" markerEnd="url(#lp-zinc)"/>
@@ -245,7 +249,7 @@ export default function Home() {
 
               <g>
                 <rect x="40" y="290" width="1020" height="200" fill="#0a0a0c" stroke="#27272a"/>
-                <text x="56"   y="312" fill="#71717a" fontSize="10" letterSpacing="1.2">SANDBOX HOST</text>
+                <text x="56"   y="312" fill="#71717a" fontSize="10" letterSpacing="1.2">COMPUTE HOST</text>
                 <text x="1044" y="312" fill="#52525b" fontSize="10" textAnchor="end">BARE METAL · KVM · STOCK KERNEL</text>
 
                 <rect x="56" y="330" width="280" height="140" fill="#08080a" stroke="#1a1a1d"/>
@@ -255,13 +259,13 @@ export default function Home() {
                 <text x="68" y="390" fill="#52525b" fontSize="11">HMAC token · auto-resume</text>
                 <line x1="68" y1="404" x2="324" y2="404" stroke="#18181b"/>
                 <text x="68" y="424" fill="#22d3ee" fontSize="12">virtiofsd</text>
-                <text x="68" y="442" fill="#a1a1aa" fontSize="11">per-sandbox · exports</text>
+                <text x="68" y="442" fill="#a1a1aa" fontSize="11">per compute unit · exports</text>
                 <text x="68" y="458" fill="#a1a1aa" fontSize="11">&lt;jail&gt;/share via virtio-fs</text>
 
                 <rect x="356" y="330" width="404" height="140" fill="#08080a" stroke="#1a1a1d"/>
                 <text x="368" y="350" fill="#e8e8ec" fontSize="12">host-agent</text>
                 <text x="438" y="350" fill="#52525b" fontSize="11">(Go, root)</text>
-                <text x="368" y="372" fill="#a1a1aa" fontSize="11">▸ spawns cloud-hypervisor per sandbox</text>
+                <text x="368" y="372" fill="#a1a1aa" fontSize="11">▸ spawns cloud-hypervisor per compute unit</text>
                 <text x="368" y="390" fill="#a1a1aa" fontSize="11">▸ TAP/IP allocator on dnah-br0 (10.42/16)</text>
                 <text x="368" y="408" fill="#a1a1aa" fontSize="11">▸ XFS reflink rootfs · KSM dedup · S3 archive</text>
                 <text x="368" y="426" fill="#a1a1aa" fontSize="11">▸ vsock-rpc proxy :18048 (TLS+mTLS+bearer)</text>
@@ -270,7 +274,7 @@ export default function Home() {
 
                 <rect x="780" y="330" width="262" height="140" fill="#08080a" stroke="#3c3c44"/>
                 <text x="792"  y="350" fill="#e8e8ec" fontSize="12">CH microVM</text>
-                <text x="1030" y="350" fill="#52525b" fontSize="10" textAnchor="end">per sandbox</text>
+                <text x="1030" y="350" fill="#52525b" fontSize="10" textAnchor="end">per compute unit</text>
                 <text x="792" y="372" fill="#e8e8ec" fontSize="11">invm-agent</text>
                 <text x="868" y="372" fill="#52525b" fontSize="10">(Go, 2.8 MB)</text>
                 <text x="792" y="390" fill="#71717a" fontSize="10.5">listens on AF_VSOCK :18047</text>
@@ -323,7 +327,7 @@ export default function Home() {
                   <text x="14" y="22"  fill="#34d399" fontSize="12">network</text>
                   <text x="14" y="42"  fill="#a1a1aa" fontSize="11">virtio-net · dnah-br0</text>
                   <text x="14" y="60"  fill="#a1a1aa" fontSize="11">10.42.0.0/16 · nft egress per sbx</text>
-                  <text x="14" y="78"  fill="#52525b" fontSize="10.5">cross-sandbox L2 drop</text>
+                  <text x="14" y="78"  fill="#52525b" fontSize="10.5">cross-compute L2 drop</text>
                 </g>
               </g>
             </svg>

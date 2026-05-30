@@ -186,7 +186,7 @@ export function SpawnSandboxModal({
   };
 
   return h(Modal, {
-    title: 'Spawn sandbox',
+    title: 'Spawn compute unit',
     subtitle: 'Cloud Hypervisor microVM · typically up in ~1 s on a warm pool',
     onClose: () => !busy && onClose?.(),
     wide: true,
@@ -202,7 +202,7 @@ export function SpawnSandboxModal({
         onClick: submit,
         disabled: busy || !tpl,
         className: 'px-3 py-1.5 text-[12px] bg-zinc-100 text-zinc-950 font-medium hover:bg-zinc-50 disabled:opacity-50 disabled:cursor-not-allowed',
-      }, busy ? 'spawning…' : 'Spawn sandbox'),
+      }, busy ? 'spawning…' : 'Spawn compute unit'),
     ),
   },
     h('div', { className: 'flex flex-col gap-4' },

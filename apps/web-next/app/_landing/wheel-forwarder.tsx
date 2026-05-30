@@ -7,6 +7,7 @@
 // through untouched — no double-scrolling.
 
 import { useEffect } from 'react';
+import { getLenis } from './journey-store';
 
 export default function WheelForwarder({
   targetSelector = '[data-pt-scroll-target]',
@@ -28,7 +29,14 @@ export default function WheelForwarder({
         e.deltaMode === 2 /* DOM_DELTA_PAGE */ ? window.innerHeight :
         1; /* DOM_DELTA_PIXEL */
 
-      target.scrollTop += e.deltaY * scale;
+      // Route through Lenis when present so the eased scroll (and the journey
+      // progress derived from it) stays consistent; fall back to native.
+      const lenis = getLenis();
+      if (lenis) {
+        lenis.scrollTo(lenis.targetScroll + e.deltaY * scale, {});
+      } else {
+        target.scrollTop += e.deltaY * scale;
+      }
       e.preventDefault();
     };
 

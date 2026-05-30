@@ -275,7 +275,7 @@ const Login = ({ hint }) => {
     <div class="min-h-screen grid-bg flex items-center justify-center px-4">
       <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
         <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
-          <span class="text-zinc-200">⬢</span>
+          <span class="bg-zinc-200 block" style=${{ width: 13, height: 13 }}></span>
           <span class="text-sm font-medium">platinum</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
         </div>
@@ -306,7 +306,7 @@ const OverviewBar = ({ data }) => {
   return html`
     <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
       <${Stat} label="hosts"        value=${(data?.hosts || []).length} sub=${`${(data?.hosts || []).filter(h => h.state === 'ready').length} ready`} />
-      <${Stat} label="running"      value=${running} sub="sandboxes" />
+      <${Stat} label="running"      value=${running} sub="compute units" />
       <${Stat} label="provisioning" value=${provisioning} sub="in flight" />
       <${Stat} label="templates"    value=${(data?.templates || []).length} sub="available" />
     </div>`;
@@ -345,12 +345,12 @@ const HostActions = ({ host, onAction }) => {
   };
   const remove = async () => {
     const label = host.id.slice(0, 24);
-    if (!confirm(`DELETE ${label}?\n\nIrreversible. The host's row + apiKey are removed from the DB. Any sandboxes still on it must be drained first or the delete will be refused.`)) return;
+    if (!confirm(`DELETE ${label}?\n\nIrreversible. The host's row + apiKey are removed from the DB. Any compute units still on it must be drained first or the delete will be refused.`)) return;
     setBusy('delete');
     try {
       const r = await fetch(`/v1/admin/hosts/${host.id}`, { method: 'DELETE', credentials: 'include' });
       const j = await r.json().catch(() => ({}));
-      if (!r.ok) alert(`delete failed: ${r.status} ${j.error || ''}${j.sandbox_count ? ` (${j.sandbox_count} sandbox(es) — drain first)` : ''}`);
+      if (!r.ok) alert(`delete failed: ${r.status} ${j.error || ''}${j.sandbox_count ? ` (${j.sandbox_count} compute unit(s) — drain first)` : ''}`);
       else onAction?.(`${label} deleted`);
     } finally { setBusy(null); }
   };
@@ -359,13 +359,13 @@ const HostActions = ({ host, onAction }) => {
   return html`
     <div class="flex items-center gap-0.5">
       ${st !== 'ready' && st !== 'lost' && html`
-        <${IconBtn} icon=${Play} label=${st === 'verifying' ? 'force ready (skip self-test)' : 'enable (scheduler will place sandboxes)'} tone="success" loading=${busy === 'ready'} onClick=${() => setState('ready', {confirm: st === 'verifying', warning: 'self-test has not signalled ready yet. Force only if you trust this host.'})} />
+        <${IconBtn} icon=${Play} label=${st === 'verifying' ? 'force ready (skip self-test)' : 'enable (scheduler will place compute units)'} tone="success" loading=${busy === 'ready'} onClick=${() => setState('ready', {confirm: st === 'verifying', warning: 'self-test has not signalled ready yet. Force only if you trust this host.'})} />
       `}
       ${st === 'ready' && html`
-        <${IconBtn} icon=${Pause} label="drain (existing sandboxes keep running, no new placements)" loading=${busy === 'draining'} onClick=${() => setState('draining')} />
+        <${IconBtn} icon=${Pause} label="drain (existing compute units keep running, no new placements)" loading=${busy === 'draining'} onClick=${() => setState('draining')} />
       `}
       ${st !== 'quarantined' && st !== 'verifying' && html`
-        <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing sandboxes here. Operator must re-enable manually.'})} />
+        <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing compute units here. Operator must re-enable manually.'})} />
       `}
       <${IconBtn} icon=${Trash2} label="delete host (irreversible)" tone="danger" loading=${busy === 'delete'} onClick=${remove} />
     </div>`;
@@ -464,11 +464,11 @@ const HostStoragePanel = ({ host }) => {
         <div class="flex justify-between"><span class="text-zinc-500">bytes</span><span class="text-zinc-300 tabular-nums">${fmtBytes(seg.bytes)}</span></div>
         ${seg.count ? html`<div class="flex justify-between"><span class="text-zinc-500">files</span><span class="text-zinc-300 tabular-nums">${seg.count.toLocaleString()}</span></div>` : null}
         ${name === 'other'   ? html`<div class="text-zinc-600">space used by the OS + non-platinum data (Linux, /opt/platinum, /var/log, swap, …)</div>` : null}
-        ${name === 'vms'        ? html`<div class="text-zinc-600">per-sandbox disk + virtiofsd share. XFS reflinks: most of these bytes are shared with templates/${"<"}id${">"}/rootfs.ext4.</div>` : null}
-        ${name === 'snapshots'  ? html`<div class="text-zinc-600">cloud-hypervisor memory snapshots + manifest files per snapshotted sandbox.</div>` : null}
+        ${name === 'vms'        ? html`<div class="text-zinc-600">per-compute-unit disk + virtiofsd share. XFS reflinks: most of these bytes are shared with templates/${"<"}id${">"}/rootfs.ext4.</div>` : null}
+        ${name === 'snapshots'  ? html`<div class="text-zinc-600">cloud-hypervisor memory snapshots + manifest files per snapshotted compute unit.</div>` : null}
         ${name === 'volumes'    ? html`<div class="text-zinc-600">long-lived attached volumes (per-org persistent disks).</div>` : null}
         ${name === 'builds'     ? html`<div class="text-zinc-600">template build scratch + the invm-agent binary shipped by install.sh.</div>` : null}
-        ${name === 'logs'       ? html`<div class="text-zinc-600">per-sandbox stdout/stderr captures + chunked log archives.</div>` : null}
+        ${name === 'logs'       ? html`<div class="text-zinc-600">per-compute-unit stdout/stderr captures + chunked log archives.</div>` : null}
       </div>`;
   };
 
@@ -651,7 +651,7 @@ const SandboxRow = ({ s, token, onAction, onShell }) => {
       <td class="text-zinc-500 text-[11px]">${ageStr(s.createdAt)}</td>
       <td class="px-3">
         <div class="flex items-center gap-0.5 justify-end">
-          <${IconBtn} icon=${TerminalIcon} label=${canShell ? 'open shell' : 'shell needs running sandbox + ip'} disabled=${!canShell} tone="primary" onClick=${() => onShell?.(s)} />
+          <${IconBtn} icon=${TerminalIcon} label=${canShell ? 'open shell' : 'shell needs running compute unit + ip'} disabled=${!canShell} tone="primary" onClick=${() => onShell?.(s)} />
           ${s.state === 'running' && html`
             <${IconBtn} icon=${Pause}  label="pause"    loading=${busy === 'pause'}    onClick=${() => do_('pause')} />
             <${IconBtn} icon=${Camera} label="snapshot" loading=${busy === 'snapshot'} onClick=${() => do_('snapshot')} />
@@ -690,7 +690,7 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
         <div class="flex-1"></div>
       </div>
       ${filtered.length === 0
-        ? html`<div class="p-8 text-center text-xs text-zinc-500">${list.length === 0 ? 'no sandboxes yet. click "new sandbox" or POST /v1/sandboxes.' : `nothing in '${filter}' state.`}</div>`
+        ? html`<div class="p-8 text-center text-xs text-zinc-500">${list.length === 0 ? 'no compute units yet. click "new compute unit" or POST /v1/sandboxes.' : `nothing in '${filter}' state.`}</div>`
         : html`
           <div class="overflow-x-auto">
             <table class="w-full text-xs">
@@ -821,7 +821,7 @@ const NewTemplateModal = ({ token, onClose, onCreated }) => {
         <${Field} label="docker image" hint='must include a pinned tag (e.g. "ubuntu:22.04") or a digest (e.g. "@sha256:..."). ":latest" is rejected'>
           <${Input} required value=${image} onInput=${(e) => setImage(e.target.value)} placeholder="ubuntu:22.04 · python:3.13-slim · postgres:16-alpine" />
         <//>
-        <${Field} label="entrypoint (optional)" hint='shell command to run as the user app inside the sandbox. defaults to "sleep infinity" if omitted; for postgres/redis images this auto-discovers from CMD/ENTRYPOINT'>
+        <${Field} label="entrypoint (optional)" hint='shell command to run as the user app inside the compute unit. defaults to "sleep infinity" if omitted; for postgres/redis images this auto-discovers from CMD/ENTRYPOINT'>
           <${Input} value=${entrypoint} onInput=${(e) => setEntrypoint(e.target.value)} placeholder="sleep infinity" />
         <//>
         <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1 mt-4">resources</div>
@@ -1006,7 +1006,7 @@ const CommandsView = ({ commands }) => {
   return html`
     <table class="w-full text-xs">
       <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-        <th class="py-2 px-3">time</th><th>op</th><th>sandbox</th><th>host</th><th>status</th><th class="px-3">error</th>
+        <th class="py-2 px-3">time</th><th>op</th><th>compute</th><th>host</th><th>status</th><th class="px-3">error</th>
       </tr></thead>
       <tbody>${commands.map(c => html`
         <tr key=${c.id} class="border-b border-zinc-900">
@@ -1034,7 +1034,7 @@ const CommandsTab = ({ token }) => {
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
         <div class="relative flex-1 max-w-md min-w-[240px]">
           <input value=${q} onChange=${e => setQ(e.target.value)}
-                 placeholder="search op · sandbox · host · error…"
+                 placeholder="search op · compute · host · error…"
                  class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
           <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
         </div>
@@ -1049,7 +1049,7 @@ const CommandsTab = ({ token }) => {
         data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no commands match.</div>` : html`
         <table class="w-full text-xs">
           <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-            <th class="py-2 px-3">time</th><th>op</th><th>sandbox</th><th>host</th><th>status</th><th class="px-3">error</th>
+            <th class="py-2 px-3">time</th><th>op</th><th>compute</th><th>host</th><th>status</th><th class="px-3">error</th>
           </tr></thead>
           <tbody>${data.rows.map(c => html`
             <tr key=${c.id} class="border-b border-zinc-900">
@@ -1190,7 +1190,7 @@ const EventsView = ({ token }) => {
         <table class="w-full text-xs">
           <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
             <th class="py-2 px-3">time</th><th>sev</th><th>kind</th>
-            <th>host</th><th>sandbox</th><th class="pr-3">message</th>
+            <th>host</th><th>compute</th><th class="pr-3">message</th>
           </tr></thead>
           <tbody>${rows.map((e, i) => html`
             <tr key=${i} class="border-b border-zinc-900 align-top">
@@ -1437,16 +1437,16 @@ const CapacityView = ({ token }) => {
         <${Stat} label="CPU tickets" value=${html`<span class=${cpuPctColor}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
         <${Stat} label="CPU actual"  value=${html`<span class=${realCpuColor}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
         <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
-        <${Stat} label="running"      value=${cc.running_sbx} sub="sandboxes" />
+        <${Stat} label="running"      value=${cc.running_sbx} sub="compute units" />
         <${Stat} label="warm pool"    value=${cc.warm_pool_current} sub="ready to claim" />
-        <${Stat} label="headroom"     value=${cc.headroom_std} sub=${`× ${cc.std_ram_mb} MiB sandboxes`} />
+        <${Stat} label="headroom"     value=${cc.headroom_std} sub=${`× ${cc.std_ram_mb} MiB compute units`} />
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-[1.4fr_1fr] gap-2">
         <${Card} title="hosts — sorted by RAM utilization">
           <${HostBars} hosts=${hosts} />
         <//>
-        <${Card} title="sandboxes created · last 24h">
+        <${Card} title="compute units created · last 24h">
           <div class="p-3">
             <${Sparkline} points=${hourly_created} />
           </div>
@@ -1556,7 +1556,7 @@ const StuckView = ({ token }) => {
   return html`
     <table class="w-full text-xs">
       <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-        <th class="py-2 px-3">started</th><th>op</th><th>sandbox</th><th>host</th><th class="px-3">status</th>
+        <th class="py-2 px-3">started</th><th>op</th><th>compute</th><th>host</th><th class="px-3">status</th>
       </tr></thead>
       <tbody>${data.map(r => html`
         <tr key=${r.id} class="border-b border-zinc-900">
@@ -1638,7 +1638,7 @@ const classifyTemplate = (t, hosts) => {
   const anyRootfs = presence.some(p => p === 'rootfs');
   if (!anyRootfs && !t.manifestS3Key) return { tag: 'missing', tone: 'red', label: 'file missing on every host, no S3 fallback' };
   if (t.manifestS3Key) return { tag: 'ok', tone: 'emerald', label: 'chunked + S3-distributed' };
-  if ((t.liveSbx ?? 0) === 0) return { tag: 'unused', tone: 'zinc', label: 'no live sandboxes — deletable' };
+  if ((t.liveSbx ?? 0) === 0) return { tag: 'unused', tone: 'zinc', label: 'no live compute units — deletable' };
   return { tag: 'needs_chunk', tone: 'amber', label: 'legacy, host-pinned — chunkify to fix' };
 };
 
@@ -1678,7 +1678,7 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
     }
   };
   const onDelete = async () => {
-    if (!confirm(`Deprecate template "${tpl.name}" v${tpl.version}? Soft-delete only — historical sandboxes keep working.`)) return;
+    if (!confirm(`Deprecate template "${tpl.name}" v${tpl.version}? Soft-delete only — historical compute units keep working.`)) return;
     try {
       const r = await fetch(`/v1/templates/${tpl.id}`, { method: 'DELETE', credentials: 'include' });
       const j = await r.json();
@@ -1906,7 +1906,7 @@ const NAV = [
   { id: 'capacity',  label: 'capacity',  icon: Gauge },
   { id: 'dashboard', label: 'dashboard', icon: Activity },
   { id: 'topology',  label: 'topology',  icon: Network },
-  { id: 'sandboxes', label: 'sandboxes', icon: Box },
+  { id: 'sandboxes', label: 'compute units', icon: Box },
   { id: 'hosts',     label: 'hosts',     icon: Server },
   { id: 'top-orgs',  label: 'top orgs',  icon: Users },
   { id: 'orgs',      label: 'orgs · flags', icon: Users },
@@ -1950,7 +1950,7 @@ const Shell = ({ token, onLogout }) => {
           <${Card} title="hosts"><${HostsView} hosts=${data?.hosts || []} /><//>
           <${Card} title="recent commands"><${CommandsView} commands=${(data?.commands || []).slice(0, 10)} /><//>
         </div>`;
-      case 'sandboxes': return html`<${Card} title="sandboxes · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
+      case 'sandboxes': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'hosts':     return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'top-orgs':  return html`<${Card} title="top orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'orgs':      return html`<${Card} title="orgs · feature flags (gpu_enabled)"><${OrgsView} token=${token} /><//>`;
@@ -1968,7 +1968,7 @@ const Shell = ({ token, onLogout }) => {
       <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
       <aside class="w-52 border-r border-zinc-800 bg-[#070707] flex flex-col flex-shrink-0 h-screen overflow-y-auto">
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0">
-          <span class="text-zinc-200 text-lg leading-none">⬢</span>
+          <span class="bg-zinc-200 block" style=${{ width: 13, height: 13 }}></span>
           <span class="text-sm font-medium">platinum</span>
           <span class="text-zinc-700">·</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
