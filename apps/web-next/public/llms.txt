@@ -75,7 +75,11 @@ Headers on each delivery: `x-pt-event`, `x-pt-delivery-id`, `x-pt-signature: sha
 
 ## Billing / observability
 - GET /v1/billing/usage[?since_ms&org_id] — per-org roll-up: units, micros, USD.
+- GET /v1/billing/usage?group=sandbox[&limit&since_ms] — per-sandbox cost breakdown (cpu_hours, ram_gb_hours, cost_usd), ordered by spend.
+- GET /v1/sandboxes/:id/usage[?since_ms] — one sandbox: cpu_hours, ram_gb_hours, uptime, cost_usd, and live {cpu_pct, mem_used_mb} from the host cgroup.
+- GET /v1/sandboxes/:id/metrics — same live cpu/mem/disk (passive sample), E2B-style shape.
 - GET /metrics — Prometheus exposition: `aec_hosts_*`, `aec_sandboxes{state=...}`, `aec_commands{status=...}`, `aec_billing_micros_last_hour`.
+- GET /status, /status.json — public status page (API / provisioning / compute) + 90-day uptime.
 - GET /health.
 
 ## Admin (org-scoped)

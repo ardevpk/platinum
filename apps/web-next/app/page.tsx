@@ -342,6 +342,7 @@ export default function Home() {
             <a className="hover:text-white" href="/openapi.json">OpenAPI</a>
             <a className="hover:text-white" href="https://github.com/kubet/platinum/blob/main/DEPLOY.md">Deploy</a>
             <a className="hover:text-white" href="/dashboard">Dashboard</a>
+            <a className="hover:text-white" href="/status">Status</a>
           </div>
         </section>
       </RightPane>
