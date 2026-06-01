@@ -28,10 +28,9 @@ export async function computeComponents(): Promise<Component[]> {
   try {
     const t0 = performance.now();
     await db.execute(sql`SELECT 1`);
-    const ms = performance.now() - t0;
-    apiDetail = `db ${ms.toFixed(0)}ms`;
-    if (ms > 1000) { api = 'degraded'; apiDetail = `db slow (${ms.toFixed(0)}ms)`; }
-  } catch { api = 'major_outage'; apiDetail = 'db unreachable'; }
+    apiDetail = 'operational';
+    if (performance.now() - t0 > 1000) { api = 'degraded'; apiDetail = 'elevated latency'; }
+  } catch { api = 'major_outage'; apiDetail = 'unavailable'; }
 
   // 2) Per-region compute. ready = state ready + fresh heartbeat; placeable =
   //    ready AND headroom under the refuse threshold (the real "can we put a
@@ -73,11 +72,13 @@ export async function computeComponents(): Promise<Component[]> {
 // Compute capacity across the whole fleet: major if nothing reachable, partial
 // if up-but-no-capacity, degraded if some hosts missing (so an aggregate can't
 // hide a partial failure behind green), else operational.
+// Detail is qualitative on purpose — a public page must not leak fleet size or
+// inventory, just convey impact.
 export function capacityStatus(known: number, ready: number, placeable: number): { status: Level; detail: string } {
-  if (ready === 0)        return { status: 'major_outage',   detail: `0 of ${known} hosts reachable` };
-  if (placeable === 0)    return { status: 'partial_outage', detail: `${ready} host(s) up, none with free capacity` };
-  if (ready < known)      return { status: 'degraded',       detail: `${placeable} placeable, ${known - ready} host(s) unreachable` };
-  return { status: 'operational', detail: `${placeable} of ${known} hosts placeable` };
+  if (ready === 0)        return { status: 'major_outage',   detail: 'compute unavailable' };
+  if (placeable === 0)    return { status: 'partial_outage', detail: 'at capacity — new sandboxes may be delayed' };
+  if (ready < known)      return { status: 'degraded',       detail: 'some hosts affected' };
+  return { status: 'operational', detail: 'operational' };
 }
 
 // Provisioning: recent spawn success rate. No attempts → fall back to capacity
@@ -86,16 +87,15 @@ export function capacityStatus(known: number, ready: number, placeable: number):
 export function provisioningStatus(attempts: number, ok: number, anyPlaceable: boolean): { status: Level; detail: string } {
   if (attempts === 0) {
     return anyPlaceable
-      ? { status: 'operational',  detail: 'idle · capacity available' }
-      : { status: 'major_outage', detail: 'no capacity to place new sandboxes' };
+      ? { status: 'operational',  detail: 'operational' }
+      : { status: 'major_outage', detail: 'unable to place new sandboxes' };
   }
   const rate = ok / attempts;
-  const label = `${ok}/${attempts} spawns ok (15m)`;
-  if (!anyPlaceable && rate < 1) return { status: 'major_outage',   detail: `no placeable capacity · ${label}` };
-  if (rate >= 0.95)              return { status: 'operational',    detail: label };
-  if (rate >= 0.80)              return { status: 'degraded',       detail: label };
-  if (rate >= 0.50)              return { status: 'partial_outage', detail: label };
-  return { status: 'major_outage', detail: label };
+  if (!anyPlaceable && rate < 1) return { status: 'major_outage',   detail: 'unable to place new sandboxes' };
+  if (rate >= 0.95)              return { status: 'operational',    detail: 'operational' };
+  if (rate >= 0.80)              return { status: 'degraded',       detail: 'elevated spawn failures' };
+  if (rate >= 0.50)              return { status: 'partial_outage', detail: 'spawns frequently failing' };
+  return { status: 'major_outage', detail: 'spawns failing' };
 }
 
 export function overall(components: Component[]): Level {
