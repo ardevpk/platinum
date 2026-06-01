@@ -1279,7 +1279,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   h('td', { className: 'text-right text-zinc-400 text-[13px] tabular-nums' }, (s.ram_mb ?? s.ramMb ?? '—'), ' MiB'),
                   h('td', { className: 'text-right text-[12px] tabular-nums' }, (() => {
                     const r = (s.metadata && s.metadata.res) || null;
-                    if (!r || s.state !== 'running' || r.cpuPct == null) return h('span', { className: 'text-zinc-600' }, '—');
+                    const fresh = r && r.at && (Date.now() - new Date(r.at).getTime()) < 95000;
+                    if (!r || s.state !== 'running' || r.cpuPct == null || !fresh) return h('span', { className: 'text-zinc-600' }, '—');
                     const pct = Number(r.cpuPct);
                     const mem = r.memCurrentBytes != null ? (r.memCurrentBytes / (1024 * 1024 * 1024)).toFixed(1) + 'G' : '';
                     const col = pct >= 80 ? 'text-red-400' : pct >= 40 ? 'text-amber-400' : 'text-zinc-300';
