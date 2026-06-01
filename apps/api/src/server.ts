@@ -16,7 +16,7 @@ import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
-import { startBillingSampler, getOrgUsage } from './billing';
+import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox } from './billing';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import {
@@ -725,6 +725,12 @@ app.get('/v1/billing/usage', async (c) => {
   const auth = c.get('auth');
   const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
   const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
+  // ?group=sandbox → per-sandbox breakdown ("which of my sandboxes cost what")
+  // instead of the org-total roll-up. Optional ?limit (capped at 1000).
+  if (c.req.query('group') === 'sandbox') {
+    const limit = c.req.query('limit') ? parseInt(c.req.query('limit')!) : undefined;
+    return c.json(await getOrgUsageBySandbox(orgId, since, limit));
+  }
   return c.json(await getOrgUsage(orgId, since));
 });
 
