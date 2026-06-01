@@ -31,9 +31,11 @@ setInterval(() => {
  * @param key      Unique identifier (typically `ip:route`).
  * @param ratePerS Refill rate in tokens per second (e.g. 5 = 5 req/s sustained).
  * @param burst    Max bucket size (e.g. 20 = allow short 20-req burst).
+ * @param now      Current time in ms; defaults to Date.now(). Injectable so
+ *                 refill behaviour is testable without sleeping (flaky) — prod
+ *                 callers never pass it.
  */
-export function rateAllow(key: string, ratePerS: number, burst: number): boolean {
-  const now = Date.now();
+export function rateAllow(key: string, ratePerS: number, burst: number, now: number = Date.now()): boolean {
   let b = buckets.get(key);
   if (!b) {
     b = { tokens: burst - 1, lastRefillMs: now };
@@ -69,7 +71,8 @@ export function clientIpFromHeaders(headers: Headers): string {
     headers.get('x-pt-peer-ip') ??
     headers.get('cf-connecting-ip') ??
     headers.get('x-real-ip') ??
-    (headers.get('x-forwarded-for') ?? '').split(',')[0].trim() ??
-    'unknown'
+    // .trim() yields '' (not nullish) when x-forwarded-for is absent, so the
+    // final fallback must coalesce on emptiness, not nullishness.
+    ((headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || 'unknown')
   );
 }
