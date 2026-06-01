@@ -506,4 +506,8 @@ export const billingEvents = pgTable('billing_events', {
   ts: timestamp('ts', { withTimezone: true }).notNull(),
 }, (t) => ({
   orgTsIdx: index('bill_org_ts_idx').on(t.orgId, t.ts),
+  // Per-sandbox usage roll-up (GET /v1/sandboxes/:id/usage). Without this the
+  // single-sandbox aggregate would ride the (org_id, ts) index and filter
+  // sandbox_id in a heap recheck.
+  sbxTsIdx: index('bill_sbx_ts_idx').on(t.sandboxId, t.ts),
 }));
