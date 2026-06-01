@@ -21,6 +21,16 @@ import { bauthMember } from './auth/schema';
 import { eq, and, isNull } from 'drizzle-orm';
 import { sha256Hex } from './crypto';
 import { ulid } from 'ulid';
+import { timingSafeEqual } from 'node:crypto';
+
+// Constant-time string compare — avoids leaking how many leading bytes matched
+// via response timing (relevant for the static ADMIN_TOKEN, which is compared
+// directly against attacker-supplied input). The length check is not itself
+// constant-time, but token lengths are not secret.
+function ctEq(a: string, b: string): boolean {
+  const ba = Buffer.from(a), bb = Buffer.from(b);
+  return ba.length === bb.length && timingSafeEqual(ba, bb);
+}
 
 const DEFAULT_ADMIN_TOKEN = 'dev_admin_token_change_me';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? DEFAULT_ADMIN_TOKEN;
@@ -103,7 +113,7 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
     if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
     return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'admin' };
   }
-  if (token === ADMIN_TOKEN) {
+  if (ctEq(token, ADMIN_TOKEN)) {
     return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
   }
   // Token shape: `pt_live_<base32-public>_<base32-secret>`. Prefix is the
@@ -115,7 +125,7 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
     const [key] = await db.select().from(apiKeys).where(and(eq(apiKeys.prefix, prefix), isNull(apiKeys.revokedAt))).limit(1);
     if (!key) return null;
     const hash = await sha256Hex(token);
-    if (hash !== key.hash) return null;
+    if (!ctEq(hash, key.hash)) return null;
     if (shouldTouch('key:' + key.id)) {
       db.update(apiKeys).set({ lastUsedAt: new Date() }).where(eq(apiKeys.id, key.id))
         .execute().catch(() => {});  // UX hint, not load-bearing

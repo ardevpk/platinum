@@ -159,6 +159,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     )).limit(1);
     if (!m) return c.json({ error: 'not a member' }, 404);
     if (m.role === 'owner') {
+      // Only an owner may remove another owner — an admin must not be able to
+      // evict owners (privilege escalation: admin clears owners to seize the org).
+      if (auth.orgRole !== 'owner') return c.json({ error: 'only an owner can remove an owner' }, 403);
       const owners = await db.execute<any>(/* sql */ require('drizzle-orm').sql`
         SELECT count(*)::int AS n FROM bauth_member WHERE organization_id = ${auth.orgId} AND role = 'owner'`);
       if (Number((owners as any[])[0]?.n ?? 0) <= 1) {
@@ -177,6 +180,21 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.orgRole !== 'owner') return c.json({ error: 'owner only' }, 403);
     const target = c.req.param('userId');
     const body = z.object({ role: z.enum(['owner', 'admin', 'member']) }).parse(await c.req.json());
+    // Don't let the last owner demote themselves (or the only other owner) to a
+    // non-owner role — that orphans the org with zero owners and no one can
+    // ever manage roles/members/billing again. Mirror the DELETE last-owner guard.
+    if (body.role !== 'owner') {
+      const [cur] = await db.select({ role: bauthMember.role }).from(bauthMember).where(and(
+        eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
+      )).limit(1);
+      if (cur?.role === 'owner') {
+        const owners = await db.execute<any>(/* sql */ require('drizzle-orm').sql`
+          SELECT count(*)::int AS n FROM bauth_member WHERE organization_id = ${auth.orgId} AND role = 'owner'`);
+        if (Number((owners as any[])[0]?.n ?? 0) <= 1) {
+          return c.json({ error: "can't demote the last owner — transfer ownership first" }, 409);
+        }
+      }
+    }
     await db.update(bauthMember).set({ role: body.role }).where(and(
       eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
     ));
