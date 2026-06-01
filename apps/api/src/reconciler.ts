@@ -546,6 +546,47 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] freed ${(strandedVols as any[]).length} stranded volumes`);
   }
 
+  // 3.4b) Detach volumes whose attached sandbox MOVED to a different host. v1
+  // volumes are host-local and don't follow a sandbox across hosts (no
+  // volume.transfer in the host-agent). The /migrate + cross-host /resume paths
+  // now refuse up front (migration.ts), but the S3-reconstitution paths —
+  // archived unarchive on a new host, /restore-from-backup, host-loss
+  // auto-failover, restore-retry — re-place the sandbox on a fresh host and
+  // leave the volume row state='attached' pointing at a sandbox that's no
+  // longer co-located: falsely "in use", un-reattachable, and its data sitting
+  // on the old host_id (gone, if that host was lost). This single sweep catches
+  // every such path: detach it (data stays on its host_id where reachable) and
+  // surface a volume_stranded event so the user knows the sandbox lost its
+  // volume. Fires within 10s of any cross-host re-placement.
+  const movedVols = await db.execute(sql`
+    UPDATE ${volumes} v
+       SET attached_to = NULL, state = 'available',
+           attached_device_path = NULL, attached_at = NULL
+      FROM ${sandboxes} s
+     WHERE v.attached_to = s.id
+       AND v.state = 'attached'
+       AND v.deleted_at IS NULL
+       AND s.deleted_at IS NULL
+       AND s.host_id IS NOT NULL
+       AND s.host_id IS DISTINCT FROM v.host_id
+     RETURNING v.id, v.host_id AS vol_host, s.id AS sandbox_id, s.host_id AS sbx_host
+  `);
+  if ((movedVols as any[]).length) {
+    const { recordHostEvent } = await import('./hostEvents');
+    for (const r of (movedVols as any[])) {
+      recordHostEvent({
+        hostId: (r.vol_host ?? r.sbx_host) as string,
+        sandboxId: r.sandbox_id as string,
+        kind: 'volume_stranded',
+        severity: 'error',
+        message: `volume ${r.id} detached: sandbox moved to host ${r.sbx_host} but v1 volumes are host-local — data remains on ${r.vol_host}`,
+        context: { volumeId: r.id, volumeHost: r.vol_host, sandboxHost: r.sbx_host },
+        dedupeWithinMinutes: 60,
+      });
+    }
+    console.log(`[reconciler] detached ${(movedVols as any[]).length} cross-host-stranded volume(s)`);
+  }
+
   // 3.45 + 3.46) TTL sweeps — gated to every 30th cycle (~5 min).
   // The retention windows are 7 days / 30 days, so a 5-min lag is
   // irrelevant. Before the gate, each TTL DELETE was running every

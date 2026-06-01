@@ -33,7 +33,8 @@ export type HostEventKind =
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
   | 'restore_stale_backup'    // refused failover restore because backup is too stale
   | 'vm_disk_pressure'        // in-VM rootfs %used crossed the warning threshold (default 85)
-  | 'vm_disk_freed';          // self-heal RPC ran inside the guest and freed N bytes
+  | 'vm_disk_freed'           // self-heal RPC ran inside the guest and freed N bytes
+  | 'volume_stranded';        // attached sandbox moved hosts; v1 volume is host-local → detached
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
 
