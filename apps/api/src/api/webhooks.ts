@@ -15,6 +15,7 @@ import { db } from '../db/client';
 import { webhooks, webhookDeliveries } from '../db/schema';
 import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
 import { orgScope } from './_helpers';
+import { assertDeliverableUrl } from '../webhookEmitter';
 import type { AuthCtx } from '../auth';
 
 export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -25,6 +26,9 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       secret: z.string().min(16, 'use a strong secret (>=16 chars)').default(() => crypto.randomUUID()),
       events: z.array(z.string()).default(['*']),
     }).parse(await c.req.json());
+    // SSRF guard at create for fast feedback (delivery re-checks every attempt).
+    try { await assertDeliverableUrl(body.url); }
+    catch (e: any) { return c.json({ error: String(e?.message ?? e) }, 400); }
     const id = `wh_${ulid()}`;
     await db.insert(webhooks).values({
       id, orgId: auth.orgId, url: body.url, secret: body.secret, events: body.events,

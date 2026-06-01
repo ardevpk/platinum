@@ -33,6 +33,45 @@ function sample(s: string, max = 500): string {
   return s.length > max ? s.slice(0, max) + '…' : s;
 }
 
+// SSRF guard for webhook targets. Without it, any org user can point a webhook
+// at 169.254.169.254 (cloud IMDS → IAM creds) or an internal IP and read the
+// response back via GET /:id/deliveries. Block loopback / link-local / private /
+// CGNAT / ULA. Resolved fresh on EVERY delivery attempt (incl. retries hours
+// later) so a hostname that flips to a private IP (DNS rebind) is still caught.
+function isBlockedIp(ip: string): boolean {
+  const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const a = +m[1], b = +m[2];
+    return a === 0 || a === 127 || a === 10
+      || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 100 && b >= 64 && b <= 127);
+  }
+  const l = ip.toLowerCase();
+  if (l.startsWith('::ffff:')) return isBlockedIp(l.slice(7));
+  return l === '::1' || l === '::' || l.startsWith('fe80') || l.startsWith('fc') || l.startsWith('fd');
+}
+
+export async function assertDeliverableUrl(url: string): Promise<void> {
+  let u: URL;
+  try { u = new URL(url); } catch { throw new Error('invalid webhook url'); }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('webhook url must be http(s)');
+  const host = u.hostname.replace(/^\[|\]$/g, '');
+  let addrs: string[];
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
+    addrs = [host];
+  } else {
+    const { lookup } = await import('node:dns/promises');
+    const res = await lookup(host, { all: true }).catch(() => [] as { address: string }[]);
+    addrs = res.map((r) => r.address);
+    if (!addrs.length) throw new Error(`webhook host does not resolve: ${host}`);
+  }
+  for (const a of addrs) {
+    if (isBlockedIp(a)) throw new Error(`webhook target resolves to a blocked internal address (${a})`);
+  }
+}
+
 async function deliver(
   webhookId: string, orgId: string, url: string, secret: string,
   event: string, body: string,
@@ -41,6 +80,7 @@ async function deliver(
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
   try {
+    await assertDeliverableUrl(url);   // SSRF guard — re-checked every attempt
     const res = await fetch(url, {
       method: 'POST',
       headers: {
