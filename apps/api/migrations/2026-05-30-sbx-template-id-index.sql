@@ -1,0 +1,15 @@
+-- sandboxes.template_id index.
+--
+-- The host heartbeat's template-warm feed (apps/api/src/api/hosts.ts) runs two
+-- correlated subqueries per ready template, the heaviest being
+--   SELECT max(created_at) FROM sandboxes WHERE template_id = t.id
+-- which has no state/deleted filter and therefore could only be served by a
+-- full seq scan of sandboxes — once per ready template, on every heartbeat
+-- (every 5s per host). In prod pg_stat_statements showed this query as 54% of
+-- total DB time (mean 14.4ms). With the index the per-template seq scan
+-- (2405 buffers / 7.96ms) becomes an index scan (614 buffers / 2.72ms on the
+-- hottest template, near-instant on the rest).
+--
+-- CONCURRENTLY so it does not lock the table; idempotent. Already applied live
+-- on prod 2026-05-30. Reverse with: DROP INDEX CONCURRENTLY sbx_template_id_idx;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS sbx_template_id_idx ON sandboxes (template_id);

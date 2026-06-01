@@ -237,6 +237,36 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
   return { hostId, vsockCid };
 }
 
+// Atomic capacity reserve on a host the sandbox is ALREADY pinned to — for the
+// lifecycle paths (start / clone / fork) that re-run a VM on its existing host
+// and so must NOT allocate a fresh vsock cid (scheduleOnHost would). Same
+// fail-closed gate as scheduleOnHost: capacity headroom + recent heartbeat +
+// the cpu_used_pct refuse threshold, all checked inside the single UPDATE so
+// two concurrent callers can't both slip past a host that only fits one.
+// Returns true if the reservation was taken, false if the host can't fit it
+// (caller should 503 rather than overcommit). gpus defaults to 0.
+export async function reserveCapacity(hostId: string, req: { cpu: number; ramMb: number; diskGb: number; gpus?: number }, tx?: DBOrTx): Promise<boolean> {
+  const dbOrTx = tx ?? db;
+  const gpus = req.gpus ?? 0;
+  const upd = await dbOrTx.execute(sql`
+    UPDATE ${hosts}
+       SET cpu_allocated      = cpu_allocated + ${req.cpu},
+           ram_allocated_mb   = ram_allocated_mb + ${req.ramMb},
+           disk_allocated_gb  = disk_allocated_gb + ${req.diskGb},
+           gpu_allocated      = gpu_allocated + ${gpus}
+     WHERE id = ${hostId}
+       AND state = 'ready'
+       AND extract(epoch from now() - last_heartbeat) < 60
+       AND (cpu_total - cpu_allocated) >= ${req.cpu}
+       AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+       AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
+       AND (gpu_total - gpu_allocated) >= ${gpus}
+       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${HOST_CPU_REFUSE_PCT}
+     RETURNING id
+  `);
+  return !!(upd as any[])[0];
+}
+
 // Allocate a vsockCid that's free on the chosen host. Random pick + collision
 // re-roll. Birthday math: with a 1 M-wide pool ([100, 1000100)), the 50%
 // collision point is ~1180 active sandboxes / host — well above any realistic

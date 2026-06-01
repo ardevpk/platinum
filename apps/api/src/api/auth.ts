@@ -240,6 +240,19 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       name:   z.string().min(1).max(120),
       scopes: z.array(z.string()).default(['*']),
     }).parse(await c.req.json());
+    // Privileged scopes ('host', 'host:*') are promoted to role='admin' in
+    // authenticate() — they grant cross-tenant reach (orgScope→true) AND pass
+    // the /internal/* role gate. Legit host keys are minted ONLY by the host
+    // bootstrap path (hosts.ts /register). This self-service endpoint must
+    // refuse them, otherwise any org user could mint one and self-escalate to
+    // super-admin. Allow only the bare ADMIN_TOKEN super-admin (no session,
+    // no api-key) to mint them here; a session-admin or api-key caller cannot.
+    const PRIVILEGED_SCOPES = new Set(['host', 'host:*']);
+    const wantsPrivileged = body.scopes.some((s) => PRIVILEGED_SCOPES.has(s));
+    const isBareSuperAdmin = auth.role === 'admin' && !auth.sessionId && !auth.apiKeyId;
+    if (wantsPrivileged && !isBareSuperAdmin) {
+      return c.json({ error: 'privileged scopes (host:*) cannot be minted via this endpoint', code: 'scope_forbidden' }, 403);
+    }
     // Token shape: pt_live_<8-char-prefix>_<32-char-secret>
     const id = `key_${ulid()}`;
     const pub = b32(8).toLowerCase();

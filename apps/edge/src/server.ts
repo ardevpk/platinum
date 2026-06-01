@@ -131,7 +131,16 @@ async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null
   return p;
 }
 
-const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? 'dev-hmac-secret-change-in-production-please';
+const DEFAULT_HMAC_SECRET = 'dev-hmac-secret-change-in-production-please';
+const HMAC_SECRET = process.env.EDGE_HMAC_SECRET ?? DEFAULT_HMAC_SECRET;
+// The edge is the security-critical VERIFIER of preview tokens. The CP minting
+// side (apps/api/src/hmac.ts) already refuses to boot on the dev default in
+// prod; the verifier MUST match it, otherwise a host deployed without
+// EDGE_HMAC_SECRET fails OPEN — anyone could mint a valid token for any
+// sandbox+port against the source-published default secret.
+if (process.env.PT_PRODUCTION === '1' && HMAC_SECRET === DEFAULT_HMAC_SECRET) {
+  throw new Error('refusing to start: EDGE_HMAC_SECRET is the dev default but PT_PRODUCTION=1 — generate a real secret (openssl rand -hex 32) and match it to the CP');
+}
 
 // In-memory revocation set. Refreshed on startup + whenever the CP emits a
 // `pt_token_revoked` LISTEN/NOTIFY (it does that inside the revoke handler).
