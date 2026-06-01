@@ -2,20 +2,20 @@
 // trustworthy: it must go yellow/red when actually broken, at the right
 // thresholds. Pure functions, no DB. Run: `bun test src/status.test.ts`.
 import { test, expect } from 'bun:test';
-import { regionStatus, provisioningStatus, overall, type Level } from './status';
+import { capacityStatus, provisioningStatus, overall, type Level } from './status';
 
-test('regionStatus: 0 reachable → major outage', () => {
-  expect(regionStatus(2, 0, 0).status).toBe('major_outage');
+test('capacityStatus: 0 reachable → major outage', () => {
+  expect(capacityStatus(2, 0, 0).status).toBe('major_outage');
 });
-test('regionStatus: up but no capacity → partial outage', () => {
-  expect(regionStatus(2, 2, 0).status).toBe('partial_outage');
+test('capacityStatus: up but no capacity → partial outage', () => {
+  expect(capacityStatus(2, 2, 0).status).toBe('partial_outage');
 });
-test('regionStatus: some hosts missing → degraded', () => {
-  expect(regionStatus(2, 1, 1).status).toBe('degraded');
+test('capacityStatus: some hosts missing → degraded', () => {
+  expect(capacityStatus(2, 1, 1).status).toBe('degraded');
 });
-test('regionStatus: all placeable → operational', () => {
-  expect(regionStatus(2, 2, 2).status).toBe('operational');
-  expect(regionStatus(1, 1, 1).status).toBe('operational');
+test('capacityStatus: all placeable → operational', () => {
+  expect(capacityStatus(2, 2, 2).status).toBe('operational');
+  expect(capacityStatus(1, 1, 1).status).toBe('operational');
 });
 
 test('provisioning: idle + capacity → operational (not false-green/red)', () => {
