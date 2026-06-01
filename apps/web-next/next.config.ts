@@ -36,6 +36,10 @@ const nextConfig: NextConfig = {
       { source: "/internal/:path*", destination: `${API_ORIGIN}/internal/:path*` },
       { source: "/v1/:path*", destination: `${API_ORIGIN}/v1/:path*` },
       { source: "/openapi.json", destination: `${API_ORIGIN}/openapi.json` },
+      // Public status page lives on the control plane (computed from live fleet
+      // signals). Proxy it onto the apex so the human-typed URL works.
+      { source: "/status", destination: `${API_ORIGIN}/status` },
+      { source: "/status.json", destination: `${API_ORIGIN}/status.json` },
       // The regex constraint only matches paths ending in .md; the captured
       // :slug (e.g. "quickstart.md") passes through unchanged to the API.
       { source: "/docs/:slug(.+\\.md)", destination: `${API_ORIGIN}/docs/:slug` },
