@@ -35,10 +35,11 @@ export async function computeComponents(): Promise<Component[]> {
 
   // 2) Per-region compute. ready = state ready + fresh heartbeat; placeable =
   //    ready AND headroom under the refuse threshold (the real "can we put a
-  //    sandbox here" test, region by region so one bad region shows through).
-  const regions = (await db.execute(sql`
-    SELECT region,
-           count(*) FILTER (WHERE state <> 'gone')                                                    AS known,
+  //    sandbox here" test). One component across the whole fleet — but it still
+  //    shows degraded when hosts go missing (ready < known), so an aggregate
+  //    can't hide a partial failure behind green.
+  const f = ((await db.execute(sql`
+    SELECT count(*) FILTER (WHERE state <> 'gone')                                                    AS known,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds')  AS ready,
            count(*) FILTER (WHERE state = 'ready' AND last_heartbeat > now() - interval '60 seconds'
                               AND (cpu_total - cpu_allocated) > 0
@@ -46,17 +47,10 @@ export async function computeComponents(): Promise<Component[]> {
                               AND (disk_total_gb - disk_allocated_gb) > 0
                               AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${CPU_REFUSE_PCT}) AS placeable
       FROM hosts
-     GROUP BY region ORDER BY region
-  `)) as any[];
-
-  let anyPlaceable = false;
-  const regionComps: Component[] = [];
-  for (const r of regions) {
-    const known = Number(r.known), ready = Number(r.ready), placeable = Number(r.placeable);
-    if (placeable > 0) anyPlaceable = true;
-    const { status, detail } = regionStatus(known, ready, placeable);
-    regionComps.push({ key: `compute:${r.region}`, name: `Compute · ${r.region}`, status, detail });
-  }
+  `)) as any[])[0];
+  const known = Number(f.known), ready = Number(f.ready), placeable = Number(f.placeable);
+  const anyPlaceable = placeable > 0;
+  const compute = capacityStatus(known, ready, placeable);
 
   // 3) Sandbox provisioning — the real "can users spawn" SLI: recent create-op
   //    success rate (with idle→capacity fallback). See provisioningStatus.
@@ -71,14 +65,15 @@ export async function computeComponents(): Promise<Component[]> {
   return [
     { key: 'api', name: 'Control plane API', status: api, detail: apiDetail },
     { key: 'provisioning', name: 'Sandbox provisioning', status: p.status, detail: p.detail },
-    ...regionComps,
+    { key: 'compute', name: 'Compute', status: compute.status, detail: compute.detail },
   ];
 }
 
 // ── pure SLI mappers (unit-tested in status.test.ts) ──────────────────────
-// Region: major if nothing reachable, partial if up-but-no-capacity, degraded
-// if some hosts missing, else operational.
-export function regionStatus(known: number, ready: number, placeable: number): { status: Level; detail: string } {
+// Compute capacity across the whole fleet: major if nothing reachable, partial
+// if up-but-no-capacity, degraded if some hosts missing (so an aggregate can't
+// hide a partial failure behind green), else operational.
+export function capacityStatus(known: number, ready: number, placeable: number): { status: Level; detail: string } {
   if (ready === 0)        return { status: 'major_outage',   detail: `0 of ${known} hosts reachable` };
   if (placeable === 0)    return { status: 'partial_outage', detail: `${ready} host(s) up, none with free capacity` };
   if (ready < known)      return { status: 'degraded',       detail: `${placeable} placeable, ${known - ready} host(s) unreachable` };
