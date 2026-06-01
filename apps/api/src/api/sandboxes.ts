@@ -1585,7 +1585,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
 
-    await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, id));
+    // Atomic claim — serialize concurrent stops (else N stop-commands enqueued
+    // + N capacity releases on a single sandbox). Loser sees non-running → 409.
+    const stopClaim = await db.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
+    if (!(stopClaim as any[]).length) return c.json({ error: 'stop already in progress', code: 'in_progress' }, 409);
     await enqueueHostCommand({
       hostId: sbx.hostId!,
       sandboxId: id,
@@ -1603,6 +1606,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not stopped/archived', state: sbx.state }, 409);
     }
+    // Serialize concurrent starts: atomically claim the transition so only one
+    // caller proceeds. Without this, N concurrent /start each reserve capacity
+    // AND enqueue a start command (verified: 4 concurrent → +8 cpu reserved on a
+    // cpu=2 sandbox + 4 start commands). The loser sees a non-stopped/archived
+    // row → 0 rows → 409. sbx.state (loaded) still drives the stopped-vs-archived
+    // branch below; the winner owns the row from here.
+    const claimed = await db.execute(sqlExpr`
+      UPDATE ${sandboxes} SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END
+       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
+       RETURNING id`);
+    if (!(claimed as any[]).length) return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
 
     // If archived, queue an unarchive first; chain start after.
     // Host selection: PREFER the original host. Cross-host unarchive via S3
@@ -2047,7 +2061,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
-    await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, id));
+    const pauseClaim = await db.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
+    if (!(pauseClaim as any[]).length) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
     await enqueueHostCommand({
       hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.stop',
       payload: { sandboxId: id },
@@ -2065,6 +2080,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
     }
+    // Atomic claim — serialize concurrent resumes (same race as /start: each
+    // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
+    const resumeClaim = await db.execute(sqlExpr`
+      UPDATE ${sandboxes} SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END
+       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
+       RETURNING id`);
+    if (!(resumeClaim as any[]).length) return c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     if (sbx.state === 'archived') {
       // Same cross-host logic as /start above — re-pick a host via the
       // scheduler when the archive lives in S3, fall back to the original
