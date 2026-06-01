@@ -17,6 +17,7 @@ import { clusterRoute } from './api/cluster';
 import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox } from './billing';
+import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import {
@@ -518,6 +519,22 @@ app.get('/health', async (c) => {
   }
 });
 
+// Public status page — no auth. /status renders HTML (server-side, survives
+// degraded conditions); /status.json is the machine-readable feed. Both are
+// computed from live fleet signals (see status.ts), cached 15s.
+app.get('/status', async (c) => {
+  try {
+    return c.html(renderStatusHtml(await getStatus()));
+  } catch (e: any) {
+    // The status page failing is itself an API-degraded signal — say so plainly.
+    return c.html(`<!doctype html><meta charset=utf-8><title>Platinum · Status</title><body style="background:#09090b;color:#f87171;font:14px ui-monospace,monospace;padding:48px"><b>Status unavailable</b> — the control plane could not compute status (${String(e?.message ?? e).slice(0, 200)}). The API is degraded.</body>`, 503);
+  }
+});
+app.get('/status.json', async (c) => {
+  try { return c.json(await getStatus()); }
+  catch (e: any) { return c.json({ overall: 'major_outage', error: String(e?.message ?? e) }, 503); }
+});
+
 // Snapshot-signing public key — clients/auditors can fetch the active kid +
 // JWK and any retired keys still trusted for verify. Letting third parties
 // independently verify a snapshot's signature is the whole point of having
@@ -1009,6 +1026,7 @@ startPoolMaintenance();
 startReconciler();
 startSessionGc();
 startBillingSampler();
+startStatusSampler();
 startWebhookRetryLoop();
 
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
