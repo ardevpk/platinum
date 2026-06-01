@@ -89,7 +89,10 @@ async function deliver(
         'x-pt-delivery-webhook-id': webhookId,
         'x-pt-signature': `sha256=${sig}`,
       },
-      body, signal: ctrl.signal,
+      // manual: do NOT auto-follow redirects — a target that 302s to
+      // 169.254.169.254 would otherwise bypass assertDeliverableUrl (which
+      // only vetted the original url). A 3xx is just a non-2xx delivery.
+      body, signal: ctrl.signal, redirect: 'manual',
     });
     const text = await res.text().catch(() => '');
     if (res.ok) return { ok: true, code: res.status, body: text };
@@ -119,14 +122,16 @@ export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<
     });
     if (!matching.length) return;
     const body = JSON.stringify({ event, org_id: orgId, ts: new Date().toISOString(), data: payload });
-    for (const sub of matching) {
+    // Deliver to all matching hooks concurrently — a slow/hung target no longer
+    // delays the others' deliveries (bounded by the 20-hooks/org cap).
+    await Promise.all(matching.map(async (sub) => {
       const dlvId = `whd_${ulid()}`;
       try {
         await db.insert(webhookDeliveries).values({
           id: dlvId, webhookId: sub.id, orgId, event, payload,
           status: 'pending', attempt: 0,
         });
-      } catch { continue; }   // FK violation = webhook deleted between SELECT and INSERT
+      } catch { return; }   // FK violation = webhook deleted between SELECT and INSERT
       const r = await deliver(sub.id, orgId, sub.url, sub.secret, event, body);
       if (r.ok) {
         await db.update(webhookDeliveries).set({
@@ -143,7 +148,7 @@ export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<
           nextRetryAt: retryAt,
         }).where(eq(webhookDeliveries.id, dlvId)).catch(() => {});
       }
-    }
+    }));
   })().catch(() => {});
 }
 

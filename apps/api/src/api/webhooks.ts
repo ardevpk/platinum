@@ -29,6 +29,10 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // SSRF guard at create for fast feedback (delivery re-checks every attempt).
     try { await assertDeliverableUrl(body.url); }
     catch (e: any) { return c.json({ error: String(e?.message ?? e) }, 400); }
+    // Cap webhooks/org: every event fans out to ALL of an org's hooks, so an
+    // unbounded count is an outbound-amplification + DB-load foot-gun.
+    const [{ n }] = await db.execute(sqlExpr`SELECT count(*)::int AS n FROM webhooks WHERE org_id = ${auth.orgId}`) as any;
+    if (n >= 20) return c.json({ error: 'webhook limit reached (20 per org); delete one first', limit: 20 }, 409);
     const id = `wh_${ulid()}`;
     await db.insert(webhooks).values({
       id, orgId: auth.orgId, url: body.url, secret: body.secret, events: body.events,
