@@ -1371,6 +1371,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
     const usage = await getSandboxUsage(auth.orgId, id, since);
     const vmDisk = (sbx.metadata as any)?.vmDisk ?? null;
+    const res = (sbx.metadata as any)?.res ?? null;   // live cgroup sample (Phase 2)
     // uptime is recoverable from vCPU-seconds ÷ the row's vCPU count.
     const uptimeSeconds = sbx.cpu > 0 ? Math.round(usage.cpu_seconds / sbx.cpu) : 0;
     return c.json({
@@ -1383,6 +1384,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ...usage,
       disk_used_pct: vmDisk?.usedPct ?? null,
       disk_avail_bytes: vmDisk?.availBytes ?? null,
+      // Live actual utilisation from the VM's host cgroup (≤30s old, Phase 2).
+      live: res ? {
+        cpu_pct: res.cpuPct ?? null,
+        mem_used_bytes: res.memCurrentBytes ?? null,
+        mem_used_mb: res.memCurrentBytes != null ? Math.round(res.memCurrentBytes / (1024 * 1024)) : null,
+        at: res.at ?? null,
+      } : null,
     });
   })
 

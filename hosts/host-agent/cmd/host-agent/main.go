@@ -783,6 +783,25 @@ func heartbeatLoop(ctx context.Context) {
 				out := make([]sbxDiskEntry, 0, len(owned))
 				for r := range results { out = append(out, r) }
 				body["sandboxDiskStats"] = out
+
+				// Per-sandbox host-side resource usage, read straight from the
+				// VM's cgroup v2 scope (cpu.stat usage_usec = cumulative CPU-µs
+				// the VM burned on the host; memory.current = bytes resident).
+				// Pure local file reads — no guest RPC — so we do it inline on
+				// the same 30s cadence. The CP turns cumulative usage_usec into a
+				// live cpu% by delta vs the previous heartbeat's stored value.
+				type sbxResEntry struct {
+					SandboxID       string `json:"sandboxId"`
+					CPUUsageUsec    int64  `json:"cpuUsageUsec"`
+					MemCurrentBytes int64  `json:"memCurrentBytes"`
+				}
+				res := make([]sbxResEntry, 0, len(owned))
+				for _, sid := range owned {
+					cpu, mem, ok := cgroupResStatsFor(sid)
+					if !ok { continue }
+					res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem})
+				}
+				if len(res) > 0 { body["sandboxResStats"] = res }
 			}
 			// Chunk-warmer: tell CP which templates we've pre-cached chunks
 			// for. CP responds with the list of templates we should still
@@ -2364,6 +2383,42 @@ func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
 func latestCPUUsedPct() float64 {
 	return float64(atomicCPUUsedPct.Load()) / 100.0
 }
+// cgroupResStatsFor reads a VM's cgroup v2 cpu.stat (usage_usec) and
+// memory.current. The scope dir is dnah-vm-<sandboxId>-<nanos>.scope under
+// dnah.slice/dnah-vms.slice (see cgroup.go); we glob by the sandboxId prefix
+// since the nanosecond suffix isn't tracked in the heartbeat loop. Returns
+// ok=false if the VM has no live scope (stopped / never started) or the files
+// are unreadable — the caller just omits it from the heartbeat.
+func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes int64, ok bool) {
+	base := os.Getenv("PT_VM_CGROUP_BASE")
+	if base == "" {
+		base = "/sys/fs/cgroup/dnah.slice/dnah-vms.slice"
+	}
+	matches, _ := filepath.Glob(base + "/dnah-vm-" + sandboxID + "-*.scope")
+	if len(matches) == 0 {
+		return 0, 0, false
+	}
+	dir := matches[0]
+	cpuB, err := os.ReadFile(dir + "/cpu.stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, line := range strings.Split(string(cpuB), "\n") {
+		if strings.HasPrefix(line, "usage_usec ") {
+			if v, e := strconv.ParseInt(strings.TrimSpace(line[len("usage_usec "):]), 10, 64); e == nil {
+				cpuUsageUsec = v
+			}
+			break
+		}
+	}
+	if memB, err := os.ReadFile(dir + "/memory.current"); err == nil {
+		if v, e := strconv.ParseInt(strings.TrimSpace(string(memB)), 10, 64); e == nil {
+			memCurrentBytes = v
+		}
+	}
+	return cpuUsageUsec, memCurrentBytes, true
+}
+
 func readCPUStat() (total, idle, steal int64, ok bool) {
 	b, err := os.ReadFile("/proc/stat")
 	if err != nil { return 0, 0, 0, false }
