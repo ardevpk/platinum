@@ -2068,10 +2068,15 @@ function NewTemplateModal({ api, onClose, onCreated }) {
 // ── billing tab ────────────────────────────────────────────────────
 function Billing({ api, authedAt }) {
   const [usage, setUsage] = useState(null);
+  const [bySandbox, setBySandbox] = useState(null);
   const [err, setErr] = useState('');
   useEffect(() => {
     setUsage(null);
+    setBySandbox(null);
     api.get('/v1/billing/usage').then(setUsage).catch(e => setErr(String(e?.message || e)));
+    // Per-sandbox breakdown ("which of my sandboxes cost what"). Same events,
+    // grouped by sandbox_id server-side — one indexed aggregate, no overhead.
+    api.get('/v1/billing/usage?group=sandbox&limit=200').then(setBySandbox).catch(() => {});
   }, [api, authedAt]);
   if (err) return h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err);
   if (!usage) return h('div', { className: 'text-zinc-500 text-[13px]' }, 'loading…');
@@ -2123,7 +2128,49 @@ function Billing({ api, authedAt }) {
       ),
     ),
 
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-2' }, 'by sandbox'),
+    h(BillingBySandboxTable, { rows: (bySandbox && bySandbox.by_sandbox) || null }),
+
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-6' }, 'by event class'),
     h(BillingByEventTable, { byEvent }),
+  );
+}
+
+// Per-sandbox cost table — sortable, default cost desc. Driven by
+// GET /v1/billing/usage?group=sandbox. Lets an org see exactly which sandbox
+// burned what, not just the org total.
+function BillingBySandboxTable({ rows }) {
+  const list = useMemo(() => (rows || []).map(r => ({
+    sandbox_id: r.sandbox_id,
+    cpu_hours: r.cpu_hours || 0,
+    ram_gb_hours: r.ram_gb_hours || 0,
+    cost_usd: r.cost_usd || 0,
+  })), [rows]);
+  const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
+  if (rows == null) return h('div', { className: 'text-zinc-600 text-[12px] mb-2' }, 'loading…');
+  if (!list.length) return h('div', { className: 'frame text-zinc-600 text-[12px] px-3 py-2 mb-2' }, 'no per-sandbox usage in this window yet');
+  return h('div', { className: 'frame overflow-x-auto mb-2' },
+    h('table', { className: 'w-full data-table' },
+      h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+        h('tr', null,
+          h(SortTh, { sort, onSort, k: 'sandbox_id',   label: 'sandbox' }),
+          h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu·h',    align: 'right' }),
+          h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'ram gib·h', align: 'right' }),
+          h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
+        ),
+      ),
+      h('tbody', { className: 'divide-y divide-zinc-900' },
+        sorted.map(r =>
+          h('tr', { key: r.sandbox_id },
+            h('td', { className: 'font-mono text-zinc-300 text-[12px]' },
+              h(CopyButton, { value: r.sandbox_id, label: r.sandbox_id })),
+            h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+            h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+            h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
+          ),
+        ),
+      ),
+    ),
   );
 }
 

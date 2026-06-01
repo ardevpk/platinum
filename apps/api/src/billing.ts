@@ -156,3 +156,83 @@ export async function getOrgUsage(orgId: string, sinceMs?: number): Promise<any>
   out.total_usd = out.total_micros / 1_000_000;
   return out;
 }
+
+// ── Per-sandbox usage ────────────────────────────────────────────────────
+// Derived entirely from the billing_events rows the uptime sampler already
+// writes every 60s — no new collection, no host overhead. cpu-seconds are
+// vCPU-seconds (quantity = seconds × vcpu); the ram_mb rows were stored ÷10
+// (see emitUptimeRow's bigint workaround) so we ×10 to recover MB-seconds.
+
+export type SandboxUsage = {
+  since: string;
+  cpu_seconds: number;     // vCPU-seconds
+  ram_mb_seconds: number;  // MB-seconds
+  cpu_hours: number;       // vCPU-hours
+  ram_gb_hours: number;    // GB-hours
+  cost_usd: number;
+  cost_breakdown_usd: { cpu: number; ram: number };
+};
+
+// Single-sandbox roll-up. Caller MUST org-scope the sandbox first (so a leaked
+// id can't read another org's spend); we still pass org_id into the WHERE as
+// defence-in-depth.
+export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?: number): Promise<SandboxUsage> {
+  const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  const rows = await db.execute(sql`
+    SELECT size_class,
+           COALESCE(SUM(quantity), 0)                     AS units,
+           COALESCE(SUM(quantity * unit_price_micros), 0) AS micros
+      FROM ${billingEvents}
+     WHERE org_id = ${orgId}
+       AND sandbox_id = ${sandboxId}
+       AND event_type = 'sandbox.uptime'
+       AND ts >= ${since.toISOString()}::timestamptz
+     GROUP BY size_class
+  `);
+  let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0;
+  for (const r of (rows as any[])) {
+    if (r.size_class === 'cpu')    { cpuSec = Number(r.units); cpuMicros = Number(r.micros); }
+    if (r.size_class === 'ram_mb') { ramMbSec = Number(r.units) * 10; ramMicros = Number(r.micros); }
+  }
+  return {
+    since: since.toISOString(),
+    cpu_seconds: cpuSec,
+    ram_mb_seconds: ramMbSec,
+    cpu_hours: +(cpuSec / 3600).toFixed(4),
+    ram_gb_hours: +(ramMbSec / 1024 / 3600).toFixed(4),
+    cost_usd: +((cpuMicros + ramMicros) / 1_000_000).toFixed(6),
+    cost_breakdown_usd: { cpu: +(cpuMicros / 1_000_000).toFixed(6), ram: +(ramMicros / 1_000_000).toFixed(6) },
+  };
+}
+
+// Org-wide breakdown grouped BY sandbox (the thing getOrgUsage never did) —
+// "which of my sandboxes cost what". Ordered by spend, capped so a noisy org
+// can't return 10k rows. Uses bill_sbx_ts_idx (sandbox_id, ts).
+export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limit = 200): Promise<any> {
+  const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+  const lim = Math.min(Math.max(1, limit), 1000);
+  const rows = await db.execute(sql`
+    SELECT sandbox_id,
+           COALESCE(SUM(CASE WHEN size_class = 'cpu'    THEN quantity END), 0)      AS cpu_seconds,
+           COALESCE(SUM(CASE WHEN size_class = 'ram_mb' THEN quantity END), 0) * 10 AS ram_mb_seconds,
+           COALESCE(SUM(quantity * unit_price_micros), 0)                           AS micros
+      FROM ${billingEvents}
+     WHERE org_id = ${orgId}
+       AND sandbox_id IS NOT NULL
+       AND event_type = 'sandbox.uptime'
+       AND ts >= ${since.toISOString()}::timestamptz
+     GROUP BY sandbox_id
+     ORDER BY micros DESC
+     LIMIT ${lim}
+  `);
+  return {
+    since: since.toISOString(),
+    by_sandbox: (rows as any[]).map((r) => ({
+      sandbox_id: r.sandbox_id,
+      cpu_seconds: Number(r.cpu_seconds),
+      cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
+      ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
+      cost_usd: +(Number(r.micros) / 1_000_000).toFixed(6),
+    })),
+  };
+}

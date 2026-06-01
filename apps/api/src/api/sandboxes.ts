@@ -10,7 +10,7 @@ import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, shareRequest } from '../invmAgent';
 import { tryClaim as tryWarmClaim, POOL_CONFIGS, poolConfigForTemplate } from '../warmPool';
-import { emitCreate, emitDelete } from '../billing';
+import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { schedule, scheduleOnHost, reserveCapacity, allocVsockCid, HOST_CPU_REFUSE_PCT } from '../scheduler';
 
@@ -1357,6 +1357,33 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         disk_used_mb: parseInt(diskPart.trim(), 10) || 0,
       });
     } catch { return c.json(base); }
+  })
+
+  // GET /:id/usage — cumulative billed usage for THIS sandbox (cpu-hours,
+  // ram-gb-hours, $ cost) over an optional window. Sourced from billing_events
+  // (the 60s uptime sampler) so it costs one indexed aggregate, no guest RPC.
+  // Also folds in the latest in-VM disk %, already persisted on metadata.vmDisk
+  // by the heartbeat, so the caller gets storage pressure for free.
+  .get('/:id/usage', async (c) => {
+    const id = c.req.param('id');
+    const { sbx, auth } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
+    const usage = await getSandboxUsage(auth.orgId, id, since);
+    const vmDisk = (sbx.metadata as any)?.vmDisk ?? null;
+    // uptime is recoverable from vCPU-seconds ÷ the row's vCPU count.
+    const uptimeSeconds = sbx.cpu > 0 ? Math.round(usage.cpu_seconds / sbx.cpu) : 0;
+    return c.json({
+      sandbox_id: id,
+      state: sbx.state,
+      cpu: sbx.cpu, ram_mb: sbx.ramMb, disk_gb: sbx.diskGb, gpus: sbx.gpus,
+      created_at: sbx.createdAt,
+      uptime_seconds: uptimeSeconds,
+      uptime_hours: +(uptimeSeconds / 3600).toFixed(3),
+      ...usage,
+      disk_used_pct: vmDisk?.usedPct ?? null,
+      disk_avail_bytes: vmDisk?.availBytes ?? null,
+    });
   })
 
   .post('/:id/files/mkdir', async (c) => {
