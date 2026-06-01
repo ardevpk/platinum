@@ -12,6 +12,7 @@ import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, sh
 import { tryClaim as tryWarmClaim, POOL_CONFIGS, poolConfigForTemplate } from '../warmPool';
 import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
+import { rateAllow } from '../rateLimit';
 import { schedule, scheduleOnHost, reserveCapacity, allocVsockCid, HOST_CPU_REFUSE_PCT } from '../scheduler';
 
 // Re-place lifecycle paths (start / clone / fork) historically skipped the
@@ -458,6 +459,21 @@ async function shareDispatch(
 // Disable entirely by setting PT_SPAWN_RATE_PER_S=0.
 const SPAWN_RATE_PER_S = parseFloat(process.env.PT_SPAWN_RATE_PER_S ?? '5');
 const SPAWN_BURST      = parseInt(process.env.PT_SPAWN_BURST       ?? '20');
+
+// Per-SANDBOX rate limit on the guest-RPC endpoints (/exec, /run-code). Each
+// call is a vsock round-trip through the host-agent — SHARED with co-tenant
+// sandboxes on that host — so a flood of one sandbox degrades the CP + host for
+// everyone. Keyed per sandbox (not per org) so legit fan-out across many
+// sandboxes isn't penalised; total per org is already bounded by the 25-sandbox
+// cap. Defaults are generous (well above any real agent's exec rate) — this
+// only catches runaway floods. Token-bucket check is ~µs vs the ms vsock RPC,
+// so no measurable latency. Admin-exempt; disable with PT_EXEC_RATE_PER_S=0.
+const EXEC_RATE_PER_S = parseFloat(process.env.PT_EXEC_RATE_PER_S ?? '50');
+const EXEC_BURST      = parseInt(process.env.PT_EXEC_BURST       ?? '100');
+function execRateExceeded(id: string, auth: AuthCtx): boolean {
+  if (EXEC_RATE_PER_S <= 0 || auth.role === 'admin') return false;
+  return !rateAllow(`exec:${id}`, EXEC_RATE_PER_S, EXEC_BURST);
+}
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -1050,6 +1066,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if (execRateExceeded(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox', limit_per_s: EXEC_RATE_PER_S }, 429);
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
     // does this; /exec did not, so envVars set at create time silently
@@ -1984,6 +2001,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
+    if (execRateExceeded(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox', limit_per_s: EXEC_RATE_PER_S }, 429);
 
     const lang = body.lang ?? (sbx as any).language ?? 'python';
     // Inject sandbox.envVars via `env K=V ...` regardless of language so we
