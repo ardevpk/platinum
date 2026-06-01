@@ -18,6 +18,7 @@ import { startPoolMaintenance } from './warmPool';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox } from './billing';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
+import { runAsLeader } from './leader';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import {
@@ -1022,12 +1023,17 @@ const port = parseInt(process.env.PORT ?? '3000');
 console.log(`[control-plane] listening on :${port}`);
 
 initSnapshotSig();
-startPoolMaintenance();
-startReconciler();
-startSessionGc();
-startBillingSampler();
-startStatusSampler();
-startWebhookRetryLoop();
+startSessionGc();   // no-op (Better Auth GCs its own sessions); safe on every CP
+// Singleton background workers — run on the elected leader only, so a second CP
+// (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
+// Fail-open: if leadership can't be determined, they start anyway (see leader.ts).
+runAsLeader(() => {
+  startPoolMaintenance();
+  startReconciler();
+  startBillingSampler();
+  startStatusSampler();
+  startWebhookRetryLoop();
+});
 
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 
