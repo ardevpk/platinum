@@ -368,6 +368,12 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
     const lk = k.toLowerCase();
     if (HOP_BY_HOP.has(lk)) continue;
     if (lk === 'host') continue;
+    // Never forward a client-supplied route hint — the host edge trusts
+    // x-pt-route(-sig) to skip its DB lookup, so a forged pair would let a
+    // user reach another sandbox / internal port. Only the CP-built hint below
+    // is allowed. (Today buildRouteHint always overwrites these, but stripping
+    // here keeps it safe even if EDGE_HINT_SECRET were ever unset.)
+    if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
     fwdHeaders.set(k, v);
   }
   fwdHeaders.set('host', incomingHost);
@@ -558,7 +564,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
           if (headerBuf.length > SANDBOX_PROXY_MAX_HEADER_BYTES) {
             if (!resolved) {
               resolved = true;
-              resolve(notFound(`upstream-headers-too-large (>${SANDBOX_PROXY_MAX_HEADER_BYTES} bytes — raise PT_SANDBOX_PROXY_MAX_HEADERS_BYTES)`, 502));
+              resolve(notFound('upstream-headers-too-large', 502));
             }
             try { sock?.end?.(); } catch {}
             return;
@@ -582,7 +588,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
             console.error(`[sbx-proxy] upstream error ${route.publicIp}:${EDGE_PORT} ${msg}`);
           }
           if (bodyController) try { bodyController.error(e); } catch {}
-          else if (!resolved) { resolved = true; resolve(notFound(`upstream-error: ${msg}`, 502)); }
+          else if (!resolved) { resolved = true; resolve(notFound('upstream-error', 502)); }
         },
       },
     }));
@@ -590,7 +596,7 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
       const msg = e?.message ?? String(e);
       const code = e?.code ? ` (${e.code})` : '';
       console.error(`[sbx-proxy] connect failed ${route.publicIp}:${EDGE_PORT} ${msg}${code}`);
-      if (!resolved) { resolved = true; resolve(notFound(`upstream-connect-failed: ${msg}${code}`, 502)); }
+      if (!resolved) { resolved = true; resolve(notFound('upstream-connect-failed', 502)); }
     });
   });
 }

@@ -1807,7 +1807,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Stored as a JSON envelope { alg, kid, sig, payload_v, manifest_hash } —
     // 'unsigned-v1' is the legacy placeholder for snapshots taken before the
     // signing wire was deployed. Policy gate via PT_SIG_REQUIRED.
-    const [snapRow] = await db.select().from(snapshots).where(eq(snapshots.id, snapId)).limit(1);
+    // Scope by sandboxId too: snapshots carry no orgId, so ownership is derived
+    // from the parent sandbox. Without this, a caller could pass another
+    // sandbox's (or org's) snapshot_id and have it resolved here — cross-tenant
+    // state restore, gated downstream only by a coincidental host path/signature.
+    const [snapRow] = await db.select().from(snapshots).where(and(eq(snapshots.id, snapId), eq(snapshots.sandboxId, id))).limit(1);
     // The snapshots row is inserted ONLY when sandbox.snapshot completes
     // (either by the /snapshot endpoint's done-branch or by the hosts.ts
     // complete handler, whichever wins). If the row is absent the snapshot
@@ -1877,6 +1881,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [latest] = await db.select().from(snapshots).where(eq(snapshots.sandboxId, id)).orderBy(desc(snapshots.createdAt)).limit(1);
       if (!latest) return c.json({ error: 'no snapshot to clone from' }, 404);
       snapId = latest.id;
+    } else {
+      // A caller-supplied snapshot_id must belong to THIS sandbox (snapshots
+      // have no orgId — ownership is via the parent sandbox). Reject foreign ids.
+      const [own] = await db.select({ id: snapshots.id }).from(snapshots)
+        .where(and(eq(snapshots.id, snapId), eq(snapshots.sandboxId, id))).limit(1);
+      if (!own) return c.json({ error: 'snapshot not found for this sandbox' }, 404);
     }
 
     // Schedule new sandbox with same shape on same host (later: any host)

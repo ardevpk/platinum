@@ -321,11 +321,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       },
     });
     if (bs) {
-      const { hostBootstrapTokens } = await import('../db/schema');
-      await db.update(hostBootstrapTokens)
-        .set({ usedAt: new Date(), usedByHostId: id })
-        .where(eq(hostBootstrapTokens.id, bs))
-        .catch(() => {});
+      // Consume the bootstrap token ATOMICALLY — claim it only if still unused.
+      // authenticate() checks used_at, but that read is separated from this
+      // write, so N concurrent registers with the same valid htok_ could all
+      // pass the check and each mint a host key (one leaked bootstrap token →
+      // unbounded admin keys). The conditional UPDATE...WHERE used_at IS NULL
+      // RETURNING lets exactly one register win; the losers skip minting.
+      const claim = await db.execute(sql`
+        UPDATE host_bootstrap_tokens SET used_at = NOW(), used_by_host_id = ${id}
+         WHERE id = ${bs} AND used_at IS NULL RETURNING id`);
+      if (!(claim as any[]).length) {
+        // Token already consumed by a concurrent register — host is upserted,
+        // but we do NOT mint a second key. The winner's response carried it.
+        return c.json({ id });
+      }
       // Mint a pt_live_… key scoped to this host. Same token shape the rest
       // of the CP issues, so authenticate() recognises it without any new
       // code path. Returned exactly once in the response — host-agent must
