@@ -178,6 +178,13 @@ async function cycle(): Promise<void> {
   // there forever (a sandbox was found stuck 'stopping' for a day). Converge
   // it against the guest's actual liveness.
   await reconcileStuckTransitions();
+  // (e) archive/unarchive aren't ping-based (no running guest) so they're not
+  // covered by (d). A lost stateUpdate, or a CP death mid-/start (unarchive cmd
+  // done but 'starting' never set), or /start's 60s wait elapsing while a big
+  // S3 unarchive finished later, strands the row in 'unarchiving'/'archiving'
+  // forever. Drive from the terminal cmd. Verified case: kortix-class archive
+  // pull > 60s → /start returns 500, row stuck 'unarchiving'.
+  await reconcileStuckArchive();
 
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
@@ -1085,6 +1092,50 @@ async function reconcileStuckTransitions(): Promise<void> {
         console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
       }
     }
+  }
+}
+
+// Converge sandboxes stranded in 'unarchiving'/'archiving' whose driving cmd is
+// already terminal. Matching on cmd-terminal is itself the guard — during a
+// healthy /start the unarchive cmd is still pending/in_progress until the same
+// request flips the row to 'starting', so this only catches the stranded case.
+//   unarchiving + done   → stopped  (files unpacked; a /start will boot it)
+//   unarchiving + failed → archived (still in S3; retryable)
+//   archiving   + done   → archived (only once archive_s3_key landed, else the
+//                          row would be an unusable archive; leave for ops)
+//   archiving   + failed → stopped  (revert; data intact under host_id)
+async function reconcileStuckArchive(): Promise<void> {
+  const un = await db.execute(sql`
+    WITH latest AS (
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, status FROM ${hostCommands}
+       WHERE sandbox_id IS NOT NULL AND op = 'sandbox.unarchive'
+       ORDER BY sandbox_id, created_at DESC
+    )
+    UPDATE ${sandboxes} s
+       SET state = CASE WHEN l.status = 'done' THEN 'stopped' ELSE 'archived' END
+      FROM latest l
+     WHERE s.id = l.sandbox_id AND s.state = 'unarchiving' AND s.deleted_at IS NULL
+       AND l.status IN ${TERMINAL_STATUS_SQL}
+    RETURNING s.id, s.state
+  `) as any[];
+  const ar = await db.execute(sql`
+    WITH latest AS (
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, status FROM ${hostCommands}
+       WHERE sandbox_id IS NOT NULL AND op = 'sandbox.archive'
+       ORDER BY sandbox_id, created_at DESC
+    )
+    UPDATE ${sandboxes} s
+       SET state = CASE WHEN l.status = 'done' THEN 'archived' ELSE 'stopped' END
+      FROM latest l
+     WHERE s.id = l.sandbox_id AND s.state = 'archiving' AND s.deleted_at IS NULL
+       AND l.status IN ${TERMINAL_STATUS_SQL}
+       -- don't mint an unusable archived row: only converge to 'archived' when
+       -- the S3 key actually landed (lost stateUpdate may have dropped it).
+       AND (l.status <> 'done' OR s.archive_s3_key IS NOT NULL)
+    RETURNING s.id, s.state
+  `) as any[];
+  if (un.length || ar.length) {
+    console.log(`[reconciler] reconciled stuck transitions: ${un.length} unarchiving, ${ar.length} archiving`);
   }
 }
 
