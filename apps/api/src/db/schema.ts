@@ -511,3 +511,14 @@ export const billingEvents = pgTable('billing_events', {
   // sandbox_id in a heap recheck.
   sbxTsIdx: index('bill_sbx_ts_idx').on(t.sandboxId, t.ts),
 }));
+
+// Public status-page samples: one row per component per 60s (status.ts). The
+// (component, ts) PK doubles as the read index for the per-component uptime
+// aggregate. Append-only, self-purged to 95 days.
+export const statusSamples = pgTable('status_samples', {
+  component: text('component').notNull(),
+  status: text('status').notNull(),
+  ts: timestamp('ts', { withTimezone: true }).notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.component, t.ts] }),
+}));
