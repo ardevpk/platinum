@@ -416,69 +416,38 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await db.update(hosts).set(upd).where(eq(hosts.id, id));
 
-    // Per-sandbox in-VM rootfs %. Single UPDATE merges the per-row patch
-    // via `metadata || $jsonb` so concurrent writers (warm-pool claim,
-    // restore-retry, ssh injection) on the same row don't get clobbered.
-    // Only sandboxes the host actually reports are touched; sandboxes
-    // migrated off this host between heartbeats are left alone.
-    if (body.sandboxDiskStats && body.sandboxDiskStats.length) {
-      const valuesSql = body.sandboxDiskStats
-        .map((s) => sql`(${s.sandboxId}, ${JSON.stringify({ vmDisk: {
-          totalBytes: s.totalBytes,
-          availBytes: s.availBytes,
-          usedPct: s.usedPct,
-          at: new Date().toISOString(),
-        } })}::jsonb)`);
-      const valuesList = sql.join(valuesSql, sql`, `);
+    // Per-sandbox heartbeat stats → metadata, ONE write per sandbox per
+    // heartbeat (disk + cgroup res merged, so we don't rewrite the row twice).
+    // metadata || $jsonb is concurrency-safe vs other per-row writers. cpuPct
+    // is derived inline by delta vs the stored sample; the `>= prev` guard
+    // nulls it on a counter reset (VM restart → new scope → usage_usec drops).
+    const statsAt = new Date().toISOString();
+    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number }>();
+    for (const s of body.sandboxDiskStats ?? [])
+      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), disk: { totalBytes: s.totalBytes, availBytes: s.availBytes, usedPct: s.usedPct, at: statsAt } });
+    for (const s of body.sandboxResStats ?? [])
+      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes });
+    if (merged.size) {
+      const valuesSql = [...merged].map(([sid, st]) =>
+        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint)`);
       await db.execute(sql`
         UPDATE ${sandboxes} s
-           SET metadata = COALESCE(s.metadata, '{}'::jsonb) || v.patch
-          FROM (VALUES ${valuesList}) AS v(id, patch)
-         WHERE s.id = v.id
-           AND s.host_id = ${id}
-           AND s.deleted_at IS NULL
-      `).catch((e: any) => {
-        // Best-effort: missing sandbox rows shouldn't fail the heartbeat.
-        console.warn(`[heartbeat] sandbox-disk-stats write failed: ${e?.message ?? e}`);
-      });
-    }
-
-    // Per-sandbox host-side cgroup usage → metadata.res. cpuUsageUsec is
-    // cumulative, so we derive a live cpu% INSIDE the UPDATE by delta against
-    // the previously-stored sample (s.metadata->'res'), divided by the wall
-    // interval × the row's vCPU count — no extra read, and resilient to a
-    // counter reset (VM restart → new scope → usage_usec drops; the
-    // `>= prev` guard nulls cpuPct for that one cycle instead of going negative).
-    if (body.sandboxResStats && body.sandboxResStats.length) {
-      const at = new Date().toISOString();
-      const valuesSql = body.sandboxResStats.map((s) =>
-        sql`(${s.sandboxId}, ${s.cpuUsageUsec}::bigint, ${s.memCurrentBytes}::bigint)`);
-      const valuesList = sql.join(valuesSql, sql`, `);
-      await db.execute(sql`
-        UPDATE ${sandboxes} s
-           SET metadata = COALESCE(s.metadata, '{}'::jsonb) || jsonb_build_object('res', jsonb_build_object(
-                 'cpuUsageUsec',    v.cpu_usage_usec,
-                 'memCurrentBytes', v.mem_current_bytes,
-                 'at',              ${at}::text,
-                 'cpuPct', CASE
-                   WHEN (s.metadata->'res'->>'cpuUsageUsec') IS NOT NULL
-                    AND (s.metadata->'res'->>'at') IS NOT NULL
-                    AND s.cpu > 0
-                    AND v.cpu_usage_usec >= (s.metadata->'res'->>'cpuUsageUsec')::bigint
-                    AND EXTRACT(EPOCH FROM (${at}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) > 0
-                   THEN LEAST(100, GREATEST(0, round(
-                     (v.cpu_usage_usec - (s.metadata->'res'->>'cpuUsageUsec')::bigint)::numeric
-                     / (EXTRACT(EPOCH FROM (${at}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) * s.cpu * 1000000)
-                     * 100, 1)))
-                   ELSE NULL END
-               ))
-          FROM (VALUES ${valuesList}) AS v(id, cpu_usage_usec, mem_current_bytes)
-         WHERE s.id = v.id
-           AND s.host_id = ${id}
-           AND s.deleted_at IS NULL
-      `).catch((e: any) => {
-        console.warn(`[heartbeat] sandbox-res-stats write failed: ${e?.message ?? e}`);
-      });
+           SET metadata = COALESCE(s.metadata, '{}'::jsonb)
+             || (CASE WHEN v.disk IS NOT NULL THEN jsonb_build_object('vmDisk', v.disk) ELSE '{}'::jsonb END)
+             || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
+                   'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
+                   'cpuPct', CASE
+                     WHEN (s.metadata->'res'->>'cpuUsageUsec') IS NOT NULL AND (s.metadata->'res'->>'at') IS NOT NULL
+                      AND s.cpu > 0 AND v.cpu_usage >= (s.metadata->'res'->>'cpuUsageUsec')::bigint
+                      AND EXTRACT(EPOCH FROM (${statsAt}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) > 0
+                     THEN LEAST(100, GREATEST(0, round(
+                       (v.cpu_usage - (s.metadata->'res'->>'cpuUsageUsec')::bigint)::numeric
+                       / (EXTRACT(EPOCH FROM (${statsAt}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) * s.cpu * 1000000) * 100, 1)))
+                     ELSE NULL END
+                 )) ELSE '{}'::jsonb END)
+          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem)
+         WHERE s.id = v.id AND s.host_id = ${id} AND s.deleted_at IS NULL
+      `).catch((e: any) => console.warn(`[heartbeat] sandbox-stats write failed: ${e?.message ?? e}`));
     }
 
     // host_recovered: emitted on the lost → ready edge so the operator gets
