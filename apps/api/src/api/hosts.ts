@@ -190,6 +190,31 @@ const CompleteBody = z.object({
   }).optional(),
 });
 
+// Heartbeat template-warm candidates, cached per region for 60s. This query
+// (two correlated subqueries over sandboxes per ready template) was 52% of all
+// DB time because it ran on EVERY 5s heartbeat per host — yet it only depends
+// on region and the set barely changes. Cache it; the cheap per-host filter
+// (alreadyMaterialized/warmed) still runs every beat on the cached rows.
+const warmCandCache = new Map<string, { at: number; rows: any[] }>();
+async function warmCandidates(region: string | null): Promise<any[]> {
+  const key = region ?? '__global__';
+  const c = warmCandCache.get(key);
+  if (c && Date.now() - c.at < 60_000) return c.rows;
+  const rows = (await db.execute(sql`
+    SELECT t.id, t.name, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
+           (SELECT count(*)::int FROM sandboxes s
+              WHERE s.template_id = t.id AND s.deleted_at IS NULL
+                AND s.state IN ('running','provisioning','stopped','paused')) AS live_sbx,
+           (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used
+      FROM templates t
+     WHERE t.state = 'ready' AND t.manifest_s3_key IS NOT NULL
+       AND (t.region IS NULL OR t.region = ${region})
+     ORDER BY t.created_at DESC LIMIT 64
+  `)) as any[];
+  warmCandCache.set(key, { at: Date.now(), rows });
+  return rows;
+}
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -651,23 +676,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           (presence as any[]).filter(p => p.hasRootfs).map(p => p.name),
         );
         const alreadyWarmed = new Set<string>((md?.warmedTemplates as string[]) ?? []);
-        const { templates: tplT } = await import('../db/schema');
-        const cand = await db.execute(sql`
-          SELECT t.id, t.name, t.rootfs_path, t.manifest_s3_key, t.total_size_bytes,
-                 -- live: any sandbox currently using it
-                 (SELECT count(*)::int FROM sandboxes s
-                    WHERE s.template_id = t.id
-                      AND s.deleted_at IS NULL
-                      AND s.state IN ('running','provisioning','stopped','paused')) AS live_sbx,
-                 -- recent: last sandbox referencing it (including deleted)
-                 (SELECT max(s.created_at) FROM sandboxes s WHERE s.template_id = t.id) AS last_used
-            FROM ${tplT} t
-           WHERE t.state = 'ready'
-             AND t.manifest_s3_key IS NOT NULL
-             AND (t.region IS NULL OR t.region = ${hostRow.region})
-           ORDER BY t.created_at DESC
-           LIMIT 64
-        `) as any[];
+        const cand = await warmCandidates(hostRow.region);  // region-cached 60s (see below)
         for (const t of cand) {
           if (alreadyWarmed.has(t.id)) continue;
           // Popularity gate: skip unused templates.

@@ -200,7 +200,15 @@ async function execInvmRetry(sandboxId: string, cmd: string[], timeoutMs: number
 // Fire-and-forget — never blocks the response, but DO log errors. If activity
 // tracking silently breaks, ephemeral sandboxes won't auto-stop on idle and
 // users keep getting charged. Loud-fail in the logs is the trip-wire.
+// Throttled: the phantom reaper's window is 90s, so writing last_activity_at
+// more than once per ~10s per sandbox is pure write-amplification on a hot row.
+// A sandbox doing 50 exec/file-ops a second collapses to one write per 10s.
+const lastBump = new Map<string, number>();
 function bumpActivity(sandboxId: string): void {
+  const now = Date.now();
+  if (now - (lastBump.get(sandboxId) ?? 0) < 10_000) return;
+  if (lastBump.size > 10_000) lastBump.clear();   // unbounded-growth backstop
+  lastBump.set(sandboxId, now);
   db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${sandboxId}`)
     .catch((e) => console.warn(`[bumpActivity] ${sandboxId} update failed:`, e?.message ?? e));
 }
@@ -1079,12 +1087,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // reaper even while invm-agent is too busy to answer pingInvm. Without
       // this, a 90-s torch.cuda.init() returning slowly leads to no activity
       // bump until completion, and the reaper kills the live sandbox mid-call.
-      db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
+      bumpActivity(id);   // throttled; covers the reaper's 90s window
       try {
         const result = await execInvm(sbx.id, cmdToRun, body.timeout_ms);
-        // Fire-and-forget audit + final activity touch on success.
         fireForget('audit', audit(auth, 'sandbox.exec', id, c));
-        db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
         return c.json({ result, error: result.ok ? undefined : result.error });
       } catch (e: any) {
         // Fall through to queued path on vsock failure (CH crash, agent restart).
