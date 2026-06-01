@@ -1372,6 +1372,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const usage = await getSandboxUsage(auth.orgId, id, since);
     const vmDisk = (sbx.metadata as any)?.vmDisk ?? null;
     const res = (sbx.metadata as any)?.res ?? null;   // live cgroup sample (Phase 2)
+    // Only surface `live` when it's actually live: the sandbox is running AND
+    // the sample is fresh. metadata.res persists across stop/migrate, so
+    // without this gate a stopped sandbox would report its last-running cpu%
+    // as if current — a phantom-utilisation lie on an idle/stopped VM. Stale
+    // (host went silent > 3 missed samples) is treated the same: unknown, not
+    // last-known. vmDisk gets the same freshness gate.
+    const STALE_MS = 95_000;   // 3× the 30s collection cadence + slack
+    const resFresh = res?.at && sbx.state === 'running' && (Date.now() - new Date(res.at).getTime()) < STALE_MS;
+    const diskFresh = vmDisk?.at && (Date.now() - new Date(vmDisk.at).getTime()) < STALE_MS;
     // uptime is recoverable from vCPU-seconds ÷ the row's vCPU count.
     const uptimeSeconds = sbx.cpu > 0 ? Math.round(usage.cpu_seconds / sbx.cpu) : 0;
     return c.json({
@@ -1382,14 +1391,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       uptime_seconds: uptimeSeconds,
       uptime_hours: +(uptimeSeconds / 3600).toFixed(3),
       ...usage,
-      disk_used_pct: vmDisk?.usedPct ?? null,
-      disk_avail_bytes: vmDisk?.availBytes ?? null,
-      // Live actual utilisation from the VM's host cgroup (≤30s old, Phase 2).
-      live: res ? {
+      disk_used_pct: diskFresh ? vmDisk.usedPct : null,
+      disk_avail_bytes: diskFresh ? vmDisk.availBytes : null,
+      // Live actual utilisation from the VM's host cgroup (≤30s old). null when
+      // not running or the sample is stale — never last-known-as-current.
+      live: resFresh ? {
         cpu_pct: res.cpuPct ?? null,
         mem_used_bytes: res.memCurrentBytes ?? null,
         mem_used_mb: res.memCurrentBytes != null ? Math.round(res.memCurrentBytes / (1024 * 1024)) : null,
-        at: res.at ?? null,
+        at: res.at,
       } : null,
     });
   })
