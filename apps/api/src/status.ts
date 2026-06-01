@@ -105,7 +105,7 @@ export function overall(components: Component[]): Level {
 // Check-based 90-day uptime for one component. Each sample = 1 minute; weighted
 // downtime = major×1 + partial×0.3 (degraded is shown but not counted), matching
 // the Statuspage model. Days with no samples render gray (honest "no data").
-export async function getUptime(component: string, days = 90): Promise<{ uptime_pct: number | null; days: any[] }> {
+async function getUptime(component: string, days = 90): Promise<{ uptime_pct: number | null; days: any[] }> {
   const rows = (await db.execute(sql`
     SELECT date_trunc('day', ts) AS day,
            count(*)                                          AS n,

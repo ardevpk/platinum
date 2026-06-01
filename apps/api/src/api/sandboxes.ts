@@ -381,6 +381,36 @@ async function loadSbxCached(c: any) {
   return { sbx, auth, id };
 }
 
+// Single source of truth for live per-sandbox utilisation, read from the
+// passive heartbeat sample (metadata.res = host cgroup cpu%/mem; metadata.vmDisk
+// = in-VM disk). Gated so a stopped/stale sandbox never reports last-known
+// values as current. Used by BOTH /:id/usage and /:id/metrics so they can't
+// disagree, and so neither does a per-call guest exec for data we already have.
+const LIVE_STALE_MS = 95_000; // 3× the 30s heartbeat collection cadence + slack
+function liveUtil(sbx: any): {
+  cpu_pct: number | null; mem_used_bytes: number | null; mem_used_mb: number | null;
+  disk_used_pct: number | null; disk_avail_bytes: number | null; disk_used_mb: number | null; at: string;
+} | null {
+  if (sbx.state !== 'running') return null;
+  const res = (sbx.metadata as any)?.res ?? null;
+  const vmDisk = (sbx.metadata as any)?.vmDisk ?? null;
+  const now = Date.now();
+  const resFresh = res?.at && now - new Date(res.at).getTime() < LIVE_STALE_MS;
+  const diskFresh = vmDisk?.at && now - new Date(vmDisk.at).getTime() < LIVE_STALE_MS;
+  if (!resFresh && !diskFresh) return null;
+  const diskUsedMb = diskFresh && vmDisk.totalBytes != null && vmDisk.availBytes != null
+    ? Math.round((vmDisk.totalBytes - vmDisk.availBytes) / (1024 * 1024)) : null;
+  return {
+    cpu_pct: resFresh ? (res.cpuPct ?? null) : null,
+    mem_used_bytes: resFresh ? (res.memCurrentBytes ?? null) : null,
+    mem_used_mb: resFresh && res.memCurrentBytes != null ? Math.round(res.memCurrentBytes / (1024 * 1024)) : null,
+    disk_used_pct: diskFresh ? (vmDisk.usedPct ?? null) : null,
+    disk_avail_bytes: diskFresh ? (vmDisk.availBytes ?? null) : null,
+    disk_used_mb: diskUsedMb,
+    at: resFresh ? res.at : vmDisk.at,
+  };
+}
+
 // loadRunning fetches a running, owner-checked sandbox or returns a Response (404/409).
 // Also bumps the activity timer — every route that takes loadRunning is, by
 // definition, a user action against the guest, so resetting last_activity_at
@@ -1315,22 +1345,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/share/mkdir',   (c) => shareDispatch(c, 'mkdir',  'POST',   { writes: true }))
   .delete('/:id/share/delete',(c) => shareDispatch(c, 'delete', 'DELETE', { writes: true }))
 
-  // GET /:id/metrics  — per-sandbox stats. Returns allocated resources, age,
-  // state, last_activity. We read live in-guest usage (CPU/RAM/disk) by exec'ing
-  // a tiny script inside the sandbox via invm-agent so we don't need an extra
-  // out-of-band host-agent HTTP server. Roughly matches E2B's Sandbox.getMetrics()
-  // shape — { ts, cpu_count, mem_total_mb, mem_used_mb, disk_used_mb, age_s, ... }.
+  // GET /:id/metrics — per-sandbox stats (allocated resources + live usage).
+  // Live CPU/RAM/disk come from the passive heartbeat sample (liveUtil), the
+  // SAME source as /:id/usage, so the two endpoints never disagree — and no
+  // per-call guest exec. E2B Sandbox.getMetrics()-ish shape.
   .get('/:id/metrics', async (c) => {
-    const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    // Metrics poll = user action on this sandbox → reset the auto-stop
-    // timer. Without this, a dashboard left open on the metrics panel
-    // would let an ephemeral sandbox auto-stop under the user's nose.
+    // Metrics poll = user action → reset the auto-stop timer so a dashboard
+    // left open on the metrics panel doesn't auto-stop an ephemeral sandbox.
     if (sbx.state === 'running') bumpActivity(sbx.id);
-
-    const base = {
+    const live = liveUtil(sbx);
+    return c.json({
       ts: new Date().toISOString(),
       state: sbx.state,
       cpu_count: sbx.cpu,
@@ -1341,22 +1368,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       started_at: sbx.startedAt,
       last_activity_at: (sbx as any).lastActivityAt,
       age_seconds: Math.round((Date.now() - new Date(sbx.createdAt).getTime()) / 1000),
-    };
-    if (sbx.state !== 'running' || !sbx.internalIp) return c.json(base);
-    try {
-      const r = await execInvm(sbx.id,
-        ['sh', '-c', `awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{printf "%d %d", (t-a)/1024, t/1024}' /proc/meminfo; printf "|"; awk '{print $1}' /proc/loadavg; printf "|"; df -m / 2>/dev/null | awk 'NR==2{print $3}'`],
-        5000);
-      const [memPart = '', loadPart = '', diskPart = ''] = (r.stdout ?? '').split('|');
-      const [memUsedMb, memTotalMb] = memPart.trim().split(/\s+/).map(Number);
-      return c.json({
-        ...base,
-        mem_used_mb:  Number.isFinite(memUsedMb)  ? memUsedMb  : undefined,
-        mem_guest_total_mb: Number.isFinite(memTotalMb) ? memTotalMb : undefined,
-        load_1m:      parseFloat(loadPart.trim()) || 0,
-        disk_used_mb: parseInt(diskPart.trim(), 10) || 0,
-      });
-    } catch { return c.json(base); }
+      // null until the first heartbeat sample lands (~30s after start) or when stale.
+      cpu_pct:      live?.cpu_pct ?? null,
+      mem_used_mb:  live?.mem_used_mb ?? null,
+      disk_used_mb: live?.disk_used_mb ?? null,
+    });
   })
 
   // GET /:id/usage — cumulative billed usage for THIS sandbox (cpu-hours,
@@ -1370,17 +1386,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
     const usage = await getSandboxUsage(auth.orgId, id, since);
-    const vmDisk = (sbx.metadata as any)?.vmDisk ?? null;
-    const res = (sbx.metadata as any)?.res ?? null;   // live cgroup sample (Phase 2)
-    // Only surface `live` when it's actually live: the sandbox is running AND
-    // the sample is fresh. metadata.res persists across stop/migrate, so
-    // without this gate a stopped sandbox would report its last-running cpu%
-    // as if current — a phantom-utilisation lie on an idle/stopped VM. Stale
-    // (host went silent > 3 missed samples) is treated the same: unknown, not
-    // last-known. vmDisk gets the same freshness gate.
-    const STALE_MS = 95_000;   // 3× the 30s collection cadence + slack
-    const resFresh = res?.at && sbx.state === 'running' && (Date.now() - new Date(res.at).getTime()) < STALE_MS;
-    const diskFresh = vmDisk?.at && (Date.now() - new Date(vmDisk.at).getTime()) < STALE_MS;
+    const live = liveUtil(sbx);   // gated: null unless running + sample fresh
     // uptime is recoverable from vCPU-seconds ÷ the row's vCPU count.
     const uptimeSeconds = sbx.cpu > 0 ? Math.round(usage.cpu_seconds / sbx.cpu) : 0;
     return c.json({
@@ -1391,15 +1397,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       uptime_seconds: uptimeSeconds,
       uptime_hours: +(uptimeSeconds / 3600).toFixed(3),
       ...usage,
-      disk_used_pct: diskFresh ? vmDisk.usedPct : null,
-      disk_avail_bytes: diskFresh ? vmDisk.availBytes : null,
-      // Live actual utilisation from the VM's host cgroup (≤30s old). null when
-      // not running or the sample is stale — never last-known-as-current.
-      live: resFresh ? {
-        cpu_pct: res.cpuPct ?? null,
-        mem_used_bytes: res.memCurrentBytes ?? null,
-        mem_used_mb: res.memCurrentBytes != null ? Math.round(res.memCurrentBytes / (1024 * 1024)) : null,
-        at: res.at,
+      disk_used_pct: live?.disk_used_pct ?? null,
+      disk_avail_bytes: live?.disk_avail_bytes ?? null,
+      // Live actual utilisation (host cgroup, ≤30s old). null when not running
+      // or the sample is stale — never last-known-as-current.
+      live: live ? {
+        cpu_pct: live.cpu_pct,
+        mem_used_bytes: live.mem_used_bytes,
+        mem_used_mb: live.mem_used_mb,
+        at: live.at,
       } : null,
     });
   })
