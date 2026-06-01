@@ -14,8 +14,8 @@
 // passed `keep_stopped=true`.)
 
 import { db } from './db/client';
-import { sandboxes, hosts, hostCommands } from './db/schema';
-import { eq, sql } from 'drizzle-orm';
+import { sandboxes, hosts, hostCommands, volumes } from './db/schema';
+import { eq, sql, and, isNull } from 'drizzle-orm';
 import { enqueueHostCommand } from './hostCommandPolicy';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
@@ -25,6 +25,28 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
   if (!['running', 'stopped', 'migrating'].includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
+
+  // Volume safety gate. v1 volumes are host-local ext4 files with NO cross-host
+  // transfer (hosts/host-agent/.../volumes.go) — migration moves only vms/<id>/,
+  // not volumes/. Moving a sandbox with an attached volume would silently leave
+  // the data on the source: the VM boots on the target without it and the volume
+  // row strands pointing at a sandbox that's no longer co-located. Fail closed —
+  // the caller must detach first. (Host-loss failover routes through here too:
+  // the volume is already gone with the dead host, so refusing surfaces that
+  // honestly instead of a silent partial restore.)
+  const attached = await db.select({ id: volumes.id }).from(volumes).where(and(
+    eq(volumes.attachedTo, sandboxId),
+    eq(volumes.state, 'attached'),
+    isNull(volumes.deletedAt),
+  ));
+  if (attached.length) {
+    const ids = attached.map((v) => v.id).join(', ');
+    throw new Error(
+      `cross-host move refused: sandbox has attached volume(s) [${ids}] which are ` +
+      `host-local in v1 and cannot follow. Detach them first ` +
+      `(POST /v1/volumes/:id/detach), then migrate.`,
+    );
+  }
 
   const [src] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
