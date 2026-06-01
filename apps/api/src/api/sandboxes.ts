@@ -389,8 +389,8 @@ async function loadSbxCached(c: any) {
 // = in-VM disk). Gated so a stopped/stale sandbox never reports last-known
 // values as current. Used by BOTH /:id/usage and /:id/metrics so they can't
 // disagree, and so neither does a per-call guest exec for data we already have.
-const LIVE_STALE_MS = 95_000; // 3× the 30s heartbeat collection cadence + slack
-function liveUtil(sbx: any): {
+export const LIVE_STALE_MS = 95_000; // 3× the 30s heartbeat collection cadence + slack
+export function liveUtil(sbx: any): {
   cpu_pct: number | null; mem_used_bytes: number | null; mem_used_mb: number | null;
   disk_used_pct: number | null; disk_avail_bytes: number | null; disk_used_mb: number | null; at: string;
 } | null {
@@ -466,7 +466,7 @@ const SPAWN_BURST      = parseInt(process.env.PT_SPAWN_BURST       ?? '20');
 // is a vsock RPC through the host-agent shared with co-tenants. 50/s sustained,
 // 100 burst — far above any real agent, so only a runaway flood trips it.
 // Per-sandbox (not per-org) so fan-out isn't penalised; admin-exempt.
-function execFlood(id: string, auth: AuthCtx): boolean {
+export function execFlood(id: string, auth: AuthCtx): boolean {
   return auth.role !== 'admin' && !rateAllow(`exec:${id}`, 50, 100);
 }
 

@@ -38,7 +38,7 @@ function sample(s: string, max = 500): string {
 // response back via GET /:id/deliveries. Block loopback / link-local / private /
 // CGNAT / ULA. Resolved fresh on EVERY delivery attempt (incl. retries hours
 // later) so a hostname that flips to a private IP (DNS rebind) is still caught.
-function isBlockedIp(ip: string): boolean {
+export function isBlockedIp(ip: string): boolean {
   const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (m) {
     const a = +m[1], b = +m[2];
