@@ -54,43 +54,53 @@ export async function computeComponents(): Promise<Component[]> {
   for (const r of regions) {
     const known = Number(r.known), ready = Number(r.ready), placeable = Number(r.placeable);
     if (placeable > 0) anyPlaceable = true;
-    let status: Level, detail: string;
-    if (ready === 0)          { status = 'major_outage';   detail = `0 of ${known} hosts reachable`; }
-    else if (placeable === 0) { status = 'partial_outage'; detail = `${ready} host(s) up, none with free capacity`; }
-    else if (ready < known)   { status = 'degraded';       detail = `${placeable} placeable, ${known - ready} host(s) unreachable`; }
-    else                      { status = 'operational';    detail = `${placeable} of ${known} hosts placeable`; }
+    const { status, detail } = regionStatus(known, ready, placeable);
     regionComps.push({ key: `compute:${r.region}`, name: `Compute · ${r.region}`, status, detail });
   }
 
   // 3) Sandbox provisioning — the real "can users spawn" SLI: recent create-op
-  //    success rate. When nobody's tried lately, fall back to capacity so we
-  //    show neither false-green (idle) nor false-red (idle).
+  //    success rate (with idle→capacity fallback). See provisioningStatus.
   const prov = ((await db.execute(sql`
     SELECT count(*) FILTER (WHERE status IN ('done','failed','timeout','cancelled')) AS attempts,
            count(*) FILTER (WHERE status = 'done')                                   AS ok
       FROM host_commands
      WHERE op IN ${CREATE_OPS_SQL} AND created_at > now() - interval '15 minutes'
   `)) as any[])[0];
-  const attempts = Number(prov.attempts), ok = Number(prov.ok);
-  let pStatus: Level, pDetail: string;
-  if (attempts === 0) {
-    pStatus = anyPlaceable ? 'operational' : 'major_outage';
-    pDetail = anyPlaceable ? 'idle · capacity available' : 'no capacity to place new sandboxes';
-  } else {
-    const rate = ok / attempts;
-    const label = `${ok}/${attempts} spawns ok (15m)`;
-    if (!anyPlaceable && rate < 1) { pStatus = 'major_outage'; pDetail = `no placeable capacity · ${label}`; }
-    else if (rate >= 0.95) { pStatus = 'operational';    pDetail = label; }
-    else if (rate >= 0.80) { pStatus = 'degraded';       pDetail = label; }
-    else if (rate >= 0.50) { pStatus = 'partial_outage'; pDetail = label; }
-    else                   { pStatus = 'major_outage';   pDetail = label; }
-  }
+  const p = provisioningStatus(Number(prov.attempts), Number(prov.ok), anyPlaceable);
 
   return [
     { key: 'api', name: 'Control plane API', status: api, detail: apiDetail },
-    { key: 'provisioning', name: 'Sandbox provisioning', status: pStatus, detail: pDetail },
+    { key: 'provisioning', name: 'Sandbox provisioning', status: p.status, detail: p.detail },
     ...regionComps,
   ];
+}
+
+// ── pure SLI mappers (unit-tested in status.test.ts) ──────────────────────
+// Region: major if nothing reachable, partial if up-but-no-capacity, degraded
+// if some hosts missing, else operational.
+export function regionStatus(known: number, ready: number, placeable: number): { status: Level; detail: string } {
+  if (ready === 0)        return { status: 'major_outage',   detail: `0 of ${known} hosts reachable` };
+  if (placeable === 0)    return { status: 'partial_outage', detail: `${ready} host(s) up, none with free capacity` };
+  if (ready < known)      return { status: 'degraded',       detail: `${placeable} placeable, ${known - ready} host(s) unreachable` };
+  return { status: 'operational', detail: `${placeable} of ${known} hosts placeable` };
+}
+
+// Provisioning: recent spawn success rate. No attempts → fall back to capacity
+// (neither false-green nor false-red while idle). No placeable capacity with any
+// failure → major regardless of rate (can't place).
+export function provisioningStatus(attempts: number, ok: number, anyPlaceable: boolean): { status: Level; detail: string } {
+  if (attempts === 0) {
+    return anyPlaceable
+      ? { status: 'operational',  detail: 'idle · capacity available' }
+      : { status: 'major_outage', detail: 'no capacity to place new sandboxes' };
+  }
+  const rate = ok / attempts;
+  const label = `${ok}/${attempts} spawns ok (15m)`;
+  if (!anyPlaceable && rate < 1) return { status: 'major_outage',   detail: `no placeable capacity · ${label}` };
+  if (rate >= 0.95)              return { status: 'operational',    detail: label };
+  if (rate >= 0.80)              return { status: 'degraded',       detail: label };
+  if (rate >= 0.50)              return { status: 'partial_outage', detail: label };
+  return { status: 'major_outage', detail: label };
 }
 
 export function overall(components: Component[]): Level {
