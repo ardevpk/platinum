@@ -151,6 +151,16 @@ const HeartbeatBody = z.object({
     availBytes: z.number().int().nonnegative(),
     usedPct:    z.number().int().min(0).max(100),
   })).optional(),
+  // Per-sandbox host-side resource usage from the VM's cgroup (cgroup v2).
+  // cpuUsageUsec is the cumulative CPU-µs the VM burned on the host; the CP
+  // turns it into a live cpu% by delta vs the previously-stored sample.
+  // memCurrentBytes is the VM's resident memory. Cheap local file reads on
+  // the host — no guest RPC. Same 30s cadence as sandboxDiskStats.
+  sandboxResStats: z.array(z.object({
+    sandboxId:       z.string(),
+    cpuUsageUsec:    z.number().int().nonnegative(),
+    memCurrentBytes: z.number().int().nonnegative(),
+  })).optional(),
   // True when the host-agent has BOTH s3Client and casMat initialized
   // (PT_S3_* env vars populated at startup). Stamped into hosts.metadata
   // so the migration path can decide whether to enqueue sandbox.fetch_snap
@@ -430,6 +440,44 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       `).catch((e: any) => {
         // Best-effort: missing sandbox rows shouldn't fail the heartbeat.
         console.warn(`[heartbeat] sandbox-disk-stats write failed: ${e?.message ?? e}`);
+      });
+    }
+
+    // Per-sandbox host-side cgroup usage → metadata.res. cpuUsageUsec is
+    // cumulative, so we derive a live cpu% INSIDE the UPDATE by delta against
+    // the previously-stored sample (s.metadata->'res'), divided by the wall
+    // interval × the row's vCPU count — no extra read, and resilient to a
+    // counter reset (VM restart → new scope → usage_usec drops; the
+    // `>= prev` guard nulls cpuPct for that one cycle instead of going negative).
+    if (body.sandboxResStats && body.sandboxResStats.length) {
+      const at = new Date().toISOString();
+      const valuesSql = body.sandboxResStats.map((s) =>
+        sql`(${s.sandboxId}, ${s.cpuUsageUsec}::bigint, ${s.memCurrentBytes}::bigint)`);
+      const valuesList = sql.join(valuesSql, sql`, `);
+      await db.execute(sql`
+        UPDATE ${sandboxes} s
+           SET metadata = COALESCE(s.metadata, '{}'::jsonb) || jsonb_build_object('res', jsonb_build_object(
+                 'cpuUsageUsec',    v.cpu_usage_usec,
+                 'memCurrentBytes', v.mem_current_bytes,
+                 'at',              ${at}::text,
+                 'cpuPct', CASE
+                   WHEN (s.metadata->'res'->>'cpuUsageUsec') IS NOT NULL
+                    AND (s.metadata->'res'->>'at') IS NOT NULL
+                    AND s.cpu > 0
+                    AND v.cpu_usage_usec >= (s.metadata->'res'->>'cpuUsageUsec')::bigint
+                    AND EXTRACT(EPOCH FROM (${at}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) > 0
+                   THEN LEAST(100, GREATEST(0, round(
+                     (v.cpu_usage_usec - (s.metadata->'res'->>'cpuUsageUsec')::bigint)::numeric
+                     / (EXTRACT(EPOCH FROM (${at}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) * s.cpu * 1000000)
+                     * 100, 1)))
+                   ELSE NULL END
+               ))
+          FROM (VALUES ${valuesList}) AS v(id, cpu_usage_usec, mem_current_bytes)
+         WHERE s.id = v.id
+           AND s.host_id = ${id}
+           AND s.deleted_at IS NULL
+      `).catch((e: any) => {
+        console.warn(`[heartbeat] sandbox-res-stats write failed: ${e?.message ?? e}`);
       });
     }
 
