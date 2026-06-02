@@ -1012,7 +1012,7 @@ func handle(ctx context.Context, c hostCommand) {
 		if p.SkipVirtiofs {
 			skipVirtiofsMu.Lock(); skipVirtiofsForSandbox[p.SandboxID] = true; skipVirtiofsMu.Unlock()
 		}
-		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
+		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
 		log.Printf("[perf] %s startVM=%dms", p.SandboxID, time.Since(t0).Milliseconds())
 		if err != nil {
 			errMsg = err.Error()
@@ -1355,7 +1355,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// staged file path AS the templateRootfsPath so startVM clones from
 		// IT instead of the template's pristine image.
 		stopVM(p.SandboxID) // safe even if not running
-		ip, err := startVM(p.SandboxID, p.Cpu, p.RamMb, p.Gpus, p.KernelPath, stagedRootfs, p.VsockCid, nil)
+		ip, err := startVM(p.SandboxID, p.Cpu, p.RamMb, p.Gpus, 0, p.KernelPath, stagedRootfs, p.VsockCid, nil)
 		if err != nil {
 			_ = os.RemoveAll(stageDir)
 			errMsg = err.Error()
@@ -1812,7 +1812,7 @@ func httpStatusForFsErr(err error) int {
 // per-host RAM for read throughput.
 // startVirtiofsd moved to share.go
 
-func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach) (string, error) {
+func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsPath string, vsockCid uint32, vols []volumeAttach) (string, error) {
 	// Defense-in-depth: the control plane picks vsockCid via Math.random and
 	// has no per-host collision check. If two new sandboxes ever land on the
 	// same host with the same CID, the second CH would either fail to bind
@@ -1856,6 +1856,29 @@ func startVM(sandboxID string, cpu, ramMb, gpus int, kernelPath, rootfsPath stri
 	clone := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
 	if out, err := clone.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
+	}
+	// Grow the cloned rootfs to the requested disk_gb (Daytona-style: your root
+	// IS the disk you asked for — fixes the 240 MB-root surprise). Offline,
+	// host-side, before boot: truncate the backing file up, then resize2fs to
+	// fill it; the guest boots seeing a disk_gb root. Never shrinks (skip if
+	// disk_gb <= the template size). resize2fs touches only fs metadata, so the
+	// reflink CoW sharing of the template's data blocks is preserved. The
+	// scheduler already reserves disk_gb in host accounting, so this makes that
+	// reservation real instead of a no-op. Skipped for diskGb==0 (warm/restore).
+	if diskGb > 0 {
+		if fi, serr := os.Stat(overlayPath); serr == nil && int64(diskGb)*1024*1024*1024 > fi.Size() {
+			target := fmt.Sprintf("%dG", diskGb)
+			if out, err := exec.Command("truncate", "-s", target, overlayPath).CombinedOutput(); err != nil {
+				return "", fmt.Errorf("grow rootfs truncate %s: %w: %s", target, err, out)
+			}
+			// resize2fs refuses an unchecked fs; the cloned template is clean but
+			// e2fsck -fy is cheap insurance (non-zero exit just means it tidied).
+			_ = exec.Command("e2fsck", "-fy", overlayPath).Run()
+			if out, err := exec.Command("resize2fs", overlayPath).CombinedOutput(); err != nil {
+				return "", fmt.Errorf("grow rootfs resize2fs %s: %w: %s", target, err, out)
+			}
+			log.Printf("[host-agent] %s rootfs grown to %s", sandboxID, target)
+		}
 	}
 	// Inject user env into the freshly-cloned overlay BEFORE CH boots — see
 	// writeEnvIntoOverlay docs for the why. ~10ms on a fresh ext4 via debugfs.
