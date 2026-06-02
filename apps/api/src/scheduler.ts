@@ -97,8 +97,8 @@ async function tryAllocateOnAnyHost(
         AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
-        AND ${datacenters ? sql`region = ANY(${datacenters}::text[])` : sql`true`}
-        AND ${exclude ? sql`id <> ALL(${exclude}::text[])` : sql`true`}
+        AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
+        AND ${exclude ? sql`id <> ALL(ARRAY[${sql.join(exclude.map((e) => sql`${e}`), sql`, `)}]::text[])` : sql`true`}
         -- Snapshot-compatibility gate. When the caller pins a family
         -- (auto-migrate from a stopped sandbox), refuse hosts in any
         -- other family — CH /restore would fail at VCPU init. An empty
