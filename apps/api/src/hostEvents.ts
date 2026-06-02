@@ -34,7 +34,9 @@ export type HostEventKind =
   | 'restore_stale_backup'    // refused failover restore because backup is too stale
   | 'vm_disk_pressure'        // in-VM rootfs %used crossed the warning threshold (default 85)
   | 'vm_disk_freed'           // self-heal RPC ran inside the guest and freed N bytes
-  | 'volume_stranded';        // attached sandbox moved hosts; v1 volume is host-local → detached
+  | 'volume_stranded'         // attached sandbox moved hosts; v1 volume is host-local → detached
+  | 'proxy_unreachable'       // CP cannot reach host's vsock-rpc proxy (:18048) → host excluded from scheduling
+  | 'proxy_reachable';        // CP->host:18048 reachable again → host returns to scheduling
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
 

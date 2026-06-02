@@ -20,6 +20,7 @@ import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox } from './billin
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
+import { startHostReachabilityProbe } from './hostHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import {
@@ -1042,6 +1043,7 @@ runAsLeader(() => {
   startBillingSampler();
   startStatusSampler();
   startWebhookRetryLoop();
+  startHostReachabilityProbe();
 });
 
 const server = Bun.serve({
