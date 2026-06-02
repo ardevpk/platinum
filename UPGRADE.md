@@ -102,10 +102,22 @@ green image built and version-stamped.
 migration was expand-only → blue is still schema-compatible. This is the whole
 point of expand-contract: **rollback never needs a down-migration.**
 
-LB requirements: connection draining on the old target, and **retry on connection
--refused** (idempotent requests) so the sub-second instance-swap never surfaces a
-502. (Today, with a single box + `systemctl restart` + no fronting retry, that
-gap shows as a brief 502 — the LB closes it.)
+**Single-box zero-downtime is already shipped — no external LB required.** The
+CP deploy (`deploy-bundle.sh` → `infra/cp-swap.sh`) runs blue-green on the one
+box via `SO_REUSEPORT` (`reusePort:true` in server.ts): the new color binds
+`:3000` alongside the old, is health-gated on its private port, then the old
+color is drained (SIGTERM → 503 + finish in-flight + WS `1012` + exit). `:3000`
+is never unbound, so there is **no refused-request gap** — proven on prod:
+406/406 + 151/151 probe samples `200` across the cutover and a blue→green swap,
+and the canary pair logged **zero new HTTP failures** through three deploys.
+`PT_DB_POOL_MAX=40` keeps two colors under PG `max_connections=100` during the
+overlap. WebSockets get a clean `1012` close and reconnect to the already-live
+new instance (sub-second; the session re-establishes, it does not transparently
+survive — that would need cross-instance session handoff, deliberately not built).
+
+When PG eventually moves managed + multi-box, the same expand-contract +
+blue-green discipline applies, with an external LB doing the connection-drain /
+retry-on-refused across boxes.
 
 ## Host rolling upgrade (self-managed)
 
@@ -223,9 +235,11 @@ command visibility timeouts, retention sweeps. Two caveats:
    runs the versioned migrator (`apps/api/src/db/migrate.ts`) with baseline
    adoption; `push` is off the deploy path. Remaining: gate it as an explicit
    pre-deploy CI step against managed PG (vs. operator-run) once PG is managed.
-2. **WS/SSE drain**: terminals, preview WS, file-watch SSE bypass the CP's
-   in-flight drain and are cut on restart. Track them so cutover doesn't drop
-   live sessions.
+2. ~~**WS/SSE drain**~~ — **mostly done.** Live WebSockets are now tracked and
+   closed cleanly with `1012` on shutdown, so clients reconnect (to the warm new
+   blue-green instance) instead of seeing an RST. Remaining (low value): true
+   transparent session survival across a swap would need cross-instance handoff —
+   deliberately not built (the reconnect is sub-second).
 3. ~~**Health-gated, abort-on-failure rolling** in `deploy-hosts.sh`~~ — **DONE.**
    Post-restart gate (active + VM-count-not-collapsed + re-adoption logged) aborts
    the roll on any unhealthy host.
