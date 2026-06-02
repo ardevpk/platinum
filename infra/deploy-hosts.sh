@@ -56,6 +56,20 @@ log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 file dist/host-agent | grep -q "ELF.*x86-64" \
   || { echo "dist/host-agent is not linux/amd64 — run infra/deploy-bundle.sh first"; exit 2; }
 
+# Roll one host at a time, HEALTH-GATED and ABORT-ON-FAILURE. The invariant a
+# host-agent restart must preserve: it does NOT kill running VMs (KillMode=process
+# + cloud-hypervisor in its own systemd-run scope) and the agent re-adopts them
+# on boot (recoverRunningVMs). So after each restart we verify, from the host:
+#   1. host-agent is active,
+#   2. the live cloud-hypervisor process count did not collapse (a drop means the
+#      restart killed VMs — systemd-run/KillMode misconfigured: STOP, don't roll on),
+#   3. the agent logged "recovered N in-flight VMs" (re-adoption ran → exec/file
+#      ops work again).
+# Any host that fails the gate ABORTS the whole roll — we never proceed to the
+# next host on a bad one (old behaviour warned and continued, spreading a broken
+# build across the fleet).
+abort() { warn "$*"; echo; echo "✗ ABORTING roll — fleet left partially rolled; investigate before continuing."; exit 1; }
+
 for H in "${HOSTS[@]}"; do
   echo "▶▶ $H"
   rsync -aqz --delete \
@@ -66,7 +80,7 @@ for H in "${HOSTS[@]}"; do
     --exclude 'reports/' \
     --exclude 'verify/' \
     "$REPO_ROOT/" "$H:/tmp/pt-staging/" \
-    || { warn "$H rsync FAILED — skipping"; continue; }
+    || abort "$H rsync FAILED"
   ssh "$H" "
     set -e
     sudo rsync -aq \
@@ -96,11 +110,38 @@ for H in "${HOSTS[@]}"; do
     echo \"    tmpfs in template-from-docker.sh: \$tmpfs_a\"
     echo \"    tmpfs in build-guest-rootfs.sh:  \$tmpfs_b\"
     sudo rm -rf /tmp/pt-staging
+
+    # ── health-gated restart ──────────────────────────────────────────────
+    pre_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    restart_epoch=\$(date +%s)
     sudo systemctl restart platinum-host-agent
-    sleep 2
-    sudo systemctl is-active platinum-host-agent && echo '    host-agent active'
-  " || warn "$H ssh action FAILED"
+    # Wait up to 20s for the unit to come back active (Bun-free Go binary is
+    # fast, but recovery probes each VM's api.sock with a 2s timeout).
+    for i in \$(seq 1 20); do
+      sudo systemctl is-active --quiet platinum-host-agent && break
+      sleep 1
+    done
+    if ! sudo systemctl is-active --quiet platinum-host-agent; then
+      echo \"    GATE FAIL: host-agent not active after restart\"; exit 11
+    fi
+    sleep 3   # let recoverRunningVMs() finish and log
+    post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
+    recovered=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \
+      | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1 | grep -oE '[0-9]+' || echo 0)
+    echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
+    if [ \"\$pre_ch\" -gt 0 ]; then
+      # Catastrophic-kill guard: tolerate ±1 organic churn, fail on a collapse.
+      if [ \"\$post_ch\" -lt \"\$((pre_ch - 1))\" ]; then
+        echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs (check KillMode=process / dnah-vms.slice)\"; exit 12
+      fi
+      if [ \"\$recovered\" -lt 1 ]; then
+        echo \"    GATE FAIL: agent re-adopted 0 VMs (exec/file ops would be broken)\"; exit 13
+      fi
+    fi
+    echo \"    GATE PASS: host-agent active, \$post_ch VMs intact, re-adopted \$recovered\"
+  " || abort "$H failed health gate (ssh/gate exit non-zero)"
+  ok "$H rolled and gated healthy"
   echo
 done
 
-ok "deploy-hosts.sh complete"
+ok "deploy-hosts.sh complete — all hosts rolled and passed the health gate"
