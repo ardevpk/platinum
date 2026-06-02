@@ -21,7 +21,7 @@ import { pgTable, text, jsonb, timestamp, boolean, index } from 'drizzle-orm/pg-
 // ── Better Auth core ────────────────────────────────────────────────────
 export const bauthUser = pgTable('bauth_user', {
   id:            text('id').primaryKey(),
-  email:         text('email').notNull().unique(),
+  email:         text('email').notNull().unique('bauth_user_email_key'),
   emailVerified: boolean('email_verified').notNull().default(false),
   name:          text('name'),
   image:         text('image'),
@@ -39,7 +39,7 @@ export const bauthUser = pgTable('bauth_user', {
 export const bauthSession = pgTable('bauth_session', {
   id:                     text('id').primaryKey(),
   userId:                 text('user_id').notNull().references(() => bauthUser.id, { onDelete: 'cascade' }),
-  token:                  text('token').notNull().unique(),
+  token:                  text('token').notNull().unique('bauth_session_token_key'),
   expiresAt:              timestamp('expires_at', { withTimezone: true }).notNull(),
   ipAddress:              text('ip_address'),
   userAgent:              text('user_agent'),
@@ -92,7 +92,7 @@ export const bauthVerification = pgTable('bauth_verification', {
 export const bauthOrganization = pgTable('bauth_organization', {
   id:        text('id').primaryKey(),
   name:      text('name').notNull(),
-  slug:      text('slug').notNull().unique(),
+  slug:      text('slug').notNull().unique('bauth_organization_slug_key'),
   logo:      text('logo'),
   metadata:  jsonb('metadata').$type<Record<string, unknown>>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),

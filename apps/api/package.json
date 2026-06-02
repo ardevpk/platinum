@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "bun --watch src/server.ts",
     "start": "bun src/server.ts",
-    "db:push": "drizzle-kit push",
-    "db:gen": "drizzle-kit generate"
+    "db:migrate": "bun src/db/migrate.ts",
+    "db:gen": "drizzle-kit generate",
+    "db:push": "drizzle-kit push"
   },
   "dependencies": {
     "better-auth": "^1.6.11",
