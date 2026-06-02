@@ -100,6 +100,12 @@ export type AuthCtx = {
   sessionId?: string;
   role: 'admin' | 'org';
   orgRole?: 'owner' | 'admin' | 'member';
+  // For host-bound keys (name `host:<id>`): the host this credential belongs to.
+  // The /internal/hosts/:id/* handlers assert this matches the URL :id so one
+  // host's key can't act as another host. Undefined for ADMIN_TOKEN / non-host
+  // keys (they bypass the check). Parsed fail-OPEN: if the name doesn't match
+  // the `host:<id>` shape we leave it undefined rather than risk a false 403.
+  hostId?: string;
 };
 
 export async function authenticate(token: string | undefined): Promise<AuthCtx | null> {
@@ -146,12 +152,17 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
     // can't drain its command queue.
     const scopes = (key.scopes ?? []) as string[];
     const isHostKey = scopes.includes('host:*') || scopes.includes('host');
+    // Host keys are minted with name `host:<id>` (hosts.ts /register). Derive
+    // the bound host id so the /internal/hosts/:id/* handlers can pin it.
+    // Fail-open: only set when the name parses cleanly to a host id.
+    const hostId = isHostKey ? (/^host:(.+)$/.exec(key.name ?? '')?.[1] || undefined) : undefined;
     return {
       orgId: key.orgId,
       apiKeyId: key.id,
       userId: key.userId ?? undefined,
       role: isHostKey ? 'admin' : 'org',
       orgRole,
+      hostId,
     };
   }
   return null;
