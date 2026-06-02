@@ -1504,9 +1504,8 @@ const OrgsView = ({ token }) => {
   const toggle = async (org, enabled) => {
     setBusyOrgId(org.id);
     try {
-      const r = await fetch(API + '/internal/admin/orgs/' + org.id + '/gpu-enabled', {
+      const r = await apiFetch('/internal/admin/orgs/' + org.id + '/gpu-enabled', token, {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
       });
       if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1908,20 +1907,23 @@ const TopologyView = ({ token }) => {
 // bounds and confirms pricing changes (financially sensitive). source=db means
 // overridden; reset (DELETE) reverts to the code default.
 const ConfigView = ({ token }) => {
-  const { data, err, loading, reload } = useFetch('/internal/admin/config.json', token, 0);
+  // 15s refresh (NOT 0 — useInterval does setInterval(fn, ms), and 0 floods the
+  // API). Edits-in-progress are kept in `edits`, so a refresh never clobbers a
+  // field being typed.
+  const { data, err, loading, reload } = useFetch('/internal/admin/config.json', token, 15000);
   const [edits, setEdits] = useState({});
   const [busy, setBusy] = useState(null);
   const [msg, setMsg] = useState(null);
   const cfg = data?.config || [];
 
+  // Mutations go through apiFetch (relative path + cookie auth) — the web-next
+  // helper. (Do NOT use `fetch(API + ...)`: there is no API const here.)
   const put = async (item, value) => {
     if (item.category === 'pricing' && !confirm('Set ' + item.key + ' = ' + JSON.stringify(value) + ' ?\nApplies to FUTURE usage only (already-billed rows keep their price).')) return;
     setBusy(item.key); setMsg(null);
     try {
-      const r = await fetch(API + '/internal/admin/config/' + encodeURIComponent(item.key), {
-        method: 'PUT',
-        headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ value }),
+      const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, {
+        method: 'PUT', body: JSON.stringify({ value }),
       });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
@@ -1935,9 +1937,7 @@ const ConfigView = ({ token }) => {
     if (!confirm('Revert ' + item.key + ' to default ' + JSON.stringify(item.default) + ' ?')) return;
     setBusy(item.key); setMsg(null);
     try {
-      const r = await fetch(API + '/internal/admin/config/' + encodeURIComponent(item.key), {
-        method: 'DELETE', headers: { 'Authorization': 'Bearer ' + token },
-      });
+      const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, { method: 'DELETE' });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       setMsg({ ok: true, text: item.key + ' reset to default' });
       setEdits(e => { const n = { ...e }; delete n[item.key]; return n; });

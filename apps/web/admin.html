@@ -62,7 +62,7 @@ import {
   Server, Box, FileBox, Activity, ClipboardList, DollarSign, LogOut, RefreshCw,
   Plus, ChevronRight, Cpu, MemoryStick, HardDrive, Network,
   Gauge, TrendingUp, AlertTriangle, AlertCircle, CheckCircle2, Users, Clock,
-  ShieldOff, SlidersHorizontal,
+  ShieldOff,
 } from 'https://esm.sh/lucide-react@0.395.0?deps=react@18.3.1';
 // Shared spawn-sandbox modal — single source of truth shared with the user
 // dashboard. Any change to lifecycle knobs / resource fields / wire shape
@@ -1935,106 +1935,6 @@ const TopologyView = ({ token }) => {
     </div>`;
 };
 
-// ── RUNTIME CONFIG ───────────────────────────────────────────────────────
-// Live tweak of pricing / overcommit threshold / feature flags. Backed by
-// GET/PUT/DELETE /internal/admin/config[.json|/:key] (app_config table). Every
-// write is server-validated (type + bounds) and audited; the UI mirrors the
-// bounds and confirms pricing changes (financially sensitive). source=db means
-// overridden; reset (DELETE) reverts to the code default.
-const ConfigView = ({ token }) => {
-  const { data, err, loading, reload } = useFetch('/internal/admin/config.json', token, 0);
-  const [edits, setEdits] = useState({});
-  const [busy, setBusy] = useState(null);
-  const [msg, setMsg] = useState(null);
-  const cfg = data?.config || [];
-
-  const put = async (item, value) => {
-    if (item.category === 'pricing' && !confirm('Set ' + item.key + ' = ' + JSON.stringify(value) + ' ?\nApplies to FUTURE usage only (already-billed rows keep their price).')) return;
-    setBusy(item.key); setMsg(null);
-    try {
-      const r = await fetch(API + '/internal/admin/config/' + encodeURIComponent(item.key), {
-        method: 'PUT',
-        headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ value }),
-      });
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
-      setMsg({ ok: true, text: item.key + ' → ' + JSON.stringify(value) });
-      setEdits(e => { const n = { ...e }; delete n[item.key]; return n; });
-      reload?.();
-    } catch (e) { setMsg({ ok: false, text: item.key + ': ' + e.message }); }
-    finally { setBusy(null); }
-  };
-  const reset = async (item) => {
-    if (!confirm('Revert ' + item.key + ' to default ' + JSON.stringify(item.default) + ' ?')) return;
-    setBusy(item.key); setMsg(null);
-    try {
-      const r = await fetch(API + '/internal/admin/config/' + encodeURIComponent(item.key), {
-        method: 'DELETE', headers: { 'Authorization': 'Bearer ' + token },
-      });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      setMsg({ ok: true, text: item.key + ' reset to default' });
-      setEdits(e => { const n = { ...e }; delete n[item.key]; return n; });
-      reload?.();
-    } catch (e) { setMsg({ ok: false, text: e.message }); }
-    finally { setBusy(null); }
-  };
-
-  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
-  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
-  const cats = [...new Set(cfg.map(c => c.category))];
-
-  return html`
-    <div class="space-y-4">
-      ${msg && html`<div class=${"text-xs px-3 py-1.5 rounded " + (msg.ok ? "bg-emerald-900/30 text-emerald-300" : "bg-red-900/30 text-red-300")}>${msg.text}</div>`}
-      ${cats.map(cat => html`
-        <div key=${cat}>
-          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1 px-1">${cat}</div>
-          <table class="w-full text-xs"><tbody>
-            ${cfg.filter(c => c.category === cat).map(item => {
-              const draft = edits[item.key];
-              const changed = draft !== undefined;
-              const cur = changed ? draft : item.value;
-              return html`
-                <tr key=${item.key} class="border-b border-zinc-900 align-top">
-                  <td class="py-2 px-3 w-2/5">
-                    <div class="font-mono text-zinc-200">${item.key}</div>
-                    <div class="text-zinc-600 text-[11px]">${item.description}</div>
-                  </td>
-                  <td class="px-3 py-2">
-                    ${item.type === 'boolean'
-                      ? html`<button
-                          class=${"px-2 py-0.5 rounded text-[11px] font-medium " + (cur ? "bg-emerald-900/40 text-emerald-300 hover:bg-emerald-900/60" : "bg-zinc-800 text-zinc-400 hover:bg-zinc-700")}
-                          disabled=${busy === item.key}
-                          onClick=${() => put(item, !item.value)}>
-                          ${cur ? 'enabled' : 'disabled'}
-                        </button>`
-                      : html`<div class="flex items-center gap-2">
-                          <input type="number" value=${cur} min=${item.min} max=${item.max} step="any"
-                            class="w-28 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 text-zinc-200 tabular-nums"
-                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
-                          <button class="px-2 py-0.5 rounded text-[11px] bg-purple-900/40 text-purple-200 hover:bg-purple-900/60 disabled:opacity-30"
-                            disabled=${!changed || busy === item.key}
-                            onClick=${() => put(item, Number(draft))}>save</button>
-                        </div>`}
-                  </td>
-                  <td class="px-3 py-2 text-zinc-500 whitespace-nowrap">
-                    default ${JSON.stringify(item.default)}${item.min !== undefined ? ' · ' + item.min + '–' + item.max : ''}
-                  </td>
-                  <td class="px-3 py-2">
-                    <span class=${"text-[10px] px-1.5 py-0.5 rounded " + (item.source === 'db' ? "bg-amber-900/40 text-amber-300" : "bg-zinc-800 text-zinc-600")}>${item.source}</span>
-                  </td>
-                  <td class="px-3 py-2 text-right">
-                    ${item.source === 'db' && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-300" disabled=${busy === item.key} onClick=${() => reset(item)}>reset</button>`}
-                  </td>
-                </tr>`;
-            })}
-          </tbody></table>
-        </div>`)}
-      <div class="text-[10px] text-zinc-600 px-1">changes apply fleet-wide within ~20s · every write is server-validated + audited · pricing is not retroactive</div>
-    </div>`;
-};
-
 // ── SHELL with SIDEBAR ───────────────────────────────────────────────────
 const NAV = [
   { id: 'capacity',  label: 'capacity',  icon: Gauge },
@@ -2044,7 +1944,6 @@ const NAV = [
   { id: 'hosts',     label: 'hosts',     icon: Server },
   { id: 'top-orgs',  label: 'top orgs',  icon: Users },
   { id: 'orgs',      label: 'orgs · flags', icon: Users },
-  { id: 'config',    label: 'config',    icon: SlidersHorizontal },
   { id: 'stuck',     label: 'stuck',     icon: Clock },
   { id: 'templates', label: 'templates', icon: FileBox },
   { id: 'commands',  label: 'commands',  icon: ClipboardList },
@@ -2089,7 +1988,6 @@ const Shell = ({ token, onLogout }) => {
       case 'hosts':     return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'top-orgs':  return html`<${Card} title="top orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'orgs':      return html`<${Card} title="orgs · feature flags (gpu_enabled)"><${OrgsView} token=${token} /><//>`;
-      case 'config':    return html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`;
       case 'stuck':     return html`<${Card} title="stuck host-commands (older than 2 min, not done)"><${StuckView} token=${token} /><//>`;
       case 'templates': return html`<${Card} title="templates"><${TemplatesView} templates=${data?.templates || []} onCreate=${() => setShowNewTpl(true)} /><//>`;
       case 'commands':  return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
