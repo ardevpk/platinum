@@ -17,13 +17,12 @@ import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
+import { cfgNumber, K } from './config';
 
-// micros = $0.000001
-const PRICE = {
-  cpuSecondMicros: 10,        // $0.00001 / cpu-second
-  ramMbSecondMicros: 0.1,     // $0.0000001 / MB-second
-  storageGbHourMicros: 200,   // $0.0002 / GB-hour
-};
+// Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
+// REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
+// µ$/GB-h). Read at emit time, so a price change applies to future usage only,
+// never retroactively (already-written rows keep their unit_price_micros).
 
 let started = false;
 
@@ -97,7 +96,7 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
         sizeClass: 'cpu',
         storageTier: null,
         quantity: seconds * cpu,
-        unitPriceMicros: PRICE.cpuSecondMicros,
+        unitPriceMicros: cfgNumber(K.CPU_PRICE),
         ts: new Date(),
       },
       {
@@ -105,11 +104,13 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
         orgId, sandboxId, eventType: 'sandbox.uptime',
         sizeClass: 'ram_mb',
         storageTier: null,
-        // PRICE.ramMbSecondMicros is 0.1 — bigint column can't hold a
-        // fractional micro, so we 10x both sides: divide quantity by 10
-        // and use unitPriceMicros=1. Net price is identical to the comment.
+        // RAM price is fractional (default 0.1 µ$/MB-s) and unit_price_micros
+        // is a bigint, so we scale by 10: quantity = MB-seconds/10 and
+        // unitPriceMicros = round(price*10). Product = MB-s × price exactly,
+        // and the read-back (getSandboxUsage: units×10) is unchanged. Default
+        // 0.1 → unit price 1, identical to before. Precision: 0.1 µ$/MB-s.
         quantity: Math.round(seconds * ramMb / 10),
-        unitPriceMicros: 1,
+        unitPriceMicros: Math.round(cfgNumber(K.RAM_PRICE) * 10),
         ts: new Date(),
       },
     ]);

@@ -10,6 +10,7 @@ import { db } from '../db/client';
 import { hosts, auditEvents } from '../db/schema';
 import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
+import { effectiveConfig, setConfig, resetConfig } from '../config';
 
 // db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
 // React panel expects camelCase (matches drizzle's .select() shape). camelize
@@ -388,6 +389,55 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }).catch(() => {});
     return c.json({ ok: true, org: camelize(row) });
+  })
+
+  // ── Runtime config + feature flags (src/config.ts) ─────────────────────────
+  // GET every key with its effective value, default, source (db|default), bounds.
+  .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
+
+  // PUT /internal/admin/config/:key  {"value": <number|boolean|string>}
+  // Validated against the registry (type + bounds); unknown keys / out-of-bounds
+  // values are rejected 400. Audited (records old → new). Applies fleet-wide
+  // within the config refresh interval (~20s); the writing instance is instant.
+  .put('/config/:key', async (c) => {
+    const key = c.req.param('key');
+    let body: any;
+    try { body = await c.req.json(); }
+    catch { return c.json({ error: 'invalid JSON body' }, 400); }
+    if (!body || !('value' in body)) {
+      return c.json({ error: 'body must be {"value": <number|boolean|string>}' }, 400);
+    }
+    const auth = c.get('auth');
+    try {
+      const { old, value } = await setConfig(key, body.value, auth?.apiKeyId ?? auth?.role ?? 'admin');
+      await db.insert(auditEvents).values({
+        id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+        orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+        action: 'config.set', resourceType: 'config', resourceId: key,
+        metadata: { old, new: value, actor_role: auth?.role ?? 'unknown' },
+      }).catch(() => {});
+      return c.json({ ok: true, key, old, value });
+    } catch (e: any) {
+      return c.json({ error: e?.message ?? 'invalid value' }, 400);
+    }
+  })
+
+  // DELETE /internal/admin/config/:key — revert a key to its code default.
+  .delete('/config/:key', async (c) => {
+    const key = c.req.param('key');
+    const auth = c.get('auth');
+    try {
+      await resetConfig(key, auth?.apiKeyId ?? auth?.role ?? 'admin');
+      await db.insert(auditEvents).values({
+        id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+        orgId: null, apiKeyId: auth?.apiKeyId ?? null,
+        action: 'config.reset', resourceType: 'config', resourceId: key,
+        metadata: { actor_role: auth?.role ?? 'unknown' },
+      }).catch(() => {});
+      return c.json({ ok: true, key, reverted_to_default: true });
+    } catch (e: any) {
+      return c.json({ error: e?.message ?? 'invalid key' }, 400);
+    }
   })
 
   // Cluster topology — single payload the admin dashboard's "topology" tab

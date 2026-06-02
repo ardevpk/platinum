@@ -1,0 +1,136 @@
+// Runtime config + feature flags, DB-backed so operators can change pricing,
+// overcommit thresholds, and flags WITHOUT a code deploy. Design invariants:
+//
+//   - Fail-safe: accessors NEVER throw and NEVER hit the DB on the hot path.
+//     They read an in-memory cache; a missing/invalid/unreachable value falls
+//     back to the registry default. So a DB hiccup can't change behavior.
+//   - No behavior change at defaults: every default below equals today's
+//     hardcoded/env value, so an empty app_config table == current behavior.
+//   - No arbitrary keys: only keys in REGISTRY can be read or written, and
+//     writes are bounds-checked. A stale/out-of-bounds DB row is ignored
+//     (default used) and logged — never applied.
+//   - Audited: writes go through the admin API, which records an audit_event.
+//
+// The cache refreshes every REFRESH_MS and immediately after a write, so a
+// change propagates fleet-wide within REFRESH_MS.
+
+import { db } from './db/client';
+import { appConfig } from './db/schema';
+import { eq } from 'drizzle-orm';
+
+type CfgType = 'number' | 'boolean' | 'string';
+interface CfgDef {
+  type: CfgType;
+  default: number | boolean | string;
+  min?: number;
+  max?: number;
+  category: string;
+  description: string;
+}
+
+// The ONLY settable keys. Defaults MUST equal the current hardcoded/env value.
+export const REGISTRY: Record<string, CfgDef> = {
+  // ── pricing (per-unit, micro-dollars) — read by billing.ts at emit time.
+  // Changing these is NOT retroactive: rows already billed keep their price.
+  'pricing.cpu_second_micros':      { type: 'number', default: 10,  min: 0, max: 1e7, category: 'pricing',    description: 'µ$ per vCPU-second' },
+  'pricing.ram_mb_second_micros':   { type: 'number', default: 0.1, min: 0, max: 1e6, category: 'pricing',    description: 'µ$ per MB-second' },
+  'pricing.storage_gb_hour_micros': { type: 'number', default: 200, min: 0, max: 1e7, category: 'pricing',    description: 'µ$ per GB-hour' },
+  // ── overcommit — read by scheduler.ts / status.ts. Default honors the
+  // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
+  'overcommit.host_cpu_refuse_pct': { type: 'number', default: parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85'), min: 1, max: 100, category: 'overcommit', description: 'Refuse new placement on a host whose measured cpu_used_pct exceeds this' },
+  // ── feature flags. Operator kill-switch: default true == no change.
+  'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
+};
+
+// Key constants so wiring code can't typo a key (a typo would silently read the
+// wrong/no key). Use these at call sites, not raw strings.
+export const K = {
+  CPU_PRICE:        'pricing.cpu_second_micros',
+  RAM_PRICE:        'pricing.ram_mb_second_micros',
+  STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
+  CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
+  SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
+} as const;
+
+const REFRESH_MS = 20_000;
+const cache = new Map<string, number | boolean | string>();
+let everLoaded = false;
+
+function isValid(def: CfgDef, v: unknown): boolean {
+  if (def.type === 'number')  return typeof v === 'number'  && Number.isFinite(v) && (def.min === undefined || v >= def.min) && (def.max === undefined || v <= def.max);
+  if (def.type === 'boolean') return typeof v === 'boolean';
+  return typeof v === 'string';
+}
+
+// Load all overrides from the DB into the cache. Never throws — on DB error it
+// keeps the last-known cache (or, if never loaded, leaves it empty == defaults).
+export async function loadConfig(): Promise<void> {
+  try {
+    const rows = await db.select().from(appConfig);
+    const next = new Map<string, number | boolean | string>();
+    for (const r of rows) {
+      const def = REGISTRY[r.key];
+      if (!def) continue; // unknown/retired key — ignore
+      const v = r.value as unknown;
+      if (isValid(def, v)) next.set(r.key, v as any);
+      else console.warn(`[config] ignoring out-of-bounds ${r.key}=${JSON.stringify(v)} — using default ${JSON.stringify(def.default)}`);
+    }
+    cache.clear();
+    for (const [k, v] of next) cache.set(k, v);
+    everLoaded = true;
+  } catch (e: any) {
+    console.warn(`[config] load failed (${e?.message ?? e}); using ${everLoaded ? 'last-known cache' : 'code defaults'}`);
+  }
+}
+
+export function startConfigRefresh(): void {
+  setInterval(() => { void loadConfig(); }, REFRESH_MS).unref();
+}
+
+function effective(key: string): number | boolean | string {
+  const def = REGISTRY[key];
+  if (!def) throw new Error(`config: unknown key '${key}' (not in REGISTRY)`); // programmer error; keys are constants
+  return cache.has(key) ? (cache.get(key) as any) : def.default;
+}
+
+// Hot-path accessors — synchronous, cache-only, never throw on a valid key.
+export const cfgNumber = (key: string): number  => Number(effective(key));
+export const cfgBool   = (key: string): boolean => Boolean(effective(key));
+export const cfgString = (key: string): string  => String(effective(key));
+
+// For the admin GET — every key with its effective value, default, and source.
+export function effectiveConfig() {
+  return Object.entries(REGISTRY).map(([key, def]) => ({
+    key,
+    category: def.category,
+    type: def.type,
+    description: def.description,
+    default: def.default,
+    value: cache.has(key) ? cache.get(key) : def.default,
+    source: cache.has(key) ? 'db' : 'default',
+    ...(def.min !== undefined ? { min: def.min } : {}),
+    ...(def.max !== undefined ? { max: def.max } : {}),
+  }));
+}
+
+// Validated write. Throws on unknown key or out-of-bounds value (caller -> 400).
+export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
+  const def = REGISTRY[key];
+  if (!def) throw new Error(`unknown config key: ${key}`);
+  if (!isValid(def, value)) {
+    const bounds = def.type === 'number' && def.min !== undefined ? ` in [${def.min}, ${def.max}]` : '';
+    throw new Error(`invalid value for ${key}: expected ${def.type}${bounds}, got ${JSON.stringify(value)}`);
+  }
+  const old = cache.has(key) ? cache.get(key) : def.default;
+  await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
+    .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
+  await loadConfig();
+  return { old, value };
+}
+
+// Revert a key to its default (deletes the override row).
+export async function resetConfig(key: string, _updatedBy: string): Promise<void> {
+  if (!REGISTRY[key]) throw new Error(`unknown config key: ${key}`);
+  await db.delete(appConfig).where(eq(appConfig.key, key));
+  await loadConfig();
+}

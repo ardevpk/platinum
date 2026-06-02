@@ -19,6 +19,7 @@ import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox } from './billing';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader } from './leader';
+import { loadConfig, startConfigRefresh } from './config';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import {
@@ -1026,6 +1027,12 @@ const port = parseInt(process.env.PORT ?? '3000');
 console.log(`[control-plane] listening on :${port}`);
 
 initSnapshotSig();
+// Runtime config + feature flags (src/config.ts). Load once at boot — accessors
+// fall back to code defaults until it completes, so this is safe to fire-and-
+// forget — and refresh on EVERY instance (pricing/scheduler/flags run on the
+// HTTP layer, not just the leader).
+void loadConfig();
+startConfigRefresh();
 // Singleton background workers — run on the elected leader only, so a second CP
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
 // Fail-open: if leadership can't be determined, they start anyway (see leader.ts).

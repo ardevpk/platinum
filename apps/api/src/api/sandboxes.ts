@@ -13,7 +13,8 @@ import { tryClaim as tryWarmClaim, POOL_CONFIGS, poolConfigForTemplate } from '.
 import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
-import { schedule, scheduleOnHost, reserveCapacity, allocVsockCid, HOST_CPU_REFUSE_PCT } from '../scheduler';
+import { schedule, scheduleOnHost, reserveCapacity, allocVsockCid, hostCpuRefusePct } from '../scheduler';
+import { cfgBool, K } from '../config';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -474,6 +475,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', async (c) => {
     const auth = c.get('auth');
+    // Operator kill-switch (admin config flags.sandbox_creation_enabled).
+    // When off, refuse new customer creation fleet-wide — admins still pass,
+    // so warm-pool refills / recovery / testing keep working. Lets an operator
+    // stop the bleeding during an incident without a deploy. Default on → no-op.
+    if (!cfgBool(K.SANDBOX_CREATE) && auth.role !== 'admin') {
+      return c.json({ error: 'sandbox creation is temporarily disabled', code: 'creation_disabled' }, 503);
+    }
     // Spawn bodies are small JSON (the CreateBody schema caps metadata at
     // 16 KiB and the realistic upper bound for the entire body is well
     // under 64 KiB). Reject anything claiming more before we parse — keeps
@@ -2138,7 +2146,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || (srcHost.cpuTotal    - srcHost.cpuAllocated)    < sbx.cpu
         || (srcHost.ramTotalMb  - srcHost.ramAllocatedMb)  < sbx.ramMb
         || (srcHost.diskTotalGb - srcHost.diskAllocatedGb) < sbx.diskGb
-        || cpuPct >= HOST_CPU_REFUSE_PCT;
+        || cpuPct >= hostCpuRefusePct();
       if (cantStartHere) {
         // Pin the auto-migrate target to the source's snapshot-compatibility
         // family. Without this, /resume on a saturated source could re-home
@@ -2171,7 +2179,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                AND (h.cpu_total      - h.cpu_allocated)      >= ${sbx.cpu}
                AND (h.ram_total_mb   - h.ram_allocated_mb)   >= ${sbx.ramMb}
                AND (h.disk_total_gb  - h.disk_allocated_gb)  >= ${sbx.diskGb}
-               AND COALESCE((h.metadata->>'cpu_used_pct')::float, 100) < ${HOST_CPU_REFUSE_PCT}
+               AND COALESCE((h.metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
              ORDER BY h.cpu_allocated ASC, r.warmed_at DESC
              LIMIT 1
           `) as Array<{ hostId: string }>;
