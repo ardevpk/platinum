@@ -102,15 +102,16 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
       {
         id: `bill_${ulid()}`,
         orgId, sandboxId, eventType: 'sandbox.uptime',
-        sizeClass: 'ram_mb',
+        sizeClass: 'ram_gib',
         storageTier: null,
-        // RAM price is fractional (default 0.1 µ$/MB-s) and unit_price_micros
-        // is a bigint, so we scale by 10: quantity = MB-seconds/10 and
-        // unitPriceMicros = round(price*10). Product = MB-s × price exactly,
-        // and the read-back (getSandboxUsage: units×10) is unchanged. Default
-        // 0.1 → unit price 1, identical to before. Precision: 0.1 µ$/MB-s.
-        quantity: Math.round(seconds * ramMb / 10),
-        unitPriceMicros: Math.round(cfgNumber(K.RAM_PRICE) * 10),
+        // RAM billed in GiB-SECONDS with an integer µ$/GiB-second price. The old
+        // 'ram_mb' rows used MB-seconds with a ×10 price scale whose integer
+        // unit_price floored to 0 below 0.1 µ$/MB-s (= $0.369/GiB-hr) — too
+        // expensive to undercut the market. GiB-seconds keeps full precision in
+        // quantity and lets the price be a clean small integer (cost = gib_s ×
+        // price µ$). Read-back handles both 'ram_mb' (×10) and 'ram_gib' (×1024).
+        quantity: Math.round(seconds * ramMb / 1024),
+        unitPriceMicros: Math.round(cfgNumber(K.RAM_PRICE)),
         ts: new Date(),
       },
     ]);
@@ -192,8 +193,11 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
   `);
   let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0;
   for (const r of (rows as any[])) {
-    if (r.size_class === 'cpu')    { cpuSec = Number(r.units); cpuMicros = Number(r.micros); }
-    if (r.size_class === 'ram_mb') { ramMbSec = Number(r.units) * 10; ramMicros = Number(r.micros); }
+    if (r.size_class === 'cpu')     { cpuSec = Number(r.units); cpuMicros = Number(r.micros); }
+    // RAM: accumulate both the legacy MB-second rows (×10) and the new
+    // GiB-second rows (×1024) into MB-seconds; cost (micros) sums either way.
+    if (r.size_class === 'ram_mb')  { ramMbSec += Number(r.units) * 10;   ramMicros += Number(r.micros); }
+    if (r.size_class === 'ram_gib') { ramMbSec += Number(r.units) * 1024; ramMicros += Number(r.micros); }
   }
   return {
     since: since.toISOString(),
@@ -214,8 +218,9 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
   const lim = Math.min(Math.max(1, limit), 1000);
   const rows = await db.execute(sql`
     SELECT sandbox_id,
-           COALESCE(SUM(CASE WHEN size_class = 'cpu'    THEN quantity END), 0)      AS cpu_seconds,
-           COALESCE(SUM(CASE WHEN size_class = 'ram_mb' THEN quantity END), 0) * 10 AS ram_mb_seconds,
+           COALESCE(SUM(CASE WHEN size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
+           COALESCE(SUM(CASE WHEN size_class = 'ram_mb'  THEN quantity * 10
+                             WHEN size_class = 'ram_gib' THEN quantity * 1024 END), 0) AS ram_mb_seconds,
            COALESCE(SUM(quantity * unit_price_micros), 0)                           AS micros
       FROM ${billingEvents}
      WHERE org_id = ${orgId}
