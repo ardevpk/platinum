@@ -666,24 +666,31 @@ app.get('/v1/me', (c) => {
 });
 
 // Region list — drives the region dropdown on spawn/template UIs. Returns
-// every region with at least one ready host (so users can't pick a region
-// the scheduler can't serve). Cheap query; requires auth like the rest of /v1.
+// PUBLIC regions (eu-west, …) with ready-host counts AGGREGATED across the
+// datacenters they pool (+ the DC breakdown for transparency), so users pick a
+// public region, never a raw datacenter code. Only regions with ≥1 ready host
+// are returned (can't pick one the scheduler can't serve). Auth like /v1.
 app.get('/v1/regions', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
   const r = await db.execute(sqlExpr`
-    SELECT region,
-           COUNT(*)::int                                AS hosts,
-           COALESCE(SUM(gpu_total), 0)::int             AS gpu_total,
-           COALESCE(SUM(gpu_allocated), 0)::int         AS gpu_allocated
+    SELECT region AS dc, COUNT(*)::int AS hosts,
+           COALESCE(SUM(gpu_total), 0)::int     AS gpu_total,
+           COALESCE(SUM(gpu_allocated), 0)::int AS gpu_allocated
       FROM hosts
      WHERE state = 'ready' AND region IS NOT NULL
      GROUP BY region
-     ORDER BY region ASC
   `);
-  return c.json((r as any[]).map(row => ({
-    region: row.region, hosts: row.hosts,
-    gpuTotal: row.gpu_total, gpuAllocated: row.gpu_allocated,
-  })));
+  const byDc = new Map((r as any[]).map((x) => [x.dc, x]));
+  const out = listRegions().map((reg) => {
+    let hosts = 0, gpuTotal = 0, gpuAllocated = 0;
+    const datacenters = reg.datacenters.map((dc) => {
+      const x = byDc.get(dc);
+      hosts += x?.hosts ?? 0; gpuTotal += x?.gpu_total ?? 0; gpuAllocated += x?.gpu_allocated ?? 0;
+      return { datacenter: dc, hosts: x?.hosts ?? 0 };
+    });
+    return { region: reg.key, label: reg.label, hosts, gpuTotal, gpuAllocated, datacenters };
+  }).filter((reg) => reg.hosts > 0);
+  return c.json(out);
 });
 
 // Cluster GPU capacity summary — used by the dashboard to show users what's
@@ -715,9 +722,6 @@ app.get('/v1/gpu/capacity', async (c) => {
 // discover which execution backends exist and which are bootable today.
 app.get('/v1/runtimes', (c) => c.json({ runtimes: listRuntimes() }));
 
-// Public regions (eu-west, …) → the datacenters they pool. Pass a region key as
-// `region` to POST /v1/sandboxes; placement falls back across the region's DCs.
-app.get('/v1/regions', (c) => c.json({ regions: listRegions() }));
 
 app.get('/v1/capacity', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
