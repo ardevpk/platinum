@@ -32,9 +32,14 @@ interface CfgDef {
 export const REGISTRY: Record<string, CfgDef> = {
   // ── pricing (per-unit, micro-dollars) — read by billing.ts at emit time.
   // Changing these is NOT retroactive: rows already billed keep their price.
-  'pricing.cpu_second_micros':      { type: 'number', default: 10,  min: 0, max: 1e7, category: 'pricing',    description: 'µ$ per vCPU-second' },
-  'pricing.ram_mb_second_micros':   { type: 'number', default: 0.1, min: 0, max: 1e6, category: 'pricing',    description: 'µ$ per MB-second' },
-  'pricing.storage_gb_hour_micros': { type: 'number', default: 200, min: 0, max: 1e7, category: 'pricing',    description: 'µ$ per GB-hour' },
+  // Defaults set to undercut the AI-sandbox market (E2B/Daytona ≈ $0.05/vCPU-hr,
+  // $0.0162/GiB-hr, $0.000108/GiB-hr) by ~15–30%, cheaper but sustainable.
+  //   cpu 10 µ$/vCPU-s   = $0.036/vCPU-hr  (~28% under)
+  //   ram 4 µ$/GiB-s     = $0.0144/GiB-hr  (~11% under)
+  //   storage 90 µ$/GiB-h= $0.065/GiB-month (~17% under)
+  'pricing.cpu_second_micros':       { type: 'number', default: 10, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second' },
+  'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second' },
+  'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour' },
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
   'overcommit.host_cpu_refuse_pct': { type: 'number', default: parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85'), min: 1, max: 100, category: 'overcommit', description: 'Refuse new placement on a host whose measured cpu_used_pct exceeds this' },
@@ -46,7 +51,7 @@ export const REGISTRY: Record<string, CfgDef> = {
 // wrong/no key). Use these at call sites, not raw strings.
 export const K = {
   CPU_PRICE:        'pricing.cpu_second_micros',
-  RAM_PRICE:        'pricing.ram_mb_second_micros',
+  RAM_PRICE:        'pricing.ram_gib_second_micros',
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
