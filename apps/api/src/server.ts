@@ -21,6 +21,7 @@ import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
 import { startHostReachabilityProbe } from './hostHealth';
+import { listRuntimes } from './runtimes';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import {
@@ -709,6 +710,10 @@ app.get('/v1/gpu/capacity', async (c) => {
 // overcommit multiplier) AND the max-per-sandbox cap on each host — that cap
 // is what scheduler.refusePlacement compares to, so a user who knows the
 // largest single-host slot can size accordingly.
+// Registered sandbox runtimes (base layer — see src/runtimes.ts). Lets SDKs/UI
+// discover which execution backends exist and which are bootable today.
+app.get('/v1/runtimes', (c) => c.json({ runtimes: listRuntimes() }));
+
 app.get('/v1/capacity', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
   const r = await db.execute(sqlExpr`

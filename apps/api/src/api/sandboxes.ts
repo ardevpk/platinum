@@ -15,6 +15,7 @@ import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { schedule, scheduleOnHost, reserveCapacity, allocVsockCid, hostCpuRefusePct } from '../scheduler';
 import { cfgBool, K } from '../config';
+import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -93,6 +94,10 @@ const CreateBody = z.object({
   //   persistent → auto* default to 0 (never auto-stop)
   //   ephemeral  → auto* default to (15min, 7d, 30d) unless caller overrides
   type:               z.enum(['persistent', 'ephemeral']).default('persistent'),
+  // Execution backend (base layer — see src/runtimes.ts). Default 'microvm'.
+  // Validated against the runtime registry in the handler; a registered-but-
+  // unimplemented runtime (e.g. 'wasm') is refused 501 until its logic lands.
+  runtime:            z.string().min(1).max(32).optional(),
   // Force cold-boot (skip warm-pool claim). Default false. Used by callers who
   // need virtio-fs in-VM (`/mnt/dnah-share`) — warm-pool snapshots can't ship
   // with virtio-fs because CH can't replay the vhost-user handshake across
@@ -522,6 +527,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const raw = CreateBody.parse(await c.req.json());
 
+    // Runtime/base-layer contract. Validate against the registry; refuse a
+    // registered-but-unimplemented runtime (fail-closed — never boot it as a
+    // microVM). Default 'microvm'. Logic for other kinds is intentionally absent.
+    const runtime = raw.runtime ?? DEFAULT_RUNTIME;
+    if (!knownRuntime(runtime)) {
+      return c.json({ error: `unknown runtime '${runtime}'`, known: Object.keys(RUNTIMES) }, 400);
+    }
+    if (!runtimeAvailable(runtime)) {
+      return c.json({ error: `runtime '${runtime}' is registered but not yet supported`, code: 'runtime_not_implemented' }, 501);
+    }
+
     // Inline-image flow: build (or cache-hit) the template first, then fall
     // through to the normal sandbox-create path with the resolved template_id.
     // resolveImageSpecToTemplate hashes the spec → if `inline-<hash>` exists
@@ -746,6 +762,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         hostId: placement.hostId,
         region: sbxRegion,
         type: body.type,
+        runtime,
         state: 'provisioning',
         cpu: body.cpu,
         ramMb: body.ram_mb,
