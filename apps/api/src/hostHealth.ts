@@ -13,6 +13,12 @@ import { hosts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { probeHostProxy } from './invmAgent';
 import { recordHostEvent } from './hostEvents';
+import { isKnownDatacenter } from './regions';
+
+// Warn ONCE per unmapped datacenter: a host whose region isn't in the public
+// region registry (src/regions.ts) is invisible to public-region placement.
+// Flags a newly-added DC that someone forgot to map, loudly, in the CP log.
+const _warnedUnmappedDcs = new Set<string>();
 
 const PROBE_INTERVAL_MS = 30_000;
 let started = false;
@@ -31,10 +37,17 @@ export function startHostReachabilityProbe(): void {
 
 async function probeAllHosts(): Promise<void> {
   const rows = (await db.execute(sql`
-    SELECT id, public_ip, COALESCE(proxy_reachable, true) AS prev
+    SELECT id, public_ip, region, COALESCE(proxy_reachable, true) AS prev
       FROM ${hosts}
      WHERE state <> 'gone'
-  `)) as Array<{ id: string; public_ip: string; prev: boolean }>;
+  `)) as Array<{ id: string; public_ip: string; region: string; prev: boolean }>;
+
+  for (const h of rows) {
+    if (h.region && !isKnownDatacenter(h.region) && !_warnedUnmappedDcs.has(h.region)) {
+      _warnedUnmappedDcs.add(h.region);
+      console.warn(`[regions] datacenter '${h.region}' (host ${h.id}) is not mapped to any public region in src/regions.ts — public-region placement will SKIP it. Add it to a region's datacenters.`);
+    }
+  }
 
   await Promise.all(rows.map(async (h) => {
     if (!h.public_ip) return;
