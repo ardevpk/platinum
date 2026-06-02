@@ -13,14 +13,6 @@ function b64url(buf: ArrayBuffer | Uint8Array): string {
   let s = ''; for (const b of bytes) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
-function fromB64url(s: string): Uint8Array {
-  s = s.replace(/-/g, '+').replace(/_/g, '/');
-  while (s.length % 4) s += '=';
-  const raw = atob(s);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
-}
 async function hmac(payloadBytes: Uint8Array): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(SECRET),
     { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);

@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { templates, sandboxes, hostCommands, snapshots } from '../db/schema';
+import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, sql as sqlExpr } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';

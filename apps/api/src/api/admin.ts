@@ -7,8 +7,8 @@
 
 import { Hono } from 'hono';
 import { db } from '../db/client';
-import { hosts, sandboxes, templates, auditEvents, hostCommands } from '../db/schema';
-import { desc, sql, and, isNull } from 'drizzle-orm';
+import { hosts, auditEvents } from '../db/schema';
+import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 
 // db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
@@ -484,7 +484,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // any-host-spawnable with zero rebuild.
   .post('/templates/:id/chunkify', async (c) => {
     const id = c.req.param('id');
-    const { templates, hosts: hostsT } = await import('../db/schema');
+    const { templates } = await import('../db/schema');
     const { eq } = await import('drizzle-orm');
     const { enqueueHostCommand } = await import('../hostCommandPolicy');
     // `?force=1` re-chunks an already-chunked template — needed after we

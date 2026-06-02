@@ -2,7 +2,7 @@
 
 import { Hono } from 'hono';
 import { db, sql } from './db/client';
-import { authenticate, authenticateRequest, startSessionGc, type AuthCtx } from './auth';
+import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { auth as betterAuth } from './auth/index';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
@@ -24,7 +24,6 @@ import { startWebhookRetryLoop } from './webhookEmitter';
 import {
   matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
-  type SandboxProxyWSData,
 } from './sandboxProxy';
 
 type Variables = { auth: AuthCtx };
@@ -1023,7 +1022,6 @@ const port = parseInt(process.env.PORT ?? '3000');
 console.log(`[control-plane] listening on :${port}`);
 
 initSnapshotSig();
-startSessionGc();   // no-op (Better Auth GCs its own sessions); safe on every CP
 // Singleton background workers — run on the elected leader only, so a second CP
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
 // Fail-open: if leadership can't be determined, they start anyway (see leader.ts).
@@ -1034,8 +1032,6 @@ runAsLeader(() => {
   startStatusSampler();
   startWebhookRetryLoop();
 });
-
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 
 const server = Bun.serve({
   port,
@@ -1298,7 +1294,7 @@ process.on('SIGINT',  () => gracefulShutdown('SIGINT'));
 // Bun's default is variable across versions — pin the safe behavior here.
 // We still want crashes for genuinely fatal problems (db pool exhausted in
 // startup, OOM); those raise via different paths and aren't masked.
-process.on('unhandledRejection', (reason, p) => {
+process.on('unhandledRejection', (reason) => {
   const msg = (reason as any)?.stack ?? (reason as any)?.message ?? String(reason);
   console.error('[control-plane] unhandledRejection — keeping process alive:', msg);
 });

@@ -5,7 +5,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { sandboxes, templates, hosts, hostCommands, auditEvents, snapshots, volumes } from '../db/schema';
+import { sandboxes, templates, hosts, auditEvents, snapshots, volumes } from '../db/schema';
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, shareRequest } from '../invmAgent';
@@ -1023,8 +1023,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .get('/:id', async (c) => {
-    const auth = c.get('auth');
-    const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     // Surface templateName (same field the list endpoint adds) so SDK
@@ -1040,7 +1038,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
   .get('/:id/terminal', async (c) => {
     // Accept token via Authorization header OR ?token= query (browsers can't set headers on WS).
-    const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
@@ -1360,7 +1357,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // SAME source as /:id/usage, so the two endpoints never disagree — and no
   // per-call guest exec. E2B Sandbox.getMetrics()-ish shape.
   .get('/:id/metrics', async (c) => {
-    const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     // Metrics poll = user action → reset the auto-stop timer so a dashboard
@@ -1751,7 +1747,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .get('/:id/snapshots', async (c) => {
-    const auth = c.get('auth');
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx) return c.json({ error: 'not found' }, 404);

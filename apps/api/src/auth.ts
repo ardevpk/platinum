@@ -87,12 +87,6 @@ function shouldTouch(key: string): boolean {
   return true;
 }
 
-// startSessionGc — Better Auth manages its own session GC internally via the
-// drizzle adapter (delete-by-expiresAt on every getSession). Legacy session
-// rows are gone with the bauth_cutover.sql migration. Kept as a no-op so
-// callers in server.ts don't need a code change.
-export function startSessionGc(): void { /* no-op — Better Auth handles it */ }
-
 export type AuthCtx = {
   orgId: string;
   apiKeyId: string | null;

@@ -10,7 +10,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
-import { eq, and, sql, sql as sqlExpr, desc, isNull } from 'drizzle-orm';
+import { eq, sql, desc } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, hostBootstrapTokens, sandboxes } from '../db/schema';
 import { sha256Hex } from '../crypto';

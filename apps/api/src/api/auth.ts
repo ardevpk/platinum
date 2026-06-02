@@ -10,9 +10,9 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { apiKeys } from '../db/schema';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession } from '../auth/schema';
-import { eq, and, isNull, desc, sql } from 'drizzle-orm';
+import { eq, and, desc, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { sha256Hex, randomToken, b32 } from '../crypto';
+import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
