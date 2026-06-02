@@ -41,8 +41,8 @@ if [ "${PT_NO_BUILD:-0}" != "1" ]; then
     -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/go \
     -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
     golang:1.22 bash -c "
-      cd hosts/host-agent && go build -ldflags='-s -w -X main.version=$VERSION' -o /src/dist/host-agent ./cmd/host-agent
-      cd /src/hosts/invm-agent && go build -ldflags='-s -w -X main.version=$VERSION' -o /src/dist/invm-agent ./cmd/invm-agent
+      cd hosts/host-agent && go build -ldflags='-s -w -X main.agentVersion=$VERSION' -o /src/dist/host-agent ./cmd/host-agent
+      cd /src/hosts/invm-agent && go build -ldflags='-s -w' -o /src/dist/invm-agent ./cmd/invm-agent
     " 2>&1 | tail -3
   ok "built host-agent ($(stat -f%z dist/host-agent 2>/dev/null || stat -c%s dist/host-agent) bytes)"
   ok "built invm-agent ($(stat -f%z dist/invm-agent 2>/dev/null || stat -c%s dist/invm-agent) bytes)"

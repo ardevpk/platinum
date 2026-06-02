@@ -36,10 +36,15 @@ import (
 )
 
 
-const (
-	agentVersion = "0.1.0"
-	chBinary     = "/usr/local/bin/cloud-hypervisor"
-)
+// agentVersion is stamped at build time via -ldflags "-X main.agentVersion=git:<sha>"
+// (infra/deploy-bundle.sh). It MUST be a var, not a const — the Go linker's -X
+// can only override variables, so the old `const` silently ignored the flag and
+// every host reported "0.1.0" forever. Sent to the CP in register() (re-run on
+// each startup) so hosts.agent_version reflects the ACTUAL running build after a
+// rolling upgrade — the only CP-side signal of what code a host is running.
+var agentVersion = "dev"
+
+const chBinary = "/usr/local/bin/cloud-hypervisor"
 
 var (
 	cpURL       = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
