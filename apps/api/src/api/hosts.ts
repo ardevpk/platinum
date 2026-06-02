@@ -215,6 +215,27 @@ async function warmCandidates(region: string | null): Promise<any[]> {
   return rows;
 }
 
+// Pin a host-bound credential to the host id in the URL. A key minted for host
+// A (name `host:A`) must not be able to drive /internal/hosts/B/* — otherwise a
+// single compromised/leaked host key can poll another host's command queue,
+// forge its sandbox state transitions, or poison its heartbeat (fleet-wide
+// blast radius). Returns a 403 Response to short-circuit, or null to proceed.
+//
+// Fail-OPEN by design: only host keys whose name parsed to a host id carry
+// auth.hostId, so ADMIN_TOKEN (the operator super-credential, apiKeyId null) and
+// any key we couldn't attribute simply bypass — this closes the host↔host
+// impersonation vector without risking a false 403 that would 401 a live host's
+// heartbeat. Removing the shared ADMIN_TOKEN from hosts (so they rely solely on
+// their pinned host key) is the follow-up that makes this fully load-bearing.
+function hostSelfGuard(c: any, id: string): Response | null {
+  const auth = c.get('auth') as AuthCtx;
+  if (auth?.hostId && auth.hostId !== id) {
+    console.warn(`[host-auth] key bound to ${auth.hostId} tried to act as host ${id} (${c.req.path}) — 403`);
+    return c.json({ error: 'host credential not authorized for this host id' }, 403);
+  }
+  return null;
+}
+
 export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/register', async (c) => {
@@ -363,6 +384,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
     const body = (await c.req.json()) as { state: string };
     if (!['ready', 'draining', 'quarantined', 'gone'].includes(body.state)) {
       return c.json({ error: 'invalid state' }, 400);
@@ -373,6 +395,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/:id/heartbeat', async (c) => {
     const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
     const body = HeartbeatBody.parse(await c.req.json());
     // Detect the lost → ready transition BEFORE the UPDATE so we can record
     // a host_recovered event with the precise duration we were down. Read
@@ -804,6 +827,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.
   .post('/:id/commands/poll', async (c) => {
     const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
     const max = parseInt(c.req.query('max') ?? '8');
     const rows = await db.execute(sql`
       WITH picked AS (
@@ -823,6 +847,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/:id/commands/complete', async (c) => {
     const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const body = CompleteBody.parse(await c.req.json());
     // Capture the original command so the audit row knows what op finished
     // and which sandbox it was for. Without this we'd lose the lineage once
@@ -1087,6 +1112,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
     const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');
     const body = (await c.req.json().catch(() => null)) as null | {
       rootfsManifestKey?: string;
@@ -1208,6 +1234,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
     const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');
     const body = (await c.req.json().catch(() => null)) as null | { snapVersion?: number };
     if (!body || typeof body.snapVersion !== 'number') {
