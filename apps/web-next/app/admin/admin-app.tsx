@@ -48,12 +48,39 @@ const BUILD = 'v6 · 2026-05-16 · ui sweep · spawn modal · sticky sidebar';
 // path lives in the backend, not in this UI.
 const COOKIE_SENTINEL = '__cookie__';
 
+// Single fetch chokepoint for the whole admin panel. Two flood/abuse defenses
+// live here so NO component bug can hammer the backend or get the user's IP
+// rate-limited (and, if rate-limited anyway, the panel backs off + self-heals
+// instead of sustaining the block — the 2026-06-02 stale-tab-flood incident):
+//   1. In-flight dedup of identical GETs — a render/interval loop firing the
+//      same GET collapses to ONE request instead of thousands.
+//   2. Circuit breaker — if the server/edge tells us to back off (429/403/503,
+//      e.g. a Vercel firewall block), stop sending for a cooldown rather than
+//      hammering; the open circuit lets the block expire, then auto-resumes.
+const _apiInflight = new Map<string, Promise<Response>>();
+let _apiBackoffUntil = 0;
 async function apiFetch(path, _token, opts = {}) {
-  return fetch(path, {
+  if (Date.now() < _apiBackoffUntil) {
+    return new Response(JSON.stringify({ error: 'panel backing off — server rate-limited; retrying shortly' }),
+      { status: 503, headers: { 'content-type': 'application/json' } });
+  }
+  const method = (opts.method || 'GET').toUpperCase();
+  const run = () => fetch(path, {
     ...opts,
     credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+  }).then((r) => {
+    if (r.status === 429 || r.status === 403 || r.status === 503) _apiBackoffUntil = Date.now() + 20_000;
+    return r;
   });
+  // Only dedup idempotent GETs (mutations must always run).
+  if (method !== 'GET') return run();
+  const key = 'GET ' + path;
+  const inflight = _apiInflight.get(key);
+  if (inflight) return inflight.then((r) => r.clone());
+  const p = run().finally(() => _apiInflight.delete(key));
+  _apiInflight.set(key, p);
+  return p.then((r) => r.clone());
 }
 async function apiJSON(path, token, opts = {}) {
   const r = await apiFetch(path, token, opts);
