@@ -1,0 +1,214 @@
+# UPGRADE.md — rollout, versioning & contingency
+
+How we ship new code without dropping users. Companion to `DEPLOY.md` (first
+provisioning) and `OPS.md` (day-2 operator reference). Read this before any
+production rollout.
+
+## Target topology
+
+| Layer | Who runs it | HA model |
+|---|---|---|
+| **Postgres** | Managed (PlanetScale / Neon / RDS-style) | Vendor: replicas, PITR, failover, pooling. Not our box anymore. |
+| **Control plane (CP)** | PaaS / containers behind an LB | **Blue-green**: ≥2 stateless instances, traffic shifted by the LB. |
+| **Sandbox hosts** | **We manage** (bare-metal/VM fleet) | **Rolling**, drain-based. host-agent + Cloud Hypervisor + edge-proxy. |
+| **Guest agent (invm-agent)** | **We manage** | Baked into rootfs templates; reaches fleet via template rebuild. |
+
+The CP is already architected for N concurrent instances (`leader.ts` advisory
+lock gates the singleton workers; the HTTP layer is safe to double-run). Moving
+PG to a managed service removes the last hard single-CP coupling (the
+localhost-only DB). So blue-green CP is viable **once migrations are
+expand-contract** (below) — that is the one cardinal prerequisite.
+
+## Versioning & compatibility contract
+
+- **One commit = one version across all three artifacts.** Release version is
+  `git:<short-sha>` (already stamped: CP `PT_SOURCE_VERSION`, host-agent &
+  invm-agent via `-ldflags -X main.version`). Tag releases `vX.Y.Z` for humans;
+  the sha is the source of truth.
+- **Wire protocols are additive-only.** CP↔host-agent (heartbeat / command
+  poll-complete) and the snapshot/CAS formats already follow this and it MUST be
+  preserved:
+  - New fields: always `optional`. Never make an existing field required or
+    change its meaning in a release that must interop with the other side's old
+    version.
+  - New command `op`: an old host-agent that doesn't implement it fails the
+    command gracefully (retry → `failed`), it does **not** crash. So for any
+    feature that adds a new `op`, **roll hosts before (or with) the CP.**
+  - Snapshot signature `payload_v` and CAS `ManifestVersion` are explicit version
+    fields with cross-version read invariants — keep them at `1` until a real
+    breaking change, then bump + dual-read.
+- **Skew window:** support CP and host-agent within one minor version of each
+  other at all times (a rolling host upgrade always implies transient skew).
+
+## The cardinal rule: expand-contract migrations
+
+Blue-green = two CP versions live against **one shared managed DB**. Every schema
+change must be safe for **both** the old and new CP simultaneously.
+
+**Switch tooling first:** stop using `drizzle-kit push` (diff-and-apply,
+destructive, manual, out-of-band — today's #1 rollout hazard). Move to versioned
+migrations committed to the repo:
+
+```
+cd apps/api && bunx drizzle-kit generate    # writes apps/api/drizzle/migrations/NNNN_*.sql
+# review the SQL by hand — generate is a starting point, not gospel
+```
+
+Apply via the managed-DB's safe path (PlanetScale deploy request / Neon branch /
+a gated CI migrate step) **before** the new CP color goes live, and only ever
+expand:
+
+| Phase | Release | Allowed | Forbidden |
+|---|---|---|---|
+| **1. Expand** | N | `ADD COLUMN` nullable / `CREATE TABLE` / `CREATE INDEX CONCURRENTLY` / new nullable FK | dropping, renaming, narrowing, `NOT NULL` on existing data |
+| **2. Migrate** | N | new CP reads+writes the new shape, still tolerates old rows; backfill in batches | — |
+| **3. Contract** | **N+1 or later** | drop/rename the old column **only after** every CP is on N and the rollback window has passed | dropping in the same release that added the replacement |
+
+Rule of thumb: **a column is never added and removed in the same release.** A
+rename is `add new → backfill → dual-write → cut reads → (next release) drop old`.
+
+## CP rollout (blue-green)
+
+Preconditions: migration for this release is **expand-only** and already applied;
+green image built and version-stamped.
+
+1. **Migrate** (expand) against managed PG. Old CP (blue) keeps serving — the
+   change is backward-compatible by construction.
+2. **Deploy green**, don't take traffic yet. Health-gate: `GET /health` 200 **and**
+   `GET /status.json` overall != major_outage **and** version header == new sha.
+3. **Shift traffic** blue→green at the LB (gradual or cut). Both colors serving
+   concurrently is safe (leader lock keeps reconciler/billing single-owner).
+4. **Drain blue**: `SIGTERM` → it 503s new requests with `Retry-After`, finishes
+   in-flight (30s), `/health` stays 200 until exit. Keep blue **warm** (don't
+   destroy) for the rollback window.
+5. **Soak** (e.g. 15–30 min): watch error rate, `/status`, canary pair (below).
+   Then decommission blue.
+
+**Rollback:** shift the LB back to the still-warm blue. Safe because the
+migration was expand-only → blue is still schema-compatible. This is the whole
+point of expand-contract: **rollback never needs a down-migration.**
+
+LB requirements: connection draining on the old target, and **retry on connection
+-refused** (idempotent requests) so the sub-second instance-swap never surfaces a
+502. (Today, with a single box + `systemctl restart` + no fronting retry, that
+gap shows as a brief 502 — the LB closes it.)
+
+## Host rolling upgrade (self-managed)
+
+### A. host-agent / invm-agent code roll — non-disruptive today
+
+Pushing host-agent code does **not** kill running sandboxes: `KillMode=process`
++ Cloud Hypervisor runs in its own `systemd-run` scope under `dnah-vms.slice`
+(reparented off host-agent) + `recoverRunningVMs()` re-adopts every VM from disk
+on startup. Only a ~1s vsock blip (exec/file ops) during recovery.
+
+Procedure — **one host at a time, health-gated**:
+1. `infra/deploy-hosts.sh dnah-hN` (rsync + install binaries + restart unit).
+2. **Gate before next host:** host returns to `state=ready` AND its VMs are
+   re-adopted (not just `systemctl is-active`). Abort the roll on failure — do
+   not proceed to the next host.
+
+> Gap to close: `deploy-hosts.sh` is serial but only checks `is-active` and
+> continues on failure. Add a `ready`+VM-count health gate and abort-on-error
+> before treating this as turnkey. Until then, drive it host-by-host manually
+> and verify each.
+
+### B. Full host maintenance (OS / kernel / hardware) — drain & evacuate
+
+1. **Cordon:** `POST /v1/hosts/:id/state {"state":"draining"}` → scheduler stops
+   placing new sandboxes there (`scheduler.ts` filters `state='ready'`).
+2. **Capacity pre-check:** confirm the rest of the fleet can absorb this host's
+   VMs before moving anything.
+3. **Evacuate:** for each sandbox on the host, `POST /v1/sandboxes/:id/migrate?
+   target_host_id=…`. This is **stop → transfer (S3 CAS fast path) → start** —
+   the VM is briefly down for the move (not live migration). Volume-attached
+   sandboxes can't migrate (single-host-pinned) — detach first or schedule their
+   downtime explicitly.
+4. **Reboot / replace** the host. 5. **Uncordon:** `state=ready`.
+
+> Gap to close: evacuation is **manual, per-sandbox** today. The intended
+> improvement is a reconciler step that auto-migrates VMs off any `draining`
+> host (with the capacity pre-check). Documented, not yet built.
+
+### Unplanned host loss (the contingency that already works)
+
+Host goes silent → reconciler marks `lost` (5 min) → after a grace window
+(`HOST_LOST_GRACE_MS`, ~10 min) each sandbox is **restored from its S3 backup**
+onto a fresh host (`sandbox.restore_from_backup`) **if** `backup_interval_min>0`;
+otherwise it's flipped to `failed-start` (data lost). **Fleet policy: every
+persistent sandbox that matters must have continuous backups enabled** — that is
+the difference between "host died, ≤1 interval of state lost" and "data gone."
+
+## invm-agent (in-guest) & templates
+
+invm-agent is baked into the rootfs at template-build time, so **only sandboxes
+created from a rebuilt template get the new agent** — existing running sandboxes
+keep the agent they were born with. For an in-guest fix that must reach the
+existing fleet, plan a rolling **recreate** (or snapshot→restore onto a new
+template). Keep invm-agent wire-compatible across versions so old guests keep
+talking to a new CP/host-agent. `deploy-hosts.sh` ships the new invm-agent binary
+to the host's build dir; it only affects **future** rootfs builds.
+
+## Edge / preview URLs
+
+`platinum-edge-proxy` is a separate process from host-agent (survives host-agent
+restarts). Preview traffic transits the CP for the signed route hint, so on the
+managed-PG + blue-green topology, **previews ride the CP LB** — they're as
+available as the CP color cutover (i.e. covered by the LB retry/drain). If you
+want previews to survive a *total* CP outage on multi-host, give the edge its own
+read path to the managed PG (not the old CP-localhost fallback).
+
+## Time-based expiry across a rollout — no action needed
+
+Every user-facing TTL is **DB-backed and wall-clock-evaluated**, so it survives
+restarts and cutovers with zero drift: Better-Auth sessions, sandbox
+auto-stop/archive/delete, HMAC preview-token expiry, host bootstrap-token expiry,
+command visibility timeouts, retention sweeps. Two caveats:
+- **Billing uptime sampler** emits a fixed 60s fragment off an in-memory timer →
+  up to ~60s under-count per running sandbox per CP restart (final fragment at
+  delete is reconciled, so it's steady-state drift only). Fix: accrue
+  elapsed-since-last-sample. Low sev; worth doing before high deploy cadence.
+- **Snapshot signing key** must be a pinned `PT_SIG_PRIVATE_KEY` seed across all
+  CP instances — otherwise a new instance can't verify snapshots signed by
+  another. Verify this is set in the managed CP env (not ephemeral).
+
+## Pre-flight checklist
+
+- [ ] Migration is expand-only; reviewed SQL; applied to managed PG; blue verified still healthy.
+- [ ] Green image version-stamped; `/health` + `/status.json` + version header gated.
+- [ ] LB does connection draining + retry-on-refused.
+- [ ] For new command `op`s: hosts rolled before/with CP.
+- [ ] Canary pair green before and after (see OPS / `project_canary_pair`).
+- [ ] Rollback target (blue / previous host-agent binary) is warm and reachable.
+
+## Contingency matrix
+
+| Failure during rollout | Detect | Action | Blast radius |
+|---|---|---|---|
+| Green CP unhealthy after deploy | health gate fails / `/status` red | Don't shift traffic; keep blue | none (blue still live) |
+| Errors spike after traffic shift | error rate / canary red | LB back to blue (warm) | seconds of elevated errors |
+| Migration breaks old CP | blue 500s | migration wasn't expand-only → fix forward fast; worst case down-migrate | **avoidable** — enforce expand-contract |
+| host-agent roll fails on a host | host not back to `ready` | abort roll; investigate; VMs kept running | 1 host's exec/file briefly; VMs alive |
+| Sandbox won't evacuate (volume) | migrate refuses | detach volume or schedule downtime | that sandbox |
+| Host dies mid-maintenance | `lost` + grace | auto restore-from-S3 (needs backups) | ≤1 backup interval of state |
+| Preview URLs blip on CP cutover | edge 502s | LB retry covers it | sub-second |
+
+## What's managed vs ours
+
+- **Managed (PG vendor):** DB HA, replicas, PITR, connection pooling, failover.
+- **Ours:** CP images + LB config + blue-green orchestration, the host fleet,
+  host-agent / invm-agent / edge-proxy, rootfs templates, S3 CAS + snapshots,
+  per-sandbox backup policy.
+
+## Gaps to close before this is fully turnkey
+
+1. **Versioned expand-contract migrations** wired into CI (replace `drizzle-kit
+   push`). — the gating prerequisite for blue-green.
+2. **WS/SSE drain**: terminals, preview WS, file-watch SSE bypass the CP's
+   in-flight drain and are cut on restart. Track them so cutover doesn't drop
+   live sessions.
+3. **Health-gated, abort-on-failure rolling** in `deploy-hosts.sh`.
+4. **Auto-evacuate** reconciler step keyed on `state='draining'` (+ capacity
+   pre-check).
+5. **invm-agent fleet-update** path (rolling recreate tooling).
+6. **Billing sampler** elapsed-accrual fix.

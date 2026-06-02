@@ -181,5 +181,6 @@ In order of how often, in this session:
 - "What state can a sandbox be in?" → §2 above.
 - "What's tunable?" → §4 above.
 - "How do I add/remove a host?" → §5 above.
+- "How do I ship new code without dropping users (blue-green, rolling, rollback)?" → `UPGRADE.md`.
 
 If a file you need isn't here, it isn't load-bearing. Read the code.
