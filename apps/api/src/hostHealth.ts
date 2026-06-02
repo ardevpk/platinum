@@ -1,0 +1,62 @@
+// CP->host reachability probe. Closes the blind spot that let a network-
+// partitioned host keep receiving sandboxes: a host's heartbeat proves host->CP
+// works, but exec/files travel CP->host:18048 (the vsock-rpc proxy). A host can
+// be `ready` + heartbeating while the CP cannot reach it — sandboxes placed
+// there have dead exec/files (the waw-3 partition, 2026-06-02). So every cycle
+// the (leader) CP probes the exact proxy path and records hosts.metadata
+// .proxy_reachable; the scheduler/status exclude hosts where it is false. Self-
+// healing: when the path recovers, the next probe flips it back and the host
+// returns to the pool — no manual cordon/uncordon.
+
+import { db } from './db/client';
+import { hosts } from './db/schema';
+import { sql } from 'drizzle-orm';
+import { probeHostProxy } from './invmAgent';
+import { recordHostEvent } from './hostEvents';
+
+const PROBE_INTERVAL_MS = 30_000;
+let started = false;
+
+export function startHostReachabilityProbe(): void {
+  if (started) return;
+  started = true;
+  console.log('[host-health] CP->host:18048 reachability probe starting (every 30s)');
+  (async () => {
+    while (true) {
+      try { await probeAllHosts(); } catch (e: any) { console.warn(`[host-health] probe cycle err: ${e?.message ?? e}`); }
+      await Bun.sleep(PROBE_INTERVAL_MS);
+    }
+  })();
+}
+
+async function probeAllHosts(): Promise<void> {
+  const rows = (await db.execute(sql`
+    SELECT id, public_ip, COALESCE((metadata->>'proxy_reachable')::boolean, true) AS prev
+      FROM ${hosts}
+     WHERE state <> 'gone'
+  `)) as Array<{ id: string; public_ip: string; prev: boolean }>;
+
+  await Promise.all(rows.map(async (h) => {
+    if (!h.public_ip) return;
+    const reachable = await probeHostProxy(h.public_ip, 4000);
+    // Merge into metadata (don't clobber the rest of the heartbeat payload).
+    await db.execute(sql`
+      UPDATE ${hosts}
+         SET metadata = COALESCE(metadata, '{}'::jsonb)
+           || jsonb_build_object('proxy_reachable', ${reachable}::boolean,
+                                 'proxy_checked_at', ${new Date().toISOString()})
+       WHERE id = ${h.id}
+    `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
+    // Loud on transition so an operator sees the partition (and its recovery).
+    if (h.prev !== reachable) {
+      recordHostEvent({
+        hostId: h.id,
+        kind: reachable ? 'proxy_reachable' : 'proxy_unreachable',
+        severity: reachable ? 'info' : 'error',
+        message: reachable
+          ? 'CP->host:18048 reachable again — host returns to scheduling'
+          : 'CP cannot reach host vsock-rpc proxy (:18048) — excluded from scheduling (exec/files would fail)',
+      });
+    }
+  }));
+}

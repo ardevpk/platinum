@@ -2146,7 +2146,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         || (srcHost.cpuTotal    - srcHost.cpuAllocated)    < sbx.cpu
         || (srcHost.ramTotalMb  - srcHost.ramAllocatedMb)  < sbx.ramMb
         || (srcHost.diskTotalGb - srcHost.diskAllocatedGb) < sbx.diskGb
-        || cpuPct >= hostCpuRefusePct();
+        || cpuPct >= hostCpuRefusePct()
+        // CP can't reach this host's data plane → resuming here is a black hole
+        // (exec/files would fail). Force a migrate to a reachable host instead.
+        || (srcHost.metadata as any)?.proxy_reachable === false;
       if (cantStartHere) {
         // Pin the auto-migrate target to the source's snapshot-compatibility
         // family. Without this, /resume on a saturated source could re-home
@@ -2180,6 +2183,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                AND (h.ram_total_mb   - h.ram_allocated_mb)   >= ${sbx.ramMb}
                AND (h.disk_total_gb  - h.disk_allocated_gb)  >= ${sbx.diskGb}
                AND COALESCE((h.metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
+               AND COALESCE((h.metadata->>'proxy_reachable')::boolean, true)
              ORDER BY h.cpu_allocated ASC, r.warmed_at DESC
              LIMIT 1
           `) as Array<{ hostId: string }>;

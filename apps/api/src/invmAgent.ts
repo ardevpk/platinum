@@ -491,6 +491,38 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
   }
 }
 
+// Host-level reachability probe of the EXACT path exec/files use: an HTTPS POST
+// to the host's vsock-rpc proxy (:18048) with the same TLS + bearer. We don't
+// need a real sandbox — ANY HTTP response (even a 502 "no such sandbox") proves
+// CP->host:18048 (network + TLS + auth + proxy) is alive. A timeout / refused /
+// network error means the CP cannot reach this host's data plane, so it must
+// not be scheduled onto (the heartbeat only proves host->CP, the wrong way).
+// Only meaningful when running via the proxy (cross-box); same-box dev returns
+// true (no proxy gate needed).
+export async function probeHostProxy(publicIp: string, timeoutMs = 4000): Promise<boolean> {
+  if (!VSOCK_PROXY_URL) return true;           // same-box layout — no CP->host hop to probe
+  if (!publicIp) return false;
+  const tlsOpts = await vsockProxyTLSOpts();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetch(`https://${publicIp}:${PROXY_PORT}/v1/vsock-rpc/__health_probe__`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream' },
+      body: jsonHeader({ op: 'ping' }),
+      signal: ctl.signal,
+      // @ts-ignore Bun-specific TLS pinning, same as rpcJSONViaProxy
+      tls: tlsOpts,
+    });
+    await r.arrayBuffer().catch(() => {});     // drain so the socket is released
+    return true;                               // proxy answered → path is reachable
+  } catch {
+    return false;                              // timeout / ECONNREFUSED / network — unreachable
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
   if (VSOCK_PROXY_URL) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs);
   const sess = await openSession(sandboxId, timeoutMs);
