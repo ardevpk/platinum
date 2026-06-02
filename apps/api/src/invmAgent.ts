@@ -13,7 +13,7 @@ import { connect, type Socket } from "node:net";
 import { join } from "node:path";
 import { db } from "./db/client";
 import { sandboxes, hosts } from "./db/schema";
-import { eq, sql as sqlExpr } from "drizzle-orm";
+import { sql as sqlExpr } from "drizzle-orm";
 
 const GUEST_PORT = 18047;
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails

@@ -33,7 +33,7 @@ import { sql } from './db/client';
 import { db } from './db/client';
 import { sandboxes as sandboxesT } from './db/schema';
 import { sql as sqlExpr } from 'drizzle-orm';
-import { connect as bunConnect, type Socket } from 'bun';
+import { connect as bunConnect } from 'bun';
 
 // Hostname suffix the gateway responds to. Set PT_SBX_DOMAIN=sbx.your.dom.
 // Anything not ending with this suffix falls through to the normal API.

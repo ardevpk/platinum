@@ -13,7 +13,7 @@
 
 import { db } from './db/client';
 import { webhooks, webhookDeliveries } from './db/schema';
-import { eq, sql, and, inArray } from 'drizzle-orm';
+import { eq, sql, inArray } from 'drizzle-orm';
 import { createHmac } from 'node:crypto';
 import { ulid } from 'ulid';
 
@@ -73,7 +73,7 @@ export async function assertDeliverableUrl(url: string): Promise<void> {
 }
 
 async function deliver(
-  webhookId: string, orgId: string, url: string, secret: string,
+  webhookId: string, url: string, secret: string,
   event: string, body: string,
 ): Promise<{ ok: true; code: number; body: string } | { ok: false; code: number | null; body: string; err: string }> {
   const sig = createHmac('sha256', secret).update(body).digest('hex');
@@ -132,7 +132,7 @@ export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<
           status: 'pending', attempt: 0,
         });
       } catch { return; }   // FK violation = webhook deleted between SELECT and INSERT
-      const r = await deliver(sub.id, orgId, sub.url, sub.secret, event, body);
+      const r = await deliver(sub.id, sub.url, sub.secret, event, body);
       if (r.ok) {
         await db.update(webhookDeliveries).set({
           status: 'success', responseCode: r.code,
@@ -193,7 +193,7 @@ async function retryDueOnce(): Promise<void> {
     }
     const nextAttempt = (d.attempt ?? 0) + 1;
     const body = JSON.stringify({ event: d.event, org_id: d.org_id, ts: new Date().toISOString(), data: d.payload });
-    const r = await deliver(sub.id, sub.orgId, sub.url, sub.secret, d.event, body);
+    const r = await deliver(sub.id, sub.url, sub.secret, d.event, body);
     if (r.ok) {
       await db.update(webhookDeliveries).set({
         status: 'success', attempt: nextAttempt, responseCode: r.code,

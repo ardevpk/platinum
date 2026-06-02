@@ -15,7 +15,7 @@
 
 import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
-import { eq, and, sql, gte } from 'drizzle-orm';
+import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 
 // micros = $0.000001

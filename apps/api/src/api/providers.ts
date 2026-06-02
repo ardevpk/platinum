@@ -26,7 +26,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { db } from '../db/client';
 import { cloudProviders, hostBootstrapTokens } from '../db/schema';
-import { eq, sql } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { sha256Hex } from '../crypto';
 import { encryptJson, decryptJson } from '../secrets';
 import type { AuthCtx } from '../auth';

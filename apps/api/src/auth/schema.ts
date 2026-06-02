@@ -16,7 +16,7 @@
 // from these; the legacy tables are kept only so that `api_keys.user_id` FKs
 // don't break until we cut over the API-key plugin (next phase).
 
-import { pgTable, text, integer, jsonb, timestamp, boolean, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, jsonb, timestamp, boolean, index } from 'drizzle-orm/pg-core';
 
 // ── Better Auth core ────────────────────────────────────────────────────
 export const bauthUser = pgTable('bauth_user', {
