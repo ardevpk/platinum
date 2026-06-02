@@ -35,3 +35,12 @@ test('web-next admin uses no `fetch(API + ...)` and no Bearer auth', () => {
   expect(/fetch\(\s*API\s*\+/.test(webNext), 'web-next: `fetch(API + ...)` — API is not defined here; use apiFetch').toBe(false);
   expect(/['"]Bearer ['"]\s*\+/.test(webNext), "web-next: Bearer auth — this panel uses cookie auth via apiFetch").toBe(false);
 });
+
+// Class 3 (the 2026-06-02 flood→IP-block→stuck incident): apiFetch must keep
+// its two chokepoint defenses — in-flight GET dedup + a circuit breaker that
+// backs off on 429/403/503 — so no bug can flood the backend and a rate-limited
+// client self-heals instead of hammering.
+test('web-next apiFetch keeps flood guards (dedup + circuit breaker)', () => {
+  expect(webNext.includes('_apiInflight'), 'apiFetch must dedup in-flight GETs (_apiInflight) to cap floods').toBe(true);
+  expect(webNext.includes('_apiBackoffUntil'), 'apiFetch must have a circuit breaker (_apiBackoffUntil) that backs off on 429/403/503').toBe(true);
+});
