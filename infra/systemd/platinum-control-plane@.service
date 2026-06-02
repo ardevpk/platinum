@@ -1,0 +1,27 @@
+[Unit]
+# Blue-green control-plane instance. %i is the color (blue|green). Two instances
+# can run concurrently bound to the same :3000 via SO_REUSEPORT (reusePort:true
+# in server.ts); the deploy (infra/cp-swap.sh) brings the new color up, health-
+# gates it on its private port, then drains the old one — zero-downtime.
+Description=Platinum control plane (Bun) — %i
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/platinum.env
+# Per-color overrides (PT_HEALTH_PORT). Optional (-) so a missing file is fine.
+EnvironmentFile=-/etc/platinum/cp-%i.env
+WorkingDirectory=/opt/platinum/apps/api
+ExecStart=/root/.bun/bin/bun run src/server.ts
+# Graceful drain: server.ts traps SIGTERM (503 + Retry-After, finish in-flight,
+# close WS with 1012, exit). Give it room beyond the 30s drain before SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=45
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

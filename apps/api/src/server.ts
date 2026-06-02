@@ -1264,6 +1264,26 @@ const server = Bun.serve({
   },
 });
 
+// Per-instance private health port for blue-green deploys. The main port is
+// shared across the blue and green instances via SO_REUSEPORT, so a probe to it
+// hits a random instance — useless for gating a specific color. When
+// PT_HEALTH_PORT is set, expose a health check bound to THIS instance only
+// (localhost) that also reports its source version, so the deploy can confirm
+// the NEW color is serving + DB-reachable before draining the old one.
+const healthPort = parseInt(process.env.PT_HEALTH_PORT ?? '0');
+if (healthPort > 0) {
+  Bun.serve({
+    port: healthPort,
+    hostname: '127.0.0.1',
+    async fetch() {
+      try { await sql`select 1`; }
+      catch { return Response.json({ status: 'db_unreachable', version: SOURCE_VERSION }, { status: 503 }); }
+      return Response.json({ status: shuttingDown ? 'draining' : 'ok', version: SOURCE_VERSION });
+    },
+  });
+  console.log(`[control-plane] per-instance health on 127.0.0.1:${healthPort}`);
+}
+
 // Graceful shutdown. Without this a `systemctl restart platinum-control-plane`
 // SIGKILLs every in-flight request after the systemd grace period; clients see
 // 502s for ops the host-agent actually completed (snapshot/restore/backup all
