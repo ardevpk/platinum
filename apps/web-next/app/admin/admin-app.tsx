@@ -164,7 +164,14 @@ const Select = ({ className = '', children, ...p }) => html`
 // ── hooks ─────────────────────────────────────────────────────────────────
 const useInterval = (fn, ms) => {
   const ref = useRef(fn); ref.current = fn;
-  useEffect(() => { const id = setInterval(() => ref.current(), ms); return () => clearInterval(id); }, [ms]);
+  useEffect(() => {
+    // Guard: a non-positive / non-finite ms (0, NaN, undefined, negative) would
+    // make setInterval fire continuously and flood the API until the browser
+    // hits ERR_INSUFFICIENT_RESOURCES. Treat any such value as "no polling".
+    // This makes useFetch(path, token, 0) safe = fetch once, never poll.
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    const id = setInterval(() => ref.current(), ms); return () => clearInterval(id);
+  }, [ms]);
 };
 const useFetch = (path, token, ms) => {
   const [data, setData] = useState(null);
@@ -1917,7 +1924,8 @@ const ConfigView = ({ token }) => {
   const cfg = data?.config || [];
 
   // Mutations go through apiFetch (relative path + cookie auth) — the web-next
-  // helper. (Do NOT use `fetch(API + ...)`: there is no API const here.)
+  // helper. There is no base-URL const in this panel, so a raw fetch that
+  // prefixes one would throw at click time. Enforced by admin-ui-guards.test.ts.
   const put = async (item, value) => {
     if (item.category === 'pricing' && !confirm('Set ' + item.key + ' = ' + JSON.stringify(value) + ' ?\nApplies to FUTURE usage only (already-billed rows keep their price).')) return;
     setBusy(item.key); setMsg(null);
