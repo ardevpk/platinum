@@ -198,7 +198,12 @@ const Select = ({ className = '', children, ...p }) => html`
 // ── hooks ─────────────────────────────────────────────────────────────────
 const useInterval = (fn, ms) => {
   const ref = useRef(fn); ref.current = fn;
-  useEffect(() => { const id = setInterval(() => ref.current(), ms); return () => clearInterval(id); }, [ms]);
+  useEffect(() => {
+    // Guard: non-positive / non-finite ms would make setInterval flood. Treat
+    // as "no polling" so useFetch(path, token, 0) is safe (fetch once).
+    if (!Number.isFinite(ms) || ms <= 0) return;
+    const id = setInterval(() => ref.current(), ms); return () => clearInterval(id);
+  }, [ms]);
 };
 const useFetch = (path, token, ms) => {
   const [data, setData] = useState(null);
