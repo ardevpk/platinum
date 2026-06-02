@@ -285,6 +285,11 @@ export const sandboxes = pgTable('sandboxes', {
   // this column is the semantic intent so the dashboard can render a clear
   // badge + the spawn form can pick the right defaults.
   type: text('type').notNull().default('persistent'),
+  // Execution backend (base layer for future kinds — see src/runtimes.ts).
+  // 'microvm' = Cloud Hypervisor (the only implemented one today). Orthogonal
+  // to `type` (which is the persistent/ephemeral lifecycle axis). Default keeps
+  // every existing + future row a microVM until other runtimes are built.
+  runtime: text('runtime').notNull().default('microvm'),
   state: text('state').notNull(),
   cpu: integer('cpu').notNull(),
   ramMb: integer('ram_mb').notNull(),
