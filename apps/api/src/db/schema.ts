@@ -100,6 +100,15 @@ export const hosts = pgTable('hosts', {
   // registered before this column existed — those keep the legacy
   // single-host-pin behaviour.
   family: text('family').notNull().default(''),
+  // CP-computed reachability of THIS host's vsock-rpc proxy (CP->host:18048,
+  // the path exec/files use). Written ONLY by the hostHealth probe — a
+  // dedicated column, not metadata, because the heartbeat full-replaces
+  // metadata every 5s and would clobber it. NULL = not yet probed (treated as
+  // reachable; heartbeat still gates liveness). The scheduler excludes hosts
+  // where this is false, so a network-partitioned-but-heartbeating host stops
+  // receiving sandboxes.
+  proxyReachable: boolean('proxy_reachable'),
+  proxyCheckedAt: timestamp('proxy_checked_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   stateIdx: index('hosts_state_idx').on(t.state, t.region),

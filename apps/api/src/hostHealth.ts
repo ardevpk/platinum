@@ -31,7 +31,7 @@ export function startHostReachabilityProbe(): void {
 
 async function probeAllHosts(): Promise<void> {
   const rows = (await db.execute(sql`
-    SELECT id, public_ip, COALESCE((metadata->>'proxy_reachable')::boolean, true) AS prev
+    SELECT id, public_ip, COALESCE(proxy_reachable, true) AS prev
       FROM ${hosts}
      WHERE state <> 'gone'
   `)) as Array<{ id: string; public_ip: string; prev: boolean }>;
@@ -39,13 +39,9 @@ async function probeAllHosts(): Promise<void> {
   await Promise.all(rows.map(async (h) => {
     if (!h.public_ip) return;
     const reachable = await probeHostProxy(h.public_ip, 4000);
-    // Merge into metadata (don't clobber the rest of the heartbeat payload).
+    // Dedicated CP-owned columns — never touched by the heartbeat's metadata write.
     await db.execute(sql`
-      UPDATE ${hosts}
-         SET metadata = COALESCE(metadata, '{}'::jsonb)
-           || jsonb_build_object('proxy_reachable', ${reachable}::boolean,
-                                 'proxy_checked_at', ${new Date().toISOString()})
-       WHERE id = ${h.id}
+      UPDATE ${hosts} SET proxy_reachable = ${reachable}, proxy_checked_at = now() WHERE id = ${h.id}
     `).catch((e: any) => console.warn(`[host-health] update ${h.id}: ${e?.message ?? e}`));
     // Loud on transition so an operator sees the partition (and its recovery).
     if (h.prev !== reachable) {

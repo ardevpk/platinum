@@ -115,8 +115,8 @@ async function tryAllocateOnAnyHost(
         -- 30 s heartbeat-age check above already requires a fresh heartbeat,
         -- so this only excludes hosts whose agent literally omits the field.
         AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
-       AND COALESCE((metadata->>'proxy_reachable')::boolean, true)
-        AND COALESCE((metadata->>'proxy_reachable')::boolean, true)
+       AND COALESCE(proxy_reachable, true)
+        AND COALESCE(proxy_reachable, true)
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true
@@ -236,7 +236,7 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
-       AND COALESCE((metadata->>'proxy_reachable')::boolean, true)
+       AND COALESCE(proxy_reachable, true)
      RETURNING id
   `);
   if (!(upd as any[])[0]) return null;
@@ -269,7 +269,7 @@ export async function reserveCapacity(hostId: string, req: { cpu: number; ramMb:
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
-       AND COALESCE((metadata->>'proxy_reachable')::boolean, true)
+       AND COALESCE(proxy_reachable, true)
      RETURNING id
   `);
   return !!(upd as any[])[0];
