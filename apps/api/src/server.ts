@@ -22,6 +22,7 @@ import { runAsLeader } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
 import { startHostReachabilityProbe } from './hostHealth';
 import { listRuntimes } from './runtimes';
+import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import {
@@ -713,6 +714,10 @@ app.get('/v1/gpu/capacity', async (c) => {
 // Registered sandbox runtimes (base layer — see src/runtimes.ts). Lets SDKs/UI
 // discover which execution backends exist and which are bootable today.
 app.get('/v1/runtimes', (c) => c.json({ runtimes: listRuntimes() }));
+
+// Public regions (eu-west, …) → the datacenters they pool. Pass a region key as
+// `region` to POST /v1/sandboxes; placement falls back across the region's DCs.
+app.get('/v1/regions', (c) => c.json({ regions: listRegions() }));
 
 app.get('/v1/capacity', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');

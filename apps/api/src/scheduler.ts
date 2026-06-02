@@ -5,6 +5,7 @@ import { db } from './db/client';
 import { hosts, sandboxes } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { cfgNumber, K } from './config';
+import { resolveRegionToDatacenters } from './regions';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -82,7 +83,7 @@ async function tryAllocateOnAnyHost(
   dbOrTx: DBOrTx,
   req: { cpu: number; ramMb: number; diskGb: number },
   gpus: number,
-  region: string | null,
+  datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
   excludeHostIds: string[] | null = null,
   family: string | null = null,
@@ -96,7 +97,7 @@ async function tryAllocateOnAnyHost(
         AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
-        AND ${region ? sql`region = ${region}` : sql`true`}
+        AND ${datacenters ? sql`region = ANY(${datacenters}::text[])` : sql`true`}
         AND ${exclude ? sql`id <> ALL(${exclude}::text[])` : sql`true`}
         -- Snapshot-compatibility gate. When the caller pins a family
         -- (auto-migrate from a stopped sandbox), refuse hosts in any
@@ -192,14 +193,15 @@ export async function schedule(
 ): Promise<Placement | null> {
   const dbOrTx = tx ?? db;
   const gpus = req.gpus ?? 0;
-  // Region pin: empty string treated like 'anywhere' so the CreateBody
-  // pass-through doesn't accidentally require ''.
-  const region = req.region && req.region.length ? req.region : null;
+  // Resolve the requested region (public region like 'eu-west', or a legacy raw
+  // DC code) to the set of datacenters to place on. Public region → all its DCs
+  // (capacity fallback across them); empty/unknown → null = anywhere.
+  const datacenters = resolveRegionToDatacenters(req.region && req.region.length ? req.region : null);
   const preferTpl = req.preferTemplateDir && req.preferTemplateDir.length ? req.preferTemplateDir : null;
   const exclude = req.excludeHostIds && req.excludeHostIds.length ? req.excludeHostIds : null;
   const family = req.family && req.family.length ? req.family : null;
 
-  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl, exclude, family);
+  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, datacenters, preferTpl, exclude, family);
   if (!row) {
     // Catch the burst case where capacity was just released but
     // cpu_allocated hadn't been zeroed yet — reconcile, then retry the SAME
@@ -208,7 +210,7 @@ export async function schedule(
     // reconcileHostCapacity uses the global db (committed reads); running
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity().catch(() => {});
-    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, region, preferTpl, exclude, family);
+    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, datacenters, preferTpl, exclude, family);
     if (!row) return null;
   }
   const vsockCid = await allocVsockCid(row.id, tx);

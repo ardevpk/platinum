@@ -16,6 +16,7 @@ import { rateAllow } from '../rateLimit';
 import { schedule, scheduleOnHost, reserveCapacity, allocVsockCid, hostCpuRefusePct } from '../scheduler';
 import { cfgBool, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
+import { REGIONS, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -49,6 +50,13 @@ const ImageSpecZ = z.object({
   default_disk_gb: z.number().int().min(1).max(100).optional(),
   size_mb:         z.number().int().min(128).max(20480).optional(),
 });
+
+// Map a sandbox row's internal datacenter (stored in `region`) to the PUBLIC
+// region for API responses, keeping the physical DC visible as `datacenter` for
+// transparency. So callers see region:'eu-west', datacenter:'fr-par' — never a
+// bare DC code as if it were the region.
+const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null } =>
+  ({ ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null });
 
 const CreateBody = z.object({
   template: z.string().optional(),
@@ -84,9 +92,11 @@ const CreateBody = z.object({
   auto_archive_days:  z.number().int().min(0).max(365).optional(),
   auto_delete_days:   z.number().int().min(0).max(365).optional(),
   language:           z.enum(['python', 'bash', 'node', 'sh']).optional(),
-  // Region pin. Optional — if absent we inherit the template's region (if it
-  // has one) else 'anywhere'. Lets the scheduler shard the fleet without the
-  // caller having to know which host id to target.
+  // Public region (e.g. 'eu-west' — see GET /v1/regions). Optional: absent →
+  // inherit the template's region, else anywhere. Validated against the region
+  // registry in the handler (unknown → 400). The scheduler expands it to all
+  // the datacenters in that region and places on any with capacity (fallback),
+  // so callers never pin a single datacenter. Legacy raw DC codes still accepted.
   region:             z.string().min(1).max(64).optional(),
   // Lifecycle type (Daytona-style shorthand). Default 'persistent' so omitting
   // the field preserves the back-compat "stays running forever" behaviour
@@ -623,10 +633,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
-    // Resolve effective region: caller's body wins; else inherit the template's
-    // region pin; else 'anywhere' (null). Templates can be region-scoped at
-    // build time so a Frankfurt-only image can't accidentally schedule onto Paris.
-    const effectiveRegion = body.region ?? (tpl as any).region ?? null;
+    // Resolve effective region to a PUBLIC region (eu-west, …) so placement can
+    // fall back across all the datacenters in it — a template pinned to one DC
+    // no longer 503s when that DC is full (QA #6). Caller's body wins (rejected
+    // if unknown); else inherit the template's region, mapped up to its public
+    // region; else null = anywhere. The scheduler expands the public region to
+    // its DC set.
+    if (body.region && !isPublicRegion(body.region) && !isKnownDatacenter(body.region)) {
+      return c.json({ error: `unknown region '${body.region}'`, valid_regions: Object.keys(REGIONS) }, 400);
+    }
+    const effectiveRegion = normalizeToPublicRegion(body.region) ?? normalizeToPublicRegion((tpl as any).region) ?? null;
 
     // Everything below — cap check, warm-claim attempt, cold-boot placement +
     // INSERTs — happens inside ONE transaction with a per-org advisory lock.
@@ -1042,9 +1058,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         for (const r of rows as any[]) r.templateName = m.get(r.templateId) ?? null;
       }
     }
-    if (!paginated) return c.json(rows);
+    const out = (rows as any[]).map(withPublicRegion);
+    if (!paginated) return c.json(out);
     const [{ count }] = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM sandboxes WHERE ${where}`) as any;
-    return c.json({ rows, total: Number(count ?? 0), offset, limit, has_more: offset + rows.length < Number(count ?? 0) });
+    return c.json({ rows: out, total: Number(count ?? 0), offset, limit, has_more: offset + rows.length < Number(count ?? 0) });
   })
 
   .get('/:id', async (c) => {
@@ -1057,7 +1074,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
       if (t) (sbx as any).templateName = t.name;
     }
-    return c.json(sbx);
+    return c.json(withPublicRegion(sbx as any));
   })
 
   // ── browser terminal: WebSocket bridge between client and in-VM agent's PTY ──
