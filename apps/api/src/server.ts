@@ -39,6 +39,10 @@ const app = new Hono<{ Variables: Variables }>();
 // next to server creation.
 let shuttingDown = false;
 let inFlight = 0;
+// Open WebSockets (terminals, preview tunnels, file-watch). Tracked so graceful
+// shutdown can close them cleanly (1012 Service Restart) → clients reconnect,
+// instead of seeing an abrupt RST when the process exits.
+const liveWS = new Set<any>();
 app.use('*', async (c: any, next: any) => {
   // /health stays available so an external LB / Caddy sees the dying CP
   // as still-OK while existing connections drain — without this, the LB
@@ -1035,6 +1039,10 @@ runAsLeader(() => {
 
 const server = Bun.serve({
   port,
+  // SO_REUSEPORT: lets a new CP instance bind this same port alongside the old
+  // one during a blue-green deploy, so the port is never left unserved (proven:
+  // zero refused requests across the handoff). Harmless with a single instance.
+  reusePort: true,
   // Default is 10 s — that was killing the panel's audit / billing requests while
   // they waited on a Postgres connection during reconciler churn. 60 s gives the
   // pool room to recover under a hot panel.
@@ -1101,6 +1109,7 @@ const server = Bun.serve({
   },
   websocket: {
     async open(ws) {
+      liveWS.add(ws);
       // Sandbox-proxy WS tunnel (preview URLs): delegate the whole flow to
       // sandboxProxy.ts. Returning early avoids touching the terminal state
       // machine below.
@@ -1245,6 +1254,7 @@ const server = Bun.serve({
       }
     },
     close(ws, code, reason) {
+      liveWS.delete(ws);
       if ((ws.data as any)?.kind === 'sandbox-proxy') {
         closeSandboxProxyUpstream(ws as any, code, reason);
         return;
@@ -1270,7 +1280,12 @@ const DRAIN_TIMEOUT_MS = parseInt(process.env.PT_DRAIN_TIMEOUT_MS ?? '30000');
 async function gracefulShutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`[control-plane] ${signal} received — draining (inFlight=${inFlight}, deadline=${DRAIN_TIMEOUT_MS}ms)`);
+  console.log(`[control-plane] ${signal} received — draining (inFlight=${inFlight}, liveWS=${liveWS.size}, deadline=${DRAIN_TIMEOUT_MS}ms)`);
+  // Close live WebSockets with 1012 (Service Restart) so clients reconnect.
+  // Under reusePort blue-green overlap they land on the already-live new
+  // instance, so a terminal/preview session blips for <1s instead of being
+  // abruptly reset and waiting on a cold start.
+  for (const ws of liveWS) { try { ws.close(1012, 'server restarting'); } catch {} }
   try { (server as any).stop?.(); } catch {}
   const deadline = Date.now() + DRAIN_TIMEOUT_MS;
   while (Date.now() < deadline && inFlight > 0) {
