@@ -45,7 +45,7 @@ export async function computeComponents(): Promise<Component[]> {
                               AND (ram_total_mb - ram_allocated_mb) > 0
                               AND (disk_total_gb - disk_allocated_gb) > 0
                               AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${cfgNumber(K.CPU_REFUSE_PCT)}
-                              AND COALESCE((metadata->>'proxy_reachable')::boolean, true)) AS placeable
+                              AND COALESCE(proxy_reachable, true)) AS placeable
       FROM hosts
   `)) as any[])[0];
   const known = Number(f.known), ready = Number(f.ready), placeable = Number(f.placeable);
