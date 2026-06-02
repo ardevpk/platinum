@@ -11,7 +11,7 @@
 #   2. scp's the binaries + the live source tree to <cp-host>:/opt/platinum/
 #   3. Sets PT_SOURCE_VERSION=git:<short-sha> on the CP so /install/source.tar.gz
 #      responses (and the VERSION shipped to new hosts) carry a real version
-#   4. Restarts platinum-control-plane
+#   4. Zero-downtime blue-green swap of the control plane (infra/cp-swap.sh)
 #
 # Idempotent. Safe to re-run.
 
@@ -96,15 +96,15 @@ fi
 sed -i '/^PT_SOURCE_VERSION=/d' /etc/platinum.env
 echo "PT_SOURCE_VERSION=$VERSION" >> /etc/platinum.env
 
-systemctl restart platinum-control-plane
-# Wait until it's actually active (Bun cold-start is ~1.5 s) — fail-loud
-# if it crashloops instead of leaving the operator with a half-broken CP.
-for i in 1 2 3 4 5 6 7 8 9 10; do
-  if systemctl is-active --quiet platinum-control-plane; then break; fi
-  sleep 1
-done
-systemctl is-active platinum-control-plane
-journalctl -u platinum-control-plane --no-pager -n 5 | grep -E 'source-version|listening' || true
+# Zero-downtime blue-green deploy (SO_REUSEPORT). Install/refresh the templated
+# unit, cap the DB pool so two colors fit under PG max_connections during the
+# overlap, then run the swap (brings up the new color, health-gates it on its
+# private port, drains the old — never unbinds :3000). Auto-rollback inside.
+install -m 0644 /opt/platinum/infra/systemd/platinum-control-plane@.service \
+  /etc/systemd/system/platinum-control-plane@.service
+systemctl daemon-reload
+grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=40' >> /etc/platinum.env
+bash /opt/platinum/infra/cp-swap.sh
 EOF
 ok "deployed $VERSION to $CP_HOST"
 
