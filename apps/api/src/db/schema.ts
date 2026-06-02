@@ -6,7 +6,8 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, boolean } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, uniqueIndex, boolean } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
 export const apiKeys = pgTable('api_keys', {
@@ -31,7 +32,7 @@ export const apiKeys = pgTable('api_keys', {
 // Plaintext is returned exactly once at mint time.
 export const hostBootstrapTokens = pgTable('host_bootstrap_tokens', {
   id:            text('id').primaryKey(),
-  tokenHash:     text('token_hash').notNull().unique(),
+  tokenHash:     text('token_hash').notNull().unique('host_bootstrap_tokens_token_hash_key'),
   label:         text('label'),           // operator-supplied name e.g. "us-east-1 expansion"
   region:        text('region'),          // hint baked into the install command
   createdBy:     text('created_by').notNull(),  // user_id or 'admin-token'
@@ -39,7 +40,11 @@ export const hostBootstrapTokens = pgTable('host_bootstrap_tokens', {
   usedAt:        timestamp('used_at',     { withTimezone: true }),
   usedByHostId:  text('used_by_host_id'),
   createdAt:     timestamp('created_at',  { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => ({
+  // Reaper scans unused, not-yet-expired tokens. Back-ported from prod
+  // (migrations/*.sql); kept here so schema.ts stays the source of truth.
+  unusedIdx: index('host_bootstrap_tokens_unused_idx').on(t.expiresAt).where(sql`${t.usedAt} is null`),
+}));
 
 export const hosts = pgTable('hosts', {
   id: text('id').primaryKey(),
@@ -189,7 +194,11 @@ export const templates = pgTable('templates', {
   totalSizeBytes:   bigint('total_size_bytes', { mode: 'number' }), // source rootfs byte count
   chunkCount:       integer('chunk_count'),          // total chunks in manifest
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-});
+}, (t) => ({
+  // Topology/admin filters. Back-ported from prod (migrations/*.sql).
+  hostIdIdx: index('templates_host_id_idx').on(t.hostId).where(sql`${t.hostId} is not null`),
+  regionIdx: index('templates_region_idx').on(t.region).where(sql`${t.region} is not null`),
+}));
 
 // (Removed: `sessions` + `session_commands` tables. Used by the unused
 // /v1/sandboxes/:id/sessions endpoint set; no consumer in dashboard, SDK,
@@ -235,7 +244,7 @@ export const webhookDeliveries = pgTable('webhook_deliveries', {
 }, (t) => ({
   // Picker query: WHERE status='failed' AND next_retry_at <= now()
   retryIdx: index('webhook_deliveries_retry_idx').on(t.status, t.nextRetryAt),
-  hookIdx:  index('webhook_deliveries_hook_idx').on(t.webhookId, t.createdAt),
+  hookIdx:  index('webhook_deliveries_hook_idx').on(t.webhookId, t.createdAt.desc().nullsFirst()),
 }));
 
 // Revoked HMAC port-exposure tokens. The edge proxy checks here before letting a
@@ -358,6 +367,13 @@ export const sandboxes = pgTable('sandboxes', {
   // The backup-cron's hot path: "running sandboxes whose last backup is old".
   // Without this index it'd full-scan sandboxes every minute.
   backupDueIdx:   index('sbx_backup_due_idx').on(t.backupState, t.lastBackupAt),
+  // Back-ported from prod (migrations/*.sql) — all partial, so they index only
+  // the live working set, not the soft-deleted tail.
+  createdIdx:     index('sandboxes_created_idx').on(t.createdAt.desc().nullsFirst()).where(sql`${t.deletedAt} is null`),
+  regionIdx:      index('sandboxes_region_idx').on(t.region).where(sql`${t.region} is not null`),
+  typeIdx:        index('sandboxes_type_idx').on(t.type).where(sql`${t.deletedAt} is null`),
+  // One live VM per (host, vsock_cid): the cid-collision guard.
+  hostVsockCidUniq: uniqueIndex('sandboxes_host_vsock_cid_uniq').on(t.hostId, t.vsockCid).where(sql`${t.deletedAt} is null and ${t.vsockCid} is not null`),
 }));
 
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes
@@ -382,7 +398,7 @@ export const sandboxReplicas = pgTable('sandbox_replicas', {
   snapVersion: bigint('snap_version', { mode: 'number' }).notNull(),
   warmedAt:    timestamp('warmed_at', { withTimezone: true }).notNull().defaultNow(),
 }, (t) => ({
-  pk: primaryKey({ columns: [t.sandboxId, t.hostId] }),
+  pk: primaryKey({ name: 'sandbox_replicas_pkey', columns: [t.sandboxId, t.hostId] }),
   // /resume's hot query: "give me healthy replicas of this sandbox's
   // current snap_version, ordered by warmed_at." Indexed on
   // (sandbox_id, snap_version) so the planner avoids a full table scan
@@ -422,6 +438,9 @@ export const hostCommands = pgTable('host_commands', {
   maxAttempts: integer('max_attempts').notNull().default(1),
 }, (t) => ({
   hostStatusIdx: index('cmd_host_status_idx').on(t.hostId, t.status, t.createdAt),
+  // Back-ported from prod (migrations/*.sql).
+  createdIdx:    index('host_cmd_created_idx').on(t.createdAt.desc().nullsFirst()),
+  sbxIdx:        index('host_commands_sbx_idx').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
 }));
 
 export const volumes = pgTable('volumes', {
@@ -435,7 +454,7 @@ export const volumes = pgTable('volumes', {
   backingType: text('backing_type').notNull().default('local_nvme'), // 'local_nvme' | 'scaleway_sbs'
   backingPath: text('backing_path'),                                   // /var/dnah/data/volumes/<id>.ext4 once allocated
   state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
-  attachedTo: text('attached_to').references(() => sandboxes.id),
+  attachedTo: text('attached_to').references(() => sandboxes.id, { onDelete: 'set null' }),
   // Guest-side device path the host-agent picked when hot-attaching (e.g.
   // /dev/vdb). Stored so /detach knows what to umount + which CH disk id
   // to remove.
@@ -448,7 +467,7 @@ export const volumes = pgTable('volumes', {
 
 export const snapshots = pgTable('snapshots', {
   id: text('id').primaryKey(),
-  sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id),
+  sandboxId: text('sandbox_id').notNull().references(() => sandboxes.id, { onDelete: 'cascade' }),
   manifestKey: text('manifest_key').notNull(),
   manifestSignature: text('manifest_signature').notNull(),
   sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
@@ -470,6 +489,8 @@ export const auditEvents = pgTable('audit_events', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgTimeIdx: index('audit_org_time_idx').on(t.orgId, t.createdAt),
+  // Back-ported from prod (migrations/*.sql): global recent-events scan.
+  createdIdx: index('audit_created_idx').on(t.createdAt.desc().nullsFirst()),
 }));
 
 // Per-host event timeline. Single source of truth for "what happened on
@@ -510,6 +531,8 @@ export const billingEvents = pgTable('billing_events', {
   // single-sandbox aggregate would ride the (org_id, ts) index and filter
   // sandbox_id in a heap recheck.
   sbxTsIdx: index('bill_sbx_ts_idx').on(t.sandboxId, t.ts),
+  // Back-ported from prod (migrations/*.sql): global recent-events scan.
+  tsIdx: index('billing_ts_idx').on(t.ts.desc().nullsFirst()),
 }));
 
 // Public status-page samples: one row per component per 60s (status.ts). The
@@ -520,5 +543,5 @@ export const statusSamples = pgTable('status_samples', {
   status: text('status').notNull(),
   ts: timestamp('ts', { withTimezone: true }).notNull(),
 }, (t) => ({
-  pk: primaryKey({ columns: [t.component, t.ts] }),
+  pk: primaryKey({ name: 'status_samples_pkey', columns: [t.component, t.ts] }),
 }));
