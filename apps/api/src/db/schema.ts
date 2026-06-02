@@ -545,3 +545,15 @@ export const statusSamples = pgTable('status_samples', {
 }, (t) => ({
   pk: primaryKey({ name: 'status_samples_pkey', columns: [t.component, t.ts] }),
 }));
+
+// Runtime config + feature flags (see src/config.ts). One row per overridden
+// key; absence = the code default. value is a typed JSON scalar (number |
+// boolean | string) validated against the config registry before write. Tiny,
+// append-rarely table read into an in-memory cache — never queried on the hot
+// path.
+export const appConfig = pgTable('app_config', {
+  key: text('key').primaryKey(),
+  value: jsonb('value').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedBy: text('updated_by'),
+});

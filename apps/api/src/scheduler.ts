@@ -4,6 +4,7 @@
 import { db } from './db/client';
 import { hosts, sandboxes } from './db/schema';
 import { sql } from 'drizzle-orm';
+import { cfgNumber, K } from './config';
 
 export type Placement = { hostId: string; vsockCid: number };
 
@@ -65,7 +66,10 @@ async function reconcileHostCapacity(): Promise<void> {
 // metadata.cpu_used_pct ships with every 5-s heartbeat (host-agent main.go
 // readCPUUsedPct). When the field is absent (older host-agents, stale
 // heartbeats), the gate is permissive — fail-open, not closed.
-export const HOST_CPU_REFUSE_PCT = parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85');
+// Runtime-configurable (admin config overcommit.host_cpu_refuse_pct); default
+// honors the legacy PT_HOST_CPU_REFUSE_PCT env. Read per-call so a change
+// propagates without a redeploy.
+export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
 
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
 // weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×
@@ -110,7 +114,7 @@ async function tryAllocateOnAnyHost(
         -- Old/broken agents stop winning bids until they're upgraded — the
         -- 30 s heartbeat-age check above already requires a fresh heartbeat,
         -- so this only excludes hosts whose agent literally omits the field.
-        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${HOST_CPU_REFUSE_PCT}
+        AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true
@@ -229,7 +233,7 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
-       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${HOST_CPU_REFUSE_PCT}
+       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
      RETURNING id
   `);
   if (!(upd as any[])[0]) return null;
@@ -261,7 +265,7 @@ export async function reserveCapacity(hostId: string, req: { cpu: number; ramMb:
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
-       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${HOST_CPU_REFUSE_PCT}
+       AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${hostCpuRefusePct()}
      RETURNING id
   `);
   return !!(upd as any[])[0];

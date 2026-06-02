@@ -8,6 +8,7 @@
 
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
+import { cfgNumber, K } from './config';
 
 export type Level = 'operational' | 'degraded' | 'partial_outage' | 'major_outage';
 const RANK: Record<Level, number> = { operational: 0, degraded: 1, partial_outage: 2, major_outage: 3 };
@@ -15,7 +16,6 @@ const worst = (a: Level, b: Level): Level => (RANK[a] >= RANK[b] ? a : b);
 
 export type Component = { key: string; name: string; status: Level; detail: string };
 
-const CPU_REFUSE_PCT = parseFloat(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85');
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.fork','sandbox.restore_from_backup')`;
 
 // Live status from current truth. Order: API, provisioning, then one row per region.
@@ -44,7 +44,7 @@ export async function computeComponents(): Promise<Component[]> {
                               AND (cpu_total - cpu_allocated) > 0
                               AND (ram_total_mb - ram_allocated_mb) > 0
                               AND (disk_total_gb - disk_allocated_gb) > 0
-                              AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${CPU_REFUSE_PCT}) AS placeable
+                              AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${cfgNumber(K.CPU_REFUSE_PCT)}) AS placeable
       FROM hosts
   `)) as any[])[0];
   const known = Number(f.known), ready = Number(f.ready), placeable = Number(f.placeable);
