@@ -22,9 +22,14 @@ expand-contract** (below) — that is the one cardinal prerequisite.
 ## Versioning & compatibility contract
 
 - **One commit = one version across all three artifacts.** Release version is
-  `git:<short-sha>` (already stamped: CP `PT_SOURCE_VERSION`, host-agent &
-  invm-agent via `-ldflags -X main.version`). Tag releases `vX.Y.Z` for humans;
-  the sha is the source of truth.
+  `git:<short-sha>`, stamped at build time: CP via `PT_SOURCE_VERSION`;
+  **host-agent via `-ldflags -X main.agentVersion`** → reported in `register()`
+  on every startup, so `hosts.agent_version` reflects the **actual running build
+  after a rolling upgrade** (was a no-op: `agentVersion` used to be a `const`,
+  which the linker silently can't override, so every host reported `0.1.0`).
+  invm-agent is **not** binary-stamped — it's baked into rootfs templates, so its
+  version is the template's; track it there, not on the binary. Tag releases
+  `vX.Y.Z` for humans; the sha is the source of truth.
 - **Wire protocols are additive-only.** CP↔host-agent (heartbeat / command
   poll-complete) and the snapshot/CAS formats already follow this and it MUST be
   preserved:
@@ -45,14 +50,23 @@ expand-contract** (below) — that is the one cardinal prerequisite.
 Blue-green = two CP versions live against **one shared managed DB**. Every schema
 change must be safe for **both** the old and new CP simultaneously.
 
-**Switch tooling first:** stop using `drizzle-kit push` (diff-and-apply,
-destructive, manual, out-of-band — today's #1 rollout hazard). Move to versioned
-migrations committed to the repo:
+**Tooling (done):** the deploy path no longer runs `drizzle-kit push`
+(diff-and-apply, destructive, untracked — was the #1 rollout hazard).
+`infra/migrate.sh` now runs `bun apps/api/src/db/migrate.ts`: versioned,
+expand-only migrations committed to the repo, tracked in
+`drizzle.__drizzle_migrations`, idempotent on re-run. The existing prod DB is
+**adopted at the baseline** on first run (its 0000 ledger row is inserted
+without re-executing the CREATEs — no data touched). Authoring a change:
 
 ```
-cd apps/api && bunx drizzle-kit generate    # writes apps/api/drizzle/migrations/NNNN_*.sql
-# review the SQL by hand — generate is a starting point, not gospel
+cd apps/api && bunx drizzle-kit generate --name <change>   # writes drizzle/migrations/NNNN_*.sql
+# review the SQL by hand — generate is a starting point, not gospel; only ever expand
 ```
+
+`drizzle.config.ts` points at **both** `db/schema.ts` and `auth/schema.ts` so the
+generated SQL is self-contained (the Better-Auth `bauth_*` tables are FK targets;
+omitting them made the old generate output fail on a fresh DB). `db:push` remains
+in package.json as a **local-dev-only** escape hatch — never the deploy path.
 
 Apply via the managed-DB's safe path (PlanetScale deploy request / Neon branch /
 a gated CI migrate step) **before** the new CP color goes live, and only ever
@@ -108,10 +122,13 @@ Procedure — **one host at a time, health-gated**:
    re-adopted (not just `systemctl is-active`). Abort the roll on failure — do
    not proceed to the next host.
 
-> Gap to close: `deploy-hosts.sh` is serial but only checks `is-active` and
-> continues on failure. Add a `ready`+VM-count health gate and abort-on-error
-> before treating this as turnkey. Until then, drive it host-by-host manually
-> and verify each.
+`deploy-hosts.sh` is now **health-gated and abort-on-failure**: after each
+restart it verifies, from the host, that (1) host-agent is active, (2) the live
+`cloud-hypervisor` process count did not collapse — a drop proves the restart
+killed VMs (KillMode/systemd-run misconfigured) — and (3) the agent logged
+`recovered N in-flight VMs` (re-adoption ran). A host that fails the gate aborts
+the whole roll; it no longer warns-and-continues onto the next host. The VM-count
+guard tolerates ±1 organic churn and hard-fails on a collapse.
 
 ### B. Full host maintenance (OS / kernel / hardware) — drain & evacuate
 
@@ -202,12 +219,16 @@ command visibility timeouts, retention sweeps. Two caveats:
 
 ## Gaps to close before this is fully turnkey
 
-1. **Versioned expand-contract migrations** wired into CI (replace `drizzle-kit
-   push`). — the gating prerequisite for blue-green.
+1. ~~**Versioned expand-contract migrations**~~ — **DONE.** `infra/migrate.sh`
+   runs the versioned migrator (`apps/api/src/db/migrate.ts`) with baseline
+   adoption; `push` is off the deploy path. Remaining: gate it as an explicit
+   pre-deploy CI step against managed PG (vs. operator-run) once PG is managed.
 2. **WS/SSE drain**: terminals, preview WS, file-watch SSE bypass the CP's
    in-flight drain and are cut on restart. Track them so cutover doesn't drop
    live sessions.
-3. **Health-gated, abort-on-failure rolling** in `deploy-hosts.sh`.
+3. ~~**Health-gated, abort-on-failure rolling** in `deploy-hosts.sh`~~ — **DONE.**
+   Post-restart gate (active + VM-count-not-collapsed + re-adoption logged) aborts
+   the roll on any unhealthy host.
 4. **Auto-evacuate** reconciler step keyed on `state='draining'` (+ capacity
    pre-check).
 5. **invm-agent fleet-update** path (rolling recreate tooling).
