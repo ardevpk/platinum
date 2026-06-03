@@ -641,7 +641,8 @@
         "tags": [
           "sandboxes"
         ],
-        "summary": "Direct TCP exec (~8 ms p50)",
+        "summary": "Stateless exec (~8 ms p50) — cmd is an argv ARRAY, run directly (no shell)",
+        "description": "One of THREE exec surfaces, each with a different cmd shape:\n- POST /v1/sandboxes/{id}/exec — cmd: string[] (argv, executed directly, NO shell; use [\"sh\",\"-c\",\"...\"] for pipes/globs). Stateless: no working-dir or env persists between calls.\n- POST /v1/sandboxes/{id}/run-code — code: string + lang (python/bash/node). Writes the code to a temp file and runs the interpreter.\n- POST /v1/sandboxes/{id}/sessions/{sid}/exec — cmd: string (a shell line) run inside a PERSISTENT session shell where cwd + env + background jobs survive across calls.\nNote: exec/run-code are strictly synchronous — a backgrounded child (`foo &`) does NOT keep running past the response; its process group is reaped. Use a session for long-lived processes.",
         "requestBody": {
           "required": true,
           "content": {
@@ -656,10 +657,12 @@
                     "type": "array",
                     "items": {
                       "type": "string"
-                    }
+                    },
+                    "description": "argv array, executed directly without a shell. For pipes/redirection/globs wrap in [\"sh\",\"-c\",\"<line>\"]."
                   },
                   "timeout_ms": {
                     "type": "integer",
+                    "description": "Hard wall-clock cap; on expiry the process group is SIGKILLed and the response is {ok:false, timed_out:true}.",
                     "default": 30000
                   }
                 }
@@ -697,6 +700,7 @@
           "sandboxes"
         ],
         "summary": "Code interpreter \u2014 python/bash/node. `lang` falls back to sandbox.language.",
+        "description": "Runs a `code` STRING via the given interpreter. One of three exec surfaces \u2014 see POST /v1/sandboxes/{id}/exec for the cmd-shape comparison (argv array vs code string vs session shell line). Strictly synchronous: a backgrounded child does not outlive the response.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1617,7 +1621,8 @@
         "tags": [
           "sessions"
         ],
-        "summary": "Run cmd in session; cwd persists.",
+        "summary": "Run a shell line in a persistent session; cwd + env + bg jobs persist.",
+        "description": "cmd is a STRING (a shell line), run inside the session's persistent shell — cwd, env and background jobs carry over between calls. Contrast the stateless POST /v1/sandboxes/{id}/exec (cmd: string[] argv, no shell, nothing persists). See that endpoint for the full three-surface comparison.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1629,7 +1634,8 @@
                 ],
                 "properties": {
                   "cmd": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "A shell line (string), e.g. \"cd /app && pytest\". NOT an argv array — that's the stateless /exec surface."
                   },
                   "timeout_ms": {
                     "type": "integer",
@@ -2163,6 +2169,9 @@
                   },
                   "size_mb": {
                     "type": "integer",
+                    "description": "On-disk size of the template rootfs (ext4) in MiB. Hard range 128–20480. NOTE: non-admin orgs are additionally capped at 8192 MiB — a value above that returns 400 {error:\"size_mb exceeds per-org cap of 8192 MB\", max_size_mb:8192}. Admins are uncapped (up to 20480).",
+                    "minimum": 128,
+                    "maximum": 20480,
                     "default": 1024
                   }
                 }
@@ -2172,7 +2181,10 @@
         },
         "responses": {
           "202": {
-            "description": "build queued"
+            "description": "build queued — poll GET /v1/templates for state=ready, or state=failed with build_logs (full logs on GET /v1/templates/{id})"
+          },
+          "400": {
+            "description": "size_mb exceeds the per-org cap (8192 MiB), org template quota reached, or a floating image tag (latest/stable/…) was rejected"
           }
         }
       }
