@@ -123,7 +123,25 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 // a Docker/OCI image into a microVM rootfs. Streams output back as buildLogs so the
 // admin panel can show progress. Best-effort path resolution — falls back to a
 // well-known location if INFRA_DIR isn't exported.
-func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
+// sizeFlags builds the --size-mb (+ optional --max-size-mb) args for
+// template-from-docker.sh. sizeMb<=0 → "auto": the script sizes the rootfs
+// from the actual built image instead of a number the caller had to guess
+// (Daytona-style). maxSizeMb>0 passes the per-org cap, which the script
+// enforces against the size it ACTUALLY needs (so an auto-sized build still
+// can't blow the cap, and the error names image-size vs cap).
+func sizeFlags(sizeMb, maxSizeMb int) []string {
+	sz := "auto"
+	if sizeMb > 0 {
+		sz = strconv.Itoa(sizeMb)
+	}
+	f := []string{"--size-mb", sz}
+	if maxSizeMb > 0 {
+		f = append(f, "--max-size-mb", strconv.Itoa(maxSizeMb))
+	}
+	return f
+}
+
+func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -144,7 +162,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
-	args := []string{"bash", script, image, templateName, "--size-mb", strconv.Itoa(sizeMb)}
+	args := append([]string{"bash", script, image, templateName}, sizeFlags(sizeMb, maxSizeMb)...)
 	if entrypoint != "" {
 		args = append(args, "--entrypoint", entrypoint)
 	}
@@ -179,7 +197,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 //
 // Step ops: env / workdir / user / run / pip / npm / apt / copy.
 // Anything unknown is silently skipped — callers should send valid ops.
-func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	work, err := os.MkdirTemp("", "aec-build-*")
 	if err != nil {
 		return "", err
@@ -280,7 +298,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if script == "" {
 		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
-	sargs := []string{"bash", script, localTag, name, "--size-mb", strconv.Itoa(sizeMb), "--skip-pull"}
+	sargs := append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...)
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
@@ -310,7 +328,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 // This is the "do what Daytona does" path: the caller (e.g. Kortix) ships a
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
-func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
 	}
@@ -379,7 +397,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if script == "" {
 		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
-	sargs := []string{"bash", script, localTag, name, "--size-mb", strconv.Itoa(sizeMb), "--skip-pull"}
+	sargs := append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...)
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}

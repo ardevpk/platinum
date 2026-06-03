@@ -16,6 +16,7 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost } from "./scheduler";
+import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
 
 export const POOL_ORG_ID = "org_pool_warm_internal";
@@ -79,8 +80,47 @@ export const POOL_CONFIGS: PoolConfig[] = [
     readyHttp: { port: 8000, path: "/kortix/health", timeoutSec: 180 } },
 ];
 
+// Dynamically-pooled template FAMILIES — no hardcoded content-addressed hash.
+// Each maintain tick resolves the CURRENT ready template whose name starts with
+// `prefix` (latest by created_at) and pools it; the resolved config is cached so
+// the sync claim path (poolConfigForTemplate) matches it. When the runtime image
+// rebuilds (new hash → new name), the resolver picks up the new one automatically
+// and snapshotName follows (warm-<name>), so there is nothing to bump by hand.
+type DynamicPool = Omit<PoolConfig, "template" | "snapshotName"> & { prefix: string };
+const DYNAMIC_POOLS: DynamicPool[] = [
+  // Kortix-provider default runtime: its pt-agent daemon boots generic on
+  // KORTIX_WARM_POOL=1 and adopts the claimant's session on claim (polls the
+  // staged session-env, no signal dependency). cpu/ram/disk MUST equal the
+  // template defaults (2/4096/20) or tryClaim never matches.
+  { prefix: "kortix-default-", cpu: 2, ramMb: 4096, diskGb: 20, size: 1,
+    envVars:   { KORTIX_WARM_POOL: "1" },
+    readyHttp: { port: 4096, path: "/", timeoutSec: 180 } },
+];
+const dynamicResolved = new Map<string, PoolConfig>(); // prefix → resolved cfg
+
+async function refreshDynamicPools(): Promise<void> {
+  for (const d of DYNAMIC_POOLS) {
+    const rows = await db.execute(sql`
+      SELECT name FROM ${templates}
+       WHERE name LIKE ${d.prefix + "%"} AND state = 'ready'
+       ORDER BY created_at DESC LIMIT 1`);
+    const name = (rows as any[])[0]?.name as string | undefined;
+    if (name) {
+      const { prefix, ...rest } = d;
+      dynamicResolved.set(d.prefix, { ...rest, template: name, snapshotName: `warm-${name}` });
+    } else {
+      dynamicResolved.delete(d.prefix);
+    }
+  }
+}
+
+function effectivePoolConfigs(): PoolConfig[] {
+  return [...POOL_CONFIGS, ...dynamicResolved.values()];
+}
+
 export function poolConfigForTemplate(name: string): PoolConfig | undefined {
-  return POOL_CONFIGS.find(c => c.template === name);
+  return POOL_CONFIGS.find(c => c.template === name)
+      ?? [...dynamicResolved.values()].find(c => c.template === name);
 }
 
 let started = false;
@@ -131,7 +171,11 @@ export async function tryClaim(
 ): Promise<{ id: string; hostId: string; internalIp: string | null; state: string; region: string | null } | null> {
   // Region pin: when the caller asks for region X, only claim VMs whose host
   // is in X. Empty/undefined → any region (back-compat).
-  const r = region && region.length ? region : null;
+  // Callers pass a PUBLIC region (e.g. "eu-west"); hosts.region stores DC codes
+  // (e.g. "fr-par"). Resolve public→DCs like schedule() does — a raw
+  // `h.region = "eu-west"` never matched a "fr-par" host, so every claim for a
+  // region-pinned template silently missed the pool and cold-booted. null = anywhere.
+  const dcs = resolveRegionToDatacenters(region && region.length ? region : null);
   const dbOrTx = tx ?? db;
   const rows = await dbOrTx.execute(sql`
     WITH claim AS (
@@ -166,7 +210,7 @@ export async function tryClaim(
          AND s.state = 'running'
          AND s.deleted_at IS NULL
          AND h.state = 'ready'
-         AND ${r ? sql`h.region = ${r}` : sql`true`}
+         AND ${dcs ? sql`h.region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
        -- random() so a burst of N concurrent /sandboxes calls naturally
        -- spreads across all hosts whose pool has eligible VMs, instead of
        -- draining the host with the oldest entries first (10-of-10 went
@@ -518,7 +562,11 @@ async function maintainOnce(): Promise<void> {
   const hostIds: string[] = (readyHosts as any[]).map(r => r.id);
   if (!hostIds.length) return;
 
-  for (const cfg of POOL_CONFIGS) {
+  // Resolve dynamic (prefix-based) pools to their current ready template before
+  // we build/refill. Failure here just leaves them unpooled this tick.
+  await refreshDynamicPools().catch((e: any) => console.warn(`[warm-pool] refreshDynamicPools: ${e?.message}`));
+
+  for (const cfg of effectivePoolConfigs()) {
     try {
       // Build the snapshot template on EVERY ready host the first time we
       // see it. Without this, only the first host that ran a builder has
