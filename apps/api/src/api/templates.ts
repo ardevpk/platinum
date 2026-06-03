@@ -515,66 +515,66 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, 202);
   })
 
-  // POST /v1/templates/from-build — build a template from an UPLOADED build
-  // context (multipart: a .tar.gz containing a Dockerfile + files), exactly like
-  // Daytona's Image.fromDockerfile(). The context tar is stashed in S3; the host
-  // downloads it, runs `podman build`, then bakes the microVM rootfs via the
-  // same template-from-docker.sh path as from-spec. This is what lets external
-  // callers (e.g. Kortix) ship a layered image we can't express as inline steps
-  // (large baked binaries). Multipart fields: context(file), name, dockerfile,
-  // size_mb, default_cpu, default_ram_mb, default_disk_gb, entrypoint?, region?.
-  .post('/from-build', async (c) => {
-    const auth = c.get('auth');
-    const form = await c.req.formData();
-    const file = form.get('context');
-    if (!(file instanceof File)) {
-      return c.json({ error: 'multipart field "context" (a .tar.gz build context) is required', code: 'bad_request' }, 400);
-    }
-    const f = (k: string, d = '') => String(form.get(k) ?? d);
-    const name = f('name');
-    if (!/^[a-z0-9][a-z0-9._-]*$/.test(name) || name.length > 64) {
-      return c.json({ error: 'name must be lowercase + . _ - only (<=64)', code: 'bad_request' }, 400);
-    }
-    const dockerfile   = f('dockerfile', 'Dockerfile');
-    const sizeMb       = Math.min(Math.max(parseInt(f('size_mb', '8192'), 10) || 8192, 128), 20480);
-    const defaultCpu   = Math.min(Math.max(parseInt(f('default_cpu', '1'), 10) || 1, 1), 16);
-    const defaultRamMb = Math.min(Math.max(parseInt(f('default_ram_mb', '512'), 10) || 512, 128), 32768);
-    const defaultDiskGb= Math.min(Math.max(parseInt(f('default_disk_gb', '2'), 10) || 2, 1), 100);
-    const entrypoint   = form.get('entrypoint') ? f('entrypoint') : null;
-    const region       = form.get('region') ? f('region') : undefined;
-
-    const hostOrErr = await pickBuildHost(auth, { name, version: '1.0.0', image: `build:${name}`, sizeMb, region });
-    if (hostOrErr instanceof Response) return hostOrErr;
-    const host = hostOrErr;
-
-    // Stash the context tar in S3 so the build host can pull it. Reject if S3
-    // isn't configured (from-build has no host-local transfer fallback).
+  // POST /v1/templates/from-build/presign — phase 1 of build-from-context.
+  // Build contexts (a .tar.gz with a Dockerfile + baked binaries) are often
+  // 100s of MB — too big to push through the API gateway (CDN body caps).
+  // So the caller uploads the tar DIRECTLY to object storage via a presigned
+  // PUT (no gateway in the path, no size cap), then calls /from-build with the
+  // returned key. Same pattern large-artifact builders (incl. Daytona) use.
+  .post('/from-build/presign', async (c) => {
     const bucket = process.env.PT_S3_BUCKET, endpoint = process.env.PT_S3_ENDPOINT;
     const access = process.env.PT_S3_ACCESS_KEY, secret = process.env.PT_S3_SECRET_KEY;
     if (!bucket || !endpoint || !access || !secret) {
       return c.json({ error: 'from-build requires object storage (PT_S3_* not configured)', code: 'unavailable' }, 503);
     }
-    const tplId = `tpl_${ulid()}`;
-    const tplDirName = auth.role === 'admin' ? name : `${auth.orgId}__${name}`.toLowerCase();
-    const expectedRootfs = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
-    const contextS3Key = `build-contexts/${tplId}.tar.gz`;
+    const contextS3Key = `build-contexts/${ulid()}.tar.gz`;
     const s3 = new (Bun as any).S3Client({
       bucket, endpoint: `https://${endpoint}`, region: process.env.PT_S3_REGION ?? 'us-east-1',
       accessKeyId: access, secretAccessKey: secret,
     });
-    await s3.write(contextS3Key, new Uint8Array(await file.arrayBuffer()));
+    // 1h to upload — generous for a multi-100MB context over a slow link.
+    const uploadUrl = s3.presign(contextS3Key, { method: 'PUT', expiresIn: 3600 });
+    return c.json({ context_s3_key: contextS3Key, upload_url: uploadUrl });
+  })
 
+  // POST /v1/templates/from-build — phase 2. The context tar is already in S3
+  // (uploaded via the presigned URL above); we just register the template +
+  // enqueue the host build (download from S3 → podman build → bake microVM via
+  // template-from-docker.sh, same path as from-spec). Exactly Daytona's
+  // Image.fromDockerfile() server-side build, for layered images we can't
+  // express as inline from-spec steps (large baked binaries).
+  .post('/from-build', async (c) => {
+    const auth = c.get('auth');
+    const body = z.object({
+      name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
+      context_s3_key:  z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a build-contexts/ key from /from-build/presign'),
+      dockerfile:      z.string().min(1).max(256).default('Dockerfile'),
+      size_mb:         z.number().int().min(128).max(20480).default(8192),
+      default_cpu:     z.number().int().min(1).max(16).default(1),
+      default_ram_mb:  z.number().int().min(128).max(32768).default(512),
+      default_disk_gb: z.number().int().min(1).max(100).default(2),
+      entrypoint:      z.string().optional(),
+      region:          z.string().min(1).max(64).optional(),
+    }).parse(await c.req.json());
+
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb, region: body.region });
+    if (hostOrErr instanceof Response) return hostOrErr;
+    const host = hostOrErr;
+
+    const tplId = `tpl_${ulid()}`;
+    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
+    const expectedRootfs = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
     await db.insert(templates).values({
       id: tplId,
       orgId: auth.role === 'admin' ? null : auth.orgId,
-      name, version: '1.0.0',
-      region: region ?? host.region ?? null,
+      name: body.name, version: '1.0.0',
+      region: body.region ?? host.region ?? null,
       kernelPath: '/var/dnah/data/templates/_kernel/vmlinux',
       rootfsPath: expectedRootfs,
-      defaultCpu, defaultRamMb, defaultDiskGb,
+      defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
       state: 'building',
-      image: `build:${name}`,
-      entrypoint: entrypoint ?? null,
+      image: `build:${body.name}`,
+      entrypoint: body.entrypoint ?? null,
       buildLogs: '',
     });
     await enqueueHostCommand({
@@ -582,12 +582,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       op: 'template.build_from_context',
       payload: {
         templateId: tplId, templateName: tplDirName,
-        contextS3Key, dockerfile, entrypoint: entrypoint ?? null,
-        sizeMb, rootfsPath: expectedRootfs,
+        contextS3Key: body.context_s3_key, dockerfile: body.dockerfile, entrypoint: body.entrypoint ?? null,
+        sizeMb: body.size_mb, rootfsPath: expectedRootfs,
       },
     });
     return c.json({
-      id: tplId, name, state: 'building',
+      id: tplId, name: body.name, state: 'building',
       message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',
     }, 202);
   })
