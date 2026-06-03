@@ -22,6 +22,24 @@ const ORG_MAX_SIZE_MB           = parseInt(process.env.PT_ORG_MAX_TEMPLATE_MB ??
 // image tag (whichever follows the last `:`) against this set.
 const FLOATING_TAGS = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
 
+// Fully-qualify a Docker image ref to its registry, Docker-CLI style. podman on
+// our hosts has no unqualified-search-registries fallback, so a bare `oven/bun`
+// or `python` fails the pull silently → the build dies with a confusing error
+// 90s in. We resolve the registry up front so what we store == what we pull:
+//   python              -> docker.io/library/python      (single name → library/)
+//   oven/bun:debian     -> docker.io/oven/bun:debian     (user/repo → docker.io/)
+//   ghcr.io/foo/bar     -> ghcr.io/foo/bar               (already has a registry)
+//   localhost:5000/x    -> localhost:5000/x              (explicit host)
+// A first path segment is a registry iff it contains '.' or ':' or is 'localhost'.
+export function qualifyImageRef(ref: string): string {
+  const slash = ref.indexOf('/');
+  const firstSeg = slash === -1 ? '' : ref.slice(0, slash);
+  const isRegistry = firstSeg === 'localhost' || /[.:]/.test(firstSeg);
+  if (isRegistry) return ref;                       // already registry-qualified
+  if (slash === -1) return `docker.io/library/${ref}`;  // bare name
+  return `docker.io/${ref}`;                        // user/repo on Docker Hub
+}
+
 // Shared prelude for /from-image and /from-spec: org quota + size cap + name
 // collision + floating-tag rejection + healthy-host pick. Returns either the
 // build host row or a Response to short-circuit the handler.
@@ -349,6 +367,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // resulting template is region-scoped (since the rootfs is host-local).
       region:         z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
+    // Resolve the registry now so the stored image == the one we pull (podman
+    // on the hosts won't auto-qualify a bare `oven/bun` or `python`).
+    body.image = qualifyImageRef(body.image);
 
     const hostOrErr = await pickBuildHost(auth, {
       name: body.name, version: body.version, image: body.image, sizeMb: body.size_mb, region: body.region,
@@ -448,6 +469,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Region pin (same semantics as /from-image).
       region:         z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
+    // Qualify the FROM base so `podman build` resolves it (see from-image).
+    body.base_image = qualifyImageRef(body.base_image);
 
     const hostOrErr = await pickBuildHost(auth, {
       name: body.name, version: body.version, image: body.base_image, sizeMb: body.size_mb, region: body.region,
