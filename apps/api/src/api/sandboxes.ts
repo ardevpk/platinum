@@ -456,7 +456,7 @@ export function liveUtil(sbx: any): {
 async function loadRunning(c: any): Promise<any> {
   const { sbx } = await loadSbx(c);
   if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-  if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+  if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
   if (!sbx.internalIp) return c.json({ error: 'sandbox has no internal ip' }, 409);
   bumpActivity(sbx.id);
   return sbx;
@@ -472,7 +472,7 @@ async function shareDispatch(
   opts: { writes?: boolean; body?: any; defaultCT?: string; forwardContentLength?: boolean } = {},
 ): Promise<Response> {
   const { sbx } = await loadSbx(c);
-  if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
+  if (!sbx) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);
   if (opts.writes) bumpActivity(sbx.id);
   const r = await shareRequest({
     sandboxId: sbx.id, op, method,
@@ -1101,7 +1101,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
     if (!sbx.internalIp) return c.json({ error: 'sandbox no ip' }, 503);
 
     const upgrade = c.req.header('upgrade')?.toLowerCase();
@@ -1117,7 +1117,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = ExecBody.parse(await c.req.json());
     const { sbx, auth, id } = await loadSbxCached(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
 
     // Inject sandbox.envVars in front of the user's argv. /run-code already
@@ -1402,7 +1402,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // new share op is one extra line, not a copy-paste.
   .get('/:id/share/info', async (c) => {
     const { sbx } = await loadSbx(c);
-    if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
+    if (!sbx) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);
     return c.json({ guest_mount: '/mnt/dnah-share', sandbox_id: sbx.id, fs_type: 'virtio-fs' });
   })
   .get('/:id/share/list',     (c) => shareDispatch(c, 'list',   'GET'))
@@ -1638,7 +1638,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot stop pool VM' }, 409);
 
     // Atomic claim — serialize concurrent stops (else N stop-commands enqueued
@@ -1750,7 +1750,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     };
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const snapId = `snap_${ulid()}`;
     const cmdId = await enqueueHostCommand({
@@ -1983,7 +1983,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     // 1. snapshot
     const snapId = `snap_${ulid()}`;
@@ -2065,7 +2065,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).parse(await c.req.json());
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
     if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
 
@@ -2124,7 +2124,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     if ((sbx.metadata as any)?.pool) return c.json({ error: 'cannot pause pool VM' }, 409);
     const pauseClaim = await db.execute(sqlExpr`UPDATE ${sandboxes} SET state='stopping' WHERE id=${id} AND state='running' RETURNING id`);
     if (!(pauseClaim as any[]).length) return c.json({ error: 'pause already in progress', code: 'in_progress' }, 409);
@@ -2325,7 +2325,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).parse(await c.req.json());
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', state: sbx.state }, 409);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
 
     const cmdId = await enqueueHostCommand({
       hostId: sbx.hostId!, sandboxId: id,
@@ -2356,7 +2356,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running' }, 409);
+    if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running' }, 409);
 
     const [out] = await exposePorts(id, sbx.metadata, sbx.exposedPorts ?? null, [body]);
     await audit(auth, 'sandbox.expose', id, c);

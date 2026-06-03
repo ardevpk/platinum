@@ -49,7 +49,7 @@ async function pickBuildHost(
 ): Promise<{ id: string; region: string | null } | Response> {
   if (auth.role !== 'admin') {
     if (args.sizeMb > ORG_MAX_SIZE_MB) {
-      return Response.json({ error: `size_mb exceeds per-org cap of ${ORG_MAX_SIZE_MB} MB`, max_size_mb: ORG_MAX_SIZE_MB }, { status: 400 });
+      return Response.json({ error: `size_mb exceeds per-org cap of ${ORG_MAX_SIZE_MB} MB`, code: 'template_size_cap_exceeded', max_size_mb: ORG_MAX_SIZE_MB }, { status: 400 });
     }
     const r = await db.execute(sqlExpr`
       SELECT count(*)::int AS count FROM templates
@@ -58,6 +58,7 @@ async function pickBuildHost(
     if (used >= ORG_MAX_TEMPLATES_DEFAULT) {
       return Response.json({
         error: `org template quota reached (${used}/${ORG_MAX_TEMPLATES_DEFAULT}); delete an existing template first`,
+        code: 'org_template_quota_exceeded',
         quota: ORG_MAX_TEMPLATES_DEFAULT, used,
       }, { status: 429 });
     }
@@ -67,12 +68,13 @@ async function pickBuildHost(
     }
   }
   if (FLOATING_TAGS.has(args.version.toLowerCase())) {
-    return Response.json({ error: 'pin a specific version like "1.0.0"', rejected: args.version }, { status: 400 });
+    return Response.json({ error: 'pin a specific version like "1.0.0"', code: 'floating_tag_rejected', rejected: args.version }, { status: 400 });
   }
   const tagPart = args.image.includes('@sha256:') ? null : args.image.split(':')[1];
   if (tagPart && FLOATING_TAGS.has(tagPart.toLowerCase())) {
     return Response.json({
       error: 'image tag must be pinned (no :latest, :lts, :stable). Use an explicit version or @sha256:...',
+      code: 'floating_tag_rejected',
       rejected: args.image,
     }, { status: 400 });
   }
@@ -583,7 +585,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        WHERE template_id = ${id} AND deleted_at IS NULL`) as any[];
     const using = Number(r[0]?.count ?? 0);
     if (using > 0) {
-      return c.json({ error: `template still in use by ${using} sandbox(es); delete those first`, in_use: using }, 409);
+      return c.json({ error: `template still in use by ${using} sandbox(es); delete those first`, code: 'template_in_use', in_use: using }, 409);
     }
     // Mark deprecated (soft delete) so historical sandboxes can still resolve
     // their templateId for billing/audit. Frees up quota.

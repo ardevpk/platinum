@@ -20,6 +20,7 @@ import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox } from './billin
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
+import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
@@ -61,11 +62,24 @@ app.use('*', async (c: any, next: any) => {
   try { await next(); } finally { inFlight--; }
 });
 
+// Error-contract guarantee. Registered before auth/routes so it wraps every
+// handler: any 4xx/5xx JSON {error} response that escaped without a `code`
+// gets a stable status-derived one injected here. This is the STRUCTURAL fix
+// for the contract drifting (242 hand-written error sites, code on ~15) — the
+// envelope can no longer depend on each author remembering. Explicit semantic
+// codes (err()/ErrorCodes) pass through untouched. See src/apiError.ts.
+app.use('*', ensureErrorCode);
+
 // Global JSON error envelope. Without this, an uncaught throw inside a handler
 // surfaces as Hono's default 'Internal Server Error' plain text — clients
 // expecting JSON parse-fail and the user has no clue what went wrong. Now we
 // always return {error, code} and log the full stack to journalctl. ZodError
 // gets a 400 with the validation issues.
+// Unknown routes return the SAME JSON envelope as every other error — without
+// this, Hono's default 404 is plain text "404 Not Found", so a client that
+// fat-fingers a path gets a parse error instead of {error, code}.
+app.notFound((c: any) => c.json({ error: 'no such route', code: 'not_found' }, 404));
+
 app.onError((err: any, c: any) => {
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
   if (err?.name === 'ZodError') {
