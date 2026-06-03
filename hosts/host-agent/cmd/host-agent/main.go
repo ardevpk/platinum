@@ -1684,6 +1684,51 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		}
 
+	case "sandbox.resize_boot":
+		// In-place resize: cold-boot an EXISTING (stopped) sandbox at a new
+		// cpu/ram/disk. Unlike sandbox.start (which --restores the stop-snap and
+		// is therefore frozen at the old vCPU/RAM topology), this boots a fresh CH
+		// from the per-sandbox overlay — the user's DISK is preserved, in-memory
+		// state is not (Daytona semantics: resize = restart). startVM skips the
+		// reflink clone because rootfsPath == the overlay. The stale stop-snap
+		// (old topology) is discarded so a later /stop re-snaps cleanly.
+		var p struct {
+			SandboxID  string `json:"sandboxId"`
+			CPU        int    `json:"cpu"`
+			RamMb      int    `json:"ramMb"`
+			DiskGb     int    `json:"diskGb"`
+			Gpus       int    `json:"gpus"`
+			VsockCid   uint32 `json:"vsockCid"`
+			KernelPath string `json:"kernelPath"`
+			Volumes    []struct {
+				ID          string `json:"id"`
+				BackingPath string `json:"backingPath"`
+				MountPath   string `json:"mountPath"`
+			} `json:"volumes"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		jailDir := filepath.Join(dataRoot, "vms", p.SandboxID)
+		overlay := filepath.Join(jailDir, "rootfs.ext4")
+		if _, statErr := os.Stat(overlay); statErr != nil {
+			errMsg = fmt.Sprintf("resize_boot: per-sandbox rootfs %s missing on this host", overlay)
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+			break
+		}
+		// Discard the stop-snap taken at the OLD topology — --restoring it after a
+		// cpu/ram change fails CH's topology check; the next /stop re-snaps.
+		_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
+		rbVols := make([]volumeAttach, 0, len(p.Volumes))
+		for _, v := range p.Volumes {
+			rbVols = append(rbVols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
+		}
+		ipR, errR := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, overlay, p.VsockCid, rbVols)
+		if errR != nil {
+			errMsg = errR.Error()
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
+		} else {
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ipR}
+		}
+
 	case "sandbox.warm_chunks":
 		// Phase 2 of the H2H replica architecture: the CP enqueues this
 		// to each family peer of the source host after a sandbox's
@@ -2040,10 +2085,18 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	_ = os.Remove(apiSock)
 	_ = os.Remove(filepath.Join(jailDir, "vsock.sock"))
 
-	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1))
-	clone := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
-	if out, err := clone.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
+	// reflink-clone the template rootfs (XFS reflink=1 makes this O(1)).
+	// EXCEPTION: when rootfsPath already IS the per-sandbox overlay (in-place
+	// cold boot — e.g. sandbox.resize_boot reboots an existing sandbox at a new
+	// cpu/ram/disk), the overlay holds the USER'S data. cp'ing it onto itself
+	// would truncate/wipe it. Skip the clone; the disk-grow + launchCH below
+	// operate on the existing overlay. (Template path != overlay path for every
+	// normal create, so this is a no-op for the create hot path.)
+	if rootfsPath != overlayPath {
+		clone := exec.Command("cp", "--reflink=auto", rootfsPath, overlayPath)
+		if out, err := clone.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
+		}
 	}
 	// Grow the cloned rootfs to the requested disk_gb (Daytona-style: your root
 	// IS the disk you asked for — fixes the 240 MB-root surprise). Offline,
