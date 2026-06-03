@@ -1,28 +1,83 @@
 // Sandbox runtime registry — the base layer for multiple execution backends.
 //
-// Today every sandbox is a Cloud Hypervisor microVM. This is the structural
-// extension point for future kinds (WASM, etc.). STRUCTURE ONLY: a runtime
-// marked 'planned' is a first-class, registered type — accepted by the schema,
-// recorded on the sandbox row (sandboxes.runtime), discoverable via
-// GET /v1/runtimes — but the create path refuses to BOOT one (501) until its
-// provisioning logic exists. Fail-closed: we never silently boot an
-// unimplemented runtime as a microVM.
+// Today every sandbox is a Cloud Hypervisor microVM. This file is the single
+// place that declares WHAT runtimes exist and WHAT each can do, so the rest of
+// the system (scheduler, lifecycle, billing, API) can branch on DECLARED
+// capabilities instead of hardcoding microVM assumptions. Adding a runtime
+// later (WASM, isolate, container) is then additive, not an overhaul.
 //
-// Adding a kind later is two steps: (1) add an entry here and flip status to
-// 'available'; (2) branch the provisioning path on `sandboxes.runtime`. No
-// schema change — the column already carries it.
+// Design borrows the split that makes Rivet (rivet.dev) pluggable: the
+// addressable workload (here: the sandbox — id, org, region, volumes, state)
+// is decoupled from the interchangeable BACKEND that executes it. A runtime
+// names a backend; a backend is run by a RUNNER on a host; a host advertises
+// which runner kinds it can run; the scheduler places a sandbox only on a host
+// whose runners can execute its runtime. See src/backends.ts for the lifecycle
+// contract a backend implements, and docs/architecture/runtimes.md for the
+// full picture + the "how to add a runtime" checklist.
+//
+// STRUCTURE ONLY. A runtime marked 'planned' is a first-class registered type —
+// accepted by the schema, recorded on sandboxes.runtime, discoverable via
+// GET /v1/runtimes — but the create path refuses to BOOT one (501) until its
+// backend exists. Nothing here changes how microVMs run; the seams below
+// (runnerKind / hostSupportsRuntime / capabilities) all resolve to today's
+// "every host runs microVMs" behaviour until a second backend lands.
 
-export type RuntimeStatus = 'available' | 'planned';
+export type RuntimeStatus = 'available' | 'planned' | 'experimental';
+
+// The host-side executor that can run a runtime. A host advertises which
+// runnerKinds it supports (hostRunnerKinds); the scheduler places a sandbox
+// only where its runtime's runnerKind is supported. Today every host runs the
+// 'microvm' runner (host-agent + Cloud Hypervisor); a WASM backend would be a
+// different runner kind, advertised only by hosts that run it.
+export type RunnerKind = 'microvm' | 'wasm' | 'isolate' | 'container';
+
+// Isolation boundary — the security/placement story per runtime.
+export type IsolationModel = 'kvm-microvm' | 'wasm-sandbox' | 'v8-isolate' | 'oci-container';
+
+// How a runtime meters resources. microVM = real vCPU + MiB RAM + GiB disk. A
+// WASM/isolate backend may meter CPU-ms + memory pages + per-request instead,
+// and pack many instances per host. The scheduler's capacity model and
+// billing.ts read this so a new backend doesn't inherit the microVM units.
+export interface ResourceModel {
+  cpuUnit: 'vcpu' | 'cpu-ms' | 'none';
+  memoryUnit: 'mib' | 'pages' | 'none';
+  hasPersistentDisk: boolean;                          // writable rootfs/volume that survives stop?
+  billed: ReadonlyArray<'cpu' | 'ram' | 'storage' | 'requests'>;
+}
+
+// What a runtime can do. Lifecycle routes + the API gate on these instead of
+// assuming microVM semantics — e.g. /snapshot, /resize, volume attach, GPU all
+// check the runtime's capability rather than blindly issuing a host command.
+export interface RuntimeCapabilities {
+  exec: boolean;          // POST /exec, /run-code
+  pty: boolean;           // interactive terminal (/terminal)
+  files: boolean;         // /files read/write
+  snapshot: boolean;      // /snapshot + archive
+  pauseResume: boolean;   // /stop keeps disk, /start resumes
+  volumes: boolean;       // persistent volume attach
+  gpu: boolean;           // GPU passthrough
+  resize: boolean;        // in-place cpu/ram/disk resize
+  customImage: boolean;   // from-image / from-spec templates
+}
 
 export interface RuntimeDef {
   key: string;
   label: string;
-  status: RuntimeStatus;   // 'available' = bootable now; 'planned' = registered, logic not yet built
+  status: RuntimeStatus;   // 'available' = bootable now; 'planned' = registered, backend not yet built
   isDefault?: boolean;
   description: string;
+  runnerKind: RunnerKind;
+  isolation: IsolationModel;
+  resources: ResourceModel;
+  capabilities: RuntimeCapabilities;
 }
 
 export const DEFAULT_RUNTIME = 'microvm';
+
+// The runner kinds a host can execute when it hasn't advertised otherwise.
+// Every host runs microVMs today; a future WASM host would advertise ['wasm']
+// (or both) via heartbeat → hosts.metadata.runnerKinds.
+export const DEFAULT_RUNNER_KINDS: ReadonlyArray<RunnerKind> = ['microvm'];
 
 export const RUNTIMES: Record<string, RuntimeDef> = {
   microvm: {
@@ -31,15 +86,56 @@ export const RUNTIMES: Record<string, RuntimeDef> = {
     status: 'available',
     isDefault: true,
     description: 'Full Linux microVM (firecracker-class). The default and only implemented runtime.',
+    runnerKind: 'microvm',
+    isolation: 'kvm-microvm',
+    resources: { cpuUnit: 'vcpu', memoryUnit: 'mib', hasPersistentDisk: true, billed: ['cpu', 'ram', 'storage'] },
+    capabilities: {
+      exec: true, pty: true, files: true, snapshot: true, pauseResume: true,
+      volumes: true, gpu: true, resize: true, customImage: true,
+    },
   },
+  // PLANNED — structure only. The capability/resource values below are the
+  // INTENDED shape for a WASM backend (ephemeral, no KVM, packs densely, metered
+  // by CPU-ms + memory pages), not a built one. They exist so the registry, API
+  // and a future backend agree on the contract up front. Flip status to
+  // 'available' + register a backend in src/backends.ts to make it bootable.
   wasm: {
     key: 'wasm',
     label: 'WebAssembly',
     status: 'planned',
-    description: 'WASM sandbox — structure registered; provisioning logic not yet implemented.',
+    description: 'WASM sandbox — registered type, backend not yet implemented (create returns 501).',
+    runnerKind: 'wasm',
+    isolation: 'wasm-sandbox',
+    resources: { cpuUnit: 'cpu-ms', memoryUnit: 'pages', hasPersistentDisk: false, billed: ['cpu', 'ram', 'requests'] },
+    capabilities: {
+      exec: true, pty: false, files: true, snapshot: false, pauseResume: false,
+      volumes: false, gpu: false, resize: false, customImage: false,
+    },
   },
 };
 
 export const knownRuntime     = (k: string): boolean => Object.prototype.hasOwnProperty.call(RUNTIMES, k);
 export const runtimeAvailable = (k: string): boolean => RUNTIMES[k]?.status === 'available';
 export const listRuntimes     = (): RuntimeDef[] => Object.values(RUNTIMES);
+
+// ── backend / runner seams (inert until a second backend lands) ──────────────
+
+export const runnerKindForRuntime  = (k: string): RunnerKind | undefined => RUNTIMES[k]?.runnerKind;
+export const runtimeCapabilities   = (k: string): RuntimeCapabilities | undefined => RUNTIMES[k]?.capabilities;
+
+// A host's runner kinds, from hosts.metadata.runnerKinds (no schema change —
+// the host-agent can stamp it on heartbeat later). Absent → microVM, which is
+// every host today, so this is behaviour-preserving.
+export function hostRunnerKinds(host: { metadata?: unknown } | null | undefined): ReadonlyArray<RunnerKind> {
+  const rk = (host?.metadata as any)?.runnerKinds;
+  return Array.isArray(rk) && rk.length ? (rk as RunnerKind[]) : DEFAULT_RUNNER_KINDS;
+}
+
+// Can this host execute this runtime? The scheduler should consult this when
+// placing a non-microVM sandbox. Today it is true for microVM on every host and
+// is NOT yet wired into schedule() — wiring it is step 4 of adding a backend.
+export function hostSupportsRuntime(host: { metadata?: unknown } | null | undefined, runtimeKey: string): boolean {
+  const rk = runnerKindForRuntime(runtimeKey);
+  if (!rk) return false;
+  return hostRunnerKinds(host).includes(rk);
+}
