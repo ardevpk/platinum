@@ -41,17 +41,18 @@ import (
 //   - DOCKER_AUTH=...
 //   - aws_secret_access_key=... / AWS_SECRET_*=...
 //   - git push using https://<token>@github.com/...
+//
 // Always run on the build output before persisting OR logging.
 var redactionPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)(://[^:/\s]+):[^@\s]+@`),                        // url userinfo
+	regexp.MustCompile(`(?i)(://[^:/\s]+):[^@\s]+@`), // url userinfo
 	regexp.MustCompile(`(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._\-+/=]+`),
 	regexp.MustCompile(`(?i)(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+`),
 	regexp.MustCompile(`(?i)(docker_auth\s*[:=]\s*)[^\s"']+`),
 	regexp.MustCompile(`(?i)(aws_secret_access_key\s*[:=]\s*)[^\s"']+`),
 	regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*)[^\s"']+`),
 	regexp.MustCompile(`(?i)(password\s*[:=]\s*)[^\s"']+`),
-	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9]{30,}`),                         // GitHub PATs
-	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`),                        // Slack tokens
+	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9]{30,}`),  // GitHub PATs
+	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`), // Slack tokens
 }
 
 func redactSecrets(s string) string {
@@ -130,8 +131,13 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	var script string
 	for _, p := range scriptCandidates {
-		if p == "" { continue }
-		if _, err := os.Stat(p); err == nil { script = p; break }
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			script = p
+			break
+		}
 	}
 	if script == "" {
 		return "", fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
@@ -175,7 +181,9 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 // Anything unknown is silently skipped — callers should send valid ops.
 func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
 	work, err := os.MkdirTemp("", "aec-build-*")
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	defer os.RemoveAll(work)
 
 	var df strings.Builder
@@ -209,12 +217,18 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 			}
 		case "copy":
 			b64, _ := st["content_b64"].(string)
-			dst    := str(st["dst"])
-			if b64 == "" || dst == "" { continue }
+			dst := str(st["dst"])
+			if b64 == "" || dst == "" {
+				continue
+			}
 			raw, err := base64.StdEncoding.DecodeString(b64)
-			if err != nil { return df.String(), fmt.Errorf("step %d copy: bad base64: %w", i, err) }
+			if err != nil {
+				return df.String(), fmt.Errorf("step %d copy: bad base64: %w", i, err)
+			}
 			fname := fmt.Sprintf("inline-%d", i)
-			if err := os.WriteFile(filepath.Join(work, fname), raw, 0644); err != nil { return df.String(), err }
+			if err := os.WriteFile(filepath.Join(work, fname), raw, 0644); err != nil {
+				return df.String(), err
+			}
 			df.WriteString(fmt.Sprintf("COPY %s %s\n", fname, dst))
 			if mode, ok := st["mode"].(string); ok && mode != "" {
 				df.WriteString(fmt.Sprintf("RUN chmod %s %s\n", mode, dst))
@@ -233,12 +247,16 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
 	args := []string{"podman", "build", "-t", localTag, "--no-cache=false", work}
-	if os.Geteuid() != 0 { args = append([]string{"sudo"}, args...) }
+	if os.Geteuid() != 0 {
+		args = append([]string{"sudo"}, args...)
+	}
 	bcmd := exec.Command(args[0], args[1:]...)
 	bout, berr := bcmd.CombinedOutput()
 	logs := redactSecrets(dockerfile + "\n\n---- podman build ----\n" + string(bout))
 	if berr != nil {
-		if len(logs) > 32*1024 { logs = logs[len(logs)-32*1024:] }
+		if len(logs) > 32*1024 {
+			logs = logs[len(logs)-32*1024:]
+		}
 		return logs, fmt.Errorf("podman build: %w", berr)
 	}
 
@@ -250,18 +268,134 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 		"/opt/platinum/infra/scripts/template-from-docker.sh",
 	}
 	var script string
-	for _, p := range scriptCandidates { if p == "" { continue }; if _, err := os.Stat(p); err == nil { script = p; break } }
-	if script == "" { return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)") }
+	for _, p := range scriptCandidates {
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			script = p
+			break
+		}
+	}
+	if script == "" {
+		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
+	}
 	sargs := []string{"bash", script, localTag, name, "--size-mb", strconv.Itoa(sizeMb), "--skip-pull"}
-	if entrypoint != "" { sargs = append(sargs, "--entrypoint", entrypoint) }
-	if os.Geteuid() != 0 { sargs = append([]string{"sudo"}, sargs...) }
+	if entrypoint != "" {
+		sargs = append(sargs, "--entrypoint", entrypoint)
+	}
+	if os.Geteuid() != 0 {
+		sargs = append([]string{"sudo"}, sargs...)
+	}
 	scmd := exec.Command(sargs[0], sargs[1:]...)
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := scmd.CombinedOutput()
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
-	if len(logs) > 32*1024 { logs = "…(truncated)…\n" + logs[len(logs)-32*1024:] }
-	if serr != nil { return logs, fmt.Errorf("rootfs build: %w", serr) }
+	if len(logs) > 32*1024 {
+		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
+	}
+	if serr != nil {
+		return logs, fmt.Errorf("rootfs build: %w", serr)
+	}
 
+	if _, statErr := os.Stat(rootfsPath); statErr != nil {
+		return logs, fmt.Errorf("rootfs missing at %s: %w", rootfsPath, statErr)
+	}
+	return logs, nil
+}
+
+// buildTemplateFromContext downloads an UPLOADED build context (.tar.gz) from S3,
+// extracts it, runs `podman build -f <dockerfile> <ctx>`, then hands the local
+// image to template-from-docker.sh (--skip-pull) — same bake path as from-spec.
+// This is the "do what Daytona does" path: the caller (e.g. Kortix) ships a
+// Dockerfile + files (incl. large baked binaries) we can't express as inline
+// steps. Build output is redacted + tail-trimmed like the other build fns.
+func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb int, rootfsPath string) (string, error) {
+	if s3Client == nil {
+		return "", fmt.Errorf("S3 not configured on this host")
+	}
+	work, err := os.MkdirTemp("", "aec-ctx-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(work)
+
+	// 1. Download the context tar from S3.
+	tarPath := filepath.Join(work, "context.tar.gz")
+	dctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	if _, err := s3Client.Download(dctx, contextS3Key, tarPath); err != nil {
+		return "", fmt.Errorf("download build context %s: %w", contextS3Key, err)
+	}
+
+	// 2. Extract into a clean dir.
+	ctxDir := filepath.Join(work, "ctx")
+	if err := os.MkdirAll(ctxDir, 0755); err != nil {
+		return "", err
+	}
+	if out, err := exec.Command("tar", "-xzf", tarPath, "-C", ctxDir).CombinedOutput(); err != nil {
+		return string(out), fmt.Errorf("extract build context: %w: %s", err, out)
+	}
+
+	df := dockerfile
+	if df == "" {
+		df = "Dockerfile"
+	}
+
+	// 3. podman build.
+	localTag := "aec-build/" + name + ":" + ulidShort()
+	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
+	bargs := []string{"podman", "build", "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir}
+	if os.Geteuid() != 0 {
+		bargs = append([]string{"sudo"}, bargs...)
+	}
+	bcmd := exec.Command(bargs[0], bargs[1:]...)
+	bout, berr := bcmd.CombinedOutput()
+	logs := redactSecrets("---- podman build ----\n" + string(bout))
+	if berr != nil {
+		if len(logs) > 32*1024 {
+			logs = logs[len(logs)-32*1024:]
+		}
+		return logs, fmt.Errorf("podman build: %w", berr)
+	}
+
+	// 4. Hand the built image to template-from-docker.sh (--skip-pull) — same
+	//    extract + inject invm-agent + mkfs.ext4 path as from-image/from-spec.
+	scriptCandidates := []string{
+		os.Getenv("PT_TEMPLATE_BUILDER"),
+		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
+		"/opt/platinum/infra/scripts/template-from-docker.sh",
+	}
+	var script string
+	for _, pth := range scriptCandidates {
+		if pth == "" {
+			continue
+		}
+		if _, err := os.Stat(pth); err == nil {
+			script = pth
+			break
+		}
+	}
+	if script == "" {
+		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
+	}
+	sargs := []string{"bash", script, localTag, name, "--size-mb", strconv.Itoa(sizeMb), "--skip-pull"}
+	if entrypoint != "" {
+		sargs = append(sargs, "--entrypoint", entrypoint)
+	}
+	if os.Geteuid() != 0 {
+		sargs = append([]string{"sudo"}, sargs...)
+	}
+	scmd := exec.Command(sargs[0], sargs[1:]...)
+	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
+	sout, serr := scmd.CombinedOutput()
+	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
+	if len(logs) > 32*1024 {
+		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
+	}
+	if serr != nil {
+		return logs, fmt.Errorf("rootfs build: %w", serr)
+	}
 	if _, statErr := os.Stat(rootfsPath); statErr != nil {
 		return logs, fmt.Errorf("rootfs missing at %s: %w", rootfsPath, statErr)
 	}
