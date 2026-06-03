@@ -1860,6 +1860,40 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "template.build_from_context":
+		// Build a template from an UPLOADED build context (a .tar.gz in S3,
+		// staged by the CP's /v1/templates/from-build). Download it, then build
+		// exactly like from-spec (podman build + template-from-docker.sh). This
+		// is the "do what Daytona does" path: the caller ships a Dockerfile +
+		// files (incl. large baked binaries) we can't express as inline steps.
+		var p struct {
+			TemplateID   string `json:"templateId"`
+			TemplateName string `json:"templateName"`
+			ContextS3Key string `json:"contextS3Key"`
+			Dockerfile   string `json:"dockerfile"`
+			Entrypoint   string `json:"entrypoint"`
+			SizeMb       int    `json:"sizeMb"`
+			RootfsPath   string `json:"rootfsPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if s3Client == nil {
+			errMsg = "build_from_context: S3 not configured on this host"
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
+			break
+		}
+		res, err := buildTemplateFromContext(ctx, p.TemplateID, p.TemplateName, p.ContextS3Key, p.Dockerfile, p.Entrypoint, p.SizeMb, p.RootfsPath)
+		if err != nil {
+			errMsg = err.Error()
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else {
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
+				for k, v := range extra {
+					result.(map[string]any)[k] = v
+				}
+			}
+		}
+
 	case "template.build_from_image":
 		var p struct {
 			TemplateID   string `json:"templateId"`
