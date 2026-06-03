@@ -17,7 +17,7 @@ import { db } from './db/client';
 import { billingEvents, sandboxes } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
-import { cfgNumber, K } from './config';
+import { cfgNumber, cfgBool, K } from './config';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
@@ -120,16 +120,45 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
   }
 }
 
+// Storage uptime fragment. quantity is GiB-SECONDS; unit_price_micros is the
+// per-GiB-HOUR price (STORAGE_PRICE). So quantity*unit_price = µ$ × 3600, and
+// readers divide the storage class by 3600 — the SAME per-size_class read-time
+// scaling the ram_mb (×10) / ram_gib (×1024) rows already use. Keeping the
+// per-HOUR price as the integer unit avoids the 0.025-µ$/GiB-second floor-to-
+// zero that bit the old ram_mb rows (storage at 90 µ$/GiB-h = 0.025 µ$/GiB-s).
+export async function emitStorageRow(orgId: string, sandboxId: string, diskGb: number, seconds: number): Promise<void> {
+  if (diskGb <= 0 || seconds <= 0) return;
+  try {
+    await db.insert(billingEvents).values({
+      id: `bill_${ulid()}`,
+      orgId, sandboxId,
+      eventType: 'sandbox.uptime',
+      sizeClass: 'storage',
+      storageTier: 'local-nvme',
+      quantity: seconds * diskGb,
+      unitPriceMicros: Math.round(cfgNumber(K.STORAGE_PRICE)),
+      ts: new Date(),
+    });
+  } catch (e: any) {
+    console.warn(`[billing] storage insert err: ${e.message}`);
+  }
+}
+
 async function sampleUptime(): Promise<void> {
-  // For every running sandbox (excluding pool VMs), emit a 60-second uptime fragment.
+  // cpu+ram are billed for RUNNING sandboxes only. Storage (disk_gb) is billed
+  // only when flags.bill_storage is on, and then for STOPPED sandboxes too —
+  // their rootfs.ext4 still occupies host NVMe (Daytona "standby" storage).
+  // Flag OFF == prior behavior exactly: running sandboxes, cpu+ram only.
+  const billStorage = cfgBool(K.BILL_STORAGE);
   const rows = await db.execute(sql`
-    SELECT id, org_id, cpu, ram_mb FROM ${sandboxes}
-     WHERE state = 'running'
+    SELECT id, org_id, cpu, ram_mb, disk_gb, state FROM ${sandboxes}
+     WHERE state ${billStorage ? sql`IN ('running', 'stopped')` : sql`= 'running'`}
        AND deleted_at IS NULL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
   `);
   for (const row of (rows as any[])) {
-    await emitUptimeRow(row.org_id, row.id, row.cpu, row.ram_mb, 60).catch(() => {});
+    if (row.state === 'running') await emitUptimeRow(row.org_id, row.id, row.cpu, row.ram_mb, 60).catch(() => {});
+    if (billStorage) await emitStorageRow(row.org_id, row.id, Number(row.disk_gb ?? 0), 60).catch(() => {});
   }
 }
 
@@ -141,7 +170,9 @@ export async function getOrgUsage(orgId: string, sinceMs?: number): Promise<any>
       event_type,
       size_class,
       SUM(quantity) AS units,
-      SUM(quantity * unit_price_micros) AS micros_total,
+      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
+      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+               ELSE quantity * unit_price_micros END) AS micros_total,
       COUNT(*)::int AS rows
     FROM ${billingEvents}
     WHERE org_id = ${orgId}
@@ -171,8 +202,9 @@ export type SandboxUsage = {
   ram_mb_seconds: number;  // MB-seconds
   cpu_hours: number;       // vCPU-hours
   ram_gb_hours: number;    // GB-hours
+  storage_gb_hours: number; // GiB-hours of disk (0 unless flags.bill_storage on)
   cost_usd: number;
-  cost_breakdown_usd: { cpu: number; ram: number };
+  cost_breakdown_usd: { cpu: number; ram: number; storage: number };
 };
 
 // Single-sandbox roll-up. Caller MUST org-scope the sandbox first (so a leaked
@@ -191,13 +223,15 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
        AND ts >= ${since.toISOString()}::timestamptz
      GROUP BY size_class
   `);
-  let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0;
+  let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0, storGibSec = 0, storMicros = 0;
   for (const r of (rows as any[])) {
     if (r.size_class === 'cpu')     { cpuSec = Number(r.units); cpuMicros = Number(r.micros); }
     // RAM: accumulate both the legacy MB-second rows (×10) and the new
     // GiB-second rows (×1024) into MB-seconds; cost (micros) sums either way.
     if (r.size_class === 'ram_mb')  { ramMbSec += Number(r.units) * 10;   ramMicros += Number(r.micros); }
     if (r.size_class === 'ram_gib') { ramMbSec += Number(r.units) * 1024; ramMicros += Number(r.micros); }
+    // storage: quantity is GiB-seconds, price is per GiB-HOUR → micros is ×3600.
+    if (r.size_class === 'storage') { storGibSec = Number(r.units); storMicros = Number(r.micros) / 3600; }
   }
   return {
     since: since.toISOString(),
@@ -205,8 +239,13 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     ram_mb_seconds: ramMbSec,
     cpu_hours: +(cpuSec / 3600).toFixed(4),
     ram_gb_hours: +(ramMbSec / 1024 / 3600).toFixed(4),
-    cost_usd: +((cpuMicros + ramMicros) / 1_000_000).toFixed(6),
-    cost_breakdown_usd: { cpu: +(cpuMicros / 1_000_000).toFixed(6), ram: +(ramMicros / 1_000_000).toFixed(6) },
+    storage_gb_hours: +(storGibSec / 3600).toFixed(4),
+    cost_usd: +((cpuMicros + ramMicros + storMicros) / 1_000_000).toFixed(6),
+    cost_breakdown_usd: {
+      cpu: +(cpuMicros / 1_000_000).toFixed(6),
+      ram: +(ramMicros / 1_000_000).toFixed(6),
+      storage: +(storMicros / 1_000_000).toFixed(6),
+    },
   };
 }
 
@@ -221,7 +260,8 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
            COALESCE(SUM(CASE WHEN size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
            COALESCE(SUM(CASE WHEN size_class = 'ram_mb'  THEN quantity * 10
                              WHEN size_class = 'ram_gib' THEN quantity * 1024 END), 0) AS ram_mb_seconds,
-           COALESCE(SUM(quantity * unit_price_micros), 0)                           AS micros
+           COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+                             ELSE quantity * unit_price_micros END), 0)              AS micros
       FROM ${billingEvents}
      WHERE org_id = ${orgId}
        AND sandbox_id IS NOT NULL

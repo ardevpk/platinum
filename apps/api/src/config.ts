@@ -45,6 +45,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   'overcommit.host_cpu_refuse_pct': { type: 'number', default: parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85'), min: 1, max: 100, category: 'overcommit', description: 'Refuse new placement on a host whose measured cpu_used_pct exceeds this' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
+  // Storage metering. OFF by default: turning it on starts billing every
+  // sandbox's disk (disk_gb) per GiB-hour at pricing.storage_gb_hour_micros —
+  // for RUNNING sandboxes (on top of cpu+ram) AND STOPPED ones (disk-only, no
+  // compute), matching Daytona's running+standby storage model. Until it's
+  // flipped on, billing is cpu+ram only (the prior behavior), so this ships
+  // with zero invoice impact and you enable it deliberately.
+  'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk like Daytona standby storage.' },
 };
 
 // Key constants so wiring code can't typo a key (a typo would silently read the
@@ -55,6 +62,7 @@ export const K = {
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
+  BILL_STORAGE:     'flags.bill_storage',
 } as const;
 
 const REFRESH_MS = 20_000;
