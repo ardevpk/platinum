@@ -549,6 +549,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       context_s3_key:  z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a build-contexts/ key from /from-build/presign'),
       dockerfile:      z.string().min(1).max(256).default('Dockerfile'),
+      // Auto-size (omit → host sizes from the built image) is paired with the
+      // host-agent that understands --size-mb auto; until that host roll ships,
+      // keep the safe default so an omitted size never reaches an old host as 0.
+      // (Auto-size flip happens WITH the host-agent deploy, not before it.)
       size_mb:         z.number().int().min(128).max(20480).default(8192),
       default_cpu:     z.number().int().min(1).max(16).default(1),
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
@@ -557,7 +561,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       region:          z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb, region: body.region });
+    // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
+    // a no-op for 0 (the host enforces maxSizeMb against the computed size).
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `build:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region });
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -583,7 +589,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: {
         templateId: tplId, templateName: tplDirName,
         contextS3Key: body.context_s3_key, dockerfile: body.dockerfile, entrypoint: body.entrypoint ?? null,
-        sizeMb: body.size_mb, rootfsPath: expectedRootfs,
+        // sizeMb 0 → host sizes from the built image. maxSizeMb is the per-org
+        // cap (0 = unlimited for admins), enforced on the host against the
+        // size actually needed — so auto-sized builds still can't blow it.
+        sizeMb: body.size_mb ?? 0,
+        maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
+        rootfsPath: expectedRootfs,
       },
     });
     return c.json({
@@ -666,7 +677,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     // Mark deprecated (soft delete) so historical sandboxes can still resolve
     // their templateId for billing/audit. Frees up quota.
-    await db.update(templates).set({ state: 'deprecated' }).where(eq(templates.id, id));
+    //
+    // AND free the NAME: callers reference templates by id, but the unique-name
+    // collision check (pickBuildHost) matches every row, deprecated included —
+    // so without this a deleted template's name stayed reserved forever and you
+    // could never rebuild it under the same name (which content-addressed
+    // rebuilds, CI, and cache-misses all do). Daytona lets you recreate a
+    // deleted snapshot; so must we. Mangle the stored name to keep the row
+    // (and its templateId) intact for audit while releasing the original name.
+    const freedName = `${tpl.name}__deleted_${id.slice(4, 12)}`;
+    await db.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
     return c.json({ id, state: 'deprecated' });
   })
 

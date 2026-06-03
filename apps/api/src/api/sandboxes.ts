@@ -941,7 +941,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // anyway (e.g. Kortix's /kortix/health gate), so the 201 isn't a
       // "service ready" signal — it's a "VM running, env staged" one.
       const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-      if (Object.keys(body.envVars).length && claimed.internalIp) {
+      // Don't gate on claimed.internalIp — writeFile routes by sandbox-id→host
+      // (vsockProxyURLFor), working regardless of internal_ip. The old gate
+      // skipped the per-session env-write for a freshly restore_cloned spare
+      // whose internal_ip wasn't populated yet at claim, leaving it generic.
+      if (Object.keys(body.envVars).length) {
         const lines = Object.entries(body.envVars)
           .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v))
           .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';

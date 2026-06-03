@@ -28,17 +28,21 @@ set -euo pipefail
 IMAGE="${1:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
 NAME="${2:?usage: $0 <image:tag> <template_name> [--size-mb N] [--entrypoint auto|none|cmd]}"
 shift 2
-SIZE_MB=1024
+SIZE_MB=1024          # numeric, or "auto" to size from the built image
+MAX_SIZE_MB=0         # 0 = unlimited; else hard ceiling (e.g. per-org cap)
 ENTRYPOINT_MODE="auto"
 SKIP_PULL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --size-mb)     SIZE_MB="$2"; shift 2;;
+    --max-size-mb) MAX_SIZE_MB="$2"; shift 2;;
     --entrypoint)  ENTRYPOINT_MODE="$2"; shift 2;;
     --skip-pull)   SKIP_PULL=1;   shift;;
     *)             echo "unknown flag: $1"; exit 1;;
   esac
 done
+# A caller passing 0 (or a negative) means "size it for me" — same as "auto".
+[ "$SIZE_MB" -eq 0 ] 2>/dev/null && SIZE_MB="auto"
 
 INVM_AGENT="${INVM_AGENT:-/var/dnah/data/builds/invm-agent}"
 TEMPLATE_DIR="/var/dnah/data/templates/${NAME}"
@@ -243,11 +247,41 @@ if __name__ == "__main__":
 NETEOF
 chmod +x "$WORK/rfs/sbin/dnah-netconf"
 
-# Embed kernel modules (vsock + virtio chain) so dnah-init can load them
-log "Embedding host kernel modules for vsock + virtio chain"
-HOST_KVER=$(uname -r)
-HOST_MOD_DIR=/lib/modules/$HOST_KVER/kernel
-GUEST_MOD_DIR="$WORK/rfs/lib/modules/$HOST_KVER/kernel"
+# Embed kernel modules (vsock + virtio chain) for the GUEST kernel so
+# invm-agent can load them at boot.
+#
+# CRITICAL: these MUST match the kernel the GUEST boots (the platinum vmlinux),
+# NOT whatever kernel THIS build host happens to run. Keying off `uname -r`
+# silently baked mismatched modules whenever the build host's kernel != the
+# guest's (a host on a newer kernel, or a different-fleet host like one running
+# 7.0.x while the guest is 6.8.x). The vsock module then fails to load,
+# /dev/vsock never appears, invm-agent can't bind :18047, and EVERY sandbox
+# from the template fails to start ("in-VM agent didn't respond").
+#
+# Source of truth, in order:
+#   1. guest modules shipped alongside the guest kernel
+#      (/var/dnah/data/templates/_kernel/modules/<kver>) — always correct,
+#      independent of this host's kernel.
+#   2. legacy fallback: this build host's own /lib/modules/$(uname -r), correct
+#      ONLY when the host runs the same kernel as the guest (the original
+#      single-kernel fleet). Used until (1) is shipped to every build host.
+GUEST_MODROOT=$(ls -d /var/dnah/data/templates/_kernel/modules/*/ 2>/dev/null | head -1)
+if [ -n "$GUEST_MODROOT" ]; then
+  GUEST_KVER=$(basename "$GUEST_MODROOT")
+else
+  GUEST_KVER=$(uname -r)
+  GUEST_MODROOT="/lib/modules/$GUEST_KVER"
+fi
+GUEST_MODROOT="${GUEST_MODROOT%/}"
+log "Embedding kernel modules for GUEST kernel $GUEST_KVER (from $GUEST_MODROOT; build host runs $(uname -r))"
+HOST_MOD_DIR="$GUEST_MODROOT/kernel"
+GUEST_MOD_DIR="$WORK/rfs/lib/modules/$GUEST_KVER/kernel"
+# Hard guard: without a vsock module for the guest kernel the template is DOA
+# (agent never binds). Fail the build loudly instead of shipping a brick.
+if ! find "$HOST_MOD_DIR" -name 'vsock.ko*' 2>/dev/null | grep -q .; then
+  echo "ERROR: no vsock module for guest kernel $GUEST_KVER under $HOST_MOD_DIR (this build host runs $(uname -r)). Ship the guest kernel's modules to /var/dnah/data/templates/_kernel/modules/$GUEST_KVER, or build on a host running the guest kernel." >&2
+  exit 1
+fi
 copy_mod() {
   # $1 = module name (e.g. "vsock") — pattern matches "vsock.ko", "vsock.ko.zst", etc.
   for f in $(find "$HOST_MOD_DIR" -name "$1.ko*" 2>/dev/null); do
@@ -269,7 +303,7 @@ copy_mod 'fuse'
 copy_mod 'virtiofs'
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
          modules.symbols modules.symbols.bin modules.builtin modules.devname; do
-  install -D -m 0644 "/lib/modules/$HOST_KVER/$f" "$WORK/rfs/lib/modules/$HOST_KVER/$f" 2>/dev/null || true
+  install -D -m 0644 "$GUEST_MODROOT/$f" "$WORK/rfs/lib/modules/$GUEST_KVER/$f" 2>/dev/null || true
 done
 
 # invm-agent's init_module(2) loader expects plain .ko, not .ko.zst. Pre-decompress
@@ -623,7 +657,30 @@ EOF
     ;;
 esac
 
-# Build ext4
+# Build ext4.
+#
+# Size the rootfs to the ACTUAL staged content, not a number the caller had to
+# guess. Clients shouldn't have to predeclare an ext4 size (Daytona doesn't),
+# and an under-declared size makes `mkfs.ext4 -d` fail cryptically. So:
+#   - measure what we're about to write (image + dnah-init + agent + modules),
+#   - add ~40% + 256 MB headroom for fs metadata and the sandbox's first writes
+#     (the disk_gb grow at boot extends this further),
+#   - if --size-mb is explicit, never go BELOW the fit floor (grow to fit),
+#   - enforce --max-size-mb (per-org cap) against the size we actually need,
+#     with an error that says how big the image is vs the cap.
+USED_MB=$(du -sm "$WORK/rfs" | cut -f1)
+FIT_MB=$(( USED_MB * 14 / 10 + 256 ))
+if [ "$SIZE_MB" = "auto" ]; then
+  SIZE_MB="$FIT_MB"
+  log "auto-sized rootfs: image is ${USED_MB} MB -> ${SIZE_MB} MB ext4 (with headroom)"
+elif [ "$SIZE_MB" -lt "$FIT_MB" ]; then
+  log "requested ${SIZE_MB} MB < ${FIT_MB} MB needed for ${USED_MB} MB image — growing to fit"
+  SIZE_MB="$FIT_MB"
+fi
+if [ "$MAX_SIZE_MB" -gt 0 ] && [ "$SIZE_MB" -gt "$MAX_SIZE_MB" ]; then
+  echo "ERROR: built image needs ${SIZE_MB} MB (image ${USED_MB} MB + headroom) but the template size cap is ${MAX_SIZE_MB} MB. Shrink the image or raise the cap." >&2
+  exit 1
+fi
 log "Building ${SIZE_MB} MB ext4 image"
 truncate -s "${SIZE_MB}M" "$ROOTFS"
 mkfs.ext4 -d "$WORK/rfs" -F -L "$NAME" -O ^has_journal "$ROOTFS" >/dev/null
