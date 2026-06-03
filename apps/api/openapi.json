@@ -808,6 +808,37 @@
         }
       }
     },
+    "/v1/sandboxes/{id}/resize": {
+      "parameters": [
+        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "tags": [ "sandboxes" ],
+        "summary": "Resize a STOPPED sandbox (cold-boots it at the new size)",
+        "description": "Changes cpu / ram_mb / disk_gb and cold-boots the sandbox at the new size. The sandbox MUST be stopped (409 sandbox_not_stopped otherwise). Daytona semantics: resize = restart — the DISK is preserved, in-memory state is not. disk_gb may only grow. cpu/ram_mb are floored at the template minimum. Capacity for the new size is reserved fail-closed (503 capacity if the host is full). Provide at least one field.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "cpu":     { "type": "integer", "minimum": 1, "maximum": 16 },
+                  "ram_mb":  { "type": "integer", "minimum": 128, "maximum": 32768 },
+                  "disk_gb": { "type": "integer", "minimum": 1, "maximum": 100, "description": "May only grow vs the current size." }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "starting at the new size — poll GET /v1/sandboxes/{id} until state=running" },
+          "400": { "description": "no fields, no-op, disk shrink (disk_shrink_unsupported), or below template minimum" },
+          "409": { "description": "sandbox not stopped (sandbox_not_stopped) or a concurrent start/resize (operation_in_progress)" },
+          "503": { "description": "host saturated — cannot fit the new size (capacity)" }
+        }
+      }
+    },
     "/v1/sandboxes/{id}/resume": {
       "parameters": [
         {
