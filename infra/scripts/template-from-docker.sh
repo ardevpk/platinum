@@ -495,19 +495,35 @@ if [ -f /etc/environment ]; then
 fi
 
 # Background invm-agent. It loads vsock modules itself via init_module(2) and
-# binds AF_VSOCK :18047. Reparented to whoever takes PID 1 next (the image
-# entrypoint via the `exec` below, or invm-agent itself if no app baked in).
+# binds AF_VSOCK :18047. It is the ONE load-bearing guest process: a sandbox is
+# "running" iff invm-agent answers, not iff the image's CMD is alive.
 nohup /usr/local/bin/invm-agent >/var/log/invm-agent.log 2>&1 &
+AGENT_PID=$!
 
-# Hand PID 1 to the image's entrypoint. s6, systemd, runit, dockerd all want
-# PID 1 — give it to them, no namespace tricks. If no entrypoint baked in,
-# fall back to invm-agent in the foreground so the kernel doesn't panic.
+# Launch the image's baked entrypoint (if any) as a SUPERVISED CHILD — never as
+# PID 1. The old code did `exec /sbin/dnah-app`, handing PID 1 to the image CMD.
+# That's fatal for the common case: base images (python, bun, node, debian,
+# alpine) ship a short-lived or interactive CMD (a REPL, a shell) which hits EOF
+# on the console and exits → "Attempted to kill init!" kernel panic → the whole
+# VM halts → invm-agent dies → control plane sees "agent didn't respond in 90s"
+# → failed-start. Keeping dnah-init as PID 1 guarantees the VM (and the agent)
+# survive the image CMD exiting; users exec INTO the sandbox regardless. A
+# long-running daemon image (postgres, a web server) still runs exactly as
+# before, just reparented under PID 1 instead of being PID 1 itself.
 if [ -x /sbin/dnah-app ]; then
-  exec /sbin/dnah-app
-else
-  wait
-  exec /usr/local/bin/invm-agent
+  /sbin/dnah-app </dev/null >/var/log/dnah-app.log 2>&1 &
 fi
+
+# PID 1 forever: reap orphans (we're the subreaper), respawn invm-agent if it
+# ever dies (it's the only thing that MUST stay up), and never exit/exec away so
+# nothing the image does can panic the kernel.
+while :; do
+  kill -0 "$AGENT_PID" 2>/dev/null || {
+    nohup /usr/local/bin/invm-agent >>/var/log/invm-agent.log 2>&1 &
+    AGENT_PID=$!
+  }
+  sleep 2
+done
 EOF
 chmod +x "$WORK/rfs/sbin/dnah-init"
 
@@ -568,9 +584,10 @@ fi
 install -D -m 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
 
 # Resolve the image's intended ENTRYPOINT + CMD (Docker-style), then bake a
-# /sbin/dnah-app script that re-runs it. invm-agent starts this in the background
-# at boot so the image's daemon (postgres, redis, python app, ...) is up by the
-# time a user opens a shell. Set PT_APP_CMD env in the guest to override.
+# /sbin/dnah-app script that re-runs it. dnah-init launches this as a supervised
+# CHILD at boot (NOT as PID 1) so the image's daemon (postgres, redis, python
+# app, ...) is up by the time a user opens a shell, while its exit can never
+# panic the VM. Set PT_APP_CMD env in the guest to override.
 case "$ENTRYPOINT_MODE" in
   none)
     log "Entrypoint: NONE (pure code-runner mode)"
@@ -584,8 +601,10 @@ case "$ENTRYPOINT_MODE" in
       log "Entrypoint: $EP   (workdir: $WORKDIR)"
       cat > "$WORK/rfs/sbin/dnah-app" << EOF
 #!/bin/sh
-# Auto-generated from the OCI image's ENTRYPOINT + CMD. dnah-init execs us, so
-# we inherit PID 1 — exactly what s6 / systemd / dockerd / etc. expect.
+# Auto-generated from the OCI image's ENTRYPOINT + CMD. dnah-init runs us as a
+# supervised child (not PID 1). exec here so signals reach the real app and so
+# a long-running daemon keeps this script's PID; if the app is short-lived it
+# simply exits and dnah-init (PID 1) keeps the VM + agent alive.
 cd "$WORKDIR" 2>/dev/null || true
 exec \${PT_APP_CMD:-$EP}
 EOF
