@@ -35,7 +35,6 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
-
 // agentVersion is stamped at build time via -ldflags "-X main.agentVersion=git:<sha>"
 // (infra/deploy-bundle.sh). It MUST be a var, not a const — the Go linker's -X
 // can only override variables, so the old `const` silently ignored the flag and
@@ -47,20 +46,20 @@ var agentVersion = "dev"
 const chBinary = "/usr/local/bin/cloud-hypervisor"
 
 var (
-	cpURL       = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
-	adminToken  = envOr("ADMIN_TOKEN", "dev_admin_token_change_me")
-	hostID      = envOr("HOST_ID", "")
-	region      = envOr("REGION", "fr-par")
-	zone        = envOr("ZONE", "fr-par-2")
+	cpURL      = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
+	adminToken = envOr("ADMIN_TOKEN", "dev_admin_token_change_me")
+	hostID     = envOr("HOST_ID", "")
+	region     = envOr("REGION", "fr-par")
+	zone       = envOr("ZONE", "fr-par-2")
 	// Snapshot-compatibility family. Computed once from /proc/cpuinfo +
 	// region (see family.go); never changes within a host-agent process
 	// lifetime. The empty-string default means "host predates this
 	// taxonomy" and the CP treats it as no-cross-host-migration —
 	// safe degradation, never silent misclassification.
-	hostFamily  = family.Detect(region)
-	publicIP    = envOr("PUBLIC_IP", "")
-	dataRoot    = envOr("DATA_ROOT", "/var/dnah/data")
-	hostIDFile  = envOr("HOST_ID_FILE", "/var/lib/daytonah/host-id")
+	hostFamily = family.Detect(region)
+	publicIP   = envOr("PUBLIC_IP", "")
+	dataRoot   = envOr("DATA_ROOT", "/var/dnah/data")
+	hostIDFile = envOr("HOST_ID_FILE", "/var/lib/daytonah/host-id")
 	// Long-lived host api key persisted across restarts. Written the first
 	// time /register returns one (i.e. when we registered via a bootstrap
 	// token). On every subsequent restart we load it and use it as the
@@ -72,8 +71,12 @@ var (
 // loadOrInitHostID reads /var/lib/daytonah/host-id (persisted across restarts)
 // or returns "" so register() will create a new one.
 func loadHostID() string {
-	if hostID != "" { return hostID }
-	if b, err := os.ReadFile(hostIDFile); err == nil { return strings.TrimSpace(string(b)) }
+	if hostID != "" {
+		return hostID
+	}
+	if b, err := os.ReadFile(hostIDFile); err == nil {
+		return strings.TrimSpace(string(b))
+	}
 	return ""
 }
 func saveHostID(id string) {
@@ -107,24 +110,25 @@ func saveHostKey(token string) {
 
 // In-memory registry of running VM processes (by sandbox id).
 type vmEntry struct {
-	cmd      *exec.Cmd
+	cmd *exec.Cmd
 	// virtiofsdCmd is the per-sandbox virtio-fs daemon. It exports
 	// <jailDir>/share to the guest (mounted at /mnt/dnah-share by dnah-init).
 	// nil when the host-agent was built/run against an older spawn path; we
 	// always start one on new spawns.
 	virtiofsdCmd *exec.Cmd
-	jailDir  string
-	apiSock  string
-	vsockCid uint32
-	tapName  string
-	ip       string  // 10.42.0.X
-	mac      string
+	jailDir      string
+	apiSock      string
+	vsockCid     uint32
+	tapName      string
+	ip           string // 10.42.0.X
+	mac          string
 	// cpu + ramMb track the resource spec so we can recreate the per-VM
 	// cgroup scope on stop/start cycles (loadAndResume). 0 when launched
 	// by older code paths that didn't carry the spec through.
 	cpu   int
 	ramMb int
 }
+
 var (
 	vmsMu sync.Mutex
 	vms   = map[string]*vmEntry{}
@@ -154,15 +158,23 @@ var (
 // shipped VERSION file. Cached after the first successful read because the
 // content doesn't change between installs.
 var installedVersionCache string
-var installedVersionRead  bool
+var installedVersionRead bool
+
 func readInstalledVersion() string {
-	if installedVersionRead { return installedVersionCache }
+	if installedVersionRead {
+		return installedVersionCache
+	}
 	installedVersionRead = true
 	data, err := os.ReadFile("/etc/platinum/install-version")
-	if err != nil { return "" }
+	if err != nil {
+		return ""
+	}
 	for _, line := range strings.Split(string(data), "\n") {
 		s := strings.TrimSpace(line)
-		if s != "" { installedVersionCache = s; return s }
+		if s != "" {
+			installedVersionCache = s
+			return s
+		}
 	}
 	return ""
 }
@@ -184,7 +196,9 @@ func s3RestoreCtx(parent context.Context) (context.Context, context.CancelFunc) 
 
 func parseEnvInt(k string, dflt int) int {
 	v := os.Getenv(k)
-	if v == "" { return dflt }
+	if v == "" {
+		return dflt
+	}
 	n := 0
 	fmt.Sscanf(v, "%d", &n)
 	return n
@@ -200,8 +214,8 @@ func parseEnvInt(k string, dflt int) int {
 // see the env on first start. Replaces the prior base64-on-cmdline trick that
 // silently truncated past the ~1KB Linux COMMAND_LINE_SIZE ceiling.
 var (
-	envVarsMu       sync.Mutex
-	pendingEnvVars  = map[string]map[string]string{}
+	envVarsMu      sync.Mutex
+	pendingEnvVars = map[string]map[string]string{}
 )
 
 // Warm-pool snapshot builders set skipVirtiofs=true on sandbox.create. Drained
@@ -209,12 +223,13 @@ var (
 // snapshot/restore cannot replay a vhost-user virtio-fs handshake across
 // processes — restoring against a fresh virtiofsd hangs CH silently.
 var (
-	skipVirtiofsMu        sync.Mutex
+	skipVirtiofsMu         sync.Mutex
 	skipVirtiofsForSandbox = map[string]bool{}
 )
 
 func consumeSkipVirtiofs(sandboxID string) bool {
-	skipVirtiofsMu.Lock(); defer skipVirtiofsMu.Unlock()
+	skipVirtiofsMu.Lock()
+	defer skipVirtiofsMu.Unlock()
 	v := skipVirtiofsForSandbox[sandboxID]
 	delete(skipVirtiofsForSandbox, sandboxID)
 	return v
@@ -223,9 +238,12 @@ func consumeSkipVirtiofs(sandboxID string) bool {
 // consumePendingEnv drains and returns the per-sandbox env map. Caller is
 // responsible for writing it into the overlay rootfs before CH boots.
 func consumePendingEnv(sandboxID string) map[string]string {
-	envVarsMu.Lock(); defer envVarsMu.Unlock()
+	envVarsMu.Lock()
+	defer envVarsMu.Unlock()
 	m, ok := pendingEnvVars[sandboxID]
-	if !ok || len(m) == 0 { return nil }
+	if !ok || len(m) == 0 {
+		return nil
+	}
 	delete(pendingEnvVars, sandboxID)
 	return m
 }
@@ -245,20 +263,33 @@ var envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 //   - cmdline has a ~1KB ceiling on Linux x86 (COMMAND_LINE_SIZE)
 //   - cmdline truncation is silent — dnah-init's parse just sees garbage
 //   - real envs (Kortix session env ≈ 1.5KB) blow past it routinely
+//
 // Why a file in the overlay instead of post-boot vsock writeFile:
 //   - services started by s6/init at boot would already be running with
 //     empty env by the time the post-boot write lands → permanent broken
 //     state unless the supervisor restarts
+//
 // fly.io's `/fly/run.json` and superfly/init-snapshot do exactly this.
 func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir string) error {
-	if len(env) == 0 { return nil }
+	if len(env) == 0 {
+		return nil
+	}
 	var b strings.Builder
 	for k, v := range env {
-		if !envKeyRE.MatchString(k) { continue }
-		if strings.ContainsAny(v, "\n\x00") { continue }
-		b.WriteString(k); b.WriteByte('='); b.WriteString(v); b.WriteByte('\n')
+		if !envKeyRE.MatchString(k) {
+			continue
+		}
+		if strings.ContainsAny(v, "\n\x00") {
+			continue
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(v)
+		b.WriteByte('\n')
 	}
-	if b.Len() == 0 { return nil }
+	if b.Len() == 0 {
+		return nil
+	}
 	// Stage the env contents on the host filesystem — debugfs `write` copies
 	// from a host path into the ext4 image. Live in jailDir so cleanup tracks
 	// the sandbox lifecycle.
@@ -281,7 +312,6 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 }
 
 // setupTAP / teardownTAP moved to network.go.
-
 
 // tuneKSM sets aggressive KSM parameters at startup. Default is pages_to_scan=100 +
 // sleep_millisecs=100; we crank it up so cross-clone page dedup converges faster
@@ -391,7 +421,9 @@ func main() {
 		log.Printf("[host-agent] using persisted host api key from %s", hostKeyFile)
 	}
 	id, err := register()
-	if err != nil { log.Fatalf("register: %v", err) }
+	if err != nil {
+		log.Fatalf("register: %v", err)
+	}
 	hostID = id
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
@@ -418,7 +450,9 @@ func main() {
 	sweepOrphanCH()
 	go func() {
 		t := time.NewTicker(60 * time.Second)
-		for range t.C { sweepOrphanCH() }
+		for range t.C {
+			sweepOrphanCH()
+		}
 	}()
 	// 1.7. Sweep orphan tuntap devices — created by setupTAP but never
 	// successfully claimed by CH (rootfs flock, bridge cap, OOM, …). Without
@@ -428,7 +462,9 @@ func main() {
 	sweepOrphanTaps()
 	go func() {
 		t := time.NewTicker(5 * time.Minute)
-		for range t.C { sweepOrphanTaps() }
+		for range t.C {
+			sweepOrphanTaps()
+		}
 	}()
 	// 1.8. Evict materialized template rootfs.ext4 files whose template
 	// hasn't been touched in PT_TEMPLATE_EVICT_AFTER_HOURS (default 72).
@@ -440,7 +476,9 @@ func main() {
 	// (the threshold is measured in days).
 	go func() {
 		t := time.NewTicker(1 * time.Hour)
-		for range t.C { sweepUnusedTemplateRootfs() }
+		for range t.C {
+			sweepUnusedTemplateRootfs()
+		}
 	}()
 	// Fallback chmod for vsock.sock — the primary path is the per-spawn
 	// goroutine inside startVM (100×20 ms = 2 s of polling). This catches
@@ -452,12 +490,18 @@ func main() {
 		t := time.NewTicker(30 * time.Second)
 		for range t.C {
 			entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
-			if err != nil { continue }
+			if err != nil {
+				continue
+			}
 			for _, e := range entries {
-				if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") { continue }
+				if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") {
+					continue
+				}
 				p := filepath.Join(dataRoot, "vms", e.Name(), "vsock.sock")
 				st, err := os.Stat(p)
-				if err != nil { continue }
+				if err != nil {
+					continue
+				}
 				if st.Mode().Perm() != 0o666 {
 					_ = os.Chmod(p, 0o666)
 				}
@@ -574,8 +618,13 @@ func runSelfTestAndMarkReady() error {
 	}
 	var builderOk bool
 	for _, p := range builderCandidates {
-		if p == "" { continue }
-		if _, err := os.Stat(p); err == nil { builderOk = true; break }
+		if p == "" {
+			continue
+		}
+		if _, err := os.Stat(p); err == nil {
+			builderOk = true
+			break
+		}
 	}
 	if !builderOk {
 		return fmt.Errorf("template-from-docker.sh not found at /opt/platinum/infra/scripts/ or $PT_TEMPLATE_BUILDER — install bundle incomplete")
@@ -608,9 +657,9 @@ func runSelfTestAndMarkReady() error {
 		modBase := "/lib/modules/" + kver + "/kernel"
 		// Look for either .ko or .ko.zst — zstd will decompress at build time.
 		mustHave := []struct{ subdir, base string }{
-			{"net/vmw_vsock",   "vsock"},
-			{"net/vmw_vsock",   "vmw_vsock_virtio_transport"},
-			{"fs/fuse",         "virtiofs"},
+			{"net/vmw_vsock", "vsock"},
+			{"net/vmw_vsock", "vmw_vsock_virtio_transport"},
+			{"fs/fuse", "virtiofs"},
 		}
 		for _, m := range mustHave {
 			hits, _ := filepath.Glob(filepath.Join(modBase, m.subdir, m.base+".ko*"))
@@ -652,16 +701,28 @@ func register() (string, error) {
 	// provider that booted this host. Empty for manually-deployed hosts, in
 	// which case the CP just stores empty strings and the host shows up as
 	// 'provider=' in admin views (no FK link to cloud_providers).
-	if v := os.Getenv("PROVIDER");             v != "" { body["provider"]           = v }
-	if v := os.Getenv("PROVIDER_INSTANCE_ID"); v != "" { body["providerInstanceId"] = v }
-	if v := os.Getenv("PROVIDER_REGION");      v != "" { body["providerRegion"]     = v }
-	if v := os.Getenv("PROVIDER_ID");          v != "" { body["providerId"]         = v }
-	if hostID == "" { delete(body, "id") }
+	if v := os.Getenv("PROVIDER"); v != "" {
+		body["provider"] = v
+	}
+	if v := os.Getenv("PROVIDER_INSTANCE_ID"); v != "" {
+		body["providerInstanceId"] = v
+	}
+	if v := os.Getenv("PROVIDER_REGION"); v != "" {
+		body["providerRegion"] = v
+	}
+	if v := os.Getenv("PROVIDER_ID"); v != "" {
+		body["providerId"] = v
+	}
+	if hostID == "" {
+		delete(body, "id")
+	}
 	var resp struct {
 		ID     string `json:"id"`
-		ApiKey string `json:"api_key"`  // returned only on bootstrap-token-authed registers
+		ApiKey string `json:"api_key"` // returned only on bootstrap-token-authed registers
 	}
-	if err := postJSON("/internal/hosts/register", body, &resp); err != nil { return "", err }
+	if err := postJSON("/internal/hosts/register", body, &resp); err != nil {
+		return "", err
+	}
 	// Swap in the long-lived key for every subsequent request. The bootstrap
 	// token we used to call /register has just been marked usedAt and would
 	// 401 on the next /commands/poll. Persist + adopt the new key.
@@ -684,21 +745,27 @@ func heartbeatLoop(ctx context.Context) {
 	primeCPUStat()
 	for {
 		select {
-		case <-ctx.Done(): return
+		case <-ctx.Done():
+			return
 		case <-t.C:
 			tick++
 			vmsMu.Lock()
 			owned := make([]string, 0, len(vms))
 			inMap := make(map[string]struct{}, len(vms))
-			for id := range vms { owned = append(owned, id); inMap[id] = struct{}{} }
+			for id := range vms {
+				owned = append(owned, id)
+				inMap[id] = struct{}{}
+			}
 			vmsMu.Unlock()
-			body := map[string]any{ "ownedSandboxes": owned }
+			body := map[string]any{"ownedSandboxes": owned}
 			// Stamp the snapshot-compatibility family on every heartbeat. The
 			// register-time field is the canonical source on bootstrap; this
 			// line is the "in-place upgrade" path — a host that registered
 			// before family existed will populate hosts.family on its next
 			// heartbeat without operator action. Cheap (one short string).
-			if hostFamily != "" { body["family"] = hostFamily }
+			if hostFamily != "" {
+				body["family"] = hostFamily
+			}
 			// Advertise S3/CAS capability so the migration path knows whether
 			// the cross-host fast-resume CAS pull is available on this host.
 			// Without this, the CP can't tell if `sandbox.fetch_snap` would
@@ -712,11 +779,11 @@ func heartbeatLoop(ctx context.Context) {
 			// without needing per-host Prometheus scraping. Sent every tick
 			// because it's tiny (one int) and rapidly-changing.
 			if pct, steal, loadAvg, ok := readCPUUsedAndStealPct(); ok {
-				body["cpuUsedPct"]  = pct
+				body["cpuUsedPct"] = pct
 				body["cpuStealPct"] = steal
-				body["loadAvg1"]    = loadAvg
+				body["loadAvg1"] = loadAvg
 			}
-			if tick % 6 == 0 {
+			if tick%6 == 0 {
 				if dirs := jailDirsNotInVMs(inMap); len(dirs) > 0 {
 					body["diskJailDirs"] = dirs
 				}
@@ -746,7 +813,7 @@ func heartbeatLoop(ctx context.Context) {
 					diskUsageEveryN = n
 				}
 			}
-			if tick % diskUsageEveryN == 0 {
+			if tick%diskUsageEveryN == 0 {
 				body["diskUsage"] = scanDiskUsage()
 			}
 			// Per-sandbox in-VM rootfs % (statfs over vsock). Sampled every
@@ -761,16 +828,29 @@ func heartbeatLoop(ctx context.Context) {
 					vmDiskEveryN = n
 				}
 			}
-			if tick % vmDiskEveryN == 0 && len(owned) > 0 {
+			if tick%vmDiskEveryN == 0 && len(owned) > 0 {
 				type sbxDiskEntry struct {
 					SandboxID  string `json:"sandboxId"`
 					TotalBytes int64  `json:"totalBytes"`
 					AvailBytes int64  `json:"availBytes"`
 					UsedPct    int    `json:"usedPct"`
 				}
+				// Per-sandbox guest-agent liveness (advisory). The disk RPC below is a
+				// vsock round-trip to the in-VM agent, so its success IS a liveness probe
+				// — reuse it. Closes the "state=running but exec→504, agent dead" blind
+				// spot: the CP exposes agent_ready so a wedged guest is visible. Fail-open
+				// — NEVER used to flip state (a transient 2s vsock miss must not kill a VM).
+				type sbxAgentEntry struct {
+					SandboxID string `json:"sandboxId"`
+					Ready     bool   `json:"ready"`
+				}
+				type sbxProbe struct {
+					disk  *sbxDiskEntry
+					agent sbxAgentEntry
+				}
 				const concurrency = 8
 				sem := make(chan struct{}, concurrency)
-				results := make(chan sbxDiskEntry, len(owned))
+				results := make(chan sbxProbe, len(owned))
 				var wg sync.WaitGroup
 				for _, sid := range owned {
 					wg.Add(1)
@@ -778,16 +858,28 @@ func heartbeatLoop(ctx context.Context) {
 					go func(id string) {
 						defer wg.Done()
 						defer func() { <-sem }()
-						d, err := guestDiskStatsFor(id)
-						if err != nil || d == nil { return }
-						results <- sbxDiskEntry{SandboxID: id, TotalBytes: d.TotalBytes, AvailBytes: d.AvailBytes, UsedPct: d.UsedPct}
+						// Liveness via ping (universal across agent versions); disk via
+						// disk_stats (best-effort — older baked agents lack the op).
+						alive, d := guestProbe(id)
+						pr := sbxProbe{agent: sbxAgentEntry{SandboxID: id, Ready: alive}}
+						if d != nil {
+							pr.disk = &sbxDiskEntry{SandboxID: id, TotalBytes: d.TotalBytes, AvailBytes: d.AvailBytes, UsedPct: d.UsedPct}
+						}
+						results <- pr
 					}(sid)
 				}
 				wg.Wait()
 				close(results)
 				out := make([]sbxDiskEntry, 0, len(owned))
-				for r := range results { out = append(out, r) }
+				agents := make([]sbxAgentEntry, 0, len(owned))
+				for r := range results {
+					if r.disk != nil {
+						out = append(out, *r.disk)
+					}
+					agents = append(agents, r.agent)
+				}
 				body["sandboxDiskStats"] = out
+				body["sandboxAgentReady"] = agents
 
 				// Per-sandbox host-side resource usage, read straight from the
 				// VM's cgroup v2 scope (cpu.stat usage_usec = cumulative CPU-µs
@@ -803,10 +895,14 @@ func heartbeatLoop(ctx context.Context) {
 				res := make([]sbxResEntry, 0, len(owned))
 				for _, sid := range owned {
 					cpu, mem, ok := cgroupResStatsFor(sid)
-					if !ok { continue }
+					if !ok {
+						continue
+					}
 					res = append(res, sbxResEntry{SandboxID: sid, CPUUsageUsec: cpu, MemCurrentBytes: mem})
 				}
-				if len(res) > 0 { body["sandboxResStats"] = res }
+				if len(res) > 0 {
+					body["sandboxResStats"] = res
+				}
 			}
 			// Chunk-warmer: tell CP which templates we've pre-cached chunks
 			// for. CP responds with the list of templates we should still
@@ -823,17 +919,19 @@ func heartbeatLoop(ctx context.Context) {
 			if v := readInstalledVersion(); v != "" {
 				body["installedVersion"] = v
 			}
-			var resp struct{
-				Stale     []string `json:"stale"`
-				ReapDisk  []string `json:"reapDisk"`
-					ReapTemplates []string `json:"reapTemplates"`
-				Warm      []struct{
+			var resp struct {
+				Stale         []string `json:"stale"`
+				ReapDisk      []string `json:"reapDisk"`
+				ReapTemplates []string `json:"reapTemplates"`
+				Warm          []struct {
 					TemplateID    string `json:"templateId"`
 					ManifestS3Key string `json:"manifestS3Key"`
 					TotalSize     int64  `json:"totalSizeBytes"`
 				} `json:"warm"`
 			}
-			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil { continue }
+			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
+				continue
+			}
 			if casWarm != nil && len(resp.Warm) > 0 {
 				targets := make([]cas.WarmTarget, 0, len(resp.Warm))
 				for _, w := range resp.Warm {
@@ -856,15 +954,17 @@ func heartbeatLoop(ctx context.Context) {
 			if n := len(resp.ReapDisk); n > 0 {
 				log.Printf("[host-agent] heartbeat: reaped %d orphan jaildirs", n)
 			}
-				for _, name := range resp.ReapTemplates {
-					if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") { continue }
-					if err := os.RemoveAll(filepath.Join(dataRoot, "templates", name)); err != nil {
-						log.Printf("[host-agent] heartbeat: reap-template %s failed: %v", name, err)
-					}
+			for _, name := range resp.ReapTemplates {
+				if name == "" || name == "_kernel" || name == "." || name == ".." || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
+					continue
 				}
-				if n := len(resp.ReapTemplates); n > 0 {
-					log.Printf("[host-agent] heartbeat: reaped %d orphaned template dir(s)", n)
+				if err := os.RemoveAll(filepath.Join(dataRoot, "templates", name)); err != nil {
+					log.Printf("[host-agent] heartbeat: reap-template %s failed: %v", name, err)
 				}
+			}
+			if n := len(resp.ReapTemplates); n > 0 {
+				log.Printf("[host-agent] heartbeat: reaped %d orphaned template dir(s)", n)
+			}
 		}
 	}
 }
@@ -874,15 +974,25 @@ func heartbeatLoop(ctx context.Context) {
 // (vs e.g. stopped sandboxes that need their disk kept around for resume).
 func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
-	if err != nil { return nil }
+	if err != nil {
+		return nil
+	}
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() { continue }
+		if !e.IsDir() {
+			continue
+		}
 		name := e.Name()
-		if !strings.HasPrefix(name, "sbx_") { continue }
-		if _, tracked := inMap[name]; tracked { continue }
+		if !strings.HasPrefix(name, "sbx_") {
+			continue
+		}
+		if _, tracked := inMap[name]; tracked {
+			continue
+		}
 		out = append(out, name)
-		if len(out) >= 5000 { break }   // CP-side hard cap; don't blow the request body
+		if len(out) >= 5000 {
+			break
+		} // CP-side hard cap; don't blow the request body
 	}
 	return out
 }
@@ -894,16 +1004,24 @@ func jailDirsNotInVMs(inMap map[string]struct{}) []string {
 func reapStaleVM(sandboxID string) {
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
-	if ok { delete(vms, sandboxID) }
+	if ok {
+		delete(vms, sandboxID)
+	}
 	vmsMu.Unlock()
-	if !ok { return }
+	if !ok {
+		return
+	}
 	// Kill the CH process associated with this api.sock
 	if out, err := exec.Command("pgrep", "-f", v.apiSock).Output(); err == nil {
 		for _, pid := range strings.Fields(string(out)) {
-			if p, err := strconv.Atoi(pid); err == nil { syscall.Kill(p, syscall.SIGKILL) }
+			if p, err := strconv.Atoi(pid); err == nil {
+				syscall.Kill(p, syscall.SIGKILL)
+			}
 		}
 	}
-	if v.tapName != "" { _ = exec.Command("sudo", "ip", "link", "del", v.tapName).Run() }
+	if v.tapName != "" {
+		_ = exec.Command("sudo", "ip", "link", "del", v.tapName).Run()
+	}
 	// Release any GPUs the reaped VM was holding back to the pool. Without this,
 	// VFIO group stayed busy in /dev/vfio/<n> (open fd on the dead CH process)
 	// AND gpuInUse still pointed at the sandbox — so the next spawn requesting
@@ -912,16 +1030,21 @@ func reapStaleVM(sandboxID string) {
 	// dangling CUDA context on the silicon.
 	vmGpuAssignmentsMu.Lock()
 	bdfs, hadGpus := vmGpuAssignments[sandboxID]
-	if hadGpus { delete(vmGpuAssignments, sandboxID) }
+	if hadGpus {
+		delete(vmGpuAssignments, sandboxID)
+	}
 	vmGpuAssignmentsMu.Unlock()
-	if hadGpus { releaseGPUs(bdfs) }
+	if hadGpus {
+		releaseGPUs(bdfs)
+	}
 	_ = os.RemoveAll(v.jailDir)
 }
 
 func pollLoop(ctx context.Context) {
 	for {
 		select {
-		case <-ctx.Done(): return
+		case <-ctx.Done():
+			return
 		default:
 		}
 		var cmds []hostCommand
@@ -941,17 +1064,19 @@ func pollLoop(ctx context.Context) {
 }
 
 type hostCommand struct {
-	ID         string          `json:"id"`
-	HostID     string          `json:"host_id"`
-	SandboxID  *string         `json:"sandbox_id"`
-	Op         string          `json:"op"`
-	Payload    json.RawMessage `json:"payload"`
+	ID        string          `json:"id"`
+	HostID    string          `json:"host_id"`
+	SandboxID *string         `json:"sandbox_id"`
+	Op        string          `json:"op"`
+	Payload   json.RawMessage `json:"payload"`
 }
 
 func handle(ctx context.Context, c hostCommand) {
 	t0 := time.Now()
 	sbxLabel := ""
-	if c.SandboxID != nil { sbxLabel = *c.SandboxID }
+	if c.SandboxID != nil {
+		sbxLabel = *c.SandboxID
+	}
 	log.Printf("[host-agent] cmd %s op=%s sbx=%s", c.ID, c.Op, sbxLabel)
 	var (
 		result      any
@@ -961,16 +1086,16 @@ func handle(ctx context.Context, c hostCommand) {
 	switch c.Op {
 	case "sandbox.create":
 		var p struct {
-			SandboxID    string `json:"sandboxId"`
-			CPU          int    `json:"cpu"`
-			RamMb        int    `json:"ramMb"`
-			DiskGb       int    `json:"diskGb"`
-			Gpus         int    `json:"gpus"`
-			VsockCid     uint32 `json:"vsockCid"`
-			KernelPath   string `json:"kernelPath"`
-			RootfsPath   string `json:"rootfsPath"`
+			SandboxID    string            `json:"sandboxId"`
+			CPU          int               `json:"cpu"`
+			RamMb        int               `json:"ramMb"`
+			DiskGb       int               `json:"diskGb"`
+			Gpus         int               `json:"gpus"`
+			VsockCid     uint32            `json:"vsockCid"`
+			KernelPath   string            `json:"kernelPath"`
+			RootfsPath   string            `json:"rootfsPath"`
 			EnvVars      map[string]string `json:"envVars"`
-			SkipVirtiofs bool   `json:"skipVirtiofs,omitempty"`
+			SkipVirtiofs bool              `json:"skipVirtiofs,omitempty"`
 			// Chunked-template materialization: when control plane has chunked the
 			// template into S3, it sends the manifest key + expected size so the
 			// host-agent can fetch it on demand. Legacy templates leave these
@@ -978,7 +1103,7 @@ func handle(ctx context.Context, c hostCommand) {
 			TemplateID     string `json:"templateId,omitempty"`
 			ManifestS3Key  string `json:"manifestS3Key,omitempty"`
 			TotalSizeBytes int64  `json:"totalSizeBytes,omitempty"`
-			Volumes      []struct {
+			Volumes        []struct {
 				ID          string `json:"id"`
 				BackingPath string `json:"backingPath"`
 				MountPath   string `json:"mountPath"`
@@ -1003,14 +1128,18 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		// Stash envVars for startVM to fold into the kernel cmdline.
 		if p.EnvVars != nil {
-			envVarsMu.Lock(); pendingEnvVars[p.SandboxID] = p.EnvVars; envVarsMu.Unlock()
+			envVarsMu.Lock()
+			pendingEnvVars[p.SandboxID] = p.EnvVars
+			envVarsMu.Unlock()
 		}
 		// Warm-pool snapshot builders set skipVirtiofs=true. CH snapshot/restore
 		// cannot recover the vhost-user virtio-fs handshake state across
 		// processes — restoring against a fresh virtiofsd hangs CH silently.
 		// So pool-built snapshots must boot without --fs.
 		if p.SkipVirtiofs {
-			skipVirtiofsMu.Lock(); skipVirtiofsForSandbox[p.SandboxID] = true; skipVirtiofsMu.Unlock()
+			skipVirtiofsMu.Lock()
+			skipVirtiofsForSandbox[p.SandboxID] = true
+			skipVirtiofsMu.Unlock()
 		}
 		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
 		log.Printf("[perf] %s startVM=%dms", p.SandboxID, time.Since(t0).Milliseconds())
@@ -1037,9 +1166,15 @@ func handle(ctx context.Context, c hostCommand) {
 			TimeoutMs int      `json:"timeoutMs"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		if p.TimeoutMs == 0 { p.TimeoutMs = 30000 }
+		if p.TimeoutMs == 0 {
+			p.TimeoutMs = 30000
+		}
 		res, err := guestExec(p.SandboxID, p.Cmd, time.Duration(p.TimeoutMs)*time.Millisecond)
-		if err != nil { errMsg = err.Error() } else { result = res }
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			result = res
+		}
 
 	case "sandbox.delete":
 		var p struct {
@@ -1052,11 +1187,11 @@ func handle(ctx context.Context, c hostCommand) {
 
 	case "sandbox.snapshot":
 		var p struct {
-			SandboxID     string   `json:"sandboxId"`
-			SnapshotID    string   `json:"snapshotId"`
-			ScrubEnv      []string `json:"scrubEnv,omitempty"`
-			ClearTmp      bool     `json:"clearTmp,omitempty"`
-			ClearSSHKeys  bool     `json:"clearSshKeys,omitempty"`
+			SandboxID    string   `json:"sandboxId"`
+			SnapshotID   string   `json:"snapshotId"`
+			ScrubEnv     []string `json:"scrubEnv,omitempty"`
+			ClearTmp     bool     `json:"clearTmp,omitempty"`
+			ClearSSHKeys bool     `json:"clearSshKeys,omitempty"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Per-source mutex: parallel /fork calls each post their own
@@ -1068,8 +1203,12 @@ func handle(ctx context.Context, c hostCommand) {
 		mu, release := snapTemplateLock("snap:" + p.SandboxID)
 		mu.Lock()
 		res, err := snapshotVM(p.SandboxID, p.SnapshotID, p.ScrubEnv, p.ClearTmp, p.ClearSSHKeys)
-		release()    // unlock + reap the per-sandbox map entry
-		if err != nil { errMsg = err.Error() } else { result = res }
+		release() // unlock + reap the per-sandbox map entry
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			result = res
+		}
 
 	case "sandbox.restore":
 		var p struct {
@@ -1118,7 +1257,9 @@ func handle(ctx context.Context, c hostCommand) {
 		// remove the local hot dir AND the local archive copy. Sandbox must
 		// already be stopped (no live CH). Daytona-style: archive is the
 		// "source of truth in object storage" tier.
-		var p struct{ SandboxID string `json:"sandboxId"` }
+		var p struct {
+			SandboxID string `json:"sandboxId"`
+		}
 		_ = json.Unmarshal(c.Payload, &p)
 		src := filepath.Join(dataRoot, "vms", p.SandboxID)
 		archDir := filepath.Join(dataRoot, "archive")
@@ -1150,10 +1291,20 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		result = map[string]any{
 			"ok": true, "path": archPath,
-			"sizeBytes": func() int64 { if fi != nil { return fi.Size() }; return 0 }(),
-			"s3Bucket": func() string { if s3Client != nil { return s3Client.Bucket() }; return "" }(),
-			"s3Key":    s3Key,
-			"s3ETag":   s3ETag,
+			"sizeBytes": func() int64 {
+				if fi != nil {
+					return fi.Size()
+				}
+				return 0
+			}(),
+			"s3Bucket": func() string {
+				if s3Client != nil {
+					return s3Client.Bucket()
+				}
+				return ""
+			}(),
+			"s3Key":  s3Key,
+			"s3ETag": s3ETag,
 		}
 		_ = os.RemoveAll(src)
 		log.Printf("[host-agent] sandbox %s archived (local=%s s3Key=%s)", p.SandboxID, archPath, s3Key)
@@ -1210,13 +1361,17 @@ func handle(ctx context.Context, c hostCommand) {
 		// process is up. File-level backup is what most agent workloads
 		// actually need (durable disk; throw-away RAM) and it restores
 		// reliably via a fresh boot path.
-		var p struct{ SandboxID string `json:"sandboxId"` }
+		var p struct {
+			SandboxID string `json:"sandboxId"`
+		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if s3Client == nil {
 			errMsg = "sandbox.backup needs PT_S3_* configured (no point taking a backup that can't survive host loss)"
 			break
 		}
-		vmsMu.Lock(); v, ok := vms[p.SandboxID]; vmsMu.Unlock()
+		vmsMu.Lock()
+		v, ok := vms[p.SandboxID]
+		vmsMu.Unlock()
 		if !ok || v.apiSock == "" {
 			errMsg = fmt.Sprintf("sandbox %s not running on this host", p.SandboxID)
 			break
@@ -1398,11 +1553,17 @@ func handle(ctx context.Context, c hostCommand) {
 			dst := fmt.Sprintf("%s:%s/", p.TargetHost, p.TargetPath)
 			out, err = exec.Command("rsync", "-a", "-e", "ssh -o StrictHostKeyChecking=accept-new", src, dst).CombinedOutput()
 		}
-		if err != nil { errMsg = fmt.Sprintf("transfer: %v: %s", err, string(out)) } else { result = map[string]any{"ok": true} }
+		if err != nil {
+			errMsg = fmt.Sprintf("transfer: %v: %s", err, string(out))
+		} else {
+			result = map[string]any{"ok": true}
+		}
 
 	case "sandbox.delete_dir":
 		// Remove a sandbox's jail dir on this host. Used for cleanup after migration.
-		var p struct{ SandboxID string `json:"sandboxId"` }
+		var p struct {
+			SandboxID string `json:"sandboxId"`
+		}
 		_ = json.Unmarshal(c.Payload, &p)
 		_ = os.RemoveAll(filepath.Join(dataRoot, "vms", p.SandboxID))
 		result = map[string]any{"ok": true}
@@ -1467,9 +1628,9 @@ func handle(ctx context.Context, c hostCommand) {
 		// Apply a per-sandbox egress policy as nftables rules on the sandbox's TAP.
 		// Modes: "allow" (default-allow, deny listed cidrs) or "deny" (default-deny,
 		// allow listed cidrs). Same threat-model coverage as CubeVS's eBPF egress.
-		var p struct{
-			SandboxID string `json:"sandboxId"`
-			Mode      string `json:"mode"`            // "allow" or "deny"
+		var p struct {
+			SandboxID string   `json:"sandboxId"`
+			Mode      string   `json:"mode"` // "allow" or "deny"
 			CIDRs     []string `json:"cidrs"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
@@ -1480,7 +1641,9 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "sandbox.stop":
-		var p struct{ SandboxID string `json:"sandboxId"` }
+		var p struct {
+			SandboxID string `json:"sandboxId"`
+		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if err := pauseAndSave(p.SandboxID); err != nil {
 			errMsg = err.Error()
@@ -1616,19 +1779,23 @@ func handle(ctx context.Context, c hostCommand) {
 		muT.Lock()
 		res, err := snapshotTemplate(p.SandboxID, p.TemplateName)
 		releaseT()
-		if err != nil { errMsg = err.Error() } else { result = res }
+		if err != nil {
+			errMsg = err.Error()
+		} else {
+			result = res
+		}
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
 	case "template.build_from_spec":
 		var p struct {
-			TemplateID   string            `json:"templateId"`
-			TemplateName string            `json:"templateName"`
-			BaseImage    string            `json:"baseImage"`
-			Steps        []map[string]any  `json:"steps"`
-			Entrypoint   string            `json:"entrypoint"`
-			ReadyCmd     string            `json:"readyCmd"`
-			SizeMb       int               `json:"sizeMb"`
-			RootfsPath   string            `json:"rootfsPath"`
+			TemplateID   string           `json:"templateId"`
+			TemplateName string           `json:"templateName"`
+			BaseImage    string           `json:"baseImage"`
+			Steps        []map[string]any `json:"steps"`
+			Entrypoint   string           `json:"entrypoint"`
+			ReadyCmd     string           `json:"readyCmd"`
+			SizeMb       int              `json:"sizeMb"`
+			RootfsPath   string           `json:"rootfsPath"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		res, err := buildTemplateFromSpec(p.TemplateID, p.TemplateName, p.BaseImage, p.Steps, p.Entrypoint, p.SizeMb, p.RootfsPath)
@@ -1638,7 +1805,9 @@ func handle(ctx context.Context, c hostCommand) {
 		} else {
 			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
 			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
-				for k, v := range extra { result.(map[string]any)[k] = v }
+				for k, v := range extra {
+					result.(map[string]any)[k] = v
+				}
 			}
 		}
 
@@ -1662,7 +1831,9 @@ func handle(ctx context.Context, c hostCommand) {
 			// from this template without it being pinned here. Best-effort —
 			// if it fails the template still works on THIS host (legacy path).
 			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
-				for k, v := range extra { result.(map[string]any)[k] = v }
+				for k, v := range extra {
+					result.(map[string]any)[k] = v
+				}
 			}
 		}
 
@@ -1687,7 +1858,9 @@ func handle(ctx context.Context, c hostCommand) {
 			result = map[string]any{"templateId": p.TemplateID}
 		} else {
 			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath}
-			for k, v := range extra { result.(map[string]any)[k] = v }
+			for k, v := range extra {
+				result.(map[string]any)[k] = v
+			}
 		}
 
 	case "sandbox.restore_clone":
@@ -1713,7 +1886,9 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		path, err := createVolume(p.VolumeID, p.SizeGb)
-		if err != nil { errMsg = err.Error() } else {
+		if err != nil {
+			errMsg = err.Error()
+		} else {
 			result = map[string]any{"path": path, "size_gb": p.SizeGb}
 		}
 
@@ -1733,24 +1908,26 @@ func handle(ctx context.Context, c hostCommand) {
 		// We diff /dev/vd* before/after add-disk to learn the new device path
 		// (CH's add-disk doesn't return the assigned letter), then mount in-VM.
 		var p struct {
-			SandboxID    string `json:"sandboxId"`
-			VolumeID     string `json:"volumeId"`
-			BackingPath  string `json:"backingPath"`
-			MountPath    string `json:"mountPath"`
+			SandboxID   string `json:"sandboxId"`
+			VolumeID    string `json:"volumeId"`
+			BackingPath string `json:"backingPath"`
+			MountPath   string `json:"mountPath"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		dev, err := attachVolume(p.SandboxID, p.VolumeID, p.BackingPath, p.MountPath)
-		if err != nil { errMsg = err.Error() } else {
+		if err != nil {
+			errMsg = err.Error()
+		} else {
 			result = map[string]any{"device_path": dev, "mount_path": p.MountPath}
 		}
 
 	case "volume.detach":
 		// Reverse: umount in-VM, then ch-remote remove-disk.
 		var p struct {
-			SandboxID    string `json:"sandboxId"`
-			VolumeID     string `json:"volumeId"`
-			MountPath    string `json:"mountPath"`
-			DevicePath   string `json:"devicePath"`
+			SandboxID  string `json:"sandboxId"`
+			VolumeID   string `json:"volumeId"`
+			MountPath  string `json:"mountPath"`
+			DevicePath string `json:"devicePath"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		if err := detachVolume(p.SandboxID, p.VolumeID, p.MountPath, p.DevicePath); err != nil {
@@ -1764,14 +1941,18 @@ func handle(ctx context.Context, c hostCommand) {
 	}
 
 	status := "done"
-	if errMsg != "" { status = "failed" }
+	if errMsg != "" {
+		status = "failed"
+	}
 	body := map[string]any{
 		"commandId":    c.ID,
 		"status":       status,
 		"result":       result,
 		"errorMessage": errMsg,
 	}
-	if stateUpdate != nil { body["sandboxStateUpdate"] = stateUpdate }
+	if stateUpdate != nil {
+		body["sandboxStateUpdate"] = stateUpdate
+	}
 	if err := postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil); err != nil {
 		log.Printf("[host-agent] complete error: %v", err)
 	}
@@ -1790,11 +1971,16 @@ type volumeAttach struct {
 // share routes behave like a real REST API instead of always 500'ing.
 func httpStatusForFsErr(err error) int {
 	switch {
-	case err == nil:                      return http.StatusOK
-	case os.IsNotExist(err):              return http.StatusNotFound
-	case os.IsPermission(err):            return http.StatusForbidden
-	case os.IsExist(err):                 return http.StatusConflict
-	default:                              return http.StatusInternalServerError
+	case err == nil:
+		return http.StatusOK
+	case os.IsNotExist(err):
+		return http.StatusNotFound
+	case os.IsPermission(err):
+		return http.StatusForbidden
+	case os.IsExist(err):
+		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
 	}
 }
 
@@ -1842,7 +2028,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 
 	tSV := time.Now()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-	if err := os.MkdirAll(jailDir, 0755); err != nil { return "", err }
+	if err := os.MkdirAll(jailDir, 0755); err != nil {
+		return "", err
+	}
 	apiSock := filepath.Join(jailDir, "api.sock")
 	overlayPath := filepath.Join(jailDir, "rootfs.ext4")
 	// Stale unix sockets from a kill -9'd CH would make the new CH fail
@@ -1892,10 +2080,13 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 
 	// Network: allocate IP + create TAP attached to dnah-br0
 	ipOct, ip, mac, err := allocIP()
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	tapName := fmt.Sprintf("dnah-tap-%d", vsockCid&0xffff) // fits in 15-char IFNAMSIZ
 	if err := setupTAP(tapName, mac); err != nil {
-		releaseIP(ipOct); return "", fmt.Errorf("setupTAP: %w", err)
+		releaseIP(ipOct)
+		return "", fmt.Errorf("setupTAP: %w", err)
 	}
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
 	tTap := time.Now()
@@ -1985,7 +2176,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		assigned := claimGPUs(gpus)
 		if len(assigned) < gpus {
 			releaseGPUs(assigned)
-			teardownTAP(tapName); releaseIP(ipOct)
+			teardownTAP(tapName)
+			releaseIP(ipOct)
 			return "", fmt.Errorf("requested %d GPUs but only %d free", gpus, len(assigned))
 		}
 		for _, bdf := range assigned {
@@ -1997,7 +2189,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		vmGpuAssignmentsMu.Unlock()
 	}
 	cmd := launchCH(sandboxID, cpu, ramMb, args)
-	chLog := openLogShared(jailDir, "ch.log"); cmd.Stdout, cmd.Stderr = chLog, chLog
+	chLog := openLogShared(jailDir, "ch.log")
+	cmd.Stdout, cmd.Stderr = chLog, chLog
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		// The vmEntry isn't tracked until below, so watchCHExit() won't run to
@@ -2010,7 +2203,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			delete(vmGpuAssignments, sandboxID)
 		}
 		vmGpuAssignmentsMu.Unlock()
-		teardownTAP(tapName); releaseIP(ipOct)
+		teardownTAP(tapName)
+		releaseIP(ipOct)
 		return "", fmt.Errorf("ch start: %w", err)
 	}
 	log.Printf("[perf] %s chStart=%dms", sandboxID, time.Since(tTap).Milliseconds())
@@ -2063,13 +2257,19 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 // the actual TAP got swept by sweepOrphanTaps within 5 min, but the IP slot
 // (usedIPs map) and the GPU assignments leaked until host-agent restart.
 func watchCHExit(sandboxID string, cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil { return }
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
 	_ = cmd.Wait()
 	vmsMu.Lock()
 	v, stillTracked := vms[sandboxID]
-	if stillTracked { delete(vms, sandboxID) }
+	if stillTracked {
+		delete(vms, sandboxID)
+	}
 	vmsMu.Unlock()
-	if !stillTracked { return }   // intentional stop/delete already cleaned up
+	if !stillTracked {
+		return
+	} // intentional stop/delete already cleaned up
 	// VM entry was still tracked → CH died unexpectedly.
 	log.Printf("[host-agent] CH for %s died unexpectedly (pid=%d) → publishing failed-start + releasing resources", sandboxID, cmd.Process.Pid)
 
@@ -2077,7 +2277,9 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd) {
 	// even though this wasn't a deliberate stop.
 	if v != nil {
 		killVirtiofsd(v.virtiofsdCmd)
-		if v.tapName != "" { teardownTAP(v.tapName) }
+		if v.tapName != "" {
+			teardownTAP(v.tapName)
+		}
 		if v.ip != "" {
 			var hi, lo int
 			if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
@@ -2096,8 +2298,8 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd) {
 	// We don't have a commandId to attribute it to, so use a synthetic one. The
 	// control plane releases capacity when sandboxStateUpdate.state == 'failed-start'.
 	body := map[string]any{
-		"commandId":   fmt.Sprintf("synthetic-death-%s", sandboxID),
-		"status":      "failed",
+		"commandId":    fmt.Sprintf("synthetic-death-%s", sandboxID),
+		"status":       "failed",
 		"errorMessage": "CH process exited unexpectedly",
 		"sandboxStateUpdate": map[string]any{
 			"sandboxId":    sandboxID,
@@ -2111,31 +2313,35 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd) {
 // createVolume allocates a sparse ext4 file at /var/dnah/data/volumes/<id>.ext4.
 // Returns its full path.
 
-
-
 func str(v any) string { s, _ := v.(string); return s }
 func asStringSlice(v any) []string {
 	out := []string{}
 	if arr, ok := v.([]any); ok {
-		for _, x := range arr { if s, ok := x.(string); ok { out = append(out, s) } }
+		for _, x := range arr {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
 	}
 	return out
 }
 func shellArgs(args []string) string {
 	out := ""
 	for i, a := range args {
-		if i > 0 { out += " " }
+		if i > 0 {
+			out += " "
+		}
 		out += "'" + strings.ReplaceAll(a, "'", "'\\''") + "'"
 	}
 	return out
 }
 func jsonStr(s string) string {
-	b, _ := json.Marshal(s); return string(b)
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 func ulidShort() string {
 	return fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000_000)
 }
-
 
 // recoverRunningVMs scans /var/dnah/data/vms/* for CH processes that survived
 // a host-agent restart. For each one with a live api.sock that responds to
@@ -2154,7 +2360,9 @@ func ulidShort() string {
 func entryFromDisk(sandboxID string) (*vmEntry, error) {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	apiSock := filepath.Join(jailDir, "api.sock")
-	if _, err := os.Stat(apiSock); err != nil { return nil, fmt.Errorf("no api.sock at %s", apiSock) }
+	if _, err := os.Stat(apiSock); err != nil {
+		return nil, fmt.Errorf("no api.sock at %s", apiSock)
+	}
 	// Hard timeout on ch-remote — a stuck CH (kernel-paniced guest, blocked
 	// kthread, etc) leaves api.sock on disk but doesn't reply. Without the
 	// timeout the call hangs forever; recoverRunningVMs (which iterates) then
@@ -2163,19 +2371,29 @@ func entryFromDisk(sandboxID string) (*vmEntry, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "ch-remote", "--api-socket", apiSock, "info").Output()
-	if err != nil { return nil, fmt.Errorf("ch-remote info: %w", err) }
+	if err != nil {
+		return nil, fmt.Errorf("ch-remote info: %w", err)
+	}
 	var info struct {
 		Config struct {
 			Net []struct{ Tap, Mac string } `json:"net"`
 		} `json:"config"`
 	}
-	if err := json.Unmarshal(out, &info); err != nil { return nil, fmt.Errorf("info parse: %w", err) }
-	if len(info.Config.Net) == 0 { return nil, fmt.Errorf("no net device in CH info") }
+	if err := json.Unmarshal(out, &info); err != nil {
+		return nil, fmt.Errorf("info parse: %w", err)
+	}
+	if len(info.Config.Net) == 0 {
+		return nil, fmt.Errorf("no net device in CH info")
+	}
 	tap := info.Config.Net[0].Tap
 	mac := info.Config.Net[0].Mac
 	var hi, lo int
-	if n, _ := fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi); n == 0 { return nil, fmt.Errorf("mac parse hi") }
-	if n, _ := fmt.Sscanf(mac[len(mac)-2:],         "%x", &lo); n == 0 { return nil, fmt.Errorf("mac parse lo") }
+	if n, _ := fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi); n == 0 {
+		return nil, fmt.Errorf("mac parse hi")
+	}
+	if n, _ := fmt.Sscanf(mac[len(mac)-2:], "%x", &lo); n == 0 {
+		return nil, fmt.Errorf("mac parse lo")
+	}
 	return &vmEntry{
 		jailDir: jailDir, apiSock: apiSock, tapName: tap, mac: mac,
 		ip: fmt.Sprintf("10.42.%d.%d", hi, lo),
@@ -2186,33 +2404,48 @@ func entryFromDisk(sandboxID string) (*vmEntry, error) {
 // slot. Pulled out of the recovery helpers so both paths share the same
 // commit step.
 func trackVM(sandboxID string, v *vmEntry) {
-	vmsMu.Lock(); vms[sandboxID] = v; vmsMu.Unlock()
+	vmsMu.Lock()
+	vms[sandboxID] = v
+	vmsMu.Unlock()
 	var hi, lo int
 	if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
-		ipMu.Lock(); usedIPs[(hi<<8)|lo] = true; ipMu.Unlock()
+		ipMu.Lock()
+		usedIPs[(hi<<8)|lo] = true
+		ipMu.Unlock()
 	}
 }
 
 func recoverRunningVMs() {
 	entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	// Parallelize the ch-remote probes so a host with N live VMs doesn't
 	// take N×timeout to come up. Each entryFromDisk runs in its own
 	// goroutine with its own 2 s context (set inside the helper). A
 	// semaphore caps concurrency so we don't fork-bomb ch-remote on a host
 	// with hundreds of jaildirs.
-	type result struct{ name string; v *vmEntry; err error }
+	type result struct {
+		name string
+		v    *vmEntry
+		err  error
+	}
 	const maxParallel = 32
 	sem := make(chan struct{}, maxParallel)
 	var wg sync.WaitGroup
 	resCh := make(chan result, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") { continue }
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "sbx_") {
+			continue
+		}
 		// Cheap pre-check — most jaildirs are stopped (no api.sock); skip the
 		// goroutine spawn entirely for those.
 		apiSock := filepath.Join(dataRoot, "vms", e.Name(), "api.sock")
-		if _, err := os.Stat(apiSock); err != nil { continue }
-		wg.Add(1); sem <- struct{}{}
+		if _, err := os.Stat(apiSock); err != nil {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
 		go func(name string) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -2220,7 +2453,8 @@ func recoverRunningVMs() {
 			resCh <- result{name, v, err}
 		}(e.Name())
 	}
-	wg.Wait(); close(resCh)
+	wg.Wait()
+	close(resCh)
 	recovered := 0
 	for r := range resCh {
 		if r.err != nil {
@@ -2235,7 +2469,9 @@ func recoverRunningVMs() {
 
 func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 	v, err := entryFromDisk(sandboxID)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	trackVM(sandboxID, v)
 	log.Printf("[recover-on-demand] %s reconstructed from disk (ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 	return v, nil
@@ -2251,11 +2487,18 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 // Map deletion happens BEFORE the kill so a concurrent op can't find the
 // half-destroyed entry and try to act on it.
 func teardownVM(sandboxID string, keepDisk bool) {
-	vmsMu.Lock(); v, ok := vms[sandboxID]; delete(vms, sandboxID); vmsMu.Unlock()
-	if !ok { return }
+	vmsMu.Lock()
+	v, ok := vms[sandboxID]
+	delete(vms, sandboxID)
+	vmsMu.Unlock()
+	if !ok {
+		return
+	}
 	killCHAndWait(v.cmd, v.jailDir)
 	killVirtiofsd(v.virtiofsdCmd)
-	if v.tapName != "" { teardownTAP(v.tapName) }
+	if v.tapName != "" {
+		teardownTAP(v.tapName)
+	}
 	if v.ip != "" {
 		var hi, lo int
 		if n, _ := fmt.Sscanf(v.ip, "10.42.%d.%d", &hi, &lo); n == 2 {
@@ -2271,7 +2514,8 @@ func teardownVM(sandboxID string, keepDisk bool) {
 	// VFIO binding so resume gets the same device back).
 	vmGpuAssignmentsMu.Lock()
 	if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
-		releaseGPUs(bdfs); delete(vmGpuAssignments, sandboxID)
+		releaseGPUs(bdfs)
+		delete(vmGpuAssignments, sandboxID)
 	}
 	vmGpuAssignmentsMu.Unlock()
 	_ = os.RemoveAll(v.jailDir)
@@ -2281,10 +2525,14 @@ func teardownVM(sandboxID string, keepDisk bool) {
 func stopVM(sandboxID string)         { teardownVM(sandboxID, false) }
 func stopVMKeepDisk(sandboxID string) { teardownVM(sandboxID, true) }
 
-
 // ───────────────────────── Helpers ─────────────────────────
 
-func envOr(k, def string) string { if v := os.Getenv(k); v != "" { return v }; return def }
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
 
 func openLog(dir, name string) *os.File {
 	f, _ := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
@@ -2307,19 +2555,27 @@ func openLogShared(dir, name string) *os.File {
 
 func postJSON(path string, body, out any) error {
 	var buf bytes.Buffer
-	if body != nil { _ = json.NewEncoder(&buf).Encode(body) }
+	if body != nil {
+		_ = json.NewEncoder(&buf).Encode(body)
+	}
 	req, err := http.NewRequest("POST", cpURL+path, &buf)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	req.Header.Set("Authorization", "Bearer "+adminToken)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("status=%d body=%s", resp.StatusCode, b)
 	}
-	if out != nil { return json.NewDecoder(resp.Body).Decode(out) }
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
 	return nil
 }
 
@@ -2348,10 +2604,11 @@ var (
 	prevCPUIdle  int64
 	prevCPUSteal int64
 )
+
 func primeCPUStat() {
 	if total, idle, steal, ok := readCPUStat(); ok {
 		prevCPUTotal = total
-		prevCPUIdle  = idle
+		prevCPUIdle = idle
 		prevCPUSteal = steal
 	}
 }
@@ -2371,7 +2628,7 @@ func primeCPUStat() {
 // even when load is steady. Industry-standard fix: one canonical sampler
 // at a fixed cadence, atomic-broadcast the latest value to other
 // consumers.
-var atomicCPUUsedPct atomic.Int64  // stored as percent × 100 to keep 2 decimals
+var atomicCPUUsedPct atomic.Int64 // stored as percent × 100 to keep 2 decimals
 
 // readCPUUsedAndStealPctOwned is heartbeatLoop's caller. After computing
 // the new value it atomically publishes used% to atomicCPUUsedPct so the
@@ -2384,12 +2641,14 @@ func readCPUUsedAndStealPct() (used float64, steal float64, loadAvg float64, ok 
 		return 0, 0, 0, false
 	}
 	dt := total - prevCPUTotal
-	di := idle  - prevCPUIdle
+	di := idle - prevCPUIdle
 	ds := stealNow - prevCPUSteal
 	prevCPUTotal, prevCPUIdle, prevCPUSteal = total, idle, stealNow
-	if dt <= 0 { return 0, 0, 0, false }
-	used  = 100.0 * float64(dt - di) / float64(dt)
-	steal = 100.0 * float64(ds)      / float64(dt)
+	if dt <= 0 {
+		return 0, 0, 0, false
+	}
+	used = 100.0 * float64(dt-di) / float64(dt)
+	steal = 100.0 * float64(ds) / float64(dt)
 	atomicCPUUsedPct.Store(int64(used * 100))
 	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
 		fmt.Sscanf(string(b), "%f", &loadAvg)
@@ -2411,6 +2670,7 @@ func readCPUUsedPct() (pct float64, loadAvg float64, ok bool) {
 func latestCPUUsedPct() float64 {
 	return float64(atomicCPUUsedPct.Load()) / 100.0
 }
+
 // cgroupResStatsFor reads a VM's cgroup v2 cpu.stat (usage_usec) and
 // memory.current. The scope dir is dnah-vm-<sandboxId>-<nanos>.scope under
 // dnah.slice/dnah-vms.slice (see cgroup.go); we glob by the sandboxId prefix
@@ -2449,19 +2709,29 @@ func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes in
 
 func readCPUStat() (total, idle, steal int64, ok bool) {
 	b, err := os.ReadFile("/proc/stat")
-	if err != nil { return 0, 0, 0, false }
+	if err != nil {
+		return 0, 0, 0, false
+	}
 	// First line: "cpu  user nice sys idle iowait irq softirq steal guest guest_nice"
 	line := strings.SplitN(string(b), "\n", 2)[0]
 	fields := strings.Fields(line)
-	if len(fields) < 5 || fields[0] != "cpu" { return 0, 0, 0, false }
+	if len(fields) < 5 || fields[0] != "cpu" {
+		return 0, 0, 0, false
+	}
 	var sum int64
 	var idleVal, stealVal int64
 	for i := 1; i < len(fields); i++ {
 		v, err := strconv.ParseInt(fields[i], 10, 64)
-		if err != nil { return 0, 0, 0, false }
+		if err != nil {
+			return 0, 0, 0, false
+		}
 		sum += v
-		if i == 4 { idleVal  = v }   // /proc/stat columns 1..N; field 4 (1-indexed) = idle
-		if i == 8 { stealVal = v }   // field 8 = steal
+		if i == 4 {
+			idleVal = v
+		} // /proc/stat columns 1..N; field 4 (1-indexed) = idle
+		if i == 8 {
+			stealVal = v
+		} // field 8 = steal
 	}
 	return sum, idleVal, stealVal, true
 }
@@ -2482,13 +2752,19 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 	// Override with PT_CPU_OVERCOMMIT=N — 1 disables.
 	oc := os.Getenv("PT_CPU_OVERCOMMIT")
 	overcommit := 5
-	if oc != "" { if n, err := strconv.Atoi(oc); err == nil && n >= 1 { overcommit = n } }
+	if oc != "" {
+		if n, err := strconv.Atoi(oc); err == nil && n >= 1 {
+			overcommit = n
+		}
+	}
 	cpu *= overcommit
 	ramMb = func() int {
 		b, _ := os.ReadFile("/proc/meminfo")
 		for _, line := range strings.Split(string(b), "\n") {
 			if strings.HasPrefix(line, "MemTotal:") {
-				var kb int; fmt.Sscanf(line, "MemTotal: %d kB", &kb); return kb / 1024
+				var kb int
+				fmt.Sscanf(line, "MemTotal: %d kB", &kb)
+				return kb / 1024
 			}
 		}
 		return 0
@@ -2509,10 +2785,14 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 func detectPublicIP() string {
 	// Plain-text IP endpoint
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("https://api.ipify.org")
-	if err != nil { return "" }
+	if err != nil {
+		return ""
+	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
 	ip := strings.TrimSpace(string(b))
-	if net.ParseIP(ip) != nil { return ip }
+	if net.ParseIP(ip) != nil {
+		return ip
+	}
 	return ""
 }

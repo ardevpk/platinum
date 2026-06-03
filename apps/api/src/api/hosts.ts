@@ -161,6 +161,15 @@ const HeartbeatBody = z.object({
     cpuUsageUsec:    z.number().int().nonnegative(),
     memCurrentBytes: z.number().int().nonnegative(),
   })).optional(),
+  // Per-sandbox in-VM agent liveness, derived from the same 30s vsock disk RPC
+  // (success == agent answered). Persisted to metadata.agent.{ready,at} so the
+  // API can expose agent_ready and a guest with a wedged/dead agent stops
+  // showing as a plain green 'running'. Advisory only — fail-open, never flips
+  // state (the reconciler still owns the sustained-dead → failed-start call).
+  sandboxAgentReady: z.array(z.object({
+    sandboxId: z.string(),
+    ready:     z.boolean(),
+  })).optional(),
   // True when the host-agent has BOTH s3Client and casMat initialized
   // (PT_S3_* env vars populated at startup). Stamped into hosts.metadata
   // so the migration path can decide whether to enqueue sandbox.fetch_snap
@@ -479,18 +488,28 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is derived inline by delta vs the stored sample; the `>= prev` guard
     // nulls it on a counter reset (VM restart → new scope → usage_usec drops).
     const statsAt = new Date().toISOString();
-    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number }>();
+    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; agent?: boolean }>();
     for (const s of body.sandboxDiskStats ?? [])
       merged.set(s.sandboxId, { ...merged.get(s.sandboxId), disk: { totalBytes: s.totalBytes, availBytes: s.availBytes, usedPct: s.usedPct, at: statsAt } });
     for (const s of body.sandboxResStats ?? [])
       merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes });
+    for (const s of body.sandboxAgentReady ?? [])
+      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), agent: s.ready });
     if (merged.size) {
       const valuesSql = [...merged].map(([sid, st]) =>
-        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint)`);
+        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.agent ?? null}::boolean)`);
       await db.execute(sql`
         UPDATE ${sandboxes} s
            SET metadata = COALESCE(s.metadata, '{}'::jsonb)
              || (CASE WHEN v.disk IS NOT NULL THEN jsonb_build_object('vmDisk', v.disk) ELSE '{}'::jsonb END)
+             || (CASE WHEN v.agent IS NOT NULL THEN jsonb_build_object('agent', jsonb_build_object(
+                   'ready', v.agent, 'at', ${statsAt}::text,
+                   -- consecutive-miss counter: reset to 0 on a successful ping,
+                   -- +1 on a miss. deriveAgentReady() only surfaces agent_ready
+                   -- =false after >=2 misses (~60s) so one transient vsock miss
+                   -- on an otherwise-healthy guest can't raise a false alarm.
+                   'misses', CASE WHEN v.agent THEN 0 ELSE COALESCE((s.metadata->'agent'->>'misses')::int, 0) + 1 END
+                 )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
                    'cpuPct', CASE
@@ -502,7 +521,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                        / (EXTRACT(EPOCH FROM (${statsAt}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) * s.cpu * 1000000) * 100, 1)))
                      ELSE NULL END
                  )) ELSE '{}'::jsonb END)
-          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem)
+          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, agent)
          WHERE s.id = v.id AND s.host_id = ${id} AND s.deleted_at IS NULL
       `).catch((e: any) => console.warn(`[heartbeat] sandbox-stats write failed: ${e?.message ?? e}`));
     }

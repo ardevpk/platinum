@@ -25,9 +25,7 @@ import (
 	"time"
 )
 
-
 const guestPort = 18047 // matches invm-agent control port
-
 
 type guestReq struct {
 	Op        string   `json:"op"`
@@ -35,13 +33,13 @@ type guestReq struct {
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
 }
 type guestResp struct {
-	OK         bool          `json:"ok"`
-	Stdout     string        `json:"stdout,omitempty"`
-	Stderr     string        `json:"stderr,omitempty"`
-	ExitCode   int           `json:"exit_code"`
-	Error      string        `json:"error,omitempty"`
+	OK         bool            `json:"ok"`
+	Stdout     string          `json:"stdout,omitempty"`
+	Stderr     string          `json:"stderr,omitempty"`
+	ExitCode   int             `json:"exit_code"`
+	Error      string          `json:"error,omitempty"`
 	Disk       *guestDiskStats `json:"disk,omitempty"`
-	FreedBytes int64         `json:"freed_bytes,omitempty"`
+	FreedBytes int64           `json:"freed_bytes,omitempty"`
 }
 
 // guestDiskStats mirrors the diskStats type in invm-agent. Reported by the
@@ -53,27 +51,36 @@ type guestDiskStats struct {
 	UsedPct    int   `json:"used_pct"`
 }
 
-// guestDiskStats polls the in-VM agent for a statfs("/") snapshot. Used by
-// the heartbeat loop to attach a per-sandbox vmDisk entry; the CP then
-// emits vm_disk_pressure events when usedPct crosses configurable bands.
-// Times out fast (2 s) so a stuck guest doesn't drag the heartbeat under.
-func guestDiskStatsFor(sandboxID string) (*guestDiskStats, error) {
+// guestProbe does ONE vsock dial and runs two ops on the same connection (the
+// agent's request loop handles sequential ops): a `ping` for LIVENESS and then
+// `disk_stats` for the vmDisk data. Liveness MUST use ping, not disk_stats —
+// every invm-agent version has answered ping since day 1, whereas disk_stats
+// was added later, so older baked agents (in long-running sandboxes) reject it
+// with "unknown op" and would be misreported as agent_ready=false even though
+// they exec fine. disk_stats stays best-effort: a nil disk just means "no
+// fresh disk sample", not "agent dead".
+func guestProbe(sandboxID string) (alive bool, disk *guestDiskStats) {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
 	if err != nil {
-		return nil, err
+		return false, nil
 	}
 	defer conn.Close()
-	if err := writeJSON(conn, guestReq{Op: "disk_stats"}); err != nil {
-		return nil, err
+	if writeJSON(conn, guestReq{Op: "ping"}) != nil {
+		return false, nil
 	}
-	var r guestResp
-	if err := readJSON(conn, &r, 2*time.Second); err != nil {
-		return nil, err
+	var pr guestResp
+	if readJSON(conn, &pr, 2*time.Second) != nil || !pr.OK {
+		return false, nil
 	}
-	if !r.OK {
-		return nil, fmt.Errorf("disk_stats: %s", r.Error)
+	alive = true
+	// Best-effort disk sample on the same conn — failure/absence is non-fatal.
+	if writeJSON(conn, guestReq{Op: "disk_stats"}) == nil {
+		var dr guestResp
+		if readJSON(conn, &dr, 2*time.Second) == nil && dr.OK {
+			disk = dr.Disk
+		}
 	}
-	return r.Disk, nil
+	return alive, disk
 }
 
 // guestFreeTempSpace asks the in-VM agent to run its safe-cleanup sweep.
@@ -104,8 +111,10 @@ func guestFreeTempSpace(sandboxID string) (int64, error) {
 // that left invm-agent reachable from anything on the L2 bridge.
 //
 // Wire (CH vsock socket protocol):
-//   host → "CONNECT <port>\n"
-//   host ← "OK <peer_port>\n" on success, otherwise the conn closes
+//
+//	host → "CONNECT <port>\n"
+//	host ← "OK <peer_port>\n" on success, otherwise the conn closes
+//
 // After the OK line, raw bytes flow as a normal duplex stream.
 func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, error) {
 	sockPath := filepath.Join(jailDir, "vsock.sock")
@@ -116,27 +125,46 @@ func dialGuestVsock(jailDir string, port int, timeout time.Duration) (net.Conn, 
 		// doesn't poison the success check on a later attempt — caught us once.
 		var iterErr error
 		conn, err := net.DialTimeout("unix", sockPath, 1*time.Second)
-		if err != nil { lastErr = err; time.Sleep(20 * time.Millisecond); continue }
+		if err != nil {
+			lastErr = err
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
 		conn.SetDeadline(time.Now().Add(2 * time.Second))
 		if _, err := fmt.Fprintf(conn, "CONNECT %d\n", port); err != nil {
-			conn.Close(); lastErr = err; time.Sleep(20 * time.Millisecond); continue
+			conn.Close()
+			lastErr = err
+			time.Sleep(20 * time.Millisecond)
+			continue
 		}
 		hdr := make([]byte, 0, 32)
 		buf := make([]byte, 1)
 		for {
 			n, err := conn.Read(buf)
-			if err != nil { iterErr = err; break }
-			if n == 0 { continue }
-			if buf[0] == '\n' { break }
+			if err != nil {
+				iterErr = err
+				break
+			}
+			if n == 0 {
+				continue
+			}
+			if buf[0] == '\n' {
+				break
+			}
 			hdr = append(hdr, buf[0])
-			if len(hdr) > 64 { iterErr = fmt.Errorf("vsock CONNECT reply too long"); break }
+			if len(hdr) > 64 {
+				iterErr = fmt.Errorf("vsock CONNECT reply too long")
+				break
+			}
 		}
 		if iterErr == nil && strings.HasPrefix(string(hdr), "OK ") {
 			conn.SetDeadline(time.Time{})
 			return conn, nil
 		}
 		conn.Close()
-		if iterErr == nil { iterErr = fmt.Errorf("vsock CONNECT got %q", string(hdr)) }
+		if iterErr == nil {
+			iterErr = fmt.Errorf("vsock CONNECT got %q", string(hdr))
+		}
 		lastErr = iterErr
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -151,7 +179,9 @@ func dialGuestForSandbox(sandboxID string, port int, timeout time.Duration) (net
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
-	if ok && v.jailDir != "" { jailDir = v.jailDir }
+	if ok && v.jailDir != "" {
+		jailDir = v.jailDir
+	}
 	return dialGuestVsock(jailDir, port, timeout)
 }
 
@@ -170,7 +200,9 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 				var r guestResp
 				rerr := readJSON(conn, &r, 3*time.Second)
 				conn.Close()
-				if rerr == nil && r.OK { return true }
+				if rerr == nil && r.OK {
+					return true
+				}
 				lastErr = rerr
 			} else {
 				conn.Close()
@@ -189,11 +221,17 @@ func waitForGuestReady(sandboxID string, timeout time.Duration) bool {
 
 func guestExec(sandboxID string, cmd []string, timeout time.Duration) (any, error) {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer conn.Close()
-	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: cmd, TimeoutMs: int(timeout.Milliseconds())}); err != nil { return nil, err }
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: cmd, TimeoutMs: int(timeout.Milliseconds())}); err != nil {
+		return nil, err
+	}
 	var r guestResp
-	if err := readJSON(conn, &r, timeout+3*time.Second); err != nil { return nil, err }
+	if err := readJSON(conn, &r, timeout+3*time.Second); err != nil {
+		return nil, err
+	}
 	return map[string]any{
 		"stdout":    r.Stdout,
 		"stderr":    r.Stderr,
@@ -206,7 +244,9 @@ func writeJSON(c net.Conn, v any) error {
 	b, _ := json.Marshal(v)
 	hdr := make([]byte, 4)
 	binary.BigEndian.PutUint32(hdr, uint32(len(b)))
-	if _, err := c.Write(hdr); err != nil { return err }
+	if _, err := c.Write(hdr); err != nil {
+		return err
+	}
 	_, err := c.Write(b)
 	return err
 }
@@ -214,10 +254,16 @@ func writeJSON(c net.Conn, v any) error {
 func readJSON(c net.Conn, v any, deadline time.Duration) error {
 	c.SetReadDeadline(time.Now().Add(deadline))
 	hdr := make([]byte, 4)
-	if _, err := io.ReadFull(c, hdr); err != nil { return err }
+	if _, err := io.ReadFull(c, hdr); err != nil {
+		return err
+	}
 	n := binary.BigEndian.Uint32(hdr)
-	if n > 16*1024*1024 { return fmt.Errorf("response too large: %d", n) }
+	if n > 16*1024*1024 {
+		return fmt.Errorf("response too large: %d", n)
+	}
 	buf := make([]byte, n)
-	if _, err := io.ReadFull(c, buf); err != nil { return err }
+	if _, err := io.ReadFull(c, buf); err != nil {
+		return err
+	}
 	return json.Unmarshal(buf, v)
 }
