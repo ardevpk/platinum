@@ -26,6 +26,7 @@ import { REGIONS, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, pu
 import { POOL_ORG_ID } from '../warmPool';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { err } from '../apiError';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
@@ -1734,6 +1735,80 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     await audit(auth, 'sandbox.start', id, c);
     return c.json({ id, state: 'starting', host_id: fresh!.hostId });
+  })
+
+  // In-place resize: change cpu / ram_mb / disk_gb of a STOPPED sandbox and
+  // cold-boot it at the new size. This is deliberately a SEPARATE path from
+  // /start (which --restores the stop-snap and is frozen at the old topology):
+  // resize discards that snapshot and boots a fresh CH from the preserved
+  // overlay, so the DISK survives but in-memory state does not (Daytona
+  // semantics: resize = restart). Capacity for the new size is reserved here
+  // fail-closed; the old reservation was released by /stop. disk_gb can only
+  // grow (offline resize2fs never shrinks). Sandbox must be stopped — we 409
+  // a running one rather than silently rebooting it under the user.
+  .post('/:id/resize', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const body = z.object({
+      cpu:     z.number().int().min(1).max(16).optional(),
+      ram_mb:  z.number().int().min(128).max(32768).optional(),
+      disk_gb: z.number().int().min(1).max(100).optional(),
+    }).parse(await c.req.json());
+    if (body.cpu == null && body.ram_mb == null && body.disk_gb == null) {
+      return err(c, 400, 'bad_request', 'provide at least one of cpu, ram_mb, disk_gb');
+    }
+    const { sbx } = await loadSbx(c);
+    if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
+    if (sbx.state !== 'stopped') {
+      return err(c, 409, 'sandbox_not_stopped', `resize requires a stopped sandbox — stop it first (state=${sbx.state})`, { state: sbx.state });
+    }
+    const newCpu  = body.cpu     ?? sbx.cpu;
+    const newRam  = body.ram_mb  ?? sbx.ramMb;
+    const newDisk = body.disk_gb ?? sbx.diskGb;
+    if (newCpu === sbx.cpu && newRam === sbx.ramMb && newDisk === sbx.diskGb) {
+      return err(c, 400, 'no_change', 'resize is a no-op — requested size equals current size');
+    }
+    // disk can only grow: the host grows the ext4 offline (resize2fs), which
+    // can't shrink a populated fs without risking data loss.
+    if (newDisk < sbx.diskGb) {
+      return err(c, 400, 'disk_shrink_unsupported', `disk_gb can only grow (current ${sbx.diskGb})`, { current_disk_gb: sbx.diskGb });
+    }
+    // Floor at the template minimums (same as create — a template can declare a
+    // minimum cpu/ram it needs to boot).
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId!)).limit(1);
+    if (!tpl) return err(c, 409, 'template_missing', 'sandbox template no longer exists; cannot resolve kernel for cold boot');
+    if (tpl.defaultCpu && newCpu < tpl.defaultCpu) {
+      return err(c, 400, 'below_template_minimum', `cpu ${newCpu} is below the template minimum (${tpl.defaultCpu})`, { minimum: tpl.defaultCpu });
+    }
+    if (tpl.defaultRamMb && newRam < tpl.defaultRamMb) {
+      return err(c, 400, 'below_template_minimum', `ram_mb ${newRam} is below the template minimum (${tpl.defaultRamMb})`, { minimum: tpl.defaultRamMb });
+    }
+    // Atomically claim stopped → starting so a concurrent /start or /resize
+    // can't both reserve capacity + boot (same race the /start claim guards).
+    const claimed = await db.execute(sqlExpr`
+      UPDATE ${sandboxes} SET state = 'starting'
+       WHERE id = ${id} AND state = 'stopped' AND deleted_at IS NULL RETURNING id`);
+    if (!(claimed as any[]).length) return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped (concurrent start/resize?)');
+    // Reserve the NEW capacity on the sandbox's host. Fail-closed: revert to
+    // stopped so the user can pick a smaller size or another time.
+    const ok = await reserveCapacity(sbx.hostId!, { cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0 });
+    if (!ok) {
+      await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+      return err(c, 503, 'capacity', `host saturated — cannot resize to ${newCpu}c/${newRam}m right now`);
+    }
+    // Persist the new size, then re-attach any volumes on the cold boot.
+    await db.update(sandboxes).set({ cpu: newCpu, ramMb: newRam, diskGb: newDisk }).where(eq(sandboxes.id, id));
+    const attached = await db.select().from(volumes).where(and(eq(volumes.attachedTo, id), eq(volumes.state, 'attached')));
+    const vols = attached.map((v) => ({ id: v.id, backingPath: v.backingPath!, mountPath: v.mountPath ?? '/mnt/data' }));
+    await enqueueHostCommand({
+      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.resize_boot',
+      payload: {
+        sandboxId: id, cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
+        vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath, volumes: vols,
+      },
+    });
+    await audit(auth, 'sandbox.resize', `${id} ${sbx.cpu}c/${sbx.ramMb}m/${sbx.diskGb}g -> ${newCpu}c/${newRam}m/${newDisk}g`, c);
+    return c.json({ id, state: 'starting', cpu: newCpu, ram_mb: newRam, disk_gb: newDisk, host_id: sbx.hostId });
   })
 
   // ── snapshots ──
