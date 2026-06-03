@@ -55,8 +55,26 @@ const ImageSpecZ = z.object({
 // region for API responses, keeping the physical DC visible as `datacenter` for
 // transparency. So callers see region:'eu-west', datacenter:'fr-par' — never a
 // bare DC code as if it were the region.
-const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null } =>
-  ({ ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null });
+// agent_ready: in-VM agent liveness from the 30s heartbeat probe
+// (metadata.agent, written by /heartbeat from the host's per-sandbox vsock RPC).
+// Returns true/false when there's a fresh sample, null when the sandbox isn't
+// running or the sample is stale/absent (= unknown, not "dead"). This is what
+// lets a caller tell "running + agent answering" apart from a wedged guest that
+// still shows state=running but 504s on exec. Advisory — does not gate state.
+export function deriveAgentReady(sbx: any): boolean | null {
+  if (sbx?.state !== 'running') return null;
+  const a = (sbx?.metadata as any)?.agent ?? null;
+  if (!a?.at) return null;
+  if (Date.now() - new Date(a.at).getTime() >= LIVE_STALE_MS) return null;
+  if (a.ready) return true;
+  // Debounce: a single missed ping (misses<2) is treated as still-up — only a
+  // sustained miss (>=2 cycles, ~60s) surfaces as false. Matches the misses
+  // counter maintained by the /heartbeat writer.
+  return (Number(a.misses) || 0) >= 2 ? false : true;
+}
+
+const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null } =>
+  ({ ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null, agent_ready: deriveAgentReady(s as any) });
 
 const CreateBody = z.object({
   template: z.string().optional(),
