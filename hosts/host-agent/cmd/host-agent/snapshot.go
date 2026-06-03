@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -343,10 +344,13 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		if rcfgErr != nil {
 			log.Printf("[host-agent] clone %s reconfigure_net never landed: %v", sandboxID, rcfgErr)
 		}
-		// Wait for the guest to actually land the new IP before releasing
-		// the mutex — otherwise the next clone in line starts running at
-		// the same source IP before this one has flipped.
-		time.Sleep(80 * time.Millisecond)
+		// Verify the guest actually owns the new IP on the bridge — a fire-and-
+		// forget reconfigure_net can silently leave it on the baked IP, which
+		// breaks ALL ingress (edge/proxy route to the row IP). See verifyGuestOnIP.
+		if verr := verifyGuestOnIP(sandboxID, ip, mac, 8*time.Second); verr != nil {
+			stopVM(sandboxID)
+			return "", fmt.Errorf("clone IP verify: %w", verr)
+		}
 	}
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s clone=%t)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac, clone)
 	return ip, nil
@@ -486,6 +490,44 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 // resumes, then sends reconfigure_net to give the guest its new IP.
 //
 // Returns the new IP. Hot-path latency target: <100ms.
+// verifyGuestOnIP confirms a restored guest ACTUALLY applied newIP on the
+// bridge before we let the sandbox be served. This is load-bearing: ingress
+// (the *.sbx edge, the Kortix proxy, every health check) routes to the row's
+// internal_ip, but a memory-restored guest keeps its snapshot-baked IP until
+// reconfigure_net's async `ip addr flush+add` lands. If that silently fails we
+// hand out a sandbox whose guest IP ≠ its routed IP and EVERY ingress request
+// 502s ("upstream-closed-before-headers") forever — invisible to vsock checks,
+// which are IP-independent. So we verify host→guest reachability AT newIP using
+// the ARP neighbor table on the bridge: a live guest at newIP resolves to its
+// MAC; a phantom IP stays FAILED/INCOMPLETE. We re-send reconfigure_net each
+// round (the guest may not have applied it yet — or at all) until it lands or
+// the deadline blows, at which point the caller must NOT serve this VM.
+func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) error {
+	want := "lladdr " + strings.ToLower(newMac)
+	end := time.Now().Add(deadline)
+	var last string
+	for time.Now().Before(end) {
+		// Force ARP resolution: any TCP SYN to newIP makes the host kernel ARP.
+		// A live guest answers (accept or RST — both fine); a phantom IP never
+		// replies, so the neighbor entry stays FAILED. The dial result itself
+		// is irrelevant — we only want the side-effect.
+		if c, derr := net.DialTimeout("tcp", net.JoinHostPort(newIP, "8000"), 300*time.Millisecond); derr == nil {
+			c.Close()
+		}
+		out, _ := exec.Command("ip", "neigh", "show", newIP, "dev", bridgeName).CombinedOutput()
+		last = strings.ToLower(strings.TrimSpace(string(out)))
+		if strings.Contains(last, want) && !strings.Contains(last, "failed") && !strings.Contains(last, "incomplete") {
+			return nil
+		}
+		// Guest hasn't landed newIP — re-issue reconfigure_net and re-probe.
+		_ = guestSendRaw(sandboxID, map[string]any{
+			"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0",
+		}, 1*time.Second)
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("guest never reachable at %s (mac %s) on %s after %s — last neigh: %q", newIP, newMac, bridgeName, deadline, last)
+}
+
 func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error) {
 	tStart := time.Now()
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
@@ -622,8 +664,16 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	vms[sandboxID].ip = newIP
 	vmsMu.Unlock()
 
-	// Quick reachability check via vsock — IP-independent.
-	if c, err := dialGuestForSandbox(sandboxID, guestPort, 1*time.Second); err == nil { c.Close() }
+	// HARD gate: confirm the guest actually owns newIP on the bridge before this
+	// spare can be claimed. reconfigure_net is fire-and-forget (replies before
+	// the guest's async flush+add); without this verify a silently-failed
+	// reconfigure leaves the guest on its snapshot-baked IP while the row/edge
+	// use newIP → every ingress request 502s. Fail the clone so the pool reaps +
+	// rebuilds rather than serving an unreachable spare.
+	if err := verifyGuestOnIP(sandboxID, newIP, newMac, 8*time.Second); err != nil {
+		stopVM(sandboxID)
+		return "", fmt.Errorf("restoreClone IP verify: %w", err)
+	}
 
 	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
