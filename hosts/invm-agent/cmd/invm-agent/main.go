@@ -8,6 +8,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -56,6 +58,7 @@ type resp struct {
 	Stderr   string `json:"stderr,omitempty"`
 	ExitCode int    `json:"exit_code"`
 	Error    string `json:"error,omitempty"`
+	TimedOut bool   `json:"timed_out,omitempty"` // exec hit timeout_ms (process group killed)
 	// file ops
 	Size     int64       `json:"size,omitempty"`
 	Mode     uint32      `json:"mode,omitempty"`
@@ -244,33 +247,83 @@ func handlePTY(c net.Conn, r req) {
 	<-done
 }
 
+// doExec runs a command and returns its captured output. It is strictly
+// synchronous (request/response): a command that backgrounds a child
+// (`server & `) returns as soon as the FOREGROUND command exits — the whole
+// process group is then killed, so a backgrounded grandchild does NOT keep the
+// call hanging until timeout_ms. (To keep work running past the call, use a
+// session/PTY, not run-code/exec.)
+//
+// Two design points that the old version got wrong:
+//  1. We wait on the MAIN PROCESS exiting (cmd.Process.Wait), not on stdout
+//     EOF. The old code set cmd.Stdout to a non-*os.File writer, which makes
+//     Go's exec spawn an internal copy goroutine that cmd.Wait() blocks on
+//     until EVERY descendant closes the inherited pipe — so `foo & ` hung the
+//     full timeout even though foo's parent had already exited.
+//  2. We run in a fresh process group (Setpgid) and kill the whole group
+//     (negative pgid) on both exit and timeout, so no grandchild lingers.
+// Either way we ALWAYS return a structured resp — never an empty body.
 func doExec(args []string, timeoutMs int) resp {
 	if len(args) == 0 { return resp{OK: false, Error: "empty cmd"} }
 	if timeoutMs == 0 { timeoutMs = 30000 }
 	cmd := exec.Command(args[0], args[1:]...)
-	type capture struct{ b []byte }
-	var so, se capture
-	cmd.Stdout = writerFunc(func(p []byte) (int, error) { so.b = append(so.b, p...); return len(p), nil })
-	cmd.Stderr = writerFunc(func(p []byte) (int, error) { se.b = append(se.b, p...); return len(p), nil })
-	done := make(chan error, 1)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	outR, outW, e1 := os.Pipe()
+	errR, errW, e2 := os.Pipe()
+	if e1 != nil || e2 != nil {
+		if outR != nil { outR.Close(); outW.Close() }
+		if errR != nil { errR.Close(); errW.Close() }
+		return resp{OK: false, Error: "pipe alloc failed", ExitCode: -1}
+	}
+	cmd.Stdout, cmd.Stderr = outW, errW
+
 	// Shell convention: 127 = command not found. Without this, "bad-binary"
 	// returned {ok:false, exit_code:0} — callers that check exit_code instead
 	// of ok would think the command succeeded.
-	if err := cmd.Start(); err != nil { return resp{OK: false, Error: err.Error(), ExitCode: 127} }
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
+	if err := cmd.Start(); err != nil {
+		outR.Close(); outW.Close(); errR.Close(); errW.Close()
+		return resp{OK: false, Error: err.Error(), ExitCode: 127}
+	}
+	// Parent drops its write ends; only the child tree holds them now, so the
+	// read ends EOF exactly when the group's last fd-holder is gone.
+	outW.Close(); errW.Close()
+
+	var so, se bytes.Buffer
+	var cw sync.WaitGroup
+	cw.Add(2)
+	go func() { defer cw.Done(); _, _ = io.Copy(&so, outR) }()
+	go func() { defer cw.Done(); _, _ = io.Copy(&se, errR) }()
+
+	pgid := cmd.Process.Pid // == new pgid (Setpgid with Pgid 0)
+	killGroup := func() { _ = syscall.Kill(-pgid, syscall.SIGKILL) }
+
+	done := make(chan *os.ProcessState, 1)
+	go func() { st, _ := cmd.Process.Wait(); done <- st }()
+
+	finish := func(st *os.ProcessState, timedOut bool) resp {
+		killGroup()  // reap backgrounded grandchildren so they can't linger/leak the pipe
+		cw.Wait()    // group dead → read ends EOF → copy goroutines drain + exit
+		outR.Close(); errR.Close()
 		exit := 0
-		if ee, ok := err.(*exec.ExitError); ok { exit = ee.ExitCode() } else if err != nil { exit = -1 }
-		return resp{OK: true, Stdout: string(so.b), Stderr: string(se.b), ExitCode: exit}
+		if timedOut {
+			exit = -1
+		} else if st != nil {
+			exit = st.ExitCode()
+		}
+		return resp{OK: !timedOut, TimedOut: timedOut, ExitCode: exit, Stdout: so.String(), Stderr: se.String(),
+			Error: func() string { if timedOut { return "timeout" }; return "" }()}
+	}
+
+	select {
+	case st := <-done:
+		return finish(st, false)
 	case <-time.After(time.Duration(timeoutMs) * time.Millisecond):
-		_ = cmd.Process.Kill()
-		return resp{OK: false, Error: "timeout", Stdout: string(so.b), Stderr: string(se.b)}
+		killGroup()
+		<-done // reap the now-killed main process
+		return finish(nil, true)
 	}
 }
-
-type writerFunc func([]byte) (int, error)
-func (w writerFunc) Write(p []byte) (int, error) { return w(p) }
 
 // doPrepSnapshot maximises KSM dedup yield on clones by:
 //  1. sync(2) — flush dirty page cache to disk so it's not unique-dirty in the snapshot
