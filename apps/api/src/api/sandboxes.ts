@@ -13,7 +13,7 @@ import { tryClaim as tryWarmClaim, POOL_CONFIGS, poolConfigForTemplate } from '.
 import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
-import { schedule, scheduleOnHost, reserveCapacity, allocVsockCid, hostCpuRefusePct } from '../scheduler';
+import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, allocVsockCid, hostCpuRefusePct } from '../scheduler';
 import { cfgBool, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { REGIONS, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
@@ -1796,17 +1796,36 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
       return err(c, 503, 'capacity', `host saturated — cannot resize to ${newCpu}c/${newRam}m right now`);
     }
-    // Persist the new size, then re-attach any volumes on the cold boot.
-    await db.update(sandboxes).set({ cpu: newCpu, ramMb: newRam, diskGb: newDisk }).where(eq(sandboxes.id, id));
-    const attached = await db.select().from(volumes).where(and(eq(volumes.attachedTo, id), eq(volumes.state, 'attached')));
-    const vols = attached.map((v) => ({ id: v.id, backingPath: v.backingPath!, mountPath: v.mountPath ?? '/mnt/data' }));
-    await enqueueHostCommand({
-      hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.resize_boot',
-      payload: {
-        sandboxId: id, cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
-        vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath, volumes: vols,
-      },
-    });
+    // Persist the new size, then enqueue the cold boot. If anything here throws
+    // (DB / enqueue), we'd otherwise leak the just-reserved capacity AND leave
+    // the row stuck in 'starting' at the new size with no command to run. So on
+    // failure, release the new reservation and revert the row to its prior size
+    // + 'stopped' so the sandbox is exactly as it was before /resize.
+    try {
+      // Persist the new size AND stash the prior size under metadata.resize_prev.
+      // If the cold boot fails, the heartbeat completion handler reads this to
+      // revert the sandbox to its old size + 'stopped' (recoverable) instead of
+      // stranding it in failed-start with a now-mismatched row.
+      await db.execute(sqlExpr`
+        UPDATE ${sandboxes}
+           SET cpu = ${newCpu}, ram_mb = ${newRam}, disk_gb = ${newDisk},
+               metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object(
+                 'resize_prev', jsonb_build_object('cpu', ${sbx.cpu}::int, 'ramMb', ${sbx.ramMb}::int, 'diskGb', ${sbx.diskGb}::int))
+         WHERE id = ${id}`);
+      const attached = await db.select().from(volumes).where(and(eq(volumes.attachedTo, id), eq(volumes.state, 'attached')));
+      const vols = attached.map((v) => ({ id: v.id, backingPath: v.backingPath!, mountPath: v.mountPath ?? '/mnt/data' }));
+      await enqueueHostCommand({
+        hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.resize_boot',
+        payload: {
+          sandboxId: id, cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
+          vsockCid: sbx.vsockCid, kernelPath: tpl.kernelPath, volumes: vols,
+        },
+      });
+    } catch (e: any) {
+      await releaseCapacity(sbx.hostId!, newCpu, newRam, newDisk, sbx.gpus ?? 0).catch(() => {});
+      await db.update(sandboxes).set({ cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, state: 'stopped' }).where(eq(sandboxes.id, id)).catch(() => {});
+      return err(c, 500, 'resize_failed', `could not enqueue resize: ${String(e?.message ?? e).slice(0, 200)}`);
+    }
     await audit(auth, 'sandbox.resize', `${id} ${sbx.cpu}c/${sbx.ramMb}m/${sbx.diskGb}g -> ${newCpu}c/${newRam}m/${newDisk}g`, c);
     return c.json({ id, state: 'starting', cpu: newCpu, ram_mb: newRam, disk_gb: newDisk, host_id: sbx.hostId });
   })

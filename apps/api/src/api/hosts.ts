@@ -912,6 +912,29 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const upd: any = { state: u.state };
         if (u.internalIp) upd.internalIp = u.internalIp;
         if (u.errorMessage) upd.errorMessage = u.errorMessage;
+        // Recoverable resize failure. A failed sandbox.resize_boot would otherwise
+        // strand the sandbox in failed-start (un-startable) even though its disk +
+        // stop-snap are intact on the host. Revert to the pre-resize size (stashed
+        // by /resize in metadata.resize_prev) and 'stopped' so /start resumes the
+        // intact snap at the old size, or the user can retry. Rewriting u.state to
+        // 'stopped' here lets the existing logic below release the (new) capacity
+        // and skip the volume-detach. Gated on the resize_boot op → zero effect on
+        // create/start/stop/delete/archive failures.
+        if (u.state === 'failed-start' && origCmd?.op === 'sandbox.resize_boot') {
+          const [pre] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+          const prev = (pre?.metadata as any)?.resize_prev;
+          if (prev && typeof prev.cpu === 'number') {
+            u.state = 'stopped';
+            upd.state = 'stopped';
+            upd.cpu = prev.cpu; upd.ramMb = prev.ramMb; upd.diskGb = prev.diskGb;
+            upd.errorMessage = `resize failed; reverted to ${prev.cpu}c/${prev.ramMb}m: ${(u.errorMessage ?? '').slice(0, 300)}`;
+            upd.metadata = sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb) - 'resize_prev'`;
+          }
+        }
+        // Clear the resize marker on a successful resize boot too (housekeeping).
+        if (u.state === 'running' && origCmd?.op === 'sandbox.resize_boot') {
+          upd.metadata = sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb) - 'resize_prev'`;
+        }
         if (u.state === 'running' && !upd.startedAt) upd.startedAt = new Date();
         // Any terminal state must release capacity. Missing 'failed-start' here was the
         // root cause of the 503 "no capacity" errors under burst load — failed creates

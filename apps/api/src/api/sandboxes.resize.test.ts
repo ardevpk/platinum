@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const SBX = readFileSync(join(import.meta.dir, 'sandboxes.ts'), 'utf8');
+const HOSTS = readFileSync(join(import.meta.dir, 'hosts.ts'), 'utf8');
 const HOST_AGENT = readFileSync(join(import.meta.dir, '../../../../hosts/host-agent/cmd/host-agent/main.go'), 'utf8');
 
 function resizeHandler(): string {
@@ -52,8 +53,32 @@ test('host-agent startVM skips the clone when rootfs IS the overlay (no data wip
 
 test('host-agent has the sandbox.resize_boot op', () => {
   expect(HOST_AGENT.includes('case "sandbox.resize_boot":'), 'host-agent must handle sandbox.resize_boot').toBe(true);
-  // It must discard the stale stop-snap (old topology) before the cold boot.
+});
+
+// FAA hardening guards (2026-06-03) — the failure modes we covered before they bit:
+
+test('resize_boot discards the stop-snap ONLY after a successful boot (failure keeps it)', () => {
   const i = HOST_AGENT.indexOf('case "sandbox.resize_boot":');
-  const seg = HOST_AGENT.slice(i, i + 1600);
-  expect(seg.includes('stop-snap'), 'resize_boot must discard the stale stop-snap').toBe(true);
+  const j = HOST_AGENT.indexOf('case "sandbox.warm_chunks":', i);
+  const seg = HOST_AGENT.slice(i, j);
+  const startVMAt = seg.indexOf('startVM(');
+  const removeAt = seg.indexOf('os.RemoveAll(filepath.Join(jailDir, "stop-snap")');
+  expect(startVMAt, 'startVM must be called in resize_boot').toBeGreaterThan(-1);
+  expect(removeAt, 'resize_boot must still remove the stale snap (on success)').toBeGreaterThan(-1);
+  // The deletion must come AFTER the boot — deleting it first would make a failed
+  // resize unrecoverable (no snapshot left to fall back to).
+  expect(removeAt > startVMAt, 'stop-snap deletion must be AFTER startVM, not before').toBe(true);
+});
+
+test('/resize releases capacity + reverts if enqueue fails (no leak / stuck starting)', () => {
+  const h = resizeHandler();
+  expect(h.includes('releaseCapacity('), '/resize must release capacity on enqueue failure').toBe(true);
+  expect(h.includes('resize_prev'), '/resize must stash the prior size for failure recovery').toBe(true);
+});
+
+test('a failed resize_boot reverts to stopped at the prior size (recoverable, not stranded)', () => {
+  // hosts.ts completion handler: failed-start + op=resize_boot → revert via resize_prev.
+  expect(/origCmd\?\.op === 'sandbox\.resize_boot'/.test(HOSTS), 'completion handler must special-case resize_boot').toBe(true);
+  expect(HOSTS.includes('resize_prev'), 'handler must read resize_prev to revert the size').toBe(true);
+  expect(/u\.state = 'stopped'/.test(HOSTS), 'failed resize must become stopped (recoverable), not stay failed-start').toBe(true);
 });

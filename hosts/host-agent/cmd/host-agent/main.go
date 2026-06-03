@@ -1714,18 +1714,22 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 			break
 		}
-		// Discard the stop-snap taken at the OLD topology — --restoring it after a
-		// cpu/ram change fails CH's topology check; the next /stop re-snaps.
-		_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
 		rbVols := make([]volumeAttach, 0, len(p.Volumes))
 		for _, v := range p.Volumes {
 			rbVols = append(rbVols, volumeAttach{ID: v.ID, BackingPath: v.BackingPath, MountPath: v.MountPath})
 		}
 		ipR, errR := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, overlay, p.VsockCid, rbVols)
 		if errR != nil {
+			// Boot failed: KEEP the stop-snap so the sandbox can still recover via a
+			// resume — deleting it up-front would make a failed resize strictly worse
+			// than a failed start (no snapshot left to fall back to).
 			errMsg = errR.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else {
+			// Booted fresh at the new topology — NOW discard the stale stop-snap (old
+			// cpu/ram) so a later host-loss→stopped→start can't --restore an
+			// incompatible snapshot. The next /stop writes a fresh one.
+			_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ipR}
 		}
 
