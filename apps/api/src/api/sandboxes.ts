@@ -14,7 +14,7 @@ import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, allocVsockCid, hostCpuRefusePct } from '../scheduler';
-import { cfgBool, K } from '../config';
+import { cfgBool, orgLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { REGIONS, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 
@@ -692,7 +692,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (auth.role !== 'admin') {
         await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${'sbx-spawn:' + auth.orgId}))`);
 
-        const cap = parseInt(process.env.PT_ORG_MAX_SANDBOXES ?? '25');
+        // Per-org tier caps (limits.org_overrides), default tier otherwise.
+        const { sandboxes: cap, inflight: inflightCap } = orgLimits(auth.orgId);
         const [{ count }] = await tx.execute(sqlExpr`
           SELECT count(*)::int AS count FROM sandboxes
            WHERE org_id = ${auth.orgId}
@@ -701,7 +702,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `) as any;
         if (count >= cap) { outcome = { kind: 'cap_exceeded', count, cap }; return; }
 
-        const inflightCap = parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10');
         const [{ inflight }] = await tx.execute(sqlExpr`
           SELECT count(*)::int AS inflight FROM sandboxes
            WHERE org_id = ${auth.orgId}
