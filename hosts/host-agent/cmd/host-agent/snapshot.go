@@ -874,11 +874,16 @@ func startGuestNetKeepalive(sandboxID string) {
 	// close (the same mechanism guestSyncClock's channel uses). Raw socket needs
 	// root (the invm-agent runs as root). python3 ships in the kortix image; if
 	// absent or raw sockets are denied we no-op rather than fail the restore. The
-	// `# dnah-netkeepalive` marker lands in the cmdline so the pgrep guard dedups.
+	// Singleton via `flock -n` — NOT pgrep: a pgrep for a marker self-matches this
+	// launcher's OWN cmdline (the marker string is in the script), so it always
+	// thought a keepalive was already running and never launched (the ka=0-
+	// everywhere bug). flock holds /tmp/dnah-ka.lock for the keepalive's whole
+	// lifetime; a redundant launch (e.g. the 30s ensurer) fails to acquire it and
+	// exits without starting a duplicate. The `# dnah-netkeepalive` marker is kept
+	// only for ps/verification visibility, no longer load-bearing.
 	script := `GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
 		`command -v python3 >/dev/null 2>&1 || exit 0; ` +
-		`pgrep -f dnah-netkeepalive >/dev/null 2>&1 && exit 0; ` +
-		`setsid python3 -c "import socket,struct,os,time # dnah-netkeepalive
+		`setsid flock -n /tmp/dnah-ka.lock python3 -c "import socket,struct,os,time # dnah-netkeepalive
 def ck(d):
  s=0
  for i in range(0,len(d)-1,2): s+=(d[i]<<8)+d[i+1]
@@ -910,20 +915,19 @@ while 1:
 		log.Printf("[host-agent] %s net-keepalive read: %v", sandboxID, err)
 		return
 	}
-	// The script echoes "started" only when it actually launched; if the
-	// keepalive was already running it exits 0 with no output. Stay silent on
-	// the no-op so the periodic ensurer (every 30s) doesn't spam the log.
-	if strings.TrimSpace(r.Stdout) == "started" {
-		log.Printf("[host-agent] %s net-keepalive launched", sandboxID)
-	} else if r.ExitCode != 0 || r.Error != "" {
-		log.Printf("[host-agent] %s net-keepalive exit=%d err=%q out=%q", sandboxID, r.ExitCode, r.Error, strings.TrimSpace(r.Stdout))
+	// Success is silent: this runs on every restore AND every 30s ensurer tick,
+	// and flock makes redundant launches harmless no-ops — logging each would
+	// spam. Presence is verifiable in-guest (pgrep -f dnah-netkeepalive). Only a
+	// genuine in-guest error is worth a line.
+	if r.ExitCode != 0 || r.Error != "" {
+		log.Printf("[host-agent] %s net-keepalive exec exit=%d err=%q out=%q", sandboxID, r.ExitCode, r.Error, strings.TrimSpace(r.Stdout))
 	}
 }
 
 // ensureNetKeepalives guarantees the virtio-net RX-stall keepalive is running in
 // EVERY local guest — not just ones we just restored. It covers spares that were
 // restored before the keepalive shipped (still pooled), and re-launches one that
-// ever dies. startGuestNetKeepalive is idempotent (in-guest pgrep guard), so once
+// ever dies. startGuestNetKeepalive is idempotent (in-guest flock singleton), so once
 // a VM is covered this is a cheap no-op. Launched per-VM concurrently so one
 // slow/frozen guest's vsock can't stall the sweep. Called at boot + every 30s.
 func ensureNetKeepalives() {
