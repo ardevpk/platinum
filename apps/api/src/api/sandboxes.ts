@@ -833,9 +833,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // snapshot template doesn't carry user volumes), or when the caller
       // explicitly requested skipWarmPool (snapshots are built without
       // virtio-fs, so restore_clone would inherit that limitation).
-      const cfg = POOL_CONFIGS.find((c) =>
-        c.template === tpl.name && c.cpu === body.cpu && c.ramMb === body.ram_mb && c.diskGb === body.disk_gb
-      );
+      // Resolve the pool config for this template — static OR dynamic prefix pool
+      // (kortix-default-*) — so on-demand restore_clone works for kortix-default
+      // too, not just the static pools. With warm spares off (spare_multiplier 0)
+      // this restore path IS the spawn fast-path. Require an exact resource match:
+      // the snapshot was built at cfg.cpu/ram/disk; restoring it at a different
+      // shape would mismatch the guest, so fall back to cold-boot in that case.
+      const poolCfg = poolConfigForTemplate(tpl.name);
+      const cfg = (poolCfg && poolCfg.cpu === body.cpu && poolCfg.ramMb === body.ram_mb && poolCfg.diskGb === body.disk_gb)
+        ? poolCfg : undefined;
       let hostHasSnapshot = false;
       if (cfg) {
         const presence = await tx.execute(sqlExpr`
