@@ -49,6 +49,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // real-load backstop that stops placement the moment a host actually runs hot.
   // RAM/disk stay strict (overcommitting them risks OOM / ENOSPC).
   'overcommit.cpu_alloc_ratio': { type: 'number', default: 1.0, min: 1, max: 16, category: 'overcommit', description: 'CPU allocation overcommit ratio — host allocatable vCPUs = cpu_total × this. 1.0 = strict 1:1. The measured cpu_used_pct guard is the safety backstop.' },
+  // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
+  // 0 = keep NO idle running spares (the snapshot template is still built on every
+  // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
+  // template"). Default 0 because idle spares run opencode with no valid endpoint,
+  // which hot-loops the CPU and saturates hosts; on-demand restore makes spawns
+  // behave like Daytona (opencode boots with a real endpoint → calm). Raise above
+  // 0 only if you want pre-warmed spares back (and have fixed the idle-CPU cost).
+  'warmpool.spare_multiplier': { type: 'number', default: 0, min: 0, max: 8, category: 'overcommit', description: 'Warm-pool idle-spare target multiplier. 0 = no running spares (on-demand restore from the snapshot template). >0 = floor(cfg.size × this) pre-warmed spares.' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
   // Storage metering. OFF by default: turning it on starts billing every
@@ -75,6 +83,7 @@ export const K = {
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
+  WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',

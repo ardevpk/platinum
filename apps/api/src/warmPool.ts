@@ -16,6 +16,13 @@ import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { schedule, scheduleOnHost, cpuAllocRatio } from "./scheduler";
+import { cfgNumber, K } from "./config";
+
+// Effective idle-spare target for a pool: cfg.size × warmpool.spare_multiplier.
+// Default multiplier 0 → no running spares; spawns restore-clone on-demand from
+// the (still-built) snapshot template. The snapshot build is NOT gated on this.
+const effectiveSpareTarget = (cfg: PoolConfig): number =>
+  Math.floor(cfg.size * cfgNumber(K.WARMPOOL_SPARE_MULT));
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
 
@@ -705,13 +712,14 @@ async function maintainOnce(): Promise<void> {
       // Promote any running spare whose runtime is now ready → claimable.
       await promoteReadySpares(cfg).catch((e: any) => console.warn(`[warm-pool] promote ${cfg.template}: ${e?.message}`));
 
+      const target = effectiveSpareTarget(cfg);
       const have = await poolSize(cfg);
-      if (have > cfg.size) {
+      if (have > target) {
         // Trim overshoot: warm-pool drift can land us above target if a
         // refill cycle raced a topup, or if a sandbox got returned to the
         // pool unexpectedly. Delete the excess (oldest first, queue real
         // sandbox.delete commands so the host-agent reaps the CH process).
-        const excess = have - cfg.size;
+        const excess = have - target;
         const [tpl] = await db.select().from(templates)
           .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
           .orderBy(sql`created_at DESC`)
@@ -738,7 +746,7 @@ async function maintainOnce(): Promise<void> {
           if ((r as any[]).length) console.log(`[warm-pool] trim ${cfg.template}: ${(r as any[]).length} excess pool VMs`);
         }
       }
-      const need = Math.max(0, cfg.size - have);
+      const need = Math.max(0, target - have);
       for (let i = 0; i < need; i++) {
         await provisionPoolVM(cfg);
       }
