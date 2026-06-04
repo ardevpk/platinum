@@ -15,7 +15,7 @@ import { db } from "./db/client";
 import { sandboxes, templates, hostCommands, hosts } from "./db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
-import { schedule, scheduleOnHost } from "./scheduler";
+import { schedule, scheduleOnHost, cpuAllocRatio } from "./scheduler";
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
 
@@ -504,7 +504,7 @@ async function provisionPoolVM(cfg: PoolConfig): Promise<void> {
     SELECT id FROM hosts
      WHERE state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
-       AND (cpu_total - cpu_allocated) >= ${cfg.cpu}
+       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${cfg.cpu}
        AND (ram_total_mb - ram_allocated_mb) >= ${cfg.ramMb}
        AND EXISTS (
          SELECT 1 FROM jsonb_array_elements(
