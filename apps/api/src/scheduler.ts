@@ -71,6 +71,8 @@ async function reconcileHostCapacity(): Promise<void> {
 // honors the legacy PT_HOST_CPU_REFUSE_PCT env. Read per-call so a change
 // propagates without a redeploy.
 export const hostCpuRefusePct = (): number => cfgNumber(K.CPU_REFUSE_PCT);
+// CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
+export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
 // weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×
@@ -93,7 +95,7 @@ async function tryAllocateOnAnyHost(
     WITH cand AS (
       SELECT id FROM ${hosts}
       WHERE state = 'ready'
-        AND (cpu_total - cpu_allocated) >= ${req.cpu}
+        AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
         AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
@@ -159,7 +161,7 @@ async function tryAllocateOnAnyHost(
            disk_allocated_gb = disk_allocated_gb + ${req.diskGb},
            gpu_allocated     = gpu_allocated     + ${gpus}
      WHERE id IN (SELECT id FROM cand)
-       AND (cpu_total - cpu_allocated)         >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated)         >= ${req.cpu}
        AND (ram_total_mb - ram_allocated_mb)   >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
@@ -233,7 +235,7 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
      WHERE id = ${hostId}
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
-       AND (cpu_total - cpu_allocated) >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
@@ -266,7 +268,7 @@ export async function reserveCapacity(hostId: string, req: { cpu: number; ramMb:
      WHERE id = ${hostId}
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
-       AND (cpu_total - cpu_allocated) >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}

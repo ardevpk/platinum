@@ -43,6 +43,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
   'overcommit.host_cpu_refuse_pct': { type: 'number', default: parseInt(process.env.PT_HOST_CPU_REFUSE_PCT ?? '85'), min: 1, max: 100, category: 'overcommit', description: 'Refuse new placement on a host whose measured cpu_used_pct exceeds this' },
+  // CPU allocation overcommit: a host may allocate cpu_total × this many vCPUs.
+  // 1.0 = strict 1:1 (legacy). Sandboxes are mostly idle (waiting on the agent/
+  // user), so packing more is safe — the measured-cpu guard above is the
+  // real-load backstop that stops placement the moment a host actually runs hot.
+  // RAM/disk stay strict (overcommitting them risks OOM / ENOSPC).
+  'overcommit.cpu_alloc_ratio': { type: 'number', default: 1.0, min: 1, max: 16, category: 'overcommit', description: 'CPU allocation overcommit ratio — host allocatable vCPUs = cpu_total × this. 1.0 = strict 1:1. The measured cpu_used_pct guard is the safety backstop.' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
   // Storage metering. OFF by default: turning it on starts billing every
@@ -68,6 +74,7 @@ export const K = {
   RAM_PRICE:        'pricing.ram_gib_second_micros',
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
+  CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',
