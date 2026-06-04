@@ -1,6 +1,6 @@
 [Unit]
 Description=AegentCloud sandbox VMs — cgroup parent for per-VM transient scopes
-Documentation=https://github.com/kubet/aegent-cloud/blob/main/research/noisy-neighbors-and-overcommit.md
+Documentation=https://github.com/kortix-ai/platinum/blob/main/research/noisy-neighbors-and-overcommit.md
 DefaultDependencies=no
 Before=slices.target
 
