@@ -92,7 +92,11 @@ const DYNAMIC_POOLS: DynamicPool[] = [
   // KORTIX_WARM_POOL=1 and adopts the claimant's session on claim (polls the
   // staged session-env, no signal dependency). cpu/ram/disk MUST equal the
   // template defaults (2/4096/20) or tryClaim never matches.
-  { prefix: "kortix-default-", cpu: 2, ramMb: 4096, diskGb: 20, size: 1,
+  // size 3: keep a few opencode-ready spares so back-to-back project creates
+  // each get an instant warm claim (~0.3s) instead of depleting to 1 and
+  // cold-booting the 2nd. Spares only count as claimable once warmReady (see
+  // promoteReadySpares + tryClaim), so the buffer is "ready spares", not "VMs".
+  { prefix: "kortix-default-", cpu: 2, ramMb: 4096, diskGb: 20, size: 3,
     envVars:   { KORTIX_WARM_POOL: "1" },
     readyHttp: { port: 4096, path: "/", timeoutSec: 180 } },
 ];
@@ -208,6 +212,16 @@ export async function tryClaim(
          AND s.ram_mb = ${ramMb}
          AND s.disk_gb = ${diskGb}
          AND s.state = 'running'
+         -- Only hand out a spare whose in-guest runtime is actually READY.
+         -- A restored clone reaches state='running' the moment its VM boots —
+         -- but for Kortix the user-facing service (opencode) needs a few more
+         -- seconds to bind its port. Claiming in that window handed the FE a
+         -- sandbox whose /session 503'd ("sandbox runtime not ready") until
+         -- opencode came up. maintainOnce() flips metadata.warmReady=true only
+         -- after probing the guest's readyHttp endpoint, so a claimable spare
+         -- is a fully-ready spare. (Pools without a readyHttp gate are marked
+         -- warmReady as soon as they're running — same as the old behavior.)
+         AND COALESCE(s.metadata->>'warmReady','false') = 'true'
          AND s.deleted_at IS NULL
          AND h.state = 'ready'
          AND ${dcs ? sql`h.region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
@@ -551,6 +565,45 @@ async function poolSize(cfg: PoolConfig): Promise<number> {
   return (r as any[])[0]?.n ?? 0;
 }
 
+// Flip metadata.warmReady=true on running pool spares whose in-guest runtime is
+// actually ready, so tryClaim only ever hands out a ready spare (no "sandbox
+// runtime not ready" 503 on the FE's first /session). For pools with a readyHttp
+// gate (e.g. kortix-default → opencode on :4096) we probe the guest; for pools
+// without one, running == ready (preserves the original behavior). Probes run
+// concurrently with a short timeout so a not-yet-ready spare just gets re-checked
+// next tick rather than stalling maintenance.
+async function promoteReadySpares(cfg: PoolConfig): Promise<void> {
+  const [tpl] = await db.select().from(templates)
+    .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
+    .orderBy(sql`created_at DESC`)
+    .limit(1);
+  if (!tpl) return;
+  const rows = await db.execute(sql`
+    SELECT id FROM ${sandboxes}
+     WHERE org_id = ${POOL_ORG_ID}
+       AND template_id = ${tpl.id}
+       AND state = 'running'
+       AND deleted_at IS NULL
+       AND COALESCE(metadata->>'snapshotBuilder','false') = 'false'
+       AND COALESCE(metadata->>'warmReady','false') <> 'true'
+     LIMIT 20
+  `);
+  await Promise.all((rows as any[]).map(async (row) => {
+    // No readyHttp gate → claimable as soon as it's running (old behavior).
+    // ~2.5s budget = one quick probe; ready spares answer instantly.
+    const ready = cfg.readyHttp
+      ? await waitForGuestHttp(row.id, cfg.readyHttp.port, cfg.readyHttp.path, 2500).catch(() => false)
+      : true;
+    if (!ready) return;
+    await db.execute(sql`
+      UPDATE ${sandboxes}
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"warmReady":true}'::jsonb
+       WHERE id = ${row.id}
+    `);
+    console.log(`[warm-pool] ${cfg.template}: spare ${row.id} runtime ready → claimable`);
+  }));
+}
+
 async function maintainOnce(): Promise<void> {
   // Discover ready hosts so we can ensure the snapshot template exists on
   // each one before refilling there.
@@ -591,6 +644,9 @@ async function maintainOnce(): Promise<void> {
       // 5-min visibility_timeout (verified on May 21: 25 zombie pool VMs from
       // exactly this race after draining + rebuilding warm-base-256).
       if (!hostIds.every(h => snapshotsBuiltPerHost.get(`${h}|${cfg.snapshotName}`))) continue;
+
+      // Promote any running spare whose runtime is now ready → claimable.
+      await promoteReadySpares(cfg).catch((e: any) => console.warn(`[warm-pool] promote ${cfg.template}: ${e?.message}`));
 
       const have = await poolSize(cfg);
       if (have > cfg.size) {
