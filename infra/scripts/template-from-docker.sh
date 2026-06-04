@@ -265,7 +265,10 @@ chmod +x "$WORK/rfs/sbin/dnah-netconf"
 #   2. legacy fallback: this build host's own /lib/modules/$(uname -r), correct
 #      ONLY when the host runs the same kernel as the guest (the original
 #      single-kernel fleet). Used until (1) is shipped to every build host.
-GUEST_MODROOT=$(ls -d /var/dnah/data/templates/_kernel/modules/*/ 2>/dev/null | head -1)
+# `|| true`: an empty glob makes `ls` exit non-zero, which under `set -euo
+# pipefail` would kill the build BEFORE the uname-r fallback below — that's the
+# bug that DOA'd builds on hosts without a shipped guest-modules dir.
+GUEST_MODROOT=$(ls -d /var/dnah/data/templates/_kernel/modules/*/ 2>/dev/null | head -1 || true)
 if [ -n "$GUEST_MODROOT" ]; then
   GUEST_KVER=$(basename "$GUEST_MODROOT")
 else
