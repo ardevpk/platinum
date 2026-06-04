@@ -351,6 +351,10 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			stopVM(sandboxID)
 			return "", fmt.Errorf("clone IP verify: %w", verr)
 		}
+		// Fix the guest clock on restore — see guestSyncClock (memory-restored VMs
+		// resume with a frozen clock, causing intermittent TLS stalls on outbound
+		// HTTPS that compound into slow boots).
+		guestSyncClock(sandboxID)
 	}
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s clone=%t)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac, clone)
 	return ip, nil
@@ -679,6 +683,14 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		return "", fmt.Errorf("restoreClone IP verify: %w", err)
 	}
 
+	// Sync the guest clock on every warm-pool restore — see guestSyncClock. A
+	// memory-restored spare resumes with its clock FROZEN at snapshot time
+	// (clocksource=tsc doesn't advance across a CH restore), and the skew triggers
+	// intermittent TLS handshake stalls on the guest's outbound HTTPS (notably the
+	// CP clone-credential fetch), which the client retry compounds into 60-90s
+	// "opencode not ready" spawns. Cold-booted providers (Daytona) never hit this.
+	guestSyncClock(sandboxID)
+
 	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
 		time.Since(tStart).Milliseconds(),
@@ -783,6 +795,47 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 // unique bytes ~30-40 % by giving KSM more zero pages to dedup across clones.
 func prepGuestForSnapshot(sandboxID string) {
 	_ = guestSendRaw(sandboxID, map[string]any{"op": "prep_snapshot"}, 5*time.Second)
+}
+
+// guestSyncClock sets the guest's wall clock to the host's current time on
+// restore, and logs the guest's before/after epochs read back from inside the
+// VM — definitive proof the fix landed.
+//
+// Why: a memory-restored CH microVM resumes with its clock FROZEN at snapshot
+// time (the guest's clocksource is `tsc`, which does not advance across a
+// restore; kvm-clock is available but the kernel didn't select it). A clone is
+// thus minutes-to-hours behind real time. That skew lands near freshly-issued
+// TLS certs' `not-before` window, causing INTERMITTENT TLS handshake stalls on
+// the guest's outbound HTTPS — most damagingly the control-plane
+// clone-credential fetch (KORTIX_API_URL) — which the client's 15s×4 retry
+// compounds into 60-90s "opencode not ready" spawns. Cold-booted providers
+// (Daytona) boot with a correct clock and never hit this; it is the
+// Platinum-only slowness. `date -s` is verified to work in the guest
+// (coreutils, runs as root via the invm-agent), and the corrected clock then
+// advances normally off the TSC. Best-effort: a failure just leaves the old
+// behavior, never blocks the restore.
+func guestSyncClock(sandboxID string) {
+	now := time.Now().UTC().Unix()
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
+	if err != nil {
+		log.Printf("[host-agent] %s clock-sync dial: %v", sandboxID, err)
+		return
+	}
+	defer conn.Close()
+	// One shell op: capture before, set the clock, capture after — so the log
+	// proves the set took effect. Absolute /usr/bin/date to be PATH-independent.
+	script := fmt.Sprintf(`B=$(date -u +%%s); /usr/bin/date -u -s @%d >/dev/null 2>&1; printf '%%s %%s' "$B" "$(date -u +%%s)"`, now)
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+		log.Printf("[host-agent] %s clock-sync write: %v", sandboxID, err)
+		return
+	}
+	var r guestResp
+	if err := readJSON(conn, &r, 3*time.Second); err != nil {
+		log.Printf("[host-agent] %s clock-sync read: %v", sandboxID, err)
+		return
+	}
+	log.Printf("[host-agent] %s clock-sync host_now=%d guest[before after]=%q exit=%d err=%q",
+		sandboxID, now, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error)
 }
 
 // guestSendRaw opens a vsock connection to invm-agent (via the per-sandbox
