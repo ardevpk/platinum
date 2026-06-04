@@ -18,10 +18,10 @@ import { db } from './db/client';
 import { appConfig } from './db/schema';
 import { eq } from 'drizzle-orm';
 
-type CfgType = 'number' | 'boolean' | 'string';
+type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
   type: CfgType;
-  default: number | boolean | string;
+  default: number | boolean | string | object;
   min?: number;
   max?: number;
   category: string;
@@ -52,6 +52,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
   'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk like Daytona standby storage.' },
+  // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
+  // an empty override map == current behavior. `org_overrides` is the tiers
+  // mechanism: a JSON map {"<orgId>":{"sandboxes":N,"inflight":M}} — an org
+  // present here gets its own caps; any org absent falls back to the defaults.
+  'limits.org_max_sandboxes': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_SANDBOXES ?? '25'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max concurrent (non-archived) sandboxes per org. Per-org overrides via limits.org_overrides.' },
+  'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org.' },
+  'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit tiers as a JSON object {"<orgId>":{"sandboxes":N,"inflight":M}}. An org listed here uses its own caps; absent orgs use the defaults above.' },
 };
 
 // Key constants so wiring code can't typo a key (a typo would silently read the
@@ -63,6 +70,9 @@ export const K = {
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
   BILL_STORAGE:     'flags.bill_storage',
+  ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',
+  ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
+  ORG_OVERRIDES:    'limits.org_overrides',
 } as const;
 
 const REFRESH_MS = 20_000;
@@ -72,6 +82,7 @@ let everLoaded = false;
 function isValid(def: CfgDef, v: unknown): boolean {
   if (def.type === 'number')  return typeof v === 'number'  && Number.isFinite(v) && (def.min === undefined || v >= def.min) && (def.max === undefined || v <= def.max);
   if (def.type === 'boolean') return typeof v === 'boolean';
+  if (def.type === 'json')    return v !== null && typeof v === 'object'; // jsonb object (arrays/objects ok), never a scalar
   return typeof v === 'string';
 }
 
@@ -110,6 +121,25 @@ function effective(key: string): number | boolean | string {
 export const cfgNumber = (key: string): number  => Number(effective(key));
 export const cfgBool   = (key: string): boolean => Boolean(effective(key));
 export const cfgString = (key: string): string  => String(effective(key));
+export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
+
+// Per-org capacity limits (tiers). Resolves an org's caps from the cached
+// override map, falling back to the global defaults for any org without an
+// explicit tier. Never throws: a malformed override map yields defaults.
+export function orgLimits(orgId: string): { sandboxes: number; inflight: number } {
+  const defS = cfgNumber(K.ORG_MAX_SANDBOXES);
+  const defI = cfgNumber(K.ORG_MAX_INFLIGHT);
+  try {
+    const map = cfgJson<Record<string, { sandboxes?: number; inflight?: number }>>(K.ORG_OVERRIDES) || {};
+    const o = map?.[orgId];
+    const s = Number(o?.sandboxes);
+    const i = Number(o?.inflight);
+    return {
+      sandboxes: Number.isFinite(s) && s > 0 ? s : defS,
+      inflight:  Number.isFinite(i) && i > 0 ? i : defI,
+    };
+  } catch { return { sandboxes: defS, inflight: defI }; }
+}
 
 // For the admin GET — every key with its effective value, default, and source.
 export function effectiveConfig() {
