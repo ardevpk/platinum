@@ -30,6 +30,33 @@ curl -fL --retry 3 --retry-delay 2 \
 chmod +x cloud-hypervisor ch-remote
 mv cloud-hypervisor ch-remote ${INSTALL_DIR}/
 
+# RX-stall patch — REQUIRED for snapshot-restore to work. The OFFICIAL binary
+# intermittently stalls inbound virtio-net RX (~35%) after a demand-paged restore
+# (the host TAP backs up); see infra/ch/build-patched-ch.sh + patches/ for the
+# root cause + fix. Build the patched cloud-hypervisor and install it over the
+# official one (ch-remote stays official; the patch is net-RX only). Fall back to
+# official with a LOUD warning if the build can't run — restore will then stall.
+HERE_CH="$(cd "$(dirname "$0")" && pwd)"
+mkdir -p /var/dnah/data/builds
+if command -v podman >/dev/null 2>&1 && [ -f "$HERE_CH/build-patched-ch.sh" ]; then
+  log "Building RX-stall-patched cloud-hypervisor (~5 min)"
+  if bash "$HERE_CH/build-patched-ch.sh" && [ -x "$HERE_CH/cloud-hypervisor" ]; then
+    install -m0755 "$HERE_CH/cloud-hypervisor" ${INSTALL_DIR}/cloud-hypervisor
+    install -m0755 "$HERE_CH/cloud-hypervisor" /var/dnah/data/builds/cloud-hypervisor-patched
+    ok "Installed RX-stall-patched cloud-hypervisor"
+  elif [ -x /var/dnah/data/builds/cloud-hypervisor-patched ]; then
+    install -m0755 /var/dnah/data/builds/cloud-hypervisor-patched ${INSTALL_DIR}/cloud-hypervisor
+    ok "Build failed; installed previously-built patched binary from /var/dnah/data/builds"
+  else
+    echo "[!] WARNING: patched CH build failed and no cached patched binary — using OFFICIAL cloud-hypervisor. SNAPSHOT-RESTORE RX WILL STALL ~35%. Re-run infra/ch/build-patched-ch.sh."
+  fi
+elif [ -x /var/dnah/data/builds/cloud-hypervisor-patched ]; then
+  install -m0755 /var/dnah/data/builds/cloud-hypervisor-patched ${INSTALL_DIR}/cloud-hypervisor
+  ok "Installed cached patched cloud-hypervisor (no podman to rebuild)"
+else
+  echo "[!] WARNING: no podman + no cached patched binary — using OFFICIAL cloud-hypervisor (restore RX stalls). Apply infra/ch/build-patched-ch.sh later."
+fi
+
 log "Granting CAP_NET_ADMIN to cloud-hypervisor for TAP creation"
 setcap cap_net_admin+ep ${INSTALL_DIR}/cloud-hypervisor
 

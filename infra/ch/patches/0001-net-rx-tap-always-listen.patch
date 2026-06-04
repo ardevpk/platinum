@@ -1,0 +1,44 @@
+diff --git a/virtio-devices/src/net.rs b/virtio-devices/src/net.rs
+index e8d1af1..b5a2401 100644
+--- a/virtio-devices/src/net.rs
++++ b/virtio-devices/src/net.rs
+@@ -274,10 +274,16 @@ impl NetEpollHandler {
+             helper.add_event(rate_limiter.as_raw_fd(), TX_RATE_LIMITER_EVENT)?;
+         }
+ 
++        // FAA patch (Platinum): ALWAYS register the TAP RX listener at worker
++        // start. Upstream gated this on used_idx < avail_idx (a read of the guest
++        // avail ring). Under demand-paged restore (prefault=off / UFFD ondemand)
++        // that page can be cold -> the read faults or returns stale 0 -> gate
++        // false -> the TAP is never added to epoll -> inbound packets pile at the
++        // host tap and RX stalls (~35% of restored VMs). process_rx() unregisters
++        // the TAP when no RX descriptors are available, so always-arming is
++        // self-correcting (matches Firecracker, which keeps the tap in epoll).
+         let mem = self.mem.memory();
+-        // If there are some already available descriptors on the RX queue,
+-        // then we can start the thread while listening onto the TAP.
+-        if self
++        let _rx_has_avail = self
+             .queue_pair
+             .0
+             .used_idx(mem.deref(), Ordering::Acquire)
+@@ -286,15 +292,11 @@ impl NetEpollHandler {
+                 .queue_pair
+                 .0
+                 .avail_idx(mem.deref(), Ordering::Acquire)
+-                .map_err(EpollHelperError::QueueRingIndex)?
+-        {
+-            helper.add_event(self.net.tap.as_raw_fd(), RX_TAP_EVENT)?;
+-            self.net.rx_tap_listening = true;
+-            info!("Listener registered at start");
+-        }
+-
+-        // The NetQueuePair needs the epoll fd.
++                .map_err(EpollHelperError::QueueRingIndex)?;
++        // The NetQueuePair needs the epoll fd (set before add_event).
+         self.net.epoll_fd = Some(helper.as_raw_fd());
++        helper.add_event(self.net.tap.as_raw_fd(), RX_TAP_EVENT)?;
++        self.net.rx_tap_listening = true;
+ 
+         helper.run(paused, paused_sync, self)?;
+ 
