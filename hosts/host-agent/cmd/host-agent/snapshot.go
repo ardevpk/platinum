@@ -503,7 +503,6 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 // round (the guest may not have applied it yet — or at all) until it lands or
 // the deadline blows, at which point the caller must NOT serve this VM.
 func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) error {
-	want := "lladdr " + strings.ToLower(newMac)
 	end := time.Now().Add(deadline)
 	var last string
 	for time.Now().Before(end) {
@@ -516,7 +515,12 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 		}
 		out, _ := exec.Command("ip", "neigh", "show", newIP, "dev", bridgeName).CombinedOutput()
 		last = strings.ToLower(strings.TrimSpace(string(out)))
-		if strings.Contains(last, want) && !strings.Contains(last, "failed") && !strings.Contains(last, "incomplete") {
+		// Accept ANY resolved lladdr — NOT a specific MAC. A memory-restored guest
+		// keeps the MAC its kernel cached at original boot (the snapshot's MAC),
+		// not the freshly-allocated newMac CH presents on the device, so matching
+		// newMac false-negatives EVERY clone. newIP is freshly allocated (no prior
+		// tenant), so any responder at newIP IS this guest = reachable.
+		if strings.Contains(last, "lladdr ") && !strings.Contains(last, "failed") && !strings.Contains(last, "incomplete") {
 			return nil
 		}
 		// Guest hasn't landed newIP — re-issue reconfigure_net and re-probe.
