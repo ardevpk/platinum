@@ -56,7 +56,12 @@ export const POOL_CONFIGS: PoolConfig[] = [
   // disk_gb MUST match the API default in apps/api/src/api/sandboxes.ts
   // (`disk_gb: z.number().default(2)`). If they drift, tryClaim() will never
   // match a pool sandbox and every create silently goes cold-boot.
-  { template: "pt-base",       cpu: 1, ramMb: 256,  diskGb: 2, size: 25, snapshotName: "warm-base-256" },
+  // size 8 (was 25): 25 base spares ate ~25 vCPU (~20% of a 120-vCPU cluster)
+  // and pinned it (schedule rejections, 99/120 sold). pt-base is the generic
+  // base pool — NOT the Kortix path (that's kortix-default/kortix-computer) —
+  // so a smaller buffer is plenty; the trim reaps the excess. Raise as the
+  // fleet grows.
+  { template: "pt-base",       cpu: 1, ramMb: 256,  diskGb: 2, size: 8, snapshotName: "warm-base-256" },
   // Kortix Suna warm pool — pre-snapshot a fully-booted /kortix/health=200 VM,
   // claim a clone in ~1-2 s. The host-agent's patchSnapshotConfig rewrites the
   // CH serial backend to /dev/null on every clone so the guest's tty queue
@@ -604,6 +609,55 @@ async function promoteReadySpares(cfg: PoolConfig): Promise<void> {
   }));
 }
 
+// Reap pool spares restored from a DEPRECATED template version. The dynamic
+// pool resolves the newest ready template per prefix; spares restored from an
+// older version (a prior rebuild) linger forever — they carry pool=true so
+// idle auto-stop skips them, and the trim only counts the current template_id.
+// Across rebuilds these pile up (observed: 34 orphaned kortix-default spares
+// holding ~9 vCPU on a capacity-pinned cluster). Delete any non-builder pool
+// spare whose template matches a pool prefix but isn't that prefix's current
+// template. Only runs when the current template resolved this tick, so a
+// transient resolve failure never reaps the whole pool.
+async function reapDeprecatedSpares(): Promise<void> {
+  // Bail during a transient dynamic-resolution gap so we never nuke a live pool
+  // whose current template just failed to resolve this tick.
+  if (DYNAMIC_POOLS.some(d => !dynamicResolved.get(d.prefix))) return;
+  // The template_ids any ACTIVE pool wants to keep: newest ready template for
+  // each static POOL_CONFIGS name + each resolved dynamic prefix.
+  const keep = new Set<string>();
+  for (const cfg of effectivePoolConfigs()) {
+    const [t] = await db.select().from(templates)
+      .where(and(eq(templates.name, cfg.template), eq(templates.state, "ready")))
+      .orderBy(sql`created_at DESC`)
+      .limit(1);
+    if (t) keep.add(t.id);
+  }
+  if (!keep.size) return; // safety: never reap if we resolved nothing
+  const keepArr = [...keep];
+  // Any non-builder pool spare whose template isn't wanted by an active pool is
+  // orphaned — a leftover from a since-removed/rebuilt pool config (e.g. an old
+  // 'pt-base' pool, or a prior kortix-default version). pool=true means idle
+  // auto-stop skips it, so without this it holds capacity forever.
+  const rows = await db.execute(sql`
+    SELECT s.id, s.host_id FROM ${sandboxes} s
+     WHERE s.org_id = ${POOL_ORG_ID}
+       AND s.deleted_at IS NULL
+       AND s.state IN ('provisioning', 'running')
+       AND COALESCE(s.metadata->>'snapshotBuilder','false') = 'false'
+       AND s.template_id NOT IN (${sql.join(keepArr.map(k => sql`${k}`), sql`, `)})
+     LIMIT 200
+  `);
+  for (const row of (rows as any[])) {
+    if (!row.host_id) continue;
+    await enqueueHostCommand({
+      hostId: row.host_id, sandboxId: row.id,
+      op: "sandbox.delete", payload: { sandboxId: row.id },
+    });
+    await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, row.id));
+  }
+  if ((rows as any[]).length) console.log(`[warm-pool] reaped ${(rows as any[]).length} orphaned pool spares (no active pool wants them)`);
+}
+
 async function maintainOnce(): Promise<void> {
   // Discover ready hosts so we can ensure the snapshot template exists on
   // each one before refilling there.
@@ -618,6 +672,9 @@ async function maintainOnce(): Promise<void> {
   // Resolve dynamic (prefix-based) pools to their current ready template before
   // we build/refill. Failure here just leaves them unpooled this tick.
   await refreshDynamicPools().catch((e: any) => console.warn(`[warm-pool] refreshDynamicPools: ${e?.message}`));
+
+  // Reap spares left behind by previous template versions (capacity leak).
+  await reapDeprecatedSpares().catch((e: any) => console.warn(`[warm-pool] reapDeprecatedSpares: ${e?.message}`));
 
   for (const cfg of effectivePoolConfigs()) {
     try {
