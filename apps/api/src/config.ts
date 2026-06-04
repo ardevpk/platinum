@@ -57,6 +57,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // behave like Daytona (opencode boots with a real endpoint → calm). Raise above
   // 0 only if you want pre-warmed spares back (and have fixed the idle-CPU cost).
   'warmpool.spare_multiplier': { type: 'number', default: 0, min: 0, max: 8, category: 'overcommit', description: 'Warm-pool idle-spare target multiplier. 0 = no running spares (on-demand restore from the snapshot template). >0 = floor(cfg.size × this) pre-warmed spares.' },
+  // On-demand restore_clone is FAST (~1.7s) but DISABLED by default: CH v52's
+  // virtio-net device intermittently fails to drain the host tap into the guest
+  // RX ring after a MEMORY RESTORE — ~35% of inbound proxy connections hang ~6s
+  // → the edge 503s → "OpenCode failed to load". Cold-boot VMs never restore and
+  // never stall (verified: 12/12 inbound at ~1ms), and cold-boot is only ~3.2s
+  // here (rootfs cached). So spawns cold-boot until CH restore is patched, at
+  // which point flip this true to get the ~1.7s restore path back.
+  'flags.ondemand_restore': { type: 'boolean', default: false, category: 'flags', description: 'Use restore_clone (fast ~1.7s) for spawns instead of cold-boot. OFF by default: restored VMs hit a CH-v52 virtio-net RX stall that 503s the proxy/opencode; cold-boot (~3.2s) is reliable. Re-enable once CH restore is fixed.' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
   // Storage metering. OFF by default: turning it on starts billing every
@@ -84,6 +92,7 @@ export const K = {
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
+  ONDEMAND_RESTORE: 'flags.ondemand_restore',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',
