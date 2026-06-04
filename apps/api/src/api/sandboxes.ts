@@ -855,7 +855,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `) as any[];
         hostHasSnapshot = !!presence[0]?.present;
       }
-      const useRestore = !!cfg && hostHasSnapshot && body.volume_ids.length === 0 && !body.skipWarmPool;
+      // restore_clone is faster but gated OFF by default (flags.ondemand_restore):
+      // restored VMs hit a CH-v52 virtio-net RX stall that 503s the proxy/opencode.
+      // When off, this stays false → the cold-boot path below (reliable, ~3.2s).
+      const useRestore = cfgBool(K.ONDEMAND_RESTORE) && !!cfg && hostHasSnapshot && body.volume_ids.length === 0 && !body.skipWarmPool;
       // Cold-boot envVars: host-agent writes them as KEY=VALUE into the
       // overlay rootfs at /etc/dnah-env via debugfs BEFORE CH boots. New
       // dnah-init reads that file and seeds /etc/environment + its exec
