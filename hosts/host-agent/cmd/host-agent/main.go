@@ -454,6 +454,17 @@ func main() {
 			sweepOrphanCH()
 		}
 	}()
+	// 1.65. Ensure the virtio-net RX-stall keepalive runs in EVERY local guest
+	// (see startGuestNetKeepalive). restoreClone/restoreVM launch it for VMs we
+	// boot, but this also covers spares restored before it shipped and re-launches
+	// any that died. Idempotent → steady-state no-op. Boot-time + every 30s.
+	ensureNetKeepalives()
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		for range t.C {
+			ensureNetKeepalives()
+		}
+	}()
 	// 1.7. Sweep orphan tuntap devices — created by setupTAP but never
 	// successfully claimed by CH (rootfs flock, bridge cap, OOM, …). Without
 	// this they leak indefinitely and eventually saturate the 1024-port

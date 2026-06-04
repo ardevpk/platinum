@@ -893,7 +893,14 @@ while 1:
  except Exception: pass
  try: r.recvfrom(256)
  except Exception: pass
- time.sleep(0.02)" </dev/null >/dev/null 2>&1 & echo started`
+ time.sleep(0.02)" </dev/null >/dev/null 2>&1 & ` +
+		// CRITICAL: the invm-agent's doExec runs us in a new process group and
+		// SIGKILLs the whole group when this sh returns. `setsid` moves python to
+		// its own session to escape that, but there's a race — if this sh exits
+		// before setsid() lands, python dies with the group. Linger 0.5s so setsid
+		// always wins, THEN report. (This is why an un-slept launch vanished ~half
+		// the time, leaving spares uncovered.)
+		`sleep 0.5; echo started`
 	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
 		log.Printf("[host-agent] %s net-keepalive write: %v", sandboxID, err)
 		return
@@ -903,7 +910,32 @@ while 1:
 		log.Printf("[host-agent] %s net-keepalive read: %v", sandboxID, err)
 		return
 	}
-	log.Printf("[host-agent] %s net-keepalive launched exit=%d err=%q", sandboxID, r.ExitCode, r.Error)
+	// The script echoes "started" only when it actually launched; if the
+	// keepalive was already running it exits 0 with no output. Stay silent on
+	// the no-op so the periodic ensurer (every 30s) doesn't spam the log.
+	if strings.TrimSpace(r.Stdout) == "started" {
+		log.Printf("[host-agent] %s net-keepalive launched", sandboxID)
+	} else if r.ExitCode != 0 || r.Error != "" {
+		log.Printf("[host-agent] %s net-keepalive exit=%d err=%q out=%q", sandboxID, r.ExitCode, r.Error, strings.TrimSpace(r.Stdout))
+	}
+}
+
+// ensureNetKeepalives guarantees the virtio-net RX-stall keepalive is running in
+// EVERY local guest — not just ones we just restored. It covers spares that were
+// restored before the keepalive shipped (still pooled), and re-launches one that
+// ever dies. startGuestNetKeepalive is idempotent (in-guest pgrep guard), so once
+// a VM is covered this is a cheap no-op. Launched per-VM concurrently so one
+// slow/frozen guest's vsock can't stall the sweep. Called at boot + every 30s.
+func ensureNetKeepalives() {
+	vmsMu.Lock()
+	ids := make([]string, 0, len(vms))
+	for id := range vms {
+		ids = append(ids, id)
+	}
+	vmsMu.Unlock()
+	for _, id := range ids {
+		go startGuestNetKeepalive(id)
+	}
 }
 
 // guestSendRaw opens a vsock connection to invm-agent (via the per-sandbox
