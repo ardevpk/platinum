@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -394,6 +395,22 @@ func doPrepSnapshot(r req) resp {
 // Reject anything that doesn't parse as IPv4 / a sane iface name.
 var ifaceRe = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{1,15}$`)
 
+// binPath resolves a command to an absolute path across the usual sbin/bin
+// dirs. CRITICAL: dnah-init launches the invm-agent with an EMPTY $PATH, so
+// bare exec.Command("ip") fails LookPath even though iproute2 IS installed —
+// that silently broke reconfigure_net (the IP never applied → a warm-restored
+// clone kept its snapshot-baked IP → unreachable at its routed IP → 502). Never
+// rely on inherited PATH here.
+func binPath(name string) string {
+	for _, d := range []string{"/sbin", "/usr/sbin", "/bin", "/usr/bin", "/usr/local/sbin", "/usr/local/bin"} {
+		p := filepath.Join(d, name)
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return p
+		}
+	}
+	return name
+}
+
 func doReconfigureNet(r req) resp {
 	iface := r.Iface
 	if iface == "" { iface = "eth0" }
@@ -429,13 +446,13 @@ func doReconfigureNet(r req) resp {
 		// brief delay so the OK response makes it back over the now-doomed connection
 		time.Sleep(20 * time.Millisecond)
 		for _, s := range steps {
-			out, err := exec.Command(s[0], s[1:]...).CombinedOutput()
+			out, err := exec.Command(binPath(s[0]), s[1:]...).CombinedOutput()
 			if err != nil {
 				log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
 			}
 		}
 		// Provoke a gratuitous ARP so the host bridge learns the new IP→MAC binding immediately.
-		_ = exec.Command("arping", "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
+		_ = exec.Command(binPath("arping"), "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
 	}()
 	return resp{OK: true}
 }
