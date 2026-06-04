@@ -883,6 +883,15 @@ async function cycle(): Promise<void> {
   // Sticky: requires operator un-drain (intentional — repeated errors mean
   // something needs investigation, not just "wait it out"). Default 10
   // errors / 5 min; disable by setting to 0.
+  //
+  // CRITICAL: only count HOST-HEALTH errors, never WORKLOAD failures. A bad
+  // template, a broken warm-pool refill, or a failing image must NOT drain the
+  // whole host for every tenant — that turns a pool/software bug into a
+  // cluster-wide scheduling outage. `failed_start` and `cmd_failed` are
+  // per-sandbox workload outcomes (e.g. the warm pool retrying a template whose
+  // reconfigure/verify fails), so they're excluded here; genuine host death
+  // still surfaces via heartbeat loss, self-test failures, and the CP→host
+  // reachability gate, which remain drain-worthy.
   const autoDrainThr = parseInt(process.env.PT_HOST_HEALTH_AUTO_DRAIN_ERRORS ?? '10');
   if (autoDrainThr > 0) {
     const drained = await db.execute(sql`
@@ -890,6 +899,7 @@ async function cycle(): Promise<void> {
         SELECT host_id, count(*) AS n
           FROM host_events
          WHERE severity = 'error'
+           AND kind NOT IN ('failed_start', 'cmd_failed')
            AND ts > NOW() - INTERVAL '5 minutes'
          GROUP BY host_id
         HAVING count(*) >= ${autoDrainThr}
