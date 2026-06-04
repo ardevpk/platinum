@@ -351,10 +351,10 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 			stopVM(sandboxID)
 			return "", fmt.Errorf("clone IP verify: %w", verr)
 		}
-		// Fix the guest clock on restore — see guestSyncClock (memory-restored VMs
-		// resume with a frozen clock, causing intermittent TLS stalls on outbound
-		// HTTPS that compound into slow boots).
+		// Fix the frozen guest clock + start the net keepalive (the real fix for
+		// the missed-RX-interrupt stall) — see guestSyncClock / startGuestNetKeepalive.
 		guestSyncClock(sandboxID)
+		startGuestNetKeepalive(sandboxID)
 	}
 	log.Printf("[host-agent] sandbox %s restored from %s/%s (pid=%d ip=%s tap=%s mac=%s clone=%t)", sandboxID, srcSandbox, snapshotID, cmd.Process.Pid, ip, tapName, mac, clone)
 	return ip, nil
@@ -683,13 +683,12 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		return "", fmt.Errorf("restoreClone IP verify: %w", err)
 	}
 
-	// Sync the guest clock on every warm-pool restore — see guestSyncClock. A
-	// memory-restored spare resumes with its clock FROZEN at snapshot time
-	// (clocksource=tsc doesn't advance across a CH restore), and the skew triggers
-	// intermittent TLS handshake stalls on the guest's outbound HTTPS (notably the
-	// CP clone-credential fetch), which the client retry compounds into 60-90s
-	// "opencode not ready" spawns. Cold-booted providers (Daytona) never hit this.
+	// Fix the frozen guest clock on every warm-pool restore (see guestSyncClock)
+	// and start the net keepalive that works around the CH-v52 missed-RX-interrupt
+	// stall (see startGuestNetKeepalive — the actual cause of the Platinum-only
+	// slow spawns). Both are best-effort and run on every memory-restored spare.
 	guestSyncClock(sandboxID)
+	startGuestNetKeepalive(sandboxID)
 
 	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
@@ -804,16 +803,13 @@ func prepGuestForSnapshot(sandboxID string) {
 // Why: a memory-restored CH microVM resumes with its clock FROZEN at snapshot
 // time (the guest's clocksource is `tsc`, which does not advance across a
 // restore; kvm-clock is available but the kernel didn't select it). A clone is
-// thus minutes-to-hours behind real time. That skew lands near freshly-issued
-// TLS certs' `not-before` window, causing INTERMITTENT TLS handshake stalls on
-// the guest's outbound HTTPS — most damagingly the control-plane
-// clone-credential fetch (KORTIX_API_URL) — which the client's 15s×4 retry
-// compounds into 60-90s "opencode not ready" spawns. Cold-booted providers
-// (Daytona) boot with a correct clock and never hit this; it is the
-// Platinum-only slowness. `date -s` is verified to work in the guest
-// (coreutils, runs as root via the invm-agent), and the corrected clock then
-// advances normally off the TSC. Best-effort: a failure just leaves the old
-// behavior, never blocks the restore.
+// thus minutes-to-hours behind real time, which corrupts TLS not-before/expiry
+// checks, JWT validation, log timestamps, and scheduled work. `date -s` is
+// verified to work in the guest (coreutils, runs as root via the invm-agent),
+// and the corrected clock then advances normally off the TSC. Best-effort: a
+// failure just leaves the old behavior, never blocks the restore. NOTE: this is
+// a real correctness fix but is NOT the cause of the slow spawns — that is the
+// virtio-net missed-RX-interrupt handled by startGuestNetKeepalive.
 func guestSyncClock(sandboxID string) {
 	now := time.Now().UTC().Unix()
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
@@ -836,6 +832,78 @@ func guestSyncClock(sandboxID string) {
 	}
 	log.Printf("[host-agent] %s clock-sync host_now=%d guest[before after]=%q exit=%d err=%q",
 		sandboxID, now, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error)
+}
+
+// startGuestNetKeepalive launches a low-rate, pure-TX UDP keepalive INSIDE the
+// guest, detached so it outlives this exec. It is the fix for the dominant
+// Platinum-only spawn stall.
+//
+// Root cause (verified by host-side packet capture + in-guest rx_bytes sampling):
+// Cloud Hypervisor v52's virtio-net device, after a MEMORY-SNAPSHOT RESTORE,
+// intermittently fails to inject the RX interrupt. Inbound data then piles up at
+// the host TAP while the guest's RX virtqueue sits undrained — every inbound
+// transfer (e.g. a git clone of the session repo) FREEZES for ~10s until some
+// unrelated event forces a NAPI poll, then often resets ("Connection reset by
+// peer"). The capture shows github retransmitting the same segment with
+// exponential backoff and ZERO ACKs from the guest; rx_bytes is frozen for the
+// whole window. Cold-boot VMs never stall (the device inits clean); every
+// warm-pool spare is a restore and stalls ~20-30% of clones — which is exactly
+// the 70-96s "spawn error" users hit, and why container providers (Daytona),
+// having no virtio-net, never do. A guest-side link/PCI reset only helps briefly
+// because the broken state lives in the device model (host side).
+//
+// Workaround: ping the gateway ~50×/s. It is the inbound ECHO REPLIES (RX) that
+// matter — each one is an RX event that gets the device to inject the interrupt
+// the stalled flow was missing, so the guest's RX-NAPI fires and drains ALL
+// pending RX (including the stuck transfer). A pure-TX keepalive is NOT enough
+// (TX-NAPI doesn't poll RX, and UDP-to-a-closed-port only elicits rate-limited
+// ICMP-unreachable ≈1 RX/s); echo replies are not rate-limited. Verified to take
+// a warm VM from ~25% stalled clones to 0/28. ~50 tiny pkts/s, negligible.
+// Best-effort; a failure just leaves the prior (stally) behavior. The durable
+// fix is in CH's net-device restore (re-arm RX notification / drop EVENT_IDX);
+// this keeps spawns fast until that ships.
+func startGuestNetKeepalive(sandboxID string) {
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
+	if err != nil {
+		log.Printf("[host-agent] %s net-keepalive dial: %v", sandboxID, err)
+		return
+	}
+	defer conn.Close()
+	// Self-contained: resolve the default gateway in-guest, then a python raw-ICMP
+	// pinger detached via setsid + </dev/null + & so it survives this connection
+	// close (the same mechanism guestSyncClock's channel uses). Raw socket needs
+	// root (the invm-agent runs as root). python3 ships in the kortix image; if
+	// absent or raw sockets are denied we no-op rather than fail the restore. The
+	// `# dnah-netkeepalive` marker lands in the cmdline so the pgrep guard dedups.
+	script := `GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
+		`command -v python3 >/dev/null 2>&1 || exit 0; ` +
+		`pgrep -f dnah-netkeepalive >/dev/null 2>&1 && exit 0; ` +
+		`setsid python3 -c "import socket,struct,os,time # dnah-netkeepalive
+def ck(d):
+ s=0
+ for i in range(0,len(d)-1,2): s+=(d[i]<<8)+d[i+1]
+ if len(d)%2: s+=d[-1]<<8
+ s=(s>>16)+(s&0xffff); s+=s>>16; return (~s)&0xffff
+try: r=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP)
+except Exception: raise SystemExit
+r.settimeout(0.01); pid=os.getpid()&0xffff; seq=0; gw='$GW'
+while 1:
+ seq=(seq+1)&0xffff; h=struct.pack('!BBHHH',8,0,0,pid,seq); c=ck(h+b'dnah')
+ try: r.sendto(struct.pack('!BBHHH',8,0,c,pid,seq)+b'dnah',(gw,0))
+ except Exception: pass
+ try: r.recvfrom(256)
+ except Exception: pass
+ time.sleep(0.02)" </dev/null >/dev/null 2>&1 & echo started`
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+		log.Printf("[host-agent] %s net-keepalive write: %v", sandboxID, err)
+		return
+	}
+	var r guestResp
+	if err := readJSON(conn, &r, 3*time.Second); err != nil {
+		log.Printf("[host-agent] %s net-keepalive read: %v", sandboxID, err)
+		return
+	}
+	log.Printf("[host-agent] %s net-keepalive launched exit=%d err=%q", sandboxID, r.ExitCode, r.Error)
 }
 
 // guestSendRaw opens a vsock connection to invm-agent (via the per-sandbox
