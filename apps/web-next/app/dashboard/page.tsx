@@ -3004,13 +3004,17 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
     } catch (e) { toast.error(String(e?.message || e)); }
   };
   const acceptInvite = async () => {
-    if (!acceptCode.trim()) return;
+    // Accept either a raw code or a pasted share link (?invite=inv_…).
+    const m = acceptCode.match(/[?&]invite=([^&\s]+)/) || acceptCode.match(/\b(inv_[A-Za-z0-9]+)\b/);
+    const code = (m ? m[1] : acceptCode).trim();
+    if (!code) return;
     setAcceptMsg('');
     try {
-      const r = await api.post('/v1/auth/orgs/invites/accept', { code: acceptCode.trim() });
+      const r = await api.post('/v1/auth/orgs/invites/accept', { code });
       setAcceptMsg(`Joined ${r.orgName ?? r.orgId} as ${r.role}.`);
       setAcceptCode('');
-      refreshOrgs();
+      // Switched server-side to the new org — bump so the sidebar + active org reflect it.
+      onAuthedAtBump?.();
     } catch (e) { setAcceptMsg('Failed: ' + String(e?.message || e)); }
   };
   const changePassword = async () => {
@@ -3032,6 +3036,9 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
 
   const user = me?.user;
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
+  // Share link the invitee opens — auto-accepted by App's ?invite= handler.
+  const inviteLink = createdInvite && typeof window !== 'undefined'
+    ? `${location.origin}/dashboard?invite=${createdInvite.id}` : '';
 
   return h(React.Fragment, null,
     user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
@@ -3081,7 +3088,7 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
       h('div', { className: 'flex gap-2 pt-2 border-t border-zinc-900 mt-2' },
         h('input', {
           value: acceptCode, onChange: e => setAcceptCode(e.target.value),
-          placeholder: 'Join an org with an invite code',
+          placeholder: 'Paste an invite link or code to join an org',
           className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
         }),
         h('button', { onClick: acceptInvite, disabled: !acceptCode.trim(), className: 'btn-secondary' }, 'join'),
@@ -3138,10 +3145,12 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
           h('button', { onClick: inviteMember, disabled: !inviteEmail.trim(), className: 'btn-primary' }, 'invite'),
         ),
         createdInvite && h('div', { className: 'frame p-3 border-brand-500/40 bg-brand-500/5 mb-2' },
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500 mb-1' }, 'share this code with ' + createdInvite.email),
-          h('code', { className: 'block text-[12px] text-zinc-100 break-all mb-2' }, createdInvite.code),
-          h('button', { onClick: () => navigator.clipboard?.writeText(createdInvite.code), className: 'btn-secondary' }, 'copy'),
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500 mb-1' }, 'share this link with ' + createdInvite.email),
+          h('code', { className: 'block text-[12px] text-zinc-100 break-all mb-2' }, inviteLink),
+          h('button', { onClick: () => { navigator.clipboard?.writeText(inviteLink); toast.success('invite link copied'); }, className: 'btn-secondary' }, 'copy link'),
           h('button', { onClick: () => setCreatedInvite(null), className: 'btn-ghost ml-2' }, 'dismiss'),
+          h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
+            createdInvite.email + ' opens this link and signs in (or signs up) with that email — they join ' + activeOrg.name + ' as ' + createdInvite.role + ', and it appears in their org switcher.'),
         ),
         invites.length > 0 && h('div', { className: 'space-y-1' },
           h('div', { className: 'text-[11px] text-zinc-600 mb-1' }, 'pending / past invites'),
@@ -3149,11 +3158,9 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
             h('span', null,
               h('span', { className: 'text-zinc-300 mr-2' }, i.email),
               h('span', { className: 'text-zinc-600 mr-2' }, i.role),
-              i.acceptedAt
-                ? h('span', { className: 'text-[10px] text-zinc-500 uppercase' }, 'accepted')
-                : h('span', { className: 'text-[10px] text-zinc-500 uppercase' }, 'pending'),
+              h('span', { className: 'text-[10px] text-zinc-500 uppercase' }, i.status || 'pending'),
             ),
-            !i.acceptedAt && h('button', { onClick: () => revokeInvite(i.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
+            i.status === 'pending' && h('button', { onClick: () => revokeInvite(i.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
           )),
         ),
       ),
@@ -3290,6 +3297,7 @@ function App() {
   });
   const [authedAt, setAuthedAt] = useState(0);
   const [terminalFor, setTerminalFor] = useState(null);
+  const [inviteHandled, setInviteHandled] = useState(false);
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {
@@ -3347,6 +3355,29 @@ function App() {
       setAuthedAt(Date.now());
     } catch (e) { console.warn('org switch failed', e); }
   }, [api]);
+
+  // Auto-accept a share link (`?invite=inv_…`). Fires once we're authed; if the
+  // visitor isn't signed in yet the Login gate shows first and this runs right
+  // after they sign in (the query param survives the in-place auth flip).
+  useEffect(() => {
+    if (!sessionAuthed || inviteHandled || typeof window === 'undefined') return;
+    const code = new URLSearchParams(location.search).get('invite');
+    if (!code) return;
+    setInviteHandled(true);
+    (async () => {
+      try {
+        const r = await api.post('/v1/auth/orgs/invites/accept', { code });
+        toast.success(`Joined ${r.orgName ?? 'organization'}${r.role ? ' as ' + r.role : ''}`);
+        setTab('account');
+        setAuthedAt(Date.now());   // refresh sidebar + active org
+      } catch (e) {
+        toast.error('Invite: ' + String(e?.message || e));
+      } finally {
+        const u = new URL(location.href); u.searchParams.delete('invite');
+        window.history.replaceState({}, '', u.toString());
+      }
+    })();
+  }, [sessionAuthed, inviteHandled, api]);
 
   if (sessionAuthed === null) {
     return h('div', { className: 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
