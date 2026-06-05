@@ -129,11 +129,16 @@ async function tryAllocateOnAnyHost(
       -- host. Falls through to the random lottery when no host has the
       -- template OR every local host is saturated.
       --
-      -- The weighted-random part: weight = (100 - cpu_used_pct) × free-RAM.
-      -- Previously RAM-only — hottest-but-biggest host kept winning bursts
-      -- even at 99% real CPU because RAM stayed available. Adding the
-      -- (100 - cpu) multiplier means a host running hot drops to ~1/N of
-      -- its prior weight; idle hosts keep their bias toward bigness.
+      -- The weighted-random part: weight = (100 - cpu_used_pct)² × free-RAM%.
+      -- Was (100-cpu) × ABSOLUTE free-RAM, which let the biggest host win on
+      -- raw GB even while busier — e.g. a 188 GB host at 26% CPU out-weighed an
+      -- IDLE 62 GB host, so every spawn bin-packed onto one box until its
+      -- concurrent UFFD restores starved inbound RX (504s). Two fixes:
+      --   • free-RAM PERCENTAGE (size-neutral) — a big host no longer wins just
+      --     for being big; placement follows relative headroom.
+      --   • SQUARED cpu term — a loaded host's weight drops sharply, so the
+      --     idle host strongly wins, while random() still prevents herd-on-one
+      --     within a sub-heartbeat burst.
       -- GREATEST(..., 1) prevents underflow to 0.
       ORDER BY
         ${preferTemplateDir
@@ -148,8 +153,8 @@ async function tryAllocateOnAnyHost(
             ) DESC,`
           : sql``}
         (
-            GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float
-          * GREATEST(ram_total_mb - ram_allocated_mb, 1)::float
+            power(GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float, 2)
+          * ((GREATEST(ram_total_mb - ram_allocated_mb, 1)::float * 100.0) / GREATEST(ram_total_mb, 1)::float)
           * random()
         ) DESC
       LIMIT 1
