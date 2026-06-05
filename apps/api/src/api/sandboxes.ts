@@ -1026,11 +1026,31 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         via: useRestore ? 'restore' : 'cold-boot',
       })));
     const finalState = await maybeWait(c, sbxId, 'provisioning');
-    // Cold-boot env arrives via the pre-boot overlay file (host-agent writes
-    // /etc/dnah-env via debugfs before CH starts; dnah-init reads it and
-    // exports into its exec env, so s6's init inherits the env into
-    // /run/s6/container_environment/ on first start). No post-boot fixup
-    // needed — services start with the right env on the first try.
+    // Env delivery splits by path:
+    //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
+    //    (host-agent writes /etc/dnah-env via debugfs before CH starts; dnah-init
+    //    reads it and exports into its exec env, so s6 inherits it on first start).
+    //    No post-boot fixup needed.
+    //  - restore_clone (useRestore=true): it's a CoW restore of a snapshot whose
+    //    env froze at BUILD time (only KORTIX_WARM_POOL=1) — the pre-boot overlay
+    //    write never ran, so the running supervisor has NO per-session env and the
+    //    daemon 503s "KORTIX_TOKEN unset". Push session env into the running guest
+    //    via vsock writeFile + dnah-apply-env, exactly like the warm-claim path.
+    //    The snapshot's daemon resumes with the VM, so it's up by 'running'.
+    if (useRestore && finalState === 'running' && Object.keys(body.envVars).length) {
+      const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+      const lines = Object.entries(body.envVars)
+        .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v as string))
+        .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+      await writeFile(sbxId, '/etc/dnah-env', new TextEncoder().encode(lines), 0o644)
+        .catch((e) => console.warn('[restore /etc/dnah-env write]', sbxId, e?.message ?? e));
+      fireForget('dnah-apply-env-restore',
+        execInvm(sbxId, ['/sbin/dnah-apply-env'], 5000)
+          .catch((e) => console.warn('[restore dnah-apply-env]', sbxId, e?.message ?? e))
+          .then(() => undefined));
+      const pcfgR = poolConfigForTemplate(tpl.name);
+      if (pcfgR?.postClaimExec) fireForget('postClaimExec-restore', execInvm(sbxId, pcfgR.postClaimExec, 5000));
+    }
     let exposed: ExposedPort[] | undefined;
     if (body.expose && body.expose.length && finalState === 'running') {
       const [latest] = await db.select({ metadata: sandboxes.metadata, exposedPorts: sandboxes.exposedPorts })
