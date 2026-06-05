@@ -590,7 +590,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	// where the guest is alive at the snapshot's original IP needs serialization.
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + cloneSnapDir + ",prefault=off",
+		"--restore", "source_url=file://" + cloneSnapDir + ",prefault=on",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, cpu, ramMb, args)

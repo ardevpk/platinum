@@ -64,7 +64,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // never stall (verified: 12/12 inbound at ~1ms), and cold-boot is only ~3.2s
   // here (rootfs cached). So spawns cold-boot until CH restore is patched, at
   // which point flip this true to get the ~1.7s restore path back.
-  'flags.ondemand_restore': { type: 'boolean', default: false, category: 'flags', description: 'Use restore_clone (fast ~1.7s) for spawns instead of cold-boot. OFF by default: restored VMs hit a CH-v52 virtio-net RX stall that 503s the proxy/opencode; cold-boot (~3.2s) is reliable. Re-enable once CH restore is fixed.' },
+  'flags.ondemand_restore': { type: 'boolean', default: true, category: 'flags', description: 'Use restore_clone (fast ~5-8s incl clone) instead of cold-boot (~20s). The CH-v52 restored virtio-net RX stall is fixed by prefault=on in restoreClone (eager memory load → no demand-paging contention; verified 6/6 single + 8/8 idle-concurrent clean). CAVEAT: restored VMs stay load-sensitive — under heavy concurrent restores on one host they can still stall; cold-boot is immune. Burst hardening = a per-host concurrent-restore admission cap (cold-boot fallback when loaded), not yet implemented. Set false to force reliable cold-boot everywhere.' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
   // Storage metering. OFF by default: turning it on starts billing every
