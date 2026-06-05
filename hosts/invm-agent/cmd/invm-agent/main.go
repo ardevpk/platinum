@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -100,6 +101,12 @@ func main() {
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
 	// pre-decompressed to plain .ko by template-from-docker.sh).
 	loadKernelModules()
+	// Work around CH-v52's post-restore virtio-net missed-RX-interrupt stall
+	// (see startNetKeepalive). Launched here so it's running BEFORE we listen:
+	// the goroutine is captured in every memory snapshot, so on restore it's
+	// already pinging — RX protection is live the instant the VM resumes, with
+	// no host-side trigger and no dependency on anything in the user's image.
+	go startNetKeepalive()
 	// Backstop the virtio-fs mount in case dnah-init didn't run (custom PID 1
 	// images that exec straight into uvicorn/etc. and skip our init script).
 	// Idempotent — if already mounted by dnah-init, syscall.Mount returns
@@ -455,6 +462,118 @@ func doReconfigureNet(r req) resp {
 		_ = exec.Command(binPath("arping"), "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
 	}()
 	return resp{OK: true}
+}
+
+// startNetKeepalive is the native-Go fix for Cloud Hypervisor v52's
+// post-memory-restore virtio-net missed-RX-interrupt stall.
+//
+// Symptom: after a MEMORY-SNAPSHOT RESTORE, CH-v52's virtio-net device
+// intermittently fails to inject the RX interrupt. Inbound data piles up at the
+// host TAP while the guest's RX virtqueue sits undrained — every inbound
+// transfer (notably the boot-time `git clone` of the session repo) freezes at
+// "<1000 bytes/sec / early EOF" until some unrelated RX event forces a NAPI
+// poll. Cold-boot VMs never stall (the device inits clean); ~20-30% of restores
+// do. Container providers (Daytona) have no virtio-net and never hit it.
+//
+// Fix: ping the default gateway ~50×/s. It is the inbound ECHO REPLIES (RX)
+// that matter — each one is an RX event that makes the device inject the
+// interrupt the stalled flow was missing, so RX-NAPI fires and drains ALL
+// pending RX (including the stuck transfer). Echo replies are not rate-limited.
+//
+// Why HERE (invm-agent) and not an injected guest script: this binary is
+// stamped into EVERY rootfs by the host-agent at template build, independent of
+// the user's Dockerfile — so the workaround is guaranteed present on any image
+// (no python/ruby/etc. dependency, which an earlier injected-script version
+// silently relied on and lost on minimal images). And because the goroutine is
+// captured in the memory snapshot while running, it's already pinging the
+// instant a restored VM resumes — exactly when the stall window opens — with no
+// host-side trigger. The durable fix is in CH's net-device restore (re-arm RX
+// notification); this keeps spawns fast until that ships.
+func startNetKeepalive() {
+	defer func() { _ = recover() }() // a keepalive bug must never take down PID 1
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_ICMP)
+	if err != nil {
+		// invm-agent runs as root, so CAP_NET_RAW should be present; if a custom
+		// image dropped it, no-op rather than spin.
+		log.Printf("[invm-agent] net-keepalive raw socket: %v (skipping)", err)
+		return
+	}
+	defer syscall.Close(fd)
+	// Short recv timeout so draining replies never wedges the send loop.
+	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &syscall.Timeval{Sec: 0, Usec: 5000})
+
+	id := uint16(os.Getpid() & 0xffff)
+	var seq uint16
+	var gw [4]byte
+	haveGW := false
+	refresh := 0
+	buf := make([]byte, 1500)
+	for {
+		// Re-resolve the gateway ~1×/s. reconfigure_net rewrites the guest IP +
+		// default route right after a restore, so a snapshot-baked gateway can be
+		// stale; following it keeps the pings landing.
+		if refresh <= 0 {
+			if g, ok := netGatewayV4(); ok {
+				gw, haveGW = g, true
+			}
+			refresh = 50
+		}
+		refresh--
+		if haveGW {
+			seq++
+			if err := syscall.Sendto(fd, icmpEcho(id, seq), 0, &syscall.SockaddrInet4{Addr: gw}); err != nil {
+				// Network not up yet (e.g. pre-reconfigure) — re-resolve sooner.
+				refresh = 0
+			}
+			// Drain pending replies. The kernel RECEIVING them is the RX event
+			// that re-arms the device; the contents are irrelevant.
+			for i := 0; i < 4; i++ {
+				if _, _, err := syscall.Recvfrom(fd, buf, 0); err != nil {
+					break
+				}
+			}
+		}
+		time.Sleep(20 * time.Millisecond) // ~50 pkts/s; negligible load
+	}
+}
+
+// netGatewayV4 returns the IPv4 default-route gateway (network byte order) from
+// /proc/net/route. Image-agnostic (no `ip`/`route` binary needed) and cheap
+// enough to poll once a second.
+func netGatewayV4() ([4]byte, bool) {
+	var gw [4]byte
+	b, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return gw, false
+	}
+	for _, ln := range strings.Split(string(b), "\n")[1:] {
+		f := strings.Fields(ln)
+		if len(f) < 3 || f[1] != "00000000" { // not the default route
+			continue
+		}
+		v, err := strconv.ParseUint(f[2], 16, 32) // gateway, little-endian hex
+		if err != nil || v == 0 {
+			continue
+		}
+		gw[0], gw[1], gw[2], gw[3] = byte(v), byte(v>>8), byte(v>>16), byte(v>>24)
+		return gw, true
+	}
+	return gw, false
+}
+
+// icmpEcho builds an ICMP echo-request (type 8) with the standard internet checksum.
+func icmpEcho(id, seq uint16) []byte {
+	p := []byte{8, 0, 0, 0, byte(id >> 8), byte(id), byte(seq >> 8), byte(seq), 'd', 'n', 'a', 'h'}
+	var s uint32
+	for i := 0; i+1 < len(p); i += 2 {
+		s += uint32(p[i])<<8 | uint32(p[i+1])
+	}
+	for s>>16 != 0 {
+		s = (s & 0xffff) + (s >> 16)
+	}
+	c := ^uint16(s)
+	p[2], p[3] = byte(c>>8), byte(c)
+	return p
 }
 
 func writeJSON(c net.Conn, v any) error {
