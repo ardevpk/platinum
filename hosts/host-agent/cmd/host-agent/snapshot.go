@@ -588,9 +588,20 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	// patched config.json that CH loads via source_url=file://...
 	// CH process spawn itself does NOT need the snapshot mutex — only the brief window
 	// where the guest is alive at the snapshot's original IP needs serialization.
+	//
+	// memory_restore_mode=ondemand (patched CH v52 + cherry-pick 6ef9b586158e):
+	// CH's UFFD handler lazy-loads guest RAM and background-prefaults the source
+	// memory-ranges while CPUs run, so `resume` returns as soon as CH parses the
+	// snapshot header instead of synchronously copying the whole image. For an
+	// 8 GiB kortix template that's a ~9 s eager fault (the old prefault=on) → sub-
+	// second. We deliberately do NOT pass resume=true here (unlike the stop-resume
+	// path): the clone resumes EXPLICITLY under snapTemplateLock below so only one
+	// clone is ever live at the snapshot's baked IP at a time. The post-restore
+	// virtio-net RX stall that originally forced prefault=on is covered by
+	// startGuestNetKeepalive() + the cgroup's ram*2 page-cache slack (launchCH).
 	args := []string{
 		"--api-socket", apiSock,
-		"--restore", "source_url=file://" + cloneSnapDir + ",prefault=on",
+		"--restore", "source_url=file://" + cloneSnapDir + ",memory_restore_mode=ondemand",
 		"--seccomp", "true",
 	}
 	cmd := launchCH(sandboxID, cpu, ramMb, args)
