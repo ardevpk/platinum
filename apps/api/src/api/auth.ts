@@ -201,12 +201,13 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
+  // All invites for the active org (pending AND accepted) so the dashboard can
+  // render the "pending / past" list. Revoked ones are deleted, so they drop off.
   .get('/orgs/invites', async (c) => {
     const auth = c.get('auth');
-    const rows = await db.select().from(bauthInvitation).where(and(
-      eq(bauthInvitation.organizationId, auth.orgId),
-      eq(bauthInvitation.status, 'pending'),
-    ));
+    const rows = await db.select().from(bauthInvitation)
+      .where(eq(bauthInvitation.organizationId, auth.orgId))
+      .orderBy(desc(bauthInvitation.expiresAt));
     return c.json(rows);
   })
 
@@ -235,6 +236,45 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(bauthInvitation.organizationId, auth.orgId),
     ));
     return c.json({ ok: true });
+  })
+
+  // Accept an invite. The "code" is the invitation id (`inv_…`) — it's what the
+  // dashboard's share link (`/dashboard?invite=<id>`) carries and what the
+  // paste-box takes. On success the caller becomes a member and the joined org
+  // is made their active org, so it shows up in the sidebar immediately.
+  .post('/orgs/invites/accept', async (c) => {
+    const auth = c.get('auth');
+    if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    const body = z.object({ code: z.string().min(1) }).parse(await c.req.json());
+    const code = body.code.trim();
+    const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, code)).limit(1);
+    if (!inv) return c.json({ error: 'invite not found — check the link/code' }, 404);
+    if (inv.status !== 'pending') return c.json({ error: `invite already ${inv.status}` }, 409);
+    if (inv.expiresAt.getTime() < Date.now()) return c.json({ error: 'invite expired — ask for a new one' }, 410);
+    // Invites are email-targeted: only the addressed user may accept, so a
+    // leaked link can't walk an arbitrary account into the org.
+    const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
+    if (!u || u.email.toLowerCase() !== inv.email.toLowerCase()) {
+      return c.json({ error: `this invite is for ${inv.email} — sign in as that user to accept` }, 403);
+    }
+    // Idempotent: if already a member, skip the insert and just mark accepted.
+    const [existing] = await db.select().from(bauthMember).where(and(
+      eq(bauthMember.organizationId, inv.organizationId),
+      eq(bauthMember.userId, auth.userId),
+    )).limit(1);
+    if (!existing) {
+      await db.insert(bauthMember).values({
+        id: `mem_${ulid()}`, organizationId: inv.organizationId,
+        userId: auth.userId, role: inv.role ?? 'member',
+      });
+    }
+    await db.update(bauthInvitation).set({ status: 'accepted' }).where(eq(bauthInvitation.id, inv.id));
+    if (auth.sessionId) {
+      await db.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
+        .where(eq(bauthSession.id, auth.sessionId));
+    }
+    const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, inv.organizationId)).limit(1);
+    return c.json({ orgId: inv.organizationId, orgName: org?.name ?? null, role: inv.role ?? 'member' });
   })
 
   // ── API keys (`pt_live_*`) — programmatic SDK credentials ──────────────
