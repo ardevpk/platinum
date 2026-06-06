@@ -702,14 +702,14 @@ function Login({ onAuthed }) {
         autoComplete: mode === 'signup' ? 'email' : 'username',
         // Enter on the email field tabs into password & submits if password
         // already filled (browser autofill case). Otherwise just acts like Tab.
-        onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'signup' : 'login'),
+        onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
       }),
       mode === 'signup' && fld('Name', 'text', name, setName, {
         placeholder: 'optional', autoComplete: 'name',
       }),
       fld('Password', 'password', password, setPassword, {
         placeholder: mode === 'signup' ? '≥ 8 characters' : '',
-        onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'signup' : 'login'),
+        onSubmit: () => canCreds && submitCreds(mode === 'signup' ? 'sign-up/email' : 'sign-in/email'),
         autoComplete: mode === 'signup' ? 'new-password' : 'current-password',
       }),
 
