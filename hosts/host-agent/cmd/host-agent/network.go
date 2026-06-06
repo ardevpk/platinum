@@ -91,7 +91,11 @@ func setupTAP(tapName, mac string) error {
 
 func teardownTAP(tapName string) {
 	exec.Command("ip", "link", "del", "dev", tapName).Run()
-	// Clean any per-TAP egress chain on the way out.
+	// Clean any per-TAP egress chain on the way out. Remove the forward jump(s)
+	// pointing at the chain FIRST — nft won't delete a referenced chain (it
+	// fails silently), which would leak both the jump and the chain and let a
+	// recycled IP inherit a dead sandbox's egress policy.
 	chain := egressChainName(tapName)
+	removeEgressJumps(chain)
 	exec.Command("nft", "delete", "chain", "inet", "daytonah_filter", chain).Run()
 }
