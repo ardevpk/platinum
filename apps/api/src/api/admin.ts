@@ -10,6 +10,7 @@ import { db } from '../db/client';
 import { hosts, auditEvents } from '../db/schema';
 import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
+import { publicRegionForDatacenter } from '../regions';
 import { effectiveConfig, setConfig, resetConfig } from '../config';
 
 // db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
@@ -121,7 +122,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // window matches the host-lost threshold — anything older is either
       // stale or already actioned by the failover path.
       db.execute(sql`
-        SELECT h.id, h.region, h.zone, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
+        SELECT h.id, h.region, h.zone, h.family, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
                h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
                h.disk_total_gb, h.disk_allocated_gb,
                (h.metadata->>'cpu_used_pct')::float AS cpu_used_pct,
@@ -171,7 +172,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       `),
     ]);
 
-    const hosts = hostRows as any[];
+    // Attach the PUBLIC region (eu-west) alongside the raw datacenter code
+    // (fr-par / waw-3) so the admin shows "which region is this" at a glance —
+    // the DC code alone wasn't obviously a region. family is the CPU-compat
+    // group (e.g. intel-haswell-fr-par) now selected by the query above.
+    const hosts = (hostRows as any[]).map((h) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
     const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
     const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);
     const ram_total_mb       = hosts.reduce((a, h) => a + (h.ram_total_mb ?? 0), 0);
