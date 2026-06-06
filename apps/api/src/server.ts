@@ -686,23 +686,44 @@ app.get('/v1/me', (c) => {
 // are returned (can't pick one the scheduler can't serve). Auth like /v1.
 app.get('/v1/regions', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
+  const { cpuAllocRatio, hostCpuRefusePct } = await import('./scheduler');
+  const ratio = cpuAllocRatio();
+  const refuse = hostCpuRefusePct();
+  // `hosts` counts only AVAILABLE hosts — ones that would pass placement for a
+  // minimal (1 vCPU / 512 MB) sandbox right now: ready, CP-reachable, fresh
+  // heartbeat, under the cpu-refuse saturation gate, and not capacity-full.
+  // Mirrors the scheduler's cand WHERE so the picker never offers a region we'd
+  // then 503 on. Previously this counted ALL ready hosts, so an unreachable DC
+  // (e.g. waw-3 with a mismatched mTLS proxy cert) or a fully-packed region
+  // still showed as selectable and dead-ended the user. `readyHosts` is kept
+  // alongside for admin/diagnostics (ready-but-not-available = a real signal).
   const r = await db.execute(sqlExpr`
-    SELECT region AS dc, COUNT(*)::int AS hosts,
-           COALESCE(SUM(gpu_total), 0)::int     AS gpu_total,
-           COALESCE(SUM(gpu_allocated), 0)::int AS gpu_allocated
+    SELECT region AS dc,
+           COUNT(*) FILTER (
+             WHERE state = 'ready'
+               AND COALESCE(proxy_reachable, true)
+               AND extract(epoch from now() - last_heartbeat) < 30
+               AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${refuse}
+               AND (cpu_total * ${ratio} - cpu_allocated) >= 1
+               AND (ram_total_mb - ram_allocated_mb) >= 512
+           )::int AS hosts,
+           COUNT(*) FILTER (WHERE state = 'ready')::int AS ready_hosts,
+           COALESCE(SUM(gpu_total)     FILTER (WHERE state='ready' AND COALESCE(proxy_reachable,true)), 0)::int AS gpu_total,
+           COALESCE(SUM(gpu_allocated) FILTER (WHERE state='ready' AND COALESCE(proxy_reachable,true)), 0)::int AS gpu_allocated
       FROM hosts
-     WHERE state = 'ready' AND region IS NOT NULL
+     WHERE region IS NOT NULL
      GROUP BY region
   `);
   const byDc = new Map((r as any[]).map((x) => [x.dc, x]));
   const out = listRegions().map((reg) => {
-    let hosts = 0, gpuTotal = 0, gpuAllocated = 0;
+    let hosts = 0, readyHosts = 0, gpuTotal = 0, gpuAllocated = 0;
     const datacenters = reg.datacenters.map((dc) => {
       const x = byDc.get(dc);
-      hosts += x?.hosts ?? 0; gpuTotal += x?.gpu_total ?? 0; gpuAllocated += x?.gpu_allocated ?? 0;
-      return { datacenter: dc, hosts: x?.hosts ?? 0 };
+      hosts += x?.hosts ?? 0; readyHosts += x?.ready_hosts ?? 0;
+      gpuTotal += x?.gpu_total ?? 0; gpuAllocated += x?.gpu_allocated ?? 0;
+      return { datacenter: dc, hosts: x?.hosts ?? 0, readyHosts: x?.ready_hosts ?? 0 };
     });
-    return { region: reg.key, label: reg.label, hosts, gpuTotal, gpuAllocated, datacenters };
+    return { region: reg.key, label: reg.label, hosts, readyHosts, gpuTotal, gpuAllocated, datacenters };
   }).filter((reg) => reg.hosts > 0);
   return c.json(out);
 });
