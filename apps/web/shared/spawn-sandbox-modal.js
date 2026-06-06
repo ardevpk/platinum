@@ -129,6 +129,16 @@ export function SpawnSandboxModal({
     setDisk(t.defaultDiskGb  ?? t.default_disk_gb  ?? 2);
   }, [tpl, ready.length]);
 
+  // This modal stays mounted while the caller's `templates` fetch is still in
+  // flight, so `tpl` can initialize to '' (no ready templates yet) and then
+  // stay '' forever — the <select value=""> shows the first option (looks
+  // picked) while state is empty, which keeps the submit button disabled
+  // (disabled: busy || !tpl) so the click silently no-ops. Re-sync to a valid
+  // default once templates load, without clobbering an explicit user pick.
+  useEffect(() => {
+    if (ready.length && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
+  }, [ready.length]);
+
   // When the open prop transitions false→true (caller re-opens), reset err
   // so a stale error from the previous attempt doesn't linger.
   useEffect(() => { if (open) setErr(''); }, [open]);
