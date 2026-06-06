@@ -107,6 +107,21 @@ async function lookupRoute(shortId: string): Promise<RouteRow | null> {
   return row;
 }
 
+// last_activity_at is read only by the reconciler's auto-stop timer (minute
+// granularity). Issuing an UPDATE on the hot `sandboxes` table for EVERY
+// proxied request + WS upgrade was real write amplification — an active
+// preview does dozens of requests/sec, each contending on the same table the
+// reconciler + scheduler read constantly. Debounce to at most one write per
+// sandbox per 30 s; the lag is negligible vs the 15-min auto-stop window. The
+// map is bounded by recently-active sandboxes and clears on CP restart.
+const lastActivityWrite = new Map<string, number>();
+function touchActivity(sbxId: string): void {
+  const now = Date.now();
+  if (now - (lastActivityWrite.get(sbxId) ?? 0) < 30_000) return;
+  lastActivityWrite.set(sbxId, now);
+  db.execute(sqlExpr`UPDATE ${sandboxesT} SET last_activity_at = NOW() WHERE id = ${sbxId}`).catch(() => {});
+}
+
 // Sign the hint payload so the host edge can trust it without round-tripping
 // to Postgres. Shared secret is EDGE_HINT_SECRET (same on CP + every host).
 const HINT_SECRET = process.env.EDGE_HINT_SECRET ?? '';
@@ -221,7 +236,7 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
   // WS upgrade is activity — same contract as the HTTP path bump above.
-  db.execute(sqlExpr`UPDATE ${sandboxesT} SET last_activity_at = NOW() WHERE id = ${route.sbxId}`).catch(() => {});
+  touchActivity(route.sbxId);
 
   // Forward only the headers that influence WS routing / negotiation. Stripping
   // by allowlist (vs HOP_BY_HOP denylist used on the HTTP path) keeps the
@@ -356,10 +371,9 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
   // Touch last_activity_at so the reconciler's auto-stop timer resets on
   // preview-URL HTTP traffic. Matches Daytona's contract that proxied
   // requests count as activity (Modal doesn't, and Modal users complain).
-  // Fire-and-forget: a failed UPDATE here mustn't block the proxy hot
-  // path. ~5 µs in pg under steady load on the (id) PK.
-  db.execute(sqlExpr`UPDATE ${sandboxesT} SET last_activity_at = NOW() WHERE id = ${route.sbxId}`)
-    .catch(() => {});
+  // Debounced (see touchActivity) so a busy preview doesn't hammer the hot
+  // sandboxes table — fire-and-forget, never blocks the proxy hot path.
+  touchActivity(route.sbxId);
 
   // Build forwarded headers. Preserve original Host so the downstream
   // edge-proxy's regex (`<port>-<shortid>.<anything>`) keeps matching.
