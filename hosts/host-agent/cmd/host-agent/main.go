@@ -48,6 +48,11 @@ const chBinary = "/usr/local/bin/cloud-hypervisor"
 var (
 	cpURL      = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
 	adminToken = envOr("ADMIN_TOKEN", "dev_admin_token_change_me")
+	// host→CP credential. Prefer a per-host pt_live_… key (scopes host:*, name
+	// host:<id>) so the CP can bind it to this host id and reject cross-host
+	// impersonation. Falls back to ADMIN_TOKEN during migration; once PT_HOST_KEY
+	// is set on every host the shared ADMIN_TOKEN can be dropped from host env.
+	hostKey    = envOr("PT_HOST_KEY", adminToken)
 	hostID     = envOr("HOST_ID", "")
 	region     = envOr("REGION", "fr-par")
 	zone       = envOr("ZONE", "fr-par-2")
@@ -2665,7 +2670,7 @@ func postJSON(path string, body, out any) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+adminToken)
+	req.Header.Set("Authorization", "Bearer "+hostKey)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
