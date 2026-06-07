@@ -86,7 +86,11 @@ func startVirtiofsd(sandboxID, jailDir string) (*exec.Cmd, string, error) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	_ = cmd.Process.Kill()
+	// killVirtiofsd (not a bare Kill) so we SIGTERM the group AND reap via
+	// Wait — a lone Kill leaves a defunct virtiofsd held by host-agent, and
+	// under repeated start-timeouts (loaded host / cold musl) these zombies
+	// accumulate as leaked PID-table slots.
+	killVirtiofsd(cmd)
 	return nil, "", fmt.Errorf("virtiofsd socket never appeared at %s", sockPath)
 }
 

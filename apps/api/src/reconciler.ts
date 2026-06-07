@@ -40,7 +40,16 @@ const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast und
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.restore_from_backup','sandbox.fork')`;
 const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
-const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','sandbox.resize_boot')`;
+// 'sandbox.clone' covers /clone and /fork: both insert a NEW sandbox row in
+// state='resuming' and enqueue sandbox.clone. Without it here the stuck-transition
+// reaper's JOIN found no driving cmd, so a clone/fork whose completion was lost
+// stranded in 'resuming' forever and pinned the reserved capacity — the same
+// 7-day leak class already fixed for 'starting'. The reaper's new-sandbox logic
+// (failed → failed-start + release + delete) is correct for clone/fork.
+// NOT included: 'sandbox.restore' (in-place on an existing sandbox — a failed
+// restore must revert to stopped, not delete) and 'migrating' (rare CP-death
+// mid-migration; adding it risks racing a live migration).
+const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','sandbox.resize_boot','sandbox.clone')`;
 
 // Per-sandbox consecutive-failure counter so a single transient ping miss
 // doesn't trip a reconcile.

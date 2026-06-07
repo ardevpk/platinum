@@ -189,14 +189,19 @@ func loadAndResume(sandboxID string) (string, error) {
 	// api.sock-ready / resume / guest-ready) without strace.
 	step := func(name string) { log.Printf("[host-agent] resume %s step=%s elapsed=%dms", sandboxID, name, time.Since(t).Milliseconds()) }
 
-	// Reserve the IP slot (it was released on stop).
+	// Reserve the IP slot (it was released on stop). Keep the index so the
+	// error paths below can release it — otherwise a failed resume leaks the
+	// slot until host-agent restart (slow pool drain over many failures).
 	var hi, lo int
+	ipIdx := -1
 	if n, _ := fmt.Sscanf(meta.IP, "10.42.%d.%d", &hi, &lo); n == 2 {
-		ipMu.Lock(); usedIPs[(hi<<8)|lo] = true; ipMu.Unlock()
+		ipIdx = (hi << 8) | lo
+		ipMu.Lock(); usedIPs[ipIdx] = true; ipMu.Unlock()
 	}
 	// Recreate TAP with the same name+MAC so the snapshot's net config matches.
 	teardownTAP(meta.Tap) // best-effort cleanup of any zombie
 	if err := setupTAP(meta.Tap, meta.Mac); err != nil {
+		if ipIdx >= 0 { releaseIP(ipIdx) }
 		return "", fmt.Errorf("setupTAP %s: %w", meta.Tap, err)
 	}
 	step("tap-ready")
@@ -255,6 +260,7 @@ func loadAndResume(sandboxID string) (string, error) {
 	if err := cmd.Start(); err != nil {
 		killVirtiofsd(vfsdCmd)
 		teardownTAP(meta.Tap)
+		if ipIdx >= 0 { releaseIP(ipIdx) }
 		return "", fmt.Errorf("ch start: %w", err)
 	}
 	step("ch-spawned")

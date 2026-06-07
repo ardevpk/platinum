@@ -2559,7 +2559,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       op: 'sandbox.delete',
       payload: { sandboxId: id, vsockCid: sbx.vsockCid },
     });
-    await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, id));
+    // Set deleted_at NOW (not just state='stopping'). If the host-agent's
+    // 'deleted' completion is lost, a stopping + deleted_at-null row would be
+    // matched by reconcileStuckTransitions on its stale prior start/stop cmd,
+    // pinged dead, and resurrected to 'stopped' — a deleted sandbox reappearing
+    // as a startable, billable row. deleted_at IS NULL guards every reconciler
+    // query, so this makes the delete final; capacity still releases via the
+    // completion or the 10s deleted_at-aware capacity recompute.
+    await db.update(sandboxes).set({ state: 'stopping', deletedAt: new Date() }).where(eq(sandboxes.id, id));
     await audit(auth, 'sandbox.delete', id, c);
     fireForget('emitDelete', emitDelete(sbx.orgId, id, sbx.cpu, sbx.ramMb));
     import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
