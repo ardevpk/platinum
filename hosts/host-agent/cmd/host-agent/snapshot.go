@@ -563,7 +563,10 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	ipOct, newIP, newMac, err := allocIP()
 	if err != nil { return "", err }
 	tapName := fmt.Sprintf("dnah-clo-%d", ipOct)
-	if err := setupTAP(tapName, newMac); err != nil {
+	// Detached (not bridged) until reconfigure_net moves the guest off the baked
+	// IP — lets concurrent clones of the same template run in parallel without
+	// the baked-IP L2 collision that used to force per-template serialization.
+	if err := setupTAPDetached(tapName, newMac); err != nil {
 		releaseIP(ipOct); return "", fmt.Errorf("setupTAP: %w", err)
 	}
 
@@ -630,13 +633,15 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		time.Sleep(2 * time.Millisecond)
 	}
 
-	// ── critical section: only one clone may be at snapshot.GuestIP at a time ──
-	// We hold the per-template mutex from JUST BEFORE resume to JUST AFTER reconfigure_net
-	// returns. Outside this window, multiple restores can run in parallel.
-	mu, release := snapTemplateLock(templateName)
-	mu.Lock()
-	// Per-template names stay live across cycles (warm-pool reuses), but
-	// the refcount keeps the entry pinned only while critical section runs.
+	// ── NO LOCK NEEDED ──
+	// The clone's TAP is detached from the bridge (setupTAPDetached above) until
+	// reconfigure_net moves the guest onto its unique IP, so even though the guest
+	// resumes holding the snapshot's baked IP, it is NOT on the L2 network and
+	// cannot collide with any other concurrent clone of the same template. This
+	// replaces the old per-template mutex that serialized resume→reconfigure for
+	// every clone (the cause of multi-second stalls when 8+ clones of the same
+	// template spawned on one host under burst). All control below is over vsock,
+	// which is independent of the guest IP and of bridge membership.
 
 	// Resume: CH 51 restore comes up Paused (verified empirically).
 	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
@@ -660,7 +665,6 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	}
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, postRestoreTimeout)
 	if err != nil {
-		release()
 		stopVM(sandboxID); return "", fmt.Errorf("guest unreachable post-restore: %w", err)
 	}
 	conn.Close()
@@ -670,12 +674,18 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	// runs in a goroutine on the guest side AFTER the reply is sent).
 	cfg := map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0"}
 	if err := guestSendRaw(sandboxID, cfg, 2*time.Second); err != nil {
-		release()
 		stopVM(sandboxID); return "", fmt.Errorf("reconfigure_net: %w", err)
 	}
 	tReconf := time.Now()
-	release()
-	// ── end critical section ──
+
+	// Guest is now (asynchronously) flushing the baked IP and adding newIP. Join
+	// the TAP to the bridge so the guest reaches the L2 network already at its
+	// unique IP — no baked-IP collision window ever exists on the bridge.
+	// verifyGuestOnIP below forces ARP resolution of newIP (the guest's gratuitous
+	// ARP from reconfigure_net fired while detached, so the host re-resolves here).
+	if err := attachTAPBridge(tapName); err != nil {
+		stopVM(sandboxID); return "", fmt.Errorf("attach tap to bridge: %w", err)
+	}
 
 	// Update the in-memory IP to the new one. Routing-wise, the guest still answers on the old
 	// IP momentarily until its `ip addr flush` completes (microseconds).

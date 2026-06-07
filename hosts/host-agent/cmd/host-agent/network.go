@@ -89,6 +89,39 @@ func setupTAP(tapName, mac string) error {
 	return nil
 }
 
+// setupTAPDetached creates the TAP and brings it up but does NOT attach it to
+// the bridge. Used by restoreClone: a memory-restored clone comes up holding the
+// snapshot's BAKED guest IP until reconfigure_net (over vsock) moves it to a
+// unique IP. If the tap were on the bridge during that window, every concurrent
+// clone of the same template would answer ARP for the same baked IP → L2
+// collision — which is why restoreClone used to serialize all clones behind a
+// per-template mutex (the source of the multi-second "30s" stall under burst).
+// Keeping the tap OFF the bridge until reconfigure_net completes removes the
+// collision entirely, so clones run fully in parallel with no lock.
+func setupTAPDetached(tapName, mac string) error {
+	exec.Command("ip", "link", "del", "dev", tapName).Run()
+	cmds := [][]string{
+		{"ip", "tuntap", "add", "dev", tapName, "mode", "tap"},
+		{"ip", "link", "set", "dev", tapName, "up"},
+	}
+	for _, c := range cmds {
+		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+			return fmt.Errorf("%v: %w: %s", c, err, out)
+		}
+	}
+	return nil
+}
+
+// attachTAPBridge joins a (previously setupTAPDetached) TAP to the bridge. Call
+// AFTER reconfigure_net has moved the guest off the baked IP onto its unique IP,
+// so the guest joins the L2 network already at a non-colliding address.
+func attachTAPBridge(tapName string) error {
+	if out, err := exec.Command("ip", "link", "set", "dev", tapName, "master", bridgeName).CombinedOutput(); err != nil {
+		return fmt.Errorf("attach %s to %s: %w: %s", tapName, bridgeName, err, out)
+	}
+	return nil
+}
+
 func teardownTAP(tapName string) {
 	exec.Command("ip", "link", "del", "dev", tapName).Run()
 	// Clean any per-TAP egress chain on the way out. Remove the forward jump(s)
