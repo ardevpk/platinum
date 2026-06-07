@@ -140,6 +140,17 @@ export function SpawnSandboxModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tpl, ready.length]);
 
+  // This modal stays mounted while the caller's `templates` fetch is still in
+  // flight, so `tpl` can initialize to '' (no ready templates yet) and then
+  // stay '' forever — the <select value=""> shows the first option (looks
+  // picked) while state is empty, which keeps the submit button disabled
+  // (disabled: busy || !tpl) so the click silently no-ops. Re-sync to a valid
+  // default once templates load, without clobbering an explicit user pick.
+  useEffect(() => {
+    if (ready.length && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready.length]);
+
   useEffect(() => { if (open) setErr(''); }, [open]);
 
   if (!open) return null;
