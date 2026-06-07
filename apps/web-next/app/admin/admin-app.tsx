@@ -563,7 +563,7 @@ const HostsView = ({ hosts, onAction }) => {
               <div class="flex items-start justify-between gap-2 mb-3">
                 <div class="min-w-0">
                   <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
-                  <div class="text-[10px] text-zinc-500 mt-0.5">${h.region}/${h.zone}</div>
+                  <div class="text-[10px] text-zinc-500 mt-0.5">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</div>
                   ${h.state === 'installing' && h.metadata?.installStage && html`
                     <div class="text-[10px] text-cyan-300 mt-0.5 font-mono">→ ${h.metadata.installStage}</div>`}
                 </div>
@@ -630,7 +630,7 @@ const HostsTable = ({ hosts, onAction }) => {
     <table class="w-full text-xs">
       <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
         <th class="py-2 px-3"></th>
-        <th>id</th><th>region/zone</th><th>state</th>
+        <th>id</th><th>region · dc/zone · family</th><th>state</th>
         <th>cpu</th><th>ram</th><th>disk</th><th>heartbeat</th><th>agent</th><th class="px-3"></th>
       </tr></thead>
       <tbody>${hosts.map(h => html`
@@ -642,7 +642,7 @@ const HostsTable = ({ hosts, onAction }) => {
               </button>
             </td>
             <td class="text-zinc-300">${h.id.slice(0, 24)}</td>
-            <td class="text-zinc-400">${h.region}/${h.zone}</td>
+            <td class="text-zinc-400">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</td>
             <td><${Badge} state=${h.state} /></td>
             <td class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</td>
             <td class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</td>
@@ -1422,7 +1422,7 @@ const HostBars = ({ hosts }) => {
               <div class="min-w-0 flex items-center gap-2">
                 <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
                 <span class="text-[11px] text-zinc-300 truncate" title=${h.id}>${h.id.slice(0, 24)}</span>
-                <span class="text-[9px] text-zinc-600">${h.region}/${h.zone}</span>
+                <span class="text-[9px] text-zinc-600">${h.publicRegion || h.region} · ${h.region} · ${h.family || '—'}</span>
               </div>
               <div class="flex items-center gap-2 shrink-0">
                 <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
