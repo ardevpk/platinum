@@ -113,12 +113,45 @@ func pauseAndSave(sandboxID string) error {
 	if err := os.MkdirAll(snapDir, 0755); err != nil { return err }
 
 	t := time.Now()
-	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
-		return fmt.Errorf("pause: %w: %s", err, out)
+	// ch-remote talks to CH over its API socket; CombinedOutput() blocks until
+	// the process exits, so a wedged guest/VMM (e.g. the UFFD resume-freeze —
+	// CH alive but unresponsive) makes pause/snapshot hang FOREVER. That hangs
+	// this command handler: it never sends a stateUpdate, the row strands
+	// 'stopping' indefinitely while the stuck-cmd reaper marks the command
+	// failed, and the VM leaks capacity (observed: a wedged guest stuck
+	// 'stopping' ~11h, holding cpu/ram). Bound every ch-remote call so the
+	// handler always returns within a known ceiling.
+	chRemote := func(timeout time.Duration, args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "ch-remote",
+			append([]string{"--api-socket", v.apiSock}, args...)...).CombinedOutput()
+		if ctx.Err() == context.DeadlineExceeded {
+			return out, fmt.Errorf("ch-remote %s timed out after %s (VMM wedged)", strings.Join(args, " "), timeout)
+		}
+		return out, err
 	}
-	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "snapshot", "file://"+snapDir).CombinedOutput(); err != nil {
-		// best-effort resume; caller's row will stay 'running' since we returned error
-		_ = exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run()
+
+	if out, err := chRemote(30*time.Second, "pause"); err != nil {
+		// Can't pause → the VMM is wedged; a graceful snapshot is impossible and
+		// the VM is unusable. Force it down (bounded SIGTERM→SIGKILL via
+		// killCHAndWait) so the host frees the slot and the row converges to
+		// 'stopped' instead of stranding 'stopping'. Disk is preserved (keepDisk)
+		// so the sandbox isn't destroyed — the missing stop-snap just means a
+		// later /start fails cleanly rather than the VM leaking forever.
+		log.Printf("[host-agent] sandbox %s: pause failed (%v: %s); force-tearing down wedged VM (disk kept)", sandboxID, err, out)
+		stopVMKeepDisk(sandboxID)
+		return nil
+	}
+	if out, err := chRemote(180*time.Second, "snapshot", "file://"+snapDir); err != nil {
+		// Snapshot failed but pause succeeded — try to resume (bounded) so the
+		// row returns to 'running' and the user can retry. If resume ALSO fails
+		// the VM is wedged in a paused state: force it down rather than strand it.
+		if _, rerr := chRemote(30*time.Second, "resume"); rerr != nil {
+			log.Printf("[host-agent] sandbox %s: snapshot AND resume failed; force-tearing down (disk kept): snap=%v resume=%v", sandboxID, err, rerr)
+			stopVMKeepDisk(sandboxID)
+			return nil
+		}
 		return fmt.Errorf("snapshot: %w: %s", err, out)
 	}
 
