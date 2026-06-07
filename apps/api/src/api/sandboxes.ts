@@ -1867,6 +1867,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/snapshot', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
+    // A snapshot is an expensive host disk+memory operation. Cap per-sandbox so
+    // a client can't spam them and starve other tenants' I/O on the shared host
+    // (exec + spawn are likewise rate-limited). Per-sandbox keys keep legit
+    // multi-sandbox automation unaffected — each sandbox gets its own bucket;
+    // burst 5 then 1/s is far above any real snapshot cadence.
+    if (auth.role !== 'admin' && !rateAllow(`snapshot:${id}`, 1, 5)) {
+      return c.json({ error: 'snapshot rate limit exceeded for this sandbox; slow down', code: 'rate_limited' }, 429);
+    }
     // Optional secret scrub flags. Default: preserve everything (fork-faithful).
     // Pass {scrub_env: [...], clear_tmp: true, clear_ssh_keys: true} to wipe
     // before the memory image is taken — useful when publishing a snapshot as
