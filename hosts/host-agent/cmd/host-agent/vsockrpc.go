@@ -60,9 +60,17 @@ import (
 //   4. Bearer ADMIN_TOKEN
 //   5. Sandbox-id allowlist (sbx_<ulid>, no path tricks)
 func startVsockRPCProxy(addr string) {
-	expectedToken := strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
+	// vsock-rpc auth secret (CP→host). Prefer a dedicated PT_VSOCK_RPC_TOKEN so a
+	// host no longer needs the shared ADMIN_TOKEN at all (that token doubled as
+	// the host→CP super-credential — a compromised host could impersonate the
+	// fleet). Falls back to ADMIN_TOKEN during migration. Must equal the CP's
+	// PT_VSOCK_PROXY_TOKEN.
+	expectedToken := strings.TrimSpace(os.Getenv("PT_VSOCK_RPC_TOKEN"))
 	if expectedToken == "" {
-		log.Fatalf("[vsock-rpc] ADMIN_TOKEN must be set when PT_VSOCK_RPC_LISTEN is set")
+		expectedToken = strings.TrimSpace(os.Getenv("ADMIN_TOKEN"))
+	}
+	if expectedToken == "" {
+		log.Fatalf("[vsock-rpc] PT_VSOCK_RPC_TOKEN or ADMIN_TOKEN must be set when PT_VSOCK_RPC_LISTEN is set")
 	}
 	certFile := os.Getenv("PT_VSOCK_RPC_TLS_CERT")
 	keyFile  := os.Getenv("PT_VSOCK_RPC_TLS_KEY")

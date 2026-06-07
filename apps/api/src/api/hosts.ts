@@ -230,16 +230,22 @@ async function warmCandidates(region: string | null): Promise<any[]> {
 // forge its sandbox state transitions, or poison its heartbeat (fleet-wide
 // blast radius). Returns a 403 Response to short-circuit, or null to proceed.
 //
-// Fail-OPEN by design: only host keys whose name parsed to a host id carry
-// auth.hostId, so ADMIN_TOKEN (the operator super-credential, apiKeyId null) and
-// any key we couldn't attribute simply bypass — this closes the host↔host
-// impersonation vector without risking a false 403 that would 401 a live host's
-// heartbeat. Removing the shared ADMIN_TOKEN from hosts (so they rely solely on
-// their pinned host key) is the follow-up that makes this fully load-bearing.
+// Fail-CLOSED: a host-self route requires the caller's OWN per-host key (minted
+// name `host:<id>` → auth.hostId). A key bound to another host, the shared
+// ADMIN_TOKEN (auth.hostId null), or any non-host key is rejected. This is what
+// makes the host-id binding fully load-bearing now that every host authenticates
+// with its own PT_HOST_KEY instead of the shared ADMIN_TOKEN — a compromised
+// host can no longer forge another host's state/heartbeat/command queue, and a
+// leaked ADMIN_TOKEN can't drive host-self routes at all.
+//
+// Safe because these routes (state/heartbeat/commands.poll/commands.complete/
+// snap-refs/replica-arrived) are ONLY ever called by the host-agent itself;
+// no operator or CP-internal flow hits them. The bootstrap /register route is
+// NOT guarded (a fresh host has no key yet), so first-registration still works.
 function hostSelfGuard(c: any, id: string): Response | null {
   const auth = c.get('auth') as AuthCtx;
-  if (auth?.hostId && auth.hostId !== id) {
-    console.warn(`[host-auth] key bound to ${auth.hostId} tried to act as host ${id} (${c.req.path}) — 403`);
+  if (auth?.hostId !== id) {
+    console.warn(`[host-auth] ${auth?.hostId ?? auth?.apiKeyId ?? 'unattributed'} tried to act as host ${id} (${c.req.path}) — 403`);
     return c.json({ error: 'host credential not authorized for this host id' }, 403);
   }
   return null;
