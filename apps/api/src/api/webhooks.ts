@@ -16,6 +16,7 @@ import { webhooks } from '../db/schema';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope } from './_helpers';
 import { assertDeliverableUrl } from '../webhookEmitter';
+import { encrypt } from '../secrets';
 import type { AuthCtx } from '../auth';
 
 export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -34,8 +35,11 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [{ n }] = await db.execute(sqlExpr`SELECT count(*)::int AS n FROM webhooks WHERE org_id = ${auth.orgId}`) as any;
     if (n >= 20) return c.json({ error: 'webhook limit reached (20 per org); delete one first', limit: 20 }, 409);
     const id = `wh_${ulid()}`;
+    // Store the HMAC secret ENCRYPTED at rest (AES-256-GCM, key outside the DB)
+    // — a DB compromise alone no longer discloses webhook signing secrets. The
+    // plaintext `secret` column is left null on new rows.
     await db.insert(webhooks).values({
-      id, orgId: auth.orgId, url: body.url, secret: body.secret, events: body.events,
+      id, orgId: auth.orgId, url: body.url, secretEnc: encrypt(body.secret), events: body.events,
     });
     return c.json({ id, url: body.url, events: body.events, secret_returned_once: body.secret }, 201);
   })
@@ -47,7 +51,7 @@ export const webhooksRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const paginated = c.req.query('paginated') === 'true';
     const where = (auth.role === 'admin' && c.req.query('org_id') === '*') ? sqlExpr`true` : eq(webhooks.orgId, auth.orgId);
     const rows = (await db.select().from(webhooks).where(where).limit(limit).offset(offset))
-      .map(({ secret: _, ...r }) => r);   // never echo the HMAC secret
+      .map(({ secret: _, secretEnc: __, ...r }) => r);   // never echo the HMAC secret (plaintext or encrypted)
     if (!paginated) return c.json(rows);
     const r = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM webhooks WHERE ${where}`);
     const total = Number((r as any[])[0]?.count ?? 0);
