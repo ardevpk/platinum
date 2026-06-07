@@ -16,6 +16,17 @@ import { webhooks, webhookDeliveries } from './db/schema';
 import { eq, sql, inArray } from 'drizzle-orm';
 import { createHmac } from 'node:crypto';
 import { ulid } from 'ulid';
+import { decrypt } from './secrets';
+
+// Resolve a webhook row's HMAC signing secret: prefer the encrypted column
+// (AES-256-GCM at rest), fall back to the legacy plaintext `secret` for rows
+// not yet backfilled. Handles both the raw-SQL (snake_case secret_enc) and
+// drizzle (camelCase secretEnc) row shapes.
+function whSecret(sub: any): string {
+  const enc = sub.secret_enc ?? sub.secretEnc;
+  if (enc) { try { return decrypt(enc); } catch { /* fall through to legacy */ } }
+  return sub.secret ?? '';
+}
 
 export type WebhookEvent =
   | 'sandbox.created' | 'sandbox.state_updated' | 'sandbox.deleted'
@@ -112,7 +123,7 @@ export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<
     let subs: any[];
     try {
       subs = await db.execute(sql`
-        SELECT id, url, secret, events FROM ${webhooks}
+        SELECT id, url, secret, secret_enc, events FROM ${webhooks}
          WHERE org_id = ${orgId} AND enabled = true
       `) as any;
     } catch { return; }
@@ -132,7 +143,7 @@ export function fireWebhook(orgId: string, event: WebhookEvent, payload: Record<
           status: 'pending', attempt: 0,
         });
       } catch { return; }   // FK violation = webhook deleted between SELECT and INSERT
-      const r = await deliver(sub.id, sub.url, sub.secret, event, body);
+      const r = await deliver(sub.id, sub.url, whSecret(sub), event, body);
       if (r.ok) {
         await db.update(webhookDeliveries).set({
           status: 'success', responseCode: r.code,
@@ -193,7 +204,7 @@ async function retryDueOnce(): Promise<void> {
     }
     const nextAttempt = (d.attempt ?? 0) + 1;
     const body = JSON.stringify({ event: d.event, org_id: d.org_id, ts: new Date().toISOString(), data: d.payload });
-    const r = await deliver(sub.id, sub.url, sub.secret, d.event, body);
+    const r = await deliver(sub.id, sub.url, whSecret(sub), d.event, body);
     if (r.ok) {
       await db.update(webhookDeliveries).set({
         status: 'success', attempt: nextAttempt, responseCode: r.code,

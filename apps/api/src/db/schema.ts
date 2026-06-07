@@ -220,7 +220,11 @@ export const webhooks = pgTable('webhooks', {
   id:        text('id').primaryKey(),
   orgId:     text('org_id').notNull().references(() => bauthOrganization.id),
   url:       text('url').notNull(),
-  secret:    text('secret').notNull(),
+  // Legacy plaintext HMAC secret. Superseded by secretEnc (AES-256-GCM at rest,
+  // secrets.ts) — kept nullable for the migration window; new rows store only
+  // secretEnc and leave this null. Drop in a follow-up once all rows backfilled.
+  secret:    text('secret'),
+  secretEnc: jsonb('secret_enc').$type<{ n: string; c: string }>(),
   events:    jsonb('events').$type<string[]>().notNull().default([]),
   enabled:   boolean('enabled').notNull().default(true),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
