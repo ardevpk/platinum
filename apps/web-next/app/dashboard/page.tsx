@@ -1008,7 +1008,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       const q = (debouncedQuery || '').trim().toLowerCase();
       const visible = q ? r.rows.filter(s =>
         (s.id || '').toLowerCase().includes(q) ||
-        (s.template || '').toLowerCase().includes(q) ||
+        (s.templateName || s.template_name || s.template || '').toLowerCase().includes(q) ||
         (s.internalIp || '').toLowerCase().includes(q) ||
         JSON.stringify(s.metadata || {}).toLowerCase().includes(q)) : r.rows;
       setData({ rows: visible, total: r.total, has_more: r.has_more });
