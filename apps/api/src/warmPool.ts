@@ -57,6 +57,14 @@ type PoolConfig = {
   // the runtime is genuinely ready (so user code doesn't race against a
   // half-restarted service). Same shape as readyHttp.
   postClaimReady?: { port: number; path: string; timeoutSec: number };
+  // Synthesized from a template with capture='stateful' (not a hardcoded pool).
+  // size is 0 (no warm spares — on-demand restore_clone only); spawn-side
+  // restore is gated on PT_STATEFUL_TEMPLATES (separate from ondemand_restore).
+  stateful?: boolean;
+  // Optional capture condition expressed as a shell command (alternative to
+  // readyHttp): the builder is snapshotted once this exits 0. e.g.
+  // "test -f /run/ready". Polled via /exec.
+  readyCmd?: string;
 };
 
 export const POOL_CONFIGS: PoolConfig[] = [
@@ -134,9 +142,50 @@ function effectivePoolConfigs(): PoolConfig[] {
   return [...POOL_CONFIGS, ...dynamicResolved.values()];
 }
 
+// ── Stateful-capture templates (experimental, opt-in) ─────────────────────
+// A template with capture='stateful' is a size-0 on-demand-restore pool: its
+// warm snapshot is built (boot → captureCondition → template.snapshot) and
+// spawns restore_clone it. Resolved here so poolConfigForTemplate + the spawn
+// path treat it like any other snapshot template. Separate map from the
+// production pools so a bug here can't disturb the kortix warm pool.
+const statefulResolved = new Map<string, PoolConfig>(); // template name → cfg
+
+function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; defaultRamMb: number; defaultDiskGb: number; captureCondition: any }): PoolConfig {
+  const cc = tpl.captureCondition ?? {};
+  return {
+    template: tpl.name,
+    cpu: tpl.defaultCpu, ramMb: tpl.defaultRamMb, diskGb: tpl.defaultDiskGb,
+    size: 0,
+    snapshotName: `stateful-${tpl.id}`,
+    stateful: true,
+    readyHttp: cc.http ? { port: cc.http.port, path: cc.http.path, timeoutSec: cc.http.timeoutSec ?? 180 } : undefined,
+    readyCmd: cc.cmd,
+  };
+}
+
+export async function refreshStatefulTemplates(): Promise<void> {
+  const rows = await db.select().from(templates)
+    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready')));
+  statefulResolved.clear();
+  for (const t of rows) statefulResolved.set(t.name, statefulCfgFor(t as any));
+}
+
+// Trigger a warm-capture for a capture='stateful' template (boot → condition →
+// template.snapshot) on a host. Idempotent per host; cold-boot fallback covers
+// any failure on the spawn side. Used by the admin capture endpoint.
+export async function captureStatefulTemplate(tplId: string, targetHostId?: string): Promise<boolean> {
+  const [tpl] = await db.select().from(templates)
+    .where(and(eq(templates.id, tplId), eq(templates.state, 'ready'))).limit(1);
+  if (!tpl || tpl.capture !== 'stateful') return false;
+  const cfg = statefulCfgFor(tpl as any);
+  statefulResolved.set(tpl.name, cfg); // make spawn-side resolution immediate
+  return await buildSnapshotTemplate(cfg, targetHostId);
+}
+
 export function poolConfigForTemplate(name: string): PoolConfig | undefined {
   return POOL_CONFIGS.find(c => c.template === name)
-      ?? [...dynamicResolved.values()].find(c => c.template === name);
+      ?? [...dynamicResolved.values()].find(c => c.template === name)
+      ?? statefulResolved.get(name);
 }
 
 let started = false;
@@ -275,6 +324,22 @@ async function waitForGuestHttp(sandboxId: string, port: number, path: string, t
         `curl -sk -m 3 -o /dev/null -w '%{http_code}' http://localhost:${port}${path}`], 5000);
       const code = (r.stdout ?? "").trim();
       if (/^2\d\d$/.test(code)) return true;
+    } catch { /* keep polling */ }
+    await Bun.sleep(2000);
+  }
+  return false;
+}
+
+// Poll a shell command inside the guest until it exits 0 (or timeout). Runs via
+// /exec; exit 0 == "ready to snapshot". Mirrors waitForGuestHttp for capture
+// conditions expressed as a command (template.captureCondition.cmd).
+async function waitForGuestCmd(sandboxId: string, cmd: string, timeoutMs: number): Promise<boolean> {
+  const { execInvm } = await import("./invmAgent");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await execInvm(sandboxId, ["sh", "-c", cmd], 5000);
+      if (r.exit_code === 0) return true;
     } catch { /* keep polling */ }
     await Bun.sleep(2000);
   }
@@ -455,6 +520,15 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
     const ok = await waitForGuestHttp(builderId, cfg.readyHttp.port, cfg.readyHttp.path, cfg.readyHttp.timeoutSec * 1000);
     if (!ok) {
       console.warn(`[warm-pool] builder ${builderId} ${cfg.readyHttp.path}:${cfg.readyHttp.port} never returned 2xx within ${cfg.readyHttp.timeoutSec}s — snapshotting anyway`);
+    }
+  }
+  // Capture condition expressed as a command (stateful templates): snapshot once
+  // it exits 0. The command also doubles as a "warm marker" injector (it runs in
+  // the builder, so any state it writes is captured in the snapshot).
+  if (cfg.readyCmd) {
+    const ok = await waitForGuestCmd(builderId, cfg.readyCmd, 180_000);
+    if (!ok) {
+      console.warn(`[warm-pool] builder ${builderId} capture cmd never exited 0 within 180s — snapshotting anyway`);
     }
   }
 
@@ -679,6 +753,10 @@ async function maintainOnce(): Promise<void> {
   // Resolve dynamic (prefix-based) pools to their current ready template before
   // we build/refill. Failure here just leaves them unpooled this tick.
   await refreshDynamicPools().catch((e: any) => console.warn(`[warm-pool] refreshDynamicPools: ${e?.message}`));
+  // Resolve capture='stateful' templates so the spawn path can restore_clone
+  // them. Isolated in its own try — a failure here must never block the
+  // production pool refill below.
+  await refreshStatefulTemplates().catch((e: any) => console.warn(`[warm-pool] refreshStatefulTemplates: ${e?.message}`));
 
   // Reap spares left behind by previous template versions (capacity leak).
   await reapDeprecatedSpares().catch((e: any) => console.warn(`[warm-pool] reapDeprecatedSpares: ${e?.message}`));

@@ -65,6 +65,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   // here (rootfs cached). So spawns cold-boot until CH restore is patched, at
   // which point flip this true to get the ~1.7s restore path back.
   'flags.ondemand_restore': { type: 'boolean', default: true, category: 'flags', description: 'Use restore_clone (fast ~5-8s incl clone) instead of cold-boot (~20s). The CH-v52 restored virtio-net RX stall is fixed by prefault=on in restoreClone (eager memory load → no demand-paging contention; verified 6/6 single + 8/8 idle-concurrent clean). CAVEAT: restored VMs stay load-sensitive — under heavy concurrent restores on one host they can still stall; cold-boot is immune. Burst hardening = a per-host concurrent-restore admission cap (cold-boot fallback when loaded), not yet implemented. Set false to force reliable cold-boot everywhere.' },
+  // Experimental: spawn capture='stateful' templates by CoW-forking their warm
+  // snapshot (restore_clone) instead of cold-booting. OFF by default — turn on
+  // per-deployment once a template's warm-capture is validated. Cold-boot is
+  // always the fallback, so flipping this off (or a missing/wrong-shape/wrong-
+  // host snapshot) just gives a normal cold-boot. See docs/stateful-templates.md.
+  'flags.stateful_templates': { type: 'boolean', default: false, category: 'flags', description: 'Spawn capture=stateful templates via warm-snapshot CoW-fork (restore_clone). OFF by default; cold-boot is always the fallback. Experimental — validate per-app process survival before enabling.' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
   // Storage metering. OFF by default: turning it on starts billing every
@@ -93,6 +99,7 @@ export const K = {
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
+  STATEFUL_TEMPLATES: 'flags.stateful_templates',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',

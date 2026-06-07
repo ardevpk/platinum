@@ -108,6 +108,19 @@ const CreateBody = z.object({
   // fr-par. Cross-region distribution would need image push to an S3 layer
   // we can pull from anywhere — out of scope for v1.
   region: z.string().min(1).max(64).optional(),
+  // Optional host pin (legacy templates whose rootfs is host-local). Forces
+  // sandboxes from this template onto this host — needed when the rootfs only
+  // exists on one host, and (for stateful capture) to keep capture + spawn on
+  // the same host until cross-host stateful snapshots ship.
+  hostId: z.string().optional(),
+  // Stateful capture (experimental, opt-in). 'stateful' → the template is
+  // snapshotted WARM and spawns CoW-fork it (see docs/stateful-templates.md).
+  capture: z.enum(['none', 'stateful']).default('none'),
+  captureCondition: z.object({
+    http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
+    cmd: z.string().optional(),
+    timeoutSec: z.number().int().optional(),
+  }).optional(),
 });
 
 // Shape callers pass when they want a template materialized from a spec.
@@ -338,7 +351,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       defaultCpu: body.defaultCpu, defaultRamMb: body.defaultRamMb, defaultDiskGb: body.defaultDiskGb,
       state: 'ready',
       region: body.region ?? null,
+      hostId: body.hostId ?? null,
       contentHash: body.contentHash ?? actualHash ?? null,
+      capture: body.capture,
+      captureCondition: body.captureCondition ?? null,
     }).onConflictDoUpdate({ target: templates.id, set: { state: 'ready' } });
     return c.json({ id, name: body.name, content_hash: body.contentHash ?? actualHash }, 201);
   })
