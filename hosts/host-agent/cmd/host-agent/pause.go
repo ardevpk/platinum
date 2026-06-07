@@ -71,6 +71,24 @@ type stopSnapMeta struct {
 	RamMb int `json:"ram_mb,omitempty"`
 }
 
+// chRemoteCtx runs `ch-remote --api-socket <apiSock> <args...>` bounded by
+// timeout. ch-remote talks to CH over its API socket and CombinedOutput()
+// blocks until the process exits, so a wedged VMM makes it hang forever — which
+// would hang the calling lifecycle handler (the class of bug that stranded a
+// sandbox 'stopping' ~11h; see pauseAndSave). The context kill guarantees the
+// handler always returns; a DeadlineExceeded is surfaced as a distinct
+// "(VMM wedged)" error so callers can fail fast instead of falling through.
+func chRemoteCtx(apiSock string, timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ch-remote",
+		append([]string{"--api-socket", apiSock}, args...)...).CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out, fmt.Errorf("ch-remote %s timed out after %s (VMM wedged)", strings.Join(args, " "), timeout)
+	}
+	return out, err
+}
+
 func pauseAndSave(sandboxID string) error {
 	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
 	if !ok {
@@ -310,13 +328,21 @@ func loadAndResume(sandboxID string) (string, error) {
 	{
 		deadline := time.Now().Add(10 * time.Second)
 		for {
-			if exec.Command("ch-remote", "--api-socket", apiSock, "ping").Run() == nil { break }
+			if _, perr := chRemoteCtx(apiSock, 3*time.Second, "ping"); perr == nil { break }
 			if time.Now().After(deadline) { stopVMKeepDisk(sandboxID); return "", fmt.Errorf("ch api.sock never reached pingable state") }
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
 	step("api-pingable")
-	if out, err := exec.Command("ch-remote", "--api-socket", apiSock, "resume").CombinedOutput(); err != nil {
+	if out, err := chRemoteCtx(apiSock, 30*time.Second, "resume"); err != nil {
+		// A timeout means the VMM is wedged — fail fast (kill the half-resumed VM)
+		// instead of falling through to a 30s waitForGuestReady that can't succeed
+		// and would strand 'resuming'. A non-timeout "already running / not paused"
+		// is benign (idempotent resume) and stays a warning.
+		if strings.Contains(err.Error(), "VMM wedged") {
+			stopVMKeepDisk(sandboxID)
+			return "", fmt.Errorf("resume: %w", err)
+		}
 		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
 			log.Printf("[host-agent] resume warn: %s", out)
 		}
