@@ -202,6 +202,19 @@ export const templates = pgTable('templates', {
   chunkSize:        integer('chunk_size'),           // bytes; null = legacy, expected 1048576 for chunked
   totalSizeBytes:   bigint('total_size_bytes', { mode: 'number' }), // source rootfs byte count
   chunkCount:       integer('chunk_count'),          // total chunks in manifest
+  // ── Stateful capture (experimental, opt-in) ──────────────────────────────
+  // 'none' (default) = normal cold-boot template. 'stateful' = boot the rootfs,
+  // wait for captureCondition, then snapshot the RUNNING VM (warm memory +
+  // device state); spawns CoW-fork that warm image (opencode already up) via
+  // restore_clone instead of cold-booting. Reuses the warm-pool snapshot
+  // machinery (a stateful template is a size-0 on-demand-restore pool). Flag-
+  // gated (PT_STATEFUL_TEMPLATES) on the spawn side; cold-boot is always the
+  // fallback. See docs/stateful-templates.md.
+  capture:          text('capture').notNull().default('none'),   // 'none' | 'stateful'
+  // When to snapshot the warm VM: { http: {port,path,timeoutSec} } (probe 2xx)
+  // OR { cmd: "<shell>" } (exit 0 == ready). Null = snapshot as soon as the
+  // in-guest agent answers (vsock up).
+  captureCondition: jsonb('capture_condition').$type<{ http?: { port: number; path: string; timeoutSec?: number }; cmd?: string; timeoutSec?: number }>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Topology/admin filters. Back-ported from prod (migrations/*.sql).

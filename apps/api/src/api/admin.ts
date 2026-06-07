@@ -10,6 +10,7 @@ import { db } from '../db/client';
 import { hosts, auditEvents } from '../db/schema';
 import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
+import { captureStatefulTemplate } from '../warmPool';
 import { publicRegionForDatacenter } from '../regions';
 import { effectiveConfig, setConfig, resetConfig } from '../config';
 
@@ -29,6 +30,26 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
   .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
+
+  // Trigger a warm-capture for a capture='stateful' template (boot → wait for
+  // captureCondition → snapshot the running VM). Synchronous: returns once the
+  // snapshot lands (or fails). Optional ?host=<id> pins the build host (a
+  // stateful snapshot is host-local; the spawn restore must land on the same
+  // host until cross-host CAS for stateful snapshots ships). See
+  // docs/stateful-templates.md.
+  .post('/templates/:id/capture', async (c) => {
+    const id = c.req.param('id');
+    const host = c.req.query('host') || undefined;
+    // The build is multi-minute (boot → captureCondition → snapshot) and a 30s
+    // edge-proxy timeout makes a synchronous response unreliable, so fire in the
+    // background and return 202 immediately. Observe completion via the build
+    // host's metadata.snapshotTemplates (name `stateful-<id>`) or CP logs.
+    void captureStatefulTemplate(id, host).then(
+      (ok) => console.log(`[stateful-capture] ${id}: ${ok ? 'snapshot built' : 'failed / not eligible'}`),
+      (e: any) => console.warn(`[stateful-capture] ${id}: ${e?.message ?? e}`),
+    );
+    return c.json({ template_id: id, snapshot_name: `stateful-${id}`, status: 'capture started — poll host metadata.snapshotTemplates' }, 202);
+  })
 
   // Pagination shape across the admin list endpoints:
   //   ?limit=N (default 50, max 500)  ?offset=N (default 0)
