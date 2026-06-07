@@ -1064,17 +1064,26 @@ async function reconcileProvisioningRows(): Promise<void> {
 //   stopping  + guest dead  → stopped
 //   starting/resuming + alive → running
 //   starting/resuming + dead  → failed-start (release capacity, reap CH)
-// host-unreachable → leave it (fail-closed: no truth-source, don't guess).
+// host-unreachable → fail-closed (don't guess) UNLESS the host's heartbeat is
+//   fresh: then the host is provably up and only the GUEST is unreachable
+//   (wedged/gone), so converge instead of stranding (see the ping handling).
+// `host_fresh` (host heartbeat < 90s) + `cmd_settled` (driving cmd terminal
+//   for > 3 min) gate that backstop so we never race an in-flight stateUpdate
+//   or a transient CP↔host blip.
 async function reconcileStuckTransitions(): Promise<void> {
   const rows = await db.execute(sql`
     WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, status
+      SELECT DISTINCT ON (sandbox_id) sandbox_id, status, finished_at
         FROM ${hostCommands}
        WHERE sandbox_id IS NOT NULL AND op IN ${LIFECYCLE_OPS_SQL}
        ORDER BY sandbox_id, created_at DESC
     )
-    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status
-      FROM ${sandboxes} s JOIN latest l ON l.sandbox_id = s.id
+    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status,
+           (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
+           (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
+      FROM ${sandboxes} s
+      JOIN latest l ON l.sandbox_id = s.id
+      LEFT JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.state IN ('stopping','starting','resuming')
        AND s.deleted_at IS NULL
        AND s.org_id <> ${POOL_ORG_ID}
@@ -1100,8 +1109,29 @@ async function reconcileStuckTransitions(): Promise<void> {
       console.log(`[reconciler] ${row.state} w/ failed cmd (${row.cmd_status}) → failed-start (release capacity): ${id}`);
       continue;
     }
-    const ping: PingResult = await pingInvm(id, 5000).catch(() => 'host-unreachable' as PingResult);
-    if (ping === 'host-unreachable') continue; // no truth-source — don't guess
+    let ping: PingResult = await pingInvm(id, 5000).catch(() => 'host-unreachable' as PingResult);
+    if (ping === 'host-unreachable') {
+      // Fail-closed when the HOST itself is unreachable (stale heartbeat): no
+      // truth-source, don't guess. But when the host's heartbeat is FRESH the
+      // host is provably up — we just can't reach the GUEST (wedged or gone,
+      // e.g. the resume-freeze: CH alive but vsock dead, where pingInvm's 5s
+      // timeout is shorter than the wedged-vsock dial → 'host-unreachable').
+      // Stranding it leaks capacity forever (observed: rows stuck 'stopping'
+      // ~11h). Once the driving cmd has been terminal a while (cmd_settled — so
+      // we aren't racing an in-flight stateUpdate or a transient CP↔host blip),
+      // converge: re-drive a 'stopping' (the host-agent force-kills a wedged
+      // guest now — see pauseAndSave's bounded ch-remote), and fail a
+      // start/resume that never produced a reachable guest.
+      if (row.host_fresh !== true || row.cmd_settled !== true) continue;
+      if (row.state === 'stopping') {
+        if (row.host_id) await enqueueHostCommand({
+          hostId: row.host_id, sandboxId: id, op: 'sandbox.stop', payload: { sandboxId: id },
+        }).catch(() => {});
+        console.log(`[reconciler] stuck stopping (host fresh, guest unreachable) → re-enqueued stop: ${id}`);
+        continue;
+      }
+      ping = 'guest-dead'; // starting/resuming: boot never reached the guest → fail it below
+    }
     if (row.state === 'stopping') {
       if (ping === 'alive') {
         // The stop never took effect; re-drive it. The fresh (pending) cmd
