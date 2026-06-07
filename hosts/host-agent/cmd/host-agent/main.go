@@ -355,6 +355,27 @@ func acquireSingletonLock() {
 }
 
 func main() {
+	// One-shot CAS chunk GC. Runs WITHOUT the singleton lock / server so an
+	// operator can invoke it alongside the live agent:
+	//   host-agent --cas-gc-dryrun   (report orphaned chunks, delete nothing)
+	//   host-agent --cas-gc          (reclaim them; safe — chunks are S3-backed)
+	for _, a := range os.Args[1:] {
+		if a == "--cas-gc" || a == "--cas-gc-dryrun" {
+			cfg := s3.FromEnv()
+			if !cfg.Enabled() {
+				log.Fatalf("[cas-gc] S3 not configured (PT_S3_* unset)")
+			}
+			c, err := s3.New(cfg)
+			if err != nil {
+				log.Fatalf("[cas-gc] s3 init: %v", err)
+			}
+			s3Client = c
+			if err := casGC(a == "--cas-gc-dryrun"); err != nil {
+				log.Fatalf("[cas-gc] %v", err)
+			}
+			return
+		}
+	}
 	acquireSingletonLock()
 	if publicIP == "" {
 		publicIP = detectPublicIP()
@@ -492,8 +513,22 @@ func main() {
 	// (the threshold is measured in days).
 	go func() {
 		t := time.NewTicker(1 * time.Hour)
+		var lastCasGC time.Time
 		for range t.C {
 			sweepUnusedTemplateRootfs()
+			// Daily CAS chunk GC: reclaim local cas-chunks that no LIVE manifest
+			// references (old template versions, deleted templates) — without it
+			// the store grows unbounded (observed: 148-204 GB / host before the
+			// first sweep). Safe: every local chunk is S3-backed, so a wrongly
+			// swept chunk just re-fetches on the next materialize/resume — never
+			// data loss. casGC is fail-closed (aborts if it can't enumerate the
+			// live set) + skips chunks <24h old; see gc.go.
+			if s3Client != nil && time.Since(lastCasGC) > 24*time.Hour {
+				lastCasGC = time.Now()
+				if err := casGC(false); err != nil {
+					log.Printf("[cas-gc] periodic run failed (retries next cycle): %v", err)
+				}
+			}
 		}
 	}()
 	// Fallback chmod for vsock.sock — the primary path is the per-spawn
