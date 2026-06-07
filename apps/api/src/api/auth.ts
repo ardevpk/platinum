@@ -8,7 +8,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { apiKeys } from '../db/schema';
+import { apiKeys, auditEvents } from '../db/schema';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession } from '../auth/schema';
 import { eq, and, desc, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -322,15 +322,35 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id, orgId: auth.orgId, userId: auth.userId ?? null,
       prefix, hash, scopes: body.scopes, name: body.name,
     });
+    // Audit credential MINT — who created which key with which scopes. The most
+    // sensitive self-service action (a key is a bearer credential); without this
+    // there was no trail of key issuance for incident response.
+    await db.insert(auditEvents).values({
+      id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      orgId: auth.orgId, apiKeyId: auth.apiKeyId ?? null,
+      action: 'apikey.created', resourceType: 'apikey', resourceId: id,
+      metadata: { name: body.name, scopes: body.scopes, actor_role: auth.role ?? 'unknown', by_user: auth.userId ?? null },
+      ip: c.req.header('x-forwarded-for') ?? null,
+    }).catch(() => {});
     // Returned exactly once — caller must save it.
     return c.json({ id, name: body.name, prefix, token, scopes: body.scopes });
   })
 
   .delete('/api-keys/:id', async (c) => {
     const auth = c.get('auth');
+    const keyId = c.req.param('id');
     await db.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-      eq(apiKeys.id, c.req.param('id')),
+      eq(apiKeys.id, keyId),
       eq(apiKeys.orgId, auth.orgId),
     ));
+    // Audit credential REVOKE — a revoked key that an attacker re-enabled, or a
+    // surprise revocation locking out a service, both need a trail.
+    await db.insert(auditEvents).values({
+      id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      orgId: auth.orgId, apiKeyId: auth.apiKeyId ?? null,
+      action: 'apikey.revoked', resourceType: 'apikey', resourceId: keyId,
+      metadata: { actor_role: auth.role ?? 'unknown', by_user: auth.userId ?? null },
+      ip: c.req.header('x-forwarded-for') ?? null,
+    }).catch(() => {});
     return c.json({ ok: true });
   });
