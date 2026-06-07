@@ -89,6 +89,28 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	return nil
 }
 
+// removeEgressJumps deletes any rule in the forward chain that jumps to the
+// given per-sandbox egress chain. MUST run before `delete chain` at teardown:
+// nft refuses to delete a chain that still has a jump referencing it, so the
+// delete fails silently and BOTH the jump rule AND the chain leak. Because
+// allocIP() recycles IPs, a new sandbox that later gets the freed IP would
+// inherit the dead sandbox's `ip saddr <ip> jump egress_<tap>` rule — silent
+// connectivity loss or a wrong egress policy. Matching by the jump's TARGET
+// chain (not by ip/tap) needs only the tap name, so every teardownTAP caller
+// is covered. The trailing space after the chain name avoids matching a
+// longer chain that shares this one's prefix (egress_x vs egress_x10).
+func removeEgressJumps(chain string) {
+	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "daytonah_filter", "forward").Output()
+	if err != nil { return }
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.Contains(line, "jump "+chain+" ") { continue }
+		hi := strings.Index(line, "# handle ")
+		if hi < 0 { continue }
+		handle := strings.TrimSpace(line[hi+len("# handle "):])
+		exec.Command("nft", "delete", "rule", "inet", "daytonah_filter", "forward", "handle", handle).Run()
+	}
+}
+
 // egressChainName returns a stable nft chain name derived from a TAP name. nft
 // chain names must be ≤ 32 chars and match [A-Za-z0-9_]+.
 func egressChainName(tapName string) string {
