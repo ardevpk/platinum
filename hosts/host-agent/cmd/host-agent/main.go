@@ -1398,14 +1398,14 @@ func handle(ctx context.Context, c hostCommand) {
 
 		// Pause → reflink copy → resume. Reflink keeps the pause window O(1).
 		t0 := time.Now()
-		if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
+		if out, err := chRemoteCtx(v.apiSock, 30*time.Second, "pause"); err != nil {
 			errMsg = fmt.Sprintf("backup pause: %v: %s", err, out)
 			break
 		}
 		_ = os.Remove(stagingRootfs)
 		cpErr := exec.Command("cp", "--reflink=auto", liveRootfs, stagingRootfs).Run()
 		// Resume immediately — we want the pause window short even on cp failure.
-		_, _ = exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").CombinedOutput()
+		_, _ = chRemoteCtx(v.apiSock, 30*time.Second, "resume")
 		if cpErr != nil {
 			errMsg = fmt.Sprintf("backup reflink copy: %v", cpErr)
 			break
