@@ -894,6 +894,32 @@ app.get('/metrics', async (c) => {
   ];
   return c.text(lines.join('\n'), 200, { 'content-type': 'text/plain; version=0.0.4' });
 });
+// CAS chunk-GC support: the global set of manifests whose chunks are still
+// LIVE — active templates (ready/building, not the __deleted rebuild leftovers)
+// + every non-deleted sandbox's stop-snap (rootfs + memory) which a resume
+// could re-read. A host-agent GC fetches these from S3, unions their chunk
+// SHAs, and sweeps any local cas-chunk not in the set (see host-agent gc.go).
+// Behind the /internal/* admin gate; host keys (scope host:*) qualify. Returns
+// {bucket:null} for template manifests (host uses its default bucket).
+app.post('/internal/gc/chunk-manifests', async (c) => {
+  const { sql: sqlExpr } = await import('drizzle-orm');
+  const tpls = await db.execute(sqlExpr`
+    SELECT manifest_s3_key AS key FROM templates
+     WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
+       AND name NOT LIKE '%__deleted%'`) as any[];
+  const snaps = await db.execute(sqlExpr`
+    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem
+      FROM sandboxes
+     WHERE deleted_at IS NULL
+       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
+  const manifests: { bucket: string | null; key: string }[] = [];
+  for (const t of tpls) manifests.push({ bucket: null, key: t.key });
+  for (const s of snaps) {
+    if (s.rootfs) manifests.push({ bucket: s.bucket ?? null, key: s.rootfs });
+    if (s.mem)    manifests.push({ bucket: s.bucket ?? null, key: s.mem });
+  }
+  return c.json({ manifests });
+});
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
