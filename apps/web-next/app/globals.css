@@ -152,6 +152,12 @@ details > summary::-webkit-details-marker { display: none; }
 }
 .input:focus { outline: 1px solid #e8e8ec; outline-offset: -1px; }
 
+/* server-side validation failure on a field — red border + red focus ring,
+ * tuned to the same red-900/red-700 palette as the inline error banners.
+ * `.input.input-error` (two classes) outranks `.input` regardless of order. */
+.input.input-error { border-color: #7f1d1d; }
+.input.input-error:focus { outline-color: #b91c1c; }
+
 /* native select chrome ignores declared height — strip it and paint our own
  * caret so .input on a <select> is the same 36px tall as a <button>. */
 select.input {
