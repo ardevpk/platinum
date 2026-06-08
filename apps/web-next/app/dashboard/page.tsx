@@ -543,6 +543,32 @@ function useMe(api, authedAt) {
   return me;
 }
 
+// ── Validation-error helpers ───────────────────────────────────────
+// The API returns zod failures as { error, code, issues:[{path,message}] }.
+// `issues` carries the per-field detail (e.g. name → "lowercase + . _ - only")
+// that the generic top-level `error` ("invalid request body") hides.
+
+// Map an error body to { fieldKey: message } keyed by the first path segment.
+function fieldErrorsFrom(body) {
+  const out = {};
+  const issues = body && typeof body === 'object' ? body.issues : null;
+  if (Array.isArray(issues)) for (const it of issues) {
+    const key = Array.isArray(it?.path) ? it.path[0] : it?.path;
+    if (key != null && out[key] == null && it?.message) out[key] = it.message;
+  }
+  return out;
+}
+
+// One readable line for toasts/banners: "name: lowercase + . _ - only".
+// Falls back to the plain `error` string (or a passed Error) when no issues.
+function apiErrorSummary(body) {
+  const fe = fieldErrorsFrom(body);
+  const keys = Object.keys(fe);
+  if (keys.length) return keys.map(k => `${k}: ${fe[k]}`).join(' · ');
+  if (typeof body === 'string') return body;
+  return body?.error || body?.message || '';
+}
+
 // ── API wrapper — cookie-only credentials, no client-stored token. ─
 function useApi(onAuthFail) {
   return useMemo(() => {
@@ -563,8 +589,14 @@ function useApi(onAuthFail) {
         //     gets the throw and renders normally.
         const isMeProbe = path === '/v1/auth/me' || path === '/v1/me';
         const isTransientConflict = r.status === 409;
-        if (!isMeProbe && !isTransientConflict) toast.error(msg);
-        throw new Error(msg);
+        // Prefer the per-field zod detail so the toast reads
+        // "name: lowercase + . _ - only" instead of "invalid request body".
+        if (!isMeProbe && !isTransientConflict) toast.error(apiErrorSummary(body) || msg);
+        // Carry the full body so callers can render field-level errors inline.
+        const err = new Error(msg);
+        err.status = r.status;
+        err.body = body;
+        throw err;
       }
       return body;
     };
@@ -2015,10 +2047,17 @@ function NewTemplateModal({ api, onClose, onCreated }) {
   const [size,    setSize]    = useState(2048);          // MiB ext4
   const [busy,    setBusy]    = useState(false);
   const [err,     setErr]     = useState('');
+  const [fieldErr, setFieldErr] = useState({});       // { fieldKey: message } from zod issues
+
+  // Drop a field's red highlight as soon as the user edits it.
+  const clearField = (k) => setFieldErr(fe => (fe[k] ? { ...fe, [k]: undefined } : fe));
+  // input className + inline hint for a server-validated field.
+  const eClass = (k, extra) => 'input' + (extra ? ' ' + extra : '') + (fieldErr[k] ? ' input-error' : '');
+  const eHint  = (k) => fieldErr[k] ? h('div', { className: 'text-[11px] text-red-400 mt-1' }, fieldErr[k]) : null;
 
   const submit = async (e) => {
     e?.preventDefault?.();
-    setBusy(true); setErr('');
+    setBusy(true); setErr(''); setFieldErr({});
     try {
       const body = {
         name:           name.trim(),
@@ -2032,10 +2071,11 @@ function NewTemplateModal({ api, onClose, onCreated }) {
       const r = await api.post('/v1/templates/from-image', body);
       if (r?.id) onCreated?.(r);
     } catch (e) {
-      // server returns { error, ... }; surface the actual message
-      let msg = e?.message || String(e);
-      try { const j = JSON.parse(msg.split('|').pop()); if (j?.error) msg = j.error; } catch {}
-      setErr(msg);
+      // Pin per-field zod issues under their inputs; keep the banner only for
+      // errors that aren't tied to a specific field.
+      const fe = fieldErrorsFrom(e?.body);
+      setFieldErr(fe);
+      setErr(Object.keys(fe).length ? '' : (apiErrorSummary(e?.body) || e?.message || String(e)));
     } finally { setBusy(false); }
   };
 
@@ -2051,25 +2091,32 @@ function NewTemplateModal({ api, onClose, onCreated }) {
     h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'space-y-4' },
       h('div', { className: 'grid grid-cols-2 gap-3' },
         h('div', null, h('div', { className: 'label' }, 'name'),
-          h('input', { value: name, onChange: e => setName(e.target.value), placeholder: 'my-python', required: true,
-            pattern: '[a-z0-9][a-z0-9._-]*', className: 'input' })),
+          h('input', { value: name, onChange: e => { setName(e.target.value); clearField('name'); }, placeholder: 'my-python', required: true,
+            pattern: '[a-z0-9][a-z0-9._-]*', className: eClass('name') }),
+          eHint('name')),
         h('div', null, h('div', { className: 'label' }, 'version'),
-          h('input', { value: version, onChange: e => setVersion(e.target.value), placeholder: '1.0.0', required: true,
-            className: 'input' })),
+          h('input', { value: version, onChange: e => { setVersion(e.target.value); clearField('version'); }, placeholder: '1.0.0', required: true,
+            className: eClass('version') }),
+          eHint('version')),
       ),
       h('div', null, h('div', { className: 'label' }, 'docker image (must be pinned — no :latest)'),
-        h('input', { value: image, onChange: e => setImage(e.target.value), placeholder: 'docker.io/library/python:3.13-slim', required: true,
-          className: 'input font-mono' })),
+        h('input', { value: image, onChange: e => { setImage(e.target.value); clearField('image'); }, placeholder: 'docker.io/library/python:3.13-slim', required: true,
+          className: eClass('image', 'font-mono') }),
+        eHint('image')),
 
       h('div', { className: 'grid grid-cols-4 gap-3' },
         h('div', null, h('div', { className: 'label' }, 'default cpu'),
-          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
+          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => { setCpu(e.target.value); clearField('default_cpu'); }, className: eClass('default_cpu') }),
+          eHint('default_cpu')),
         h('div', null, h('div', { className: 'label' }, 'ram (MiB)'),
-          h('input', { type: 'number', min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
+          h('input', { type: 'number', min: 128, max: 16384, step: 128, value: ram, onChange: e => { setRam(e.target.value); clearField('default_ram_mb'); }, className: eClass('default_ram_mb') }),
+          eHint('default_ram_mb')),
         h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
-          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
+          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => { setDisk(e.target.value); clearField('default_disk_gb'); }, className: eClass('default_disk_gb') }),
+          eHint('default_disk_gb')),
         h('div', null, h('div', { className: 'label' }, 'rootfs (MiB)'),
-          h('input', { type: 'number', min: 256, max: 8192, step: 256, value: size, onChange: e => setSize(e.target.value), className: 'input' })),
+          h('input', { type: 'number', min: 256, max: 8192, step: 256, value: size, onChange: e => { setSize(e.target.value); clearField('size_mb'); }, className: eClass('size_mb') }),
+          eHint('size_mb')),
       ),
 
       err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
