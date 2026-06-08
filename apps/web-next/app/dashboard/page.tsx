@@ -1949,8 +1949,12 @@ function Templates({ api, me, authedAt }) {
                   h('td', { className: 'text-zinc-400 text-[13px] font-mono' }, t.version || '—'),
                   h('td', { className: 'text-zinc-500 text-[13px] tabular-nums' }, `${t.defaultCpu ?? t.default_cpu ?? '—'}c · ${t.defaultRamMb ?? t.default_ram_mb ?? '—'}m`),
                   h('td', null, t.state === 'failed'
-                    ? h('span', { className: 'badge b-err cursor-pointer hover:bg-red-500/10 transition-colors',
-                        title: 'click to see why the build failed', onClick: () => setErrorFor(t) }, 'failed')
+                    // Build logs are owner/admin-only (server enforces this too); a
+                    // non-owner viewing a failed global template gets a static badge.
+                    ? (canMutate(t)
+                        ? h('span', { className: 'badge b-err cursor-pointer hover:bg-red-500/10 transition-colors',
+                            title: 'click to see why the build failed', onClick: () => setErrorFor(t) }, 'failed')
+                        : h('span', { className: 'badge b-err', title: 'build failed — details are restricted to the template owner' }, 'failed'))
                     : h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(t.created_at || t.createdAt)),
                   h('td', { className: 'text-right whitespace-nowrap' },
@@ -1981,6 +1985,15 @@ function Templates({ api, me, authedAt }) {
       onClose: () => setErrorFor(null),
     }),
   );
+}
+
+// Pull the most telling line out of a build log for a Daytona-style headline:
+// the last line that reads like an error, else the last non-empty line.
+function salientErrorLine(log) {
+  const lines = (log || '').split('\n').map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return '';
+  const hit = [...lines].reverse().find(l => /error|failed|cannot|not found|denied|unable|no such/i.test(l));
+  return hit || lines[lines.length - 1];
 }
 
 // ── build-error modal ──────────────────────────────────────────────
@@ -2016,7 +2029,11 @@ function BuildErrorModal({ api, template, onClose }) {
       : err
         ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err)
         : logs
-          ? h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[60vh] overflow-y-auto frame bg-black px-3 py-2' }, logs)
+          ? h(React.Fragment, null,
+              // Daytona-style headline: the salient error first, full log below.
+              h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-3 break-words' }, salientErrorLine(logs)),
+              h('div', { className: 'label mb-1' }, 'full build log'),
+              h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto frame bg-black px-3 py-2' }, logs))
           : h('div', { className: 'text-zinc-500 text-[13px] py-6 text-center' }, 'No build log was captured for this failure.'),
   );
 }
