@@ -290,6 +290,13 @@ async function fileSha256(path: string): Promise<string | null> {
   } catch { return null; }   // file missing / unreadable — leave content_hash null
 }
 
+// Build internals — `buildLogs` (redacted build output) and `buildSpec` (the
+// recipe) — are sensitive. Return them ONLY to the owning org or a super-admin,
+// so a global (vendor-owned) template can't leak its build details to other
+// tenants. Mirrors Daytona's strictly per-org build-log scoping.
+const ownsTemplate = (auth: AuthCtx, tpl: { orgId: string | null }) =>
+  auth.role === 'admin' || (tpl.orgId != null && tpl.orgId === auth.orgId);
+
 export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
@@ -317,7 +324,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       defaultDiskGb: templates.defaultDiskGb,
       state: templates.state, contentHash: templates.contentHash,
       image: templates.image, entrypoint: templates.entrypoint,
-      readyCmd: templates.readyCmd, buildSpec: templates.buildSpec,
+      readyCmd: templates.readyCmd,
+      // buildSpec (the build recipe) is intentionally NOT shipped in the list:
+      // the dashboard grid never reads it, and for global templates it would
+      // expose the vendor's recipe to every tenant. buildLogs is likewise out.
       createdAt: templates.createdAt,
     }).from(templates).where(where).orderBy(desc(templates.createdAt)).limit(limit).offset(offset);
     if (!paginated) return c.json(rows);
@@ -632,7 +642,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId != null && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'template not found' }, 404);
     }
-    return c.json(tpl);
+    // The template is visible (own-org or global), but its build internals are
+    // owner/admin-only — strip them for everyone else (e.g. a tenant viewing a
+    // global vendor template) so we don't disclose the build recipe or logs.
+    return c.json(ownsTemplate(auth, tpl) ? tpl : { ...tpl, buildLogs: null, buildSpec: null });
   })
 
   // PATCH /v1/templates/:id  — edit defaults, version, ready_cmd, entrypoint.
