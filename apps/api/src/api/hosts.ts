@@ -1191,6 +1191,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (t?.orgId) fireWebhook(t.orgId, 'template.state_updated', {
           template_id: r.templateId, state: isDone ? 'ready' : 'failed', image: t.image,
         });
+        // Stateful lifecycle: a REBUILD of a capture='stateful' template makes
+        // its existing warm snapshot stale — forks would keep serving the OLD
+        // rootfs (caught live 2026-06-10: a fixed template's forks still ran
+        // the broken build). Drop the snapshot on every host and re-capture.
+        if (isDone && t?.capture === 'stateful') {
+          const { invalidateStatefulSnapshot } = await import('../warmPool');
+          void invalidateStatefulSnapshot(t.id).catch((e: any) =>
+            console.warn(`[stateful] snapshot invalidation for ${t.id}: ${e?.message ?? e}`));
+        }
       } catch {}
     }
 

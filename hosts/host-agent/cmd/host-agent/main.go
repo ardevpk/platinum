@@ -2026,6 +2026,27 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "template.drop_snapshot":
+		// A stateful template was rebuilt — its warm snapshot here reflinks the
+		// OLD rootfs and would keep serving stale code to every fork. Remove it;
+		// the heartbeat's snapshotTemplates scan stops reporting it and spawns
+		// cold-boot the new rootfs until the CP's re-capture lands.
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if p.Name == "" || strings.ContainsAny(p.Name, "/.") {
+			errMsg = "invalid snapshot name"
+		} else {
+			dir := filepath.Join(dataRoot, "snapshot-templates", p.Name)
+			if err := os.RemoveAll(dir); err != nil {
+				errMsg = err.Error()
+			} else {
+				log.Printf("[host-agent] dropped snapshot-template %s (stale after rebuild)", p.Name)
+				result = map[string]any{"dropped": p.Name}
+			}
+		}
+
 	case "template.chunkify":
 		// Migrate a legacy host-pinned template to chunked CAS without
 		// rebuilding from the source image. Reads the existing rootfs.ext4
