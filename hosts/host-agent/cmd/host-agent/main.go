@@ -1099,9 +1099,16 @@ func pollLoop(ctx context.Context) {
 		default:
 		}
 		var cmds []hostCommand
-		if err := postJSON(fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4", hostID), nil, &cmds); err != nil {
+		// Tight 3s timeout, NOT postJSON's 30s. The poll answers in tens of ms;
+		// the only way it takes longer is a wedged keep-alive connection (edge
+		// half-closed it, request sits "awaiting headers" until client timeout).
+		// This loop is SEQUENTIAL, so one wedged poll froze ALL command pickup
+		// for the full 30s — measured live as a 27.7s queue delay on a spawn
+		// (the "random 30s create" tail). 3s bounds the damage; the failed
+		// request evicts the dead connection so the retry opens a fresh one.
+		if err := postJSONTimeout(fmt.Sprintf("/internal/hosts/%s/commands/poll?max=4", hostID), nil, &cmds, 3*time.Second); err != nil {
 			log.Printf("[host-agent] poll error: %v", err)
-			time.Sleep(2 * time.Second)
+			time.Sleep(500 * time.Millisecond)
 			continue
 		}
 		if len(cmds) == 0 {
@@ -1205,6 +1212,11 @@ func handle(ctx context.Context, c hostCommand) {
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			} else {
 				errMsg = fmt.Sprintf("in-VM agent didn't respond within %s", guestReadyTimeout())
+				// Kill the dead-on-arrival VM NOW. Leaving it running leaked the
+				// CH + virtiofsd + TAP + IP forever: the CP's stale-reap treats a
+				// failed-start row as live, so nothing downstream ever cleaned it
+				// (proven: a kernel-panicked guest sat 2h on a prod host).
+				stopVM(p.SandboxID)
 				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 			}
 		}
@@ -1278,6 +1290,7 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after restore", guestReadyTimeout())
+			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
@@ -1299,6 +1312,7 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after clone", guestReadyTimeout())
+			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
@@ -1573,6 +1587,7 @@ func handle(ctx context.Context, c hostCommand) {
 		} else {
 			_ = os.RemoveAll(stageDir)
 			errMsg = "restore_from_backup: in-VM agent didn't respond within 30s"
+			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 		}
 
@@ -2697,6 +2712,10 @@ func openLogShared(dir, name string) *os.File {
 }
 
 func postJSON(path string, body, out any) error {
+	return postJSONTimeout(path, body, out, 30*time.Second)
+}
+
+func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
 	var buf bytes.Buffer
 	if body != nil {
 		_ = json.NewEncoder(&buf).Encode(body)
@@ -2707,7 +2726,7 @@ func postJSON(path string, body, out any) error {
 	}
 	req.Header.Set("Authorization", "Bearer "+hostKey)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: timeout}).Do(req)
 	if err != nil {
 		return err
 	}
