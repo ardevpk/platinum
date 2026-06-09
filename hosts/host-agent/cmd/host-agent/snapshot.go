@@ -931,6 +931,13 @@ func startGuestNetKeepalive(sandboxID string) {
 	// exits without starting a duplicate. The `# dnah-netkeepalive` marker is kept
 	// only for ps/verification visibility, no longer load-bearing.
 	script := `GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
+		// Prefer the static dnah-ka binary (baked into templates by
+		// template-from-docker.sh) — it has no python3 dependency, which slim
+		// images (debian-slim, alpine) don't ship; their stateful forks used
+		// to run with NO keepalive. Same flock singleton + setsid escape as
+		// the python fallback below; ` + "`# dnah-netkeepalive`" + ` marker kept for
+		// ps visibility.
+		`if [ -x /usr/local/bin/dnah-ka ]; then setsid flock -n /tmp/dnah-ka.lock /usr/local/bin/dnah-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.5; echo started-ka; exit 0; fi; ` +
 		`command -v python3 >/dev/null 2>&1 || exit 0; ` +
 		`setsid flock -n /tmp/dnah-ka.lock python3 -c "import socket,struct,os,time # dnah-netkeepalive
 def ck(d):

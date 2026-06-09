@@ -96,6 +96,12 @@ for H in "${HOSTS[@]}"; do
     if [ -s /tmp/pt-staging/dist/invm-agent ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/invm-agent /var/dnah/data/builds/invm-agent
     fi
+    # Static RX-stall keepalive — template builds bake it into every rootfs
+    # (template-from-docker.sh), freeing the keepalive from its python3
+    # dependency. Optional: older bundles don't carry it.
+    if [ -s /tmp/pt-staging/dist/dnah-ka ]; then
+      sudo install -m 0755 /tmp/pt-staging/dist/dnah-ka /var/dnah/data/builds/dnah-ka
+    fi
     # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
     # in lockstep with the source tree under /opt/platinum, otherwise the
     # running daemon stays on an older build (silent drift) while every
