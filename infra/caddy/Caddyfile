@@ -1,30 +1,31 @@
-# AegentCloud Caddy — TLS termination + per-domain routing.
-#
-# This file is a TEMPLATE. Caddy substitutes {$VAR} at start-time from the
-# environment, so you set domains + (optional) basic-auth via systemd or
-# /etc/default/caddy without forking this file. Minimum env:
-#
-#   AEC_WEB_DOMAIN=web.example.com         # landing + panels host
-#   AEC_API_DOMAIN=api.example.com         # /v1/* API host
-#   AEC_SANDBOX_DOMAIN=*.sbx.example.com   # wildcard for preview URLs
-#   AEC_CONTACT_EMAIL=ops@example.com      # Let's Encrypt renewal notices
-#
-# Optional dev-period basic-auth gate on the panels (drop once you're public):
-#
-#   AEC_PANEL_USER=ops                     # leave empty to disable basic-auth
-#   AEC_PANEL_HASH=$2a$14$…                # bcrypt — `caddy hash-password`
+# Platinum Caddy — TLS termination + per-domain routing.
 #
 # DNS:
-#   {$AEC_WEB_DOMAIN}      A    <cp-box-ip>
-#   {$AEC_API_DOMAIN}      A    <cp-box-ip>
-#   {$AEC_SANDBOX_DOMAIN}  A    <cp-box-ip>   # wildcard
+#   api.platinum.dev   A   <cp-box-ip>          # programmatic API: /v1/* + read-only public routes
+#   *.sbx.platinum.dev A   <cp-box-ip>          # sandbox preview URLs (CP routes to whichever host)
 #
-# Cert issuance: web. / api. via Let's Encrypt HTTP-01 (needs :80 open).
-# *.sbx.* needs DNS-01 (wildcard). Until you wire a DNS provider, the
-# *.sbx block falls back to Caddy's internal CA.
+# The browser-facing UI (landing, dashboard, admin panel) lives on Vercel
+# under platinum.dev / www.platinum.dev. Vercel rewrites /v1/*, /internal/*,
+# /api/* to api.platinum.dev — see apps/web/vercel.json.
+#
+# Everything that DOES reach Caddy terminates here and reverse-proxies to
+# Bun on 127.0.0.1:3000. The Bun control plane fans sandbox traffic out to
+# the right sandbox host based on its own routing table
+# (apps/api/src/sandboxProxy.ts); sandbox hosts themselves stay off the
+# public internet.
+#
+# Cert issuance:
+#   * api.platinum.dev               → Let's Encrypt via HTTP-01 (port 80 open)
+#   * *.sbx.platinum.dev (wildcard)  → Let's Encrypt via DNS-01 (Cloudflare)
+#   * IP-fallback (cp-box-ip)        → Caddy internal CA (self-signed)
+#
+# The IP-fallback block keeps the cluster reachable while DNS is propagating
+# OR when something is wrong with platinum.dev / api.platinum.dev. Operator
+# accepts the self-signed cert.
 
 {
-	email {$AEC_CONTACT_EMAIL}
+	# Operator contact for LE renewal notices.
+	# email ops@platinum.dev
 	auto_https disable_redirects
 }
 
@@ -42,89 +43,84 @@
 
 (proxy_to_bun) {
 	reverse_proxy 127.0.0.1:3000 {
-		# Forwarded-* headers carry the real client info into Bun.
-		# - Host: passthrough so the backend can route by Host header
-		#   (sandbox preview matcher needs the original `<port>-<id>.<domain>`).
-		# - X-Real-IP: immediate peer IP for handlers that want just the
-		#   one-hop ID rather than the full chain.
-		# - We deliberately DON'T set X-Forwarded-For here. Caddy 2 appends
-		#   remote_host to whatever the upstream sent by default, which
-		#   preserves chains like `Vercel→Caddy→Bun` (XFF[0] = real client).
-		#   Explicitly setting it would REPLACE the chain and hide the
-		#   real client behind whatever proxy is in front of Caddy.
-		# - X-Forwarded-Proto + -Host are auto-forwarded by Caddy; setting
-		#   them again triggers "Unnecessary header_up" validate warnings.
-		header_up Host      {host}
+		# X-Forwarded-For chain preservation: Caddy 2 appends remote_host by
+		# default, which keeps Vercel's XFF[0] (the real client IP) intact for
+		# Bun's IP-allowlist middleware. We DON'T set X-Forwarded-For ourselves —
+		# that would REPLACE the chain. X-Real-IP carries the immediate-peer IP
+		# for handlers that want that instead of the chain.
 		header_up X-Real-IP {remote_host}
+		# Host passthrough so the sandbox-preview matcher sees the original
+		# `<port>-<id>.sbx.platinum.dev` Host header. (X-Forwarded-Proto/-Host
+		# are auto-forwarded by Caddy — explicit header_up there just emits
+		# "Unnecessary" validate warnings.)
+		header_up Host      {host}
 
 		# WebSocket reliability: pin upstream to HTTP/1.1. Caddy 2.7+ supports
 		# RFC 8441 (WS over HTTP/2) but the h2c → h1 upgrade translation has
 		# intermittent failure modes that produce HTTP/2 502s to the client.
-		# Forcing 1.1 means every Upgrade hits Bun.serve as a standard
-		# HTTP/1.1 WS handshake — the one path Bun's WS implementation is
-		# best-exercised on. Keepalive holds the upstream conn open across
-		# many requests; idle_conns caps memory under load.
-		#
-		# dial_timeout: short so a wedged Bun is detected fast (5xx, not hang)
-		# response_header_timeout: longer because SSE / long-poll handlers can
-		#                          legitimately take 30s+ before first byte
+		# Forcing 1.1 keeps every Upgrade as a standard HTTP/1.1 handshake.
 		transport http {
-			versions               1.1
-			dial_timeout           5s
-			response_header_timeout 30s
-			keepalive              2m
-			keepalive_idle_conns   32
+			versions                1.1
+			dial_timeout            5s
+			# 90s: must exceed the API's longest blocking handler — POST
+			# /v1/sandboxes honors wait_for_state with a 60s cap (maybeWait
+			# in sandboxes.ts). At 30s a 30s server-side wait raced this
+			# timeout into an opaque edge 504 (hit live 2026-06-09). Still
+			# under Cloudflare's ~100s origin ceiling.
+			response_header_timeout 90s
+			keepalive               2m
+			keepalive_idle_conns    32
 		}
 
-		# Flush every write immediately. Default Caddy proxy buffers up to
-		# `read_buffer` bytes before flushing — that's how the old config
-		# wedged WS frames + SSE streams behind a 64 KiB write buffer.
-		# -1 means "flush as soon as a chunk lands" which is what every
-		# streaming protocol (WS, SSE, chunked HTTP, audio) actually needs.
+		# Flush every write immediately. The previous config set 64 KiB
+		# read/write buffers which wedged WS frames + SSE + chunked HTTP
+		# responses behind the buffer until 64 KiB accumulated. -1 means
+		# "flush as soon as a chunk lands" — what every streaming protocol
+		# actually needs.
 		flush_interval -1
 	}
 }
 
-# ── {$AEC_WEB_DOMAIN} — landing + dashboard + admin panel ──────────────
-{$AEC_WEB_DOMAIN} {
-	encode zstd gzip
-	import security_headers
 
-	# Optional dev-period basic-auth on UI paths only. /v1/* and /internal/*
-	# use their own Bearer-token auth — running basic-auth in front of them
-	# would clash with the SPA's `Authorization: Bearer` header. Set
-	# AEC_PANEL_USER + AEC_PANEL_HASH to enable; leave blank to skip.
-	@ui_paths path / /index.html /dashboard /dashboard/* /_admin/* /docs /docs/*
-	@panel_gate `{$AEC_PANEL_USER} != ""`
-	basic_auth @ui_paths {
-		{$AEC_PANEL_USER} {$AEC_PANEL_HASH}
-	}
 
-	import proxy_to_bun
-}
-
-# ── {$AEC_API_DOMAIN} — programmatic API ─────────────────────────────
-{$AEC_API_DOMAIN} {
+# ── api.platinum.dev — programmatic API ─────────────────────────────
+api.platinum.dev {
 	encode zstd gzip
 	import security_headers
 	header X-Robots-Tag "noindex, nofollow"
 
-	# Panel surface lives on the web host — 404 anyone hitting it on the API host.
-	@ui path /dashboard* /_admin/*
-	respond @ui "Use the dashboard host for panels." 404
+	# UI surfaces live on platinum.dev (Vercel). Reject /_admin/* +
+	# /dashboard* on the API host so misdirected probes don't 404 into
+	# the API. The Bun control plane never serves the panel HTML to
+	# requests arriving on api.platinum.dev — this is a belt-and-braces.
+	@ui path /dashboard* /_admin /_admin/*
+	respond @ui "Use https://platinum.dev for the panels." 404
 
 	import proxy_to_bun
 }
 
-# ── {$AEC_SANDBOX_DOMAIN} — sandbox preview URLs ──────────────────────
-# Pattern: <port>-<sbxid>.sbx.<your-domain>
+# ── *.sbx.platinum.dev — sandbox preview URLs ──────────────────────
+# Pattern: <port>-<sbxid>.sbx.platinum.dev
 # Bun's sandboxProxy looks up which host owns <sbxid> and forwards.
-# Wildcard cert needs DNS-01; until DNS provider is wired in, fall back
-# to Caddy's internal CA so the path still works.
-{$AEC_SANDBOX_DOMAIN} {
+*.sbx.platinum.dev {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	encode zstd gzip
+	import security_headers
+	header X-Robots-Tag "noindex, nofollow"
+	import proxy_to_bun
+}
+
+# ── IP fallback ─────────────────────────────────────────────────────
+# Direct-IP access to the cluster, used when DNS is broken or for the
+# operator's "go straight to Caddy" debugging path. /_admin/* serves the
+# admin SPA (same HTML Vercel serves at platinum.dev/admin); the Bun
+# layer's IP allowlist + role check still apply. Self-signed cert — the
+# operator's browser asks them to accept it.
+https://151.115.144.133 {
 	tls internal
 	encode zstd gzip
 	import security_headers
-	header X-Robots-Tag "noindex, nofollow"
 	import proxy_to_bun
 }
