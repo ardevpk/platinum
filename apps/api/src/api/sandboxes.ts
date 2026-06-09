@@ -132,6 +132,9 @@ const CreateBody = z.object({
   // with virtio-fs because CH can't replay the vhost-user handshake across
   // processes. Also useful for predictable startup timing in benchmarks.
   skipWarmPool:       z.boolean().default(false),
+  // Blocking create: hold the response until state=running (same as
+  // `?wait_for_state=running`). Callers were already sending this.
+  wait:               z.boolean().default(false),
   // Inline expose: do the work that POST /v1/sandboxes/:id/expose does, but
   // in the same round-trip as create. Saves one EU↔caller RTT (~50-200 ms)
   // and removes the awkward "running but not yet reachable" window where
@@ -312,8 +315,11 @@ async function exposePorts(
 // elapses (capped at 60s). Local DB reads are ~1ms so a 50ms tick is fine
 // and removes the cross-Atlantic poll loop from every caller.
 const TERMINAL_FAIL_STATES = new Set(['failed-start', 'deleted', 'lost']);
-async function maybeWait(c: any, sbxId: string, currentState: string): Promise<string> {
-  const target = c.req.query('wait_for_state');
+// bodyWait: `{"wait": true}` in the create body — SDK/callers used it expecting
+// a blocking create, but only `?wait_for_state=` was honored, so they silently
+// got `provisioning` back and had to poll anyway. Body wait == wait for running.
+async function maybeWait(c: any, sbxId: string, currentState: string, bodyWait?: boolean): Promise<string> {
+  const target = c.req.query('wait_for_state') ?? (bodyWait ? 'running' : undefined);
   if (!target || target === currentState || TERMINAL_FAIL_STATES.has(currentState)) return currentState;
   const timeoutMs = Math.min(Number.parseInt(c.req.query('wait_timeout_ms') ?? '30000') || 30000, 60000);
   const deadline = Date.now() + timeoutMs;
@@ -989,7 +995,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
           cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, warm: true,
         })));
-      const finalState = await maybeWait(c, claimed.id, claimed.state);
+      const finalState = await maybeWait(c, claimed.id, claimed.state, body.wait);
       // Inline expose, same-RTT as create. Only when caller asked AND we're
       // actually running — if maybeWait timed out at a transient state, the
       // proxy route wouldn't be wired yet, so let the caller hit the
@@ -1030,7 +1036,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb,
         via: useRestore ? 'restore' : 'cold-boot',
       })));
-    const finalState = await maybeWait(c, sbxId, 'provisioning');
+    const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait);
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
     //    (host-agent writes /etc/dnah-env via debugfs before CH starts; dnah-init
