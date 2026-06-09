@@ -771,6 +771,16 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 				}
 			}
 		}
+	} else if _, ok := c["fs"]; ok {
+		// No virtiofsd will be started for this restore (the pool/restore_clone
+		// path passes no socket). The snapshot's fs device points at the dead
+		// builder/source virtiofs.sock, so CH aborts the whole restore with
+		// CreateVirtioFs(VhostUserConnect(SocketConnect: NotFound)) — taking the
+		// VM down. Drop the fs device entirely so the guest restores cleanly
+		// without /mnt/dnah-share. Warm-pool seeds are built skipVirtiofs (no fs
+		// key → no-op here); this only fires for seeds captured from a sandbox
+		// that HAD virtio-fs (e.g. a cold-booted comp session → per-project seed).
+		delete(c, "fs")
 	}
 	// Serial / debug-console / console: snapshot carries the BUILDER's host
 	// paths (e.g. serial.file=.../sbx_builder/console.log when PT_SERIAL_LOG=1).
