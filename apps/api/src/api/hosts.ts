@@ -563,16 +563,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let stale: string[] = [];
     if (body.ownedSandboxes && body.ownedSandboxes.length) {
       // Sanity-bound the input so a misbehaving agent can't pin the DB.
+      // Case-INSENSITIVE id chars: manual/test VMs use lowercase suffixes
+      // (sbx_a4fork) and used to be dropped by this filter — never entering
+      // the stale set, so their CH processes survived on the host forever.
       const owned = body.ownedSandboxes.slice(0, 2000)
-        .filter(s => /^sbx_[A-Z0-9]+$/.test(s));
+        .filter(s => /^sbx_[A-Za-z0-9_-]+$/.test(s));
       if (owned.length) {
         const arrLit = `{${owned.join(',')}}`;
+        // failed-start is NOT live: the host already gave up on that VM (or
+        // the phantom reaper marked it). Treating it as live kept a kernel-
+        // panicked guest's CH+virtiofsd running for hours on a prod host.
+        // The row stays for audit; only the VM gets reaped.
         const rows = await db.execute(sql`
           SELECT id FROM ${sandboxes}
            WHERE id = ANY(${arrLit}::text[])
              AND host_id = ${id}
              AND deleted_at IS NULL
-             AND state <> 'deleted'
+             AND state NOT IN ('deleted', 'failed-start')
         `);
         const live = new Set((rows as any[]).map(r => r.id));
         stale = owned.filter(sid => !live.has(sid));
