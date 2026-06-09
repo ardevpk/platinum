@@ -394,6 +394,15 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Region pin. If set, the build runs on a host in that region and the
       // resulting template is region-scoped (since the rootfs is host-local).
       region:         z.string().min(1).max(64).optional(),
+      // Stateful capture (opt-in): snapshot the template WARM once
+      // captureCondition matches; spawns CoW-fork that running state.
+      // See docs/stateful-templates.md. Same shape as POST /v1/templates.
+      capture:        z.enum(['none', 'stateful']).default('none'),
+      captureCondition: z.object({
+        http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
+        cmd: z.string().optional(),
+        timeoutSec: z.number().int().optional(),
+      }).optional(),
     }).parse(await c.req.json());
     // Resolve the registry now so the stored image == the one we pull (podman
     // on the hosts won't auto-qualify a bare `oven/bun` or `python`).
@@ -431,6 +440,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       state: 'building',
       image: body.image,
       entrypoint: body.entrypoint ?? null,
+      capture: body.capture,
+      captureCondition: body.captureCondition ?? null,
       buildLogs: '',
     });
 

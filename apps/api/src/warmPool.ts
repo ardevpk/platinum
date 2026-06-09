@@ -139,7 +139,13 @@ async function refreshDynamicPools(): Promise<void> {
 }
 
 function effectivePoolConfigs(): PoolConfig[] {
-  return [...POOL_CONFIGS, ...dynamicResolved.values()];
+  // statefulResolved rides the same maintain loop: their snapshot gets built
+  // on EVERY ready host (size=0 → the refill/provision steps no-op), so a
+  // capture='stateful' spawn lands via=restore regardless of which host the
+  // scheduler picks. Without this only the host the admin capture ran on had
+  // the snapshot — measured live as 3/6 spawns silently falling back to
+  // cold-boot (14-18s instead of ~2s).
+  return [...POOL_CONFIGS, ...dynamicResolved.values(), ...statefulResolved.values()];
 }
 
 // ── Stateful-capture templates (experimental, opt-in) ─────────────────────
