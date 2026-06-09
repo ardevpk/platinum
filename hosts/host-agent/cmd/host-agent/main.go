@@ -1329,7 +1329,11 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond within %s after restore", guestReadyTimeout())
-			stopVM(p.SandboxID) // don't leak the DOA VM (see sandbox.create)
+			// KeepDisk, NOT stopVM: this is a STOPPED sandbox being resumed — its
+			// jailDir holds the user's rootfs + stop-snap. stopVM would RemoveAll
+			// it, turning a transient resume failure into data loss. Kill the
+			// half-restored VM, keep the disk so a retried /start can succeed.
+			stopVMKeepDisk(p.SandboxID)
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		}
 
