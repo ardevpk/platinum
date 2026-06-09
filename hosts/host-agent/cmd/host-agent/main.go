@@ -491,6 +491,12 @@ func main() {
 			ensureNetKeepalives()
 		}
 	}()
+	// 1.66. Warm every snapshot-template's memory-ranges into page cache.
+	// UFFD ondemand restore faults guest RAM from that file on demand; when
+	// it's cold (host reboot, freshly built) the FIRST fork's working-set
+	// faults hit disk and the guest crawls — measured 17s to first HTTP
+	// response vs ~2.5s warm, same template. One sequential read fixes it.
+	go warmSnapshotPageCache()
 	// 1.7. Sweep orphan tuntap devices — created by setupTAP but never
 	// successfully claimed by CH (rootfs flock, bridge cap, OOM, …). Without
 	// this they leak indefinitely and eventually saturate the 1024-port

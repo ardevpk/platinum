@@ -470,6 +470,10 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 	// Source no longer needed — kill it so its IP/TAP get released.
 	stopVM(sandboxID)
 
+	// Pull the just-written memory image into page cache so the FIRST fork
+	// doesn't fault its working set from disk (see warmSnapshotPageCache).
+	go warmOneSnapshot(snapDir)
+
 	totalMs := time.Since(start).Milliseconds()
 	var size int64
 	filepath.Walk(snapDir, func(_ string, info os.FileInfo, err error) error {
@@ -509,12 +513,16 @@ func snapshotTemplate(sandboxID, templateName string) (any, error) {
 func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) error {
 	end := time.Now().Add(deadline)
 	var last string
-	for time.Now().Before(end) {
+	for round := 0; time.Now().Before(end); round++ {
 		// Force ARP resolution: any TCP SYN to newIP makes the host kernel ARP.
 		// A live guest answers (accept or RST — both fine); a phantom IP never
 		// replies, so the neighbor entry stays FAILED. The dial result itself
-		// is irrelevant — we only want the side-effect.
-		if c, derr := net.DialTimeout("tcp", net.JoinHostPort(newIP, "8000"), 300*time.Millisecond); derr == nil {
+		// is irrelevant — we only want the side-effect. The guest lands newIP
+		// ~10-50ms after reconfigure_net's reply, so the cadence is TIGHT
+		// (150ms dial / 50ms sleep): this loop is on the spawn critical path,
+		// and the previous 300/250ms rounds alone cost ~0.5-0.7s of every
+		// restore_clone's wall time.
+		if c, derr := net.DialTimeout("tcp", net.JoinHostPort(newIP, "8000"), 150*time.Millisecond); derr == nil {
 			c.Close()
 		}
 		out, _ := exec.Command("ip", "neigh", "show", newIP, "dev", bridgeName).CombinedOutput()
@@ -527,11 +535,15 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 		if strings.Contains(last, "lladdr ") && !strings.Contains(last, "failed") && !strings.Contains(last, "incomplete") {
 			return nil
 		}
-		// Guest hasn't landed newIP — re-issue reconfigure_net and re-probe.
-		_ = guestSendRaw(sandboxID, map[string]any{
-			"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0",
-		}, 1*time.Second)
-		time.Sleep(250 * time.Millisecond)
+		// Guest hasn't landed newIP — re-issue reconfigure_net (skip round 0:
+		// the caller sent it <100ms ago; a duplicate just wastes a vsock RTT)
+		// and re-probe.
+		if round > 0 {
+			_ = guestSendRaw(sandboxID, map[string]any{
+				"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0",
+			}, 1*time.Second)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	return fmt.Errorf("guest never reachable at %s (mac %s) on %s after %s — last neigh: %q", newIP, newMac, bridgeName, deadline, last)
 }
@@ -707,9 +719,15 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 	// Fix the frozen guest clock on every warm-pool restore (see guestSyncClock)
 	// and start the net keepalive that works around the CH-v52 missed-RX-interrupt
 	// stall (see startGuestNetKeepalive — the actual cause of the Platinum-only
-	// slow spawns). Both are best-effort and run on every memory-restored spare.
-	guestSyncClock(sandboxID)
-	startGuestNetKeepalive(sandboxID)
+	// slow spawns). Both are best-effort and MUST NOT gate the spawn: the
+	// keepalive launcher alone sleeps 0.5s in-guest (setsid race guard), and
+	// together they added ~0.6s of synchronous tail to EVERY restore_clone.
+	// Run them in the background; the 30s ensureNetKeepalives sweep re-covers
+	// any launch that loses a race with the first user exec.
+	go func() {
+		guestSyncClock(sandboxID)
+		startGuestNetKeepalive(sandboxID)
+	}()
 
 	log.Printf("[perf] %s restoreClone TOTAL=%dms ch=%dms resume=%dms ready=%dms reconf=%dms (oldIp=%s newIp=%s tap=%s)",
 		sandboxID,
@@ -970,6 +988,37 @@ func ensureNetKeepalives() {
 	vmsMu.Unlock()
 	for _, id := range ids {
 		go startGuestNetKeepalive(id)
+	}
+}
+
+// warmOneSnapshot sequentially reads a snapshot template's memory image (and
+// state/config — tiny) so subsequent UFFD ondemand restores fault from page
+// cache instead of disk. Best-effort; a partial read just warms less.
+func warmOneSnapshot(snapDir string) {
+	start := time.Now()
+	var bytesRead int64
+	for _, name := range []string{"memory-ranges", "state.json"} {
+		f, err := os.Open(filepath.Join(snapDir, name))
+		if err != nil { continue }
+		n, _ := io.Copy(io.Discard, f)
+		bytesRead += n
+		f.Close()
+	}
+	if bytesRead > 0 {
+		log.Printf("[host-agent] snapshot page-cache warm %s: %dMB in %dms", filepath.Base(snapDir), bytesRead/1024/1024, time.Since(start).Milliseconds())
+	}
+}
+
+// warmSnapshotPageCache warms EVERY local snapshot template at boot — after a
+// host reboot the page cache is empty and the first fork of each template
+// would otherwise pay the cold-read penalty.
+func warmSnapshotPageCache() {
+	dirs, err := os.ReadDir(filepath.Join(dataRoot, "snapshot-templates"))
+	if err != nil { return }
+	for _, d := range dirs {
+		if d.IsDir() {
+			warmOneSnapshot(filepath.Join(dataRoot, "snapshot-templates", d.Name()))
+		}
 	}
 }
 
