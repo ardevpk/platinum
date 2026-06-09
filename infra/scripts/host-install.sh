@@ -88,6 +88,21 @@ cd "$REPO_DIR"
 (cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent)
 (cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
 
+# Pin api.platinum.dev to the control plane's direct IP. The public DNS goes
+# through Cloudflare; routing the host-agent's command-poll / heartbeat /
+# complete traffic (40 req/s sustained) through a CDN POP caused constant
+# "awaiting headers" timeouts AND lost poll responses — the CP marked
+# commands picked while the host never received them, so spawns hung until
+# the 3-min visibility timeout (hit live 2026-06-09). Direct connection
+# terminates TLS at the CP's caddy with the same LE cert; CF stays in front
+# for the public internet only.
+if [ -n "${PT_CP_DIRECT_IP:-}" ]; then
+  CP_HOST=$(echo "$PT_API_URL" | sed -E 's|https?://([^/:]+).*|\1|')
+  sed -i "/ $CP_HOST\$/d" /etc/hosts
+  echo "$PT_CP_DIRECT_IP $CP_HOST" >> /etc/hosts
+  log "pinned $CP_HOST -> $PT_CP_DIRECT_IP (bypassing CDN for host<->CP traffic)"
+fi
+
 log "5/7 /etc/dnah/host.env (provider tags survive reboots → host-agent re-registers w/ same provenance)"
 ADMIN_TOKEN="${PT_ADMIN_TOKEN:-$PT_BOOTSTRAP_TOKEN}"
 cat > /etc/dnah/host.env <<HOSTENV
