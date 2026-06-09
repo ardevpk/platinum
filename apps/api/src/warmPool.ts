@@ -176,6 +176,33 @@ export async function refreshStatefulTemplates(): Promise<void> {
   for (const t of rows) statefulResolved.set(t.name, statefulCfgFor(t as any));
 }
 
+// invalidateStatefulSnapshot — a capture='stateful' template was REBUILT, so
+// its warm snapshot (reflinked OLD rootfs + OLD memory image) is stale on
+// every host that holds it. Drop it fleet-wide (template.drop_snapshot →
+// host removes the snapshot dir; the heartbeat's snapshotTemplates scan stops
+// reporting it, so spawns cold-boot the NEW rootfs until the re-capture
+// lands), clear the maintain loop's built-cache so it rebuilds, and kick a
+// fresh capture immediately.
+export async function invalidateStatefulSnapshot(tplId: string): Promise<void> {
+  const [tpl] = await db.select().from(templates).where(eq(templates.id, tplId)).limit(1);
+  if (!tpl || tpl.capture !== 'stateful') return;
+  const snapshotName = `stateful-${tplId}`;
+  const readyHosts = await db.execute(sql`SELECT id FROM ${hosts} WHERE state = 'ready'`);
+  for (const h of readyHosts as any[]) {
+    snapshotsBuiltPerHost.delete(`${h.id}|${snapshotName}`);
+    lastBuildFailure.delete(`${h.id}|${snapshotName}`);
+    buildFailCount.delete(`${h.id}|${snapshotName}`);
+    await enqueueHostCommand({
+      hostId: h.id, sandboxId: null,
+      op: 'template.drop_snapshot',
+      payload: { name: snapshotName },
+    });
+  }
+  console.log(`[stateful] ${tplId} rebuilt — dropped stale snapshot '${snapshotName}' on ${(readyHosts as any[]).length} host(s), re-capturing`);
+  void captureStatefulTemplate(tplId).catch((e: any) =>
+    console.warn(`[stateful] re-capture after rebuild ${tplId}: ${e?.message ?? e}`));
+}
+
 // Trigger a warm-capture for a capture='stateful' template (boot → condition →
 // template.snapshot) on a host. Idempotent per host; cold-boot fallback covers
 // any failure on the spawn side. Used by the admin capture endpoint.
