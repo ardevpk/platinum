@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,6 +70,16 @@ type stopSnapMeta struct {
 	// without these fields fall back to no-per-VM-cgroup launch.
 	Cpu   int `json:"cpu,omitempty"`
 	RamMb int `json:"ram_mb,omitempty"`
+	// DiskOnly: no memory image was saved — resume must cold-boot the kept
+	// rootfs instead of CH-restoring. Set for restore_clone-origin VMs
+	// (warm forks): CH v52 cannot reliably RE-snapshot a UFFD-ondemand-
+	// restored VM — the resulting stop-snap either hangs on restore
+	// ("guest not ready post-resume") or resumes with corrupted memory
+	// (files written before the stop missing). Verified live 2026-06-10,
+	// 3/3 fork resnaps broken, cold-boot VMs' resnaps fine. Disk-only
+	// trades process state (opencode restarts, ~2.5s boot) for data
+	// correctness until the CH-side resnap fix ships.
+	DiskOnly bool `json:"disk_only,omitempty"`
 }
 
 // chRemoteCtx runs `ch-remote --api-socket <apiSock> <args...>` bounded by
@@ -110,6 +121,24 @@ func pauseAndSave(sandboxID string) error {
 	mu.Lock()
 	holdsMu := true
 	defer func() { if holdsMu { mu.Unlock() } }()
+
+	// Warm forks (restore_clone-origin, detectable by the clone's snap/ dir)
+	// get DISK-ONLY stop semantics: CH v52 can't reliably re-snapshot a
+	// UFFD-ondemand-restored VM (see stopSnapMeta.DiskOnly). Flush the guest
+	// fs, keep the rootfs, skip the memory snapshot entirely; /start cold-
+	// boots the kept disk.
+	if _, ferr := os.Stat(filepath.Join(v.jailDir, "snap")); ferr == nil {
+		_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
+		snapDir := filepath.Join(v.jailDir, "stop-snap")
+		if err := os.RemoveAll(snapDir); err != nil { return err }
+		if err := os.MkdirAll(snapDir, 0755); err != nil { return err }
+		meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: v.cpu, RamMb: v.ramMb, DiskOnly: true}
+		mb, _ := json.Marshal(meta)
+		if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
+		stopVMKeepDisk(sandboxID)
+		log.Printf("[host-agent] sandbox %s stopped DISK-ONLY (warm-fork origin; memory snap skipped, resume = cold boot of kept rootfs)", sandboxID)
+		return nil
+	}
 
 	// Wait for UFFD prefault to drain before invoking ch-remote pause.
 	// Calling pause on a CH whose handler thread is still actively
@@ -233,6 +262,34 @@ func loadAndResume(sandboxID string) (string, error) {
 	if err != nil { return "", fmt.Errorf("read stop-meta: %w", err) }
 	var meta stopSnapMeta
 	if err := json.Unmarshal(mb, &meta); err != nil { return "", err }
+
+	// Disk-only stop (warm-fork origin — see stopSnapMeta.DiskOnly): there is
+	// no memory image; cold-boot the kept rootfs. startVM reflink-clones its
+	// rootfsPath into jailDir/rootfs.ext4, so move the kept disk aside first
+	// (instant CoW; restored on failure so a retry is possible).
+	if meta.DiskOnly {
+		src := filepath.Join(jailDir, "rootfs-resume-src.ext4")
+		live := filepath.Join(jailDir, "rootfs.ext4")
+		if _, err := os.Stat(live); err == nil {
+			if err := os.Rename(live, src); err != nil { return "", fmt.Errorf("disk-only resume: stage rootfs: %w", err) }
+		} else if _, serr := os.Stat(src); serr != nil {
+			return "", fmt.Errorf("disk-only resume: rootfs missing at %s", live)
+		} // else: prior attempt already staged src — reuse it
+		kernel := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
+		cid := uint32(3 + rand.Int31n(1<<30))
+		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, nil)
+		if err != nil {
+			_ = os.Rename(src, live) // restore the disk for a retry
+			return "", fmt.Errorf("disk-only resume boot: %w", err)
+		}
+		if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
+			stopVMKeepDisk(sandboxID)
+			return "", fmt.Errorf("guest not ready post-resume (disk-only boot)")
+		}
+		_ = os.Remove(src)
+		log.Printf("[host-agent] sandbox %s resumed DISK-ONLY (cold boot of kept rootfs, ip=%s)", sandboxID, ip)
+		return ip, nil
+	}
 
 	t := time.Now()
 	// Per-step breadcrumb: each step logs elapsed-from-t0 so the next

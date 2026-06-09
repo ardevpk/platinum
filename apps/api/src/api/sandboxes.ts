@@ -1704,7 +1704,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
-    if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
+    // failed-start is retryable IF the sandbox has previously run (startedAt
+    // set): that's a stopped sandbox whose RESUME failed transiently — its
+    // jailDir (rootfs + stop-snap) is kept on the host (stopVMKeepDisk +
+    // the disk reaper's keep-set), so a retried /start can succeed. Without
+    // this, one transient resume failure bricked the sandbox forever even
+    // though the data was intact. Never-ran failed-starts (failed CREATE,
+    // no disk) stay non-startable.
+    const retryableFailedStart = sbx.state === 'failed-start' && !!sbx.startedAt;
+    if (sbx.state !== 'stopped' && sbx.state !== 'archived' && !retryableFailedStart) {
       return c.json({ error: 'sandbox not stopped/archived', state: sbx.state }, 409);
     }
     // Serialize concurrent starts: atomically claim the transition so only one
@@ -1715,7 +1723,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // branch below; the winner owns the row from here.
     const claimed = await db.execute(sqlExpr`
       UPDATE ${sandboxes} SET state = CASE WHEN state = 'archived' THEN 'unarchiving' ELSE 'starting' END
-       WHERE id = ${id} AND state IN ('stopped', 'archived') AND deleted_at IS NULL
+       WHERE id = ${id} AND deleted_at IS NULL
+         AND (state IN ('stopped', 'archived')
+              OR (state = 'failed-start' AND started_at IS NOT NULL))
        RETURNING id`);
     if (!(claimed as any[]).length) return c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
 
