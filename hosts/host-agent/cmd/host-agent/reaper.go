@@ -61,6 +61,23 @@ func sweepOrphanCH() {
 		}
 	}
 	if reaped > 0 { log.Printf("[host-agent] sweepOrphanCH reaped %d orphan CH processes", reaped) }
+
+	// Inverse direction: a TRACKED VM whose jailDir vanished (manual rm, disk
+	// cleanup gone wrong) is unmanageable — its vsock/api sockets are gone, the
+	// 30s keepalive ensurer dials ENOENT forever, and no other reaper frees the
+	// CH (it's tracked, so the orphan sweep above skips it). Reap it like a
+	// stale VM: kill CH, drop the entry, tear down the TAP.
+	vmsMu.Lock()
+	tracked := make(map[string]string, len(vms))
+	for id, v := range vms { tracked[id] = v.jailDir }
+	vmsMu.Unlock()
+	for id, dir := range tracked {
+		if dir == "" { continue }
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			log.Printf("[host-agent] sweepOrphanCH: jailDir %s vanished for tracked %s → reaping", dir, id)
+			reapStaleVM(id)
+		}
+	}
 }
 
 // sweepOrphanTaps deletes dnah-{tap,clo,fork}-* tuntap devices that no live process has open.
