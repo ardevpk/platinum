@@ -1121,11 +1121,44 @@ func pollLoop(ctx context.Context) {
 			time.Sleep(25 * time.Millisecond)
 			continue
 		}
+		// At-least-once hardening (pairs with the CP's unacked-redelivery):
+		//  1. ACK receipt so the CP stops redelivering this batch.
+		//  2. Dedupe by command id — a redelivery whose original DID arrive
+		//     (our ack got lost instead) must not execute twice.
+		ids := make([]string, 0, len(cmds))
+		fresh := cmds[:0]
 		for _, c := range cmds {
-			go handle(ctx, c)
+			ids = append(ids, c.ID)
+			if _, dup := inflightCmds.LoadOrStore(c.ID, struct{}{}); dup {
+				continue
+			}
+			fresh = append(fresh, c)
+		}
+		go func(ids []string) {
+			body := map[string]any{"ids": ids}
+			for attempt := 0; attempt < 3; attempt++ {
+				if postJSONTimeout(fmt.Sprintf("/internal/hosts/%s/commands/ack", hostID), body, nil, 3*time.Second) == nil {
+					return
+				}
+				time.Sleep(300 * time.Millisecond)
+			}
+		}(ids)
+		for _, c := range fresh {
+			go func(c hostCommand) {
+				// Keep the id in the dedupe map for a grace period after the
+				// completion lands — a redelivery already in flight when we
+				// completed must still be recognized as a duplicate.
+				defer time.AfterFunc(30*time.Second, func() { inflightCmds.Delete(c.ID) })
+				handle(ctx, c)
+			}(c)
 		}
 	}
 }
+
+// inflightCmds: command ids this agent has accepted (executing or recently
+// completed). Guards against double-execution under the CP's at-least-once
+// redelivery. Entries are dropped 30s after completion.
+var inflightCmds sync.Map
 
 type hostCommand struct {
 	ID        string          `json:"id"`
@@ -2109,8 +2142,19 @@ func handle(ctx context.Context, c hostCommand) {
 	if stateUpdate != nil {
 		body["sandboxStateUpdate"] = stateUpdate
 	}
-	if err := postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil); err != nil {
-		log.Printf("[host-agent] complete error: %v", err)
+	// Retry lost completions: a completion that dies in transit leaves the CP
+	// thinking the command is still executing → visibility-timeout failure +
+	// reconciler reaping a VM that's actually FINE. The complete endpoint is
+	// idempotent (first-write-wins), so retrying is safe.
+	var cerr error
+	for attempt, backoff := 0, 500*time.Millisecond; attempt < 4; attempt, backoff = attempt+1, backoff*2 {
+		if cerr = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil); cerr == nil {
+			break
+		}
+		time.Sleep(backoff)
+	}
+	if cerr != nil {
+		log.Printf("[host-agent] complete LOST after retries cmd=%s op=%s: %v", c.ID, c.Op, cerr)
 	}
 }
 
