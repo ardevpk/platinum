@@ -272,22 +272,36 @@ chmod +x "$WORK/rfs/sbin/dnah-netconf"
 # /dev/vsock never appears, invm-agent can't bind :18047, and EVERY sandbox
 # from the template fails to start ("in-VM agent didn't respond").
 #
-# Source of truth, in order:
-#   1. guest modules shipped alongside the guest kernel
-#      (/var/dnah/data/templates/_kernel/modules/<kver>) — always correct,
-#      independent of this host's kernel.
-#   2. legacy fallback: this build host's own /lib/modules/$(uname -r), correct
-#      ONLY when the host runs the same kernel as the guest (the original
-#      single-kernel fleet). Used until (1) is shipped to every build host.
-# `|| true`: an empty glob makes `ls` exit non-zero, which under `set -euo
-# pipefail` would kill the build BEFORE the uname-r fallback below — that's the
-# bug that DOA'd builds on hosts without a shipped guest-modules dir.
-GUEST_MODROOT=$(ls -d /var/dnah/data/templates/_kernel/modules/*/ 2>/dev/null | head -1 || true)
-if [ -n "$GUEST_MODROOT" ]; then
-  GUEST_KVER=$(basename "$GUEST_MODROOT")
+# The REQUIRED kernel version comes from the guest vmlinux ITSELF (`file`
+# prints "version <kver>"), so a wrong module source can be detected instead
+# of guessed around. The old logic fell back to this host's `uname -r` when
+# the canonical modules dir wasn't shipped — on waw-3 (host kernel 7.0.x,
+# guest 6.8.x) that silently baked 7.0 modules into a 6.8 guest and every
+# sandbox from the template hung at dnah-init (vsock never loaded). Caught
+# live 2026-06-10; the canonical dir is now shipped to every host and a
+# version mismatch FAILS THE BUILD instead of shipping a brick.
+GUEST_KERNEL_IMG=/var/dnah/data/templates/_kernel/vmlinux
+WANT_KVER=$(file -b "$GUEST_KERNEL_IMG" 2>/dev/null | grep -oE 'version [^ ]+' | awk '{print $2}' || true)
+GUEST_MODROOT=""
+if [ -n "$WANT_KVER" ]; then
+  for cand in "/var/dnah/data/templates/_kernel/modules/$WANT_KVER" "/lib/modules/$WANT_KVER"; do
+    [ -d "$cand" ] && { GUEST_MODROOT="$cand"; break; }
+  done
+  if [ -z "$GUEST_MODROOT" ]; then
+    echo "ERROR: guest kernel is $WANT_KVER (from $GUEST_KERNEL_IMG) but no matching modules exist on this build host. Ship them to /var/dnah/data/templates/_kernel/modules/$WANT_KVER — building with $(uname -r) modules would brick every sandbox from this template." >&2
+    exit 1
+  fi
+  GUEST_KVER="$WANT_KVER"
 else
-  GUEST_KVER=$(uname -r)
-  GUEST_MODROOT="/lib/modules/$GUEST_KVER"
+  # vmlinux missing/unreadable (non-standard install) — legacy behavior:
+  # canonical dir if shipped, else this host's kernel (single-kernel fleets).
+  GUEST_MODROOT=$(ls -d /var/dnah/data/templates/_kernel/modules/*/ 2>/dev/null | head -1 || true)
+  if [ -n "$GUEST_MODROOT" ]; then
+    GUEST_KVER=$(basename "$GUEST_MODROOT")
+  else
+    GUEST_KVER=$(uname -r)
+    GUEST_MODROOT="/lib/modules/$GUEST_KVER"
+  fi
 fi
 GUEST_MODROOT="${GUEST_MODROOT%/}"
 log "Embedding kernel modules for GUEST kernel $GUEST_KVER (from $GUEST_MODROOT; build host runs $(uname -r))"
@@ -633,6 +647,18 @@ if file "$INVM_AGENT" 2>/dev/null | grep -q "dynamically linked"; then
   exit 2
 fi
 sinstall 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
+
+# dnah-ka — static RX-stall keepalive (see hosts/dnah-ka). The host launches
+# it after every memory restore; before this binary the launcher needed
+# python3 in the image, which slim bases don't ship — their stateful forks
+# ran with NO keepalive and hit the 25-40% inbound-stall tail. Non-fatal if
+# the build host hasn't shipped it yet (host falls back to python3 in-guest).
+DNAH_KA="${DNAH_KA:-/var/dnah/data/builds/dnah-ka}"
+if [ -f "$DNAH_KA" ]; then
+  sinstall 0755 "$DNAH_KA" "$WORK/rfs/usr/local/bin/dnah-ka"
+else
+  echo "WARN: $DNAH_KA missing — template will rely on in-guest python3 for the RX keepalive"
+fi
 
 # Resolve the image's intended ENTRYPOINT + CMD (Docker-style), then bake a
 # /sbin/dnah-app script that re-runs it. dnah-init launches this as a supervised
