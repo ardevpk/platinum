@@ -5,7 +5,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { hosts, hosts as hostsTable, hostCommands, sandboxes, auditEvents, apiKeys } from '../db/schema';
-import { eq, and, sql, ne } from 'drizzle-orm';
+import { eq, and, sql, ne, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -857,6 +857,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.
+  //
+  // At-least-once delivery: marking in_progress at SEND time means a lost
+  // response (TCP reset, edge blip, CP swap) strands the command — the host
+  // never saw it, but the CP thinks it's executing, and the spawn hangs until
+  // the visibility timeout kills it (hit live 2026-06-09). So the host ACKs
+  // receipt (POST /commands/ack below), and this query RE-DELIVERS anything
+  // picked >3s ago that was never acked. The host-agent dedupes by command id,
+  // so a redelivery whose original DID arrive (ack lost instead) is a no-op.
   .post('/:id/commands/poll', async (c) => {
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
@@ -864,7 +872,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const rows = await db.execute(sql`
       WITH picked AS (
         SELECT id FROM ${hostCommands}
-         WHERE host_id = ${id} AND status = 'pending'
+         WHERE host_id = ${id} AND finished_at IS NULL AND (
+           status = 'pending'
+           OR (status = 'in_progress' AND acked_at IS NULL
+               AND picked_at < now() - interval '3 seconds')
+         )
          ORDER BY created_at ASC
          LIMIT ${max}
          FOR UPDATE SKIP LOCKED
@@ -877,6 +889,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(rows);
   })
 
+  // Delivery receipt: the host-agent confirms it RECEIVED these commands.
+  // Unacked commands get redelivered by the poll query above.
+  .post('/:id/commands/ack', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const body = z.object({ ids: z.array(z.string()).max(64) }).parse(await c.req.json());
+    if (body.ids.length) {
+      await db.update(hostCommands).set({ ackedAt: new Date() }).where(and(
+        inArray(hostCommands.id, body.ids),
+        eq(hostCommands.hostId, id),
+      ));
+    }
+    return c.json({ ok: true });
+  })
+
   .post('/:id/commands/complete', async (c) => {
     const hostId = c.req.param('id');
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
@@ -885,6 +912,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and which sandbox it was for. Without this we'd lose the lineage once
     // the row is mutated below.
     const [origCmd] = await db.select().from(hostCommands).where(eq(hostCommands.id, body.commandId)).limit(1);
+
+    // Idempotency: the host-agent retries lost completion posts, so a
+    // duplicate can arrive after the command was already finalized. Applying
+    // it twice would double-release capacity (releaseCapacity below) and
+    // re-fire webhooks. First write wins; duplicates are acknowledged as-is.
+    if (origCmd?.finishedAt) {
+      return c.json({ ok: true, duplicate: true });
+    }
 
     // Auto-retry on transient failures: if the agent reported 'failed' AND
     // the command has retry budget left, re-enqueue (status=pending,
@@ -898,6 +933,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await db.update(hostCommands).set({
         status: 'pending',
         pickedAt: null,
+        ackedAt: null,   // fresh delivery cycle — the retry must be re-acked
         attempts: attemptsAfter,
         errorMessage: body.errorMessage,
       }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
@@ -911,14 +947,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // reconcileProvisioningRows / reconcileSnapshotBuilderRows sweeps as
     // a false-positive orphan.
     let webhookSbxRow: { orgId: string } | null = null;
+    let duplicateRace = false;
     await db.transaction(async (tx) => {
-      await tx.update(hostCommands).set({
+      // Conditional finalize: WHERE finished_at IS NULL closes the race two
+      // concurrent duplicate completes could win past the early check above —
+      // only the first finalizes; the loser sees 0 rows and skips all side
+      // effects (capacity release, volume detach, webhooks).
+      const finalized = await tx.update(hostCommands).set({
         status: body.status,
         result: body.result,
         errorMessage: body.errorMessage,
         finishedAt: new Date(),
         attempts: attemptsAfter,
-      }).where(and(eq(hostCommands.id, body.commandId), eq(hostCommands.hostId, hostId)));
+      }).where(and(
+        eq(hostCommands.id, body.commandId),
+        eq(hostCommands.hostId, hostId),
+        sql`${hostCommands.finishedAt} IS NULL`,
+      )).returning({ id: hostCommands.id });
+      if (!finalized.length) { duplicateRace = true; return; }
 
       if (body.sandboxStateUpdate) {
         const u = body.sandboxStateUpdate;
@@ -976,6 +1022,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         webhookSbxRow = sbxRow as any;
       }
     });
+    if (duplicateRace) return c.json({ ok: true, duplicate: true });
 
     // host_events: record failed commands + sandbox failures to the
     // unified host-event timeline so operators can see "what happened

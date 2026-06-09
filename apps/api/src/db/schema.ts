@@ -454,6 +454,14 @@ export const hostCommands = pgTable('host_commands', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   pickedAt: timestamp('picked_at', { withTimezone: true }),
   finishedAt: timestamp('finished_at', { withTimezone: true }),
+  // Delivery receipt. Set when the host-agent ACKs that it RECEIVED the
+  // command (POST /commands/ack, fired right after a successful poll).
+  // A picked-but-never-acked command means the poll RESPONSE was lost in
+  // transit (CP marked it in_progress, host never saw it) — the poll query
+  // redelivers those after 3s instead of letting them rot until the
+  // visibility timeout (was a 3-min hang → failed spawn; hit live via
+  // Cloudflare dropping poll responses 2026-06-09).
+  ackedAt: timestamp('acked_at', { withTimezone: true }),
   // Per-op visibility timeout: seconds since picked_at after which the
   // reconciler marks an in_progress command as failed (assumes the
   // host-agent crashed). User-facing ops (exec, files, run-code) set
