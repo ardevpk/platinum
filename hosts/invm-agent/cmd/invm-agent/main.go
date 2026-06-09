@@ -100,6 +100,10 @@ func main() {
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
 	// pre-decompressed to plain .ko by template-from-docker.sh).
 	loadKernelModules()
+	// Bring up eth0 from the kernel cmdline if dnah-init's userland tools
+	// (ip / dnah-ip / python) all failed — slim images ship none of them.
+	// Native netlink, idempotent (no-op when an IPv4 is already present).
+	bootNetconf()
 	// Backstop the virtio-fs mount in case dnah-init didn't run (custom PID 1
 	// images that exec straight into uvicorn/etc. and skip our init script).
 	// Idempotent — if already mounted by dnah-init, syscall.Mount returns
@@ -445,10 +449,16 @@ func doReconfigureNet(r req) resp {
 	go func() {
 		// brief delay so the OK response makes it back over the now-doomed connection
 		time.Sleep(20 * time.Millisecond)
-		for _, s := range steps {
-			out, err := exec.Command(binPath(s[0]), s[1:]...).CombinedOutput()
-			if err != nil {
-				log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
+		// Native netlink first — works in EVERY image (no iproute2/python
+		// dependency; slim images ship neither and used to silently end up
+		// with no network at all). The `ip` command chain stays as fallback.
+		if nerr := netconfApply(iface, r.IP, mask, r.Gateway); nerr != nil {
+			log.Printf("[reconfigure_net] native netconf failed (%v) — falling back to ip(8)", nerr)
+			for _, s := range steps {
+				out, err := exec.Command(binPath(s[0]), s[1:]...).CombinedOutput()
+				if err != nil {
+					log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
+				}
 			}
 		}
 		// Provoke a gratuitous ARP so the host bridge learns the new IP→MAC binding immediately.
