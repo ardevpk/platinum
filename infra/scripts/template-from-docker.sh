@@ -117,13 +117,27 @@ case "$FAMILY" in
     chroot "$WORK/rfs" /bin/sh -c "(microdnf install -y iproute kmod util-linux 2>&1 || dnf install -y iproute kmod util-linux 2>&1) | tail -5" || true
     ;;
 esac
+# sinstall = symlink-safe `install -D`. NEVER use install -D into the rfs:
+# coreutils ≥9.x REPLACES a symlinked ancestor with a real directory when
+# creating parents. On merged-usr images (debian:12, ubuntu:22+ — i.e. nearly
+# every modern base) that turned `lib -> usr/lib` into a real dir holding only
+# our kernel modules, so /lib64/ld-linux → /lib/x86_64-linux-gnu/… dangled,
+# EVERY dynamic binary ENOENT'd, and the guest kernel-panicked on dnah-init
+# ("Requested init /sbin/dnah-init failed (error -2)" — hit by a real org's
+# debian:12-slim template). mkdir -p follows an existing symlink-to-dir, so
+# parents land where the image intends them.
+sinstall() { # <mode> <src> <dst>
+  mkdir -p "$(dirname "$3")"
+  install -m "$1" "$2" "$3"
+}
+
 # Belt-and-braces: copy host's `ip` as /sbin/dnah-ip so dnah-init has a
 # fallback when the chroot apt-install still doesn't yield a working `ip`
 # (e.g. webtop's libbpf-linked iproute2 is missing libbpf.so.1 in the image).
 if [ -x /sbin/ip ]; then
-  install -D -m 0755 /sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
+  sinstall 0755 /sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
 elif [ -x /usr/sbin/ip ]; then
-  install -D -m 0755 /usr/sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
+  sinstall 0755 /usr/sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
 fi
 # And a 60-line Python fallback that uses raw ioctl(SIOCSIFADDR/...) to
 # configure lo + eth0 when neither `ip` nor `dnah-ip` runs (libc / libbpf
@@ -289,7 +303,7 @@ copy_mod() {
   # $1 = module name (e.g. "vsock") — pattern matches "vsock.ko", "vsock.ko.zst", etc.
   for f in $(find "$HOST_MOD_DIR" -name "$1.ko*" 2>/dev/null); do
     rel="${f#$HOST_MOD_DIR/}"
-    install -D -m 0644 "$f" "$GUEST_MOD_DIR/$rel"
+    sinstall 0644 "$f" "$GUEST_MOD_DIR/$rel"
   done
 }
 copy_mod 'vsock'
@@ -306,7 +320,7 @@ copy_mod 'fuse'
 copy_mod 'virtiofs'
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
          modules.symbols modules.symbols.bin modules.builtin modules.devname; do
-  install -D -m 0644 "$GUEST_MODROOT/$f" "$WORK/rfs/lib/modules/$GUEST_KVER/$f" 2>/dev/null || true
+  sinstall 0644 "$GUEST_MODROOT/$f" "$WORK/rfs/lib/modules/$GUEST_KVER/$f" 2>/dev/null || true
 done
 
 # invm-agent's init_module(2) loader expects plain .ko, not .ko.zst. Pre-decompress
@@ -618,7 +632,7 @@ if file "$INVM_AGENT" 2>/dev/null | grep -q "dynamically linked"; then
   echo "[!]   (cd hosts/invm-agent && CGO_ENABLED=0 go build -ldflags='-s -w' -o $INVM_AGENT ./cmd/invm-agent)"
   exit 2
 fi
-install -D -m 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
+sinstall 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
 
 # Resolve the image's intended ENTRYPOINT + CMD (Docker-style), then bake a
 # /sbin/dnah-app script that re-runs it. dnah-init launches this as a supervised
@@ -684,6 +698,25 @@ if [ "$MAX_SIZE_MB" -gt 0 ] && [ "$SIZE_MB" -gt "$MAX_SIZE_MB" ]; then
   echo "ERROR: built image needs ${SIZE_MB} MB (image ${USED_MB} MB + headroom) but the template size cap is ${MAX_SIZE_MB} MB. Shrink the image or raise the cap." >&2
   exit 1
 fi
+# Brick guard: dnah-init is #!/bin/sh — an image with no POSIX shell
+# (FROM scratch, distroless) can never boot it; the guest kernel-panics with
+# "init failed (error -2)". Fail at build time with an actionable error.
+# (-L counts: alpine's /bin/sh is an ABSOLUTE symlink to /bin/busybox, which
+# resolves to the HOST's path from out here — present in-guest, dangling here.)
+if [ ! -e "$WORK/rfs/bin/sh" ] && [ ! -L "$WORK/rfs/bin/sh" ] \
+   && [ ! -e "$WORK/rfs/usr/bin/sh" ] && [ ! -L "$WORK/rfs/usr/bin/sh" ]; then
+  echo "ERROR: image has no /bin/sh (distroless/scratch base?) — the sandbox init needs a POSIX shell. Use a base image that ships one (alpine, debian-slim, ...)." >&2
+  exit 1
+fi
+
+# Brick guard: if the image keeps its libc under /usr/lib (merged-usr) but
+# /lib no longer resolves there, every dynamic binary ENOENTs in the guest and
+# the kernel panics on dnah-init. Refuse to ship that — fail the build loudly.
+if [ -d "$WORK/rfs/usr/lib/x86_64-linux-gnu" ] && [ ! -L "$WORK/rfs/lib" ] && [ ! -d "$WORK/rfs/lib/x86_64-linux-gnu" ]; then
+  echo "ERROR: /lib lost its merged-usr symlink during the build — the template would kernel-panic at boot. This is the install-D-clobbers-symlink bug; use sinstall for any write into the rfs." >&2
+  exit 1
+fi
+
 log "Building ${SIZE_MB} MB ext4 image"
 truncate -s "${SIZE_MB}M" "$ROOTFS"
 mkfs.ext4 -d "$WORK/rfs" -F -L "$NAME" -O ^has_journal "$ROOTFS" >/dev/null
