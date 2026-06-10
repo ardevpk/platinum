@@ -74,7 +74,9 @@ api "$PT_API/v1/sandboxes/$SBX/files/grep?path=/root&pattern=file-content" | gre
 
 echo "── run-code ────────────────────────────────────────────────────"
 RC=$(api -m 70 -X POST "$PT_API/v1/sandboxes/$SBX/run-code" "${JSON[@]}" -d '{"language":"python","code":"print(6*7)"}')
-echo "$RC" | grep -q 42 && ok "run-code python" || bad "run-code python" "$(echo "$RC" | head -c 100)"
+echo "$RC" | grep -q 42 && ok "run-code python (language alias)" || bad "run-code python" "$(echo "$RC" | head -c 100)"
+RB=$(api -m 70 -X POST "$PT_API/v1/sandboxes/$SBX/run-code" "${JSON[@]}" -d '{"lang":"bash","code":"(sleep 60 &) ; echo bg-ok"}')
+echo "$RB" | grep -q '"lang":"bash"' && echo "$RB" | grep -q bg-ok && ok "run-code bash + background spawn returns" || bad "run-code bash/bg" "$(echo "$RB" | head -c 100)"
 
 echo "── expose / preview ────────────────────────────────────────────"
 EX=$(api -X POST "$PT_API/v1/sandboxes/$SBX/expose" "${JSON[@]}" -d '{"port":8000,"public":true}')
@@ -119,10 +121,10 @@ else bad "fork" "$(echo "$FK" | head -c 120)"; fi
 
 echo "── stop / start (fork = disk-only resume) ──────────────────────"
 guest "$SBX" "echo persist > /root/p.txt; sync" >/dev/null
-api -X POST "$PT_API/v1/sandboxes/$SBX/stop" >/dev/null
-wait_state "$SBX" stopped 90 && ok "stop → stopped" || bad "stop"
-api -X POST "$PT_API/v1/sandboxes/$SBX/start" >/dev/null
-wait_state "$SBX" running 120 && ok "start → running" || bad "start"
+SS=$(api -m 90 -X POST "$PT_API/v1/sandboxes/$SBX/stop?wait_for_state=stopped" | jq_ state)
+[ "$SS" = "stopped" ] && ok "stop?wait_for_state=stopped blocks" || { wait_state "$SBX" stopped 90 && bad "stop wait param" "$SS" || bad "stop" "$SS"; }
+SR=$(api -m 120 -X POST "$PT_API/v1/sandboxes/$SBX/start?wait_for_state=running&wait_timeout_ms=100000" | jq_ state)
+[ "$SR" = "running" ] && ok "start?wait_for_state=running blocks" || { wait_state "$SBX" running 120 && bad "start wait param" "$SR" || bad "start" "$SR"; }
 PV=$(guest "$SBX" "cat /root/p.txt 2>/dev/null")
 [ "$PV" = "persist" ] && ok "data survives stop/start" || bad "stop/start data" "$PV"
 
