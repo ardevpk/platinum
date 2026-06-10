@@ -68,15 +68,14 @@ type PoolConfig = {
 };
 
 export const POOL_CONFIGS: PoolConfig[] = [
-  // disk_gb MUST match the API default in apps/api/src/api/sandboxes.ts
-  // (`disk_gb: z.number().default(2)`). If they drift, tryClaim() will never
-  // match a pool sandbox and every create silently goes cold-boot.
-  // size 8 (was 25): 25 base spares ate ~25 vCPU (~20% of a 120-vCPU cluster)
-  // and pinned it (schedule rejections, 99/120 sold). pt-base is the generic
-  // base pool — NOT the Kortix path (that's kortix-default/kortix-computer) —
-  // so a smaller buffer is plenty; the trim reaps the excess. Raise as the
-  // fleet grows.
-  { template: "pt-base",       cpu: 1, ramMb: 256,  diskGb: 2, size: 8, snapshotName: "warm-base-256" },
+  // NOTE: no pt-base entry. The legacy one (1c/256M, "warm-base-256")
+  // referenced a template generation that no longer exists; worse, a
+  // POOL_CONFIGS entry OVERRIDES the template's own defaults in the create
+  // path (sandboxes.ts resolves raw → pool → template), so a bare
+  // {"template":"pt-base"} create inherited the stale 256M and 400'd against
+  // the rebuilt template's 512M minimum (hit live 2026-06-10). Generic
+  // templates need no hardcoded pool — dynamic prefix pools + stateful
+  // capture cover warm paths.
   // Kortix Suna warm pool — pre-snapshot a fully-booted /kortix/health=200 VM,
   // claim a clone in ~1-2 s. The host-agent's patchSnapshotConfig rewrites the
   // CH serial backend to /dev/null on every clone so the guest's tty queue
