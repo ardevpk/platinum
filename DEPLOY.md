@@ -205,6 +205,14 @@ systemctl restart postgresql
 iptables -I INPUT -p tcp --dport 5432 -j DROP
 iptables -I INPUT -p tcp --dport 5432 -s <SANDBOX_HOST_IP> -j ACCEPT
 iptables -I INPUT -p tcp --dport 5432 -s 127.0.0.1 -j ACCEPT
+# :3000 (Bun CP) — localhost (caddy) + each sandbox host. The host edge
+# proxies call the CP directly on :3000 for auto-resume (Bun's fetch does
+# not reliably honor /etc/hosts pins, so the api domain isn't usable there).
+iptables -I INPUT -p tcp --dport 3000 -j DROP
+iptables -I INPUT -p tcp --dport 3000 -s <SANDBOX_HOST_IP> -j ACCEPT
+iptables -I INPUT -p tcp --dport 3000 -s 127.0.0.1 -j ACCEPT
+# NOTE: these rules are NOT persisted by default (nftables.service disabled) —
+# re-apply after a CP reboot or wire them into /etc/nftables.conf + enable.
 
 # (4) Bring schema across from any existing single-box deploy
 # (single-box → split-box migration)

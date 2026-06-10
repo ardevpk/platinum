@@ -70,6 +70,12 @@ async function lookup(shortId: string): Promise<Route | null> {
   const c = cache.get(shortId);
   if (c && c.until > now) return c.route;
 
+  // Hosts are firewalled away from Postgres — a throwing DB client must not
+  // 500 the request (the CP-signed hint is the primary route source there).
+  try { return await lookupDB(shortId, now); } catch { return null; }
+}
+
+async function lookupDB(shortId: string, now: number): Promise<Route | null> {
   const fullPattern = `sbx_${shortId}`;
   const rows = await DB`
     SELECT id, internal_ip, exposed_ports, org_id, deleted_at, state, metadata
@@ -102,6 +108,29 @@ const CP_TOKEN  = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
 const AUTO_RESUME_MS = parseInt(process.env.AUTO_RESUME_MS ?? '30000');
 const wakingNow = new Map<string, Promise<Route | null>>(); // dedup concurrent wakeups
 
+// Post-wake state poll. Sandbox hosts are firewalled away from Postgres
+// (only the CP can reach it), so polling MUST go through the CP API — the
+// previous direct-DB poll threw CONNECT_TIMEOUT on every host and silently
+// killed auto-resume fleet-wide (caught live 2026-06-10).
+async function routeViaCP(fullId: string): Promise<Route | null> {
+  try {
+    const r = await fetch(`${CP_BASE}/v1/sandboxes/${fullId}`, {
+      headers: { 'Authorization': 'Bearer ' + CP_TOKEN },
+    });
+    if (!r.ok) return null;
+    const d: any = await r.json();
+    return {
+      fullId: d.id,
+      internalIp: d.internalIp ?? d.internal_ip ?? null,
+      ports: d.exposedPorts ?? d.exposed_ports ?? [],
+      orgId: d.orgId ?? d.org_id,
+      state: d.state,
+      deleted: !!(d.deletedAt ?? d.deleted_at),
+      exposures: d.metadata?.exposures ?? {},
+    } as Route;
+  } catch { return null; }
+}
+
 async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null> {
   if (route.state === 'running' && route.internalIp) return route;
   // Only auto-resume from explicitly-stopped states. failed-start / provisioning
@@ -110,21 +139,29 @@ async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null
 
   if (wakingNow.has(shortId)) return wakingNow.get(shortId)!;
   const p = (async () => {
+    const t0 = Date.now();
     try {
-      await fetch(`${CP_BASE}/v1/sandboxes/${route.fullId}/resume`, {
+      const r = await fetch(`${CP_BASE}/v1/sandboxes/${route.fullId}/resume`, {
         method: 'POST',
         headers: { 'Authorization': 'Bearer ' + CP_TOKEN, 'Content-Type': 'application/json' },
       });
-    } catch {}
-    // Poll fresh state every 250 ms.
+      console.log(`[auto-resume] ${route.fullId} state=${route.state} resume → ${r.status}`);
+    } catch (e: any) {
+      console.log(`[auto-resume] ${route.fullId} resume POST failed: ${e?.message ?? e}`);
+    }
+    // Poll fresh state every 500 ms via the CP API.
     const deadline = Date.now() + AUTO_RESUME_MS;
     while (Date.now() < deadline) {
-      cache.delete(shortId);
-      const r = await lookup(shortId);
-      if (r && r.state === 'running' && r.internalIp) return r;
-      if (!r || r.deleted) return r;
-      await new Promise(res => setTimeout(res, 250));
+      const r = await routeViaCP(route.fullId);
+      if (r && r.state === 'running' && r.internalIp) {
+        console.log(`[auto-resume] ${route.fullId} running after ${Date.now() - t0}ms`);
+        cache.delete(shortId);
+        return r;
+      }
+      if (r && r.deleted) return r;
+      await new Promise(res => setTimeout(res, 500));
     }
+    console.log(`[auto-resume] ${route.fullId} did not reach running within ${AUTO_RESUME_MS}ms`);
     return null;
   })().finally(() => wakingNow.delete(shortId));
   wakingNow.set(shortId, p);
