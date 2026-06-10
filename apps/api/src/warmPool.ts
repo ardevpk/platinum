@@ -65,6 +65,7 @@ type PoolConfig = {
   // readyHttp): the builder is snapshotted once this exits 0. e.g.
   // "test -f /run/ready". Polled via /exec.
   readyCmd?: string;
+  readyCmdTimeoutSec?: number;  // default 180
 };
 
 export const POOL_CONFIGS: PoolConfig[] = [
@@ -154,6 +155,9 @@ function effectivePoolConfigs(): PoolConfig[] {
 // path treat it like any other snapshot template. Separate map from the
 // production pools so a bug here can't disturb the kortix warm pool.
 const statefulResolved = new Map<string, PoolConfig>(); // template name → cfg
+// Consecutive aborted stateful captures per snapshot — 3 strikes marks the
+// template failed so a doomed capture condition can't churn builders forever.
+const captureAborts = new Map<string, number>();
 
 function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; defaultRamMb: number; defaultDiskGb: number; captureCondition: any; captureEnv?: any }): PoolConfig {
   const cc = tpl.captureCondition ?? {};
@@ -165,6 +169,7 @@ function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; def
     stateful: true,
     readyHttp: cc.http ? { port: cc.http.port, path: cc.http.path, timeoutSec: cc.http.timeoutSec ?? 180 } : undefined,
     readyCmd: cc.cmd,
+    readyCmdTimeoutSec: cc.timeoutSec,
     // Capture-time builder env: bakes per-project state (repo, tokens) into
     // the warm snapshot so forks start with it already present.
     envVars: (tpl.captureEnv ?? undefined) as Record<string, string> | undefined,
@@ -551,9 +556,47 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
   // half-booted state and the user-visible runtime takes another 30+ s to
   // become ready — defeating the point of the warm pool for slow-booting
   // payloads like Kortix Suna.
+  // For STATEFUL templates an unmet capture condition is fatal: the whole
+  // point of the snapshot is "runtime fully ready", and every fork inherits
+  // whatever state we freeze. Snapshotting a half-booted builder bakes a
+  // permanently-broken seed (caught live 2026-06-10: a seed whose repo URL
+  // had rotted captured 'anyway' and every fork came up without the repo).
+  // Abort, clean up the builder, and let the next maintain tick retry.
+  // Plain warm pools keep the old lenient behavior — a slow-but-booting
+  // spare is still useful there.
+  const abortCapture = async (what: string): Promise<false> => {
+    console.warn(`[warm-pool] builder ${builderId} ${what} — stateful capture ABORTED (no snapshot)`);
+    try {
+      const delCmd = await enqueueHostCommand({
+        hostId: placement.hostId, sandboxId: builderId,
+        op: 'sandbox.delete', payload: { sandboxId: builderId },
+      });
+      await waitCommand(delCmd, 60_000);
+    } catch (e: any) {
+      console.warn(`[warm-pool] failed to clean up aborted builder ${builderId}: ${e?.message ?? e}`);
+    }
+    // A condition that can NEVER pass (e.g. the baked repo URL rotted) would
+    // otherwise re-boot a doomed builder every maintain tick, forever. Three
+    // consecutive aborts → mark the template failed; clients see non-ready,
+    // fall back to their default template, and re-derive a fresh seed.
+    const aborts = (captureAborts.get(cfg.snapshotName) ?? 0) + 1;
+    captureAborts.set(cfg.snapshotName, aborts);
+    if (aborts >= 3 && cfg.snapshotName.startsWith('stateful-')) {
+      const tplId = cfg.snapshotName.slice('stateful-'.length);
+      await db.update(templates)
+        .set({ state: 'failed', buildLogs: `stateful capture aborted ${aborts}x: ${what}` })
+        .where(eq(templates.id, tplId))
+        .catch((e: any) => console.warn(`[warm-pool] failed to mark ${tplId} failed: ${e?.message ?? e}`));
+      statefulResolved.delete(cfg.template);
+      captureAborts.delete(cfg.snapshotName);
+      console.warn(`[warm-pool] stateful template ${tplId} marked FAILED after ${aborts} aborted captures`);
+    }
+    return false;
+  };
   if (cfg.readyHttp) {
     const ok = await waitForGuestHttp(builderId, cfg.readyHttp.port, cfg.readyHttp.path, cfg.readyHttp.timeoutSec * 1000);
     if (!ok) {
+      if (cfg.stateful) return await abortCapture(`${cfg.readyHttp.path}:${cfg.readyHttp.port} never returned 2xx within ${cfg.readyHttp.timeoutSec}s`);
       console.warn(`[warm-pool] builder ${builderId} ${cfg.readyHttp.path}:${cfg.readyHttp.port} never returned 2xx within ${cfg.readyHttp.timeoutSec}s — snapshotting anyway`);
     }
   }
@@ -561,9 +604,11 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
   // it exits 0. The command also doubles as a "warm marker" injector (it runs in
   // the builder, so any state it writes is captured in the snapshot).
   if (cfg.readyCmd) {
-    const ok = await waitForGuestCmd(builderId, cfg.readyCmd, 180_000);
+    const tmoSec = cfg.readyCmdTimeoutSec ?? 180;
+    const ok = await waitForGuestCmd(builderId, cfg.readyCmd, tmoSec * 1000);
     if (!ok) {
-      console.warn(`[warm-pool] builder ${builderId} capture cmd never exited 0 within 180s — snapshotting anyway`);
+      if (cfg.stateful) return await abortCapture(`capture cmd never exited 0 within ${tmoSec}s`);
+      console.warn(`[warm-pool] builder ${builderId} capture cmd never exited 0 within ${tmoSec}s — snapshotting anyway`);
     }
   }
 
@@ -585,6 +630,7 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
     return false;
   }
   console.log(`[warm-pool] snapshot template '${cfg.snapshotName}' built`);
+  captureAborts.delete(cfg.snapshotName);
   return true;
   } finally {
     inflightBuilders.delete(builderId);
