@@ -1,72 +1,72 @@
-# Persistence — pause, fork, snapshot, archive, backup
+# Persistence — stop/start, snapshot, fork, archive, backup
 
 Six knobs for "this sandbox should outlive this request":
 
-| Knob | Where it lives | Restore time | Cost |
+| Knob | Where it lives | Restore time | What survives |
 |---|---|---|---|
-| **`pause` / `resume`** | host disk (memory + disk snapshot) | ~100 ms | host RAM-disk |
-| **`snapshot` + `clone`** | host disk | ~25 ms snapshot + 50 ms clone | per clone, until destroyed |
-| **`fork`** (one call) | host disk | ~66 ms total | per fork, until destroyed |
-| **`archive` → S3** | S3-compatible object storage | ~600 ms (S3 fetch) | per object stored |
-| **Continuous backup** | S3, taken every N min while running | ~2 s (cold-boot from rootfs) | per object stored |
-| **`migrate`** | another host | ~300 ms – 2 s | wall-time of rsync |
+| **`stop` / `start`** (cold-boot sandboxes) | host disk (memory + disk snapshot) | ~1.2 s | disk **and** process state |
+| **`stop` / `start`** (warm-fork sandboxes) | host disk (disk only) | ~2–3 s (cold boot) | disk; processes restart |
+| **`snapshot` + `restore`/`clone`** | host disk (disk, point-in-time) | ~0.2 s snapshot · ~4 s restore | disk at snapshot time |
+| **`archive` → S3** | S3-compatible object storage | ~1–2 min round-trip | disk (+ memory for cold-boot origin) |
+| **Continuous backup** | S3, taken every N min while running | ~2 s (cold-boot from rootfs) | disk as of last backup |
+| **`migrate`** | another host | ~300 ms – 2 s | disk + state |
 
-## Pause / resume
+> **Why two stop behaviours?** Sandboxes spawned from a warm snapshot
+> (the default fast path, `via: "restore"`) run on UFFD-lazily-loaded
+> memory, and Cloud Hypervisor v52 cannot re-snapshot such a VM reliably
+> (the image aliases live pages). Their stop is therefore **disk-only**:
+> the rootfs is synced and kept, the memory image is skipped, and `start`
+> cold-boots the kept disk. Data always survives; daemons restart. Cold-boot
+> sandboxes keep the full memory resume. The durable fix is CH-side.
 
-```bash
-POST /v1/sandboxes/:id/pause
-POST /v1/sandboxes/:id/resume
-```
-
-`pause` writes the CH memory image to `state.json`, suspends vCPUs, keeps the rootfs in place. `resume` reads `state.json` back and re-attaches vCPUs.
-
-After pause: state goes `running` → `stopping` → `stopped`. After resume: `stopped` → `resuming` → `running`.
-
-Roundtrip ~200 ms total. Disk image is still on the host — no rebuild on resume.
-
-## Fork — snapshot + clone in one call ★
-
-The one we ship that Cube has as "coming soon" and Daytona splits into two operations.
+## Stop / start
 
 ```bash
-POST /v1/sandboxes/:id/fork
-Content-Type: application/json
-
-{}            # optional metadata override
+POST /v1/sandboxes/:id/stop
+POST /v1/sandboxes/:id/start
 ```
 
-```jsonc
-{
-  "id":        "sbx_01K…",
-  "state":     "running",
-  "parent_id": "sbx_<original>",
-  "via":       "fork"
-}
-```
+After stop: state goes `running` → `stopping` → `stopped`. After start: `stopped` → `starting`/`resuming` → `running`.
 
-What happens under the hood, in **66 ms median**:
+For cold-boot-origin sandboxes the stop writes a CH memory image and `start`
+resumes it (~1.2 s, processes intact). For warm-fork-origin sandboxes the
+stop keeps only the (synced) disk and `start` cold-boots it (~2–3 s).
+A `start` that fails transiently leaves the row at `failed-start` with the
+disk intact — `start` may be retried on a previously-run sandbox.
 
-1. Pause original (CH snapshot of memory) — ~25 ms
-2. `cp --reflink=auto` of the rootfs — O(1)
-3. Allocate fresh TAP + IP on `dnah-br0`
-4. Spawn a new CH on the cloned image, restoring from the parent's memory snapshot
-5. Resume original
+## Snapshot / restore / clone — disk point-in-time ★
 
-Both parent and fork keep running. The fork has a fresh sandbox id and IP. KSM dedups identical pages across them, so the marginal memory cost of forking is much lower than `ram_mb`.
-
-Use it for: agent-rollback ("let me try this branch"), parallel exploration ("try 8 hyperparameters from this state"), state-checkpointing without losing the parent.
-
-## Snapshot + clone (the two-step variant)
-
-If you want a long-lived snapshot (a save-point you can clone from minutes later):
+`snapshot` captures the sandbox's **disk at this instant** (guest `sync` →
+sub-second pause → `cp --reflink` of the rootfs → resume; ~0.2 s, the
+sandbox barely notices). `restore` rolls THIS sandbox's disk back to a
+snapshot; `clone` boots a NEW sandbox from a snapshot's disk.
 
 ```bash
-POST /v1/sandboxes/:id/snapshot     # → { snapshot_id }
-POST /v1/sandboxes/:id/clone         # → new sandbox from this sandbox's latest snapshot
-POST /v1/sandboxes/:id/restore       # → restore THIS sandbox back to its latest snapshot
+POST /v1/sandboxes/:id/snapshot     # → { id: "snap_…", took_ms }
+POST /v1/sandboxes/:id/restore      # body {"snapshot_id": "snap_…"} (default: latest)
+POST /v1/sandboxes/:id/clone        # → new sandbox from the snapshot's disk
 ```
 
-`snapshot` is non-destructive — original keeps running. `clone` is the same restore-path as `fork` minus the parent-pause step.
+Semantics, verified end-to-end:
+
+- a file deleted after the snapshot **comes back** on restore;
+- a file created after the snapshot **is gone** after restore;
+- the restored/cloned guest is fully healthy (writes + `sync` work);
+- `clone` gives a fresh sandbox id/IP; the parent keeps running untouched.
+
+Restore and clone **cold-boot** the snapshot's disk (~4 s to running).
+Process state (running daemons, open sockets) is *not* part of a snapshot —
+CH v52 cannot reliably re-snapshot the memory of warm-fork VMs, and a
+live-snapshotted VM's block device wedges afterwards, so memory imaging is
+deliberately excluded here and reserved for paths where the source VM stops
+(cold-VM stop, template warm-capture).
+
+Use it for: agent-rollback ("let me try this branch"), parallel exploration
+("try 8 variants from this state"), state-checkpointing without losing the
+parent.
+
+`POST /v1/sandboxes/:id/fork` is the one-call composite: snapshot + clone
+(~3.5 s to a running fork with the parent's disk; parent keeps running).
 
 ## Archive — cold storage in S3
 
@@ -151,7 +151,7 @@ POST /v1/sandboxes/:id/restore-from-backup
 
 The scheduler picks a fresh host, downloads the latest backup from S3, untars, **cold-boots** the sandbox. Files written before the backup survive; in-memory state (process trees, open sockets) does NOT.
 
-If you need the live memory state to survive, use `pause` / `snapshot` instead — those keep the CH state.
+If you need live memory state to survive, `stop`/`start` keeps it for cold-boot-origin sandboxes (see the two stop behaviours above). Snapshots are deliberately disk-only.
 
 ### Auto-backup cron
 

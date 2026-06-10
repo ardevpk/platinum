@@ -223,5 +223,5 @@ These are **suspect**, surfaced by the audit — each needs a human decision.
 8. **"restoring forever"** edge case (reconciler.ts:169) — a restore that fails host-side once has no automatic remediation path; operator must intervene.
 9. **Egress IP-spoof**: per-sandbox egress matches `ip saddr`, not the TAP iface, so a malicious guest can spoof its source IP to bypass the policy (egress.go) — anti-spoof hardening tracked separately.
 10. **`restoreClone` passes `prefault=off`** while `loadAndResume` omits the flag (snapshot.go:542 vs pause.go:249) — worth confirming both clone paths agree on UFFD behavior.
-11. **`pt-base` vs `dnah-base`**: code default is `pt-base` (sandboxes.ts:128) but `build-guest-rootfs.sh` builds `dnah-base` and README/templates.md say `dnah-base` — a half-finished `dnah→pt` rename. Resolve against what actually exists on prod hosts.
+11. **`pt-base`**: resolved 2026-06-10 — a global `pt-base` (python:3.12-slim, 1c/512M/2G) is registered on prod via the from-image builder; the quickstart flow (create → run-code → delete) is verified against it.
 12. **sshd hardening** is not baked into the guest build — guest sshd posture is whatever the base image ships (see SECURITY.md gaps).

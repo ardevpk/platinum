@@ -107,6 +107,16 @@ if [ -n "$CSBX" ] && wait_state "$CSBX" running 90; then
   [ "$CV" = "KEEP" ] && ok "clone boots snapshot disk (data present)" || bad "clone data" "$CV"
 else bad "clone from snapshot" "$(echo "$CL" | head -c 120)"; fi
 
+echo "── fork (one-call snapshot+clone) ──────────────────────────────"
+FK=$(api -m 120 -X POST "$PT_API/v1/sandboxes/$SBX/fork" "${JSON[@]}" -d '{}')
+FID=$(echo "$FK" | jq_ id); [ -n "$FID" ] && CLEANUP+=("$FID")
+if [ -n "$FID" ] && wait_state "$FID" running 90; then
+  FV=$(guest "$FID" "cat /root/k.txt 2>/dev/null")
+  [ "$FV" = "KEEP" ] && ok "fork inherits parent disk" || bad "fork data" "$FV"
+  PP=$(guest "$SBX" "echo parent-alive")
+  [ "$PP" = "parent-alive" ] && ok "parent unaffected by fork" || bad "fork parent" "$PP"
+else bad "fork" "$(echo "$FK" | head -c 120)"; fi
+
 echo "── stop / start (fork = disk-only resume) ──────────────────────"
 guest "$SBX" "echo persist > /root/p.txt; sync" >/dev/null
 api -X POST "$PT_API/v1/sandboxes/$SBX/stop" >/dev/null
