@@ -121,6 +121,10 @@ const CreateBody = z.object({
     cmd: z.string().optional(),
     timeoutSec: z.number().int().optional(),
   }).optional(),
+  // Capture-builder env (capture=stateful): bakes per-project state (cloned
+  // repo, tokens) into the warm snapshot. INHERITED BY EVERY FORK of the
+  // template — scope secrets accordingly.
+  captureEnv: z.record(z.string()).optional(),
 });
 
 // Shape callers pass when they want a template materialized from a spec.
@@ -365,6 +369,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       contentHash: body.contentHash ?? actualHash ?? null,
       capture: body.capture,
       captureCondition: body.captureCondition ?? null,
+      captureEnv: body.captureEnv ?? null,
     }).onConflictDoUpdate({ target: templates.id, set: { state: 'ready' } });
     return c.json({ id, name: body.name, content_hash: body.contentHash ?? actualHash }, 201);
   })
@@ -403,6 +408,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cmd: z.string().optional(),
         timeoutSec: z.number().int().optional(),
       }).optional(),
+      capture_env:    z.record(z.string()).optional(),
     }).parse(await c.req.json());
     // Resolve the registry now so the stored image == the one we pull (podman
     // on the hosts won't auto-qualify a bare `oven/bun` or `python`).
@@ -442,6 +448,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       entrypoint: body.entrypoint ?? null,
       capture: body.capture,
       captureCondition: body.captureCondition ?? null,
+      captureEnv: body.capture_env ?? null,
       buildLogs: '',
     });
 
