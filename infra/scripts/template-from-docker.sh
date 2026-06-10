@@ -50,8 +50,54 @@ ROOTFS="${TEMPLATE_DIR}/rootfs.ext4"
 
 mkdir -p "$TEMPLATE_DIR"
 WORK=$(mktemp -d)
-trap "rm -rf $WORK" EXIT
-log() { printf "\n\033[36m▶\033[0m %s\n" "$*"; }
+
+# --- optional per-step profiling (PT_PROFILE=1) ---------------------------
+# Emits timing markers to STDERR only; never alters stdout or build behaviour.
+# Each log() call closes timing on the previous step and opens the next, so the
+# existing phase banners double as profiling boundaries. Lines look like:
+#   PT_PROFILE<TAB>step<TAB><seconds><TAB><label>
+#   PT_PROFILE<TAB>total<TAB><seconds><TAB>total
+PT_PROFILE="${PT_PROFILE:-0}"
+_pt_t0=$(date +%s.%N); _pt_prev="$_pt_t0"; _pt_label=""
+_pt_emit() {
+  [ "$PT_PROFILE" = "1" ] && [ -n "$_pt_label" ] || return 0
+  local now; now=$(date +%s.%N)
+  awk -v a="$_pt_prev" -v b="$now" -v l="$_pt_label" \
+    'BEGIN{printf "PT_PROFILE\tstep\t%.3f\t%s\n", b-a, l}' >&2
+  _pt_prev="$now"
+}
+_pt_total() {
+  [ "$PT_PROFILE" = "1" ] || return 0
+  _pt_emit
+  awk -v a="$_pt_t0" -v b="$(date +%s.%N)" \
+    'BEGIN{printf "PT_PROFILE\ttotal\t%.3f\ttotal\n", b-a}' >&2
+}
+log() { _pt_emit; _pt_label="$*"; printf "\n\033[36m▶\033[0m %s\n" "$*"; }
+
+# --- chroot kernel-filesystem mounts -------------------------------------
+# The package-manager step below runs inside `chroot $WORK/rfs`. Without
+# /proc and /dev mounted, apk/apt/dnf BLOCK for 60-120s (TLS/entropy + /proc
+# reads stall) — measured 61s -> 0.5s for `apk add` once these are present.
+# We mount them just for the install and tear them down immediately after.
+# CRITICAL: a bind-mounted /dev under the `rm -rf "$WORK"` EXIT trap would
+# recursively delete host device nodes — so we track every mount and umount
+# (lazily, best-effort) BEFORE any rm. Mounts are best-effort: if one fails
+# the install still runs (just slow, as before), so this never makes a build
+# fail that would otherwise pass.
+_kfs_mounted=""
+mount_chroot_kfs() {
+  local rfs="$1"
+  mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
+  mount -t proc  proc  "$rfs/proc" 2>/dev/null && _kfs_mounted="$rfs/proc $_kfs_mounted"
+  mount -t sysfs sysfs "$rfs/sys"  2>/dev/null && _kfs_mounted="$rfs/sys $_kfs_mounted"
+  mount --bind   /dev  "$rfs/dev"  2>/dev/null && _kfs_mounted="$rfs/dev $_kfs_mounted"
+}
+umount_chroot_kfs() {
+  local m
+  for m in $_kfs_mounted; do umount -l "$m" 2>/dev/null; done
+  _kfs_mounted=""
+}
+trap '_pt_total; umount_chroot_kfs; rm -rf "$WORK"' EXIT
 
 if [ "$SKIP_PULL" -eq 0 ]; then
   log "Pulling image $IMAGE via podman"
@@ -105,6 +151,7 @@ EOF
 # Install minimal runtime tools required by dnah-init (ip, mount, insmod).
 # Slim base images often strip these — we bring them in.
 log "Ensuring runtime deps (iproute2, kmod, mount) are present"
+mount_chroot_kfs "$WORK/rfs"
 case "$FAMILY" in
   alpine)
     chroot "$WORK/rfs" /sbin/apk add --no-cache iproute2 kmod util-linux 2>&1 | tail -3 || true
@@ -117,6 +164,7 @@ case "$FAMILY" in
     chroot "$WORK/rfs" /bin/sh -c "(microdnf install -y iproute kmod util-linux 2>&1 || dnf install -y iproute kmod util-linux 2>&1) | tail -5" || true
     ;;
 esac
+umount_chroot_kfs
 # sinstall = symlink-safe `install -D`. NEVER use install -D into the rfs:
 # coreutils ≥9.x REPLACES a symlinked ancestor with a real directory when
 # creating parents. On merged-usr images (debian:12, ubuntu:22+ — i.e. nearly
