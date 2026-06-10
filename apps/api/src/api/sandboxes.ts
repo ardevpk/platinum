@@ -1697,7 +1697,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: { sandboxId: id },
     });
     await audit(auth, 'sandbox.stop', id, c);
-    return c.json({ id, state: 'stopping' });
+    // ?wait_for_state=stopped holds the response until the host confirms
+    // (same long-poll create has had; /stop and /start were the odd ones out
+    // and every client ended up hand-rolling the poll).
+    const finalState = await maybeWait(c, id, 'stopping');
+    return c.json({ id, state: finalState });
   })
   .post('/:id/start', async (c) => {
     const auth = c.get('auth');
@@ -1788,7 +1792,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: { sandboxId: id },
     });
     await audit(auth, 'sandbox.start', id, c);
-    return c.json({ id, state: 'starting', host_id: fresh!.hostId });
+    const finalState = await maybeWait(c, id, 'starting');
+    return c.json({ id, state: finalState, host_id: fresh!.hostId });
   })
 
   // In-place resize: change cpu / ram_mb / disk_gb of a STOPPED sandbox and
@@ -2216,7 +2221,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       code: z.string().min(1).max(1024 * 1024), // up to 1 MiB inline
       // `lang` is optional — if omitted, we use whatever the sandbox was
       // created with (Daytona parity). Default fallback is python.
+      // `language` is accepted as an alias: it's the name most callers guess
+      // first, and an unknown key silently fell through to python — a bash
+      // payload then "ran" through python3 -c with a confusing SyntaxError.
       lang: z.enum(['python', 'bash', 'node', 'sh']).optional(),
+      language: z.enum(['python', 'bash', 'node', 'sh']).optional(),
       timeout_ms: z.number().int().min(100).max(300000).default(30000),
     }).parse(await c.req.json());
     const { sbx } = await loadSbx(c);
@@ -2225,7 +2234,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx.internalIp) return c.json({ error: 'no internal ip' }, 409);
     if (execFlood(id, auth)) return c.json({ error: 'exec rate limit exceeded for this sandbox' }, 429);
 
-    const lang = body.lang ?? (sbx as any).language ?? 'python';
+    const lang = body.lang ?? body.language ?? (sbx as any).language ?? 'python';
     // Inject sandbox.envVars via `env K=V ...` regardless of language so we
     // don't depend on the guest's shell sourcing /etc/environment.
     //
@@ -2448,7 +2457,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: { sandboxId: id, ...(snapRefs ? { snapRefs } : {}) },
     });
     await audit(auth, 'sandbox.resume', id, c);
-    return c.json({ id, state: 'starting', host_id: fresh!.hostId });
+    const finalState = await maybeWait(c, id, 'starting');
+    return c.json({ id, state: finalState, host_id: fresh!.hostId });
   })
 
   // POST /:id/egress-policy — per-sandbox outbound network policy. Translates to
