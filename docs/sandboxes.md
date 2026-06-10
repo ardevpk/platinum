@@ -94,10 +94,10 @@ States the sandbox can be in:
 | `provisioning` | cold spawn in progress |
 | `starting` · `resuming` · `unarchiving` | transient — coming up |
 | `running` | reachable, exec works |
-| `stopping` · `stopped` | frozen to disk (memory + disk snapshot) |
+| `stopping` · `stopped` | frozen to disk (cold-boot origin: memory + disk; warm-fork origin: disk only — see [persistence](persistence.md)) |
 | `archiving` · `archived` | tar+zstd in S3, local copy freed |
 | `migrating` | mid cross-host move |
-| `failed-start` | CH crashed or vsock never came up |
+| `failed-start` | CH crashed or vsock never came up; the VM is reaped, disk kept. `start` is retryable for previously-running sandboxes |
 | `deleted` | tombstoned, returned in admin list but invisible to org callers |
 
 ## List
@@ -124,7 +124,7 @@ The lifecycle reconciler runs every 10 s and applies the three TTLs:
 
 | Field | Trigger | Action |
 |---|---|---|
-| `auto_stop_minutes` | `lastActivityAt < now - N min` AND `state = running` | freeze to disk (memory snapshot, disk preserved) |
+| `auto_stop_minutes` | `lastActivityAt < now - N min` AND `state = running` | freeze to disk (same semantics as `stop`) |
 | `auto_archive_days` | sandbox `stopped` for ≥ N days | tar+zstd → S3, free local disk |
 | `auto_delete_days` | sandbox `archived` for ≥ N days | drop S3 object, soft-delete row |
 
@@ -139,7 +139,7 @@ POST /v1/sandboxes/:id/pause     # or /stop  (aliases)
 POST /v1/sandboxes/:id/resume    # or /start (aliases — auto-unarchives from S3 if needed)
 ```
 
-`pause` writes `CH --snapshot` to `state.json` + drops references, freezes the memory image. Disk + state stay on the host. `resume` is fast (~100 ms) because rootfs is already local.
+For cold-boot-origin sandboxes, `stop` writes a CH memory snapshot and `start` resumes it in ~1.2 s with processes intact. Warm-fork-origin sandboxes stop disk-only (synced rootfs kept, memory skipped — CH v52 can't re-snapshot UFFD-restored VMs) and `start` cold-boots the kept disk in ~2–3 s.
 
 `resume` against an `archived` sandbox **auto-unarchives** — fetches the `.tar.zst` from S3, extracts to a freshly-picked host, restores CH from snapshot, brings the VM up. Adds ~300 ms–2 s depending on archive size and S3 latency.
 
@@ -160,7 +160,7 @@ The target must be in `state: ready` and have free capacity matching the sandbox
 
 ## Snapshot / clone / fork
 
-See [persistence.md](persistence.md) — `fork` is the killer one: snapshot + clone in a single call, ~66 ms total.
+See [persistence.md](persistence.md) — disk point-in-time `snapshot` (~0.2 s) with true `restore` rollback, plus `clone` to boot new sandboxes from any snapshot.
 
 ## Restore from backup
 

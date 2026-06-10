@@ -93,9 +93,11 @@ running mixed-tenant workloads on the same host. Not shipped.
 
 ### Fork & snapshot — what's preserved
 
-A snapshot captures the **complete** guest state: filesystem + RAM + kernel
-sockets + in-memory secrets. Fork inherits all of this from the parent. This
-is the same semantic as Daytona / E2B forks; documenting it so callers know.
+A snapshot captures the guest **disk at that instant** (synced page cache
+included). It does NOT capture RAM/process state — restores and forks
+cold-boot the snapshot's disk. Files and on-disk secrets carry over; live
+processes, kernel sockets and memory-only secrets do not. (Memory-state
+preservation exists only on `stop`/`start` of cold-boot-origin sandboxes.)
 
 Opt-in scrub before snapshot:
 
@@ -109,8 +111,25 @@ POST /v1/sandboxes/<id>/snapshot
 ```
 
 The in-VM agent's `prep_snapshot` op honors these and runs the scrub *before*
-the memory image is dumped — wipe-after would leave the secrets in the
-snapshot's `/etc/environment` inode and any process pages that held them.
+the disk is captured.
+
+### Cloud Hypervisor v52 device-restore bugs (why some semantics are disk-only)
+
+Three faces of one upstream defect family, all reproduced in vivo:
+
+1. **virtio-net RX after memory restore** — restored VMs intermittently miss
+   the RX interrupt; mitigated by an in-guest raw-ICMP keepalive (`dnah-ka`,
+   baked into every template; python3 fallback for older templates).
+2. **Re-snapshot of a UFFD-ondemand-restored VM** — the written memory image
+   aliases live pages instead of being point-in-time. This is why warm-fork
+   sandboxes stop disk-only and snapshots exclude memory.
+3. **virtio-blk flush wedge after a live `ch-remote snapshot`** — the
+   snapshotted-and-resumed guest's `sync` hangs forever. Second reason
+   snapshots exclude memory.
+
+The durable fix is upstream in CH's device restore paths; until then every
+product path routes around them with disk-first semantics (data is never at
+risk; process state is the trade-off).
 
 ### Guest kernel CVE handling
 

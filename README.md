@@ -45,8 +45,9 @@ Server-side numbers from a `curl -w` run on the CP itself (Scaleway PAR2, `EM-B1
 | `/exec` roundtrip (CP → host vsock-rpc proxy → guest) | **4 ms** | **14 ms** |
 | Cold spawn (reflink · TAP · CH boot · vsock up) | 98 ms | 98 ms |
 | First exec, warm path end-to-end | 22 ms | 32 ms |
-| Resume from stop-snap | 309 ms | 309 ms |
-| Fork (snapshot + clone) | ~2.5 s | ~2.5 s |
+| Resume from stop-snap (cold-boot origin) | 309 ms | ~1.2 s |
+| Snapshot (disk point-in-time) | ~0.2 s | ~0.2 s |
+| Fork / clone from snapshot (cold boot of snapshot disk) | ~3.5 s | ~3.5 s |
 | Sustained throughput | 26 sbx/s | 26 sbx/s |
 
 Suna `kortix/computer:0.8.44` (13.6 GB image): warm-claim → health 200 in **~860 ms** end-to-end. From a laptop add ~140 ms WAN RTT + TLS handshake.
