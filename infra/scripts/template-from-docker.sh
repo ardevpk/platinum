@@ -50,8 +50,76 @@ ROOTFS="${TEMPLATE_DIR}/rootfs.ext4"
 
 mkdir -p "$TEMPLATE_DIR"
 WORK=$(mktemp -d)
-trap "rm -rf $WORK" EXIT
-log() { printf "\n\033[36m▶\033[0m %s\n" "$*"; }
+
+# --- optional per-step profiling (PT_PROFILE=1) ---------------------------
+# Emits timing markers to STDERR only; never alters stdout or build behaviour.
+# Each log() call closes timing on the previous step and opens the next, so the
+# existing phase banners double as profiling boundaries. Lines look like:
+#   PT_PROFILE<TAB>step<TAB><seconds><TAB><label>
+#   PT_PROFILE<TAB>total<TAB><seconds><TAB>total
+PT_PROFILE="${PT_PROFILE:-0}"
+_pt_t0=$(date +%s.%N); _pt_prev="$_pt_t0"; _pt_label=""
+_pt_emit() {
+  [ "$PT_PROFILE" = "1" ] && [ -n "$_pt_label" ] || return 0
+  local now; now=$(date +%s.%N)
+  awk -v a="$_pt_prev" -v b="$now" -v l="$_pt_label" \
+    'BEGIN{printf "PT_PROFILE\tstep\t%.3f\t%s\n", b-a, l}' >&2
+  _pt_prev="$now"
+}
+_pt_total() {
+  [ "$PT_PROFILE" = "1" ] || return 0
+  _pt_emit
+  awk -v a="$_pt_t0" -v b="$(date +%s.%N)" \
+    'BEGIN{printf "PT_PROFILE\ttotal\t%.3f\ttotal\n", b-a}' >&2
+}
+log() { _pt_emit; _pt_label="$*"; printf "\n\033[36m▶\033[0m %s\n" "$*"; }
+
+# --- chroot kernel-filesystem mounts -------------------------------------
+# The package-manager step below runs inside `chroot $WORK/rfs`. Without
+# /proc mounted, apt cannot run gpgv to verify Release signatures ("gpgv …
+# neither seems installed" although gpgv IS in the image) — apt-get update
+# fails, the install is skipped, and the `|| true` below ships a template
+# with no ip/insmod (the kortix/computer incident, reproduced 2026-06-10 on
+# debian:12 / ubuntu:22.04 / node:22). dnf verifies signatures in-process
+# and tolerates the missing mounts; apk works either way (the 60s alpine
+# stalls observed during diagnosis were an unrelated, intermittent network
+# wait inside apk's 60s io-timeout — they occur with and without these
+# mounts). We mount the kernel filesystems just for the install and tear
+# them down immediately after.
+# CRITICAL: a bind-mounted /dev under the `rm -rf "$WORK"` EXIT trap would
+# recursively delete host device nodes — so we track every mount and umount
+# (lazily, best-effort) BEFORE any rm. Mounts are best-effort: if one fails
+# the install still runs (just slow, as before), so this never makes a build
+# fail that would otherwise pass.
+_kfs_mounted=""
+mount_chroot_kfs() {
+  local rfs="$1"
+  mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
+  mount -t proc  proc  "$rfs/proc" 2>/dev/null && _kfs_mounted="$rfs/proc $_kfs_mounted"
+  mount -t sysfs sysfs "$rfs/sys"  2>/dev/null && _kfs_mounted="$rfs/sys $_kfs_mounted"
+  mount --bind   /dev  "$rfs/dev"  2>/dev/null && _kfs_mounted="$rfs/dev $_kfs_mounted"
+}
+umount_chroot_kfs() {
+  # set -e–proof: this also runs inside the EXIT trap, where a single failing
+  # command would abort the rest of the cleanup (umounts AND the rm -rf).
+  # Verified the hard way: an instrumented trap died mid-cleanup on a
+  # non-zero findmnt and leaked all three mounts.
+  local m
+  for m in $_kfs_mounted; do umount -l "$m" 2>/dev/null || true; done
+  _kfs_mounted=""
+}
+trap '_pt_total; umount_chroot_kfs; rm -rf "$WORK"' EXIT
+# Route fatal signals through `exit` so the EXIT trap above actually runs:
+# bash does NOT reliably run EXIT traps when killed by an unhandled signal,
+# and the host-agent / timeout(1) deliver SIGTERM on build cancellation.
+# Without this, a cancelled build leaks the chroot mounts below — and a
+# leaked $WORK/dev bind is a live grenade for any later recursive delete.
+# (SIGKILL is unhandleable: it leaks the mounts AND skips rm -rf — nothing
+# under $WORK is deleted, so /dev is never recursed into; manual cleanup
+# must umount before removing.)
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ "$SKIP_PULL" -eq 0 ]; then
   log "Pulling image $IMAGE via podman"
@@ -105,6 +173,7 @@ EOF
 # Install minimal runtime tools required by dnah-init (ip, mount, insmod).
 # Slim base images often strip these — we bring them in.
 log "Ensuring runtime deps (iproute2, kmod, mount) are present"
+mount_chroot_kfs "$WORK/rfs"
 case "$FAMILY" in
   alpine)
     chroot "$WORK/rfs" /sbin/apk add --no-cache iproute2 kmod util-linux 2>&1 | tail -3 || true
@@ -117,6 +186,42 @@ case "$FAMILY" in
     chroot "$WORK/rfs" /bin/sh -c "(microdnf install -y iproute kmod util-linux 2>&1 || dnf install -y iproute kmod util-linux 2>&1) | tail -5" || true
     ;;
 esac
+umount_chroot_kfs
+
+# Hard gate: Step 3 contractually leaves `ip`, `insmod` and `mount` in the
+# rootfs. The kortix/computer incident shipped templates without iproute2 for
+# months because the install failure was swallowed by `|| true` — and the
+# mounts above are best-effort, so a silent failure is still reachable.
+# Presence-check the final rootfs and FAIL the build instead of shipping.
+# [ -e || -L ] like the /bin/sh guard below: alpine's tools are absolute
+# symlinks into /bin/busybox that resolve in-guest but dangle from out here.
+# PT_DEP_GATE=0 is a loud, explicit emergency override — never the default.
+_missing_deps=""
+_have_tool() { # <name> <candidate paths...>
+  local n="$1" p; shift
+  for p in "$@"; do
+    [ -e "$WORK/rfs/$p" ] || [ -L "$WORK/rfs/$p" ] && return 0
+  done
+  _missing_deps="$_missing_deps $n"
+  return 0   # accumulate; the gate below decides (set -e safe)
+}
+if [ "$FAMILY" != "unknown" ]; then
+  _have_tool ip     sbin/ip usr/sbin/ip bin/ip usr/bin/ip
+  _have_tool insmod sbin/insmod usr/sbin/insmod bin/insmod usr/bin/insmod usr/bin/kmod bin/kmod
+  _have_tool mount  bin/mount usr/bin/mount sbin/mount usr/sbin/mount
+  if [ -n "$_missing_deps" ]; then
+    if [ "${PT_DEP_GATE:-1}" = "0" ]; then
+      echo "WARNING: rootfs is missing:${_missing_deps} — shipping anyway because PT_DEP_GATE=0. This template may have no guest networking tools." >&2
+    else
+      echo "ERROR: runtime deps missing from rootfs after install:${_missing_deps}." >&2
+      echo "       The $FAMILY package install above failed (its output is earlier in this log)." >&2
+      echo "       Refusing to ship a template without its contractual tools (kortix/computer regression guard)." >&2
+      exit 1
+    fi
+  fi
+else
+  echo "WARN: unknown distro family — runtime-deps install was skipped, dep gate not enforced." >&2
+fi
 # sinstall = symlink-safe `install -D`. NEVER use install -D into the rfs:
 # coreutils ≥9.x REPLACES a symlinked ancestor with a real directory when
 # creating parents. On merged-usr images (debian:12, ubuntu:22+ — i.e. nearly
