@@ -1,8 +1,27 @@
 # Stateful Templates — `capture: stateful` (master plan)
 
-Status: **proposal / experimental.** Opt-in per template, off by default, behind a
-feature flag. Cold-boot is always the fallback so a broken capture can never
-break spawns.
+Status: **shipped (core path) / experimental.** Opt-in per template, behind
+`flags.stateful_templates`. Cold-boot is always the fallback so a broken
+capture can never break spawns.
+
+What's live (2026-06-10):
+- `templates.capture='stateful'` + `capture_condition` + `capture_env` —
+  the maintain loop bakes `stateful-<tplId>` warm snapshots on every ready
+  host; spawns CoW-fork them (`restore_clone`, ~0.4s; ~0.9s to a fully
+  ready kortix runtime).
+- **`POST /v1/templates/:id/derive`** — org-scoped seed creation: clone a
+  ready parent template's rootfs/kernel/manifest under a new name with
+  `capture_condition` + `capture_env` (per-project state baked into the warm
+  snapshot — repo, tokens). No build slot consumed; derived rows carry
+  `buildSpec.derived_from`, capped at 200/org, excluded from the build quota.
+  Content-addressed names make the call idempotent (existing ready row → 200).
+- Capture-condition failure is FATAL for stateful templates: no snapshot,
+  builder deleted, retry next tick; 3 consecutive aborts → template marked
+  `failed` (a doomed condition can't churn builders forever).
+- Client integration pattern (kortix): seed name = `proj-seed-<projectId>-
+  <repoSha12>-<runtimeHash12>` — freshness is content-addressed in the name,
+  lookup via `GET /v1/templates?name=…`; miss → boot default + derive in the
+  background; stale seeds deleted lazily.
 
 > Goal (user's words): "we full-boot e.g. our kortix image, opencode is ready,
 > then we do a mem-replace and spawn that-level thing." On a template you set
