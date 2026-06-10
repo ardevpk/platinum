@@ -162,10 +162,28 @@ Template.fromPythonImage("3.13-slim")
 ## List, get, delete
 
 ```bash
-GET    /v1/templates                # org-scoped list
+GET    /v1/templates                # org-scoped list (?name=<exact> to look one up)
 GET    /v1/templates/:id            # full row with build log
 DELETE /v1/templates/:id            # tombstone; rootfs cleaned by sweeper
 ```
+
+## Derive — warm seeds from a parent template
+
+```bash
+POST /v1/templates/:id/derive
+{ "name": "proj-seed-myproj-ab12cd34ef56",
+  "capture_condition": { "cmd": "curl -fsS localhost:8000/health", "timeoutSec": 240 },
+  "capture_env": { "REPO_URL": "…", "TOKEN": "…" } }
+```
+
+Clones a *ready* parent's rootfs/kernel/manifest under a new name as a
+`capture: stateful` template — no build, no arbitrary paths, so org keys can
+call it. The warm-snapshot machinery boots it with `capture_env`, waits for
+`capture_condition`, snapshots the running VM, and sandboxes created from it
+CoW-fork that warm image (sub-second). `capture_env` is INHERITED BY EVERY
+FORK — scope secrets to what the seed serves. Derived templates don't consume
+the build quota (own cap: 200/org); same-name retries are idempotent (existing
+ready row → `200 {existing: true}`). See [stateful-templates](stateful-templates.md).
 
 ## Floating-tag rejection
 
