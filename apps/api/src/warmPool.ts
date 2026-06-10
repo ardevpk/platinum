@@ -842,7 +842,7 @@ async function maintainOnce(): Promise<void> {
   // Reap spares left behind by previous template versions (capacity leak).
   await reapDeprecatedSpares().catch((e: any) => console.warn(`[warm-pool] reapDeprecatedSpares: ${e?.message}`));
 
-  for (const cfg of effectivePoolConfigs()) {
+  const maintainCfg = async (cfg: PoolConfig): Promise<void> => {
     try {
       // Build the snapshot template on EVERY ready host the first time we
       // see it. Without this, only the first host that ran a builder has
@@ -866,7 +866,7 @@ async function maintainOnce(): Promise<void> {
       // doomed restore_clone commands that sit in_progress for the reconciler's
       // 5-min visibility_timeout (verified on May 21: 25 zombie pool VMs from
       // exactly this race after draining + rebuilding warm-base-256).
-      if (!hostIds.every(h => snapshotsBuiltPerHost.get(`${h}|${cfg.snapshotName}`))) continue;
+      if (!hostIds.every(h => snapshotsBuiltPerHost.get(`${h}|${cfg.snapshotName}`))) return;
 
       // Promote any running spare whose runtime is now ready → claimable.
       await promoteReadySpares(cfg).catch((e: any) => console.warn(`[warm-pool] promote ${cfg.template}: ${e?.message}`));
@@ -912,7 +912,24 @@ async function maintainOnce(): Promise<void> {
     } catch (e: any) {
       console.warn(`[warm-pool] maintain ${cfg.template}/${cfg.ramMb}MB error: ${e.message}`);
     }
-  }
+  };
+
+  // Bounded parallelism ACROSS templates. The old serial sweep let one slow
+  // or doomed capture head-of-line block every other template's snapshot
+  // bake — observed live: a fresh project's seed waited >12 min behind a
+  // rotted seed's 240s abort train plus a dead generation's rebake. Three
+  // workers pull from a shared cursor; per-host order WITHIN one template
+  // stays serial (one builder VM per host at a time, as before).
+  const cfgs = effectivePoolConfigs();
+  let nextCfg = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(3, cfgs.length) }, async () => {
+      while (nextCfg < cfgs.length) {
+        const cfg = cfgs[nextCfg++]!;
+        await maintainCfg(cfg);
+      }
+    }),
+  );
 
   // Garbage-collect pool failed-start leftovers. Each warm-pool builder or
   // refill that fails leaves a row in 'failed-start' state with deleted_at
