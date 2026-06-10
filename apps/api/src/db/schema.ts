@@ -215,6 +215,11 @@ export const templates = pgTable('templates', {
   // OR { cmd: "<shell>" } (exit 0 == ready). Null = snapshot as soon as the
   // in-guest agent answers (vsock up).
   captureCondition: jsonb('capture_condition').$type<{ http?: { port: number; path: string; timeoutSec?: number }; cmd?: string; timeoutSec?: number }>(),
+  // Env vars the CAPTURE BUILDER boots with (capture=stateful only) — lets a
+  // template bake per-project state (cloned repo, tokens) into its warm
+  // snapshot. Forks inherit the snapshot, so anything secret here ends up in
+  // every fork of this template; scope accordingly.
+  captureEnv:       jsonb('capture_env').$type<Record<string, string>>(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Topology/admin filters. Back-ported from prod (migrations/*.sql).

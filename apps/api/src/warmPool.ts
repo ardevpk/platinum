@@ -155,7 +155,7 @@ function effectivePoolConfigs(): PoolConfig[] {
 // production pools so a bug here can't disturb the kortix warm pool.
 const statefulResolved = new Map<string, PoolConfig>(); // template name → cfg
 
-function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; defaultRamMb: number; defaultDiskGb: number; captureCondition: any }): PoolConfig {
+function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; defaultRamMb: number; defaultDiskGb: number; captureCondition: any; captureEnv?: any }): PoolConfig {
   const cc = tpl.captureCondition ?? {};
   return {
     template: tpl.name,
@@ -165,6 +165,9 @@ function statefulCfgFor(tpl: { id: string; name: string; defaultCpu: number; def
     stateful: true,
     readyHttp: cc.http ? { port: cc.http.port, path: cc.http.path, timeoutSec: cc.http.timeoutSec ?? 180 } : undefined,
     readyCmd: cc.cmd,
+    // Capture-time builder env: bakes per-project state (repo, tokens) into
+    // the warm snapshot so forks start with it already present.
+    envVars: (tpl.captureEnv ?? undefined) as Record<string, string> | undefined,
   };
 }
 
