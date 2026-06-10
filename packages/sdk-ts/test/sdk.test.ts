@@ -6,6 +6,11 @@ import { Platinum } from '../src/index';
 const apiUrl = process.env.PT_API_URL ?? 'http://127.0.0.1:3000';
 const token  = process.env.PT_TOKEN ?? 'dev_admin_token_change_me';
 const tpl    = process.env.PT_TEMPLATE ?? 'pt-base';
+const ramMb  = Number(process.env.PT_RAM_MB ?? 768);
+const cpu    = Number(process.env.PT_CPU ?? 1);
+// Images may already serve something on 8000 (e.g. the kortix daemon) —
+// keep the test's throwaway server off the common ports.
+const port   = Number(process.env.PT_PORT ?? 8023);
 
 describe('Platinum SDK e2e', () => {
   const dn = new Platinum({ apiUrl, token });
@@ -16,7 +21,7 @@ describe('Platinum SDK e2e', () => {
   });
 
   test('sandbox lifecycle: create → running → exec → expose → delete', async () => {
-    const sbx = await dn.sandboxes.create({ template: tpl, ram_mb: 768 });
+    const sbx = await dn.sandboxes.create({ template: tpl, cpu, ram_mb: ramMb });
     expect(sbx.id).toMatch(/^sbx_/);
 
     const state = await sbx.waitRunning({ timeoutMs: 30_000 });
@@ -31,8 +36,8 @@ describe('Platinum SDK e2e', () => {
     expect(r2.stdout).toContain('aec-sdk-marker');
 
     // Start http server then expose
-    await sbx.sh('echo via-sdk > /tmp/index.html; cd /tmp; nohup python3 -m http.server 8000 >/tmp/srv.log 2>&1 &  sleep 0.6');
-    const exp = await sbx.expose(8000);
+    await sbx.sh(`mkdir -p /srv/sdkt && echo via-sdk > /srv/sdkt/index.html; cd /srv/sdkt; (setsid python3 -m http.server ${port} >/tmp/srv.log 2>&1 &); sleep 1.5`);
+    const exp = await sbx.expose(port);
     expect(exp.url).toContain('-' + sbx.id.replace(/^sbx_/, '').toLowerCase() + '.');
 
     const body = await fetch(exp.url).then(r => r.text());
