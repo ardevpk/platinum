@@ -51,9 +51,13 @@ async function pickBuildHost(
     if (args.sizeMb > ORG_MAX_SIZE_MB) {
       return Response.json({ error: `size_mb exceeds per-org cap of ${ORG_MAX_SIZE_MB} MB`, code: 'template_size_cap_exceeded', max_size_mb: ORG_MAX_SIZE_MB }, { status: 400 });
     }
+    // Derived templates (/:id/derive) reuse their parent's rootfs — they cost
+    // no build slot, so they must not eat the build quota either (a project
+    // with many warm seeds would otherwise block real image builds).
     const r = await db.execute(sqlExpr`
       SELECT count(*)::int AS count FROM templates
-       WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')`) as any[];
+       WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')
+         AND build_spec->>'derived_from' IS NULL`) as any[];
     const used = Number(r[0]?.count ?? 0);
     if (used >= ORG_MAX_TEMPLATES_DEFAULT) {
       return Response.json({
@@ -311,9 +315,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Cookie-session super-admins use the same view (so dashboard org switch
     // actually changes the list); only bare ADMIN_TOKEN can opt into cross-org.
     const adminCrossOrg = auth.role === 'admin' && !auth.sessionId && c.req.query('org_id') === '*';
-    const where = adminCrossOrg
+    // Optional exact-name filter — clients that content-address template names
+    // (e.g. per-project seeds) look one up without paginating the whole list.
+    const nameFilter = c.req.query('name');
+    const scope = adminCrossOrg
       ? sqlExpr`true`
       : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
+    const where = nameFilter ? sqlExpr`${scope} AND name = ${nameFilter}` : scope;
     // EXCLUDE the multi-KB build_logs blob from the list view. Each row was
     // shipping ~31 KiB of buildLogs that the dashboard's <Templates/> grid
     // never reads — only the (per-template) GET /:id detail page does.
@@ -372,6 +380,88 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       captureEnv: body.captureEnv ?? null,
     }).onConflictDoUpdate({ target: templates.id, set: { state: 'ready' } });
     return c.json({ id, name: body.name, content_hash: body.contentHash ?? actualHash }, 201);
+  })
+  // Derive a STATEFUL child template from a ready parent — same rootfs/kernel/
+  // manifest (no new build, no arbitrary paths, so org keys can call it), new
+  // name + captureCondition + captureEnv. The warm-pool maintain loop sees the
+  // new capture='stateful' row and bakes its warm snapshot (stateful-<id>) on
+  // every ready host automatically; sandboxes created from it CoW-fork that
+  // snapshot. This is how a client bakes per-project state (cloned repo, env)
+  // into a sub-second-fork seed. See docs/stateful-templates.md.
+  //
+  //   POST /v1/templates/:id/derive
+  //   { name, capture_condition?, capture_env?, default_cpu?, default_ram_mb?, default_disk_gb? }
+  .post('/:id/derive', async (c) => {
+    const auth = c.get('auth');
+    const parentId = c.req.param('id');
+    const body = z.object({
+      name: z.string().min(1).max(128).regex(/^[a-zA-Z0-9._-]+$/),
+      capture_condition: z.object({
+        http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
+        cmd: z.string().optional(),
+        timeoutSec: z.number().int().optional(),
+      }).optional(),
+      // INHERITED BY EVERY FORK of the derived template — scope secrets to the
+      // project the seed serves.
+      capture_env: z.record(z.string()).optional(),
+      default_cpu:     z.number().int().min(1).max(16).optional(),
+      default_ram_mb:  z.number().int().min(128).max(32768).optional(),
+      default_disk_gb: z.number().int().min(1).max(100).optional(),
+    }).parse(await c.req.json());
+    const [parent] = await db.select().from(templates).where(eq(templates.id, parentId)).limit(1);
+    if (!parent || (auth.role !== 'admin' && parent.orgId != null && parent.orgId !== auth.orgId)) {
+      return c.json({ error: 'template not found' }, 404);
+    }
+    if (parent.state !== 'ready') {
+      return c.json({ error: `parent template is ${parent.state}, not ready` }, 409);
+    }
+    // Name collision: callers use content-addressed names (seed-<proj>-<sha>),
+    // so an existing ready row under the same name IS the answer — return it.
+    const [collision] = await db.select().from(templates).where(eq(templates.name, body.name)).limit(1);
+    if (collision) {
+      return c.json({ id: collision.id, name: collision.name, state: collision.state, existing: true },
+                    collision.state === 'ready' ? 200 : 409);
+    }
+    // Derived seeds don't consume the build quota (no build slot used) but get
+    // their own generous cap so a runaway client can't insert unbounded rows.
+    if (auth.role !== 'admin') {
+      const r = await db.execute(sqlExpr`
+        SELECT count(*)::int AS count FROM templates
+         WHERE org_id = ${auth.orgId} AND state = 'ready'
+           AND build_spec->>'derived_from' IS NOT NULL`) as any[];
+      if (Number(r[0]?.count ?? 0) >= 200) {
+        return c.json({ error: 'derived template cap reached (200); delete stale seeds first', code: 'derived_template_quota_exceeded' }, 429);
+      }
+    }
+    const id = `tpl_${ulid()}`;
+    await db.insert(templates).values({
+      id,
+      orgId: auth.role === 'admin' ? parent.orgId : auth.orgId,
+      name: body.name,
+      version: parent.version,
+      region: parent.region,
+      kernelPath: parent.kernelPath,
+      rootfsPath: parent.rootfsPath,
+      hostId: parent.hostId,
+      defaultCpu: body.default_cpu ?? parent.defaultCpu,
+      defaultRamMb: body.default_ram_mb ?? parent.defaultRamMb,
+      defaultDiskGb: body.default_disk_gb ?? parent.defaultDiskGb,
+      state: 'ready',
+      contentHash: parent.contentHash,
+      image: parent.image,
+      entrypoint: parent.entrypoint,
+      readyCmd: parent.readyCmd,
+      manifestS3Key: parent.manifestS3Key,
+      manifestSha256: parent.manifestSha256,
+      chunkSize: parent.chunkSize,
+      totalSizeBytes: parent.totalSizeBytes,
+      chunkCount: parent.chunkCount,
+      capture: 'stateful',
+      captureCondition: body.capture_condition ?? parent.captureCondition,
+      captureEnv: body.capture_env ?? null,
+      buildSpec: { derived_from: parent.id },
+    });
+    return c.json({ id, name: body.name, parent_id: parent.id, state: 'ready' }, 201);
   })
   // Build a template from a Docker / OCI image. The control plane inserts a
   // template row with state='building', queues a host_commands entry for the
