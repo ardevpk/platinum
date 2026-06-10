@@ -61,18 +61,49 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 		if len(scrubEnv) > 0 { body["scrub_env"] = scrubEnv }
 		_ = guestSendRaw(sandboxID, body, 5*time.Second)
 	}
-	// 1. Pause
+	// Flush guest page cache to the virtual disk so the rootfs copy below is
+	// a complete point-in-time image (unsynced writes would otherwise exist
+	// only in guest RAM).
+	_, _ = guestExec(sandboxID, []string{"sh", "-c", "sync"}, 10*time.Second)
+
+	// DISK-ONLY snapshot — for EVERY sandbox, not just forks. Two CH v52
+	// device bugs force this (both verified live 2026-06-10):
+	//   1. snapshotting a UFFD-ondemand-restored VM (warm fork) writes a
+	//      memory image that aliases LIVE pages — restores served content
+	//      written AFTER the snapshot;
+	//   2. `ch-remote snapshot` on ANY running VM leaves the guest's
+	//      virtio-blk flush wedged afterwards — in-guest `sync` hangs
+	//      forever, so the snapshotted-and-resumed VM silently loses its
+	//      ability to persist writes.
+	// pause → reflink the rootfs → resume has NEITHER problem (the fork
+	// disk-only path proved the guest stays fully healthy), is faster
+	// (no multi-GB memory write), and gives the product the semantic users
+	// expect: a point-in-time DISK image. Memory imaging remains only where
+	// the VM is killed immediately after (cold-VM stop-snaps, template
+	// warm-capture) — the wedge can't hurt a VM that no longer runs.
+	//
+	// 1. Pause (crash-consistency window for the reflink; the pre-pause
+	//    guest sync above already flushed page cache).
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "pause").CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("pause: %w: %s", err, out)
 	}
-	// 2. Snapshot
-	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "snapshot", "file://"+snapDir).CombinedOutput(); err != nil {
+	// 2. Disk: reflink — instant CoW on XFS. (The old memory-only snapshot
+	// rebuilt restore disks from the TEMPLATE's pristine rootfs, silently
+	// losing every file the user wrote.)
+	if out, err := exec.Command("cp", "--reflink=auto",
+		filepath.Join(v.jailDir, "rootfs.ext4"), filepath.Join(snapDir, "rootfs.ext4")).CombinedOutput(); err != nil {
 		exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").Run() // best-effort resume
-		return nil, fmt.Errorf("snapshot: %w: %s", err, out)
+		return nil, fmt.Errorf("snapshot rootfs copy: %w: %s", err, out)
 	}
 	// 3. Resume
 	if out, err := exec.Command("ch-remote", "--api-socket", v.apiSock, "resume").CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("resume after snapshot: %w: %s", err, out)
+	}
+	// Restore needs cpu/ram for the cold boot (no config.json to read them
+	// from) — persist alongside.
+	snapMetaB, _ := json.Marshal(map[string]any{"diskOnly": true, "cpu": v.cpu, "ramMb": v.ramMb})
+	if err := os.WriteFile(filepath.Join(snapDir, "snap-meta.json"), snapMetaB, 0644); err != nil {
+		return nil, fmt.Errorf("write snap-meta: %w", err)
 	}
 	// Compute snapshot size + a sha256 over its bytes (config.json || state.json
 	// || memory-ranges, in lexical order so the hash is reproducible). The CP
@@ -82,7 +113,15 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 	hasher := sha256.New()
 	var paths []string
 	filepath.Walk(snapDir, func(p string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() { paths = append(paths, p); size += info.Size() }
+		if err == nil && !info.IsDir() {
+			size += info.Size()
+			// The rootfs is EXCLUDED from the manifest hash: it's tens of GB
+			// logical (sparse) and hashing it pushed snapshots from ~4s to
+			// 2m+ (measured). The signature keeps its original scope —
+			// memory/state/config — same trust model as before the disk was
+			// captured at all (and as the unsigned stop-snap path).
+			if filepath.Base(p) != "rootfs.ext4" { paths = append(paths, p) }
+		}
 		return nil
 	})
 	sort.Strings(paths)
@@ -132,6 +171,34 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 	srcSandbox := sandboxID
 	if clone { srcSandbox = sourceSandboxID }
 	snapDir := filepath.Join(dataRoot, "snapshots", srcSandbox, snapshotID)
+
+	// Snapshot-time DISK: snapshots taken since 2026-06-10 carry the rootfs
+	// (snapshotVM reflinks it under pause). Restoring/cloning from THAT is
+	// what makes restore a true point-in-time — the old behavior rebuilt the
+	// disk from the TEMPLATE's pristine rootfs, silently dropping every file
+	// the user wrote since create. Legacy snapshots without it keep the old
+	// (template) source.
+	if snapRootfs := filepath.Join(snapDir, "rootfs.ext4"); func() bool { _, e := os.Stat(snapRootfs); return e == nil }() {
+		rootfsPath = snapRootfs
+	}
+	// Disk-only snapshot (fork-origin source — its memory image would be
+	// garbage, see snapshotVM): cold-boot the snapshot's disk instead of a
+	// CH memory restore. Works identically for restore-in-place and clone.
+	var snapMeta struct {
+		DiskOnly bool `json:"diskOnly"`
+		Cpu      int  `json:"cpu"`
+		RamMb    int  `json:"ramMb"`
+	}
+	if mb, merr := os.ReadFile(filepath.Join(snapDir, "snap-meta.json")); merr == nil {
+		_ = json.Unmarshal(mb, &snapMeta)
+	}
+	if snapMeta.DiskOnly {
+		ip, err := startVM(sandboxID, snapMeta.Cpu, snapMeta.RamMb, 0, 0, kernelPath, rootfsPath, vsockCid, nil)
+		if err != nil { return "", fmt.Errorf("disk-only snapshot boot: %w", err) }
+		log.Printf("[host-agent] sandbox %s restored DISK-ONLY from %s/%s (cold boot of snapshot disk, clone=%v ip=%s)",
+			sandboxID, srcSandbox, snapshotID, clone, ip)
+		return ip, nil
+	}
 
 	// Read the snapshot's config so we can re-create matching pre-conditions
 	cfgBytes, err := os.ReadFile(filepath.Join(snapDir, "config.json"))
