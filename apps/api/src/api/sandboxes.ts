@@ -787,9 +787,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // serving them; cold templates only land where actually needed.
       const tplDirMatch = (tpl.rootfsPath || '').match(/\/templates\/([^/]+)\/rootfs\.ext4$/);
       const preferTemplateDir = tplDirMatch ? tplDirMatch[1] : null;
+      // Warm-snapshot locality: a stateful template forks sub-second ONLY on
+      // a host that already carries its warm snapshot — anywhere else it
+      // cold-boots for seconds. While a (re)baked snapshot propagates host by
+      // host, this keeps spawns landing on the warm hosts instead of playing
+      // the lottery. Resource shape must match the snapshot's, same gate the
+      // restore path applies below.
+      const poolPref = poolConfigForTemplate(tpl.name);
+      const preferSnapshotName =
+        poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
+          && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
+          ? poolPref.snapshotName : null;
       const placement = pinnedHostId
         ? await scheduleOnHost(pinnedHostId, { cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus }, tx)
-        : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion, preferTemplateDir }, tx);
+        : await schedule({ cpu: body.cpu, ramMb: body.ram_mb, diskGb: body.disk_gb, gpus: body.gpus, region: effectiveRegion, preferTemplateDir, preferSnapshotName }, tx);
       if (!placement) { outcome = { kind: 'no_capacity', pinnedHostId }; return; }
 
       const [hostRow] = await tx.select({ region: hosts.region }).from(hosts).where(eq(hosts.id, placement.hostId)).limit(1);
