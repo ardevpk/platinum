@@ -89,6 +89,7 @@ async function tryAllocateOnAnyHost(
   preferTemplateDir: string | null,
   excludeHostIds: string[] | null = null,
   family: string | null = null,
+  preferSnapshotName: string | null = null,
 ): Promise<{ id: string } | undefined> {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const result = await dbOrTx.execute(sql`
@@ -141,6 +142,23 @@ async function tryAllocateOnAnyHost(
       --     within a sub-heartbeat burst.
       -- GREATEST(..., 1) prevents underflow to 0.
       ORDER BY
+        -- Warm-snapshot locality (highest priority): a stateful template's
+        -- sub-second fork only happens on a host that carries its warm
+        -- snapshot — anywhere else degrades to a multi-second cold boot. As
+        -- snapshots propagate host-by-host after a (re)bake, this turns the
+        -- propagation window from a cold-boot lottery into warm-whenever-
+        -- possible. Outranks rootfs locality: a host with the snapshot
+        -- necessarily has the rootfs, but not vice versa.
+        ${preferSnapshotName
+          ? sql`(
+              CASE WHEN EXISTS (
+                SELECT 1 FROM jsonb_array_elements(
+                         COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+                       ) s
+                 WHERE s->>'name' = ${preferSnapshotName}
+              ) THEN 1 ELSE 0 END
+            ) DESC,`
+          : sql``}
         ${preferTemplateDir
           ? sql`(
               CASE WHEN EXISTS (
@@ -195,6 +213,10 @@ export async function schedule(
     // snapshot. Empty/omitted = no family pin (legacy hosts, cold-boot
     // placements where there's no snapshot to preserve).
     family?: string | null;
+    // Warm-snapshot locality (stateful templates): prefer hosts whose
+    // heartbeat'd snapshotTemplates already include this snapshot, so the
+    // spawn forks warm instead of cold-booting. Outranks preferTemplateDir.
+    preferSnapshotName?: string | null;
   },
   tx?: DBOrTx,
 ): Promise<Placement | null> {
@@ -207,8 +229,9 @@ export async function schedule(
   const preferTpl = req.preferTemplateDir && req.preferTemplateDir.length ? req.preferTemplateDir : null;
   const exclude = req.excludeHostIds && req.excludeHostIds.length ? req.excludeHostIds : null;
   const family = req.family && req.family.length ? req.family : null;
+  const preferSnap = req.preferSnapshotName && req.preferSnapshotName.length ? req.preferSnapshotName : null;
 
-  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, datacenters, preferTpl, exclude, family);
+  let row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap);
   if (!row) {
     // Catch the burst case where capacity was just released but
     // cpu_allocated hadn't been zeroed yet — reconcile, then retry the SAME
@@ -217,7 +240,7 @@ export async function schedule(
     // reconcileHostCapacity uses the global db (committed reads); running
     // it inside a tx would just lock the hosts table for ourselves.
     await reconcileHostCapacity().catch(() => {});
-    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, datacenters, preferTpl, exclude, family);
+    row = await tryAllocateOnAnyHost(dbOrTx, req, gpus, datacenters, preferTpl, exclude, family, preferSnap);
     if (!row) return null;
   }
   const vsockCid = await allocVsockCid(row.id, tx);
