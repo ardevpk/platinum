@@ -707,10 +707,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
-    // Refuse if active sandboxes still reference it.
+    // Refuse if active sandboxes still reference it. failed-start rows that
+    // NEVER ran (started_at IS NULL — failed creates, no disk, not retryable)
+    // are corpses kept for audit; they must not pin the template forever.
     const r = await db.execute(sqlExpr`
       SELECT count(*)::int AS count FROM sandboxes
-       WHERE template_id = ${id} AND deleted_at IS NULL`) as any[];
+       WHERE template_id = ${id} AND deleted_at IS NULL
+         AND NOT (state = 'failed-start' AND started_at IS NULL)`) as any[];
     const using = Number(r[0]?.count ?? 0);
     if (using > 0) {
       return c.json({ error: `template still in use by ${using} sandbox(es); delete those first`, code: 'template_in_use', in_use: using }, 409);
@@ -727,6 +730,21 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (and its templateId) intact for audit while releasing the original name.
     const freedName = `${tpl.name}__deleted_${id.slice(4, 12)}`;
     await db.update(templates).set({ state: 'deprecated', name: freedName }).where(eq(templates.id, id));
+    // Stateful templates carry warm snapshots (snapshot-templates/stateful-<id>)
+    // on every host — those dirs are NOT covered by the orphan-template disk
+    // reaper (different directory tree), so drop them explicitly.
+    if (tpl.capture === 'stateful') {
+      const { hosts } = await import('../db/schema');
+      const { enqueueHostCommand } = await import('../hostCommandPolicy');
+      const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`);
+      for (const h of ready as any[]) {
+        await enqueueHostCommand({
+          hostId: h.id, sandboxId: null,
+          op: 'template.drop_snapshot',
+          payload: { name: `stateful-${id}` },
+        });
+      }
+    }
     return c.json({ id, state: 'deprecated' });
   })
 
