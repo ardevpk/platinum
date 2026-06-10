@@ -115,6 +115,17 @@ for H in "${HOSTS[@]}"; do
     tmpfs_b=\$(sudo grep -c 'mount -t tmpfs -o size=50' /opt/platinum/infra/scripts/build-guest-rootfs.sh)
     echo \"    tmpfs in template-from-docker.sh: \$tmpfs_a\"
     echo \"    tmpfs in build-guest-rootfs.sh:  \$tmpfs_b\"
+    # HARD gate: the PR#15 builder fix must be on this host. Without the
+    # chroot kernel-fs mounts, apt cannot run gpgv and silently ships
+    # debian-family templates with no ip/insmod; without the dep gate,
+    # ANY silent install failure ships a broken template. A host left on
+    # the old script keeps manufacturing broken templates — fail the roll.
+    kfs=\$(sudo grep -c 'mount_chroot_kfs' /opt/platinum/infra/scripts/template-from-docker.sh)
+    dgate=\$(sudo grep -c 'PT_DEP_GATE' /opt/platinum/infra/scripts/template-from-docker.sh)
+    echo \"    builder fix markers: chroot-mounts=\$kfs dep-gate=\$dgate\"
+    if [ \"\$kfs\" -lt 2 ] || [ \"\$dgate\" -lt 1 ]; then
+      echo \"    GATE FAIL: synced template-from-docker.sh is missing the chroot-mounts/dep-gate fix (PR#15)\"; exit 14
+    fi
     sudo rm -rf /tmp/pt-staging
 
     # ── health-gated restart ──────────────────────────────────────────────
