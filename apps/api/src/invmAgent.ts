@@ -10,6 +10,7 @@
 // For read_file/write_file the body bytes follow the JSON header inline.
 
 import { connect, type Socket } from "node:net";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { db } from "./db/client";
 import { sandboxes, hosts } from "./db/schema";
@@ -92,6 +93,19 @@ export async function vsockProxyHostFor(sandboxId: string): Promise<string | nul
   try { return new URL(url).hostname; } catch { return null; }
 }
 export const vsockProxyPort: () => number = () => PROXY_PORT;
+
+// Proxy-vs-local decision, per sandbox. PT_VSOCK_PROXY_URL still forces the
+// proxy (legacy single-host toggle). Without it, dial the local unix socket
+// only when CH's per-VM socket actually exists on this box (same-box layout);
+// otherwise route via the per-host HTTPS proxy (vsockProxyURLFor's DB lookup).
+// Previously the local path was unconditional whenever the env var was unset,
+// so a CP on a separate machine from its sandbox hosts dialed a nonexistent
+// local path — `connect ENOENT …/vsock.sock` on every exec/file op, and the
+// reconciler's ping misread the same ENOENT as 'guest-dead'.
+function viaProxy(sandboxId: string): boolean {
+  if (VSOCK_PROXY_URL) return true;
+  return !existsSync(join(VM_DATA_ROOT, sandboxId, "vsock.sock"));
+}
 
 type ExecResult = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string };
 
@@ -197,7 +211,7 @@ export async function freeTempSpaceInvm(sandboxId: string): Promise<{ ok: boolea
 // path (see GAPS.md).
 const MAX_BUFFERED_FILE_BYTES = 256 * 1024 * 1024;
 export async function readFile(sandboxId: string, path: string, timeoutMs = 120000): Promise<{ size: number; mode: number; data: Uint8Array }> {
-  if (VSOCK_PROXY_URL) return readFileViaProxy(sandboxId, path, timeoutMs);
+  if (viaProxy(sandboxId)) return readFileViaProxy(sandboxId, path, timeoutMs);
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader({ op: "read_file", path }));
@@ -260,7 +274,7 @@ async function readFileViaProxy(sandboxId: string, path: string, timeoutMs: numb
 // HTTP body and the proxy passes it verbatim to the in-VM agent; the agent
 // replies with a single framed-JSON ack which our proxy returns.
 export async function writeFile(sandboxId: string, path: string, body: Uint8Array, mode = 0o644, timeoutMs = 120000): Promise<void> {
-  if (VSOCK_PROXY_URL) {
+  if (viaProxy(sandboxId)) {
     const hdr = jsonHeader({ op: "write_file", path, size: body.length, mode });
     const merged = new Uint8Array(hdr.length + body.length);
     merged.set(hdr, 0); merged.set(body, hdr.length);
@@ -524,7 +538,7 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000): Promis
 }
 
 async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {
-  if (VSOCK_PROXY_URL) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs);
+  if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs);
   const sess = await openSession(sandboxId, timeoutMs);
   try {
     await sess.send(jsonHeader(body));

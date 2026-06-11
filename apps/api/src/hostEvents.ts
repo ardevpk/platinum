@@ -26,6 +26,7 @@ export type HostEventKind =
   | 'phantom_reaped'          // heartbeat ownedSandboxes diff → sandbox marked failed-start
   | 'disk_pressure_archive'   // reconciler force-archived a sandbox under fs pressure
   | 'invm_unreachable'        // reconciler can't ping invm-agent on a running sandbox
+  | 'mass_guest_dead'         // every pinged sandbox on a host returned guest-dead in one cycle → reaps suppressed
   | 'warm_pool_fail'          // warm-pool builder didn't reach 'running' before deadline
   | 'host_lost'               // host's last_heartbeat aged past the threshold
   | 'host_recovered'          // host came back after host_lost
