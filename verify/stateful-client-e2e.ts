@@ -157,9 +157,20 @@ console.log(`    create→running ms: [${createMs.join(', ')}]`);
 ok(createMs[Math.floor(createMs.length / 2)] < 3000, 'median create <3s', `median=${createMs[3]}ms`);
 const warmInfos = infos.filter(Boolean) as any[];
 ok(warmInfos.length === 6, 'all forks serve /info');
-const procStarts = new Set(warmInfos.map(x => x.proc_started.toFixed(3)));
-ok(procStarts.size === 1, 'IDENTICAL captured process across all forks (memory restore proof)',
-   `${procStarts.size} distinct proc_started`);
+// Memory proof, multi-host aware: every host bakes its OWN snapshot (own
+// builder process), so forks share proc_started PER HOST — and every fork's
+// process must predate the fork itself.
+const byHost = new Map<string, Set<string>>();
+forks.forEach((f, i) => {
+  if (!f.hostId || !infos[i]) return;
+  if (!byHost.has(f.hostId)) byHost.set(f.hostId, new Set());
+  byHost.get(f.hostId)!.add(infos[i].proc_started.toFixed(3));
+});
+ok([...byHost.values()].every(set => set.size === 1),
+   'forks share the captured process PER HOST (memory restore proof)',
+   [...byHost.entries()].map(([h, s]) => `${h.slice(-6)}:${s.size}`).join(' '));
+ok(warmInfos.every((x, i) => (x.now - x.proc_started) * 1000 > forks[infos.indexOf(x)].ms + 5_000),
+   'every captured process predates its sandbox');
 ok(infos.every((x, i) => x?.live_marker === `m-${RUN}-${i}`),
    'env REPLACED per sandbox (/etc/dnah-env live)', infos.map(x => x?.live_marker).join(','));
 ok(warmInfos.every(x => x.proc_marker === ''), 'capture-time process env unchanged (documented semantics)');
@@ -170,11 +181,14 @@ ok(hostSet.size >= 2, `multi-host warm coverage (${hostSet.size} hosts)`, [...ho
 console.log('\n[4] cold fallback + off-shape + lifecycle');
 for (const f of forks.slice(0, 4)) if (f.id) await del(f.id);   // keep ≤8 in flight
 const cold = await create('cold-1', { skipWarmPool: true });
-const coldInf = cold.id ? await info(cold.id) : null;
+// Cold boots start the app from scratch — give python a moment to bind.
+let coldInf: any = null;
+for (let i = 0; i < 15 && !coldInf && cold.id; i++) { coldInf = await info(cold.id); if (!coldInf) await Bun.sleep(2000); }
 ok(!!coldInf && (coldInf.now - coldInf.proc_started) * 1000 < cold.ms + 10_000,
    'skipWarmPool=true cold-boots a FRESH process and works', JSON.stringify(coldInf)?.slice(0, 80));
 const big = await create('big-1', { cpu: 2, ram_mb: 1024 });
-const bigInf = big.id ? await info(big.id) : null;
+let bigInf: any = null;
+for (let i = 0; i < 15 && !bigInf && big.id; i++) { bigInf = await info(big.id); if (!bigInf) await Bun.sleep(2000); }
 ok(!!bigInf && (bigInf.now - bigInf.proc_started) * 1000 < big.ms + 10_000,
    'off-shape (2c/1g) falls back cold and works');
 const lc = forks[4];
