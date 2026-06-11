@@ -831,6 +831,29 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'not yours' }, 403);
     }
+    // Refuse while a build is actually in flight. Deprecating a building row
+    // frees its name, and the rootfs dir is derived from the name — a same-name
+    // rebuild would race the still-running build writing the SAME
+    // /var/dnah/data/templates/<dir>/rootfs.ext4. Gate on the host command,
+    // not on state='building' alone: a stuck row whose build command already
+    // went terminal (host lost, visibility timeout) has nothing running and
+    // must stay deletable — DELETE is the only escape hatch while builds have
+    // no cancel op. commands/complete refuses to ratify deprecated rows, so a
+    // corpse delete can't be resurrected by a zombie completion either.
+    if (tpl.state === 'building') {
+      const act = await db.execute(sqlExpr`
+        SELECT 1 FROM host_commands
+         WHERE op LIKE 'template.build_%'
+           AND payload->>'templateId' = ${id}
+           AND status IN ('pending', 'in_progress')
+         LIMIT 1`) as any[];
+      if (act.length > 0) {
+        return c.json({
+          error: 'build in progress — wait for it to reach ready/failed before deleting',
+          code: 'build_in_progress',
+        }, 409);
+      }
+    }
     // Refuse if active sandboxes still reference it. failed-start rows that
     // NEVER ran (started_at IS NULL — failed creates, no disk, not retryable)
     // are corpses kept for audit; they must not pin the template forever.
