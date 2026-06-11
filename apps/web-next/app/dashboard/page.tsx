@@ -1089,8 +1089,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   };
   const del = async (id) => {
     // Two-step: require typing "delete" to avoid one-click oblivion.
-    const typed = window.prompt(`Delete ${id}?\n\nThis is irreversible. Type "delete" to confirm:`);
-    if (typed !== 'delete') return;
+    if (!await confirm({
+      title: 'Delete compute unit?',
+      subtitle: id,
+      body: 'The unit is torn down and its disk is freed. This is irreversible.',
+      confirmWord: 'delete', confirmLabel: 'Delete', danger: true,
+    })) return;
     try {
       await api.del(`/v1/sandboxes/${id}`);
       toast.success(`deleted ${id.slice(0, 18)}…`);
