@@ -223,6 +223,19 @@ const snapshotsBuiltPerHost = new Map<string, boolean>();
 // process and the next CP's reconciler can safely sweep what remained.
 export const inflightBuilders = new Set<string>();
 
+// Global concurrent-builder semaphore. Builders clone through the client's
+// git origin (locally: one cloudflared tunnel); too many at once and every
+// capture crawls past its condition budget. 4 = measured sweet spot: host-
+// parallel bakes for one seed (3 hosts) plus one more template in flight.
+let builderSlots = 4;
+const builderWaiters: (() => void)[] = [];
+const acquireBuilderSlot = (): Promise<void> =>
+  builderSlots > 0 ? (builderSlots--, Promise.resolve()) : new Promise((r) => builderWaiters.push(r));
+const releaseBuilderSlot = (): void => {
+  const next = builderWaiters.shift();
+  if (next) next(); else builderSlots++;
+};
+
 // Per-(host,snapshotName) last-failure timestamp + consecutive-failure count.
 // After each failed build, back off [10s, 30s, 2m, 5m] then 5m forever — fast
 // retry on transient blips, slow retry on persistent breakage. Flat 5-min
@@ -586,7 +599,14 @@ async function maintainOnce(): Promise<void> {
       // see it. Without this, only the first host that ran a builder has
       // the snapshot, and provisionPoolVM scheduling onto a different host
       // 500s on restore_clone for that host's lifetime.
-      for (const hostId of hostIds) {
+      // All hosts bake in PARALLEL. Serial host order made a fresh seed's
+      // usable-window = sum of per-host bakes (observed 31s + 19s); the
+      // scheduler's snapshot-locality preference routes forks to whichever
+      // host finishes FIRST, so the window is now one bake, not N. The
+      // global builderSlots semaphore bounds total concurrent builders so a
+      // multi-template burst can't saturate the git proxy again (the 6-
+      // concurrent-clones crawl of 2026-06-11).
+      await Promise.all(hostIds.map(async (hostId) => {
         const k = `${hostId}|${cfg.snapshotName}`;
         // Trust the host's reported inventory: if it already carries this
         // snapshot (heartbeat scan or event-driven completion update), don't
@@ -594,16 +614,19 @@ async function maintainOnce(): Promise<void> {
         if (!snapshotsBuiltPerHost.get(k) && hostSnaps.get(hostId)?.has(cfg.snapshotName)) {
           snapshotsBuiltPerHost.set(k, true);
         }
-        if (snapshotsBuiltPerHost.get(k)) continue;
+        if (snapshotsBuiltPerHost.get(k)) return;
         // Exponential backoff after consecutive failures (see BUILD_BACKOFFS_MS).
         const lastFail = lastBuildFailure.get(k);
         const fails    = buildFailCount.get(k) ?? 0;
         const cooldown = BUILD_BACKOFFS_MS[Math.min(fails, BUILD_BACKOFFS_MS.length) - 1] ?? 0;
-        if (lastFail && Date.now() - lastFail < cooldown) continue;
-        const ok = await buildSnapshotTemplate(cfg, hostId);
-        if (ok) { snapshotsBuiltPerHost.set(k, true); buildFailCount.delete(k); lastBuildFailure.delete(k); }
-        else    { lastBuildFailure.set(k, Date.now()); buildFailCount.set(k, fails + 1); }
-      }
+        if (lastFail && Date.now() - lastFail < cooldown) return;
+        await acquireBuilderSlot();
+        try {
+          const ok = await buildSnapshotTemplate(cfg, hostId);
+          if (ok) { snapshotsBuiltPerHost.set(k, true); buildFailCount.delete(k); lastBuildFailure.delete(k); }
+          else    { lastBuildFailure.set(k, Date.now()); buildFailCount.set(k, fails + 1); }
+        } finally { releaseBuilderSlot(); }
+      }));
 
       // Don't provision until EVERY ready host has the template built. Otherwise
       // schedule() can pick a host that hasn't built it yet and we burn 25
