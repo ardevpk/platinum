@@ -631,6 +631,27 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
   }
   console.log(`[warm-pool] snapshot template '${cfg.snapshotName}' built`);
   captureAborts.delete(cfg.snapshotName);
+  // Authoritative presence update. The heartbeat's snapshotTemplates scan
+  // ships on a 30s cadence, so for up to 30s after a bake the spawn gate AND
+  // the scheduler's snapshot-locality preference read STALE host metadata and
+  // cold-boot right past a freshly built snapshot (caught live 2026-06-11:
+  // snapshot built at :18, session at :26 cold-booted on the very host that
+  // had it). We KNOW the build just completed on this host — record it now;
+  // the periodic scan remains the reconciler for deletions/external changes.
+  await db.execute(sql`
+    UPDATE ${hosts}
+       SET metadata = jsonb_set(
+             COALESCE(metadata, '{}'::jsonb), '{snapshotTemplates}',
+             COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
+               || jsonb_build_array(jsonb_build_object('name', ${cfg.snapshotName})),
+             true)
+     WHERE id = ${placement.hostId}
+       AND NOT EXISTS (
+         SELECT 1 FROM jsonb_array_elements(
+                  COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)) s
+          WHERE s->>'name' = ${cfg.snapshotName}
+       )
+  `).catch((e: any) => console.warn(`[warm-pool] presence update for ${cfg.snapshotName}@${placement.hostId}: ${e?.message}`));
   return true;
   } finally {
     inflightBuilders.delete(builderId);
