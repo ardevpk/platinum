@@ -921,6 +921,46 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ ok: true, duplicate: true });
     }
 
+    // Synthetic completions. watchCHExit (host-agent) posts commandId
+    // 'synthetic-death-<sbx>' when a CH process dies UNEXPECTEDLY — there is
+    // no host_commands row to finalize, so the generic transaction below hits
+    // its 0-rows-finalized guard and SILENTLY DROPPED the stateUpdate: the
+    // dead VM's row stayed 'running' until a reaper guessed (and the ping
+    // reaper's guess used to soft-delete it — the sandbox just vanished).
+    // Apply the transition directly, idempotently: only a live-state row on
+    // THIS host flips, so a late/duplicate notification can't clobber a row
+    // that already converged (e.g. the user /stop'd in the meantime).
+    if (!origCmd && body.commandId.startsWith('synthetic-death-') && body.sandboxStateUpdate?.state === 'failed-start') {
+      const u = body.sandboxStateUpdate;
+      const flipped = await db.execute(sql`
+        UPDATE ${sandboxes}
+           SET state = 'failed-start',
+               stopped_at = NOW(),
+               error_message = ${u.errorMessage ?? 'host-agent: CH process exited'}
+         WHERE id = ${u.sandboxId} AND host_id = ${hostId} AND deleted_at IS NULL
+           AND state IN ('running', 'starting', 'resuming')
+        RETURNING id, cpu, ram_mb, disk_gb, gpus
+      `);
+      const dead = (flipped as any[])[0];
+      if (dead) {
+        await releaseCapacity(hostId, dead.cpu, dead.ram_mb, dead.disk_gb, dead.gpus ?? 0).catch(() => {});
+        const { volumes } = await import('../db/schema');
+        await db.update(volumes).set({ attachedTo: null, state: 'available' })
+          .where(eq(volumes.attachedTo, u.sandboxId)).catch(() => {});
+        const { recordHostEvent } = await import('../hostEvents');
+        recordHostEvent({
+          hostId,
+          sandboxId: u.sandboxId,
+          kind: 'ch_died',
+          severity: 'error',
+          message: u.errorMessage ?? 'CH process exited unexpectedly',
+          context: { synthetic: true },
+        });
+        console.warn(`[hosts] synthetic CH-death applied: ${u.sandboxId} → failed-start (host=${hostId})`);
+      }
+      return c.json({ ok: true, synthetic: true, applied: !!dead });
+    }
+
     // Auto-retry on transient failures: if the agent reported 'failed' AND
     // the command has retry budget left, re-enqueue (status=pending,
     // picked_at=null, attempts+1) instead of finalizing. The host-agent's
