@@ -23,6 +23,34 @@ What's live (2026-06-10):
   lookup via `GET /v1/templates?name=…`; miss → boot default + derive in the
   background; stale seeds deleted lazily.
 
+## The two-layer recipe (any client — no platform changes needed)
+
+**Layer 1 — generic warm base ("mem + env replace").** Build your template
+with `capture: 'stateful'` (`POST /v1/templates/from-build` accepts the same
+`capture`/`capture_condition`/`capture_env` trio as register). The baker
+boots one builder VM, waits for your condition, snapshots the RUNNING VM —
+memory included — and every `create` CoW-forks that image (~0.4s to
+running). At fork, the platform writes the sandbox's own `envVars` to
+`/etc/dnah-env`. **Env-replace contract:** processes frozen in the snapshot
+keep their capture-time environment; your app reads `/etc/dnah-env` (or
+re-execs on change) to adopt per-sandbox values — that part is the guest
+image's job, ~30 lines (kortix's daemon is the reference implementation).
+If your runtime needs no per-sandbox data work, EVERY sandbox — including
+the first — is warm.
+
+**Layer 2 — per-customer seeds.** When readiness depends on per-customer
+data (a cloned repo, a hydrated DB), derive a child per customer:
+`POST /v1/templates/:id/derive` with `capture_env` carrying that customer's
+config. The baker captures a fully-hydrated VM (~20-40s, background); forks
+of it skip the data work entirely (~1-2s usable). Content-address the seed
+name with whatever defines freshness for you (kortix: repo SHA × runtime
+hash) so staleness is a cache-miss, not a correctness bug.
+
+E2E-proven by `verify/stateful-client-e2e.ts` (run it against prod with an
+org key): memory survives the fork (process older than the sandbox), env
+replaced per sandbox, multi-host warm coverage, cold fallback, lifecycle,
+and the no-junk-capture guarantee.
+
 > Goal (user's words): "we full-boot e.g. our kortix image, opencode is ready,
 > then we do a mem-replace and spawn that-level thing." On a template you set
 > `capture: stateful` and a **capture condition** (a command / HTTP check). When
