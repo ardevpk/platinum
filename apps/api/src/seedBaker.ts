@@ -16,7 +16,7 @@ import { cfgNumber, K } from "./config";
 import { resolveRegionToDatacenters } from "./regions";
 import { enqueueHostCommand } from "./hostCommandPolicy";
 
-export const BUILDER_ORG_ID = "org_pool_warm_internal"  // value kept for existing DB rows;
+export const BUILDER_ORG_ID = "org_pool_warm_internal"; // value kept for existing DB rows
 
 type SnapshotConfig = {
   template: string;     // template name (kernel + rootfs)
@@ -44,6 +44,11 @@ type SnapshotConfig = {
   readyCmdTimeoutSec?: number;  // default 180
 };
 
+// DEPRECATION DEBT: the two hardcoded kortix entries below predate stateful
+// capture. The generic, client-agnostic replacement is capture='stateful' on
+// the template itself (settable via /from-build and /derive) — any tenant
+// gets identical warm-bake behavior with zero platform changes. Remove these
+// once kortix's flows are confirmed off them.
 export const SNAPSHOT_CONFIGS: SnapshotConfig[] = [
   // NOTE: no pt-base entry. The legacy one (1c/256M, "warm-base-256")
   // referenced a template generation that no longer exists; worse, a
