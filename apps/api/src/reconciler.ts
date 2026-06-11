@@ -55,6 +55,9 @@ const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','
 // doesn't trip a reconcile.
 const phantomMisses = new Map<string, number>();
 let phantomTickCounter = 0;
+// Consecutive cycles in which EVERY pinged candidate on a host returned
+// 'guest-dead' — feeds the mass-guest-dead circuit breaker below.
+const hostAllDeadStreak = new Map<string, number>();
 
 let started = false;
 
@@ -396,18 +399,52 @@ async function cycle(): Promise<void> {
   // that's a CP→host connectivity problem (firewall, TLS rotation, mTLS cert
   // gap, network blip) — not a guest-side failure. We log it loudly so ops
   // sees it, but we do NOT reap any sandbox on that host.
-  const hostStats = new Map<string, { unreach: number; total: number }>();
+  const hostStats = new Map<string, { unreach: number; dead: number; total: number }>();
   for (let i = 0; i < rows.length; i++) {
     const h = rows[i].host_id as string | null;
     if (!h) continue;
-    const s = hostStats.get(h) ?? { unreach: 0, total: 0 };
+    const s = hostStats.get(h) ?? { unreach: 0, dead: 0, total: 0 };
     s.total++;
     if (results[i] === 'host-unreachable') s.unreach++;
+    if (results[i] === 'guest-dead') s.dead++;
     hostStats.set(h, s);
   }
+  // Mass-guest-dead circuit breaker. When EVERY pinged candidate on a host
+  // (≥3 of them) comes back 'guest-dead' in the same cycle, the far more
+  // likely explanation is a broken CP→guest path (proxy misroute, vsock-proxy
+  // cert/auth gap, host-side jail relocation) than 3+ guests dying in the
+  // same 10 s window — verified incident 2026-06-11: a misrouted ping path
+  // returned ENOENT/'guest-dead' for every sandbox and the reaper destroyed
+  // 12 healthy VMs. Suppress reaping for that host and emit a host_event so
+  // ops sees it. Escape hatch: if the all-dead condition PERSISTS ~5 min
+  // (30 cycles) the verdict is almost certainly real (host up, host-agent
+  // answering, guests consistently gone) — resume reaping so genuinely dead
+  // fleets still converge. Counter resets the moment any guest answers.
+  const suppressDead = new Set<string>();
   for (const [hostId, s] of hostStats) {
     if (s.total >= 3 && s.unreach === s.total) {
       console.log(`[reconciler] host ${hostId}: ${s.unreach}/${s.total} pings host-unreachable — CP→host comms broken, suppressing reaps on this host`);
+    }
+    if (s.total >= 3 && s.dead === s.total) {
+      const streak = (hostAllDeadStreak.get(hostId) ?? 0) + 1;
+      hostAllDeadStreak.set(hostId, streak);
+      if (streak <= 30) {
+        suppressDead.add(hostId);
+        console.warn(`[reconciler] host ${hostId}: ${s.dead}/${s.total} pings guest-dead in one cycle — likely CP→guest path failure, suppressing reaps (streak ${streak}/30)`);
+        const { recordHostEvent } = await import('./hostEvents');
+        recordHostEvent({
+          hostId,
+          kind: 'mass_guest_dead',
+          severity: 'error',
+          message: `all ${s.dead} pinged sandboxes returned guest-dead in one cycle — reaps suppressed; check CP→guest vsock path`,
+          context: { dead: s.dead, total: s.total, streak },
+          dedupeWithinMinutes: 60,
+        });
+      } else {
+        console.warn(`[reconciler] host ${hostId}: all-guest-dead persisted ${streak} cycles — treating as real, reaping resumes`);
+      }
+    } else {
+      hostAllDeadStreak.delete(hostId);
     }
   }
   for (let i = 0; i < rows.length; i++) {
@@ -419,17 +456,29 @@ async function cycle(): Promise<void> {
     // the guest — must not reap. Leave the miss counter as-is so a transient
     // blip doesn't reset progress against a genuinely hung guest.
     if (r === 'host-unreachable') continue;
+    // Circuit breaker tripped for this host — don't even count the miss;
+    // a path-level failure says nothing about the individual guest.
+    if (row.host_id && suppressDead.has(row.host_id)) continue;
     // 'guest-dead': host-agent reached, vsock socket missing or guest didn't
     // reply. This IS a guest-side failure; count toward reaping.
     const misses = (phantomMisses.get(id) ?? 0) + 1;
     phantomMisses.set(id, misses);
     if (misses >= 3) {
+      // NO deleted_at here — same rule the heartbeat phantom reaper
+      // (hosts.ts) already follows: leave a VISIBLE failed-start tombstone.
+      // GET /v1/sandboxes and the dashboard filter deleted_at IS NULL, so
+      // stamping deleted_at made wrongly-reaped sandboxes vanish without a
+      // trace (verified incident 2026-06-11, 12 healthy VMs). The
+      // failed-start TTL purge below ages tombstones out via
+      // COALESCE(deleted_at, stopped_at). state='running' guard: a
+      // concurrent /stop may have transitioned the row between the ping
+      // and this write — don't clobber it back to failed-start.
       await db.execute(sql`
         UPDATE ${sandboxes}
            SET state = 'failed-start',
                error_message = 'reconcile: invm-agent unreachable',
-               deleted_at = NOW()
-         WHERE id = ${id} AND deleted_at IS NULL
+               stopped_at = NOW()
+         WHERE id = ${id} AND deleted_at IS NULL AND state = 'running'
       `);
       if (row.host_id) {
         await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
@@ -662,11 +711,14 @@ async function cycle(): Promise<void> {
     // accumulate in admin views + GET /v1/sandboxes responses. Tunable via
     // PT_FAILED_START_TTL_HOURS (default 24).
     const failedStartTTL = Math.max(1, parseInt(process.env.PT_FAILED_START_TTL_HOURS ?? '24'));
+    // COALESCE(deleted_at, stopped_at): reaper-minted tombstones (ping +
+    // heartbeat phantom reapers) deliberately leave deleted_at NULL so the
+    // row stays visible — they age out here via the stopped_at the reap
+    // stamped. created_at backstop for legacy rows with neither.
     const reapedFailedStart = await db.execute(sql`
       DELETE FROM ${sandboxes}
        WHERE state = 'failed-start'
-         AND deleted_at IS NOT NULL
-         AND deleted_at < NOW() - (${failedStartTTL} || ' hours')::INTERVAL
+         AND COALESCE(deleted_at, stopped_at, created_at) < NOW() - (${failedStartTTL} || ' hours')::INTERVAL
        RETURNING id
     `);
     if ((reapedFailedStart as any[]).length > 0) {
