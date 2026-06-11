@@ -15,7 +15,9 @@ import { open } from 'node:fs/promises';
 // host disk. Admins build the cluster-wide images (dnah-base, kortix-computer)
 // without these limits.
 const ORG_MAX_TEMPLATES_DEFAULT = parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10');
-const ORG_MAX_SIZE_MB           = parseInt(process.env.PT_ORG_MAX_TEMPLATE_MB ?? '8192');
+// Exported so the rootfs-cap regression test can assert the enqueued payload
+// carries exactly this value (load-order-independent, unlike re-reading env).
+export const ORG_MAX_SIZE_MB    = parseInt(process.env.PT_ORG_MAX_TEMPLATE_MB ?? '8192');
 
 // Tags that mean "give me whatever's current" — they re-resolve over time and
 // destroy build reproducibility. We reject both the template version and the
@@ -259,6 +261,10 @@ export async function resolveImageSpecToTemplate(
       baseImage: spec.base_image, steps: spec.steps ?? [],
       entrypoint: spec.entrypoint ?? null, readyCmd: spec.ready_cmd ?? null,
       sizeMb: spec.size_mb ?? 1024, rootfsPath,
+      // Per-org cap enforced on the host against the post-grow size (see
+      // /from-image). Inline-image builds on POST /v1/sandboxes route through
+      // here, so without it they shared the same bypass. 0 = unlimited admins.
+      maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
     },
   });
 
@@ -554,6 +560,11 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         image: body.image,
         entrypoint: body.entrypoint ?? null,
         sizeMb: body.size_mb,
+        // Per-org rootfs cap, enforced on the host against the size the build
+        // ACTUALLY needs after auto-grow — closes the under-declare bypass where
+        // a small size_mb passes the CP check but a large image grows past the
+        // cap. 0 = unlimited for admins (cluster-wide images). See /from-build.
+        maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
         rootfsPath: expectedRootfs,
       },
     });
@@ -641,6 +652,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         baseImage: body.base_image, steps: body.steps,
         entrypoint: body.entrypoint ?? null, readyCmd: body.ready_cmd ?? null,
         sizeMb: body.size_mb, rootfsPath,
+        // Per-org cap enforced on the host against the post-grow size (see
+        // /from-image). 0 = unlimited for admins.
+        maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
       },
     });
     return c.json({
