@@ -31,7 +31,7 @@ import { db } from './db/client';
 import { sandboxes, hostCommands, volumes, hosts } from './db/schema';
 import { sql, eq } from 'drizzle-orm';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
-import { POOL_ORG_ID, inflightBuilders } from './warmPool';
+import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
 
@@ -226,7 +226,7 @@ async function cycle(): Promise<void> {
       JOIN hosts h ON h.id = s.host_id
      WHERE s.state IN ('running', 'starting', 'resuming')
        AND s.deleted_at IS NULL
-       AND s.org_id <> ${POOL_ORG_ID}
+       AND s.org_id <> ${BUILDER_ORG_ID}
        AND h.state = 'lost'
        AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
      LIMIT 50
@@ -351,7 +351,7 @@ async function cycle(): Promise<void> {
      WHERE s.state = 'running'
        AND s.internal_ip IS NOT NULL
        AND s.deleted_at IS NULL
-       AND ( s.org_id = ${POOL_ORG_ID}
+       AND ( s.org_id = ${BUILDER_ORG_ID}
              ${userPingTick ? sql`OR s.started_at < NOW() - INTERVAL '60 seconds'` : sql`AND false`} )
        AND s.started_at IS NOT NULL
        AND s.started_at < NOW() - INTERVAL '30 seconds'
@@ -1086,7 +1086,7 @@ async function reconcileStuckTransitions(): Promise<void> {
       LEFT JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.state IN ('stopping','starting','resuming')
        AND s.deleted_at IS NULL
-       AND s.org_id <> ${POOL_ORG_ID}
+       AND s.org_id <> ${BUILDER_ORG_ID}
        AND l.status IN ${TERMINAL_STATUS_SQL}
   `) as any[];
   for (const row of rows) {
