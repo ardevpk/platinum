@@ -14,7 +14,7 @@ import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
-import { startPoolMaintenance } from './warmPool';
+import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox } from './billing';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
@@ -1113,7 +1113,7 @@ startConfigRefresh();
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
 // Fail-open: if leadership can't be determined, they start anyway (see leader.ts).
 runAsLeader(() => {
-  startPoolMaintenance();
+  startSeedBaker();
   startReconciler();
   startBillingSampler();
   startStatusSampler();

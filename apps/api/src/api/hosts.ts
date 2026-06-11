@@ -1196,7 +1196,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // rootfs (caught live 2026-06-10: a fixed template's forks still ran
         // the broken build). Drop the snapshot on every host and re-capture.
         if (isDone && t?.capture === 'stateful') {
-          const { invalidateStatefulSnapshot } = await import('../warmPool');
+          const { invalidateStatefulSnapshot } = await import('../seedBaker');
           void invalidateStatefulSnapshot(t.id).catch((e: any) =>
             console.warn(`[stateful] snapshot invalidation for ${t.id}: ${e?.message ?? e}`));
         }

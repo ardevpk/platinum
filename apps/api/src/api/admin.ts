@@ -10,7 +10,7 @@ import { db } from '../db/client';
 import { hosts, auditEvents } from '../db/schema';
 import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
-import { captureStatefulTemplate } from '../warmPool';
+import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
 import { effectiveConfig, setConfig, resetConfig } from '../config';
 

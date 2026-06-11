@@ -9,7 +9,7 @@ import { sandboxes, templates, hosts, auditEvents, snapshots, volumes } from '..
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, shareRequest } from '../invmAgent';
-import { tryClaim as tryWarmClaim, POOL_CONFIGS, poolConfigForTemplate } from '../warmPool';
+import { snapshotConfigForTemplate } from '../seedBaker';
 import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
@@ -23,7 +23,7 @@ import { REGIONS, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, pu
 // overcommit a host (RAM isn't overcommittable → host OOM kills neighbour VMs).
 // Always on: leaving overcommit protection behind a flag is the indefensible
 // part — an OOM cascade is a worse availability outcome than a predictable 503.
-import { POOL_ORG_ID } from '../warmPool';
+import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { err } from '../apiError';
@@ -613,7 +613,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // at 4 (runtime), and every spawn missed the 6 warm VMs sitting full.
     // Template defaults remain authoritative for templates that don't have
     // a pool config, and any explicit caller spec always wins.
-    const pool = poolConfigForTemplate(tpl.name);
+    const pool = snapshotConfigForTemplate(tpl.name);
     const body = {
       ...raw,
       cpu:     raw.cpu     ?? pool?.cpu   ?? tpl.defaultCpu     ?? 1,
@@ -686,7 +686,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'volume_bad';        volId: string; state: string }
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
-      | { kind: 'warm';   claimed: NonNullable<Awaited<ReturnType<typeof tryWarmClaim>>> }
       | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean; vols: { id: string; backingPath: string; mountPath: string }[] };
 
     let outcome!: SpawnOutcome;
@@ -715,31 +714,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              AND state IN ('provisioning', 'starting')
         `) as any;
         if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
-      }
-
-      // Fast path: claim a pre-booted VM from the warm pool. Skipped when the
-      // user wants volumes (pool VMs have none), GPUs (pool VMs have none),
-      // or explicitly asks for cold-boot via skipWarmPool=true (e.g. callers
-      // who need virtio-fs at /mnt/dnah-share, which warm-pool VMs lack).
-      if (body.volume_ids.length === 0 && body.gpus === 0 && !body.skipWarmPool) {
-        const claimed = await tryWarmClaim(auth.orgId, tpl.id, body.cpu, body.ram_mb, body.disk_gb, effectiveRegion, tx);
-        if (claimed) {
-          // Propagate user-supplied lifecycle / language / env / type to the
-          // warm-claimed row. The pool VM doesn't have these — we set them now.
-          await tx.execute(sqlExpr`
-            UPDATE ${sandboxes}
-               SET auto_stop_minutes  = ${body.auto_stop_minutes},
-                   auto_archive_days  = ${body.auto_archive_days},
-                   auto_delete_days   = ${body.auto_delete_days},
-                   last_activity_at   = NOW(),
-                   language           = ${body.language ?? null},
-                   env_vars           = ${JSON.stringify(body.envVars)}::jsonb,
-                   type               = ${body.type}
-             WHERE id = ${claimed.id}
-          `);
-          outcome = { kind: 'warm', claimed };
-          return;
-        }
       }
 
       // Cold-boot path: resolve volumes (host-pin), schedule, INSERT.
@@ -793,7 +767,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // host, this keeps spawns landing on the warm hosts instead of playing
       // the lottery. Resource shape must match the snapshot's, same gate the
       // restore path applies below.
-      const poolPref = poolConfigForTemplate(tpl.name);
+      const poolPref = snapshotConfigForTemplate(tpl.name);
       const preferSnapshotName =
         poolPref?.stateful && cfgBool(K.STATEFUL_TEMPLATES)
           && poolPref.cpu === body.cpu && poolPref.ramMb === body.ram_mb && poolPref.diskGb === body.disk_gb
@@ -856,7 +830,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // this restore path IS the spawn fast-path. Require an exact resource match:
       // the snapshot was built at cfg.cpu/ram/disk; restoring it at a different
       // shape would mismatch the guest, so fall back to cold-boot in that case.
-      const poolCfg = poolConfigForTemplate(tpl.name);
+      const poolCfg = snapshotConfigForTemplate(tpl.name);
       const cfg = (poolCfg && poolCfg.cpu === body.cpu && poolCfg.ramMb === body.ram_mb && poolCfg.diskGb === body.disk_gb)
         ? poolCfg : undefined;
       let hostHasSnapshot = false;
@@ -951,75 +925,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'no capacity', region: effectiveRegion, pinned_host: outcome.pinnedHostId }, 503);
     }
 
-    if (outcome.kind === 'warm') {
-      const claimed = outcome.claimed;
-      // Push env into the running guest via vsock writeFile + dnah-apply-env.
-      // Warm-pool VMs are CoW restores of a snapshot that froze its env at
-      // build time (the pool's static envVars from POOL_CONFIGS); per-session
-      // env is invisible to the already-running supervisor until we run the
-      // in-rootfs propagator that:
-      //   1. overwrites /etc/environment (PAM-loaded shells)
-      //   2. writes per-key files into /run/s6/container_environment/ (s6
-      //      with-contenv envdir — what svc-kortix-master actually reads)
-      //   3. s6-svc -r svc-kortix-master so the new env actually exec()s
-      //
-      // writeFile stays foreground — the file MUST land before apply-env runs.
-      // dnah-apply-env is now fired-and-forgotten: the script's last step
-      // (s6-svc -r) is non-blocking on the in-guest side already, so waiting
-      // for the exec to return doesn't buy us "service has the new env" — it
-      // only adds a vsock RTT (~200-500 ms) to the 201 response. Callers that
-      // need the service to be actually-ready poll the in-VM health endpoint
-      // anyway (e.g. Kortix's /kortix/health gate), so the 201 isn't a
-      // "service ready" signal — it's a "VM running, env staged" one.
-      const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-      // Don't gate on claimed.internalIp — writeFile routes by sandbox-id→host
-      // (vsockProxyURLFor), working regardless of internal_ip. The old gate
-      // skipped the per-session env-write for a freshly restore_cloned spare
-      // whose internal_ip wasn't populated yet at claim, leaving it generic.
-      if (Object.keys(body.envVars).length) {
-        const lines = Object.entries(body.envVars)
-          .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v))
-          .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
-        await writeFile(claimed.id, '/etc/dnah-env', new TextEncoder().encode(lines), 0o644)
-          .catch((e) => console.warn('[/etc/dnah-env write]', claimed.id, e?.message ?? e));
-        fireForget('dnah-apply-env',
-          execInvm(claimed.id, ['/sbin/dnah-apply-env'], 5000)
-            .catch((e) => console.warn('[dnah-apply-env exec]', claimed.id, e?.message ?? e))
-            .then(() => undefined),
-        );
-      }
-      // Per-template override hook still available (e.g. extra service bounces
-      // beyond svc-kortix-master). dnah-apply-env handles the common case.
-      const { poolConfigForTemplate } = await import('../warmPool');
-      const pcfg = poolConfigForTemplate(tpl.name);
-      if (pcfg?.postClaimExec) {
-        fireForget("postClaimExec", execInvm(claimed.id, pcfg.postClaimExec, 5000));
-      }
-      if (body.ssh_keys.length && claimed.internalIp) {
-        const keys = body.ssh_keys.join('\n') + '\n';
-        await writeFile(claimed.id, '/root/.ssh/authorized_keys', new TextEncoder().encode(keys), 0o600).catch((e) => console.warn('[ssh-keys write]', claimed.id, e?.message ?? e));
-      }
-      fireForget('audit', audit(auth, 'sandbox.create.warm', claimed.id, c));
-      fireForget('emitCreate', emitCreate(auth.orgId, claimed.id, body.cpu, body.ram_mb, body.disk_gb));
-      fireForget('webhook.sandbox.created.warm', import('../webhookEmitter').then(({ fireWebhook }) =>
-        fireWebhook(auth.orgId, 'sandbox.created', {
-          sandbox_id: claimed.id, host_id: claimed.hostId, template: tpl.name,
-          cpu: body.cpu, ram_mb: body.ram_mb, disk_gb: body.disk_gb, warm: true,
-        })));
-      const finalState = await maybeWait(c, claimed.id, claimed.state, body.wait);
-      // Inline expose, same-RTT as create. Only when caller asked AND we're
-      // actually running — if maybeWait timed out at a transient state, the
-      // proxy route wouldn't be wired yet, so let the caller hit the
-      // standalone /expose once they see state=running themselves.
-      let exposed: ExposedPort[] | undefined;
-      if (body.expose && body.expose.length && finalState === 'running') {
-        const [latest] = await db.select({ metadata: sandboxes.metadata, exposedPorts: sandboxes.exposedPorts })
-          .from(sandboxes).where(eq(sandboxes.id, claimed.id)).limit(1);
-        exposed = await exposePorts(claimed.id, latest?.metadata, latest?.exposedPorts ?? null, body.expose);
-      }
-      return c.json({ id: claimed.id, state: finalState, host_id: claimed.hostId, warm: true, ...(exposed ? { exposed } : {}) }, 201);
-    }
-
     // cold-boot post-tx side effects
     const { sbxId, placement, useRestore } = outcome;
     if (body.ssh_keys.length > 0) {
@@ -1070,8 +975,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         execInvm(sbxId, ['/sbin/dnah-apply-env'], 5000)
           .catch((e) => console.warn('[restore dnah-apply-env]', sbxId, e?.message ?? e))
           .then(() => undefined));
-      const pcfgR = poolConfigForTemplate(tpl.name);
-      if (pcfgR?.postClaimExec) fireForget('postClaimExec-restore', execInvm(sbxId, pcfgR.postClaimExec, 5000));
     }
     let exposed: ExposedPort[] | undefined;
     if (body.expose && body.expose.length && finalState === 'running') {
@@ -1118,7 +1021,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       stateFilter ? eq(sandboxes.state, stateFilter as any) : sqlExpr`true`,
       // Hide pool VMs from normal callers — they're internal. Admin sees
       // them only when explicitly asking for cross-org.
-      adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${POOL_ORG_ID}`,
+      adminCrossOrg ? sqlExpr`true` : sqlExpr`org_id != ${BUILDER_ORG_ID}`,
     );
     const rows = await db.select().from(sandboxes).where(where).orderBy(desc(sandboxes.createdAt)).limit(limit).offset(offset);
     // Inline-resolve template name for the UI (avoids a separate round-trip per
