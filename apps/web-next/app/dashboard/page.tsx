@@ -247,7 +247,10 @@ function ConfirmHost() {
   }, []);
   if (!active) return null;
   const { opts, resolve } = active;
-  const wordOk = !opts.confirmWord || typed.trim() === opts.confirmWord;
+  // Case-insensitive: the label is styled `uppercase`, so users naturally type
+  // the word as DISPLAYED — a lowercase resource name then never matched and
+  // the confirm button sat silently disabled (no request ever fired).
+  const wordOk = !opts.confirmWord || typed.trim().toLowerCase() === String(opts.confirmWord).toLowerCase();
   const close = (val) => { setActive(null); resolve(val); };
   const danger = !!opts.danger;
   return h(Modal, {
@@ -266,7 +269,9 @@ function ConfirmHost() {
     opts.body && h('div', { className: 'text-[13px] text-zinc-300 whitespace-pre-line' }, opts.body),
     opts.confirmWord && h('div', { className: 'mt-4 flex flex-col gap-1' },
       h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' },
-        'Type ', h('code', { className: 'text-zinc-300' }, opts.confirmWord), ' to confirm'),
+        // normal-case: show the word VERBATIM — the parent span is `uppercase`,
+        // which displayed lowercase names as caps and misled the user's typing.
+        'Type ', h('code', { className: 'text-zinc-300 normal-case' }, opts.confirmWord), ' to confirm'),
       h('input', {
         autoFocus: true,
         value: typed, onChange: e => setTyped(e.target.value),
