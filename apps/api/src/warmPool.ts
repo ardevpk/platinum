@@ -643,7 +643,7 @@ async function buildSnapshotTemplate(cfg: PoolConfig, targetHostId?: string): Pr
        SET metadata = jsonb_set(
              COALESCE(metadata, '{}'::jsonb), '{snapshotTemplates}',
              COALESCE(metadata->'snapshotTemplates', '[]'::jsonb)
-               || jsonb_build_array(jsonb_build_object('name', ${cfg.snapshotName})),
+               || jsonb_build_array(jsonb_build_object('name', ${cfg.snapshotName}::text)),
              true)
      WHERE id = ${placement.hostId}
        AND NOT EXISTS (
