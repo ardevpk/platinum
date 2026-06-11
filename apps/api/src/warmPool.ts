@@ -843,14 +843,24 @@ async function reapDeprecatedSpares(): Promise<void> {
 
 async function maintainOnce(): Promise<void> {
   // Discover ready hosts so we can ensure the snapshot template exists on
-  // each one before refilling there.
+  // each one before refilling there — WITH each host's reported snapshot
+  // inventory, so we can seed the in-memory built-cache from reality instead
+  // of re-baking everything after every CP restart (each "re-bake" is a full
+  // builder VM boot + condition wait + snapshot; a deploy used to trigger
+  // hosts × templates of them, starving fresh seeds for many minutes).
   const readyHosts = await db.execute(sql`
-    SELECT id FROM ${hosts}
+    SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps
+      FROM ${hosts}
      WHERE state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
   `);
   const hostIds: string[] = (readyHosts as any[]).map(r => r.id);
   if (!hostIds.length) return;
+  const hostSnaps = new Map<string, Set<string>>();
+  for (const r of readyHosts as any[]) {
+    const arr = typeof r.snaps === 'string' ? JSON.parse(r.snaps) : (r.snaps ?? []);
+    hostSnaps.set(r.id, new Set((arr as any[]).map((s) => s?.name).filter(Boolean)));
+  }
 
   // Resolve dynamic (prefix-based) pools to their current ready template before
   // we build/refill. Failure here just leaves them unpooled this tick.
@@ -871,6 +881,12 @@ async function maintainOnce(): Promise<void> {
       // 500s on restore_clone for that host's lifetime.
       for (const hostId of hostIds) {
         const k = `${hostId}|${cfg.snapshotName}`;
+        // Trust the host's reported inventory: if it already carries this
+        // snapshot (heartbeat scan or event-driven completion update), don't
+        // re-bake it — adopt into the in-memory cache and move on.
+        if (!snapshotsBuiltPerHost.get(k) && hostSnaps.get(hostId)?.has(cfg.snapshotName)) {
+          snapshotsBuiltPerHost.set(k, true);
+        }
         if (snapshotsBuiltPerHost.get(k)) continue;
         // Exponential backoff after consecutive failures (see BUILD_BACKOFFS_MS).
         const lastFail = lastBuildFailure.get(k);
