@@ -2081,13 +2081,14 @@ func handle(ctx context.Context, c hostCommand) {
 
 	case "sandbox.restore_clone":
 		var p struct {
-			SandboxID    string `json:"sandboxId"`
-			TemplateName string `json:"templateName"`
-			Cpu          int    `json:"cpu"`
-			RamMb        int    `json:"ramMb"`
+			SandboxID    string            `json:"sandboxId"`
+			TemplateName string            `json:"templateName"`
+			Cpu          int               `json:"cpu"`
+			RamMb        int               `json:"ramMb"`
+			EnvVars      map[string]string `json:"envVars"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
-		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb)
+		ip, err := restoreClone(p.SandboxID, p.TemplateName, p.Cpu, p.RamMb, p.EnvVars)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
