@@ -15,7 +15,9 @@ import { open } from 'node:fs/promises';
 // host disk. Admins build the cluster-wide images (dnah-base, kortix-computer)
 // without these limits.
 const ORG_MAX_TEMPLATES_DEFAULT = parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10');
-const ORG_MAX_SIZE_MB           = parseInt(process.env.PT_ORG_MAX_TEMPLATE_MB ?? '8192');
+// Exported so the rootfs-cap regression test can assert the enqueued payload
+// carries exactly this value (load-order-independent, unlike re-reading env).
+export const ORG_MAX_SIZE_MB    = parseInt(process.env.PT_ORG_MAX_TEMPLATE_MB ?? '8192');
 
 // Tags that mean "give me whatever's current" — they re-resolve over time and
 // destroy build reproducibility. We reject both the template version and the
