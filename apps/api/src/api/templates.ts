@@ -693,6 +693,16 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_disk_gb: z.number().int().min(1).max(100).default(2),
       entrypoint:      z.string().optional(),
       region:          z.string().min(1).max(64).optional(),
+      // Stateful capture, same shape as register/derive — lets ANY client mark
+      // its built base template warm-bakeable without admin help (parity with
+      // what kortix gets via /derive; see docs/stateful-templates.md).
+      capture: z.enum(['none', 'stateful']).default('none'),
+      capture_condition: z.object({
+        http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
+        cmd: z.string().optional(),
+        timeoutSec: z.number().int().optional(),
+      }).optional(),
+      capture_env: z.record(z.string()).optional(),
     }).parse(await c.req.json());
 
     // sizeMb 0 when omitted → the host auto-sizes; pickBuildHost's cap check is
@@ -715,6 +725,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       state: 'building',
       image: `build:${body.name}`,
       entrypoint: body.entrypoint ?? null,
+      capture: body.capture,
+      captureCondition: body.capture_condition ?? null,
+      captureEnv: body.capture_env ?? null,
       buildLogs: '',
     });
     await enqueueHostCommand({
