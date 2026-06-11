@@ -37,10 +37,10 @@ export function startHostReachabilityProbe(): void {
 
 async function probeAllHosts(): Promise<void> {
   const rows = (await db.execute(sql`
-    SELECT id, public_ip, region, COALESCE(proxy_reachable, true) AS prev
+    SELECT id, public_ip, internal_ip, region, COALESCE(proxy_reachable, true) AS prev
       FROM ${hosts}
      WHERE state <> 'gone'
-  `)) as Array<{ id: string; public_ip: string; region: string; prev: boolean }>;
+  `)) as Array<{ id: string; public_ip: string; internal_ip: string | null; region: string; prev: boolean }>;
 
   for (const h of rows) {
     if (h.region && !isKnownDatacenter(h.region) && !_warnedUnmappedDcs.has(h.region)) {
@@ -51,7 +51,7 @@ async function probeAllHosts(): Promise<void> {
 
   await Promise.all(rows.map(async (h) => {
     if (!h.public_ip) return;
-    const reachable = await probeHostProxy(h.public_ip, 4000);
+    const reachable = await probeHostProxy(h.public_ip, 4000, h.internal_ip);
     // Dedicated CP-owned columns — never touched by the heartbeat's metadata write.
     await db.execute(sql`
       UPDATE ${hosts} SET proxy_reachable = ${reachable}, proxy_checked_at = now() WHERE id = ${h.id}

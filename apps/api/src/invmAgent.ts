@@ -11,6 +11,7 @@
 
 import { connect, type Socket } from "node:net";
 import { existsSync } from "node:fs";
+import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { db } from "./db/client";
 import { sandboxes, hosts } from "./db/schema";
@@ -511,10 +512,39 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
 // CP->host:18048 (network + TLS + auth + proxy) is alive. A timeout / refused /
 // network error means the CP cannot reach this host's data plane, so it must
 // not be scheduled onto (the heartbeat only proves host->CP, the wrong way).
-// Only meaningful when running via the proxy (cross-box); same-box dev returns
-// true (no proxy gate needed).
-export async function probeHostProxy(publicIp: string, timeoutMs = 4000): Promise<boolean> {
-  if (!VSOCK_PROXY_URL) return true;           // same-box layout — no CP->host hop to probe
+//
+// Same-box detection mirrors viaProxy() at host granularity: a host whose
+// registered public/internal IP is bound to one of OUR interfaces shares this
+// machine, so exec/files dial local unix sockets — there is no CP->host hop
+// to probe (and the host-side proxy is legitimately optional there:
+// PT_VSOCK_RPC_LISTEN unset = no listener). Gating this on PT_VSOCK_PROXY_URL
+// being unset, as before viaProxy() existed, skipped the probe for EVERY host
+// in a split-box CP with the var unset — all hosts stayed proxy_reachable and
+// the waw-3 blind spot (host->CP heartbeat fine, CP->host:18048 dead) was
+// back open in what is now the default multi-host config.
+const localAddrCache = { addrs: null as Set<string> | null, at: 0 };
+function isLocalInterfaceAddr(ip: string | null | undefined): boolean {
+  if (!ip) return false;
+  if (!localAddrCache.addrs || Date.now() - localAddrCache.at > 60_000) {
+    const set = new Set<string>();
+    for (const addrs of Object.values(networkInterfaces())) {
+      for (const a of addrs ?? []) set.add(a.address.split('%')[0]);
+    }
+    localAddrCache.addrs = set;
+    localAddrCache.at = Date.now();
+  }
+  return localAddrCache.addrs.has(ip.split('%')[0]);
+}
+
+export async function probeHostProxy(publicIp: string, timeoutMs = 4000, internalIp?: string | null): Promise<boolean> {
+  // With PT_VSOCK_PROXY_URL set (legacy forced-proxy mode) every RPC travels
+  // the network even same-box, so the network path is always the one to probe.
+  if (!VSOCK_PROXY_URL) {
+    // Escape hatch for NAT'd single-box layouts where neither registered IP
+    // is bound to a local interface (the old unconditional fail-open).
+    if (process.env.PT_VSOCK_SAME_BOX === '1') return true;
+    if (isLocalInterfaceAddr(publicIp) || isLocalInterfaceAddr(internalIp)) return true;
+  }
   if (!publicIp) return false;
   const tlsOpts = await vsockProxyTLSOpts();
   const ctl = new AbortController();
