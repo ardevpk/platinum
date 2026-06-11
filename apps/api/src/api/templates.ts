@@ -830,19 +830,40 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Stateful templates carry warm snapshots (snapshot-templates/stateful-<id>)
     // on every host — those dirs are NOT covered by the orphan-template disk
     // reaper (different directory tree), so drop them explicitly.
-    if (tpl.capture === 'stateful') {
+    const dropSnapshots = async (tplIds: string[]) => {
+      if (!tplIds.length) return;
       const { hosts } = await import('../db/schema');
       const { enqueueHostCommand } = await import('../hostCommandPolicy');
       const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`);
       for (const h of ready as any[]) {
-        await enqueueHostCommand({
-          hostId: h.id, sandboxId: null,
-          op: 'template.drop_snapshot',
-          payload: { name: `stateful-${id}` },
-        });
+        for (const t of tplIds) {
+          await enqueueHostCommand({
+            hostId: h.id, sandboxId: null,
+            op: 'template.drop_snapshot',
+            payload: { name: `stateful-${t}` },
+          });
+        }
       }
-    }
-    return c.json({ id, state: 'deprecated' });
+    };
+    await dropSnapshots(tpl.capture === 'stateful' ? [id] : []);
+    // Cascade to DERIVED children (warm seeds). They share this template's
+    // rootfsPath — once the parent is deprecated the disk reaper removes the
+    // rootfs, and every still-ready child becomes an unbakeable zombie whose
+    // builders fail-start forever and starve the maintain loop (caught live
+    // 2026-06-11: a deleted parent's seed churned materialize-failed builders
+    // on two hosts for hours). Children are re-derivable by construction, so
+    // deprecate them with the parent regardless of their sandbox usage —
+    // existing sandboxes keep running; only NEW bakes/boots stop.
+    const children = await db.execute(sqlExpr`
+      UPDATE templates
+         SET state = 'deprecated',
+             name = name || '__parent_deleted_' || ${id.slice(4, 12)}
+       WHERE state = 'ready'
+         AND build_spec->>'derived_from' = ${id}
+       RETURNING id
+    `) as any[];
+    await dropSnapshots(children.map((r) => r.id));
+    return c.json({ id, state: 'deprecated', derived_deprecated: children.length });
   })
 
   // Promote a snapshot into a reusable template.
