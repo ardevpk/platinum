@@ -225,6 +225,11 @@ function ToastHost() {
 //   if (!await confirm({ title: 'Delete sandbox?', danger: true })) return;
 //   if (!await confirm({ title: 'Drop database?', body: 'Type DROP to confirm',
 //                        confirmWord: 'DROP', danger: true })) return;
+//   // In-modal action: the modal runs it on confirm and STAYS OPEN on failure,
+//   // rendering the error inline (a transient banner outside the modal gets
+//   // wiped by list polls within seconds — unreadable). Resolves true only
+//   // after the action succeeds.
+//   await confirm({ title: 'Delete?', danger: true, action: () => api.del(url) });
 const _confirmSubs = new Set();
 let _confirmSeq = 0;
 function confirm(opts) {
@@ -238,9 +243,11 @@ function confirm(opts) {
 function ConfirmHost() {
   const [active, setActive] = useState(null);   // {id, opts, resolve}
   const [typed, setTyped] = useState('');
+  const [busy, setBusy] = useState(false);          // opts.action in flight
+  const [actionErr, setActionErr] = useState('');   // opts.action failure, shown in-modal
   useEffect(() => {
     const sub = (e) => {
-      if (e.type === 'open') { setTyped(''); setActive(e); }
+      if (e.type === 'open') { setTyped(''); setBusy(false); setActionErr(''); setActive(e); }
     };
     _confirmSubs.add(sub);
     return () => { _confirmSubs.delete(sub); };
@@ -253,17 +260,26 @@ function ConfirmHost() {
   const wordOk = !opts.confirmWord || typed.trim().toLowerCase() === String(opts.confirmWord).toLowerCase();
   const close = (val) => { setActive(null); resolve(val); };
   const danger = !!opts.danger;
+  // No action → classic confirm: resolve immediately. With action → run it
+  // while the modal is up; failure keeps the modal open with the error inline
+  // so the user can actually read it (and retry or cancel).
+  const onConfirm = async () => {
+    if (!opts.action) return close(true);
+    setBusy(true); setActionErr('');
+    try { await opts.action(); close(true); }
+    catch (e) { setActionErr(String(e?.message || e)); setBusy(false); }
+  };
   return h(Modal, {
     title: opts.title || 'Confirm',
     subtitle: opts.subtitle,
-    onClose: () => close(false),
+    onClose: () => { if (!busy) close(false); },
     footer: h(React.Fragment, null,
-      h('button', { className: 'btn-ghost', onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
+      h('button', { className: 'btn-ghost', disabled: busy, onClick: () => close(false) }, opts.cancelLabel || 'Cancel'),
       h('button', {
         className: danger ? 'btn-danger' : 'btn-primary',
-        disabled: !wordOk,
-        onClick: () => close(true),
-      }, opts.confirmLabel || (danger ? 'Delete' : 'Confirm')),
+        disabled: !wordOk || busy,
+        onClick: onConfirm,
+      }, busy ? '…' : (opts.confirmLabel || (danger ? 'Delete' : 'Confirm'))),
     ),
   },
     opts.body && h('div', { className: 'text-[13px] text-zinc-300 whitespace-pre-line' }, opts.body),
@@ -275,10 +291,12 @@ function ConfirmHost() {
       h('input', {
         autoFocus: true,
         value: typed, onChange: e => setTyped(e.target.value),
-        onKeyDown: e => { if (e.key === 'Enter' && wordOk) close(true); },
+        onKeyDown: e => { if (e.key === 'Enter' && wordOk && !busy) onConfirm(); },
         className: 'input',
       }),
     ),
+    actionErr && h('div', { className: 'mt-4 frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 whitespace-pre-line' },
+      actionErr),
   );
 }
 
@@ -1895,13 +1913,17 @@ function Templates({ api, me, authedAt }) {
   const [errorFor, setErrorFor] = useState(null);       // failed template whose build log we're viewing
 
   const del = async (id, name) => {
+    // action: the DELETE runs inside the modal — a failure (409 build_in_progress,
+    // 409 template_in_use, …) renders inline and the modal holds until dismissed.
+    // The old setErr banner was wiped by the 5s building-poll before it could
+    // be read.
     if (!await confirm({
       title: `Delete template "${name}"?`,
       body: 'Compute units already running on it keep working; new spawns from this template will fail.',
       confirmWord: name, confirmLabel: 'Delete', danger: true,
+      action: () => api.del(`/v1/templates/${id}`),
     })) return;
-    try { await api.del(`/v1/templates/${id}`); setTick(x => x + 1); }
-    catch (e) { setErr(String(e?.message || e)); }
+    setTick(x => x + 1);
   };
 
   const isAdmin = me?.role === 'admin';
