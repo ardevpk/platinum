@@ -38,6 +38,11 @@ image's job, ~30 lines (kortix's daemon is the reference implementation).
 If your runtime needs no per-sandbox data work, EVERY sandbox — including
 the first — is warm.
 
+> Probe gotcha: the `http` capture-condition form is checked by exec'ing
+> `curl` INSIDE the guest — your image must ship curl. Slim images should use
+> the `cmd` form (e.g. `test -f /run/app-ready`) instead; an unmet condition
+> never snapshots (3 strikes → template `failed`).
+
 **Layer 2 — per-customer seeds.** When readiness depends on per-customer
 data (a cloned repo, a hydrated DB), derive a child per customer:
 `POST /v1/templates/:id/derive` with `capture_env` carrying that customer's

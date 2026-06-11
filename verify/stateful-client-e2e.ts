@@ -44,7 +44,10 @@ const exec = async (id: string, cmd: string, tmoMs = 20000) => {
   return (r.body?.result?.stdout ?? '') as string;
 };
 const info = async (id: string): Promise<any> => {
-  const out = await exec(id, 'curl -s -m 3 http://127.0.0.1:8080/info');
+  // python urllib, not curl — slim images don't ship curl (and that's the
+  // realistic client case this harness exists to represent).
+  const out = await exec(id,
+    `python3 -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8080/info',timeout=3).read().decode())"`);
   try { return JSON.parse(out); } catch { return null; }
 };
 const del = async (id: string) => j(`/v1/sandboxes/${id}`, { method: 'DELETE' }).catch(() => null);
@@ -108,7 +111,11 @@ const fb = await j('/v1/templates/from-build', {
     name: NAME, context_s3_key: pres.body.context_s3_key, size_mb: 1024,
     default_cpu: 1, default_ram_mb: 512, default_disk_gb: 2,
     capture: 'stateful',
-    capture_condition: { http: { port: 8080, path: '/info', timeoutSec: 120 } },
+    // cmd form: the http form probes by exec'ing curl INSIDE the guest, which
+    // slim images don't have (proven live: 3 aborted captures -> template
+    // 'failed', exactly the no-junk guarantee). The app touches /run/app-ready
+    // after binding, so this is an equivalent readiness signal.
+    capture_condition: { cmd: 'test -f /run/app-ready', timeoutSec: 120 },
   }),
 });
 ok(fb.status === 201 || fb.status === 202, 'from-build accepted', JSON.stringify(fb.body).slice(0, 120));
