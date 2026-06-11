@@ -23,6 +23,7 @@ package main
 // `InvalidStateTransition(Paused, Paused)`.
 
 import (
+	"encoding/base64"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -615,7 +616,7 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 	return fmt.Errorf("guest never reachable at %s (mac %s) on %s after %s — last neigh: %q", newIP, newMac, bridgeName, deadline, last)
 }
 
-func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error) {
+func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[string]string) (string, error) {
 	tStart := time.Now()
 	snapDir := filepath.Join(dataRoot, "snapshot-templates", templateName)
 	metaBytes, err := os.ReadFile(filepath.Join(snapDir, "meta.json"))
@@ -637,6 +638,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		filepath.Join(snapDir, "rootfs-template.ext4"), cloneRootfs).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("reflink rootfs: %w: %s", err, out)
 	}
+
 
 	// Allocate fresh IP/TAP/MAC for this clone.
 	ipOct, newIP, newMac, err := allocIP()
@@ -783,6 +785,18 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int) (string, error
 		return "", fmt.Errorf("restoreClone IP verify: %w", err)
 	}
 
+	// Land the sandbox's env in the GUEST's /etc/dnah-env before this clone is
+	// reported running. The snapshot's file carries only the BUILDER env and
+	// the control plane's post-running push lands seconds late — in that
+	// window the resumed guest's readiness/adoption logic reads stale env
+	// (caught live 2026-06-12: health reported ready with no session branch
+	// and the frontend stormed a tokenless daemon). Must go THROUGH the
+	// resumed kernel — mutating the ext4 offline under a memory-restored
+	// guest desyncs its page cache (verified: 77s ready + crawling probes).
+	if err := writeGuestEnv(sandboxID, envVars); err != nil {
+		log.Printf("[host-agent] %s restoreClone env write: %v (CP post-push will cover)", sandboxID, err)
+	}
+
 	// Fix the frozen guest clock on every warm-pool restore (see guestSyncClock)
 	// and start the net keepalive that works around the CH-v52 missed-RX-interrupt
 	// stall (see startGuestNetKeepalive — the actual cause of the Platinum-only
@@ -926,6 +940,47 @@ func prepGuestForSnapshot(sandboxID string) {
 // failure just leaves the old behavior, never blocks the restore. NOTE: this is
 // a real correctness fix but is NOT the cause of the slow spawns — that is the
 // virtio-net missed-RX-interrupt handled by startGuestNetKeepalive.
+// writeGuestEnv lands KEY=VALUE lines at /etc/dnah-env inside the running
+// guest (vsock exec, base64 payload so values survive the shell). Used by
+// restoreClone so per-sandbox env is visible to the resumed daemon's pollers
+// BEFORE the sandbox is reported running.
+func writeGuestEnv(sandboxID string, env map[string]string) error {
+	if len(env) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	for k, v := range env {
+		if !envKeyRE.MatchString(k) || strings.ContainsAny(v, "\n\x00") {
+			continue
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(v)
+		b.WriteByte('\n')
+	}
+	if b.Len() == 0 {
+		return nil
+	}
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
+	if err != nil {
+		return fmt.Errorf("dial guest: %w", err)
+	}
+	defer conn.Close()
+	enc := base64.StdEncoding.EncodeToString([]byte(b.String()))
+	script := fmt.Sprintf("printf '%%s' '%s' | base64 -d > /etc/dnah-env", enc)
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+		return fmt.Errorf("exec write: %w", err)
+	}
+	var r guestResp
+	if err := readJSON(conn, &r, 3*time.Second); err != nil {
+		return fmt.Errorf("exec read: %w", err)
+	}
+	if r.ExitCode != 0 {
+		return fmt.Errorf("env write exit=%d err=%s", r.ExitCode, r.Error)
+	}
+	return nil
+}
+
 func guestSyncClock(sandboxID string) {
 	now := time.Now().UTC().Unix()
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
