@@ -1224,23 +1224,42 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // scheduler from "must place on builder host" to "place anywhere".
         updateSet.hostId         = null;
       }
-      await db.update(templates).set(updateSet).where(eq(templates.id, r.templateId));
-      try {
-        const { fireWebhook } = await import('../webhookEmitter');
-        const [t] = await db.select().from(templates).where(eq(templates.id, r.templateId)).limit(1);
-        if (t?.orgId) fireWebhook(t.orgId, 'template.state_updated', {
-          template_id: r.templateId, state: isDone ? 'ready' : 'failed', image: t.image,
-        });
-        // Stateful lifecycle: a REBUILD of a capture='stateful' template makes
-        // its existing warm snapshot stale — forks would keep serving the OLD
-        // rootfs (caught live 2026-06-10: a fixed template's forks still ran
-        // the broken build). Drop the snapshot on every host and re-capture.
-        if (isDone && t?.capture === 'stateful') {
-          const { invalidateStatefulSnapshot } = await import('../seedBaker');
-          void invalidateStatefulSnapshot(t.id).catch((e: any) =>
-            console.warn(`[stateful] snapshot invalidation for ${t.id}: ${e?.message ?? e}`));
-        }
-      } catch {}
+      // 'deprecated' is terminal — never ratify over it. DELETE /v1/templates/:id
+      // soft-deletes a still-building row (no sandboxes reference it, so the
+      // in-use check passes); an unconditional write here then RESURRECTED it:
+      // state flipped back to 'ready' under the mangled __deleted_ name, the
+      // org quota silently re-consumed, a template.state_updated(ready) webhook
+      // fired for a template the user deleted, and (capture='stateful') the
+      // warm-snapshot machinery started re-capturing for it. The guard must be
+      // state<>'deprecated' rather than state='building': template.chunkify
+      // completes against a 'ready' row and relies on this same write to
+      // persist its manifest fields.
+      const ratified = await db.update(templates).set(updateSet)
+        .where(and(eq(templates.id, r.templateId), ne(templates.state, 'deprecated')))
+        .returning({ id: templates.id });
+      if (!ratified.length) {
+        // Deleted mid-build (or already hard-purged by the reconciler's
+        // deprecated-row sweep). The build's on-disk/S3 artifacts are orphaned
+        // here — cleanup is the disk reaper / cleanup-orphans script's job.
+        console.warn(`[hosts] template ${r.templateId} build completed but the row is deprecated or purged (deleted mid-build) — not ratifying`);
+      } else {
+        try {
+          const { fireWebhook } = await import('../webhookEmitter');
+          const [t] = await db.select().from(templates).where(eq(templates.id, r.templateId)).limit(1);
+          if (t?.orgId) fireWebhook(t.orgId, 'template.state_updated', {
+            template_id: r.templateId, state: isDone ? 'ready' : 'failed', image: t.image,
+          });
+          // Stateful lifecycle: a REBUILD of a capture='stateful' template makes
+          // its existing warm snapshot stale — forks would keep serving the OLD
+          // rootfs (caught live 2026-06-10: a fixed template's forks still ran
+          // the broken build). Drop the snapshot on every host and re-capture.
+          if (isDone && t?.capture === 'stateful') {
+            const { invalidateStatefulSnapshot } = await import('../seedBaker');
+            void invalidateStatefulSnapshot(t.id).catch((e: any) =>
+              console.warn(`[stateful] snapshot invalidation for ${t.id}: ${e?.message ?? e}`));
+          }
+        } catch {}
+      }
     }
 
     return c.json({ ok: true });
