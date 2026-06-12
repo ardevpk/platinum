@@ -16,7 +16,8 @@
   <a href="#gpu-sandboxes-preview">GPU</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="DEPLOY.md">Deploy</a> ·
-  <a href="SECURITY.md">Security</a>
+  <a href="SECURITY.md">Security</a> ·
+  <a href="TESTED.md">Tested</a>
 </p>
 
 ---
