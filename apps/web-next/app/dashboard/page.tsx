@@ -1267,7 +1267,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   h('td', { className: 'text-right whitespace-nowrap' },
                     s.state === 'running' && h(IconBtn, { icon: 'ports',  label: 'exposed ports',          onClick: () => setPortsFor(s) }),
                     s.state === 'running' && h(IconBtn, { icon: 'shell',  label: 'open shell',             onClick: () => onTerminal(s) }),
-                    h(IconBtn, { icon: 'files', label: 'browse share (virtio-fs)', onClick: () => setFilesFor(s) }),
+                    s.state === 'running' && h(IconBtn, { icon: 'files', label: 'browse share (virtio-fs)', onClick: () => setFilesFor(s) }),
                     s.state === 'running' && h(IconBtn, { icon: 'camera', label: 'snapshots',              onClick: () => setSnapsFor(s) }),
                     s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause compute unit',     onClick: () => act(s.id, 'pause') }),
                     s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume compute unit',    onClick: () => act(s.id, 'resume') }),
