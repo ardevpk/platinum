@@ -54,11 +54,18 @@ export async function computeComponents(): Promise<Component[]> {
 
   // 3) Sandbox provisioning — the real "can users spawn" SLI: recent create-op
   //    success rate (with idle→capacity fallback). See provisioningStatus.
+  // EXCLUDE internal seed-baker builders (org_pool_warm_internal): their
+  // creates fail BY DESIGN whenever a capture condition can't be met (the
+  // no-junk guarantee aborts them) and during template-generation rollovers.
+  // Counting them painted a fake multi-day "major_outage" on the public page
+  // (53% on 2026-06-11) while user-facing provisioning was 100% healthy.
   const prov = ((await db.execute(sql`
-    SELECT count(*) FILTER (WHERE status IN ('done','failed','timeout','cancelled')) AS attempts,
-           count(*) FILTER (WHERE status = 'done')                                   AS ok
-      FROM host_commands
-     WHERE op IN ${CREATE_OPS_SQL} AND created_at > now() - interval '15 minutes'
+    SELECT count(*) FILTER (WHERE hc.status IN ('done','failed','timeout','cancelled')) AS attempts,
+           count(*) FILTER (WHERE hc.status = 'done')                                   AS ok
+      FROM host_commands hc
+      LEFT JOIN sandboxes s ON s.id = hc.sandbox_id
+     WHERE hc.op IN ${CREATE_OPS_SQL} AND hc.created_at > now() - interval '15 minutes'
+       AND COALESCE(s.org_id, '') <> 'org_pool_warm_internal'
   `)) as any[])[0];
   const p = provisioningStatus(Number(prov.attempts), Number(prov.ok), anyPlaceable);
 
