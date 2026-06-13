@@ -9,7 +9,9 @@ import { sandboxes, templates, hosts, auditEvents, snapshots, volumes } from '..
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, shareRequest } from '../invmAgent';
-import { snapshotConfigForTemplate } from '../seedBaker';
+import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
+// Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
+const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
@@ -603,6 +605,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'template not found', template: raw.template }, 404);
     }
+    // Mark this gen as in-use so the seed-baker keeps its warm snapshot baked
+    // (use-driven resolution; see seedBaker DYNAMIC_*). Fire-and-forget — never
+    // gate the spawn on it. THROTTLED: only writes when the timestamp is stale
+    // (>2 min) so a burst of spawns from one hot template collapses to a single
+    // row write instead of N row-lock contentions — the baker only needs
+    // minute-granularity recency, not per-spawn precision.
+    fireForget('bump-last-used',
+      db.update(templates).set({ lastUsedAt: new Date() })
+        .where(sqlExpr`${templates.id} = ${tpl.id} AND (${templates.lastUsedAt} IS NULL OR ${templates.lastUsedAt} < now() - interval '2 minutes')`)
+        .then(() => undefined)
+        .catch((e: any) => console.warn(`[spawn] last_used bump ${tpl.id}: ${e?.message ?? e}`)));
 
     // Spec defaulting: if the caller didn't send cpu/ram_mb/disk_gb, prefer
     // the WARM-POOL spec for this template name above the template's own
@@ -855,6 +868,23 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // carries the snapshot, no volumes) + cold-boot fallback are identical.
       const restoreFlag = cfg?.stateful ? cfgBool(K.STATEFUL_TEMPLATES) : cfgBool(K.ONDEMAND_RESTORE);
       const useRestore = restoreFlag && !!cfg && hostHasSnapshot && body.volume_ids.length === 0 && !body.skipWarmPool;
+      // Divergence canary: a poolable gen (kortix-default-*) that spawns COLD
+      // because it has no resolved warm config is the exact silent failure that
+      // gave 25s spawns (comp's gen ≠ the baker's warm gen, 2026-06-13). The
+      // last_used_at bump below makes the baker converge on this gen within a
+      // tick, so this should be a ONE-TIME line per new gen — if it repeats for
+      // the same gen, something is wrong. Loud on purpose.
+      if (!useRestore && !body.skipWarmPool && body.volume_ids.length === 0 && isDynamicPoolTemplate(tpl.name)) {
+        // Rate-limited to once / 5 min per gen: a healthy new gen logs ONE line
+        // (then converges warm); a STUCK gen logs every 5 min — which is itself
+        // the alert ("this keeps printing → bake/bump is broken") without
+        // flooding the log at spawn rate.
+        const last = coldGenWarnAt.get(tpl.name) ?? 0;
+        if (Date.now() - last > 300_000) {
+          coldGenWarnAt.set(tpl.name, Date.now());
+          console.warn(`[spawn] dynamic-pool gen ${tpl.name} COLD (cfg=${!!cfg} hostHasSnapshot=${hostHasSnapshot} restoreFlag=${restoreFlag}) — expected ONCE per new gen; if this repeats every 5min the baker isn't converging`);
+        }
+      }
       // Cold-boot envVars: host-agent writes them as KEY=VALUE into the
       // overlay rootfs at /etc/dnah-env via debugfs BEFORE CH boots. New
       // dnah-init reads that file and seeds /etc/environment + its exec

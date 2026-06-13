@@ -220,6 +220,11 @@ export const templates = pgTable('templates', {
   // snapshot. Forks inherit the snapshot, so anything secret here ends up in
   // every fork of this template; scope accordingly.
   captureEnv:       jsonb('capture_env').$type<Record<string, string>>(),
+  // Last time a sandbox was spawned from this template. Drives the dynamic-pool
+  // warm-snapshot resolver (seedBaker): bake/keep-warm the gens actually in USE,
+  // never guess "newest by created_at" (which silently diverged from the gen
+  // comp boots → permanent cold-boot, caught 2026-06-13). Bumped on every spawn.
+  lastUsedAt:       timestamp('last_used_at', { withTimezone: true }),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   // Topology/admin filters. Back-ported from prod (migrations/*.sql).
