@@ -82,11 +82,20 @@ export const SNAPSHOT_CONFIGS: SnapshotConfig[] = [
 ];
 
 // Dynamically-pooled template FAMILIES — no hardcoded content-addressed hash.
-// Each maintain tick resolves the CURRENT ready template whose name starts with
-// `prefix` (latest by created_at) and pools it; the resolved config is cached so
-// the sync claim path (snapshotConfigForTemplate) matches it. When the runtime image
-// rebuilds (new hash → new name), the resolver picks up the new one automatically
-// and snapshotName follows (warm-<name>), so there is nothing to bump by hand.
+// Each maintain tick resolves the ready templates of each `prefix` that are
+// ACTUALLY IN USE (a sandbox spawned from them within DYNAMIC_RECENCY_HOURS)
+// and pools each; the resolved configs are cached so the sync spawn path
+// (snapshotConfigForTemplate) matches them. We track USE (last_used_at), NOT
+// created_at, because comp boots the gen its daemon-source content-hashes to —
+// which diverges from "newest by date" when the source reverts to an older
+// fingerprint (git reset / branch switch) or build-churn leaves newer UNUSED
+// gens around. Newest-by-date then baked the wrong gen and comp's gen
+// cold-booted forever (caught live 2026-06-13: 25s spawns). Use-driven
+// resolution is self-correcting AND multi-env-safe: every gen any environment
+// actually spawns from gets baked; gens nothing spawns from never do.
+const DYNAMIC_RECENCY_HOURS = 6;   // a gen spawned-from within this window stays warm-baked
+const DYNAMIC_REAP_HOURS = 48;     // abandoned gens (0 live, unused this long) get deprecated
+const DYNAMIC_MAX_WARM = 5;        // bound concurrent warm gens per prefix (multi-env headroom)
 type DynamicSnapshot = Omit<SnapshotConfig, "template" | "snapshotName"> & { prefix: string };
 const DYNAMIC_SNAPSHOTS: DynamicSnapshot[] = [
   // Kortix-provider default runtime: its pt-agent daemon boots generic on
@@ -101,20 +110,77 @@ const DYNAMIC_SNAPSHOTS: DynamicSnapshot[] = [
     envVars:   { KORTIX_WARM_POOL: "1" },
     readyHttp: { port: 4096, path: "/", timeoutSec: 180 } },
 ];
-const dynamicResolved = new Map<string, SnapshotConfig>(); // prefix → resolved cfg
+const dynamicResolved = new Map<string, SnapshotConfig>(); // template name → resolved cfg
+
+// True if `name` belongs to a dynamic pool family (kortix-default-*). Lets the
+// spawn path tell "this is a poolable gen that SHOULD be warm" from "ordinary
+// template" — so a cold-boot of a poolable gen can be logged loudly instead of
+// failing silently (divergence canary).
+export function isDynamicPoolTemplate(name: string): boolean {
+  return DYNAMIC_SNAPSHOTS.some((d) => name.startsWith(d.prefix));
+}
 
 async function refreshDynamicSnapshots(): Promise<void> {
+  // Rebuild from scratch each tick: resolve ALL ready gens per prefix that were
+  // spawned-from within the recency window (keyed by template name, not prefix —
+  // multiple gens can be warm at once for multi-env). A gen nothing has spawned
+  // from (last_used_at NULL, e.g. a startup pre-build never booted) is NOT baked
+  // until its first real spawn bumps last_used_at — that first spawn is the
+  // accepted one-time cold boot; everything after it is warm.
+  dynamicResolved.clear();
   for (const d of DYNAMIC_SNAPSHOTS) {
     const rows = await db.execute(sql`
       SELECT name FROM ${templates}
        WHERE name LIKE ${d.prefix + "%"} AND state = 'ready'
-       ORDER BY created_at DESC LIMIT 1`);
-    const name = (rows as any[])[0]?.name as string | undefined;
-    if (name) {
-      const { prefix, ...rest } = d;
-      dynamicResolved.set(d.prefix, { ...rest, template: name, snapshotName: `warm-${name}` });
-    } else {
-      dynamicResolved.delete(d.prefix);
+         AND last_used_at > now() - (${DYNAMIC_RECENCY_HOURS} || ' hours')::interval
+       ORDER BY last_used_at DESC
+       LIMIT ${DYNAMIC_MAX_WARM}`);
+    const { prefix, ...rest } = d;
+    for (const r of rows as any[]) {
+      const name = r.name as string;
+      dynamicResolved.set(name, { ...rest, template: name, snapshotName: `warm-${name}` });
+    }
+  }
+}
+
+// Deprecate dynamic-pool gens that are abandoned — zero live sandboxes and
+// unused past the reap grace — and drop their warm snapshots fleet-wide. Bounds
+// disk + bake-thrash from build-churn and retires superseded runtime
+// generations after an upgrade. The grace (48h) is generous so any gen an env
+// touched within two days survives even if it's outside the 6h warm window.
+// HARD SAFETY: never reap a gen that's in the just-resolved warm set — the
+// exclusion is EXPLICIT (not implied by the 48h>6h window relationship) so it
+// holds even if an operator retunes the windows. SELECT-then-UPDATE per victim
+// so the dropped snapshot name is captured BEFORE the name is mangled, and the
+// per-tick victim count + host-command fan-out are bounded. Best-effort; never
+// throws into the maintain loop.
+async function reapAbandonedDynamicGens(): Promise<void> {
+  const warm = new Set(dynamicResolved.keys());   // currently-warm gens are off-limits
+  let readyHosts: any[] | null = null;
+  for (const d of DYNAMIC_SNAPSHOTS) {
+    const rows = await db.execute(sql`
+      SELECT t.id, t.name FROM ${templates} t
+       WHERE t.name LIKE ${d.prefix + "%"} AND t.state = 'ready'
+         AND COALESCE(t.last_used_at, t.created_at) < now() - (${DYNAMIC_REAP_HOURS} || ' hours')::interval
+         AND NOT EXISTS (
+           SELECT 1 FROM ${sandboxes} s
+            WHERE s.template_id = t.id AND s.deleted_at IS NULL
+              AND s.state NOT IN ('deleted','failed-start')
+         )
+       LIMIT 10`) as any[];                        // bound per-tick blast radius
+    const victims = rows.filter((r) => !warm.has(r.name as string));
+    if (!victims.length) continue;
+    if (!readyHosts) readyHosts = (await db.execute(sql`SELECT id FROM ${hosts} WHERE state = 'ready'`)) as any[];
+    for (const v of victims) {
+      const snapName = `warm-${v.name}`;            // captured BEFORE mangle
+      await db.execute(sql`UPDATE ${templates} SET state = 'deprecated', name = name || '__reaped' WHERE id = ${v.id}`);
+      for (const h of readyHosts) {
+        await enqueueHostCommand({
+          hostId: h.id, sandboxId: null,
+          op: 'template.drop_snapshot', payload: { name: snapName },
+        }).catch(() => {});
+      }
+      console.log(`[seed-baker] reaped abandoned dynamic gen ${v.name} (dropped ${snapName} on ${readyHosts.length} host(s))`);
     }
   }
 }
@@ -597,6 +663,9 @@ async function maintainOnce(): Promise<void> {
   // them. Isolated in its own try — a failure here must never block the
   // production pool refill below.
   await refreshStatefulTemplates().catch((e: any) => console.warn(`[seed-baker] refreshStatefulTemplates: ${e?.message}`));
+  // Retire abandoned dynamic gens (bounds disk + bake-thrash). After the
+  // refresh so we never reap a gen that's in the just-resolved warm set.
+  await reapAbandonedDynamicGens().catch((e: any) => console.warn(`[seed-baker] reapAbandonedDynamicGens: ${e?.message}`));
 
   const maintainCfg = async (cfg: SnapshotConfig): Promise<void> => {
     try {
