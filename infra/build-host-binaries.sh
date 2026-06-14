@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Build the host binaries (host-agent, invm-agent, dnah-ka) for linux/amd64 via
+# docker, statically linked (CGO disabled), with the host-agent stamped with the
+# git version so `hosts.agent_version` reports a real sha (not "dev") and CP↔host
+# drift is visible. Output → dist/.
+#
+# Shared by infra/deploy-bundle.sh AND .github/workflows/deploy-hosts.yml so the
+# build is byte-for-byte identical regardless of who triggers it (no drift).
+#
+# VERSION is taken from the environment if set (deploy-bundle.sh passes its own),
+# else computed from git here.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+SHA=$(git rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
+DIRTY=""
+if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then DIRTY="-dirty"; fi
+VERSION="${VERSION:-git:${SHA}${DIRTY}}"
+
+echo "▶ building host binaries (linux/amd64, static) @ $VERSION"
+mkdir -p dist
+docker run --rm \
+  -v "$REPO_ROOT":/src -w /src \
+  -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/go \
+  -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
+  golang:1.22 bash -c "
+    cd hosts/host-agent && go build -ldflags='-s -w -X main.agentVersion=$VERSION' -o /src/dist/host-agent ./cmd/host-agent
+    cd /src/hosts/invm-agent && go build -ldflags='-s -w' -o /src/dist/invm-agent ./cmd/invm-agent
+    cd /src/hosts/dnah-ka && go build -ldflags='-s -w' -o /src/dist/dnah-ka .
+  " 2>&1 | tail -3
+
+sz() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1"; }
+echo "✓ host-agent ($(sz dist/host-agent) bytes), invm-agent ($(sz dist/invm-agent) bytes), dnah-ka ($(sz dist/dnah-ka) bytes)"

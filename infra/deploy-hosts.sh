@@ -37,14 +37,23 @@ log() { printf "\033[36m▶ %s\033[0m\n" "$*"; }
 ok()  { printf "\033[32m✓ %s\033[0m\n" "$*"; }
 warn(){ printf "\033[33m! %s\033[0m\n" "$*"; }
 
-# Auto-discover host aliases from ssh config if no args given.
+# Canonical prod fleet. The no-arg default rolls EVERY production host. This used
+# to grep ~/.ssh/config for ^Host dnah-h[0-9]+, which SILENTLY SKIPPED waw-3 (it
+# has no dnah-h* alias) — leaving it on stale code with zero warning. Keep this
+# list in sync when hosts are added/removed; passing explicit args overrides it.
+FLEET=(dnah-h1 dnah-h2 waw-3)
 if [ "$#" -gt 0 ]; then
   HOSTS=("$@")
 else
-  mapfile -t HOSTS < <(grep -E '^Host dnah-h[0-9]+' ~/.ssh/config 2>/dev/null \
-    | awk '{print $2}' | sort -u)
+  HOSTS=("${FLEET[@]}")
 fi
-[ "${#HOSTS[@]}" -gt 0 ] || { echo "no dnah-h* hosts in ~/.ssh/config (or no args given)"; exit 1; }
+[ "${#HOSTS[@]}" -gt 0 ] || { echo "no hosts to roll"; exit 1; }
+# Loud sanity check: if rolling the default fleet, make sure waw-3 is in it (the
+# historical silent-skip). A missing waw-3 means a partial fleet — refuse quietly
+# rolling on without it unless the caller explicitly chose a subset.
+if [ "$#" -eq 0 ] && ! printf '%s\n' "${HOSTS[@]}" | grep -qx 'waw-3'; then
+  warn "default fleet does not include waw-3 — it would be left on stale code (the old silent-skip bug). Add it to FLEET."
+fi
 log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 
 # Pre-flight: dist binaries must be the linux/amd64 ones that
