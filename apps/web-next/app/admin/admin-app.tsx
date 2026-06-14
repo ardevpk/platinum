@@ -377,27 +377,29 @@ const HostActions = ({ host, onAction }) => {
       }
     } finally { setBusy(null); }
   };
-  // Evacuate: set the host draining AND live-migrate every running compute unit
-  // off it onto a migration-compatible peer (POST /hosts/:id/drain). Unlike the
-  // plain "drain" (state-only, units keep running in place), this empties the
-  // host so it can be taken down for maintenance. Sequential + non-destructive:
-  // a unit that can't move (no compatible target, or a pre-EVC snapshot) stays
-  // running on the source and is reported, never bricked.
+  // Drain for maintenance/reboot, SEAMLESSLY (POST /hosts/:id/drain). Sets the
+  // host draining; the reconciler cold-migrates STOPPED compute units off to a
+  // compatible peer as they appear — invisible to users (they auto-resume on the
+  // new host on next access). Ephemeral units auto-stop, so the host empties on
+  // its own; running ones drain as they idle. force=true also stops running
+  // units now so they evacuate immediately (cold-resume elsewhere). No live
+  // migration → no user-visible blip.
   const evacuate = async () => {
     const label = host.id.slice(0, 24);
-    if (!confirm(`EVACUATE ${label}?\n\nSets the host draining and live-migrates every running compute unit off it onto a compatible host. Runs one at a time; a unit that can't migrate stays put (safe).`)) return;
+    if (!confirm(`DRAIN ${label} for maintenance?\n\nStops new placements; STOPPED compute units migrate off automatically (seamless — they auto-resume elsewhere). Running units drain as they idle. The host is safe to reboot once empty.`)) return;
+    const force = confirm(`Also STOP running compute units now so they evacuate immediately?\n\nOK = yes (they cold-resume elsewhere on next access — seamless for idle, a brief cycle for active ones).\nCancel = leave running units to drain as they idle.`);
     setBusy('evacuate');
     try {
       const r = await fetch(`/v1/admin/hosts/${host.id}/drain`, {
         method: 'POST', credentials: 'include',
-        headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ force }),
       });
       const j = await r.json().catch(() => ({}));
-      if (r.ok || r.status === 207) {
-        const moved = (j.moved || []).length, failed = (j.failed || []).length;
-        onAction?.(`${label} evacuated: ${moved} moved${failed ? `, ${failed} could not move` : ''}`);
+      if (r.ok) {
+        const run = (j.running_remaining || []).length;
+        onAction?.(`${label} draining: ${j.stopped_evacuating || 0} stopped evacuating, ${run} running ${force ? 'force-stopped' : 'drain as they idle'}${j.compatible_targets?.length ? '' : ' — NO compatible target!'}`);
       } else {
-        alert(`evacuate failed: ${r.status} ${j.error || ''}`);
+        alert(`drain failed: ${r.status} ${j.error || ''}`);
       }
     } finally { setBusy(null); }
   };

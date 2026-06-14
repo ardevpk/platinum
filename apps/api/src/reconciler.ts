@@ -205,6 +205,10 @@ async function cycle(): Promise<void> {
   // pull > 60s → /start returns 500, row stuck 'unarchiving'.
   await reconcileStuckArchive();
 
+  // 1.6) Seamless host drain. Cold-migrate STOPPED sandboxes off draining hosts
+  // (no connected user → invisible; auto-resumes on the new host on next access).
+  await reconcileDrainingHosts();
+
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
   // be recovered locally. Two paths:
@@ -1076,6 +1080,53 @@ async function cycle(): Promise<void> {
      )
        AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
   `);
+}
+
+// How many stopped sandboxes to evacuate per draining host per cycle. Rate-
+// limited so a drain doesn't stampede one target with concurrent cold migrations
+// (each is an S3 CAS transfer). The host empties over a few cycles.
+const DRAIN_MIGRATIONS_PER_CYCLE = 3;
+
+// Seamless host drain — the whole "update/reboot a host with no user-visible
+// downtime" mechanism. A STOPPED sandbox has NO connected user, so cold-
+// migrating it off a draining host is invisible: its bytes move via S3 CAS and
+// it auto-resumes on the new host the next time it's accessed (the same cold
+// start users already experience for an ephemeral sandbox). Sandboxes auto-stop
+// on inactivity, so a draining host empties NATURALLY — this pass just shuttles
+// each stopped sandbox off as it appears. RUNNING sandboxes are deliberately
+// left untouched (live-migrating them WOULD be user-visible); they drain when
+// they next idle/auto-stop. Operator flow: flip a host to 'draining' (admin
+// panel) → it empties as work cycles → reboot/update when empty. No live
+// migration, no shared storage — reuses cold-migrate + auto-stop + auto-resume.
+async function reconcileDrainingHosts(): Promise<void> {
+  const draining = await db.execute(sql`SELECT id FROM hosts WHERE state = 'draining'`);
+  if (!(draining as any[]).length) return;
+  const { migrateSandbox, migrationCompatReason } = await import('./migration');
+  const allHosts = await db.select().from(hosts);
+  const cpu = (h: any) => Number((h.metadata as any)?.cpu_used_pct ?? 0);
+  const ready = allHosts
+    .filter((h) => h.state === 'ready' && Date.now() - new Date(h.lastHeartbeat as any).getTime() < 30_000)
+    .sort((a, b) => cpu(a) - cpu(b));
+  for (const dh of (draining as any[])) {
+    const src = allHosts.find((h) => h.id === dh.id);
+    if (!src) continue;
+    const targets = ready.filter((h) => migrationCompatReason(src, h) === null);
+    if (!targets.length) continue; // no compatible ready target — can't drain yet
+    const stopped = await db.execute(sql`
+      SELECT id FROM ${sandboxes}
+       WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
+         AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
+       LIMIT ${DRAIN_MIGRATIONS_PER_CYCLE}
+    `);
+    for (const s of (stopped as any[])) {
+      try {
+        await migrateSandbox(s.id as string, { targetHostId: targets[0].id, keepStopped: true });
+        console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${targets[0].id}`);
+      } catch (e: any) {
+        console.warn(`[reconciler] drain ${dh.id}: ${s.id} cold-migrate failed (will retry): ${e.message}`);
+      }
+    }
+  }
 }
 
 // Drive 'provisioning' rows from their driving cmd. If the latest creating
