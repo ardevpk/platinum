@@ -307,6 +307,17 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       payload: { sandboxId },
     });
     if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
+    // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
+    // ALLOW-all egress. A sandbox with a locked-down egress policy must NOT
+    // silently regain open egress across a host move — replay metadata.egress
+    // onto the new host (nftables apply is ~50ms; the host-agent owns the rule).
+    const eg = (sbx.metadata as any)?.egress;
+    if (eg && eg.mode) {
+      await enqueueHostCommand({
+        hostId: tgt.id, sandboxId, op: 'sandbox.egress_policy',
+        payload: { sandboxId, mode: eg.mode, cidrs: eg.cidrs ?? [] },
+      }).catch(() => {});
+    }
   } else if (!startedRunning) {
     await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, sandboxId));
   }
