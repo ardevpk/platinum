@@ -1,0 +1,85 @@
+name: Deploy Control Plane
+
+# Auto-deploy the platinum control plane (dnah-cp) on every push to main that
+# touches CP code/infra. Reuses the proven, idempotent infra/deploy-bundle.sh:
+# rsync the tree → /opt/platinum → bun install (only if package.json changed) →
+# blue-green swap (infra/cp-swap.sh: brings up the inactive color on a private
+# health port, gates on status:ok + the new PT_SOURCE_VERSION, drains the old —
+# never unbinds :3000, AUTO-ROLLS-BACK if the new color fails its gate).
+#
+# Why this is safe to auto-run: the swap's health gate + auto-rollback mean a
+# build that won't start or won't report healthy never takes traffic; the old
+# color keeps serving. (A semantically-broken-but-healthy build still ships —
+# that's the accepted trade for push-to-deploy; rollback = revert the commit,
+# which re-deploys the prior code, or re-run deploy-bundle.sh from a good sha.)
+#
+# Hosts are NOT touched here — they run live VMs and roll via the separate,
+# manual deploy-hosts workflow.
+#
+# Required repo config (already set):
+#   secret CP_DEPLOY_SSH_KEY  — private deploy key; matching pubkey in dnah-cp:~ubuntu/.ssh/authorized_keys
+#   var    CP_SSH_HOST         — control-plane IP (151.115.144.133)
+#   var    CP_SSH_KNOWN_HOSTS  — pinned host key line (no blind trust-on-first-use)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/api/**'
+      - 'packages/**'
+      - 'infra/deploy-bundle.sh'
+      - 'infra/cp-swap.sh'
+      - 'infra/systemd/platinum-control-plane@.service'
+      - '.github/workflows/deploy-cp.yml'
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-cp
+  cancel-in-progress: false # never interrupt an in-flight blue-green swap
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # deploy-bundle.sh stamps PT_SOURCE_VERSION from `git rev-parse`
+
+      - name: Configure SSH to the control plane
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.CP_DEPLOY_SSH_KEY }}" > ~/.ssh/cp_deploy
+          chmod 600 ~/.ssh/cp_deploy
+          printf '%s\n' "${{ vars.CP_SSH_KNOWN_HOSTS }}" >> ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host dnah-cp
+            HostName ${{ vars.CP_SSH_HOST }}
+            User ubuntu
+            IdentityFile ~/.ssh/cp_deploy
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Deploy (blue-green, health-gated, auto-rollback)
+        # PT_NO_BUILD=1: the Go host binaries aren't needed for a CP deploy and
+        # aren't in the CI checkout; deploy-bundle.sh now skips installing them
+        # and the CP keeps its existing copies (rsync --filter protect dist).
+        run: PT_NO_BUILD=1 infra/deploy-bundle.sh dnah-cp
+
+      - name: Verify the new version is live
+        run: |
+          want="git:$(git rev-parse --short=12 HEAD)"
+          # The version header is emitted even on an auth-failed bundle request.
+          for i in $(seq 1 10); do
+            seen=$(curl -fsS -I "https://api.platinum.dev/install/source.tar.gz?token=invalid" 2>/dev/null \
+                   | grep -i '^x-platinum-version:' | awk '{print $2}' | tr -d '\r')
+            [ -z "$seen" ] && seen=$(curl -sS -I "https://api.platinum.dev/install/source.tar.gz?token=invalid" 2>/dev/null \
+                   | grep -i '^x-platinum-version:' | awk '{print $2}' | tr -d '\r')
+            echo "attempt $i: live=$seen want=$want"
+            [ "$seen" = "$want" ] && { echo "✓ control plane is serving $want"; exit 0; }
+            sleep 3
+          done
+          echo "::error::control plane did not report $want after deploy (last live=$seen)"
+          exit 1
