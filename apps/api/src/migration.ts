@@ -52,30 +52,41 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
-  // Snapshot-compatibility gate. CH's --restore performs a bitwise CPUID subset
-  // check at first VCPU init; mismatched vendors or distant SKU generations
-  // always fail with CpuidCheckCompatibility (observed 2026-05-28: waw-3 Intel
-  // Haswell → dnah-h1 AMD Epyc failed at t+130s after a full S3 fetch).
-  // What matters is the CPU MICROARCH, NOT the datacenter. family is
-  // lower(<vendor>-<microarch>-<region>) (host-agent family.Detect); the region
-  // suffix is a PLACEMENT tag, not a CPUID signal. Comparing the full family
-  // wrongly refused two genuinely-compatible hosts in different DCs
-  // (intel-haswell-fr-par vs intel-haswell-waw-3) — same microarch, /restore
-  // passes. Strip each host's KNOWN region suffix (region can itself contain a
-  // hyphen, e.g. "fr-par", so we cannot split on '-') and refuse only a real
-  // microarch mismatch. Empty family on either side falls through (legacy host).
-  const microarch = (h: { family: string | null; region: string | null }): string => {
-    const fam = (h.family ?? '').toLowerCase();
-    const reg = (h.region ?? '').toLowerCase();
-    return reg && fam.endsWith(`-${reg}`) ? fam.slice(0, -(reg.length + 1)) : fam;
-  };
-  const srcMicro = microarch(src);
-  const tgtMicro = microarch(tgt);
-  if (srcMicro && tgtMicro && srcMicro !== tgtMicro) {
+  // Snapshot-compatibility gate. CH's --restore must (1) pass a bitwise CPUID
+  // subset check at VCPU init and (2) KVM_SET_TSC_KHZ to the *source* host's TSC
+  // frequency. (1) fails across vendors/microarchs; (2) fails (EINVAL) whenever
+  // the source and target TSC frequencies differ and the target CPU lacks TSC
+  // scaling — which Haswell does. We learned this the hard, empirical way
+  // (2026-06-14): migrating an E5-2620 v3 @ 2.40GHz snapshot onto an E3-1231 v3
+  // @ 3.40GHz host passed the CPUID check ("No CPU incompatibility detected")
+  // and then died at resume with `SetTscKhz(Invalid argument)`. Both are
+  // "intel-haswell" — so the microarch (or even microarch+region) anchor is too
+  // coarse: same-microarch SKUs can have different base/TSC clocks.
+  //
+  // The only key that captures BOTH constraints without an EVC/baseline scheme
+  // is the full CPU MODEL string (e.g. "Intel(R) Xeon(R) CPU E5-2620 v3 @
+  // 2.40GHz") — it pins vendor + microarch + clock, so identical model ⟺ CH
+  // restore succeeds (region-independent: S3 CAS moves the bytes cross-DC fine).
+  // This is the "migrate only between identical CPUs" policy real clouds use
+  // when EVC is off. Hosts report metadata.cpuModel (host-agent family.CPUModel).
+  // Until BOTH sides report it, fall back to the conservative FULL-family match
+  // (region included) — which correctly refuses today's fr-par↔waw-3 pair.
+  const srcModel = ((src.metadata as any)?.cpuModel ?? '').trim();
+  const tgtModel = ((tgt.metadata as any)?.cpuModel ?? '').trim();
+  if (srcModel && tgtModel) {
+    if (srcModel !== tgtModel) {
+      throw new Error(
+        `incompatible-CPU migration refused: source ${src.id} cpu="${srcModel}" but ` +
+        `target ${tgt.id} cpu="${tgtModel}". CH restore requires an identical CPU model ` +
+        `(same CPUID + TSC frequency — Haswell has no TSC scaling, so a different clock ` +
+        `dies at resume with SetTscKhz EINVAL). Pick a target with cpu="${srcModel}".`,
+      );
+    }
+  } else if ((src.family || tgt.family) && src.family !== tgt.family) {
     throw new Error(
-      `cross-microarch migration refused: source host ${src.id} (family=${src.family}) ` +
-      `microarch=${srcMicro} but target ${tgt.id} (family=${tgt.family}) microarch=${tgtMicro} ` +
-      `— CH /restore will fail at VCPU init (CpuidCheckCompatibility). Pick a ${srcMicro} target.`,
+      `cross-family migration refused: source ${src.id} family=${src.family} ` +
+      `target ${tgt.id} family=${tgt.family} (cpuModel not yet reported by both hosts; ` +
+      `using the conservative full-family match). CH /restore would fail.`,
     );
   }
   const srcRoot = (src.metadata as any)?.dataRoot ?? '/var/dnah/data';
@@ -91,9 +102,12 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
 
   // Wrap the byte-moving steps: any failure after we flip to a transient state
   // ('migrating'/'starting') would otherwise strand the row there forever — no
-  // reconciler path repairs a stuck migration. On failure the VM is running
-  // nowhere and its data is intact under host_id, so 'stopped' is the truthful,
-  // /start-recoverable state.
+  // reconciler path repairs a stuck migration. On failure we roll the sandbox
+  // back to the SOURCE (its data + stop-snap there are untouched — Step 5
+  // cleanup only runs on success) so a migration that can't complete is a
+  // no-op, not a brick. `flipped` tracks whether host_id already points at the
+  // target so the catch knows to undo it.
+  let flipped = false;
   try {
   // Step 1: stop on source if needed.
   if (startedRunning) {
@@ -242,6 +256,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
 
   // Step 3: flip the host_id pointer.
   await db.update(sandboxes).set({ hostId: tgt.id }).where(eq(sandboxes.id, sandboxId));
+  flipped = true;
 
   // Step 4: start on target if it was running before. If the sandbox
   // entered migration in state='stopped' (we forced 'migrating' for
@@ -258,7 +273,30 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, sandboxId));
   }
   } catch (e) {
-    await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, sandboxId)).catch(() => {});
+    // Non-destructive rollback. If we already flipped host_id to the target,
+    // point it back at the source — the source's VM dir + stop-snap are intact
+    // (Step 5 cleanup is below the try, success-only), so the sandbox is fully
+    // recoverable THERE, never on the half-migrated target (where e.g. a TSC/
+    // CPUID-incompatible host just failed to resume it). If it was running,
+    // restart it on the source so the migration is a true no-op; only if that
+    // ALSO fails do we settle on 'stopped' (still /start-recoverable).
+    if (flipped) {
+      await db.update(sandboxes).set({ hostId: src.id }).where(eq(sandboxes.id, sandboxId)).catch(() => {});
+      console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
+    }
+    let recovered = false;
+    if (startedRunning && !opts.keepStopped) {
+      try {
+        await db.update(sandboxes).set({ state: 'starting' }).where(eq(sandboxes.id, sandboxId));
+        await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start', payload: { sandboxId } });
+        recovered = await waitState(sandboxId, 'running', 30000);
+      } catch { recovered = false; }
+    }
+    if (!recovered) {
+      await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, sandboxId)).catch(() => {});
+    } else {
+      console.log(`[migrate] ${sandboxId}: recovered running on source ${src.id} after failed migration`);
+    }
     throw e;
   }
 

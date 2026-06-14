@@ -183,6 +183,12 @@ const HeartbeatBody = z.object({
   // only writes when the column is currently empty so an operator
   // override (manual UPDATE for testing) isn't clobbered.
   family: z.string().max(64).optional(),
+  // Raw CPU model string ("…E5-2620 v3 @ 2.40GHz"). Stamped into
+  // hosts.metadata.cpuModel and used by the migration gate as the
+  // compatibility key — it pins vendor + microarch + TSC clock, all of which
+  // CH's --restore requires to match (family/microarch alone is too coarse:
+  // same-microarch SKUs with different clocks die at resume on SetTscKhz).
+  cpuModel: z.string().max(128).optional(),
 });
 
 const CompleteBody = z.object({
@@ -456,10 +462,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
+      if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
       if (body.cpuUsedPct  !== undefined) md.cpu_used_pct  = Math.round(body.cpuUsedPct  * 10) / 10;
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
