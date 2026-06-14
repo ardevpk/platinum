@@ -32,22 +32,11 @@ if [ -n "$(git status --porcelain 2>/dev/null | head -1)" ]; then DIRTY="-dirty"
 VERSION="git:${SHA}${DIRTY}"
 log "deploying $VERSION → $CP_HOST"
 
-# 1. Build binaries (skip with PT_NO_BUILD=1 if dist/ is already current)
+# 1. Build binaries (skip with PT_NO_BUILD=1 if dist/ is already current).
+# Shared with the deploy-hosts GitHub Action via infra/build-host-binaries.sh
+# so both build identically (same version stamp, same flags).
 if [ "${PT_NO_BUILD:-0}" != "1" ]; then
-  log "building host-agent + invm-agent (linux/amd64, statically linked)"
-  mkdir -p dist
-  docker run --rm \
-    -v "$REPO_ROOT":/src -w /src \
-    -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/go \
-    -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
-    golang:1.22 bash -c "
-      cd hosts/host-agent && go build -ldflags='-s -w -X main.agentVersion=$VERSION' -o /src/dist/host-agent ./cmd/host-agent
-      cd /src/hosts/invm-agent && go build -ldflags='-s -w' -o /src/dist/invm-agent ./cmd/invm-agent
-      cd /src/hosts/dnah-ka && go build -ldflags='-s -w' -o /src/dist/dnah-ka .
-    " 2>&1 | tail -3
-  ok "built host-agent ($(stat -f%z dist/host-agent 2>/dev/null || stat -c%s dist/host-agent) bytes)"
-  ok "built invm-agent ($(stat -f%z dist/invm-agent 2>/dev/null || stat -c%s dist/invm-agent) bytes)"
-  ok "built dnah-ka ($(stat -f%z dist/dnah-ka 2>/dev/null || stat -c%s dist/dnah-ka) bytes)"
+  VERSION="$VERSION" infra/build-host-binaries.sh
 fi
 
 # 2. Stage source + binaries on the CP
