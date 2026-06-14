@@ -209,6 +209,21 @@ async function cycle(): Promise<void> {
   // (no connected user → invisible; auto-resumes on the new host on next access).
   await reconcileDrainingHosts();
 
+  // 1.7) Stuck-'migrating' reaper (FMEA G4): a CP death mid-migrate (or a host
+  // lost while migrating) strands a row in 'migrating' forever — no other pass
+  // covers it (the stuck-transition sweep deliberately excludes 'migrating').
+  // After a deadline far longer than any real migration (240s refs-poll + 600s
+  // fetch + starts ≈ 15 min ceiling), converge to 'stopped' — recoverable via
+  // /start; the source bytes are intact (migrate Step 5 cleanup is success-only).
+  // Keyed on migratingSince (stamped by the migrate atomic claim).
+  const stuckMig = await db.execute(sql`
+    UPDATE ${sandboxes} SET state = 'stopped'
+     WHERE state = 'migrating' AND deleted_at IS NULL
+       AND (metadata#>>'{migratingSince}') ~ '^[0-9]+$'
+       AND (metadata#>>'{migratingSince}')::bigint < ${Math.floor(Date.now() / 1000) - 900}
+    RETURNING id`);
+  if ((stuckMig as any[]).length) console.warn(`[reconciler] swept ${(stuckMig as any[]).length} stuck 'migrating' row(s) → stopped (orphaned mid-migrate)`);
+
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
   // be recovered locally. Two paths:
