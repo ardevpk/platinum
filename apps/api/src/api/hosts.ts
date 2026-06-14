@@ -1329,6 +1329,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.hostId !== hostId) {
       return c.json({ error: 'sandbox not on this host', hostId: sbx.hostId, state: sbx.state }, 409);
     }
+    // Manifest-ownership gate (CATASTROPHIC if missing — FMEA G1, 2026-06-14).
+    // A host key is trusted to report ITS sandboxes, but a compromised/buggy
+    // host could point sandbox A's snap-refs at sandbox B's manifest → A's next
+    // cross-host restore would fetch B's RAM+rootfs from S3 (cross-tenant
+    // disclosure; SHA-verify can't catch it — the SHAs come from the supplied
+    // manifest). The host-agent always writes a sandbox's manifests under its
+    // OWN key path (…/vms/<sbxId>/{rootfs,memory}.manifest), so require every
+    // supplied key to contain this sandbox's id.
+    if (!body.cleared) {
+      const owns = (k?: string) => !k || k.includes(`/${sbxId}/`);
+      if (!owns(body.rootfsManifestKey) || !owns(body.memManifestKey) || !owns(body.sidecarS3Key)) {
+        console.warn(`[snap-refs] REJECT cross-sandbox manifest: host ${hostId} sbx ${sbxId} rootfs=${body.rootfsManifestKey} mem=${body.memManifestKey}`);
+        return c.json({ error: 'snap-ref manifest key does not belong to this sandbox' }, 403);
+      }
+    }
     if (body.cleared) {
       // Pointer invalidation, not an upload: bump snap_version so any
       // sandbox_replicas rows registered against the stale version fall
