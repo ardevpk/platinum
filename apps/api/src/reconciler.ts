@@ -1111,13 +1111,23 @@ async function reconcileDrainingHosts(): Promise<void> {
   for (const dh of (draining as any[])) {
     const src = allHosts.find((h) => h.id === dh.id);
     if (!src) continue;
+    // Gate the WHOLE host on having a compatible target FIRST (FMEA G7b): with
+    // no place to evacuate to, we must NOT force-stop anything — that would
+    // disrupt without evacuating. A drain with no target just waits.
+    const targets = ready.filter((h) => migrationCompatReason(src, h) === null);
+    if (!targets.length) continue;
+
     // Deadline enforcement: a scheduled (postpone-with-notice) drain stamped
     // running sandboxes with metadata.maintenance.restartAfter. Once that's
-    // passed, the user was warned — force-stop them so they evacuate (becoming
-    // stopped → cold-migrated below → auto-resume on the new host).
+    // passed, the user was warned — force-stop them so they evacuate (→ stopped
+    // → cold-migrated below). Excludes pool/builder VMs. The restartAfter regex
+    // guard (FMEA G7a) prevents one malformed maintenance row's ::bigint cast
+    // from throwing the WHOLE reconcile cycle.
     const due = await db.execute(sql`
       SELECT id FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'running' AND deleted_at IS NULL
+         AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
+         AND metadata#>>'{maintenance,restartAfter}' ~ '^[0-9]+$'
          AND (metadata#>>'{maintenance,restartAfter}')::bigint <= ${nowSec}
        LIMIT ${DRAIN_MIGRATIONS_PER_CYCLE}
     `);
@@ -1131,12 +1141,17 @@ async function reconcileDrainingHosts(): Promise<void> {
       }
     }
 
-    const targets = ready.filter((h) => migrationCompatReason(src, h) === null);
-    if (!targets.length) continue; // no compatible ready target — can't drain yet
+    // Only evacuate stopped sandboxes that ACTUALLY have a cross-host snapshot in
+    // S3 (rootfs + mem refs). Warm-fork / disk-only VMs (e.g. kortix-computer)
+    // keep their rootfs local with no S3 snap → a cross-DC migrate can only
+    // rsync, which has no host↔host transport here, so it fails EVERY cycle
+    // forever on real prod VMs (FMEA G7c). Skip them — they ride out a reboot on
+    // local disk. (Their rootfs survives; they resume same-host after.)
     const stopped = await db.execute(sql`
       SELECT id FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
+         AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
        LIMIT ${DRAIN_MIGRATIONS_PER_CYCLE}
     `);
     for (const s of (stopped as any[])) {
