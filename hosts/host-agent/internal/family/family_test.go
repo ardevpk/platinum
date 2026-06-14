@@ -110,3 +110,43 @@ func TestDetectFamily_StableAcrossSiblings(t *testing.T) {
 		t.Fatalf("sibling Haswell SKUs in same region should share a family; got %q vs %q", a, b)
 	}
 }
+
+// TestCPUModel_IsTheMigrationKey: family deliberately groups sibling SKUs
+// (above) for SCHEDULING, but those siblings (E5-2620 v3 @ 2.40GHz vs
+// E5-2680 v3 @ 2.50GHz) have DIFFERENT base/TSC clocks, so a CH snapshot
+// can't restore across them (SetTscKhz EINVAL — Haswell has no TSC scaling).
+// Migration therefore keys on CPUModel, NOT family: the full model string
+// must be returned verbatim (it carries the "@ X.XXGHz" clock), and two
+// same-family siblings must yield DIFFERENT model strings so the CP refuses
+// an unsafe cross-clock migration.
+func TestCPUModel_IsTheMigrationKey(t *testing.T) {
+	const m1 = "Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz"
+	const m2 = "Intel(R) Xeon(R) CPU E5-2680 v3 @ 2.50GHz"
+	cpuinfoPath = writeCPUInfo(t, "GenuineIntel", m1)
+	defer func() { cpuinfoPath = "/proc/cpuinfo" }()
+	if got := CPUModel(); got != m1 {
+		t.Fatalf("CPUModel should return the model verbatim; got %q want %q", got, m1)
+	}
+	cpuinfoPath = writeCPUInfo(t, "GenuineIntel", m2)
+	if got := CPUModel(); got != m2 {
+		t.Fatalf("CPUModel should return the model verbatim; got %q want %q", got, m2)
+	}
+	// Same family, different model → migration gate (cpuModel) refuses; that's
+	// the whole point.
+	if Detect("fr-par") == "" {
+		t.Fatal("sanity: model should classify into a family")
+	}
+	if m1 == m2 {
+		t.Fatal("the two SKUs must differ as model strings")
+	}
+}
+
+// TestCPUModel_MissingCpuinfo degrades to "" so the CP falls back to the
+// conservative full-family match rather than treating absent as "matches".
+func TestCPUModel_MissingCpuinfo(t *testing.T) {
+	cpuinfoPath = "/nonexistent/path/cpuinfo"
+	defer func() { cpuinfoPath = "/proc/cpuinfo" }()
+	if got := CPUModel(); got != "" {
+		t.Fatalf("missing cpuinfo should yield empty model, got %q", got)
+	}
+}

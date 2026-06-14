@@ -76,6 +76,17 @@ func Detect(region string) string {
 	}, "-"))
 }
 
+// CPUModel returns this host's raw /proc/cpuinfo "model name" string
+// (e.g. "Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz"), or "" if unreadable.
+// The CP uses it as the migration-compatibility key: the model pins vendor +
+// microarch + base/TSC clock, and CH's --restore requires ALL THREE to match
+// (CPUID subset + KVM_SET_TSC_KHZ). family (microarch-only) is too coarse —
+// same-microarch SKUs with different clocks fail at resume with SetTscKhz.
+func CPUModel() string {
+	_, model := readCPUVendorAndModel(cpuinfoPath)
+	return model
+}
+
 // cpuinfoPath is the source of CPU identity. Overridable in tests.
 var cpuinfoPath = "/proc/cpuinfo"
 
