@@ -1131,6 +1131,20 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [filesFor, setFilesFor] = useState(null);
 
   const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
+  // Maintenance notices: a host being drained for an update stamps each running
+  // compute unit with metadata.maintenance = {reason, restartAfter (epoch s)}.
+  // Surface it so the user knows their unit will restart (and resume elsewhere).
+  const maint = (data.rows || []).filter(s => s.metadata && s.metadata.maintenance)
+    .map(s => ({ id: s.id, ...s.metadata.maintenance }));
+  const soonestRestart = maint.length ? Math.min(...maint.map(m => Number(m.restartAfter) || Infinity)) : null;
+  const relRestart = (epochSec) => {
+    if (!epochSec || !isFinite(epochSec)) return 'soon';
+    const mins = Math.round((epochSec * 1000 - Date.now()) / 60000);
+    if (mins <= 0) return 'imminently';
+    if (mins < 60) return `in ${mins} min`;
+    if (mins < 1440) return `in ${Math.round(mins / 60)} h`;
+    return `in ${Math.round(mins / 1440)} d`;
+  };
   const sweepFailed = async () => {
     if (!await confirm({
       title: `Clear ${failedCount} failed-start compute unit${failedCount === 1 ? '' : 's'}?`,
@@ -1191,6 +1205,18 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         'Clear all ' + failedCount),
     ),
 
+    // Scheduled-maintenance notice — a host is being updated; these units will
+    // restart at the deadline and resume automatically on another host.
+    maint.length > 0 && h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 px-3 py-2 mb-3' },
+      h('span', { className: 'text-[12px] text-sky-300' },
+        '🛠 ', h('strong', { className: 'font-medium' }, maint.length), ' compute unit',
+        maint.length === 1 ? ' is' : 's are', ' scheduled to restart for host maintenance ',
+        h('strong', { className: 'font-medium' }, relRestart(soonestRestart)), '.',
+        h('span', { className: 'text-sky-500/70 ml-2' }, 'They resume automatically on another host — no action needed.'),
+        maint[0].reason ? h('span', { className: 'text-sky-500/60 ml-2 italic' }, '“' + maint[0].reason + '”') : null,
+      ),
+    ),
+
     h('div', { className: 'flex items-center justify-between text-[11px] text-zinc-600 mb-3' },
       h('span', null, data.total, ' compute unit', data.total === 1 ? '' : 's', ' · auto-refresh 4 s · paused when tab hidden'),
     ),
@@ -1235,7 +1261,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                 const portCount = (s.exposedPorts || s.exposed_ports || []).length;
                 return h('tr', { key: s.id },
                   h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, s.id),
-                  h('td', null, h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
+                  h('td', null,
+                    h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
+                    (s.metadata && s.metadata.maintenance) ? h('span', {
+                      className: 'badge border-sky-700 text-sky-400 ml-1',
+                      title: 'scheduled to restart for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically on another host' + (s.metadata.maintenance.reason ? ' · ' + s.metadata.maintenance.reason : ''),
+                    }, '🛠 ' + relRestart(Number(s.metadata.maintenance.restartAfter))) : null,
+                  ),
                   h('td', null,
                     s.type === 'ephemeral'
                       ? h('span', {

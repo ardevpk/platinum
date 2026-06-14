@@ -101,8 +101,15 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/hosts/:id/state', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const body = z.object({ state: z.enum(['ready', 'draining', 'quarantined']) }).parse(await c.req.json());
-    const r = await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, c.req.param('id'))).returning({ id: hosts.id, state: hosts.state });
+    const id = c.req.param('id');
+    const r = await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id)).returning({ id: hosts.id, state: hosts.state });
     if (!r[0]) return c.json({ error: 'host not found' }, 404);
+    // Un-draining cancels any scheduled maintenance — clear the notice so the
+    // user dashboard stops showing a restart that's no longer happening.
+    if (body.state === 'ready') {
+      await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - 'maintenance'` })
+        .where(sql`${sandboxes.hostId} = ${id} AND jsonb_exists(${sandboxes.metadata}, 'maintenance')`);
+    }
     return c.json(r[0]);
   })
 
@@ -114,17 +121,28 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // see). Sandboxes auto-stop on inactivity, so the host empties on its OWN;
   // RUNNING ones are deliberately left alone (live-migrating them would be
   // user-visible). Reboot/update the host once it's empty.
-  //   {}             → lazy drain: set draining, report what will/won't drain
-  //   {dry_run:true} → report only, don't change state
-  //   {force:true}   → also STOP running sandboxes now so they evacuate
-  //                    immediately (auto-resume elsewhere on next access —
-  //                    seamless for idle ones, a brief cold-cycle for actively-
-  //                    connected ones). For long-lived sandboxes that never idle.
+  //   mode='lazy' (default) → set draining; reconciler evacuates STOPPED
+  //        sandboxes; running ones drain as they idle. Seamless, slow.
+  //   mode='now' (or force:true) → also STOP running sandboxes immediately so
+  //        they evacuate now (auto-resume elsewhere on next access — seamless
+  //        for idle, a brief cold-cycle for actively-connected ones).
+  //   mode='scheduled' {deadline_minutes, reason} → POSTPONE WITH NOTICE: set
+  //        draining + stamp each running sandbox with a maintenance notice
+  //        (metadata.maintenance = {reason, restartAfter}) that shows on the
+  //        user dashboard. STOPPED ones still evacuate now. At restartAfter the
+  //        reconciler force-cycles the running ones (so the user got warned).
+  //   {dry_run:true} → report only, don't change state.
   .post('/hosts/:id/drain', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
-    const body = z.object({ dry_run: z.boolean().optional(), force: z.boolean().optional() })
-      .parse(await c.req.json().catch(() => ({})));
+    const body = z.object({
+      dry_run: z.boolean().optional(),
+      force: z.boolean().optional(),
+      mode: z.enum(['lazy', 'now', 'scheduled']).optional(),
+      deadline_minutes: z.number().int().min(1).max(43200).optional(), // ≤30d
+      reason: z.string().max(280).optional(),
+    }).parse(await c.req.json().catch(() => ({})));
+    const mode = body.mode ?? (body.force ? 'now' : 'lazy');
 
     const [host] = await db.select().from(hosts).where(eq(hosts.id, id)).limit(1);
     if (!host) return c.json({ error: 'host not found' }, 404);
@@ -141,7 +159,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const running = onHost.filter((s) => s.state === 'running');
 
     if (body.dry_run) {
-      return c.json({ host: id, dry_run: true, state: host.state,
+      return c.json({ host: id, dry_run: true, mode, state: host.state,
         compatible_targets: targets.map((h) => h.id),
         stopped_will_evacuate: stopped.length, running: running.map((s) => s.id),
         note: targets.length ? 'set draining to begin; stopped sandboxes evacuate automatically (reconciler)' : 'NO compatible ready target — host cannot be drained yet' });
@@ -149,10 +167,11 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     await db.update(hosts).set({ state: 'draining' }).where(eq(hosts.id, id));
 
-    // force: stop running sandboxes so they become 'stopped' and the reconciler
-    // cold-migrates them off (they auto-resume on the new host on next access).
     const forced: string[] = [];
-    if (body.force) {
+    const notified: string[] = [];
+    let restartAfter: number | undefined;
+    if (mode === 'now') {
+      // stop running sandboxes now → reconciler cold-migrates them off.
       for (const s of running) {
         try {
           await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, s.id));
@@ -160,17 +179,37 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           forced.push(s.id);
         } catch { /* best-effort */ }
       }
+    } else if (mode === 'scheduled') {
+      // postpone-with-notice: stamp a maintenance notice the user dashboard
+      // surfaces; the reconciler force-cycles each at restartAfter.
+      const deadlineMin = body.deadline_minutes ?? 1440; // default 24h
+      restartAfter = Math.floor(Date.now() / 1000) + deadlineMin * 60;
+      const maint = JSON.stringify({
+        reason: body.reason ?? 'scheduled host maintenance',
+        restartAfter, scheduledAt: Math.floor(Date.now() / 1000), host: id,
+      });
+      for (const s of running) {
+        try {
+          await db.update(sandboxes).set({
+            metadata: sql`jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{maintenance}', ${maint}::jsonb)`,
+          }).where(eq(sandboxes.id, s.id));
+          notified.push(s.id);
+        } catch { /* best-effort */ }
+      }
     }
 
     return c.json({
-      host: id, state: 'draining',
+      host: id, state: 'draining', mode,
       compatible_targets: targets.map((h) => h.id),
-      stopped_evacuating: stopped.length,           // reconciler cold-migrates these off
-      running_remaining: running.map((s) => s.id),  // drain as they idle (or force-stopped)
+      stopped_evacuating: stopped.length,
+      running_remaining: running.map((s) => s.id),
       force_stopped: forced,
-      note: targets.length
-        ? 'draining: stopped sandboxes evacuate automatically; running ones drain as they idle' + (body.force ? ' (running force-stopped now)' : ' — pass {force:true} to evacuate running ones immediately')
-        : 'WARNING: no compatible ready target host — sandboxes cannot evacuate until one exists',
+      notified, restart_after: restartAfter,
+      note: !targets.length
+        ? 'WARNING: no compatible ready target host — sandboxes cannot evacuate until one exists'
+        : mode === 'now' ? 'draining: stopped + running (force-stopped) all evacuating now'
+        : mode === 'scheduled' ? `draining: stopped evacuate now; ${notified.length} running notified, auto-restart at ${restartAfter ? new Date(restartAfter * 1000).toISOString() : '?'}`
+        : 'draining: stopped evacuate now; running drain as they idle (pass mode=now or mode=scheduled to handle them)',
     });
   })
 
