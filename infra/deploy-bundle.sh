@@ -77,8 +77,19 @@ rsync -aq --delete \
   --filter 'protect node_modules' \
   --filter 'protect dist' \
   /tmp/platinum-deploy/ /opt/platinum/
-install -m 0755 /tmp/platinum-deploy/dist/host-agent /opt/platinum/dist/host-agent
-install -m 0755 /tmp/platinum-deploy/dist/invm-agent /opt/platinum/dist/invm-agent
+# Host-agent binaries are only present when built (PT_NO_BUILD unset, or a prior
+# local build). A CP-only deploy (e.g. CI checkout with no dist/) ships no
+# binaries — keep the CP's existing ones (rsync '--filter protect dist' above
+# already preserved them) instead of failing the install. Host binaries are
+# rolled to hosts separately via deploy-hosts.sh.
+if [ -s /tmp/platinum-deploy/dist/host-agent ]; then
+  install -m 0755 /tmp/platinum-deploy/dist/host-agent /opt/platinum/dist/host-agent
+else
+  echo "  (no host-agent in bundle — keeping existing; CP-only deploy)"
+fi
+if [ -s /tmp/platinum-deploy/dist/invm-agent ]; then
+  install -m 0755 /tmp/platinum-deploy/dist/invm-agent /opt/platinum/dist/invm-agent
+fi
 # vmlinux: optional in operator's local dist/. When present it bundles into
 # /install/source.tar.gz so fresh hosts get the canonical guest kernel
 # without depending on a public mirror (azureedge has 404'd). The --filter
