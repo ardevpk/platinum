@@ -386,18 +386,37 @@ const HostActions = ({ host, onAction }) => {
   // migration → no user-visible blip.
   const evacuate = async () => {
     const label = host.id.slice(0, 24);
-    if (!confirm(`DRAIN ${label} for maintenance?\n\nStops new placements; STOPPED compute units migrate off automatically (seamless — they auto-resume elsewhere). Running units drain as they idle. The host is safe to reboot once empty.`)) return;
-    const force = confirm(`Also STOP running compute units now so they evacuate immediately?\n\nOK = yes (they cold-resume elsewhere on next access — seamless for idle, a brief cycle for active ones).\nCancel = leave running units to drain as they idle.`);
+    const pick = prompt(
+      `DRAIN ${label} for maintenance — choose mode:\n\n` +
+      `  lazy  — stopped units evacuate; running drain as they idle (seamless, slow)\n` +
+      `  now   — also stop running units NOW so they evacuate (brief cold-cycle each)\n` +
+      `  sched — POSTPONE WITH NOTICE: users see a restart notice; running units\n` +
+      `          auto-restart (and resume elsewhere) at a deadline you set\n\n` +
+      `Type: lazy / now / sched`, 'lazy');
+    if (pick === null) return;
+    const m = pick.trim().toLowerCase();
+    const body = {};
+    if (m === 'now') body.mode = 'now';
+    else if (m === 'sched' || m === 'scheduled') {
+      const mins = prompt('Restart deadline — minutes from now (users see the notice until then):', '1440');
+      if (mins === null) return;
+      const reason = prompt('Reason shown to users (e.g. "kernel security update"):', 'scheduled host maintenance');
+      if (reason === null) return;
+      body.mode = 'scheduled'; body.deadline_minutes = parseInt(mins, 10) || 1440; body.reason = reason;
+    } else body.mode = 'lazy';
     setBusy('evacuate');
     try {
       const r = await fetch(`/v1/admin/hosts/${host.id}/drain`, {
         method: 'POST', credentials: 'include',
-        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ force }),
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
       });
       const j = await r.json().catch(() => ({}));
       if (r.ok) {
         const run = (j.running_remaining || []).length;
-        onAction?.(`${label} draining: ${j.stopped_evacuating || 0} stopped evacuating, ${run} running ${force ? 'force-stopped' : 'drain as they idle'}${j.compatible_targets?.length ? '' : ' — NO compatible target!'}`);
+        const tail = j.mode === 'scheduled'
+          ? `, ${(j.notified || []).length} notified (restart ${j.restart_after ? new Date(j.restart_after * 1000).toLocaleString() : '?'})`
+          : j.mode === 'now' ? ', running force-stopped' : ', running drain as idle';
+        onAction?.(`${label} draining [${j.mode}]: ${j.stopped_evacuating || 0} stopped evacuating, ${run} running${tail}${j.compatible_targets?.length ? '' : ' — NO compatible target!'}`);
       } else {
         alert(`drain failed: ${r.status} ${j.error || ''}`);
       }

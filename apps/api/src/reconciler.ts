@@ -1107,9 +1107,30 @@ async function reconcileDrainingHosts(): Promise<void> {
   const ready = allHosts
     .filter((h) => h.state === 'ready' && Date.now() - new Date(h.lastHeartbeat as any).getTime() < 30_000)
     .sort((a, b) => cpu(a) - cpu(b));
+  const nowSec = Math.floor(Date.now() / 1000);
   for (const dh of (draining as any[])) {
     const src = allHosts.find((h) => h.id === dh.id);
     if (!src) continue;
+    // Deadline enforcement: a scheduled (postpone-with-notice) drain stamped
+    // running sandboxes with metadata.maintenance.restartAfter. Once that's
+    // passed, the user was warned — force-stop them so they evacuate (becoming
+    // stopped → cold-migrated below → auto-resume on the new host).
+    const due = await db.execute(sql`
+      SELECT id FROM ${sandboxes}
+       WHERE host_id = ${dh.id} AND state = 'running' AND deleted_at IS NULL
+         AND (metadata#>>'{maintenance,restartAfter}')::bigint <= ${nowSec}
+       LIMIT ${DRAIN_MIGRATIONS_PER_CYCLE}
+    `);
+    for (const s of (due as any[])) {
+      try {
+        await db.update(sandboxes).set({ state: 'stopping' }).where(eq(sandboxes.id, s.id as string));
+        await enqueueHostCommand({ hostId: dh.id, sandboxId: s.id as string, op: 'sandbox.stop', payload: { sandboxId: s.id } });
+        console.log(`[reconciler] drain ${dh.id}: maintenance deadline reached for ${s.id} — stopping to evacuate`);
+      } catch (e: any) {
+        console.warn(`[reconciler] drain ${dh.id}: ${s.id} deadline-stop failed: ${e.message}`);
+      }
+    }
+
     const targets = ready.filter((h) => migrationCompatReason(src, h) === null);
     if (!targets.length) continue; // no compatible ready target — can't drain yet
     const stopped = await db.execute(sql`
@@ -1121,6 +1142,9 @@ async function reconcileDrainingHosts(): Promise<void> {
     for (const s of (stopped as any[])) {
       try {
         await migrateSandbox(s.id as string, { targetHostId: targets[0].id, keepStopped: true });
+        // moved off the draining host → the maintenance notice is fulfilled.
+        await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - 'maintenance'` })
+          .where(eq(sandboxes.id, s.id as string)).catch(() => {});
         console.log(`[reconciler] drain ${dh.id}: cold-migrated stopped ${s.id} → ${targets[0].id}`);
       } catch (e: any) {
         console.warn(`[reconciler] drain ${dh.id}: ${s.id} cold-migrate failed (will retry): ${e.message}`);
