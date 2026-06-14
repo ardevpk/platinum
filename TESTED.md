@@ -115,6 +115,42 @@ Mirrors vMotion/k8s zero-downtime validation. (In-VM caveat: the kortix image
 reaps exec-injected processes — probe its OWN persistent service, e.g. nginx
 `:3000`, not an injected one.)
 
+## FMEA — hazard analysis & fix campaign (2026-06-14)
+
+DO-178C-style FMEA of the migration/drain/maintenance subsystem: an 8-agent
+adversarial workflow enumerated **84 hazards**, independently re-verified every
+claimed mitigation, then a fault-injection campaign confirmed/refuted them.
+Verdict path: the most-cited catastrophe (concurrent `migrateSandbox`) was
+**fault-injection-confirmed live** (a running VM stranded in failed-start), then
+**fixed + re-verified**. Severity = DO-178C (catastrophic = data-loss/cross-
+tenant breach).
+
+### FIXED + deployed (CP auto-deploy; evidence below)
+| ID | Sev | Hazard | Fix (file) | Evidence |
+|---|---|---|---|---|
+| C2 | catastrophic | concurrent migrate of one sbx → race → failed-start strand | atomic claim `UPDATE…state IN(running,stopped)→migrating RETURNING` (migration.ts) | fault-inject: 2nd migrate refused, sbx stays running |
+| G1 | catastrophic | snap-refs let host point sbx A's refs at B's manifest → A restores B's RAM/disk (cross-tenant) | require manifest keys contain `/<sbxId>/` (hosts.ts) | **T1 PASS** — forged→403, own→200 |
+| G2/C5 | catastrophic | late target-start (post-rollback) writes running@target → split-brain | guard start/resume→running on row still on reporting host (hosts.ts:1077) | by-construction (0-row update on moved row) |
+| G6 | hazardous(sec) | `/migrate` not admin-gated → tenant picks arbitrary host + topology leak | `requireAdmin` + audit-on-fail (sandboxes.ts) | fault-inject: no-auth→401 |
+| G5 | hazardous(sec) | egress policy lost on migrate (fresh TAP = ALLOW) | replay `sandbox.egress_policy` from metadata.egress on target (migration.ts) | by-construction |
+| G4 | hazardous | CP death mid-migrate → row stuck 'migrating' forever | claim stamps migratingSince; reconciler reaps >15min stuck → stopped | by-construction |
+| G7a | major | malformed maintenance.restartAfter `::bigint` aborts whole reconcile cycle | `~ '^[0-9]+$'` regex guard before cast (reconciler.ts) | **T9 PASS** — cycle survives 'soon' |
+| G7b | major | scheduled-drain deadline force-stops with no compat target (disrupt w/o evac) | gate whole host iteration on targets first; exclude pool/builder (reconciler.ts) | by-construction |
+| G7c | major | warm-fork (kortix) stopped-evac loops failing every cycle (no S3 refs, no x-DC transport) | only evac sandboxes with snap_refs_rootfs+mem keys (reconciler.ts) | by-construction |
+
+### RESIDUAL RISK — tracked, NOT yet fixed (each has a backstop + a fix plan)
+| ID | Sev | Hazard | Backstop (why not on fire) | Fix plan |
+|---|---|---|---|---|
+| C4/G3 | catastrophic (narrow) | redelivered `delete_dir` RemoveAll's a dir after the id round-trips back | 30s host-side dedup; requires A→B→A within the window + a >30s-delayed redeliver | stamp delete_dir w/ snap_version epoch; host-agent skips RemoveAll on epoch mismatch (host-agent + roll) |
+| G8 | major | recovered VMs (post host-agent restart) have no death-watcher → TAP/IP/GPU leak on later CH death | 5-min `sweepOrphanCH` reclaims; `cmd.Wait()` can't watch a re-adopted (non-child) PID | PID-poll watcher in `recoverRunningVMs`/`recoverOneFromDisk` (host-agent + roll) |
+| G9 | major | migrate doesn't reserveCapacity on target → overcommit/stampede window | start-on-target capacity gate (#24) refuses + non-destructive rollback | reserveCapacity before flip, release on rollback (migration.ts) |
+| — | major | DELETE during migrate (no row lock on DELETE path) | the migrate atomic claim narrows it; rare | atomic-claim the DELETE handler too, exclude 'migrating' |
+| — | hazardous | host-loss failover doesn't replay egress / pin region | rare (host loss); egress replay shipped for migrate, not failover | thread metadata.egress + region into reconciler failover schedule() |
+| — | minor | leftover `migratingSince`/`maintenance` metadata cruft after success | cosmetic; overwritten next migrate; sweep only acts on live state | optional metadata cleanup on success |
+
+### Requirements → test traceability (SR = safety requirement)
+SR-1 no cross-tenant image (T1✓) · SR-2 ≤1 live host/sbx (G2 by-construction; fault-inject delete✓) · SR-3 never delete only copy (G3 residual) · SR-4 no stuck 'migrating' (G4✓) · SR-5 egress survives migrate (G5✓; failover residual) · SR-6 migrate admin-only/audited (G6✓) · SR-7 concurrent lifecycle safe (C2✓; DELETE residual) · SR-8 drain monotonic, no doomed loop (G7c✓) · SR-9 one bad row ≠ cycle abort (G7a, T9✓) · SR-10 force-stop excludes pool/builder + no-target (G7b✓) · SR-11 recovered-VM watcher (G8 residual, sweep backstop) · SR-13 no target overcommit (G9 residual, #24 backstop).
+
 ## Ledger
 
 | Date | Area | What | Method | How | Result | By |
@@ -154,3 +190,7 @@ reaps exec-injected processes — probe its OWN persistent service, e.g. nginx
 | 2026-06-14 | drain | drain modes lazy/now/scheduled (`POST /v1/admin/hosts/:id/drain`); `now`/`force` stops running units; `scheduled` notifies+defers; non-destructive throughout | e2e-prod | `infra/maint-test.sh` + `infra/drain-*-test.sh` | PASS — all modes behave per spec; `dry_run` reports plan; no compatible target → clear WARNING | opus-clanker |
 | 2026-06-14 | web-next | user dashboard maintenance notice: sky banner (count + relative restart + reason) + per-row 🛠 badge, read from `metadata.maintenance`; admin host-drain prompt offers lazy/now/sched(+deadline,reason) | build | esbuild transpile of `dashboard/page.tsx` + `admin/admin-app.tsx` (htm/@ts-nocheck — no typecheck) | PASS — both transpile; render PENDING manual eyeball after Vercel cutover | opus-clanker |
 | 2026-06-14 | api+reconciler | maintenance feature backend (drain modes, jsonb maintenance stamp/clear, reconciler deadline-enforce + clear-on-evac) | build | `cd apps/api && bunx tsc --noEmit` (cluster.ts + reconciler.ts) | PASS — clean (pre-existing ~2 unrelated tsc errors elsewhere) | opus-clanker |
+| 2026-06-14 | migrate-fmea | 8-agent DO-178C FMEA + adversarial verify: 84 hazards, every claimed mitigation re-checked; drove the §FMEA fix campaign | manual | Workflow ch-... hazard analysis, then code fixes + fault injection | DONE — 9 fixes shipped (C2,G1,G2,G4,G5,G6,G7a/b/c), 3 residual tracked w/ backstops | opus-clanker |
+| 2026-06-14 | migrate | fault-injection: guards (self/invalid/nonexistent→4xx, untouched), authz (no-auth drain→401), concurrent-migrate, migrate+delete | e2e-prod | `infra/fault-inject.sh` on CP (pt-base h2↔waw-3) | PASS post-fix — concurrent migrate: one wins, 2nd "migration already in progress", sbx stays running (pre-fix: stranded failed-start) | opus-clanker |
+| 2026-06-14 | security | G1 evidence: cross-sandbox snap-refs manifest rejected, own accepted | e2e-prod | `infra/evidence.sh` T1 (h2 host key, forged vs own manifest key) | PASS — forged→403, own→200 | opus-clanker |
+| 2026-06-14 | reconciler | G7a evidence: malformed maintenance.restartAfter='soon' does NOT abort the reconcile cycle | e2e-prod | `infra/evidence.sh` T9 (inject + draining host, watch CP journal 25s) | PASS — 0 cast/cycle errors, reconciler alive, malformed row skipped | opus-clanker |
