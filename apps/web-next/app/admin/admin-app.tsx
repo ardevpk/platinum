@@ -444,7 +444,7 @@ const HostActions = ({ host, onAction }) => {
         <${IconBtn} icon=${Pause} label="drain (existing compute units keep running, no new placements)" loading=${busy === 'draining'} onClick=${() => setState('draining')} />
       `}
       ${(st === 'ready' || st === 'draining') && html`
-        <${IconBtn} icon=${Truck} label="evacuate (drain + live-migrate every running compute unit to a compatible host)" loading=${busy === 'evacuate'} onClick=${evacuate} />
+        <${IconBtn} icon=${Truck} label="offload ALL compute units off this host (drain → lazy / now / scheduled-with-notice)" loading=${busy === 'evacuate'} onClick=${evacuate} />
       `}
       ${st !== 'quarantined' && st !== 'verifying' && html`
         <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing compute units here. Operator must re-enable manually.'})} />
@@ -597,77 +597,83 @@ const HostStoragePanel = ({ host }) => {
     </div>`;
 };
 
+// One host card. Clean, low-clutter layout: identity + state, a PROMINENT agent
+// version with a drift/"update" flag, compact cpu/ram, the action row
+// (offload/drain/update/…), and the storage breakdown COLLAPSED behind a toggle
+// (it used to render in full on every card — the main source of clutter). Uses
+// the shared `frame`/`badge` classes + the existing Badge/IconBtn/HostActions so
+// it matches the user dashboard's look and reuses one set of primitives.
+const HostCard = ({ h, onAction, newest }) => {
+  const [showStorage, setShowStorage] = useState(false);
+  const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
+  const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
+  const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
+  const ver = h.agentVersion || '—';
+  // "behind" = this host's agent version differs from the fleet's most-common
+  // one → an update/roll is available to reconcile it.
+  const behind = !!(h.agentVersion && newest && h.agentVersion !== newest);
+  const realPct = h.metadata?.cpu_used_pct;
+  const stealPct = h.metadata?.cpu_steal_pct ?? 0;
+  const showUpdate = () => onAction?.(`update ${h.id.slice(0, 18)}: run \`gh workflow run deploy-hosts.yml -f hosts="dnah-h1 dnah-h2 waw-3"\` (health-gated roll; one-click from here needs a CP GH token)`);
+  return html`
+    <div key=${h.id} class="frame bg-black/40 p-3">
+      <div class="flex items-start justify-between gap-2">
+        <div class="min-w-0">
+          <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
+          <div class="text-[10px] text-zinc-500 mt-0.5">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</div>
+        </div>
+        <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
+      </div>
+      ${h.state === 'installing' && h.metadata?.installStage && html`<div class="text-[10px] text-cyan-300 mt-1 font-mono">→ ${h.metadata.installStage}</div>`}
+
+      <div class="mt-2 flex items-center justify-between gap-2 text-[11px]">
+        <span class="text-zinc-500">version <span class="font-mono text-zinc-300">${ver}</span></span>
+        ${behind
+          ? html`<button onClick=${showUpdate} class="badge border-amber-700 text-amber-300 hover:bg-amber-950/40" title="fleet version drift — roll this host to update">↑ update</button>`
+          : (h.agentVersion ? html`<span class="text-[10px] text-emerald-600">✓ current</span>` : null)}
+      </div>
+
+      <div class="mt-2 space-y-1.5 text-[11px]">
+        <div>
+          <div class="flex justify-between text-zinc-500"><span><${Cpu} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu sold</span><span class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</span></div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-zinc-100" style=${{width:`${cpuPct}%`}}/></div>
+        </div>
+        ${realPct != null && html`
+        <div>
+          <div class="flex justify-between text-zinc-500"><span><${Gauge} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu real</span><span class="tabular-nums">${realPct.toFixed(0)}%${stealPct >= 5 ? ` · ${stealPct.toFixed(0)}% steal` : ''}</span></div>
+          <div class="h-1 mt-1 bg-zinc-900 flex"><div class=${`h-full ${realPct >= 85 ? 'bg-red-500' : realPct >= 60 ? 'bg-amber-500' : 'bg-emerald-500'}`} style=${{width:`${Math.max(0, realPct - stealPct)}%`}}/>${stealPct >= 1 && html`<div class="h-full bg-zinc-500" style=${{width:`${stealPct}%`}} title="hypervisor steal"/>`}</div>
+        </div>`}
+        <div>
+          <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram</span><span class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</span></div>
+          <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-emerald-500" style=${{width:`${ramPct}%`}}/></div>
+        </div>
+      </div>
+
+      <div class="mt-3 flex items-center justify-between gap-2">
+        <span class="text-[10px] text-zinc-600">${ageStr(h.lastHeartbeat)} ago</span>
+        <div class="flex items-center gap-0.5">
+          <${HostActions} host=${h} onAction=${onAction} />
+          <${IconBtn} icon=${HardDrive} label=${showStorage ? 'hide storage' : 'storage'} onClick=${() => setShowStorage(v => !v)} />
+        </div>
+      </div>
+      ${showStorage && html`<${HostStoragePanel} host=${h} />`}
+    </div>`;
+};
+
 const HostsView = ({ hosts, onAction }) => {
   if (!hosts?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">No hosts.</div>`;
+  // Fleet's most-common agent version = "current"; hosts off it get an ↑update flag.
+  const vc = {};
+  hosts.forEach(h => { if (h.agentVersion) vc[h.agentVersion] = (vc[h.agentVersion] || 0) + 1; });
+  const newest = Object.entries(vc).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
   if (hosts.length <= 12) {
     return html`
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 p-2">
-        ${hosts.map(h => {
-          const cpuPct = h.cpuTotal ? Math.round(100 * h.cpuAllocated / h.cpuTotal) : 0;
-          const ramPct = h.ramTotalMb ? Math.round(100 * h.ramAllocatedMb / h.ramTotalMb) : 0;
-          const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
-          return html`
-            <div key=${h.id} class="border border-zinc-800 bg-black/40 p-3">
-              <div class="flex items-start justify-between gap-2 mb-3">
-                <div class="min-w-0">
-                  <div class="text-xs text-zinc-200 truncate" title=${h.id}>${h.id.slice(0, 24)}</div>
-                  <div class="text-[10px] text-zinc-500 mt-0.5">${h.publicRegion || h.region} · ${h.region}/${h.zone} · ${h.family || '—'}</div>
-                  ${h.state === 'installing' && h.metadata?.installStage && html`
-                    <div class="text-[10px] text-cyan-300 mt-0.5 font-mono">→ ${h.metadata.installStage}</div>`}
-                </div>
-                <${Badge} state=${beat ? h.state : 'lost'}>${beat ? h.state : 'no hb'}<//>
-              </div>
-              <div class="space-y-1.5 text-[11px]">
-                <div>
-                  <div class="flex justify-between text-zinc-500">
-                    <span><${Cpu} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu sold</span>
-                    <span class="tabular-nums">${h.cpuAllocated}/${h.cpuTotal}</span>
-                  </div>
-                  <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-zinc-100" style=${{width:`${cpuPct}%`}}/></div>
-                </div>
-                ${(() => {
-                  // Real CPU% (host-agent /proc/stat delta) + steal slice.
-                  // Surfacing both lets the operator distinguish "the box is
-                  // saturated by our load" (drain it) from "noisy neighbour
-                  // on a VPS host" (the scheduler already refuses placement,
-                  // operator can't fix the underlying steal).
-                  const realPct  = h.metadata?.cpu_used_pct;
-                  const stealPct = h.metadata?.cpu_steal_pct ?? 0;
-                  if (realPct == null) return null;
-                  const ourPct = Math.max(0, realPct - stealPct);
-                  // Red when real CPU is past the scheduler's refuse threshold (85).
-                  const barColor = realPct >= 85 ? 'bg-red-500' : realPct >= 60 ? 'bg-amber-500' : 'bg-emerald-500';
-                  return html`
-                    <div>
-                      <div class="flex justify-between text-zinc-500">
-                        <span><${Gauge} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>cpu real</span>
-                        <span class="tabular-nums">${realPct.toFixed(0)}%${stealPct >= 5 ? ` · ${stealPct.toFixed(0)}% steal` : ''}</span>
-                      </div>
-                      <div class="h-1 mt-1 bg-zinc-900 flex">
-                        <div class=${`h-full ${barColor}`} style=${{width: `${ourPct}%`}}/>
-                        ${stealPct >= 1 && html`<div class="h-full bg-zinc-500" style=${{width:`${stealPct}%`}} title="hypervisor steal"/>`}
-                      </div>
-                    </div>`;
-                })()}
-                <div>
-                  <div class="flex justify-between text-zinc-500"><span><${MemoryStick} className="w-3 h-3 inline mr-1" strokeWidth=${1.5}/>ram</span><span class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</span></div>
-                  <div class="h-1 mt-1 bg-zinc-900"><div class="h-full bg-emerald-500" style=${{width:`${ramPct}%`}}/></div>
-                </div>
-              </div>
-              <div class="mt-3 flex items-center justify-between gap-2 text-[10px] text-zinc-600">
-                <span>${ageStr(h.lastHeartbeat)} ago · ${h.agentVersion || ''}</span>
-                <${HostActions} host=${h} onAction=${onAction} />
-              </div>
-              <${HostStoragePanel} host=${h} />
-            </div>`;
-        })}
+        ${hosts.map(h => html`<${HostCard} key=${h.id} h=${h} onAction=${onAction} newest=${newest} />`)}
       </div>`;
   }
-  // > 12 hosts: render as a table for density. Each row gets an expander
-  // button that opens the storage panel inline (so the user can drill into
-  // any one host without losing the rest of the table).
-  return html`
-    <${HostsTable} hosts=${hosts} onAction=${onAction} />`;
+  // > 12 hosts: dense table, each row expands its storage panel inline.
+  return html`<${HostsTable} hosts=${hosts} onAction=${onAction} />`;
 };
 
 // Table view for high-host-count clusters. Same data as the card view but
