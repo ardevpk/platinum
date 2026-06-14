@@ -351,9 +351,13 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
 
   // Step 5: cleanup source's dir (best-effort). Queued on source host-agent
   // because it has the file perms; result not awaited.
+  // FMEA G3/C4: host_commands are at-least-once; a redelivered delete_dir could
+  // RemoveAll a dir that the sandbox has since ROUND-TRIPPED back to (A→B→A) and
+  // re-materialized → data loss. Stamp the moment we scheduled the cleanup; the
+  // host-agent skips the delete if the dir's rootfs was (re)written after it.
   await enqueueHostCommand({
     hostId: src.id, sandboxId, op: 'sandbox.delete_dir',
-    payload: { sandboxId },
+    payload: { sandboxId, notAfterMs: Date.now() },
   });
 
   const [final] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
