@@ -614,7 +614,22 @@ const HostCard = ({ h, onAction, newest }) => {
   const behind = !!(h.agentVersion && newest && h.agentVersion !== newest);
   const realPct = h.metadata?.cpu_used_pct;
   const stealPct = h.metadata?.cpu_steal_pct ?? 0;
-  const showUpdate = () => onAction?.(`update ${h.id.slice(0, 18)}: run \`gh workflow run deploy-hosts.yml -f hosts="dnah-h1 dnah-h2 waw-3"\` (health-gated roll; one-click from here needs a CP GH token)`);
+  const [rolling, setRolling] = useState(false);
+  // One-click roll: fire the health-gated deploy-hosts workflow for THIS host
+  // (0-downtime — KillMode=process keeps the VMs alive across the agent
+  // restart). Falls back to the manual `gh` command if the CP has no GH token.
+  const rollHost = async () => {
+    const label = h.id.slice(0, 18);
+    if (!confirm(`UPDATE ${label} → roll the host-agent to the latest build?\n\nHealth-gated + 0-downtime (the VMs survive the restart). Runs the deploy-hosts GitHub Action.`)) return;
+    setRolling(true);
+    try {
+      const r = await fetch(`/v1/admin/hosts/${h.id}/roll`, { method: 'POST', credentials: 'include' });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok) onAction?.(`${label} → rolling (deploy-hosts dispatched) · watch: ${j.runs_url || 'GitHub Actions'}`);
+      else if (r.status === 503 && j.manual) { onAction?.(`${label}: one-click not configured — run: ${j.manual}`); alert(`One-click roll needs a GH token on the control plane.\n\nRun this instead:\n\n${j.manual}`); }
+      else alert(`roll failed: ${r.status} ${j.error || ''}${j.detail ? `\n${j.detail}` : ''}`);
+    } finally { setRolling(false); }
+  };
   return html`
     <div key=${h.id} class="frame bg-black/40 p-3">
       <div class="flex items-start justify-between gap-2">
@@ -629,8 +644,10 @@ const HostCard = ({ h, onAction, newest }) => {
       <div class="mt-2 flex items-center justify-between gap-2 text-[11px]">
         <span class="text-zinc-500">version <span class="font-mono text-zinc-300">${ver}</span></span>
         ${behind
-          ? html`<button onClick=${showUpdate} class="badge border-amber-700 text-amber-300 hover:bg-amber-950/40" title="fleet version drift — roll this host to update">↑ update</button>`
-          : (h.agentVersion ? html`<span class="text-[10px] text-emerald-600">✓ current</span>` : null)}
+          ? html`<button onClick=${rollHost} disabled=${rolling} class="badge border-amber-700 text-amber-300 hover:bg-amber-950/40 disabled:opacity-50" title="fleet version drift — roll this host to update (0-downtime)">${rolling ? '… rolling' : '↑ update'}</button>`
+          : (h.agentVersion
+            ? html`<button onClick=${rollHost} disabled=${rolling} class="text-[10px] text-emerald-600 hover:text-emerald-400 disabled:opacity-50" title="re-roll this host to the latest build (0-downtime)">${rolling ? '… rolling' : '✓ current'}</button>`
+            : null)}
       </div>
 
       <div class="mt-2 space-y-1.5 text-[11px]">
