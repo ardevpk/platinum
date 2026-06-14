@@ -143,8 +143,37 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // happened for (or after) this stop; the async uploader always lands
   // after the stop transition, so legitimately-fresh refs pass. When in
   // doubt we fall back to rsync — slower, never wrong.
-  const refsFresh = !!(sbx.snapRefsUploadedAt && (!sbx.stoppedAt || sbx.snapRefsUploadedAt >= sbx.stoppedAt));
-  const haveS3Refs = !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey) && refsFresh;
+  // `sbx` was loaded ONCE at the top, BEFORE Step 1's stop. A running-migrate's
+  // stop kicks an ASYNC snap→S3 upload that only lands ~tens of seconds later
+  // (it POSTs snap-refs which sets snap_refs_uploaded_at). Reading the stale
+  // top-of-function row here ALWAYS missed that upload → the fast path's refs
+  // looked absent/stale → we fell to rsync, or raced a half-present transfer
+  // and threw "transfer did not complete" (the first-attempt-fails-then-retry
+  // bug, 2026-06-14). Re-read and POLL the row after the stop until the refs
+  // belonging to THIS stop are fresh (uploaded_at >= stopped_at) or a deadline,
+  // so the fast path is chosen on real, current refs. A stopped-migrate (no new
+  // upload kicked) settles on the first read. If the upload never lands in time
+  // (very large VM / slow WAN) we fall through to rsync — slower, never wrong.
+  // Re-read the FULL row (not just the freshness fields): the fast-path fetch
+  // payload below pulls rootfs/mem/sidecar keys + sizes, and those must be the
+  // refs from THIS stop too — using the stale top-of-function `sbx` here would
+  // make the decision fresh but fetch the PRIOR snapshot's chunks.
+  let cur = sbx;
+  {
+    const deadline = Date.now() + 30000;
+    for (;;) {
+      const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+      if (r) cur = r;
+      const ok = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt)
+        && cur.snapRefsRootfsKey && cur.snapRefsMemKey);
+      // Only WAIT on a running-migrate (its stop kicked an async upload). A
+      // stopped-migrate's refs are already settled — don't burn the deadline.
+      if (ok || !startedRunning || Date.now() >= deadline) break;
+      await Bun.sleep(250);
+    }
+  }
+  const refsFresh = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt));
+  const haveS3Refs = !!(cur.snapRefsRootfsKey && cur.snapRefsMemKey) && refsFresh;
   const tgtS3Capable = !!(tgt.metadata as any)?.s3Configured;
   if (haveS3Refs && tgtS3Capable) {
     const fetchCmd = await enqueueHostCommand({
@@ -152,12 +181,12 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       payload: {
         sandboxId,
         refs: {
-          rootfsManifestKey: sbx.snapRefsRootfsKey,
-          rootfsSizeBytes:   sbx.snapRefsRootfsSize ?? 0,
-          memManifestKey:    sbx.snapRefsMemKey,
-          memSizeBytes:      sbx.snapRefsMemSize ?? 0,
-          sidecarS3Key:      sbx.snapRefsSidecarKey ?? '',
-          s3Bucket:          sbx.snapRefsBucket ?? '',
+          rootfsManifestKey: cur.snapRefsRootfsKey,
+          rootfsSizeBytes:   cur.snapRefsRootfsSize ?? 0,
+          memManifestKey:    cur.snapRefsMemKey,
+          memSizeBytes:      cur.snapRefsMemSize ?? 0,
+          sidecarS3Key:      cur.snapRefsSidecarKey ?? '',
+          s3Bucket:          cur.snapRefsBucket ?? '',
         },
       },
     });
