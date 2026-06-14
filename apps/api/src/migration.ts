@@ -75,7 +75,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
-  if (!['running', 'stopped', 'migrating'].includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
+  if (!['running', 'stopped'].includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
 
   // Volume safety gate. v1 volumes are host-local ext4 files with NO cross-host
   // transfer (hosts/host-agent/.../volumes.go) — migration moves only vms/<id>/,
@@ -126,6 +126,19 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // cleanup only runs on success) so a migration that can't complete is a
   // no-op, not a brick. `flipped` tracks whether host_id already points at the
   // target so the catch knows to undo it.
+  //
+  // Atomic claim — serialize concurrent migrations of the same sandbox. The
+  // state gate near the top loads a snapshot; two callers can both pass it, then
+  // race Step 1's stop + rollback and strand the sandbox in failed-start
+  // (fault-injection found this 2026-06-14). Flip running|stopped → 'migrating'
+  // in ONE conditional UPDATE; if it matches 0 rows, another migration already
+  // claimed it (or it left a migratable state) → refuse. The winner owns the
+  // migration; the catch below restores state on any later failure.
+  const claim = await db.execute(sql`
+    UPDATE ${sandboxes} SET state='migrating'
+     WHERE id=${sandboxId} AND state IN ('running','stopped') AND deleted_at IS NULL
+    RETURNING id`);
+  if (!(claim as any[]).length) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
   let flipped = false;
   try {
   // Step 1: stop on source if needed.
