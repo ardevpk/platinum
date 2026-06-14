@@ -158,17 +158,27 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // payload below pulls rootfs/mem/sidecar keys + sizes, and those must be the
   // refs from THIS stop too — using the stale top-of-function `sbx` here would
   // make the decision fresh but fetch the PRIOR snapshot's chunks.
+  // How long to wait for THIS stop's async S3 upload to land before we decide
+  // fast-vs-rsync. Only wait when the SOURCE can actually produce S3 refs — a
+  // non-S3 host never will, so don't burn time, fall straight through. The
+  // upload is slow even for a tiny VM (measured ~45s for a 512 MiB VM — it's
+  // dominated by per-chunk S3 existence checks at object-store RTT, not bytes),
+  // and scales to minutes for multi-GB memory; wait generously on a
+  // running-migrate (we just kicked the upload). A stopped-migrate's refs are
+  // normally already settled — it exits on the first read — but allow a short
+  // grace for an upload still in flight from a very recent stop. Cross-DC rsync
+  // is NOT a usable fallback (no host↔host ssh between DCs), so on this fleet
+  // the fast path has to win: the deadline must comfortably cover the upload.
+  const srcS3Capable = !!(src.metadata as any)?.s3Configured;
   let cur = sbx;
   {
-    const deadline = Date.now() + 30000;
+    const deadline = Date.now() + (!srcS3Capable ? 0 : startedRunning ? 240000 : 30000);
     for (;;) {
       const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (r) cur = r;
       const ok = !!(cur.snapRefsUploadedAt && (!cur.stoppedAt || cur.snapRefsUploadedAt >= cur.stoppedAt)
         && cur.snapRefsRootfsKey && cur.snapRefsMemKey);
-      // Only WAIT on a running-migrate (its stop kicked an async upload). A
-      // stopped-migrate's refs are already settled — don't burn the deadline.
-      if (ok || !startedRunning || Date.now() >= deadline) break;
+      if (ok || Date.now() >= deadline) break;
       await Bun.sleep(250);
     }
   }
