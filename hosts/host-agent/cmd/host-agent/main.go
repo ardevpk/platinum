@@ -62,7 +62,12 @@ var (
 	// taxonomy" and the CP treats it as no-cross-host-migration —
 	// safe degradation, never silent misclassification.
 	hostFamily = family.Detect(region)
-	publicIP   = envOr("PUBLIC_IP", "")
+	// Raw CPU model string ("…E5-2620 v3 @ 2.40GHz"). Reported to the CP as
+	// the migration-compatibility key: it pins vendor + microarch + TSC clock,
+	// all of which CH's --restore requires to match. family alone (microarch)
+	// is too coarse — two Haswell SKUs with different clocks fail at resume.
+	hostCpuModel = family.CPUModel()
+	publicIP     = envOr("PUBLIC_IP", "")
 	dataRoot   = envOr("DATA_ROOT", "/var/dnah/data")
 	hostIDFile = envOr("HOST_ID_FILE", "/var/lib/daytonah/host-id")
 	// Long-lived host api key persisted across restarts. Written the first
@@ -762,7 +767,7 @@ func register() (string, error) {
 		"gpuTotal":     len(gpuPCIs),
 		"agentVersion": agentVersion,
 		"family":       hostFamily,
-		"metadata":     map[string]any{"dataRoot": dataRoot, "gpuPCIs": gpuPCIs},
+		"metadata":     map[string]any{"dataRoot": dataRoot, "gpuPCIs": gpuPCIs, "cpuModel": hostCpuModel},
 	}
 	// Provider provenance — populated by host-install.sh from the cloud
 	// provider that booted this host. Empty for manually-deployed hosts, in
@@ -832,6 +837,12 @@ func heartbeatLoop(ctx context.Context) {
 			// heartbeat without operator action. Cheap (one short string).
 			if hostFamily != "" {
 				body["family"] = hostFamily
+			}
+			// In-place upgrade path for the CPU-model migration key (same
+			// rationale as family above): a host that registered before this
+			// field existed populates hosts.metadata.cpuModel on its next tick.
+			if hostCpuModel != "" {
+				body["cpuModel"] = hostCpuModel
 			}
 			// Advertise S3/CAS capability so the migration path knows whether
 			// the cross-host fast-resume CAS pull is available on this host.
