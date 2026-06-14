@@ -26,9 +26,10 @@ docker run --rm \
   -e GOCACHE=/tmp/gocache -e GOPATH=/tmp/go \
   -e CGO_ENABLED=0 -e GOOS=linux -e GOARCH=amd64 \
   golang:1.22 bash -c "
-    cd hosts/host-agent && go build -ldflags='-s -w -X main.agentVersion=$VERSION' -o /src/dist/host-agent ./cmd/host-agent
-    cd /src/hosts/invm-agent && go build -ldflags='-s -w' -o /src/dist/invm-agent ./cmd/invm-agent
-    cd /src/hosts/dnah-ka && go build -ldflags='-s -w' -o /src/dist/dnah-ka .
+    git config --global --add safe.directory /src || true
+    cd hosts/host-agent && go build -buildvcs=false -ldflags='-s -w -X main.agentVersion=$VERSION' -o /src/dist/host-agent ./cmd/host-agent
+    cd /src/hosts/invm-agent && go build -buildvcs=false -ldflags='-s -w' -o /src/dist/invm-agent ./cmd/invm-agent
+    cd /src/hosts/dnah-ka && go build -buildvcs=false -ldflags='-s -w' -o /src/dist/dnah-ka .
   " 2>&1 | tail -3
 
 sz() { stat -f%z "$1" 2>/dev/null || stat -c%s "$1"; }
