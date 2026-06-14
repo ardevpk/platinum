@@ -14,6 +14,7 @@ import { eq, sql, desc } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, hostBootstrapTokens, sandboxes } from '../db/schema';
 import { sha256Hex } from '../crypto';
+import { migrateSandbox, migrationCompatReason } from '../migration';
 import type { AuthCtx } from '../auth';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
@@ -102,6 +103,103 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, c.req.param('id'))).returning({ id: hosts.id, state: hosts.state });
     if (!r[0]) return c.json({ error: 'host not found' }, 404);
     return c.json(r[0]);
+  })
+
+  // Drain a host: set it 'draining' (blocks NEW placements) AND migrate every
+  // running sandbox off it onto a migration-compatible peer. This is the real
+  // "evacuate for maintenance" button — POST /hosts/:id/state only stops new
+  // work, it never moves the live VMs. Compatibility uses the SAME predicate as
+  // the migrate gate (migrationCompatReason) so drain never tries a hop the gate
+  // would refuse. Targets are the least-loaded compatible 'ready' host with a
+  // fresh heartbeat; ?target_host_id pins a specific destination. dry_run
+  // returns the plan without moving anything.
+  //
+  // Migrations run SEQUENTIALLY — each is stop→transfer→start, and firing them
+  // in parallel would stampede one target. Slower for a full host but safe; the
+  // non-destructive rollback in migrateSandbox means a single failure leaves
+  // that sandbox running on the source and the drain reports it, rather than
+  // bricking it.
+  .post('/hosts/:id/drain', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const id = c.req.param('id');
+    const body = z.object({
+      target_host_id: z.string().optional(),
+      dry_run: z.boolean().optional(),
+      keep_stopped: z.boolean().optional(),
+    }).parse(await c.req.json().catch(() => ({})));
+
+    const [host] = await db.select().from(hosts).where(eq(hosts.id, id)).limit(1);
+    if (!host) return c.json({ error: 'host not found' }, 404);
+
+    // Candidate targets: ready, fresh heartbeat, not this host, migration-compatible.
+    const all = await db.select().from(hosts);
+    const FRESH_MS = 30_000;
+    const cpuPct = (h: any) => Number((h.metadata as any)?.cpu_used_pct ?? 0);
+    let candidates = all
+      .filter((h) => h.id !== id && h.state === 'ready'
+        && Date.now() - new Date(h.lastHeartbeat as any).getTime() < FRESH_MS
+        && migrationCompatReason(host, h) === null)
+      .sort((a, b) => cpuPct(a) - cpuPct(b));
+    if (body.target_host_id) {
+      candidates = candidates.filter((h) => h.id === body.target_host_id);
+      if (!candidates.length) {
+        const reason = migrationCompatReason(host, all.find((h) => h.id === body.target_host_id) ?? { id: body.target_host_id, family: null, region: null, metadata: null });
+        return c.json({ error: `target ${body.target_host_id} is not an eligible drain destination`, reason }, 409);
+      }
+    }
+
+    // Running sandboxes on this host (skip pool VMs — managed separately).
+    const running = await db.select().from(sandboxes).where(sql`
+      ${sandboxes.hostId} = ${id} AND ${sandboxes.deletedAt} IS NULL AND ${sandboxes.state} = 'running'
+    `);
+    const movable = running.filter((s) => !(s.metadata as any)?.pool);
+
+    // Always flip to draining first so nothing new lands mid-evacuation (unless
+    // dry_run — a plan shouldn't mutate state).
+    if (!body.dry_run) {
+      await db.update(hosts).set({ state: 'draining' }).where(eq(hosts.id, id));
+    }
+
+    if (!candidates.length) {
+      return c.json({
+        host: id, drained: false,
+        error: 'no migration-compatible ready target host exists for this host',
+        compat_note: migrationCompatReason(host, all.find((h) => h.id !== id && h.state === 'ready') ?? { id: '?', family: null, region: null, metadata: null }),
+        running: movable.length, moved: [], failed: movable.map((s) => ({ id: s.id, error: 'no compatible target' })),
+        state: body.dry_run ? host.state : 'draining',
+      }, movable.length ? 409 : 200);
+    }
+
+    if (body.dry_run) {
+      // Round-robin assign for the plan preview (least-loaded first).
+      const plan = movable.map((s, i) => ({ id: s.id, to: candidates[i % candidates.length].id }));
+      return c.json({ host: id, dry_run: true, candidates: candidates.map((h) => h.id), running: movable.length, plan });
+    }
+
+    const moved: any[] = [];
+    const failed: any[] = [];
+    for (const s of movable) {
+      // Re-pick least-loaded compatible each iteration isn't worth a fresh
+      // heartbeat read; rotate through candidates so we spread the load.
+      let placed = false;
+      for (let k = 0; k < candidates.length; k++) {
+        const tgt = candidates[(moved.length + k) % candidates.length];
+        try {
+          const r = await migrateSandbox(s.id, { targetHostId: tgt.id, keepStopped: body.keep_stopped });
+          moved.push({ id: s.id, to: tgt.id, finalState: r.finalState });
+          placed = true;
+          break;
+        } catch (e: any) {
+          // try the next candidate; record only if all fail
+          if (k === candidates.length - 1) failed.push({ id: s.id, error: e.message });
+        }
+      }
+      if (!placed && !failed.find((f) => f.id === s.id)) failed.push({ id: s.id, error: 'no candidate accepted the migration' });
+    }
+    return c.json({
+      host: id, drained: failed.length === 0, state: 'draining',
+      running: movable.length, moved, failed,
+    }, failed.length ? 207 : 200);
   })
 
   // Admin-editable host pricing. Lets ops set the real $/h cost when a host

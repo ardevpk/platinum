@@ -20,6 +20,57 @@ import { enqueueHostCommand } from './hostCommandPolicy';
 
 export type MigrateOpts = { targetHostId: string; keepStopped?: boolean };
 
+// Minimal host shape the compatibility check needs.
+export type CompatHost = { id: string; family: string | null; region: string | null; metadata: unknown };
+
+// Migration compatibility predicate — the single source of truth for "will CH
+// restore a snapshot from `src` on `tgt`?". Returns null if compatible, else a
+// human-readable refusal reason. Used by the migrate gate AND by drain target
+// selection so they never disagree.
+//
+// CH's --restore needs the destination to satisfy what the snapshot baked in:
+//   1. CPUID subset check at VCPU init  — fails across vendors/microarchs.
+//   2. KVM_SET_TSC_KHZ to the source TSC — failed (EINVAL) across different TSC
+//      clocks on TSC-scaling-less CPUs (Haswell).
+//   3. PCI/MMIO BAR layout               — failed across different host
+//      physical-address widths (DeviceManager AllocateBars).
+//   4. complete guest memory at snapshot — an ondemand-restored VM's pages must
+//      be faulted in before it can be re-snapshotted.
+// Constraints 2–4 are the EVC layer, now shipped fleet-wide: the CH
+// SetTscKhz-EINVAL patch (0002) + clocksource=kvm-clock (2); max_phys_bits=39
+// pin (3); the CH background-prefault patch (0003) + snapshot-safety gate (4).
+// 2026-06-14: verified an E5-2620v3 @2.40GHz/46-bit VM live-migrates to an
+// E3-1231v3 @3.40GHz/39-bit host and back, time correct, data intact.
+//
+// With EVC handling 2–4, the ONLY remaining hard requirement is (1): same CPU
+// VENDOR + MICROARCH. So we key on microarch — derived from family
+// (lower(<vendor>-<microarch>-<region>)) by stripping the host's KNOWN region
+// suffix (region can contain a hyphen, e.g. "fr-par", so strip by region, never
+// split on '-'). This ALLOWS same-microarch cross-DC / cross-clock pairs (e.g.
+// intel-haswell-fr-par ↔ intel-haswell-waw-3) and still REFUSES a real
+// vendor/microarch mismatch (intel↔amd) that CH's CPUID check would reject.
+//
+// NOTE: the EVC config (kvm-clock, max_phys_bits) is baked at COLD-BOOT, so a
+// VM booted before that rollout isn't portable. We don't gate on that here —
+// migrateSandbox's non-destructive rollback makes a failed attempt a no-op, and
+// ephemeral sandboxes cycle onto the new config quickly.
+export function migrationCompatReason(src: CompatHost, tgt: CompatHost): string | null {
+  const microarch = (h: CompatHost): string => {
+    const fam = (h.family ?? '').toLowerCase();
+    const reg = (h.region ?? '').toLowerCase();
+    return reg && fam.endsWith(`-${reg}`) ? fam.slice(0, -(reg.length + 1)) : fam;
+  };
+  const a = microarch(src);
+  const b = microarch(tgt);
+  if (a && b && a !== b) {
+    return `cross-microarch migration refused: source ${src.id} microarch=${a} (family=${src.family}) ` +
+      `but target ${tgt.id} microarch=${b} (family=${tgt.family}). CH /restore fails the CPUID subset ` +
+      `check across microarchs/vendors — the EVC layer covers TSC + phys-bits WITHIN a microarch, not ` +
+      `CPUID. Pick a ${a} target.`;
+  }
+  return null;
+}
+
 export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Promise<{ ok: true; targetHostId: string; finalState: string }> {
   const [sbx] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
@@ -52,42 +103,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
-  // Snapshot-compatibility gate. CH's --restore must (1) pass a bitwise CPUID
-  // subset check at VCPU init and (2) KVM_SET_TSC_KHZ to the *source* host's TSC
-  // frequency. (1) fails across vendors/microarchs; (2) fails (EINVAL) whenever
-  // the source and target TSC frequencies differ and the target CPU lacks TSC
-  // scaling — which Haswell does. We learned this the hard, empirical way
-  // (2026-06-14): migrating an E5-2620 v3 @ 2.40GHz snapshot onto an E3-1231 v3
-  // @ 3.40GHz host passed the CPUID check ("No CPU incompatibility detected")
-  // and then died at resume with `SetTscKhz(Invalid argument)`. Both are
-  // "intel-haswell" — so the microarch (or even microarch+region) anchor is too
-  // coarse: same-microarch SKUs can have different base/TSC clocks.
-  //
-  // The only key that captures BOTH constraints without an EVC/baseline scheme
-  // is the full CPU MODEL string (e.g. "Intel(R) Xeon(R) CPU E5-2620 v3 @
-  // 2.40GHz") — it pins vendor + microarch + clock, so identical model ⟺ CH
-  // restore succeeds (region-independent: S3 CAS moves the bytes cross-DC fine).
-  // This is the "migrate only between identical CPUs" policy real clouds use
-  // when EVC is off. Hosts report metadata.cpuModel (host-agent family.CPUModel).
-  // Until BOTH sides report it, fall back to the conservative FULL-family match
-  // (region included) — which correctly refuses today's fr-par↔waw-3 pair.
-  const srcModel = ((src.metadata as any)?.cpuModel ?? '').trim();
-  const tgtModel = ((tgt.metadata as any)?.cpuModel ?? '').trim();
-  if (srcModel && tgtModel) {
-    if (srcModel !== tgtModel) {
-      throw new Error(
-        `incompatible-CPU migration refused: source ${src.id} cpu="${srcModel}" but ` +
-        `target ${tgt.id} cpu="${tgtModel}". CH restore requires an identical CPU model ` +
-        `(same CPUID + TSC frequency — Haswell has no TSC scaling, so a different clock ` +
-        `dies at resume with SetTscKhz EINVAL). Pick a target with cpu="${srcModel}".`,
-      );
-    }
-  } else if ((src.family || tgt.family) && src.family !== tgt.family) {
-    throw new Error(
-      `cross-family migration refused: source ${src.id} family=${src.family} ` +
-      `target ${tgt.id} family=${tgt.family} (cpuModel not yet reported by both hosts; ` +
-      `using the conservative full-family match). CH /restore would fail.`,
-    );
+  // Snapshot-compatibility gate (see migrationCompatReason for the full rationale).
+  {
+    const reason = migrationCompatReason(src, tgt);
+    if (reason) throw new Error(reason);
   }
   const srcRoot = (src.metadata as any)?.dataRoot ?? '/var/dnah/data';
   const tgtRoot = (tgt.metadata as any)?.dataRoot ?? '/var/dnah/data';
