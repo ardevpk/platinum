@@ -52,20 +52,30 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
   if (!src) throw new Error('source host row missing');
   if (!tgt) throw new Error('target host not found');
-  // Snapshot-compatibility gate. CH's --restore performs a bitwise
-  // CPUID subset check at first VCPU init; mismatched vendors or
-  // distant SKU generations always fail with CpuidCheckCompatibility
-  // (observed 2026-05-28: waw-3 Intel Haswell → dnah-h1 AMD Epyc
-  // failed at t+130s after a full S3 fetch — the bytes had moved and
-  // the user had waited two minutes for nothing). Refuse up front when
-  // both sides have a known family and they disagree; an empty string
-  // on either side falls through to the legacy path because the host
-  // pre-dates this taxonomy and we don't have signal to refuse on.
-  if (src.family && tgt.family && src.family !== tgt.family) {
+  // Snapshot-compatibility gate. CH's --restore performs a bitwise CPUID subset
+  // check at first VCPU init; mismatched vendors or distant SKU generations
+  // always fail with CpuidCheckCompatibility (observed 2026-05-28: waw-3 Intel
+  // Haswell → dnah-h1 AMD Epyc failed at t+130s after a full S3 fetch).
+  // What matters is the CPU MICROARCH, NOT the datacenter. family is
+  // lower(<vendor>-<microarch>-<region>) (host-agent family.Detect); the region
+  // suffix is a PLACEMENT tag, not a CPUID signal. Comparing the full family
+  // wrongly refused two genuinely-compatible hosts in different DCs
+  // (intel-haswell-fr-par vs intel-haswell-waw-3) — same microarch, /restore
+  // passes. Strip each host's KNOWN region suffix (region can itself contain a
+  // hyphen, e.g. "fr-par", so we cannot split on '-') and refuse only a real
+  // microarch mismatch. Empty family on either side falls through (legacy host).
+  const microarch = (h: { family: string | null; region: string | null }): string => {
+    const fam = (h.family ?? '').toLowerCase();
+    const reg = (h.region ?? '').toLowerCase();
+    return reg && fam.endsWith(`-${reg}`) ? fam.slice(0, -(reg.length + 1)) : fam;
+  };
+  const srcMicro = microarch(src);
+  const tgtMicro = microarch(tgt);
+  if (srcMicro && tgtMicro && srcMicro !== tgtMicro) {
     throw new Error(
-      `cross-family migration refused: source host ${src.id} family=${src.family} ` +
-      `but target ${tgt.id} family=${tgt.family} — CH /restore will fail at VCPU ` +
-      `init (CpuidCheckCompatibility). Pick a target in family ${src.family}.`,
+      `cross-microarch migration refused: source host ${src.id} (family=${src.family}) ` +
+      `microarch=${srcMicro} but target ${tgt.id} (family=${tgt.family}) microarch=${tgtMicro} ` +
+      `— CH /restore will fail at VCPU init (CpuidCheckCompatibility). Pick a ${srcMicro} target.`,
     );
   }
   const srcRoot = (src.metadata as any)?.dataRoot ?? '/var/dnah/data';
