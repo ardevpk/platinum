@@ -190,8 +190,6 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 				}
 			}
 
-			pctx, pcancel := context.WithTimeout(ctx, 60*time.Second)
-			defer pcancel()
 			// Optionally compress the chunk payload for transport. The
 			// SHA-256 key was computed over RAW bytes above, so dedup
 			// across compressed/uncompressed producers remains intact:
@@ -203,10 +201,10 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 			if compressEnabled {
 				body = encodeChunk(data)
 			}
-			_, perr := mc.PutObject(pctx, bucket, key,
-				bytes.NewReader(body), int64(len(body)),
-				minio.PutObjectOptions{ContentType: "application/octet-stream"})
-			if perr != nil {
+			// Retry transient scw stalls — one slow chunk PUT must not fail the
+			// whole snapshot upload (which would force cross-host migrate onto
+			// the rsync fallback). 60s per try, 3 tries.
+			if perr := putWithRetry(ctx, s3, bucket, key, body, "application/octet-stream", 60*time.Second, 3); perr != nil {
 				firstErr.CompareAndSwap(nil, fmt.Errorf("chunk %d (%s) PUT: %w", idx, sha, perr))
 				return
 			}
@@ -230,16 +228,17 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	if err != nil {
 		return nil, fmt.Errorf("cas.upload manifest encode: %w", err)
 	}
-	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
-	defer mcancel()
 	mkey := opts.ManifestKey
 	if mkey == "" {
 		mkey = ManifestKey(s3.KeyPrefix(), templateID)
 	}
-	_, err = s3.Mc().PutObject(mctx, s3.Bucket(), mkey,
-		bytes.NewReader(body), int64(len(body)),
-		minio.PutObjectOptions{ContentType: "application/json"})
-	if err != nil {
+	// The manifest is the LAST object of the snapshot and the one the fast
+	// migrate path checks for freshness — if it fails, the whole snap→S3 is
+	// considered failed and cross-host migrate falls back to (cross-DC-broken)
+	// rsync. A single transient scw stall on this small PUT must not sink it,
+	// so retry. Observed 2026-06-14: a bare manifest PUT hit "context deadline
+	// exceeded" at 30s and failed an otherwise-complete upload.
+	if err := putWithRetry(ctx, s3, s3.Bucket(), mkey, body, "application/json", 30*time.Second, 4); err != nil {
 		return nil, fmt.Errorf("cas.upload manifest PUT: %w", err)
 	}
 
@@ -247,4 +246,34 @@ func ChunkAndUpload(ctx context.Context, s3 S3Uploader, localPath, templateID st
 	log.Printf("[cas] uploaded id=%s chunks=%d new=%d bytes_new=%d elapsed=%s manifest=%s",
 		templateID, chunkCount, uploaded.Load(), bytesUploaded.Load(), dur, mkey)
 	return manifest, nil
+}
+
+// putWithRetry PUTs an object, retrying transient failures (a stalled scw
+// connection that trips the per-try context deadline, a 5xx, a reset) with a
+// fresh per-try context and linear backoff. Each attempt gets its own `perTry`
+// timeout; the parent ctx (the 30-min snap→S3 budget) still bounds the total.
+// One transient stall on any single object must not fail the whole snapshot
+// upload and demote cross-host migration to the (cross-DC-broken) rsync path.
+func putWithRetry(ctx context.Context, s3 S3Uploader, bucket, key string, body []byte, contentType string, perTry time.Duration, tries int) error {
+	var last error
+	for a := 0; a < tries; a++ {
+		if a > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(a) * 500 * time.Millisecond):
+			}
+		}
+		pctx, cancel := context.WithTimeout(ctx, perTry)
+		_, err := s3.Mc().PutObject(pctx, bucket, key,
+			bytes.NewReader(body), int64(len(body)),
+			minio.PutObjectOptions{ContentType: contentType})
+		cancel()
+		if err == nil {
+			return nil
+		}
+		last = err
+		log.Printf("[cas] PUT %s attempt %d/%d failed: %v", key, a+1, tries, err)
+	}
+	return last
 }
