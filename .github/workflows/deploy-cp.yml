@@ -69,17 +69,18 @@ jobs:
         run: PT_NO_BUILD=1 infra/deploy-bundle.sh dnah-cp
 
       - name: Verify the new version is live
+        # Reliable check: read the ACTIVE color's private health port on the CP
+        # (the only place the version is authoritatively reported; the public
+        # CDN strips x-platinum-version on auth-failed bundle requests). cp-swap
+        # already gated the swap on this exact version, so this is a belt-and-
+        # suspenders confirmation that the new color is the one serving.
         run: |
           want="git:$(git rev-parse --short=12 HEAD)"
-          # The version header is emitted even on an auth-failed bundle request.
           for i in $(seq 1 10); do
-            seen=$(curl -fsS -I "https://api.platinum.dev/install/source.tar.gz?token=invalid" 2>/dev/null \
-                   | grep -i '^x-platinum-version:' | awk '{print $2}' | tr -d '\r')
-            [ -z "$seen" ] && seen=$(curl -sS -I "https://api.platinum.dev/install/source.tar.gz?token=invalid" 2>/dev/null \
-                   | grep -i '^x-platinum-version:' | awk '{print $2}' | tr -d '\r')
-            echo "attempt $i: live=$seen want=$want"
-            [ "$seen" = "$want" ] && { echo "✓ control plane is serving $want"; exit 0; }
+            seen=$(ssh dnah-cp 'c=$(cat /etc/platinum/cp-active 2>/dev/null); [ "$c" = blue ] && hp=3001 || hp=3002; curl -s -m3 "http://127.0.0.1:$hp/"' 2>/dev/null | grep -oE "git:[0-9a-f]+" | head -1)
+            echo "attempt $i: active-color live=$seen want=$want"
+            [ "$seen" = "$want" ] && { echo "✓ control plane active color is serving $want"; exit 0; }
             sleep 3
           done
-          echo "::error::control plane did not report $want after deploy (last live=$seen)"
+          echo "::error::control plane active color did not report $want (last=$seen)"
           exit 1
