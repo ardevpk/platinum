@@ -19,7 +19,7 @@ import {
   Server, Box, FileBox, Activity, ClipboardList, DollarSign, LogOut, RefreshCw,
   Plus, ChevronRight, Cpu, MemoryStick, HardDrive, Network,
   Gauge, TrendingUp, AlertTriangle, AlertCircle, CheckCircle2, Users, Clock,
-  ShieldOff, SlidersHorizontal,
+  ShieldOff, SlidersHorizontal, Truck,
 } from 'lucide-react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
@@ -377,6 +377,30 @@ const HostActions = ({ host, onAction }) => {
       }
     } finally { setBusy(null); }
   };
+  // Evacuate: set the host draining AND live-migrate every running compute unit
+  // off it onto a migration-compatible peer (POST /hosts/:id/drain). Unlike the
+  // plain "drain" (state-only, units keep running in place), this empties the
+  // host so it can be taken down for maintenance. Sequential + non-destructive:
+  // a unit that can't move (no compatible target, or a pre-EVC snapshot) stays
+  // running on the source and is reported, never bricked.
+  const evacuate = async () => {
+    const label = host.id.slice(0, 24);
+    if (!confirm(`EVACUATE ${label}?\n\nSets the host draining and live-migrates every running compute unit off it onto a compatible host. Runs one at a time; a unit that can't migrate stays put (safe).`)) return;
+    setBusy('evacuate');
+    try {
+      const r = await fetch(`/v1/admin/hosts/${host.id}/drain`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok || r.status === 207) {
+        const moved = (j.moved || []).length, failed = (j.failed || []).length;
+        onAction?.(`${label} evacuated: ${moved} moved${failed ? `, ${failed} could not move` : ''}`);
+      } else {
+        alert(`evacuate failed: ${r.status} ${j.error || ''}`);
+      }
+    } finally { setBusy(null); }
+  };
   const remove = async () => {
     const label = host.id.slice(0, 24);
     if (!confirm(`DELETE ${label}?\n\nIrreversible. The host's row + apiKey are removed from the DB. Any compute units still on it must be drained first or the delete will be refused.`)) return;
@@ -397,6 +421,9 @@ const HostActions = ({ host, onAction }) => {
       `}
       ${st === 'ready' && html`
         <${IconBtn} icon=${Pause} label="drain (existing compute units keep running, no new placements)" loading=${busy === 'draining'} onClick=${() => setState('draining')} />
+      `}
+      ${(st === 'ready' || st === 'draining') && html`
+        <${IconBtn} icon=${Truck} label="evacuate (drain + live-migrate every running compute unit to a compatible host)" loading=${busy === 'evacuate'} onClick=${evacuate} />
       `}
       ${st !== 'quarantined' && st !== 'verifying' && html`
         <${IconBtn} icon=${ShieldOff ?? Trash2} label="quarantine (operator must re-enable)" loading=${busy === 'quarantined'} onClick=${() => setState('quarantined', {confirm: true, warning: 'Scheduler stops placing compute units here. Operator must re-enable manually.'})} />
