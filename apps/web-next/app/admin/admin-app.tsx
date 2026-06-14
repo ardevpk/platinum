@@ -19,7 +19,7 @@ import {
   Server, Box, FileBox, Activity, ClipboardList, DollarSign, LogOut, RefreshCw,
   Plus, ChevronRight, Cpu, MemoryStick, HardDrive, Network,
   Gauge, TrendingUp, AlertTriangle, AlertCircle, CheckCircle2, Users, Clock,
-  ShieldOff, SlidersHorizontal, Truck,
+  ShieldOff, SlidersHorizontal, Truck, Search,
 } from 'lucide-react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
@@ -90,28 +90,21 @@ async function apiJSON(path, token, opts = {}) {
 }
 
 // ── primitives ───────────────────────────────────────────────────────────
+// Delegates to the shared .btn-* classes (globals.css) so admin buttons match
+// the dashboard exactly. Height/padding come from --ctl-h; size only nudges it.
 const Btn = ({ variant = 'subtle', size = 'md', className = '', ...p }) => {
-  const v = {
-    primary: 'bg-zinc-100 hover:bg-zinc-50 text-zinc-950 font-medium',
-    subtle:  'bg-transparent hover:bg-zinc-900 text-zinc-300 border border-zinc-800 hover:border-zinc-700',
-    ghost:   'bg-transparent hover:bg-zinc-900 text-zinc-300',
-    danger:  'bg-red-700 hover:bg-red-600 text-white',
-    accent:  'bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-800',
-  }[variant];
-  const s = { sm: 'px-2 py-1 text-[11px]', md: 'px-3 py-1.5 text-xs', lg: 'px-4 py-2 text-sm' }[size];
-  return html`<button class=${`${v} ${s} transition disabled:opacity-40 disabled:cursor-not-allowed ${className}`} ...${p} />`;
+  const v = { primary: 'btn-primary', subtle: 'btn-secondary', ghost: 'btn-ghost', danger: 'btn-danger', accent: 'btn-secondary' }[variant] || 'btn-secondary';
+  const style = size === 'sm' ? { height: '28px', padding: '0 .55rem', fontSize: '11px' } : undefined;
+  return html`<button class=${`${v} ${className}`} style=${style} ...${p} />`;
 };
 
+// Delegates to the shared .icon-btn / .icon-btn.danger; success/primary add a
+// tailwind text-colour on top of the shared base for the host enable/promote rows.
 const IconBtn = ({ icon: Icon, label, onClick, tone = 'default', disabled, loading }) => {
-  const tones = {
-    default: 'text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900',
-    primary: 'text-zinc-200 hover:text-zinc-50 hover:bg-zinc-800',
-    danger:  'text-red-300 hover:text-red-100 hover:bg-red-900/30',
-    success: 'text-emerald-300 hover:text-emerald-100 hover:bg-emerald-900/30',
-  };
+  const toneCls = { default: '', primary: 'text-zinc-200', danger: 'danger', success: 'text-emerald-400 hover:!text-emerald-200' }[tone] || '';
   return html`
     <button title=${label} aria-label=${label} disabled=${disabled || loading} onClick=${onClick}
-      class=${`relative inline-flex items-center justify-center w-7 h-7 transition disabled:opacity-30 disabled:cursor-not-allowed ${tones[tone] || tones.default}`}>
+      class=${`icon-btn ${toneCls}`}>
       ${loading ? html`<${Spinner} />` : html`<${Icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />`}
     </button>`;
 };
@@ -120,39 +113,21 @@ const Spinner = () => html`<svg class="animate-spin h-3.5 w-3.5 text-zinc-400 in
   <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/>
   <path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" class="opacity-75"/></svg>`;
 
-const Badge = ({ state, children }) => {
-  const c = {
-    running:'text-emerald-300 border-emerald-500/40',
-    ready:  'text-emerald-300 border-emerald-500/40',
-    done:   'text-emerald-300 border-emerald-500/40',
-    stopped:'text-zinc-300 border-zinc-700',
-    archived:'text-blue-300 border-blue-500/40',
-    provisioning:'text-amber-300 border-amber-500/40',
-    starting:'text-amber-300 border-amber-500/40',
-    stopping:'text-amber-300 border-amber-500/40',
-    resuming:'text-amber-300 border-amber-500/40',
-    unarchiving:'text-amber-300 border-amber-500/40',
-    pending:'text-amber-300 border-amber-500/40',
-    'failed-start':'text-red-300 border-red-500/40',
-    failed: 'text-red-300 border-red-500/40',
-    lost:   'text-red-300 border-red-500/40',
-    // New host parked at verifying until host-agent self-test passes. The
-    // scheduler treats it the same as draining (skip) — surface it amber
-    // so the operator sees something's pending.
-    verifying:   'text-amber-300 border-amber-500/40',
-    draining:    'text-amber-300 border-amber-500/40',
-    quarantined: 'text-red-300 border-red-500/40',
-    // 'installing' fires from install.sh's announce — the host appears in
-    // the dashboard the moment the operator pastes curl|bash, well before
-    // the post-reboot host-agent register. Cyan so it visually pops out as
-    // "in-progress, monitor me" rather than just amber-pending.
-    installing:  'text-cyan-300 border-cyan-500/40',
-  }[state] || 'text-zinc-400 border-zinc-700';
-  return html`<span class=${`inline-flex items-center px-1.5 py-0.5 text-[10px] tracking-wider uppercase border ${c}`}>${children ?? state}</span>`;
-};
+// Maps the rich admin state vocabulary onto the 5 shared badge colours
+// (globals.css .b-*): green=healthy, amber=in-flight, red=fault, blue=archived/
+// installing, grey=idle. Same palette the dashboard uses → one visual language.
+const stateColour = (state) => ({
+  running: 'b-run', ready: 'b-run', done: 'b-run', completed: 'b-run',
+  stopped: 'b-mut',
+  archived: 'b-arch', installing: 'b-arch',
+  provisioning: 'b-stop', starting: 'b-stop', stopping: 'b-stop', resuming: 'b-stop',
+  unarchiving: 'b-stop', pending: 'b-stop', in_progress: 'b-stop', verifying: 'b-stop', draining: 'b-stop',
+  'failed-start': 'b-err', failed: 'b-err', lost: 'b-err', quarantined: 'b-err', error: 'b-err',
+}[state] || 'b-mut');
+const Badge = ({ state, children }) => html`<span class=${`badge ${stateColour(state)}`}>${children ?? state}</span>`;
 
 const Card = ({ className = '', title, action, children }) => html`
-  <div class=${`border border-zinc-800 bg-black/40 ${className}`}>
+  <div class=${`frame ${className}`}>
     ${title && html`
       <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
         <span class="text-[11px] uppercase tracking-wider text-zinc-500">${title}</span>
@@ -161,32 +136,33 @@ const Card = ({ className = '', title, action, children }) => html`
     ${children}
   </div>`;
 
+// Shared modal chrome (globals.css .modal-*). wide bumps the 640px shell to
+// 768px. TerminalModal + SpawnSandboxModal render their own chrome and do NOT
+// use this — keep it that way (the xterm body must not live in .modal-body).
 const Modal = ({ title, onClose, children, wide }) => html`
-  <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+  <div class="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6"
     onClick=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-    <div class=${`w-full ${wide ? 'max-w-3xl' : 'max-w-md'} bg-[#0a0a0a] border border-zinc-800`}>
-      <div class="flex items-center justify-between px-3 py-2 border-b border-zinc-800">
+    <div class="modal-shell" style=${wide ? { maxWidth: '768px' } : undefined}>
+      <div class="modal-head">
         <span class="text-[11px] uppercase tracking-wider text-zinc-400">${title}</span>
-        <button onClick=${onClose} class="w-7 h-7 inline-flex items-center justify-center text-zinc-500 hover:text-zinc-100">
+        <button onClick=${onClose} class="icon-btn">
           <${X} className="w-3.5 h-3.5" strokeWidth=${1.5} />
         </button>
       </div>
-      <div class="p-4">${children}</div>
+      <div class="modal-body">${children}</div>
     </div>
   </div>`;
 
 const Field = ({ label, hint, children }) => html`
   <label class="block mb-3">
-    <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">${label}</div>
+    <div class="label">${label}</div>
     ${children}
     ${hint && html`<div class="text-[10px] text-zinc-600 mt-1">${hint}</div>`}
   </label>`;
 
-const Input = ({ className = '', ...p }) => html`
-  <input class=${`w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2.5 py-1.5 text-xs outline-none focus:ring-1 focus:ring-zinc-200/30 ${className}`} ...${p} />`;
+const Input = ({ className = '', ...p }) => html`<input class=${`input ${className}`} ...${p} />`;
 
-const Select = ({ className = '', children, ...p }) => html`
-  <select class=${`w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-2 py-1.5 text-xs outline-none ${className}`} ...${p}>${children}</select>`;
+const Select = ({ className = '', children, ...p }) => html`<select class=${`input ${className}`} ...${p}>${children}</select>`;
 
 // ── hooks ─────────────────────────────────────────────────────────────────
 const useInterval = (fn, ms) => {
@@ -280,6 +256,14 @@ const timeStr = (ts) => {
   const d = new Date(ts);
   return Number.isFinite(d.getTime()) ? d.toISOString().slice(11, 19) : '—';
 };
+// One source of truth for the utilization/saturation colour ramp (>85 red,
+// >70 amber, else emerald) shared by capacity, host bars and host cards.
+// Thresholds match PT_HOST_CPU_REFUSE_PCT (85). Pass {nullClass} for "no signal".
+const pctColor = (pct, { nullClass = 'text-zinc-600' } = {}) =>
+  pct == null ? nullClass
+  : pct > 85 ? 'text-red-400'
+  : pct > 70 ? 'text-amber-400'
+  : 'text-emerald-400';
 
 // ── LOGIN ────────────────────────────────────────────────────────────────
 // Google OAuth only. The admin-role gate is enforced on the backend
@@ -309,7 +293,7 @@ const Login = ({ hint }) => {
     <div class="min-h-screen grid-bg flex items-center justify-center px-4">
       <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
         <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
-          <span class="bg-zinc-200 block" style=${{ width: 13, height: 13 }}></span>
+          <span class="bg-brand-500 block" style=${{ width: 13, height: 13 }}></span>
           <span class="text-sm font-medium">platinum</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
         </div>
@@ -327,24 +311,11 @@ const Login = ({ hint }) => {
 
 // ── DASHBOARD STATS ──────────────────────────────────────────────────────
 const Stat = ({ label, value, sub }) => html`
-  <div class="border border-zinc-800 bg-black/40 px-3 py-3">
-    <div class="text-[10px] uppercase tracking-wider text-zinc-500">${label}</div>
+  <div class="frame px-3 py-3">
+    <div class="label">${label}</div>
     <div class="text-2xl mt-1 tabular-nums">${value}</div>
     <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
   </div>`;
-
-const OverviewBar = ({ data }) => {
-  const stats = data?.stats || {};
-  const running = stats.running || 0;
-  const provisioning = (stats.provisioning || 0) + (stats.starting || 0) + (stats.resuming || 0) + (stats.unarchiving || 0);
-  return html`
-    <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
-      <${Stat} label="hosts"        value=${(data?.hosts || []).length} sub=${`${(data?.hosts || []).filter(h => h.state === 'ready').length} ready`} />
-      <${Stat} label="running"      value=${running} sub="compute units" />
-      <${Stat} label="provisioning" value=${provisioning} sub="in flight" />
-      <${Stat} label="templates"    value=${(data?.templates || []).length} sub="available" />
-    </div>`;
-};
 
 // ── HOSTS ────────────────────────────────────────────────────────────────
 // Host action buttons — enable / drain / quarantine / delete.
@@ -644,7 +615,7 @@ const HostCard = ({ h, onAction, newest }) => {
       <div class="mt-2 flex items-center justify-between gap-2 text-[11px]">
         <span class="text-zinc-500">version <span class="font-mono text-zinc-300">${ver}</span></span>
         ${behind
-          ? html`<button onClick=${rollHost} disabled=${rolling} class="badge border-amber-700 text-amber-300 hover:bg-amber-950/40 disabled:opacity-50" title="fleet version drift — roll this host to update (0-downtime)">${rolling ? '… rolling' : '↑ update'}</button>`
+          ? html`<button onClick=${rollHost} disabled=${rolling} class="badge b-stop hover:bg-amber-950/40 disabled:opacity-50" title="fleet version drift — roll this host to update (0-downtime)">${rolling ? '… rolling' : '↑ update'}</button>`
           : (h.agentVersion
             ? html`<button onClick=${rollHost} disabled=${rolling} class="text-[10px] text-emerald-600 hover:text-emerald-400 disabled:opacity-50" title="re-roll this host to the latest build (0-downtime)">${rolling ? '… rolling' : '✓ current'}</button>`
             : null)}
@@ -847,50 +818,6 @@ const NewSandboxModal = ({ token, templates, onClose, onCreated }) => {
 };
 
 // ── TEMPLATES ────────────────────────────────────────────────────────────
-const TemplatesView = ({ templates, onCreate }) => html`
-  <div>
-    <div class="flex items-center justify-between p-3 border-b border-zinc-800">
-      <div class="text-[11px] uppercase tracking-wider text-zinc-500">${(templates || []).length} templates</div>
-      <${Btn} variant="accent" size="sm" onClick=${onCreate}>
-        <${Plus} className="w-3 h-3 inline mr-1" strokeWidth=${1.5} />new template
-      <//>
-    </div>
-    ${(!templates || templates.length === 0)
-      ? html`<div class="p-8 text-center text-xs text-zinc-500">no templates yet. click "new template" or build one with infra/scripts/template-from-docker.sh, then register.</div>`
-      : (templates.length <= 6
-        ? html`
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-2 p-2">
-            ${templates.map(t => html`
-              <div key=${t.id} class="border border-zinc-800 bg-black/40 p-3">
-                <div class="flex items-start justify-between gap-2">
-                  <div class="min-w-0">
-                    <div class="text-sm text-zinc-100 truncate">${t.name}</div>
-                    <div class="text-[10px] text-zinc-500 mt-0.5">v${t.version} · ${t.defaultCpu}c · ${(t.defaultRamMb/1024).toFixed(1)}g · ${t.defaultDiskGb}g</div>
-                  </div>
-                  <${Badge} state=${t.state} />
-                </div>
-                <div class="mt-2 text-[10px] text-zinc-600 truncate" title=${t.contentHash || ''}>
-                  hash: ${(t.contentHash || '').slice(0, 24) || '—'}${t.contentHash ? '…' : ''}
-                </div>
-              </div>`)}
-          </div>`
-        : html`
-          <table class="w-full text-xs">
-            <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-              <th class="py-2 px-3">id</th><th>name</th><th>version</th><th>state</th><th>defaults</th><th class="px-3">content hash</th>
-            </tr></thead>
-            <tbody>${templates.map(t => html`
-              <tr key=${t.id} class="border-b border-zinc-900">
-                <td class="py-1.5 px-3 text-zinc-400">${t.id.slice(0, 20)}</td>
-                <td class="text-zinc-200">${t.name}</td>
-                <td class="text-zinc-400">${t.version}</td>
-                <td><${Badge} state=${t.state} /></td>
-                <td class="text-zinc-300">${t.defaultCpu}c · ${(t.defaultRamMb/1024).toFixed(1)}g · ${t.defaultDiskGb}g</td>
-                <td class="px-3 text-zinc-500">${(t.contentHash || '').slice(0, 16) || '—'}</td>
-              </tr>`)}</tbody>
-          </table>`)}
-  </div>`;
-
 const NewTemplateModal = ({ token, onClose, onCreated }) => {
   const [name, setName] = useState('');
   const [image, setImage] = useState('ubuntu:22.04');
@@ -1105,69 +1032,61 @@ const HostsTab = ({ hosts, token, onAddHost, onScaleway }) => {
 };
 
 // ── COMMANDS / AUDIT / BILLING ───────────────────────────────────────────
-// CommandsView — small inline peek used by the dashboard tab (top N).
-const CommandsView = ({ commands }) => {
-  if (!commands?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no recent commands.</div>`;
-  return html`
-    <table class="w-full text-xs">
-      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-        <th class="py-2 px-3">time</th><th>op</th><th>compute</th><th>host</th><th>status</th><th class="px-3">error</th>
-      </tr></thead>
-      <tbody>${commands.map(c => html`
-        <tr key=${c.id} class="border-b border-zinc-900">
-          <td class="py-1.5 px-3 text-zinc-500">${timeStr(c.createdAt)}</td>
-          <td class="text-zinc-200 font-mono">${c.op}</td>
-          <td class="text-zinc-400 font-mono">${c.sandboxId?.slice(0, 22) || '—'}</td>
-          <td class="text-zinc-400 font-mono">${c.hostId?.slice(0, 12) || '—'}</td>
-          <td><${Badge} state=${c.status} /></td>
-          <td class="px-3 text-red-400">${c.errorMessage || ''}</td>
-        </tr>`)}</tbody></table>`;
-};
-
-// CommandsTab — dedicated tab with search + status filter + pagination.
+// CommandsTab — full host-command log: search + status filter + a "stuck >2m"
+// quick-filter (the old standalone 'stuck' tab) + pagination.
 const CommandsTab = ({ token }) => {
   const [q, setQ]               = useState('');
   const dq                      = useDebounced(q, 300);
   const [status, setStatus]     = useState('all');
+  const [stuckOnly, setStuckOnly] = useState(false);
   const [limit, setLimit]       = useState(50);
   const [offset, setOffset]     = useState(0);
-  useEffect(() => { setOffset(0); }, [dq, status, limit]);
+  useEffect(() => { setOffset(0); }, [dq, status, limit, stuckOnly]);
   const { data, err, loading } = usePaginated('/internal/admin/commands.json', token,
     { limit, offset, q: dq, extra: { status: status === 'all' ? '' : status } }, 5000);
+  // 'stuck >2m' quick-filter = the dedicated stuck.json (pending/in_progress
+  // host-commands older than 2 min) — what the old standalone 'stuck' tab showed.
+  const stuck = useFetch('/internal/admin/stuck.json', token, 15000);
+  const stuckRows = Array.isArray(stuck.data) ? stuck.data : [];
+  const rows = stuckOnly ? stuckRows : data.rows;
+  const busy = stuckOnly ? (stuck.loading && !stuck.data) : (loading && data.rows.length === 0);
+  const e = stuckOnly ? stuck.err : err;
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
-        <div class="relative flex-1 max-w-md min-w-[240px]">
-          <input value=${q} onChange=${e => setQ(e.target.value)}
-                 placeholder="search op · compute · host · error…"
-                 class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
-          <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
+        <div class="search-wrap flex-1 max-w-md min-w-[240px]">
+          <${Search} />
+          <input value=${q} onChange=${e => setQ(e.target.value)} disabled=${stuckOnly}
+                 placeholder="search op · compute · host · error…" class="input disabled:opacity-40" />
         </div>
-        <select value=${status} onChange=${e => setStatus(e.target.value)}
-                class="bg-black border border-zinc-800 px-2 py-1 text-[12px]">
-          ${['all', 'pending', 'in_progress', 'done', 'failed'].map(s =>
-            html`<option key=${s} value=${s}>${s}</option>`)}
+        <select value=${status} onChange=${e => setStatus(e.target.value)} disabled=${stuckOnly} class="input disabled:opacity-40" style=${{ width: 'auto' }}>
+          ${['all', 'pending', 'in_progress', 'done', 'failed'].map(s => html`<option key=${s} value=${s}>${s}</option>`)}
         </select>
+        <button onClick=${() => setStuckOnly(v => !v)} title="show only host-commands stuck >2m"
+          class=${`badge ${stuckOnly ? 'b-err' : 'b-mut'}`} style=${{ height: 'var(--ctl-h)', display: 'inline-flex', alignItems: 'center', padding: '0 .6rem', cursor: 'pointer' }}>
+          stuck >2m${stuckRows.length ? ` · ${stuckRows.length}` : ''}
+        </button>
       </div>
-      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
-        loading && data.rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
-        data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no commands match.</div>` : html`
-        <table class="w-full text-xs">
-          <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-            <th class="py-2 px-3">time</th><th>op</th><th>compute</th><th>host</th><th>status</th><th class="px-3">error</th>
+      ${e ? html`<div class="p-4 text-red-400 text-xs">${e}</div>` :
+        busy ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        rows.length === 0 ? html`<div class=${`p-6 text-center text-xs ${stuckOnly ? 'text-emerald-400/70' : 'text-zinc-500'}`}>${stuckOnly ? 'no stuck commands · every dispatch resolved' : 'no commands match.'}</div>` : html`
+        <div class="overflow-x-auto">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>time</th><th>op</th><th>compute</th><th>host</th><th>status</th><th>error</th>
           </tr></thead>
-          <tbody>${data.rows.map(c => html`
-            <tr key=${c.id} class="border-b border-zinc-900">
-              <td class="py-1.5 px-3 text-zinc-500">${timeStr(c.createdAt)}</td>
+          <tbody class="divide-y divide-zinc-900">${rows.map(c => html`
+            <tr key=${c.id}>
+              <td class="text-zinc-500 tabular-nums">${stuckOnly ? `${ageStr(c.createdAt)} ago` : timeStr(c.createdAt)}</td>
               <td class="text-zinc-200 font-mono">${c.op}</td>
               <td class="text-zinc-400 font-mono">${c.sandboxId?.slice(0, 22) || '—'}</td>
               <td class="text-zinc-400 font-mono">${c.hostId?.slice(0, 12) || '—'}</td>
               <td><${Badge} state=${c.status} /></td>
-              <td class="px-3 text-red-400">${c.errorMessage || ''}</td>
+              <td class="text-red-400">${c.errorMessage || ''}</td>
             </tr>`)}</tbody>
-        </table>`}
-      <${Pager} total=${data.total} offset=${offset} limit=${limit}
-                has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
+        </table></div>`}
+      ${!stuckOnly && html`<${Pager} total=${data.total} offset=${offset} limit=${limit}
+                has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />`}
     </div>`;
 };
 
@@ -1519,31 +1438,31 @@ const HostBars = ({ hosts }) => {
     </div>`;
 };
 
-const CapacityView = ({ token }) => {
+const CapacityView = ({ token, overview }) => {
   const { data, err, loading } = useFetch('/internal/admin/capacity.json', token, 5000);
   if (loading && !data) return html`<div class="p-10 text-center text-zinc-500 text-xs"><${Spinner} /> loading capacity…</div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data) return null;
   const { cluster: cc, hosts, recent_no_capacity: nc, hourly_created, recommendation } = data;
-  const ramPctColor = cc.ram_pct > 85 ? 'text-red-400' : cc.ram_pct > 70 ? 'text-amber-400' : 'text-emerald-400';
-  const cpuPctColor = cc.cpu_pct > 85 ? 'text-red-400' : cc.cpu_pct > 70 ? 'text-amber-400' : 'text-emerald-400';
   // Real CPU% averaged across hosts (from /proc/stat in heartbeat). Distinct
-  // from `cpu_pct` (which is declared-vCPU / advertised), this measures actual
-  // saturation. Color thresholds match PT_HOST_CPU_REFUSE_PCT (default 85).
+  // from `cpu_pct` (declared-vCPU / advertised), this measures actual saturation.
   const realCpu = cc.cpu_used_pct_avg;
-  const realCpuColor = realCpu == null ? 'text-zinc-600' : realCpu > 85 ? 'text-red-400' : realCpu > 70 ? 'text-amber-400' : 'text-emerald-400';
+  // Provisioning-in-flight — the one signal the old standalone dashboard carried
+  // that capacity.json doesn't; folded in here from overview.json so nothing is
+  // lost when that duplicate tab is removed.
+  const st = overview?.stats || {};
+  const provisioning = (st.provisioning || 0) + (st.starting || 0) + (st.resuming || 0) + (st.unarchiving || 0);
 
   return html`
     <div class="space-y-3">
       <${RecBanner} rec=${recommendation} />
 
-      <div class="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-2">
-        <${Stat} label="cluster RAM" value=${html`<span class=${ramPctColor}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
-        <${Stat} label="CPU tickets" value=${html`<span class=${cpuPctColor}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
-        <${Stat} label="CPU actual"  value=${html`<span class=${realCpuColor}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
+      <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2">
+        <${Stat} label="cluster RAM" value=${html`<span class=${pctColor(cc.ram_pct)}>${cc.ram_pct}%</span>`} sub=${`${(cc.ram_allocated_mb/1024).toFixed(0)} / ${(cc.ram_total_mb/1024).toFixed(0)} GiB`} />
+        <${Stat} label="CPU sold"    value=${html`<span class=${pctColor(cc.cpu_pct)}>${cc.cpu_pct}%</span>`} sub=${`${cc.cpu_allocated} / ${cc.cpu_total} vCPU sold`} />
+        <${Stat} label="CPU real"    value=${html`<span class=${pctColor(realCpu)}>${realCpu == null ? '—' : `${realCpu}%`}</span>`} sub=${realCpu == null ? 'host-agent <heartbeat-old' : `peak ${cc.cpu_used_pct_max ?? '—'}%`} />
         <${Stat} label="hosts"        value=${cc.hosts_total} sub=${`${cc.hosts_ready} ready`} />
-        <${Stat} label="running"      value=${cc.running_sbx} sub="compute units" />
-        <${Stat} label="warm pool"    value=${cc.warm_pool_current} sub="ready to claim" />
+        <${Stat} label="running"      value=${cc.running_sbx} sub=${provisioning ? `+${provisioning} provisioning` : 'compute units'} />
         <${Stat} label="headroom"     value=${cc.headroom_std} sub=${`× ${cc.std_ram_mb} MiB compute units`} />
       </div>
 
@@ -1558,7 +1477,7 @@ const CapacityView = ({ token }) => {
         <//>
       </div>
 
-      <${Card} title="recent &quot;no capacity&quot; rejections · last hour">
+      <${Card} title="recent 'no capacity' rejections · last hour">
         ${(nc || []).length === 0
           ? html`<div class="p-4 text-[11px] text-zinc-600">no schedule failures — every create has placed cleanly</div>`
           : html`
@@ -1646,29 +1565,6 @@ const OrgsView = ({ token }) => {
               onClick=${() => toggle(o, !o.gpuEnabled)}
             >${busyOrgId === o.id ? '…' : (o.gpuEnabled ? 'enabled · click to disable' : 'disabled · click to enable')}</button>
           </td>
-        </tr>`)}
-      </tbody>
-    </table>`;
-};
-
-// ── STUCK COMMANDS — host-agent hiccups ──────────────────────────────────
-const StuckView = ({ token }) => {
-  const { data, err, loading } = useFetch('/internal/admin/stuck.json', token, 10000);
-  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
-  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
-  if (!data?.length) return html`<div class="p-6 text-center text-xs text-emerald-400/70">no stuck commands · every dispatch resolved</div>`;
-  return html`
-    <table class="w-full text-xs">
-      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-        <th class="py-2 px-3">started</th><th>op</th><th>compute</th><th>host</th><th class="px-3">status</th>
-      </tr></thead>
-      <tbody>${data.map(r => html`
-        <tr key=${r.id} class="border-b border-zinc-900">
-          <td class="py-1.5 px-3 text-zinc-500 tabular-nums">${ageStr(r.createdAt)} ago</td>
-          <td class="font-mono">${r.op}</td>
-          <td class="font-mono text-zinc-400">${(r.sandboxId || '').slice(0, 18)}</td>
-          <td class="font-mono text-zinc-500">${r.hostId.slice(0, 14)}</td>
-          <td class=${`px-3 ${r.status === 'pending' ? 'text-amber-400' : 'text-blue-400'}`}>${r.status}</td>
         </tr>`)}
       </tbody>
     </table>`;
@@ -1827,56 +1723,7 @@ const TemplateRow = ({ tpl, hosts, token, onAction }) => {
     </div>`;
 };
 
-// Compact horizontal host strip — full host details live on the hosts tab,
-// here we just show the operator the per-host load + cas cache state so they
-// can correlate "host X is hot" with "template Y is on host X only".
-const HostsStrip = ({ hosts }) => {
-  if (!hosts?.length) return html`<div class="text-[10px] text-zinc-600 px-3 py-2">no hosts</div>`;
-  return html`
-    <div class="grid gap-2 px-3 py-2" style=${{gridTemplateColumns: `repeat(${Math.min(hosts.length,4)}, minmax(0,1fr))`}}>
-      ${hosts.map(h => {
-        const beat = h.lastHeartbeat && (Date.now() - new Date(h.lastHeartbeat).getTime() < 60_000);
-        const presence = h.metadata?.templatePresence;
-        const presentCount = (presence?.templates || []).filter(t => t.hasRootfs).length;
-        return html`
-          <div key=${h.id} class="border border-zinc-900 bg-black/40 px-3 py-2 text-[10px]">
-            <div class="flex items-center gap-2 mb-1">
-              <span class=${`w-1.5 h-1.5 ${beat ? 'bg-emerald-500' : 'bg-red-500'}`}></span>
-              <span class="text-zinc-300 truncate" title=${h.id}>${h.id.slice(0,24)}</span>
-              <span class="text-[9px] text-zinc-600 ml-auto">${h.publicIp}</span>
-            </div>
-            <div class="grid grid-cols-2 gap-x-3 gap-y-0.5 text-[9px] text-zinc-500 tabular-nums">
-              <div><span class="text-zinc-600">sbx</span> ${h.sandboxCount ?? 0}</div>
-              <div><span class="text-zinc-600">cpu</span> ${h.metadata?.cpu_used_pct ?? '—'}%</div>
-              <div><span class="text-zinc-600">tpl</span> ${presentCount}</div>
-              <div><span class="text-zinc-600">cas</span> ${presence ? fmtBytes(presence.casChunksBytes || 0) : '—'}</div>
-              <div class="col-span-2 truncate" title=${h.metadata?.installedVersion || ''}><span class="text-zinc-600">ver</span> <span class="text-zinc-400 font-mono">${h.metadata?.installedVersion?.slice(0, 16) || '—'}</span></div>
-            </div>
-          </div>`;
-      })}
-    </div>`;
-};
-
-const ActivityStrip = ({ rows }) => {
-  if (!rows?.length) return html`<div class="text-[10px] text-zinc-600 px-3 py-2">no recent activity</div>`;
-  return html`
-    <div class="divide-y divide-zinc-900">
-      ${rows.slice(0,12).map(r => {
-        const ts = r.createdAt ? new Date(r.createdAt).toISOString().slice(11, 19) : '—';
-        const tone = r.status === 'failed' ? 'text-red-400' : r.status === 'done' ? 'text-emerald-400' : 'text-zinc-400';
-        return html`
-          <div key=${r.id} class="flex items-center gap-2 px-3 py-1 text-[10px]">
-            <span class="text-zinc-600 tabular-nums w-16 shrink-0">${ts}</span>
-            <span class=${`${tone} w-12 uppercase tracking-wider text-[9px]`}>${r.status}</span>
-            <span class="text-zinc-300 w-44 truncate">${r.op}</span>
-            <span class="text-zinc-500 truncate text-[9px] flex-1">${r.templateId || r.sandboxId || r.hostId || ''}</span>
-            ${r.errorMessage && html`<span class="text-red-400 truncate text-[9px] max-w-md" title=${r.errorMessage}>${r.errorMessage}</span>`}
-          </div>`;
-      })}
-    </div>`;
-};
-
-const TopologyView = ({ token }) => {
+const TopologyView = ({ token, onCreate, navigate }) => {
   const { data, err, loading } = useFetch('/internal/admin/topology.json', token, 3000);
   const [toast, setToast] = useState(null);
   const [filter, setFilter] = useState('active'); // active | all | needs-attention
@@ -1941,25 +1788,25 @@ const TopologyView = ({ token }) => {
         <div class="text-center"><div class=${`text-sm tabular-nums ${ToneCls.zinc.text}`}>${sum.unused ?? 0}</div><div class="text-[9px] text-zinc-600 uppercase">unused</div></div>
       </div>
 
-      <!-- Hosts strip (compact, click "hosts" tab for full detail) -->
-      <div class="border border-zinc-800 bg-black/40">
-        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
-          <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
-          <span class="text-[11px] text-zinc-200">${hosts.length} hosts</span>
-          <span class="text-[9px] text-zinc-600 ml-auto tabular-nums">${totalLiveSbx} live sbx · ${fmtBytes(totalCasBytes)} cas cached</span>
-        </div>
-        <${HostsStrip} hosts=${hosts} />
-      </div>
+      <!-- Hosts: one-line summary + deep-link (full host mgmt lives in Fleet › Hosts) -->
+      <button onClick=${() => navigate?.('fleet', 'hosts')}
+        class="w-full frame frame-hover px-3 py-2 flex items-center gap-2 text-left">
+        <${Server} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+        <span class="text-[11px] text-zinc-200">${hosts.length} hosts</span>
+        <span class="text-[9px] text-zinc-600 tabular-nums">${totalLiveSbx} live sbx · ${fmtBytes(totalCasBytes)} cas cached</span>
+        <span class="ml-auto text-[10px] text-brand-400">manage hosts →</span>
+      </button>
 
       <!-- Templates table — the actual content -->
-      <div class="border border-zinc-800 bg-black/40">
+      <div class="frame">
         <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
           <${FileBox} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
           <span class="text-[11px] text-zinc-200">templates · ${visible.length}/${tagged.length}</span>
-          <div class="flex gap-1 ml-auto">
+          <div class="flex gap-1 ml-auto items-center">
             <${FilterBtn} id="needs-attention" label="needs attention" count=${(sum.needs_chunk ?? 0) + (sum.missing ?? 0)} />
             <${FilterBtn} id="active"          label="active"          count=${tagged.filter(t => (t.liveSbx ?? 0) > 0 || t._cls.tag !== 'unused').length} />
             <${FilterBtn} id="all"             label="all (ready)"     count=${tagged.length} />
+            ${onCreate && html`<button onClick=${onCreate} class="text-[10px] px-2 py-1 border border-zinc-700 text-zinc-200 hover:border-zinc-500 ml-1">+ new template</button>`}
           </div>
         </div>
         <!-- Column header -->
@@ -1978,15 +1825,14 @@ const TopologyView = ({ token }) => {
         ${visible.map(t => html`<${TemplateRow} key=${t.id} tpl=${t} hosts=${hosts} token=${token} onAction=${m => setToast(m)} />`)}
       </div>
 
-      <!-- Activity strip (compact) -->
-      <div class="border border-zinc-800 bg-black/40">
-        <div class="border-b border-zinc-900 px-3 py-1.5 flex items-center gap-2">
-          <${Activity} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
-          <span class="text-[11px] text-zinc-200">recent activity</span>
-          <span class="text-[9px] text-zinc-600 ml-auto">last 6h</span>
-        </div>
-        <${ActivityStrip} rows=${activity || []} />
-      </div>
+      <!-- Activity: deep-link to the full log (Observability › Commands) -->
+      <button onClick=${() => navigate?.('observability', 'commands')}
+        class="w-full frame frame-hover px-3 py-2 flex items-center gap-2 text-left">
+        <${Activity} className="w-3 h-3 text-zinc-500" strokeWidth=${1.5}/>
+        <span class="text-[11px] text-zinc-200">recent activity</span>
+        <span class="text-[9px] text-zinc-600">${(activity || []).length} events · last 6h</span>
+        <span class="ml-auto text-[10px] text-brand-400">view commands →</span>
+      </button>
 
       <div class="text-[9px] text-zinc-700 px-3 space-y-0.5">
         <div>
@@ -2108,25 +1954,42 @@ const ConfigView = ({ token }) => {
 };
 
 // ── SHELL with SIDEBAR ───────────────────────────────────────────────────
+// Tiny incident signal in the sidebar: count of host-commands stuck >2m. Renders
+// nothing when healthy, a red count when something's wedged (the old standalone
+// 'stuck' tab is now this badge + a filter on Observability › Commands).
+const StuckBadge = ({ token }) => {
+  const { data } = useFetch('/internal/admin/stuck.json', token, 30000);
+  const n = Array.isArray(data) ? data.length : 0;
+  if (!n) return null;
+  return html`<span class="ml-auto badge b-err" style=${{ padding: '0 4px', fontSize: '9px' }} title=${`${n} host-command(s) stuck >2m`}>${n}</span>`;
+};
+
+// Grouped, low-clutter nav: 6 sections (was 14 flat tabs). A section with `subs`
+// reveals an inline sub-tab list when it's active; `bottom` pins it under a
+// divider at the foot of the sidebar (Settings).
 const NAV = [
-  { id: 'capacity',  label: 'capacity',  icon: Gauge },
-  { id: 'dashboard', label: 'dashboard', icon: Activity },
-  { id: 'topology',  label: 'topology',  icon: Network },
-  { id: 'sandboxes', label: 'compute units', icon: Box },
-  { id: 'hosts',     label: 'hosts',     icon: Server },
-  { id: 'top-orgs',  label: 'top orgs',  icon: Users },
-  { id: 'orgs',      label: 'orgs · flags', icon: Users },
-  { id: 'config',    label: 'config',    icon: SlidersHorizontal },
-  { id: 'stuck',     label: 'stuck',     icon: Clock },
-  { id: 'templates', label: 'templates', icon: FileBox },
-  { id: 'commands',  label: 'commands',  icon: ClipboardList },
-  { id: 'events',    label: 'events',    icon: AlertTriangle },
-  { id: 'audit',     label: 'audit',     icon: ClipboardList },
-  { id: 'billing',   label: 'billing',   icon: DollarSign },
+  { id: 'overview',      label: 'overview',      icon: Gauge },
+  { id: 'fleet',         label: 'fleet',         icon: Server, subs: [
+    { id: 'hosts',     label: 'hosts' },
+    { id: 'templates', label: 'templates' },
+  ] },
+  { id: 'workloads',     label: 'compute units', icon: Box },
+  { id: 'orgs',          label: 'orgs',          icon: Users, subs: [
+    { id: 'activity',  label: 'activity' },
+    { id: 'flags',     label: 'flags' },
+    { id: 'billing',   label: 'billing' },
+  ] },
+  { id: 'observability', label: 'observability', icon: ClipboardList, subs: [
+    { id: 'commands',  label: 'commands' },
+    { id: 'events',    label: 'events' },
+    { id: 'audit',     label: 'audit' },
+  ] },
+  { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true },
 ];
 
 const Shell = ({ token, onLogout }) => {
-  const [tab, setTab] = useState('capacity');
+  const [tab, setTab] = useState('overview');     // active top-level section
+  const [sub, setSub] = useState(null);           // active sub-tab within the section
   const [shellTarget, setShellTarget] = useState(null);
   const [showNewSbx, setShowNewSbx] = useState(false);
   const [showNewTpl, setShowNewTpl] = useState(false);
@@ -2147,28 +2010,62 @@ const Shell = ({ token, onLogout }) => {
   if (loading && !data) return html`<div class="min-h-screen flex items-center justify-center text-zinc-500"><${Spinner} /><span class="ml-2 text-xs">loading cluster…</span></div>`;
   if (err && !data) return html`<div class="min-h-screen flex items-center justify-center text-red-400 text-xs">${err}</div>`;
 
+  // section + active sub-tab → which view renders. Sub-tabs are conditionally
+  // rendered (never CSS-hidden) so only the active view polls.
+  const section = NAV.find((n) => n.id === tab) || NAV[0];
+  const subs = section.subs || [];
+  const activeSub = subs.find((s) => s.id === sub) ? sub : (subs[0]?.id ?? null);
+  // Deep-link helper used by the sidebar + cross-screen links (e.g. topology →
+  // hosts). Switching section resets to its first sub-tab unless one is named.
+  const navigate = (sectionId, subId) => {
+    const sec = NAV.find((n) => n.id === sectionId);
+    setTab(sectionId);
+    setSub(subId || sec?.subs?.[0]?.id || null);
+  };
+
   const Body = () => {
     switch (tab) {
-      case 'capacity':  return html`<${CapacityView} token=${token} />`;
-      case 'topology':  return html`<${TopologyView} token=${token} />`;
-      case 'dashboard': return html`
-        <div class="space-y-2">
-          <${OverviewBar} data=${data} />
-          <${Card} title="hosts"><${HostsView} hosts=${data?.hosts || []} /><//>
-          <${Card} title="recent commands"><${CommandsView} commands=${(data?.commands || []).slice(0, 10)} /><//>
-        </div>`;
-      case 'sandboxes': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
-      case 'hosts':     return html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
-      case 'top-orgs':  return html`<${Card} title="top orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
-      case 'orgs':      return html`<${Card} title="orgs · feature flags (gpu_enabled)"><${OrgsView} token=${token} /><//>`;
-      case 'config':    return html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`;
-      case 'stuck':     return html`<${Card} title="stuck host-commands (older than 2 min, not done)"><${StuckView} token=${token} /><//>`;
-      case 'templates': return html`<${Card} title="templates"><${TemplatesView} templates=${data?.templates || []} onCreate=${() => setShowNewTpl(true)} /><//>`;
-      case 'commands':  return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
-      case 'events':    return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
-      case 'audit':     return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
-      case 'billing':   return html`<${Card} title="billing"><${BillingView} token=${token} /><//>`;
+      case 'overview':  return html`<${CapacityView} token=${token} overview=${data} />`;
+      case 'fleet':
+        return activeSub === 'templates'
+          ? html`<${TopologyView} token=${token} onCreate=${() => setShowNewTpl(true)} navigate=${navigate} />`
+          : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
+      case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
+      case 'orgs':
+        if (activeSub === 'flags')   return html`<${Card} title="orgs · feature flags (gpu_enabled)"><${OrgsView} token=${token} /><//>`;
+        if (activeSub === 'billing') return html`<${Card} title="billing · per-org usage, last 24h"><${BillingView} token=${token} /><//>`;
+        return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
+      case 'observability':
+        if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
+        if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
+        return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
+      case 'settings':  return html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`;
+      default:          return html`<div class="p-6 text-zinc-500 text-xs">unknown section: ${tab}</div>`;
     }
+  };
+
+  // One sidebar entry: a section button + (when active and sectioned) its inline
+  // sub-tab list. Active treatment mirrors the user dashboard (brand accent).
+  const navItem = (n) => {
+    const active = tab === n.id;
+    return html`
+      <div key=${n.id}>
+        <button onClick=${() => navigate(n.id)}
+          class=${`w-full px-4 py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-brand-500/10 border-brand-500 text-brand-400' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
+          <${n.icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />
+          <span>${n.label}</span>
+          ${n.id === 'observability' && html`<${StuckBadge} token=${token} />`}
+        </button>
+        ${active && n.subs && html`
+          <div class="pb-1">
+            ${n.subs.map((s) => html`
+              <button key=${s.id} onClick=${() => setSub(s.id)}
+                class=${`w-full pl-10 pr-4 py-1 text-[11px] text-left flex items-center gap-2 transition ${activeSub === s.id ? 'text-brand-400' : 'text-zinc-500 hover:text-zinc-200'}`}>
+                <span class=${`w-1 h-1 rounded-full ${activeSub === s.id ? 'bg-brand-400' : 'bg-zinc-700'}`}></span>
+                <span>${s.label}</span>
+              </button>`)}
+          </div>`}
+      </div>`;
   };
 
   return html`
@@ -2176,23 +2073,17 @@ const Shell = ({ token, onLogout }) => {
       <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
       <aside class="w-52 border-r border-zinc-800 bg-[#070707] flex flex-col flex-shrink-0 h-screen overflow-y-auto">
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0">
-          <span class="bg-zinc-200 block" style=${{ width: 13, height: 13 }}></span>
+          <span class="bg-brand-500 block" style=${{ width: 13, height: 13 }}></span>
           <span class="text-sm font-medium">platinum</span>
           <span class="text-zinc-700">·</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
         </div>
-        <nav class="flex-1 py-2">
-          ${NAV.map(n => {
-            const active = tab === n.id;
-            return html`
-              <button key=${n.id} onClick=${() => setTab(n.id)}
-                class=${`w-full px-4 py-1.5 text-xs flex items-center gap-2.5 transition border-l-2 ${active ? 'bg-zinc-100/10 border-zinc-300 text-zinc-100' : 'border-transparent text-zinc-400 hover:text-zinc-100 hover:bg-zinc-900'}`}>
-                <${n.icon} className="w-3.5 h-3.5" strokeWidth=${1.5} />
-                <span>${n.label}</span>
-                ${active && html`<${ChevronRight} className="w-3 h-3 ml-auto opacity-50" strokeWidth=${1.5} />`}
-              </button>`;
-          })}
+        <nav class="flex-1 py-2 overflow-y-auto">
+          ${NAV.filter((n) => !n.bottom).map(navItem)}
         </nav>
+        <div class="border-t border-zinc-900 py-1">
+          ${NAV.filter((n) => n.bottom).map(navItem)}
+        </div>
         <div class="border-t border-zinc-800 p-3 space-y-1.5">
           <div class="flex items-center gap-2 text-[10px] text-zinc-600">
             <span class="w-1.5 h-1.5 bg-emerald-500"></span>
@@ -2213,7 +2104,7 @@ const Shell = ({ token, onLogout }) => {
       <main class="flex-1 min-w-0 grid-bg h-screen overflow-y-auto">
         <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm">
           <span class="text-zinc-500">$</span>
-          <span class="text-sm text-zinc-200">pt ${tab}</span>
+          <span class="text-sm text-zinc-200">pt ${tab}${activeSub ? ` ${activeSub}` : ''}</span>
           <span class="text-[10px] text-zinc-600 caret"></span>
           <div class="ml-auto flex items-center gap-2">
             ${identity?.email && html`
