@@ -2402,7 +2402,16 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// always pass shared=on so the same args work whether virtiofsd starts
 	// or not — perf cost is negligible (still THP + KSM-mergeable).
 	args = append(args,
-		"--cmdline", "console=ttyS0 root=/dev/vda rw init=/sbin/dnah-init "+netCmdline+volCmdline,
+		// clocksource=kvm-clock: force the guest onto the paravirt clock instead
+		// of raw TSC. Guest kernel 6.8 otherwise picks `tsc` (CH advertises
+		// invariant/nonstop TSC), which makes a VM un-migratable across hosts with
+		// different TSC frequencies — wall-clock would run fast/slow by the freq
+		// ratio after restore. kvm-clock is re-based by KVM to the destination
+		// host's frequency on resume, so time stays correct across a cross-TSC
+		// migration. Pairs with the CH set_tsc_khz-EINVAL-nonfatal patch
+		// (infra/ch/patches/0002): the patch lets the resume happen, this keeps it
+		// correct. Cost is negligible (kvm-clock is a vDSO read like TSC).
+		"--cmdline", "console=ttyS0 root=/dev/vda rw clocksource=kvm-clock init=/sbin/dnah-init "+netCmdline+volCmdline,
 		"--cpus", fmt.Sprintf("boot=%d", cpu),
 		// shared=on required for snapshot/restore. mergeable=on (KSM) was
 		// silently accepted in v51 but v52 rejects with InvalidSharedMemoryWithMergeable.
