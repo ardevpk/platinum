@@ -101,7 +101,11 @@ const Btn = ({ variant = 'subtle', size = 'md', className = '', ...p }) => {
 // Delegates to the shared .icon-btn / .icon-btn.danger; success/primary add a
 // tailwind text-colour on top of the shared base for the host enable/promote rows.
 const IconBtn = ({ icon: Icon, label, onClick, tone = 'default', disabled, loading }) => {
-  const toneCls = { default: '', primary: 'text-zinc-200', danger: 'danger', success: 'text-emerald-400 hover:!text-emerald-200' }[tone] || '';
+  // tone colours must be !important: the shared .icon-btn base (globals.css) is
+  // UNLAYERED, which beats Tailwind's @layer utilities at rest — so a plain
+  // text-emerald-400 loses to .icon-btn's grey. `!` forces it past the base.
+  // (danger uses the unlayered .icon-btn.danger rule, so it needs no `!`.)
+  const toneCls = { default: '', primary: '!text-zinc-200', danger: 'danger', success: '!text-emerald-400 hover:!text-emerald-200' }[tone] || '';
   return html`
     <button title=${label} aria-label=${label} disabled=${disabled || loading} onClick=${onClick}
       class=${`icon-btn ${toneCls}`}>
