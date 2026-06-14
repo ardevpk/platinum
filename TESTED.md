@@ -137,19 +137,19 @@ tenant breach).
 | G7a | major | malformed maintenance.restartAfter `::bigint` aborts whole reconcile cycle | `~ '^[0-9]+$'` regex guard before cast (reconciler.ts) | **T9 PASS** — cycle survives 'soon' |
 | G7b | major | scheduled-drain deadline force-stops with no compat target (disrupt w/o evac) | gate whole host iteration on targets first; exclude pool/builder (reconciler.ts) | by-construction |
 | G7c | major | warm-fork (kortix) stopped-evac loops failing every cycle (no S3 refs, no x-DC transport) | only evac sandboxes with snap_refs_rootfs+mem keys (reconciler.ts) | by-construction |
+| G8 | major | recovered VMs (post host-agent restart) had no death-watcher → TAP/IP/GPU leak on later CH death (the update path) | PID-poll watcher (watchCHByPid) for re-adopted CH + shared releaseDeadVM (main.go) | **T12 PASS** — killed recovered CH → "died (recovered pid=…)→releasing", TAP gone, CP failed-start |
 
 ### RESIDUAL RISK — tracked, NOT yet fixed (each has a backstop + a fix plan)
 | ID | Sev | Hazard | Backstop (why not on fire) | Fix plan |
 |---|---|---|---|---|
 | C4/G3 | catastrophic (narrow) | redelivered `delete_dir` RemoveAll's a dir after the id round-trips back | 30s host-side dedup; requires A→B→A within the window + a >30s-delayed redeliver | stamp delete_dir w/ snap_version epoch; host-agent skips RemoveAll on epoch mismatch (host-agent + roll) |
-| G8 | major | recovered VMs (post host-agent restart) have no death-watcher → TAP/IP/GPU leak on later CH death | 5-min `sweepOrphanCH` reclaims; `cmd.Wait()` can't watch a re-adopted (non-child) PID | PID-poll watcher in `recoverRunningVMs`/`recoverOneFromDisk` (host-agent + roll) |
 | G9 | major | migrate doesn't reserveCapacity on target → overcommit/stampede window | start-on-target capacity gate (#24) refuses + non-destructive rollback | reserveCapacity before flip, release on rollback (migration.ts) |
 | — | major | DELETE during migrate (no row lock on DELETE path) | the migrate atomic claim narrows it; rare | atomic-claim the DELETE handler too, exclude 'migrating' |
 | — | hazardous | host-loss failover doesn't replay egress / pin region | rare (host loss); egress replay shipped for migrate, not failover | thread metadata.egress + region into reconciler failover schedule() |
 | — | minor | leftover `migratingSince`/`maintenance` metadata cruft after success | cosmetic; overwritten next migrate; sweep only acts on live state | optional metadata cleanup on success |
 
 ### Requirements → test traceability (SR = safety requirement)
-SR-1 no cross-tenant image (T1✓) · SR-2 ≤1 live host/sbx (G2 by-construction; fault-inject delete✓) · SR-3 never delete only copy (G3 residual) · SR-4 no stuck 'migrating' (G4✓) · SR-5 egress survives migrate (G5✓; failover residual) · SR-6 migrate admin-only/audited (G6✓) · SR-7 concurrent lifecycle safe (C2✓; DELETE residual) · SR-8 drain monotonic, no doomed loop (G7c✓) · SR-9 one bad row ≠ cycle abort (G7a, T9✓) · SR-10 force-stop excludes pool/builder + no-target (G7b✓) · SR-11 recovered-VM watcher (G8 residual, sweep backstop) · SR-13 no target overcommit (G9 residual, #24 backstop).
+SR-1 no cross-tenant image (T1✓) · SR-2 ≤1 live host/sbx (G2 by-construction; fault-inject delete✓) · SR-3 never delete only copy (G3 residual) · SR-4 no stuck 'migrating' (G4✓) · SR-5 egress survives migrate (G5✓; failover residual) · SR-6 migrate admin-only/audited (G6✓) · SR-7 concurrent lifecycle safe (C2✓; DELETE residual) · SR-8 drain monotonic, no doomed loop (G7c✓) · SR-9 one bad row ≠ cycle abort (G7a, T9✓) · SR-10 force-stop excludes pool/builder + no-target (G7b✓) · SR-11 recovered-VM watcher (G8✓, T12) · SR-13 no target overcommit (G9 residual, #24 backstop).
 
 ## Ledger
 
@@ -194,3 +194,4 @@ SR-1 no cross-tenant image (T1✓) · SR-2 ≤1 live host/sbx (G2 by-constructio
 | 2026-06-14 | migrate | fault-injection: guards (self/invalid/nonexistent→4xx, untouched), authz (no-auth drain→401), concurrent-migrate, migrate+delete | e2e-prod | `infra/fault-inject.sh` on CP (pt-base h2↔waw-3) | PASS post-fix — concurrent migrate: one wins, 2nd "migration already in progress", sbx stays running (pre-fix: stranded failed-start) | opus-clanker |
 | 2026-06-14 | security | G1 evidence: cross-sandbox snap-refs manifest rejected, own accepted | e2e-prod | `infra/evidence.sh` T1 (h2 host key, forged vs own manifest key) | PASS — forged→403, own→200 | opus-clanker |
 | 2026-06-14 | reconciler | G7a evidence: malformed maintenance.restartAfter='soon' does NOT abort the reconcile cycle | e2e-prod | `infra/evidence.sh` T9 (inject + draining host, watch CP journal 25s) | PASS — 0 cast/cycle errors, reconciler alive, malformed row skipped | opus-clanker |
+| 2026-06-14 | host-agent | G8 evidence: recovered VM's CH death → resources released + failed-start (death-watcher for re-adopted CH) | e2e-prod | create pt-base h2, restart host-agent (re-adopt, same CH pid), kill CH pid, watch | PASS (T12) — "died (recovered pid=…) → releasing resources", TAP gone, CP→failed-start within ~5s | opus-clanker |
