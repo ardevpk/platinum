@@ -16,9 +16,9 @@ import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react'
 import htm from 'htm';
 import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
-  Server, Box, FileBox, Activity, ClipboardList, DollarSign, LogOut, RefreshCw,
-  Plus, ChevronRight, Cpu, MemoryStick, HardDrive, Network,
-  Gauge, TrendingUp, AlertTriangle, AlertCircle, CheckCircle2, Users, Clock,
+  Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw,
+  ChevronRight, Cpu, MemoryStick, HardDrive,
+  Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search,
 } from 'lucide-react';
 import { Terminal } from 'xterm';
@@ -36,7 +36,7 @@ if (typeof window !== 'undefined') {
 const html = htm.bind(React.createElement as any) as any;
 
 
-const BUILD = 'v6 · 2026-05-16 · ui sweep · spawn modal · sticky sidebar';
+const BUILD = 'v7 · 2026-06-15 · declutter · 6 sections · shared design system';
 
 // ── auth ─────────────────────────────────────────────────────────────────
 // Admin panel auth is Google OAuth only — Better Auth `pt.session_token`
@@ -669,16 +669,17 @@ const HostsView = ({ hosts, onAction }) => {
 const HostsTable = ({ hosts, onAction }) => {
   const [openId, setOpenId] = useState(null);
   return html`
-    <table class="w-full text-xs">
-      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-        <th class="py-2 px-3"></th>
+    <div class="overflow-x-auto">
+    <table class="w-full text-xs data-table">
+      <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+        <th></th>
         <th>id</th><th>region · dc/zone · family</th><th>state</th>
-        <th>cpu</th><th>ram</th><th>disk</th><th>heartbeat</th><th>agent</th><th class="px-3"></th>
+        <th>cpu</th><th>ram</th><th>disk</th><th>heartbeat</th><th>agent</th><th></th>
       </tr></thead>
-      <tbody>${hosts.map(h => html`
+      <tbody class="divide-y divide-zinc-900">${hosts.map(h => html`
         <${React.Fragment} key=${h.id}>
-          <tr class="border-b border-zinc-900">
-            <td class="py-1.5 px-3">
+          <tr>
+            <td>
               <button class="text-zinc-500 hover:text-zinc-200" onClick=${() => setOpenId(openId === h.id ? null : h.id)}>
                 <${ChevronRight} className=${`w-3.5 h-3.5 transition-transform ${openId === h.id ? 'rotate-90' : ''}`} strokeWidth=${1.5}/>
               </button>
@@ -690,15 +691,15 @@ const HostsTable = ({ hosts, onAction }) => {
             <td class="tabular-nums">${(h.ramAllocatedMb/1024).toFixed(1)}/${(h.ramTotalMb/1024).toFixed(1)}g</td>
             <td class="tabular-nums">${h.diskAllocatedGb}/${h.diskTotalGb}g</td>
             <td class="text-zinc-500">${ageStr(h.lastHeartbeat)}</td>
-            <td class="text-zinc-600">${h.agentVersion || ''}</td>
-            <td class="px-3"><${HostActions} host=${h} onAction=${onAction} /></td>
+            <td class="text-zinc-600 font-mono">${h.agentVersion || ''}</td>
+            <td><${HostActions} host=${h} onAction=${onAction} /></td>
           </tr>
           ${openId === h.id && html`
-            <tr class="border-b border-zinc-900 bg-zinc-950/30">
+            <tr class="bg-zinc-950/30">
               <td></td>
-              <td colSpan="9" class="px-3 pb-3"><${HostStoragePanel} host=${h} /></td>
+              <td colSpan="9" class="pb-3"><${HostStoragePanel} host=${h} /></td>
             </tr>`}
-        <//>`)}</tbody></table>`;
+        <//>`)}</tbody></table></div>`;
 };
 
 // ── SANDBOXES ────────────────────────────────────────────────────────────
@@ -769,11 +770,11 @@ const SandboxesView = ({ data, token, onAction, onShell, onCreate }) => {
         ? html`<div class="p-8 text-center text-xs text-zinc-500">${list.length === 0 ? 'no compute units yet. click "new compute unit" or POST /v1/sandboxes.' : `nothing in '${filter}' state.`}</div>`
         : html`
           <div class="overflow-x-auto">
-            <table class="w-full text-xs">
-              <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-                <th class="py-2 px-3">id</th><th>org</th><th>state</th><th>spec</th><th>ip</th><th>age</th><th class="px-3 text-right">actions</th>
+            <table class="w-full text-xs data-table">
+              <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+                <th>id</th><th>org</th><th>state</th><th>spec</th><th>ip</th><th>age</th><th class="text-right">actions</th>
               </tr></thead>
-              <tbody>${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} onShell=${onShell} />`)}</tbody>
+              <tbody class="divide-y divide-zinc-900">${filtered.map(s => html`<${SandboxRow} key=${s.id} s=${s} token=${token} onAction=${onAction} onShell=${onShell} />`)}</tbody>
             </table>
           </div>`}
     </div>`;
@@ -1103,18 +1104,16 @@ const SandboxesTab = ({ token, onShell, onCreate }) => {
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
-        <div class="relative flex-1 max-w-md min-w-[240px]">
+        <div class="search-wrap flex-1 max-w-md min-w-[240px]">
+          <${Search} />
           <input value=${q} onChange=${e => setQ(e.target.value)}
-                 placeholder="search id · template · ip · org…"
-                 class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
-          <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
+                 placeholder="search id · template · ip · org…" class="input" />
         </div>
-        <select value=${state} onChange=${e => setState(e.target.value)}
-                class="bg-black border border-zinc-800 px-2 py-1 text-[12px]">
+        <select value=${state} onChange=${e => setState(e.target.value)} class="input" style=${{ width: 'auto' }}>
           ${['all', 'running', 'stopped', 'starting', 'provisioning', 'failed-start', 'archived'].map(s =>
             html`<option key=${s} value=${s}>${s}</option>`)}
         </select>
-        ${onCreate && html`<button onClick=${onCreate} class="ml-auto bg-zinc-100 hover:bg-zinc-50 text-zinc-950 font-medium px-3 py-1 text-[12px]">+ create</button>`}
+        ${onCreate && html`<button onClick=${onCreate} class="btn-primary ml-auto">+ create</button>`}
       </div>
       <${SandboxesView} data=${{ sandboxes: data.rows }} token=${token} onAction=${reload} onShell=${onShell} onCreate=${onCreate} />
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
@@ -1133,29 +1132,29 @@ const AuditView = ({ token }) => {
   return html`
     <div>
       <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
-        <div class="relative flex-1 max-w-md">
+        <div class="search-wrap flex-1 max-w-md">
+          <${Search} />
           <input value=${q} onChange=${e => setQ(e.target.value)}
-                 placeholder="search action · resource · org · ip…"
-                 class="w-full bg-black border border-zinc-800 pl-7 pr-3 py-1 text-[12px] placeholder-zinc-600" />
-          <span class="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-600 text-[12px]">⌕</span>
+                 placeholder="search action · resource · org · ip…" class="input" />
         </div>
       </div>
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && data.rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
         data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no audit events match.</div>` : html`
-        <table class="w-full text-xs">
-          <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-            <th class="py-2 px-3">time</th><th>action</th><th>resource</th><th>org</th><th class="px-3">ip</th>
+        <div class="overflow-x-auto">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>time</th><th>action</th><th>resource</th><th>org</th><th>ip</th>
           </tr></thead>
-          <tbody>${data.rows.map((e, i) => html`
-            <tr key=${i} class="border-b border-zinc-900">
-              <td class="py-1.5 px-3 text-zinc-500">${timeStr(e.createdAt)}</td>
+          <tbody class="divide-y divide-zinc-900">${data.rows.map((e, i) => html`
+            <tr key=${i}>
+              <td class="text-zinc-500 tabular-nums">${timeStr(e.createdAt)}</td>
               <td class="text-zinc-200 font-mono">${e.action}</td>
               <td class="text-zinc-400 font-mono">${e.resourceId || ''}</td>
               <td class="text-zinc-500 font-mono">${e.orgId?.slice(0, 14) || ''}</td>
-              <td class="px-3 text-zinc-600 font-mono">${e.ip || ''}</td>
+              <td class="text-zinc-600 font-mono">${e.ip || ''}</td>
             </tr>`)}</tbody>
-        </table>`}
+        </table></div>`}
       <${Pager} total=${data.total} offset=${offset} limit=${limit}
                 has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />
     </div>`;
@@ -1186,20 +1185,17 @@ const EventsView = ({ token }) => {
   const rows = Array.isArray(data) ? data : [];
   return html`
     <div>
-      <div class="p-3 border-b border-zinc-800 flex items-center gap-3 text-[12px]">
-        <select value=${kind} onChange=${e => setKind(e.target.value)}
-                class="bg-black border border-zinc-800 px-2 py-1 text-zinc-200">
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3 text-[12px]">
+        <select value=${kind} onChange=${e => setKind(e.target.value)} class="input" style=${{ width: 'auto' }}>
           ${EVENT_KINDS.map(k => html`<option key=${k} value=${k}>${k || 'all kinds'}</option>`)}
         </select>
-        <select value=${severity} onChange=${e => setSev(e.target.value)}
-                class="bg-black border border-zinc-800 px-2 py-1 text-zinc-200">
+        <select value=${severity} onChange=${e => setSev(e.target.value)} class="input" style=${{ width: 'auto' }}>
           <option value="">all severity</option>
           <option value="error">error</option>
           <option value="warn">warn</option>
           <option value="info">info</option>
         </select>
-        <select value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))}
-                class="bg-black border border-zinc-800 px-2 py-1 text-zinc-200">
+        <select value=${sinceHours} onChange=${e => setHrs(parseFloat(e.target.value))} class="input" style=${{ width: 'auto' }}>
           <option value=${1}>last 1h</option>
           <option value=${6}>last 6h</option>
           <option value=${24}>last 24h</option>
@@ -1211,21 +1207,22 @@ const EventsView = ({ token }) => {
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
         loading && rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
         rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no events match.</div>` : html`
-        <table class="w-full text-xs">
-          <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-            <th class="py-2 px-3">time</th><th>sev</th><th>kind</th>
-            <th>host</th><th>compute</th><th class="pr-3">message</th>
+        <div class="overflow-x-auto">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>time</th><th>sev</th><th>kind</th>
+            <th>host</th><th>compute</th><th>message</th>
           </tr></thead>
-          <tbody>${rows.map((e, i) => html`
-            <tr key=${i} class="border-b border-zinc-900 align-top">
-              <td class="py-1.5 px-3 text-zinc-500 tabular-nums whitespace-nowrap">${timeStr(e.ts)}</td>
+          <tbody class="divide-y divide-zinc-900">${rows.map((e, i) => html`
+            <tr key=${i} class="align-top">
+              <td class="text-zinc-500 tabular-nums whitespace-nowrap">${timeStr(e.ts)}</td>
               <td class=${`font-mono ${SEVERITY_COLORS[e.severity] ?? 'text-zinc-400'}`}>${e.severity}</td>
               <td class="text-zinc-200 font-mono">${e.kind}</td>
               <td class="text-zinc-500 font-mono">${(e.host_id || '').slice(0, 20)}</td>
               <td class="text-zinc-500 font-mono">${(e.sandbox_id || '').slice(0, 20)}</td>
-              <td class="pr-3 text-zinc-300">${e.message}</td>
+              <td class="text-zinc-300">${e.message}</td>
             </tr>`)}</tbody>
-        </table>`}
+        </table></div>`}
     </div>`;
 };
 
@@ -1240,17 +1237,18 @@ const BillingView = ({ token }) => {
       ${rows.length === 0
         ? html`<div class="p-8 text-center text-xs text-zinc-500">no billing events recorded yet.</div>`
         : html`
-          <table class="w-full text-xs">
-            <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-              <th class="py-2 px-3">org</th><th>cpu·s</th><th>ram·mb·s</th><th class="px-3">usd</th>
+          <div class="overflow-x-auto">
+          <table class="w-full text-xs data-table">
+            <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+              <th>org</th><th>cpu·s</th><th>ram·mb·s</th><th>usd</th>
             </tr></thead>
-            <tbody>${rows.map((b, i) => html`
-              <tr key=${i} class="border-b border-zinc-900">
-                <td class="py-1.5 px-3 text-zinc-300">${(b.orgId || b.org_id || '').slice(0, 24)}</td>
+            <tbody class="divide-y divide-zinc-900">${rows.map((b, i) => html`
+              <tr key=${i}>
+                <td class="text-zinc-300 font-mono">${(b.orgId || b.org_id || '').slice(0, 24)}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.cpuSeconds || b.cpu_seconds || 0).toLocaleString()}</td>
                 <td class="tabular-nums text-zinc-300">${Number(b.ramMbSeconds || b.ram_mb_seconds || 0).toLocaleString()}</td>
-                <td class="px-3 tabular-nums text-emerald-300">$${(Number(b.microsTotal || b.micros_total || 0)/1_000_000).toFixed(6)}</td>
-              </tr>`)}</tbody></table>`}
+                <td class="tabular-nums text-emerald-300">$${(Number(b.microsTotal || b.micros_total || 0)/1_000_000).toFixed(6)}</td>
+              </tr>`)}</tbody></table></div>`}
     </div>`;
 };
 
@@ -1505,20 +1503,21 @@ const TopOrgsView = ({ token }) => {
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs with activity yet</div>`;
   return html`
-    <table class="w-full text-xs">
-      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-        <th class="py-2 px-3">org</th><th>running</th><th>created · 1h</th><th>created · 24h</th><th class="px-3">live RAM</th>
+    <div class="overflow-x-auto">
+    <table class="w-full text-xs data-table">
+      <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+        <th>org</th><th>running</th><th>created · 1h</th><th>created · 24h</th><th>live RAM</th>
       </tr></thead>
-      <tbody>${data.map(o => html`
-        <tr key=${o.orgId} class="border-b border-zinc-900">
-          <td class="py-1.5 px-3 font-mono text-zinc-300">${o.orgId}</td>
+      <tbody class="divide-y divide-zinc-900">${data.map(o => html`
+        <tr key=${o.orgId}>
+          <td class="font-mono text-zinc-300">${o.orgId}</td>
           <td class="tabular-nums">${o.running}</td>
           <td class="tabular-nums">${o.created_1h ?? o.created1h ?? 0}</td>
           <td class="tabular-nums">${o.created_24h ?? o.created24h ?? 0}</td>
-          <td class="tabular-nums px-3">${fmtBytesMB(Number(o.ramMbLive))}</td>
+          <td class="tabular-nums">${fmtBytesMB(Number(o.ramMbLive))}</td>
         </tr>`)}
       </tbody>
-    </table>`;
+    </table></div>`;
 };
 
 // ── ORGS — feature flags (currently just gpu_enabled) ───────────────────
@@ -1544,30 +1543,30 @@ const OrgsView = ({ token }) => {
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
   return html`
-    <table class="w-full text-xs">
-      <thead><tr class="text-left text-zinc-500 border-b border-zinc-800">
-        <th class="py-2 px-3">org</th><th>name</th><th>kind</th>
-        <th class="px-3">active</th><th>gpus in use</th><th class="px-3">gpu access</th>
+    <div class="overflow-x-auto">
+    <table class="w-full text-xs data-table">
+      <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+        <th>org</th><th>name</th><th>kind</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th>
       </tr></thead>
-      <tbody>${data.map(o => html`
-        <tr key=${o.id} class="border-b border-zinc-900">
-          <td class="py-1.5 px-3 font-mono text-zinc-300">${o.id}</td>
+      <tbody class="divide-y divide-zinc-900">${data.map(o => html`
+        <tr key=${o.id}>
+          <td class="font-mono text-zinc-300">${o.id}</td>
           <td class="text-zinc-200">${o.name || '—'}</td>
           <td class="text-zinc-500">${o.personal ? 'personal' : 'team'}</td>
-          <td class="tabular-nums px-3 text-zinc-400">${o.activeSandboxes ?? 0}</td>
+          <td class="tabular-nums text-zinc-400">${o.activeSandboxes ?? 0}</td>
           <td class="tabular-nums text-zinc-400">${o.gpusInUse ?? 0}</td>
-          <td class="px-3">
+          <td>
             <button
-              class=${"px-2 py-0.5 rounded text-[11px] font-medium " + (o.gpuEnabled
-                ? "bg-emerald-900/40 text-emerald-300 hover:bg-emerald-900/60"
-                : "bg-zinc-900 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300")}
+              class=${'badge ' + (o.gpuEnabled ? 'b-run' : 'b-mut')}
+              style=${{ cursor: 'pointer', opacity: busyOrgId === o.id ? 0.5 : 1 }}
               disabled=${busyOrgId === o.id}
               onClick=${() => toggle(o, !o.gpuEnabled)}
-            >${busyOrgId === o.id ? '…' : (o.gpuEnabled ? 'enabled · click to disable' : 'disabled · click to enable')}</button>
+            >${busyOrgId === o.id ? '…' : (o.gpuEnabled ? 'enabled · disable' : 'disabled · enable')}</button>
           </td>
         </tr>`)}
       </tbody>
-    </table>`;
+    </table></div>`;
 };
 
 // ── TOPOLOGY VIEW ────────────────────────────────────────────────────────
@@ -1922,16 +1921,17 @@ const ConfigView = ({ token }) => {
                   <td class="px-3 py-2">
                     ${item.type === 'boolean'
                       ? html`<button
-                          class=${"px-2 py-0.5 rounded text-[11px] font-medium " + (cur ? "bg-emerald-900/40 text-emerald-300 hover:bg-emerald-900/60" : "bg-zinc-800 text-zinc-400 hover:bg-zinc-700")}
+                          class=${'badge ' + (cur ? 'b-run' : 'b-mut')}
+                          style=${{ cursor: 'pointer', opacity: busy === item.key ? 0.5 : 1 }}
                           disabled=${busy === item.key}
                           onClick=${() => put(item, !item.value)}>
                           ${cur ? 'enabled' : 'disabled'}
                         </button>`
                       : html`<div class="flex items-center gap-2">
                           <input type="number" value=${cur} min=${item.min} max=${item.max} step="any"
-                            class="w-28 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 text-zinc-200 tabular-nums"
+                            class="input tabular-nums" style=${{ width: '7rem' }}
                             onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
-                          <button class="px-2 py-0.5 rounded text-[11px] bg-purple-900/40 text-purple-200 hover:bg-purple-900/60 disabled:opacity-30"
+                          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
                             disabled=${!changed || busy === item.key}
                             onClick=${() => put(item, Number(draft))}>save</button>
                         </div>`}
@@ -1940,7 +1940,7 @@ const ConfigView = ({ token }) => {
                     default ${JSON.stringify(item.default)}${item.min !== undefined ? ' · ' + item.min + '–' + item.max : ''}
                   </td>
                   <td class="px-3 py-2">
-                    <span class=${"text-[10px] px-1.5 py-0.5 rounded " + (item.source === 'db' ? "bg-amber-900/40 text-amber-300" : "bg-zinc-800 text-zinc-600")}>${item.source}</span>
+                    <span class=${'badge ' + (item.source === 'db' ? 'b-stop' : 'b-mut')}>${item.source}</span>
                   </td>
                   <td class="px-3 py-2 text-right">
                     ${item.source === 'db' && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-300" disabled=${busy === item.key} onClick=${() => reset(item)}>reset</button>`}
