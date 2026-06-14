@@ -93,6 +93,19 @@ on the new host on next access (= a normal ephemeral cold-start). The host
 empties as work cycles → reboot when empty. **No live migration, no shared
 storage, no WireGuard** — reuses cold-migrate + auto-stop + auto-resume.
 
+**Three admin modes** (admin panel host-drain prompt → `POST …/drain`):
+- `lazy` (default) — stopped evacuate; running drain as they idle.
+- `now` (`force:true`) — also stop running units now so they evacuate immediately.
+- `scheduled {deadline_minutes, reason}` — **postpone with notice**: stamps each
+  running unit `metadata.maintenance = {reason, restartAfter}`; the reconciler
+  force-cycles them at `restartAfter` (so the user was warned first). Un-draining
+  the host (state→ready) cancels it and clears the notice.
+
+**User-dashboard notice**: the dashboard reads `metadata.maintenance` off the
+sandbox list (no new endpoint) → a sky banner ("N units scheduled to restart for
+maintenance in X — resume automatically on another host") + a per-row `🛠` badge
+with the relative restart time + reason.
+
 ### Measuring "seamless" — methodology (`infra/zdt-probe/`)
 User-POV: probe through the REAL external ingress (laptop → Caddy → CP → host
 edge → VM), not host→VM. Constant-rate concurrent load + error classes +
@@ -136,3 +149,8 @@ reaps exec-injected processes — probe its OWN persistent service, e.g. nginx
 | 2026-06-14 | drain | lazy drain does not touch RUNNING sandboxes (only `state='stopped'` selected); active users keep being served | e2e-prod | reconciler query + Test-1 (running VM survives even a host-agent restart, 0 err) | PASS (by construction + Test-1) | opus-clanker |
 | 2026-06-14 | migrate | **LIMITATION**: warm-fork VMs (`kortix-computer`) stop DISK-ONLY (rootfs local, no S3 snap, `snap/` marker persists across stop/start) → NOT cross-DC migratable on this cross-DC-only pair | e2e-prod | migrate 8GB kortix h2→waw-3 + stop/start/stop ref check | FAIL (expected/documented) — rolls back safe; rootfs on local disk survives a host REBOOT (no data loss). Fix = upload-rootfs-to-S3-on-migrate (NOT built) | opus-clanker |
 | 2026-06-14 | migrate | host reports `metadata.cpuModel` (host-agent `family.CPUModel`) for the gate; CH commands `send-migration`/`receive-migration` exist on our binary | manual | `psql hosts`, `ch-remote --help` on h2 | PASS — all 3 report cpuModel; live-mig commands present (NOT wired — deliberately, see UPDATE(5) in deploy memory) | opus-clanker |
+| 2026-06-14 | maintenance | scheduled drain (`mode=scheduled`, deadline_minutes=1): stamps `metadata.maintenance={reason,restartAfter}`; reconciler enforces deadline (force-cycle + cold-migrate); notice cleared after evac | e2e-prod | `infra/maint-test.sh` test A on CP (waw-3) | PASS — notice stamped (reason+restartAfter correct), evacuated waw-3→h2 in ~80s (60s deadline + reconciler), `metadata.maintenance` cleared post-evac | opus-clanker |
+| 2026-06-14 | maintenance | un-drain (state→ready) cancels a scheduled drain: clears `metadata.maintenance` on the host's sandboxes | e2e-prod | `infra/maint-test.sh` test B | PASS — notice set on scheduled drain, cleared immediately on un-drain | opus-clanker |
+| 2026-06-14 | drain | drain modes lazy/now/scheduled (`POST /v1/admin/hosts/:id/drain`); `now`/`force` stops running units; `scheduled` notifies+defers; non-destructive throughout | e2e-prod | `infra/maint-test.sh` + `infra/drain-*-test.sh` | PASS — all modes behave per spec; `dry_run` reports plan; no compatible target → clear WARNING | opus-clanker |
+| 2026-06-14 | web-next | user dashboard maintenance notice: sky banner (count + relative restart + reason) + per-row 🛠 badge, read from `metadata.maintenance`; admin host-drain prompt offers lazy/now/sched(+deadline,reason) | build | esbuild transpile of `dashboard/page.tsx` + `admin/admin-app.tsx` (htm/@ts-nocheck — no typecheck) | PASS — both transpile; render PENDING manual eyeball after Vercel cutover | opus-clanker |
+| 2026-06-14 | api+reconciler | maintenance feature backend (drain modes, jsonb maintenance stamp/clear, reconciler deadline-enforce + clear-on-evac) | build | `cd apps/api && bunx tsc --noEmit` (cluster.ts + reconciler.ts) | PASS — clean (pre-existing ~2 unrelated tsc errors elsewhere) | opus-clanker |
