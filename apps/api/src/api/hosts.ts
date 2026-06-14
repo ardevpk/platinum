@@ -344,7 +344,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         state: sql`CASE WHEN ${hosts.state} = 'installing' THEN ${initialState}::text ELSE ${hosts.state} END`,
         agentVersion: body.agentVersion,
         lastHeartbeat: new Date(),
-        metadata: body.metadata as any,
+        // MERGE metadata instead of replacing it. Heartbeats write live
+        // stats (cpu_used_pct, s3Configured, …) into this JSON; a re-
+        // register (every host-agent restart, i.e. every fleet deploy)
+        // used to REPLACE the blob with the register payload, which has
+        // no cpu_used_pct — and reserveCapacity treats a missing
+        // cpu_used_pct as 100% busy (fail-closed COALESCE). Net effect:
+        // a ~5 s window after every agent restart where EVERY /start and
+        // create on the host 503'd "saturated" (caught live 2026-06-13 by
+        // the stop/start gate's restart-survival test). jsonb || keeps
+        // body keys authoritative while preserving heartbeat-owned keys.
+        metadata: sql`COALESCE(${hosts.metadata}, '{}'::jsonb) || ${JSON.stringify(body.metadata ?? {})}::jsonb`,
         // Family only overwrites on register when the new value is
         // non-empty. A host-agent that fails to classify its CPU sends
         // '' — we don't want that to wipe a previously-stored family
@@ -1292,6 +1302,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       sidecarS3Key?: string;
       sidecarSizeBytes?: number;
       s3Bucket?: string;
+      // cleared: the host took a DISK-ONLY stop (no memory image), so any
+      // pointers from a prior full stop now reference STALE RAM. Null the
+      // pointer columns so migration's S3 fast path can't restore pre-stop
+      // memory. This clears DB columns ONLY — the S3 objects (manifests,
+      // CAS chunks) are never deleted; chunks are content-addressed and
+      // shared across sandboxes/templates/orgs.
+      cleared?: boolean;
     };
     if (!body) return c.json({ error: 'invalid json' }, 400);
     // Verify host ownership. Cross-host write would corrupt the pointer:
@@ -1304,6 +1321,26 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx) return c.json({ error: 'sandbox not found' }, 404);
     if (sbx.hostId !== hostId) {
       return c.json({ error: 'sandbox not on this host', hostId: sbx.hostId, state: sbx.state }, 409);
+    }
+    if (body.cleared) {
+      // Pointer invalidation, not an upload: bump snap_version so any
+      // sandbox_replicas rows registered against the stale version fall
+      // out of the /resume scheduler's join, skip the H2H warm dispatch
+      // (there is nothing to warm), and leave snap_refs_uploaded_at NULL
+      // so the migration freshness guard also rejects the refs.
+      await db.execute(sql`
+        UPDATE ${sandboxes}
+           SET snap_refs_bucket      = NULL,
+               snap_refs_rootfs_key  = NULL,
+               snap_refs_rootfs_size = NULL,
+               snap_refs_mem_key     = NULL,
+               snap_refs_mem_size    = NULL,
+               snap_refs_sidecar_key = NULL,
+               snap_refs_uploaded_at = NULL,
+               snap_version          = snap_version + 1
+         WHERE id = ${sbxId}
+      `);
+      return c.json({ ok: true, cleared: true });
     }
     // Snap upload completed → bump snap_version atomically. Any prior
     // sandbox_replicas rows for THIS sandbox at the prior snap_version
