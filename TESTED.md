@@ -48,7 +48,13 @@ between DCs; cross-host moves go via **S3 CAS**, not rsync). CH on all 3 =
   **not** kill VMs. `recoverRunningVMs` re-adopts them on boot. The VM never
   pauses; the edge-proxy (`platinum-edge-proxy.service`, separate `:80` Bun unit)
   keeps serving. → **0 user-visible downtime.** Roll: `gh workflow run
-  deploy-hosts.yml -f hosts="…"` (health-gated, abort-on-failure).
+  deploy-hosts.yml -f hosts="…"` (health-gated, abort-on-failure), OR
+  **one-click from the admin panel** — the host card's version badge
+  (`↑ update` when drifted / `✓ current` to re-roll) → `POST
+  /v1/admin/hosts/:id/roll` fires that same workflow via GitHub
+  `workflow_dispatch` for the host (mapped through `metadata.sshAlias`). Needs
+  `PT_GH_TOKEN` (fine-grained PAT, actions:write) on the CP; absent ⇒ 503 and
+  the UI shows the manual `gh` command to run.
 - **CH binary swap**: only affects NEW spawns; running VMs keep their existing CH
   process. 0 downtime; a VM adopts the new CH on its next start/restore. Restart
   the host-agent after a swap so the `chHasPrefaultLog` capability probe re-runs.
@@ -196,3 +202,4 @@ SR-1 no cross-tenant image (T1✓) · SR-2 ≤1 live host/sbx (G2 by-constructio
 | 2026-06-14 | reconciler | G7a evidence: malformed maintenance.restartAfter='soon' does NOT abort the reconcile cycle | e2e-prod | `infra/evidence.sh` T9 (inject + draining host, watch CP journal 25s) | PASS — 0 cast/cycle errors, reconciler alive, malformed row skipped | opus-clanker |
 | 2026-06-14 | host-agent | G8 evidence: recovered VM's CH death → resources released + failed-start (death-watcher for re-adopted CH) | e2e-prod | create pt-base h2, restart host-agent (re-adopt, same CH pid), kill CH pid, watch | PASS (T12) — "died (recovered pid=…) → releasing resources", TAP gone, CP→failed-start within ~5s | opus-clanker |
 | 2026-06-14 | host-agent | G3 evidence: round-trip guard — stale delete_dir skipped, real-migrate cleanup still works | e2e-prod | inject delete_dir w/ notAfterMs < rootfs mtime (skip) + real migrate (clean) | PASS (T3) — "SKIPPED (round-trip guard)" log fired; migrated source dir CLEANED | opus-clanker |
+| 2026-06-14 | apps/api+web-next | one-click host roll `POST /v1/admin/hosts/:id/roll` (fires deploy-hosts workflow_dispatch) | e2e-prod | curl on CP: admin no-token, no-auth, bad-host | PASS — no-token→503 + manual `gh` fallback w/ correct alias (dnah-h1) + runs_url; no-auth→401; bad path→404. Live dispatch gated on PT_GH_TOKEN (not yet set); roll workflow itself proven 0-downtime this session | opus-clanker |
