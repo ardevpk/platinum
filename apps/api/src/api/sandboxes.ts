@@ -1607,6 +1607,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── migration (cross-host) ──
   .post('/:id/migrate', async (c) => {
     const auth = c.get('auth');
+    // Admin-only (FMEA G6, 2026-06-14): migration targets a specific host_id —
+    // a fleet/operator primitive, not a tenant action. Letting an org key pick
+    // an arbitrary target host is an authz hole + leaks fleet topology via the
+    // compat-refusal message. Tenants get seamless host moves via admin drain.
+    if (auth?.role !== 'admin') return c.json({ error: 'forbidden — migration is an operator (admin) action' }, 403);
     const id = c.req.param('id');
     const body = (await c.req.json().catch(() => null)) as { target_host_id?: string; keep_stopped?: boolean } | null;
     if (!body?.target_host_id) return c.json({ error: 'target_host_id required' }, 400);
@@ -1617,6 +1622,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await audit(auth, 'sandbox.migrate', id, c);
       return c.json(r);
     } catch (e: any) {
+      await audit(auth, 'sandbox.migrate.failed', id, c).catch(() => {});
       return c.json({ error: e.message }, 409);
     }
   })
