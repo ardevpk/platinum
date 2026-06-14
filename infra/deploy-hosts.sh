@@ -150,21 +150,30 @@ for H in "${HOSTS[@]}"; do
     if ! sudo systemctl is-active --quiet platinum-host-agent; then
       echo \"    GATE FAIL: host-agent not active after restart\"; exit 11
     fi
-    sleep 3   # let recoverRunningVMs() finish and log
+    sleep 4   # let recoverRunningVMs() finish and log
     post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
-    recovered=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \
-      | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1 | grep -oE '[0-9]+' || echo 0)
+    # recoverRunningVMs() re-scans /var/dnah/data/vms/sbx_*/api.sock and re-adopts
+    # every LIVE session VM; its count is authoritative. Detect that the recovery
+    # actually RAN (line present) vs crashed (line absent) — separately from the
+    # count. recovered=0 is VALID: the host had no running session VMs (idle, or
+    # the live cloud-hypervisor procs were transient builders/forks — pre_ch
+    # counts ALL cloud-hypervisor procs, which is why the old 'recovered>=1'
+    # check false-failed an idle/builder-only host).
+    rec_line=\$(journalctl -u platinum-host-agent --since \"@\$restart_epoch\" --no-pager 2>/dev/null \
+      | grep -oE 'recovered [0-9]+ in-flight VMs' | tail -1)
+    recovered=\$(echo \"\$rec_line\" | grep -oE '[0-9]+' | head -1); recovered=\${recovered:-?}
     echo \"    health: pre_ch=\$pre_ch post_ch=\$post_ch recovered=\$recovered\"
-    if [ \"\$pre_ch\" -gt 0 ]; then
-      # Catastrophic-kill guard: tolerate ±1 organic churn, fail on a collapse.
-      if [ \"\$post_ch\" -lt \"\$((pre_ch - 1))\" ]; then
-        echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs (check KillMode=process / dnah-vms.slice)\"; exit 12
-      fi
-      if [ \"\$recovered\" -lt 1 ]; then
-        echo \"    GATE FAIL: agent re-adopted 0 VMs (exec/file ops would be broken)\"; exit 13
-      fi
+    # HARD: recovery must have COMPLETED (a crash mid-recovery = broken agent).
+    if [ -z \"\$rec_line\" ]; then
+      echo \"    GATE FAIL: agent never logged VM recovery after restart (recoverRunningVMs crashed?)\"; exit 13
     fi
-    echo \"    GATE PASS: host-agent active, \$post_ch VMs intact, re-adopted \$recovered\"
+    # HARD: catastrophic-kill guard — a restart must NOT kill running VMs
+    # (KillMode=process + per-VM systemd scope guarantee this). Tolerate ±1
+    # organic builder churn; a collapse means VMs died.
+    if [ \"\$pre_ch\" -gt 0 ] && [ \"\$post_ch\" -lt \"\$((pre_ch - 1))\" ]; then
+      echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs (check KillMode=process / dnah-vms.slice)\"; exit 12
+    fi
+    echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"
   ok "$H rolled and gated healthy"
   echo
