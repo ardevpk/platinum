@@ -1074,7 +1074,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           if (r.s3ETag)   upd.archiveS3Etag   = r.s3ETag;
           if (typeof r.sizeBytes === 'number') upd.archivedSizeBytes = r.sizeBytes;
         }
-        await tx.update(sandboxes).set(upd).where(eq(sandboxes.id, u.sandboxId));
+        // FMEA G2/C5 split-brain guard: a late start/resume completion must not
+        // write 'running' (+ this host's IP) onto a row that has since moved to
+        // another host. Scenario: a migrate whose target-start exceeded the 30s
+        // waitState rolled back to the source (host_id → source), but the target
+        // CH later finishes booting and posts 'running' here → two live CH for
+        // one row. Guard run-transitions on the row STILL being on the reporting
+        // host; if it moved, the stale completion is dropped (0 rows updated).
+        const runGuarded = u.state === 'running' &&
+          (origCmd?.op === 'sandbox.start' || origCmd?.op === 'sandbox.resume');
+        const updWhere = runGuarded
+          ? and(eq(sandboxes.id, u.sandboxId), eq(sandboxes.hostId, hostId))
+          : eq(sandboxes.id, u.sandboxId);
+        await tx.update(sandboxes).set(upd).where(updWhere);
         const [sbxRow] = await tx.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
         webhookSbxRow = sbxRow as any;
       }

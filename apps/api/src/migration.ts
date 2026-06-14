@@ -134,8 +134,14 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // in ONE conditional UPDATE; if it matches 0 rows, another migration already
   // claimed it (or it left a migratable state) → refuse. The winner owns the
   // migration; the catch below restores state on any later failure.
+  // Stamp migratingSince so a stuck-'migrating' reaper (reconciler, FMEA G4) can
+  // converge rows orphaned by a CP death mid-migrate. No explicit clear needed:
+  // success/rollback both move state off 'migrating', and the reaper only acts
+  // on rows STILL 'migrating' past a generous deadline; the next migrate's claim
+  // overwrites it.
   const claim = await db.execute(sql`
-    UPDATE ${sandboxes} SET state='migrating'
+    UPDATE ${sandboxes} SET state='migrating',
+           metadata = jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{migratingSince}', to_jsonb(${Math.floor(Date.now() / 1000)}::bigint))
      WHERE id=${sandboxId} AND state IN ('running','stopped') AND deleted_at IS NULL
     RETURNING id`);
   if (!(claim as any[]).length) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
