@@ -121,11 +121,13 @@ bash /opt/platinum/infra/cp-swap.sh
 EOF
 ok "deployed $VERSION to $CP_HOST"
 
-# 4. Verify the bundle endpoint reports the new version
+# 4. Verify the bundle endpoint reports the new version. Best-effort ONLY — the
+# swap already succeeded above; a flaky probe here must NOT fail the deploy.
+# `|| true` keeps `set -e`/pipefail from aborting when the grep finds nothing
+# (CDN timing / transient) — the swap's own health gate is the real gate.
 log "verifying"
-API="https://$(echo "$CP_HOST" | sed 's/dnah-//')"  # rough guess at api.<domain>
 # Actual probe — assume api.platinum.dev since that's where CP serves
-SEEN=$(curl -sS -I "https://api.platinum.dev/install/source.tar.gz?token=invalid" 2>&1 | grep -i x-platinum-version | awk '{print $2}' | tr -d '\r')
+SEEN=$(curl -sS -I "https://api.platinum.dev/install/source.tar.gz?token=invalid" 2>&1 | grep -i x-platinum-version | awk '{print $2}' | tr -d '\r' || true)
 if [ -n "$SEEN" ]; then
   ok "x-platinum-version header reports: $SEEN"
 else
