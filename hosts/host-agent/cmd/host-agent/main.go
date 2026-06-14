@@ -2551,6 +2551,63 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd) {
 		return
 	}
 	_ = cmd.Wait()
+	releaseDeadVM(sandboxID, fmt.Sprintf("pid=%d", cmd.Process.Pid))
+}
+
+// watchCHByPid watches a RE-ADOPTED CH — one recovered from disk after a
+// host-agent restart, which is NOT a child of this process, so cmd.Wait() can't
+// be used. Poll the PID; on death, release its resources (FMEA G8, 2026-06-14):
+// without this, a recovered CH that later dies leaks its TAP/IP/GPU until the
+// 5-min orphan sweep — the leak most likely to bite DURING the rolling updates
+// this subsystem exists to serve. PID reuse in a 5s window is rare and the
+// orphan sweep remains the ultimate backstop.
+func watchCHByPid(sandboxID string, pid int) {
+	if pid <= 0 {
+		return
+	}
+	for {
+		time.Sleep(5 * time.Second)
+		if syscall.Kill(pid, 0) != nil { // ESRCH (gone) or EPERM — treat as gone
+			releaseDeadVM(sandboxID, fmt.Sprintf("recovered pid=%d", pid))
+			return
+		}
+		vmsMu.Lock()
+		_, tracked := vms[sandboxID]
+		vmsMu.Unlock()
+		if !tracked {
+			return // a deliberate stop/delete already handled cleanup
+		}
+	}
+}
+
+// findCHPidForSock returns the cloud-hypervisor PID serving the given api.sock,
+// or 0. Used to attach a death-watcher to a recovered VM (entryFromDisk rebuilds
+// the entry from ch-remote, not from a child Cmd, so there's no PID otherwise).
+func findCHPidForSock(apiSock string) int {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		s := string(b) // NUL-separated argv
+		if strings.Contains(s, "cloud-hypervisor") && strings.Contains(s, apiSock) {
+			return pid
+		}
+	}
+	return 0
+}
+
+// releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
+// Idempotent: only the first caller that finds the entry still tracked acts.
+func releaseDeadVM(sandboxID, who string) {
 	vmsMu.Lock()
 	v, stillTracked := vms[sandboxID]
 	if stillTracked {
@@ -2560,8 +2617,7 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd) {
 	if !stillTracked {
 		return
 	} // intentional stop/delete already cleaned up
-	// VM entry was still tracked → CH died unexpectedly.
-	log.Printf("[host-agent] CH for %s died unexpectedly (pid=%d) → publishing failed-start + releasing resources", sandboxID, cmd.Process.Pid)
+	log.Printf("[host-agent] CH for %s died unexpectedly (%s) → publishing failed-start + releasing resources", sandboxID, who)
 
 	// Mirror stopVM's cleanup so TAP, IP slot, and GPUs return to the pool
 	// even though this wasn't a deliberate stop.
@@ -2584,9 +2640,9 @@ func watchCHExit(sandboxID string, cmd *exec.Cmd) {
 		vmGpuAssignmentsMu.Unlock()
 	}
 
-	// Best-effort capacity release notification via the commands/complete endpoint.
-	// We don't have a commandId to attribute it to, so use a synthetic one. The
-	// control plane releases capacity when sandboxStateUpdate.state == 'failed-start'.
+	// Best-effort capacity release via commands/complete. No commandId to
+	// attribute, so use a synthetic one. The CP releases capacity when
+	// sandboxStateUpdate.state == 'failed-start'.
 	body := map[string]any{
 		"commandId":    fmt.Sprintf("synthetic-death-%s", sandboxID),
 		"status":       "failed",
@@ -2771,6 +2827,11 @@ func recoverRunningVMs() {
 			continue
 		}
 		trackVM(r.name, r.v)
+		// FMEA G8: attach a death-watcher so a recovered CH that later dies
+		// releases its TAP/IP/GPU promptly (it's not our child → PID-poll).
+		if pid := findCHPidForSock(r.v.apiSock); pid > 0 {
+			go watchCHByPid(r.name, pid)
+		}
 		recovered++
 	}
 	log.Printf("[host-agent] recovered %d in-flight VMs from disk", recovered)
@@ -2782,6 +2843,9 @@ func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {
 		return nil, err
 	}
 	trackVM(sandboxID, v)
+	if pid := findCHPidForSock(v.apiSock); pid > 0 {
+		go watchCHByPid(sandboxID, pid) // FMEA G8: death-watcher for the re-adopted CH
+	}
 	log.Printf("[recover-on-demand] %s reconstructed from disk (ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 	return v, nil
 }
