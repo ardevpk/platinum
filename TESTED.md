@@ -25,6 +25,83 @@ What's actually verified, by whom, how. Check here before testing; don't trust u
 | prod e2e | `verify/*.sh` — read the script header first |
 | web-next | none — `manual` rows only |
 
+## How it works — seamless host updates, migration, EVC (2026-06-14)
+
+Ground truth for "can we update/reboot a host without users noticing." Three
+distinct mechanisms; only the third (reboot of a host with warm-fork VMs) has a
+caveat.
+
+### Fleet (the hardware that shapes all of this)
+| Host | id (short) | CPU | TSC | phys-bits | family | DC |
+|---|---|---|---|---|---|---|
+| h2 | `…0E7EYE0` | Xeon E5-2620 v3 | 2.40GHz | 46 | intel-haswell-fr-par | fr-par |
+| waw-3 | `…WKFSYGXF` | Xeon E3-1231 v3 | 3.40GHz | 39 | intel-haswell-waw-3 | waw-3 |
+| h1 | `…0M736M3` | EPYC 7232P | — | 43 | amd-epyc72xx-fr-par | fr-par |
+All 3 CPUs differ. Only **h2↔waw-3** share a microarch (migratable) — and they
+are **cross-DC** (CH migration TCP is unencrypted → no host↔host transport
+between DCs; cross-host moves go via **S3 CAS**, not rsync). CH on all 3 =
+`v52.0-dirty` sha `1d93ce8e` (RX + TSC + background-prefault patches).
+
+### 1. Version update (host-agent / CH binary) = 0 downtime
+- **host-agent roll**: the systemd unit is `KillMode=process`; each VM's
+  `cloud-hypervisor` runs in its own scope, so restarting the host-agent does
+  **not** kill VMs. `recoverRunningVMs` re-adopts them on boot. The VM never
+  pauses; the edge-proxy (`platinum-edge-proxy.service`, separate `:80` Bun unit)
+  keeps serving. → **0 user-visible downtime.** Roll: `gh workflow run
+  deploy-hosts.yml -f hosts="…"` (health-gated, abort-on-failure).
+- **CH binary swap**: only affects NEW spawns; running VMs keep their existing CH
+  process. 0 downtime; a VM adopts the new CH on its next start/restore. Restart
+  the host-agent after a swap so the `chHasPrefaultLog` capability probe re-runs.
+- **CP**: auto-deploys on push to main (`deploy-cp.yml`, blue-green, health-gated).
+
+### 2. Cross-host migration + the EVC layer
+`POST /v1/sandboxes/:id/migrate {target_host_id, keep_stopped}`. Flow:
+stop-on-source (if running) → **poll for fresh S3 snap refs** (the stop kicks an
+async snap→S3 upload; race-fixed by re-reading the row, not the once-loaded one)
+→ **fetch snapshot on target via S3 CAS** (`via=fast`) → flip `host_id` →
+start-on-target. **Non-destructive rollback**: any failure rolls `host_id` back
+to the source and restarts there — a failed migration is a no-op, never a brick.
+
+Gate = `migrationCompatReason` (single source of truth, used by migrate AND
+drain): **same vendor+microarch** (CPUID subset). Sub-microarch differences are
+handled by the **EVC layer** (all shipped + verified) — without it, a snapshot
+from h2 dies restoring on waw-3 at a *different* wall each time:
+| Wall | Symptom (target `ch.log`) | Fix |
+|---|---|---|
+| TSC frequency | `SetTscKhz(Invalid argument)` | CH patch `0002` (EINVAL non-fatal) + guest `clocksource=kvm-clock` (KVM re-bases the paravirt clock to the dest freq → time stays correct) |
+| phys-addr width | `AllocateBars(IoAllocationFailed)` | pin guest `--cpus max_phys_bits=39` (fleet floor → identical PCI/MMIO layout) |
+| re-snapshot of a restored VM | stop degrades disk-only, no S3 refs | CH patch `0003` = upstream `6ef9b586158e` background-prefault (lets an ondemand VM be re-snapshotted) |
+| S3 upload reliability | manifest PUT `context deadline exceeded` | `putWithRetry` on CAS chunk + manifest PUTs |
+
+**Warm-fork VMs (the `kortix-computer` template) are NOT cross-DC migratable.**
+On stop they keep the rootfs **local** and skip the memory snapshot
+(`stopped DISK-ONLY (warm-fork origin)`, resume = cold boot). No S3 snapshot +
+no cross-DC transport ⇒ migrate can't move them. **No data loss** — the rootfs
+is on local disk, so they survive a host *reboot* (resume same host after). To
+evacuate them cross-DC needs upload-rootfs-to-S3-on-migrate (NOT built) or a
+same-DC compatible host. (Most *already-used* kortix sandboxes have full S3 refs
+and ARE migratable; only fresh warm-forks are disk-only.)
+
+### 3. Seamless host drain (for reboot/maintenance)
+`POST /v1/admin/hosts/:id/drain` (or set state=draining via the admin panel).
+Lazy: the reconciler (`reconcileDrainingHosts`, 10s cycle) cold-migrates
+**STOPPED** sandboxes off to a compatible peer (3/cycle, same gate); RUNNING
+ones are left alone (live-migrating them would be user-visible) and drain as
+they idle/auto-stop. `{force:true}` stops running ones now so they evacuate.
+A stopped sandbox has no connected user → the move is invisible; it auto-resumes
+on the new host on next access (= a normal ephemeral cold-start). The host
+empties as work cycles → reboot when empty. **No live migration, no shared
+storage, no WireGuard** — reuses cold-migrate + auto-stop + auto-resume.
+
+### Measuring "seamless" — methodology (`infra/zdt-probe/`)
+User-POV: probe through the REAL external ingress (laptop → Caddy → CP → host
+edge → VM), not host→VM. Constant-rate concurrent load + error classes +
+latency p50..max + **MAX inter-success gap** (the user-perceived stall) +
+fresh-connection prober + per-second continuity + optional held-stream survival.
+Mirrors vMotion/k8s zero-downtime validation. (In-VM caveat: the kortix image
+reaps exec-injected processes — probe its OWN persistent service, e.g. nginx
+`:3000`, not an injected one.)
+
 ## Ledger
 
 | Date | Area | What | Method | How | Result | By |
@@ -49,3 +126,13 @@ What's actually verified, by whom, how. Check here before testing; don't trust u
 | 2026-06-13 | host-agent | snapshot-safety gate: ×3 stop→start cycles, data marker survives, disk-only degrade INSTANT on a CH that can't confirm prefault (not a 240s stall); journal shows safe cycle full-snap→ondemand→disk-only→coldboot | e2e-local | branch fix/snapshot-safety-gate, dco12slim-fixed on split-box | PASS 3/3 | fable-clanker |
 | 2026-06-13 | host-agent | restart-survival: agent restart UNDER an ondemand-restored VM → stop (gate reads on-disk marker) → start → running, data intact, nproc=2. Exposed+fixed 3 latent bugs: entryFromDisk cpu/ram=0, /register metadata wipe (cpu_used_pct NULL → reserveCapacity 503s ~5s after EVERY agent restart), /start capacity-503 stranded 'starting' | e2e-local | same | PASS | fable-clanker |
 | 2026-06-13 | api | snap-refs {cleared:true}: injected stale refs → POST as host → columns NULL + snap_version bumped; freshness expr (uploaded_at>=stopped_at) independently rejects hour-old refs. Feature matrix 35/3 (3 = pre-existing template artifacts), api unit 124/124 | e2e-local + unit | verify/feature-matrix-e2e.sh FULL=1 | PASS | fable-clanker |
+| 2026-06-14 | deploy | CP auto-deploy on push to main (blue-green, health-gated) + host roll GHA | e2e-prod | push → `deploy-cp.yml` green + active color serves pushed sha; `gh workflow run deploy-hosts.yml` ×5 today | PASS — CP serves git:850e5f3+; all 3 hosts rolled green each time, 0 VMs killed (counts preserved) | opus-clanker |
+| 2026-06-14 | migrate | compat gate (`migrationCompatReason`, microarch): refuse cross-vendor, allow same-microarch; NON-DESTRUCTIVE rollback returns sandbox to source on any failure | e2e-prod | `infra/migrate-verify.sh` on CP | PASS — h2→h1(amd) & h2→waw-3 refused 6/6 untouched; forced-past-gate failures rolled back to source running + marker intact 2/2 | opus-clanker |
+| 2026-06-14 | migrate | async snap→S3 upload race: re-read row + poll fresh refs (uploaded_at>=stopped_at & keys) before fast-vs-rsync; use fresh row for fetch payload | e2e-prod | repeated running-migrates, CP `[migrate]` log | PASS — fast path engages on the upload belonging to THIS stop (real upload ≈17-45s, was failing the old 30s poll) | opus-clanker |
+| 2026-06-14 | ch | build full patch series (RX + TSC-EINVAL `0002` + background-prefault `0003`) native on h1 (rustup cargo 1.96), install fleet-wide | build | `infra/ch/build-patched-ch.sh RUNTIME=native` | PASS — sha 1d93ce8e, v52.0-dirty, runs on all 3 (glibc 2.39 build runs on waw-3 2.43); prefault marker present | opus-clanker |
+| 2026-06-14 | migrate | EVC cross-SKU live migrate: TSC patch + clocksource=kvm-clock + max_phys_bits=39 + background-prefault. E5-2620v3@2.40/46bit ↔ E3-1231v3@3.40/39bit, ROUND TRIP | e2e-prod | `infra/migrate-tsc-verify.sh` + `infra/migrate-final-verify.sh` on CP | PASS — h2→waw-3→h2 running, marker intact, **time correct (host-timed guest `sleep 8` = 8s both hosts, no ~1.42× drift)**, via=fast | opus-clanker |
+| 2026-06-14 | version-update | host-agent restart under LIVE user traffic (8GB kortix), user-POV through real preview ingress, ×3 | load | `infra/zdt-probe` -rate 100 -dur 50s, restart host-agent at +20s | PASS — **0 downtime**: 4997-4999/4999 OK, **0 errors** all 3 runs, max inter-success gap 18-24ms, restart-second served 100/100; 540/540 new-conns | opus-clanker |
+| 2026-06-14 | drain | seamless host drain: reconciler cold-migrates STOPPED sandboxes off draining host to compatible peer; auto-resume on new host | e2e-prod | `infra/drain-seamless-test.sh` + `infra/drain-timed.sh` | PASS — stopped pt-base evac waw-3→h2 (via=fast), resumed on h2 w/ marker intact. **Times: evac latency 20.0s (background, 0 user impact); resume 0.27s (= normal cold-start)** | opus-clanker |
+| 2026-06-14 | drain | lazy drain does not touch RUNNING sandboxes (only `state='stopped'` selected); active users keep being served | e2e-prod | reconciler query + Test-1 (running VM survives even a host-agent restart, 0 err) | PASS (by construction + Test-1) | opus-clanker |
+| 2026-06-14 | migrate | **LIMITATION**: warm-fork VMs (`kortix-computer`) stop DISK-ONLY (rootfs local, no S3 snap, `snap/` marker persists across stop/start) → NOT cross-DC migratable on this cross-DC-only pair | e2e-prod | migrate 8GB kortix h2→waw-3 + stop/start/stop ref check | FAIL (expected/documented) — rolls back safe; rootfs on local disk survives a host REBOOT (no data loss). Fix = upload-rootfs-to-S3-on-migrate (NOT built) | opus-clanker |
+| 2026-06-14 | migrate | host reports `metadata.cpuModel` (host-agent `family.CPUModel`) for the gate; CH commands `send-migration`/`receive-migration` exist on our binary | manual | `psql hosts`, `ch-remote --help` on h2 | PASS — all 3 report cpuModel; live-mig commands present (NOT wired — deliberately, see UPDATE(5) in deploy memory) | opus-clanker |
