@@ -1,0 +1,55 @@
+From: Platinum <ops@platinum>
+Date: Sat, 14 Jun 2026 00:00:00 +0000
+Subject: [PATCH] hypervisor/kvm: make set_tsc_khz EINVAL non-fatal on restore
+
+When restoring a snapshot, CH (since upstream PR #5787, v35.0) replays the
+SOURCE host's TSC frequency onto the destination via KVM_SET_TSC_KHZ. On a
+host that lacks hardware TSC scaling (no KVM_CAP_TSC_CONTROL -- every Intel
+Haswell part), that ioctl returns EINVAL whenever the requested frequency
+differs from the host's native TSC. CH's wrapper tolerates EIO (unstable host
+TSC) but treats EINVAL as fatal, so the resume aborts with:
+
+    VM Restore failed: CpuManager(VcpuCreate(
+        Could not set the vCPU state SetTscKhz(Invalid argument (os error 22))))
+
+i.e. a snapshot taken on an E5-2620 v3 @ 2.40GHz can never be restored on an
+E3-1231 v3 @ 3.40GHz, even though the CPUID compatibility check passes. No
+upstream fix exists (no PR makes EINVAL non-fatal, none adds TSC-scaling
+detection -- CH never checks Cap::TscControl before set_tsc_khz on restore).
+
+Make EINVAL non-fatal, symmetric with the existing EIO handling: log a warning
+and fall back to the host's native TSC frequency. This is only correct if the
+guest keeps wall-clock via kvm-clock rather than raw TSC (a raw-TSC guest would
+run ~freq_ratio fast after the hop). Platinum guarantees this by forcing
+clocksource=kvm-clock in the guest kernel cmdline, so the paravirt clock is
+re-based to the destination host's frequency on resume and time stays correct.
+diff --git a/hypervisor/src/kvm/mod.rs b/hypervisor/src/kvm/mod.rs
+index 39f76dc..259a867 100644
+--- a/hypervisor/src/kvm/mod.rs
++++ b/hypervisor/src/kvm/mod.rs
+@@ -3351,7 +3351,24 @@ impl cpu::Vcpu for KvmVcpu {
+     fn set_tsc_khz(&self, freq: u32) -> cpu::Result<()> {
+         match self.fd.set_tsc_khz(freq) {
+             Err(e) => {
+-                if e.errno() == libc::EIO {
++                // EIO  = host TSC is unstable (upstream already tolerates this).
++                // EINVAL = the destination cannot reproduce the source's TSC
++                //          frequency: it lacks hardware TSC scaling (no
++                //          KVM_CAP_TSC_CONTROL, e.g. Intel Haswell) and `freq`
++                //          differs from the host's native TSC. Treating this as
++                //          fatal makes a snapshot un-restorable on any box with a
++                //          different TSC clock. Non-fatal: fall back to the host's
++                //          native TSC and rely on the guest's kvm-clock for correct
++                //          wall time (Platinum forces clocksource=kvm-clock).
++                if e.errno() == libc::EIO || e.errno() == libc::EINVAL {
++                    if e.errno() == libc::EINVAL {
++                        warn!(
++                            "set_tsc_khz({}) rejected (EINVAL): host lacks TSC \
++                             scaling and cannot reproduce the source TSC frequency; \
++                             falling back to host TSC (guest must use kvm-clock)",
++                            freq
++                        );
++                    }
+                     Ok(())
+                 } else {
+                     Err(cpu::HypervisorCpuError::SetTscKhz(e.into()))
