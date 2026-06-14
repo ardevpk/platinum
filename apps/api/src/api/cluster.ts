@@ -213,6 +213,62 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // One-click host-agent roll (update this host to the latest build). Fires the
+  // existing `deploy-hosts.yml` GitHub Action via workflow_dispatch — that
+  // workflow builds the version-stamped linux binaries and rolls the host
+  // health-gated + abort-on-failure. The roll itself is 0-downtime: the systemd
+  // unit is KillMode=process so the VMs' cloud-hypervisor processes survive the
+  // host-agent restart and are re-adopted (proven 6997/6997 across a roll). We
+  // only KICK the workflow; GitHub Actions does the gated rollout, so this stays
+  // a thin, safe trigger.
+  //
+  // Requires PT_GH_TOKEN on the control plane (a fine-grained PAT with
+  // actions:write on the repo) — absent ⇒ 503 with the manual fallback. The
+  // host's ssh alias (what deploy-hosts.yml maps to an IP) lives in
+  // metadata.sshAlias; absent ⇒ 400.
+  .post('/hosts/:id/roll', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const id = c.req.param('id');
+    const [host] = await db.select().from(hosts).where(eq(hosts.id, id)).limit(1);
+    if (!host) return c.json({ error: 'host not found' }, 404);
+    const alias = (host.metadata as any)?.sshAlias as string | undefined;
+    if (!alias) {
+      return c.json({ error: 'host has no metadata.sshAlias — cannot map it to a deploy target. Set it (e.g. dnah-h1) before rolling.' }, 400);
+    }
+    const token = process.env.PT_GH_TOKEN;
+    const repo = 'kortix-ai/platinum';
+    const wf = 'deploy-hosts.yml';
+    const runsUrl = `https://github.com/${repo}/actions/workflows/${wf}`;
+    if (!token) {
+      return c.json({
+        error: 'one-click roll not configured: PT_GH_TOKEN absent on the control plane',
+        manual: `gh workflow run ${wf} -f hosts="${alias}"`,
+        runs_url: runsUrl,
+      }, 503);
+    }
+    const resp = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: 'application/vnd.github+json',
+        'x-github-api-version': '2022-11-28',
+        'user-agent': 'platinum-control-plane',
+      },
+      body: JSON.stringify({ ref: 'main', inputs: { hosts: alias } }),
+    });
+    // GitHub returns 204 No Content on a successful dispatch.
+    if (resp.status !== 204) {
+      const detail = await resp.text().catch(() => '');
+      return c.json({ error: 'github workflow dispatch failed', status: resp.status, detail: detail.slice(0, 400), runs_url: runsUrl }, 502);
+    }
+    const auth = c.get('auth');
+    console.log(`[cluster] host-roll dispatched host=${id} alias=${alias} by=${auth?.userId ?? 'admin-token'}`);
+    return c.json({
+      ok: true, host: id, alias, ref: 'main', runs_url: runsUrl,
+      note: 'deploy-hosts workflow dispatched (builds latest, rolls this host health-gated + 0-downtime). Watch the run for status.',
+    });
+  })
+
   // Admin-editable host pricing. Lets ops set the real $/h cost when a host
   // joined without provider metadata (legacy on-prem boxes, or a cloud host
   // whose provision script didn't carry SKU pricing). Used by the billing
