@@ -2412,7 +2412,17 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// (infra/ch/patches/0002): the patch lets the resume happen, this keeps it
 		// correct. Cost is negligible (kvm-clock is a vDSO read like TSC).
 		"--cmdline", "console=ttyS0 root=/dev/vda rw clocksource=kvm-clock init=/sbin/dnah-init "+netCmdline+volCmdline,
-		"--cpus", fmt.Sprintf("boot=%d", cpu),
+		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
+		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
+		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
+		// E3-1231v3=39) and CH otherwise bakes the SOURCE host's width into the
+		// snapshot — restoring a 46-bit layout on the 39-bit waw-3 dies with
+		// DeviceManager(AllocateBars(IoAllocationFailed)). 39 is the current
+		// minimum; 2^39=512GiB of guest-phys is far more than any sandbox needs.
+		// This is the address-space half of "EVC" (the TSC half is the CH
+		// set_tsc_khz patch + kvm-clock). Pin BELOW a host's native width is
+		// always safe; new hosts must have >=39 phys bits (every modern x86 does).
+		"--cpus", fmt.Sprintf("boot=%d,max_phys_bits=39", cpu),
 		// shared=on required for snapshot/restore. mergeable=on (KSM) was
 		// silently accepted in v51 but v52 rejects with InvalidSharedMemoryWithMergeable.
 		"--memory", fmt.Sprintf("size=%dM,thp=on,shared=on", ramMb),
