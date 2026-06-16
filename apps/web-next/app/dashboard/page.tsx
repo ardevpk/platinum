@@ -11,6 +11,7 @@
 
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
 
@@ -125,6 +126,48 @@ function SortTh({ sort, onSort, k, label, align = 'left', className = '' }) {
   return h('th', { className: cls, onClick: () => onSort(k), title: 'click to sort' },
     label,
     h('span', { className: `text-zinc-600 ${active ? 'text-brand-400' : ''}` }, arrow),
+  );
+}
+
+// Client-side pagination. Slices an already-sorted list to the current page.
+// `resetKey` (e.g. the active sort) snaps back to page 1 when it changes so a
+// re-sort doesn't strand you on a now-empty page. Page is clamped to range.
+function usePaged(rows, defaultSize = 25, resetKey = null) {
+  const [size, setSizeRaw] = useState(defaultSize);
+  const [page, setPage] = useState(1);
+  const total = rows.length;
+  const pages = Math.max(1, Math.ceil(total / size));
+  const cur = Math.min(page, pages);
+  useEffect(() => { setPage(1); }, [resetKey, size]);
+  const slice = useMemo(() => rows.slice((cur - 1) * size, cur * size), [rows, cur, size]);
+  return { slice, page: cur, pages, total, size, setSize: setSizeRaw, setPage };
+}
+
+function TablePager({ page, pages, total, size, setSize, setPage, noun = 'item', nounPlural = null }) {
+  if (total <= 10) return null; // no chrome when everything fits on the smallest page
+  const label = total === 1 ? noun : (nounPlural || noun + 's');
+  const nav = (glyph, to, disabled) => h('button', {
+    onClick: () => !disabled && setPage(to), disabled, title: `page ${to}`,
+    className: 'icon-btn !w-7 !h-7 ' + (disabled ? 'opacity-30 pointer-events-none' : ''),
+  }, glyph);
+  return h('div', { className: 'flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-[12px] text-zinc-500' },
+    h('div', { className: 'flex items-center gap-3' },
+      h('select', {
+        value: size, onChange: e => setSize(Number(e.target.value)),
+        className: 'input text-[12px]',
+        style: { width: 'auto', height: '28px', lineHeight: '26px', paddingTop: 0, paddingBottom: 0 },
+      }, [10, 25, 50, 100].map(n => h('option', { key: n, value: n }, `${n} / page`))),
+      h('span', { className: 'tabular-nums whitespace-nowrap' }, `${total.toLocaleString()} ${label}`),
+    ),
+    h('div', { className: 'flex items-center gap-2 ml-auto' },
+      h('span', { className: 'tabular-nums whitespace-nowrap' }, `Page ${page} of ${pages}`),
+      h('div', { className: 'flex items-center gap-0.5' },
+        nav('«', 1, page <= 1),
+        nav('‹', page - 1, page <= 1),
+        nav('›', page + 1, page >= pages),
+        nav('»', pages, page >= pages),
+      ),
+    ),
   );
 }
 
@@ -2346,6 +2389,133 @@ function NewTemplateModal({ api, onClose, onCreated }) {
   );
 }
 
+// ── usage-history chart ────────────────────────────────────────────
+// Snapping range stops (the slider is 0..2). Each picks a window + the
+// server-side date_trunc bucket: 24h→hourly, 7d/30d→daily.
+const USAGE_RANGES = [
+  { key: '24h', bucket: 'hour', windowMs: 24 * 60 * 60 * 1000 },
+  { key: '7d',  bucket: 'day',  windowMs: 7 * 24 * 60 * 60 * 1000 },
+  { key: '30d', bucket: 'day',  windowMs: 30 * 24 * 60 * 60 * 1000 },
+];
+const USAGE_METRICS = [
+  { key: 'cost', label: 'Cost', field: 'cost_usd',        color: '#a78bfa',
+    axis: v => '$' + (Number(v) < 1 ? Number(v).toFixed(3) : Number(v).toFixed(2)),
+    tip:  v => '$' + Number(v).toFixed(4) },
+  { key: 'cpu',  label: 'CPU',  field: 'cpu_seconds',     color: '#60a5fa',
+    axis: v => usageShortNum(v),
+    tip:  v => Number(v).toLocaleString() + ' core·s' },
+  { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#34d399',
+    axis: v => usageShortNum(v),
+    tip:  v => Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 }) + ' GiB·s' },
+];
+function usageShortNum(v) {
+  v = Number(v) || 0;
+  if (v >= 1e6) return (v / 1e6).toFixed(1) + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + 'k';
+  return String(Math.round(v));
+}
+// Snap a timestamp down to the UTC hour/day boundary the server's date_trunc uses.
+function usageAlignMs(ms, bucket) {
+  const d = new Date(ms);
+  if (bucket === 'hour') d.setUTCMinutes(0, 0, 0);
+  else d.setUTCHours(0, 0, 0, 0);
+  return d.getTime();
+}
+// Build the full bucket axis and zero-fill gaps so idle hours/days still render.
+function usageGapFill(points, bucket, windowMs) {
+  const stepMs = bucket === 'hour' ? 3_600_000 : 86_400_000;
+  const byKey = new Map((points || []).map(p => [usageAlignMs(new Date(p.bucket).getTime(), bucket), p]));
+  const end = usageAlignMs(Date.now(), bucket);
+  const start = usageAlignMs(Date.now() - windowMs, bucket);
+  const out = [];
+  for (let t = start; t <= end; t += stepMs) {
+    out.push(byKey.get(t) || { bucket: new Date(t).toISOString(), cpu_seconds: 0, ram_gib_seconds: 0, cost_usd: 0 });
+  }
+  return out;
+}
+function usageBucketLabel(iso, bucket) {
+  const d = new Date(iso);
+  return bucket === 'hour' ? d.toISOString().slice(11, 16) + 'Z' : d.toISOString().slice(5, 10);
+}
+
+// Segmented control — the right pattern for a few discrete options (time range,
+// metric). One bordered group with hairline dividers and a crisp white active
+// segment. Sharp-edged to match the dashboard chrome.
+function Segmented({ options, value, onChange, ariaLabel }) {
+  return h('div', { className: 'inline-flex frame bg-black/40 overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
+    options.map((o, i) => h('button', {
+      key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
+      className: 'px-3 py-1 text-[12px] leading-5 whitespace-nowrap transition-colors ' +
+        (i > 0 ? 'border-l border-zinc-800 ' : '') +
+        (value === o.key ? 'bg-zinc-100 text-zinc-900 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'),
+    }, o.label)),
+  );
+}
+
+function UsageHistoryChart({ api, authedAt }) {
+  const [rangeIdx, setRangeIdx] = useState(1); // default 7d
+  const [metric, setMetric] = useState('cost');
+  const [series, setSeries] = useState(null);
+  const [err, setErr] = useState('');
+  const range = USAGE_RANGES[rangeIdx];
+  useEffect(() => {
+    let alive = true;
+    setSeries(null); setErr('');
+    const sinceMs = Date.now() - range.windowMs;
+    api.get(`/v1/billing/usage?series=${range.bucket}&since_ms=${sinceMs}`)
+      .then(r => { if (alive) setSeries(r); })
+      .catch(e => { if (alive) setErr(String(e?.message || e)); });
+    return () => { alive = false; };
+  }, [api, authedAt, rangeIdx]);
+
+  const m = USAGE_METRICS.find(x => x.key === metric);
+  const data = useMemo(() => usageGapFill(series && series.points, range.bucket, range.windowMs)
+    .map(p => ({ label: usageBucketLabel(p.bucket, range.bucket), value: p[m.field] || 0 })),
+    [series, metric, rangeIdx]);
+  const tickEvery = Math.max(0, Math.floor(data.length / 8));
+  const hasData = data.some(d => d.value > 0);
+  const widerHint = rangeIdx < USAGE_RANGES.length - 1; // suggest a wider window unless already at max
+
+  return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
+    h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-5' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mr-auto' }, 'usage history'),
+      h(Segmented, {
+        ariaLabel: 'time range', value: range.key,
+        options: USAGE_RANGES.map(r => ({ key: r.key, label: r.key })),
+        onChange: k => setRangeIdx(USAGE_RANGES.findIndex(r => r.key === k)),
+      }),
+      h(Segmented, {
+        ariaLabel: 'metric', value: metric,
+        options: USAGE_METRICS.map(x => ({ key: x.key, label: x.label })),
+        onChange: setMetric,
+      }),
+    ),
+    h('div', { style: { width: '100%', height: 240 } },
+      err ? h('div', { className: 'text-red-400 text-[12px] h-full flex items-center justify-center' }, err)
+      : !series ? h('div', { className: 'text-zinc-600 text-[12px] h-full flex items-center justify-center' }, 'loading…')
+      : !hasData ? h('div', { className: 'h-full flex flex-col items-center justify-center gap-1 text-center' },
+          h('div', { className: 'text-zinc-400 text-[13px]' }, `No ${m.label.toLowerCase()} usage in the last ${range.key}`),
+          h('div', { className: 'text-zinc-600 text-[12px]' },
+            widerHint ? 'No sandboxes ran in this window — try a wider range.' : 'No usage recorded in this window yet.'),
+        )
+      : h(ResponsiveContainer, { width: '100%', height: '100%' },
+          h(BarChart, { data, margin: { top: 8, right: 8, left: 0, bottom: 0 } },
+            h(CartesianGrid, { strokeDasharray: '3 3', stroke: '#27272a', vertical: false }),
+            h(XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: '#71717a' }, axisLine: { stroke: '#27272a' }, tickLine: false, interval: tickEvery }),
+            h(YAxis, { tick: { fontSize: 11, fill: '#71717a' }, axisLine: false, tickLine: false, width: 56, tickFormatter: m.axis }),
+            h(Tooltip, {
+              cursor: { fill: '#ffffff08' },
+              contentStyle: { background: '#09090b', border: '1px solid #27272a', borderRadius: 0, fontSize: 12 },
+              labelStyle: { color: '#a1a1aa' },
+              formatter: v => [m.tip(v), m.label],
+            }),
+            h(Bar, { dataKey: 'value', fill: m.color, maxBarSize: 44 }),
+          ),
+        ),
+    ),
+  );
+}
+
 // ── billing tab ────────────────────────────────────────────────────
 function Billing({ api, authedAt }) {
   const [usage, setUsage] = useState(null);
@@ -2366,14 +2536,16 @@ function Billing({ api, authedAt }) {
   //   { since, by_event: { "<event>/<size_class>": { units, micros, rows } }, total_micros, total_usd }
   // Roll up uptime events into per-resource totals, leave create as a count.
   const byEvent = usage.by_event || usage.byEvent || {};
-  let cpuSec = 0, ramMbSec = 0, sbxCreated = 0, totalRows = 0;
+  let cpuSec = 0, ramGibSec = 0, sbxCreated = 0, totalRows = 0;
   for (const [k, v] of Object.entries(byEvent)) {
     totalRows += v.rows || 0;
     if (k.startsWith('sandbox.create')) sbxCreated += v.units || 0;
     if (k.startsWith('sandbox.uptime/cpu')) cpuSec += v.units || 0;
-    if (k.startsWith('sandbox.uptime/ram_mb')) ramMbSec += v.units || 0;
+    // RAM: new rows are ram_gib (GiB-seconds, used directly); legacy ram_mb
+    // rows stored MB-seconds ÷10, so ×10÷1024 recovers GiB-seconds.
+    if (k.startsWith('sandbox.uptime/ram_gib')) ramGibSec += v.units || 0;
+    if (k.startsWith('sandbox.uptime/ram_mb'))  ramGibSec += (v.units || 0) * 10 / 1024;
   }
-  const ramGibSec = ramMbSec / 1024;
   const since = usage.since ? new Date(usage.since) : null;
   const totalUsd = usage.total_usd ?? usage.totalUsd ?? 0;
 
@@ -2400,6 +2572,8 @@ function Billing({ api, authedAt }) {
       h('div', { className: 'text-[11px] text-zinc-600 ml-auto' }, 'at the published unit rates'),
     ),
 
+    h(UsageHistoryChart, { api, authedAt }),
+
     h('div', { className: 'grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-900 frame mb-6' },
       cards.map(([label, v]) =>
         h('div', { key: label, className: 'bg-black px-4 py-3.5' },
@@ -2423,35 +2597,43 @@ function Billing({ api, authedAt }) {
 function BillingBySandboxTable({ rows }) {
   const list = useMemo(() => (rows || []).map(r => ({
     sandbox_id: r.sandbox_id,
+    sandbox_name: r.sandbox_name || null,
     cpu_hours: r.cpu_hours || 0,
     ram_gb_hours: r.ram_gb_hours || 0,
     cost_usd: r.cost_usd || 0,
   })), [rows]);
   const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
+  const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
   if (rows == null) return h('div', { className: 'text-zinc-600 text-[12px] mb-2' }, 'loading…');
   if (!list.length) return h('div', { className: 'frame text-zinc-600 text-[12px] px-3 py-2 mb-2' }, 'no per-sandbox usage in this window yet');
-  return h('div', { className: 'frame overflow-x-auto mb-2' },
-    h('table', { className: 'w-full data-table' },
-      h('thead', { className: 'bg-zinc-950 text-zinc-500' },
-        h('tr', null,
-          h(SortTh, { sort, onSort, k: 'sandbox_id',   label: 'sandbox' }),
-          h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu·h',    align: 'right' }),
-          h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'ram gib·h', align: 'right' }),
-          h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
+  return h(React.Fragment, null,
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h(SortTh, { sort, onSort, k: 'sandbox_id',   label: 'sandbox' }),
+            h(SortTh, { sort, onSort, k: 'sandbox_name', label: 'name' }),
+            h(SortTh, { sort, onSort, k: 'cpu_hours',    label: 'cpu·h',    align: 'right' }),
+            h(SortTh, { sort, onSort, k: 'ram_gb_hours', label: 'ram gib·h', align: 'right' }),
+            h(SortTh, { sort, onSort, k: 'cost_usd',     label: 'cost',     align: 'right' }),
+          ),
         ),
-      ),
-      h('tbody', { className: 'divide-y divide-zinc-900' },
-        sorted.map(r =>
-          h('tr', { key: r.sandbox_id },
-            h('td', { className: 'font-mono text-zinc-300 text-[12px]' },
-              h(CopyButton, { value: r.sandbox_id, label: r.sandbox_id })),
-            h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
-            h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
-            h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          pg.slice.map(r =>
+            h('tr', { key: r.sandbox_id },
+              h('td', { className: 'font-mono text-zinc-300 text-[12px]' },
+                h(CopyButton, { value: r.sandbox_id, label: r.sandbox_id })),
+              h('td', { className: 'text-zinc-300 text-[12px]' },
+                r.sandbox_name || h('span', { className: 'text-zinc-600' }, '—')),
+              h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.cpu_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+              h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.ram_gb_hours.toLocaleString(undefined, { maximumFractionDigits: 2 })),
+              h('td', { className: 'text-right tabular-nums text-brand-400' }, '$', r.cost_usd.toFixed(4)),
+            ),
           ),
         ),
       ),
     ),
+    h(TablePager, { ...pg, noun: 'sandbox', nounPlural: 'sandboxes' }),
   );
 }
 
@@ -2462,27 +2644,31 @@ function BillingByEventTable({ byEvent }) {
     [byEvent],
   );
   const { sorted, sort, onSort } = useSorted(rows, 'micros', 'desc');
-  return h('div', { className: 'frame overflow-x-auto' },
-    h('table', { className: 'w-full data-table' },
-      h('thead', { className: 'bg-zinc-950 text-zinc-500' },
-        h('tr', null,
-          h(SortTh, { sort, onSort, k: 'k',      label: 'event · size class' }),
-          h(SortTh, { sort, onSort, k: 'units',  label: 'units',   align: 'right' }),
-          h(SortTh, { sort, onSort, k: 'rows',   label: 'rows',    align: 'right' }),
-          h(SortTh, { sort, onSort, k: 'micros', label: 'micro-$', align: 'right' }),
+  const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
+  return h(React.Fragment, null,
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h(SortTh, { sort, onSort, k: 'k',      label: 'event · size class' }),
+            h(SortTh, { sort, onSort, k: 'units',  label: 'units',   align: 'right' }),
+            h(SortTh, { sort, onSort, k: 'rows',   label: 'rows',    align: 'right' }),
+            h(SortTh, { sort, onSort, k: 'micros', label: 'micro-$', align: 'right' }),
+          ),
         ),
-      ),
-      h('tbody', { className: 'divide-y divide-zinc-900' },
-        sorted.map(r =>
-          h('tr', { key: r.k },
-            h('td', { className: 'font-mono text-zinc-300 text-[12px]' }, r.k),
-            h('td', { className: 'text-right tabular-nums' }, r.units.toLocaleString()),
-            h('td', { className: 'text-right tabular-nums text-zinc-500' }, r.rows.toLocaleString()),
-            h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.micros.toFixed(0)),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          pg.slice.map(r =>
+            h('tr', { key: r.k },
+              h('td', { className: 'font-mono text-zinc-300 text-[12px]' }, r.k),
+              h('td', { className: 'text-right tabular-nums' }, r.units.toLocaleString()),
+              h('td', { className: 'text-right tabular-nums text-zinc-500' }, r.rows.toLocaleString()),
+              h('td', { className: 'text-right tabular-nums text-zinc-400' }, r.micros.toFixed(0)),
+            ),
           ),
         ),
       ),
     ),
+    h(TablePager, { ...pg, noun: 'class', nounPlural: 'classes' }),
   );
 }
 
