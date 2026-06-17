@@ -615,3 +615,16 @@ export const appConfig = pgTable('app_config', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   updatedBy: text('updated_by'),
 });
+
+// Singleton-worker leader election lease (replaces the session pg_advisory_lock
+// so election works through a transaction pooler like PlanetScale's PSBouncer).
+// One row per scope: 'global' today; 'region:<dc>' when per-region control
+// planes land — each region elects its own leader from this same table. The
+// leader renews expires_at on a heartbeat; a standby takes over once it lapses.
+export const leaderLease = pgTable('leader_lease', {
+  scope: text('scope').primaryKey(),
+  holder: text('holder').notNull(),
+  acquiredAt: timestamp('acquired_at', { withTimezone: true }).defaultNow().notNull(),
+  renewedAt: timestamp('renewed_at', { withTimezone: true }).defaultNow().notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+});
