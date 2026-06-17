@@ -18,7 +18,7 @@ import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
 import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from './billing';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
-import { runAsLeader } from './leader';
+import { runAsLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
@@ -1406,6 +1406,9 @@ async function gracefulShutdown(signal: string) {
   } else {
     console.log(`[control-plane] drain complete`);
   }
+  // Hand off leadership before closing the pool so a standby CP takes over the
+  // singleton loops in ~one renew tick instead of waiting out the lease TTL.
+  try { await releaseLeadership(); } catch {}
   try { await sql.end({ timeout: 5 }); } catch {}
   process.exit(0);
 }

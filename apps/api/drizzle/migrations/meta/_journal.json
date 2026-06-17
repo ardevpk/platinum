@@ -36,6 +36,13 @@
       "when": 1781463857956,
       "tag": "0004_sandbox_name",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1781707416869,
+      "tag": "0005_leader_lease",
+      "breakpoints": true
     }
   ]
 }
