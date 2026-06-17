@@ -1,0 +1,297 @@
+// S3 CAS chunk garbage collection — the global-bucket counterpart to the
+// host-agent's LOCAL cas-chunk GC (hosts/host-agent/cmd/host-agent/gc.go).
+//
+// The host GC only reclaims a host's local /var/dnah/data/cas-chunks dir.
+// Nothing reclaimed the CHUNKS IN S3: the reconciler deletes a deleted
+// sandbox's manifest/archive/backup objects but DELIBERATELY never touches
+// chunks — they're content-addressed and shared across every template / snap /
+// org that ever produced the same plaintext page, so a per-sandbox delete can't
+// know whether a chunk is still referenced elsewhere. Net effect: S3 chunk
+// bytes grew monotonically. A slow leak (dedup keeps it sub-linear, never a
+// correctness or availability problem) — but a leak.
+//
+// This is the missing refcount sweep. It runs CP-side, leader-gated, because it
+// is a single GLOBAL operation over one bucket — exactly one CP should ever run
+// it, and the CP already owns the live-manifest set that backs
+// /internal/gc/chunk-manifests. A chunk is an orphan iff NO live manifest
+// references its SHA. Live = active templates (ready/building, not the
+// __deleted rebuild leftovers) + every non-deleted sandbox's stop-snap
+// rootfs+memory manifest. Identical predicate to the route at server.ts.
+//
+// ── SAFETY ──────────────────────────────────────────────────────────────────
+// Unlike the local GC (where a wrong delete is merely a re-fetch from S3), here
+// S3 *is* the backing store: a wrongly-deleted chunk that is actually
+// referenced = PERMANENT data loss (a template/snapshot becomes unrestorable).
+// So every guard below is load-bearing:
+//
+//   1. FAIL-CLOSED. If the manifest list, ANY single manifest fetch, or ANY
+//      bucket LIST page errors, we ABORT the whole run without deleting one
+//      byte. A partial live set would mis-classify in-use chunks as orphans.
+//   2. NON-EMPTY GUARD. If the computed live set is empty (0 live manifests or
+//      0 live chunks) we abort — the fleet always has active templates, so an
+//      empty set means the live-set computation is broken, not that everything
+//      is garbage.
+//   3. SAFETY WINDOW. Skip any chunk whose S3 LastModified is younger than 48h.
+//      Covers a just-built snapshot whose chunks are PUT but whose DB snap_refs
+//      row hasn't committed yet (so its manifest isn't in this cycle's live
+//      set). Snapshots complete in seconds; 48h is enormous head-room.
+//   4. WHITELIST IS SHA-KEYED, BUCKET-AGNOSTIC. liveChunks is the union of SHAs
+//      across ALL live manifests regardless of which bucket the manifest sits
+//      in, so a chunk in our swept prefix that's referenced by a manifest in a
+//      different bucket is still protected. We only ever DELETE from the single
+//      configured chunk store (PT_S3_BUCKET/<PT_S3_PREFIX>/chunks/) — the
+//      authoritative location every host writes to. Chunks in any other
+//      bucket/prefix are left untouched (logged, never deleted).
+//
+// Operability: runCasChunkGc({ dryRun:true }) reports exactly what it WOULD
+// delete (count + bytes) without touching anything. Wired to a manual admin
+// trigger (POST /internal/gc/cas-sweep?dryRun=1) and run dry-run-first before
+// the daily real loop is trusted.
+
+import { sql } from './db/client';
+import { isLeader } from './leader';
+
+// Mirror the host GC's 24h, doubled for the S3 path because the stakes are
+// permanent loss rather than a re-fetch. No env knob — this is a safety floor,
+// not a tunable.
+const SAFETY_WINDOW_MS = 48 * 60 * 60 * 1000;
+// Bounded delete fan-out. Scaleway Object Storage rate-limits per-bucket
+// request rate; 64-wide tripped "You're being rate limited!" on the initial
+// 320k-object cleanup. 24-wide stays under the throttle while still draining a
+// large backlog in a couple of minutes. Steady-state daily runs delete only a
+// handful, so this is never the bottleneck.
+const DELETE_CONCURRENCY = 24;
+// Daily — the leak is slow; there is nothing to gain from running it hotter,
+// and a destructive global sweep should be infrequent + observable.
+const RUN_INTERVAL_MS = 24 * 60 * 60 * 1000;
+// Let a freshly-elected leader settle (and let an operator catch a bad deploy)
+// before the first destructive run fires.
+const FIRST_RUN_DELAY_MS = 15 * 60 * 1000;
+
+type S3Cfg = { bucket: string; endpoint: string; access: string; secret: string; region: string; prefix: string };
+
+function s3Cfg(): S3Cfg | null {
+  const bucket = process.env.PT_S3_BUCKET;
+  const endpoint = process.env.PT_S3_ENDPOINT;
+  const access = process.env.PT_S3_ACCESS_KEY;
+  const secret = process.env.PT_S3_SECRET_KEY;
+  if (!bucket || !endpoint || !access || !secret) return null;
+  return {
+    bucket,
+    endpoint: endpoint.startsWith('http') ? endpoint : `https://${endpoint}`,
+    access,
+    secret,
+    region: process.env.PT_S3_REGION ?? 'us-east-1',
+    prefix: (process.env.PT_S3_PREFIX ?? '').replace(/\/+$/, ''),
+  };
+}
+
+function makeClient(cfg: S3Cfg): any {
+  return new (Bun as any).S3Client({
+    bucket: cfg.bucket,
+    endpoint: cfg.endpoint,
+    region: cfg.region,
+    accessKeyId: cfg.access,
+    secretAccessKey: cfg.secret,
+  });
+}
+
+// The exact live-manifest set the host GC fetches via /internal/gc/chunk-
+// manifests, computed in-process here. Returns {bucket,key} pairs; bucket is
+// null for template manifests (→ default bucket).
+async function liveManifestKeys(): Promise<{ bucket: string | null; key: string }[]> {
+  const tpls = (await sql`
+    SELECT manifest_s3_key AS key FROM templates
+     WHERE manifest_s3_key IS NOT NULL AND state IN ('ready','building')
+       AND name NOT LIKE '%__deleted%'`) as any[];
+  const snaps = (await sql`
+    SELECT snap_refs_bucket AS bucket, snap_refs_rootfs_key AS rootfs, snap_refs_mem_key AS mem
+      FROM sandboxes
+     WHERE deleted_at IS NULL
+       AND (snap_refs_rootfs_key IS NOT NULL OR snap_refs_mem_key IS NOT NULL)`) as any[];
+  const out: { bucket: string | null; key: string }[] = [];
+  for (const t of tpls) out.push({ bucket: null, key: t.key });
+  for (const s of snaps) {
+    if (s.rootfs) out.push({ bucket: s.bucket ?? null, key: s.rootfs });
+    if (s.mem) out.push({ bucket: s.bucket ?? null, key: s.mem });
+  }
+  return out;
+}
+
+export type CasGcResult = {
+  ran: boolean;
+  reason?: string; // set when ran=false (aborted)
+  dryRun: boolean;
+  liveManifests: number;
+  liveChunks: number;
+  scanned: number;
+  orphans: number;
+  skippedFresh: number;
+  freed: number; // chunks actually deleted (0 in dry-run)
+  bytesOrphan: number;
+  bytesFreed: number;
+  otherBuckets: string[]; // snap buckets != configured bucket, left unswept
+  ms: number;
+};
+
+/**
+ * One global S3 CAS chunk sweep. Fail-closed: any enumeration error aborts with
+ * ran=false and deletes nothing. Pass dryRun to classify without deleting.
+ */
+export async function runCasChunkGc(opts: { dryRun: boolean }): Promise<CasGcResult> {
+  const t0 = Date.now();
+  const base: CasGcResult = {
+    ran: false, dryRun: opts.dryRun, liveManifests: 0, liveChunks: 0, scanned: 0,
+    orphans: 0, skippedFresh: 0, freed: 0, bytesOrphan: 0, bytesFreed: 0, otherBuckets: [], ms: 0,
+  };
+  const cfg = s3Cfg();
+  if (!cfg) return { ...base, reason: 'S3 not configured (PT_S3_* unset)', ms: Date.now() - t0 };
+
+  // 1) Live manifest keys.
+  let manifests: { bucket: string | null; key: string }[];
+  try {
+    manifests = await liveManifestKeys();
+  } catch (e: any) {
+    return { ...base, reason: `live-manifest query failed (abort): ${e?.message ?? e}`, ms: Date.now() - t0 };
+  }
+  if (manifests.length === 0) {
+    return { ...base, reason: 'live set empty (0 manifests) — refusing to sweep', ms: Date.now() - t0 };
+  }
+
+  // 2) Union every live manifest's chunk SHAs. ANY fetch/parse failure aborts.
+  const live = new Set<string>();
+  const otherBuckets = new Set<string>();
+  const defClient = makeClient(cfg);
+  const clientFor = (bucket: string | null): any =>
+    !bucket || bucket === cfg.bucket ? defClient : makeClient({ ...cfg, bucket });
+  for (const m of manifests) {
+    if (m.bucket && m.bucket !== cfg.bucket) otherBuckets.add(m.bucket);
+    let text: string;
+    try {
+      text = await clientFor(m.bucket).file(m.key).text();
+    } catch (e: any) {
+      return { ...base, reason: `manifest fetch ${m.bucket ?? cfg.bucket}/${m.key} failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
+    }
+    let chunks: unknown;
+    try {
+      chunks = JSON.parse(text)?.chunks;
+    } catch (e: any) {
+      return { ...base, reason: `manifest parse ${m.key} failed (abort): ${e?.message ?? e}`, ms: Date.now() - t0 };
+    }
+    if (!Array.isArray(chunks)) {
+      return { ...base, reason: `manifest ${m.key} has no chunks[] (abort)`, ms: Date.now() - t0 };
+    }
+    for (const sha of chunks) if (typeof sha === 'string') live.add(sha);
+  }
+  if (live.size === 0) {
+    return { ...base, liveManifests: manifests.length, reason: 'live chunk set empty — refusing to sweep', ms: Date.now() - t0 };
+  }
+
+  // 3) List the single configured chunk store and classify orphans. Sweep ONLY
+  //    PT_S3_BUCKET/<prefix>/chunks/ — the authoritative location every host
+  //    writes to. The whitelist is SHA-keyed, so a chunk here referenced by a
+  //    manifest in any OTHER bucket is still protected.
+  const chunkPrefix = (cfg.prefix ? `${cfg.prefix}/chunks/` : 'chunks/');
+  const cutoff = Date.now() - SAFETY_WINDOW_MS;
+  const orphanKeys: string[] = [];
+  let scanned = 0, skippedFresh = 0, bytesOrphan = 0;
+  let token: string | undefined;
+  try {
+    do {
+      const page: any = await defClient.list({ prefix: chunkPrefix, maxKeys: 1000, continuationToken: token });
+      const contents: any[] = page?.contents ?? [];
+      for (const obj of contents) {
+        const key: string = obj.key;
+        scanned++;
+        const sha = key.slice(key.lastIndexOf('/') + 1);
+        if (live.has(sha)) continue; // referenced — keep
+        const lm = obj.lastModified ? new Date(obj.lastModified).getTime() : NaN;
+        // Unknown/parse-failed mtime → treat as fresh (keep). Never delete on
+        // missing metadata.
+        if (!Number.isFinite(lm) || lm > cutoff) { skippedFresh++; continue; }
+        orphanKeys.push(key);
+        bytesOrphan += typeof obj.size === 'number' ? obj.size : 0;
+      }
+      token = page?.isTruncated ? page?.nextContinuationToken : undefined;
+    } while (token);
+  } catch (e: any) {
+    return { ...base, liveManifests: manifests.length, liveChunks: live.size, scanned, reason: `bucket LIST failed (abort, fail-closed): ${e?.message ?? e}`, ms: Date.now() - t0 };
+  }
+
+  // 4) Delete (unless dry-run), bounded concurrency.
+  let freed = 0, bytesFreed = 0;
+  if (!opts.dryRun && orphanKeys.length) {
+    let i = 0;
+    // Retry transient failures (Scaleway throttle / 5xx) a couple of times with
+    // backoff before giving up on a key; a dropped key just reappears next run,
+    // but retrying keeps a single large cleanup from leaving a long tail.
+    const delWithRetry = async (key: string): Promise<boolean> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { await defClient.delete(key); return true; }
+        catch (e: any) {
+          const msg = String(e?.message ?? e);
+          const transient = /rate limit|throttl|timeout|temporar|503|500|reset/i.test(msg);
+          if (!transient || attempt === 2) {
+            console.warn(`[cas-gc-s3] delete ${key} (attempt ${attempt + 1}): ${msg}`);
+            if (!transient) return false;
+          }
+          await Bun.sleep(250 * (attempt + 1) ** 2); // 250ms, 1s
+        }
+      }
+      return false;
+    };
+    const worker = async () => {
+      while (i < orphanKeys.length) {
+        const idx = i++;
+        if (await delWithRetry(orphanKeys[idx]!)) freed++;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(DELETE_CONCURRENCY, orphanKeys.length) }, worker));
+    // Approximate freed bytes from orphan average (per-object size already summed).
+    bytesFreed = orphanKeys.length ? Math.round((bytesOrphan * freed) / orphanKeys.length) : 0;
+  }
+
+  const result: CasGcResult = {
+    ran: true,
+    dryRun: opts.dryRun,
+    liveManifests: manifests.length,
+    liveChunks: live.size,
+    scanned,
+    orphans: orphanKeys.length,
+    skippedFresh,
+    freed,
+    bytesOrphan,
+    bytesFreed,
+    otherBuckets: [...otherBuckets],
+    ms: Date.now() - t0,
+  };
+  console.log(
+    `[cas-gc-s3] ${opts.dryRun ? 'DRY-RUN (nothing deleted)' : 'swept'}: ` +
+    `liveManifests=${result.liveManifests} liveChunks=${result.liveChunks} | ` +
+    `scanned=${scanned} orphans=${result.orphans} (${(bytesOrphan / 1 / (1 << 30)).toFixed(2)} GiB) ` +
+    `deleted=${freed} skippedFresh=${skippedFresh} | ${result.ms}ms` +
+    (otherBuckets.size ? ` | NOTE unswept other-bucket manifests: ${[...otherBuckets].join(',')}` : ''),
+  );
+  return result;
+}
+
+let started = false;
+
+/** Leader-gated daily S3 chunk GC. Safe no-op until S3 is configured. */
+export function startCasChunkGc(): void {
+  if (started) return;
+  started = true;
+  if (!s3Cfg()) {
+    console.log('[cas-gc-s3] S3 not configured — periodic chunk GC disabled');
+    return;
+  }
+  console.log(`[cas-gc-s3] periodic S3 chunk GC armed (first run in ${FIRST_RUN_DELAY_MS / 60000}m, then daily)`);
+  const tick = async () => {
+    // Re-check leadership at fire time: runAsLeader started us, but a long-lived
+    // interval must not run on a CP that has since lost the lease.
+    if (!isLeader()) return;
+    try { await runCasChunkGc({ dryRun: false }); }
+    catch (e: any) { console.warn(`[cas-gc-s3] periodic run errored (retries next cycle): ${e?.message ?? e}`); }
+  };
+  setTimeout(() => { void tick(); setInterval(() => void tick(), RUN_INTERVAL_MS).unref(); }, FIRST_RUN_DELAY_MS).unref();
+}

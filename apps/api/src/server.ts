@@ -26,6 +26,7 @@ import { listRuntimes } from './runtimes';
 import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
+import { startCasChunkGc, runCasChunkGc } from './casGC';
 import {
   matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
@@ -926,6 +927,16 @@ app.post('/internal/gc/chunk-manifests', async (c) => {
   }
   return c.json({ manifests });
 });
+// Manual trigger for the S3 CAS chunk sweep (the global counterpart to the
+// host-agent local cas-gc). dryRun=1 classifies orphans without deleting — run
+// this FIRST to eyeball the numbers, then drop dryRun for a real reclaim. The
+// daily leader-gated loop (casGC.ts) does the same with dryRun=false. Behind the
+// /internal/* admin gate.
+app.post('/internal/gc/cas-sweep', async (c) => {
+  const dryRun = ['1', 'true', 'yes'].includes((c.req.query('dryRun') ?? '').toLowerCase());
+  const res = await runCasChunkGc({ dryRun });
+  return c.json(res, res.ran ? 200 : 409);
+});
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
@@ -1125,6 +1136,7 @@ runAsLeader(() => {
   startStatusSampler();
   startWebhookRetryLoop();
   startHostReachabilityProbe();
+  startCasChunkGc();
 });
 
 const server = Bun.serve({
