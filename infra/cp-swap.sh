@@ -27,8 +27,14 @@ case "$cur" in
   *)    next=blue;  hp=3001 ;;   # empty (first run) or green -> blue
 esac
 
-want=$(grep -oE '^PT_SOURCE_VERSION=.*' /etc/platinum.env | head -1 | cut -d= -f2-)
-echo "▶ cp-swap: ${cur:-<none>} -> $next  (want=$want, health=:$hp)"
+# `|| true`: with `set -euo pipefail`, a no-match grep makes this pipeline exit
+# non-zero and the script would die SILENTLY mid-assignment (no output at all) —
+# exactly what happened on the first prod bring-up when PT_SOURCE_VERSION wasn't
+# in the env yet (deploy-bundle.sh normally writes it first). An empty version
+# just means the health gate below checks status:ok only, which is fine.
+want=$(grep -oE '^PT_SOURCE_VERSION=.*' /etc/platinum.env | head -1 | cut -d= -f2- || true)
+[ -n "$want" ] || echo "▶ cp-swap: PT_SOURCE_VERSION not set — health gate will check status:ok only"
+echo "▶ cp-swap: ${cur:-<none>} -> $next  (want=${want:-<none>}, health=:$hp)"
 
 systemctl start "${UNIT}@${next}"
 
