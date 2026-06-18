@@ -43,6 +43,13 @@
       "when": 1781707416869,
       "tag": "0005_leader_lease",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1782000000000,
+      "tag": "0006_reconcile_drift",
+      "breakpoints": true
     }
   ]
 }
