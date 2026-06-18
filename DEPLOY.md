@@ -264,11 +264,17 @@ Same single-box procedure (steps 1-6 above) PLUS:
 ```sh
 # (a) Generate the vsock-rpc TLS cert. ECDSA P-256 — Bun's TLS client
 #     doesn't accept ed25519. SAN binds the cert to this host's public IP.
+#     basicConstraints=critical,CA:TRUE is NOT optional: the CP pins each host
+#     cert as its own trust anchor, and a CA:FALSE cert is rejected with x509
+#     "self-signed certificate" — the reachability probe then SILENTLY excludes
+#     this host from scheduling (the 3-week waw-3 incident). Prefer the automated
+#     path: `PT_VSOCK_RPC=1 … infra/scripts/host-install.sh` generates this for you.
 mkdir -p /etc/dnah/tls
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
   -keyout /etc/dnah/tls/vsock-proxy.key \
   -out    /etc/dnah/tls/vsock-proxy.crt \
   -subj '/CN=platinum-host-vsock-proxy' \
+  -addext 'basicConstraints=critical,CA:TRUE' \
   -addext "subjectAltName=IP:$(curl -fsS https://api.ipify.org),IP:127.0.0.1" \
   -days 825
 chmod 600 /etc/dnah/tls/vsock-proxy.key
