@@ -8,7 +8,19 @@
 import postgres from 'postgres';
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
-const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum');
+// Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
+// transaction pooler (PlanetScale PSBouncer): server-side prepared statements
+// can't be reused across pooled connections. Harmless on a direct connection
+// (small per-query parse cost). The timeouts stop a slow query from pinning a
+// pooled connection forever and exhausting the shared connection budget.
+const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum', {
+  max: parseInt(process.env.EDGE_DB_POOL_MAX ?? '16'),
+  idle_timeout: 30,
+  max_lifetime: 60 * 30,
+  connect_timeout: 5,
+  prepare: false,
+  connection: { statement_timeout: 30000, application_name: 'platinum-edge' } as any,
+});
 const CACHE_TTL_MS = 200;
 
 type Route = {
@@ -196,12 +208,15 @@ async function refreshRevoked() {
   } catch {}
 }
 refreshRevoked();
-setInterval(refreshRevoked, 5 * 60 * 1000);    // safety net only — push is via LISTEN below
-// Push-based refresh. CP's POST /:id/revoke-token emits
+// 30s poll is the PRIMARY revocation path. LISTEN/NOTIFY (below) does NOT work
+// through a transaction pooler (PlanetScale PSBouncer) — the pooler has no
+// stable backend, so the subscription silently drops. So we poll every 30s
+// (bounds revoked-token staleness to ≤30s on a pooler) and treat LISTEN as a
+// best-effort instant-push optimization on direct connections.
+setInterval(refreshRevoked, 30 * 1000);
+// Best-effort push (works on a direct connection; no-op/dropped behind a pooler,
+// caught below so it's non-fatal). CP's POST /:id/revoke-token emits
 //   NOTIFY pt_token_revoked, '<token>'
-// after each insert. The payload could just be empty (we refresh the full
-// set anyway) but carrying the token lets us skip the round-trip — we add
-// it to the Set immediately AND fire the full refresh to stay consistent.
 DB.listen('pt_token_revoked', (payload?: string) => {
   if (payload) revokedTokens.add(payload);
   refreshRevoked();
