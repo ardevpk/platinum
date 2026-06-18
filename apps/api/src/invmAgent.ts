@@ -37,19 +37,23 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
   const cached = _proxyCache.get(sandboxId);
   if (cached && cached.until > now) return cached.url;
   const rows = await db.execute(sqlExpr`
-    SELECT h.public_ip
+    SELECT h.public_ip, h.internal_ip
       FROM ${sandboxes} s
       JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.id = ${sandboxId}
      LIMIT 1
-  `) as Array<{ public_ip: string }>;
-  if (rows.length === 0 || !rows[0].public_ip) {
+  `) as Array<{ public_ip: string; internal_ip: string | null }>;
+  // Prefer the host's private-network IP when present (lower latency, no public
+  // egress, traffic isolated off the public internet). Falls back to public_ip
+  // when no private network is configured, so non-PN deployments are unchanged.
+  const hostIp = rows[0]?.internal_ip || rows[0]?.public_ip;
+  if (rows.length === 0 || !hostIp) {
     // Fall back to the legacy single-host env. Useful before the sandbox row
     // exists (rare race) or in single-host dev setups.
     if (VSOCK_PROXY_URL) return VSOCK_PROXY_URL;
     throw new Error(`vsock proxy URL: no host for sandbox ${sandboxId}`);
   }
-  const url = `https://${rows[0].public_ip}:${PROXY_PORT}`;
+  const url = `https://${hostIp}:${PROXY_PORT}`;
   _proxyCache.set(sandboxId, { url, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
@@ -550,12 +554,17 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
     if (process.env.PT_VSOCK_SAME_BOX === '1') return true;
     if (isLocalInterfaceAddr(publicIp) || isLocalInterfaceAddr(internalIp)) return true;
   }
-  if (!publicIp) return false;
+  // Probe the SAME path RPC uses (vsockProxyURLFor prefers internal_ip): when a
+  // private network is configured, the public IP may not even carry :18048, so
+  // probing it would wrongly exclude the host. If the private path is down the
+  // host is genuinely unreachable for exec/file RPC → excluding it is correct.
+  const target = internalIp || publicIp;
+  if (!target) return false;
   const tlsOpts = await vsockProxyTLSOpts();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const r = await fetch(`https://${publicIp}:${PROXY_PORT}/v1/vsock-rpc/__health_probe__`, {
+    const r = await fetch(`https://${target}:${PROXY_PORT}/v1/vsock-rpc/__health_probe__`, {
       method: 'POST',
       headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream' },
       body: jsonHeader({ op: 'ping' }),
