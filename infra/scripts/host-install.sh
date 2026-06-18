@@ -58,8 +58,12 @@ apt-get update -qq
 # kernel's .ko.zst modules before mkfs — without zstd the rootfs ships compressed
 # .ko's, dnah-init's insmod of vsock silently fails, and every first spawn dies
 # "in-VM agent didn't respond". A host missing either stays in 'verifying'.
+# netavark + aardvark-dns: podman's network stack. They're only RECOMMENDS of
+# podman, so --no-install-recommends skips them — then `podman run` (used to build
+# the CH fork) fails "could not find netavark" and the build can't fetch crates.
+# List them explicitly so the CH build works on a truly fresh host.
 apt-get install -y -q --no-install-recommends \
-  golang-1.22 virtiofsd nftables qemu-utils podman zstd \
+  golang-1.22 virtiofsd nftables qemu-utils podman netavark aardvark-dns zstd \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go
@@ -67,23 +71,19 @@ ln -sf /usr/libexec/virtiofsd /usr/local/bin/virtiofsd 2>/dev/null || true
 go version
 virtiofsd --version | head -1
 
-log "2/7 Cloud Hypervisor v52.0 from upstream"
-# v52.0, NOT v51.1: stock v51.1 has a vsock-boot regression — the guest kernel
-# boots and registers PF_VSOCK but the host's CP→guest vsock handshake times out,
-# so invm-agent never answers and EVERY first spawn dies "guest not ready after
-# 15s" (verified on this AMS-2 host 2026-06-18; v52 boots the same guest in ~1.3s).
-# The dev fleet's migration-patched v52 build (cross-host live-migration / EVC) is
-# installed separately when HA is enabled — upstream v52.0 is correct for a single
-# host (the patches are orthogonal to vsock/boot).
-if ! command -v cloud-hypervisor >/dev/null 2>&1 || ! /usr/local/bin/cloud-hypervisor --version 2>&1 | grep -q v52; then
-  cd /tmp
-  curl -fsSL --retry 3 "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v52.0/cloud-hypervisor-static" -o cloud-hypervisor
-  curl -fsSL --retry 3 "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v52.0/ch-remote-static" -o ch-remote
-  chmod +x cloud-hypervisor ch-remote
-  # mv (not install) — atomic rename survives a "text file busy" when an old CH is
-  # still executing from the target path during a re-run.
-  install -m 0755 cloud-hypervisor /usr/local/bin/cloud-hypervisor.new && mv -f /usr/local/bin/cloud-hypervisor.new /usr/local/bin/cloud-hypervisor
-  install -m 0755 ch-remote /usr/local/bin/ch-remote.new && mv -f /usr/local/bin/ch-remote.new /usr/local/bin/ch-remote
+log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix)"
+# We run OUR fork, NOT upstream: it carries the net.rs RX-stall fix (load-bearing
+# for snapshot-restore — without it ~35% of restored-VM connections hang) plus the
+# tsc/prefault migration fixes, on top of v52.0 (v52 fixes the v51.1 vsock-boot
+# regression). infra/ch/install.sh builds it reproducibly via build-patched-ch.sh
+# (podman → cargo; clones the fork branch; ~5-10 min) and falls back to an upstream
+# v52.0 DOWNLOAD (boots vsock, lacks the RX patch) only if the build can't run.
+# Idempotent via a provenance marker: install.sh stamps /var/dnah/data/builds/.ch-fork
+# after installing OUR fork. We rebuild only if that marker is missing or CH isn't v52
+# — so a host can never silently keep an un-forked CH (the fork reports plain v52.0.0,
+# indistinguishable from upstream by --version, which is exactly why we use a marker).
+if [ ! -f /var/dnah/data/builds/.ch-fork ] || ! /usr/local/bin/cloud-hypervisor --version 2>&1 | grep -q v52; then
+  bash "$REPO_DIR/infra/ch/install.sh"
 fi
 cloud-hypervisor --version
 
@@ -113,6 +113,13 @@ mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 cd "$REPO_DIR"
 (cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent)
 (cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
+
+# Guest kernel. The host-agent self-test refuses to go 'ready' without it, so
+# fetch it HERE (was missing → every fresh host stuck in 'verifying'). Default =
+# the host's own /boot/vmlinuz bzImage (deterministic, CH-bootable, modules match
+# — see get-vmlinux.sh). A multi-host fleet should instead pin ONE kver via
+# KERNEL_URL / the two-arg mode so snapshots are portable across hosts.
+bash "$REPO_DIR/infra/scripts/get-vmlinux.sh" /var/dnah/data/templates/_kernel/vmlinux
 
 # Pin api.platinum.dev to the control plane's direct IP. The public DNS goes
 # through Cloudflare; routing the host-agent's command-poll / heartbeat /
@@ -185,9 +192,14 @@ log "5/7 /etc/dnah/host.env (provider tags survive reboots → host-agent re-reg
 # requires the sed-swap further down to replace it post-register.
 ADMIN_TOKEN="${PT_ADMIN_TOKEN:-$PT_BOOTSTRAP_TOKEN}"
 if [ -z "${PT_ADMIN_TOKEN:-}" ]; then
-  echo "  ! PT_ADMIN_TOKEN unset — using the single-use bootstrap token as ADMIN_TOKEN."
-  echo "    This only works if the host self-registers (CP mints a per-host key);"
-  echo "    pass PT_ADMIN_TOKEN for a long-lived bearer (recommended for prod)."
+  echo "  ✓ SECURE mode: registering with the single-use bootstrap token → the CP mints a"
+  echo "    per-host pt_live_ key (scope host:*, bound to this host id), the agent adopts it,"
+  echo "    and this host holds NO shared cluster admin token. The :18048 surface uses the"
+  echo "    dedicated PT_VSOCK_RPC_TOKEN, also not the admin token."
+else
+  echo "  ! PT_ADMIN_TOKEN passed — this host will hold the SHARED cluster admin token (legacy"
+  echo "    fleets). Per-host keys (omit PT_ADMIN_TOKEN) are preferred: one leaked shared token"
+  echo "    = whole-fleet takeover."
 fi
 cat > /etc/dnah/host.env <<HOSTENV
 CONTROL_PLANE_URL=$PT_API_URL
