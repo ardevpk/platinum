@@ -17,9 +17,10 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 //                       this, sustained-load connections never recycle.
 //   connect_timeout:5  — fail fast on DB unreachable; CP returns 503 instead
 //                        of hanging Bun's event loop.
-//   statement_timeout:30000 — per-session cap on any single query. Bound for
-//                             runaway queries (missing index → seq scan). Bg
-//                             jobs needing longer can `SET LOCAL statement_timeout=0`.
+//   statement_timeout  — per-session runaway-query cap. Set SERVER-SIDE
+//                        (`ALTER ROLE <user> SET statement_timeout='30000'`), NOT
+//                        as a startup parameter: the prod PgBouncer transaction
+//                        pooler rejects it (see connection{} note below).
 //   application_name   — shows in pg_stat_activity per CP process.
 const poolMax = parseInt(process.env.PT_DB_POOL_MAX ?? '64');
 export const sql = postgres(url, {
@@ -31,14 +32,60 @@ export const sql = postgres(url, {
   // statements across pooled connections — disable them. Harmless on a direct
   // connection (small per-query parse cost). Matches comp's pooler-safe client.
   prepare: false,
-  // postgres-js typings expect string|number depending on field; statement_timeout
-  // is a numeric PG GUC. Cast through the option bag to dodge the strict-mode mismatch.
+  // STARTUP PARAMETERS — only PgBouncer-tracked ones belong here. The prod DB is
+  // behind a PgBouncer *transaction* pooler that REJECTS any other GUC in the
+  // startup packet ("unsupported startup parameter: X"), which fails EVERY pooled
+  // connection and silently degrades the CP to a DB-less follower — the 2026-06-18
+  // bring-up incident, where statement_timeout lived here. Per-query caps must be
+  // set server-side (`ALTER ROLE … SET statement_timeout`). This is enforced two
+  // ways so it can never silently recur: db-client-guards.test.ts (CI) rejects any
+  // non-tracked key here, and preflightDB() (below) crashes the CP loud at boot if
+  // a connection can't be made.
   connection: {
-    statement_timeout: 30000,
     application_name: `platinum-cp-${process.pid}`,
   } as any,
 });
 export const db = drizzle(sql, { schema });
+
+// FAA boot gate. A CP that cannot reach Postgres must fail LOUD — crash-loop under
+// systemd Restart=always so it's visible in `systemctl status` / external /health —
+// never silently bind :3000 and run as a follower with dead singletons (no
+// reconciler / GC / host-probe / billing). Call this BEFORE the server binds its
+// port. Retries to ride out a transient blip; a deterministic misconfig (pooler
+// rejecting a startup param, bad creds, missing DB/role) fails every attempt fast
+// and exits with an actionable message. This is the guard that converts the
+// "unsupported startup parameter" silent-degradation into an immediate crash.
+export async function preflightDB(): Promise<void> {
+  const ATTEMPTS = 5;
+  for (let i = 1; i <= ATTEMPTS; i++) {
+    try {
+      await sql`select 1`;
+      if (i > 1) console.log(`[db] preflight ok on attempt ${i}`);
+      return;
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      console.error(`[db] preflight attempt ${i}/${ATTEMPTS} failed: ${msg}`);
+      if (/unsupported startup parameter/i.test(msg)) {
+        const param = (msg.match(/unsupported startup parameter:\s*(\S+)/i)?.[1]) ?? '?';
+        console.error(
+          `[db] CRITICAL: the pooler rejected startup parameter "${param}". A PgBouncer ` +
+          `transaction pooler only tracks a fixed set (application_name, client_encoding, ` +
+          `datestyle, timezone, standard_conforming_strings). Remove "${param}" from ` +
+          `db/client.ts connection{} and set it server-side (ALTER ROLE … SET ${param}=…). ` +
+          `Refusing to start.`);
+        process.exit(1);
+      }
+      const deterministic = /password authentication|role ".*" does not exist|database ".*" does not exist|no pg_hba|SASL|certificate/i.test(msg);
+      if (deterministic || i === ATTEMPTS) {
+        console.error(
+          `[db] CRITICAL: cannot reach Postgres after ${i} attempt(s) — refusing to start. ` +
+          `A half-alive CP with no DB is worse than a crash-loop. Check DATABASE_URL / network / credentials.`);
+        process.exit(1);
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+}
 
 // Pool saturation alarm — fires once per minute when the pool is queueing
 // or near saturation, so operators see it in journal before users hit 504s.
