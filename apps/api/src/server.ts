@@ -941,86 +941,21 @@ app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 
-// Mini panel static files. Two layers of admin posture here:
-//
-//   1. ENABLE_ADMIN_PANEL=false turns the panel route off entirely. Production
-//      hosts should set this — operators connect via the API + the aec CLI,
-//      not via a browser UI on a public host.
-//
-//   2. ADMIN_PANEL_ALLOW is a comma-separated list of CIDRs / IPs allowed to
-//      reach /_admin/. Default empty = allow any (dev convenience). Setting it
-//      to e.g. "127.0.0.1,10.0.0.0/8" forces operators to SSH-tunnel or VPN in.
-//
-// Either gate denies BEFORE any HTML is served so we don't leak the panel's
-// existence to drive-by scans.
-// Edge auth (basic auth in front of /dashboard* and /_admin/*) is enforced
-// by Caddy — see infra/caddy/Caddyfile. The app itself only enforces app-level
-// token auth on /v1/* routes. /dashboard and /_admin/ serve static HTML
-// without app-level token auth; the panel JS then prompts for a Bearer token
-// to talk to /v1/*. This is intentional: Basic at the edge is the "this is a
-// real human / dev access" gate, Bearer is the "which org are you" gate.
+// The browser-facing UI (landing, /dashboard, /_admin, /docs, /llms.txt) lives
+// on platinum.dev — Vercel, served from apps/web (Next.js). The control plane
+// serves the API + raw artifacts (openapi.json, /docs/*.md, og image) only.
 
-// Static-from-web helper. Tolerant of two cwds: Bun launched from `apps/api/`
-// under systemd (→ `../web/`) and Bun launched from the repo root (→ `./apps/web/`).
-async function serveWebFile(filename: string, contentType?: string) {
-  for (const base of ['../web/', './apps/web/']) {
-    const file = Bun.file(`${base}${filename}`);
-    if (await file.exists()) {
-      const isHtml = filename.endsWith('.html');
-      const headers: Record<string, string> = {};
-      if (contentType) headers['content-type'] = contentType;
-      if (isHtml) {
-        // HTML changes often — combine no-store with an mtime-based ETag so
-        // browsers / proxies / service workers MUST revalidate. The ETag
-        // change alone defeats most stuck caches even when an intermediary
-        // ignores cache-control. Adds a Last-Modified for HTTP/1.0 caches.
-        const mtime = file.lastModified || Date.now();
-        headers['cache-control'] = 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0';
-        headers['pragma']        = 'no-cache';
-        headers['expires']       = '0';
-        headers['etag']          = `"d-${mtime}"`;
-        headers['last-modified'] = new Date(mtime).toUTCString();
-      }
-      return new Response(file, { headers });
-    }
-  }
-  return null;
-}
-
-// Root → marketing landing. JSON manifest if the caller wants JSON (so curl/SDK
-// probes still get useful data instead of an HTML page).
-app.get('/', async (c) => {
-  if ((c.req.header('accept') ?? '').includes('application/json')) {
-    return c.json({
-      name: 'Platinum',
-      description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
-      version: '0.1',
-      routes: {
-        health: '/health', openapi: '/openapi.json', llms: '/llms.txt',
-        metrics: '/metrics', dashboard: '/dashboard', sandboxes: '/v1/sandboxes',
-      },
-      docs: 'https://github.com/kortix-ai/platinum',
-    });
-  }
-  const r = await serveWebFile('index.html');
-  return r ?? c.text('Platinum landing page missing — check apps/web/index.html', 500);
-});
-
-// LLM context — single file with every endpoint + example. Inspired by
-// Daytona's llms.txt + Anthropic's llms.txt convention. No auth — the file
-// describes the API surface, not secrets. Cached by clients normally; we let
-// the browser cache it for 5 min.
-app.get('/llms.txt', async (c) => {
-  // Lookup is tolerant of two cwds: bun run from `apps/api/` (production
-  // systemd unit) → `../web/`, or bun run from repo root → `./apps/web/`.
-  for (const base of ['../web/', './apps/web/']) {
-    const file = Bun.file(`${base}llms.txt`);
-    if (await file.exists()) return new Response(file, {
-      headers: { 'cache-control': 'public, max-age=300', 'content-type': 'text/plain; charset=utf-8' },
-    });
-  }
-  return c.notFound();
-});
+// Root → API manifest. (UI is on platinum.dev / Vercel, not the API host.)
+app.get('/', (c) => c.json({
+  name: 'Platinum',
+  description: 'Hardware-isolated sandboxes for AI agents — microVM per sandbox, 14 ms warm-start.',
+  version: '0.1',
+  routes: {
+    health: '/health', openapi: '/openapi.json',
+    metrics: '/metrics', sandboxes: '/v1/sandboxes', dashboard: 'https://platinum.dev/dashboard',
+  },
+  docs: 'https://github.com/kortix-ai/platinum',
+}));
 
 // OpenAPI 3.1 spec — let users generate clients with openapi-generator, Postman,
 // curl-vsplugin, etc. Same place Daytona puts theirs (/docs/openapi.json).
@@ -1034,28 +969,6 @@ app.get('/openapi.json', async (c) => {
   return c.notFound();
 });
 
-// /dashboard → user/org panel (SPA). All sub-paths fall through to the same
-// HTML so client-side routing works. Edge auth (basic) is enforced by Caddy.
-app.get('/dashboard', async (c) => (await serveWebFile('dashboard.html')) ?? c.notFound());
-app.get('/dashboard/*', async (c) => (await serveWebFile('dashboard.html')) ?? c.notFound());
-
-// /shared/*.js — shared ES modules imported by both /dashboard and /_admin.
-// Single source of truth for components used in both panels (spawn modal,
-// etc.). Static files served from apps/web/shared/. On Vercel, the static
-// hosting layer already serves these directly; this route is the equivalent
-// for the bare-metal CP and local dev.
-app.get('/shared/:slug{[a-zA-Z0-9_\\-.]+\\.(js|mjs|css)}', async (c) => {
-  const slug = c.req.param('slug');
-  const ct = slug.endsWith('.css')
-    ? 'text/css; charset=utf-8'
-    : 'application/javascript; charset=utf-8';
-  const r = await serveWebFile(`shared/${slug}`, ct);
-  return r ?? c.notFound();
-});
-
-// /docs → docs SPA. Markdown files live at apps/web/docs/<slug>.md and the
-// SPA fetches them on demand. The plain /docs URL serves the wrapper HTML;
-// /docs/<slug>.md serves the raw markdown for the SPA to render.
 // Cover image referenced from landing OG / twitter cards. Lives at the repo
 // root; serve it through the same dual-cwd trick as the docs handler so it
 // works whether bun is launched from apps/api or the repo root.
@@ -1076,13 +989,11 @@ const serveCover = async (c: any) => {
 app.get('/pt-cover.png',  serveCover);
 app.get('/aec-cover.png', serveCover);  // legacy alias — kept for cached OG cards
 
-app.get('/docs', async (c) => (await serveWebFile('docs.html')) ?? c.notFound());
+// /docs/<slug>.md → raw markdown from the repo's docs/ dir (the docs SPA on
+// platinum.dev fetches these). Single source of truth.
 app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
-  // Read straight from the repo's docs/ directory — single source of truth.
-  // Falls back to apps/web/docs/ for back-compat with older deploys that
-  // mirrored the markdown there.
   const slug = c.req.param('slug');
-  for (const base of ['../../docs/', './docs/', '../web/docs/', './apps/web/docs/']) {
+  for (const base of ['../../docs/', './docs/']) {
     const file = Bun.file(`${base}${slug}`);
     if (await file.exists()) {
       return new Response(file, { headers: {
@@ -1093,26 +1004,6 @@ app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
   }
   return c.notFound();
 });
-
-// /_admin/ → operator panel. Two layers of defence on the HTML:
-//   1. PT_ADMIN_IP_ALLOWLIST  — if set, only matching IPs get past 403.
-//   2. App-level role gate    — /internal/admin/* requires role='admin'.
-// The HTML itself doesn't carry secrets, but exposing it publicly (a) tells
-// every probe we have an admin panel and (b) shows the tab/endpoint shape.
-// Layer 1 stops the probe at the door; layer 2 is the deep gate. Layer 1
-// is opt-in (empty env = no IP gate, current behaviour). Set the env to
-// activate. ENABLE_ADMIN_PANEL=false still kills the route outright if
-// you want the HTML never served (operators can still talk to the API).
-if (process.env.ENABLE_ADMIN_PANEL !== 'false') {
-  app.use('/_admin/*', makeAdminGate({ logHits: true }));
-  app.get('/_admin/*', async (c) => {
-    const p = c.req.path.replace('/_admin/', '') || 'admin.html';
-    // No directory traversal — operator HTML lives in apps/web only.
-    if (p.includes('..') || p.includes('\\')) return c.notFound();
-    const r = await serveWebFile(p);
-    return r ?? c.notFound();
-  });
-}
 
 // WebSocket bridge for /v1/sandboxes/:id/terminal — connects to in-VM agent on :18047,
 // sends {"op":"pty"} handshake then pipes raw bytes both ways.
