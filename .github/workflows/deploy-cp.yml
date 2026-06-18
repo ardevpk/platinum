@@ -83,8 +83,11 @@ jobs:
           printf '%s\n' "${{ steps.target.outputs.known }}" >> ~/.ssh/known_hosts
           : > ~/.ssh/config
           for pair in ${{ steps.target.outputs.hosts }}; do
-            alias="${pair%%=*}"; ip="${pair#*=}"
-            printf 'Host %s\n  HostName %s\n  User ubuntu\n  IdentityFile ~/.ssh/cp_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' "$alias" "$ip" >> ~/.ssh/config
+            alias="${pair%%=*}"; addr="${pair#*=}"
+            # addr may be "ip" (defaults to ubuntu) or "user@ip" — prod CP nodes
+            # (e.g. pt-cp) are root-based, ubuntu-image hosts use ubuntu+sudo.
+            usr="ubuntu"; case "$addr" in *@*) usr="${addr%%@*}"; addr="${addr#*@}";; esac
+            printf 'Host %s\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/cp_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' "$alias" "$addr" "$usr" >> ~/.ssh/config
           done
           chmod 600 ~/.ssh/config
 
