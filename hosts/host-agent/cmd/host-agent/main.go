@@ -2432,10 +2432,16 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	}
 	args = append(args, "--disk")
 	args = append(args, diskArgs...)
-	// Serial console capture — when PT_SERIAL_LOG=1 we keep kernel + early
-	// userspace dmesg in <jail>/console.log. Useful for debugging hung first
-	// boots on heavy custom templates. Off by default — costs ~30 KB/sandbox.
-	serialArg := "off"
+	// Serial console. Default is "null" (a DRAINING sink), NOT "off". The guest
+	// cmdline carries `console=ttyS0`; with `--serial off` CH still exposes the
+	// 8250 UART but nothing drains its TX FIFO, so on some host/CPU combos the
+	// guest's printk/console writes BLOCK once the FIFO fills — the kernel or
+	// dnah-init hangs early, invm-agent never starts, and EVERY spawn dies "not
+	// ready after 30s" (the 2026-06-18 AMS-2 ghost: it only "worked" while
+	// PT_SERIAL_LOG=1 routed the console to a file that drained it). "null"
+	// discards with no file cost and no block. PT_SERIAL_LOG=1 still tees the
+	// console to <jail>/console.log for debugging (~30 KB/sandbox).
+	serialArg := "null"
 	if os.Getenv("PT_SERIAL_LOG") == "1" {
 		serialArg = "file=" + filepath.Join(jailDir, "console.log")
 	}
