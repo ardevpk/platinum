@@ -21,7 +21,14 @@
 #
 # Output: ./cloud-hypervisor (patched, glibc, x86_64). Run as: bash build-patched-ch.sh
 set -euo pipefail
-CH_VERSION="${CH_VERSION:-v52.0}"
+# Build from the Platinum CH FORK (fixes committed on a branch) — the authoritative
+# source. kortix-ai/cloud-hypervisor @ v52.0-uffd-resnap-fix = upstream v52.0 + the
+# net.rs RX-stall fix + the tsc/prefault/UFFD-resnap migration fixes. This supersedes
+# the old clone-upstream-then-apply-patches/ flow (patches/ is kept as the
+# human-readable record of what the branch carries). Override CH_REPO/CH_REF to pin
+# a different ref.
+CH_REPO="${CH_REPO:-https://github.com/kortix-ai/cloud-hypervisor.git}"
+CH_REF="${CH_REF:-v52.0-uffd-resnap-fix}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PATCH_DIR="$HERE/patches"
 WORK="${WORK:-/var/tmp/ch-patched-build}"
@@ -41,30 +48,37 @@ if [ -z "$RUNTIME" ]; then
   elif command -v cargo >/dev/null; then RUNTIME=native
   else echo "[!] need podman, docker, or a native cargo to build CH"; exit 2; fi
 fi
-ls "$PATCH_DIR"/*.patch >/dev/null 2>&1 || { echo "[!] no patches in $PATCH_DIR"; exit 2; }
 
-log "Cloning Cloud Hypervisor ${CH_VERSION}"
-rm -rf "$WORK"; git clone --depth 1 --branch "$CH_VERSION" \
-  https://github.com/cloud-hypervisor/cloud-hypervisor.git "$WORK"
+log "Cloning Platinum CH fork ${CH_REPO}@${CH_REF}"
+rm -rf "$WORK"; git clone --depth 1 --branch "$CH_REF" "$CH_REPO" "$WORK" \
+  || { echo "[!] clone failed — is $CH_REPO@$CH_REF reachable?"; exit 2; }
 
-# Apply the FULL patch series in lexical order (0001, 0002, …). Every .patch in
-# patches/ is part of the Platinum CH build — adding one here is all it takes to
-# ship it. Fail loudly if any patch doesn't apply cleanly (don't ship a binary
-# that silently dropped a fix).
-log "Applying patch series from $PATCH_DIR"
+# RECONCILE: the fork branch carries the UFFD/tsc/prefault fixes but may NOT carry
+# every Platinum patch (the v52.0-uffd-resnap-fix branch is missing the net.rs
+# RX-stall fix). Apply each patch in patches/ ONLY if it isn't already present —
+# `git apply --check` succeeds iff the patch would apply cleanly (i.e. not yet in
+# the tree). This makes the build complete regardless of how far the fork branch
+# has caught up.
+log "Reconciling Platinum patch series against $CH_REF"
 for p in "$PATCH_DIR"/*.patch; do
-  echo "  • $(basename "$p")"
-  git -C "$WORK" apply --verbose "$p" || { echo "[!] FAILED to apply $(basename "$p")"; exit 2; }
+  if git -C "$WORK" apply --check "$p" 2>/dev/null; then
+    echo "  • applying $(basename "$p") (absent on $CH_REF)"
+    git -C "$WORK" apply "$p" || { echo "[!] FAILED to apply $(basename "$p")"; exit 2; }
+  else
+    echo "  • $(basename "$p") already on $CH_REF — skip"
+  fi
 done
+# HARD gate: the RX-stall fix MUST be present (in the branch or just applied), or
+# every restored VM stalls ~35% — don't ship a binary that silently lacks it.
+grep -q "FAA patch (Platinum)\|register the TAP RX" "$WORK/virtio-devices/src/net.rs" 2>/dev/null \
+  || { echo "[!] FATAL: net.rs RX-stall fix absent after reconciliation"; exit 2; }
 
-# Build env quirk: the host/container cargo rejects workspace `resolver = "3"`
+# Build env quirk: the host/container cargo may reject workspace `resolver = "3"`
 # ("valid options are 1 or 2"). resolver 2 vs 3 only changes feature unification —
-# zero effect on the net.rs fix — so downgrade it to build. (Drop this once the
-# build toolchain accepts resolver 3.)
-sed -i 's/^resolver = "3"/resolver = "2"/' "$WORK/Cargo.toml"
+# no effect on the fixes — so downgrade if present. (No-op once the toolchain accepts 3.)
+sed -i 's/^resolver = "3"/resolver = "2"/' "$WORK/Cargo.toml" 2>/dev/null || true
 
 log "Building (${RUNTIME}; glibc; ~5-10 min)"
-cp "$PATCH_DIR"/*.patch "$WORK/" 2>/dev/null || true  # provenance markers
 if [ "$RUNTIME" = native ]; then
   # nice'd so a build on a (drained but live) host doesn't starve any VMs.
   ( cd "$WORK" && nice -n 19 cargo build --release --bin cloud-hypervisor )

@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# Install Cloud Hypervisor v51.1 + ch-remote + virtiofsd on the host.
-# virtiofsd is the user-space daemon that backs CH's --fs virtio-fs device:
-# it exports a host directory and CH attaches it as a virtio-fs share. The
-# guest mounts it at /mnt/dnah-share (see dnah-init + invm-agent).
+# Install Cloud Hypervisor + ch-remote + virtiofsd on the host. The PRIMARY binary
+# is the Platinum CH FORK built by build-patched-ch.sh (kortix-ai/cloud-hypervisor
+# @ v52.0-uffd-resnap-fix). The upstream download below is only a fallback if that
+# build can't run — and it MUST be v52.0, not v51.1: v51.1 has a vsock-boot
+# regression (guest registers PF_VSOCK but the CP→guest handshake times out → every
+# first spawn dies "guest not ready"). virtiofsd is the user-space daemon that backs
+# CH's --fs virtio-fs device; the guest mounts it at /mnt/dnah-share.
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
-CH_VERSION="${CH_VERSION:-v51.1}"
+# Fallback-download version ONLY. The patched fork (build-patched-ch.sh) is primary.
+CH_VERSION="${CH_VERSION:-v52.0}"
 VIRTIOFSD_VERSION="${VIRTIOFSD_VERSION:-v1.13.0}"
 ARCH=$(uname -m)
 INSTALL_DIR=/usr/local/bin
@@ -43,15 +47,18 @@ if command -v podman >/dev/null 2>&1 && [ -f "$HERE_CH/build-patched-ch.sh" ]; t
   if bash "$HERE_CH/build-patched-ch.sh" && [ -x "$HERE_CH/cloud-hypervisor" ]; then
     install -m0755 "$HERE_CH/cloud-hypervisor" ${INSTALL_DIR}/cloud-hypervisor
     install -m0755 "$HERE_CH/cloud-hypervisor" /var/dnah/data/builds/cloud-hypervisor-patched
-    ok "Installed RX-stall-patched cloud-hypervisor"
+    touch /var/dnah/data/builds/.ch-fork   # provenance: host-install skips rebuild iff present
+    ok "Installed RX-stall-patched cloud-hypervisor (Platinum fork)"
   elif [ -x /var/dnah/data/builds/cloud-hypervisor-patched ]; then
     install -m0755 /var/dnah/data/builds/cloud-hypervisor-patched ${INSTALL_DIR}/cloud-hypervisor
+    touch /var/dnah/data/builds/.ch-fork
     ok "Build failed; installed previously-built patched binary from /var/dnah/data/builds"
   else
     echo "[!] WARNING: patched CH build failed and no cached patched binary — using OFFICIAL cloud-hypervisor. SNAPSHOT-RESTORE RX WILL STALL ~35%. Re-run infra/ch/build-patched-ch.sh."
   fi
 elif [ -x /var/dnah/data/builds/cloud-hypervisor-patched ]; then
   install -m0755 /var/dnah/data/builds/cloud-hypervisor-patched ${INSTALL_DIR}/cloud-hypervisor
+  touch /var/dnah/data/builds/.ch-fork
   ok "Installed cached patched cloud-hypervisor (no podman to rebuild)"
 else
   echo "[!] WARNING: no podman + no cached patched binary — using OFFICIAL cloud-hypervisor (restore RX stalls). Apply infra/ch/build-patched-ch.sh later."
@@ -69,9 +76,14 @@ log "Installing virtiofsd via apt"
 # /usr/lib for the binary so the new path works without any other change.
 DEBIAN_FRONTEND=noninteractive apt-get install -y -q virtiofsd
 # Symlink into /usr/local/bin so older code paths that exec'd
-# /usr/local/bin/virtiofsd directly keep working.
-VFSD_REAL=$(command -v virtiofsd || find /usr/libexec /usr/lib -maxdepth 2 -name virtiofsd -executable 2>/dev/null | head -1)
-[ -n "$VFSD_REAL" ] || { echo "[!] virtiofsd not on PATH after apt install"; exit 2; }
+# /usr/local/bin/virtiofsd directly keep working. Resolve to the REAL apt binary
+# (-type f under /usr/libexec|/usr/lib), NOT `command -v` — host-install already
+# made /usr/local/bin/virtiofsd a symlink, so command -v returns THAT and we'd
+# `ln -sf x x` → self-referential loop ("Too many levels of symbolic links").
+VFSD_REAL=$(find /usr/libexec /usr/lib -maxdepth 2 -name virtiofsd -type f 2>/dev/null | head -1)
+[ -n "$VFSD_REAL" ] || VFSD_REAL=$(command -v virtiofsd)
+[ -n "$VFSD_REAL" ] && [ "$VFSD_REAL" != "${INSTALL_DIR}/virtiofsd" ] \
+  || { echo "[!] could not resolve the real virtiofsd binary"; exit 2; }
 ln -sf "$VFSD_REAL" "${INSTALL_DIR}/virtiofsd"
 
 log "Verifying"
