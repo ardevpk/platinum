@@ -1,7 +1,7 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { Hono } from 'hono';
-import { db, sql } from './db/client';
+import { db, sql, preflightDB } from './db/client';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { auth as betterAuth } from './auth/index';
 import { authRoute } from './api/auth';
@@ -1008,6 +1008,14 @@ app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
 // WebSocket bridge for /v1/sandboxes/:id/terminal — connects to in-VM agent on :18047,
 // sends {"op":"pty"} handshake then pipes raw bytes both ways.
 const port = parseInt(process.env.PORT ?? '3000');
+
+// FAA boot gate: prove Postgres is reachable BEFORE binding the port. A DB that's
+// unreachable or misconfigured (e.g. the pooler rejecting a startup parameter)
+// crashes the CP loud here — never a silently-degraded follower bound to :3000
+// with dead singletons. import.meta.main so importing this module (tests) never
+// triggers the exit. See db/client.ts preflightDB().
+if (import.meta.main) await preflightDB();
+
 console.log(`[control-plane] listening on :${port}`);
 
 initSnapshotSig();
