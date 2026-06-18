@@ -50,11 +50,16 @@ need_root
 REPO_DIR="${PT_REPO:-/opt/platinum}"
 [ -d "$REPO_DIR/hosts/host-agent" ] || { echo "repo not at $REPO_DIR — rsync it first"; exit 1; }
 
-log "1/7 apt deps (go, virtiofsd, nft, qemu, build deps)"
+log "1/7 apt deps (go, virtiofsd, nft, qemu, podman, zstd, build deps)"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
+# podman + zstd are LOAD-BEARING for the self-test, not optional: template builds
+# shell out to podman (pull/extract OCI images) and zstd decompresses the guest
+# kernel's .ko.zst modules before mkfs — without zstd the rootfs ships compressed
+# .ko's, dnah-init's insmod of vsock silently fails, and every first spawn dies
+# "in-VM agent didn't respond". A host missing either stays in 'verifying'.
 apt-get install -y -q --no-install-recommends \
-  golang-1.22 virtiofsd nftables qemu-utils \
+  golang-1.22 virtiofsd nftables qemu-utils podman zstd \
   e2fsprogs xfsprogs xfsdump bridge-utils iproute2 jq \
   build-essential ca-certificates curl unzip 2>&1 | tail -3
 [ -x /usr/lib/go-1.22/bin/go ] && ln -sf /usr/lib/go-1.22/bin/go /usr/local/bin/go
@@ -62,14 +67,23 @@ ln -sf /usr/libexec/virtiofsd /usr/local/bin/virtiofsd 2>/dev/null || true
 go version
 virtiofsd --version | head -1
 
-log "2/7 Cloud Hypervisor v51.1 from upstream"
-if ! command -v cloud-hypervisor >/dev/null 2>&1 || ! /usr/local/bin/cloud-hypervisor --version 2>&1 | grep -q v51.1; then
+log "2/7 Cloud Hypervisor v52.0 from upstream"
+# v52.0, NOT v51.1: stock v51.1 has a vsock-boot regression — the guest kernel
+# boots and registers PF_VSOCK but the host's CP→guest vsock handshake times out,
+# so invm-agent never answers and EVERY first spawn dies "guest not ready after
+# 15s" (verified on this AMS-2 host 2026-06-18; v52 boots the same guest in ~1.3s).
+# The dev fleet's migration-patched v52 build (cross-host live-migration / EVC) is
+# installed separately when HA is enabled — upstream v52.0 is correct for a single
+# host (the patches are orthogonal to vsock/boot).
+if ! command -v cloud-hypervisor >/dev/null 2>&1 || ! /usr/local/bin/cloud-hypervisor --version 2>&1 | grep -q v52; then
   cd /tmp
-  curl -fsSL --retry 3 "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v51.1/cloud-hypervisor-static" -o cloud-hypervisor
-  curl -fsSL --retry 3 "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v51.1/ch-remote-static" -o ch-remote
+  curl -fsSL --retry 3 "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v52.0/cloud-hypervisor-static" -o cloud-hypervisor
+  curl -fsSL --retry 3 "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v52.0/ch-remote-static" -o ch-remote
   chmod +x cloud-hypervisor ch-remote
-  install -m 0755 cloud-hypervisor /usr/local/bin/cloud-hypervisor
-  install -m 0755 ch-remote /usr/local/bin/ch-remote
+  # mv (not install) — atomic rename survives a "text file busy" when an old CH is
+  # still executing from the target path during a re-run.
+  install -m 0755 cloud-hypervisor /usr/local/bin/cloud-hypervisor.new && mv -f /usr/local/bin/cloud-hypervisor.new /usr/local/bin/cloud-hypervisor
+  install -m 0755 ch-remote /usr/local/bin/ch-remote.new && mv -f /usr/local/bin/ch-remote.new /usr/local/bin/ch-remote
 fi
 cloud-hypervisor --version
 
@@ -202,7 +216,12 @@ Environment=
 EnvironmentFile=/etc/dnah/host.env
 OVR
 systemctl daemon-reload
-systemctl enable --now platinum-host-agent
+systemctl enable platinum-host-agent
+# restart, NOT `enable --now`: --now only START-if-stopped, so an idempotent re-run
+# (new binary built in step 4, rewritten host.env) would leave the OLD agent running
+# with stale code/env. restart always applies the fresh build. KillMode=process keeps
+# any live VMs alive across it (recoverRunningVMs re-adopts them).
+systemctl restart platinum-host-agent
 
 # If the agent started with the bootstrap token but ADMIN_TOKEN was supplied
 # separately, swap it after first /register so the agent uses the long-lived
