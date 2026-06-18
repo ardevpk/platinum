@@ -46,49 +46,48 @@ if [ "${1:-}" != "" ] && [ "${2:-}" != "" ]; then
   exit 0
 fi
 
-# Single-arg / default mode: legacy CH-minimal kernel.
+# Single-arg / default mode: the host's OWN kernel as the guest kernel.
 DEST="${1:-/var/dnah/data/templates/_kernel/vmlinux}"
 mkdir -p "$(dirname "$DEST")"
 
-# Pin source. The historical default is Azure's CH-image mirror, which has 404'd
-# on cold installs. Override the URL with KERNEL_URL, and pin the exact build with
-# PT_VMLINUX_SHA256 — a changed/corrupt mirror must never silently ship a
-# mismatched kernel, since a wrong guest kernel bricks every VM (its in-guest
-# modules won't load).
-KERNEL_URL="${KERNEL_URL:-https://ch-images.azureedge.net/jammy-server-cloudimg-amd64-vmlinux}"
-
-if [ ! -f "$DEST" ]; then
-  TMP="$DEST.tmp.$$"
-  trap 'rm -f "$TMP"' EXIT
-  echo "▶ Downloading minimal vmlinux → $DEST"
-  # Atomic: download to a temp, validate, then mv — a partial/404 download must
-  # never leave a truncated 'vmlinux' in place. curl -f already fails on HTTP>=400;
-  # the size gate also catches a 200 that returned an HTML error/redirect page.
-  if curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused -o "$TMP" "$KERNEL_URL" \
-       && [ "$(stat -c%s "$TMP" 2>/dev/null || stat -f%z "$TMP" 2>/dev/null || echo 0)" -gt 1000000 ]; then
-    : # got a plausibly-real kernel (multi-MB, not an error page)
-  else
-    echo "! download failed/too small — extracting an ELF vmlinux from the host kernel instead"
-    # The old fallback `cp /boot/vmlinuz` shipped a COMPRESSED bzImage as
-    # 'vmlinux'; CH's ELF/PVH boot path needs a decompressed ELF. Use the
-    # kernel's own extract-vmlinux (same path the two-arg stock mode uses).
-    EXTRACT=$(find /usr/src /usr/share -name extract-vmlinux -type f 2>/dev/null | head -1)
-    if [ -z "$EXTRACT" ]; then
-      apt-get install -y -q linux-tools-common >/dev/null 2>&1 || true
-      EXTRACT=$(find /usr/src /usr/share -name extract-vmlinux -type f 2>/dev/null | head -1)
-    fi
-    [ -n "$EXTRACT" ] || { echo "ERROR: mirror down and no extract-vmlinux available — install linux-tools-common"; exit 1; }
-    "$EXTRACT" "/boot/vmlinuz-$(uname -r)" > "$TMP" || { echo "ERROR: extract-vmlinux failed"; exit 1; }
-  fi
-  # Optional pin: hard-fail on mismatch — never ship a kernel we didn't expect.
-  if [ -n "${PT_VMLINUX_SHA256:-}" ]; then
-    got=$(sha256sum "$TMP" | awk '{print $1}')
-    [ "$got" = "$PT_VMLINUX_SHA256" ] || { echo "ERROR: vmlinux sha256 $got != pinned $PT_VMLINUX_SHA256"; exit 1; }
-    echo "✓ sha256 matches pin"
-  fi
-  mv "$TMP" "$DEST"
-  trap - EXIT
+if [ -f "$DEST" ] && [ "$(stat -c%s "$DEST" 2>/dev/null || echo 0)" -gt 1000000 ]; then
+  ls -la "$DEST"; echo "✓ vmlinux already present at $DEST"; exit 0
 fi
+
+# DEFAULT = the host's own kernel bzImage (/boot/vmlinuz-$(uname -r)). Why this and
+# NOT a downloaded "CH-minimal" kernel:
+#   * Deterministic + reproducible — no external mirror. The old default (Azure's
+#     ch-images mirror) is DEAD (404s on every cold install), and an unproven
+#     extract-to-ELF was a wrong guess: CH boots a bzImage directly.
+#   * Modules MATCH. Template builds copy guest modules from /lib/modules/$(uname -r);
+#     using that exact kernel means vsock/virtio always insmod (a mismatched kernel
+#     bricks every VM — the in-guest modules won't load).
+#   * It's literally what the prod/dev hosts run (stock Ubuntu kernel bzImage).
+# Override with KERNEL_URL=<url> to fetch a specific kernel. NOTE: a multi-host
+# fleet must pin ONE kernel version across all hosts (snapshot portability) — use
+# the two-arg mode `get-vmlinux.sh <kver> <dest>` (Ubuntu archive) on every host.
+KVER="$(uname -r)"
+SRC="/boot/vmlinuz-$KVER"
+TMP="$DEST.tmp.$$"; trap 'rm -f "$TMP"' EXIT
+if [ -n "${KERNEL_URL:-}" ]; then
+  echo "▶ Downloading vmlinux from KERNEL_URL → $DEST"
+  curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused -o "$TMP" "$KERNEL_URL" \
+    || { echo "ERROR: KERNEL_URL download failed"; exit 1; }
+  [ "$(stat -c%s "$TMP" 2>/dev/null || echo 0)" -gt 1000000 ] \
+    || { echo "ERROR: downloaded kernel implausibly small (<1MB) — bad URL?"; exit 1; }
+elif [ -r "$SRC" ]; then
+  echo "▶ Using host kernel $SRC (bzImage; CH-bootable; modules match $KVER)"
+  cp "$SRC" "$TMP"
+else
+  echo "ERROR: $SRC not readable and no KERNEL_URL set — cannot source a guest kernel"; exit 1
+fi
+# Optional pin: hard-fail on mismatch — never ship a kernel we didn't expect.
+if [ -n "${PT_VMLINUX_SHA256:-}" ]; then
+  got=$(sha256sum "$TMP" | awk '{print $1}')
+  [ "$got" = "$PT_VMLINUX_SHA256" ] || { echo "ERROR: vmlinux sha256 $got != pinned $PT_VMLINUX_SHA256"; exit 1; }
+  echo "✓ sha256 matches pin"
+fi
+mv "$TMP" "$DEST"; trap - EXIT
 
 ls -la "$DEST"
 file "$DEST" 2>/dev/null || true
