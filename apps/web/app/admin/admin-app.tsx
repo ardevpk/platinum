@@ -2379,7 +2379,7 @@ const App = () => {
     (async () => {
       const r = await apiFetch('/internal/admin/overview.json', '').catch(() => null);
       if (r && r.ok) { setAuthed(true); setValidating(false); return; }
-      if (r && r.status === 403) setHint('Signed in, but your account is not an admin. Ask vukasin@kortix.ai for access.');
+      if (r && r.status === 403) setHint('Signed in, but this account is not a platform admin.');
       setValidating(false);
     })();
   }, []);
