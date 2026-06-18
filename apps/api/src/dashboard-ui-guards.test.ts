@@ -14,8 +14,8 @@
 //
 // Better Auth's email/password endpoints are sign-in/email and sign-up/email —
 // there is no /api/auth/login or /api/auth/signup. The bug lived in BOTH the
-// legacy static dashboard (apps/web/dashboard.html) and the live web-next
-// dashboard (apps/web-next/app/dashboard/page.tsx, lifted verbatim from it), so
+// legacy static dashboard (apps/web/dashboard.html) and the live web
+// dashboard (apps/web/app/dashboard/page.tsx, lifted verbatim from it), so
 // this guard checks both — the same way admin-ui-guards.test.ts covers both
 // admin panels. Neither web app has its own test runner, so the guard lives
 // here alongside apiError.test.ts's server.ts source-guard.
@@ -26,8 +26,7 @@ import { join } from 'node:path';
 const VALID_ENDPOINTS = new Set(['sign-in/email', 'sign-up/email']);
 
 const DASHBOARDS = [
-  ['legacy (apps/web)',  join(import.meta.dir, '../../web/dashboard.html')],
-  ['web-next',           join(import.meta.dir, '../../web-next/app/dashboard/page.tsx')],
+  ['web', join(import.meta.dir, '../../web/app/dashboard/page.tsx')],
 ] as const;
 
 for (const [name, path] of DASHBOARDS) {

@@ -78,7 +78,6 @@ aec_host_cpu_used_pct{ip="51.159.214.43"} 34.7    # actual
 aec_host_cpu_alloc_ratio{ip="51.159.214.43"} 0.16 # tickets sold
 ```
 
-Full methodology + per-VM cgroup fairness numbers + saturation timeline in [`PERF-REPORT-REALAPP.md`](PERF-REPORT-REALAPP.md).
 
 ### GPU sandboxes (preview)
 
@@ -185,7 +184,7 @@ Hypervisor boundary (KVM), per-org isolation on every endpoint (21/21 verified),
 ```
 apps/api/          control plane            (33 files · 12.7 k TS)
 apps/edge/         per-host reverse proxy   (1 file  · 0.7 k TS)
-apps/web/          dashboard + admin panel  (static HTML + JS, no build step)
+apps/web/          frontend — landing/dashboard/admin/docs (Next.js, on Vercel)
 hosts/host-agent/  CH lifecycle · vsock-rpc proxy · archive · volumes · GPU (24 files · 7.9 k Go)
 hosts/invm-agent/  in-VM RPC (exec · files · snapshot)                      (0.5 k Go)
 packages/          sdk-ts · sdk-py · cli · mcp

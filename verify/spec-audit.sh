@@ -509,7 +509,7 @@ green "Sandbox lifecycle API — POST create, GET, POST exec/stop/start/snapshot
 # the panel lives on web.<dom> so it can't leak HTML through the API CORS
 # perimeter. Probe the file the route would serve in code instead; absence
 # is the real failure mode.
-[ -f "$ROOT/apps/web/index.html" ] && pass "Web dashboard (apps/web/index.html — served at web.<dom>/_admin/)" || fail "Web dashboard"
+[ -f "$ROOT/apps/web/app/page.tsx" ] && pass "Web frontend (apps/web — Next.js, deployed on Vercel at platinum.dev)" || fail "Web frontend"
 
 # API + CLI + SDK
 [ -d "$ROOT/packages/sdk-ts" ] && [ -d "$ROOT/packages/sdk-py" ] && [ -d "$ROOT/packages/cli" ] \
