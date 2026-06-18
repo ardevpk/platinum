@@ -19,11 +19,12 @@ export interface RegionDef {
   datacenters: string[]; // internal DC codes (hosts.region values)
 }
 
-// Launch set. Both current EU datacenters pool under one public region so a
-// caller picking eu-west gets fr-par OR waw-3 with automatic fallback. Add
+// Launch set. The EU datacenters pool under one public region so a caller picking
+// eu-west gets any of them with automatic fallback. nl-ams (Scaleway Amsterdam,
+// AMS-2) is the prod cluster's DC — callers pick `eu-west`, never the raw DC. Add
 // us-east / etc. here as datacenters come online.
 export const REGIONS: Record<string, RegionDef> = {
-  'eu-west': { label: 'EU West', datacenters: ['fr-par', 'waw-3'] },
+  'eu-west': { label: 'EU West', datacenters: ['fr-par', 'waw-3', 'nl-ams'] },
 };
 
 // Every internal DC code that belongs to some public region.
