@@ -116,15 +116,30 @@ func main() {
 	}
 
 	// Vsock listen. Retries cover the boot-time race where the kernel hasn't
-	// finished probing virtio-vsock yet (the device shows up a few ms after
-	// userspace starts). 50×20 ms = 1 s — well under any reasonable budget.
+	// finished probing virtio-vsock yet (/dev/vsock appears after the device is
+	// bound). The old 50×20 ms = 1 s budget was TOO TIGHT: on some host/CH/kernel
+	// combos the probe lands right at ~1 s, making this a coin flip — invm-agent
+	// Fatalf'd and killed the guest ("not ready after 15s") about half the time
+	// while binding fine (~1.3 s) the rest. Waiting costs nothing; dying costs a
+	// failed spawn — so retry GENEROUSLY (up to 30 s) and only give up if vsock is
+	// genuinely never coming.
 	var l net.Listener
-	for tries := 0; tries < 50; tries++ {
-		var err error
-		l, err = vsock.Listen(uint32(guestPort), nil)
-		if err == nil { break }
-		if tries == 49 { log.Fatalf("vsock listen %d: %v", guestPort, err) }
-		time.Sleep(20 * time.Millisecond)
+	{
+		deadline := time.Now().Add(30 * time.Second)
+		for attempt := 1; ; attempt++ {
+			var err error
+			l, err = vsock.Listen(uint32(guestPort), nil)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				log.Fatalf("vsock listen %d: not ready after 30s: %v", guestPort, err)
+			}
+			if attempt%40 == 0 {
+				log.Printf("[invm-agent] waiting for vsock (attempt %d): %v", attempt, err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 	}
 	defer l.Close()
 	log.Printf("[invm-agent] ready on vsock:%d (cid=any)", guestPort)
