@@ -3,7 +3,7 @@
 import { Hono } from 'hono';
 import { db, sql, preflightDB } from './db/client';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
-import { auth as betterAuth } from './auth/index';
+import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
 import { hostsRoute } from './api/hosts';
@@ -1015,6 +1015,9 @@ const port = parseInt(process.env.PORT ?? '3000');
 // with dead singletons. import.meta.main so importing this module (tests) never
 // triggers the exit. See db/client.ts preflightDB().
 if (import.meta.main) await preflightDB();
+// Bootstrap platform admins from PT_ADMIN_EMAILS (idempotent, config-driven —
+// replaces manual `UPDATE bauth_user SET role='admin'` on fresh clusters).
+if (import.meta.main) await reconcileAdminEmails();
 
 console.log(`[control-plane] listening on :${port}`);
 

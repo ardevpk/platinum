@@ -13,7 +13,7 @@ import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { organization, admin, bearer } from 'better-auth/plugins';
 import { ulid } from 'ulid';
-import { eq } from 'drizzle-orm';
+import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import * as schema from './schema';
 
@@ -115,16 +115,34 @@ export const auth = betterAuth({
   databaseHooks: {
     user: {
       create: {
-        // Domain allowlist — gate ALL signup paths (email/password AND OAuth
-        // first-time-signin) by email domain. Empty/unset = no restriction.
-        // Comma-separated, case-insensitive. Existing users sign in unaffected
-        // because this fires only on user.create, not on session create.
+        // Signup gate — the single source of truth for who may create an
+        // account. Runs on EVERY new account (email/password AND OAuth
+        // first-sign-in). Existing users sign in unaffected: this fires only on
+        // user.create, never on session create.
         before: async (user) => {
-          const raw = (process.env.PT_SIGNUP_DOMAIN_ALLOWLIST ?? '').trim();
-          if (!raw) return { data: user };
-          const allowed = raw.toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
-          const domain = (user.email ?? '').toLowerCase().split('@')[1] ?? '';
-          if (!allowed.includes(domain)) {
+          const email = (user.email ?? '').toLowerCase();
+          const list = (v?: string) =>
+            (v ?? '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+
+          // Founder bootstrap — PT_ADMIN_EMAILS may always create an account and
+          // are granted platform admin at creation. This is the ONLY way the
+          // first admin comes to exist on a fresh cluster (no manual SQL).
+          // Already-existing admin emails are reconciled in reconcileAdminEmails().
+          if (list(process.env.PT_ADMIN_EMAILS).includes(email)) {
+            return { data: { ...user, role: 'admin' } };
+          }
+
+          // Mode gate — closed/invite-only block ALL self-serve signups. Better
+          // Auth's emailAndPassword.disableSignUp only covers email/password, so
+          // OAuth (Google) signups MUST be blocked here too or "no signups" leaks.
+          const mode = (process.env.PT_SIGNUP_MODE ?? 'open').toLowerCase();
+          if (mode === 'closed' || mode === 'invite-only') {
+            throw new Error(`Signups are currently restricted. Contact the team if you need access.`);
+          }
+
+          // Open mode — optional email-domain allowlist (comma-separated).
+          const allowed = list(process.env.PT_SIGNUP_DOMAIN_ALLOWLIST);
+          if (allowed.length && !allowed.includes(email.split('@')[1] ?? '')) {
             throw new Error(`Signups are currently restricted. Contact the team if you need access.`);
           }
           return { data: user };
@@ -232,5 +250,31 @@ export const auth = betterAuth({
     bearer(),
   ],
 });
+
+// Promote any PT_ADMIN_EMAILS users that already exist to platform admin, on
+// boot. Idempotent + config-driven so admin bootstrap is reproducible and never
+// needs a manual SQL poke: the create hook handles brand-new founder signups,
+// this catches accounts that predate the env being set (e.g. the first founder
+// who signed up before PT_ADMIN_EMAILS was configured).
+export async function reconcileAdminEmails(): Promise<void> {
+  const admins = (process.env.PT_ADMIN_EMAILS ?? '')
+    .toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+  if (!admins.length) return;
+  try {
+    const promoted = await db
+      .update(schema.bauthUser)
+      .set({ role: 'admin' })
+      .where(and(
+        inArray(sql`lower(${schema.bauthUser.email})`, admins),
+        or(isNull(schema.bauthUser.role), ne(schema.bauthUser.role, 'admin')),
+      ))
+      .returning({ email: schema.bauthUser.email });
+    if (promoted.length) {
+      console.log(`[bauth] platform-admin bootstrap: promoted ${promoted.map((r) => r.email).join(', ')}`);
+    }
+  } catch (e: any) {
+    console.warn('[bauth] reconcileAdminEmails failed:', e?.message);
+  }
+}
 
 export type Auth = typeof auth;
