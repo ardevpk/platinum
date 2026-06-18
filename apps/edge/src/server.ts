@@ -8,7 +8,19 @@
 import postgres from 'postgres';
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
-const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum');
+// Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
+// transaction pooler (PlanetScale PSBouncer): server-side prepared statements
+// can't be reused across pooled connections. Harmless on a direct connection
+// (small per-query parse cost). The timeouts stop a slow query from pinning a
+// pooled connection forever and exhausting the shared connection budget.
+const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum', {
+  max: parseInt(process.env.EDGE_DB_POOL_MAX ?? '16'),
+  idle_timeout: 30,
+  max_lifetime: 60 * 30,
+  connect_timeout: 5,
+  prepare: false,
+  connection: { statement_timeout: 30000, application_name: 'platinum-edge' } as any,
+});
 const CACHE_TTL_MS = 200;
 
 type Route = {
