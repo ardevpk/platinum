@@ -43,6 +43,13 @@ describe('Platinum SDK e2e', () => {
     const body = await fetch(exp.url).then(r => r.text());
     expect(body).toContain('via-sdk');
 
+    // files.list must return a real array (regression guard: it used to leak the
+    // raw { ok, entries } envelope, so `.map`/iteration broke for every caller).
+    await sbx.files.write('/tmp/sdk-list.txt', 'x');
+    const entries = await sbx.files.list('/tmp');
+    expect(Array.isArray(entries)).toBe(true);
+    expect(entries.some((e) => e.name === 'sdk-list.txt')).toBe(true);
+
     await sbx.delete();
   }, 60_000);
 });

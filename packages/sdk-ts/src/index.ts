@@ -436,8 +436,14 @@ export class Sandbox {
     delete: async (path: string): Promise<void> => {
       await this.client.request('DELETE', `/v1/sandboxes/${this.id}/files`, undefined, { query: { path } });
     },
-    list:  async (path: string): Promise<Array<{ name: string; type: string; size: number }>> =>
-      this.client.request('GET', `/v1/sandboxes/${this.id}/files/list`, undefined, { query: { path } }),
+    list:  async (path: string): Promise<Array<{ name: string; size: number; mode: number; is_dir: boolean }>> => {
+      // The API returns { ok, entries } (entries omitted when the dir is empty),
+      // NOT a bare array — unwrap it so callers can iterate the result directly.
+      const r = await this.client.request<{ ok: boolean; entries?: Array<{ name: string; size: number; mode: number; is_dir: boolean }>; error?: string }>(
+        'GET', `/v1/sandboxes/${this.id}/files/list`, undefined, { query: { path } });
+      if (r && r.ok === false) throw new PlatinumError(0, r, (r as { error?: string }).error || `files.list ${path} failed`);
+      return r?.entries ?? [];
+    },
     stat:  async (path: string): Promise<{ size: number; mode: string; mtime_ms: number }> =>
       this.client.request('GET', `/v1/sandboxes/${this.id}/files/stat`, undefined, { query: { path } }),
     mkdir: async (path: string): Promise<void> => {
