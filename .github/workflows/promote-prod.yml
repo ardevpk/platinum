@@ -27,6 +27,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write   # to dispatch deploy-cp.yml after the promotion push
 
 jobs:
   promote:
@@ -53,8 +54,17 @@ jobs:
           fi
           git merge --ff-only "$TARGET"
           git push origin HEAD:prod
+      - name: Deploy prod
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A GITHUB_TOKEN push does NOT trigger deploy-cp's push event
+          # (anti-recursion), so dispatch it explicitly on the prod ref —
+          # workflow_dispatch DOES fire with GITHUB_TOKEN. deploy-cp resolves
+          # ref=prod → PROD_CP_HOSTS and rolls those nodes (blue-green, gated).
+          gh workflow run deploy-cp.yml --ref prod
           {
             echo "### Promoted to prod"
-            echo "- target: \`${TARGET}\`"
-            echo "- \`deploy-cp.yml\` will now roll the prod CP nodes (\`PROD_CP_HOSTS\`)."
+            echo "- prod now at \`$(git rev-parse --short HEAD)\`"
+            echo "- dispatched \`deploy-cp.yml\` on \`prod\` → rolls \`PROD_CP_HOSTS\` (pt-cp)."
           } >> "$GITHUB_STEP_SUMMARY"
