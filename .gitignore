@@ -35,6 +35,9 @@ logs/
 tmp/
 .cache/
 
+# Operator-local prod fleet list (infra/hosts.fleet.example is committed)
+infra/hosts.fleet
+
 # Build / artifacts
 *.tar.gz
 *.tar.zst

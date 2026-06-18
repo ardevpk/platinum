@@ -9,6 +9,15 @@
 #   PROVIDER=aws  PROVIDER_INSTANCE_ID=i-...  PROVIDER_REGION=us-east-2 \
 #   bash infra/scripts/host-install.sh
 #
+# Split-box (separate CP box — the production layout): also pass
+#   PT_VSOCK_RPC=1 \
+#   PT_VSOCK_RPC_TOKEN=<same value as the CP's PT_VSOCK_PROXY_TOKEN> \
+#   PT_CP_IP=<control-plane public IP>          # nft-allowlists :18048 to it
+# and this script auto-generates the vsock-rpc TLS cert (ECDSA P-256, CA:TRUE —
+# the one footgun that silently excludes a host from scheduling), turns on the
+# :18048 proxy, firewalls it to the CP, and prints the cert + the exact command
+# to register it in the CP's PT_VSOCK_PROXY_CA bundle. See docs/prod-bringup-runbook.md.
+#
 # Idempotent: re-runs cleanly on an already-installed host (apt-get is a no-op,
 # host-agent build replaces the binary, systemd unit is rewritten, host-agent
 # re-registers under the same host_id from /var/lib/daytonah/host-id).
@@ -24,6 +33,9 @@
 set -euo pipefail
 : "${PT_BOOTSTRAP_TOKEN:?set PT_BOOTSTRAP_TOKEN}"
 : "${PT_API_URL:=https://api.platinum.dev}"
+# Split-box deploys (the prod layout, CP on its own box) turn on the :18048
+# vsock-rpc proxy. Default OFF so single-box installs are unchanged.
+PT_VSOCK_RPC="${PT_VSOCK_RPC:-0}"
 PROVIDER="${PROVIDER:-manual}"
 PROVIDER_INSTANCE_ID="${PROVIDER_INSTANCE_ID:-}"
 PROVIDER_REGION="${PROVIDER_REGION:-}"
@@ -103,8 +115,61 @@ if [ -n "${PT_CP_DIRECT_IP:-}" ]; then
   log "pinned $CP_HOST -> $PT_CP_DIRECT_IP (bypassing CDN for host<->CP traffic)"
 fi
 
+# ── Split-box only: vsock-rpc TLS cert (CA:TRUE) + :18048 proxy ───────────────
+# The cert MUST be self-signed with basicConstraints=critical,CA:TRUE — the CP
+# pins each host cert as its own trust anchor, and a CA:FALSE cert is rejected
+# (x509 self-signed-certificate), SILENTLY excluding the host from scheduling.
+# That bug (waw-3) cost ~3 weeks; generating the cert here removes the chance of
+# a hand-rolled openssl forgetting the flag. ECDSA P-256 — Bun's TLS client
+# rejects ed25519. SAN binds the cert to this host's public IP.
+VSOCK_CERT=/etc/platinum/tls/host-vsock.crt
+VSOCK_KEY=/etc/platinum/tls/host-vsock.key
+if [ "$PT_VSOCK_RPC" = "1" ]; then
+  : "${PT_VSOCK_RPC_TOKEN:?split-box (PT_VSOCK_RPC=1) needs PT_VSOCK_RPC_TOKEN — must equal the CP PT_VSOCK_PROXY_TOKEN}"
+  : "${PT_CP_IP:?split-box needs PT_CP_IP — the control-plane IP allowed to reach :18048}"
+  log "4.5/7 vsock-rpc TLS cert (CA:TRUE) + :18048 proxy firewalled to $PT_CP_IP"
+  mkdir -p /etc/platinum/tls
+  if [ ! -s "$VSOCK_CERT" ] || [ ! -s "$VSOCK_KEY" ]; then
+    PUBIP="${PUBLIC_IP:-$(curl -fsS --retry 3 https://api.ipify.org || echo)}"
+    [ -n "$PUBIP" ] || { echo "could not determine public IP for the cert SAN — set PUBLIC_IP"; exit 1; }
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+      -keyout "$VSOCK_KEY" -out "$VSOCK_CERT" \
+      -subj '/CN=platinum-host-vsock-proxy' \
+      -addext 'basicConstraints=critical,CA:TRUE' \
+      -addext "subjectAltName=IP:$PUBIP,IP:127.0.0.1" \
+      -days 825
+    chmod 600 "$VSOCK_KEY"; chmod 644 "$VSOCK_CERT"
+    log "generated $VSOCK_CERT (CA:TRUE, SAN IP:$PUBIP)"
+  else
+    log "vsock cert already present at $VSOCK_CERT — keeping it"
+  fi
+  # Lock :18048 to the CP IP only (L4 firewall — layer 1 of the proxy's
+  # defence-in-depth). daytonah_filter already exists (step 3). Put the rules in
+  # a dedicated chain we flush each run → fully idempotent even if PT_CP_IP changed.
+  nft list chain inet daytonah_filter input >/dev/null 2>&1 \
+    || nft add chain inet daytonah_filter input '{ type filter hook input priority 0; policy accept; }'
+  nft list chain inet daytonah_filter vsock_rpc >/dev/null 2>&1 \
+    && nft flush chain inet daytonah_filter vsock_rpc \
+    || nft add chain inet daytonah_filter vsock_rpc
+  nft list chain inet daytonah_filter input | grep -q 'jump vsock_rpc' \
+    || nft add rule inet daytonah_filter input tcp dport 18048 jump vsock_rpc
+  nft add rule inet daytonah_filter vsock_rpc ip saddr "$PT_CP_IP" accept
+  nft add rule inet daytonah_filter vsock_rpc drop
+fi
+
 log "5/7 /etc/dnah/host.env (provider tags survive reboots → host-agent re-registers w/ same provenance)"
+# The host→CP bearer. The bootstrap token (PT_BOOTSTRAP_TOKEN) is SINGLE-USE: it
+# is consumed by /register, so it must not become the permanent ADMIN_TOKEN — a
+# host left on a consumed bootstrap token 401s on the next /commands/poll. For
+# prod always pass PT_ADMIN_TOKEN explicitly (the long-lived shared admin token);
+# the bootstrap-only fallback below exists only for the self-register flow, which
+# requires the sed-swap further down to replace it post-register.
 ADMIN_TOKEN="${PT_ADMIN_TOKEN:-$PT_BOOTSTRAP_TOKEN}"
+if [ -z "${PT_ADMIN_TOKEN:-}" ]; then
+  echo "  ! PT_ADMIN_TOKEN unset — using the single-use bootstrap token as ADMIN_TOKEN."
+  echo "    This only works if the host self-registers (CP mints a per-host key);"
+  echo "    pass PT_ADMIN_TOKEN for a long-lived bearer (recommended for prod)."
+fi
 cat > /etc/dnah/host.env <<HOSTENV
 CONTROL_PLANE_URL=$PT_API_URL
 ADMIN_TOKEN=$ADMIN_TOKEN
@@ -115,6 +180,17 @@ PROVIDER_INSTANCE_ID=$PROVIDER_INSTANCE_ID
 PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
 HOSTENV
+# Split-box: wire the proxy on. PT_VSOCK_RPC_TOKEN is a DEDICATED secret (matches
+# the CP's PT_VSOCK_PROXY_TOKEN) so the :18048 exec surface doesn't ride on the
+# shared ADMIN_TOKEN — the host-agent prefers it over ADMIN_TOKEN for the proxy.
+if [ "$PT_VSOCK_RPC" = "1" ]; then
+  cat >> /etc/dnah/host.env <<HOSTENV
+PT_VSOCK_RPC_LISTEN=:18048
+PT_VSOCK_RPC_TLS_CERT=$VSOCK_CERT
+PT_VSOCK_RPC_TLS_KEY=$VSOCK_KEY
+PT_VSOCK_RPC_TOKEN=$PT_VSOCK_RPC_TOKEN
+HOSTENV
+fi
 chmod 0600 /etc/dnah/host.env
 
 log "6/7 systemd unit + start"
@@ -144,3 +220,27 @@ journalctl -u platinum-host-agent --since '20 seconds ago' --no-pager | tail -20
 
 log "done. provider=$PROVIDER instance=$PROVIDER_INSTANCE_ID region=$PROVIDER_REGION"
 ls /sys/bus/pci/drivers/vfio-pci/ 2>&1 | grep '^0000:' || echo '(no vfio-pci devices — gpu_total=0)'
+
+# Split-box: the host serves :18048 but the CP won't trust it until its cert is
+# in the CP's PT_VSOCK_PROXY_CA bundle. Print the cert + the exact command so the
+# operator can't forget the second half (the other source of silent exclusion).
+if [ "$PT_VSOCK_RPC" = "1" ]; then
+  echo
+  echo "════════════════════════════════════════════════════════════════════════"
+  echo " ACTION REQUIRED on the control-plane box — register this host's vsock cert"
+  echo "════════════════════════════════════════════════════════════════════════"
+  echo " Until you do this, the CP's :18048 reachability probe REJECTS this host"
+  echo " (x509 self-signed) and the scheduler silently excludes it."
+  echo
+  echo " 1. Append this PEM to the CP's PT_VSOCK_PROXY_CA bundle:"
+  echo "    ----------------------------------------------------------------"
+  cat "$VSOCK_CERT"
+  echo "    ----------------------------------------------------------------"
+  echo " 2. On the CP, with the bundle path from /etc/platinum.env PT_VSOCK_PROXY_CA:"
+  echo "      cat >> \$PT_VSOCK_PROXY_CA   # paste the PEM above, then Ctrl-D"
+  echo "      sudo systemctl restart platinum-control-plane@<active-color>"
+  echo "    (the CA bundle is read once at boot — the CP must restart to pick it up)"
+  echo " 3. Confirm: within ~30s the host should flip to proxy_reachable in"
+  echo "      GET /v1/admin/hosts  (and stop being excluded from scheduling)."
+  echo "════════════════════════════════════════════════════════════════════════"
+fi
