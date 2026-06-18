@@ -49,11 +49,16 @@ const chBinary = "/usr/local/bin/cloud-hypervisor"
 var (
 	cpURL      = envOr("CONTROL_PLANE_URL", "http://127.0.0.1:3000")
 	adminToken = envOr("ADMIN_TOKEN", "dev_admin_token_change_me")
-	// host→CP credential. Prefer a per-host pt_live_… key (scopes host:*, name
-	// host:<id>) so the CP can bind it to this host id and reject cross-host
-	// impersonation. Falls back to ADMIN_TOKEN during migration; once PT_HOST_KEY
-	// is set on every host the shared ADMIN_TOKEN can be dropped from host env.
-	hostKey    = envOr("PT_HOST_KEY", adminToken)
+	// host→CP credential OVERRIDE. When PT_HOST_KEY is set it pins the outbound
+	// bearer (operator escape hatch). When EMPTY (the default) the bearer tracks
+	// adminToken via bearerToken() — and adminToken becomes the per-host pt_live_…
+	// key (scopes host:*, name host:<id>) the CP mints at bootstrap /register,
+	// which we persist and re-adopt on restart. That's required: the CP's
+	// hostSelfGuard is fail-closed and rejects the shared ADMIN_TOKEN (hostId=null)
+	// on host-self routes. Freezing hostKey to the boot token here (the old code)
+	// left every poll authenticating as the consumed bootstrap / shared token →
+	// 403 "host credential not authorized for this host id".
+	hostKey    = envOr("PT_HOST_KEY", "")
 	hostID     = envOr("HOST_ID", "")
 	region     = envOr("REGION", "fr-par")
 	zone       = envOr("ZONE", "fr-par-2")
@@ -2982,6 +2987,19 @@ func postJSON(path string, body, out any) error {
 	return postJSONTimeout(path, body, out, 30*time.Second)
 }
 
+// bearerToken is the Authorization bearer for every host→CP call, computed PER
+// REQUEST so a key minted mid-process is used immediately. PT_HOST_KEY pins it
+// (override); otherwise it tracks adminToken — the env token at boot, then the
+// per-host api key the CP returns from bootstrap /register (adminToken=resp.ApiKey)
+// and that loadHostKey re-adopts on restart. This is what lets a host authenticate
+// as its own host id without manual key juggling.
+func bearerToken() string {
+	if hostKey != "" {
+		return hostKey
+	}
+	return adminToken
+}
+
 func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
 	var buf bytes.Buffer
 	if body != nil {
@@ -2991,7 +3009,7 @@ func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+hostKey)
+	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: timeout}).Do(req)
 	if err != nil {
