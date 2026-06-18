@@ -68,7 +68,10 @@ jobs:
           else
             echo "env=staging" >> "$GITHUB_OUTPUT"
             hosts="${{ vars.STAGING_CP_HOSTS }}"
-            [ -n "$hosts" ] || hosts="pt-cp=${{ vars.CP_SSH_HOST }}"
+            # Fallback alias is staging-cp, NEVER pt-cp: 'pt-cp' is reserved for the
+            # production box only, so a misconfig can't deploy to the dnah/dev box
+            # under the prod name (which is exactly how an earlier deploy went astray).
+            [ -n "$hosts" ] || hosts="staging-cp=${{ vars.CP_SSH_HOST }}"
             echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
             kh="${{ vars.STAGING_CP_KNOWN_HOSTS }}"
             [ -n "$kh" ] || kh="${{ vars.CP_SSH_KNOWN_HOSTS }}"
