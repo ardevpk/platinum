@@ -1,0 +1,8 @@
+# Production sandbox-host fleet for infra/deploy-hosts.sh.
+# Copy to infra/hosts.fleet (gitignored) and list one ssh alias per line.
+# Each alias must resolve in your ~/.ssh/config to the right host + IdentityFile.
+# Blank lines and # comments are ignored; trailing # comments are stripped.
+#
+# Example:
+#   pt-host-ams-1        # EM-I520E, nl-ams
+#   pt-host-ams-2        # added when scaling past one host

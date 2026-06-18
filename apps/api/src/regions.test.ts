@@ -10,7 +10,7 @@ import {
 
 // The datacenters live in prod TODAY (hosts.region). If a new DC is added it
 // MUST be mapped into a public region here, or public-region placement skips it.
-const LIVE_DATACENTERS = ['fr-par', 'waw-3'];
+const LIVE_DATACENTERS = ['fr-par', 'waw-3', 'nl-ams'];
 
 test('every public region maps to ≥1 datacenter', () => {
   for (const [key, def] of Object.entries(REGIONS)) {

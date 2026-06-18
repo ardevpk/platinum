@@ -18,13 +18,17 @@
 #     "this is what's on prod" check.
 #
 # Usage:
-#   infra/deploy-hosts.sh                    # every host alias matching dnah-h*
-#   infra/deploy-hosts.sh dnah-h1 dnah-h2    # explicit subset
+#   infra/deploy-hosts.sh                    # the configured fleet (see below)
+#   infra/deploy-hosts.sh host-a host-b      # explicit subset (ssh aliases verbatim)
+#   PT_HOST_FLEET="host-a host-b" infra/deploy-hosts.sh   # override the fleet
 #
-# Resolution:
-#   - With no args: discovers from `~/.ssh/config` (any Host alias matching
-#     ^dnah-h[0-9]+$).
-#   - With args: uses them as ssh aliases verbatim.
+# Fleet resolution (no-arg case), first match wins:
+#   1. $PT_HOST_FLEET            — space-separated ssh aliases
+#   2. infra/hosts.fleet         — one ssh alias per line (# comments / blanks ok)
+#   3. the dev default below     — back-compat for the original 3-host domain
+# Each entry must be an ssh alias your ~/.ssh/config can resolve (right host +
+# IdentityFile). This used to grep ~/.ssh/config for ^dnah-h[0-9]+, which
+# SILENTLY SKIPPED any host without that naming (waw-3) — hence the explicit list.
 #
 # Idempotent. Re-running on an up-to-date host is a fast rsync no-op.
 
@@ -37,23 +41,27 @@ log() { printf "\033[36m▶ %s\033[0m\n" "$*"; }
 ok()  { printf "\033[32m✓ %s\033[0m\n" "$*"; }
 warn(){ printf "\033[33m! %s\033[0m\n" "$*"; }
 
-# Canonical prod fleet. The no-arg default rolls EVERY production host. This used
-# to grep ~/.ssh/config for ^Host dnah-h[0-9]+, which SILENTLY SKIPPED waw-3 (it
-# has no dnah-h* alias) — leaving it on stale code with zero warning. Keep this
-# list in sync when hosts are added/removed; passing explicit args overrides it.
-FLEET=(dnah-h1 dnah-h2 waw-3)
+# Dev-domain default — overridden by $PT_HOST_FLEET or infra/hosts.fleet (see
+# header). Kept only so the original 3-host domain still rolls with no config.
+DEV_DEFAULT_FLEET=(dnah-h1 dnah-h2 waw-3)
+FLEET_FILE="$REPO_ROOT/infra/hosts.fleet"
 if [ "$#" -gt 0 ]; then
-  HOSTS=("$@")
+  HOSTS=("$@")                                   # explicit subset
+elif [ -n "${PT_HOST_FLEET:-}" ]; then
+  read -r -a HOSTS <<< "$PT_HOST_FLEET"          # env override
+  log "fleet from \$PT_HOST_FLEET"
+elif [ -f "$FLEET_FILE" ]; then
+  HOSTS=()                                       # one alias per line (bash 3.2-safe)
+  while IFS= read -r line; do
+    line="${line%%#*}"; line="$(echo "$line" | xargs)"
+    [ -n "$line" ] && HOSTS+=("$line")
+  done < "$FLEET_FILE"
+  log "fleet from $FLEET_FILE"
 else
-  HOSTS=("${FLEET[@]}")
+  HOSTS=("${DEV_DEFAULT_FLEET[@]}")
+  warn "no \$PT_HOST_FLEET and no $FLEET_FILE — using the dev-domain default (${DEV_DEFAULT_FLEET[*]}). Create infra/hosts.fleet for prod."
 fi
-[ "${#HOSTS[@]}" -gt 0 ] || { echo "no hosts to roll"; exit 1; }
-# Loud sanity check: if rolling the default fleet, make sure waw-3 is in it (the
-# historical silent-skip). A missing waw-3 means a partial fleet — refuse quietly
-# rolling on without it unless the caller explicitly chose a subset.
-if [ "$#" -eq 0 ] && ! printf '%s\n' "${HOSTS[@]}" | grep -qx 'waw-3'; then
-  warn "default fleet does not include waw-3 — it would be left on stale code (the old silent-skip bug). Add it to FLEET."
-fi
+[ "${#HOSTS[@]}" -gt 0 ] || { echo "no hosts to roll (empty fleet)"; exit 1; }
 log "rolling ${#HOSTS[@]} host(s): ${HOSTS[*]}"
 
 # Pre-flight: dist binaries must be the linux/amd64 ones that
