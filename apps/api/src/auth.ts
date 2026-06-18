@@ -265,7 +265,18 @@ async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
     if (!sess?.user) return null;
     const user = sess.user as any;
     const session = sess.session as any;
+    // getSession() can serve a cookie-cached session (cookieCache, 30s TTL in
+    // auth/index.ts) whose activeOrganizationId is STALE for up to 30s after an
+    // org switch — making the switcher look broken (the dropdown AND every
+    // org-scoped read stay on the old org). Read the authoritative active org
+    // straight from bauth_session, where /orgs/switch writes it synchronously,
+    // so a switch reflects on the very next request. One indexed PK lookup.
     let resolvedOrgId = session.activeOrganizationId as string | null;
+    if (session.id) {
+      const [fresh] = await db.select({ activeOrganizationId: bauthSession.activeOrganizationId })
+        .from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
+      if (fresh) resolvedOrgId = fresh.activeOrganizationId;
+    }
     let orgRole: AuthCtx['orgRole'] | undefined;
     if (resolvedOrgId) {
       const [m] = await db.select().from(bauthMember).where(and(
