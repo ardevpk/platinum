@@ -146,14 +146,19 @@ if [ "$PT_VSOCK_RPC" = "1" ]; then
   if [ ! -s "$VSOCK_CERT" ] || [ ! -s "$VSOCK_KEY" ]; then
     PUBIP="${PUBLIC_IP:-$(curl -fsS --retry 3 https://api.ipify.org || echo)}"
     [ -n "$PUBIP" ] || { echo "could not determine public IP for the cert SAN — set PUBLIC_IP"; exit 1; }
+    # The SAN MUST list every IP the CP might dial :18048 on — the CP verifies the
+    # cert against the connection IP. When PT_INTERNAL_IP is set (private network),
+    # include it too, or CP→host RPC over the private path fails
+    # ERR_TLS_CERT_ALTNAME_INVALID and the host is excluded from scheduling.
+    SAN="IP:$PUBIP,IP:127.0.0.1${PT_INTERNAL_IP:+,IP:$PT_INTERNAL_IP}"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
       -keyout "$VSOCK_KEY" -out "$VSOCK_CERT" \
       -subj '/CN=platinum-host-vsock-proxy' \
       -addext 'basicConstraints=critical,CA:TRUE' \
-      -addext "subjectAltName=IP:$PUBIP,IP:127.0.0.1" \
+      -addext "subjectAltName=$SAN" \
       -days 825
     chmod 600 "$VSOCK_KEY"; chmod 644 "$VSOCK_CERT"
-    log "generated $VSOCK_CERT (CA:TRUE, SAN IP:$PUBIP)"
+    log "generated $VSOCK_CERT (CA:TRUE, SAN $SAN)"
   else
     log "vsock cert already present at $VSOCK_CERT — keeping it"
   fi
@@ -194,6 +199,13 @@ PROVIDER_INSTANCE_ID=$PROVIDER_INSTANCE_ID
 PROVIDER_REGION=$PROVIDER_REGION
 PROVIDER_ID=$PROVIDER_ID
 HOSTENV
+# Private-network IP (optional). Reported on register; the CP prefers it for the
+# :18048 control-plane RPC (lower latency, no public egress, isolated). Empty = the
+# CP uses the public IP. For a private-net host, also point CONTROL_PLANE_URL at the
+# CP's private IP so the poll/heartbeat rides the PN too.
+if [ -n "${PT_INTERNAL_IP:-}" ]; then
+  echo "PT_INTERNAL_IP=$PT_INTERNAL_IP" >> /etc/dnah/host.env
+fi
 # Split-box: wire the proxy on. PT_VSOCK_RPC_TOKEN is a DEDICATED secret (matches
 # the CP's PT_VSOCK_PROXY_TOKEN) so the :18048 exec surface doesn't ride on the
 # shared ADMIN_TOKEN — the host-agent prefers it over ADMIN_TOKEN for the proxy.
