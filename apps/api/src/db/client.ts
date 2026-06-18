@@ -27,6 +27,10 @@ export const sql = postgres(url, {
   idle_timeout: 30,
   max_lifetime: 60 * 30,
   connect_timeout: 5,
+  // PlanetScale/PSBouncer (transaction pooler) can't reuse server-side prepared
+  // statements across pooled connections — disable them. Harmless on a direct
+  // connection (small per-query parse cost). Matches comp's pooler-safe client.
+  prepare: false,
   // postgres-js typings expect string|number depending on field; statement_timeout
   // is a numeric PG GUC. Cast through the option bag to dodge the strict-mode mismatch.
   connection: {
