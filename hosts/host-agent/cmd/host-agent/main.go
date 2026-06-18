@@ -74,6 +74,11 @@ var (
 	// is too coarse — two Haswell SKUs with different clocks fail at resume.
 	hostCpuModel = family.CPUModel()
 	publicIP     = envOr("PUBLIC_IP", "")
+	// Private-network IP (optional). When set (e.g. a Scaleway Private Network /
+	// vSwitch / VPC interface), the CP prefers it for the :18048 control-plane RPC
+	// path — lower latency, no public egress, isolated. Empty = CP uses publicIP,
+	// so non-PN hosts are unchanged.
+	internalIP   = envOr("PT_INTERNAL_IP", "")
 	dataRoot   = envOr("DATA_ROOT", "/var/dnah/data")
 	hostIDFile = envOr("HOST_ID_FILE", "/var/lib/daytonah/host-id")
 	// Long-lived host api key persisted across restarts. Written the first
@@ -781,6 +786,7 @@ func register() (string, error) {
 		"region":       region,
 		"zone":         zone,
 		"publicIp":     publicIP,
+		"internalIp":   internalIP,
 		"cpuTotal":     cpu,
 		"ramTotalMb":   ram,
 		"diskTotalGb":  disk,
