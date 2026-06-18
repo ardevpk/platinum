@@ -1,0 +1,60 @@
+name: Promote → prod
+
+# The ONLY sanctioned way the production line (prod) advances.
+#
+#   main  — integration line. Auto-deploys to the staging CP on every push.
+#   prod  — production line. PUSH-PROTECTED (a branch ruleset restricts direct
+#           pushes to the github-actions app), so humans cannot push it. This
+#           manual workflow fast-forwards prod to a reviewed main commit; that
+#           push fires deploy-cp.yml against the prod CP nodes (PROD_CP_HOSTS).
+#
+# Fast-forward only: prod is always a strict subset of main's reviewed history,
+# so a promotion can never introduce a commit that didn't land on main first.
+# Rollback = re-run with an older main `sha` (re-deploys that code) or revert on
+# main then promote.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "main commit to promote (blank = current main HEAD)"
+        required: false
+        type: string
+
+concurrency:
+  group: promote-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: prod
+      - name: Fast-forward prod → main
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          TARGET="${{ inputs.sha }}"
+          [ -z "$TARGET" ] && TARGET="$(git rev-parse origin/main)"
+          echo "Promoting prod $(git rev-parse --short HEAD) → ${TARGET:0:9}"
+          # Refuse anything that isn't a fast-forward: prod must stay an ancestor
+          # of the target, i.e. a strict subset of main's history.
+          if ! git merge-base --is-ancestor "$(git rev-parse HEAD)" "$TARGET"; then
+            echo "::error::prod ($(git rev-parse --short HEAD)) is not an ancestor of ${TARGET:0:9} — divergent history, refusing non-fast-forward promotion"
+            exit 1
+          fi
+          git merge --ff-only "$TARGET"
+          git push origin HEAD:prod
+          {
+            echo "### Promoted to prod"
+            echo "- target: \`${TARGET}\`"
+            echo "- \`deploy-cp.yml\` will now roll the prod CP nodes (\`PROD_CP_HOSTS\`)."
+          } >> "$GITHUB_STEP_SUMMARY"
