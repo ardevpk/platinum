@@ -17,7 +17,7 @@
 
 import { db } from './db/client';
 import { apiKeys, hostBootstrapTokens, auditEvents } from './db/schema';
-import { bauthMember } from './auth/schema';
+import { bauthMember, bauthSession } from './auth/schema';
 import { eq, and, isNull } from 'drizzle-orm';
 import { sha256Hex } from './crypto';
 import { ulid } from 'ulid';
