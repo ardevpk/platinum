@@ -4,6 +4,7 @@ import { db } from '../db/client';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, sql as sqlExpr } from 'drizzle-orm';
+import { resolveRegionToDatacenters } from '../regions';
 import type { AuthCtx } from '../auth';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { createHash } from 'node:crypto';
@@ -84,17 +85,23 @@ async function pickBuildHost(
       rejected: args.image,
     }, { status: 400 });
   }
-  const rows = args.region
-    ? await db.execute(sqlExpr`
-        SELECT id, region FROM hosts WHERE state='ready' AND region = ${args.region}
-          AND last_heartbeat > NOW() - INTERVAL '60 seconds'
-         ORDER BY last_heartbeat DESC LIMIT 1`)
-    : await db.execute(sqlExpr`
-        SELECT id, region FROM hosts WHERE state='ready'
-          AND last_heartbeat > NOW() - INTERVAL '60 seconds'
-         ORDER BY last_heartbeat DESC LIMIT 1`);
+  // Resolve a PUBLIC region (e.g. eu-west) to its datacenter codes, exactly like
+  // the scheduler — hosts store DC codes (nl-ams), so a literal `region = 'eu-west'`
+  // match finds nothing and 503s. null region = build anywhere. ANY(ARRAY[..]::text[])
+  // with each value as its own param (the verified-safe shape; `${jsArray}::text[]`
+  // renders as a record and 500s — see scheduler.region.test.ts).
+  const dcs = args.region ? resolveRegionToDatacenters(args.region) : null;
+  if (args.region && (!dcs || dcs.length === 0)) {
+    return Response.json({ error: 'no healthy host available for build', region: args.region, code: 'unavailable' }, { status: 503 });
+  }
+  const rows = await db.execute(sqlExpr`
+    SELECT id, region FROM hosts
+     WHERE state='ready'
+       AND last_heartbeat > NOW() - INTERVAL '60 seconds'
+       AND ${dcs ? sqlExpr`region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`}
+     ORDER BY last_heartbeat DESC LIMIT 1`);
   const host = (rows as any[])[0];
-  if (!host) return Response.json({ error: 'no healthy host available for build', region: args.region ?? null }, { status: 503 });
+  if (!host) return Response.json({ error: 'no healthy host available for build', region: args.region ?? null, code: 'unavailable' }, { status: 503 });
   return host;
 }
 
