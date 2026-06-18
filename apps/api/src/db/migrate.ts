@@ -35,6 +35,11 @@ if (!url) {
 const sql = postgres(url, {
   max: 1,
   idle_timeout: 5,
+  // Match the app pool (db/client.ts): PlanetScale's PSBouncer transaction
+  // pooler does not keep prepared statements across checkouts, so postgres-js's
+  // default prepared-statement protocol errors mid-migration. Plain (unprepared)
+  // queries are required — harmless on a direct connection too.
+  prepare: false,
   // Silence "schema already exists, skipping" IF-NOT-EXISTS notices so the
   // deploy log shows only the real migrate result.
   onnotice: () => {},
