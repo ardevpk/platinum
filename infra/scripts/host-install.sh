@@ -257,9 +257,14 @@ if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" 
   systemctl restart platinum-host-agent
 fi
 
-log "7/7 tail agent logs (15s)"
-sleep 4
-journalctl -u platinum-host-agent --since '20 seconds ago' --no-pager | tail -20
+log "7/7 settle + tail agent logs"
+# Settle window: step 2 just ran a 96-core cargo build of cloud-hypervisor, so the
+# box is still hot (KSM scanning the build's pages, page-cache churn). The FIRST
+# cold-boot sandbox can race that and its guest virtio-vsock probe runs slow. Give
+# the host ~20 s to calm so the very first spawn isn't the one that eats the load.
+# (Belt-and-suspenders with the host-agent's 30 s guest-ready timeout.)
+sleep 20
+journalctl -u platinum-host-agent --since '40 seconds ago' --no-pager | tail -20
 
 log "done. provider=$PROVIDER instance=$PROVIDER_INSTANCE_ID region=$PROVIDER_REGION"
 ls /sys/bus/pci/drivers/vfio-pci/ 2>&1 | grep '^0000:' || echo '(no vfio-pci devices — gpu_total=0)'

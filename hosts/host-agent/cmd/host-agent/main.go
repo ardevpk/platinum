@@ -3033,16 +3033,21 @@ func postJSONTimeout(path string, body, out any, timeout time.Duration) error {
 }
 
 // guestReadyTimeout — how long we'll wait for the in-VM agent on first boot.
-// Defaults to 15 s for small templates; bumped via PT_GUEST_READY_TIMEOUT_S
-// (parsed seconds) for heavy images like Kortix Suna (~13 GB ext4 rootfs, s6
-// service supervisor with 30+ start-up units; first cold boot takes 30–60 s).
+// Defaults to 30 s; bumped via PT_GUEST_READY_TIMEOUT_S (parsed seconds) for
+// heavy images like Kortix Suna (~13 GB ext4 rootfs, s6 service supervisor with
+// 30+ start-up units; first cold boot takes 30–60 s). 30 (was 15) matches
+// invm-agent's vsock-listen retry budget and covers a slow first boot when the
+// host is still under load — e.g. right after host-install built cloud-hypervisor
+// (96-core cargo build) the box is settling (KSM scan, page-cache) and the
+// guest's virtio-vsock probe can briefly exceed 15 s. A genuinely dead guest
+// still fails, just 15 s later.
 func guestReadyTimeout() time.Duration {
 	if v := os.Getenv("PT_GUEST_READY_TIMEOUT_S"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n < 600 {
 			return time.Duration(n) * time.Second
 		}
 	}
-	return 15 * time.Second
+	return 30 * time.Second
 }
 
 // guestPanicArg returns the kernel `panic=` cmdline token. Default panic=-1 so
