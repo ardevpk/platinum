@@ -50,3 +50,4 @@ vmlinux
 initramfs.cpio*
 .claude/
 dist/
+hosts/pt-ka/pt-ka
