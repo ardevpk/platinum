@@ -88,7 +88,7 @@ The error tells the operator which knob to set and how to generate a real value 
 | `/internal/hosts/*` | ❌ 403 | ✅ (used by host-agent only) |
 | Cross-org `?org_id=` on `/v1/billing/usage` | ❌ | ✅ |
 
-The admin token is the operator's god-mode key. Keep it in `/etc/dnah.env` (0600 root) on the CP box — not in source control, not in client environments.
+The admin token is the operator's god-mode key. Keep it in `/etc/platinum.env` (0600 root) on the CP box — not in source control, not in client environments.
 
 ## Two-layer auth (dev period)
 
@@ -97,9 +97,9 @@ For the trial / dev deployment we run an **HTTP basic-auth** gate at the edge (C
 To rotate the basic-auth pw:
 
 ```bash
-ssh daytonah-cp 'sudo caddy hash-password --plaintext "<new-pw>"'
+ssh platinum-cp 'sudo caddy hash-password --plaintext "<new-pw>"'
 # replace both $2a$14$… lines in /etc/caddy/Caddyfile, then:
-ssh daytonah-cp 'sudo systemctl reload caddy'
+ssh platinum-cp 'sudo systemctl reload caddy'
 ```
 
 ## See also

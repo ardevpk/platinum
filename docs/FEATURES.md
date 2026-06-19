@@ -38,7 +38,7 @@ with `failed-start` / `lost` / `migrating` / `resuming` branches. (`apps/api/src
 | Feature | Endpoint | How / Why |
 |---|---|---|
 | **Warm-claim create** | `POST /v1/sandboxes` | Fast path: atomic `UPDATE` re-owns a pre-booted pool VM (`tryWarmClaim`, sandboxes.ts:602). Skipped when `volume_ids`, `gpus>0`, or `skipWarmPool`. ~sub-200 ms. |
-| **Cold-boot create** | `POST /v1/sandboxes` | Fallback: `schedule()` host pick → enqueue `sandbox.create`; env injected via pre-boot overlay `/etc/dnah-env`; vsock CID allocated. |
+| **Cold-boot create** | `POST /v1/sandboxes` | Fallback: `schedule()` host pick → enqueue `sandbox.create`; env injected via pre-boot overlay `/etc/pt-env`; vsock CID allocated. |
 | **Inline image build** | `POST /v1/sandboxes {image}` | Declarative spec hashed to `inline-<hash>` template; dedupes identical specs; waits on build (templates.ts). |
 | **from-image / from-snapshot / from-spec** | `POST /v1/sandboxes/from-*` | Alternate create entrypoints. |
 | **wait_for_state** | `?wait_for_state=running&wait_timeout_ms=` | Server holds the response until target state or timeout (cap 60 s) — removes client poll loop (`maybeWait`, sandboxes.ts:265). |
@@ -140,8 +140,8 @@ State: `running → migrating → starting → running` (migration.ts).
 
 - **Command loop**: long-poll `commands/poll?max=4` → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected CH death.
 - **CH launch** (`launchCH`): `--seccomp true`, `--memory shared=on,thp=on` (KSM/snapshot), `--net tap=`, `--vsock`, `--fs` virtio-fs (skipped for warm-pool snapshots), `--device …iommu=on` per GPU.
-- **Per-VM cgroup** (`cgroup.go`, via `systemd-run --scope` in `dnah-vms.slice`): `CPUWeight=cpu×100`, `CPUQuota=cpu×100%`, `MemoryMax=ramMb×2+256`, `MemoryHigh=−64`, `TasksMax=1024`; unique unit name avoids systemd deactivation-lag collisions; falls back to bare exec if the slice isn't loaded.
-- **Networking**: `dnah-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent TAP setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).
+- **Per-VM cgroup** (`cgroup.go`, via `systemd-run --scope` in `pt-vms.slice`): `CPUWeight=cpu×100`, `CPUQuota=cpu×100%`, `MemoryMax=ramMb×2+256`, `MemoryHigh=−64`, `TasksMax=1024`; unique unit name avoids systemd deactivation-lag collisions; falls back to bare exec if the slice isn't loaded.
+- **Networking**: `pt-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent TAP setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).
 - **vsock-rpc proxy** (`:18048`): TLS + optional mTLS + Bearer + sandbox-id allowlist; single-RPC, streamed read_file (≤256 MB), PTY upgrade, and a direct `/share` virtio-fs path. Lets the CP run on a separate box.
 - **Startup flow**: CID collision check → template preflight → reflink rootfs → inject env into overlay (`debugfs`, avoids the ~1 KB kernel-cmdline limit) → TAP → volumes → virtiofsd → GPU claim → CH start → chmod vsock.
 - **Self-heal**: `sweepOrphanCH` (60 s), `sweepOrphanTaps` (5 min), `sweepUnusedTemplateRootfs` (1 h, `PT_TEMPLATE_EVICT_AFTER_HOURS` 72), `recoverRunningVMs` on boot (survives host-agent restart; `KillMode=process`). KSM tuned aggressively (`ksm.go`).
@@ -150,7 +150,7 @@ State: `running → migrating → starting → running` (migration.ts).
 
 ## 9. Host agent — storage, snapshots, S3
 
-- **CAS**: 1 MiB SHA-256 chunks + JSON manifest; chunk identity keys off **raw** plaintext SHA (so compression/version never multiplies chunk count). Local cache `/var/dnah/data/cas-chunks/<sha[:2]>/<sha>`.
+- **CAS**: 1 MiB SHA-256 chunks + JSON manifest; chunk identity keys off **raw** plaintext SHA (so compression/version never multiplies chunk count). Local cache `/var/platinum/data/cas-chunks/<sha[:2]>/<sha>`.
 - **zstd v2 codec** (`codec.go`): 4-byte magic `0xCA5F0002`, auto-detect v1/v2, hash-stable; `PT_CAS_COMPRESS=zstd` on producers (readers always handle both). ~4.5× on guest memory dumps.
 - **Materialize**: idempotent (size + manifest-ETag sidecar); singleflight per template; parallelism 64 (`PT_CAS_PARALLELISM`); 256 MiB disk-space safety margin; reflink clone (~0 ms).
 - **Upload**: HEAD-dedup; per-sandbox pause→S3 mutex (kills rapid stop/resume races); manifest signed by CP.

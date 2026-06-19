@@ -91,8 +91,8 @@ fi
 t=$(clock)
 if [ "$SIGNUPS_OPEN" = "true" ] && [ -n "${USR_ID:-}" ]; then
   login=$(curl -sS -i -X POST -H "$JSON" -d "{\"email\":\"$EMAIL\",\"password\":\"$PW\"}" "$API/v1/auth/login")
-  if echo "$login" | grep -qi '^Set-Cookie: dnah_session='; then
-    SESSION=$(echo "$login" | grep -i '^Set-Cookie: dnah_session=' | head -1 | sed 's/.*dnah_session=\([^;]*\).*/\1/')
+  if echo "$login" | grep -qi '^Set-Cookie: pt_session='; then
+    SESSION=$(echo "$login" | grep -i '^Set-Cookie: pt_session=' | head -1 | sed 's/.*pt_session=\([^;]*\).*/\1/')
     ok "2. login returns session cookie" "len=${#SESSION}  $(($(clock)-t))ms"
   else
     nope "2. login returns session cookie" "no Set-Cookie"
@@ -106,7 +106,7 @@ fi
 #    flow 2, use it; else skip.
 t=$(clock)
 if [ -n "${SESSION:-}" ]; then
-  key_resp=$(curl -sS -X POST -H "Cookie: dnah_session=$SESSION" -H "$JSON" -d '{"name":"e2e-30 key","scopes":["*"]}' "$API/v1/api-keys")
+  key_resp=$(curl -sS -X POST -H "Cookie: pt_session=$SESSION" -H "$JSON" -d '{"name":"e2e-30 key","scopes":["*"]}' "$API/v1/api-keys")
   KEY=$(printf '%s' "$key_resp" | grep -oE '"token":"[^"]+"' | head -1 | cut -d'"' -f4)
   KEY_ID=$(printf '%s' "$key_resp" | extract_id key)
   if [ -n "$KEY" ]; then
@@ -116,7 +116,7 @@ if [ -n "${SESSION:-}" ]; then
     else
       nope "3. api key mint + /me reads it" "/me did not return org: $me"
     fi
-    [ -n "$KEY_ID" ] && curl -sS -X DELETE -H "Cookie: dnah_session=$SESSION" "$API/v1/api-keys/$KEY_ID" >/dev/null
+    [ -n "$KEY_ID" ] && curl -sS -X DELETE -H "Cookie: pt_session=$SESSION" "$API/v1/api-keys/$KEY_ID" >/dev/null
   else
     nope "3. api key mint + /me reads it" "$key_resp"
   fi

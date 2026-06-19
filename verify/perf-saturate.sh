@@ -14,10 +14,10 @@
 
 set -o pipefail
 API=${API:-http://127.0.0.1:13000}
-TOK=$(ssh daytonah-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/dnah.env | cut -d= -f2")
+TOK=$(ssh platinum-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/platinum.env | cut -d= -f2")
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
-SSH_H2=dnah-h2
+SSH_H2=pt-h2
 H2_ID=host_01KRH0E7EYE0D87VM5GG79556K
 
 N=${N:-20}

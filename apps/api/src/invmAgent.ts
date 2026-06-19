@@ -60,7 +60,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
 // shareRequest forwards an HTTP request to the per-host-agent /v1/share/<sbx>/<op>
 // endpoint. It bypasses vsock — the file ops operate directly on the host-side
 // virtio-fs share directory (<jailDir>/share), which is mirrored into the guest
-// at /mnt/dnah-share by the virtio-fs daemon. Used by sandboxesRoute's /share/*
+// at /mnt/pt-share by the virtio-fs daemon. Used by sandboxesRoute's /share/*
 // handlers; the request/response semantics are 1:1 with the host-agent route.
 export async function shareRequest(opts: {
   sandboxId: string;

@@ -19,10 +19,10 @@ API="${PT_API_URL:-https://api.platinum.dev}"
 ADMIN="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 TS=$(date +%s)
 RUN_ID="${TS}-$(openssl rand -hex 3)"
-EMAIL_U="w14-u-${RUN_ID}@dnah.test"
+EMAIL_U="w14-u-${RUN_ID}@pt.test"
 PW="Correctbatterystaple1!"
 
-ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=open/" -e "s/^PT_SIGNUP_DOMAIN_ALLOWLIST=/#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
+ssh platinum-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=open/" -e "s/^PT_SIGNUP_DOMAIN_ALLOWLIST=/#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/platinum.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
 sleep 3
 
 PASS=0; FAIL=0; BUG=0
@@ -280,7 +280,7 @@ fi
 # ──────────────────────────────────────────────────────────────────────
 hr "§F · files/share API"
 # skipWarmPool=true forces cold-boot so virtio-fs is attached (the warm-pool
-# trade-off is no in-VM /mnt/dnah-share; this section needs it).
+# trade-off is no in-VM /mnt/pt-share; this section needs it).
 SBX_F=$(spawn_wait '{"template":"pt-base","cpu":1,"ram_mb":256,"disk_gb":2,"type":"ephemeral","skipWarmPool":true}')
 if [ -n "$SBX_F" ]; then
   # Upload via POST /share/put (not PUT — Hono routes it as POST).
@@ -292,11 +292,11 @@ if [ -n "$SBX_F" ]; then
                               *) bad "F.1 PUT small file to share" "$PUT_R" ;;
   esac
 
-  # Verify file is visible inside the guest at /mnt/dnah-share/. virtiofsd
-  # exports <jailDir>/share with the FS tag `dnah-share`; the rootfs's
-  # dnah-init insmods virtiofs.ko + `mount -t virtiofs dnah-share …` so
+  # Verify file is visible inside the guest at /mnt/pt-share/. virtiofsd
+  # exports <jailDir>/share with the FS tag `pt-share`; the rootfs's
+  # pt-init insmods virtiofs.ko + `mount -t virtiofs pt-share …` so
   # the same file you PUT via the host-side share API is readable in-guest.
-  CONTENT=$(api POST "/v1/sandboxes/$SBX_F/exec" '{"cmd":["cat","/mnt/dnah-share/hello.txt"],"timeout_ms":5000}' "$JAR" | jget '["result"]["stdout"]')
+  CONTENT=$(api POST "/v1/sandboxes/$SBX_F/exec" '{"cmd":["cat","/mnt/pt-share/hello.txt"],"timeout_ms":5000}' "$JAR" | jget '["result"]["stdout"]')
   [ "$CONTENT" = "hello from w14" ] && ok "F.2 share visible inside guest" "" || bad "F.2 share visible inside guest" "got: $CONTENT"
 
   # Read it back via /share/get
@@ -458,7 +458,7 @@ hr "cleanup"
 api POST /api/auth/delete-user "{\"password\":\"$PW\"}" "$JAR" >/dev/null
 
 echo "▶ re-closing signups + restoring domain allowlist"
-ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=closed/" -e "s/^#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
+ssh platinum-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=closed/" -e "s/^#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/platinum.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
 
 echo
 printf "════════════════════════════════════════════════════════════════\n"

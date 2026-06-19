@@ -7,13 +7,13 @@
 # Run on the host (the script reads host-agent's [perf] log lines to pull the
 # spawn-phase numbers; running off-box won't have access to journalctl).
 #
-#   ssh dnah-h1 bash /opt/platinum/verify/perf-breakdown.sh
+#   ssh pt-h1 bash /opt/platinum/verify/perf-breakdown.sh
 #
 set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
-PSQL_RUN() { PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc "$1"; }
+PSQL_RUN() { PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U platinum_admin -d platinum -tAc "$1"; }
 
 # Stats helpers
 pct() { local q=$1; shift; printf "%s\n" "$@" | sort -n | awk -v p=$q 'BEGIN{c=0} {a[c++]=$1} END{if(c==0){print 0;exit} idx=int((p/100)*(c-1)); if(idx>=c)idx=c-1; print a[idx]}'; }

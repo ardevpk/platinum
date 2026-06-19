@@ -6,7 +6,7 @@
 
 API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_TOKEN:?set PT_TOKEN to a super-admin bearer}"
-SSH="${PT_CP_SSH:-daytonah-cp}"
+SSH="${PT_CP_SSH:-platinum-cp}"
 PGPW="${PT_PG_PW:-7a8101c9d53bb3611e4e1bb7a1c1a0a8cfe0a71c35a12498}"
 RUN="$(date +%s)$$"   # unique per-run nonce so test rows can't collide
 H="Authorization: Bearer $TOK"; J="Content-Type: application/json"
@@ -22,11 +22,11 @@ declare -a WEBHOOK_TO_DEL=()
 ok()   { PASS=$((PASS+1)); printf "  \033[32m✓\033[0m %s\n" "$1"; }
 nope() { FAIL=$((FAIL+1)); FAILS="$FAILS"$'\n'"  - $1: $2"; printf "  \033[31m✗\033[0m %s — %s\n" "$1" "$2"; }
 hr()   { echo; printf "\033[1m── %s ──\033[0m\n" "$1"; }
-psql_q() { ssh -o LogLevel=quiet "$SSH" "PGPASSWORD=$PGPW psql -h 127.0.0.1 -U daytonah_admin -d daytonah -t -A -F'|' -c \"$1\"" 2>/dev/null; }
+psql_q() { ssh -o LogLevel=quiet "$SSH" "PGPASSWORD=$PGPW psql -h 127.0.0.1 -U platinum_admin -d platinum -t -A -F'|' -c \"$1\"" 2>/dev/null; }
 psql_x() {
   # Run multi-line SQL via heredoc so we don't have to escape every
   # double-quote through ssh + the inner psql -c.
-  ssh -o LogLevel=quiet "$SSH" "PGPASSWORD=$PGPW psql -h 127.0.0.1 -U daytonah_admin -d daytonah" <<EOF 2>/dev/null
+  ssh -o LogLevel=quiet "$SSH" "PGPASSWORD=$PGPW psql -h 127.0.0.1 -U platinum_admin -d platinum" <<EOF 2>/dev/null
 $1
 EOF
 }
@@ -174,7 +174,7 @@ echo "$UBY" | grep -q "host_e2e_" && ok "A13 parallel registers: token bound to 
 
 # A14 — non-admin user (cookie-session) is blocked. We don't have an org-user
 # session readily available; instead use a known bad cookie shape.
-NA2=$(curl -s -o /dev/null -w "%{http_code}" -H "Cookie: dnah_session=garbage_no_such_session_xxx" "$API/v1/admin/hosts/bootstrap-tokens")
+NA2=$(curl -s -o /dev/null -w "%{http_code}" -H "Cookie: pt_session=garbage_no_such_session_xxx" "$API/v1/admin/hosts/bootstrap-tokens")
 [ "$NA2" = "401" ] || [ "$NA2" = "403" ] && ok "A14 bogus cookie session → ${NA2}" || nope "A14 cookie" "got $NA2"
 
 # A15 — SQL injection attempt in label (should be parameterised so no error)
@@ -705,7 +705,7 @@ M=$(curl -s "$API/metrics" | grep -c '^aec_')
 # the fallback; grep -c on an empty input still emits "0".
 ERRS=$(ssh -o LogLevel=quiet "$SSH" "journalctl -u platinum-control-plane --since '5 minutes ago' --no-pager 2>/dev/null | grep -ciE 'panic:|TypeError:|ReferenceError:|Uncaught'" | tr -d '\n')
 [ "$ERRS" = "0" ] && ok "J4 CP log clean (no panic/TypeError/ReferenceError 5min)" || nope "J4 cp-errors" "$ERRS"
-HE=$(ssh -o LogLevel=quiet dnah-h2 "sudo journalctl -u platinum-host-agent --since '5 minutes ago' --no-pager 2>/dev/null | grep -ciE 'panic|fatal error'" | tr -d '\n')
+HE=$(ssh -o LogLevel=quiet pt-h2 "sudo journalctl -u platinum-host-agent --since '5 minutes ago' --no-pager 2>/dev/null | grep -ciE 'panic|fatal error'" | tr -d '\n')
 [ "$HE" = "0" ] && ok "J5 h2 host-agent log clean" || nope "J5 host-agent" "$HE"
 
 # ════════════════════════════════════════════════════════════════════

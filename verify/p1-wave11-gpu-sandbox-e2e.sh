@@ -8,7 +8,7 @@
 # T4s and a (N+1)-th request returns 503 'no capacity'.
 #
 # Required env:
-#   PT_ADMIN_TOK   admin token (matches /etc/dnah.env on CP)
+#   PT_ADMIN_TOK   admin token (matches /etc/platinum.env on CP)
 # Optional:
 #   PT_API_URL     default https://api.platinum.dev
 #   PT_GPU_TPL     default 'pt-base' (any template with NVIDIA userspace works)
@@ -139,7 +139,7 @@ for i in $(seq 2 $GPU_TOTAL); do
     break
   fi
 done
-ALLOC=$(ssh -o LogLevel=quiet daytonah-cp "sudo -u postgres psql -d daytonah -tA -c \"SELECT gpu_allocated FROM hosts WHERE id='$HOST_ID'\"" 2>/dev/null | tr -d ' ')
+ALLOC=$(ssh -o LogLevel=quiet platinum-cp "sudo -u postgres psql -d platinum -tA -c \"SELECT gpu_allocated FROM hosts WHERE id='$HOST_ID'\"" 2>/dev/null | tr -d ' ')
 [ "${ALLOC:-0}" -eq "$GPU_TOTAL" ] && ok "gpu_allocated == gpu_total ($ALLOC/$GPU_TOTAL)" || nok "gpu_allocated=$ALLOC expected=$GPU_TOTAL"
 
 hr "8. (gpu_total + 1)-th spawn with gpus=1 → 503 no_capacity"

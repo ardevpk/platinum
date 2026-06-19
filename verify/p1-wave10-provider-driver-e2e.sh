@@ -13,12 +13,12 @@
 # Verifies the on-disk dispatcher contract too — checks that
 # infra/scripts/providers/{aws,scaleway,hetzner}.sh exist and are executable.
 #
-# Required env: PT_ADMIN_TOK, PT_CP_SSH (defaults daytonah-cp), PT_API_URL
+# Required env: PT_ADMIN_TOK, PT_CP_SSH (defaults platinum-cp), PT_API_URL
 # (default https://api.platinum.dev)
 set -uo pipefail
 API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
-CP_SSH="${PT_CP_SSH:-daytonah-cp}"
+CP_SSH="${PT_CP_SSH:-platinum-cp}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
@@ -35,7 +35,7 @@ cleanup() {
   done
 }
 trap cleanup EXIT
-psql_cp() { ssh -o LogLevel=quiet "$CP_SSH" "sudo -u postgres psql -d daytonah -tAc \"$1\"" 2>/dev/null; }
+psql_cp() { ssh -o LogLevel=quiet "$CP_SSH" "sudo -u postgres psql -d platinum -tAc \"$1\"" 2>/dev/null; }
 
 hr "1. provider scripts exist + executable on CP"
 for kind in aws scaleway hetzner; do

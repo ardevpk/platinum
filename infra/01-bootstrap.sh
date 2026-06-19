@@ -30,11 +30,11 @@ fi
 # zstd is non-obvious but mandatory: template-from-docker.sh uses it to
 # decompress the host's `.ko.zst` kernel modules into plain `.ko` before
 # baking them into the guest rootfs. Without it the guest ships compressed
-# modules, dnah-init's `insmod` of vsock.ko fails silently, invm-agent
+# modules, pt-init's `insmod` of vsock.ko fails silently, invm-agent
 # never binds AF_VSOCK, and the host-agent times out with "in-VM agent
 # didn't respond within 15s" on every first spawn. kmod gives us
 # modprobe + depmod for the same path; e2fsprogs ships debugfs which
-# host-agent uses to inject /etc/dnah-env into the overlay rootfs.
+# host-agent uses to inject /etc/pt-env into the overlay rootfs.
 apt-get install -y -q \
   qemu-utils xfsprogs nftables wireguard \
   build-essential pkg-config git curl wget jq htop tmux unzip ca-certificates \
@@ -136,20 +136,20 @@ update-grub >/dev/null 2>&1
 ok "GRUB updated (will apply on reboot)"
 
 log "5/10 ulimits"
-cat > /etc/security/limits.d/99-daytonah.conf << 'EOF'
-daytonah  soft  nofile  1048576
-daytonah  hard  nofile  1048576
-daytonah  soft  nproc   1048576
-daytonah  hard  nproc   1048576
+cat > /etc/security/limits.d/99-platinum.conf << 'EOF'
+platinum  soft  nofile  1048576
+platinum  hard  nofile  1048576
+platinum  soft  nproc   1048576
+platinum  hard  nproc   1048576
 *         soft  memlock unlimited
 *         hard  memlock unlimited
 EOF
 ok "ulimits set"
 
-log "6/10 daytonah system user"
-id daytonah >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home daytonah
-usermod -a -G kvm daytonah || true
-ok "user 'daytonah' present (in kvm group)"
+log "6/10 platinum system user"
+id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
+usermod -a -G kvm platinum || true
+ok "user 'platinum' present (in kvm group)"
 
 log "7/10 Data dir at /var/platinum/data (XFS-loop with reflink=1 inside the RAID1 root)"
 # Scaleway defaults use both NVMes in software RAID1 — we can't claim a raw disk.
@@ -194,7 +194,7 @@ if mountpoint -q /var/platinum/data; then
   fi
 fi
 mkdir -p /var/platinum/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wireguard,builds}
-chown -R daytonah:daytonah /var/platinum
+chown -R platinum:platinum /var/platinum
 
 log "8/10 disable services we don't need"
 systemctl mask snapd.service snapd.socket snapd.seeded.service 2>/dev/null || true
@@ -242,18 +242,18 @@ else
     ok "Postgres password generated → $PG_PW_FILE"
   fi
   PG_PW=$(cat "$PG_PW_FILE")
-  if ! sudo -u postgres psql -lqt | cut -d\| -f1 | grep -qw daytonah; then
-    sudo -u postgres psql -c "CREATE USER daytonah_admin WITH PASSWORD '$PG_PW';"
-    sudo -u postgres psql -c "CREATE DATABASE daytonah OWNER daytonah_admin;"
-    sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE daytonah TO daytonah_admin;"
-    ok "Postgres DB 'daytonah' created (user daytonah_admin)"
+  if ! sudo -u postgres psql -lqt | cut -d\| -f1 | grep -qw platinum; then
+    sudo -u postgres psql -c "CREATE USER platinum_admin WITH PASSWORD '$PG_PW';"
+    sudo -u postgres psql -c "CREATE DATABASE platinum OWNER platinum_admin;"
+    sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE platinum TO platinum_admin;"
+    ok "Postgres DB 'platinum' created (user platinum_admin)"
   else
     # Reset the password to the file in case it was rotated externally.
-    sudo -u postgres psql -c "ALTER USER daytonah_admin WITH PASSWORD '$PG_PW';" >/dev/null
+    sudo -u postgres psql -c "ALTER USER platinum_admin WITH PASSWORD '$PG_PW';" >/dev/null
   fi
   PG_HBA=$(ls /etc/postgresql/*/main/pg_hba.conf 2>/dev/null | head -1)
-  if [ -n "$PG_HBA" ] && ! grep -q "daytonah" "$PG_HBA"; then
-    echo "host    daytonah  daytonah_admin  127.0.0.1/32  scram-sha-256" >> "$PG_HBA"
+  if [ -n "$PG_HBA" ] && ! grep -q "platinum" "$PG_HBA"; then
+    echo "host    platinum  platinum_admin  127.0.0.1/32  scram-sha-256" >> "$PG_HBA"
     systemctl reload postgresql || true
   fi
   ok "Postgres reachable on 127.0.0.1:5432"
@@ -291,7 +291,7 @@ cat <<EOF
    Then write /etc/platinum/control-plane.env (template in
    infra/systemd/platinum-control-plane.service) using:
 
-      DATABASE_URL=postgres://daytonah_admin:${PG_PW:-<see-/etc/platinum/postgres-password>}@127.0.0.1:5432/daytonah
+      DATABASE_URL=postgres://platinum_admin:${PG_PW:-<see-/etc/platinum/postgres-password>}@127.0.0.1:5432/platinum
 
    …then enable the services:
 

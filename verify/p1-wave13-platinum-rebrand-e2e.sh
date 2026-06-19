@@ -19,7 +19,7 @@
 #   §H — Cross-org isolation    (user A can't reach user B's sandbox / org)
 #   §I — Admin (super-admin)    (hosts, spend, pricing, gpu-flag, orgs.json)
 #   §J — Adversarial            (org user→admin route 403, bad JSON, payload caps)
-#   §K — Brand sanity           (no aec.*, no dnah_live_, no AegentCloud strings)
+#   §K — Brand sanity           (no aec.*, no pt_live_, no AegentCloud strings)
 #
 # Output is a tabular PASS/FAIL with the failing assertion's expected vs actual.
 
@@ -28,8 +28,8 @@ API="${PT_API_URL:-https://api.platinum.dev}"
 ADMIN="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
 TS=$(date +%s)
 RUN_ID="${TS}-$(openssl rand -hex 3)"
-EMAIL_A="e2e-a-${RUN_ID}@dnah.test"
-EMAIL_B="e2e-b-${RUN_ID}@dnah.test"
+EMAIL_A="e2e-a-${RUN_ID}@pt.test"
+EMAIL_B="e2e-b-${RUN_ID}@pt.test"
 PW="Correctbatterystaple1!"
 
 # Temporarily open signups so we can create our two test users, then re-close
@@ -39,8 +39,8 @@ echo "▶ Opening signups for the duration of the test (was closed)"
 curl -sS -X POST -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
   -d '{"signupMode":"open"}' "$API/internal/admin/signup-mode" >/dev/null 2>&1 || true
 # Fall back: SSH to CP if the route doesn't exist yet. Also suspend the
-# domain allowlist (the prod gate is @kortix.ai only; tests use @dnah.test).
-ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=open/" -e "s/^PT_SIGNUP_DOMAIN_ALLOWLIST=/#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
+# domain allowlist (the prod gate is @kortix.ai only; tests use @pt.test).
+ssh platinum-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=open/" -e "s/^PT_SIGNUP_DOMAIN_ALLOWLIST=/#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/platinum.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
 sleep 3
 
 PASS=0; FAIL=0; BUG=0
@@ -111,7 +111,7 @@ CODE=$(echo "$WRONG" | jget '["code"]')
 [ "$CODE" = "INVALID_EMAIL_OR_PASSWORD" ] && ok "C.1 wrong password rejected" "code=$CODE" \
   || bad "C.1 wrong password rejected" "code=$CODE"
 
-NOUSER=$(api POST /api/auth/sign-in/email '{"email":"nobody-zzz@dnah.test","password":"anything12"}' "")
+NOUSER=$(api POST /api/auth/sign-in/email '{"email":"nobody-zzz@pt.test","password":"anything12"}' "")
 CODE=$(echo "$NOUSER" | jget '["code"]')
 [ "$CODE" = "INVALID_EMAIL_OR_PASSWORD" ] && ok "C.2 nonexistent user rejected (no enumeration)" "code=$CODE" \
   || bad "C.2 nonexistent user rejected (no enumeration)" "code=$CODE"
@@ -164,7 +164,7 @@ MEM=$(api GET /v1/auth/orgs/members '' "$JAR_A")
 ME_IN_LIST=$(echo "$MEM" | python3 -c "import json,sys;print(any((m.get('user') or {}).get('email')=='$EMAIL_A' for m in json.load(sys.stdin)))")
 [ "$ME_IN_LIST" = "True" ] && ok "E.5 members list includes me" "" || bad "E.5 members list includes me" "$MEM"
 
-INV=$(api POST /v1/auth/orgs/members/invite "{\"email\":\"invitee-${RUN_ID}@dnah.test\",\"role\":\"member\"}" "$JAR_A")
+INV=$(api POST /v1/auth/orgs/members/invite "{\"email\":\"invitee-${RUN_ID}@pt.test\",\"role\":\"member\"}" "$JAR_A")
 INV_ID=$(echo "$INV" | jget '["id"]')
 [ -n "$INV_ID" ] && ok "E.6 invite minted" "$INV_ID" || bad "E.6 invite minted" "$INV"
 
@@ -310,7 +310,7 @@ esac
 hr "§K · brand sanity"
 # /v1/auth/me response should NOT contain legacy strings
 ME_FINAL=$(api GET /v1/auth/me '' "$JAR_A")
-LEAK=$(echo "$ME_FINAL" | grep -iE "aegent|aec\.session|dnah_live|daytonah" | head -1)
+LEAK=$(echo "$ME_FINAL" | grep -iE "aegent|aec\.session|pt_live|platinum" | head -1)
 [ -z "$LEAK" ] && ok "K.1 /v1/auth/me no legacy brand strings" "" \
   || bad "K.1 /v1/auth/me no legacy brand strings" "leak: $LEAK"
 
@@ -337,7 +337,7 @@ api POST /api/auth/sign-out '{}' "$JAR_B" -H >/dev/null
 
 echo
 echo "▶ Re-closing signups (PT_SIGNUP_MODE=closed) + restoring domain allowlist"
-ssh daytonah-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=closed/" -e "s/^#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/dnah.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
+ssh platinum-cp 'sudo sed -i -e "s/^PT_SIGNUP_MODE=.*/PT_SIGNUP_MODE=closed/" -e "s/^#__TEST_SUSPENDED__PT_SIGNUP_DOMAIN_ALLOWLIST=/PT_SIGNUP_DOMAIN_ALLOWLIST=/" /etc/platinum.env && sudo systemctl restart platinum-control-plane' >/dev/null 2>&1
 sleep 2
 CFG_AFTER=$(api GET /v1/auth/config | jget '["signupsOpen"]')
 [ "$CFG_AFTER" = "False" ] && echo "  ✓ signups re-closed" || echo "  ! signups did NOT re-close — fix manually"

@@ -15,12 +15,12 @@
 #
 # Required env: PT_ADMIN_TOK
 # Optional:     PT_API_URL (default https://api.platinum.dev)
-#               PT_CP_SSH  (default daytonah-cp — needed for the SQL mint)
+#               PT_CP_SSH  (default platinum-cp — needed for the SQL mint)
 
 set -uo pipefail
 API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
-CP_SSH="${PT_CP_SSH:-daytonah-cp}"
+CP_SSH="${PT_CP_SSH:-platinum-cp}"
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
@@ -30,7 +30,7 @@ nok() { FAIL=$((FAIL+1)); printf "  \033[31m✗\033[0m %s\n" "$*"; }
 hr()  { printf "\n\033[1m── %s ──\033[0m\n" "$*"; }
 
 ORG="org_qa_gpu_flag"
-psql_cp() { ssh -o LogLevel=quiet "$CP_SSH" "sudo -u postgres psql -d daytonah -tAc \"$1\"" 2>/dev/null; }
+psql_cp() { ssh -o LogLevel=quiet "$CP_SSH" "sudo -u postgres psql -d platinum -tAc \"$1\"" 2>/dev/null; }
 
 cleanup() {
   hr "cleanup"

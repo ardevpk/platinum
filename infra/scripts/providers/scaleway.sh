@@ -6,7 +6,7 @@
 #   PROVIDER_SKU            (e.g. L4-1-24G)
 #   PROVIDER_REGION         (e.g. fr-par-2)
 #   PT_API_URL, PT_BOOTSTRAP_TOKEN, PT_ADMIN_TOKEN, PROVIDER_ID
-#   PT_SCW_SSH_KEY_PATH    (local .pem-or-ed25519 path, default ~/.ssh/daytonah_ed25519)
+#   PT_SCW_SSH_KEY_PATH    (local .pem-or-ed25519 path, default ~/.ssh/platinum_ed25519)
 #
 # Stdout (last line): {"instance_id":"...","public_ip":"...","region":"...","provider":"scaleway"}
 #
@@ -21,7 +21,7 @@ set -euo pipefail
 : "${PT_API_URL:?}"; : "${PT_BOOTSTRAP_TOKEN:?}"
 ZONE="${PROVIDER_REGION:-fr-par-2}"
 SKU="$PROVIDER_SKU"
-KEY="${PT_SCW_SSH_KEY_PATH:-$HOME/.ssh/daytonah_ed25519}"
+KEY="${PT_SCW_SSH_KEY_PATH:-$HOME/.ssh/platinum_ed25519}"
 [ -f "$KEY" ] || { echo "ssh key not at $KEY — set PT_SCW_SSH_KEY_PATH" >&2; exit 1; }
 log() { printf '\033[36m▶\033[0m %s\n' "$*" >&2; }
 

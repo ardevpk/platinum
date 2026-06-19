@@ -4,7 +4,7 @@
 
 **Platinum test rig** (disclosed):
 - 1× Scaleway EM-B130E-NVMe-64G, AMD EPYC 4245P, **6 physical cores @ SMT-off**, 60 GB DDR5
-- 2× 1.02 TB NVMe RAID1 → loop-mounted XFS on `/var/dnah/data.xfs`
+- 2× 1.02 TB NVMe RAID1 → loop-mounted XFS on `/var/platinum/data.xfs`
 - Cloud Hypervisor v51.1, Bun control-plane, Go host-agent + invm-agent
 - KSM enabled: `pages_to_scan=1000`, `sleep_millisecs=100`
 
@@ -67,7 +67,7 @@ Sustained 50 concurrent × 8 batches = 400 creates:
 **Why we lose throughput here, honestly:**
 
 1. **Per-clone snapshot mutex.** Multiple clones from one snapshot must serialize through reconfigure (one VM at a time may be at the snapshot's original IP). Even with the tightest mutex window (~50–150 ms per clone), peak restore-clone throughput is ~10 clones/s.
-2. **/24 IP pool exhaustion.** `dnah-br0` is 10.42.0.0/24 → 240 usable IPs. The bench creates 500 sandboxes; even with deletes, the IP allocator runs out. (Failed-start error: `no free IPs in pool` × 87.)
+2. **/24 IP pool exhaustion.** `pt-br0` is 10.42.0.0/24 → 240 usable IPs. The bench creates 500 sandboxes; even with deletes, the IP allocator runs out. (Failed-start error: `no free IPs in pool` × 87.)
 3. **CH restore + resume on contended hardware** averages 5 s per clone when 50 are in flight on 6 cores — KVM ioctls and per-vCPU thread setup are CPU-bound.
 
 The fix path is concrete, not architectural:
@@ -91,14 +91,14 @@ verify/cube-bench.sh                  Cube-equivalent benchmark methodology
 ## Reproducer
 
 ```sh
-ssh daytonah-host-01
+ssh platinum-host-01
 
 # 1. Force snapshot template rebuild (uses mergeable=on)
-sudo rm -rf /var/dnah/data/snapshot-templates
+sudo rm -rf /var/platinum/data/snapshot-templates
 sudo systemctl restart platinum-control-plane
 
 # 2. Wait for pool fill (~10 s)
-watch 'PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah \
+watch 'PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U platinum_admin -d platinum \
   -tAc "SELECT count(*) FROM sandboxes WHERE org_id='\''org_pool_warm_internal'\'' \
         AND state='\''running'\'' AND deleted_at IS NULL"'
 

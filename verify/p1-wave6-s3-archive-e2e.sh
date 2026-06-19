@@ -17,7 +17,7 @@ set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
-PSQL_RUN() { ${PT_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc} "$1"; }
+PSQL_RUN() { ${PT_PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U platinum_admin -d platinum -tAc} "$1"; }
 
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }
@@ -111,7 +111,7 @@ case "$SIZE" in
 esac
 
 H1 "3. local archive copy was deleted after upload"
-LOCAL=/var/dnah/data/archive/$SBX.tar.zst
+LOCAL=/var/platinum/data/archive/$SBX.tar.zst
 if [ -e "$LOCAL" ]; then
   nok "local archive STILL on disk: $LOCAL — defeats cross-host offload"
 else
@@ -119,8 +119,8 @@ else
 fi
 
 H1 "4. simulate cross-host scenario: nuke any cached local archive + jail dir"
-sudo rm -rf "/var/dnah/data/vms/$SBX" "$LOCAL" 2>/dev/null
-ok "removed /var/dnah/data/{vms,archive}/$SBX*"
+sudo rm -rf "/var/platinum/data/vms/$SBX" "$LOCAL" 2>/dev/null
+ok "removed /var/platinum/data/{vms,archive}/$SBX*"
 
 H1 "5. resume should pull from S3 and start"
 RESP=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/resume -H "$H")

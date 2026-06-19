@@ -626,7 +626,7 @@ const authMiddleware = async (c: any, next: any) => {
 // BEFORE the authMiddleware so its routes (sign-in, sign-up, OAuth callbacks,
 // session lookup) reach the library directly without going through our
 // legacy authenticate(). The library reads/writes its own httpOnly cookie
-// `pt.session_token` (cookiePrefix='aec'); legacy `dnah_session` cookie
+// `pt.session_token` (cookiePrefix='aec'); legacy `pt_session` cookie
 // stays valid for old tabs but the dashboard will cut over fully.
 app.all('/api/auth/*', async (c: any) => betterAuth.handler(c.req.raw));
 

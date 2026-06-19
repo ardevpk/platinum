@@ -11,7 +11,7 @@ set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
-SSH=${PT_SSH:-dnah-h1}
+SSH=${PT_SSH:-pt-h1}
 
 PASS=0 FAIL=0
 ok()  { echo "  ✓ $*"; PASS=$((PASS+1)); }
@@ -34,7 +34,7 @@ echo "    sandbox internal ip: $INTERNAL_IP"
 # either. Fall back to the other host when the cmdline grep comes back
 # empty — running ssh twice is cheap and avoids a false negative on every
 # h2-landed run. Override PT_SSH if a particular host should be probed.
-PROBE_HOSTS="$SSH dnah-h1 dnah-h2"
+PROBE_HOSTS="$SSH pt-h1 pt-h2"
 
 H1 "1. CH process for this sandbox has --vsock flag"
 CMDLINE=""
@@ -49,14 +49,14 @@ done
 # creates for both code paths).
 if echo "$CMDLINE" | grep -q -- '--vsock cid='; then
   ok "CH cmdline has --vsock cid=…"
-elif ssh "$SSH" "sudo test -S /var/dnah/data/vms/$SBX/vsock.sock" 2>/dev/null; then
-  ok "vsock socket present at /var/dnah/data/vms/$SBX/vsock.sock (warm-restore path)"
+elif ssh "$SSH" "sudo test -S /var/platinum/data/vms/$SBX/vsock.sock" 2>/dev/null; then
+  ok "vsock socket present at /var/platinum/data/vms/$SBX/vsock.sock (warm-restore path)"
 else
   nok "no vsock CLI flag or socket on disk: $CMDLINE"
 fi
-if echo "$CMDLINE" | grep -qE '/var/dnah/data/vms/'"$SBX"'/vsock\.sock'; then
+if echo "$CMDLINE" | grep -qE '/var/platinum/data/vms/'"$SBX"'/vsock\.sock'; then
   ok "vsock unix socket points at sandbox jail dir"
-elif ssh "$SSH" "sudo test -S /var/dnah/data/vms/$SBX/vsock.sock" 2>/dev/null; then
+elif ssh "$SSH" "sudo test -S /var/platinum/data/vms/$SBX/vsock.sock" 2>/dev/null; then
   ok "vsock socket on disk at sandbox jail dir (warm-restore path)"
 else
   nok "wrong vsock socket path"

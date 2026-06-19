@@ -5,7 +5,7 @@
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
-DEST_IMG="${1:-/var/platinum/data/templates/dnah-base/rootfs.ext4}"
+DEST_IMG="${1:-/var/platinum/data/templates/pt-base/rootfs.ext4}"
 INVM_AGENT="${2:-/var/platinum/data/builds/invm-agent}"
 SIZE_MB="${SIZE_MB:-256}"
 
@@ -40,9 +40,9 @@ mkdir -p "$WORK/proc" "$WORK/sys" "$WORK/dev" "$WORK/var/log" "$WORK/run"
 
 # Tiny init: mount essentials (tolerant), load modules, configure network from cmdline,
 # exec in-VM agent. PID 1 must NEVER exit (kernel panics) — always exec a shell at the end.
-cat > "$WORK/sbin/dnah-init" << 'EOF'
+cat > "$WORK/sbin/pt-init" << 'EOF'
 #!/bin/sh
-# Slim dnah-init — boot path optimization (no vsock, no waits, single cmdline parse).
+# Slim pt-init — boot path optimization (no vsock, no waits, single cmdline parse).
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
@@ -72,9 +72,9 @@ CMDLINE=$(cat /proc/cmdline)
 PT_IP=""; PT_GW=""; PT_MASK="24"
 for tok in $CMDLINE; do
   case "$tok" in
-    dnah_ip=*)   PT_IP="${tok#dnah_ip=}";;
-    dnah_gw=*)   PT_GW="${tok#dnah_gw=}";;
-    dnah_mask=*) PT_MASK="${tok#dnah_mask=}";;
+    pt_ip=*)   PT_IP="${tok#pt_ip=}";;
+    pt_gw=*)   PT_GW="${tok#pt_gw=}";;
+    pt_mask=*) PT_MASK="${tok#pt_mask=}";;
   esac
 done
 
@@ -93,11 +93,11 @@ fi
 
 # Mount any volumes (only if any present in cmdline)
 case "$CMDLINE" in
-  *dnah_vol*)
+  *pt_vol*)
     for tok in $CMDLINE; do
       case "$tok" in
-        dnah_vol*=*)
-          spec="${tok#dnah_vol[0-9]*=}"; dev="${spec%%:*}"; mnt="${spec#*:}"
+        pt_vol*=*)
+          spec="${tok#pt_vol[0-9]*=}"; dev="${spec%%:*}"; mnt="${spec#*:}"
           for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$dev" ] && break; sleep 0.05; done
           mkdir -p "$mnt"; mount -t ext4 "$dev" "$mnt" 2>/dev/null
           ;;
@@ -112,15 +112,15 @@ mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
 ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 
 # Mount the virtio-fs share from the host. Tag matches what host-agent passes
-# to CH via `--fs tag=dnah-share,...`. If no --fs device is attached (older
+# to CH via `--fs tag=pt-share,...`. If no --fs device is attached (older
 # host-agent, or stripped-down spawn), this is a silent no-op.
-mkdir -p /mnt/dnah-share
-mount -t virtiofs dnah-share /mnt/dnah-share 2>/dev/null || true
+mkdir -p /mnt/pt-share
+mount -t virtiofs pt-share /mnt/pt-share 2>/dev/null || true
 
 # Hand off to invm-agent (it logs to its own file; no tee fork)
 exec /usr/local/bin/invm-agent
 EOF
-chmod +x "$WORK/sbin/dnah-init"
+chmod +x "$WORK/sbin/pt-init"
 
 # Bake in the in-VM agent. Abort if it's missing — building a rootfs with the
 # sleep-forever stub used to ship silently and every sandbox would hang at PID 1
@@ -135,7 +135,7 @@ if [ ! -f "$INVM_AGENT" ]; then
 fi
 # Verify the agent is statically linked. The guest rootfs is Alpine (musl);
 # a glibc-dynamic agent fails at exec time with "not found" because
-# /lib64/ld-linux-x86-64.so.2 doesn't exist there, and dnah-init panics PID 1
+# /lib64/ld-linux-x86-64.so.2 doesn't exist there, and pt-init panics PID 1
 # → kernel panic. This blocked virtio-fs in trial week and is invisible
 # without serial console. Refuse to build rather than ship a broken template.
 if file "$INVM_AGENT" 2>/dev/null | grep -q "dynamically linked"; then
@@ -147,7 +147,7 @@ install -m 0755 "$INVM_AGENT" "$WORK/usr/local/bin/invm-agent"
 log "in-VM agent installed: $(stat -c%s $INVM_AGENT) bytes"
 
 # Embed kernel modules needed by guest (vsock + virtio-vsock).
-# Ubuntu kernel ships these as modules; we modprobe them in dnah-init.
+# Ubuntu kernel ships these as modules; we modprobe them in pt-init.
 log "Embedding kernel modules for vsock + virtio + ext4"
 HOST_KVER=$(uname -r)
 HOST_MOD_DIR=/lib/modules/$HOST_KVER/kernel
@@ -180,7 +180,7 @@ copy_mod 'virtiofs.ko'
 # times out with "in-VM agent didn't respond within 15s". Match the same
 # step template-from-docker.sh already does for non-alpine templates — it's
 # the difference between "8 GiB kortix rootfs works on every host" and
-# "dnah-base only works on hosts with the SAME host kernel as the builder
+# "pt-base only works on hosts with the SAME host kernel as the builder
 # (because the modules.dep.bin then happens to match)".
 log "Decompressing kernel modules (.ko.zst → .ko)"
 if command -v unzstd >/dev/null 2>&1; then

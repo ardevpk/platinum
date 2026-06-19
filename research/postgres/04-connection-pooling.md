@@ -122,7 +122,7 @@ Default is `postgres.js` for every connection. Useless in
 `pg_stat_activity`. Set per-CP-process so we can see which process
 is doing what:
 ```ts
-connection: { application_name: `daytonah-cp-${process.pid}` }
+connection: { application_name: `platinum-cp-${process.pid}` }
 ```
 
 ### Saturation alarm
@@ -215,7 +215,7 @@ export const sql = postgres(url, {
   connect_timeout: 5,              // 5s — fail fast on bad DB
   connection: {
     statement_timeout: 30000,      // 30s — bound runaway queries
-    application_name: `daytonah-cp-${process.pid}`,
+    application_name: `platinum-cp-${process.pid}`,
   },
 });
 ```

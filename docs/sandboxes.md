@@ -1,6 +1,6 @@
 # Sandboxes — lifecycle
 
-A sandbox is one Cloud Hypervisor microVM. Each is hardware-isolated (KVM-backed), gets its own rootfs (`cp --reflink=auto` of the template — O(1)), and has its own IP on `dnah-br0` (`10.42.0.0/16`).
+A sandbox is one Cloud Hypervisor microVM. Each is hardware-isolated (KVM-backed), gets its own rootfs (`cp --reflink=auto` of the template — O(1)), and has its own IP on `pt-br0` (`10.42.0.0/16`).
 
 ## Create
 
@@ -154,7 +154,7 @@ Content-Type: application/json
 { "target_host_id": "host_01K…", "keep_stopped": false }
 ```
 
-Cross-host move. The source host-agent rsyncs `/var/dnah/data/vms/<id>/` to the target, the DB pointer flips, the target resumes. If the sandbox was running, `keep_stopped: false` (default) starts it on the target. If `true`, it stays stopped.
+Cross-host move. The source host-agent rsyncs `/var/platinum/data/vms/<id>/` to the target, the DB pointer flips, the target resumes. If the sandbox was running, `keep_stopped: false` (default) starts it on the target. If `true`, it stays stopped.
 
 The target must be in `state: ready` and have free capacity matching the sandbox's spec.
 

@@ -37,7 +37,7 @@ After reboot:
 
 ```sh
 sudo /opt/platinum/infra/02-verify.sh   # confirm SMT off, KSM available, /dev/kvm present
-sudo /opt/platinum/infra/03-network.sh  # creates dnah-br0 (10.42.0.1/16), nftables NAT, persistence
+sudo /opt/platinum/infra/03-network.sh  # creates pt-br0 (10.42.0.1/16), nftables NAT, persistence
 sudo /opt/platinum/infra/ch/install.sh  # installs cloud-hypervisor v51.1 + ch-remote
 ```
 
@@ -46,7 +46,7 @@ sudo /opt/platinum/infra/ch/install.sh  # installs cloud-hypervisor v51.1 + ch-r
 ```sh
 cd /opt/platinum/infra/scripts
 sudo ./get-vmlinux.sh                # uses the host kernel as the guest vmlinux
-sudo ./build-guest-rootfs.sh         # alpine 3.20 + invm-agent + sshd + dnah-init
+sudo ./build-guest-rootfs.sh         # alpine 3.20 + invm-agent + sshd + pt-init
 ```
 
 Or build from a Docker image:
@@ -62,7 +62,7 @@ cd /opt/platinum/hosts/host-agent
 go build -o /usr/local/bin/host-agent ./cmd/host-agent
 
 cd /opt/platinum/hosts/invm-agent
-CGO_ENABLED=0 GOOS=linux go build -ldflags='-s -w' -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent
+CGO_ENABLED=0 GOOS=linux go build -ldflags='-s -w' -o /var/platinum/data/builds/invm-agent ./cmd/invm-agent
 # Bake invm-agent into the rootfs (see template-from-docker.sh / build-guest-rootfs.sh
 # for the mount-loop-and-cp pattern).
 ```
@@ -81,7 +81,7 @@ bun install
 
 ### 5. systemd units
 
-The bootstrap script writes `/etc/systemd/system/daytonah-*.service` for:
+The bootstrap script writes `/etc/systemd/system/platinum-*.service` for:
 
 - `platinum-network.service`     — bridge + NAT (Type=oneshot, applied at boot)
 - `platinum-control-plane.service` — Bun API on :3000
@@ -125,7 +125,7 @@ export PT_ADMIN_TOKEN="$(grep '^ADMIN_TOKEN=' /etc/systemd/system/platinum-contr
 curl -X POST http://127.0.0.1:3000/v1/sandboxes \
   -H "Authorization: Bearer $PT_ADMIN_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"template":"dnah-base","ram_mb":256}'
+  -d '{"template":"pt-base","ram_mb":256}'
 
 # wait for it to reach state=running (~10 s for first cold boot, then sub-50 ms via warm pool)
 ```
@@ -167,7 +167,7 @@ curl -fsSL $API_URL/install.sh | sudo bash -s -- htok_… $API_URL fr-par fr-par
 
 For sandbox→CP RPC over an untrusted network you still need the vsock-rpc TLS cert + nft rules from the "Split-box deployment" section below; bake those into a systemd drop-in AFTER the installer's reboot, then `systemctl restart platinum-host-agent`.
 
-**Legacy / manual flow.** Same steps 1-3 + 6 on the new host. For step 4-5, configure the host agent to point at the existing control plane's DATABASE_URL and the same `dnah-br0` subnet (different IP range allocated by your scheduler). The new host registers itself into the `hosts` table on first heartbeat; the scheduler picks it up automatically.
+**Legacy / manual flow.** Same steps 1-3 + 6 on the new host. For step 4-5, configure the host agent to point at the existing control plane's DATABASE_URL and the same `pt-br0` subnet (different IP range allocated by your scheduler). The new host registers itself into the `hosts` table on first heartbeat; the scheduler picks it up automatically.
 
 ## Split-box deployment (control plane ↔ sandbox hosts)
 
@@ -176,7 +176,7 @@ For sandbox→CP RPC over an untrusted network you still need the vsock-rpc TLS 
 | Box | Listens on | Why |
 |---|---|---|
 | **CP box** | `:3000` API · `:5432` Postgres (allowlist) | API + admin panel + DB. Operators reach this. No sandbox bridge — never sees user-uploaded workloads. |
-| **Sandbox host(s)** | `:80` edge-proxy (public) · `:18048` vsock-rpc HTTPS proxy (CP-IP-only) | Where CH runs. Where `dnah-br0` lives. Where exposed-port URLs land. |
+| **Sandbox host(s)** | `:80` edge-proxy (public) · `:18048` vsock-rpc HTTPS proxy (CP-IP-only) | Where CH runs. Where `pt-br0` lives. Where exposed-port URLs land. |
 
 ### Configuration
 
@@ -192,15 +192,15 @@ curl -fsSL https://bun.sh/install | bash
 # (2) Provision Postgres (use a real password, not the dev default)
 DB_PASS=$(openssl rand -hex 24)
 sudo -u postgres psql <<SQL
-CREATE USER daytonah_admin WITH PASSWORD '$DB_PASS';
-CREATE DATABASE daytonah OWNER daytonah_admin;
-GRANT ALL ON SCHEMA public TO daytonah_admin;
+CREATE USER platinum_admin WITH PASSWORD '$DB_PASS';
+CREATE DATABASE platinum OWNER platinum_admin;
+GRANT ALL ON SCHEMA public TO platinum_admin;
 SQL
 
 # (3) Open Postgres to the sandbox host (only). Single-IP allowlist in
 #     pg_hba; iptables as belt-and-braces; postgresql.conf listens on *.
 sed -i "s/^#\?listen_addresses.*/listen_addresses = '*'/" /etc/postgresql/*/main/postgresql.conf
-echo "host daytonah daytonah_admin <SANDBOX_HOST_IP>/32 scram-sha-256" >> /etc/postgresql/*/main/pg_hba.conf
+echo "host platinum platinum_admin <SANDBOX_HOST_IP>/32 scram-sha-256" >> /etc/postgresql/*/main/pg_hba.conf
 systemctl restart postgresql
 iptables -I INPUT -p tcp --dport 5432 -j DROP
 iptables -I INPUT -p tcp --dport 5432 -s <SANDBOX_HOST_IP> -j ACCEPT
@@ -222,22 +222,22 @@ sudo -u postgres pg_dump --data-only --table=templates --table=orgs --table=api_
 
 # (5) Pin the sandbox-host's vsock-rpc cert. (Generate it on the sandbox
 #     host first — instructions below — then `scp` cert.pem over.)
-scp <SANDBOX_HOST>:/etc/dnah/tls/vsock-proxy.crt /etc/dnah-host-vsock-proxy.crt
-chmod 644 /etc/dnah-host-vsock-proxy.crt
+scp <SANDBOX_HOST>:/etc/platinum/tls/vsock-proxy.crt /etc/platinum-host-vsock-proxy.crt
+chmod 644 /etc/platinum-host-vsock-proxy.crt
 
 # (6) systemd unit — production env, fail-closed
-cat > /etc/dnah.env <<EOF
+cat > /etc/platinum.env <<EOF
 PT_PRODUCTION=1
 ADMIN_TOKEN=$(openssl rand -hex 32)
 EDGE_HMAC_SECRET=$(openssl rand -hex 32)
-DATABASE_URL=postgres://daytonah_admin:$DB_PASS@127.0.0.1:5432/daytonah
+DATABASE_URL=postgres://platinum_admin:$DB_PASS@127.0.0.1:5432/platinum
 PT_VSOCK_PROXY_URL=https://<SANDBOX_HOST_IP>:18048
-PT_VSOCK_PROXY_CA=/etc/dnah-host-vsock-proxy.crt
+PT_VSOCK_PROXY_CA=/etc/platinum-host-vsock-proxy.crt
 PUBLIC_HOST_IP=<SANDBOX_HOST_IP>
 EDGE_PORT=80
 # … S3 creds as in the single-box section
 EOF
-chmod 600 /etc/dnah.env
+chmod 600 /etc/platinum.env
 
 cat > /etc/systemd/system/platinum-control-plane.service <<'EOF'
 [Unit]
@@ -246,7 +246,7 @@ After=network-online.target postgresql.service
 Wants=network-online.target
 [Service]
 Type=simple
-EnvironmentFile=/etc/dnah.env
+EnvironmentFile=/etc/platinum.env
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/usr/local/bin/bun run src/server.ts
 Restart=always
@@ -269,16 +269,16 @@ Same single-box procedure (steps 1-6 above) PLUS:
 #     "self-signed certificate" — the reachability probe then SILENTLY excludes
 #     this host from scheduling (the 3-week waw-3 incident). Prefer the automated
 #     path: `PT_VSOCK_RPC=1 … infra/scripts/host-install.sh` generates this for you.
-mkdir -p /etc/dnah/tls
+mkdir -p /etc/platinum/tls
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-  -keyout /etc/dnah/tls/vsock-proxy.key \
-  -out    /etc/dnah/tls/vsock-proxy.crt \
+  -keyout /etc/platinum/tls/vsock-proxy.key \
+  -out    /etc/platinum/tls/vsock-proxy.crt \
   -subj '/CN=platinum-host-vsock-proxy' \
   -addext 'basicConstraints=critical,CA:TRUE' \
   -addext "subjectAltName=IP:$(curl -fsS https://api.ipify.org),IP:127.0.0.1" \
   -days 825
-chmod 600 /etc/dnah/tls/vsock-proxy.key
-chmod 644 /etc/dnah/tls/vsock-proxy.crt
+chmod 600 /etc/platinum/tls/vsock-proxy.key
+chmod 644 /etc/platinum/tls/vsock-proxy.crt
 
 # (b) systemd drop-in turns the proxy on. PT_VSOCK_RPC_CLIENT_CA flips it
 #     into mTLS-mode — the host-agent then rejects connections that don't
@@ -289,12 +289,12 @@ mkdir -p /etc/systemd/system/platinum-host-agent.service.d
 cat > /etc/systemd/system/platinum-host-agent.service.d/20-vsock-proxy.conf <<EOF
 [Service]
 Environment=PT_VSOCK_RPC_LISTEN=:18048
-Environment=PT_VSOCK_RPC_TLS_CERT=/etc/dnah/tls/vsock-proxy.crt
-Environment=PT_VSOCK_RPC_TLS_KEY=/etc/dnah/tls/vsock-proxy.key
-Environment=PT_VSOCK_RPC_CLIENT_CA=/etc/dnah/tls/cp-vsock-client-ca.crt
+Environment=PT_VSOCK_RPC_TLS_CERT=/etc/platinum/tls/vsock-proxy.crt
+Environment=PT_VSOCK_RPC_TLS_KEY=/etc/platinum/tls/vsock-proxy.key
+Environment=PT_VSOCK_RPC_CLIENT_CA=/etc/platinum/tls/cp-vsock-client-ca.crt
 EOF
 
-# (c) Point host-agent at the CP box; same ADMIN_TOKEN as the CP's /etc/dnah.env
+# (c) Point host-agent at the CP box; same ADMIN_TOKEN as the CP's /etc/platinum.env
 cat > /etc/systemd/system/platinum-host-agent.service.d/30-cp-prod.conf <<EOF
 [Service]
 Environment=ADMIN_TOKEN=<MATCHING_ADMIN_TOKEN>
@@ -305,16 +305,16 @@ EOF
 mkdir -p /etc/systemd/system/platinum-edge-proxy.service.d
 cat > /etc/systemd/system/platinum-edge-proxy.service.d/20-cp-url.conf <<EOF
 [Service]
-Environment=DATABASE_URL=postgres://daytonah_admin:<DB_PASS>@<CP_BOX_IP>:5432/daytonah
+Environment=DATABASE_URL=postgres://platinum_admin:<DB_PASS>@<CP_BOX_IP>:5432/platinum
 Environment=EDGE_HMAC_SECRET=<MATCHING_HMAC>
 Environment=CONTROL_PLANE_URL=http://<CP_BOX_IP>:3000
 Environment=ADMIN_TOKEN=<MATCHING_ADMIN_TOKEN>
 EOF
 
 # (e) Lock the vsock-rpc listener to the CP box's IP only. The chain name
-#     `daytonah_filter` already exists if you bootstrapped via infra/03-network.sh.
-nft "add rule inet daytonah_filter input tcp dport 18048 ip saddr <CP_BOX_IP> accept"
-nft "add rule inet daytonah_filter input tcp dport 18048 drop"
+#     `platinum_filter` already exists if you bootstrapped via infra/03-network.sh.
+nft "add rule inet platinum_filter input tcp dport 18048 ip saddr <CP_BOX_IP> accept"
+nft "add rule inet platinum_filter input tcp dport 18048 drop"
 
 systemctl daemon-reload
 systemctl restart platinum-host-agent platinum-edge-proxy
@@ -327,25 +327,25 @@ systemctl disable --now platinum-control-plane
 The HTTPS endpoint at `:18048` is the most powerful API in the cluster — anyone with valid creds can `/exec` any guest. Five layers protect it:
 
 1. **L4 firewall (nft)** — only the CP box's IP can SYN to `:18048`. Everyone else gets dropped (timeout, no info leak).
-2. **TLS with pinned cert** — the CP only trusts the SAN-matched, self-signed cert from `/etc/dnah/tls/vsock-proxy.crt` (PEM pinned in `PT_VSOCK_PROXY_CA`). MITM with an attacker-supplied cert is rejected.
+2. **TLS with pinned cert** — the CP only trusts the SAN-matched, self-signed cert from `/etc/platinum/tls/vsock-proxy.crt` (PEM pinned in `PT_VSOCK_PROXY_CA`). MITM with an attacker-supplied cert is rejected.
 3. **mTLS client cert** — when `PT_VSOCK_RPC_CLIENT_CA` is set on the host-agent, the proxy refuses callers that don't present a cert signed by that CA. The CP authenticates as itself via `PT_VSOCK_PROXY_CLIENT_CERT` / `_KEY`. Pure-TLS without client cert no longer reaches the bearer-check layer. (See "Generating the mTLS keypair" below.)
-4. **Bearer ADMIN_TOKEN** — same value on both boxes. Rotated by editing both `/etc/dnah.env` (CP) and the systemd drop-in (sandbox host).
+4. **Bearer ADMIN_TOKEN** — same value on both boxes. Rotated by editing both `/etc/platinum.env` (CP) and the systemd drop-in (sandbox host).
 5. **Per-request `sandboxId` scope** — proxy refuses paths that don't match a `sbx_` ULID; refuses to dial a vsock socket that doesn't exist locally.
 
 #### Generating the mTLS keypair (CP box)
 
 ```sh
-sudo mkdir -p /etc/dnah/tls && cd /etc/dnah/tls
+sudo mkdir -p /etc/platinum/tls && cd /etc/platinum/tls
 
 # CA — signs client certs the CP presents
 openssl ecparam -name prime256v1 -genkey -noout -out cp-vsock-ca.key
 openssl req -x509 -new -key cp-vsock-ca.key -days 1825 \
-  -subj "/CN=daytonah-cp-vsock-ca" -out cp-vsock-ca.crt
+  -subj "/CN=platinum-cp-vsock-ca" -out cp-vsock-ca.crt
 
 # Client keypair — P-256 (Bun TLS client incompat with ed25519; see top of file)
 openssl ecparam -name prime256v1 -genkey -noout -out cp-vsock-client.key
 openssl req -new -key cp-vsock-client.key \
-  -subj "/CN=daytonah-cp-vsock-client" -out /tmp/req.csr
+  -subj "/CN=platinum-cp-vsock-client" -out /tmp/req.csr
 openssl x509 -req -in /tmp/req.csr -CA cp-vsock-ca.crt -CAkey cp-vsock-ca.key \
   -CAcreateserial -days 1825 -out cp-vsock-client.crt
 rm /tmp/req.csr cp-vsock-ca.srl
@@ -355,15 +355,15 @@ chmod 600 *.key && chmod 644 *.crt
 Push **just the CA cert** to every sandbox host (never the CA key):
 
 ```sh
-sudo cat /etc/dnah/tls/cp-vsock-ca.crt | ssh host-N \
-  'sudo tee /etc/dnah/tls/cp-vsock-client-ca.crt > /dev/null'
+sudo cat /etc/platinum/tls/cp-vsock-ca.crt | ssh host-N \
+  'sudo tee /etc/platinum/tls/cp-vsock-client-ca.crt > /dev/null'
 ```
 
-Then add to `/etc/dnah.env` on the CP:
+Then add to `/etc/platinum.env` on the CP:
 
 ```
-PT_VSOCK_PROXY_CLIENT_CERT=/etc/dnah/tls/cp-vsock-client.crt
-PT_VSOCK_PROXY_CLIENT_KEY=/etc/dnah/tls/cp-vsock-client.key
+PT_VSOCK_PROXY_CLIENT_CERT=/etc/platinum/tls/cp-vsock-client.crt
+PT_VSOCK_PROXY_CLIENT_KEY=/etc/platinum/tls/cp-vsock-client.key
 ```
 
 ### HTTPS for the public API (Caddy)
@@ -481,7 +481,7 @@ No Scaleway-specific code path in the CP — once the GPU is vfio-bound and
 - [ ] Set up Postgres backup (pg_basebackup nightly + WAL archiving).
 - [ ] Set up log shipping for systemd journal (vector → Loki/S3).
 - [ ] Add Prometheus scrape (see GAPS.md N7).
-- [ ] Disable the dev `dnah-base` template; bake org-specific templates with locked-down sshd.
+- [ ] Disable the dev `pt-base` template; bake org-specific templates with locked-down sshd.
 - [ ] Set up host firewall: only allow public traffic on 80, 443, 22 (admin); hide 3000.
 
 ## Operational runbook
@@ -501,7 +501,7 @@ sudo -u postgres psql platinum
 echo "$(($(cat /sys/kernel/mm/ksm/pages_sharing) * 4 / 1024)) MB merged"
 
 # Force snapshot template rebuild
-sudo rm -rf /var/dnah/data/snapshot-templates && sudo systemctl restart platinum-control-plane
+sudo rm -rf /var/platinum/data/snapshot-templates && sudo systemctl restart platinum-control-plane
 
 # Drain a sandbox manually
 curl -X DELETE http://127.0.0.1:3000/v1/sandboxes/sbx_xxx -H 'Authorization: Bearer ...'

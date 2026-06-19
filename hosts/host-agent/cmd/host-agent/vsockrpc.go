@@ -172,7 +172,7 @@ func startVsockRPCProxy(addr string) {
 			http.Error(w, fmt.Sprintf("vsock read body: %v", err), http.StatusBadGateway); return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("X-Dnah-Sandbox", sandboxID)
+		w.Header().Set("X-Pt-Sandbox", sandboxID)
 		_, _ = w.Write(reply)
 	})
 
@@ -199,7 +199,7 @@ func startVsockRPCProxy(addr string) {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway); return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("X-Dnah-Sandbox", sandboxID)
+		w.Header().Set("X-Pt-Sandbox", sandboxID)
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
 		// Pipe vsock → HTTP body. io.CopyN with a LimitReader caps it at the
@@ -292,7 +292,7 @@ func startVsockRPCProxy(addr string) {
 	// /v1/share/<sbx>/<op>?path=...
 	//
 	// Direct file ops on the per-sandbox virtio-fs share — bypasses vsock
-	// entirely. The same dir is mounted in the guest at /mnt/dnah-share, so
+	// entirely. The same dir is mounted in the guest at /mnt/pt-share, so
 	// a PUT here is instantly visible to a process inside the VM and a write
 	// from inside the VM is instantly visible to a GET here.
 	//

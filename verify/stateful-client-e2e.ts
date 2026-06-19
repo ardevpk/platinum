@@ -7,7 +7,7 @@
  *   1. /from-build with capture:'stateful' (tiny python app image)
  *   2. background bake → warm forks: MEMORY survives (the captured process is
  *      older than the sandbox and IDENTICAL across forks), ENV is replaced
- *      per-sandbox (/etc/dnah-env contract), multi-host coverage
+ *      per-sandbox (/etc/pt-env contract), multi-host coverage
  *   3. template still acts like any other: cold boot via skipWarmPool,
  *      off-shape create falls back cold, stop→start, delete
  *   4. /derive layering: capture_env reaches the builder process
@@ -64,14 +64,14 @@ const create = async (envMarker: string, extra: Record<string, unknown> = {}, tp
 };
 
 // ── The client app: records process birth + capture-time env; serves both
-//    alongside the LIVE /etc/dnah-env marker so env-replace is observable. ──
+//    alongside the LIVE /etc/pt-env marker so env-replace is observable. ──
 const APP_PY = `
 import http.server, json, os, time, re
 PROC_STARTED = time.time()
 PROC_MARKER = os.environ.get('MARKER', '')
 def live_marker():
     try:
-        m = re.search(r'^MARKER=(.*)$', open('/etc/dnah-env').read(), re.M)
+        m = re.search(r'^MARKER=(.*)$', open('/etc/pt-env').read(), re.M)
         return m.group(1) if m else ''
     except Exception:
         return ''
@@ -172,7 +172,7 @@ ok([...byHost.values()].every(set => set.size === 1),
 ok(warmInfos.every((x, i) => (x.now - x.proc_started) * 1000 > forks[infos.indexOf(x)].ms + 5_000),
    'every captured process predates its sandbox');
 ok(infos.every((x, i) => x?.live_marker === `m-${RUN}-${i}`),
-   'env REPLACED per sandbox (/etc/dnah-env live)', infos.map(x => x?.live_marker).join(','));
+   'env REPLACED per sandbox (/etc/pt-env live)', infos.map(x => x?.live_marker).join(','));
 ok(warmInfos.every(x => x.proc_marker === ''), 'capture-time process env unchanged (documented semantics)');
 const hostSet = new Set(forks.map(f => f.hostId).filter(Boolean));
 ok(hostSet.size >= 2, `multi-host warm coverage (${hostSet.size} hosts)`, [...hostSet].join(','));

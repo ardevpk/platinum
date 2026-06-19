@@ -28,7 +28,7 @@ const dn = new Platinum({
 //    auto-archive 7 d stopped, auto-delete 30 d archived). Omit or use
 //    'persistent' (default) to keep it around until you delete it.
 const sbx = await dn.sandboxes.create({
-  template: "dnah-base",
+  template: "pt-base",
   ram_mb:   256,
   type:     "ephemeral",
   region:   "fr-par",                    // optional pin
@@ -44,10 +44,10 @@ await sbx.runCode("print(2+2)", { lang: "python" });
 
 // 4. virtio-fs share — bulk file transfer that skips vsock.
 //    Host directory <jailDir>/share is mounted in the guest at
-//    /mnt/dnah-share. Works while the sandbox is paused too.
+//    /mnt/pt-share. Works while the sandbox is paused too.
 await sbx.share.put("inputs/data.parquet", fs.readFileSync("./local.parquet"));
-await sbx.exec(["python", "train.py", "--in", "/mnt/dnah-share/inputs/data.parquet",
-                                       "--out", "/mnt/dnah-share/outputs/"]);
+await sbx.exec(["python", "train.py", "--in", "/mnt/pt-share/inputs/data.parquet",
+                                       "--out", "/mnt/pt-share/outputs/"]);
 for (const e of (await sbx.share.list("outputs")).entries) {
   if (!e.is_dir) fs.writeFileSync(e.name, await sbx.share.get("outputs/" + e.name));
 }

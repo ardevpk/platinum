@@ -49,7 +49,7 @@ Scope: CAS chunk distribution, rootfs reflinks, snapshot templates, disk-pressur
 5. **Archive backlog** — count of sandboxes `state='archiving'` per host; red >3.
 6. **Warm-pool builder board** — per pool config: target / current / in-flight builders with start times.
 7. **Manifest ETag change feed** — emit an event when a template is re-chunkified; show how many hosts have stale sidecars.
-8. **Snapshot inventory consistency check** — daily diff of heartbeat `snapshotTemplates` vs actual `/var/dnah/data/snapshot-templates/`; flag orphans/missing.
+8. **Snapshot inventory consistency check** — daily diff of heartbeat `snapshotTemplates` vs actual `/var/platinum/data/snapshot-templates/`; flag orphans/missing.
 
 ---
 

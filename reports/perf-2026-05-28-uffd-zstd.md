@@ -64,9 +64,9 @@ dominated by HEAD round-trips on already-present chunks (the actual bytes
 new is tiny — 10-30 chunks of <1 MB each), so compression had nothing to
 shrink there.
 
-## 4. Cold-cache cross-host fetch (waw-3 → dnah-h2, target chunks cleared)
+## 4. Cold-cache cross-host fetch (waw-3 → pt-h2, target chunks cleared)
 
-Pre-cleared 4 158 cached chunks from dnah-h2's local CAS for this snapshot
+Pre-cleared 4 158 cached chunks from pt-h2's local CAS for this snapshot
 to force a real S3-bound fetch path (production would normally hit the local
 cache from prior sandboxes sharing the same template / zero pages).
 

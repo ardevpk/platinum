@@ -71,7 +71,7 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// systemd deactivates scopes a couple seconds AFTER the underlying
 	// process exits, and `systemctl stop` returns when the job is queued,
 	// not when the unit name is freed. The previous design used a fixed
-	// `dnah-vm-<sbxId>` unit name — every stop+start round-trip within
+	// `pt-vm-<sbxId>` unit name — every stop+start round-trip within
 	// the deactivation lag hit "Unit was already loaded or has a fragment
 	// file" and CH died immediately on launch (observed on every 8 GiB
 	// kortix stop+start in e2e flow 16).
@@ -81,7 +81,7 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// still enumerates every VM, and ch.log carries the chosen name in the
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
-	unitName := fmt.Sprintf("dnah-vm-%s-%d", sandboxID, time.Now().UnixNano())
+	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
 	// systemd-run requires --property=KEY=VAL (the -p form needs an
 	// ARG-SEPARATED-BY-SPACE which exec.Command can't express). Using the
 	// long form avoids the "Unknown assignment: =CPUWeight=400" error

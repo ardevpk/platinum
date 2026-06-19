@@ -1,6 +1,6 @@
 # Networking
 
-Each sandbox gets its own IP on `dnah-br0` (`10.42.0.0/16`, ~65k IPs). Outbound NAT via nftables masquerade. Cross-sandbox L2 traffic is dropped at the bridge. Per-sandbox egress policy is enforced as nftables rules hooked at the top of `forward`.
+Each sandbox gets its own IP on `pt-br0` (`10.42.0.0/16`, ~65k IPs). Outbound NAT via nftables masquerade. Cross-sandbox L2 traffic is dropped at the bridge. Per-sandbox egress policy is enforced as nftables rules hooked at the top of `forward`.
 
 ## Expose a port
 
@@ -92,7 +92,7 @@ Daytona-equivalent — CIDR granularity. Domain-aware SNI filtering is on the ro
 ## What's NOT reachable from a sandbox
 
 Out of the box:
-- Other sandboxes' ports on `dnah-br0` (L2 drop)
+- Other sandboxes' ports on `pt-br0` (L2 drop)
 - The host's `:18047` (no in-VM TCP listener — vsock-only)
 - The host's `:18048` vsock-rpc proxy (firewalled to control plane IP only)
 - The host's `5432` Postgres (firewalled — Postgres is on the CP box, not the sandbox host)
@@ -101,7 +101,7 @@ Out of the box:
 
 - The internet (NAT'd via the host's external IF), subject to your egress policy
 - Other ports on the **same** sandbox via `127.0.0.1` or its own internal IP
-- Any service the operator deliberately routes onto `dnah-br0`
+- Any service the operator deliberately routes onto `pt-br0`
 
 ## Sandbox-to-CP RPC
 

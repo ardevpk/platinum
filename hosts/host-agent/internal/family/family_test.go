@@ -37,9 +37,9 @@ func TestDetectFamily_RealFleet(t *testing.T) {
 		region string
 		want   string
 	}{
-		{"dnah-h2 fr-par-2", "GenuineIntel", "Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz", "fr-par", "intel-haswell-fr-par"},
+		{"pt-h2 fr-par-2", "GenuineIntel", "Intel(R) Xeon(R) CPU E5-2620 v3 @ 2.40GHz", "fr-par", "intel-haswell-fr-par"},
 		{"waw-3", "GenuineIntel", "Intel(R) Xeon(R) CPU E3-1231 v3 @ 3.40GHz", "waw-3", "intel-haswell-waw-3"},
-		{"dnah-h1 fr-par-2", "AuthenticAMD", "AMD EPYC 7232P 8-Core Processor", "fr-par", "amd-epyc72xx-fr-par"},
+		{"pt-h1 fr-par-2", "AuthenticAMD", "AMD EPYC 7232P 8-Core Processor", "fr-par", "amd-epyc72xx-fr-par"},
 		// Hetzner AX102 SKUs we're considering — make sure they classify
 		// before we provision so the scheduler treats sibling boxes as
 		// peers from the moment they land.

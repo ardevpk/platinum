@@ -103,7 +103,7 @@ GET /v1/sandboxes/:id
 
 1. Scheduler picks a host with room (NOT necessarily the original host)
 2. That host's host-agent fetches `<archive_s3_key>` from S3
-3. Untars to `/var/dnah/data/vms/<id>/`
+3. Untars to `/var/platinum/data/vms/<id>/`
 4. Boots a fresh CH from the rootfs + state.json
 5. Sandbox transitions `archived` → `unarchiving` → `running`
 

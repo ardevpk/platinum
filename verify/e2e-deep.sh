@@ -19,8 +19,8 @@
 #
 # Optional:
 #   PT_API_URL     — default https://api.platinum.dev
-#   PT_CP_SSH      — default daytonah-cp
-#   PT_HOST_SSH    — default dnah-h1
+#   PT_CP_SSH      — default platinum-cp
+#   PT_HOST_SSH    — default pt-h1
 #   PT_TEMPLATE    — default kortix-computer
 #   PT_SMALL_TPL   — default pt-base
 #
@@ -30,8 +30,8 @@ set -uo pipefail
 
 API="${PT_API_URL:-https://api.platinum.dev}"
 TOK="${PT_ADMIN_TOK:?set PT_ADMIN_TOK}"
-CP_SSH="${PT_CP_SSH:-daytonah-cp}"
-HOST_SSH="${PT_HOST_SSH:-dnah-h1}"
+CP_SSH="${PT_CP_SSH:-platinum-cp}"
+HOST_SSH="${PT_HOST_SSH:-pt-h1}"
 TPL="${PT_TEMPLATE:-kortix-computer}"
 SMALL_TPL="${PT_SMALL_TPL:-pt-base}"
 H="Authorization: Bearer $TOK"
@@ -75,9 +75,9 @@ http_body_code() {
 PGPW="${PT_DB_PW:-}"
 psql_q() {
   if [ -z "$PGPW" ]; then
-    PGPW=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/dnah.env" 2>/dev/null)
+    PGPW=$(ssh "$CP_SSH" "sudo grep -oP 'DATABASE_URL=postgres://[^:]+:\K[^@]+' /etc/platinum.env" 2>/dev/null)
   fi
-  ssh "$CP_SSH" "PGPASSWORD=$PGPW psql -U daytonah_admin -d daytonah -h 127.0.0.1 -A -t -F '|' -c \"$1\""
+  ssh "$CP_SSH" "PGPASSWORD=$PGPW psql -U platinum_admin -d platinum -h 127.0.0.1 -A -t -F '|' -c \"$1\""
 }
 
 # ════════════════════════════════════════════════════════════════════
@@ -463,17 +463,17 @@ if [ -n "$NET_SBX" ]; then
   ip=$(curl -sS -H "$H" "$API/v1/sandboxes/$NET_SBX" | grep -oE '"internal[Ii]p":"[^"]+"|"internal_ip":"[^"]+"' | head -1 | cut -d'"' -f4)
   hid=$(curl -sS -H "$H" "$API/v1/sandboxes/$NET_SBX" | grep -oE '"hostId":"[^"]+"|"host_id":"[^"]+"' | head -1 | cut -d'"' -f4)
   # pick the host ssh alias based on host_id (heuristic via region or just try both)
-  for H_TRY in dnah-h1 dnah-h2; do
+  for H_TRY in pt-h1 pt-h2; do
     found=$(ssh "$H_TRY" "sudo ip -br addr | grep -c '$ip' 2>/dev/null" 2>/dev/null || echo 0)
     [ "$found" -gt 0 ] && break
   done
   # actually the IP lives inside the guest; on host the TAP exists. Check tuntap.
-  tap_count_before=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'dnah-'" 2>/dev/null || echo 0)
+  tap_count_before=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'pt-'" 2>/dev/null || echo 0)
   echo "  baseline tuntap on $H_TRY: $tap_count_before  guest_ip=$ip"
   curl -sS -X DELETE -H "$H" "$API/v1/sandboxes/$NET_SBX" >/dev/null
   SBX_TO_DEL=("${SBX_TO_DEL[@]/$NET_SBX}")
   sleep 5
-  tap_count_after=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'dnah-'" 2>/dev/null || echo 0)
+  tap_count_after=$(ssh "$H_TRY" "sudo ip tuntap show 2>/dev/null | grep -c 'pt-'" 2>/dev/null || echo 0)
   if [ "$tap_count_after" -le "$tap_count_before" ]; then
     ok "28. delete → TAP count not growing" "before=$tap_count_before after=$tap_count_after"
   else
@@ -732,7 +732,7 @@ SH_KEY="visible-from-guest-$RUN"
 http_code -X POST -H "$H" --data-binary "$SH_KEY" "$API/v1/sandboxes/$SBX/share/put?path=visibility-test.txt" >/dev/null
 sleep 1
 guest_read=$(curl -sS -X POST -H "$H" -H "$JSON" \
-  -d '{"cmd":["cat","/mnt/dnah-share/visibility-test.txt"],"timeout_ms":5000}' \
+  -d '{"cmd":["cat","/mnt/pt-share/visibility-test.txt"],"timeout_ms":5000}' \
   "$API/v1/sandboxes/$SBX/exec")
 if printf '%s' "$guest_read" | grep -q "$SH_KEY"; then
   ok "43. share host→guest visibility (virtio-fs)" "guest reads what host wrote"
@@ -743,7 +743,7 @@ fi
 # 44. share — guest writes via exec, host reads via /share/get
 GUEST_KEY="written-by-guest-$RUN"
 curl -sS -X POST -H "$H" -H "$JSON" \
-  -d "{\"cmd\":[\"sh\",\"-c\",\"echo -n '$GUEST_KEY' > /mnt/dnah-share/from-guest.txt\"],\"timeout_ms\":5000}" \
+  -d "{\"cmd\":[\"sh\",\"-c\",\"echo -n '$GUEST_KEY' > /mnt/pt-share/from-guest.txt\"],\"timeout_ms\":5000}" \
   "$API/v1/sandboxes/$SBX/exec" >/dev/null
 sleep 1
 host_read=$(curl -sS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=from-guest.txt")

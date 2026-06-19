@@ -11,7 +11,7 @@ Hardware-isolated sandboxes for AI agents — one Cloud Hypervisor microVM per s
 
 - **[Lifecycle](sandboxes.md)** — `create` · `list` · `get` · `delete` · `type` (persistent/ephemeral) · `auto_stop_minutes` · `auto_archive_days`
 - **[Exec & files](exec-files.md)** — `exec` · `run-code` · `sessions` · `files` (read · write · watch · find · grep · replace) over vsock
-- **[virtio-fs share](virtio-fs.md)** — per-sandbox host↔guest share at `/mnt/dnah-share`, bulk-file fast path
+- **[virtio-fs share](virtio-fs.md)** — per-sandbox host↔guest share at `/mnt/pt-share`, bulk-file fast path
 - **[Networking](networking.md)** — exposed ports · HMAC preview URLs · per-sandbox egress firewall
 - **[Persistence](persistence.md)** — `pause`/`resume` · `fork` · `snapshot`/`clone` · `archive` (S3) · `restore-from-backup`
 - **[Git ops](git.md)** — `clone` · `add` · `commit` · `push` · `pull` · `checkout` · status · log

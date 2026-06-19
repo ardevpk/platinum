@@ -31,8 +31,8 @@ with `capture: 'stateful'` (`POST /v1/templates/from-build` accepts the same
 boots one builder VM, waits for your condition, snapshots the RUNNING VM —
 memory included — and every `create` CoW-forks that image (~0.4s to
 running). At fork, the platform writes the sandbox's own `envVars` to
-`/etc/dnah-env`. **Env-replace contract:** processes frozen in the snapshot
-keep their capture-time environment; your app reads `/etc/dnah-env` (or
+`/etc/pt-env`. **Env-replace contract:** processes frozen in the snapshot
+keep their capture-time environment; your app reads `/etc/pt-env` (or
 re-execs on change) to adopt per-sandbox values — that part is the guest
 image's job, ~30 lines (kortix's daemon is the reference implementation).
 If your runtime needs no per-sandbox data work, EVERY sandbox — including
@@ -77,7 +77,7 @@ forks it. Evidence:
 - host-agent `snapshot.go snapshotTemplate` (≈431-489): `ch-remote pause` →
   `ch-remote snapshot file://…` → writes `memory-ranges` (the **live guest RAM,
   process running**) + `state.json` (vCPU/device state) + reflinked
-  `rootfs-template.ext4` to `/var/dnah/data/snapshot-templates/<name>/`.
+  `rootfs-template.ext4` to `/var/platinum/data/snapshot-templates/<name>/`.
 - spawn `sandboxes.ts` (≈822-861): if a pool config exists + the host carries
   the snapshot + no volumes → `sandbox.restore_clone`; host-agent
   `restoreClone` (snapshot.go ≈491-714) reflink-CoWs the rootfs, **symlinks the
@@ -235,7 +235,7 @@ Clone configs rewrite tap/mac/disk/vsock/virtiofs-socket and route serial to
 A fork inherits the seed's **entire in-memory state**. Any secret present at
 capture time is shared by *every* fork. ⇒ Capture the template warm but
 **generic** (no tenant/session secrets); inject per-session env/SSH/secrets
-*after* fork via the existing mem-replace path (`/etc/dnah-env` + dnah-apply-env,
+*after* fork via the existing mem-replace path (`/etc/pt-env` + pt-apply-env,
 SSH key inject). This is already how warm claims work — keep it strict.
 
 ---

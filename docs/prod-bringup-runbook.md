@@ -110,7 +110,7 @@ curl -fsS localhost:3000/health && echo "  ✓ CP healthy"
 
 Thereafter, deploys are automatic: **push to `main`** triggers
 `.github/workflows/deploy-cp.yml` (health-gated blue-green via
-`deploy-bundle.sh` + `cp-swap.sh`). Manual: `PT_NO_BUILD=1 infra/deploy-bundle.sh dnah-cp`.
+`deploy-bundle.sh` + `cp-swap.sh`). Manual: `PT_NO_BUILD=1 infra/deploy-bundle.sh pt-cp`.
 
 ---
 

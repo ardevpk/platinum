@@ -65,7 +65,7 @@ running mixed-tenant workloads on the same host. Not shipped.
 - **No bridge-reachable control RPC**: in-VM agent listens on `AF_VSOCK` only;
   control plane dials CH's host-side unix socket. Verifier asserts TCP :18047
   is CLOSED.
-- **Bridge L2 isolation**: cross-sandbox traffic on `dnah-br0` is dropped via
+- **Bridge L2 isolation**: cross-sandbox traffic on `pt-br0` is dropped via
   nftables forward rule.
 - **HMAC-signed port exposures**: default-private; explicit `public:true`
   required to remove the token gate. `POST /:id/expose/revoke` revokes
@@ -118,7 +118,7 @@ the disk is captured.
 Three faces of one upstream defect family, all reproduced in vivo:
 
 1. **virtio-net RX after memory restore** — restored VMs intermittently miss
-   the RX interrupt; mitigated by an in-guest raw-ICMP keepalive (`dnah-ka`,
+   the RX interrupt; mitigated by an in-guest raw-ICMP keepalive (`pt-ka`,
    baked into every template; python3 fallback for older templates).
 2. **Re-snapshot of a UFFD-ondemand-restored VM** — the written memory image
    aliases live pages instead of being point-in-time, and on a CH without

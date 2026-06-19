@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a Platinum template from any Docker/OCI image.
 # Pulls the image with podman, extracts the rootfs, injects our in-VM agent +
-# dnah-init + kernel modules, mkfs.ext4, returns path that can be registered as a template.
+# pt-init + kernel modules, mkfs.ext4, returns path that can be registered as a template.
 #
 # Usage:
 #   sudo template-from-docker.sh <image:tag> <template_name> \
@@ -170,7 +170,7 @@ ff02::1     ip6-allnodes
 ff02::2     ip6-allrouters
 EOF
 
-# Install minimal runtime tools required by dnah-init (ip, mount, insmod).
+# Install minimal runtime tools required by pt-init (ip, mount, insmod).
 # Slim base images often strip these — we bring them in.
 log "Ensuring runtime deps (iproute2, kmod, mount) are present"
 mount_chroot_kfs "$WORK/rfs"
@@ -227,8 +227,8 @@ fi
 # creating parents. On merged-usr images (debian:12, ubuntu:22+ — i.e. nearly
 # every modern base) that turned `lib -> usr/lib` into a real dir holding only
 # our kernel modules, so /lib64/ld-linux → /lib/x86_64-linux-gnu/… dangled,
-# EVERY dynamic binary ENOENT'd, and the guest kernel-panicked on dnah-init
-# ("Requested init /sbin/dnah-init failed (error -2)" — hit by a real org's
+# EVERY dynamic binary ENOENT'd, and the guest kernel-panicked on pt-init
+# ("Requested init /sbin/pt-init failed (error -2)" — hit by a real org's
 # debian:12-slim template). mkdir -p follows an existing symlink-to-dir, so
 # parents land where the image intends them.
 sinstall() { # <mode> <src> <dst>
@@ -236,25 +236,25 @@ sinstall() { # <mode> <src> <dst>
   install -m "$1" "$2" "$3"
 }
 
-# Belt-and-braces: copy host's `ip` as /sbin/dnah-ip so dnah-init has a
+# Belt-and-braces: copy host's `ip` as /sbin/pt-ip so pt-init has a
 # fallback when the chroot apt-install still doesn't yield a working `ip`
 # (e.g. webtop's libbpf-linked iproute2 is missing libbpf.so.1 in the image).
 if [ -x /sbin/ip ]; then
-  sinstall 0755 /sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
+  sinstall 0755 /sbin/ip "$WORK/rfs/sbin/pt-ip" 2>/dev/null || true
 elif [ -x /usr/sbin/ip ]; then
-  sinstall 0755 /usr/sbin/ip "$WORK/rfs/sbin/dnah-ip" 2>/dev/null || true
+  sinstall 0755 /usr/sbin/ip "$WORK/rfs/sbin/pt-ip" 2>/dev/null || true
 fi
 # And a 60-line Python fallback that uses raw ioctl(SIOCSIFADDR/...) to
-# configure lo + eth0 when neither `ip` nor `dnah-ip` runs (libc / libbpf
+# configure lo + eth0 when neither `ip` nor `pt-ip` runs (libc / libbpf
 # version mismatch). Python ships in nearly every modern image.
-cat > "$WORK/rfs/sbin/dnah-netconf" << 'NETEOF'
+cat > "$WORK/rfs/sbin/pt-netconf" << 'NETEOF'
 #!/usr/bin/env python3
 """Fallback network bring-up: configure lo + eth0 via raw ioctl + netlink.
-Used by dnah-init when neither /sbin/ip nor /sbin/dnah-ip is runnable.
+Used by pt-init when neither /sbin/ip nor /sbin/pt-ip is runnable.
 
 Two modes:
-  dnah-netconf <iface> <ip> <prefix>          # bring up + assign IPv4
-  dnah-netconf route default via <gw> <iface> # add default route
+  pt-netconf <iface> <ip> <prefix>          # bring up + assign IPv4
+  pt-netconf route default via <gw> <iface> # add default route
 
 The route mode uses NETLINK_ROUTE (RTM_NEWROUTE) so it works without
 iproute2 installed in the guest. Without this, GUEST→INTERNET breaks
@@ -355,16 +355,16 @@ def add_default_route(gw, iface):
 if __name__ == "__main__":
     args = sys.argv[1:]
     if len(args) >= 4 and args[0] == "route" and args[1] == "default" and args[2] == "via":
-        # dnah-netconf route default via <gw> <iface>
+        # pt-netconf route default via <gw> <iface>
         gw = args[3]; iface = args[4] if len(args) > 4 else "eth0"
         add_default_route(gw, iface)
     else:
-        # dnah-netconf <iface> <ip> <prefix>
+        # pt-netconf <iface> <ip> <prefix>
         iface, ip, prefix = args[0], args[1], int(args[2])
         setaddr(iface, ip, prefix)
         setflags(iface, IFF_UP | IFF_RUNNING)
 NETEOF
-chmod +x "$WORK/rfs/sbin/dnah-netconf"
+chmod +x "$WORK/rfs/sbin/pt-netconf"
 
 # Embed kernel modules (vsock + virtio chain) for the GUEST kernel so
 # invm-agent can load them at boot.
@@ -382,7 +382,7 @@ chmod +x "$WORK/rfs/sbin/dnah-netconf"
 # of guessed around. The old logic fell back to this host's `uname -r` when
 # the canonical modules dir wasn't shipped — on waw-3 (host kernel 7.0.x,
 # guest 6.8.x) that silently baked 7.0 modules into a 6.8 guest and every
-# sandbox from the template hung at dnah-init (vsock never loaded). Caught
+# sandbox from the template hung at pt-init (vsock never loaded). Caught
 # live 2026-06-10; the canonical dir is now shipped to every host and a
 # version mismatch FAILS THE BUILD instead of shipping a brick.
 GUEST_KERNEL_IMG=/var/platinum/data/templates/_kernel/vmlinux
@@ -430,11 +430,11 @@ copy_mod 'vmw_vsock_virtio_transport_common'
 copy_mod 'vmw_vsock_virtio_transport'
 copy_mod 'virtio' && copy_mod 'virtio_ring' && copy_mod 'virtio_pci'
 copy_mod 'virtio_blk' && copy_mod 'virtio_net'
-# virtio-fs (host→guest live share at /mnt/dnah-share). fuse is usually
+# virtio-fs (host→guest live share at /mnt/pt-share). fuse is usually
 # built-in on Ubuntu's cloud kernels, but copy it anyway so invm-agent's
 # init_module(2) loader has a real file to point at on kernels that ship
 # fuse as a module. Without virtiofs.ko the guest mount silently fails
-# and /mnt/dnah-share doesn't exist — verified live on dnah-base @ k 6.8.0-88.
+# and /mnt/pt-share doesn't exist — verified live on pt-base @ k 6.8.0-88.
 copy_mod 'fuse'
 copy_mod 'virtiofs'
 for f in modules.dep modules.dep.bin modules.alias modules.alias.bin \
@@ -460,10 +460,10 @@ else
 fi
 
 # Inject our PID-1 init (works for any distro — replaces image's CMD/ENTRYPOINT)
-log "Installing /sbin/dnah-init + /usr/local/bin/invm-agent"
-cat > "$WORK/rfs/sbin/dnah-init" << 'EOF'
+log "Installing /sbin/pt-init + /usr/local/bin/invm-agent"
+cat > "$WORK/rfs/sbin/pt-init" << 'EOF'
 #!/bin/sh
-# dnah-init bootstraps the VM: kernel mounts, vsock modules, network, cgroups
+# pt-init bootstraps the VM: kernel mounts, vsock modules, network, cgroups
 # v2, env vars — then forks invm-agent in the background and execs the image's
 # entrypoint. The image becomes PID 1 in its own right (what s6/systemd/dockerd
 # all expect). invm-agent runs as a regular daemon with vsock listening; it
@@ -482,7 +482,7 @@ mkdir -p /tmp /run /var/log
 # Size = 50% of RAM (e.g. 4 GiB on an 8 GiB VM). nosuid+nodev hardening.
 # This applies to EVERY template built via this wrapper, regardless of
 # image (kortix-computer, suna, custom — all benefit by virtue of
-# dnah-init being our PID 1). The image's init can re-mount if it wants
+# pt-init being our PID 1). The image's init can re-mount if it wants
 # different sizing; the 2>/dev/null silences the EBUSY in that case.
 mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs /tmp 2>/dev/null
 
@@ -494,18 +494,18 @@ mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null
 
 # Pick a network-config tool. Order:
 #   1. image's own `ip` (apt-installed or shipped)
-#   2. /sbin/dnah-ip — host's `ip` copied in at template build time. May fail
+#   2. /sbin/pt-ip — host's `ip` copied in at template build time. May fail
 #      with linker errors on slim images (e.g. webtop has no libbpf.so.1).
-#   3. /sbin/dnah-netconf — Python ioctl fallback. Works as long as the
+#   3. /sbin/pt-netconf — Python ioctl fallback. Works as long as the
 #      image has python3 (most do).
 # We probe by actually running each candidate, not just by `command -v`.
 IP=""; NETCONF=""
 if command -v ip >/dev/null 2>&1 && ip -V >/dev/null 2>&1; then
   IP=ip
-elif [ -x /sbin/dnah-ip ] && /sbin/dnah-ip -V >/dev/null 2>&1; then
-  IP=/sbin/dnah-ip
-elif [ -x /sbin/dnah-netconf ] && command -v python3 >/dev/null 2>&1; then
-  NETCONF=/sbin/dnah-netconf
+elif [ -x /sbin/pt-ip ] && /sbin/pt-ip -V >/dev/null 2>&1; then
+  IP=/sbin/pt-ip
+elif [ -x /sbin/pt-netconf ] && command -v python3 >/dev/null 2>&1; then
+  NETCONF=/sbin/pt-netconf
 fi
 
 # Loopback: kernel doesn't auto-assign 127.0.0.1/::1; without these, every
@@ -539,9 +539,9 @@ CMDLINE=$(cat /proc/cmdline)
 PT_IP=""; PT_GW=""; PT_MASK="24"
 for tok in $CMDLINE; do
   case "$tok" in
-    dnah_ip=*)   PT_IP="${tok#dnah_ip=}";;
-    dnah_gw=*)   PT_GW="${tok#dnah_gw=}";;
-    dnah_mask=*) PT_MASK="${tok#dnah_mask=}";;
+    pt_ip=*)   PT_IP="${tok#pt_ip=}";;
+    pt_gw=*)   PT_GW="${tok#pt_gw=}";;
+    pt_mask=*) PT_MASK="${tok#pt_mask=}";;
   esac
 done
 if [ -n "$PT_IP" ]; then
@@ -587,11 +587,11 @@ if grep -q '^[0-9a-f]\+	10de' /proc/bus/pci/devices 2>/dev/null; then
 fi
 
 case "$CMDLINE" in
-  *dnah_vol*)
+  *pt_vol*)
     for tok in $CMDLINE; do
       case "$tok" in
-        dnah_vol*=*)
-          spec="${tok#dnah_vol[0-9]*=}"; dev="${spec%%:*}"; mnt="${spec#*:}"
+        pt_vol*=*)
+          spec="${tok#pt_vol[0-9]*=}"; dev="${spec%%:*}"; mnt="${spec#*:}"
           for _ in 1 2 3 4 5 6 7 8 9 10; do [ -e "$dev" ] && break; sleep 0.05; done
           mkdir -p "$mnt"; mount -t ext4 "$dev" "$mnt" 2>/dev/null
           ;;
@@ -600,19 +600,19 @@ case "$CMDLINE" in
     ;;
 esac
 
-# virtio-fs share: mount the host-side jail dir at /mnt/dnah-share. The
+# virtio-fs share: mount the host-side jail dir at /mnt/pt-share. The
 # virtiofsd daemon on the host exports <jailDir>/share with the FS tag
-# "dnah-share" (see host-agent's launchCH args). Without this mount, the
+# "pt-share" (see host-agent's launchCH args). Without this mount, the
 # /v1/sandboxes/:id/share/* file ops still work because the host-agent reads
 # the share dir directly, but the guest can't see uploaded files at
-# /mnt/dnah-share.
+# /mnt/pt-share.
 #
 # busybox's modprobe in slim Alpine rootfs is fussy with manually-injected
 # .ko files (modules.dep isn't regenerated); fall back to explicit insmod
 # against the .ko path so virtiofs always loads.
-mkdir -p /mnt/dnah-share
+mkdir -p /mnt/pt-share
 modprobe virtiofs 2>/dev/null || insmod /lib/modules/$(uname -r)/kernel/fs/fuse/virtiofs.ko 2>/dev/null
-mount -t virtiofs dnah-share /mnt/dnah-share 2>/dev/null || true
+mount -t virtiofs pt-share /mnt/pt-share 2>/dev/null || true
 
 mkdir -p /dev/pts
 mount -t devpts -o gid=5,mode=620,ptmxmode=666 devpts /dev/pts 2>/dev/null
@@ -621,24 +621,24 @@ ln -sf /dev/pts/ptmx /dev/ptmx 2>/dev/null
 # Sandbox env vars.
 #
 # Two sources, in priority order:
-#   1. /etc/dnah-env (file) — written by the host-agent INTO the rootfs
+#   1. /etc/pt-env (file) — written by the host-agent INTO the rootfs
 #      overlay via debugfs BEFORE CH boots. No size limit, no race with
 #      service start. This is the canonical path going forward.
-#   2. dnah_env=<base64> kernel cmdline token — legacy fallback for old
+#   2. pt_env=<base64> kernel cmdline token — legacy fallback for old
 #      host-agents (~1KB cmdline ceiling, silently truncates above that).
 #
 # Either way the result is appended to /etc/environment so PAM-style
-# loaders see it, and exported into dnah-init's own env below so the
+# loaders see it, and exported into pt-init's own env below so the
 # entrypoint inherits it on exec.
-if [ -f /etc/dnah-env ]; then
+if [ -f /etc/pt-env ]; then
   # Already KEY=VALUE per line — copy as-is.
   : > /etc/environment
-  cat /etc/dnah-env > /etc/environment
+  cat /etc/pt-env > /etc/environment
 else
   for tok in $CMDLINE; do
     case "$tok" in
-      dnah_env=*)
-        enc="${tok#dnah_env=}"
+      pt_env=*)
+        enc="${tok#pt_env=}"
         decoded=$(echo "$enc" | base64 -d 2>/dev/null || echo "$enc" | base64 --decode 2>/dev/null)
         if [ -n "$decoded" ]; then
           : > /etc/environment
@@ -651,7 +651,7 @@ else
   done
 fi
 
-# Export the parsed env vars into dnah-init's own environment so the
+# Export the parsed env vars into pt-init's own environment so the
 # image's entrypoint inherits them on exec — same contract as Docker's
 # `-e VAR=VALUE`. Without this, /etc/environment is only loaded by PAM
 # login shells, and long-running services (s6, systemd, raw daemons)
@@ -671,17 +671,17 @@ nohup /usr/local/bin/invm-agent >/var/log/invm-agent.log 2>&1 &
 AGENT_PID=$!
 
 # Launch the image's baked entrypoint (if any) as a SUPERVISED CHILD — never as
-# PID 1. The old code did `exec /sbin/dnah-app`, handing PID 1 to the image CMD.
+# PID 1. The old code did `exec /sbin/pt-app`, handing PID 1 to the image CMD.
 # That's fatal for the common case: base images (python, bun, node, debian,
 # alpine) ship a short-lived or interactive CMD (a REPL, a shell) which hits EOF
 # on the console and exits → "Attempted to kill init!" kernel panic → the whole
 # VM halts → invm-agent dies → control plane sees "agent didn't respond in 90s"
-# → failed-start. Keeping dnah-init as PID 1 guarantees the VM (and the agent)
+# → failed-start. Keeping pt-init as PID 1 guarantees the VM (and the agent)
 # survive the image CMD exiting; users exec INTO the sandbox regardless. A
 # long-running daemon image (postgres, a web server) still runs exactly as
 # before, just reparented under PID 1 instead of being PID 1 itself.
-if [ -x /sbin/dnah-app ]; then
-  /sbin/dnah-app </dev/null >/var/log/dnah-app.log 2>&1 &
+if [ -x /sbin/pt-app ]; then
+  /sbin/pt-app </dev/null >/var/log/pt-app.log 2>&1 &
 fi
 
 # PID 1 forever: reap orphans (we're the subreaper), respawn invm-agent if it
@@ -695,24 +695,24 @@ while :; do
   sleep 2
 done
 EOF
-chmod +x "$WORK/rfs/sbin/dnah-init"
+chmod +x "$WORK/rfs/sbin/pt-init"
 
-# /sbin/dnah-apply-env — runtime env propagator. Called by the control plane
+# /sbin/pt-apply-env — runtime env propagator. Called by the control plane
 # AFTER a warm-pool sandbox is claimed (the VM is already booted with the
 # snapshot's frozen env; we need to push the per-session env in WITHOUT
-# rebooting). Reads /etc/dnah-env (host wrote it via vsock writeFile post-
-# claim) and lands the same env in three places dnah-init does at first boot:
+# rebooting). Reads /etc/pt-env (host wrote it via vsock writeFile post-
+# claim) and lands the same env in three places pt-init does at first boot:
 #   1. /etc/environment — for PAM-loaded shells (interactive ssh, etc.)
 #   2. /run/s6/container_environment/KEY — s6-overlay's envdir, sourced by
 #      `with-contenv` wrappers used by every svc-*/run script in the image
 #   3. running s6 services — bounced so they re-exec with the new envdir
-# Idempotent: re-running with the same /etc/dnah-env is a no-op for s6 envdir
+# Idempotent: re-running with the same /etc/pt-env is a no-op for s6 envdir
 # entries that already match.
-cat > "$WORK/rfs/sbin/dnah-apply-env" <<'EOF'
+cat > "$WORK/rfs/sbin/pt-apply-env" <<'EOF'
 #!/bin/sh
 set -e
-ENVFILE=/etc/dnah-env
-[ -f "$ENVFILE" ] || { echo "[dnah-apply-env] $ENVFILE missing — nothing to apply" >&2; exit 0; }
+ENVFILE=/etc/pt-env
+[ -f "$ENVFILE" ] || { echo "[pt-apply-env] $ENVFILE missing — nothing to apply" >&2; exit 0; }
 
 # 1. /etc/environment — full overwrite. Sourced by PAM, login shells.
 cp "$ENVFILE" /etc/environment
@@ -739,7 +739,7 @@ if [ -d /run/service ]; then
   done
 fi
 EOF
-chmod +x "$WORK/rfs/sbin/dnah-apply-env"
+chmod +x "$WORK/rfs/sbin/pt-apply-env"
 
 # in-VM agent (must be statically linked — guest rootfs may be alpine/musl
 # OR debian/glibc and we can't predict which dynamic linker exists. A
@@ -753,20 +753,20 @@ if file "$INVM_AGENT" 2>/dev/null | grep -q "dynamically linked"; then
 fi
 sinstall 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
 
-# dnah-ka — static RX-stall keepalive (see hosts/dnah-ka). The host launches
+# pt-ka — static RX-stall keepalive (see hosts/pt-ka). The host launches
 # it after every memory restore; before this binary the launcher needed
 # python3 in the image, which slim bases don't ship — their stateful forks
 # ran with NO keepalive and hit the 25-40% inbound-stall tail. Non-fatal if
 # the build host hasn't shipped it yet (host falls back to python3 in-guest).
-DNAH_KA="${DNAH_KA:-/var/platinum/data/builds/dnah-ka}"
-if [ -f "$DNAH_KA" ]; then
-  sinstall 0755 "$DNAH_KA" "$WORK/rfs/usr/local/bin/dnah-ka"
+PT_KA="${PT_KA:-/var/platinum/data/builds/pt-ka}"
+if [ -f "$PT_KA" ]; then
+  sinstall 0755 "$PT_KA" "$WORK/rfs/usr/local/bin/pt-ka"
 else
-  echo "WARN: $DNAH_KA missing — template will rely on in-guest python3 for the RX keepalive"
+  echo "WARN: $PT_KA missing — template will rely on in-guest python3 for the RX keepalive"
 fi
 
 # Resolve the image's intended ENTRYPOINT + CMD (Docker-style), then bake a
-# /sbin/dnah-app script that re-runs it. dnah-init launches this as a supervised
+# /sbin/pt-app script that re-runs it. pt-init launches this as a supervised
 # CHILD at boot (NOT as PID 1) so the image's daemon (postgres, redis, python
 # app, ...) is up by the time a user opens a shell, while its exit can never
 # panic the VM. Set PT_APP_CMD env in the guest to override.
@@ -781,27 +781,27 @@ case "$ENTRYPOINT_MODE" in
     WORKDIR=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print((d.get("Config",{}) or {}).get("WorkingDir","") or "/")')
     if [ -n "$EP" ]; then
       log "Entrypoint: $EP   (workdir: $WORKDIR)"
-      cat > "$WORK/rfs/sbin/dnah-app" << EOF
+      cat > "$WORK/rfs/sbin/pt-app" << EOF
 #!/bin/sh
-# Auto-generated from the OCI image's ENTRYPOINT + CMD. dnah-init runs us as a
+# Auto-generated from the OCI image's ENTRYPOINT + CMD. pt-init runs us as a
 # supervised child (not PID 1). exec here so signals reach the real app and so
 # a long-running daemon keeps this script's PID; if the app is short-lived it
-# simply exits and dnah-init (PID 1) keeps the VM + agent alive.
+# simply exits and pt-init (PID 1) keeps the VM + agent alive.
 cd "$WORKDIR" 2>/dev/null || true
 exec \${PT_APP_CMD:-$EP}
 EOF
-      chmod +x "$WORK/rfs/sbin/dnah-app"
+      chmod +x "$WORK/rfs/sbin/pt-app"
     else
       log "Entrypoint: image has no CMD/ENTRYPOINT — skipping"
     fi
     ;;
   *)
     log "Entrypoint: explicit — '$ENTRYPOINT_MODE'"
-    cat > "$WORK/rfs/sbin/dnah-app" << EOF
+    cat > "$WORK/rfs/sbin/pt-app" << EOF
 #!/bin/sh
 exec sh -c "$ENTRYPOINT_MODE"
 EOF
-    chmod +x "$WORK/rfs/sbin/dnah-app"
+    chmod +x "$WORK/rfs/sbin/pt-app"
     ;;
 esac
 
@@ -810,7 +810,7 @@ esac
 # Size the rootfs to the ACTUAL staged content, not a number the caller had to
 # guess. Clients shouldn't have to predeclare an ext4 size (Daytona doesn't),
 # and an under-declared size makes `mkfs.ext4 -d` fail cryptically. So:
-#   - measure what we're about to write (image + dnah-init + agent + modules),
+#   - measure what we're about to write (image + pt-init + agent + modules),
 #   - add ~40% + 256 MB headroom for fs metadata and the sandbox's first writes
 #     (the disk_gb grow at boot extends this further),
 #   - if --size-mb is explicit, never go BELOW the fit floor (grow to fit),
@@ -829,7 +829,7 @@ if [ "$MAX_SIZE_MB" -gt 0 ] && [ "$SIZE_MB" -gt "$MAX_SIZE_MB" ]; then
   echo "ERROR: built image needs ${SIZE_MB} MB (image ${USED_MB} MB + headroom) but the template size cap is ${MAX_SIZE_MB} MB. Shrink the image or raise the cap." >&2
   exit 1
 fi
-# Brick guard: dnah-init is #!/bin/sh — an image with no POSIX shell
+# Brick guard: pt-init is #!/bin/sh — an image with no POSIX shell
 # (FROM scratch, distroless) can never boot it; the guest kernel-panics with
 # "init failed (error -2)". Fail at build time with an actionable error.
 # (-L counts: alpine's /bin/sh is an ABSOLUTE symlink to /bin/busybox, which
@@ -842,7 +842,7 @@ fi
 
 # Brick guard: if the image keeps its libc under /usr/lib (merged-usr) but
 # /lib no longer resolves there, every dynamic binary ENOENTs in the guest and
-# the kernel panics on dnah-init. Refuse to ship that — fail the build loudly.
+# the kernel panics on pt-init. Refuse to ship that — fail the build loudly.
 if [ -d "$WORK/rfs/usr/lib/x86_64-linux-gnu" ] && [ ! -L "$WORK/rfs/lib" ] && [ ! -d "$WORK/rfs/lib/x86_64-linux-gnu" ]; then
   echo "ERROR: /lib lost its merged-usr symlink during the build — the template would kernel-panic at boot. This is the install-D-clobbers-symlink bug; use sinstall for any write into the rfs." >&2
   exit 1

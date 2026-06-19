@@ -103,7 +103,7 @@ BACK=$(curl -fsS -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=hello.txt" 2>/de
                        || fail "1.4 share PUT/GET (virtio-fs)" "got '$BACK'"
 
 # 1.5 host→guest share visibility (write via API, read inside guest)
-R=$(exec_in "$SBX" '["cat","/mnt/dnah-share/hello.txt"]')
+R=$(exec_in "$SBX" '["cat","/mnt/pt-share/hello.txt"]')
 echo "$R" | grep -q "\"stdout\":\"$MARKER\"" && pass "1.5 share host→guest" "guest sees what API wrote" \
                                              || fail "1.5 share host→guest" "$(echo "$R" | head -c120)"
 

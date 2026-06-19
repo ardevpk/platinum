@@ -86,7 +86,7 @@ Add `host_api_key_rotation_due_at TIMESTAMPTZ` on `hosts`. Default `created_at +
 
 ## Out-of-scope-for-this-app
 
-- **`PT_SIG_PRIVATE_KEY` lifecycle** — generate during host provisioning and persist to `/etc/dnah.env`; tracked in OPS/runbook, not in app code.
+- **`PT_SIG_PRIVATE_KEY` lifecycle** — generate during host provisioning and persist to `/etc/platinum.env`; tracked in OPS/runbook, not in app code.
 - **Multi-CP HA secret distribution** — depends on multi-CP design.
 - **vsock RPC per-sandbox token** — useful, but bigger than surgical; design separately.
 

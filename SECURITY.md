@@ -59,7 +59,7 @@ Trust levels (highest to lowest):
 
 ### 2. Cross-tenant traffic on the bridge
 
-**Threat**: org A's sandbox sends packets to org B's sandbox over the dnah-br0 bridge.
+**Threat**: org A's sandbox sends packets to org B's sandbox over the pt-br0 bridge.
 
 **Posture**:
 - nftables filter rule **drops bridge↔bridge forward** (sandbox-to-sandbox traffic blocked at L3 by the host).
@@ -91,7 +91,7 @@ Trust levels (highest to lowest):
 
 **Posture**:
 - Keys injected at create time via `ssh_keys[]`; rotated via POST /:id/ssh-keys.
-- sshd is only reachable on a sandbox once the user explicitly exposes :22 (the guest sits behind the bridge-isolated, outbound-NAT-only `dnah-br0`).
+- sshd is only reachable on a sandbox once the user explicitly exposes :22 (the guest sits behind the bridge-isolated, outbound-NAT-only `pt-br0`).
 
 **Gaps**:
 - sshd hardening (disable password auth, key-only, root-with-key-only, host keys baked at build time) is **not enforced by the repo's image build** — the guest's sshd posture is whatever the base template image ships. Harden it in your own template build.
@@ -110,7 +110,7 @@ Trust levels (highest to lowest):
 
 **Posture (cont)**:
 - ADMIN_TOKEN/EDGE_HMAC_SECRET defaults are dev-only — the control plane refuses to start with the default value when `PT_PRODUCTION=1` is set.
-- In-VM agent listens on AF_VSOCK only (no TCP on the bridge), so a compromised peer on `dnah-br0` cannot reach `/exec` `/files` `/run-code` directly.
+- In-VM agent listens on AF_VSOCK only (no TCP on the bridge), so a compromised peer on `pt-br0` cannot reach `/exec` `/files` `/run-code` directly.
 
 **Gaps**:
 - No mTLS between host-agent and control-plane (they're on the same box for now).
@@ -136,7 +136,7 @@ Trust levels (highest to lowest):
 
 **Posture**:
 - Templates are explicitly built by a host operator with the Docker image they specify. Not user-uploadable.
-- Built images live on the host disk under `/var/dnah/data/templates/<name>/` with restrictive perms.
+- Built images live on the host disk under `/var/platinum/data/templates/<name>/` with restrictive perms.
 
 **Gaps**:
 - No image signature verification (cosign/sigstore).

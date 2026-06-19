@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deep e2e for the per-sandbox virtio-fs share at /v1/sandboxes/:id/share/*
-# and the host↔guest mirror at /mnt/dnah-share.
+# and the host↔guest mirror at /mnt/pt-share.
 #
 # What we want to prove:
 #   1. host PUT is instantly visible inside the guest
@@ -50,7 +50,7 @@ ok "sandbox running"
 hr "1. share/info reports the right mount + fs_type"
 info=$(curl -fsSL -H "$H" "$API/v1/sandboxes/$SBX/share/info")
 echo "  $info"
-echo "$info" | grep -q '"guest_mount":"/mnt/dnah-share"' && ok "guest_mount=/mnt/dnah-share" || nope "1.a" "guest_mount mismatch"
+echo "$info" | grep -q '"guest_mount":"/mnt/pt-share"' && ok "guest_mount=/mnt/pt-share" || nope "1.a" "guest_mount mismatch"
 echo "$info" | grep -q '"fs_type":"virtio-fs"' && ok "fs_type=virtio-fs" || nope "1.b" "fs_type mismatch"
 
 # ──────────────────────────────────────────────────────────────────────
@@ -61,17 +61,17 @@ code=$(curl -fsSL -o /tmp/.put_${RUN}.json -w '%{http_code}' -X POST -H "$H" \
 [ "$code" = "200" ] && ok "PUT hello.txt → 200" || nope "2.a" "PUT $code"
 grep -q '"bytes"' /tmp/.put_${RUN}.json && ok "PUT response has bytes field" || nope "2.b" "no bytes in put resp"
 
-# Run cat inside the guest via /exec to confirm the bytes landed at /mnt/dnah-share/
+# Run cat inside the guest via /exec to confirm the bytes landed at /mnt/pt-share/
 exec_out=$(curl -fsSL -X POST -H "$H" -H 'Content-Type: application/json' \
-  -d '{"cmd":["cat","/mnt/dnah-share/hello.txt"]}' "$API/v1/sandboxes/$SBX/exec")
-echo "$exec_out" | grep -q "$SMALL" && ok "host PUT visible inside guest at /mnt/dnah-share/hello.txt" \
+  -d '{"cmd":["cat","/mnt/pt-share/hello.txt"]}' "$API/v1/sandboxes/$SBX/exec")
+echo "$exec_out" | grep -q "$SMALL" && ok "host PUT visible inside guest at /mnt/pt-share/hello.txt" \
                                      || nope "2.c" "guest cat didn't see the file: $exec_out"
 
 # ──────────────────────────────────────────────────────────────────────
 hr "3. reverse — guest writes a file, host GET reads it"
 SECRET="from-the-guest-$RUN-$(printf '%010d' $$)"
 curl -fsSL -X POST -H "$H" -H 'Content-Type: application/json' \
-  -d "{\"cmd\":[\"sh\",\"-c\",\"echo '$SECRET' > /mnt/dnah-share/from-guest.txt\"]}" \
+  -d "{\"cmd\":[\"sh\",\"-c\",\"echo '$SECRET' > /mnt/pt-share/from-guest.txt\"]}" \
   "$API/v1/sandboxes/$SBX/exec" >/dev/null
 got=$(curl -fsSL -H "$H" "$API/v1/sandboxes/$SBX/share/get?path=from-guest.txt")
 # the guest's `echo` appends \n; trim before compare
@@ -89,7 +89,7 @@ code=$(curl -fsSL -o /dev/null -w '%{http_code}' -X POST -H "$H" \
 [ "$code" = "200" ] && ok "PUT 100 MiB → 200" || nope "4.a" "PUT $code"
 # Check via guest sha256
 sha_guest=$(curl -fsSL -X POST -H "$H" -H 'Content-Type: application/json' \
-  -d '{"cmd":["sha256sum","/mnt/dnah-share/big.bin"],"timeout_ms":60000}' \
+  -d '{"cmd":["sha256sum","/mnt/pt-share/big.bin"],"timeout_ms":60000}' \
   "$API/v1/sandboxes/$SBX/exec" | grep -oE '[0-9a-f]{64}' | head -1)
 [ "$sha_guest" = "$sha_local" ] && ok "100 MiB sha256 matches inside guest" \
                                   || nope "4.b" "guest=$sha_guest local=$sha_local"
@@ -160,7 +160,7 @@ done
 [ "$st" = "running" ] && ok "sandbox resumed → running" || nope "8.b" "resume never reached running ($st)"
 
 exec_out=$(curl -fsSL -X POST -H "$H" -H 'Content-Type: application/json' \
-  -d '{"cmd":["cat","/mnt/dnah-share/staged-input.txt"]}' "$API/v1/sandboxes/$SBX/exec")
+  -d '{"cmd":["cat","/mnt/pt-share/staged-input.txt"]}' "$API/v1/sandboxes/$SBX/exec")
 echo "$exec_out" | grep -q "added-while-paused" && ok "while-paused PUT visible inside guest after resume" \
                                                  || nope "8.c" "post-resume cat: $exec_out"
 

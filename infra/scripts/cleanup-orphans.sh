@@ -28,12 +28,12 @@ warn(){ printf "\033[33m! %s\033[0m\n" "$*"; }
 
 # Resolve hosts from ~/.ssh/config (same pattern as deploy-hosts.sh).
 HOSTS=()
-while IFS= read -r alias; do HOSTS+=("$alias"); done < <(grep -E '^Host dnah-h[0-9]+' ~/.ssh/config 2>/dev/null | awk '{print $2}' | sort -u)
-[ "${#HOSTS[@]}" -gt 0 ] || { echo "no dnah-h* hosts in ~/.ssh/config"; exit 1; }
+while IFS= read -r alias; do HOSTS+=("$alias"); done < <(grep -E '^Host pt-h[0-9]+' ~/.ssh/config 2>/dev/null | awk '{print $2}' | sort -u)
+[ "${#HOSTS[@]}" -gt 0 ] || { echo "no pt-h* hosts in ~/.ssh/config"; exit 1; }
 
 # --- 1. orphan rootfs.ext4 files (DB row gone, file remains) ---
 log "scanning each host for orphan /templates/<name>/rootfs.ext4"
-LIVE_NAMES=$(ssh dnah-cp "sudo -u postgres psql -d daytonah -tAc \"SELECT DISTINCT regexp_replace(rootfs_path, '^/var/platinum/data/templates/([^/]+)/rootfs\\.ext4\$', '\\1') FROM templates WHERE state IN ('ready','building')\"" 2>/dev/null | grep -v '^$' | sort -u)
+LIVE_NAMES=$(ssh pt-cp "sudo -u postgres psql -d platinum -tAc \"SELECT DISTINCT regexp_replace(rootfs_path, '^/var/platinum/data/templates/([^/]+)/rootfs\\.ext4\$', '\\1') FROM templates WHERE state IN ('ready','building')\"" 2>/dev/null | grep -v '^$' | sort -u)
 # Always keep _kernel; never an actual template.
 LIVE_NAMES=$(printf "%s\n_kernel" "$LIVE_NAMES" | sort -u)
 echo "$LIVE_NAMES" > /tmp/pt-live-templates.txt
@@ -70,7 +70,7 @@ done
 
 # --- 2. orphan S3 objects (sandbox row gone, key still in S3) ---
 log "checking S3 for orphan archive/backup objects"
-ssh dnah-cp 'sudo bash -s' <<BASH
+ssh pt-cp 'sudo bash -s' <<BASH
 set -u
 APPLY="$APPLY"
 source /etc/platinum.env
@@ -81,7 +81,7 @@ END=https://\$PT_S3_ENDPOINT
 B=\$PT_S3_BUCKET
 
 # List archives/ and backups/ prefixes; cross-check against live sandbox IDs.
-LIVE=\$(sudo -u postgres psql -d daytonah -tAc "SELECT id FROM sandboxes" | grep ^sbx_ | sort -u)
+LIVE=\$(sudo -u postgres psql -d platinum -tAc "SELECT id FROM sandboxes" | grep ^sbx_ | sort -u)
 for prefix in prod/archives/ prod/backups/; do
   aws --endpoint-url=\$END s3api list-objects-v2 --bucket \$B --prefix \$prefix --query 'Contents[].Key' --output text 2>/dev/null | tr '\\t' '\\n' | while read -r key; do
     [ -z "\$key" ] && continue

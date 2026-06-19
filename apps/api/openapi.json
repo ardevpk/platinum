@@ -2290,7 +2290,7 @@
                     "description": "Pin to a specific host instead of a sandbox. v1 volumes are host-local (single-host)."
                   }
                 },
-                "description": "Create a persistent, per-sandbox-isolated volume. Prefer this over /mnt/dnah-share for app data \u2014 a volume is a dedicated sized ext4 file, isolated and quota'd by its size; the share is unquota'd."
+                "description": "Create a persistent, per-sandbox-isolated volume. Prefer this over /mnt/pt-share for app data \u2014 a volume is a dedicated sized ext4 file, isolated and quota'd by its size; the share is unquota'd."
               }
             }
           }

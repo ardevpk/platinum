@@ -80,15 +80,15 @@ for f in /sys/devices/system/cpu/vulnerabilities/*; do
   esac
 done
 
-# 9. Service user + kvm membership (Unix user is still named `daytonah` —
+# 9. Service user + kvm membership (Unix user is still named `platinum` —
 # load-bearing identifier owned by /var/platinum/data/ etc., rename is a
 # separate migration). The kvm-group check is on the SAME user.
-id daytonah >/dev/null 2>&1 && ok "service user 'daytonah' exists" || err "service user 'daytonah' missing"
-groups daytonah 2>/dev/null | grep -qw kvm && ok "'daytonah' is in kvm group" || err "'daytonah' NOT in kvm group"
+id platinum >/dev/null 2>&1 && ok "service user 'platinum' exists" || err "service user 'platinum' missing"
+groups platinum 2>/dev/null | grep -qw kvm && ok "'platinum' is in kvm group" || err "'platinum' NOT in kvm group"
 
 # 10. Postgres — CP-only. Skip on sandbox hosts (PT_VERIFY_ROLE=sandbox).
 if [ "$ROLE" != "sandbox" ]; then
-  if pg_isready -h 127.0.0.1 -U daytonah_admin -d daytonah -t 3 >/dev/null 2>&1; then
+  if pg_isready -h 127.0.0.1 -U platinum_admin -d platinum -t 3 >/dev/null 2>&1; then
     ok "Postgres reachable"
   else
     warn "Postgres not reachable (run bootstrap, or check service)"

@@ -4,8 +4,8 @@ if (!process.env.DATABASE_URL) {
   // Fail loud — drizzle-kit silently using a dev fallback was an audit
   // finding (operator on the wrong DB, or running migrations against
   // production with a default password they assumed wasn't real).
-  // Read /etc/dnah/postgres-password if you ran infra/01-bootstrap.sh:
-  //   DATABASE_URL=postgres://platinum_admin:$(sudo cat /etc/dnah/postgres-password)@127.0.0.1:5432/platinum
+  // Read /etc/platinum/postgres-password if you ran infra/01-bootstrap.sh:
+  //   DATABASE_URL=postgres://platinum_admin:$(sudo cat /etc/platinum/postgres-password)@127.0.0.1:5432/platinum
   //   bun src/db/migrate.ts   (apply) | bunx drizzle-kit generate (author)
   console.error('[drizzle] DATABASE_URL is required. See apps/api/drizzle.config.ts for the format.');
   process.exit(2);

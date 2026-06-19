@@ -120,7 +120,7 @@ export default function Home() {
               { n: '04', t: 'Cross-host by default.',    b: 'Pause in PAR1, resume in PAR2. S3 CAS for memory + rootfs. 4 ms pause window.' },
               { n: '05', t: 'API parity.',               b: 'Drop-in for the E2B and Daytona SDKs. Same templateID body, /pause, /resume, /files/watch.' },
               { n: '06', t: 'Agent-native.',             b: 'MCP server, llms.txt, OpenAPI 3.1, agent skill. One line into Claude Code, Cursor, Windsurf.' },
-              { n: '07', t: 'virtio-fs share.',          b: 'Every compute unit gets /mnt/dnah-share. Bulk file transfer through host page cache, not JSON.' },
+              { n: '07', t: 'virtio-fs share.',          b: 'Every compute unit gets /mnt/pt-share. Bulk file transfer through host page cache, not JSON.' },
               { n: '08', t: 'Signed snapshots.',         b: 'Ed25519 over (sandbox_id, snapshot_id, manifest_hash, size, ts). Restore rejects tampered.' },
               { n: '09', t: 'Add hosts in 5 seconds.',   b: 'Mint a bootstrap token, run curl /install.sh | sudo bash on Ubuntu. Self-registers. No Ansible.' },
             ].map(c => (
@@ -266,7 +266,7 @@ export default function Home() {
                 <text x="368" y="350" fill="#e8e8ec" fontSize="12">host-agent</text>
                 <text x="438" y="350" fill="#52525b" fontSize="11">(Go, root)</text>
                 <text x="368" y="372" fill="#a1a1aa" fontSize="11">▸ spawns cloud-hypervisor per compute unit</text>
-                <text x="368" y="390" fill="#a1a1aa" fontSize="11">▸ TAP/IP allocator on dnah-br0 (10.42/16)</text>
+                <text x="368" y="390" fill="#a1a1aa" fontSize="11">▸ TAP/IP allocator on pt-br0 (10.42/16)</text>
                 <text x="368" y="408" fill="#a1a1aa" fontSize="11">▸ XFS reflink rootfs · KSM dedup · S3 archive</text>
                 <text x="368" y="426" fill="#a1a1aa" fontSize="11">▸ vsock-rpc proxy :18048 (TLS+mTLS+bearer)</text>
                 <text x="368" y="444" fill="#a1a1aa" fontSize="11">▸ /v1/share/* — direct host FS ops, no vsock</text>
@@ -279,7 +279,7 @@ export default function Home() {
                 <text x="868" y="372" fill="#52525b" fontSize="10">(Go, 2.8 MB)</text>
                 <text x="792" y="390" fill="#71717a" fontSize="10.5">listens on AF_VSOCK :18047</text>
                 <line x1="792" y1="402" x2="1030" y2="402" stroke="#18181b"/>
-                <text x="792" y="420" fill="#22d3ee" fontSize="11">/mnt/dnah-share</text>
+                <text x="792" y="420" fill="#22d3ee" fontSize="11">/mnt/pt-share</text>
                 <text x="906" y="420" fill="#52525b" fontSize="10">virtio-fs</text>
                 <text x="792" y="438" fill="#f59e0b" fontSize="11">/dev/vda</text>
                 <text x="858" y="438" fill="#52525b" fontSize="10">virtio-blk · rootfs</text>
@@ -309,7 +309,7 @@ export default function Home() {
                   <rect width="248" height="120" fill="#0a0a0c" stroke="#1a1a1d"/>
                   <line x1="0" y1="0" x2="0" y2="120" stroke="#22d3ee" strokeWidth="3"/>
                   <text x="14" y="22"  fill="#22d3ee" fontSize="12">bulk file</text>
-                  <text x="14" y="42"  fill="#a1a1aa" fontSize="11">virtio-fs · /mnt/dnah-share</text>
+                  <text x="14" y="42"  fill="#a1a1aa" fontSize="11">virtio-fs · /mnt/pt-share</text>
                   <text x="14" y="60"  fill="#a1a1aa" fontSize="11">host page cache · zero JSON</text>
                   <text x="14" y="78"  fill="#52525b" fontSize="10.5">works while VM is paused</text>
                 </g>
@@ -325,7 +325,7 @@ export default function Home() {
                   <rect width="246" height="120" fill="#0a0a0c" stroke="#1a1a1d"/>
                   <line x1="0" y1="0" x2="0" y2="120" stroke="#34d399" strokeWidth="3"/>
                   <text x="14" y="22"  fill="#34d399" fontSize="12">network</text>
-                  <text x="14" y="42"  fill="#a1a1aa" fontSize="11">virtio-net · dnah-br0</text>
+                  <text x="14" y="42"  fill="#a1a1aa" fontSize="11">virtio-net · pt-br0</text>
                   <text x="14" y="60"  fill="#a1a1aa" fontSize="11">10.42.0.0/16 · nft egress per sbx</text>
                   <text x="14" y="78"  fill="#52525b" fontSize="10.5">cross-compute L2 drop</text>
                 </g>

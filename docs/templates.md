@@ -56,8 +56,8 @@ curl -X POST $PT_API_URL/v1/sandboxes \
 2. Flatten via `docker export` into a tar
 3. Untar into a new `ext4` loop-mounted file (sized per `size_mb`)
 4. Bake `invm-agent` (PID 1 in the guest) on top
-5. Write template metadata + entrypoint into `/etc/dnah/`
-6. `cp --reflink=auto` the result into `/var/dnah/data/templates/<name>/rootfs.ext4`
+5. Write template metadata + entrypoint into `/etc/platinum/`
+6. `cp --reflink=auto` the result into `/var/platinum/data/templates/<name>/rootfs.ext4`
 
 Build typically takes 30 s – 3 min depending on image size + network.
 

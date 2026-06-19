@@ -6,7 +6,7 @@
 //
 // The watchdog reaps a sandbox whose guest never becomes reachable after boot
 // — the signature of a corrupt rootfs that kernel-panics at init (e.g. the user
-// deleted /bin, /sbin/dnah-init, or the dynamic loader). See the call site in
+// deleted /bin, /sbin/pt-init, or the dynamic loader). See the call site in
 // main.go's startVM for the full rationale.
 package bootwatch
 

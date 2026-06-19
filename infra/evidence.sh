@@ -19,8 +19,8 @@ SBX=$(A -X POST "$API/v1/sandboxes?wait_for_state=running" -d '{"template":"pt-b
 for i in $(seq 1 40); do [ "$(st "$SBX")" = running ] && break; sleep 1; done
 psql_ "UPDATE hosts SET state='ready' WHERE id='$H1' AND state='draining';">/dev/null
 SR(){ curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $H2KEY" -H "Content-Type: application/json" "$API/internal/hosts/$H2/sandboxes/$SBX/snap-refs" -d "$1"; }
-forged=$(SR '{"rootfsManifestKey":"prod/vms/sbx_VICTIM00000000000000000000/rootfs.manifest","memManifestKey":"prod/vms/sbx_VICTIM00000000000000000000/memory.manifest","s3Bucket":"daytonah","rootfsSizeBytes":1,"memSizeBytes":1}')
-valid=$(SR "{\"rootfsManifestKey\":\"prod/vms/$SBX/rootfs.manifest\",\"memManifestKey\":\"prod/vms/$SBX/memory.manifest\",\"s3Bucket\":\"daytonah\",\"rootfsSizeBytes\":1,\"memSizeBytes\":1}")
+forged=$(SR '{"rootfsManifestKey":"prod/vms/sbx_VICTIM00000000000000000000/rootfs.manifest","memManifestKey":"prod/vms/sbx_VICTIM00000000000000000000/memory.manifest","s3Bucket":"platinum","rootfsSizeBytes":1,"memSizeBytes":1}')
+valid=$(SR "{\"rootfsManifestKey\":\"prod/vms/$SBX/rootfs.manifest\",\"memManifestKey\":\"prod/vms/$SBX/memory.manifest\",\"s3Bucket\":\"platinum\",\"rootfsSizeBytes\":1,\"memSizeBytes\":1}")
 echo "  forged (other-sandbox manifest) → HTTP $forged   (want 403)"
 echo "  valid  (own-sandbox manifest)   → HTTP $valid   (want 200)"
 [ "$forged" = "403" ] && [ "$valid" = "200" ] && echo "  PASS: cross-tenant snap-refs blocked, own accepted" || { echo "  FAIL"; PASS=0; }

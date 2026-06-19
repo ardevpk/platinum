@@ -39,7 +39,7 @@ func createVolume(volumeID string, sizeGb int) (string, error) {
 }
 
 // listGuestVdaLetters returns the virtio-block disk names the GUEST KERNEL
-// knows about, sourced from /sys/class/block/ (NOT /dev). dnah-base is a
+// knows about, sourced from /sys/class/block/ (NOT /dev). pt-base is a
 // minimal busybox image without udev / mdev running, so the kernel registers
 // vdb on hotplug but no /dev node ever appears unless we create it ourselves.
 // /sys is always populated.
@@ -110,7 +110,7 @@ func attachVolume(sandboxID, volumeID, backingPath, mountPath string) (string, e
 		return "", fmt.Errorf("guest never surfaced new /dev/vd? after add-disk (probe timeout)")
 	}
 
-	// 4. Create the /dev node (busybox/dnah-base has no udev → /sys sees
+	// 4. Create the /dev node (busybox/pt-base has no udev → /sys sees
 	// the device but /dev/vd? never appears), wait for non-zero size, then
 	// mount. The mknod uses the major/minor the guest kernel exposes via
 	// /sys/class/block/<dev>/dev (formatted "MAJOR:MINOR"). Without this,
@@ -198,7 +198,7 @@ sync
 out=$(umount %q 2>&1); rc=$?
 if [ $rc -ne 0 ]; then
   # Busy. Force lazy umount + double sync. lsof would tell us who, but
-  # busybox in dnah-base doesn't ship it.
+  # busybox in pt-base doesn't ship it.
   sync; sync
   out2=$(umount -l %q 2>&1); rc=$?
   echo "umount-fallback rc=$rc out=$out2 first=$out" >&2

@@ -8,7 +8,7 @@
 #   1. From your laptop (WAN RTT + TLS handshake included):
 #        API=https://api.platinum.dev PT_ADMIN_TOK=... bash verify/perf-prod.sh
 #   2. From the CP host itself (server-side numbers, no network):
-#        ssh daytonah-cp 'API=http://127.0.0.1:3000 PT_ADMIN_TOK=... bash perf-prod.sh'
+#        ssh platinum-cp 'API=http://127.0.0.1:3000 PT_ADMIN_TOK=... bash perf-prod.sh'
 #
 set -uo pipefail
 API="${API:-https://api.platinum.dev}"

@@ -1,10 +1,10 @@
-# Rename `dnah` / `daytonah` → `pt` (staged migration)
+# Rename `pt` / `platinum` → `pt` (staged migration)
 
-966 occurrences (796 `dnah` + 170 `daytonah`). Almost all are **live runtime
-coupling**: `/var/dnah/data/{templates,vms,cas,snapshots,builds,volumes}`,
-`/etc/dnah/{host,tls,postgres,edge}`, the `daytonah` Linux user,
-`/var/lib/daytonah/host-{id,api-key}`, the `dnah-br0` bridge, `dnah-ka`, and
-`dnah-clo-*` TAP devices. A big-bang `sed` would brick the fleet — these paths
+966 occurrences (796 `pt` + 170 `platinum`). Almost all are **live runtime
+coupling**: `/var/platinum/data/{templates,vms,cas,snapshots,builds,volumes}`,
+`/etc/platinum/{host,tls,postgres,edge}`, the `platinum` Linux user,
+`/var/lib/platinum/host-{id,api-key}`, the `pt-br0` bridge, `pt-ka`, and
+`pt-clo-*` TAP devices. A big-bang `sed` would brick the fleet — these paths
 are baked into the running host-agent, invm-agent, and every template/VM on disk.
 
 **The unlock:** we already have **seamless host drain** (cold-migrate stopped
@@ -19,14 +19,14 @@ a version update. No symlink hacks, no live `usermod`, no touching a running VM.
 All new code/scripts/docs use `pt`. Already done for the deploy artifacts. Going
 forward: centralize on-disk paths behind single constants (`DATA_ROOT`,
 `ETC_ROOT`, `SVC_USER`) so the on-disk flip in Stage 2 is a one-line change, not a
-scatter-edit. Verify with: nothing outside those constants hardcodes `/var/dnah`
-or `/etc/dnah`.
+scatter-edit. Verify with: nothing outside those constants hardcodes `/var/platinum`
+or `/etc/platinum`.
 
 **Stage 1 — operator-facing labels (low risk, no host changes).**
 Cosmetic identifiers with no on-disk coupling:
-- SSH aliases `dnah-h1/h2`, `dnah-cp` → `pt-h1/h2`, `pt-cp` in repo scripts +
+- SSH aliases `pt-h1/h2`, `pt-cp` → `pt-h1/h2`, `pt-cp` in repo scripts +
   operator `~/.ssh/config`.
-- GH Actions vars `HOST_DNAH_H1/H2/WAW3` → `HOST_H1/H2/WAW3` (rename in repo +
+- GH Actions vars `HOST_PT_H1/H2/WAW3` → `HOST_H1/H2/WAW3` (rename in repo +
   `gh variable set`), `deploy-hosts.yml`/`deploy-hosts.sh` updated together.
 Ship as one PR; no fleet impact (these are just labels resolved to IPs).
 
@@ -44,7 +44,7 @@ load). This is the same evac flow we already proved for reboots.
 **Stage 3 — sweep the tail.**
 Comments, docs, `reports/`, `research/` references flipped to `pt` only AFTER the
 runtime actually uses `pt` (so docs never describe a system that doesn't exist).
-Final check: `grep -rIi 'dnah\|daytonah' --exclude-dir=node_modules .` → 0.
+Final check: `grep -rIi 'pt\|platinum' --exclude-dir=node_modules .` → 0.
 
 ## Cost / honest take
 Stages 0–1 are cheap and safe — do them anytime. Stage 2 is the real work: 3 host

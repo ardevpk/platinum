@@ -8,8 +8,8 @@
 #
 # Run on the host as root.
 set -uo pipefail
-PSQL=${PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah}
-DATA_ROOT=${DATA_ROOT:-/var/dnah/data}
+PSQL=${PSQL:-PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U platinum_admin -d platinum}
+DATA_ROOT=${DATA_ROOT:-/var/platinum/data}
 
 [ "$(id -u)" -eq 0 ] || { echo "must be root"; exit 1; }
 

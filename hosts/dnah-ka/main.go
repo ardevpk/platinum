@@ -1,4 +1,4 @@
-// dnah-ka — in-guest virtio-net RX keepalive.
+// pt-ka — in-guest virtio-net RX keepalive.
 //
 // Static Go port of the python raw-ICMP pinger that startGuestNetKeepalive
 // (host-agent snapshot.go) injects after every memory restore. CH v52's
@@ -67,7 +67,7 @@ func main() {
 		pkt[2], pkt[3] = 0, 0
 		binary.BigEndian.PutUint16(pkt[4:], pid)
 		binary.BigEndian.PutUint16(pkt[6:], seq)
-		copy(pkt[8:], "dnah")
+		copy(pkt[8:], "pt")
 		c := checksum(pkt)
 		binary.BigEndian.PutUint16(pkt[2:], c)
 		_ = syscall.Sendto(fd, pkt, 0, sa)

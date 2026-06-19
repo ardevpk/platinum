@@ -4,7 +4,7 @@ package main
 //
 // Why: reconfigure_net used to shell out to `ip`. Slim images (debian:12-slim,
 // alpine without iproute2, distroless+shell) don't ship it; the builder's
-// chroot apt-install is best-effort; the host's copied `ip` (dnah-ip) needs a
+// chroot apt-install is best-effort; the host's copied `ip` (pt-ip) needs a
 // newer glibc than the image has; the python fallback needs python. Net
 // result, caught live 2026-06-10: templates from such images had NO in-guest
 // networking — cold boots couldn't reach the internet and stateful forks
@@ -209,9 +209,9 @@ func netconfApply(iface, ipStr string, prefix int, gwStr string) error {
 	return nil
 }
 
-// bootNetconf applies the kernel-cmdline network config (dnah_ip / dnah_mask /
-// dnah_gw) at agent startup when eth0 has no IPv4 yet. dnah-init tries the
-// same with `ip`/dnah-ip/python — on images that ship none of those, THIS is
+// bootNetconf applies the kernel-cmdline network config (pt_ip / pt_mask /
+// pt_gw) at agent startup when eth0 has no IPv4 yet. pt-init tries the
+// same with `ip`/pt-ip/python — on images that ship none of those, THIS is
 // what brings the network up. Idempotent: skips when an address exists.
 func bootNetconf() {
 	raw, err := os.ReadFile("/proc/cmdline")
@@ -222,22 +222,22 @@ func bootNetconf() {
 	mask := 16
 	for _, tok := range strings.Fields(string(raw)) {
 		switch {
-		case strings.HasPrefix(tok, "dnah_ip="):
-			ip = strings.TrimPrefix(tok, "dnah_ip=")
-		case strings.HasPrefix(tok, "dnah_gw="):
-			gw = strings.TrimPrefix(tok, "dnah_gw=")
-		case strings.HasPrefix(tok, "dnah_mask="):
-			fmt.Sscanf(strings.TrimPrefix(tok, "dnah_mask="), "%d", &mask)
+		case strings.HasPrefix(tok, "pt_ip="):
+			ip = strings.TrimPrefix(tok, "pt_ip=")
+		case strings.HasPrefix(tok, "pt_gw="):
+			gw = strings.TrimPrefix(tok, "pt_gw=")
+		case strings.HasPrefix(tok, "pt_mask="):
+			fmt.Sscanf(strings.TrimPrefix(tok, "pt_mask="), "%d", &mask)
 		}
 	}
 	if ip == "" {
-		return // not a dnah cold boot (e.g. memory-restored fork) — nothing to do
+		return // not a pt cold boot (e.g. memory-restored fork) — nothing to do
 	}
 	if ifi, err := net.InterfaceByName("eth0"); err == nil {
 		if addrs, _ := ifi.Addrs(); len(addrs) > 0 {
 			for _, a := range addrs {
 				if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
-					return // IPv4 already configured (dnah-init's tools worked)
+					return // IPv4 already configured (pt-init's tools worked)
 				}
 			}
 		}

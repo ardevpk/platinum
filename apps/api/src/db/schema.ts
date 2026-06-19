@@ -91,7 +91,7 @@ export const hosts = pgTable('hosts', {
   // CPUID to be a bitwise-subset of the source's; mixing vendors (Intel ↔
   // AMD) or distant SKU generations always fails at first VCPU init with
   // a CpuidCheckCompatibility error (observed 2026-05-28 on waw-3
-  // Haswell → dnah-h1 Epyc). Family is the host-agent-computed string
+  // Haswell → pt-h1 Epyc). Family is the host-agent-computed string
   // that hashes "vendor + cpu-model-class + region" into a stable group
   // such that any two hosts with the same family are guaranteed to
   // satisfy the subset test, and the CP refuses cross-family migrations
@@ -170,7 +170,7 @@ export const templates = pgTable('templates', {
   image: text('image'),
   entrypoint: text('entrypoint'),
   // Optional readiness probe baked into the template — e.g. "curl -fsS localhost:8000/health".
-  // /sbin/dnah-app waits for this command to exit 0 before invm-agent reports the sandbox
+  // /sbin/pt-app waits for this command to exit 0 before invm-agent reports the sandbox
   // ready. Lets users skip wait-for-app-startup in their client code (E2B's setStartCmd
   // + readyCmd parity).
   readyCmd: text('ready_cmd'),

@@ -7,17 +7,17 @@ Wants=network-online.target
 Type=simple
 # User + group are created by infra/01-bootstrap.sh. Override here if you
 # installed under a different account.
-User=daytonah
-Group=daytonah
+User=platinum
+Group=platinum
 WorkingDirectory=/opt/platinum/apps/api
 
 # Secrets + per-deployment config live in a drop-in env file that the operator
 # writes ONCE. This unit ships with NO defaults so nothing leaks in git.
 # Create the env file like this (mode 0600, root-owned):
 #
-#   sudo install -d -m 0750 -o root -g root /etc/dnah
-#   sudo tee /etc/dnah/control-plane.env >/dev/null <<EOF
-#   DATABASE_URL=postgres://daytonah_admin:CHANGE-ME@127.0.0.1:5432/daytonah
+#   sudo install -d -m 0750 -o root -g root /etc/platinum
+#   sudo tee /etc/platinum/control-plane.env >/dev/null <<EOF
+#   DATABASE_URL=postgres://platinum_admin:CHANGE-ME@127.0.0.1:5432/platinum
 #   ADMIN_TOKEN=$(openssl rand -hex 32)
 #   EDGE_HMAC_SECRET=$(openssl rand -hex 32)
 #   PORT=3000
@@ -27,11 +27,11 @@ WorkingDirectory=/opt/platinum/apps/api
 #   ADMIN_PANEL_ALLOW=127.0.0.1,<your-VPN-CIDR>
 #   PT_PRODUCTION=1
 #   EOF
-#   sudo chmod 0600 /etc/dnah/control-plane.env
+#   sudo chmod 0600 /etc/platinum/control-plane.env
 # `-` prefix = optional — unit still starts if the file is missing so a fresh
 # operator gets a meaningful "ADMIN_TOKEN missing" error from auth.ts instead
 # of a cryptic systemd "Failed to load environment file" before bun runs.
-EnvironmentFile=-/etc/dnah/control-plane.env
+EnvironmentFile=-/etc/platinum/control-plane.env
 
 ExecStart=/usr/local/bin/bun run src/server.ts
 Restart=always

@@ -1475,14 +1475,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 
 // Snapshots modal — list snapshots for a sandbox + take new + delete + restore.
 // Wraps GET/POST/DELETE /v1/sandboxes/:id/snapshots(/:snapId) and POST /:id/restore.
-// ShareFilesModal — browses the per-sandbox virtio-fs share at /mnt/dnah-share
+// ShareFilesModal — browses the per-sandbox virtio-fs share at /mnt/pt-share
 // inside the guest. The same bytes are reachable from the host at
 // <jailDir>/share, which is what these routes operate on. Works on stopped
 // sandboxes too (handy for staging artefacts before /start).
 // ShareFilesModal — two modes:
 //   "guest" (default) = the whole guest filesystem via /v1/sandboxes/:id/files
 //                        (vsock RPC, paths anywhere — /workspace, /etc, /root…)
-//   "share"           = host↔guest exchange dir at /mnt/dnah-share, served by
+//   "share"           = host↔guest exchange dir at /mnt/pt-share, served by
 //                        /v1/sandboxes/:id/share (virtio-fs, bulk-friendly, also
 //                        readable/writable from outside the running guest)
 // People hitting the "files" button want to see what's in the VM — they
@@ -1500,7 +1500,7 @@ function ShareFilesModal({ api, sandbox, onClose }) {
 
   // ── URL builders for each mode ──────────────────────────────
   // Guest FS uses absolute paths (/etc, /root, /workspace, …).
-  // Share uses relative paths under /mnt/dnah-share.
+  // Share uses relative paths under /mnt/pt-share.
   const u = {
     listUrl:   () => mode === 'guest'
       ? `/v1/sandboxes/${sandbox.id}/files/list?path=${encodeURIComponent(cwd || '/')}`
@@ -1626,7 +1626,7 @@ function ShareFilesModal({ api, sandbox, onClose }) {
     title: `Files · ${sandbox.id}`,
     subtitle: mode === 'guest'
       ? 'Browse the running guest filesystem over vsock. Paths are absolute (/etc, /workspace, …).'
-      : '/mnt/dnah-share — explicit host↔guest exchange dir (virtio-fs). Drop files to upload.',
+      : '/mnt/pt-share — explicit host↔guest exchange dir (virtio-fs). Drop files to upload.',
     onClose, wide: true,
     footer: h(React.Fragment, null,
       h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
@@ -1640,7 +1640,7 @@ function ShareFilesModal({ api, sandbox, onClose }) {
     h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2', style: { minHeight: 360 } },
       h('div', { className: 'flex items-center gap-2 mb-1' },
         tabBtn('guest', 'Guest filesystem'),
-        tabBtn('share', 'Share (/mnt/dnah-share)'),
+        tabBtn('share', 'Share (/mnt/pt-share)'),
       ),
       // Clickable breadcrumb. Each segment jumps to that level — no .. button.
       // Guest mode: absolute paths starting at `/`; share mode: relative under share root.
@@ -1676,7 +1676,7 @@ function ShareFilesModal({ api, sandbox, onClose }) {
             ? h('div', { className: 'p-8 text-center text-zinc-500 text-[12px]' },
                 mode === 'guest'
                   ? 'Empty directory. Drop files to upload (writes to the guest FS over vsock).'
-                  : 'Empty. The share starts empty by design — it\'s an explicit exchange dir, not a mirror of the guest. Drop files here to push them to /mnt/dnah-share, or write to /mnt/dnah-share from inside the guest.')
+                  : 'Empty. The share starts empty by design — it\'s an explicit exchange dir, not a mirror of the guest. Drop files here to push them to /mnt/pt-share, or write to /mnt/pt-share from inside the guest.')
             : h('table', { className: 'w-full data-table' },
                 h('thead', { className: 'bg-zinc-950 text-zinc-500' },
                   h('tr', null,
@@ -3371,7 +3371,7 @@ function AddHostModal({ api, onClose, onMinted }) {
       h('div', { className: 'text-[12px] text-zinc-500 mb-3' },
         'Bootstrap token: ', h('code', { className: 'font-mono text-zinc-300' }, minted.token_returned_once), ' · ',
         'expires ', fmtDate(minted.expires_at), '. ',
-        'The installer clones the repo, runs ', h('code', null, 'infra/01-bootstrap.sh'), ' + ', h('code', null, '03-network.sh'), ' + ', h('code', null, 'ch/install.sh'), ', builds the host-agent, writes ', h('code', null, '/etc/dnah/host.env'), ', and starts systemd.'),
+        'The installer clones the repo, runs ', h('code', null, 'infra/01-bootstrap.sh'), ' + ', h('code', null, '03-network.sh'), ' + ', h('code', null, 'ch/install.sh'), ', builds the host-agent, writes ', h('code', null, '/etc/platinum/host.env'), ', and starts systemd.'),
       h('div', { className: 'flex justify-end gap-2' },
         h('button', { onClick: onMinted, className: 'btn-primary' }, 'done'),
       ),
