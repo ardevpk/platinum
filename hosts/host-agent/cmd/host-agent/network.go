@@ -130,5 +130,5 @@ func teardownTAP(tapName string) {
 	// recycled IP inherit a dead sandbox's egress policy.
 	chain := egressChainName(tapName)
 	removeEgressJumps(chain)
-	exec.Command("nft", "delete", "chain", "inet", "daytonah_filter", chain).Run()
+	exec.Command("nft", "delete", "chain", "inet", "platinum_filter", chain).Run()
 }

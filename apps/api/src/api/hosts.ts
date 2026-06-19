@@ -390,7 +390,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Mint a pt_live_… key scoped to this host. Same token shape the rest
       // of the CP issues, so authenticate() recognises it without any new
       // code path. Returned exactly once in the response — host-agent must
-      // persist it to /var/lib/daytonah/host-api-key.
+      // persist it to /var/lib/platinum/host-api-key.
       const keyId = `key_${ulid()}`;
       const pub = b32(8).toLowerCase();
       const sec = b32(32).toLowerCase();

@@ -20,7 +20,7 @@
 #
 # Idempotent: re-runs cleanly on an already-installed host (apt-get is a no-op,
 # host-agent build replaces the binary, systemd unit is rewritten, host-agent
-# re-registers under the same host_id from /var/lib/daytonah/host-id).
+# re-registers under the same host_id from /var/lib/platinum/host-id).
 #
 # Skips postgres install on purpose — sandbox hosts only need KVM + go +
 # virtiofsd + cloud-hypervisor + the agent. CP is elsewhere.
@@ -99,15 +99,15 @@ if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
   ip addr add "$HOST_IP/16" dev "$BRIDGE"
   ip link set "$BRIDGE" up
 fi
-nft list table inet daytonah_filter >/dev/null 2>&1 || nft add table inet daytonah_filter
-nft list chain inet daytonah_filter forward >/dev/null 2>&1 || nft add chain inet daytonah_filter forward '{ type filter hook forward priority 0; policy accept; }'
+nft list table inet platinum_filter >/dev/null 2>&1 || nft add table inet platinum_filter
+nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain inet platinum_filter forward '{ type filter hook forward priority 0; policy accept; }'
 nft list table inet daytonah_nat >/dev/null 2>&1 && nft delete table inet daytonah_nat
 nft add table inet daytonah_nat
 nft add chain inet daytonah_nat postrouting '{ type nat hook postrouting priority 100 ; }'
 nft add rule inet daytonah_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
 
 log "4/7 build invm-agent + host-agent"
-mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/daytonah
+mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/platinum
 export HOME=/root GOPATH=/root/go GOMODCACHE=/root/go/pkg/mod GOCACHE=/root/.cache/go-build
 mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 cd "$REPO_DIR"
@@ -170,17 +170,17 @@ if [ "$PT_VSOCK_RPC" = "1" ]; then
     log "vsock cert already present at $VSOCK_CERT — keeping it"
   fi
   # Lock :18048 to the CP IP only (L4 firewall — layer 1 of the proxy's
-  # defence-in-depth). daytonah_filter already exists (step 3). Put the rules in
+  # defence-in-depth). platinum_filter already exists (step 3). Put the rules in
   # a dedicated chain we flush each run → fully idempotent even if PT_CP_IP changed.
-  nft list chain inet daytonah_filter input >/dev/null 2>&1 \
-    || nft add chain inet daytonah_filter input '{ type filter hook input priority 0; policy accept; }'
-  nft list chain inet daytonah_filter vsock_rpc >/dev/null 2>&1 \
-    && nft flush chain inet daytonah_filter vsock_rpc \
-    || nft add chain inet daytonah_filter vsock_rpc
-  nft list chain inet daytonah_filter input | grep -q 'jump vsock_rpc' \
-    || nft add rule inet daytonah_filter input tcp dport 18048 jump vsock_rpc
-  nft add rule inet daytonah_filter vsock_rpc ip saddr "$PT_CP_IP" accept
-  nft add rule inet daytonah_filter vsock_rpc drop
+  nft list chain inet platinum_filter input >/dev/null 2>&1 \
+    || nft add chain inet platinum_filter input '{ type filter hook input priority 0; policy accept; }'
+  nft list chain inet platinum_filter vsock_rpc >/dev/null 2>&1 \
+    && nft flush chain inet platinum_filter vsock_rpc \
+    || nft add chain inet platinum_filter vsock_rpc
+  nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc' \
+    || nft add rule inet platinum_filter input tcp dport 18048 jump vsock_rpc
+  nft add rule inet platinum_filter vsock_rpc ip saddr "$PT_CP_IP" accept
+  nft add rule inet platinum_filter vsock_rpc drop
 fi
 
 log "5/7 /etc/platinum/host.env (provider tags survive reboots → host-agent re-registers w/ same provenance)"

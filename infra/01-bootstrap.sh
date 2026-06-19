@@ -204,7 +204,7 @@ ok "snapd masked; chrony enabled"
 log "9/10 nftables base (placeholder — CubeVS BPF takes over later)"
 cat > /etc/nftables.conf << 'EOF'
 #!/usr/sbin/nft -f
-table inet daytonah_filter {
+table inet platinum_filter {
     chain input {
         type filter hook input priority 0;
         ct state {established, related} accept

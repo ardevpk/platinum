@@ -309,7 +309,7 @@ detect_disk_total_gb() {
 # Pre-allocate the host id so the same row gets updated on every
 # announce + on the post-reboot register. Lives under /etc/platinum/
 # alongside install-version + host.env (host-agent loadHostID also reads
-# from /var/lib/daytonah/host-id by default; we point HOST_ID_FILE there
+# from /var/lib/platinum/host-id by default; we point HOST_ID_FILE there
 # via /etc/platinum/host.env later).
 #
 # ID format: host_<26 base32 chars from urandom>. Pure shell — don't bet

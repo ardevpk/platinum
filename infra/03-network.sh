@@ -48,15 +48,15 @@ nft add rule inet daytonah_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" 
 ok "nftables NAT installed"
 
 log "4/4 forward+filter chain (allow established + sandbox→outbound; block sandbox→sandbox cross-talk later)"
-# Add forward chain into existing daytonah_filter table (if missing)
-if ! nft list chain inet daytonah_filter forward 2>/dev/null | grep -q '10.42.0.0/16'; then
-  nft 'flush chain inet daytonah_filter forward' 2>/dev/null || true
-  nft add rule inet daytonah_filter forward ct state '{established, related}' accept
-  nft add rule inet daytonah_filter forward iifname "$BRIDGE" oifname "$EXT_IF" accept
-  nft add rule inet daytonah_filter forward iifname "$EXT_IF" oifname "$BRIDGE" ct state '{established, related}' accept
+# Add forward chain into existing platinum_filter table (if missing)
+if ! nft list chain inet platinum_filter forward 2>/dev/null | grep -q '10.42.0.0/16'; then
+  nft 'flush chain inet platinum_filter forward' 2>/dev/null || true
+  nft add rule inet platinum_filter forward ct state '{established, related}' accept
+  nft add rule inet platinum_filter forward iifname "$BRIDGE" oifname "$EXT_IF" accept
+  nft add rule inet platinum_filter forward iifname "$EXT_IF" oifname "$BRIDGE" ct state '{established, related}' accept
   # Block sandbox→sandbox by default — cross-VM L2 isolation on pt-br0.
   # (allow same TAP traffic by accepting iifname == oifname, drop other bridge↔bridge)
-  nft add rule inet daytonah_filter forward iifname "$BRIDGE" oifname "$BRIDGE" drop
+  nft add rule inet platinum_filter forward iifname "$BRIDGE" oifname "$BRIDGE" drop
 fi
 ok "forward chain set"
 
