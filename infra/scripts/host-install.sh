@@ -193,6 +193,14 @@ if [ "$PT_VSOCK_RPC" = "1" ]; then
   fi
   nft add rule inet platinum_filter vsock_rpc ip saddr "$PT_CP_IP" accept
   nft add rule inet platinum_filter vsock_rpc drop
+  # Persist the LIVE ruleset (base firewall + the :18048 vsock allow) so it survives
+  # a reboot. 01-bootstrap wrote a STATIC /etc/nftables.conf (base only); these vsock
+  # rules are added at runtime, so without re-dumping here they're lost on reboot and
+  # the host silently drops out of scheduling (proxy_reachable=false). nftables.service
+  # restores /etc/nftables.conf on boot.
+  { printf '#!/usr/sbin/nft -f\nflush ruleset\n'; nft list ruleset; } > /etc/nftables.conf
+  chmod 600 /etc/nftables.conf
+  nft -c -f /etc/nftables.conf >/dev/null 2>&1 && log "persisted nft (incl :18048) to /etc/nftables.conf" || log "WARN: /etc/nftables.conf failed validation — check before reboot"
 fi
 
 log "5/7 /etc/platinum/host.env (provider tags survive reboots → host-agent re-registers w/ same provenance)"
