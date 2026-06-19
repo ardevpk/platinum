@@ -19,7 +19,12 @@ const DB = postgres(process.env.DATABASE_URL ?? 'postgres://platinum_admin:devpa
   max_lifetime: 60 * 30,
   connect_timeout: 5,
   prepare: false,
-  connection: { statement_timeout: 30000, application_name: 'platinum-edge' } as any,
+  // statement_timeout CANNOT be sent as a startup parameter behind PlanetScale's
+  // PSBouncer transaction pooler ("unsupported startup parameter: statement_timeout"),
+  // which silently breaks every edge query (sandbox resolve -> 404). Omit it; the
+  // edge's queries are trivial indexed lookups and connect_timeout/idle_timeout
+  // already cover connection hygiene. (Same pooler constraint the CP hit.)
+  connection: { application_name: 'platinum-edge' } as any,
 });
 const CACHE_TTL_MS = 200;
 
