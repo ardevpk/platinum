@@ -177,8 +177,20 @@ if [ "$PT_VSOCK_RPC" = "1" ]; then
   nft list chain inet platinum_filter vsock_rpc >/dev/null 2>&1 \
     && nft flush chain inet platinum_filter vsock_rpc \
     || nft add chain inet platinum_filter vsock_rpc
-  nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc' \
-    || nft add rule inet platinum_filter input tcp dport 18048 jump vsock_rpc
+  # Insert the :18048 jump BEFORE any default-deny in the input chain. If the
+  # chain already has a `ct state new drop` / `policy drop` (the generic installer
+  # builds a default-deny input firewall that allows only 22/80/443/3000/8080),
+  # APPENDING the jump leaves it unreachable for new conns — the CP's probe SYN is
+  # dropped first → proxy_reachable=false → the host is silently excluded from
+  # scheduling ("no capacity"). Insert before the drop; append only if none exists.
+  if ! nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc'; then
+    drop_h=$(nft -a list chain inet platinum_filter input | grep -E 'ct state new.*drop|policy drop' | grep -oE 'handle [0-9]+' | awk '{print $2}' | head -1)
+    if [ -n "$drop_h" ]; then
+      nft insert rule inet platinum_filter input handle "$drop_h" tcp dport 18048 jump vsock_rpc
+    else
+      nft add rule inet platinum_filter input tcp dport 18048 jump vsock_rpc
+    fi
+  fi
   nft add rule inet platinum_filter vsock_rpc ip saddr "$PT_CP_IP" accept
   nft add rule inet platinum_filter vsock_rpc drop
 fi
