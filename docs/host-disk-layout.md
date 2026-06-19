@@ -35,6 +35,32 @@ or the install API `partitioning` field) — it must be done at OS-install time,
 `install.sh` runs. **RAID0** (not RAID1) because sandbox data is reproducible: a disk loss
 = reschedule + re-fetch from S3, not data loss. The bootstrap then uses the volume natively.
 
+## Procedure — reinstall this host / add a new host at full capacity
+
+Reimaging a Scaleway bare-metal box is a **Scaleway console/API operation** (it wipes +
+re-images the OS) — it cannot be done over SSH, because the OS lives on the disk being
+repartitioned. Steps (≈10–20 min; the box comes back empty and re-fetches templates from
+S3 CAS — re-bake the kortix-default warm template after):
+
+1. **Scaleway console → the server → Install/Reinstall**, OS = Ubuntu, and choose **custom
+   partitioning**: leave the OS on a small RAID1 slice (~64 GB) and leave the rest of BOTH
+   NVMes as free partitions (do NOT let it RAID1 the whole disk). If the console can't
+   express it, install default, then on first boot the OS-small layout is what matters —
+   the data partitions must be free + unmounted.
+2. **Build the single full-capacity data volume — one command:**
+   ```
+   sudo infra/setup-data-raid0.sh        # RAID0 all free NVMe data parts -> xfs reflink -L platinum-data
+   ```
+   (Safe: only touches >100 GiB NVMe partitions that are unmounted and not in any md array.)
+3. **Run the bootstrap installer** (`curl /install.sh | sudo bash …`) — `01-bootstrap.sh`
+   detects `LABEL=platinum-data` and mounts it natively at `/var/platinum/data` (path A):
+   full ~7.5 TB, no loop. Done. (No `platinum-data` present → it falls back to the auto-full
+   loop, path B.)
+
+To automate end-to-end (`+ provision host` rents + installs + self-bootstraps), implement
+`POST /v1/admin/hosts/providers/scaleway/provision` (cluster.ts, currently 501) with the
+above partitioning baked into the install `partitioning` field — needs a Scaleway API key.
+
 ## (B) LOOP FALLBACK — stock Scaleway install, zero reinstall
 
 The default Elastic Metal install RAID1-mirrors both NVMes into one **ext4** root, which has
