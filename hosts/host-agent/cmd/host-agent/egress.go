@@ -3,7 +3,7 @@ package main
 // Per-sandbox egress firewall via nftables.
 //
 // Each sandbox gets its own nft chain (named after its TAP) hooked into the
-// inet daytonah_filter forward chain. Rules apply to traffic LEAVING the
+// inet platinum_filter forward chain. Rules apply to traffic LEAVING the
 // sandbox (iifname == tap). Cross-tenant isolation is already enforced by the
 // bridge↔bridge drop in 03-network.sh; this adds per-sandbox outbound CIDR
 // allow/deny — same coverage as CubeVS's eBPF egress firewall, but in nft.
@@ -22,7 +22,7 @@ import (
 // applyEgressPolicy programs nftables to enforce a per-sandbox egress policy.
 //
 // We use a dedicated chain per sandbox (named after its TAP), hooked into the
-// inet daytonah_filter forward chain. Rules apply to traffic coming OUT of the
+// inet platinum_filter forward chain. Rules apply to traffic coming OUT of the
 // sandbox (iifname == tap). This is the same threat-model coverage as CubeVS's
 // eBPF egress firewall — cross-tenant isolation is already enforced by the
 // bridge↔bridge drop in 03-network.sh; this adds per-sandbox outbound CIDR
@@ -43,22 +43,22 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	// policies in effect, first-match-wins → policy changes silently
 	// degraded to "first one wins". `add chain` is idempotent in nft; `flush
 	// chain` empties it. Two-step is correct + race-free.
-	exec.Command("nft", "add", "chain", "inet", "daytonah_filter", chain).Run()
-	if out, err := exec.Command("nft", "flush", "chain", "inet", "daytonah_filter", chain).CombinedOutput(); err != nil {
+	exec.Command("nft", "add", "chain", "inet", "platinum_filter", chain).Run()
+	if out, err := exec.Command("nft", "flush", "chain", "inet", "platinum_filter", chain).CombinedOutput(); err != nil {
 		return fmt.Errorf("flush chain: %w: %s", err, out)
 	}
 	// 3. Per-CIDR rules.
 	for _, cidr := range cidrs {
 		var verdict string
 		if mode == "allow" { verdict = "drop" } else { verdict = "accept" }
-		args := []string{"add", "rule", "inet", "daytonah_filter", chain, "ip", "daddr", cidr, verdict}
+		args := []string{"add", "rule", "inet", "platinum_filter", chain, "ip", "daddr", cidr, verdict}
 		if out, err := exec.Command("nft", args...).CombinedOutput(); err != nil {
 			return fmt.Errorf("rule %s %s: %w: %s", cidr, verdict, err, out)
 		}
 	}
 	// 4. Default verdict for traffic that didn't match any CIDR.
 	def := "accept"; if mode == "deny" { def = "drop" }
-	if out, err := exec.Command("nft", "add", "rule", "inet", "daytonah_filter", chain, def).CombinedOutput(); err != nil {
+	if out, err := exec.Command("nft", "add", "rule", "inet", "platinum_filter", chain, def).CombinedOutput(); err != nil {
 		return fmt.Errorf("default %s: %w: %s", def, err, out)
 	}
 	// 5. Hook chain into forward — INSERTED at the top so it runs BEFORE the
@@ -81,7 +81,7 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	// src IP doesn't match its allocated address. Tracked separately; for
 	// non-malicious tenants the current match is sufficient.
 	cleanExistingJumps(v.tapName, v.ip)
-	if out, err := exec.Command("nft", "insert", "rule", "inet", "daytonah_filter", "forward",
+	if out, err := exec.Command("nft", "insert", "rule", "inet", "platinum_filter", "forward",
 		"ip", "saddr", v.ip, "jump", chain).CombinedOutput(); err != nil {
 		return fmt.Errorf("hook chain: %w: %s", err, out)
 	}
@@ -100,14 +100,14 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 // is covered. The trailing space after the chain name avoids matching a
 // longer chain that shares this one's prefix (egress_x vs egress_x10).
 func removeEgressJumps(chain string) {
-	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "daytonah_filter", "forward").Output()
+	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "platinum_filter", "forward").Output()
 	if err != nil { return }
 	for _, line := range strings.Split(string(out), "\n") {
 		if !strings.Contains(line, "jump "+chain+" ") { continue }
 		hi := strings.Index(line, "# handle ")
 		if hi < 0 { continue }
 		handle := strings.TrimSpace(line[hi+len("# handle "):])
-		exec.Command("nft", "delete", "rule", "inet", "daytonah_filter", "forward", "handle", handle).Run()
+		exec.Command("nft", "delete", "rule", "inet", "platinum_filter", "forward", "handle", handle).Run()
 	}
 }
 
@@ -125,7 +125,7 @@ func egressChainName(tapName string) string {
 // match). Used before inserting a fresh jump so we don't accumulate
 // duplicates across re-applies of the policy.
 func cleanExistingJumps(tapName, ip string) {
-	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "daytonah_filter", "forward").Output()
+	out, err := exec.Command("nft", "-a", "list", "chain", "inet", "platinum_filter", "forward").Output()
 	if err != nil { return }
 	for _, line := range strings.Split(string(out), "\n") {
 		legacy := strings.Contains(line, "iifname \""+tapName+"\" jump ")
@@ -134,6 +134,6 @@ func cleanExistingJumps(tapName, ip string) {
 		hi := strings.Index(line, "# handle ")
 		if hi < 0 { continue }
 		handle := strings.TrimSpace(line[hi+len("# handle "):])
-		exec.Command("nft", "delete", "rule", "inet", "daytonah_filter", "forward", "handle", handle).Run()
+		exec.Command("nft", "delete", "rule", "inet", "platinum_filter", "forward", "handle", handle).Run()
 	}
 }

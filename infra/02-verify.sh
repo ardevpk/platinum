@@ -98,7 +98,7 @@ else
 fi
 
 # 11. nftables
-nft list table inet daytonah_filter >/dev/null 2>&1 && ok "nftables daytonah_filter loaded" || warn "nftables filter missing"
+nft list table inet platinum_filter >/dev/null 2>&1 && ok "nftables platinum_filter loaded" || warn "nftables filter missing"
 
 echo ""
 [ "$FAIL" -eq 0 ] && echo "✅ all critical checks passed" || { echo "❌ FAIL — fix above before continuing"; exit 1; }

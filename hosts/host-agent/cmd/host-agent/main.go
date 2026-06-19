@@ -80,16 +80,16 @@ var (
 	// so non-PN hosts are unchanged.
 	internalIP   = envOr("PT_INTERNAL_IP", "")
 	dataRoot   = envOr("DATA_ROOT", "/var/platinum/data")
-	hostIDFile = envOr("HOST_ID_FILE", "/var/lib/daytonah/host-id")
+	hostIDFile = envOr("HOST_ID_FILE", "/var/lib/platinum/host-id")
 	// Long-lived host api key persisted across restarts. Written the first
 	// time /register returns one (i.e. when we registered via a bootstrap
 	// token). On every subsequent restart we load it and use it as the
 	// Authorization bearer — the bootstrap token is single-use and would
 	// 401 on the first /commands/poll if we kept using it.
-	hostKeyFile = envOr("HOST_API_KEY_FILE", "/var/lib/daytonah/host-api-key")
+	hostKeyFile = envOr("HOST_API_KEY_FILE", "/var/lib/platinum/host-api-key")
 )
 
-// loadOrInitHostID reads /var/lib/daytonah/host-id (persisted across restarts)
+// loadOrInitHostID reads /var/lib/platinum/host-id (persisted across restarts)
 // or returns "" so register() will create a new one.
 func loadHostID() string {
 	if hostID != "" {
