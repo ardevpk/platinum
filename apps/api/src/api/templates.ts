@@ -6,6 +6,7 @@ import { ulid } from 'ulid';
 import { desc, eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { resolveRegionToDatacenters } from '../regions';
 import type { AuthCtx } from '../auth';
+import { orgLimits } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
@@ -15,7 +16,10 @@ import { open } from 'node:fs/promises';
 // MAX_SIZE_MB caps the on-disk ext4 image — keeps a single tenant from blowing up
 // host disk. Admins build the cluster-wide images (pt-base, kortix-computer)
 // without these limits.
-const ORG_MAX_TEMPLATES_DEFAULT = parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10');
+// Per-org base-template quota is TIER-AWARE: orgLimits(orgId).templates resolves
+// limits.org_overrides[orgId].templates (set per-org in the admin panel), falling
+// back to the limits.org_max_templates default (env PT_ORG_MAX_TEMPLATES). No more
+// one-size hardcode — kortix and other orgs get their own tier caps. See config.ts.
 // Exported so the rootfs-cap regression test can assert the enqueued payload
 // carries exactly this value (load-order-independent, unlike re-reading env).
 export const ORG_MAX_SIZE_MB    = parseInt(process.env.PT_ORG_MAX_TEMPLATE_MB ?? '8192');
@@ -62,11 +66,12 @@ async function pickBuildHost(
        WHERE org_id = ${auth.orgId} AND state IN ('ready', 'building')
          AND build_spec->>'derived_from' IS NULL`) as any[];
     const used = Number(r[0]?.count ?? 0);
-    if (used >= ORG_MAX_TEMPLATES_DEFAULT) {
+    const maxTemplates = orgLimits(auth.orgId).templates;
+    if (used >= maxTemplates) {
       return Response.json({
-        error: `org template quota reached (${used}/${ORG_MAX_TEMPLATES_DEFAULT}); delete an existing template first`,
+        error: `org template quota reached (${used}/${maxTemplates}); delete an existing template first`,
         code: 'org_template_quota_exceeded',
-        quota: ORG_MAX_TEMPLATES_DEFAULT, used,
+        quota: maxTemplates, used,
       }, { status: 429 });
     }
     const [collision] = await db.select().from(templates).where(eq(templates.name, args.name)).limit(1);
