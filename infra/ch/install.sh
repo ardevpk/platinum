@@ -19,6 +19,11 @@ INSTALL_DIR=/usr/local/bin
 log() { printf "\n\033[36m▶ %s\033[0m\n" "$*"; }
 ok()  { printf "\033[32m✓ %s\033[0m\n" "$*"; }
 
+# Resolve the script's own dir NOW, before `cd /tmp` below — $0 is relative
+# ("infra/ch/install.sh"), so resolving it after the cd fails ("cd: infra/ch: No
+# such file or directory") and silently leaves CH unpatched / the install broken.
+HERE_CH="$(cd "$(dirname "$0")" && pwd)"
+
 log "Downloading Cloud Hypervisor ${CH_VERSION} for ${ARCH}"
 cd /tmp
 # Drop `-q` so a 404 / DNS failure shows up in the operator's terminal
@@ -40,7 +45,6 @@ mv cloud-hypervisor ch-remote ${INSTALL_DIR}/
 # root cause + fix. Build the patched cloud-hypervisor and install it over the
 # official one (ch-remote stays official; the patch is net-RX only). Fall back to
 # official with a LOUD warning if the build can't run — restore will then stall.
-HERE_CH="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p /var/platinum/data/builds
 if command -v podman >/dev/null 2>&1 && [ -f "$HERE_CH/build-patched-ch.sh" ]; then
   log "Building RX-stall-patched cloud-hypervisor (~5 min)"

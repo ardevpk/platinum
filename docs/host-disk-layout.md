@@ -11,9 +11,9 @@ workload.
 
 ## (A) NATIVE — preferred, full 2-drive capacity
 
-Install the OS with a dedicated data volume **labelled `platinum-data`**: a tiny mirrored
+Install the OS with a dedicated data volume **labelled `pt-data`**: a tiny mirrored
 OS slice + the rest of BOTH NVMes as one volume (md-RAID0 or LVM), `mkfs.xfs -m reflink=1
--L platinum-data`. Bootstrap finds the label and mounts it directly — **no loop, best I/O,
+-L pt-data`. Bootstrap finds the label and mounts it directly — **no loop, best I/O,
 the whole disk**.
 
 Recommended partitioning for a 2 × 3.84 TB NVMe Scaleway Elastic Metal node (~7.5 TB usable):
@@ -23,11 +23,11 @@ Recommended partitioning for a 2 × 3.84 TB NVMe Scaleway Elastic Metal node (~7
 | `nvmeXn1p1` | 512 MB | EFI (one used) |
 | `nvmeXn1p2` | 4 GB | swap (each) |
 | `nvme0n1p3` + `nvme1n1p3` | ~64 GB | **RAID1** → `/` (OS — small, so the mirror is cheap) |
-| `nvme0n1p4` + `nvme1n1p4` | rest (~3.78 TB ea) | **RAID0** → `mkfs.xfs -m reflink=1 -L platinum-data` |
+| `nvme0n1p4` + `nvme1n1p4` | rest (~3.78 TB ea) | **RAID0** → `mkfs.xfs -m reflink=1 -L pt-data` |
 
 ```
 mdadm --create /dev/md/data --level=0 --raid-devices=2 /dev/nvme0n1p4 /dev/nvme1n1p4
-mkfs.xfs -m reflink=1 -L platinum-data /dev/md/data
+mkfs.xfs -m reflink=1 -L pt-data /dev/md/data
 ```
 
 Set this via the Scaleway install **partitioning** config (console "custom partitioning"
@@ -49,12 +49,12 @@ S3 CAS — re-bake the kortix-default warm template after):
    the data partitions must be free + unmounted.
 2. **Build the single full-capacity data volume — one command:**
    ```
-   sudo infra/setup-data-raid0.sh        # RAID0 all free NVMe data parts -> xfs reflink -L platinum-data
+   sudo infra/setup-data-raid0.sh        # RAID0 all free NVMe data parts -> xfs reflink -L pt-data
    ```
    (Safe: only touches >100 GiB NVMe partitions that are unmounted and not in any md array.)
 3. **Run the bootstrap installer** (`curl /install.sh | sudo bash …`) — `01-bootstrap.sh`
-   detects `LABEL=platinum-data` and mounts it natively at `/var/platinum/data` (path A):
-   full ~7.5 TB, no loop. Done. (No `platinum-data` present → it falls back to the auto-full
+   detects `LABEL=pt-data` and mounts it natively at `/var/platinum/data` (path A):
+   full ~7.5 TB, no loop. Done. (No `pt-data` present → it falls back to the auto-full
    loop, path B.)
 
 To automate end-to-end (`+ provision host` rents + installs + self-bootstraps), implement
