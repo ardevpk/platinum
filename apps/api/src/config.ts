@@ -88,7 +88,13 @@ export const REGISTRY: Record<string, CfgDef> = {
   // present here gets its own caps; any org absent falls back to the defaults.
   'limits.org_max_sandboxes': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_SANDBOXES ?? '25'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max concurrent (non-archived) sandboxes per org. Per-org overrides via limits.org_overrides.' },
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org.' },
-  'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit tiers as a JSON object {"<orgId>":{"sandboxes":N,"inflight":M}}. An org listed here uses its own caps; absent orgs use the defaults above.' },
+  'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
+  // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
+  // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
+  // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
+  // an org can also carry explicit per-field numbers that override its tier.
+  'limits.tiers':             { type: 'json',   default: { free: { sandboxes: 25, inflight: 10, templates: 10 }, pro: { sandboxes: 100, inflight: 25, templates: 50 }, enterprise: { sandboxes: 500, inflight: 50, templates: 500 } }, category: 'limits', description: 'Named limit tiers: {"<tier>":{"sandboxes":N,"inflight":M,"templates":T}}. Assign an org to a tier via limits.org_overrides[orgId].tier.' },
+  'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
 };
 
 // Key constants so wiring code can't typo a key (a typo would silently read the
@@ -106,7 +112,9 @@ export const K = {
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
+  ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_OVERRIDES:    'limits.org_overrides',
+  TIERS:            'limits.tiers',
 } as const;
 
 const REFRESH_MS = 20_000;
@@ -157,22 +165,27 @@ export const cfgBool   = (key: string): boolean => Boolean(effective(key));
 export const cfgString = (key: string): string  => String(effective(key));
 export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 
-// Per-org capacity limits (tiers). Resolves an org's caps from the cached
-// override map, falling back to the global defaults for any org without an
-// explicit tier. Never throws: a malformed override map yields defaults.
-export function orgLimits(orgId: string): { sandboxes: number; inflight: number } {
-  const defS = cfgNumber(K.ORG_MAX_SANDBOXES);
-  const defI = cfgNumber(K.ORG_MAX_INFLIGHT);
+// Per-org capacity limits. Resolution per field is: an explicit number on the
+// org's override entry wins; else the org's named tier (limits.tiers[entry.tier])
+// supplies it; else the global default. So {tier:"pro"} adopts the pro caps,
+// {tier:"pro",templates:9999} adopts pro but bumps templates, and a bare
+// {sandboxes:N,...} (legacy, no tier) keeps working unchanged. Never throws: any
+// malformed map/tier yields defaults.
+export function orgLimits(orgId: string): { sandboxes: number; inflight: number; templates: number } {
+  const def = { sandboxes: cfgNumber(K.ORG_MAX_SANDBOXES), inflight: cfgNumber(K.ORG_MAX_INFLIGHT), templates: cfgNumber(K.ORG_MAX_TEMPLATES) };
   try {
-    const map = cfgJson<Record<string, { sandboxes?: number; inflight?: number }>>(K.ORG_OVERRIDES) || {};
+    const map = cfgJson<Record<string, { tier?: string; sandboxes?: number; inflight?: number; templates?: number }>>(K.ORG_OVERRIDES) || {};
     const o = map?.[orgId];
-    const s = Number(o?.sandboxes);
-    const i = Number(o?.inflight);
-    return {
-      sandboxes: Number.isFinite(s) && s > 0 ? s : defS,
-      inflight:  Number.isFinite(i) && i > 0 ? i : defI,
+    if (!o) return def;
+    const tiers = cfgJson<Record<string, { sandboxes?: number; inflight?: number; templates?: number }>>(K.TIERS) || {};
+    const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
+    const pick = (k: 'sandboxes' | 'inflight' | 'templates'): number => {
+      const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit > 0) return explicit;
+      const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
+      return def[k];
     };
-  } catch { return { sandboxes: defS, inflight: defI }; }
+    return { sandboxes: pick('sandboxes'), inflight: pick('inflight'), templates: pick('templates') };
+  } catch { return def; }
 }
 
 // For the admin GET — every key with its effective value, default, and source.
