@@ -444,7 +444,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 // Strategy (matches CubeSandbox's `fast_restore` pattern):
 //
 //   - Snapshot template = a paused-then-snapshotted reference VM stored under
-//     /var/dnah/data/snapshot-templates/<name>/{config.json,state.json,memory-ranges,
+//     /var/platinum/data/snapshot-templates/<name>/{config.json,state.json,memory-ranges,
 //     rootfs-template.ext4, meta.json}.
 //   - Each restore creates a per-clone dir with a reflinked rootfs and a patched
 //     config.json (new TAP, new MAC, clone-specific rootfs path). The shared
@@ -504,7 +504,7 @@ type snapshotMeta struct {
 }
 
 // snapshotTemplate pauses a running pool VM, takes a CH snapshot under
-// /var/dnah/data/snapshot-templates/<name>/, and copies the live rootfs into
+// /var/platinum/data/snapshot-templates/<name>/, and copies the live rootfs into
 // the template dir as rootfs-template.ext4 (so reflink-clones can survive after
 // the source sandbox is deleted). Source VM is killed afterwards.
 func snapshotTemplate(sandboxID, templateName string) (any, error) {
@@ -868,7 +868,7 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 		}
 	}
 	// virtio-fs vhost-user socket: snapshot has the BUILDER's
-	// /var/dnah/data/vms/<builderId>/virtiofs.sock path; CH on restore
+	// /var/platinum/data/vms/<builderId>/virtiofs.sock path; CH on restore
 	// tries to connect there and fails with "Cannot create virtio-fs device:
 	// Connection to socket failed" — the builder's daemon is gone.
 	// Rewrite to this clone's per-jail socket. Caller must startVirtiofsd

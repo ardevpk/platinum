@@ -59,14 +59,14 @@ HP_TOTAL=$(awk '/HugePages_Total/{print $2}' /proc/meminfo)
 [ "${HP_TOTAL:-0}" -ge 1024 ] && ok "HugePages_Total=$HP_TOTAL" || warn "HugePages_Total=$HP_TOTAL (expected ≥1024)"
 
 # 7. XFS reflink
-if mountpoint -q /var/dnah/data; then
-  if xfs_info /var/dnah/data 2>/dev/null | grep -q 'reflink=1'; then
-    ok "/var/dnah/data XFS reflink=1"
+if mountpoint -q /var/platinum/data; then
+  if xfs_info /var/platinum/data 2>/dev/null | grep -q 'reflink=1'; then
+    ok "/var/platinum/data XFS reflink=1"
   else
-    err "/var/dnah/data XFS reflink missing"
+    err "/var/platinum/data XFS reflink missing"
   fi
 else
-  warn "/var/dnah/data not mounted (re-run bootstrap if nvme1n1 was missing)"
+  warn "/var/platinum/data not mounted (re-run bootstrap if nvme1n1 was missing)"
 fi
 
 # 8. Spectre/MDS mitigations summary
@@ -81,7 +81,7 @@ for f in /sys/devices/system/cpu/vulnerabilities/*; do
 done
 
 # 9. Service user + kvm membership (Unix user is still named `daytonah` —
-# load-bearing identifier owned by /var/dnah/data/ etc., rename is a
+# load-bearing identifier owned by /var/platinum/data/ etc., rename is a
 # separate migration). The kvm-group check is on the SAME user.
 id daytonah >/dev/null 2>&1 && ok "service user 'daytonah' exists" || err "service user 'daytonah' missing"
 groups daytonah 2>/dev/null | grep -qw kvm && ok "'daytonah' is in kvm group" || err "'daytonah' NOT in kvm group"

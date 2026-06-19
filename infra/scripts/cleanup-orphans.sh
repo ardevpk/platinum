@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Operator-driven cleanup of state that the reconciler doesn't (yet) handle:
-#   - on-disk /var/dnah/data/templates/<name>/rootfs.ext4 files whose template
+#   - on-disk /var/platinum/data/templates/<name>/rootfs.ext4 files whose template
 #     row has been deleted from the DB (auto-purged by the deprecated-template
 #     reconciler step or hard-deleted manually). The reconciler intentionally
 #     does NOT rm these — the wrong delete is unrecoverable, and a misfire on
@@ -33,7 +33,7 @@ while IFS= read -r alias; do HOSTS+=("$alias"); done < <(grep -E '^Host dnah-h[0
 
 # --- 1. orphan rootfs.ext4 files (DB row gone, file remains) ---
 log "scanning each host for orphan /templates/<name>/rootfs.ext4"
-LIVE_NAMES=$(ssh dnah-cp "sudo -u postgres psql -d daytonah -tAc \"SELECT DISTINCT regexp_replace(rootfs_path, '^/var/dnah/data/templates/([^/]+)/rootfs\\.ext4\$', '\\1') FROM templates WHERE state IN ('ready','building')\"" 2>/dev/null | grep -v '^$' | sort -u)
+LIVE_NAMES=$(ssh dnah-cp "sudo -u postgres psql -d daytonah -tAc \"SELECT DISTINCT regexp_replace(rootfs_path, '^/var/platinum/data/templates/([^/]+)/rootfs\\.ext4\$', '\\1') FROM templates WHERE state IN ('ready','building')\"" 2>/dev/null | grep -v '^$' | sort -u)
 # Always keep _kernel; never an actual template.
 LIVE_NAMES=$(printf "%s\n_kernel" "$LIVE_NAMES" | sort -u)
 echo "$LIVE_NAMES" > /tmp/pt-live-templates.txt
@@ -48,7 +48,7 @@ set -u
 APPLY="${APPLY:-0}"
 freed=0
 count=0
-for d in /var/dnah/data/templates/*/; do
+for d in /var/platinum/data/templates/*/; do
   name=$(basename "$d")
   if grep -qx "$name" /tmp/pt-live-templates.txt; then continue; fi
   sz=$(du -sb "$d" 2>/dev/null | cut -f1 || echo 0)
@@ -101,7 +101,7 @@ if [ "$APPLY" = "1" ]; then
   ok "applied — total $((TOTAL_FREED / 1024 / 1024)) MB freed on hosts; S3 deletions logged above"
   log "running fstrim to release loopback blocks"
   for H in "${HOSTS[@]}"; do
-    ssh "$H" 'sudo fstrim /var/dnah/data 2>&1' | head -1
+    ssh "$H" 'sudo fstrim /var/platinum/data 2>&1' | head -1
   done
 else
   warn "dry-run complete. Re-run with --apply to actually delete."

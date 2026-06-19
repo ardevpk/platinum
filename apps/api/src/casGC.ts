@@ -1,7 +1,7 @@
 // S3 CAS chunk garbage collection — the global-bucket counterpart to the
 // host-agent's LOCAL cas-chunk GC (hosts/host-agent/cmd/host-agent/gc.go).
 //
-// The host GC only reclaims a host's local /var/dnah/data/cas-chunks dir.
+// The host GC only reclaims a host's local /var/platinum/data/cas-chunks dir.
 // Nothing reclaimed the CHUNKS IN S3: the reconciler deletes a deleted
 // sandbox's manifest/archive/backup objects but DELIBERATELY never touches
 // chunks — they're content-addressed and shared across every template / snap /

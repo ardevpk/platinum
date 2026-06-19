@@ -386,7 +386,7 @@ async function waitState(sandboxId: string, target: "running" | "deleted", timeo
 }
 
 // Build a snapshot template by cold-booting a builder VM on a SPECIFIC host,
-// snapshotting it (lands at /var/dnah/data/snapshot-templates/<name>/ on that
+// snapshotting it (lands at /var/platinum/data/snapshot-templates/<name>/ on that
 // host), killing the builder. Returns true on success.
 //
 // Pinning to a target host is what makes multi-host warm-pool actually work

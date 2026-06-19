@@ -1,8 +1,8 @@
 // In-VM agent client over Cloud Hypervisor's vsock unix socket.
-// CH exposes one unix socket per VM at /var/dnah/data/vms/<sandboxId>/vsock.sock.
+// CH exposes one unix socket per VM at /var/platinum/data/vms/<sandboxId>/vsock.sock.
 // We dial it, speak CH's `CONNECT <port>\n` handshake, then run our framed
 // JSON RPC. Replaces the old TCP-on-the-bridge path (security: the in-VM
-// agent is no longer reachable from anything on dnah-br0).
+// agent is no longer reachable from anything on pt-br0).
 //
 // Wire protocol (matches invm-agent/main.go):
 //   request:  4-byte big-endian length || JSON body
@@ -19,8 +19,8 @@ import { sql as sqlExpr } from "drizzle-orm";
 
 const GUEST_PORT = 18047;
 // Override with PT_VM_DATA_ROOT in deployments where the host-agent jails
-// its VMs somewhere other than /var/dnah/data/vms. Single-host today.
-const VM_DATA_ROOT = process.env.PT_VM_DATA_ROOT ?? "/var/dnah/data/vms";
+// its VMs somewhere other than /var/platinum/data/vms. Single-host today.
+const VM_DATA_ROOT = process.env.PT_VM_DATA_ROOT ?? "/var/platinum/data/vms";
 
 // ── per-host vsock-rpc routing ──
 // In multi-host deployments each host runs its own vsock-rpc proxy on :18048.

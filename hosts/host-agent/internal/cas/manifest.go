@@ -4,7 +4,7 @@
 // lists the chunk shas in order and lives at manifests/<templateID>.json.
 //
 // Any host can materialize the rootfs by fetching the manifest then pulling
-// only chunks it doesn't already have under /var/dnah/data/cas-chunks/.
+// only chunks it doesn't already have under /var/platinum/data/cas-chunks/.
 // Chunks dedupe automatically across templates that share base bytes
 // (e.g. an Ubuntu base layer reused by five derived templates).
 //

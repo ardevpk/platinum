@@ -47,7 +47,7 @@ func sweepOrphanCH() {
 			if f == "--api-socket" && i+1 < len(fields) { apiSock = fields[i+1]; break }
 		}
 		if apiSock == "" { continue }
-		// Map socket back to sandboxID: /var/dnah/data/vms/<sandboxID>/api.sock
+		// Map socket back to sandboxID: /var/platinum/data/vms/<sandboxID>/api.sock
 		parts := strings.Split(apiSock, "/")
 		if len(parts) < 2 { continue }
 		sandboxID := parts[len(parts)-2]
@@ -120,7 +120,7 @@ func sweepOrphanTaps() {
 		if colon < 0 { continue }
 		name := line[:colon]
 		// Match only our per-VM TAPs (dnah-tap-/clo-/fork-), never the bridge
-		// (dnah-br0). The old "aec-" prefix here was a rename leftover that
+		// (pt-br0). The old "aec-" prefix here was a rename leftover that
 		// matched NOTHING — so this sweep silently deleted zero orphans and
 		// TAPs leaked unbounded (observed 47 orphans on one host).
 		if !strings.HasPrefix(name, "dnah-tap-") &&
@@ -192,7 +192,7 @@ func killCHAndWait(cmd *exec.Cmd, jailDir string) {
 	}
 }
 
-// sweepUnusedTemplateRootfs deletes /var/dnah/data/templates/<name>/rootfs.ext4
+// sweepUnusedTemplateRootfs deletes /var/platinum/data/templates/<name>/rootfs.ext4
 // files for templates that:
 //   1. have no live VMs referencing them (no overlay in vms/<sbx>/ was
 //      reflinked from this rootfs in the last hour — approximated via the

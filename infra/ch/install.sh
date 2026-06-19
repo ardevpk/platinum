@@ -41,24 +41,24 @@ mv cloud-hypervisor ch-remote ${INSTALL_DIR}/
 # official one (ch-remote stays official; the patch is net-RX only). Fall back to
 # official with a LOUD warning if the build can't run — restore will then stall.
 HERE_CH="$(cd "$(dirname "$0")" && pwd)"
-mkdir -p /var/dnah/data/builds
+mkdir -p /var/platinum/data/builds
 if command -v podman >/dev/null 2>&1 && [ -f "$HERE_CH/build-patched-ch.sh" ]; then
   log "Building RX-stall-patched cloud-hypervisor (~5 min)"
   if bash "$HERE_CH/build-patched-ch.sh" && [ -x "$HERE_CH/cloud-hypervisor" ]; then
     install -m0755 "$HERE_CH/cloud-hypervisor" ${INSTALL_DIR}/cloud-hypervisor
-    install -m0755 "$HERE_CH/cloud-hypervisor" /var/dnah/data/builds/cloud-hypervisor-patched
-    touch /var/dnah/data/builds/.ch-fork   # provenance: host-install skips rebuild iff present
+    install -m0755 "$HERE_CH/cloud-hypervisor" /var/platinum/data/builds/cloud-hypervisor-patched
+    touch /var/platinum/data/builds/.ch-fork   # provenance: host-install skips rebuild iff present
     ok "Installed RX-stall-patched cloud-hypervisor (Platinum fork)"
-  elif [ -x /var/dnah/data/builds/cloud-hypervisor-patched ]; then
-    install -m0755 /var/dnah/data/builds/cloud-hypervisor-patched ${INSTALL_DIR}/cloud-hypervisor
-    touch /var/dnah/data/builds/.ch-fork
-    ok "Build failed; installed previously-built patched binary from /var/dnah/data/builds"
+  elif [ -x /var/platinum/data/builds/cloud-hypervisor-patched ]; then
+    install -m0755 /var/platinum/data/builds/cloud-hypervisor-patched ${INSTALL_DIR}/cloud-hypervisor
+    touch /var/platinum/data/builds/.ch-fork
+    ok "Build failed; installed previously-built patched binary from /var/platinum/data/builds"
   else
     echo "[!] WARNING: patched CH build failed and no cached patched binary — using OFFICIAL cloud-hypervisor. SNAPSHOT-RESTORE RX WILL STALL ~35%. Re-run infra/ch/build-patched-ch.sh."
   fi
-elif [ -x /var/dnah/data/builds/cloud-hypervisor-patched ]; then
-  install -m0755 /var/dnah/data/builds/cloud-hypervisor-patched ${INSTALL_DIR}/cloud-hypervisor
-  touch /var/dnah/data/builds/.ch-fork
+elif [ -x /var/platinum/data/builds/cloud-hypervisor-patched ]; then
+  install -m0755 /var/platinum/data/builds/cloud-hypervisor-patched ${INSTALL_DIR}/cloud-hypervisor
+  touch /var/platinum/data/builds/.ch-fork
   ok "Installed cached patched cloud-hypervisor (no podman to rebuild)"
 else
   echo "[!] WARNING: no podman + no cached patched binary — using OFFICIAL cloud-hypervisor (restore RX stalls). Apply infra/ch/build-patched-ch.sh later."

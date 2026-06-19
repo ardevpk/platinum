@@ -79,7 +79,7 @@ var (
 	// path — lower latency, no public egress, isolated. Empty = CP uses publicIP,
 	// so non-PN hosts are unchanged.
 	internalIP   = envOr("PT_INTERNAL_IP", "")
-	dataRoot   = envOr("DATA_ROOT", "/var/dnah/data")
+	dataRoot   = envOr("DATA_ROOT", "/var/platinum/data")
 	hostIDFile = envOr("HOST_ID_FILE", "/var/lib/daytonah/host-id")
 	// Long-lived host api key persisted across restarts. Written the first
 	// time /register returns one (i.e. when we registered via a bootstrap
@@ -680,7 +680,7 @@ func runSelfTestAndMarkReady() error {
 		}
 	}
 	// 5. invm-agent present at the path host-agent stages from. It's
-	// shipped in the install bundle to /var/dnah/data/builds/invm-agent.
+	// shipped in the install bundle to /var/platinum/data/builds/invm-agent.
 	invm := filepath.Join(dataRoot, "builds", "invm-agent")
 	if _, err := os.Stat(invm); err != nil {
 		return fmt.Errorf("invm-agent missing at %s: %w (the in-VM init is needed to bring up the guest)", invm, err)
@@ -699,7 +699,7 @@ func runSelfTestAndMarkReady() error {
 	// the operator sees the misconfig in the dashboard instead of every
 	// first user spawn landing in 'failed-start'. Path is fixed by the
 	// templates table — every template row that resolveImageSpecToTemplate
-	// inserts hard-codes /var/dnah/data/templates/_kernel/vmlinux.
+	// inserts hard-codes /var/platinum/data/templates/_kernel/vmlinux.
 	kernelPath := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
 	if fi, err := os.Stat(kernelPath); err != nil || fi.Size() < 1024*1024 {
 		return fmt.Errorf("guest kernel %s missing or implausibly small: run `bash /opt/platinum/infra/scripts/get-vmlinux.sh %s` to fetch it", kernelPath, kernelPath)
@@ -1700,9 +1700,9 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 
 	case "sandbox.transfer":
-		// Copy /var/dnah/data/vms/<id>/ to a given target path (used for cross-host
+		// Copy /var/platinum/data/vms/<id>/ to a given target path (used for cross-host
 		// migration). Source host-agent does the copy because it runs as root and
-		// has read access to /var/dnah/data/.
+		// has read access to /var/platinum/data/.
 		var p struct {
 			SandboxID  string `json:"sandboxId"`
 			TargetPath string `json:"targetPath"`
@@ -1757,7 +1757,7 @@ func handle(ctx context.Context, c hostCommand) {
 
 	case "sandbox.fetch_snap":
 		// Cross-host fast resume: target host pulls rootfs + stop-snap from
-		// S3 via CAS (chunks hit the per-host /var/dnah/data/cas-chunks
+		// S3 via CAS (chunks hit the per-host /var/platinum/data/cas-chunks
 		// cache wherever they already exist) instead of rsync-from-source.
 		// Comparable to E2B's per-node NFS-cache wrapper + BuildBuddy's
 		// SHA-keyed chunk reuse — primitives #1 + #2 from competitor
@@ -1933,7 +1933,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// write" (165 s for kortix-8 GB cross-host, observed 2026-05-28).
 		//
 		// The earlier "chunks-only" variant of this op (kept chunks in
-		// /var/dnah/data/cas-chunks but didn't assemble files) won the
+		// /var/platinum/data/cas-chunks but didn't assemble files) won the
 		// network budget but left the 24 GiB disk write on /resume's
 		// critical path — net zero on wall-clock. FAA: if it doesn't
 		// move the user-visible latency, it's not done. Doing the
@@ -1943,7 +1943,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// window. Peer disk cost: one full snap per warmed sandbox
 		// (24 GiB for kortix). At fleet scale we'll add LRU eviction
 		// by snap_refs_uploaded_at age; for now the operator's manual
-		// cleanup of /var/dnah/data/vms is the safety valve.
+		// cleanup of /var/platinum/data/vms is the safety valve.
 		//
 		// Failure model: best-effort. A failed materialize means /resume
 		// falls back to the existing fetch_snap path on the same peer
@@ -2006,7 +2006,7 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		// Serialize on templateName: two builders snapshotting into the
-		// SAME /var/dnah/data/snapshot-templates/<name>/ dir would race
+		// SAME /var/platinum/data/snapshot-templates/<name>/ dir would race
 		// the os.RemoveAll → MkdirAll → CH-snapshot sequence and corrupt
 		// the on-disk artifact (audit P1). Sandbox-id-keyed serialization
 		// only protected against same-sandbox parallel snapshot, not the
@@ -2392,7 +2392,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	log.Printf("[perf] %s cloneRootfs=%dms", sandboxID, time.Since(tSV).Milliseconds())
 	tClone := time.Now()
 
-	// Network: allocate IP + create TAP attached to dnah-br0
+	// Network: allocate IP + create TAP attached to pt-br0
 	ipOct, ip, mac, err := allocIP()
 	if err != nil {
 		return "", err
@@ -2493,7 +2493,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// handshake to reach the in-VM agent on vsock port 18047. This replaces
 	// TCP 0.0.0.0:18047 — the agent is no longer reachable from anything on
 	// the L2 bridge (`/exec` / `/files` / `/run-code` previously could be
-	// hit by anything on dnah-br0).
+	// hit by anything on pt-br0).
 	vsockSock := filepath.Join(jailDir, "vsock.sock")
 	args = append(args, "--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, vsockSock))
 
@@ -2725,7 +2725,7 @@ func releaseDeadVM(sandboxID, who string) {
 	_ = postJSON(fmt.Sprintf("/internal/hosts/%s/commands/complete", hostID), body, nil)
 }
 
-// createVolume allocates a sparse ext4 file at /var/dnah/data/volumes/<id>.ext4.
+// createVolume allocates a sparse ext4 file at /var/platinum/data/volumes/<id>.ext4.
 // Returns its full path.
 
 func str(v any) string { s, _ := v.(string); return s }
@@ -2758,7 +2758,7 @@ func ulidShort() string {
 	return fmt.Sprintf("%d", time.Now().UnixNano()%1_000_000_000)
 }
 
-// recoverRunningVMs scans /var/dnah/data/vms/* for CH processes that survived
+// recoverRunningVMs scans /var/platinum/data/vms/* for CH processes that survived
 // a host-agent restart. For each one with a live api.sock that responds to
 // `ch-remote info`, it reconstructs the in-memory vmEntry so subsequent ops
 // (stop, exec via direct TCP fallback, file ops) keep working.
@@ -3267,14 +3267,14 @@ func latestCPUUsedPct() float64 {
 
 // cgroupResStatsFor reads a VM's cgroup v2 cpu.stat (usage_usec) and
 // memory.current. The scope dir is dnah-vm-<sandboxId>-<nanos>.scope under
-// dnah.slice/dnah-vms.slice (see cgroup.go); we glob by the sandboxId prefix
+// dnah.slice/pt-vms.slice (see cgroup.go); we glob by the sandboxId prefix
 // since the nanosecond suffix isn't tracked in the heartbeat loop. Returns
 // ok=false if the VM has no live scope (stopped / never started) or the files
 // are unreadable — the caller just omits it from the heartbeat.
 func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes int64, ok bool) {
 	base := os.Getenv("PT_VM_CGROUP_BASE")
 	if base == "" {
-		base = "/sys/fs/cgroup/dnah.slice/dnah-vms.slice"
+		base = "/sys/fs/cgroup/dnah.slice/pt-vms.slice"
 	}
 	matches, _ := filepath.Glob(base + "/dnah-vm-" + sandboxID + "-*.scope")
 	if len(matches) == 0 {
@@ -3363,7 +3363,7 @@ func hostCapacity() (cpu, ramMb, diskGb int) {
 		}
 		return 0
 	}()
-	out, _ := exec.Command("sh", "-c", "df -BG --output=avail /var/dnah/data 2>/dev/null | tail -1 | tr -d 'G '").Output()
+	out, _ := exec.Command("sh", "-c", "df -BG --output=avail /var/platinum/data 2>/dev/null | tail -1 | tr -d 'G '").Output()
 	fmt.Sscanf(string(bytes.TrimSpace(out)), "%d", &diskGb)
 	return
 }

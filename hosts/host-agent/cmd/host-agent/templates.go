@@ -171,7 +171,7 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
 	cmd := exec.Command(args[0], args[1:]...)
-	// INVM_AGENT path is normally root-only (/var/dnah/data/builds/...). Forward
+	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...). Forward
 	// the env var so the script picks up a custom location if set.
 	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	out, err := cmd.CombinedOutput()

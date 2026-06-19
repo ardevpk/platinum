@@ -1,6 +1,6 @@
 // Volume API — persistent volumes attached to sandboxes.
 // v1: local NVMe sparse file per volume, single-attach.
-// Survives sandbox stop/start because the file lives at /var/dnah/data/volumes/<id>.ext4
+// Survives sandbox stop/start because the file lives at /var/platinum/data/volumes/<id>.ext4
 // and is referenced by the sandbox's host_commands payload at create time.
 
 import { Hono } from 'hono';

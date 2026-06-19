@@ -3,7 +3,7 @@
 // user can do to a state='building' row — and it used to half-work:
 //   1. DELETE soft-deleted the row (state='deprecated', name freed) even while
 //      the host was still building. The freed name let a same-name rebuild race
-//      the old build writing the SAME /var/dnah/data/templates/<dir>/rootfs.ext4.
+//      the old build writing the SAME /var/platinum/data/templates/<dir>/rootfs.ext4.
 //   2. When the zombie build finished, commands/complete ratified by id
 //      UNCONDITIONALLY — flipping the deleted row back to 'ready' under its
 //      mangled __deleted_ name (quota re-consumed, ready-webhook fired for a

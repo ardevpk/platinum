@@ -13,7 +13,7 @@ package main
 // Why we treat memory + rootfs as two independent CAS objects (rather than
 // tarring the whole vms/<id>/ dir):
 //
-//	1. Chunks dedup globally via /var/dnah/data/cas-chunks/<sha>/. A
+//	1. Chunks dedup globally via /var/platinum/data/cas-chunks/<sha>/. A
 //	   sandbox's rootfs almost-entirely overlaps with its template's
 //	   rootfs (template CAS already uploaded those chunks); a paused
 //	   8 GiB memory dump is dominated by zero pages that hash to one

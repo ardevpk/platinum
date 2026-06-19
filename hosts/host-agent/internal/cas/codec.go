@@ -45,7 +45,7 @@ package cas
 // AFTER. We pin PT_CAS_COMPRESS in the systemd unit so an unconfigured
 // host stays on v1 — the env-var gate is the rollout safety belt.
 //
-// Local chunk cache (/var/dnah/data/cas-chunks/<sha>) always stores
+// Local chunk cache (/var/platinum/data/cas-chunks/<sha>) always stores
 // RAW bytes. Compression is a wire-format concern; once a chunk lands
 // on local NVMe we want the rest of the host-agent (materializer
 // pwrite into rootfs/memory-ranges, UFFD prefault, snapshot-builder

@@ -34,7 +34,7 @@ sysctl -wq net.ipv4.ip_forward=1
 echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-aec-forward.conf
 
 log "4/7 bridge + NAT"
-BRIDGE=dnah-br0
+BRIDGE=pt-br0
 SUBNET=10.42.0.0/16
 HOST_IP=10.42.0.1
 EXT_IF=$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
@@ -50,26 +50,26 @@ nft add chain inet daytonah_nat postrouting '{ type nat hook postrouting priorit
 nft add rule inet daytonah_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
 
 log "5/7 build invm-agent + host-agent"
-mkdir -p /var/dnah/data/builds /etc/dnah /var/lib/daytonah
+mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/daytonah
 cd /opt/platinum
-(cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent)
+(cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/platinum/data/builds/invm-agent ./cmd/invm-agent)
 (cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
 
 log "6/7 env + systemd unit"
-cat > /etc/dnah/host.env <<HOSTENV
+cat > /etc/platinum/host.env <<HOSTENV
 CONTROL_PLANE_URL=$API_URL
 ADMIN_TOKEN=$BOOTSTRAP_TOKEN
 REGION=fr-par
 ZONE=fr-par-2
 HOSTENV
-chmod 0600 /etc/dnah/host.env
+chmod 0600 /etc/platinum/host.env
 
 install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
 mkdir -p /etc/systemd/system/platinum-host-agent.service.d
 cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'OVR'
 [Service]
 Environment=
-EnvironmentFile=/etc/dnah/host.env
+EnvironmentFile=/etc/platinum/host.env
 OVR
 
 systemctl daemon-reload

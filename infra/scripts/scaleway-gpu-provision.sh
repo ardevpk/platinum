@@ -20,7 +20,7 @@
 #   1. A patched Cloud Hypervisor that accepts /dev/vfio/noiommu-* OR
 #   2. The host to give sandboxes shared GPU access (not implemented).
 #
-# Required env (set in /etc/dnah.env on the CP):
+# Required env (set in /etc/platinum.env on the CP):
 #   SCW_SECRET_KEY   — IAM API key (NOT the Object Storage key)
 #   SCW_PROJECT_ID   — project to bill the instance to
 #
