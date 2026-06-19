@@ -36,7 +36,7 @@ if (typeof window !== 'undefined') {
 const html = htm.bind(React.createElement as any) as any;
 
 
-const BUILD = 'v7 · 2026-06-15 · declutter · 6 sections · shared design system';
+const BUILD = 'v8 · 2026-06-19 · org tiers + per-org limits editor';
 
 // ── auth ─────────────────────────────────────────────────────────────────
 // Admin panel auth is Google OAuth only — Better Auth `pt.session_token`
@@ -1799,6 +1799,182 @@ const OrgsView = ({ token }) => {
     </table></div>`;
 };
 
+// ── ORGS — tiers + per-org limits ──────────────────────────────────────────
+// Operator UI over limits.tiers + limits.org_overrides. A tier bundles
+// {sandboxes,inflight,templates}; an org is assigned a tier (or explicit custom
+// numbers). Effective caps mirror orgLimits() in config.ts: an explicit number on
+// the org entry wins, else its tier supplies it, else the global default. Saves
+// are whole-object PUTs to /internal/admin/config/<key> — the same validated +
+// audited path the Settings config editor uses.
+const CAP_FIELDS = [['sandboxes', 'sandboxes'], ['inflight', 'in-flight'], ['templates', 'templates']];
+
+const OrgTiersView = ({ token }) => {
+  const { data: cfgData, err, loading } = useFetch('/internal/admin/config.json', token, 0);
+  const { data: orgsData } = useFetch('/internal/admin/orgs.json', token, 0);
+  const cfg = cfgData?.config || [];
+  const getCfg = (k) => cfg.find((c) => c.key === k);
+  const defaults = {
+    sandboxes: Number(getCfg('limits.org_max_sandboxes')?.value ?? 25),
+    inflight:  Number(getCfg('limits.org_max_inflight')?.value ?? 10),
+    templates: Number(getCfg('limits.org_max_templates')?.value ?? 10),
+  };
+  const orgsById = {};
+  (orgsData || []).forEach((o) => { orgsById[o.id] = o; });
+
+  const [tiers, setTiers] = useState(null);  // draft of limits.tiers
+  const [ovr, setOvr]     = useState(null);  // draft of limits.org_overrides
+  const [busy, setBusy]   = useState(null);
+  const [msg, setMsg]     = useState(null);
+  const [addOrg, setAddOrg]   = useState('');
+  const [addTier, setAddTier] = useState('');
+
+  useEffect(() => {
+    if (!cfgData) return;
+    if (tiers === null) setTiers(getCfg('limits.tiers')?.value || {});
+    if (ovr === null)   setOvr(getCfg('limits.org_overrides')?.value || {});
+  }, [cfgData]);
+
+  if ((loading && !cfgData) || tiers === null || ovr === null)
+    return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+
+  const tierNames = Object.keys(tiers);
+  const resolveCaps = (entry) => {
+    if (!entry) return defaults;
+    const base = (entry.tier && tiers[entry.tier]) ? tiers[entry.tier] : {};
+    const pick = (k) => {
+      const e = Number(entry[k]); if (Number.isFinite(e) && e > 0) return e;
+      const t = Number(base[k]);  if (Number.isFinite(t) && t > 0) return t;
+      return defaults[k];
+    };
+    return { sandboxes: pick('sandboxes'), inflight: pick('inflight'), templates: pick('templates') };
+  };
+
+  const putKey = async (key, value, label) => {
+    setBusy(key); setMsg(null);
+    try {
+      const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(key), token, { method: 'PUT', body: JSON.stringify({ value }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      setMsg({ ok: true, text: label + ' saved · applies fleet-wide within ~20s' });
+    } catch (e) { setMsg({ ok: false, text: label + ': ' + e.message }); }
+    finally { setBusy(null); }
+  };
+
+  // tier definitions
+  const setTierField = (tier, field, val) => setTiers((m) => ({ ...m, [tier]: { ...m[tier], [field]: val === '' ? undefined : Number(val) } }));
+  const addTierRow = async () => {
+    const name = ((await uiPrompt({ title: 'New tier', label: 'name (e.g. team, scale)' })) || '').trim();
+    if (!name) return;
+    if (tiers[name]) { await uiAlert({ title: 'Tier exists', body: `"${name}" is already defined`, tone: 'warn' }); return; }
+    setTiers((m) => ({ ...m, [name]: { ...defaults } }));
+  };
+  const removeTier = (name) => setTiers((m) => { const n = { ...m }; delete n[name]; return n; });
+
+  // org assignments
+  const setOvrTier = (orgId, tier) => setOvr((m) => {
+    if (tier === '__custom__') return { ...m, [orgId]: { ...resolveCaps(m[orgId]) } };
+    return { ...m, [orgId]: { tier } };
+  });
+  const setOvrField = (orgId, field, val) => setOvr((m) => ({ ...m, [orgId]: { ...m[orgId], [field]: val === '' ? undefined : Number(val) } }));
+  const removeOvr = (orgId) => setOvr((m) => { const n = { ...m }; delete n[orgId]; return n; });
+  const addOvrRow = () => {
+    if (!addOrg) return;
+    const t = addTier || tierNames[0];
+    setOvr((m) => ({ ...m, [addOrg]: t ? { tier: t } : { ...defaults } }));
+    setAddOrg('');
+  };
+  const unassigned = (orgsData || []).filter((o) => !ovr[o.id]);
+
+  return html`
+    <div class="space-y-6">
+      ${msg && html`<div class=${"text-xs px-3 py-1.5 rounded " + (msg.ok ? "bg-emerald-900/30 text-emerald-300" : "bg-red-900/30 text-red-300")}>${msg.text}</div>`}
+
+      <div>
+        <div class="flex items-center gap-2 mb-2">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-400">tier definitions</div>
+          <span class="text-[10px] text-zinc-600">caps each tier grants · blank = fall back to default</span>
+          <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} onClick=${addTierRow}>+ tier</button>
+          <button class="btn-secondary" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.tiers'} onClick=${() => putKey('limits.tiers', tiers, 'tiers')}>save tiers</button>
+        </div>
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>tier</th>${CAP_FIELDS.map(([, lbl]) => html`<th key=${lbl}>${lbl}</th>`)}<th></th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            <tr class="text-zinc-500">
+              <td class="font-mono">default</td>
+              ${CAP_FIELDS.map(([f]) => html`<td key=${f} class="tabular-nums">${defaults[f]}</td>`)}
+              <td class="text-[10px] text-zinc-600">global · edit in Settings</td>
+            </tr>
+            ${tierNames.map((name) => html`
+              <tr key=${name}>
+                <td class="font-mono text-zinc-200">${name}</td>
+                ${CAP_FIELDS.map(([f]) => html`
+                  <td key=${f}><${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${tiers[name]?.[f] ?? ''} onInput=${(e) => setTierField(name, f, e.target.value)} /></td>`)}
+                <td class="text-right"><button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeTier(name)}>remove</button></td>
+              </tr>`)}
+          </tbody>
+        </table>
+      </div>
+
+      <div>
+        <div class="flex items-center gap-2 mb-2">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-400">org assignments</div>
+          <span class="text-[10px] text-zinc-600">orgs not listed use the default tier</span>
+          <button class="btn-secondary ml-auto" style=${{ height: '26px', padding: '0 .6rem', fontSize: '11px' }} disabled=${busy === 'limits.org_overrides'} onClick=${() => putKey('limits.org_overrides', ovr, 'assignments')}>save assignments</button>
+        </div>
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>org</th><th>tier</th>${CAP_FIELDS.map(([, lbl]) => html`<th key=${lbl}>${lbl}</th>`)}<th>running</th><th></th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">
+            ${Object.keys(ovr).map((orgId) => {
+              const entry = ovr[orgId] || {};
+              const isCustom = !entry.tier;
+              const caps = resolveCaps(entry);
+              const org = orgsById[orgId];
+              return html`
+                <tr key=${orgId}>
+                  <td class="font-mono text-zinc-300">
+                    <div>${orgId}</div>
+                    ${org?.name && html`<div class="text-[10px] text-zinc-600">${org.name}</div>`}
+                  </td>
+                  <td>
+                    <${Select} style=${{ width: '8rem' }} value=${entry.tier || '__custom__'} onChange=${(e) => setOvrTier(orgId, e.target.value)}>
+                      ${tierNames.map((t) => html`<option key=${t} value=${t}>${t}</option>`)}
+                      <option value="__custom__">custom</option>
+                    <//>
+                  </td>
+                  ${CAP_FIELDS.map(([f]) => html`
+                    <td key=${f}>
+                      ${isCustom
+                        ? html`<${Input} type="number" min="1" style=${{ width: '5.5rem' }} value=${entry[f] ?? ''} onInput=${(ev) => setOvrField(orgId, f, ev.target.value)} />`
+                        : html`<span class="tabular-nums text-zinc-400">${caps[f]}</span>`}
+                    </td>`)}
+                  <td class="tabular-nums text-zinc-500">${org?.activeSandboxes ?? '—'}</td>
+                  <td class="text-right"><button class="text-[11px] text-zinc-600 hover:text-red-300" onClick=${() => removeOvr(orgId)}>remove</button></td>
+                </tr>`;
+            })}
+            ${!Object.keys(ovr).length && html`<tr><td colspan="7" class="text-center text-zinc-600 py-3">no per-org overrides — every org uses the default tier</td></tr>`}
+          </tbody>
+        </table>
+        <div class="flex items-center gap-2 mt-2">
+          <${Select} style=${{ width: '16rem' }} value=${addOrg} onChange=${(e) => setAddOrg(e.target.value)}>
+            <option value="">add org…</option>
+            ${unassigned.map((o) => html`<option key=${o.id} value=${o.id}>${o.name ? `${o.name} · ` : ''}${o.id}</option>`)}
+          <//>
+          <${Select} style=${{ width: '8rem' }} value=${addTier || tierNames[0] || ''} onChange=${(e) => setAddTier(e.target.value)}>
+            ${tierNames.map((t) => html`<option key=${t} value=${t}>${t}</option>`)}
+          <//>
+          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .7rem', fontSize: '11px' }} disabled=${!addOrg} onClick=${addOvrRow}>add</button>
+        </div>
+      </div>
+
+      <div class="text-[10px] text-zinc-600 px-1">effective cap per field = explicit number on the org › its tier › global default · changes apply fleet-wide within ~20s · every write is validated + audited</div>
+    </div>`;
+};
+
 // ── TOPOLOGY VIEW ────────────────────────────────────────────────────────
 // Template-first: each template is one row showing what matters operationally
 // — usage (live + lifetime sandboxes), storage kind (chunked CAS vs legacy
@@ -2215,6 +2391,7 @@ const NAV = [
   { id: 'workloads',     label: 'compute units', icon: Box },
   { id: 'orgs',          label: 'orgs',          icon: Users, subs: [
     { id: 'activity',  label: 'activity' },
+    { id: 'tiers',     label: 'tiers · limits' },
     { id: 'flags',     label: 'flags' },
     { id: 'billing',   label: 'billing' },
   ] },
@@ -2271,6 +2448,7 @@ const Shell = ({ token, onLogout }) => {
           : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
+        if (activeSub === 'tiers')   return html`<${Card} title="orgs · tiers + per-org limits"><${OrgTiersView} token=${token} /><//>`;
         if (activeSub === 'flags')   return html`<${Card} title="orgs · feature flags (gpu_enabled)"><${OrgsView} token=${token} /><//>`;
         if (activeSub === 'billing') return html`<${Card} title="billing · per-org usage, last 24h"><${BillingView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
