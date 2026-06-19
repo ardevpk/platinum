@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@daytonah/sdk",
+      "name": "@platinum/sdk",
       "devDependencies": {
         "@types/bun": "latest",
         "typescript": "^5.7.2",

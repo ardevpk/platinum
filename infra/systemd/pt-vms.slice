@@ -6,12 +6,12 @@ Before=slices.target
 
 # Why this slice exists:
 #   Without it every Cloud Hypervisor process ran in the host-agent's own
-#   cgroup (system.slice/daytonah-host-agent.service). A VM OOM could
+#   cgroup (system.slice/platinum-host-agent.service). A VM OOM could
 #   kill the host-agent (or any sibling VM, kernel-OOM's choice). One VM
 #   running stress -c 64 starved every other.
 #
 #   This slice is the cgroup parent for per-VM transient scopes
-#   (dnah-vm-<sandboxId>.scope, created by host-agent via systemd-run).
+#   (pt-vm-<sandboxId>.scope, created by host-agent via systemd-run).
 #   Memory + CPU + I/O constraints below cap the WORKLOAD as a whole
 #   relative to the host-agent and host services.
 
