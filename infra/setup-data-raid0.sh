@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the FULL-capacity SINGLE data volume: RAID0 across every free large NVMe data
-# partition -> xfs(reflink=1) labelled `platinum-data`, which 01-bootstrap.sh then mounts
+# partition -> xfs(reflink=1) labelled `pt-data`, which 01-bootstrap.sh then mounts
 # at /var/platinum/data (native, no loop, whole disk). Run ONCE on a host installed with
 # a SMALL OS slice (the rest of both drives left as free data partitions — see
 # docs/host-disk-layout.md). For a stock whole-disk-RAID1 install there's nothing to do
@@ -10,10 +10,10 @@
 # of any md/RAID array — so it can never touch the partition(s) holding the running OS.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "must run as root"; exit 1; }
-LABEL=platinum-data
+LABEL=pt-data
 
 if blkid -L "$LABEL" >/dev/null 2>&1; then
-  echo "platinum-data already exists: $(blkid -L "$LABEL") — nothing to do."; exit 0
+  echo "pt-data already exists: $(blkid -L "$LABEL") — nothing to do."; exit 0
 fi
 
 # Candidate data partitions: NVMe parts, unmounted, not RAID members, >100 GiB.

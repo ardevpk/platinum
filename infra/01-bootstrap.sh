@@ -155,10 +155,10 @@ log "7/10 Data dir at /var/platinum/data (reflink=1 for sub-second CoW template 
 # Disk strategy — use the FULL disk, two auto-detected paths (docs/host-disk-layout.md):
 #
 #  (A) NATIVE (preferred — full 2-drive capacity): if the OS was installed with a
-#      dedicated data volume labelled `platinum-data` (the bulk of BOTH NVMes as one
+#      dedicated data volume labelled `pt-data` (the bulk of BOTH NVMes as one
 #      partition / md-RAID0 / lvm), use it directly as xfs reflink=1 — no loop, best
 #      I/O, the WHOLE disk. New nodes SHOULD ship this way: a tiny mirrored OS slice +
-#      the rest of both drives as one big `platinum-data` volume = ~7.5 TB usable.
+#      the rest of both drives as one big `pt-data` volume = ~7.5 TB usable.
 #
 #  (B) LOOP FALLBACK (stock Scaleway install): the default Elastic Metal install
 #      RAID1-mirrors both NVMes into one ext4 root, and ext4 has NO reflink. Rather
@@ -169,11 +169,11 @@ log "7/10 Data dir at /var/platinum/data (reflink=1 for sub-second CoW template 
 #      since RAID1 mirrors it) — reclaiming the mirrored half = reinstall with the (A)
 #      layout. Override the loop size with DATA_DISK_SIZE_GB only to pin smaller.
 mkdir -p /var/platinum/data
-DATA_DEV="$(blkid -L platinum-data 2>/dev/null || true)"
+DATA_DEV="$(blkid -L pt-data 2>/dev/null || true)"
 if [ -n "$DATA_DEV" ]; then
   # ── (A) native dedicated data volume — full disk, no loop ──
   blkid "$DATA_DEV" 2>/dev/null | grep -q 'TYPE="xfs"' || { mkfs.xfs -m reflink=1 -f "$DATA_DEV" >/dev/null; ok "Formatted $DATA_DEV (xfs reflink=1)"; }
-  grep -q " /var/platinum/data " /etc/fstab || echo "LABEL=platinum-data /var/platinum/data xfs defaults,noatime,nodiratime 0 0" >> /etc/fstab
+  grep -q " /var/platinum/data " /etc/fstab || echo "LABEL=pt-data /var/platinum/data xfs defaults,noatime,nodiratime 0 0" >> /etc/fstab
   mountpoint -q /var/platinum/data || mount /var/platinum/data
   ok "/var/platinum/data on NATIVE xfs reflink ($DATA_DEV — full disk)"
 else
