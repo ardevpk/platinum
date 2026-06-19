@@ -5,7 +5,7 @@
 # build can't run — and it MUST be v52.0, not v51.1: v51.1 has a vsock-boot
 # regression (guest registers PF_VSOCK but the CP→guest handshake times out → every
 # first spawn dies "guest not ready"). virtiofsd is the user-space daemon that backs
-# CH's --fs virtio-fs device; the guest mounts it at /mnt/dnah-share.
+# CH's --fs virtio-fs device; the guest mounts it at /mnt/pt-share.
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }

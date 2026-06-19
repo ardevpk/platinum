@@ -71,7 +71,7 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	// from the sandbox is routed out the bridge, the IP-layer forward chain
 	// sees iif=pt-br0 (the bridge), NOT the TAP — even with br_netfilter
 	// loaded, you need physiifname to recover the TAP name. Verified live
-	// with counter rules: iifname=dnah-clo-X matched 0 packets while
+	// with counter rules: iifname=pt-clo-X matched 0 packets while
 	// iifname=pt-br0 carried all traffic. IP-saddr match is bridge-mode
 	// independent and matches the per-VM IP that allocIP() owns.
 	//

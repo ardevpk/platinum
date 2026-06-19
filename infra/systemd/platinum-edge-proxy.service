@@ -5,20 +5,20 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=daytonah
-Group=daytonah
+User=platinum
+Group=platinum
 WorkingDirectory=/opt/platinum/apps/edge
 
 # Drop-in env file. Create like this (mode 0600, root-owned):
 #
-#   sudo install -d -m 0750 -o root -g root /etc/dnah
-#   sudo tee /etc/dnah/edge-proxy.env >/dev/null <<EOF
-#   DATABASE_URL=postgres://daytonah_admin:CHANGE-ME@127.0.0.1:5432/daytonah
+#   sudo install -d -m 0750 -o root -g root /etc/platinum
+#   sudo tee /etc/platinum/edge-proxy.env >/dev/null <<EOF
+#   DATABASE_URL=postgres://platinum_admin:CHANGE-ME@127.0.0.1:5432/platinum
 #   EDGE_HMAC_SECRET=$(openssl rand -hex 32)   # MUST match control plane
 #   EDGE_PORT=80
 #   EOF
-#   sudo chmod 0600 /etc/dnah/edge-proxy.env
-EnvironmentFile=-/etc/dnah/edge-proxy.env
+#   sudo chmod 0600 /etc/platinum/edge-proxy.env
+EnvironmentFile=-/etc/platinum/edge-proxy.env
 
 ExecStart=/usr/local/bin/bun run src/server.ts
 Restart=always

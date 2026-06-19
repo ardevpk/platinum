@@ -10,15 +10,15 @@
 #
 # Outputs in /tmp/perf-realapp-$$/.
 #
-# Run from a workstation with ssh access to daytonah-cp + dnah-h2.
+# Run from a workstation with ssh access to platinum-cp + pt-h2.
 
 set -o pipefail
 API=${API:-http://127.0.0.1:13000}
-TOK=$(ssh daytonah-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/dnah.env | cut -d= -f2")
+TOK=$(ssh platinum-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/platinum.env | cut -d= -f2")
 [ -z "$TOK" ] && { echo "no token"; exit 2; }
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
-SSH_H2=dnah-h2
+SSH_H2=pt-h2
 H2_ID=host_01KRH0E7EYE0D87VM5GG79556K
 
 N_TARGETS=${N_TARGETS:-30}
@@ -325,15 +325,15 @@ run_phase P4_100pct 1.00
 # Per-VM cgroup snapshot during a final 20 s burst at 100%
 log "Per-VM cgroup CPU during 20 s probe of 100%"
 TARGETS_SPACE=$(echo "${TARGETS[*]}")
-ssh "$SSH_H2" 'for d in /sys/fs/cgroup/dnah.slice/dnah-vms.slice/dnah-vm-sbx_*.scope; do
-  n=$(basename $d); sbx=$(echo $n | sed -E "s/dnah-vm-(sbx_[^-]+)-.*/\1/")
+ssh "$SSH_H2" 'for d in /sys/fs/cgroup/pt.slice/pt-vms.slice/pt-vm-sbx_*.scope; do
+  n=$(basename $d); sbx=$(echo $n | sed -E "s/pt-vm-(sbx_[^-]+)-.*/\1/")
   u=$(awk "/^usage_usec/{print \$2}" $d/cpu.stat 2>/dev/null)
   [ -n "$u" ] && printf "%s %s\n" "$sbx" "$u"
 done' > "$OUT/cgroup_t0.txt"
 T0_MS=$(python3 -c 'import time;print(int(time.time()*1000))')
 ssh "$SSH_H2" "python3 /tmp/perf-driver.py '$TARGETS_CSV' '1.00' '$VUS' '20'" >/dev/null
-ssh "$SSH_H2" 'for d in /sys/fs/cgroup/dnah.slice/dnah-vms.slice/dnah-vm-sbx_*.scope; do
-  n=$(basename $d); sbx=$(echo $n | sed -E "s/dnah-vm-(sbx_[^-]+)-.*/\1/")
+ssh "$SSH_H2" 'for d in /sys/fs/cgroup/pt.slice/pt-vms.slice/pt-vm-sbx_*.scope; do
+  n=$(basename $d); sbx=$(echo $n | sed -E "s/pt-vm-(sbx_[^-]+)-.*/\1/")
   u=$(awk "/^usage_usec/{print \$2}" $d/cpu.stat 2>/dev/null)
   [ -n "$u" ] && printf "%s %s\n" "$sbx" "$u"
 done' > "$OUT/cgroup_t1.txt"

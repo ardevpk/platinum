@@ -133,7 +133,7 @@ func saveHostKey(token string) {
 type vmEntry struct {
 	cmd *exec.Cmd
 	// virtiofsdCmd is the per-sandbox virtio-fs daemon. It exports
-	// <jailDir>/share to the guest (mounted at /mnt/dnah-share by dnah-init).
+	// <jailDir>/share to the guest (mounted at /mnt/pt-share by pt-init).
 	// nil when the host-agent was built/run against an older spawn path; we
 	// always start one on new spawns.
 	virtiofsdCmd *exec.Cmd
@@ -253,7 +253,7 @@ func parseEnvInt(k string, dflt int) int {
 
 // Env vars stashed per-sandbox between the sandbox.create command arriving and
 // startVM running. Drained on use. startVM writes them as KEY=VALUE lines into
-// the overlay rootfs at /etc/dnah-env via debugfs, BEFORE CH boots — dnah-init
+// the overlay rootfs at /etc/pt-env via debugfs, BEFORE CH boots — pt-init
 // reads that file and seeds /etc/environment + its own exec env so the image
 // entrypoint and any auto-started services (s6, systemd, kortix-supervisor)
 // see the env on first start. Replaces the prior base64-on-cmdline trick that
@@ -294,19 +294,19 @@ func consumePendingEnv(sandboxID string) map[string]string {
 }
 
 // Valid POSIX env key: starts with [A-Za-z_], rest is [A-Za-z0-9_]. Same check
-// dnah-init does implicitly via shell `export` — reject anything that would
+// pt-init does implicitly via shell `export` — reject anything that would
 // confuse the parser before it ever reaches the guest.
 var envKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // writeEnvIntoOverlay drops a KEY=VALUE file into the cloned overlay's
-// /etc/dnah-env via debugfs (no mount needed — debugfs ships with e2fsprogs
-// and operates on the raw ext4 image). dnah-init reads this BEFORE exec'ing
+// /etc/pt-env via debugfs (no mount needed — debugfs ships with e2fsprogs
+// and operates on the raw ext4 image). pt-init reads this BEFORE exec'ing
 // the image entrypoint, so user env is in the initial process environment
 // just like Docker's `-e VAR=VALUE`.
 //
 // Why a file in the overlay instead of kernel cmdline:
 //   - cmdline has a ~1KB ceiling on Linux x86 (COMMAND_LINE_SIZE)
-//   - cmdline truncation is silent — dnah-init's parse just sees garbage
+//   - cmdline truncation is silent — pt-init's parse just sees garbage
 //   - real envs (Kortix session env ≈ 1.5KB) blow past it routinely
 //
 // Why a file in the overlay instead of post-boot vsock writeFile:
@@ -345,8 +345,8 @@ func writeEnvIntoOverlay(overlayPath string, env map[string]string, jailDir stri
 	defer os.Remove(stagedPath)
 	// debugfs script: remove any prior file (idempotent — fresh overlay
 	// shouldn't have one, but pool-restore paths might), then write the
-	// staged file at /etc/dnah-env. /etc always exists on every base image.
-	script := fmt.Sprintf("rm /etc/dnah-env\nwrite %s /etc/dnah-env\n", stagedPath)
+	// staged file at /etc/pt-env. /etc always exists on every base image.
+	script := fmt.Sprintf("rm /etc/pt-env\nwrite %s /etc/pt-env\n", stagedPath)
 	cmd := exec.Command("debugfs", "-w", "-f", "-", overlayPath)
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.CombinedOutput()
@@ -372,7 +372,7 @@ var singletonLock *os.File
 // acquireSingletonLock takes an exclusive flock on <dataRoot>/.host-agent.lock
 // BEFORE we recover VMs or poll any commands. If another host-agent already
 // holds it — e.g. a leftover/duplicate systemd unit left behind by a rename
-// (daytonah-host-agent vs platinum-host-agent) — we refuse to start instead of
+// (platinum-host-agent vs platinum-host-agent) — we refuse to start instead of
 // crash-looping and stealing commands out of the shared queue (which strands
 // sandboxes in stopping/starting). The lock is released automatically on
 // process exit, so a genuine restart/handoff still works. We idle before
@@ -676,7 +676,7 @@ func runSelfTestAndMarkReady() error {
 	// and the legacy /usr/lib/virtiofsd location.
 	if _, err1 := os.Stat("/usr/libexec/virtiofsd"); err1 != nil {
 		if _, err2 := os.Stat("/usr/lib/virtiofsd"); err2 != nil {
-			return fmt.Errorf("virtiofsd missing: not at /usr/libexec/virtiofsd or /usr/lib/virtiofsd (sandbox /mnt/dnah-share won't mount)")
+			return fmt.Errorf("virtiofsd missing: not at /usr/libexec/virtiofsd or /usr/lib/virtiofsd (sandbox /mnt/pt-share won't mount)")
 		}
 	}
 	// 5. invm-agent present at the path host-agent stages from. It's
@@ -687,7 +687,7 @@ func runSelfTestAndMarkReady() error {
 	}
 	// 5a. invm-agent must be statically linked. A glibc-dynamic binary
 	// fails at exec time inside the alpine/musl rootfs with "not found"
-	// (no /lib64/ld-linux-x86-64.so.2), dnah-init panics as PID 1, the
+	// (no /lib64/ld-linux-x86-64.so.2), pt-init panics as PID 1, the
 	// kernel panics. From outside this looks identical to the 15-s vsock
 	// timeout. Catch at self-test instead of every first-spawn.
 	if out, err := exec.Command("file", invm).CombinedOutput(); err == nil &&
@@ -734,7 +734,7 @@ func runSelfTestAndMarkReady() error {
 	// 9. zstd OR unzstd runnable. template-from-docker.sh uses it to
 	// decompress the host's `.ko.zst` kernel modules into plain `.ko`
 	// before mkfs.ext4. Without it the rootfs ships `.ko.zst` files,
-	// dnah-init's `insmod` of vsock.ko silently fails, invm-agent never
+	// pt-init's `insmod` of vsock.ko silently fails, invm-agent never
 	// binds AF_VSOCK, and every first-spawn dies with "in-VM agent didn't
 	// respond within 15s". Burned a half-day on this on em-sharp-banzai.
 	if _, err1 := exec.LookPath("zstd"); err1 != nil {
@@ -2295,8 +2295,8 @@ func httpStatusForFsErr(err error) int {
 
 // startVirtiofsd spawns the per-sandbox virtio-fs daemon. The daemon exports
 // <jailDir>/share over a unix socket which CH attaches as a virtio-fs device
-// (tag=dnah-share). Returns the unix socket path on success. Caller must
-// pass --fs tag=dnah-share,socket=<sockPath> to cloud-hypervisor.
+// (tag=pt-share). Returns the unix socket path on success. Caller must
+// pass --fs tag=pt-share,socket=<sockPath> to cloud-hypervisor.
 //
 // --sandbox=none means virtiofsd doesn't chroot/mount-ns; we already have
 // the dir locked down at file-mode level. --xattr enables xattr passthrough
@@ -2397,7 +2397,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	if err != nil {
 		return "", err
 	}
-	tapName := fmt.Sprintf("dnah-tap-%d", vsockCid&0xffff) // fits in 15-char IFNAMSIZ
+	tapName := fmt.Sprintf("pt-tap-%d", vsockCid&0xffff) // fits in 15-char IFNAMSIZ
 	if err := setupTAP(tapName, mac); err != nil {
 		releaseIP(ipOct)
 		return "", fmt.Errorf("setupTAP: %w", err)
@@ -2405,15 +2405,15 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	log.Printf("[perf] %s setupTAP=%dms", sandboxID, time.Since(tClone).Milliseconds())
 	tTap := time.Now()
 
-	// Network config passed via custom kernel cmdline tokens — dnah-init parses these.
-	netCmdline := fmt.Sprintf("dnah_ip=%s dnah_gw=%s dnah_mask=%d", ip, hostGwIP, netmaskBits)
+	// Network config passed via custom kernel cmdline tokens — pt-init parses these.
+	netCmdline := fmt.Sprintf("pt_ip=%s pt_gw=%s pt_mask=%d", ip, hostGwIP, netmaskBits)
 
-	// Build cmdline with volume hints so dnah-init can mount each disk
+	// Build cmdline with volume hints so pt-init can mount each disk
 	volCmdline := ""
 	for i, v := range vols {
 		// volume_N=<mountPath>:<dev>  where dev follows ordering vda(rootfs), vdb, vdc, ...
 		devLetter := string('b' + byte(i))
-		volCmdline += fmt.Sprintf(" dnah_vol%d=/dev/vd%s:%s", i, devLetter, v.MountPath)
+		volCmdline += fmt.Sprintf(" pt_vol%d=/dev/vd%s:%s", i, devLetter, v.MountPath)
 	}
 
 	// User env is injected via overlay file (above, just after rootfs clone),
@@ -2436,7 +2436,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// cmdline carries `console=ttyS0`; with `--serial off` CH still exposes the
 	// 8250 UART but nothing drains its TX FIFO, so on some host/CPU combos the
 	// guest's printk/console writes BLOCK once the FIFO fills — the kernel or
-	// dnah-init hangs early, invm-agent never starts, and EVERY spawn dies "not
+	// pt-init hangs early, invm-agent never starts, and EVERY spawn dies "not
 	// ready after 30s" (the 2026-06-18 AMS-2 ghost: it only "worked" while
 	// PT_SERIAL_LOG=1 routed the console to a file that drained it). "null"
 	// discards with no file cost and no block. PT_SERIAL_LOG=1 still tees the
@@ -2461,7 +2461,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// (infra/ch/patches/0002): the patch lets the resume happen, this keeps it
 		// correct. Cost is negligible (kvm-clock is a vDSO read like TSC).
 		// panic=-1 (guestPanicArg): a guest whose rootfs is corrupt (user deleted
-		// /bin, /sbin/dnah-init, or the dynamic loader) kernel-panics the moment
+		// /bin, /sbin/pt-init, or the dynamic loader) kernel-panics the moment
 		// the kernel execs init. The kernel default panic=0 then busy-WAITS the
 		// panicked vCPU without ever issuing HLT, so KVM never yields the physical
 		// core — CH stays alive and pins one host CPU at 100% forever (observed
@@ -2469,7 +2469,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		// by the boot-watchdog below) and a rare recoverable panic self-heals.
 		// Behaviour-only — does NOT change MMIO/PCI layout, so the snapshot-restore
 		// determinism guaranteed by max_phys_bits/clocksource is untouched.
-		"--cmdline", "console=ttyS0 root=/dev/vda rw " + guestPanicArg() + " clocksource=kvm-clock init=/sbin/dnah-init " + netCmdline + volCmdline,
+		"--cmdline", "console=ttyS0 root=/dev/vda rw " + guestPanicArg() + " clocksource=kvm-clock init=/sbin/pt-init " + netCmdline + volCmdline,
 		// max_phys_bits=39: pin the guest physical-address width to a fleet-wide
 		// floor so the PCI/MMIO layout is IDENTICAL on every host and a snapshot
 		// restores anywhere. Hosts differ (E5-2620v3=46, EPYC 7232P=43,
@@ -2515,7 +2515,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			// path. Log loudly so it shows up in ch.log review, but continue.
 			log.Printf("[host-agent] %s virtiofsd FAILED — sandbox will boot without share: %v", sandboxID, vfsdErr)
 		} else {
-			args = append(args, "--fs", fmt.Sprintf("tag=dnah-share,socket=%s,num_queues=1,queue_size=1024", vfsdSock))
+			args = append(args, "--fs", fmt.Sprintf("tag=pt-share,socket=%s,num_queues=1,queue_size=1024", vfsdSock))
 		}
 	}
 	// VFIO GPU passthrough: pass `gpus` PCI devices from the host's vfio-pci
@@ -3139,7 +3139,7 @@ func bootWatchdog(sandboxID string, epoch uint64) {
 			if !stillOurs {
 				return
 			}
-			msg := fmt.Sprintf("boot-watchdog: in-VM agent never responded within %s of boot — the guest most likely kernel-panicked at init (corrupt rootfs: e.g. /bin, /sbin/dnah-init, or the dynamic loader was deleted)", grace)
+			msg := fmt.Sprintf("boot-watchdog: in-VM agent never responded within %s of boot — the guest most likely kernel-panicked at init (corrupt rootfs: e.g. /bin, /sbin/pt-init, or the dynamic loader was deleted)", grace)
 			log.Printf("[boot-watchdog] %s: %s — killing VM", sandboxID, msg)
 			stopVM(sandboxID) // kills the (possibly CPU-pinning) CH + frees TAP/IP/GPU
 			publishSandboxFailed(sandboxID, msg)
@@ -3266,17 +3266,17 @@ func latestCPUUsedPct() float64 {
 }
 
 // cgroupResStatsFor reads a VM's cgroup v2 cpu.stat (usage_usec) and
-// memory.current. The scope dir is dnah-vm-<sandboxId>-<nanos>.scope under
-// dnah.slice/pt-vms.slice (see cgroup.go); we glob by the sandboxId prefix
+// memory.current. The scope dir is pt-vm-<sandboxId>-<nanos>.scope under
+// pt.slice/pt-vms.slice (see cgroup.go); we glob by the sandboxId prefix
 // since the nanosecond suffix isn't tracked in the heartbeat loop. Returns
 // ok=false if the VM has no live scope (stopped / never started) or the files
 // are unreadable — the caller just omits it from the heartbeat.
 func cgroupResStatsFor(sandboxID string) (cpuUsageUsec int64, memCurrentBytes int64, ok bool) {
 	base := os.Getenv("PT_VM_CGROUP_BASE")
 	if base == "" {
-		base = "/sys/fs/cgroup/dnah.slice/pt-vms.slice"
+		base = "/sys/fs/cgroup/pt.slice/pt-vms.slice"
 	}
-	matches, _ := filepath.Glob(base + "/dnah-vm-" + sandboxID + "-*.scope")
+	matches, _ := filepath.Glob(base + "/pt-vm-" + sandboxID + "-*.scope")
 	if len(matches) == 0 {
 		return 0, 0, false
 	}

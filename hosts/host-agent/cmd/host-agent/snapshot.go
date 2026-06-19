@@ -229,7 +229,7 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		var newIP, newMac string
 		ipOct, newIP, newMac, err = allocIP()
 		if err != nil { return "", fmt.Errorf("clone allocIP: %w", err) }
-		tapName = fmt.Sprintf("dnah-fork-%d", ipOct)
+		tapName = fmt.Sprintf("pt-fork-%d", ipOct)
 		mac = newMac
 		ip = newIP
 		if err := setupTAP(tapName, mac); err != nil {
@@ -654,7 +654,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// Allocate fresh IP/TAP/MAC for this clone.
 	ipOct, newIP, newMac, err := allocIP()
 	if err != nil { return "", err }
-	tapName := fmt.Sprintf("dnah-clo-%d", ipOct)
+	tapName := fmt.Sprintf("pt-clo-%d", ipOct)
 	// Detached (not bridged) until reconfigure_net moves the guest off the baked
 	// IP — lets concurrent clones of the same template run in parallel without
 	// the baked-IP L2 collision that used to force per-template serialization.
@@ -747,7 +747,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// (Vsock is independent of guest IP, so the previous "snapshot's original
 	// IP" race is gone — we just probe the socket the host owns.)
 	// Timeout scales with the snapshot size: 8 GiB Kortix snapshots can take
-	// several seconds to mmap on a cold page cache; the dnah-base 256 MB
+	// several seconds to mmap on a cold page cache; the pt-base 256 MB
 	// snapshot was always sub-second.
 	postRestoreTimeout := 5 * time.Second
 	if v := os.Getenv("PT_POST_RESTORE_TIMEOUT_S"); v != "" {
@@ -796,7 +796,7 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 		return "", fmt.Errorf("restoreClone IP verify: %w", err)
 	}
 
-	// Land the sandbox's env in the GUEST's /etc/dnah-env before this clone is
+	// Land the sandbox's env in the GUEST's /etc/pt-env before this clone is
 	// reported running. The snapshot's file carries only the BUILDER env and
 	// the control plane's post-running push lands seconds late — in that
 	// window the resumed guest's readiness/adoption logic reads stale env
@@ -887,7 +887,7 @@ func patchSnapshotConfig(cfg []byte, oldMac, newMac, newTap, newDiskPath, newVso
 		// builder/source virtiofs.sock, so CH aborts the whole restore with
 		// CreateVirtioFs(VhostUserConnect(SocketConnect: NotFound)) — taking the
 		// VM down. Drop the fs device entirely so the guest restores cleanly
-		// without /mnt/dnah-share. Warm-pool seeds are built skipVirtiofs (no fs
+		// without /mnt/pt-share. Warm-pool seeds are built skipVirtiofs (no fs
 		// key → no-op here); this only fires for seeds captured from a sandbox
 		// that HAD virtio-fs (e.g. a cold-booted comp session → per-project seed).
 		delete(c, "fs")
@@ -951,7 +951,7 @@ func prepGuestForSnapshot(sandboxID string) {
 // failure just leaves the old behavior, never blocks the restore. NOTE: this is
 // a real correctness fix but is NOT the cause of the slow spawns — that is the
 // virtio-net missed-RX-interrupt handled by startGuestNetKeepalive.
-// writeGuestEnv lands KEY=VALUE lines at /etc/dnah-env inside the running
+// writeGuestEnv lands KEY=VALUE lines at /etc/pt-env inside the running
 // guest (vsock exec, base64 payload so values survive the shell). Used by
 // restoreClone so per-sandbox env is visible to the resumed daemon's pollers
 // BEFORE the sandbox is reported running.
@@ -978,7 +978,7 @@ func writeGuestEnv(sandboxID string, env map[string]string) error {
 	}
 	defer conn.Close()
 	enc := base64.StdEncoding.EncodeToString([]byte(b.String()))
-	script := fmt.Sprintf("printf '%%s' '%s' | base64 -d > /etc/dnah-env", enc)
+	script := fmt.Sprintf("printf '%%s' '%s' | base64 -d > /etc/pt-env", enc)
 	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
 		return fmt.Errorf("exec write: %w", err)
 	}
@@ -1059,20 +1059,20 @@ func startGuestNetKeepalive(sandboxID string) {
 	// Singleton via `flock -n` — NOT pgrep: a pgrep for a marker self-matches this
 	// launcher's OWN cmdline (the marker string is in the script), so it always
 	// thought a keepalive was already running and never launched (the ka=0-
-	// everywhere bug). flock holds /tmp/dnah-ka.lock for the keepalive's whole
+	// everywhere bug). flock holds /tmp/pt-ka.lock for the keepalive's whole
 	// lifetime; a redundant launch (e.g. the 30s ensurer) fails to acquire it and
-	// exits without starting a duplicate. The `# dnah-netkeepalive` marker is kept
+	// exits without starting a duplicate. The `# pt-netkeepalive` marker is kept
 	// only for ps/verification visibility, no longer load-bearing.
 	script := `GW=$(ip route show default 2>/dev/null | awk '{print $3; exit}'); [ -z "$GW" ] && GW=10.42.0.1; ` +
-		// Prefer the static dnah-ka binary (baked into templates by
+		// Prefer the static pt-ka binary (baked into templates by
 		// template-from-docker.sh) — it has no python3 dependency, which slim
 		// images (debian-slim, alpine) don't ship; their stateful forks used
 		// to run with NO keepalive. Same flock singleton + setsid escape as
-		// the python fallback below; ` + "`# dnah-netkeepalive`" + ` marker kept for
+		// the python fallback below; ` + "`# pt-netkeepalive`" + ` marker kept for
 		// ps visibility.
-		`if [ -x /usr/local/bin/dnah-ka ]; then setsid flock -n /tmp/dnah-ka.lock /usr/local/bin/dnah-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.5; echo started-ka; exit 0; fi; ` +
+		`if [ -x /usr/local/bin/pt-ka ]; then setsid flock -n /tmp/pt-ka.lock /usr/local/bin/pt-ka "$GW" </dev/null >/dev/null 2>&1 & sleep 0.5; echo started-ka; exit 0; fi; ` +
 		`command -v python3 >/dev/null 2>&1 || exit 0; ` +
-		`setsid flock -n /tmp/dnah-ka.lock python3 -c "import socket,struct,os,time # dnah-netkeepalive
+		`setsid flock -n /tmp/pt-ka.lock python3 -c "import socket,struct,os,time # pt-netkeepalive
 def ck(d):
  s=0
  for i in range(0,len(d)-1,2): s+=(d[i]<<8)+d[i+1]
@@ -1082,8 +1082,8 @@ try: r=socket.socket(socket.AF_INET,socket.SOCK_RAW,socket.IPPROTO_ICMP)
 except Exception: raise SystemExit
 r.settimeout(0.01); pid=os.getpid()&0xffff; seq=0; gw='$GW'
 while 1:
- seq=(seq+1)&0xffff; h=struct.pack('!BBHHH',8,0,0,pid,seq); c=ck(h+b'dnah')
- try: r.sendto(struct.pack('!BBHHH',8,0,c,pid,seq)+b'dnah',(gw,0))
+ seq=(seq+1)&0xffff; h=struct.pack('!BBHHH',8,0,0,pid,seq); c=ck(h+b'pt')
+ try: r.sendto(struct.pack('!BBHHH',8,0,c,pid,seq)+b'pt',(gw,0))
  except Exception: pass
  try: r.recvfrom(256)
  except Exception: pass
@@ -1106,7 +1106,7 @@ while 1:
 	}
 	// Success is silent: this runs on every restore AND every 30s ensurer tick,
 	// and flock makes redundant launches harmless no-ops — logging each would
-	// spam. Presence is verifiable in-guest (pgrep -f dnah-netkeepalive). Only a
+	// spam. Presence is verifiable in-guest (pgrep -f pt-netkeepalive). Only a
 	// genuine in-guest error is worth a line.
 	if r.ExitCode != 0 || r.Error != "" {
 		log.Printf("[host-agent] %s net-keepalive exec exit=%d err=%q out=%q", sandboxID, r.ExitCode, r.Error, strings.TrimSpace(r.Stdout))

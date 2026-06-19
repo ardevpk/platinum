@@ -5,7 +5,7 @@ set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer dev_admin_token_change_me"
 J="Content-Type: application/json"
-PSQL='PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah'
+PSQL='PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U platinum_admin -d platinum'
 
 # Reset
 eval $PSQL -c "\"UPDATE sandboxes SET deleted_at=NOW() WHERE deleted_at IS NULL AND org_id != 'org_pool_warm_internal'; UPDATE hosts SET cpu_total=200, cpu_allocated=0, ram_allocated_mb=0, disk_allocated_gb=0 WHERE last_heartbeat > NOW()-INTERVAL '30 seconds';\"" >/dev/null

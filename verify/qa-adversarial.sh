@@ -7,7 +7,7 @@
 
 set -o pipefail
 API=${API:-http://127.0.0.1:13000}
-TOK=$(ssh daytonah-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/dnah.env | cut -d= -f2")
+TOK=$(ssh platinum-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/platinum.env | cut -d= -f2")
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
 
@@ -51,7 +51,7 @@ mint_key() {
   local token="pt_live_${pub}_${secret}"
   local prefix="pt_live_${pub}"
   local hash=$(printf '%s' "$token" | shasum -a 256 | cut -d' ' -f1)
-  ssh daytonah-cp "sudo -u postgres psql -d daytonah -c \"
+  ssh platinum-cp "sudo -u postgres psql -d platinum -c \"
     INSERT INTO orgs (id, name) VALUES ('$orgid','QA') ON CONFLICT DO NOTHING;
     INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name, created_at)
       VALUES ('$keyid','$orgid','$prefix','$hash','[\\\"admin\\\"]'::jsonb,'qa',NOW())
@@ -193,7 +193,7 @@ else
 fi
 
 # C.3: invariant — cpu_allocated == SUM(sandboxes.cpu where state in non-release set)
-INVARIANT=$(ssh daytonah-cp "sudo -u postgres psql -tA -d daytonah -c \"
+INVARIANT=$(ssh platinum-cp "sudo -u postgres psql -tA -d platinum -c \"
   SELECT
     (SELECT COALESCE(SUM(cpu_allocated),0) FROM hosts) AS host_sum,
     (SELECT COALESCE(SUM(cpu),0) FROM sandboxes
@@ -323,7 +323,7 @@ sec "§F · observability accuracy"
 
 # F.1: /metrics aec_sandboxes{running} matches DB
 M_RUN=$(curl -sS http://127.0.0.1:13000/metrics | grep '^aec_sandboxes{state="running"}' | awk '{print $2}')
-DB_RUN=$(ssh daytonah-cp "sudo -u postgres psql -tA -d daytonah -c \"SELECT count(*) FROM sandboxes WHERE state='running' AND deleted_at IS NULL\"" 2>/dev/null | tr -d ' ')
+DB_RUN=$(ssh platinum-cp "sudo -u postgres psql -tA -d platinum -c \"SELECT count(*) FROM sandboxes WHERE state='running' AND deleted_at IS NULL\"" 2>/dev/null | tr -d ' ')
 if [ "$M_RUN" = "$DB_RUN" ]; then
   pass "F.1 /metrics sandboxes_running == DB" "$M_RUN"
 else
@@ -332,7 +332,7 @@ fi
 
 # F.2: /metrics aec_commands{in_progress} ~= DB (allow ±2 due to scrape lag)
 M_INP=$(curl -sS http://127.0.0.1:13000/metrics | grep '^aec_commands{status="in_progress"}' | awk '{print $2}')
-DB_INP=$(ssh daytonah-cp "sudo -u postgres psql -tA -d daytonah -c \"SELECT count(*) FROM host_commands WHERE status='in_progress'\"" 2>/dev/null | tr -d ' ')
+DB_INP=$(ssh platinum-cp "sudo -u postgres psql -tA -d platinum -c \"SELECT count(*) FROM host_commands WHERE status='in_progress'\"" 2>/dev/null | tr -d ' ')
 DIFF=$((M_INP > DB_INP ? M_INP - DB_INP : DB_INP - M_INP))
 if [ "$DIFF" -le 2 ]; then
   pass "F.2 /metrics commands_in_progress ~= DB" "metric=$M_INP db=$DB_INP"
@@ -360,8 +360,8 @@ sec "§G · capacity edge / scheduler"
 # a low-but-nonzero value (e.g. 5) was fine when the cluster only had loaded
 # hosts, but a brand-new idle host (gpu host coming up cold, cpu_used_pct≈0)
 # legitimately passes the gate and the test reports a false "BUG".
-ORIG_GATE=$(ssh daytonah-cp "sudo grep -oE 'PT_HOST_CPU_REFUSE_PCT=.*' /etc/dnah.env | cut -d= -f2")
-ssh daytonah-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=0/' /etc/dnah.env && sudo systemctl restart platinum-control-plane" >/dev/null
+ORIG_GATE=$(ssh platinum-cp "sudo grep -oE 'PT_HOST_CPU_REFUSE_PCT=.*' /etc/platinum.env | cut -d= -f2")
+ssh platinum-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=0/' /etc/platinum.env && sudo systemctl restart platinum-control-plane" >/dev/null
 sleep 8
 R=$(api_post /v1/sandboxes '{"snapshot":"pt-base","cpu":1,"ram_mb":256,"disk_gb":3}')
 ERR=$(echo "$R" | jq -r '.error // ""')
@@ -374,7 +374,7 @@ elif [ -n "$ID" ]; then
 else
   fail "G.1 scheduler refuse" "got: $R"
 fi
-ssh daytonah-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=${ORIG_GATE:-85}/' /etc/dnah.env && sudo systemctl restart platinum-control-plane" >/dev/null
+ssh platinum-cp "sudo sed -i 's/PT_HOST_CPU_REFUSE_PCT=.*/PT_HOST_CPU_REFUSE_PCT=${ORIG_GATE:-85}/' /etc/platinum.env && sudo systemctl restart platinum-control-plane" >/dev/null
 sleep 4
 
 # G.2: spawn until 503 to check no oversold past advertised

@@ -74,7 +74,7 @@ DOCKERFILE
 log "Building OCI image via podman (this is the slow step — ~3 min)"
 podman build -t aec-cuda:build -f "$WORK/Dockerfile" "$WORK"
 
-log "Handing off to template-from-docker.sh (rootfs.ext4 + dnah-init + GPU dev-node hook)"
+log "Handing off to template-from-docker.sh (rootfs.ext4 + pt-init + GPU dev-node hook)"
 # template-from-docker.sh writes /var/platinum/data/templates/aec-cuda/rootfs.ext4
 # with the SIZE in MiB. CUDA libs are ~3 GB so 16 GiB is the floor.
 "$SCRIPT_DIR/template-from-docker.sh" aec-cuda:build aec-cuda \

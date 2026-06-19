@@ -155,7 +155,7 @@ const CreateBody = z.object({
   // unimplemented runtime (e.g. 'wasm') is refused 501 until its logic lands.
   runtime:            z.string().min(1).max(32).optional(),
   // Force cold-boot (skip warm-pool claim). Default false. Used by callers who
-  // need virtio-fs in-VM (`/mnt/dnah-share`) — warm-pool snapshots can't ship
+  // need virtio-fs in-VM (`/mnt/pt-share`) — warm-pool snapshots can't ship
   // with virtio-fs because CH can't replay the vhost-user handshake across
   // processes. Also useful for predictable startup timing in benchmarks.
   skipWarmPool:       z.boolean().default(false),
@@ -927,15 +927,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         }
       }
       // Cold-boot envVars: host-agent writes them as KEY=VALUE into the
-      // overlay rootfs at /etc/dnah-env via debugfs BEFORE CH boots. New
-      // dnah-init reads that file and seeds /etc/environment + its exec
+      // overlay rootfs at /etc/pt-env via debugfs BEFORE CH boots. New
+      // pt-init reads that file and seeds /etc/environment + its exec
       // env, so the image entrypoint + any auto-started services see env
       // on first start (Docker `-e VAR=VALUE` semantics, no boot race, no
       // 1KB cmdline ceiling). Legacy host-agent falls back to base64 on
-      // cmdline — old templates' dnah-init parses that path; new templates
+      // cmdline — old templates' pt-init parses that path; new templates
       // prefer the file. The post-boot vsock writeFile + postClaimExec at
       // l. ~666 is a separate belt-and-braces for templates still on the
-      // legacy dnah-init that's about to be retired.
+      // legacy pt-init that's about to be retired.
       //
       // Visibility timeout: chunked templates whose rootfs has to be
       // materialized from S3 on a cold host can take minutes for the big
@@ -1039,25 +1039,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const finalState = await maybeWait(c, sbxId, 'provisioning', body.wait);
     // Env delivery splits by path:
     //  - TRUE cold-boot (useRestore=false): the pre-boot overlay file carries it
-    //    (host-agent writes /etc/dnah-env via debugfs before CH starts; dnah-init
+    //    (host-agent writes /etc/pt-env via debugfs before CH starts; pt-init
     //    reads it and exports into its exec env, so s6 inherits it on first start).
     //    No post-boot fixup needed.
     //  - restore_clone (useRestore=true): it's a CoW restore of a snapshot whose
     //    env froze at BUILD time (only KORTIX_WARM_POOL=1) — the pre-boot overlay
     //    write never ran, so the running supervisor has NO per-session env and the
     //    daemon 503s "KORTIX_TOKEN unset". Push session env into the running guest
-    //    via vsock writeFile + dnah-apply-env, exactly like the warm-claim path.
+    //    via vsock writeFile + pt-apply-env, exactly like the warm-claim path.
     //    The snapshot's daemon resumes with the VM, so it's up by 'running'.
     if (useRestore && finalState === 'running' && Object.keys(body.envVars).length) {
       const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
       const lines = Object.entries(body.envVars)
         .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v as string))
         .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
-      await writeFile(sbxId, '/etc/dnah-env', new TextEncoder().encode(lines), 0o644)
-        .catch((e) => console.warn('[restore /etc/dnah-env write]', sbxId, e?.message ?? e));
-      fireForget('dnah-apply-env-restore',
-        execInvm(sbxId, ['/sbin/dnah-apply-env'], 5000)
-          .catch((e) => console.warn('[restore dnah-apply-env]', sbxId, e?.message ?? e))
+      await writeFile(sbxId, '/etc/pt-env', new TextEncoder().encode(lines), 0o644)
+        .catch((e) => console.warn('[restore /etc/pt-env write]', sbxId, e?.message ?? e));
+      fireForget('pt-apply-env-restore',
+        execInvm(sbxId, ['/sbin/pt-apply-env'], 5000)
+          .catch((e) => console.warn('[restore pt-apply-env]', sbxId, e?.message ?? e))
           .then(() => undefined));
     }
     let exposed: ExposedPort[] | undefined;
@@ -1460,7 +1460,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //
   // Every sandbox has a virtio-fs share between the host and the guest. The
   // host directory lives at <jailDir>/share (under the host-agent's DATA_ROOT)
-  // and the guest mounts it at /mnt/dnah-share via virtio-fs. These routes
+  // and the guest mounts it at /mnt/pt-share via virtio-fs. These routes
   // bypass vsock entirely — the host-agent does the file op directly against
   // the share root on disk, which is ~50× faster than framing the bytes
   // through a vsock JSON-RPC round-trip for big files.
@@ -1485,7 +1485,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/share/info', async (c) => {
     const { sbx } = await loadSbx(c);
     if (!sbx) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);
-    return c.json({ guest_mount: '/mnt/dnah-share', sandbox_id: sbx.id, fs_type: 'virtio-fs' });
+    return c.json({ guest_mount: '/mnt/pt-share', sandbox_id: sbx.id, fs_type: 'virtio-fs' });
   })
   .get('/:id/share/list',     (c) => shareDispatch(c, 'list',   'GET'))
   .get('/:id/share/stat',     (c) => shareDispatch(c, 'stat',   'GET'))

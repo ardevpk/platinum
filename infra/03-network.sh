@@ -27,7 +27,7 @@ else
   ok "$BRIDGE already exists"
 fi
 # Strip any stale addresses (e.g. /24 from an older revision of this script) — VMs
-# boot with dnah_mask=16, so anything else makes them unreachable until reconciled.
+# boot with pt_mask=16, so anything else makes them unreachable until reconciled.
 for stale in $(ip -o -4 addr show dev "$BRIDGE" | awk '{print $4}' | grep -v "^${HOST_IP}/16$" || true); do
   ip addr del "$stale" dev "$BRIDGE" 2>/dev/null || true
 done
@@ -38,13 +38,13 @@ log "2/4 enable IPv4 forwarding"
 sysctl -wq net.ipv4.ip_forward=1
 sysctl -wq net.ipv4.conf.all.forwarding=1
 
-log "3/4 nftables NAT rules (replace daytonah_nat table idempotently)"
-nft list table inet daytonah_nat >/dev/null 2>&1 && nft delete table inet daytonah_nat
-nft add table inet daytonah_nat
-nft add chain inet daytonah_nat postrouting '{ type nat hook postrouting priority 100 ; }'
-nft add chain inet daytonah_nat prerouting  '{ type nat hook prerouting priority -100 ; }'
+log "3/4 nftables NAT rules (replace platinum_nat table idempotently)"
+nft list table inet platinum_nat >/dev/null 2>&1 && nft delete table inet platinum_nat
+nft add table inet platinum_nat
+nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'
+nft add chain inet platinum_nat prerouting  '{ type nat hook prerouting priority -100 ; }'
 # Masquerade outbound from sandboxes
-nft add rule inet daytonah_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
+nft add rule inet platinum_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
 ok "nftables NAT installed"
 
 log "4/4 forward+filter chain (allow established + sandbox→outbound; block sandbox→sandbox cross-talk later)"
@@ -94,17 +94,17 @@ ip addr show dev "\$BRIDGE" | grep -q "\$HOST_IP/16" || ip addr add "\$HOST_IP/1
 ip link set "\$BRIDGE" up
 sysctl -wq net.ipv4.ip_forward=1
 sysctl -wq net.ipv4.conf.all.forwarding=1
-nft list table inet daytonah_nat >/dev/null 2>&1 && nft delete table inet daytonah_nat
-nft add table inet daytonah_nat
-nft add chain inet daytonah_nat postrouting '{ type nat hook postrouting priority 100 ; }'
-nft add rule  inet daytonah_nat postrouting ip saddr "\$SUBNET" oifname "\$EXT_IF" masquerade
+nft list table inet platinum_nat >/dev/null 2>&1 && nft delete table inet platinum_nat
+nft add table inet platinum_nat
+nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'
+nft add rule  inet platinum_nat postrouting ip saddr "\$SUBNET" oifname "\$EXT_IF" masquerade
 EOF
 chmod +x /usr/local/bin/aec-network-up
 
 cat > /usr/local/bin/aec-network-down << EOF
 #!/bin/sh
 ip link delete $BRIDGE 2>/dev/null || true
-nft delete table inet daytonah_nat 2>/dev/null || true
+nft delete table inet platinum_nat 2>/dev/null || true
 EOF
 chmod +x /usr/local/bin/aec-network-down
 
@@ -115,4 +115,4 @@ ok "Done. Bridge: $BRIDGE ($HOST_IP/16), NAT via $EXT_IF, persistent across rebo
 echo ""
 ip a show "$BRIDGE"
 echo ""
-nft list table inet daytonah_nat
+nft list table inet platinum_nat

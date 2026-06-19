@@ -7,11 +7,11 @@
 #   - deploy-bundle.sh syncs to the CP only.
 #   - Anything the host runs locally — template-from-docker.sh,
 #     /var/platinum/data/builds/invm-agent — needs a separate push.
-#   - Without this, fixes like "/tmp tmpfs in dnah-init" sit dormant on CP
+#   - Without this, fixes like "/tmp tmpfs in pt-init" sit dormant on CP
 #     while every template rebuild bakes the OLD wrapper.
 #
 # Why rsync from the operator's laptop (not from CP):
-#   - The operator's ~/.ssh/config has aliases (`dnah-h1`, `dnah-h2`, …)
+#   - The operator's ~/.ssh/config has aliases (`pt-h1`, `pt-h2`, …)
 #     with the right IdentityFile per host. CP→host SSH isn't wired up.
 #   - The CP also doesn't have the latest dirty bits an operator may want
 #     to test before merging; rsync from their working tree is the canonical
@@ -27,7 +27,7 @@
 #   2. infra/hosts.fleet         — one ssh alias per line (# comments / blanks ok)
 #   3. the dev default below     — back-compat for the original 3-host domain
 # Each entry must be an ssh alias your ~/.ssh/config can resolve (right host +
-# IdentityFile). This used to grep ~/.ssh/config for ^dnah-h[0-9]+, which
+# IdentityFile). This used to grep ~/.ssh/config for ^pt-h[0-9]+, which
 # SILENTLY SKIPPED any host without that naming (waw-3) — hence the explicit list.
 #
 # Idempotent. Re-running on an up-to-date host is a fast rsync no-op.
@@ -43,7 +43,7 @@ warn(){ printf "\033[33m! %s\033[0m\n" "$*"; }
 
 # Dev-domain default — overridden by $PT_HOST_FLEET or infra/hosts.fleet (see
 # header). Kept only so the original 3-host domain still rolls with no config.
-DEV_DEFAULT_FLEET=(dnah-h1 dnah-h2 waw-3)
+DEV_DEFAULT_FLEET=(pt-h1 pt-h2 waw-3)
 FLEET_FILE="$REPO_ROOT/infra/hosts.fleet"
 if [ "$#" -gt 0 ]; then
   HOSTS=("$@")                                   # explicit subset
@@ -116,8 +116,8 @@ for H in "${HOSTS[@]}"; do
     # Static RX-stall keepalive — template builds bake it into every rootfs
     # (template-from-docker.sh), freeing the keepalive from its python3
     # dependency. Optional: older bundles don't carry it.
-    if [ -s /tmp/pt-staging/dist/dnah-ka ]; then
-      sudo install -m 0755 /tmp/pt-staging/dist/dnah-ka /var/platinum/data/builds/dnah-ka
+    if [ -s /tmp/pt-staging/dist/pt-ka ]; then
+      sudo install -m 0755 /tmp/pt-staging/dist/pt-ka /var/platinum/data/builds/pt-ka
     fi
     # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
     # in lockstep with the source tree under /opt/platinum, otherwise the

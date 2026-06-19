@@ -56,7 +56,7 @@ apt-get update -qq
 # podman + zstd are LOAD-BEARING for the self-test, not optional: template builds
 # shell out to podman (pull/extract OCI images) and zstd decompresses the guest
 # kernel's .ko.zst modules before mkfs — without zstd the rootfs ships compressed
-# .ko's, dnah-init's insmod of vsock silently fails, and every first spawn dies
+# .ko's, pt-init's insmod of vsock silently fails, and every first spawn dies
 # "in-VM agent didn't respond". A host missing either stays in 'verifying'.
 # netavark + aardvark-dns: podman's network stack. They're only RECOMMENDS of
 # podman, so --no-install-recommends skips them — then `podman run` (used to build
@@ -101,10 +101,10 @@ if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
 fi
 nft list table inet platinum_filter >/dev/null 2>&1 || nft add table inet platinum_filter
 nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain inet platinum_filter forward '{ type filter hook forward priority 0; policy accept; }'
-nft list table inet daytonah_nat >/dev/null 2>&1 && nft delete table inet daytonah_nat
-nft add table inet daytonah_nat
-nft add chain inet daytonah_nat postrouting '{ type nat hook postrouting priority 100 ; }'
-nft add rule inet daytonah_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
+nft list table inet platinum_nat >/dev/null 2>&1 && nft delete table inet platinum_nat
+nft add table inet platinum_nat
+nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'
+nft add rule inet platinum_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
 
 log "4/7 build invm-agent + host-agent"
 mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/platinum

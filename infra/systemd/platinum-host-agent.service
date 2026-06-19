@@ -15,7 +15,7 @@ KillMode=process
 #   ADMIN_TOKEN=<must match control-plane.env ADMIN_TOKEN>
 #   PUBLIC_IP=<this-host-public-ip>          (optional — host-agent autodetects)
 #   REGION=<fr-par|nl-ams|…>                 (optional — defaults to fr-par)
-#   DATA_ROOT=/var/dnah/data                 (optional)
+#   DATA_ROOT=/var/platinum/data                 (optional)
 #   PT_S3_ENDPOINT=…                         (optional, chunked-template materialiser)
 #   PT_S3_BUCKET=…
 #   PT_S3_ACCESS_KEY=…
@@ -27,10 +27,10 @@ KillMode=process
 #   PT_VSOCK_RPC_TLS_KEY=/etc/platinum/host-vsock.key
 #
 # Path uses `/etc/platinum/host.env` (matches the rebrand). Old hosts may
-# still have /etc/dnah/host.env from before the rename — both are loaded
+# still have /etc/platinum/host.env from before the rename — both are loaded
 # (the second one wins if both exist).
 EnvironmentFile=-/etc/platinum/host.env
-EnvironmentFile=-/etc/dnah/host.env
+EnvironmentFile=-/etc/platinum/host.env
 
 ExecStart=/usr/local/bin/host-agent
 Restart=always

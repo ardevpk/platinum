@@ -28,7 +28,7 @@ const dn = new Platinum({
 ```ts
 // Create
 const sbx = await dn.sandboxes.create({
-  template: "dnah-base",
+  template: "pt-base",
   ram_mb: 256,
   env: { OPENAI_API_KEY: process.env.OPENAI_API_KEY },
   auto_stop_minutes: 30,
@@ -205,7 +205,7 @@ s = dn.sandboxes.get("sbx_01K…")
 ### Context manager
 
 ```python
-with dn.sandboxes.create(template="dnah-base") as sbx:
+with dn.sandboxes.create(template="pt-base") as sbx:
     sbx.wait_running()
     print(sbx.sh("uptime").stdout)
 # sbx auto-deletes on __exit__
@@ -253,7 +253,7 @@ token   = "pt_live_…"
 
 ```bash
 pt sandbox list                                              # list yours
-pt sandbox create --template dnah-base --ram 256             # create
+pt sandbox create --template pt-base --ram 256             # create
 pt sandbox exec sbx_01K… -- python3 -c 'print(2+2)'          # run
 pt sandbox sh sbx_01K… 'date && uname'                       # shell shorthand
 pt sandbox files put sbx_01K… /workspace/app.py < app.py     # upload a file

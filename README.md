@@ -145,7 +145,7 @@ await sbx.delete();
 │  edge-proxy :80 ⟵ <port>-<sbx>.sbx.<dom>      │
 │  host-agent (Go, root)                        │
 │   ├ cloud-hypervisor per sandbox              │
-│   ├ TAP on dnah-br0 (10.42/16) · nft egress   │
+│   ├ TAP on pt-br0 (10.42/16) · nft egress   │
 │   ├ XFS reflink rootfs · KSM · S3 archive     │
 │   └ vsock-rpc proxy :18048                    │
 │                                               │
@@ -153,7 +153,7 @@ await sbx.delete();
 └───────────────────────────────────────────────┘
 ```
 
-- **Guest plane:** `virtio-blk` rootfs + hot-attach volumes, `virtio-net` on `dnah-br0`, `virtio-fs` per-sandbox share at `/mnt/dnah-share`, `AF_VSOCK :18047` for control RPC.
+- **Guest plane:** `virtio-blk` rootfs + hot-attach volumes, `virtio-net` on `pt-br0`, `virtio-fs` per-sandbox share at `/mnt/pt-share`, `AF_VSOCK :18047` for control RPC.
 - **Storage:** XFS reflinks → O(1) per-VM rootfs; KSM dedupes guest pages.
 - **Scale:** per-host warm pools, per-region scheduler with two-layer cap (`PT_CPU_OVERCOMMIT=20` ticket ceiling + `PT_HOST_CPU_REFUSE_PCT=85` real-CPU failsafe — see Capacity above), S3-backed cross-host archive.
 

@@ -1,8 +1,8 @@
 package main
 
 // virtio-fs per-sandbox daemon. Spawned before CH starts; CH attaches it
-// via `--fs tag=dnah-share,socket=<jailDir>/virtiofs.sock`. The guest
-// mounts it at /mnt/dnah-share via dnah-init.
+// via `--fs tag=pt-share,socket=<jailDir>/virtiofs.sock`. The guest
+// mounts it at /mnt/pt-share via pt-init.
 //
 // We use --sandbox=none (no chroot/mount-ns) because the share dir is
 // already locked down at file-mode level (chmod 0o775, owned by the

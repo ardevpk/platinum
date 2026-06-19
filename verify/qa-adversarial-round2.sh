@@ -7,10 +7,10 @@
 
 set -o pipefail
 API=${API:-http://127.0.0.1:13000}
-TOK=$(ssh daytonah-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/dnah.env | cut -d= -f2")
+TOK=$(ssh platinum-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/platinum.env | cut -d= -f2")
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
-SSH_H2=dnah-h2
+SSH_H2=pt-h2
 H2_ID=host_01KRH0E7EYE0D87VM5GG79556K
 
 PASS=0; FAIL=0; BUG=0; SKIP=0
@@ -116,7 +116,7 @@ mint_key() {
   local token="pt_live_${pub}_${secret}"
   local prefix="pt_live_${pub}"
   local hash=$(printf '%s' "$token" | shasum -a 256 | cut -d' ' -f1)
-  ssh daytonah-cp "sudo -u postgres psql -d daytonah -c \"
+  ssh platinum-cp "sudo -u postgres psql -d platinum -c \"
     INSERT INTO orgs (id, name) VALUES ('$orgid','QA-cap') ON CONFLICT DO NOTHING;
     INSERT INTO api_keys (id, org_id, prefix, hash, scopes, name, created_at)
       VALUES ('$keyid','$orgid','$prefix','$hash','[\\\"admin\\\"]'::jsonb,'qa',NOW())
@@ -173,7 +173,7 @@ else
     DEADLINE=$(($(date +%s) + 90))
     FREED=false
     while [ $(date +%s) -lt $DEADLINE ]; do
-      N=$(ssh daytonah-cp "sudo -u postgres psql -tA -d daytonah -c \"
+      N=$(ssh platinum-cp "sudo -u postgres psql -tA -d platinum -c \"
         SELECT count(*) FROM sandboxes
          WHERE org_id='org_qa_cap' AND deleted_at IS NULL
            AND state NOT IN ('archived','archiving','unarchiving','failed-start')
@@ -394,7 +394,7 @@ if wait_running "$SBX_L" >/dev/null; then
   rm -f /tmp/L-exec-resp
 
   # L.4 verify no stuck in_progress commands for this sandbox
-  STUCK=$(ssh daytonah-cp "sudo -u postgres psql -tA -d daytonah -c \"
+  STUCK=$(ssh platinum-cp "sudo -u postgres psql -tA -d platinum -c \"
     SELECT count(*) FROM host_commands WHERE sandbox_id='$SBX_L' AND status='in_progress'
   \"" 2>/dev/null | tr -d ' ')
   if [ "${STUCK:-0}" -eq 0 ]; then

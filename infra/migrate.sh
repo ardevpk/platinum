@@ -26,7 +26,7 @@ if [ -z "${DATABASE_URL:-}" ]; then
     exit 2
   fi
   PG_PW=$(cat "$PG_PW_FILE")
-  export DATABASE_URL="postgres://daytonah_admin:${PG_PW}@127.0.0.1:5432/daytonah"
+  export DATABASE_URL="postgres://platinum_admin:${PG_PW}@127.0.0.1:5432/platinum"
   echo "▶ Using local DB from $PG_PW_FILE"
 fi
 

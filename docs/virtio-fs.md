@@ -7,10 +7,10 @@ host: <DATA_ROOT>/vms/<sbx>/share/   ◀──── /v1/sandboxes/:id/share/*
        │
        │ virtiofsd  (--socket-path=<jailDir>/virtiofs.sock --shared-dir=<…>/share)
        │
-       │ CH --fs tag=dnah-share,socket=<…>/virtiofs.sock
+       │ CH --fs tag=pt-share,socket=<…>/virtiofs.sock
        ▼
-guest: /mnt/dnah-share            ◀──── any process in the VM reads/writes
-        (mounted by dnah-init OR backstopped by invm-agent)
+guest: /mnt/pt-share            ◀──── any process in the VM reads/writes
+        (mounted by pt-init OR backstopped by invm-agent)
 ```
 
 The bytes on each side are the same. A write from inside the VM is
@@ -53,7 +53,7 @@ the share root.
 | Backing | the whole guest FS | per-sandbox shared dir |
 | Throughput | framed-JSON, ~50 MB/s | host page cache, ~3 GB/s |
 | Works while paused | no (needs running guest) | yes (host-side dir) |
-| Path scope | any path inside guest (`/etc/hosts`, `/root/…`) | only `/mnt/dnah-share/*` |
+| Path scope | any path inside guest (`/etc/hosts`, `/root/…`) | only `/mnt/pt-share/*` |
 | Use for | small config writes, exec output | bulk transfer, model weights, training data, agent outputs |
 
 `/files/*` is still the right call when you need to write to a specific
@@ -69,9 +69,9 @@ await sbx.waitRunning();
 // Drop a model file in.
 await sbx.share.put("models/llama-3.gguf", fs.readFileSync("./local.gguf"));
 
-// Run training in the guest; outputs land in /mnt/dnah-share/ on the host
+// Run training in the guest; outputs land in /mnt/pt-share/ on the host
 // without going through vsock.
-await sbx.exec(["python", "-m", "train", "--out", "/mnt/dnah-share/runs/r1/"]);
+await sbx.exec(["python", "-m", "train", "--out", "/mnt/pt-share/runs/r1/"]);
 
 // Pull them back.
 for (const e of (await sbx.share.list("runs/r1")).entries) {
@@ -84,11 +84,11 @@ for (const e of (await sbx.share.list("runs/r1")).entries) {
 
 The host-side `/v1/sandboxes/:id/share/*` routes work on every sandbox the
 moment a virtiofsd-aware host-agent is rolled out (May 17 2026 onwards).
-The guest's `/mnt/dnah-share` mount, however, requires `fuse.ko` +
+The guest's `/mnt/pt-share` mount, however, requires `fuse.ko` +
 `virtiofs.ko` to be present in the rootfs's `/lib/modules/<kver>/kernel/fs/fuse/`.
 Templates baked **before** May 17 2026 don't have them and will silently
-fall back to a non-existent `/mnt/dnah-share` directory. Re-run
-`infra/scripts/build-guest-rootfs.sh` for `dnah-base`, or rebuild your
+fall back to a non-existent `/mnt/pt-share` directory. Re-run
+`infra/scripts/build-guest-rootfs.sh` for `pt-base`, or rebuild your
 custom template, to pick up the new kernel modules.
 
 In the meantime, every other share operation works — clients can `share.put`
@@ -112,7 +112,7 @@ guest's own view catches up.
   without `--fs`. The guest sees no virtio-fs device; `mount` is a no-op
   (`mount -t virtiofs … 2>/dev/null || true`); the share routes 502 with a
   proxy error until the operator fixes the host.
-- **Kernel modules**: `fuse` + `virtiofs` are pulled in by both `dnah-init`
+- **Kernel modules**: `fuse` + `virtiofs` are pulled in by both `pt-init`
   (modprobe) and `invm-agent` (init_module) — belt-and-suspenders for
   custom-PID-1 images that skip our init.
 
@@ -120,7 +120,7 @@ guest's own view catches up.
 
 ```bash
 verify/p3-virtiofs-share-e2e.sh   # round-trips 1 KiB + 100 MiB, checks
-                                  #  - host PUT visible inside guest at /mnt/dnah-share
+                                  #  - host PUT visible inside guest at /mnt/pt-share
                                   #  - guest write visible to host GET
                                   #  - path traversal rejected (.., absolute)
                                   #  - works on paused sandbox (no vsock available)

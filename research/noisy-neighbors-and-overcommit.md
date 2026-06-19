@@ -11,7 +11,7 @@
   sandbox kills "the service" (could be any VM, the host-agent itself,
   or both). One sandbox running `stress -c 64` slows every other.
 - The fix is one transient systemd scope per CH, sitting in a top-level
-  `dnah-vms.slice`. Each scope carries `CPUWeight = cpu × 100`,
+  `pt-vms.slice`. Each scope carries `CPUWeight = cpu × 100`,
   `MemoryMax = ram_mb + 128 MiB`, `IOWeight = 100`. Hard memory cap
   (one VM OOMs in isolation), proportional CPU under contention
   (fair-share, not hard cap, so overcommit still works), I/O weight
@@ -59,7 +59,7 @@ WHERE state = 'ready'
 A 32-core box advertises 640 "cores". A 4-vCPU sandbox decrements by
 4. So 160 sandboxes fit before the scheduler 503s.
 
-Reality on an 8-core host (`dnah-h1` right now):
+Reality on an 8-core host (`pt-h1` right now):
 - Physical cores: 8
 - Advertised cores: 160
 - Active sandboxes: ~25 running pool + user sandboxes
@@ -116,7 +116,7 @@ the KSM kernel thread.
 
 ### Option A — slice-only (cheapest, partial fix)
 
-Create `/etc/systemd/system/dnah-vms.slice`:
+Create `/etc/systemd/system/pt-vms.slice`:
 
 ```
 [Unit]
@@ -129,7 +129,7 @@ MemoryMax=90%
 IOWeight=1000
 ```
 
-Then `Slice=dnah-vms.slice` in the host-agent's unit. Effect:
+Then `Slice=pt-vms.slice` in the host-agent's unit. Effect:
 - All CH processes inherit the slice's controls.
 - The whole sandbox workload is **isolated from the host-agent**
   (host-agent stays in `system.slice`).
@@ -146,8 +146,8 @@ Each CH spawn becomes:
 ```bash
 systemd-run \
   --scope --quiet --collect \
-  --unit dnah-vm-<sandboxId> \
-  --slice dnah-vms.slice \
+  --unit pt-vm-<sandboxId> \
+  --slice pt-vms.slice \
   -p CPUWeight=$((cpu * 100)) \
   -p MemoryMax=$((ramMb + 128))M \
   -p MemoryHigh=$((ramMb * 95 / 100))M \
@@ -239,7 +239,7 @@ share" in one PR.
 cgroup v2 gives per-VM stats for free once we have per-VM scopes:
 
 ```bash
-$ cat /sys/fs/cgroup/dnah-vms.slice/dnah-vm-sbx_X.scope/cpu.stat
+$ cat /sys/fs/cgroup/pt-vms.slice/pt-vm-sbx_X.scope/cpu.stat
 usage_usec 4123456789
 user_usec   3987654321
 system_usec  135802468
@@ -249,7 +249,7 @@ throttled_usec 4567890
 ```
 
 ```bash
-$ cat /sys/fs/cgroup/dnah-vms.slice/dnah-vm-sbx_X.scope/memory.current
+$ cat /sys/fs/cgroup/pt-vms.slice/pt-vm-sbx_X.scope/memory.current
 6987654321
 $ cat .../memory.peak
 8123456789

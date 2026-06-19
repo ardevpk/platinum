@@ -81,10 +81,10 @@ host-agent pollLoop (every 25 ms)
   │   │   ← commit ae1929b. Fails fast with "template not built here"
   │   │     instead of dying inside CH with a generic error.
   │   ├── cp --reflink=auto template_rootfs → jailDir/rootfs.ext4 (~1 ms)
-  │   ├── allocIP + setupTAP on dnah-br0 (~10 ms)
+  │   ├── allocIP + setupTAP on pt-br0 (~10 ms)
   │   ├── startVirtiofsd at jailDir/virtiofs.sock (~50 ms)
-  │   ├── launchCH via systemd-run --scope --unit=dnah-vm-<sbx>-<nano>
-  │   │   --slice=dnah-vms.slice
+  │   ├── launchCH via systemd-run --scope --unit=pt-vm-<sbx>-<nano>
+  │   │   --slice=pt-vms.slice
   │   │   --property=CPUWeight=<cpu*100>
   │   │   --property=MemoryMax=<ram_mb + max(256, ram_mb/16)>M
   │   │   --property=MemoryHigh=<above - 64>M
@@ -115,7 +115,7 @@ This is exactly why the warm pool exists.
 
 ```
 POOL_CONFIGS:
-  - dnah-base       (1 cpu / 256 MiB / 2 GB)  size=25
+  - pt-base       (1 cpu / 256 MiB / 2 GB)  size=25
   - kortix-computer (4 cpu / 8192 MiB / 4 GB) size=3
     + readyHttp: { port: 8000, path: '/kortix/health', timeoutSec: 180 }
     + envVars:   { KORTIX_ENABLE_INNER_DOCKER=0, PUID=911, PGID=911, TZ=UTC }
@@ -158,7 +158,7 @@ maintainOnce()
 **Live pool snapshot on prod right now:**
 ```
 template kortix-computer  ram=8192  running=5  provisioning=0   (target=3, somehow ahead)
-template dnah-base        ram=256   running=25 provisioning=0   (target=25, exact)
+template pt-base        ram=256   running=25 provisioning=0   (target=25, exact)
 ```
 
 The 5 vs target=3 is because excess gets trimmed on the NEXT cycle —
@@ -226,7 +226,7 @@ Post-fix: 0.
 
 ### Disk
 
-**h2 physical: 1 TiB loopback at `/var/dnah/data`. Reported `disk_total_gb`: 545.**
+**h2 physical: 1 TiB loopback at `/var/platinum/data`. Reported `disk_total_gb`: 545.**
 
 (545 < 1024 because that's what was reported at host bootstrap; reaper
 sweeps haven't increased the advertised total.)
@@ -235,8 +235,8 @@ Tracked: `disk_allocated_gb = SUM(sandboxes.disk_gb)` = 8 GB right now.
 
 Real:
 ```
-/var/dnah/data/vms apparent (logical, du): 43 GiB
-/var/dnah/data physical (df used):         493 GiB / 1 TiB = 48%
+/var/platinum/data/vms apparent (logical, du): 43 GiB
+/var/platinum/data physical (df used):         493 GiB / 1 TiB = 48%
 ```
 
 The 43 GiB / 8 GB gap is mostly snapshot-templates + stop-snaps + the
@@ -249,7 +249,7 @@ backing file is a 4 GB SPARSE ext4. They write 200 MB, we allocate 200 MB
 on host. Sells more disk than we've physically got.
 
 **Risk:** if everyone suddenly writes their full declared disk, host
-runs out. No proactive monitor. Workaround: watch `df /var/dnah/data`
+runs out. No proactive monitor. Workaround: watch `df /var/platinum/data`
 manually. Recommendation: refuse new spawns when physical free < 15% of
 total.
 
@@ -269,7 +269,7 @@ For the kortix spawn I just traced (4 cpu / 8 GiB / 4 GB):
 | CPU | 4 vCPU (cpu_allocated += 4) | 0.0-12.0 cores depending on load | CPUWeight=400 in cgroup |
 | RAM | 8192 MiB (ram_allocated_mb += 8192) | 2076 MiB PSS (4× share via snapshot MAP_PRIVATE) | hard-capped at 8704 MiB |
 | Disk | 4 GB (disk_allocated_gb += 4) | sparse ext4, starts at ~50 MiB used, grows with writes | reflink from template |
-| Other | TAP `dnah-clo-N` (one IP from `10.42.0.0/16`) | one TAP device on dnah-br0 | nft chain if egress policy set |
+| Other | TAP `pt-clo-N` (one IP from `10.42.0.0/16`) | one TAP device on pt-br0 | nft chain if egress policy set |
 
 **Warm-claim DOES NOT change `cpu_allocated`** — the pool VM's capacity
 was already counted when it was provisioned. Only the row's ownership
@@ -282,7 +282,7 @@ changes (org_id, started_at, etc).
 The SDK call:
 ```ts
 const dn = new AegentCloud({ url: 'https://api.platinum.dev',
-                          token: 'dnah_live_…' });
+                          token: 'pt_live_…' });
 
 const sbx = await dn.sandboxes.create({
   template: 'kortix-computer',
@@ -363,7 +363,7 @@ same-rack monitoring scraper → 10-15 ms.
 
 ```bash
 # spawn one, time it, verify the kortix /health is up:
-TOK=...   # admin token from /etc/dnah.env
+TOK=...   # admin token from /etc/platinum.env
 SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "Authorization: Bearer $TOK" \
         -H 'Content-Type: application/json' \
         -d '{"template":"kortix-computer","type":"ephemeral",

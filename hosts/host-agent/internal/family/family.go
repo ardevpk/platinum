@@ -11,7 +11,7 @@ package family
 // 0x7 (vendor + family + per-feature flags); in practice that comes
 // down to **same CPU vendor + same micro-architecture generation +
 // same region**. Anything else fails at first VCPU init with the
-// cryptic `CpuidCheckCompatibility` error we hit on waw-3 → dnah-h1
+// cryptic `CpuidCheckCompatibility` error we hit on waw-3 → pt-h1
 // (Intel Haswell → AMD Epyc) — only after the host-agent had spent
 // ~70 s pulling the snapshot bytes from S3.
 //
@@ -24,9 +24,9 @@ package family
 //
 // Shape: `<vendor>-<microarch>-<region>`, lowercase, dash-separated.
 // Examples observed in production today:
-//   intel-haswell-fr-par     (dnah-h2: E5-2620v3)
+//   intel-haswell-fr-par     (pt-h2: E5-2620v3)
 //   intel-haswell-waw-3      (waw-3:    E3-1231v3)
-//   amd-epyc-fr-par          (dnah-h1: EPYC 7232P)
+//   amd-epyc-fr-par          (pt-h1: EPYC 7232P)
 //
 // Why microarch and not the full CPU model:
 //   - Same-microarch SKUs share the CPUID feature set we care about

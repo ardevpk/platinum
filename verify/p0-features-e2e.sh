@@ -69,20 +69,20 @@ H1 "5. files: find / grep / replace"
 # host load (concurrent burst tests) the first exec to a freshly-warm-claimed
 # sandbox can be slow to bind the invm-agent.
 for i in 1 2 3 4 5 6 7 8; do
-  CR=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","mkdir -p /tmp/dnahtest && echo abc>/tmp/dnahtest/a.txt && echo xyz>/tmp/dnahtest/b.txt && ls /tmp/dnahtest/a.txt"]}')
+  CR=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["sh","-c","mkdir -p /tmp/pttest && echo abc>/tmp/pttest/a.txt && echo xyz>/tmp/pttest/b.txt && ls /tmp/pttest/a.txt"]}')
   echo "$CR" | grep -q "a.txt" && break
   sleep 1
 done
 echo "$CR" | grep -q "a.txt" || nok "file create exec never succeeded: $CR"
 
-FIND=$(curl -fsS "$API/v1/sandboxes/$SBX/files/find?path=/tmp/dnahtest&pattern=*.txt" -H "$H")
-echo "$FIND" | grep -q "/tmp/dnahtest/a.txt" && ok "find matched a.txt" || nok "find didn't match: $FIND"
+FIND=$(curl -fsS "$API/v1/sandboxes/$SBX/files/find?path=/tmp/pttest&pattern=*.txt" -H "$H")
+echo "$FIND" | grep -q "/tmp/pttest/a.txt" && ok "find matched a.txt" || nok "find didn't match: $FIND"
 
-GREP=$(curl -fsS "$API/v1/sandboxes/$SBX/files/grep?path=/tmp/dnahtest&pattern=abc" -H "$H")
+GREP=$(curl -fsS "$API/v1/sandboxes/$SBX/files/grep?path=/tmp/pttest&pattern=abc" -H "$H")
 echo "$GREP" | grep -q "a.txt:1:abc" && ok "grep found 'abc' in a.txt" || nok "grep didn't match: $GREP"
 
-curl -fsS -X POST "$API/v1/sandboxes/$SBX/files/replace" -H "$H" -H "$J" -d '{"path":"/tmp/dnahtest","find":"xyz","replace":"REPLACED","glob":"*.txt"}' >/dev/null
-AFTER=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/dnahtest/b.txt"]}' | python3 -c 'import json,sys;d=json.load(sys.stdin).get("result") or {};print((d.get("stdout") or "").strip())')
+curl -fsS -X POST "$API/v1/sandboxes/$SBX/files/replace" -H "$H" -H "$J" -d '{"path":"/tmp/pttest","find":"xyz","replace":"REPLACED","glob":"*.txt"}' >/dev/null
+AFTER=$(curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "$H" -H "$J" --data-binary '{"cmd":["cat","/tmp/pttest/b.txt"]}' | python3 -c 'import json,sys;d=json.load(sys.stdin).get("result") or {};print((d.get("stdout") or "").strip())')
 [ "$AFTER" = "REPLACED" ] && ok "replace updated b.txt content to REPLACED" || nok "replace failed: got '$AFTER'"
 
 H1 "6. git: clone a tiny public repo and read log"

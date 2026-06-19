@@ -3,8 +3,8 @@
 # and measuring what happens when too many passengers show up at once.
 #
 # Run from a workstation with ssh access to:
-#   • daytonah-cp  (control plane — for API, opened via ssh -L tunnel)
-#   • dnah-h1 + dnah-h2  (sandbox hosts — direct ssh for /proc/stat)
+#   • platinum-cp  (control plane — for API, opened via ssh -L tunnel)
+#   • pt-h1 + pt-h2  (sandbox hosts — direct ssh for /proc/stat)
 #
 # Phases (each ~45s):
 #   P0 idle:     20 sandboxes spawned, no workload. Baseline host CPU.
@@ -22,9 +22,9 @@
 # Outputs to /tmp/perf-out-$$/{raw.tsv,percpu.tsv,summary.txt}
 
 set -o pipefail
-SSH_CP_TARGET=${SSH_CP_TARGET:-daytonah-cp}
-SSH_H1=${SSH_H1:-dnah-h1}
-SSH_H2=${SSH_H2:-dnah-h2}
+SSH_CP_TARGET=${SSH_CP_TARGET:-platinum-cp}
+SSH_H1=${SSH_H1:-pt-h1}
+SSH_H2=${SSH_H2:-pt-h2}
 API=${API:-http://127.0.0.1:13000}     # forwarded by ssh -L 13000:127.0.0.1:3000 cp
 
 OUT_DIR=${OUT_DIR:-/tmp/perf-out-$$}
@@ -41,7 +41,7 @@ PHASE_S=${PHASE_S:-45}
 SAMPLE_INTERVAL_S=${SAMPLE_INTERVAL_S:-3}
 
 # Token from cp (via tunnel host)
-TOK=$(ssh "$SSH_CP_TARGET" "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/dnah.env | cut -d= -f2" 2>/dev/null)
+TOK=$(ssh "$SSH_CP_TARGET" "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/platinum.env | cut -d= -f2" 2>/dev/null)
 [ -z "$TOK" ] && { echo "no admin token"; exit 2; }
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
@@ -109,7 +109,7 @@ percpu_sample() {
   local ssh_target=$1; shift
   local sbxs="$*"
   ssh -o ConnectTimeout=4 "$ssh_target" "for s in $sbxs; do
-    d=\$(ls -d /sys/fs/cgroup/system.slice/dnah-vm-\$s-*.scope 2>/dev/null | head -1)
+    d=\$(ls -d /sys/fs/cgroup/system.slice/pt-vm-\$s-*.scope 2>/dev/null | head -1)
     if [ -n \"\$d\" ]; then
       u=\$(awk '/^usage_usec/{print \$2}' \$d/cpu.stat 2>/dev/null)
       printf '%s %s\n' \"\$s\" \"\${u:-NA}\"

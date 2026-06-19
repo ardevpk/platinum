@@ -17,16 +17,16 @@ name: Deploy Hosts
 #
 # Required repo config:
 #   secret CP_DEPLOY_SSH_KEY  — deploy key (same key is authorized on CP + all hosts)
-#   var    HOST_DNAH_H1 / HOST_DNAH_H2 / HOST_WAW3 — host IPs
+#   var    HOST_PT_H1 / HOST_PT_H2 / HOST_WAW3 — host IPs
 #   var    HOSTS_KNOWN_HOSTS — pinned host key lines for all hosts
 
 on:
   workflow_dispatch:
     inputs:
       hosts:
-        description: 'Hosts to roll (space-separated: dnah-h1 dnah-h2 waw-3). Roll one as a canary first.'
+        description: 'Hosts to roll (space-separated: pt-h1 pt-h2 waw-3). Roll one as a canary first.'
         required: true
-        default: 'dnah-h1 dnah-h2 waw-3'
+        default: 'pt-h1 pt-h2 waw-3'
 
 concurrency:
   group: deploy-hosts
@@ -48,13 +48,13 @@ jobs:
           chmod 600 ~/.ssh/deploy
           printf '%s\n' "${{ vars.HOSTS_KNOWN_HOSTS }}" >> ~/.ssh/known_hosts
           cat > ~/.ssh/config <<EOF
-          Host dnah-h1
-            HostName ${{ vars.HOST_DNAH_H1 }}
-          Host dnah-h2
-            HostName ${{ vars.HOST_DNAH_H2 }}
+          Host pt-h1
+            HostName ${{ vars.HOST_PT_H1 }}
+          Host pt-h2
+            HostName ${{ vars.HOST_PT_H2 }}
           Host waw-3
             HostName ${{ vars.HOST_WAW3 }}
-          Host dnah-h1 dnah-h2 waw-3
+          Host pt-h1 pt-h2 waw-3
             User ubuntu
             IdentityFile ~/.ssh/deploy
             IdentitiesOnly yes

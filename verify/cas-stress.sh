@@ -26,13 +26,13 @@
 #   T15  Final: live sandbox count == baseline, no stuck commands, CP healthy
 #
 # Usage:
-#   ssh dnah-cp 'verify/cas-stress.sh' 2>&1 | tee stress.log
+#   ssh pt-cp 'verify/cas-stress.sh' 2>&1 | tee stress.log
 #
 # Requires:
 #   - admin token in /etc/platinum.env on the CP
 #   - postgres reachable via $DATABASE_URL
 #   - SSH access to the host(s) the tests target (for journalctl + iptables
-#     fault injection). Set TARGET_HOST=<dnah-h-id> to pin tests there;
+#     fault injection). Set TARGET_HOST=<pt-h-id> to pin tests there;
 #     default picks the least-loaded ready host.
 
 set -uo pipefail
@@ -40,8 +40,8 @@ set -uo pipefail
 # Run-context detection:
 #   - LOCAL: invoked with /etc/platinum.env present → talk to API on 127.0.0.1
 #   - REMOTE: invoked from operator laptop → talk to CP via $API + ssh aliases
-# REMOTE mode needs CP_SSH (default dnah-cp) for PSQL queries and the
-# dnah-h<N> SSH aliases for fault-injection.
+# REMOTE mode needs CP_SSH (default pt-cp) for PSQL queries and the
+# pt-h<N> SSH aliases for fault-injection.
 
 if [ -f /etc/platinum.env ]; then
   MODE="local"
@@ -52,7 +52,7 @@ if [ -f /etc/platinum.env ]; then
 else
   MODE="remote"
   API="${API:-https://api.platinum.dev}"
-  CP_SSH="${CP_SSH:-dnah-cp}"
+  CP_SSH="${CP_SSH:-pt-cp}"
   if [ -z "${ADMIN_TOKEN:-}" ]; then
     ADMIN_TOKEN=$(ssh "$CP_SSH" 'sudo grep ^ADMIN_TOKEN= /etc/platinum.env | cut -d= -f2-' 2>/dev/null)
   fi
@@ -218,8 +218,8 @@ note "target host for fault-injection: $TARGET_HOST ($TARGET_IP)"
 
 # SSH name to use for the target host (best-guess from public IP).
 case "$TARGET_IP" in
-  51.158.253.240) SSH_TARGET="dnah-h1" ;;
-  51.159.214.43)  SSH_TARGET="dnah-h2" ;;
+  51.158.253.240) SSH_TARGET="pt-h1" ;;
+  51.159.214.43)  SSH_TARGET="pt-h2" ;;
   *)              SSH_TARGET="" ;;
 esac
 [ -n "$SSH_TARGET" ] && note "ssh alias for target: $SSH_TARGET"
@@ -332,10 +332,10 @@ H1 "T05  cross-host materialize + functional exec"
 if [ -z "$SSH_TARGET" ]; then
   skip "T05 cross-host: SSH not configured for $TARGET_IP"
 else
-  # Wipe HOT's rootfs on TARGET. Path: /var/dnah/data/templates/<dirname>/rootfs.ext4
+  # Wipe HOT's rootfs on TARGET. Path: /var/platinum/data/templates/<dirname>/rootfs.ext4
   # Derive dirname from manifestS3Key (prod/templates/<id>/manifest.json — we want the FILE dir).
-  ROOTFS=$(echo "$HOT_NAME" | sed 's|.*|/var/dnah/data/templates/&/rootfs.ext4|')
-  ssh "$SSH_TARGET" "sudo -n rm -f $ROOTFS && sudo -n find /var/dnah/data/cas-chunks -type f -delete; echo wiped"
+  ROOTFS=$(echo "$HOT_NAME" | sed 's|.*|/var/platinum/data/templates/&/rootfs.ext4|')
+  ssh "$SSH_TARGET" "sudo -n rm -f $ROOTFS && sudo -n find /var/platinum/data/cas-chunks -type f -delete; echo wiped"
   resp=$(spawn "xhost-materialize" "$HOT_NAME")
   sbx=$(echo "$resp" | JQ_GET id)
   state=$(wait_running "$sbx" 90)
@@ -358,8 +358,8 @@ H1 "T06  singleflight: 5 concurrent cold spawns → 1 fetch"
 if [ -z "$SSH_TARGET" ]; then
   skip "T06 singleflight: SSH required"
 else
-  ROOTFS="/var/dnah/data/templates/$HOT_NAME/rootfs.ext4"
-  ssh "$SSH_TARGET" "sudo -n rm -f $ROOTFS; sudo -n find /var/dnah/data/cas-chunks -type f -delete; echo wiped"
+  ROOTFS="/var/platinum/data/templates/$HOT_NAME/rootfs.ext4"
+  ssh "$SSH_TARGET" "sudo -n rm -f $ROOTFS; sudo -n find /var/platinum/data/cas-chunks -type f -delete; echo wiped"
 
   # Wipe stale per-burst response files so the JSON parser doesn't pick up
   # results from a prior run.
@@ -421,7 +421,7 @@ if [ -z "$SSH_TARGET" ]; then
   skip "T07: SSH required"
 else
   # Wipe both HOT and MED on the target
-  ssh "$SSH_TARGET" "sudo -n rm -f /var/dnah/data/templates/$HOT_NAME/rootfs.ext4 /var/dnah/data/templates/$MED_NAME/rootfs.ext4; sudo -n find /var/dnah/data/cas-chunks -type f -delete; echo wiped"
+  ssh "$SSH_TARGET" "sudo -n rm -f /var/platinum/data/templates/$HOT_NAME/rootfs.ext4 /var/platinum/data/templates/$MED_NAME/rootfs.ext4; sudo -n find /var/platinum/data/cas-chunks -type f -delete; echo wiped"
 
   # Wipe stale per-burst response files so a prior run's leftovers don't
   # double the parsed-id count.
@@ -516,13 +516,13 @@ if [ -z "$SSH_TARGET" ]; then
   skip "T10: SSH required"
 else
   # Identify a chunk locally cached for HOT, corrupt it, wipe rootfs, spawn.
-  CHUNK_CORRUPT=$(ssh "$SSH_TARGET" "sudo -n find /var/dnah/data/cas-chunks -type f | head -1" 2>/dev/null)
+  CHUNK_CORRUPT=$(ssh "$SSH_TARGET" "sudo -n find /var/platinum/data/cas-chunks -type f | head -1" 2>/dev/null)
   if [ -z "$CHUNK_CORRUPT" ]; then
     skip "T10: no cas-chunks on $SSH_TARGET to corrupt"
   else
     ssh "$SSH_TARGET" "sudo -n bash -c 'dd if=/dev/urandom of=$CHUNK_CORRUPT bs=1k count=8 conv=notrunc 2>/dev/null; ls -la $CHUNK_CORRUPT'" | tail -1
     note "corrupted: $CHUNK_CORRUPT"
-    ssh "$SSH_TARGET" "sudo -n rm -f /var/dnah/data/templates/$HOT_NAME/rootfs.ext4"
+    ssh "$SSH_TARGET" "sudo -n rm -f /var/platinum/data/templates/$HOT_NAME/rootfs.ext4"
     resp=$(spawn "corrupt-recover" "$HOT_NAME")
     sbx=$(echo "$resp" | JQ_GET id)
     state=$(wait_running "$sbx" 90)
@@ -541,11 +541,11 @@ if [ -z "$SSH_TARGET" ]; then
   skip "T11: SSH required"
 else
   # Capture live sandbox count on the target BEFORE restart
-  PRE_VMS=$(ssh "$SSH_TARGET" "sudo -n find /var/dnah/data/vms -maxdepth 1 -name 'sbx_*' -type d 2>/dev/null | wc -l" | tr -d ' ')
+  PRE_VMS=$(ssh "$SSH_TARGET" "sudo -n find /var/platinum/data/vms -maxdepth 1 -name 'sbx_*' -type d 2>/dev/null | wc -l" | tr -d ' ')
   ssh "$SSH_TARGET" "sudo -n systemctl restart platinum-host-agent && sleep 3 && sudo -n systemctl is-active platinum-host-agent" >/tmp/restart.out 2>&1
   active=$(tail -1 /tmp/restart.out)
   expect_eq "platinum-host-agent active after restart" "active" "$active"
-  POST_VMS=$(ssh "$SSH_TARGET" "sudo -n find /var/dnah/data/vms -maxdepth 1 -name 'sbx_*' -type d 2>/dev/null | wc -l" | tr -d ' ')
+  POST_VMS=$(ssh "$SSH_TARGET" "sudo -n find /var/platinum/data/vms -maxdepth 1 -name 'sbx_*' -type d 2>/dev/null | wc -l" | tr -d ' ')
   expect_eq "live sandbox jail dirs preserved across restart" "$PRE_VMS" "$POST_VMS"
 
   # Verify host-agent log shows "recovered N in-flight VMs from disk"
@@ -578,7 +578,7 @@ else
   else
     ssh "$SSH_TARGET" "sudo -n iptables -I OUTPUT 1 -d $S3_IP -j REJECT --reject-with icmp-net-unreachable" 2>/dev/null
     note "blocked egress to $S3_HOST ($S3_IP) on $SSH_TARGET"
-    ssh "$SSH_TARGET" "sudo -n rm -f /var/dnah/data/templates/$HOT_NAME/rootfs.ext4; sudo -n find /var/dnah/data/cas-chunks -type f -delete" >/dev/null
+    ssh "$SSH_TARGET" "sudo -n rm -f /var/platinum/data/templates/$HOT_NAME/rootfs.ext4; sudo -n find /var/platinum/data/cas-chunks -type f -delete" >/dev/null
     T0=$(date +%s)
     resp=$(spawn "s3-outage" "$HOT_NAME")
     sbx=$(echo "$resp" | JQ_GET id)

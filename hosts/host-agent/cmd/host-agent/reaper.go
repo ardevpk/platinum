@@ -7,7 +7,7 @@ package main
 //      every 60 s. Catches CHs that survived a host-agent crash or a
 //      DB-side delete that didn't propagate.
 //
-//   2. sweepOrphanTaps — finds dnah-{tap,clo,fork}-* tuntap devices that no live
+//   2. sweepOrphanTaps — finds pt-{tap,clo,fork}-* tuntap devices that no live
 //      process has open (via /proc/<pid>/fdinfo iff: lines — bulletproof
 //      against pgrep's 15-char cmdline cap). Runs at startup + every 5 min.
 //      Catches TAPs leaked when setupTAP succeeded but CH failed to start.
@@ -80,7 +80,7 @@ func sweepOrphanCH() {
 	}
 }
 
-// sweepOrphanTaps deletes dnah-{tap,clo,fork}-* tuntap devices that no live process has open.
+// sweepOrphanTaps deletes pt-{tap,clo,fork}-* tuntap devices that no live process has open.
 //
 // Why: setupTAP creates a tuntap before launching CH. If CH fails to start
 // (rootfs flock, OOM, bridge cap reached, etc.) the tap leaks. Over hours
@@ -119,13 +119,13 @@ func sweepOrphanTaps() {
 		colon := strings.IndexByte(line, ':')
 		if colon < 0 { continue }
 		name := line[:colon]
-		// Match only our per-VM TAPs (dnah-tap-/clo-/fork-), never the bridge
+		// Match only our per-VM TAPs (pt-tap-/clo-/fork-), never the bridge
 		// (pt-br0). The old "aec-" prefix here was a rename leftover that
 		// matched NOTHING — so this sweep silently deleted zero orphans and
 		// TAPs leaked unbounded (observed 47 orphans on one host).
-		if !strings.HasPrefix(name, "dnah-tap-") &&
-			!strings.HasPrefix(name, "dnah-clo-") &&
-			!strings.HasPrefix(name, "dnah-fork-") {
+		if !strings.HasPrefix(name, "pt-tap-") &&
+			!strings.HasPrefix(name, "pt-clo-") &&
+			!strings.HasPrefix(name, "pt-fork-") {
 			continue
 		}
 		if inUse[name] { continue }

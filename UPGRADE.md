@@ -124,12 +124,12 @@ retry-on-refused across boxes.
 ### A. host-agent / invm-agent code roll — non-disruptive today
 
 Pushing host-agent code does **not** kill running sandboxes: `KillMode=process`
-+ Cloud Hypervisor runs in its own `systemd-run` scope under `dnah-vms.slice`
++ Cloud Hypervisor runs in its own `systemd-run` scope under `pt-vms.slice`
 (reparented off host-agent) + `recoverRunningVMs()` re-adopts every VM from disk
 on startup. Only a ~1s vsock blip (exec/file ops) during recovery.
 
 Procedure — **one host at a time, health-gated**:
-1. `infra/deploy-hosts.sh dnah-hN` (rsync + install binaries + restart unit).
+1. `infra/deploy-hosts.sh pt-hN` (rsync + install binaries + restart unit).
 2. **Gate before next host:** host returns to `state=ready` AND its VMs are
    re-adopted (not just `systemctl is-active`). Abort the roll on failure — do
    not proceed to the next host.

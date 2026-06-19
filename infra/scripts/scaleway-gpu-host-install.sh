@@ -44,10 +44,10 @@ if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
   ip link set "$BRIDGE" up
 fi
 nft list table inet platinum_filter >/dev/null 2>&1 || nft 'create table inet platinum_filter { chain forward { type filter hook forward priority 0; policy accept; } }'
-nft list table inet daytonah_nat >/dev/null 2>&1 && nft delete table inet daytonah_nat
-nft add table inet daytonah_nat
-nft add chain inet daytonah_nat postrouting '{ type nat hook postrouting priority 100 ; }'
-nft add rule inet daytonah_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
+nft list table inet platinum_nat >/dev/null 2>&1 && nft delete table inet platinum_nat
+nft add table inet platinum_nat
+nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'
+nft add rule inet platinum_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
 
 log "5/7 build invm-agent + host-agent"
 mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/platinum

@@ -1,4 +1,4 @@
-// In-VM agent — runs as PID 1 (or invoked by /sbin/dnah-init) inside the guest.
+// In-VM agent — runs as PID 1 (or invoked by /sbin/pt-init) inside the guest.
 // Listens on AF_VSOCK port 18047. The host agent reaches us through Cloud
 // Hypervisor's vsock unix-socket using the `CONNECT <port>\n` handshake. No
 // TCP listener is opened — taking the agent off the bridge network was the
@@ -102,16 +102,16 @@ func main() {
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
 	// pre-decompressed to plain .ko by template-from-docker.sh).
 	loadKernelModules()
-	// Bring up eth0 from the kernel cmdline if dnah-init's userland tools
-	// (ip / dnah-ip / python) all failed — slim images ship none of them.
+	// Bring up eth0 from the kernel cmdline if pt-init's userland tools
+	// (ip / pt-ip / python) all failed — slim images ship none of them.
 	// Native netlink, idempotent (no-op when an IPv4 is already present).
 	bootNetconf()
-	// Backstop the virtio-fs mount in case dnah-init didn't run (custom PID 1
+	// Backstop the virtio-fs mount in case pt-init didn't run (custom PID 1
 	// images that exec straight into uvicorn/etc. and skip our init script).
-	// Idempotent — if already mounted by dnah-init, syscall.Mount returns
-	// EBUSY which we swallow. Tag matches host-agent's --fs tag=dnah-share.
-	_ = os.MkdirAll("/mnt/dnah-share", 0o755)
-	if err := syscall.Mount("dnah-share", "/mnt/dnah-share", "virtiofs", 0, ""); err != nil && err != syscall.EBUSY {
+	// Idempotent — if already mounted by pt-init, syscall.Mount returns
+	// EBUSY which we swallow. Tag matches host-agent's --fs tag=pt-share.
+	_ = os.MkdirAll("/mnt/pt-share", 0o755)
+	if err := syscall.Mount("pt-share", "/mnt/pt-share", "virtiofs", 0, ""); err != nil && err != syscall.EBUSY {
 		log.Printf("[invm-agent] virtiofs mount (best-effort): %v", err)
 	}
 
@@ -177,8 +177,8 @@ func loadKernelModules() {
 		base + "/drivers/net/virtio_net.ko",
 		base + "/drivers/block/virtio_blk.ko",
 		// virtio-fs: fuse first (virtiofs depends on it), then virtiofs itself.
-		// Mount is done by dnah-init right after; this is just the module load
-		// so an image that skips dnah-init still ends up with the modules
+		// Mount is done by pt-init right after; this is just the module load
+		// so an image that skips pt-init still ends up with the modules
 		// in-kernel (the agent runs in either case).
 		base + "/fs/fuse/fuse.ko",
 		base + "/fs/fuse/virtiofs.ko",
@@ -425,7 +425,7 @@ func doPrepSnapshot(r req) resp {
 var ifaceRe = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{1,15}$`)
 
 // binPath resolves a command to an absolute path across the usual sbin/bin
-// dirs. CRITICAL: dnah-init launches the invm-agent with an EMPTY $PATH, so
+// dirs. CRITICAL: pt-init launches the invm-agent with an EMPTY $PATH, so
 // bare exec.Command("ip") fails LookPath even though iproute2 IS installed —
 // that silently broke reconfigure_net (the IP never applied → a warm-restored
 // clone kept its snapshot-baked IP → unreachable at its routed IP → 502). Never
@@ -628,12 +628,12 @@ func doDiskStats() resp {
 //     image; coding their paths in here is hot-patch slop and only helps
 //     one image's flavor of leak. If a template repeatedly fills /tmp
 //     within the threshold, the right fix is on the template (mount /tmp
-//     as tmpfs in dnah-init — we do that since this commit) or on the
+//     as tmpfs in pt-init — we do that since this commit) or on the
 //     leaking app.
 //
 // What we DO:
 //   - regular files (not directories) in /tmp and /var/tmp
-//   - that haven't been modified for > 24 h (tunable via env in dnah-init
+//   - that haven't been modified for > 24 h (tunable via env in pt-init
 //     if a template ever wants a different window)
 //
 // Skipping directories is deliberate: many services keep per-run state

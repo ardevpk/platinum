@@ -25,7 +25,7 @@ see it. See `research/spawn-flow.md` §4.
 
 **Disk overcommit is silent.** Sparse + reflink → typical effective ratio 2-10×.
 A guardrail (refuse spawns when `df` says physical free < 15%) isn't shipped;
-documented gap. Workaround: monitor `df /var/dnah/data` per host.
+documented gap. Workaround: monitor `df /var/platinum/data` per host.
 
 ---
 
@@ -152,7 +152,7 @@ Known gaps to prod-ready (none blocking trial):
 
 **Re-deploy host-agent without losing VMs:** `systemctl restart platinum-host-agent`. CHs keep running across the bounce (they're not host-agent children). `recoverRunningVMs` rebuilds the vms[] map on start (parallel, 2s timeout per VM).
 
-**Disk-fill on a host:** `du -shx /var/dnah/data/*` to identify; `archive` old stopped sandboxes; the orphan-jaildir reaper runs every 30s via heartbeat (commit `dd5d1a9`).
+**Disk-fill on a host:** `du -shx /var/platinum/data/*` to identify; `archive` old stopped sandboxes; the orphan-jaildir reaper runs every 30s via heartbeat (commit `dd5d1a9`).
 
 **S3 backup an org's data:** `POST /v1/sandboxes/:id/backup` per sandbox; set `backup_interval_min` for continuous.
 

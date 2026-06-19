@@ -233,7 +233,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!host) return c.json({ error: 'host not found' }, 404);
     const alias = (host.metadata as any)?.sshAlias as string | undefined;
     if (!alias) {
-      return c.json({ error: 'host has no metadata.sshAlias — cannot map it to a deploy target. Set it (e.g. dnah-h1) before rolling.' }, 400);
+      return c.json({ error: 'host has no metadata.sshAlias — cannot map it to a deploy target. Set it (e.g. pt-h1) before rolling.' }, 400);
     }
     const token = process.env.PT_GH_TOKEN;
     const repo = 'kortix-ai/platinum';

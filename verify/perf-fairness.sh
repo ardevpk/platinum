@@ -4,10 +4,10 @@
 # cgroup cpu.stat usage_usec before and after 30s. Compute CPU% per VM.
 set -o pipefail
 API=${API:-http://127.0.0.1:13000}
-TOK=$(ssh daytonah-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/dnah.env | cut -d= -f2")
+TOK=$(ssh platinum-cp "sudo grep -oE '^ADMIN_TOKEN=.*' /etc/platinum.env | cut -d= -f2")
 H="Authorization: Bearer $TOK"
 J="Content-Type: application/json"
-SSH_H2=dnah-h2
+SSH_H2=pt-h2
 
 log() { printf "[fair %s] %s\n" "$(date +%H:%M:%S)" "$*" >&2; }
 spawn() {
@@ -71,9 +71,9 @@ BURN_CMD='["sh","-c","nohup sh -c \"while :; do dd if=/dev/urandom bs=1M count=1
 
 # Take T0 cgroup snapshot
 snap_cgroup() {
-  ssh "$SSH_H2" 'for d in /sys/fs/cgroup/dnah.slice/dnah-vms.slice/dnah-vm-*.scope; do
+  ssh "$SSH_H2" 'for d in /sys/fs/cgroup/pt.slice/pt-vms.slice/pt-vm-*.scope; do
     name=$(basename "$d")
-    sbx=$(echo "$name" | sed -E "s/dnah-vm-(sbx_[^-]+)-.*/\1/")
+    sbx=$(echo "$name" | sed -E "s/pt-vm-(sbx_[^-]+)-.*/\1/")
     u=$(awk "/^usage_usec/{print \$2}" "$d/cpu.stat" 2>/dev/null)
     [ -n "$u" ] && printf "%s %s\n" "$sbx" "$u"
   done'

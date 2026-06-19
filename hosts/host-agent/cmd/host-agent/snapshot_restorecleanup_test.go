@@ -32,7 +32,7 @@ func TestRestoreVMNonCloneCleansUpOnError(t *testing.T) {
 
 	const sbx = "sbx_ttest_restorevm"
 	const snap = "snap_ttest"
-	const tap = "dnah-ttest9"
+	const tap = "pt-ttest9"
 	const mac = "02:42:00:00:63:63"   // → ip 10.42.99.99
 	const ipOct = (99 << 8) | 99
 

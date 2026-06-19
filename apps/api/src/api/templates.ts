@@ -13,7 +13,7 @@ import { open } from 'node:fs/promises';
 // Per-org limits for customer-built templates. Admins are unbounded.
 // MAX_PER_ORG counts only non-deleted, non-deprecated templates owned by the org.
 // MAX_SIZE_MB caps the on-disk ext4 image — keeps a single tenant from blowing up
-// host disk. Admins build the cluster-wide images (dnah-base, kortix-computer)
+// host disk. Admins build the cluster-wide images (pt-base, kortix-computer)
 // without these limits.
 const ORG_MAX_TEMPLATES_DEFAULT = parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10');
 // Exported so the rootfs-cap regression test can assert the enqueued payload

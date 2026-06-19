@@ -192,7 +192,7 @@ H1 "6. edge-proxy hostname-trust check — a forged Host header can't pretend to
 
 # Edge-proxy maps `<port>-<sbxid>.<host>.nip.io` → internal_ip:port. If it
 # trusts arbitrary Host headers without validation we can route traffic
-# anywhere on dnah-br0 from the outside.
+# anywhere on pt-br0 from the outside.
 for host in '8080-doesnotexist.51.159.202.231.nip.io' '../../../../etc' 'host.docker.internal'; do
   code=$($CURL -o /dev/null -w '%{http_code}' -m 5 \
     -H "Host: $host" "http://$SBX_HOST:$EDGE_PORT/")

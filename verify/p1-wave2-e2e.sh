@@ -26,7 +26,7 @@ SPEC=$(cat <<JSON
   "base_image": "alpine:3.20",
   "steps": [
     { "op":"env",  "key":"PT_BUILT_VIA", "value":"spec" },
-    { "op":"run",  "cmd":"echo built-via-spec > /etc/dnah-built-marker" },
+    { "op":"run",  "cmd":"echo built-via-spec > /etc/platinum-built-marker" },
     { "op":"apt",  "packages": [] }
   ],
   "entrypoint": "sleep infinity",
@@ -53,8 +53,8 @@ H1 "3. row stores image + entrypoint + build_spec"
 # When running off-host (psql unreachable) we verify the same invariants via
 # the templates list API — it surfaces image, entrypoint and (since wave 2)
 # the build_spec.
-if PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -c '\q' >/dev/null 2>&1; then
-  ROW=$(PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U daytonah_admin -d daytonah -tAc "SELECT image, entrypoint, build_spec IS NOT NULL AS has_spec, state FROM templates WHERE id='$TPL'")
+if PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U platinum_admin -d platinum -c '\q' >/dev/null 2>&1; then
+  ROW=$(PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U platinum_admin -d platinum -tAc "SELECT image, entrypoint, build_spec IS NOT NULL AS has_spec, state FROM templates WHERE id='$TPL'")
   echo "  $ROW"
   echo "$ROW" | grep -q "alpine:3.20|sleep infinity|t|ready" && ok "image, entrypoint, build_spec, state all populated" || nok "row shape unexpected: $ROW"
 else
