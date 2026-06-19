@@ -3,7 +3,7 @@
 // lives outside the DB so that a DB compromise alone doesn't disclose creds.
 //
 // PT_SECRETS_KEY format: 64 hex chars (32 bytes). If unset on boot we
-// generate one and fail loud — operator must commit it to /etc/dnah.env so
+// generate one and fail loud — operator must commit it to /etc/platinum.env so
 // it survives restarts (rotating the key means re-encrypting every row,
 // handled by a one-off migration if/when needed).
 //
@@ -20,7 +20,7 @@ function loadKey(): Buffer {
     // Fail loud with a generated example so the operator can paste it in.
     const sample = randomBytes(32).toString('hex');
     throw new Error(
-      `PT_SECRETS_KEY is required for stored-secret encryption. Add to /etc/dnah.env:\n` +
+      `PT_SECRETS_KEY is required for stored-secret encryption. Add to /etc/platinum.env:\n` +
       `  PT_SECRETS_KEY=${sample}\n` +
       `and restart the control plane. Rotating this key invalidates every existing cloud_providers row.`
     );

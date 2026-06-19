@@ -6,7 +6,7 @@
 # Why this is separate from deploy-bundle.sh:
 #   - deploy-bundle.sh syncs to the CP only.
 #   - Anything the host runs locally — template-from-docker.sh,
-#     /var/dnah/data/builds/invm-agent — needs a separate push.
+#     /var/platinum/data/builds/invm-agent — needs a separate push.
 #   - Without this, fixes like "/tmp tmpfs in dnah-init" sit dormant on CP
 #     while every template rebuild bakes the OLD wrapper.
 #
@@ -111,13 +111,13 @@ for H in "${HOSTS[@]}"; do
     # only. Reading from there is the only way the new binaries actually
     # ship to the host.
     if [ -s /tmp/pt-staging/dist/invm-agent ]; then
-      sudo install -m 0755 /tmp/pt-staging/dist/invm-agent /var/dnah/data/builds/invm-agent
+      sudo install -m 0755 /tmp/pt-staging/dist/invm-agent /var/platinum/data/builds/invm-agent
     fi
     # Static RX-stall keepalive — template builds bake it into every rootfs
     # (template-from-docker.sh), freeing the keepalive from its python3
     # dependency. Optional: older bundles don't carry it.
     if [ -s /tmp/pt-staging/dist/dnah-ka ]; then
-      sudo install -m 0755 /tmp/pt-staging/dist/dnah-ka /var/dnah/data/builds/dnah-ka
+      sudo install -m 0755 /tmp/pt-staging/dist/dnah-ka /var/platinum/data/builds/dnah-ka
     fi
     # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
     # in lockstep with the source tree under /opt/platinum, otherwise the
@@ -160,7 +160,7 @@ for H in "${HOSTS[@]}"; do
     fi
     sleep 4   # let recoverRunningVMs() finish and log
     post_ch=\$(pgrep -cf cloud-hypervisor || echo 0)
-    # recoverRunningVMs() re-scans /var/dnah/data/vms/sbx_*/api.sock and re-adopts
+    # recoverRunningVMs() re-scans /var/platinum/data/vms/sbx_*/api.sock and re-adopts
     # every LIVE session VM; its count is authoritative. Detect that the recovery
     # actually RAN (line present) vs crashed (line absent) — separately from the
     # count. recovered=0 is VALID: the host had no running session VMs (idle, or
@@ -179,7 +179,7 @@ for H in "${HOSTS[@]}"; do
     # (KillMode=process + per-VM systemd scope guarantee this). Tolerate ±1
     # organic builder churn; a collapse means VMs died.
     if [ \"\$pre_ch\" -gt 0 ] && [ \"\$post_ch\" -lt \"\$((pre_ch - 1))\" ]; then
-      echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs (check KillMode=process / dnah-vms.slice)\"; exit 12
+      echo \"    GATE FAIL: VM count collapsed \$pre_ch→\$post_ch — restart KILLED VMs (check KillMode=process / pt-vms.slice)\"; exit 12
     fi
     echo \"    GATE PASS: host-agent active, recovery ran (re-adopted \$recovered session VM(s)), \$post_ch CH proc(s) intact\"
   " || abort "$H failed health gate (ssh/gate exit non-zero)"

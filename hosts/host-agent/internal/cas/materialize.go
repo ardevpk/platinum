@@ -34,8 +34,8 @@ func followerWaitTimeout() time.Duration {
 // LocalChunkDir is where chunks live on each host's disk. Multiple
 // templates referencing the same SHA share one file here — that's the
 // per-host dedup win. The directory is created by infra/01-bootstrap.sh
-// (mkdir -p /var/dnah/data/cas-chunks); host-agent verifies on startup.
-const LocalChunkDir = "/var/dnah/data/cas-chunks"
+// (mkdir -p /var/platinum/data/cas-chunks); host-agent verifies on startup.
+const LocalChunkDir = "/var/platinum/data/cas-chunks"
 
 // LocalChunkPath returns the on-disk path for a chunk by sha. Mirrors
 // ChunkKey's two-char shard so directory entry counts stay bounded
@@ -44,7 +44,7 @@ func LocalChunkPath(sha string) string {
 	return path.Join(LocalChunkDir, sha[:2], sha)
 }
 
-// primeLocalCache writes `data` into /var/dnah/data/cas-chunks/<sha>
+// primeLocalCache writes `data` into /var/platinum/data/cas-chunks/<sha>
 // best-effort. Called from the uploader's worker goroutines for chunks
 // we either just PUT to S3 or HEAD-confirmed are already there — in
 // both cases the local cache should hold the bytes so a future
@@ -274,7 +274,7 @@ func (m *Materializer) doMaterialize(ctx context.Context, templateID, manifestS3
 	}
 
 	// 4. Ensure the local chunk dir exists. infra/01-bootstrap.sh creates
-	// /var/dnah/data/cas-chunks; if the host predates that change, create
+	// /var/platinum/data/cas-chunks; if the host predates that change, create
 	// it here defensively so we don't fail on first write.
 	if err := os.MkdirAll(LocalChunkDir, 0o755); err != nil {
 		return fmt.Errorf("cas.materialize chunk dir: %w", err)
@@ -390,7 +390,7 @@ func chunkKeyPrefixFromManifest(manifestKey string) string {
 
 // fetchChunk returns the chunk's bytes. Tries local cache first, falls
 // back to S3 with one retry on sha mismatch. Caches successful S3 fetches
-// to /var/dnah/data/cas-chunks/<2>/<sha> via atomic write-then-rename.
+// to /var/platinum/data/cas-chunks/<2>/<sha> via atomic write-then-rename.
 //
 // Returned `fromS3` is true when we hit S3 (for metrics); false when local
 // cache served the bytes.

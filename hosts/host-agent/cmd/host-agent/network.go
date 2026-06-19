@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	bridgeName  = "dnah-br0"
+	bridgeName  = "pt-br0"
 	hostGwIP    = "10.42.0.1"
 	netmask     = "255.255.0.0" // /16
 	netmaskBits = 16

@@ -3,7 +3,7 @@
 // Mechanism (works for sim multi-host on same physical box and for real cluster):
 //   1. If sandbox is running, queue sandbox.stop on the source host. Wait for
 //      state='stopped' (existing pauseAndSave path — produces stop-snap on disk).
-//   2. Copy /var/dnah/data/vms/<id>/ from source.dataRoot → target.dataRoot.
+//   2. Copy /var/platinum/data/vms/<id>/ from source.dataRoot → target.dataRoot.
 //      • Same physical box: cp -a --reflink=auto (instant on XFS).
 //      • Different boxes: rsync -a -e ssh source:.../vms/<id>/ target_ip:.../vms/.
 //   3. UPDATE sandboxes SET host_id = target.id.
@@ -108,8 +108,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     const reason = migrationCompatReason(src, tgt);
     if (reason) throw new Error(reason);
   }
-  const srcRoot = (src.metadata as any)?.dataRoot ?? '/var/dnah/data';
-  const tgtRoot = (tgt.metadata as any)?.dataRoot ?? '/var/dnah/data';
+  const srcRoot = (src.metadata as any)?.dataRoot ?? '/var/platinum/data';
+  const tgtRoot = (tgt.metadata as any)?.dataRoot ?? '/var/platinum/data';
   if (Date.now() - tgt.lastHeartbeat.getTime() > 30000) throw new Error('target host unhealthy (heartbeat stale)');
 
   console.log(`[migrate] ${sandboxId}: ${src.id} (${srcRoot}) → ${tgt.id} (${tgtRoot})`);
@@ -173,7 +173,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // the last pause (sbx.snapRefs*Key columns populated, set via the
   // /internal/hosts/:id/sandboxes/:sbxId/snap-refs endpoint), the
   // target pulls rootfs + memory chunks from S3 in parallel. The
-  // per-host /var/dnah/data/cas-chunks cache means any chunk already
+  // per-host /var/platinum/data/cas-chunks cache means any chunk already
   // on the target (zero pages, template-shared chunks, prior tenants)
   // is free — typical kortix-computer cross-host pull moves ~1-2 GB
   // over the wire vs. 17-25 GB for a full rsync.

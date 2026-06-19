@@ -110,7 +110,7 @@ const HeartbeatBody = z.object({
   // doesn't need to. Safe + self-clearing.
   warmedTemplates: z.array(z.string()).optional(),
   // Snapshot-template inventory: which warm-pool snapshots this host has
-  // built locally (meta.json present in /var/dnah/data/snapshot-templates/
+  // built locally (meta.json present in /var/platinum/data/snapshot-templates/
   // <name>/). The CP's warmPool.provisionPoolVM uses this to avoid
   // enqueueing restore_clone on a host that doesn't have the snapshot yet,
   // which used to surface as "snapshot-template warm-base-256 missing meta"
@@ -782,7 +782,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // in this host's region whose snap was uploaded to S3 within
         // the last 24 h, queue its rootfs + memory chunk manifests so
         // the existing casWarm goroutine pulls the chunks into this
-        // host's /var/dnah/data/cas-chunks cache in the background.
+        // host's /var/platinum/data/cas-chunks cache in the background.
         //
         // When a future cross-host /resume schedules this sandbox to
         // land here, the migration path's sandbox.fetch_snap command

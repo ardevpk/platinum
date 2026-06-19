@@ -407,22 +407,22 @@ stage "2/10 bootstrap (apt + sysctls + XFS + GRUB)"
 PT_HOST_ROLE=sandbox bash infra/01-bootstrap.sh
 
 # invm-agent MUST land AFTER 01-bootstrap.sh because that's the script that
-# creates /var/dnah/data.xfs + mounts it over /var/dnah/data. If we drop the
-# binary into /var/dnah/data/builds/ BEFORE the mount, the file lands on the
+# creates /var/platinum/data.xfs + mounts it over /var/platinum/data. If we drop the
+# binary into /var/platinum/data/builds/ BEFORE the mount, the file lands on the
 # parent filesystem; the subsequent XFS mount shadows it; host-agent's
 # self-test on the first boot fails with "invm-agent missing at
-# /var/dnah/data/builds/invm-agent" and the host stays in 'verifying'
+# /var/platinum/data/builds/invm-agent" and the host stays in 'verifying'
 # forever. Burned a full e2e install verification on this exact ordering.
-mkdir -p /var/dnah/data/builds
-install -m 0755 "$INSTALL_DIR/bin/invm-agent" /var/dnah/data/builds/invm-agent
-echo "[install] invm-agent installed at /var/dnah/data/builds/invm-agent (inside XFS mount)"
+mkdir -p /var/platinum/data/builds
+install -m 0755 "$INSTALL_DIR/bin/invm-agent" /var/platinum/data/builds/invm-agent
+echo "[install] invm-agent installed at /var/platinum/data/builds/invm-agent (inside XFS mount)"
 # Phase 2: bridge + NAT + persistent systemd unit
 stage "3/10 network (bridge + NAT)"
 bash infra/03-network.sh
 # Phase 3: Cloud Hypervisor + virtiofsd
 stage "4/10 cloud-hypervisor + virtiofsd"
 bash infra/ch/install.sh
-# Phase 3b: guest kernel. Without /var/dnah/data/templates/_kernel/vmlinux on
+# Phase 3b: guest kernel. Without /var/platinum/data/templates/_kernel/vmlinux on
 # disk, the first sandbox spawn fails-start with "template kernel missing".
 # Prefer the vmlinux shipped INSIDE the bundle (we baked the same 6.8.0-88
 # Ubuntu kernel every fleet host runs, so module-version matches across
@@ -433,13 +433,13 @@ bash infra/ch/install.sh
 # kernel version than pt-base's rootfs has modules for, which surfaces as
 # vsock-timeout on every cold boot. Bundle path is the canonical one.
 stage "4b/10 guest kernel (vmlinux)"
-mkdir -p /var/dnah/data/templates/_kernel
+mkdir -p /var/platinum/data/templates/_kernel
 if [ -s "$INSTALL_DIR/bin/vmlinux" ]; then
-  install -m 0644 "$INSTALL_DIR/bin/vmlinux" /var/dnah/data/templates/_kernel/vmlinux
-  echo "[install] vmlinux from bundle: \$(file /var/dnah/data/templates/_kernel/vmlinux | head -1)"
+  install -m 0644 "$INSTALL_DIR/bin/vmlinux" /var/platinum/data/templates/_kernel/vmlinux
+  echo "[install] vmlinux from bundle: \$(file /var/platinum/data/templates/_kernel/vmlinux | head -1)"
 else
   echo "[install] vmlinux missing from bundle (CP hasn't cached one yet) — falling back to get-vmlinux.sh"
-  bash infra/scripts/get-vmlinux.sh /var/dnah/data/templates/_kernel/vmlinux
+  bash infra/scripts/get-vmlinux.sh /var/platinum/data/templates/_kernel/vmlinux
 fi
 # Phase 4: hardening verify in LENIENT mode (GRUB cmdline takes effect only
 # after the reboot at the end of this script). The post-reboot service

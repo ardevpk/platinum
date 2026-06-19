@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Postgres diagnostics for Platinum CP.
 #
-# Run from the CP box. Reads DATABASE_URL from /etc/dnah.env if present,
+# Run from the CP box. Reads DATABASE_URL from /etc/platinum.env if present,
 # else uses local defaults. Outputs concise sections — pipe to `less -R`
 # for paging.
 #
@@ -21,11 +21,11 @@
 
 set -euo pipefail
 
-if [ -f /etc/dnah.env ]; then
+if [ -f /etc/platinum.env ]; then
   # shellcheck disable=SC1091
-  set -a; . /etc/dnah.env; set +a
+  set -a; . /etc/platinum.env; set +a
 fi
-: "${DATABASE_URL:?DATABASE_URL not set (try sourcing /etc/dnah.env first)}"
+: "${DATABASE_URL:?DATABASE_URL not set (try sourcing /etc/platinum.env first)}"
 
 PSQL=(psql "$DATABASE_URL" -P pager=off -c)
 

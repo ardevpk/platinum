@@ -191,7 +191,7 @@ export const templates = pgTable('templates', {
   // a flat list of 1 MiB SHA-256-keyed chunks plus a small JSON manifest at
   // manifestS3Key. Any host that doesn't already hold rootfsPath locally
   // materializes it by fetching the manifest + missing chunks (most chunks
-  // are typically already in /var/dnah/data/cas-chunks/ from prior templates
+  // are typically already in /var/platinum/data/cas-chunks/ from prior templates
   // — automatic per-host dedup across Ubuntu-based images).
   //
   // Legacy templates keep manifestS3Key NULL and behave exactly as before:
@@ -510,7 +510,7 @@ export const volumes = pgTable('volumes', {
   hostId: text('host_id').references(() => hosts.id, { onDelete: 'set null' }),  // null until first attach
   sizeGb: integer('size_gb').notNull(),
   backingType: text('backing_type').notNull().default('local_nvme'), // 'local_nvme' | 'scaleway_sbs'
-  backingPath: text('backing_path'),                                   // /var/dnah/data/volumes/<id>.ext4 once allocated
+  backingPath: text('backing_path'),                                   // /var/platinum/data/volumes/<id>.ext4 once allocated
   state: text('state').notNull(),                                      // 'pending' | 'available' | 'attached' | 'deleted'
   attachedTo: text('attached_to').references(() => sandboxes.id, { onDelete: 'set null' }),
   // Guest-side device path the host-agent picked when hot-attaching (e.g.

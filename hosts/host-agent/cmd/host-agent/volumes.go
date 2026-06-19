@@ -2,7 +2,7 @@ package main
 
 // Volumes — hot-attached virtio-blk disks shared across sandboxes' lifecycles.
 //
-//   createVolume     allocate a sparse-backed ext4 file in /var/dnah/data/volumes/
+//   createVolume     allocate a sparse-backed ext4 file in /var/platinum/data/volumes/
 //   attachVolume     ch-remote add-disk → wait for /dev/vdX → ext4 mkfs (first-time)
 //                    → mount inside the guest via invm-agent exec
 //   detachVolume     umount inside guest → ch-remote remove-disk → fsync backing

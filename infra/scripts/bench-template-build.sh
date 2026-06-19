@@ -59,7 +59,7 @@ for img in "${IMAGES[@]}"; do
     # wall clock measured by the harness (includes process spawn overhead)
     awk -v L="$LABEL" -v I="$img" -v R="$r" -v S="$status" -v a="$t0" -v b="$t1" \
       'BEGIN{printf "%s\t%s\t%s\t%s\t%.3f\t%s\n", L,I,R,S,b-a,"WALL"}' >> "$OUT"
-    rm -rf "/var/dnah/data/templates/$name" "$errf"
+    rm -rf "/var/platinum/data/templates/$name" "$errf"
   done
 done
 

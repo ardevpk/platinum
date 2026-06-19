@@ -78,11 +78,11 @@ log "2/7 Cloud Hypervisor — Platinum FORK (kortix-ai/cloud-hypervisor @ v52.0-
 # regression). infra/ch/install.sh builds it reproducibly via build-patched-ch.sh
 # (podman → cargo; clones the fork branch; ~5-10 min) and falls back to an upstream
 # v52.0 DOWNLOAD (boots vsock, lacks the RX patch) only if the build can't run.
-# Idempotent via a provenance marker: install.sh stamps /var/dnah/data/builds/.ch-fork
+# Idempotent via a provenance marker: install.sh stamps /var/platinum/data/builds/.ch-fork
 # after installing OUR fork. We rebuild only if that marker is missing or CH isn't v52
 # — so a host can never silently keep an un-forked CH (the fork reports plain v52.0.0,
 # indistinguishable from upstream by --version, which is exactly why we use a marker).
-if [ ! -f /var/dnah/data/builds/.ch-fork ] || ! /usr/local/bin/cloud-hypervisor --version 2>&1 | grep -q v52; then
+if [ ! -f /var/platinum/data/builds/.ch-fork ] || ! /usr/local/bin/cloud-hypervisor --version 2>&1 | grep -q v52; then
   bash "$REPO_DIR/infra/ch/install.sh"
 fi
 cloud-hypervisor --version
@@ -90,7 +90,7 @@ cloud-hypervisor --version
 log "3/7 IP forward + bridge/NAT (matches infra/03-network.sh, no .service unit)"
 sysctl -wq net.ipv4.ip_forward=1
 echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-aec-forward.conf
-BRIDGE=dnah-br0
+BRIDGE=pt-br0
 SUBNET=10.42.0.0/16
 HOST_IP=10.42.0.1
 EXT_IF=$(ip -o route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}')
@@ -107,11 +107,11 @@ nft add chain inet daytonah_nat postrouting '{ type nat hook postrouting priorit
 nft add rule inet daytonah_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
 
 log "4/7 build invm-agent + host-agent"
-mkdir -p /var/dnah/data/builds /etc/dnah /var/lib/daytonah
+mkdir -p /var/platinum/data/builds /etc/platinum /var/lib/daytonah
 export HOME=/root GOPATH=/root/go GOMODCACHE=/root/go/pkg/mod GOCACHE=/root/.cache/go-build
 mkdir -p "$GOPATH" "$GOMODCACHE" "$GOCACHE"
 cd "$REPO_DIR"
-(cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent)
+(cd hosts/invm-agent && CGO_ENABLED=0 go build -o /var/platinum/data/builds/invm-agent ./cmd/invm-agent)
 (cd hosts/host-agent && CGO_ENABLED=0 go build -o /usr/local/bin/host-agent ./cmd/host-agent)
 
 # Guest kernel. The host-agent self-test refuses to go 'ready' without it, so
@@ -119,7 +119,7 @@ cd "$REPO_DIR"
 # the host's own /boot/vmlinuz bzImage (deterministic, CH-bootable, modules match
 # — see get-vmlinux.sh). A multi-host fleet should instead pin ONE kver via
 # KERNEL_URL / the two-arg mode so snapshots are portable across hosts.
-bash "$REPO_DIR/infra/scripts/get-vmlinux.sh" /var/dnah/data/templates/_kernel/vmlinux
+bash "$REPO_DIR/infra/scripts/get-vmlinux.sh" /var/platinum/data/templates/_kernel/vmlinux
 
 # Pin api.platinum.dev to the control plane's direct IP. The public DNS goes
 # through Cloudflare; routing the host-agent's command-poll / heartbeat /
@@ -183,7 +183,7 @@ if [ "$PT_VSOCK_RPC" = "1" ]; then
   nft add rule inet daytonah_filter vsock_rpc drop
 fi
 
-log "5/7 /etc/dnah/host.env (provider tags survive reboots → host-agent re-registers w/ same provenance)"
+log "5/7 /etc/platinum/host.env (provider tags survive reboots → host-agent re-registers w/ same provenance)"
 # The host→CP bearer. The bootstrap token (PT_BOOTSTRAP_TOKEN) is SINGLE-USE: it
 # is consumed by /register, so it must not become the permanent ADMIN_TOKEN — a
 # host left on a consumed bootstrap token 401s on the next /commands/poll. For
@@ -201,7 +201,7 @@ else
   echo "    fleets). Per-host keys (omit PT_ADMIN_TOKEN) are preferred: one leaked shared token"
   echo "    = whole-fleet takeover."
 fi
-cat > /etc/dnah/host.env <<HOSTENV
+cat > /etc/platinum/host.env <<HOSTENV
 CONTROL_PLANE_URL=$PT_API_URL
 ADMIN_TOKEN=$ADMIN_TOKEN
 REGION=$REGION
@@ -216,20 +216,20 @@ HOSTENV
 # CP uses the public IP. For a private-net host, also point CONTROL_PLANE_URL at the
 # CP's private IP so the poll/heartbeat rides the PN too.
 if [ -n "${PT_INTERNAL_IP:-}" ]; then
-  echo "PT_INTERNAL_IP=$PT_INTERNAL_IP" >> /etc/dnah/host.env
+  echo "PT_INTERNAL_IP=$PT_INTERNAL_IP" >> /etc/platinum/host.env
 fi
 # Split-box: wire the proxy on. PT_VSOCK_RPC_TOKEN is a DEDICATED secret (matches
 # the CP's PT_VSOCK_PROXY_TOKEN) so the :18048 exec surface doesn't ride on the
 # shared ADMIN_TOKEN — the host-agent prefers it over ADMIN_TOKEN for the proxy.
 if [ "$PT_VSOCK_RPC" = "1" ]; then
-  cat >> /etc/dnah/host.env <<HOSTENV
+  cat >> /etc/platinum/host.env <<HOSTENV
 PT_VSOCK_RPC_LISTEN=:18048
 PT_VSOCK_RPC_TLS_CERT=$VSOCK_CERT
 PT_VSOCK_RPC_TLS_KEY=$VSOCK_KEY
 PT_VSOCK_RPC_TOKEN=$PT_VSOCK_RPC_TOKEN
 HOSTENV
 fi
-chmod 0600 /etc/dnah/host.env
+chmod 0600 /etc/platinum/host.env
 
 log "6/7 systemd unit + start"
 install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
@@ -237,7 +237,7 @@ mkdir -p /etc/systemd/system/platinum-host-agent.service.d
 cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'OVR'
 [Service]
 Environment=
-EnvironmentFile=/etc/dnah/host.env
+EnvironmentFile=/etc/platinum/host.env
 OVR
 systemctl daemon-reload
 systemctl enable platinum-host-agent
@@ -253,7 +253,7 @@ systemctl restart platinum-host-agent
 # a no-op — the file already had the right value.)
 if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" ]; then
   sleep 3
-  sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$PT_ADMIN_TOKEN|" /etc/dnah/host.env
+  sed -i "s|^ADMIN_TOKEN=.*|ADMIN_TOKEN=$PT_ADMIN_TOKEN|" /etc/platinum/host.env
   systemctl restart platinum-host-agent
 fi
 

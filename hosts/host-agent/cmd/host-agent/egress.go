@@ -62,17 +62,17 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 		return fmt.Errorf("default %s: %w: %s", def, err, out)
 	}
 	// 5. Hook chain into forward — INSERTED at the top so it runs BEFORE the
-	// generic "iifname dnah-br0 oifname ext accept" rule (which would otherwise
+	// generic "iifname pt-br0 oifname ext accept" rule (which would otherwise
 	// short-circuit the per-sandbox check). Cleanup first: remove any existing
 	// jump rules for this sandbox (handle-based delete since nft has no
 	// predicate-delete).
 	//
 	// Match by `ip saddr v.ip` rather than `iifname v.tapName`. When a packet
 	// from the sandbox is routed out the bridge, the IP-layer forward chain
-	// sees iif=dnah-br0 (the bridge), NOT the TAP — even with br_netfilter
+	// sees iif=pt-br0 (the bridge), NOT the TAP — even with br_netfilter
 	// loaded, you need physiifname to recover the TAP name. Verified live
 	// with counter rules: iifname=dnah-clo-X matched 0 packets while
-	// iifname=dnah-br0 carried all traffic. IP-saddr match is bridge-mode
+	// iifname=pt-br0 carried all traffic. IP-saddr match is bridge-mode
 	// independent and matches the per-VM IP that allocIP() owns.
 	//
 	// Anti-spoof note: a malicious guest could craft packets with a fake src

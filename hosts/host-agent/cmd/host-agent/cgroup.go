@@ -1,12 +1,12 @@
 package main
 
-// Per-VM cgroup isolation via systemd-run --scope inside dnah-vms.slice.
+// Per-VM cgroup isolation via systemd-run --scope inside pt-vms.slice.
 // Before this code shipped, every CH process lived in the host-agent's
 // own cgroup (/system.slice/platinum-host-agent.service): a memory OOM
 // in one VM could kill the host-agent or any sibling VM, and there
 // was no CPU/IO weight per sandbox.
 //
-// Now each CH spawn becomes a transient .scope under dnah-vms.slice,
+// Now each CH spawn becomes a transient .scope under pt-vms.slice,
 // carrying:
 //   CPUWeight = max(cpu * 100, 100)             proportional fair share
 //   MemoryMax = ram_mb * 2 + 256 MiB           hard OOM ceiling (UFFD page-cache slack)
@@ -36,18 +36,18 @@ func initLaunchMode() {
 		log.Printf("[host-agent] systemd-run not in PATH; per-VM cgroup isolation DISABLED")
 		return
 	}
-	out, err := exec.Command("systemctl", "show", "dnah-vms.slice", "--property=LoadState").Output()
+	out, err := exec.Command("systemctl", "show", "pt-vms.slice", "--property=LoadState").Output()
 	if err != nil || !strings.Contains(string(out), "LoadState=loaded") {
-		log.Printf("[host-agent] dnah-vms.slice not loaded; per-VM cgroup isolation DISABLED " +
-			"(install infra/systemd/dnah-vms.slice and `systemctl daemon-reload` to enable)")
+		log.Printf("[host-agent] pt-vms.slice not loaded; per-VM cgroup isolation DISABLED " +
+			"(install infra/systemd/pt-vms.slice and `systemctl daemon-reload` to enable)")
 		return
 	}
 	useSystemdRun = true
-	log.Printf("[host-agent] per-VM cgroup isolation ENABLED (dnah-vms.slice loaded)")
+	log.Printf("[host-agent] per-VM cgroup isolation ENABLED (pt-vms.slice loaded)")
 }
 
 // launchCH spawns Cloud Hypervisor for a sandbox. When useSystemdRun is true,
-// CH is placed in a per-VM transient .scope inside dnah-vms.slice with
+// CH is placed in a per-VM transient .scope inside pt-vms.slice with
 // MemoryMax = ram_mb * 2 + 256 MiB (hard cap), CPUWeight = max(cpu*100, 100)
 // (proportional fair share), CPUQuota = cpu*100% (noisy-neighbor cap),
 // IOWeight = 100 (default), TasksMax = 1024.
@@ -77,7 +77,7 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// kortix stop+start in e2e flow 16).
 	//
 	// Fix: append a per-launch nanosecond suffix to the unit name. Slice
-	// stays `dnah-vms.slice` so `systemctl list-units --slice=dnah-vms.slice`
+	// stays `pt-vms.slice` so `systemctl list-units --slice=pt-vms.slice`
 	// still enumerates every VM, and ch.log carries the chosen name in the
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
@@ -89,7 +89,7 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	wrap := []string{
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,
-		"--slice=dnah-vms.slice",
+		"--slice=pt-vms.slice",
 		fmt.Sprintf("--property=CPUWeight=%d", weight),
 		fmt.Sprintf("--property=CPUQuota=%d%%", cpuQuotaPct),
 		"--property=IOWeight=100",

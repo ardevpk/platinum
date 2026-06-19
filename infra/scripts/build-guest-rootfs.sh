@@ -5,8 +5,8 @@
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
 
-DEST_IMG="${1:-/var/dnah/data/templates/dnah-base/rootfs.ext4}"
-INVM_AGENT="${2:-/var/dnah/data/builds/invm-agent}"
+DEST_IMG="${1:-/var/platinum/data/templates/dnah-base/rootfs.ext4}"
+INVM_AGENT="${2:-/var/platinum/data/builds/invm-agent}"
 SIZE_MB="${SIZE_MB:-256}"
 
 mkdir -p "$(dirname "$DEST_IMG")"
@@ -125,7 +125,7 @@ chmod +x "$WORK/sbin/dnah-init"
 # Bake in the in-VM agent. Abort if it's missing — building a rootfs with the
 # sleep-forever stub used to ship silently and every sandbox would hang at PID 1
 # with a one-line WARNING the operator never read. Build the agent first:
-#   ( cd hosts/invm-agent && CGO_ENABLED=0 go build -ldflags='-s -w' -o /var/dnah/data/builds/invm-agent ./cmd/invm-agent )
+#   ( cd hosts/invm-agent && CGO_ENABLED=0 go build -ldflags='-s -w' -o /var/platinum/data/builds/invm-agent ./cmd/invm-agent )
 if [ ! -f "$INVM_AGENT" ]; then
   echo "[!] FATAL: in-VM agent not found at $INVM_AGENT"
   echo "[!] Build it first:"

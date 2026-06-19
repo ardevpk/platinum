@@ -8,8 +8,8 @@
 #
 # Prereqs on the host where this runs:
 #   - podman + buildah
-#   - /var/dnah/data/builds/invm-agent (static binary built from hosts/invm-agent)
-#   - /var/dnah/data/templates/_kernel/vmlinux-stock-117 — extracted from
+#   - /var/platinum/data/builds/invm-agent (static binary built from hosts/invm-agent)
+#   - /var/platinum/data/templates/_kernel/vmlinux-stock-117 — extracted from
 #       linux-image-unsigned-6.8.0-117-generic .deb via the kernel-source
 #       scripts/extract-vmlinux. See `infra/scripts/get-vmlinux.sh`.
 #
@@ -17,8 +17,8 @@
 #   sudo ./template-cuda.sh [--size-gb 16] [--cuda-channel cu121] [--torch-version 2.5.1]
 #
 # Result:
-#   /var/dnah/data/templates/aec-cuda/rootfs.ext4
-#   PSQL: UPDATE templates SET kernel_path='/var/dnah/data/templates/_kernel/vmlinux-stock-117', region=NULL WHERE name='aec-cuda';
+#   /var/platinum/data/templates/aec-cuda/rootfs.ext4
+#   PSQL: UPDATE templates SET kernel_path='/var/platinum/data/templates/_kernel/vmlinux-stock-117', region=NULL WHERE name='aec-cuda';
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root"; exit 1; }
@@ -75,26 +75,26 @@ log "Building OCI image via podman (this is the slow step — ~3 min)"
 podman build -t aec-cuda:build -f "$WORK/Dockerfile" "$WORK"
 
 log "Handing off to template-from-docker.sh (rootfs.ext4 + dnah-init + GPU dev-node hook)"
-# template-from-docker.sh writes /var/dnah/data/templates/aec-cuda/rootfs.ext4
+# template-from-docker.sh writes /var/platinum/data/templates/aec-cuda/rootfs.ext4
 # with the SIZE in MiB. CUDA libs are ~3 GB so 16 GiB is the floor.
 "$SCRIPT_DIR/template-from-docker.sh" aec-cuda:build aec-cuda \
     --size-mb $((SIZE_GB * 1024)) \
     --entrypoint none
 
-log "Done. rootfs at /var/dnah/data/templates/aec-cuda/rootfs.ext4 ($(du -h /var/dnah/data/templates/aec-cuda/rootfs.ext4 | awk '{print $1}'))"
+log "Done. rootfs at /var/platinum/data/templates/aec-cuda/rootfs.ext4 ($(du -h /var/platinum/data/templates/aec-cuda/rootfs.ext4 | awk '{print $1}'))"
 cat <<NEXT
 
 Next steps:
   1. If not done, extract the stock kernel:
        ./infra/scripts/get-vmlinux.sh 6.8.0-117-generic \\
-         /var/dnah/data/templates/_kernel/vmlinux-stock-117
+         /var/platinum/data/templates/_kernel/vmlinux-stock-117
 
   2. Register the template + point it at the stock kernel:
        psql "\$DATABASE_URL" -c "
          INSERT INTO templates (id, name, kernel_path, rootfs_path, state, min_cpu, min_ram_mb, min_disk_gb)
          VALUES ('tpl_'||(SELECT 'XX'||substr(md5(random()::text),1,24)), 'aec-cuda',
-                 '/var/dnah/data/templates/_kernel/vmlinux-stock-117',
-                 '/var/dnah/data/templates/aec-cuda/rootfs.ext4',
+                 '/var/platinum/data/templates/_kernel/vmlinux-stock-117',
+                 '/var/platinum/data/templates/aec-cuda/rootfs.ext4',
                  'ready', 2, 4096, 4)
          ON CONFLICT (name) DO UPDATE SET
            kernel_path = EXCLUDED.kernel_path,

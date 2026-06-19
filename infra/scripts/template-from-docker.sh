@@ -44,8 +44,8 @@ done
 # A caller passing 0 (or a negative) means "size it for me" — same as "auto".
 [ "$SIZE_MB" -eq 0 ] 2>/dev/null && SIZE_MB="auto"
 
-INVM_AGENT="${INVM_AGENT:-/var/dnah/data/builds/invm-agent}"
-TEMPLATE_DIR="/var/dnah/data/templates/${NAME}"
+INVM_AGENT="${INVM_AGENT:-/var/platinum/data/builds/invm-agent}"
+TEMPLATE_DIR="/var/platinum/data/templates/${NAME}"
 ROOTFS="${TEMPLATE_DIR}/rootfs.ext4"
 
 mkdir -p "$TEMPLATE_DIR"
@@ -385,22 +385,22 @@ chmod +x "$WORK/rfs/sbin/dnah-netconf"
 # sandbox from the template hung at dnah-init (vsock never loaded). Caught
 # live 2026-06-10; the canonical dir is now shipped to every host and a
 # version mismatch FAILS THE BUILD instead of shipping a brick.
-GUEST_KERNEL_IMG=/var/dnah/data/templates/_kernel/vmlinux
+GUEST_KERNEL_IMG=/var/platinum/data/templates/_kernel/vmlinux
 WANT_KVER=$(file -b "$GUEST_KERNEL_IMG" 2>/dev/null | grep -oE 'version [^ ]+' | awk '{print $2}' || true)
 GUEST_MODROOT=""
 if [ -n "$WANT_KVER" ]; then
-  for cand in "/var/dnah/data/templates/_kernel/modules/$WANT_KVER" "/lib/modules/$WANT_KVER"; do
+  for cand in "/var/platinum/data/templates/_kernel/modules/$WANT_KVER" "/lib/modules/$WANT_KVER"; do
     [ -d "$cand" ] && { GUEST_MODROOT="$cand"; break; }
   done
   if [ -z "$GUEST_MODROOT" ]; then
-    echo "ERROR: guest kernel is $WANT_KVER (from $GUEST_KERNEL_IMG) but no matching modules exist on this build host. Ship them to /var/dnah/data/templates/_kernel/modules/$WANT_KVER — building with $(uname -r) modules would brick every sandbox from this template." >&2
+    echo "ERROR: guest kernel is $WANT_KVER (from $GUEST_KERNEL_IMG) but no matching modules exist on this build host. Ship them to /var/platinum/data/templates/_kernel/modules/$WANT_KVER — building with $(uname -r) modules would brick every sandbox from this template." >&2
     exit 1
   fi
   GUEST_KVER="$WANT_KVER"
 else
   # vmlinux missing/unreadable (non-standard install) — legacy behavior:
   # canonical dir if shipped, else this host's kernel (single-kernel fleets).
-  GUEST_MODROOT=$(ls -d /var/dnah/data/templates/_kernel/modules/*/ 2>/dev/null | head -1 || true)
+  GUEST_MODROOT=$(ls -d /var/platinum/data/templates/_kernel/modules/*/ 2>/dev/null | head -1 || true)
   if [ -n "$GUEST_MODROOT" ]; then
     GUEST_KVER=$(basename "$GUEST_MODROOT")
   else
@@ -415,7 +415,7 @@ GUEST_MOD_DIR="$WORK/rfs/lib/modules/$GUEST_KVER/kernel"
 # Hard guard: without a vsock module for the guest kernel the template is DOA
 # (agent never binds). Fail the build loudly instead of shipping a brick.
 if ! find "$HOST_MOD_DIR" -name 'vsock.ko*' 2>/dev/null | grep -q .; then
-  echo "ERROR: no vsock module for guest kernel $GUEST_KVER under $HOST_MOD_DIR (this build host runs $(uname -r)). Ship the guest kernel's modules to /var/dnah/data/templates/_kernel/modules/$GUEST_KVER, or build on a host running the guest kernel." >&2
+  echo "ERROR: no vsock module for guest kernel $GUEST_KVER under $HOST_MOD_DIR (this build host runs $(uname -r)). Ship the guest kernel's modules to /var/platinum/data/templates/_kernel/modules/$GUEST_KVER, or build on a host running the guest kernel." >&2
   exit 1
 fi
 copy_mod() {
@@ -758,7 +758,7 @@ sinstall 0755 "$INVM_AGENT" "$WORK/rfs/usr/local/bin/invm-agent"
 # python3 in the image, which slim bases don't ship — their stateful forks
 # ran with NO keepalive and hit the 25-40% inbound-stall tail. Non-fatal if
 # the build host hasn't shipped it yet (host falls back to python3 in-guest).
-DNAH_KA="${DNAH_KA:-/var/dnah/data/builds/dnah-ka}"
+DNAH_KA="${DNAH_KA:-/var/platinum/data/builds/dnah-ka}"
 if [ -f "$DNAH_KA" ]; then
   sinstall 0755 "$DNAH_KA" "$WORK/rfs/usr/local/bin/dnah-ka"
 else
@@ -858,4 +858,4 @@ echo ""
 echo "Register with the control plane via:"
 echo "  curl -X POST \$API/v1/templates -H 'Authorization: Bearer \$TOKEN' \\"
 echo "    -H 'Content-Type: application/json' \\"
-echo "    -d '{\"name\":\"$NAME\",\"version\":\"1.0.0\",\"kernelPath\":\"/var/dnah/data/templates/_kernel/vmlinux\",\"rootfsPath\":\"$ROOTFS\",\"defaultCpu\":1,\"defaultRamMb\":768,\"defaultDiskGb\":2}'"
+echo "    -d '{\"name\":\"$NAME\",\"version\":\"1.0.0\",\"kernelPath\":\"/var/platinum/data/templates/_kernel/vmlinux\",\"rootfsPath\":\"$ROOTFS\",\"defaultCpu\":1,\"defaultRamMb\":768,\"defaultDiskGb\":2}'"

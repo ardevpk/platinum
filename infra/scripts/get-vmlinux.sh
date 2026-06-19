@@ -3,13 +3,13 @@
 #
 #   ./get-vmlinux.sh [DEST]
 #       Fetches the cloud-hypervisor upstream minimal kernel (Ubuntu jammy
-#       cloud image vmlinux). Default DEST = /var/dnah/data/templates/_kernel/vmlinux.
+#       cloud image vmlinux). Default DEST = /var/platinum/data/templates/_kernel/vmlinux.
 #       This is the historical default — small + fast boot but minimal
 #       config, no module loader, can't host out-of-tree drivers (e.g. nvidia.ko).
 #
 #   ./get-vmlinux.sh <ubuntu-kver> <DEST>
 #       e.g.  ./get-vmlinux.sh 6.8.0-117-generic \
-#               /var/dnah/data/templates/_kernel/vmlinux-stock-117
+#               /var/platinum/data/templates/_kernel/vmlinux-stock-117
 #       Downloads Ubuntu's linux-image-unsigned-<kver> .deb, extracts the
 #       compressed vmlinuz, runs scripts/extract-vmlinux to decompress to
 #       an ELF vmlinux that Cloud Hypervisor can boot directly. This kernel
@@ -47,7 +47,7 @@ if [ "${1:-}" != "" ] && [ "${2:-}" != "" ]; then
 fi
 
 # Single-arg / default mode: the host's OWN kernel as the guest kernel.
-DEST="${1:-/var/dnah/data/templates/_kernel/vmlinux}"
+DEST="${1:-/var/platinum/data/templates/_kernel/vmlinux}"
 mkdir -p "$(dirname "$DEST")"
 
 if [ -f "$DEST" ] && [ "$(stat -c%s "$DEST" 2>/dev/null || echo 0)" -gt 1000000 ]; then

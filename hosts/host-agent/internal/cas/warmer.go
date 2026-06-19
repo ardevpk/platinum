@@ -17,7 +17,7 @@ import (
 	"github.com/minio/minio-go/v7"
 )
 
-// Warmer pre-fetches a chunked template's chunks into /var/dnah/data/cas-chunks/
+// Warmer pre-fetches a chunked template's chunks into /var/platinum/data/cas-chunks/
 // without materializing the rootfs file. The next spawn that lands on this
 // host then hits the "chunks-cached" materialize fast-path (~800 ms for a
 // 256 MiB template, ~couple-seconds for 8 GiB) instead of the cold-path
@@ -38,7 +38,7 @@ import (
 //    so re-marking 6 templates as warmed after a restart is a couple seconds
 //    of zero-S3-traffic work. No persistence needed.
 //
-//  - The warmer NEVER touches /var/dnah/data/templates/<name>/rootfs.ext4.
+//  - The warmer NEVER touches /var/platinum/data/templates/<name>/rootfs.ext4.
 //    Materialization happens only inside the sandbox.create path, where
 //    the singleflight + size pre-check is. The warmer just primes chunks.
 

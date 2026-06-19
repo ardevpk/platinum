@@ -1,7 +1,7 @@
 package main
 
 // Template-presence reporter. Once every ~30s the host-agent scans
-// /var/dnah/data/templates/ to figure out which template rootfs files
+// /var/platinum/data/templates/ to figure out which template rootfs files
 // exist locally + how big the local CAS chunk cache is. Sent in the
 // heartbeat metadata so the admin dashboard's topology view can
 // answer "which hosts have which templates materialized?" without
@@ -19,7 +19,7 @@ import (
 // presenceEntry mirrors one row of the topology matrix: a template
 // directory name and whether its rootfs.ext4 is present locally + size.
 type presenceEntry struct {
-	Name       string `json:"name"`       // dir name under /var/dnah/data/templates/
+	Name       string `json:"name"`       // dir name under /var/platinum/data/templates/
 	HasRootfs  bool   `json:"hasRootfs"`  // rootfs.ext4 exists at the expected path
 	SizeBytes  int64  `json:"sizeBytes"`  // physical disk usage (sparse), 0 if absent
 }
@@ -31,7 +31,7 @@ type presenceSnapshot struct {
 	Templates       []presenceEntry `json:"templates"`
 	CasChunksCount  int             `json:"casChunksCount"`  // file count in cas-chunks/, recursive
 	CasChunksBytes  int64           `json:"casChunksBytes"`  // total bytes in cas-chunks/
-	KernelPresent   bool            `json:"kernelPresent"`   // /var/dnah/data/templates/_kernel/vmlinux exists
+	KernelPresent   bool            `json:"kernelPresent"`   // /var/platinum/data/templates/_kernel/vmlinux exists
 }
 
 // diskBreakdownCategory is one row in the per-host storage panel. `bytes`
@@ -52,7 +52,7 @@ type diskBreakdownCategory struct {
 // statfs(dataRoot); category sizes are recursive du walks of each
 // subdir.
 type diskUsageSnapshot struct {
-	DataRoot      string                  `json:"dataRoot"`      // /var/dnah/data
+	DataRoot      string                  `json:"dataRoot"`      // /var/platinum/data
 	FsTotalBytes  int64                   `json:"fsTotalBytes"`  // statfs.Blocks * statfs.Bsize
 	FsAvailBytes  int64                   `json:"fsAvailBytes"`  // statfs.Bavail * statfs.Bsize
 	Categories    []diskBreakdownCategory `json:"categories"`    // templates / cas-chunks / vms / snapshots / volumes / builds / logs
@@ -75,7 +75,7 @@ func walkSize(root string) (int64, int) {
 }
 
 // Cache per-category result keyed on (path mtime + dirEntryCount). A
-// recursive walk of /var/dnah/data/cas-chunks (which can hold 50k+ files
+// recursive walk of /var/platinum/data/cas-chunks (which can hold 50k+ files
 // when warm pools spread across many templates) was the dominant cost in
 // the heartbeat — 30-100 ms per category × 7 categories on a busy host.
 // Now we short-circuit when nothing has changed at the immediate-children

@@ -17,7 +17,7 @@ import (
 //	FIX : IP released, TAP gone.
 //	BUG : usedIPs still holds the slot (leaks until restart) and the TAP lingers.
 //
-// Needs root (`ip tuntap add` → CAP_NET_ADMIN) and the host bridge dnah-br0, so
+// Needs root (`ip tuntap add` → CAP_NET_ADMIN) and the host bridge pt-br0, so
 // it self-skips unless PT_HOST_INTEGRATION=1. Run on a host with:
 //
 //	sudo -E env PT_HOST_INTEGRATION=1 go test -run TestRestoreVMNonClone -v ./cmd/host-agent

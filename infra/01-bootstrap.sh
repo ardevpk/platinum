@@ -147,37 +147,37 @@ EOF
 ok "ulimits set"
 
 log "6/10 daytonah system user"
-id daytonah >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/dnah --create-home daytonah
+id daytonah >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home daytonah
 usermod -a -G kvm daytonah || true
 ok "user 'daytonah' present (in kvm group)"
 
-log "7/10 Data dir at /var/dnah/data (XFS-loop with reflink=1 inside the RAID1 root)"
+log "7/10 Data dir at /var/platinum/data (XFS-loop with reflink=1 inside the RAID1 root)"
 # Scaleway defaults use both NVMes in software RAID1 — we can't claim a raw disk.
 # Workaround: create a sparse XFS file with reflink=1 and loop-mount it.
 # Lose: tiny perf vs raw block. Keep: reflink semantics for fast template clones.
-DATA_IMG="/var/dnah/data.xfs"
+DATA_IMG="/var/platinum/data.xfs"
 # 1 TiB default — a busy host churns 25-50 GB/day in failed-start rootfs copies
 # plus per-sandbox snapshots before the reaper catches up. 300 GB filled in
 # under a day under stress and bricked every spawn with ENOSPC.
 DATA_SIZE_GB="${DATA_DISK_SIZE_GB:-1024}"
-if ! mountpoint -q /var/dnah/data; then
+if ! mountpoint -q /var/platinum/data; then
   if [ ! -f "$DATA_IMG" ]; then
-    mkdir -p /var/dnah
+    mkdir -p /var/platinum
     truncate -s "${DATA_SIZE_GB}G" "$DATA_IMG"
     mkfs.xfs -m reflink=1 -f "$DATA_IMG" >/dev/null
     ok "Created ${DATA_SIZE_GB} GB XFS image with reflink=1"
   fi
-  mkdir -p /var/dnah/data
-  grep -q "$DATA_IMG /var/dnah/data " /etc/fstab || \
-    echo "$DATA_IMG /var/dnah/data xfs loop,defaults,noatime,nodiratime 0 0" >> /etc/fstab
-  mount /var/dnah/data || mount -o loop "$DATA_IMG" /var/dnah/data
-  ok "/var/dnah/data mounted (XFS reflink=1)"
+  mkdir -p /var/platinum/data
+  grep -q "$DATA_IMG /var/platinum/data " /etc/fstab || \
+    echo "$DATA_IMG /var/platinum/data xfs loop,defaults,noatime,nodiratime 0 0" >> /etc/fstab
+  mount /var/platinum/data || mount -o loop "$DATA_IMG" /var/platinum/data
+  ok "/var/platinum/data mounted (XFS reflink=1)"
 fi
 
 # Auto-grow an existing image up to DATA_SIZE_GB. Lets us bump the default and
 # have re-runs upgrade existing hosts without manual ops. XFS supports online
 # grow; we extend the backing file → refresh the loop device → xfs_growfs.
-if mountpoint -q /var/dnah/data; then
+if mountpoint -q /var/platinum/data; then
   cur_bytes=$(stat -c %s "$DATA_IMG" 2>/dev/null || echo 0)
   want_bytes=$(( DATA_SIZE_GB * 1024 * 1024 * 1024 ))
   if [ "$cur_bytes" -lt "$want_bytes" ]; then
@@ -186,15 +186,15 @@ if mountpoint -q /var/dnah/data; then
     loop_dev=$(losetup -j "$DATA_IMG" | head -1 | cut -d: -f1)
     if [ -n "$loop_dev" ]; then
       losetup -c "$loop_dev"
-      xfs_growfs /var/dnah/data >/dev/null
+      xfs_growfs /var/platinum/data >/dev/null
       ok "XFS grown to ${DATA_SIZE_GB}G on $loop_dev"
     else
       warn "could not find loop device for $DATA_IMG — re-mount may be needed"
     fi
   fi
 fi
-mkdir -p /var/dnah/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wireguard,builds}
-chown -R daytonah:daytonah /var/dnah
+mkdir -p /var/platinum/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wireguard,builds}
+chown -R daytonah:daytonah /var/platinum
 
 log "8/10 disable services we don't need"
 systemctl mask snapd.service snapd.socket snapd.seeded.service 2>/dev/null || true
@@ -232,10 +232,10 @@ if [ "$HOST_ROLE" = "sandbox" ]; then
   log "10/11 Postgres skipped (PT_HOST_ROLE=sandbox)"
 else
   log "10/11 local Postgres for dev (managed Postgres can replace later)"
-  # Generate a fresh DB password if /etc/dnah/postgres-password doesn't exist.
+  # Generate a fresh DB password if /etc/platinum/postgres-password doesn't exist.
   # Lives outside /opt/platinum so re-running bootstrap doesn't rotate it.
-  install -d -m 0750 -o root -g root /etc/dnah
-  PG_PW_FILE=/etc/dnah/postgres-password
+  install -d -m 0750 -o root -g root /etc/platinum
+  PG_PW_FILE=/etc/platinum/postgres-password
   if [ ! -f "$PG_PW_FILE" ]; then
     install -m 0600 -o root -g root /dev/null "$PG_PW_FILE"
     openssl rand -hex 32 > "$PG_PW_FILE"
@@ -288,10 +288,10 @@ cat <<EOF
       sudo bash infra/03-network.sh       # bridge + nft NAT + systemd unit
       sudo bash infra/ch/install.sh       # cloud-hypervisor + virtiofsd
 
-   Then write /etc/dnah/control-plane.env (template in
+   Then write /etc/platinum/control-plane.env (template in
    infra/systemd/platinum-control-plane.service) using:
 
-      DATABASE_URL=postgres://daytonah_admin:${PG_PW:-<see-/etc/dnah/postgres-password>}@127.0.0.1:5432/daytonah
+      DATABASE_URL=postgres://daytonah_admin:${PG_PW:-<see-/etc/platinum/postgres-password>}@127.0.0.1:5432/daytonah
 
    …then enable the services:
 

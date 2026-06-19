@@ -236,14 +236,14 @@ export async function resolveImageSpecToTemplate(
   // rejects uppercase (orgId ULIDs are uppercase by convention). ULIDs are
   // case-insensitive in semantics so this stays unique.
   const tplDirName = auth.role === 'admin' ? name : `${auth.orgId}__${name}`.toLowerCase();
-  const rootfsPath = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
+  const rootfsPath = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
 
   await db.insert(templates).values({
     id: tplId,
     orgId: orgScope,
     name, version: '1.0.0',
     region: spec.region ?? host.region ?? null,
-    kernelPath: '/var/dnah/data/templates/_kernel/vmlinux',
+    kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
     rootfsPath,
     // Pin to the build host — rootfs is host-local (v1, no shared storage).
     // Sandboxes from this template MUST schedule onto this host or the boot
@@ -526,12 +526,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const tplId = `tpl_${ulid()}`;
     // Org-scoped templates land under org-prefixed dirs so two orgs can't
     // collide on the same template name. Admin/global templates keep the flat
-    // /var/dnah/data/templates/<name>/ layout for backwards compat.
+    // /var/platinum/data/templates/<name>/ layout for backwards compat.
     // Lowercased because podman uses this as the image tag and rejects upper
     // (orgId ULIDs are uppercase). ULIDs are case-insensitive, stays unique.
     const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
-    const expectedRootfs = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
-    const expectedKernel = '/var/dnah/data/templates/_kernel/vmlinux';
+    const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
+    const expectedKernel = '/var/platinum/data/templates/_kernel/vmlinux';
 
     await db.insert(templates).values({
       id: tplId,
@@ -561,7 +561,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       op: 'template.build_from_image',
       payload: {
         templateId: tplId,
-        // templateName here = the on-disk dir name (under /var/dnah/data/templates/),
+        // templateName here = the on-disk dir name (under /var/platinum/data/templates/),
         // which is org-prefixed for non-admin builds to avoid name collisions.
         templateName: tplDirName,
         image: body.image,
@@ -635,13 +635,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const tplId = `tpl_${ulid()}`;
     // Lowercased — see /from-image comment. podman image tags reject uppercase.
     const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
-    const rootfsPath = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
+    const rootfsPath = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     await db.insert(templates).values({
       id: tplId,
       orgId: auth.role === 'admin' ? null : auth.orgId,
       name: body.name, version: body.version,
       region: body.region ?? host.region ?? null,
-      kernelPath: '/var/dnah/data/templates/_kernel/vmlinux',
+      kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
       rootfsPath,
       defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
       state: 'building',
@@ -734,13 +734,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const tplId = `tpl_${ulid()}`;
     const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
-    const expectedRootfs = `/var/dnah/data/templates/${tplDirName}/rootfs.ext4`;
+    const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     await db.insert(templates).values({
       id: tplId,
       orgId: auth.role === 'admin' ? null : auth.orgId,
       name: body.name, version: '1.0.0',
       region: body.region ?? host.region ?? null,
-      kernelPath: '/var/dnah/data/templates/_kernel/vmlinux',
+      kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
       rootfsPath: expectedRootfs,
       defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
       state: 'building',
@@ -841,7 +841,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Refuse while a build is actually in flight. Deprecating a building row
     // frees its name, and the rootfs dir is derived from the name — a same-name
     // rebuild would race the still-running build writing the SAME
-    // /var/dnah/data/templates/<dir>/rootfs.ext4. Gate on the host command,
+    // /var/platinum/data/templates/<dir>/rootfs.ext4. Gate on the host command,
     // not on state='building' alone: a stuck row whose build command already
     // went terminal (host lost, visibility timeout) has nothing running and
     // must stay deletable — DELETE is the only escape hatch while builds have
@@ -933,8 +933,8 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
     // The snapshot's manifest_key is the on-disk path; rootfs lives next to it.
     const tplId = `tpl_${ulid()}`;
-    const rootfsPath = (snap as any).manifestKey ?? `/var/dnah/data/snapshots/${snap.sandboxId}/${snap.id}/rootfs-template.ext4`;
-    const kernelPath = '/var/dnah/data/templates/_kernel/vmlinux';
+    const rootfsPath = (snap as any).manifestKey ?? `/var/platinum/data/snapshots/${snap.sandboxId}/${snap.id}/rootfs-template.ext4`;
+    const kernelPath = '/var/platinum/data/templates/_kernel/vmlinux';
     await db.insert(templates).values({
       id: tplId, name: body.name, version: body.version ?? '1.0.0',
       kernelPath, rootfsPath,
