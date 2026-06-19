@@ -151,45 +151,60 @@ id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/pl
 usermod -a -G kvm platinum || true
 ok "user 'platinum' present (in kvm group)"
 
-log "7/10 Data dir at /var/platinum/data (XFS-loop with reflink=1 inside the RAID1 root)"
-# Scaleway defaults use both NVMes in software RAID1 — we can't claim a raw disk.
-# Workaround: create a sparse XFS file with reflink=1 and loop-mount it.
-# Lose: tiny perf vs raw block. Keep: reflink semantics for fast template clones.
-DATA_IMG="/var/platinum/data.xfs"
-# 1 TiB default — a busy host churns 25-50 GB/day in failed-start rootfs copies
-# plus per-sandbox snapshots before the reaper catches up. 300 GB filled in
-# under a day under stress and bricked every spawn with ENOSPC.
-DATA_SIZE_GB="${DATA_DISK_SIZE_GB:-1024}"
-if ! mountpoint -q /var/platinum/data; then
-  if [ ! -f "$DATA_IMG" ]; then
-    mkdir -p /var/platinum
-    truncate -s "${DATA_SIZE_GB}G" "$DATA_IMG"
-    mkfs.xfs -m reflink=1 -f "$DATA_IMG" >/dev/null
-    ok "Created ${DATA_SIZE_GB} GB XFS image with reflink=1"
+log "7/10 Data dir at /var/platinum/data (reflink=1 for sub-second CoW template clones)"
+# Disk strategy — use the FULL disk, two auto-detected paths (docs/host-disk-layout.md):
+#
+#  (A) NATIVE (preferred — full 2-drive capacity): if the OS was installed with a
+#      dedicated data volume labelled `platinum-data` (the bulk of BOTH NVMes as one
+#      partition / md-RAID0 / lvm), use it directly as xfs reflink=1 — no loop, best
+#      I/O, the WHOLE disk. New nodes SHOULD ship this way: a tiny mirrored OS slice +
+#      the rest of both drives as one big `platinum-data` volume = ~7.5 TB usable.
+#
+#  (B) LOOP FALLBACK (stock Scaleway install): the default Elastic Metal install
+#      RAID1-mirrors both NVMes into one ext4 root, and ext4 has NO reflink. Rather
+#      than reinstall, host one xfs(reflink=1) image on the root fs, loop-mount it, and
+#      size it to the WHOLE filesystem minus a 10% (>=80 GB) OS reserve. NO hardcoded
+#      cap (the old fixed 1 TiB stranded most of a multi-TB host — 957 GB of 3.5 TB);
+#      a re-run grows it online. This uses all the install exposes (~half the raw disk,
+#      since RAID1 mirrors it) — reclaiming the mirrored half = reinstall with the (A)
+#      layout. Override the loop size with DATA_DISK_SIZE_GB only to pin smaller.
+mkdir -p /var/platinum/data
+DATA_DEV="$(blkid -L platinum-data 2>/dev/null || true)"
+if [ -n "$DATA_DEV" ]; then
+  # ── (A) native dedicated data volume — full disk, no loop ──
+  blkid "$DATA_DEV" 2>/dev/null | grep -q 'TYPE="xfs"' || { mkfs.xfs -m reflink=1 -f "$DATA_DEV" >/dev/null; ok "Formatted $DATA_DEV (xfs reflink=1)"; }
+  grep -q " /var/platinum/data " /etc/fstab || echo "LABEL=platinum-data /var/platinum/data xfs defaults,noatime,nodiratime 0 0" >> /etc/fstab
+  mountpoint -q /var/platinum/data || mount /var/platinum/data
+  ok "/var/platinum/data on NATIVE xfs reflink ($DATA_DEV — full disk)"
+else
+  # ── (B) auto-full xfs loop image on the root fs ──
+  DATA_IMG="/var/platinum/data.xfs"
+  data_parent=$(dirname "$DATA_IMG")
+  fs_total_gb=$(df --block-size=G --output=size "$data_parent" 2>/dev/null | tail -1 | tr -dc '0-9')
+  os_reserve_gb=$(( ${fs_total_gb:-0} / 10 )); [ "$os_reserve_gb" -lt 80 ] && os_reserve_gb=80
+  auto_gb=$(( ${fs_total_gb:-0} - os_reserve_gb ))
+  [ "${auto_gb:-0}" -lt 256 ] && auto_gb=512   # df failed / tiny fs -> safe floor, never a sliver
+  DATA_SIZE_GB="${DATA_DISK_SIZE_GB:-$auto_gb}"
+  if ! mountpoint -q /var/platinum/data; then
+    if [ ! -f "$DATA_IMG" ]; then
+      truncate -s "${DATA_SIZE_GB}G" "$DATA_IMG"
+      mkfs.xfs -m reflink=1 -f "$DATA_IMG" >/dev/null
+      ok "Created ${DATA_SIZE_GB} GB xfs loop image (reflink=1; no native data vol present)"
+    fi
+    grep -q "$DATA_IMG /var/platinum/data " /etc/fstab || \
+      echo "$DATA_IMG /var/platinum/data xfs loop,defaults,noatime,nodiratime 0 0" >> /etc/fstab
+    mount /var/platinum/data || mount -o loop "$DATA_IMG" /var/platinum/data
+    ok "/var/platinum/data mounted (xfs reflink=1 loop, ${DATA_SIZE_GB}G)"
   fi
-  mkdir -p /var/platinum/data
-  grep -q "$DATA_IMG /var/platinum/data " /etc/fstab || \
-    echo "$DATA_IMG /var/platinum/data xfs loop,defaults,noatime,nodiratime 0 0" >> /etc/fstab
-  mount /var/platinum/data || mount -o loop "$DATA_IMG" /var/platinum/data
-  ok "/var/platinum/data mounted (XFS reflink=1)"
-fi
-
-# Auto-grow an existing image up to DATA_SIZE_GB. Lets us bump the default and
-# have re-runs upgrade existing hosts without manual ops. XFS supports online
-# grow; we extend the backing file → refresh the loop device → xfs_growfs.
-if mountpoint -q /var/platinum/data; then
-  cur_bytes=$(stat -c %s "$DATA_IMG" 2>/dev/null || echo 0)
-  want_bytes=$(( DATA_SIZE_GB * 1024 * 1024 * 1024 ))
-  if [ "$cur_bytes" -lt "$want_bytes" ]; then
-    log "Growing $DATA_IMG: $((cur_bytes / 1024 / 1024 / 1024))G → ${DATA_SIZE_GB}G (online)"
-    truncate -s "${DATA_SIZE_GB}G" "$DATA_IMG"
-    loop_dev=$(losetup -j "$DATA_IMG" | head -1 | cut -d: -f1)
-    if [ -n "$loop_dev" ]; then
-      losetup -c "$loop_dev"
-      xfs_growfs /var/platinum/data >/dev/null
-      ok "XFS grown to ${DATA_SIZE_GB}G on $loop_dev"
-    else
-      warn "could not find loop device for $DATA_IMG — re-mount may be needed"
+  # Online auto-grow to the full fs on every re-run.
+  if mountpoint -q /var/platinum/data; then
+    cur_bytes=$(stat -c %s "$DATA_IMG" 2>/dev/null || echo 0)
+    want_bytes=$(( DATA_SIZE_GB * 1024 * 1024 * 1024 ))
+    if [ "$cur_bytes" -lt "$want_bytes" ]; then
+      log "Growing $DATA_IMG: $((cur_bytes / 1024 / 1024 / 1024))G -> ${DATA_SIZE_GB}G (online)"
+      truncate -s "${DATA_SIZE_GB}G" "$DATA_IMG"
+      loop_dev=$(losetup -j "$DATA_IMG" | head -1 | cut -d: -f1)
+      if [ -n "$loop_dev" ]; then losetup -c "$loop_dev"; xfs_growfs /var/platinum/data >/dev/null; ok "XFS grown to ${DATA_SIZE_GB}G on $loop_dev"; else warn "no loop device for $DATA_IMG — re-mount may be needed"; fi
     fi
   fi
 fi
