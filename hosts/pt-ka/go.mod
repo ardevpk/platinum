@@ -1,3 +1,3 @@
-module github.com/kortix-ai/platinum/hosts/dnah-ka
+module github.com/kortix-ai/platinum/hosts/pt-ka
 
 go 1.22
