@@ -2543,6 +2543,138 @@ function UsageHistoryChart({ api, authedAt }) {
   );
 }
 
+// ── prepaid credits panel ──────────────────────────────────────────
+// Balance + credit-pack purchase (Stripe hosted Checkout) + ledger. Shown at
+// the top of the Billing tab. Buying a pack POSTs /v1/billing/checkout and
+// redirects the browser to Stripe; on return the dashboard lands on
+// /dashboard?billing=success|cancel which we detect here to toast + refetch.
+function CreditsPanel({ api, authedAt }) {
+  const [account, setAccount] = useState(null);
+  const [packs, setPacks] = useState(null);
+  const [custom, setCustom] = useState(null);   // { enabled, min_usd, max_usd }
+  const [ledger, setLedger] = useState(null);
+  const [sel, setSel] = useState(null);         // selected pack id, or 'custom'
+  const [customUsd, setCustomUsd] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const refresh = () => {
+    api.get('/v1/billing/account').then(setAccount).catch(() => {});
+    api.get('/v1/billing/credit-packs').then(r => { setPacks(r.packs || []); setCustom(r.custom || null); }).catch(() => {});
+    api.get('/v1/billing/ledger?limit=8').then(r => setLedger(r.ledger || [])).catch(() => {});
+  };
+  useEffect(refresh, [api, authedAt]);
+
+  // One-shot: read ?billing= from the Stripe redirect, toast, clean the URL.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const p = new URLSearchParams(window.location.search).get('billing');
+    if (!p) return;
+    if (p === 'success') { toast.success('Payment received — credits added.'); refresh(); }
+    else if (p === 'cancel') { toast.error('Checkout canceled — no charge made.'); }
+    const u = new URL(window.location.href); u.searchParams.delete('billing');
+    window.history.replaceState({}, '', u.toString());
+  }, []);
+
+  // Resolve the currently selected purchase → { usd, body } or null if invalid.
+  const resolve = () => {
+    if (sel === 'custom') {
+      const amt = parseFloat(customUsd);
+      if (!custom || !isFinite(amt) || amt < custom.min_usd || amt > custom.max_usd) return null;
+      return { usd: amt, body: { amount_usd: Math.round(amt * 100) / 100 } };
+    }
+    const p = (packs || []).find(x => x.id === sel);
+    return p ? { usd: p.usd, body: { pack_id: p.id } } : null;
+  };
+  const picked = resolve();
+
+  const buy = async () => {
+    if (!picked) return;
+    setBusy(true);
+    try {
+      const { url } = await api.post('/v1/billing/checkout', picked.body);
+      if (url) window.location.assign(url);
+    } catch (e) { /* useApi already toasts */ }
+    finally { setBusy(false); }
+  };
+
+  const balanceUsd = account ? Number(account.balance_usd || 0) : null;
+  const low = balanceUsd != null && balanceUsd <= 0;
+  const tile = (selected) =>
+    'frame px-3 py-3 text-left transition-colors ' +
+    (selected ? 'border-brand-500 bg-zinc-900/60' : 'frame-hover bg-black hover:bg-zinc-950');
+
+  return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
+    // ── balance ──
+    h('div', { className: 'flex items-end justify-between gap-4 mb-5' },
+      h('div', null,
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'credit balance'),
+        h('div', { className: 'text-4xl tabular-nums leading-none ' + (low ? 'text-red-400' : 'text-brand-500') },
+          balanceUsd == null ? '—' : '$' + balanceUsd.toFixed(2)),
+      ),
+      low && h('div', { className: 'badge b-err text-[11px]' }, 'out of credits'),
+    ),
+
+    // ── add credits ──
+    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'add credits'),
+    h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
+      (packs || []).map(p =>
+        h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
+          h('div', { className: 'text-lg tabular-nums text-brand-500 leading-none' }, '$' + p.usd),
+          h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
+        ),
+      ),
+      custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
+        h('div', { className: 'text-lg text-brand-500 leading-none' }, 'Custom'),
+        h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, `$${custom.min_usd}–$${custom.max_usd}`),
+      ),
+    ),
+
+    // custom amount input (only when the Custom tile is active)
+    sel === 'custom' && custom && h('div', { className: 'flex items-center gap-2 mb-3 max-w-[260px]' },
+      h('div', { className: 'relative flex-1' },
+        h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+        h('input', {
+          type: 'number', min: custom.min_usd, max: custom.max_usd, step: '1',
+          value: customUsd, onChange: e => setCustomUsd(e.target.value),
+          placeholder: String(custom.min_usd), className: 'input', style: { paddingLeft: '1.5rem' },
+        }),
+      ),
+    ),
+
+    h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-platinum' },
+      h('span', { className: 'btn-cta-label' },
+        busy ? 'redirecting…' : (picked ? `Add $${picked.usd} in credits` : 'Select an amount'),
+        !busy && picked && h('span', { className: 'btn-cta-arrow' }, '→'),
+      ),
+    ),
+    h('div', { className: 'text-[11px] text-zinc-600 mt-2.5' },
+      'Secure checkout by Stripe. Credits are drawn down as your sandboxes run.'),
+
+    // ── recent activity ──
+    ledger && ledger.length > 0 && h('div', { className: 'mt-6' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'recent activity'),
+      h('div', { className: 'frame divide-y divide-zinc-900' },
+        ledger.map(r => {
+          const d = r.created_at ? new Date(String(r.created_at).replace(' ', 'T')) : null;
+          const when = d && !isNaN(d.getTime())
+            ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' +
+              d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+            : '';
+          const label = r.type === 'usage' ? 'usage' : r.type === 'purchase' ? 'purchase' : r.type;
+          return h('div', { key: r.id, className: 'flex items-center justify-between px-3 py-2 text-[12px]' },
+            h('span', { className: 'flex items-center gap-2 min-w-0' },
+              h('span', { className: 'badge b-mut shrink-0' }, label),
+              h('span', { className: 'text-zinc-500 truncate' }, when),
+            ),
+            h('span', { className: 'tabular-nums shrink-0 ' + (r.amount_usd >= 0 ? 'text-emerald-400' : 'text-zinc-300') },
+              (r.amount_usd >= 0 ? '+' : '−') + '$' + Math.abs(r.amount_usd).toFixed(r.type === 'usage' ? 4 : 2)),
+          );
+        }),
+      ),
+    ),
+  );
+}
+
 // ── billing tab ────────────────────────────────────────────────────
 function Billing({ api, authedAt }) {
   const [usage, setUsage] = useState(null);
@@ -2584,6 +2716,8 @@ function Billing({ api, authedAt }) {
   ];
 
   return h(React.Fragment, null,
+    h(CreditsPanel, { api, authedAt }),
+
     h('div', { className: 'text-[13px] text-zinc-500 mb-1' }, 'Rolled up from ',
       h('code', { className: 'text-zinc-300' }, 'sandbox.create'), ' / ',
       h('code', { className: 'text-zinc-300' }, 'sandbox.uptime'), ' events (60s sampler).'),

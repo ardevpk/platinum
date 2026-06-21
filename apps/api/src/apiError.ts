@@ -66,6 +66,7 @@ export const ErrorCodes = {
   OPERATION_IN_PROGRESS: 'operation_in_progress',
   CAPACITY_EXHAUSTED: 'capacity_exhausted',
   CREATION_DISABLED: 'creation_disabled',
+  INSUFFICIENT_CREDITS: 'insufficient_credits',
   RUNTIME_NOT_IMPLEMENTED: 'runtime_not_implemented',
   GPU_NOT_ENABLED: 'gpu_not_enabled',
   // templates
