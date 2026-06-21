@@ -26,10 +26,20 @@ import { err } from '../apiError';
 import type { AuthCtx } from '../auth';
 
 type CreditPack = { id: string; usd: number; bonus_pct?: number };
+type CustomAmountCfg = { enabled: boolean; min_usd: number; max_usd: number };
 
 function packs(): CreditPack[] {
   const raw = cfgJson<CreditPack[]>(K.CREDIT_PACKS);
   return Array.isArray(raw) ? raw : [];
+}
+
+function customCfg(): CustomAmountCfg {
+  const c = cfgJson<CustomAmountCfg>(K.CUSTOM_AMOUNT);
+  return {
+    enabled: !!c?.enabled,
+    min_usd: Number.isFinite(c?.min_usd) ? c.min_usd : 5,
+    max_usd: Number.isFinite(c?.max_usd) ? c.max_usd : 1000,
+  };
 }
 
 // Credit a buyer receives for a pack, in µ$: usd × (1 + bonus%) × 1e6.
@@ -84,34 +94,63 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         bonus_pct: p.bonus_pct ?? 0,
         credit_usd: packCreditMicros(p) / 1_000_000,
       })),
+      custom: customCfg(),
     }),
   )
 
+  // Start a checkout. Accepts EITHER a fixed pack ({pack_id}) OR a custom
+  // amount ({amount_usd}). Custom amounts are credited 1:1 (no bonus) and must
+  // fall within billing.custom_amount {min,max}.
   .post('/checkout', async (c) => {
     const auth = c.get('auth');
-    const { pack_id } = z.object({ pack_id: z.string() }).parse(await c.req.json());
-    const pack = packs().find((p) => p.id === pack_id);
-    if (!pack) return err(c, 400, 'bad_request', `unknown credit pack '${pack_id}'`);
+    const body = z.object({
+      pack_id: z.string().optional(),
+      amount_usd: z.number().positive().optional(),
+    }).refine((b) => !!b.pack_id !== (b.amount_usd != null), {
+      message: 'provide exactly one of pack_id or amount_usd',
+    }).parse(await c.req.json());
+
+    // Resolve what to charge + how much credit to grant.
+    let label: string, usd: number, creditMicros: number, metaPackId: string;
+    if (body.pack_id) {
+      const pack = packs().find((p) => p.id === body.pack_id);
+      if (!pack) return err(c, 400, 'bad_request', `unknown credit pack '${body.pack_id}'`);
+      label = `Platinum credits — ${pack.id} ($${pack.usd})`;
+      usd = pack.usd;
+      creditMicros = packCreditMicros(pack);
+      metaPackId = pack.id;
+    } else {
+      const cfg = customCfg();
+      const amt = body.amount_usd!;
+      if (!cfg.enabled) return err(c, 400, 'bad_request', 'custom amounts are disabled');
+      if (amt < cfg.min_usd || amt > cfg.max_usd) {
+        return err(c, 400, 'bad_request', `amount must be between $${cfg.min_usd} and $${cfg.max_usd}`);
+      }
+      // Round to whole cents so the Stripe charge and the credit match exactly.
+      usd = Math.round(amt * 100) / 100;
+      label = `Platinum credits — custom ($${usd})`;
+      creditMicros = Math.round(usd * 1_000_000);
+      metaPackId = 'custom';
+    }
 
     let url: string | null;
     try {
-      const customerId = await getOrCreateStripeCustomer(auth.orgId, auth.userId ? undefined : undefined);
+      const customerId = await getOrCreateStripeCustomer(auth.orgId);
       const origin = appOrigin(c);
       const session = await getStripe().checkout.sessions.create({
         mode: 'payment',
         customer: customerId,
-        // Inline price_data — no pre-created Stripe Price object needed. The
-        // pack's USD price is charged; credit_micros in metadata is what the
-        // webhook grants on completion.
+        // Inline price_data — no pre-created Stripe Price object needed. usd is
+        // charged; credit_micros in metadata is what the webhook grants on completion.
         line_items: [{
           quantity: 1,
           price_data: {
             currency: 'usd',
-            unit_amount: Math.round(pack.usd * 100), // cents
-            product_data: { name: `Platinum credits — ${pack.id} ($${pack.usd})` },
+            unit_amount: Math.round(usd * 100), // cents
+            product_data: { name: label },
           },
         }],
-        metadata: { org_id: auth.orgId, pack_id: pack.id, credit_micros: String(packCreditMicros(pack)) },
+        metadata: { org_id: auth.orgId, pack_id: metaPackId, credit_micros: String(creditMicros) },
         success_url: `${origin}/dashboard?billing=success`,
         cancel_url: `${origin}/dashboard?billing=cancel`,
       });
