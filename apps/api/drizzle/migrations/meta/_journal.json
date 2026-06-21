@@ -50,6 +50,13 @@
       "when": 1782000000000,
       "tag": "0006_reconcile_drift",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1782027244395,
+      "tag": "0007_noisy_catseye",
+      "breakpoints": true
     }
   ]
 }

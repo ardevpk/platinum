@@ -593,6 +593,59 @@ export const billingEvents = pgTable('billing_events', {
   tsIdx: index('billing_ts_idx').on(t.ts.desc().nullsFirst()),
 }));
 
+// ── Prepaid credits / Stripe billing ─────────────────────────────────────
+// The org (bauth_organization) is the billable entity. An org buys credit
+// packs via Stripe Checkout; credits are a micro-dollar balance the 60s usage
+// sampler (billing.ts) draws down. All amounts are µ$ (micro-dollars), the
+// SAME unit billing_events already emits — no conversions anywhere.
+
+// One Stripe customer per org. Created lazily on first checkout.
+export const billingCustomers = pgTable('billing_customers', {
+  orgId:            text('org_id').primaryKey().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  stripeCustomerId: text('stripe_customer_id').notNull().unique('billing_customers_stripe_customer_id_key'),
+  email:            text('email'),
+  createdAt:        timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// The org's live credit balance (µ$). Absent row == zero balance. auto_topup_*
+// columns are scaffolding for the phase-2 off-session recharge; v1 only stores
+// the settings (the actual charge is not wired yet).
+export const creditAccounts = pgTable('credit_accounts', {
+  orgId:                    text('org_id').primaryKey().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  balanceMicros:            bigint('balance_micros', { mode: 'number' }).notNull().default(0),
+  autoTopupEnabled:         boolean('auto_topup_enabled').notNull().default(false),
+  autoTopupThresholdMicros: bigint('auto_topup_threshold_micros', { mode: 'number' }),
+  autoTopupAmountMicros:    bigint('auto_topup_amount_micros', { mode: 'number' }),
+  updatedAt:                timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+// Append-only credit ledger: one row per balance change. amount_micros is
+// SIGNED (+ grant / − usage). balance_after_micros snapshots the running
+// balance for audit. stripe_event_id is UNIQUE — it is the webhook-idempotency
+// guard: a redelivered Stripe event can't double-grant because the INSERT
+// conflicts. NULL for usage rows (no Stripe event drives them).
+export const creditLedger = pgTable('credit_ledger', {
+  id:                 text('id').primaryKey(),
+  orgId:              text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  amountMicros:       bigint('amount_micros', { mode: 'number' }).notNull(),
+  balanceAfterMicros: bigint('balance_after_micros', { mode: 'number' }).notNull(),
+  type:               text('type').notNull(), // 'purchase' | 'usage' | 'grant' | 'refund' | 'topup'
+  description:        text('description'),
+  stripeEventId:      text('stripe_event_id').unique('credit_ledger_stripe_event_id_key'),
+  metadata:           jsonb('metadata').$type<Record<string, unknown>>().default({}),
+  createdAt:          timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgTimeIdx: index('credit_ledger_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
+}));
+
+// Processed Stripe webhook event ids — dedup for events that DON'T grant
+// credits (the ledger's unique covers those). Insert-or-skip before handling.
+export const stripeWebhookEvents = pgTable('stripe_webhook_events', {
+  eventId:     text('event_id').primaryKey(),
+  type:        text('type').notNull(),
+  processedAt: timestamp('processed_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 // Public status-page samples: one row per component per 60s (status.ts). The
 // (component, ts) PK doubles as the read index for the per-component uptime
 // aggregate. Append-only, self-purged to 95 days.

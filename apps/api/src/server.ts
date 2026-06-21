@@ -14,9 +14,11 @@ import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
+import { billingRoute } from './api/billing';
+import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
-import { startBillingSampler, getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from './billing';
+import { startBillingSampler } from './billing';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
@@ -630,6 +632,11 @@ const authMiddleware = async (c: any, next: any) => {
 // stays valid for old tabs but the dashboard will cut over fully.
 app.all('/api/auth/*', async (c: any) => betterAuth.handler(c.req.raw));
 
+// Stripe webhook — PUBLIC, registered BEFORE the /v1/* authMiddleware so it
+// bypasses auth (Stripe authenticates via its signature, verified inside the
+// handler against the raw body). Must come before the app.use below.
+app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
+
 app.use('/v1/*', authMiddleware);
 app.use('/internal/*', authMiddleware);
 // /internal/* must additionally be admin-role (host-agent uses ADMIN_TOKEN).
@@ -671,6 +678,7 @@ app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/templates', templatesRoute);
 app.route('/v1/volumes', volumesRoute);
 app.route('/v1/webhooks', webhooksRoute);
+app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 
 // Identity probe — UI uses this to know what the current token is allowed
@@ -793,25 +801,7 @@ app.get('/v1/capacity', async (c) => {
   });
 });
 
-// Billing roll-up. Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
-app.get('/v1/billing/usage', async (c) => {
-  const auth = c.get('auth');
-  const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
-  const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
-  // ?series=hour|day → time-bucketed series for the usage-over-time chart.
-  // Whitelisted server-side; anything else falls through to the roll-up.
-  const series = c.req.query('series');
-  if (series === 'hour' || series === 'day') {
-    return c.json(await getOrgUsageSeries(orgId, since, series));
-  }
-  // ?group=sandbox → per-sandbox breakdown ("which of my sandboxes cost what")
-  // instead of the org-total roll-up. Optional ?limit (capped at 1000).
-  if (c.req.query('group') === 'sandbox') {
-    const limit = c.req.query('limit') ? parseInt(c.req.query('limit')!) : undefined;
-    return c.json(await getOrgUsageBySandbox(orgId, since, limit));
-  }
-  return c.json(await getOrgUsage(orgId, since));
-});
+// (GET /v1/billing/usage moved into the /v1/billing router — see src/api/billing.ts)
 
 // Prometheus exposition format. No auth (typical for scrape endpoints behind a private net).
 app.get('/metrics', async (c) => {

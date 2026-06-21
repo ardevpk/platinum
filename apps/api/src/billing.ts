@@ -18,6 +18,7 @@ import { billingEvents, sandboxes } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, K } from './config';
+import { useCredits } from './credits';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
@@ -88,6 +89,10 @@ export async function emitDelete(orgId: string, sandboxId: string, cpu: number, 
 }
 
 async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramMb: number, seconds: number): Promise<void> {
+  const cpuQty = seconds * cpu;
+  const cpuPrice = cfgNumber(K.CPU_PRICE);
+  const ramQty = Math.round(seconds * ramMb / 1024);
+  const ramPrice = Math.round(cfgNumber(K.RAM_PRICE));
   try {
     await db.insert(billingEvents).values([
       {
@@ -95,8 +100,8 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
         orgId, sandboxId, eventType: 'sandbox.uptime',
         sizeClass: 'cpu',
         storageTier: null,
-        quantity: seconds * cpu,
-        unitPriceMicros: cfgNumber(K.CPU_PRICE),
+        quantity: cpuQty,
+        unitPriceMicros: cpuPrice,
         ts: new Date(),
       },
       {
@@ -110,13 +115,29 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
         // expensive to undercut the market. GiB-seconds keeps full precision in
         // quantity and lets the price be a clean small integer (cost = gib_s ×
         // price µ$). Read-back handles both 'ram_mb' (×10) and 'ram_gib' (×1024).
-        quantity: Math.round(seconds * ramMb / 1024),
-        unitPriceMicros: Math.round(cfgNumber(K.RAM_PRICE)),
+        quantity: ramQty,
+        unitPriceMicros: ramPrice,
         ts: new Date(),
       },
     ]);
   } catch (e: any) {
     console.warn(`[billing] insert err: ${e.message}`);
+  }
+  // Draw the same µ$ down from the org's prepaid credit balance. Gated by
+  // flags.billing_enforced so OFF == today's behavior exactly (events still
+  // written above, balance untouched). Never let an accounting failure break
+  // the sampler — catch + log like the inserts above.
+  await debitCredits(orgId, cpuQty * cpuPrice + ramQty * ramPrice, sandboxId);
+}
+
+// Shared credit-debit for a computed µ$ amount. No-op unless billing is enforced.
+async function debitCredits(orgId: string, micros: number, sandboxId: string): Promise<void> {
+  if (!cfgBool(K.BILLING_ENFORCED)) return;
+  if (!(micros > 0)) return;
+  try {
+    await useCredits({ orgId, amountMicros: Math.round(micros), description: 'sandbox usage', metadata: { sandboxId } });
+  } catch (e: any) {
+    console.warn(`[billing] credit debit err: ${e.message}`);
   }
 }
 
@@ -128,6 +149,8 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
 // zero that bit the old ram_mb rows (storage at 90 µ$/GiB-h = 0.025 µ$/GiB-s).
 export async function emitStorageRow(orgId: string, sandboxId: string, diskGb: number, seconds: number): Promise<void> {
   if (diskGb <= 0 || seconds <= 0) return;
+  const qty = seconds * diskGb;          // GiB-seconds
+  const price = Math.round(cfgNumber(K.STORAGE_PRICE)); // µ$ per GiB-HOUR
   try {
     await db.insert(billingEvents).values({
       id: `bill_${ulid()}`,
@@ -135,13 +158,15 @@ export async function emitStorageRow(orgId: string, sandboxId: string, diskGb: n
       eventType: 'sandbox.uptime',
       sizeClass: 'storage',
       storageTier: 'local-nvme',
-      quantity: seconds * diskGb,
-      unitPriceMicros: Math.round(cfgNumber(K.STORAGE_PRICE)),
+      quantity: qty,
+      unitPriceMicros: price,
       ts: new Date(),
     });
   } catch (e: any) {
     console.warn(`[billing] storage insert err: ${e.message}`);
   }
+  // µ$ = GiB-seconds × per-GiB-HOUR price ÷ 3600 (same scaling the readers use).
+  await debitCredits(orgId, qty * price / 3600, sandboxId);
 }
 
 async function sampleUptime(): Promise<void> {

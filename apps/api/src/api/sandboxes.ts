@@ -721,6 +721,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     type SpawnOutcome =
       | { kind: 'cap_exceeded';      count: number; cap: number }
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
+      | { kind: 'insufficient_credits' }
       | { kind: 'volume_bad';        volId: string; state: string }
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
@@ -754,6 +755,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              AND state IN ('provisioning', 'starting')
         `) as any;
         if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
+
+        // Prepaid-credit gate. When billing is enforced, an org with a
+        // depleted balance can't spawn new sandboxes. Default OFF (flag) →
+        // no-op. Admins already skipped this whole block.
+        if (cfgBool(K.BILLING_ENFORCED)) {
+          const [{ balance }] = await tx.execute(sqlExpr`
+            SELECT COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${auth.orgId}), 0) AS balance
+          `) as any;
+          if (Number(balance) <= 0) { outcome = { kind: 'insufficient_credits' }; return; }
+        }
       }
 
       // Cold-boot path: resolve volumes (host-pin), schedule, INSERT.
@@ -997,6 +1008,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (outcome.kind === 'inflight_exceeded') {
       return c.json({ error: `too many starts in flight (${outcome.inflight}/${outcome.cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight: outcome.inflight, cap: outcome.cap }, 429);
+    }
+    if (outcome.kind === 'insufficient_credits') {
+      return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
     if (outcome.kind === 'volume_bad') {
       return c.json({ error: 'volume not available', volume_id: outcome.volId, state: outcome.state }, 409);

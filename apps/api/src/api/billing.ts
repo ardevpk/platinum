@@ -1,0 +1,159 @@
+// Billing router — prepaid credits over Stripe Checkout. Org-scoped via the
+// auth context the global authMiddleware set. Mounted at /v1/billing.
+//
+//   GET  /v1/billing/account        balance + auto-topup + customer presence
+//   GET  /v1/billing/credit-packs   purchasable packs (from admin config)
+//   POST /v1/billing/checkout       { pack_id } → Stripe hosted Checkout URL
+//   GET  /v1/billing/ledger         recent credit ledger rows
+//   POST /v1/billing/auto-topup     { enabled, threshold_usd, amount_usd }
+//   GET  /v1/billing/usage          metered-usage roll-up (moved from server.ts)
+//
+// The Stripe webhook that GRANTS credits on a completed checkout is a SEPARATE,
+// pre-auth route (see src/api/stripeWebhook.ts + its mount in server.ts) — it
+// can't live here because everything under /v1/* requires auth.
+
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { db } from '../db/client';
+import { billingCustomers } from '../db/schema';
+import { sql } from 'drizzle-orm';
+import { cfgJson } from '../config';
+import { K } from '../config';
+import { getStripe } from '../stripe';
+import { getAccount, getLedger, setAutoTopup } from '../credits';
+import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
+import { err } from '../apiError';
+import type { AuthCtx } from '../auth';
+
+type CreditPack = { id: string; usd: number; bonus_pct?: number };
+
+function packs(): CreditPack[] {
+  const raw = cfgJson<CreditPack[]>(K.CREDIT_PACKS);
+  return Array.isArray(raw) ? raw : [];
+}
+
+// Credit a buyer receives for a pack, in µ$: usd × (1 + bonus%) × 1e6.
+function packCreditMicros(p: CreditPack): number {
+  return Math.round(p.usd * (1 + (p.bonus_pct ?? 0) / 100) * 1_000_000);
+}
+
+// Find-or-create the org's Stripe customer, persisting the mapping.
+async function getOrCreateStripeCustomer(orgId: string, email?: string): Promise<string> {
+  const [row] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${orgId}`).limit(1);
+  if (row) return row.stripeCustomerId;
+  const customer = await getStripe().customers.create({ metadata: { org_id: orgId }, email });
+  await db.execute(sql`
+    INSERT INTO billing_customers (org_id, stripe_customer_id, email, created_at)
+    VALUES (${orgId}, ${customer.id}, ${email ?? null}, now())
+    ON CONFLICT (org_id) DO NOTHING
+  `);
+  // Re-read in case a concurrent request won the insert (keep one customer/org).
+  const [again] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${orgId}`).limit(1);
+  return again?.stripeCustomerId ?? customer.id;
+}
+
+// Where Stripe redirects back to after checkout. Honors PT_PUBLIC_APP_ORIGIN
+// (the dashboard origin) and falls back to the request's own origin.
+function appOrigin(c: any): string {
+  return process.env.PT_PUBLIC_APP_ORIGIN || new URL(c.req.url).origin;
+}
+
+export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  .get('/account', async (c) => {
+    const auth = c.get('auth');
+    const acct = await getAccount(auth.orgId);
+    const [cust] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${auth.orgId}`).limit(1);
+    return c.json({
+      balance_micros: acct.balanceMicros,
+      balance_usd: acct.balanceMicros / 1_000_000,
+      auto_topup: {
+        enabled: acct.autoTopupEnabled,
+        threshold_usd: acct.autoTopupThresholdMicros == null ? null : acct.autoTopupThresholdMicros / 1_000_000,
+        amount_usd: acct.autoTopupAmountMicros == null ? null : acct.autoTopupAmountMicros / 1_000_000,
+      },
+      has_customer: !!cust,
+    });
+  })
+
+  .get('/credit-packs', (c) =>
+    c.json({
+      packs: packs().map((p) => ({
+        id: p.id,
+        usd: p.usd,
+        bonus_pct: p.bonus_pct ?? 0,
+        credit_usd: packCreditMicros(p) / 1_000_000,
+      })),
+    }),
+  )
+
+  .post('/checkout', async (c) => {
+    const auth = c.get('auth');
+    const { pack_id } = z.object({ pack_id: z.string() }).parse(await c.req.json());
+    const pack = packs().find((p) => p.id === pack_id);
+    if (!pack) return err(c, 400, 'bad_request', `unknown credit pack '${pack_id}'`);
+
+    let url: string | null;
+    try {
+      const customerId = await getOrCreateStripeCustomer(auth.orgId, auth.userId ? undefined : undefined);
+      const origin = appOrigin(c);
+      const session = await getStripe().checkout.sessions.create({
+        mode: 'payment',
+        customer: customerId,
+        // Inline price_data — no pre-created Stripe Price object needed. The
+        // pack's USD price is charged; credit_micros in metadata is what the
+        // webhook grants on completion.
+        line_items: [{
+          quantity: 1,
+          price_data: {
+            currency: 'usd',
+            unit_amount: Math.round(pack.usd * 100), // cents
+            product_data: { name: `Platinum credits — ${pack.id} ($${pack.usd})` },
+          },
+        }],
+        metadata: { org_id: auth.orgId, pack_id: pack.id, credit_micros: String(packCreditMicros(pack)) },
+        success_url: `${origin}/dashboard?billing=success`,
+        cancel_url: `${origin}/dashboard?billing=cancel`,
+      });
+      url = session.url;
+    } catch (e: any) {
+      return err(c, 502, 'upstream_error', `Stripe checkout failed: ${e?.message ?? e}`);
+    }
+    if (!url) return err(c, 502, 'upstream_error', 'Stripe did not return a checkout URL');
+    return c.json({ url });
+  })
+
+  .get('/ledger', async (c) => {
+    const auth = c.get('auth');
+    const limit = c.req.query('limit') ? parseInt(c.req.query('limit')!) : undefined;
+    return c.json({ ledger: await getLedger(auth.orgId, limit) });
+  })
+
+  .post('/auto-topup', async (c) => {
+    const auth = c.get('auth');
+    const body = z.object({
+      enabled: z.boolean(),
+      threshold_usd: z.number().nonnegative().nullable().optional(),
+      amount_usd: z.number().positive().nullable().optional(),
+    }).parse(await c.req.json());
+    const toMicros = (v: number | null | undefined) => (v == null ? null : Math.round(v * 1_000_000));
+    await setAutoTopup(auth.orgId, body.enabled, toMicros(body.threshold_usd), toMicros(body.amount_usd));
+    return c.json({ ok: true });
+  })
+
+  // Metered-usage roll-up (moved from server.ts to consolidate /v1/billing).
+  // Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
+  .get('/usage', async (c) => {
+    const auth = c.get('auth');
+    const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
+    const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
+    const series = c.req.query('series');
+    if (series === 'hour' || series === 'day') {
+      return c.json(await getOrgUsageSeries(orgId, since, series));
+    }
+    if (c.req.query('group') === 'sandbox') {
+      const limit = c.req.query('limit') ? parseInt(c.req.query('limit')!) : undefined;
+      return c.json(await getOrgUsageBySandbox(orgId, since, limit));
+    }
+    return c.json(await getOrgUsage(orgId, since));
+  });
