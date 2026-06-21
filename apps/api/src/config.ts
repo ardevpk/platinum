@@ -110,6 +110,10 @@ export const REGISTRY: Record<string, CfgDef> = {
     { id: 'pro',     usd: 50,  bonus_pct: 5 },
     { id: 'scale',   usd: 200, bonus_pct: 10 },
   ], category: 'billing', description: 'Purchasable credit packs: [{"id":"...","usd":N,"bonus_pct":M}]. Org is credited usd×(1+bonus_pct/100) on purchase.' },
+  // Custom "enter any amount" top-up alongside the fixed packs. enabled=false
+  // hides it; min/max bound what a buyer may enter (no bonus on custom amounts).
+  'billing.custom_amount':  { type: 'json',   default: { enabled: true, min_usd: 5, max_usd: 1000 },
+    category: 'billing', description: 'Custom credit top-up: {"enabled":bool,"min_usd":N,"max_usd":M}. Lets buyers enter any amount in [min,max]; credited 1:1 (no bonus).' },
 };
 
 // Key constants so wiring code can't typo a key (a typo would silently read the
@@ -132,6 +136,7 @@ export const K = {
   TIERS:            'limits.tiers',
   BILLING_ENFORCED: 'flags.billing_enforced',
   CREDIT_PACKS:     'billing.credit_packs',
+  CUSTOM_AMOUNT:    'billing.custom_amount',
 } as const;
 
 const REFRESH_MS = 20_000;
