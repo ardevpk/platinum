@@ -106,10 +106,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   // via Stripe Checkout; the org receives usd × (1 + bonus_pct/100) of credit
   // (bonus_pct is a volume discount, optional). Edited live via the admin config.
   'billing.credit_packs':   { type: 'json',   default: [
-    { id: 'starter', usd: 10,  bonus_pct: 0 },
-    { id: 'pro',     usd: 50,  bonus_pct: 5 },
-    { id: 'scale',   usd: 200, bonus_pct: 10 },
-  ], category: 'billing', description: 'Purchasable credit packs: [{"id":"...","usd":N,"bonus_pct":M}]. Org is credited usd×(1+bonus_pct/100) on purchase.' },
+    { id: 'starter', usd: 10 },
+    { id: 'pro',     usd: 50 },
+    { id: 'scale',   usd: 200 },
+  ], category: 'billing', description: 'Purchasable credit packs: [{"id":"...","usd":N}]. Credited 1:1. (Optional bonus_pct per pack is supported but off by default — set it only if you want a volume discount.)' },
   // Custom "enter any amount" top-up alongside the fixed packs. enabled=false
   // hides it; min/max bound what a buyer may enter (no bonus on custom amounts).
   'billing.custom_amount':  { type: 'json',   default: { enabled: true, min_usd: 5, max_usd: 1000 },
