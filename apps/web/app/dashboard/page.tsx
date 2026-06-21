@@ -2543,6 +2543,87 @@ function UsageHistoryChart({ api, authedAt }) {
   );
 }
 
+// ── prepaid credits panel ──────────────────────────────────────────
+// Balance + credit-pack purchase (Stripe hosted Checkout) + ledger. Shown at
+// the top of the Billing tab. Buying a pack POSTs /v1/billing/checkout and
+// redirects the browser to Stripe; on return the dashboard lands on
+// /dashboard?billing=success|cancel which we detect here to toast + refetch.
+function CreditsPanel({ api, authedAt }) {
+  const [account, setAccount] = useState(null);
+  const [packs, setPacks] = useState(null);
+  const [ledger, setLedger] = useState(null);
+  const [busy, setBusy] = useState('');
+
+  const refresh = () => {
+    api.get('/v1/billing/account').then(setAccount).catch(() => {});
+    api.get('/v1/billing/credit-packs').then(r => setPacks(r.packs || [])).catch(() => {});
+    api.get('/v1/billing/ledger?limit=10').then(r => setLedger(r.ledger || [])).catch(() => {});
+  };
+  useEffect(refresh, [api, authedAt]);
+
+  // One-shot: read ?billing= from the Stripe redirect, toast, clean the URL.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const p = new URLSearchParams(window.location.search).get('billing');
+    if (!p) return;
+    if (p === 'success') { toast.success('Payment received — credits added.'); refresh(); }
+    else if (p === 'cancel') { toast.error('Checkout canceled — no charge made.'); }
+    const u = new URL(window.location.href); u.searchParams.delete('billing');
+    window.history.replaceState({}, '', u.toString());
+  }, []);
+
+  const buy = async (packId) => {
+    setBusy(packId);
+    try {
+      const { url } = await api.post('/v1/billing/checkout', { pack_id: packId });
+      if (url) window.location.assign(url);
+    } catch (e) { /* useApi already toasts */ }
+    finally { setBusy(''); }
+  };
+
+  const balanceUsd = account ? Number(account.balance_usd || 0) : null;
+  const low = balanceUsd != null && balanceUsd <= 0;
+
+  return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
+    h('div', { className: 'flex items-baseline gap-4 mb-4' },
+      h('div', null,
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'credit balance'),
+        h('div', { className: 'text-4xl tabular-nums ' + (low ? 'text-red-400' : 'text-brand-400') },
+          balanceUsd == null ? '—' : '$' + balanceUsd.toFixed(2)),
+      ),
+      low && h('div', { className: 'text-[11px] text-red-400/80 ml-auto self-center' },
+        'out of credits — add credits to create sandboxes'),
+    ),
+    h('div', { className: 'flex flex-wrap gap-2 mb-1' },
+      (packs || []).map(p =>
+        h('button', {
+          key: p.id,
+          disabled: !!busy,
+          onClick: () => buy(p.id),
+          className: 'btn-platinum px-4 py-2 text-[13px] disabled:opacity-50',
+        },
+          busy === p.id ? 'redirecting…' : ('$' + p.usd + (p.bonus_pct ? ` · +${p.bonus_pct}%` : '')),
+        ),
+      ),
+    ),
+    h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
+      'Payments are processed by Stripe. Credits are drawn down as your sandboxes run.'),
+
+    ledger && ledger.length > 0 && h('div', { className: 'mt-5' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'recent activity'),
+      h('div', { className: 'frame divide-y divide-zinc-900' },
+        ledger.map(r =>
+          h('div', { key: r.id, className: 'flex items-center justify-between px-3 py-1.5 text-[12px]' },
+            h('span', { className: 'text-zinc-400' }, r.type, r.description ? ' · ' + r.description : ''),
+            h('span', { className: 'tabular-nums ' + (r.amount_usd >= 0 ? 'text-emerald-400' : 'text-zinc-400') },
+              (r.amount_usd >= 0 ? '+' : '') + '$' + Math.abs(r.amount_usd).toFixed(4)),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 // ── billing tab ────────────────────────────────────────────────────
 function Billing({ api, authedAt }) {
   const [usage, setUsage] = useState(null);
@@ -2584,6 +2665,8 @@ function Billing({ api, authedAt }) {
   ];
 
   return h(React.Fragment, null,
+    h(CreditsPanel, { api, authedAt }),
+
     h('div', { className: 'text-[13px] text-zinc-500 mb-1' }, 'Rolled up from ',
       h('code', { className: 'text-zinc-300' }, 'sandbox.create'), ' / ',
       h('code', { className: 'text-zinc-300' }, 'sandbox.uptime'), ' events (60s sampler).'),

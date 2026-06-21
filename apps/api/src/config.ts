@@ -95,6 +95,21 @@ export const REGISTRY: Record<string, CfgDef> = {
   // an org can also carry explicit per-field numbers that override its tier.
   'limits.tiers':             { type: 'json',   default: { free: { sandboxes: 25, inflight: 10, templates: 10 }, pro: { sandboxes: 100, inflight: 25, templates: 50 }, enterprise: { sandboxes: 500, inflight: 50, templates: 500 } }, category: 'limits', description: 'Named limit tiers: {"<tier>":{"sandboxes":N,"inflight":M,"templates":T}}. Assign an org to a tier via limits.org_overrides[orgId].tier.' },
   'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
+  // ── prepaid credits / Stripe billing ───────────────────────────────────
+  // OFF by default: when on, the 60s usage sampler DEBITS each org's credit
+  // balance (billing.ts) AND POST /v1/sandboxes is refused with 402 once an
+  // org's balance hits zero. OFF == today's behavior exactly: usage events are
+  // still written, but no balance is touched and creation is never gated. Flip
+  // on deliberately once orgs have funded balances. Admins are exempt.
+  'flags.billing_enforced': { type: 'boolean', default: false, category: 'flags', description: 'Charge prepaid credits for usage and refuse POST /v1/sandboxes (402) when an org has no credits. OFF = metering only, no debit, no gate (legacy). Admins exempt.' },
+  // Purchasable credit packs shown in the dashboard. usd is the price charged
+  // via Stripe Checkout; the org receives usd × (1 + bonus_pct/100) of credit
+  // (bonus_pct is a volume discount, optional). Edited live via the admin config.
+  'billing.credit_packs':   { type: 'json',   default: [
+    { id: 'starter', usd: 10,  bonus_pct: 0 },
+    { id: 'pro',     usd: 50,  bonus_pct: 5 },
+    { id: 'scale',   usd: 200, bonus_pct: 10 },
+  ], category: 'billing', description: 'Purchasable credit packs: [{"id":"...","usd":N,"bonus_pct":M}]. Org is credited usd×(1+bonus_pct/100) on purchase.' },
 };
 
 // Key constants so wiring code can't typo a key (a typo would silently read the
@@ -115,6 +130,8 @@ export const K = {
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
+  BILLING_ENFORCED: 'flags.billing_enforced',
+  CREDIT_PACKS:     'billing.credit_packs',
 } as const;
 
 const REFRESH_MS = 20_000;
