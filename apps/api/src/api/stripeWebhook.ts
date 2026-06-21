@@ -57,9 +57,9 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
               orgId,
               amountMicros: creditMicros,
               type: 'purchase',
-              description: `Stripe checkout ${s.id}`,
+              description: 'Credit purchase',
               stripeEventId: event.id, // idempotency: redelivery won't double-grant
-              metadata: { checkout_session: s.id, pack_id: s.metadata?.pack_id },
+              metadata: { checkout_session: s.id, pack_id: s.metadata?.pack_id }, // raw ids kept here for audit, not shown in UI
             });
             console.log(`[stripe] checkout.completed org=${orgId} +${creditMicros}µ$ applied=${res.applied} balance=${res.balanceMicros}µ$`);
           } else {

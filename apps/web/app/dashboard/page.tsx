@@ -2620,8 +2620,7 @@ function CreditsPanel({ api, authedAt }) {
       (packs || []).map(p =>
         h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
           h('div', { className: 'text-lg tabular-nums text-brand-500 leading-none' }, '$' + p.usd),
-          h('div', { className: 'text-[10px] mt-1.5 ' + (p.bonus_pct ? 'text-emerald-400' : 'text-zinc-600') },
-            p.bonus_pct ? `+${p.bonus_pct}% bonus` : 'no bonus'),
+          h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
         ),
       ),
       custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
@@ -2655,15 +2654,22 @@ function CreditsPanel({ api, authedAt }) {
     ledger && ledger.length > 0 && h('div', { className: 'mt-6' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'recent activity'),
       h('div', { className: 'frame divide-y divide-zinc-900' },
-        ledger.map(r =>
-          h('div', { key: r.id, className: 'flex items-center justify-between px-3 py-2 text-[12px]' },
-            h('span', { className: 'text-zinc-400 truncate pr-3' },
-              h('span', { className: 'badge b-mut mr-2' }, r.type),
-              r.description || ''),
+        ledger.map(r => {
+          const d = r.created_at ? new Date(String(r.created_at).replace(' ', 'T')) : null;
+          const when = d && !isNaN(d.getTime())
+            ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' +
+              d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+            : '';
+          const label = r.type === 'usage' ? 'usage' : r.type === 'purchase' ? 'purchase' : r.type;
+          return h('div', { key: r.id, className: 'flex items-center justify-between px-3 py-2 text-[12px]' },
+            h('span', { className: 'flex items-center gap-2 min-w-0' },
+              h('span', { className: 'badge b-mut shrink-0' }, label),
+              h('span', { className: 'text-zinc-500 truncate' }, when),
+            ),
             h('span', { className: 'tabular-nums shrink-0 ' + (r.amount_usd >= 0 ? 'text-emerald-400' : 'text-zinc-300') },
               (r.amount_usd >= 0 ? '+' : '−') + '$' + Math.abs(r.amount_usd).toFixed(r.type === 'usage' ? 4 : 2)),
-          ),
-        ),
+          );
+        }),
       ),
     ),
   );
