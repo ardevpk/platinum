@@ -25,7 +25,11 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
 
   let event: any;
   try {
-    event = getStripe().webhooks.constructEvent(raw, sig, stripeWebhookSecret());
+    // MUST be the async variant: Bun's crypto is SubtleCrypto (async), and the
+    // synchronous constructEvent throws "SubtleCryptoProvider cannot be used in
+    // a synchronous context" under Bun/Workers/Deno. constructEventAsync uses
+    // the same verification with the async provider.
+    event = await getStripe().webhooks.constructEventAsync(raw, sig, stripeWebhookSecret());
   } catch (e: any) {
     console.warn(`[stripe] signature verification failed: ${e?.message ?? e}`);
     return c.json({ error: 'invalid signature', code: 'bad_request' }, 400);
