@@ -756,15 +756,26 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `) as any;
         if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
 
-        // Prepaid-credit gate. When billing is enforced, an org with a
-        // depleted balance can't spawn new sandboxes. Default OFF (flag) →
-        // no-op. Admins already skipped this whole block.
-        if (cfgBool(K.BILLING_ENFORCED)) {
-          const [{ balance }] = await tx.execute(sqlExpr`
-            SELECT COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${auth.orgId}), 0) AS balance
-          `) as any;
-          if (Number(balance) <= 0) { outcome = { kind: 'insufficient_credits' }; return; }
-        }
+        // ── Prepaid-credit gate — TEMPORARILY DISABLED (2026-06) ─────────────
+        // Billing (Stripe + credits + metering) stays in the codebase, but it's
+        // a FUTURE task: for now sandboxes MUST be creatable regardless of an
+        // org's wallet balance, so the "no credits → 402" block is paused.
+        //
+        // Everything else billing-related is untouched and still works:
+        //   - usage metering into billing_events (the 60s sampler)
+        //   - the credit ledger, balance, and Stripe Checkout / webhooks
+        //   - the per-cycle debit (only when flags.billing_enforced is on)
+        // ONLY this creation block is off — an empty wallet never blocks a spawn.
+        //
+        // TO RE-ENABLE: uncomment the block below AND set flags.billing_enforced
+        // = true (admin config). Nothing else needs to change.
+        //
+        // if (cfgBool(K.BILLING_ENFORCED)) {
+        //   const [{ balance }] = await tx.execute(sqlExpr`
+        //     SELECT COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${auth.orgId}), 0) AS balance
+        //   `) as any;
+        //   if (Number(balance) <= 0) { outcome = { kind: 'insufficient_credits' }; return; }
+        // }
       }
 
       // Cold-boot path: resolve volumes (host-pin), schedule, INSERT.
