@@ -236,7 +236,9 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
           {result ? (
             <div className="flex flex-col gap-2">
               <div className="text-[12px] text-zinc-400">
-                Email isn’t configured, so share this link with <span className="text-zinc-200">{result.email}</span>. They sign in with that address to join as {result.role}.
+                {emailEnabled
+                  ? <>Couldn’t send the email just now — share this link with <span className="text-zinc-200">{result.email}</span> instead. They sign in with that address to join as {result.role}.</>
+                  : <>Email isn’t configured, so share this link with <span className="text-zinc-200">{result.email}</span>. They sign in with that address to join as {result.role}.</>}
               </div>
               <code className="frame bg-black text-zinc-100 text-[12px] px-2 py-1 break-all">{acceptUrl}</code>
               <div className="flex gap-2">
