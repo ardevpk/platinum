@@ -679,7 +679,11 @@ function useApi(onAuthFail) {
       const { quiet, ...fetchOpts } = opts;
       const headers = { ...(fetchOpts.headers || {}) };
       const r = await fetch(API + path, { ...fetchOpts, headers, credentials: 'include' });
-      if (r.status === 401 || r.status === 403) { onAuthFail?.(); throw new Error('auth'); }
+      // 401 = not authenticated → session is gone, drop to the login gate.
+      // 403 = authenticated but NOT authorized (e.g. owner/admin-only action on a
+      // stale role) → must surface as a normal error/toast, NOT a surprise logout.
+      // Falls through to the !r.ok handler below so the server message reaches the caller.
+      if (r.status === 401) { onAuthFail?.(); throw new Error('auth'); }
       const txt = await r.text();
       let body;
       try { body = txt ? JSON.parse(txt) : null; } catch { body = txt; }
