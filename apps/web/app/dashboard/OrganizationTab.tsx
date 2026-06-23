@@ -201,8 +201,13 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const acceptUrl = result?.acceptUrl
-    || (result && typeof window !== 'undefined' ? `${window.location.origin}/dashboard?invite=${result.id}` : '');
+  // For the in-browser copy link, prefer the current origin so a teammate gets a
+  // link to the host the admin is actually on (the server's acceptUrl is built
+  // from PT_PUBLIC_APP_ORIGIN, which may be unset/prod in dev). The emailed link
+  // still uses the server value.
+  const acceptUrl = (result && typeof window !== 'undefined')
+    ? `${window.location.origin}/dashboard?invite=${result.id}`
+    : (result?.acceptUrl ?? '');
 
   const submit = async () => {
     const addr = email.trim();
@@ -297,6 +302,11 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   const isOwner = myRole === 'owner';
   const isOwnerOrAdmin = myRole === 'owner' || myRole === 'admin';
   const myUserId = me?.user?.id;
+  // Personal orgs are auto-created, single-tenant workspaces — inviting others
+  // into them is conceptually wrong, so the add-member flow is hidden there
+  // (existing invites stay revocable via the Invites card).
+  const isPersonal = !!activeOrg?.personal;
+  const canInvite = isOwnerOrAdmin && !isPersonal;
 
   const [quota, setQuota] = useState<OrgQuota | null>(null);
   const [quotaErr, setQuotaErr] = useState(false);
@@ -308,6 +318,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   // error rather than masquerading as zero quota.
   useEffect(() => {
     let cancelled = false;
+    // Reset to loading so an org switch shows "—/loading" rather than the
+    // previous org's numbers while the refetch is in flight.
+    setQuota(null); setQuotaErr(false);
     api.get('/v1/auth/orgs/quota', { quiet: true })
       .then((q: OrgQuota) => { if (!cancelled) { setQuota(q); setQuotaErr(false); } })
       .catch(() => { if (!cancelled) { setQuota(null); setQuotaErr(true); } });
@@ -355,11 +368,18 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   useEffect(() => { refreshMembers(); refreshInvites(); }, [refreshMembers, refreshInvites, authedAt]);
 
   const changeRole = useCallback(async (userId: string, role: string) => {
+    // Promoting to owner is a high-privilege, hard-to-reverse grant (owners can
+    // manage billing, members, and remove other owners) — confirm first.
+    if (role === 'owner' && !await confirm({
+      title: 'Make this member an owner?',
+      body: 'Owners can manage billing, members, and other owners. This is hard to undo.',
+      confirmLabel: 'Make owner', danger: true,
+    })) { refreshMembers(); return; }   // refresh resets the <select> back
     try {
       await api.patch('/v1/auth/orgs/members/' + userId, { role });
       refreshMembers();
     } catch (e: any) { toast.error(String(e?.message || e)); }
-  }, [api, refreshMembers, toast]);
+  }, [api, confirm, refreshMembers, toast]);
 
   const removeMember = useCallback(async (userId: string, email?: string | null) => {
     const self = userId === myUserId;
@@ -482,9 +502,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       {/* Members roster + role management */}
       <Card
         label={`Members${members.length ? ` · ${members.length}` : ''}`}
-        right={isOwnerOrAdmin
+        right={canInvite
           ? <button onClick={() => setInviteOpen(true)} className="btn-primary text-[12px]">+ Add member</button>
-          : <span className="text-[11px] text-zinc-600">read-only</span>}
+          : <span className="text-[11px] text-zinc-600">{isPersonal ? 'personal org' : 'read-only'}</span>}
       >
         <div className="space-y-1">
           {members.length === 0
