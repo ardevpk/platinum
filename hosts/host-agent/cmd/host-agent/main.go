@@ -2157,6 +2157,30 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "template.swap_agent":
+		// Agent-only fast path: build the NEW template by swapping the kortix-agent
+		// binary inside the predecessor's rootfs (no podman rebuild). See
+		// swapTemplateAgent. STATEFUL templates additionally get their warm
+		// snapshot dropped + re-captured by the CP (template.drop_snapshot).
+		var p struct {
+			TemplateID           string `json:"templateId"`
+			SourceTemplateID     string `json:"sourceTemplateId"`
+			SourceManifestS3Key  string `json:"sourceManifestS3Key"`
+			SourceTotalSizeBytes int64  `json:"sourceTotalSizeBytes"`
+			AgentS3Key           string `json:"agentS3Key"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		extra, err := swapTemplateAgent(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, p.AgentS3Key)
+		if err != nil {
+			errMsg = err.Error()
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
+		} else {
+			result = map[string]any{"templateId": p.TemplateID}
+			for k, v := range extra {
+				result.(map[string]any)[k] = v
+			}
+		}
+
 	case "sandbox.restore_clone":
 		var p struct {
 			SandboxID    string            `json:"sandboxId"`
