@@ -21,8 +21,11 @@ import { open } from 'node:fs/promises';
 // back to the limits.org_max_templates default (env PT_ORG_MAX_TEMPLATES). No more
 // one-size hardcode — kortix and other orgs get their own tier caps. See config.ts.
 // Exported so the rootfs-cap regression test can assert the enqueued payload
-// carries exactly this value (load-order-independent, unlike re-reading env).
-export const ORG_MAX_SIZE_MB    = parseInt(process.env.PT_ORG_MAX_TEMPLATE_MB ?? '8192');
+// carries exactly this value. Hardcoded to the /from-build size_mb schema max
+// (20480 MB) so a non-admin org can build up to the platform's hard ceiling
+// (admins are uncapped, maxSizeMb: 0). Was env PT_ORG_MAX_TEMPLATE_MB ?? 8192,
+// which was too low for real images (kortix suna-dev needs ~9.4 GiB to build).
+export const ORG_MAX_SIZE_MB    = 20480;
 
 // Tags that mean "give me whatever's current" — they re-resolve over time and
 // destroy build reproducibility. We reject both the template version and the
