@@ -3522,21 +3522,13 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
   const [newKeyName, setNewKeyName] = useState('');
   const [createdKey, setCreatedKey] = useState(null);
   const [busy, setBusy] = useState(false);
+  // Org membership, invites, and create/join moved to the Organization tab
+  // (apps/web/app/dashboard/OrganizationTab.tsx). Account keeps `orgs` only to
+  // label which org API keys are scoped to.
   const [orgs, setOrgs] = useState([]);
-  const [newOrgName, setNewOrgName] = useState('');
-  const [members, setMembers] = useState([]);
-  const [invites, setInvites] = useState([]);
-  const [inviteEmail, setInviteEmail] = useState('');
-  const [inviteRole, setInviteRole] = useState('member');
-  const [inviteCode, setInviteCode] = useState('');
-  const [createdInvite, setCreatedInvite] = useState(null);
   const [pwCur, setPwCur] = useState('');
   const [pwNew, setPwNew] = useState('');
   const [pwMsg, setPwMsg] = useState('');
-  const [acceptCode, setAcceptCode] = useState('');
-  const [acceptMsg, setAcceptMsg] = useState('');
-
-  const isOwnerOrAdmin = me?.orgRole === 'owner' || me?.orgRole === 'admin';
 
   const refreshKeys = useCallback(() => {
     api.get('/v1/auth/api-keys').then(setKeys).catch(e => setKeysErr(String(e?.message || e)));
@@ -3544,14 +3536,7 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
   const refreshOrgs = useCallback(() => {
     api.get('/v1/auth/orgs').then(setOrgs).catch(() => {});
   }, [api]);
-  const refreshMembers = useCallback(() => {
-    api.get('/v1/auth/orgs/members').then(setMembers).catch(() => setMembers([]));
-  }, [api]);
-  const refreshInvites = useCallback(() => {
-    if (!isOwnerOrAdmin) { setInvites([]); return; }
-    api.get('/v1/auth/orgs/invites').then(setInvites).catch(() => setInvites([]));
-  }, [api, isOwnerOrAdmin]);
-  useEffect(() => { refreshKeys(); refreshOrgs(); refreshMembers(); refreshInvites(); }, [refreshKeys, refreshOrgs, refreshMembers, refreshInvites, authedAt]);
+  useEffect(() => { refreshKeys(); refreshOrgs(); }, [refreshKeys, refreshOrgs, authedAt]);
 
   const createKey = async () => {
     if (!newKeyName.trim()) return;
@@ -3573,68 +3558,6 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
     await api.del('/v1/auth/api-keys/' + id);
     refreshKeys();
   };
-  const createOrg = async () => {
-    if (!newOrgName.trim()) return;
-    try {
-      const r = await api.post('/v1/auth/orgs', { name: newOrgName.trim() });
-      setNewOrgName('');
-      // Auto-switch into the org you just created — almost everyone wants
-      // to add members or mint a key inside it next, and finding it in the
-      // sidebar to switch is one extra click for no reason.
-      if (r?.id) {
-        try { await api.post('/v1/auth/orgs/switch', { orgId: r.id }); } catch {}
-        toast.success(`switched to ${r.name}`);
-        onAuthedAtBump?.();   // triggers useMe + every authedAt-keyed effect
-      } else {
-        refreshOrgs();
-      }
-    } catch { /* useApi toasted */ }
-  };
-  const inviteMember = async () => {
-    if (!inviteEmail.trim()) return;
-    try {
-      const r = await api.post('/v1/auth/orgs/members/invite', { email: inviteEmail.trim(), role: inviteRole });
-      setCreatedInvite(r);
-      setInviteEmail('');
-      refreshInvites();
-    } catch (e) { toast.error(String(e?.message || e)); }
-  };
-  const revokeInvite = async (id) => {
-    if (!await confirm({ title: 'Revoke invite?', body: 'The invitee can no longer accept this code.', confirmLabel: 'Revoke', danger: true })) return;
-    await api.del('/v1/auth/orgs/invites/' + id);
-    refreshInvites();
-  };
-  const removeMember = async (userId, email) => {
-    const self = userId === me?.user?.id;
-    const ok = await confirm(self
-      ? { title: 'Leave this organization?', body: 'You can be re-invited later by any owner or admin.', confirmLabel: 'Leave', danger: true }
-      : { title: `Remove ${email}?`, body: 'They lose access to every compute unit + key scoped to this org.', confirmLabel: 'Remove', danger: true });
-    if (!ok) return;
-    try { await api.del('/v1/auth/orgs/members/' + userId); }
-    catch (e) { toast.error(String(e?.message || e)); return; }
-    if (self) { location.href = '/dashboard'; return; }
-    refreshMembers();
-  };
-  const changeRole = async (userId, newRole) => {
-    try {
-      await api.patch('/v1/auth/orgs/members/' + userId, { role: newRole });
-      refreshMembers();
-    } catch (e) { toast.error(String(e?.message || e)); }
-  };
-  const acceptInvite = async () => {
-    // Accept either a raw code or a pasted share link (?invite=inv_…).
-    const m = acceptCode.match(/[?&]invite=([^&\s]+)/) || acceptCode.match(/\b(inv_[A-Za-z0-9]+)\b/);
-    const code = (m ? m[1] : acceptCode).trim();
-    if (!code) return;
-    setAcceptMsg('');
-    try {
-      const r = await api.post('/v1/auth/orgs/invites/accept', { code });
-      setAcceptMsg(`Joined ${r.orgName ?? r.orgId} as ${r.role}.`);
-      setAcceptCode('');
-      // Switched server-side to the new org — bump so the sidebar + active org reflect it.
-      onAuthedAtBump?.();
-    } catch (e) { setAcceptMsg('Failed: ' + String(e?.message || e)); }
-  };
   const changePassword = async () => {
     setPwMsg('');
     if (pwNew.length < 8) { setPwMsg('New password must be ≥ 8 chars.'); return; }
@@ -3654,9 +3577,6 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
 
   const user = me?.user;
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
-  // Share link the invitee opens — auto-accepted by App's ?invite= handler.
-  const inviteLink = createdInvite && typeof window !== 'undefined'
-    ? `${location.origin}/dashboard?invite=${createdInvite.id}` : '';
 
   return h(React.Fragment, null,
     user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
@@ -3678,111 +3598,8 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
       ),
     ),
 
-    h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'organizations'),
-      h('div', { className: 'space-y-1 mb-3' },
-        orgs.map(o => h('div', {
-          key: o.id,
-          className: 'flex items-center justify-between text-[13px] py-1',
-        },
-          h('div', null,
-            h('span', { className: 'text-zinc-100 mr-2' }, o.name),
-            o.personal && h('span', { className: 'text-[10px] text-zinc-600 uppercase mr-2' }, 'personal'),
-            h('span', { className: 'text-[11px] text-zinc-500' }, o.role),
-          ),
-          o.id === me?.activeOrgId
-            ? h('span', { className: 'text-[11px] text-brand-500 uppercase' }, 'active')
-            : h('span', { className: 'text-[11px] text-zinc-600' }, 'switch via sidebar'),
-        )),
-      ),
-      h('div', { className: 'flex gap-2 mb-2' },
-        h('input', {
-          value: newOrgName, onChange: e => setNewOrgName(e.target.value),
-          placeholder: 'New organization name',
-          className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
-        }),
-        h('button', { onClick: createOrg, disabled: !newOrgName.trim(), className: 'btn-secondary' }, 'create'),
-      ),
-      h('div', { className: 'flex gap-2 pt-2 border-t border-zinc-900 mt-2' },
-        h('input', {
-          value: acceptCode, onChange: e => setAcceptCode(e.target.value),
-          placeholder: 'Paste an invite link or code to join an org',
-          className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
-        }),
-        h('button', { onClick: acceptInvite, disabled: !acceptCode.trim(), className: 'btn-secondary' }, 'join'),
-      ),
-      acceptMsg && h('div', { className: 'text-[12px] mt-1 ' + (acceptMsg.startsWith('Failed') ? 'text-red-400' : 'text-zinc-400') }, acceptMsg),
-    ),
-
-    // Members + invites for the active org (only if non-personal)
-    activeOrg && !activeOrg.personal && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'flex items-center justify-between mb-2' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'members of ' + activeOrg.name),
-        h('div', { className: 'text-[11px] text-zinc-600' }, me?.orgRole),
-      ),
-      h('div', { className: 'space-y-1 mb-3' },
-        members.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No members loaded yet.')
-          : members.map(m => h('div', { key: m.userId, className: 'flex items-center justify-between text-[13px] py-1' },
-              h('div', null,
-                h('span', { className: 'text-zinc-100 mr-2' }, m.user?.name || m.user?.email || m.userId.slice(0, 12) + '…'),
-                m.user?.name && h('span', { className: 'text-[11px] text-zinc-600 mr-2' }, m.user.email),
-                me?.orgRole === 'owner' && m.userId !== me?.user?.id
-                  ? h('select', {
-                      value: m.role,
-                      onChange: e => changeRole(m.userId, e.target.value),
-                      className: 'frame bg-black px-1 py-0 text-[11px] text-zinc-300',
-                    },
-                      h('option', { value: 'member' }, 'member'),
-                      h('option', { value: 'admin' },  'admin'),
-                      h('option', { value: 'owner' },  'owner'),
-                    )
-                  : h('span', { className: 'text-[11px] text-zinc-500 uppercase' }, m.role),
-              ),
-              (m.userId === me?.user?.id || me?.orgRole === 'owner' || me?.orgRole === 'admin')
-                && h('button', {
-                    onClick: () => removeMember(m.userId, m.user?.email),
-                    className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover',
-                  }, m.userId === me?.user?.id ? 'leave' : 'remove'),
-            ))),
-
-      isOwnerOrAdmin && h('div', { className: 'pt-2 border-t border-zinc-900 mt-2' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'invite a member'),
-        h('div', { className: 'flex gap-2 mb-2' },
-          h('input', {
-            value: inviteEmail, onChange: e => setInviteEmail(e.target.value),
-            placeholder: 'email@example.com',
-            className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
-          }),
-          h('select', {
-            value: inviteRole, onChange: e => setInviteRole(e.target.value),
-            className: 'frame bg-black px-2 py-1 text-[13px]',
-          },
-            h('option', { value: 'member' }, 'member'),
-            h('option', { value: 'admin'  }, 'admin'),
-          ),
-          h('button', { onClick: inviteMember, disabled: !inviteEmail.trim(), className: 'btn-primary' }, 'invite'),
-        ),
-        createdInvite && h('div', { className: 'frame p-3 border-brand-500/40 bg-brand-500/5 mb-2' },
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500 mb-1' }, 'share this link with ' + createdInvite.email),
-          h('code', { className: 'block text-[12px] text-zinc-100 break-all mb-2' }, inviteLink),
-          h('button', { onClick: () => { navigator.clipboard?.writeText(inviteLink); toast.success('invite link copied'); }, className: 'btn-secondary' }, 'copy link'),
-          h('button', { onClick: () => setCreatedInvite(null), className: 'btn-ghost ml-2' }, 'dismiss'),
-          h('div', { className: 'text-[11px] text-zinc-600 mt-2' },
-            createdInvite.email + ' opens this link and signs in (or signs up) with that email — they join ' + activeOrg.name + ' as ' + createdInvite.role + ', and it appears in their org switcher.'),
-        ),
-        invites.length > 0 && h('div', { className: 'space-y-1' },
-          h('div', { className: 'text-[11px] text-zinc-600 mb-1' }, 'pending / past invites'),
-          invites.map(i => h('div', { key: i.id, className: 'flex items-center justify-between text-[12px] py-0.5' },
-            h('span', null,
-              h('span', { className: 'text-zinc-300 mr-2' }, i.email),
-              h('span', { className: 'text-zinc-600 mr-2' }, i.role),
-              h('span', { className: 'text-[10px] text-zinc-500 uppercase' }, i.status || 'pending'),
-            ),
-            i.status === 'pending' && h('button', { onClick: () => revokeInvite(i.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
-          )),
-        ),
-      ),
-    ),
+    // Organizations, members, invites, and create/join now live in the
+    // dedicated Organization tab (apps/web/app/dashboard/OrganizationTab.tsx).
 
     // Connection info — helps users discover where to point the SDK
     // BEFORE they mint a key. They can copy PT_API_URL once and never
@@ -3986,7 +3803,7 @@ function App() {
       try {
         const r = await api.post('/v1/auth/orgs/invites/accept', { code });
         toast.success(`Joined ${r.orgName ?? 'organization'}${r.role ? ' as ' + r.role : ''}`);
-        setTab('account');
+        setTab('organization');
         setAuthedAt(Date.now());   // refresh sidebar + active org
       } catch (e) {
         toast.error('Invite: ' + String(e?.message || e));
