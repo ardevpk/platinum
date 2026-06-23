@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
-import { desc, eq, and, sql as sqlExpr } from 'drizzle-orm';
+import { desc, eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
 import { resolveRegionToDatacenters } from '../regions';
 import type { AuthCtx } from '../auth';
 import { orgLimits } from '../config';
@@ -77,7 +77,13 @@ async function pickBuildHost(
         quota: maxTemplates, used,
       }, { status: 429 });
     }
-    const [collision] = await db.select().from(templates).where(eq(templates.name, args.name)).limit(1);
+    // Ignore dead rows: a failed/deprecated row under this name must NOT 409 a
+    // fresh build/swap of the same name — otherwise a failed agent-swap (whose
+    // new-name row the caller reaps to 'deprecated') would brick the rebuild that
+    // is meant to recover from it.
+    const [collision] = await db.select().from(templates)
+      .where(and(eq(templates.name, args.name), ne(templates.state, 'deprecated'), ne(templates.state, 'failed')))
+      .limit(1);
     if (collision) {
       return Response.json({ error: `template name "${args.name}" already exists`, existing_id: collision.id }, { status: 409 });
     }

@@ -28,6 +28,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -77,14 +79,37 @@ func swapTemplateAgent(ctx context.Context, newTemplateID, sourceTemplateID, sou
 		return nil, fmt.Errorf("swap_agent: stage new agent (%s): %w", agentS3Key, err)
 	}
 
+	// 2b. Validate the payload IS a plausible executable before baking it in. An
+	//     empty/truncated dist (e.g. an interrupted `bun build`) gzips + gunzips
+	//     cleanly, and a COLD template never execs the agent before it's served —
+	//     so without this a dead control daemon would ship as a `ready` template.
+	agentSize, err := assertValidAgentBinary(agentBin)
+	if err != nil {
+		return nil, fmt.Errorf("swap_agent: %w", err)
+	}
+
 	// 3. Swap the binary inside the raw ext4 via debugfs (no mount needed).
 	if err := replaceFileInExt4(rootfs, agentGuestPath, agentBin, 0o100755); err != nil {
 		return nil, fmt.Errorf("swap_agent: %w", err)
 	}
 
-	// 4. Tidy the in-place inode rewrite. A non-zero exit just means e2fsck fixed
-	//    something; the rootfs is consistent afterward (mirrors the overlay path).
-	_ = exec.Command("e2fsck", "-fy", rootfs).Run()
+	// 4. Repair the in-place inode rewrite. e2fsck's exit is a BITMASK: 0=clean,
+	//    1/2=errors corrected (fine), but 4=errors LEFT UNCORRECTED, 8=operational
+	//    error (e2fsck missing / couldn't open the image), 16=usage. Unlike a
+	//    normal build there is NO downstream resize2fs integrity gate here, so
+	//    e2fsck IS the check — anything past "corrected" must fail the swap.
+	if err := fsckExt4(rootfs); err != nil {
+		return nil, fmt.Errorf("swap_agent: %w", err)
+	}
+
+	// 4b. debugfs SCRIPT mode exits 0 even when an inner `write` fails (e.g. ENOSPC
+	//     on a near-full image), so confirm the new agent actually landed: its size
+	//     inside the ext4 must equal the staged binary's size.
+	if got, err := ext4FileSize(rootfs, agentGuestPath); err != nil {
+		return nil, fmt.Errorf("swap_agent: post-swap verify: %w", err)
+	} else if got != agentSize {
+		return nil, fmt.Errorf("swap_agent: post-swap size mismatch for %s: in-fs=%d staged=%d (debugfs write likely failed)", agentGuestPath, got, agentSize)
+	}
 
 	// 5. Chunk-upload the modified rootfs as the NEW template. HEAD-before-PUT
 	//    transfers only the agent's changed chunks, not the whole rootfs.
@@ -114,6 +139,73 @@ func replaceFileInExt4(ext4Path, guestPath, hostSrc string, mode uint32) error {
 		return fmt.Errorf("debugfs replace %s in %s: %w: %s", guestPath, ext4Path, err, out)
 	}
 	return nil
+}
+
+// assertValidAgentBinary checks the staged agent is a non-empty, plausible
+// executable (an ELF binary or a shebang script) and returns its size for the
+// post-swap verification. Guards against a 0-byte / truncated / non-executable
+// payload that would otherwise ship as a dead control daemon (a cold template
+// never execs the agent before serving, so nothing else would catch it).
+func assertValidAgentBinary(path string) (int64, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	if fi.Size() == 0 {
+		return 0, fmt.Errorf("agent binary %s is empty — refusing to swap", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	magic := make([]byte, 4)
+	n, _ := io.ReadFull(f, magic)
+	isELF := n >= 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F'
+	isShebang := n >= 2 && magic[0] == '#' && magic[1] == '!'
+	if !isELF && !isShebang {
+		return 0, fmt.Errorf("agent binary %s is neither ELF nor a shebang script (magic %x) — refusing to swap", path, magic[:n])
+	}
+	return fi.Size(), nil
+}
+
+// fsckExt4 runs e2fsck and interprets its BITMASK exit: 0=clean, 1/2=errors
+// corrected (acceptable); anything else — 4=uncorrected, 8=operational, 16=usage,
+// or -1=couldn't run — fails the swap so a corrupt image never ships.
+func fsckExt4(ext4Path string) error {
+	cmd := exec.Command("e2fsck", "-fy", ext4Path)
+	out, err := cmd.CombinedOutput()
+	if cmd.ProcessState == nil {
+		return fmt.Errorf("e2fsck failed to run on %s: %w", ext4Path, err)
+	}
+	if code := cmd.ProcessState.ExitCode(); code < 0 || code > 2 {
+		return fmt.Errorf("e2fsck exit=%d (uncorrected corruption / operational error) on %s: %s", code, ext4Path, truncateBytes(out, 400))
+	}
+	return nil
+}
+
+var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)
+
+// ext4FileSize returns a file's size inside a raw ext4 image via `debugfs stat` —
+// used to confirm the swap wrote the FULL binary (debugfs script mode hides an
+// inner write failure behind a 0 exit code).
+func ext4FileSize(ext4Path, guestPath string) (int64, error) {
+	out, err := exec.Command("debugfs", "-R", "stat "+guestPath, ext4Path).CombinedOutput()
+	if err != nil {
+		return 0, fmt.Errorf("debugfs stat %s: %w: %s", guestPath, err, truncateBytes(out, 200))
+	}
+	m := debugfsSizeRe.FindSubmatch(out)
+	if m == nil {
+		return 0, fmt.Errorf("debugfs stat %s: no Size field in output", guestPath)
+	}
+	return strconv.ParseInt(string(m[1]), 10, 64)
+}
+
+func truncateBytes(b []byte, n int) string {
+	if len(b) > n {
+		return string(b[:n]) + "…"
+	}
+	return string(b)
 }
 
 // downloadAndGunzip fetches a gzip-compressed S3 object and writes the
