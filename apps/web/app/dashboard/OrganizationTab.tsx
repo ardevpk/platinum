@@ -119,14 +119,33 @@ function Card({ label, right, children }: {
 }
 
 // One quota cell — "used / cap" with a thin usage bar (red near the ceiling).
+// Segmented tick meter: used ticks filled (violet, red near the ceiling), the
+// rest a dim track. For small caps (≤ MAX) each tick is one unit; for larger
+// caps the ticks scale proportionally so the bar never gets too dense.
+function SegmentBar({ used, cap }: { used: number; cap: number }) {
+  const MAX = 30;
+  const segs = cap > 0 ? Math.min(cap, MAX) : MAX;
+  const ratio = cap > 0 ? Math.min(1, used / cap) : 0;
+  const filled = used > 0 ? Math.max(1, Math.round(ratio * segs)) : 0;
+  const hot = ratio >= 0.9;
+  return (
+    <div className="flex gap-[3px]" aria-hidden="true">
+      {Array.from({ length: segs }).map((_, i) => (
+        <span
+          key={i}
+          className={'h-3.5 flex-1 rounded-[2px] ' + (i < filled ? (hot ? 'bg-red-500' : 'bg-violet-500') : 'bg-zinc-800')}
+        />
+      ))}
+    </div>
+  );
+}
+
 // When `field` is undefined (quota still loading or the fetch failed) it shows a
 // neutral "—" placeholder rather than a misleading "0 / 0".
 function QuotaCell({ label, field }: { label: string; field?: OrgQuotaField }) {
   const has = !!field;
   const used = field?.used ?? 0;
   const cap = field?.cap ?? 0;
-  const pct = has && cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
-  const hot = pct >= 90;
   return (
     <div className="frame px-3 py-3 bg-zinc-950/40">
       <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
@@ -140,8 +159,8 @@ function QuotaCell({ label, field }: { label: string; field?: OrgQuotaField }) {
           <span className="text-[20px] text-zinc-700 tabular-nums">—</span>
         )}
       </div>
-      <div className="mt-2 h-1 bg-zinc-900">
-        <div className={'h-full ' + (hot ? 'bg-red-500' : 'bg-brand-500')} style={{ width: pct + '%' }} />
+      <div className="mt-2">
+        <SegmentBar used={used} cap={cap} />
       </div>
     </div>
   );
