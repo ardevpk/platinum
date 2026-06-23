@@ -119,17 +119,26 @@ function Card({ label, right, children }: {
 }
 
 // One quota cell — "used / cap" with a thin usage bar (red near the ceiling).
+// When `field` is undefined (quota still loading or the fetch failed) it shows a
+// neutral "—" placeholder rather than a misleading "0 / 0".
 function QuotaCell({ label, field }: { label: string; field?: OrgQuotaField }) {
+  const has = !!field;
   const used = field?.used ?? 0;
   const cap = field?.cap ?? 0;
-  const pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
+  const pct = has && cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
   const hot = pct >= 90;
   return (
     <div className="frame px-3 py-3 bg-zinc-950/40">
       <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
       <div className="mt-1 flex items-baseline gap-1">
-        <span className="text-[20px] text-zinc-100 tabular-nums">{used}</span>
-        <span className="text-[12px] text-zinc-600 tabular-nums">/ {cap}</span>
+        {has ? (
+          <>
+            <span className="text-[20px] text-zinc-100 tabular-nums">{used}</span>
+            <span className="text-[12px] text-zinc-600 tabular-nums">/ {cap}</span>
+          </>
+        ) : (
+          <span className="text-[20px] text-zinc-700 tabular-nums">—</span>
+        )}
       </div>
       <div className="mt-2 h-1 bg-zinc-900">
         <div className={'h-full ' + (hot ? 'bg-red-500' : 'bg-brand-500')} style={{ width: pct + '%' }} />
@@ -271,15 +280,18 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   const myUserId = me?.user?.id;
 
   const [quota, setQuota] = useState<OrgQuota | null>(null);
+  const [quotaErr, setQuotaErr] = useState(false);
   const [orgMenuOpen, setOrgMenuOpen] = useState(false);
   const orgMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Quota = current usage vs the org's tier caps (display-only).
+  // Quota = current usage vs the org's tier caps (display-only). Track the error
+  // separately from "still loading" so a failed/missing endpoint shows a real
+  // error rather than masquerading as zero quota.
   useEffect(() => {
     let cancelled = false;
     api.get('/v1/auth/orgs/quota', { quiet: true })
-      .then((q: OrgQuota) => { if (!cancelled) setQuota(q); })
-      .catch(() => { if (!cancelled) setQuota(null); });
+      .then((q: OrgQuota) => { if (!cancelled) { setQuota(q); setQuotaErr(false); } })
+      .catch(() => { if (!cancelled) { setQuota(null); setQuotaErr(true); } });
     return () => { cancelled = true; };
   }, [api, authedAt]);
 
@@ -435,7 +447,11 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
         <div className="mt-4 pt-4 border-t border-zinc-900">
           <div className="flex items-center justify-between mb-2">
             <span className="text-[11px] uppercase tracking-wider text-zinc-500">Usage &amp; limits</span>
-            {quota?.tier && <Chip>{quota.tier} tier</Chip>}
+            {quota?.tier
+              ? <Chip>{quota.tier} tier</Chip>
+              : quotaErr
+                ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
+                : !quota && <span className="text-[11px] text-zinc-600">loading…</span>}
           </div>
           <div className="grid grid-cols-3 gap-2">
             <QuotaCell label="Compute units" field={quota?.sandboxes} />
