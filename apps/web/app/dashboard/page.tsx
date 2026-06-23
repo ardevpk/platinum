@@ -11,6 +11,7 @@
 
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+import { OrganizationTab } from './OrganizationTab';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
@@ -1030,6 +1031,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
     ['volumes',   'Volumes'],
     ['billing',   'Billing'],
     ['webhooks',  'Webhooks'],
+    ['organization', 'Organization'],
     ['account',   'Account'],
     // Cluster/fleet management lives on /_admin/ for operators — not in the
     // user-facing dashboard. End users (even admin ones) don't need to think
@@ -4014,6 +4016,7 @@ function App() {
   }
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
+  else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onSwitchOrg: switchOrg });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()) });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
