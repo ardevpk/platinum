@@ -9,7 +9,9 @@
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "types": ["bun-types"],
-    "lib": ["ESNext"],
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
+    "lib": ["ESNext", "DOM"],
     "verbatimModuleSyntax": false
   },
   "include": ["src/**/*", "drizzle/**/*"]
