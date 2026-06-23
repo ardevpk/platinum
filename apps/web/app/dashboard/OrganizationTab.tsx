@@ -75,6 +75,21 @@ export type OrganizationTabProps = {
   onAuthedAtBump?: () => void;
 };
 
+export type InviteResult = {
+  id: string;
+  email: string;
+  role: string;
+  acceptUrl?: string;
+  emailed?: boolean;
+};
+
+// Descriptive (not granular) permissions — the backend models coarse roles, so
+// the picker explains what each role can do rather than offering scopes.
+const ROLE_OPTIONS: { value: 'member' | 'admin'; title: string; blurb: string }[] = [
+  { value: 'member', title: 'Member', blurb: 'Create and manage compute units, templates, and keys. Can see the team but not change it.' },
+  { value: 'admin',  title: 'Admin',  blurb: 'Everything a member can do, plus invite, remove, and manage other members.' },
+];
+
 // ── small presentational helpers ───────────────────────────────────────────
 function Card({ label, right, children }: {
   label?: string;
@@ -106,6 +121,118 @@ function Chip({ children, accent = false }: { children: React.ReactNode; accent?
   );
 }
 
+// ── invite popup ────────────────────────────────────────────────────────────
+// Email + descriptive role picker. On success: if the server emailed the invite
+// we toast + close; otherwise we fall back to a copy-link panel (email infra is
+// optional — see apps/api/src/email/client.ts).
+function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
+  orgName: string;
+  emailEnabled: boolean;
+  onSubmit: (email: string, role: 'admin' | 'member') => Promise<InviteResult>;
+  onClose: () => void;
+  toast: OrgToast;
+}) {
+  const [email, setEmail] = useState('');
+  const [role, setRole] = useState<'member' | 'admin'>('member');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [result, setResult] = useState<InviteResult | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  const acceptUrl = result?.acceptUrl
+    || (result && typeof window !== 'undefined' ? `${window.location.origin}/dashboard?invite=${result.id}` : '');
+
+  const submit = async () => {
+    const addr = email.trim();
+    if (!addr || busy) return;
+    setBusy(true); setErr('');
+    try {
+      const r = await onSubmit(addr, role);
+      if (r.emailed) { toast.success(`Invitation emailed to ${addr}`); onClose(); return; }
+      setResult(r); // email disabled / not sent → show the copy-link fallback
+    } catch (ex: any) {
+      setErr(String(ex?.message || ex));
+    } finally { setBusy(false); }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6 dlg-fade" onClick={onClose}>
+      <div className="modal-shell dlg-pop" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <div>
+            <div className="text-zinc-100 text-[15px]">Invite a member</div>
+            <div className="text-zinc-500 text-[12px] mt-0.5">to {orgName}</div>
+          </div>
+          <button onClick={onClose} className="btn-ghost text-[18px]" aria-label="close">×</button>
+        </div>
+        <div className="modal-body">
+          {result ? (
+            <div className="flex flex-col gap-2">
+              <div className="text-[12px] text-zinc-400">
+                Email isn’t configured, so share this link with <span className="text-zinc-200">{result.email}</span>. They sign in with that address to join as {result.role}.
+              </div>
+              <code className="frame bg-black text-zinc-100 text-[12px] px-2 py-1 break-all">{acceptUrl}</code>
+              <div className="flex gap-2">
+                <button className="btn-secondary" onClick={() => { navigator.clipboard?.writeText(acceptUrl); toast.success('Invite link copied'); }}>copy link</button>
+                <button className="btn-ghost" onClick={onClose}>done</button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-4">
+              <div className="flex flex-col gap-1">
+                <span className="label">email</span>
+                <input
+                  autoFocus
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
+                  placeholder="teammate@example.com"
+                  className="input"
+                />
+                <span className="text-[11px] text-zinc-600">
+                  {emailEnabled
+                    ? 'We’ll email them an invite link to join.'
+                    : 'Email isn’t configured — you’ll get a link to share after sending.'}
+                </span>
+              </div>
+              <div className="flex flex-col gap-2">
+                <span className="label">role</span>
+                {ROLE_OPTIONS.map((o) => (
+                  <button
+                    key={o.value}
+                    type="button"
+                    onClick={() => setRole(o.value)}
+                    className={'frame text-left px-3 py-2 ' + (role === o.value ? 'border-brand-600 bg-brand-500/5' : 'frame-hover')}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className={'inline-block w-2 h-2 ' + (role === o.value ? 'bg-brand-500' : 'bg-zinc-700')} />
+                      <span className="text-[13px] text-zinc-100">{o.title}</span>
+                    </div>
+                    <div className="text-[12px] text-zinc-500 mt-1 leading-relaxed">{o.blurb}</div>
+                  </button>
+                ))}
+              </div>
+              {err && <div className="frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2">{err}</div>}
+            </div>
+          )}
+        </div>
+        {!result && (
+          <div className="modal-foot">
+            <button className="btn-ghost" onClick={onClose} disabled={busy}>Cancel</button>
+            <button className="btn-primary" onClick={submit} disabled={!email.trim() || busy}>{busy ? '…' : 'Send invite'}</button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump }: OrganizationTabProps) {
   const orgs = me?.orgs ?? [];
   const activeOrg = orgs.find((o) => o.id === me?.activeOrgId) ?? null;
@@ -120,6 +247,18 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
 
   const [members, setMembers] = useState<OrgMember[]>([]);
   const [invites, setInvites] = useState<OrgInvite[]>([]);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [emailEnabled, setEmailEnabled] = useState(false);
+
+  // Whether invites are actually emailed (Resend configured) vs. shown as a
+  // copy link. Public config endpoint; failure → assume link-only.
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/auth/config', { quiet: true })
+      .then((c: any) => { if (!cancelled) setEmailEnabled(!!c?.emailEnabled); })
+      .catch(() => { if (!cancelled) setEmailEnabled(false); });
+    return () => { cancelled = true; };
+  }, [api]);
 
   const refreshMembers = useCallback(() => {
     api.get('/v1/auth/orgs/members').then(setMembers).catch(() => setMembers([]));
@@ -154,6 +293,15 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     try { await api.del('/v1/auth/orgs/invites/' + id); refreshInvites(); }
     catch (e: any) { toast.error(String(e?.message || e)); }
   }, [api, confirm, refreshInvites, toast]);
+
+  // POSTs the invite; returns the created row (id + acceptUrl + emailed) so the
+  // modal can either confirm "emailed" or fall back to a copy link. Throws on
+  // failure so the modal can show it inline.
+  const submitInvite = useCallback(async (email: string, role: 'admin' | 'member'): Promise<InviteResult> => {
+    const r = await api.post('/v1/auth/orgs/members/invite', { email, role });
+    refreshInvites();
+    return r as InviteResult;
+  }, [api, refreshInvites]);
 
   const createOrg = useCallback(async () => {
     const name = newOrgName.trim();
@@ -207,7 +355,9 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       {/* Members roster + role management */}
       <Card
         label={`Members${members.length ? ` · ${members.length}` : ''}`}
-        right={<span className="text-[11px] text-zinc-600">{isOwnerOrAdmin ? 'you can manage members' : 'read-only'}</span>}
+        right={isOwnerOrAdmin
+          ? <button onClick={() => setInviteOpen(true)} className="btn-primary text-[12px]">+ Add member</button>
+          : <span className="text-[11px] text-zinc-600">read-only</span>}
       >
         <div className="space-y-1">
           {members.length === 0
@@ -312,6 +462,16 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           </div>
         )}
       </Card>
+
+      {inviteOpen && (
+        <InviteModal
+          orgName={activeOrg?.name ?? 'this organization'}
+          emailEnabled={emailEnabled}
+          onSubmit={submitInvite}
+          onClose={() => setInviteOpen(false)}
+          toast={toast}
+        />
+      )}
     </>
   );
 }
