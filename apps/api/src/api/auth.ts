@@ -14,6 +14,9 @@ import { eq, and, desc, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
+import { sendEmail, emailEnabled, appBaseUrl } from '../email/client';
+import { renderInviteEmail } from '../email/templates/invite';
+import { orgLimits, cfgJson, K } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -30,6 +33,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // No SMTP wired → no password reset codes can be delivered. Dashboard
       // hides "Forgot password?" when this is false.
       passwordResetEnabled: !!process.env.PT_SMTP_URL,
+      // Mailtrap configured → invites are emailed. When false, the dashboard
+      // shows the copy-link fallback instead of promising "we emailed them".
+      emailEnabled: emailEnabled(),
       oauthProviders,
     });
   })
@@ -132,6 +138,49 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, orgId: body.orgId });
   })
 
+  // Active org's effective caps + current usage — powers the dashboard quota
+  // cards. Display-only: it reuses orgLimits() and the SAME count queries the
+  // enforcement paths use (sandboxes.ts spawn gate, templates.ts build gate) so
+  // "used" always matches what creation will actually allow. No enforcement here.
+  .get('/orgs/quota', async (c) => {
+    const auth = c.get('auth');
+    const caps = orgLimits(auth.orgId);
+    // Tier label is purely for display (the resolver works off numbers).
+    let tier: string | null = null;
+    try {
+      const map = cfgJson<Record<string, { tier?: string }>>(K.ORG_OVERRIDES) || {};
+      tier = map?.[auth.orgId]?.tier ?? null;
+    } catch { /* malformed override map → no tier label */ }
+
+    const count = async (where: ReturnType<typeof sql>): Promise<number> => {
+      const rows = await db.execute<any>(where);
+      return Number((rows as any[])[0]?.used ?? 0);
+    };
+    // Independent counts — run concurrently (mirrors the enforcement queries in
+    // sandboxes.ts cap/inflight gates and templates.ts:67 non-derived ready/building).
+    const [sandboxesUsed, inflightUsed, templatesUsed] = await Promise.all([
+      count(sql`
+        SELECT count(*)::int AS used FROM sandboxes
+         WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
+           AND state NOT IN ('archived','archiving','unarchiving','failed-start')`),
+      count(sql`
+        SELECT count(*)::int AS used FROM sandboxes
+         WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
+           AND state IN ('provisioning','starting')`),
+      count(sql`
+        SELECT count(*)::int AS used FROM templates
+         WHERE org_id = ${auth.orgId} AND state IN ('ready','building')
+           AND build_spec->>'derived_from' IS NULL`),
+    ]);
+
+    return c.json({
+      tier,
+      sandboxes: { used: sandboxesUsed, cap: caps.sandboxes },
+      inflight:  { used: inflightUsed,  cap: caps.inflight },
+      templates: { used: templatesUsed, cap: caps.templates },
+    });
+  })
+
   .get('/orgs/members', async (c) => {
     const auth = c.get('auth');
     const rows = await db.execute<any>(/* sql */ require('drizzle-orm').sql`
@@ -219,13 +268,71 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       email: z.string().email().transform(s => s.toLowerCase().trim()),
       role:  z.enum(['admin', 'member']).default('member'),
     }).parse(await c.req.json());
+
+    // ── anti-spam / abuse guards (each call would otherwise send mail from the
+    // verified domain to an arbitrary address — domain-reputation risk). ──
+    // 1. Already a member? No invite, no email. (case-insensitive email match)
+    const memberRows = await db.execute<any>(sql`
+      SELECT 1 FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+       WHERE m.organization_id = ${auth.orgId} AND lower(u.email) = ${body.email} LIMIT 1`);
+    if ((memberRows as any[]).length > 0) {
+      return c.json({ error: `${body.email} is already a member of this org`, code: 'already_member' }, 409);
+    }
+    // 2. Dedup: a still-pending invite for this email → return it instead of
+    // inserting a duplicate row and emailing again.
+    const [dupe] = await db.select().from(bauthInvitation).where(and(
+      eq(bauthInvitation.organizationId, auth.orgId),
+      eq(bauthInvitation.email, body.email),
+      eq(bauthInvitation.status, 'pending'),
+    )).limit(1);
+    if (dupe) {
+      return c.json({
+        id: dupe.id, email: dupe.email, role: dupe.role, expiresAt: dupe.expiresAt,
+        acceptUrl: `${appBaseUrl()}/dashboard?invite=${dupe.id}`, emailed: false, deduped: true,
+      });
+    }
+    // 3. Per-org pending-invite cap — bounds how many emails one org can blast.
+    const PENDING_CAP = 100;
+    const pendingRows = await db.execute<any>(sql`
+      SELECT count(*)::int AS n FROM bauth_invitation
+       WHERE organization_id = ${auth.orgId} AND status = 'pending'`);
+    if (Number((pendingRows as any[])[0]?.n ?? 0) >= PENDING_CAP) {
+      return c.json({ error: `too many pending invites (max ${PENDING_CAP}) — revoke some first`, code: 'invite_cap_reached' }, 429);
+    }
+
     const id = `inv_${ulid()}`;
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
     await db.insert(bauthInvitation).values({
       id, organizationId: auth.orgId, email: body.email,
       role: body.role, status: 'pending', expiresAt, inviterId: auth.userId,
     });
-    return c.json({ id, email: body.email, role: body.role, expiresAt });
+
+    // Email the invite. The accept link carries the invite id exactly as the
+    // accept handler (POST /orgs/invites/accept) and dashboard paste-box expect.
+    // Sending is best-effort: a Mailtrap failure (or no provider configured) must
+    // NOT fail the invite — the row exists and the UI can still share the link.
+    const acceptUrl = `${appBaseUrl()}/dashboard?invite=${id}`;
+    let emailed = false;
+    let emailSkipped = false;   // true when no provider is configured (vs. a send failure)
+    try {
+      const [inviter] = await db.select({ name: bauthUser.name, email: bauthUser.email })
+        .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
+      const [org] = await db.select({ name: bauthOrganization.name })
+        .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
+      const { subject, html, text } = renderInviteEmail({
+        orgName: org?.name ?? 'your organization',
+        inviterName: inviter?.name || inviter?.email || 'A teammate',
+        role: body.role,
+        acceptUrl,
+        recipientEmail: body.email,
+      });
+      const res = await sendEmail({ to: body.email, subject, html, text, category: 'org-invite' });
+      emailed = res.sent;
+      emailSkipped = !!res.skipped;
+    } catch (e: any) {
+      console.warn(`[invite] email render/send failed for ${id}: ${e?.message ?? e}`);
+    }
+    return c.json({ id, email: body.email, role: body.role, expiresAt, acceptUrl, emailed, emailSkipped });
   })
 
   .delete('/orgs/invites/:id', async (c) => {
