@@ -16,6 +16,7 @@ import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { sendEmail, emailEnabled, appBaseUrl } from '../email/client';
 import { renderInviteEmail } from '../email/render';
+import { orgLimits, cfgJson, K } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -135,6 +136,47 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.update(bauthSession).set({ activeOrganizationId: body.orgId })
       .where(eq(bauthSession.id, auth.sessionId));
     return c.json({ ok: true, orgId: body.orgId });
+  })
+
+  // Active org's effective caps + current usage — powers the dashboard quota
+  // cards. Display-only: it reuses orgLimits() and the SAME count queries the
+  // enforcement paths use (sandboxes.ts spawn gate, templates.ts build gate) so
+  // "used" always matches what creation will actually allow. No enforcement here.
+  .get('/orgs/quota', async (c) => {
+    const auth = c.get('auth');
+    const caps = orgLimits(auth.orgId);
+    // Tier label is purely for display (the resolver works off numbers).
+    let tier: string | null = null;
+    try {
+      const map = cfgJson<Record<string, { tier?: string }>>(K.ORG_OVERRIDES) || {};
+      tier = map?.[auth.orgId]?.tier ?? null;
+    } catch { /* malformed override map → no tier label */ }
+
+    const count = async (where: ReturnType<typeof sql>): Promise<number> => {
+      const rows = await db.execute<any>(where);
+      return Number((rows as any[])[0]?.used ?? 0);
+    };
+    // Mirrors sandboxes.ts:743 (cap) and :751 (inflight).
+    const sandboxesUsed = await count(sql`
+      SELECT count(*)::int AS used FROM sandboxes
+       WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
+         AND state NOT IN ('archived','archiving','unarchiving','failed-start')`);
+    const inflightUsed = await count(sql`
+      SELECT count(*)::int AS used FROM sandboxes
+       WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
+         AND state IN ('provisioning','starting')`);
+    // Mirrors templates.ts:67 — non-derived ready/building templates.
+    const templatesUsed = await count(sql`
+      SELECT count(*)::int AS used FROM templates
+       WHERE org_id = ${auth.orgId} AND state IN ('ready','building')
+         AND build_spec->>'derived_from' IS NULL`);
+
+    return c.json({
+      tier,
+      sandboxes: { used: sandboxesUsed, cap: caps.sandboxes },
+      inflight:  { used: inflightUsed,  cap: caps.inflight },
+      templates: { used: templatesUsed, cap: caps.templates },
+    });
   })
 
   .get('/orgs/members', async (c) => {
