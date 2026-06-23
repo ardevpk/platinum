@@ -472,9 +472,8 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
                 : !quota && <span className="text-[11px] text-zinc-600">loading…</span>}
           </div>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2">
             <QuotaCell label="Compute units" field={quota?.sandboxes} />
-            <QuotaCell label="Starting" field={quota?.inflight} />
             <QuotaCell label="Templates" field={quota?.templates} />
           </div>
         </div>
