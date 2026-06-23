@@ -14,6 +14,8 @@ import { eq, and, desc, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
+import { sendEmail, emailEnabled, appBaseUrl } from '../email/client';
+import { renderInviteEmail } from '../email/render';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -30,6 +32,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // No SMTP wired → no password reset codes can be delivered. Dashboard
       // hides "Forgot password?" when this is false.
       passwordResetEnabled: !!process.env.PT_SMTP_URL,
+      // Resend configured → invites are emailed. When false, the dashboard
+      // shows the copy-link fallback instead of promising "we emailed them".
+      emailEnabled: emailEnabled(),
       oauthProviders,
     });
   })
@@ -225,7 +230,31 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id, organizationId: auth.orgId, email: body.email,
       role: body.role, status: 'pending', expiresAt, inviterId: auth.userId,
     });
-    return c.json({ id, email: body.email, role: body.role, expiresAt });
+
+    // Email the invite. The accept link carries the invite id exactly as the
+    // accept handler (POST /orgs/invites/accept) and dashboard paste-box expect.
+    // Sending is best-effort: a Resend failure (or no provider configured) must
+    // NOT fail the invite — the row exists and the UI can still share the link.
+    const acceptUrl = `${appBaseUrl()}/dashboard?invite=${id}`;
+    let emailed = false;
+    try {
+      const [inviter] = await db.select({ name: bauthUser.name, email: bauthUser.email })
+        .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
+      const [org] = await db.select({ name: bauthOrganization.name })
+        .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
+      const { subject, html, text } = await renderInviteEmail({
+        orgName: org?.name ?? 'your organization',
+        inviterName: inviter?.name || inviter?.email || 'A teammate',
+        role: body.role,
+        acceptUrl,
+        recipientEmail: body.email,
+      });
+      const res = await sendEmail({ to: body.email, subject, html, text });
+      emailed = res.sent;
+    } catch (e: any) {
+      console.warn(`[invite] email render/send failed for ${id}: ${e?.message ?? e}`);
+    }
+    return c.json({ id, email: body.email, role: body.role, expiresAt, acceptUrl, emailed });
   })
 
   .delete('/orgs/invites/:id', async (c) => {
