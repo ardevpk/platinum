@@ -8,7 +8,7 @@
 // than the untyped JS primitives, and receives api/me/toast/confirm as props so
 // it stays decoupled from that file.
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 // ── shared shapes (mirror what page.tsx already provides) ──────────────────
 export type OrgApi = {
@@ -66,6 +66,14 @@ export type OrgInvite = {
   expiresAt?: string;
 };
 
+export type OrgQuotaField = { used: number; cap: number };
+export type OrgQuota = {
+  tier: string | null;
+  sandboxes: OrgQuotaField;
+  inflight: OrgQuotaField;
+  templates: OrgQuotaField;
+};
+
 export type OrganizationTabProps = {
   api: OrgApi;
   me: OrgMe;
@@ -73,6 +81,7 @@ export type OrganizationTabProps = {
   confirm: OrgConfirm;
   authedAt?: number;
   onAuthedAtBump?: () => void;
+  onSwitchOrg: (orgId: string) => void;
 };
 
 export type InviteResult = {
@@ -105,6 +114,26 @@ function Card({ label, right, children }: {
         </div>
       )}
       {children}
+    </div>
+  );
+}
+
+// One quota cell — "used / cap" with a thin usage bar (red near the ceiling).
+function QuotaCell({ label, field }: { label: string; field?: OrgQuotaField }) {
+  const used = field?.used ?? 0;
+  const cap = field?.cap ?? 0;
+  const pct = cap > 0 ? Math.min(100, Math.round((used / cap) * 100)) : 0;
+  const hot = pct >= 90;
+  return (
+    <div className="frame px-3 py-3 bg-zinc-950/40">
+      <div className="text-[10px] uppercase tracking-wider text-zinc-500">{label}</div>
+      <div className="mt-1 flex items-baseline gap-1">
+        <span className="text-[20px] text-zinc-100 tabular-nums">{used}</span>
+        <span className="text-[12px] text-zinc-600 tabular-nums">/ {cap}</span>
+      </div>
+      <div className="mt-2 h-1 bg-zinc-900">
+        <div className={'h-full ' + (hot ? 'bg-red-500' : 'bg-brand-500')} style={{ width: pct + '%' }} />
+      </div>
     </div>
   );
 }
@@ -233,13 +262,38 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
   );
 }
 
-export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump }: OrganizationTabProps) {
+export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onSwitchOrg }: OrganizationTabProps) {
   const orgs = me?.orgs ?? [];
   const activeOrg = orgs.find((o) => o.id === me?.activeOrgId) ?? null;
   const myRole = me?.orgRole ?? activeOrg?.role ?? 'member';
   const isOwner = myRole === 'owner';
   const isOwnerOrAdmin = myRole === 'owner' || myRole === 'admin';
   const myUserId = me?.user?.id;
+
+  const [quota, setQuota] = useState<OrgQuota | null>(null);
+  const [orgMenuOpen, setOrgMenuOpen] = useState(false);
+  const orgMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Quota = current usage vs the org's tier caps (display-only).
+  useEffect(() => {
+    let cancelled = false;
+    api.get('/v1/auth/orgs/quota', { quiet: true })
+      .then((q: OrgQuota) => { if (!cancelled) setQuota(q); })
+      .catch(() => { if (!cancelled) setQuota(null); });
+    return () => { cancelled = true; };
+  }, [api, authedAt]);
+
+  // Close the org switcher on click-outside / Escape.
+  useEffect(() => {
+    if (!orgMenuOpen) return;
+    const onClick = (e: MouseEvent) => {
+      if (orgMenuRef.current && !orgMenuRef.current.contains(e.target as Node)) setOrgMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOrgMenuOpen(false); };
+    document.addEventListener('mousedown', onClick);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onClick); document.removeEventListener('keydown', onKey); };
+  }, [orgMenuOpen]);
 
   const [newOrgName, setNewOrgName] = useState('');
   const [joinCode, setJoinCode] = useState('');
@@ -335,19 +389,58 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
 
   return (
     <>
-      {/* Header — active org identity + your access */}
+      {/* Header — active org switcher + your access + quota */}
       <Card>
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">Active organization</div>
-            <div className="flex items-center gap-2">
-              <span className="text-[18px] text-zinc-100 truncate">{activeOrg?.name ?? '—'}</span>
-              {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
+            {/* Org switcher — popover, no page reload. */}
+            <div className="relative inline-block" ref={orgMenuRef}>
+              <button
+                onClick={() => setOrgMenuOpen((v) => !v)}
+                className="frame frame-hover px-3 py-1.5 flex items-center gap-2 text-left"
+              >
+                <span className="text-[16px] text-zinc-100 truncate max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
+                {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
+                <span className="text-zinc-500 text-[12px] ml-1">{orgMenuOpen ? '▾' : '▸'}</span>
+              </button>
+              {orgMenuOpen && (
+                <div className="absolute z-20 left-0 mt-1 min-w-[16rem] frame bg-zinc-950 py-1 text-[13px] shadow-lg">
+                  {orgs.map((o) => (
+                    <button
+                      key={o.id}
+                      onClick={() => { setOrgMenuOpen(false); if (o.id !== me?.activeOrgId) onSwitchOrg(o.id); }}
+                      className="w-full text-left px-3 py-1.5 flex items-center justify-between hover:bg-zinc-900"
+                    >
+                      <span className="truncate">
+                        <span className="text-zinc-200">{o.name}</span>
+                        {o.personal && <span className="ml-2 text-[10px] text-zinc-600 uppercase">personal</span>}
+                      </span>
+                      {o.id === me?.activeOrgId
+                        ? <span className="text-brand-500 ml-2">●</span>
+                        : <span className="text-zinc-600 text-[10px] uppercase ml-2">{o.role}</span>}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="text-[10px] uppercase tracking-wider text-zinc-600">your access</span>
             <Chip accent>{myRole}</Chip>
+          </div>
+        </div>
+
+        {/* Quota — current usage vs this org's tier caps */}
+        <div className="mt-4 pt-4 border-t border-zinc-900">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-[11px] uppercase tracking-wider text-zinc-500">Usage &amp; limits</span>
+            {quota?.tier && <Chip>{quota.tier} tier</Chip>}
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <QuotaCell label="Compute units" field={quota?.sandboxes} />
+            <QuotaCell label="Starting" field={quota?.inflight} />
+            <QuotaCell label="Templates" field={quota?.templates} />
           </div>
         </div>
       </Card>
