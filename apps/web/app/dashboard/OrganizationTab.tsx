@@ -302,11 +302,11 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   const isOwner = myRole === 'owner';
   const isOwnerOrAdmin = myRole === 'owner' || myRole === 'admin';
   const myUserId = me?.user?.id;
-  // Personal orgs are auto-created, single-tenant workspaces — inviting others
-  // into them is conceptually wrong, so the add-member flow is hidden there
-  // (existing invites stay revocable via the Invites card).
-  const isPersonal = !!activeOrg?.personal;
-  const canInvite = isOwnerOrAdmin && !isPersonal;
+  // NOTE: we deliberately do NOT gate invites on the "personal" flag. That flag
+  // is a slug-shape heuristic (name-xxxxxx) that ALSO matches user-created orgs,
+  // so gating on it wrongly hid "+ Add member" for every org. Owner/admin can
+  // invite into any org they manage.
+  const canInvite = isOwnerOrAdmin;
 
   const [quota, setQuota] = useState<OrgQuota | null>(null);
   const [quotaErr, setQuotaErr] = useState(false);
@@ -504,7 +504,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
         label={`Members${members.length ? ` · ${members.length}` : ''}`}
         right={canInvite
           ? <button onClick={() => setInviteOpen(true)} className="btn-primary text-[12px]">+ Add member</button>
-          : <span className="text-[11px] text-zinc-600">{isPersonal ? 'personal org' : 'read-only'}</span>}
+          : <span className="text-[11px] text-zinc-600">read-only</span>}
       >
         <div className="space-y-1">
           {members.length === 0
@@ -569,19 +569,33 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
 
       {/* Org list + create + join */}
       <Card label="Your organizations">
-        <div className="space-y-1 mb-3">
-          {orgs.map((o) => (
-            <div key={o.id} className="flex items-center justify-between text-[13px] py-1">
-              <div className="min-w-0">
-                <span className="text-zinc-100 mr-2">{o.name}</span>
-                {o.personal && <span className="text-[10px] text-zinc-600 uppercase mr-2">personal</span>}
-                <span className="text-[11px] text-zinc-500">{o.role}</span>
+        <div className="space-y-0.5 mb-3">
+          {orgs.map((o) => {
+            const active = o.id === me?.activeOrgId;
+            return (
+              <div
+                key={o.id}
+                onClick={() => { if (!active) onSwitchOrg(o.id); }}
+                className={'group flex items-center justify-between text-[13px] py-1.5 px-2 -mx-2 ' + (active ? '' : 'cursor-pointer hover:bg-zinc-900/60')}
+              >
+                <div className="min-w-0">
+                  <span className="text-zinc-100 mr-2">{o.name}</span>
+                  <span className="text-[11px] text-zinc-500">{o.role}</span>
+                </div>
+                {active
+                  ? (
+                    <span className="flex items-center gap-1.5 text-[11px] text-emerald-400 uppercase tracking-wider">
+                      <span className="relative inline-flex w-1.5 h-1.5">
+                        <span className="absolute inline-flex w-full h-full rounded-full bg-emerald-400 opacity-75 animate-ping" />
+                        <span className="relative inline-flex w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                      </span>
+                      active
+                    </span>
+                  )
+                  : <span className="text-[11px] text-zinc-600 opacity-0 group-hover:opacity-100 transition-opacity">switch →</span>}
               </div>
-              {o.id === me?.activeOrgId
-                ? <span className="text-[11px] text-brand-500 uppercase">active</span>
-                : <span className="text-[11px] text-zinc-600">switch in header</span>}
-            </div>
-          ))}
+            );
+          })}
         </div>
         <div className="flex gap-2 mb-2">
           <input
