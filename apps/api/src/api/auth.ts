@@ -15,7 +15,7 @@ import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { sendEmail, emailEnabled, appBaseUrl } from '../email/client';
-import { renderInviteEmail } from '../email/render';
+import { renderInviteEmail } from '../email/templates/invite';
 import { orgLimits, cfgJson, K } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -284,14 +284,14 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
       const [org] = await db.select({ name: bauthOrganization.name })
         .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
-      const { subject, html, text } = await renderInviteEmail({
+      const { subject, html, text } = renderInviteEmail({
         orgName: org?.name ?? 'your organization',
         inviterName: inviter?.name || inviter?.email || 'A teammate',
         role: body.role,
         acceptUrl,
         recipientEmail: body.email,
       });
-      const res = await sendEmail({ to: body.email, subject, html, text });
+      const res = await sendEmail({ to: body.email, subject, html, text, category: 'org-invite' });
       emailed = res.sent;
     } catch (e: any) {
       console.warn(`[invite] email render/send failed for ${id}: ${e?.message ?? e}`);
