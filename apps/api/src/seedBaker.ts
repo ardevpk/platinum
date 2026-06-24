@@ -550,20 +550,27 @@ async function buildSnapshotTemplate(cfg: SnapshotConfig, targetHostId?: string)
       console.warn(`[seed-baker] failed to clean up aborted builder ${builderId}: ${e?.message ?? e}`);
     }
     // A condition that can NEVER pass (e.g. the baked repo URL rotted) would
-    // otherwise re-boot a doomed builder every maintain tick, forever. Three
-    // consecutive aborts → mark the template failed; clients see non-ready,
-    // fall back to their default template, and re-derive a fresh seed.
+    // otherwise re-boot a doomed builder every maintain tick, forever. After three
+    // consecutive aborts we give up the WARM capture — but the template's ROOTFS is
+    // already built + chunked + state='ready' (the seed baker only captures
+    // ready+stateful templates), so we must NOT mark it failed. Marking it failed
+    // poisoned every session into a delete+inline-rebuild treadmill (incident
+    // 2026-06-24: a swap-derived default's capture timed out → state='failed' →
+    // 40s+ "Starting the agent"). Instead DROP the warm intent (capture='none'):
+    // the template stays READY and serves a COLD-boot clone (no warm snapshot), and
+    // capture='none' takes it out of the maintain query (line ~224) so we stop
+    // re-booting the doomed builder. A real rebuild re-sets capture='stateful'.
     const aborts = (captureAborts.get(cfg.snapshotName) ?? 0) + 1;
     captureAborts.set(cfg.snapshotName, aborts);
     if (aborts >= 3 && cfg.snapshotName.startsWith('stateful-')) {
       const tplId = cfg.snapshotName.slice('stateful-'.length);
       await db.update(templates)
-        .set({ state: 'failed', buildLogs: `stateful capture aborted ${aborts}x: ${what}` })
+        .set({ capture: 'none', buildLogs: `stateful capture unmet ${aborts}x (${what}) — serving COLD (no warm snapshot, NOT failed)` })
         .where(eq(templates.id, tplId))
-        .catch((e: any) => console.warn(`[seed-baker] failed to mark ${tplId} failed: ${e?.message ?? e}`));
+        .catch((e: any) => console.warn(`[seed-baker] failed to drop capture for ${tplId}: ${e?.message ?? e}`));
       statefulResolved.delete(cfg.template);
       captureAborts.delete(cfg.snapshotName);
-      console.warn(`[seed-baker] stateful template ${tplId} marked FAILED after ${aborts} aborted captures`);
+      console.warn(`[seed-baker] stateful template ${tplId} → capture='none' (cold fallback) after ${aborts} unmet captures — NOT failed (would have poisoned session-start)`);
     }
     return false;
   };
