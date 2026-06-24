@@ -861,6 +861,80 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, 202);
   })
 
+  // POST /v1/templates/from-patch — general file-patch fast path (NO podman
+  // rebuild). Derive the NEW template (body.name) from a PREDECESSOR template's
+  // rootfs by replacing the given files in place + re-chunking to CAS — seconds
+  // instead of a multi-minute rebuild. Each file's content is uploaded as .gz via
+  // /from-build/presign; pass the returned keys + their absolute guest paths and
+  // (optional) octal mode. The predecessor must be a READY, CAS-chunked template
+  // the caller can see. GENERAL: any binary/config, any path — the kortix
+  // agent-swap (/swap-agent) is just one caller of this. Completes through the SAME
+  // host-result handler as a build. Stateful sources inherit capture='stateful'
+  // and get a fresh warm-capture (the memory dump still runs the OLD files).
+  .post('/from-patch', async (c) => {
+    const auth = c.get('auth');
+    const body = z.object({
+      name:                 z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
+      source_template_name: z.string().min(1).max(64),
+      files: z.array(z.object({
+        s3_key:     z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a key from /from-build/presign'),
+        guest_path: z.string().min(1).max(512).regex(/^\//, 'guest_path must be absolute'),
+        mode:       z.number().int().min(0).max(0o177777).optional(),
+      })).min(1).max(32),
+    }).parse(await c.req.json());
+
+    // Predecessor lookup, scoped to what the caller can see (own org for tenants,
+    // anything for admins). Must be READY + CAS-chunked — the patch materializes
+    // its rootfs from S3 chunks on the build host.
+    const srcConds = [eq(templates.name, body.source_template_name), eq(templates.state, 'ready')];
+    if (auth.role !== 'admin') srcConds.push(eq(templates.orgId, auth.orgId));
+    const [src] = await db.select().from(templates).where(and(...srcConds)).limit(1);
+    if (!src) return c.json({ error: `ready source template "${body.source_template_name}" not found`, code: 'source_not_found' }, 404);
+    if (!src.manifestS3Key || !src.totalSizeBytes) {
+      return c.json({ error: 'source template has no CAS manifest (not chunked) — patch requires a chunked template', code: 'source_not_chunked' }, 409);
+    }
+
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `patch:${body.name}`, sizeMb: 0, region: src.region ?? undefined });
+    if (hostOrErr instanceof Response) return hostOrErr;
+    const host = hostOrErr;
+
+    const tplId = `tpl_${ulid()}`;
+    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
+    const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
+    await db.insert(templates).values({
+      id: tplId,
+      orgId: auth.role === 'admin' ? null : auth.orgId,
+      name: body.name, version: '1.0.0',
+      region: src.region ?? host.region ?? null,
+      kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
+      rootfsPath: expectedRootfs,
+      // Same user image → inherit the predecessor's spec verbatim.
+      defaultCpu: src.defaultCpu, defaultRamMb: src.defaultRamMb, defaultDiskGb: src.defaultDiskGb,
+      state: 'building',
+      image: src.image,
+      entrypoint: src.entrypoint,
+      capture: src.capture,
+      captureCondition: src.captureCondition,
+      captureEnv: src.captureEnv,
+      buildLogs: '',
+    });
+    await enqueueHostCommand({
+      hostId: host.id, sandboxId: null,
+      op: 'template.patch',
+      payload: {
+        templateId: tplId,
+        sourceTemplateId: src.id,
+        sourceManifestS3Key: src.manifestS3Key,
+        sourceTotalSizeBytes: src.totalSizeBytes,
+        files: body.files.map((f) => ({ s3Key: f.s3_key, guestPath: f.guest_path, mode: f.mode ?? 0 })),
+      },
+    });
+    return c.json({
+      id: tplId, name: body.name, state: 'building', source: src.name,
+      message: 'template-patch queued — poll GET /v1/templates for state=ready',
+    }, 202);
+  })
+
   // GET /v1/templates/:id — full row INCLUDING build_logs. The list view
   // strips build_logs for size; the detail page calls this when the user
   // clicks into a single template.
