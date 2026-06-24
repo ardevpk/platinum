@@ -740,11 +740,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
         // Per-org tier caps (limits.org_overrides), default tier otherwise.
         const { sandboxes: cap, inflight: inflightCap } = orgLimits(auth.orgId);
+        // The sandbox cap bounds concurrent COMPUTE, so count only states that hold a
+        // live VM. 'stopped' boxes consume no compute (just storage) — counting them is
+        // what let an org wedge itself on idle/abandoned boxes (incident RC-1: every
+        // used kortix session left a persistent stopped/running box that permanently ate
+        // a slot → 429 while the host was nearly idle). Stopped boxes are bounded by the
+        // separate auto-delete/auto-archive lifecycle, not this concurrency cap.
         const [{ count }] = await tx.execute(sqlExpr`
           SELECT count(*)::int AS count FROM sandboxes
            WHERE org_id = ${auth.orgId}
              AND deleted_at IS NULL
-             AND state NOT IN ('archived', 'archiving', 'unarchiving', 'failed-start')
+             AND state NOT IN ('archived', 'archiving', 'unarchiving', 'failed-start', 'stopped')
         `) as any;
         if (count >= cap) { outcome = { kind: 'cap_exceeded', count, cap }; return; }
 
