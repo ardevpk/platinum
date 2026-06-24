@@ -638,12 +638,18 @@ function usePolling(fn, intervalMs, deps = []) {
 // when a userId is present (cookie sessions).
 function useMe(api, authedAt) {
   const [me, setMe] = useState(null);
+  // `nonce` lets callers force a re-fetch of /me WITHOUT bumping authedAt — the
+  // latter cascades into refetching sandboxes/quota/etc. Refreshing just the
+  // identity snapshot is enough to reconcile a stale orgs[] list (e.g. after
+  // another user removes you from an org), so expose a cheap dedicated refresh.
+  const [nonce, setNonce] = useState(0);
+  const refresh = useCallback(() => setNonce(n => n + 1), []);
   useEffect(() => {
     let cancelled = false;
     api.get('/v1/auth/me').then(r => !cancelled && setMe(r)).catch(() => {});
     return () => { cancelled = true; };
-  }, [api, authedAt]);
-  return me;
+  }, [api, authedAt, nonce]);
+  return [me, refresh];
 }
 
 // ── Validation-error helpers ───────────────────────────────────────
@@ -712,7 +718,7 @@ function useApi(onAuthFail) {
     };
     return {
       get:   (p, o)    => call(p, o),
-      post:  (p, b)    => call(p, { method: 'POST',   headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}) }),
+      post:  (p, b, o) => call(p, { method: 'POST',   headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}), ...o }),
       patch: (p, b)    => call(p, { method: 'PATCH',  headers: { 'content-type': 'application/json' }, body: JSON.stringify(b || {}) }),
       put:   (p, raw)  => call(p, { method: 'PUT',    body: raw }),
       del:   (p)       => call(p, { method: 'DELETE' }),
@@ -3786,14 +3792,25 @@ function App() {
   // for sessionAuthed null/false → React error #310 ("rendered more hooks
   // than during the previous render") fired the moment a user logged in.
   // Hoist them above the gates; useMe just no-ops the fetch when not authed.
-  const me = useMe(api, authedAt);
+  const [me, refreshMe] = useMe(api, authedAt);
   const switchOrg = useCallback(async (orgId) => {
     try {
-      await api.post('/v1/auth/orgs/switch', { orgId });
+      await api.post('/v1/auth/orgs/switch', { orgId }, { quiet: true });
       // Bump authedAt so useMe + Sandboxes refetch under the new org.
       setAuthedAt(Date.now());
-    } catch (e) { console.warn('org switch failed', e); }
-  }, [api]);
+    } catch (e) {
+      // 403 "not a member of that org" → you were removed from this org since the
+      // orgs[] list was last fetched, so the row you clicked is stale. Don't fail
+      // silently (the old behaviour left the dead org sitting in the list): tell
+      // the user, then refresh /me so the removed org drops out of the list.
+      if (e?.status === 403) {
+        toast.error("You're no longer a member of that organization");
+        refreshMe();
+      } else {
+        toast.error('Could not switch organization: ' + String(e?.message || e));
+      }
+    }
+  }, [api, refreshMe]);
 
   // Auto-accept a share link (`?invite=inv_…`). Fires once we're authed; if the
   // visitor isn't signed in yet the Login gate shows first and this runs right
@@ -3837,7 +3854,7 @@ function App() {
   }
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
-  else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onSwitchOrg: switchOrg });
+  else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, onSwitchOrg: switchOrg });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()) });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
