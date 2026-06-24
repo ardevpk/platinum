@@ -31,11 +31,6 @@ import (
 	"strings"
 )
 
-// agentGuestPath is where the kortix-agent daemon binary lives inside a kortix
-// template rootfs. Retained only for the template.swap_agent back-compat shim;
-// new callers send explicit guest paths via template.patch.
-const agentGuestPath = "/usr/local/bin/kortix-agent"
-
 // defaultPatchMode is applied when a patchFile omits Mode (regular file, 0644).
 const defaultPatchMode uint32 = 0o100644
 
@@ -130,18 +125,6 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 		return nil, fmt.Errorf("template.patch: chunk-upload failed (S3 unset or upload error — see host-agent logs)")
 	}
 	return extra, nil
-}
-
-// swapTemplateAgent is the back-compat shim for template.swap_agent — the kortix
-// agent-only fast path, now a thin wrapper over the general patchTemplateFiles.
-// New callers should use template.patch with explicit guest paths.
-func swapTemplateAgent(ctx context.Context, newTemplateID, sourceTemplateID, sourceManifestS3Key string, sourceTotalSize int64, agentS3Key string) (map[string]any, error) {
-	if agentS3Key == "" {
-		return nil, fmt.Errorf("swap_agent: agentS3Key is required")
-	}
-	return patchTemplateFiles(ctx, newTemplateID, sourceTemplateID, sourceManifestS3Key, sourceTotalSize, []patchFile{
-		{S3Key: agentS3Key, GuestPath: agentGuestPath, Mode: 0o100755},
-	})
 }
 
 // debugfsReplaceScript builds the debugfs command script that swaps a single file
