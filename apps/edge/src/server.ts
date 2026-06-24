@@ -490,18 +490,25 @@ async function forwardViaRawSocket(opts: {
       return true;
     };
 
-    const sock = Bun.connect({
+    // `Bun.connect` returns a Promise that REJECTS (ECONNREFUSED / EHOSTUNREACH /
+    // DNS) BEFORE any socket callback fires. Without a .catch that rejection is an
+    // unhandledRejection → Bun exits the edge process. On a single-host fleet that
+    // crash-loops the whole cluster's preview/proxy (observed ~194 restarts =
+    // cluster-wide "stuck" outage). Mirror the CP fix (sandboxProxy.ts): wrap in
+    // Promise.resolve(...).catch and resolve a 502 instead of dying.
+    let sock: any;
+    Promise.resolve(Bun.connect({
       hostname: opts.hostname,
       port: opts.port,
       socket: {
         open(s) {
+          sock = s;
           s.write(reqBytes);
           if (reqBodyBytes) s.write(reqBodyBytes);
           // If the client (browser / curl) gives up while we're still
           // waiting on the upstream, propagate by closing the socket.
           // No app-level timer — the client's own deadline is the only
-          // honest one. Listener attaches AFTER `Bun.connect` returns
-          // (so `sock` is in scope here, not in the outer body).
+          // honest one.
           opts.signal?.addEventListener('abort', () => { try { s.end(); } catch {} });
         },
         data(_s, chunk) {
@@ -514,7 +521,7 @@ async function forwardViaRawSocket(opts: {
               resolved = true;
               resolve(new Response(`upstream-headers-too-large (>${EDGE_MAX_HEADER_BYTES} bytes)`, { status: 502 }));
             }
-            try { sock.end(); } catch {}
+            try { sock?.end?.(); } catch {}
             return;
           }
           finishHeaders(headerBuf);
@@ -534,9 +541,30 @@ async function forwardViaRawSocket(opts: {
           }
         },
       },
+    })).catch((e) => {
+      // TCP connect itself failed before any socket callback — the case that was
+      // crashing the process. Resolve a 502 so the request fails cleanly.
+      if (!resolved) {
+        resolved = true;
+        resolve(new Response(`upstream-unreachable: ${(e as any)?.message ?? e}`, { status: 502 }));
+      }
     });
   });
 }
+
+// Permanent backstop (mirrors the CP, server.ts). A single bad upstream
+// connection — or any stray rejection in the proxy path — must NEVER take down
+// the edge: on a single-host fleet that is a cluster-wide preview outage. The
+// per-connection .catch above handles the known Bun.connect case; these catch
+// everything else so the proxy stays up. Genuinely fatal startup faults raise
+// via other paths and aren't masked.
+process.on('unhandledRejection', (reason) => {
+  const msg = (reason as any)?.stack ?? (reason as any)?.message ?? String(reason);
+  console.error('[edge] unhandledRejection — keeping process alive:', msg);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[edge] uncaughtException — keeping process alive:', (err as any)?.stack ?? err);
+});
 
 const server = Bun.serve<WSData>({
   port: PORT,
