@@ -2196,29 +2196,6 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
-	case "template.swap_agent":
-		// Legacy alias for template.patch — the kortix agent-only fast path, now a
-		// thin shim over patchTemplateFiles (see swapTemplateAgent). New callers
-		// should use template.patch with explicit guest paths.
-		var p struct {
-			TemplateID           string `json:"templateId"`
-			SourceTemplateID     string `json:"sourceTemplateId"`
-			SourceManifestS3Key  string `json:"sourceManifestS3Key"`
-			SourceTotalSizeBytes int64  `json:"sourceTotalSizeBytes"`
-			AgentS3Key           string `json:"agentS3Key"`
-		}
-		_ = json.Unmarshal(c.Payload, &p)
-		extra, err := swapTemplateAgent(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, p.AgentS3Key)
-		if err != nil {
-			errMsg = err.Error()
-			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
-		} else {
-			result = map[string]any{"templateId": p.TemplateID}
-			for k, v := range extra {
-				result.(map[string]any)[k] = v
-			}
-		}
-
 	case "sandbox.restore_clone":
 		var p struct {
 			SandboxID    string            `json:"sandboxId"`
