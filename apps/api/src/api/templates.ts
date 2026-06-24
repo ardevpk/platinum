@@ -21,10 +21,13 @@ import { open } from 'node:fs/promises';
 // back to the limits.org_max_templates default (env PT_ORG_MAX_TEMPLATES). No more
 // one-size hardcode — kortix and other orgs get their own tier caps. See config.ts.
 // Exported so the rootfs-cap regression test can assert the enqueued payload
-// carries exactly this value. Hardcoded to the /from-build size_mb schema max
-// (20480 MB) so a non-admin org can build up to the platform's hard ceiling
-// (admins are uncapped, maxSizeMb: 0). Was env PT_ORG_MAX_TEMPLATE_MB ?? 8192,
-// which was too low for real images (kortix suna-dev needs ~9.4 GiB to build).
+// carries exactly this value. This is the SOLE per-org build-size authority: the
+// from-build/from-image/from-spec zod schemas allow up to 512000 MB so an oversize
+// request REACHES this gate and gets the typed `template_size_cap_exceeded` error
+// (with max_size_mb) the SDK can map — instead of a raw zod `too_big` 400 (the
+// incident's confusing failure). Admins are uncapped (maxSizeMb: 0). 20480 MB fits
+// real images (kortix suna-dev ~9.4 GiB). TODO(P2): make tier-aware via orgLimits()
+// like the template COUNT cap, so enterprise orgs get a higher build ceiling.
 export const ORG_MAX_SIZE_MB    = 20480;
 
 // Tags that mean "give me whatever's current" — they re-resolve over time and
@@ -512,7 +515,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
       default_disk_gb:z.number().int().min(1).max(100).default(2),
-      size_mb:        z.number().int().min(128).max(20480).default(1024),
+      size_mb:        z.number().int().min(128).max(512000).default(1024),
       // Region pin. If set, the build runs on a host in that region and the
       // resulting template is region-scoped (since the rootfs is host-local).
       region:         z.string().min(1).max(64).optional(),
@@ -633,7 +636,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       default_cpu:    z.number().int().min(1).max(16).default(1),
       default_ram_mb: z.number().int().min(128).max(32768).default(512),
       default_disk_gb:z.number().int().min(1).max(100).default(2),
-      size_mb:        z.number().int().min(128).max(20480).default(1024),
+      size_mb:        z.number().int().min(128).max(512000).default(1024),
       // Region pin (same semantics as /from-image).
       region:         z.string().min(1).max(64).optional(),
     }).parse(await c.req.json());
@@ -722,7 +725,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // host-agent that understands --size-mb auto; until that host roll ships,
       // keep the safe default so an omitted size never reaches an old host as 0.
       // (Auto-size flip happens WITH the host-agent deploy, not before it.)
-      size_mb:         z.number().int().min(128).max(20480).default(8192),
+      size_mb:         z.number().int().min(128).max(512000).default(8192),
       default_cpu:     z.number().int().min(1).max(16).default(1),
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
       default_disk_gb: z.number().int().min(1).max(100).default(2),
