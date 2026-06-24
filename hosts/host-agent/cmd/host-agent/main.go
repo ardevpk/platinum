@@ -1438,7 +1438,9 @@ func handle(ctx context.Context, c hostCommand) {
 		archDir := filepath.Join(dataRoot, "archive")
 		_ = os.MkdirAll(archDir, 0755)
 		archPath := filepath.Join(archDir, p.SandboxID+".tar.zst")
-		out, err := exec.Command("tar", "-I", "zstd -T0", "-cf", archPath, "-C", filepath.Join(dataRoot, "vms"), p.SandboxID).CombinedOutput()
+		// nice + idle-ionice + bounded zstd threads so archiving a stopped box can't
+		// CPU-starve serving VMs co-resident on the host (see backup path / RC-4).
+		out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3", "tar", "-I", "zstd -T2", "-cf", archPath, "-C", filepath.Join(dataRoot, "vms"), p.SandboxID).CombinedOutput()
 		if err != nil {
 			errMsg = fmt.Sprintf("archive tar: %v: %s", err, string(out))
 			break
@@ -1585,7 +1587,12 @@ func handle(ctx context.Context, c hostCommand) {
 		})
 		_ = os.WriteFile(metaPath, metaJSON, 0o644)
 		bkPath := filepath.Join(bkDir, p.SandboxID+".tar.zst")
-		out, err := exec.Command("tar", "-I", "zstd -T0", "-cf", bkPath,
+		// Backup compression must NEVER starve co-resident serving VMs. Run under
+		// nice + idle ionice and cap zstd to 2 threads — was `zstd -T0` (all cores,
+		// ~600% CPU) which, with hourly full-rootfs backups on a busy single host,
+		// CPU-starved live sessions and made spawns/exec feel "stuck" (incident RC-4).
+		out, err := exec.Command("nice", "-n", "19", "ionice", "-c", "3",
+			"tar", "-I", "zstd -T2", "-cf", bkPath,
 			"-C", bkDir, filepath.Base(stagingRootfs), filepath.Base(metaPath)).CombinedOutput()
 		if err != nil {
 			errMsg = fmt.Sprintf("backup tar: %v: %s", err, string(out))
