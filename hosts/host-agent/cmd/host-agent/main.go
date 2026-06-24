@@ -2164,11 +2164,42 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "template.patch":
+		// General template-patch fast path: derive a NEW template from a source by
+		// replacing N files inside its rootfs (CAS delta, NO podman rebuild). See
+		// patchTemplateFiles. STATEFUL templates additionally get their warm snapshot
+		// dropped + re-captured by the CP (template.drop_snapshot).
+		var p struct {
+			TemplateID           string `json:"templateId"`
+			SourceTemplateID     string `json:"sourceTemplateId"`
+			SourceManifestS3Key  string `json:"sourceManifestS3Key"`
+			SourceTotalSizeBytes int64  `json:"sourceTotalSizeBytes"`
+			Files                []struct {
+				S3Key     string `json:"s3Key"`
+				GuestPath string `json:"guestPath"`
+				Mode      uint32 `json:"mode"`
+			} `json:"files"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		files := make([]patchFile, len(p.Files))
+		for i, f := range p.Files {
+			files[i] = patchFile{S3Key: f.S3Key, GuestPath: f.GuestPath, Mode: f.Mode}
+		}
+		extra, err := patchTemplateFiles(ctx, p.TemplateID, p.SourceTemplateID, p.SourceManifestS3Key, p.SourceTotalSizeBytes, files)
+		if err != nil {
+			errMsg = err.Error()
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": errMsg}
+		} else {
+			result = map[string]any{"templateId": p.TemplateID}
+			for k, v := range extra {
+				result.(map[string]any)[k] = v
+			}
+		}
+
 	case "template.swap_agent":
-		// Agent-only fast path: build the NEW template by swapping the kortix-agent
-		// binary inside the predecessor's rootfs (no podman rebuild). See
-		// swapTemplateAgent. STATEFUL templates additionally get their warm
-		// snapshot dropped + re-captured by the CP (template.drop_snapshot).
+		// Legacy alias for template.patch — the kortix agent-only fast path, now a
+		// thin shim over patchTemplateFiles (see swapTemplateAgent). New callers
+		// should use template.patch with explicit guest paths.
 		var p struct {
 			TemplateID           string `json:"templateId"`
 			SourceTemplateID     string `json:"sourceTemplateId"`

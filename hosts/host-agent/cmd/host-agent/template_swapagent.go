@@ -1,24 +1,22 @@
 package main
 
-// Agent-only template fast path (Phase 2 / Option B of the smarter-rebuild plan).
+// General template-patch fast path: derive a NEW template from an EXISTING one by
+// replacing a set of files inside its rootfs (CAS delta) — NO podman rebuild.
 //
-// The kortix-sandbox-agent-server binary is baked into EVERY template's runtime
-// layer, and its bytes feed every template's content hash on the Kortix side, so
-// a single agent-server change re-mints every template name and forces a FULL
-// podman rebuild of all of them — apt + npm opencode + two opencode warm-boots
-// (up to 180s/300s) + Chromium + mkfs — just to swap one ~100 MB file.
+// The source template's rootfs is reassembled from CAS, the requested files are
+// rewritten in place inside the raw ext4 via debugfs (no mount), the image is
+// e2fsck'd, and the result is chunk-uploaded as the new template. CAS
+// HEAD-before-PUT means only the changed chunks ship. The source is never mutated.
 //
-// swapTemplateAgent skips that rebuild entirely: it reassembles the predecessor
-// template's rootfs from CAS, replaces ONLY /usr/local/bin/kortix-agent inside
-// the raw ext4 via debugfs (no mount, no rebuild), and re-chunk-uploads as the
-// new template. CAS HEAD-before-PUT means only the agent's changed chunks ship.
+// Scope: Platinum-specific (it owns the host filesystem + CAS); Daytona has no
+// rootfs handle and keeps doing a full rebuild. COLD templates are fully covered.
+// STATEFUL templates ALSO need their warm snapshot dropped + re-captured (the
+// frozen memory dump still runs the OLD files); the CP drives that via
+// template.drop_snapshot, exactly as it does for a normal rebuild.
 //
-// Scope: this primitive is provider-specific to Platinum (it owns the host
-// filesystem + CAS) — Daytona has no rootfs handle and keeps doing a full
-// rebuild. COLD templates are fully covered here. STATEFUL templates ALSO need
-// their warm snapshot dropped + re-captured (the frozen memory dump still runs
-// the OLD agent); the CP drives that via template.drop_snapshot, exactly as it
-// already does for a normal rebuild.
+// First caller: the kortix agent-only swap (the comp ships just the kortix-agent
+// binary to /usr/local/bin/kortix-agent) — but the primitive is general: any
+// client can patch any files (a daemon, a config, …) at any absolute guest paths.
 
 import (
 	"compress/gzip"
@@ -33,105 +31,129 @@ import (
 	"strings"
 )
 
-// agentGuestPath is where the kortix-agent daemon binary lives inside every
-// template rootfs (COPY'd to /usr/local/bin by the Kortix runtime layer — see
-// comp apps/api/src/snapshots/dockerfile-layer.ts). swapTemplateAgent rewrites
-// exactly this file.
+// agentGuestPath is where the kortix-agent daemon binary lives inside a kortix
+// template rootfs. Retained only for the template.swap_agent back-compat shim;
+// new callers send explicit guest paths via template.patch.
 const agentGuestPath = "/usr/local/bin/kortix-agent"
 
-// swapTemplateAgent builds the NEW template (newTemplateID) from an EXISTING
-// template's rootfs by replacing only the kortix-agent binary, then chunk-uploads
-// it. Returns the manifest fields the CP persists on the new template row (same
-// shape as a build_from_* result). Never mutates the source template.
-func swapTemplateAgent(ctx context.Context, newTemplateID, sourceTemplateID, sourceManifestS3Key string, sourceTotalSize int64, agentS3Key string) (map[string]any, error) {
+// defaultPatchMode is applied when a patchFile omits Mode (regular file, 0644).
+const defaultPatchMode uint32 = 0o100644
+
+// patchFile is one file to replace inside the source rootfs. S3Key points at the
+// gzip'd content in object storage; GuestPath is its absolute path in the rootfs.
+type patchFile struct {
+	S3Key     string
+	GuestPath string
+	Mode      uint32 // 0 → defaultPatchMode
+}
+
+// patchTemplateFiles builds the NEW template (newTemplateID) from an EXISTING
+// template's rootfs by replacing `files`, then chunk-uploads it. Returns the
+// manifest fields the CP persists on the new template row (same shape as a
+// build_from_* result). Never mutates the source template.
+func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, sourceManifestS3Key string, sourceTotalSize int64, files []patchFile) (map[string]any, error) {
 	if s3Client == nil {
-		return nil, fmt.Errorf("swap_agent: S3 not configured on this host")
+		return nil, fmt.Errorf("template.patch: S3 not configured on this host")
 	}
 	if casMat == nil {
-		return nil, fmt.Errorf("swap_agent: CAS materializer not initialized")
+		return nil, fmt.Errorf("template.patch: CAS materializer not initialized")
 	}
-	if newTemplateID == "" || sourceManifestS3Key == "" || agentS3Key == "" {
-		return nil, fmt.Errorf("swap_agent: newTemplateId, sourceManifestS3Key and agentS3Key are required")
+	if newTemplateID == "" || sourceManifestS3Key == "" || len(files) == 0 {
+		return nil, fmt.Errorf("template.patch: newTemplateId, sourceManifestS3Key and at least one file are required")
+	}
+	for i, f := range files {
+		if f.S3Key == "" || f.GuestPath == "" {
+			return nil, fmt.Errorf("template.patch: files[%d] needs s3Key and guestPath", i)
+		}
+		if !strings.HasPrefix(f.GuestPath, "/") {
+			return nil, fmt.Errorf("template.patch: files[%d] guestPath %q must be absolute", i, f.GuestPath)
+		}
 	}
 
 	// Work in a private temp dir: Materialize maintains a same-path etag cache
 	// keyed to the SOURCE manifest, so we must NOT reassemble onto the source's
-	// (or the new template's) canonical rootfs path — that would corrupt the
-	// source cache or mis-tag the result. The new template materializes fresh
-	// from CAS on first spawn (its chunks are already in S3 after the upload).
-	work, err := os.MkdirTemp("", "aec-swap-*")
+	// canonical rootfs path — that would corrupt the source cache. The new template
+	// materializes fresh from CAS on first spawn (its chunks are in S3 post-upload).
+	work, err := os.MkdirTemp("", "aec-patch-*")
 	if err != nil {
-		return nil, fmt.Errorf("swap_agent: temp dir: %w", err)
+		return nil, fmt.Errorf("template.patch: temp dir: %w", err)
 	}
 	defer os.RemoveAll(work)
 	rootfs := filepath.Join(work, "rootfs.ext4")
 
-	// 1. Reassemble the predecessor's rootfs from CAS. Chunk-cache-fast when this
-	//    host already carries the source chunks (a recent build/spawn), else it
-	//    downloads them once.
+	// 1. Reassemble the predecessor's rootfs from CAS (chunk-cache-fast when this
+	//    host already carries the source chunks, else it downloads them once).
 	if err := casMat.Materialize(ctx, sourceTemplateID, sourceManifestS3Key, rootfs, sourceTotalSize); err != nil {
-		return nil, fmt.Errorf("swap_agent: materialize source rootfs (template=%s): %w", sourceTemplateID, err)
+		return nil, fmt.Errorf("template.patch: materialize source rootfs (template=%s): %w", sourceTemplateID, err)
 	}
 
-	// 2. Fetch + decompress the new agent binary to the work dir.
-	agentBin := filepath.Join(work, "kortix-agent")
-	if err := downloadAndGunzip(ctx, agentS3Key, agentBin); err != nil {
-		return nil, fmt.Errorf("swap_agent: stage new agent (%s): %w", agentS3Key, err)
+	// 2. Replace each file inside the raw ext4 via debugfs (no mount).
+	for i, f := range files {
+		local := filepath.Join(work, fmt.Sprintf("patch-%d", i))
+		if err := downloadAndGunzip(ctx, f.S3Key, local); err != nil {
+			return nil, fmt.Errorf("template.patch: stage files[%d] (%s): %w", i, f.S3Key, err)
+		}
+		// A 0-byte payload (e.g. an interrupted build) gzips/gunzips cleanly, and a
+		// COLD template never execs before it's served — so guard non-empty here.
+		size, err := assertStagedFileSize(local)
+		if err != nil {
+			return nil, fmt.Errorf("template.patch: files[%d] %s: %w", i, f.GuestPath, err)
+		}
+		mode := f.Mode
+		if mode == 0 {
+			mode = defaultPatchMode
+		}
+		if err := replaceFileInExt4(rootfs, f.GuestPath, local, mode); err != nil {
+			return nil, fmt.Errorf("template.patch: %w", err)
+		}
+		// debugfs SCRIPT mode exits 0 even when an inner write fails (ENOSPC on a
+		// near-full image), so confirm the file actually landed at its full size.
+		if got, err := ext4FileSize(rootfs, f.GuestPath); err != nil {
+			return nil, fmt.Errorf("template.patch: post-patch verify %s: %w", f.GuestPath, err)
+		} else if got != size {
+			return nil, fmt.Errorf("template.patch: post-patch size mismatch for %s: in-fs=%d staged=%d (debugfs write likely failed)", f.GuestPath, got, size)
+		}
 	}
 
-	// 2b. Validate the payload IS a plausible executable before baking it in. An
-	//     empty/truncated dist (e.g. an interrupted `bun build`) gzips + gunzips
-	//     cleanly, and a COLD template never execs the agent before it's served —
-	//     so without this a dead control daemon would ship as a `ready` template.
-	agentSize, err := assertValidAgentBinary(agentBin)
-	if err != nil {
-		return nil, fmt.Errorf("swap_agent: %w", err)
-	}
-
-	// 3. Swap the binary inside the raw ext4 via debugfs (no mount needed).
-	if err := replaceFileInExt4(rootfs, agentGuestPath, agentBin, 0o100755); err != nil {
-		return nil, fmt.Errorf("swap_agent: %w", err)
-	}
-
-	// 4. Repair the in-place inode rewrite. e2fsck's exit is a BITMASK: 0=clean,
-	//    1/2=errors corrected (fine), but 4=errors LEFT UNCORRECTED, 8=operational
-	//    error (e2fsck missing / couldn't open the image), 16=usage. Unlike a
-	//    normal build there is NO downstream resize2fs integrity gate here, so
-	//    e2fsck IS the check — anything past "corrected" must fail the swap.
+	// 3. Repair the in-place inode rewrites. e2fsck's exit is a BITMASK: 0=clean,
+	//    1/2=errors corrected (fine); 4=uncorrected, 8=operational, 16=usage all
+	//    fail. There is NO downstream resize2fs integrity gate here, so e2fsck IS
+	//    the check — anything past "corrected" must fail the patch.
 	if err := fsckExt4(rootfs); err != nil {
-		return nil, fmt.Errorf("swap_agent: %w", err)
+		return nil, fmt.Errorf("template.patch: %w", err)
 	}
 
-	// 4b. debugfs SCRIPT mode exits 0 even when an inner `write` fails (e.g. ENOSPC
-	//     on a near-full image), so confirm the new agent actually landed: its size
-	//     inside the ext4 must equal the staged binary's size.
-	if got, err := ext4FileSize(rootfs, agentGuestPath); err != nil {
-		return nil, fmt.Errorf("swap_agent: post-swap verify: %w", err)
-	} else if got != agentSize {
-		return nil, fmt.Errorf("swap_agent: post-swap size mismatch for %s: in-fs=%d staged=%d (debugfs write likely failed)", agentGuestPath, got, agentSize)
-	}
-
-	// 5. Chunk-upload the modified rootfs as the NEW template. HEAD-before-PUT
-	//    transfers only the agent's changed chunks, not the whole rootfs.
+	// 4. Chunk-upload the modified rootfs as the NEW template. HEAD-before-PUT
+	//    transfers only the changed chunks, not the whole rootfs.
 	extra := maybeChunkUpload(ctx, newTemplateID, rootfs)
 	if extra == nil {
-		return nil, fmt.Errorf("swap_agent: chunk-upload failed (S3 unset or upload error — see host-agent logs)")
+		return nil, fmt.Errorf("template.patch: chunk-upload failed (S3 unset or upload error — see host-agent logs)")
 	}
 	return extra, nil
 }
 
-// debugfsReplaceScript builds the debugfs command script that swaps a single
-// file inside a raw ext4 image: drop the old inode, write the host file, then set
-// the full i_mode (incl. the regular-file type bit). debugfs `write` lands a
-// 0644 file, so an executable must be restored to e.g. 0100755 or the entrypoint
-// can't exec it. Pure (unit-tested).
+// swapTemplateAgent is the back-compat shim for template.swap_agent — the kortix
+// agent-only fast path, now a thin wrapper over the general patchTemplateFiles.
+// New callers should use template.patch with explicit guest paths.
+func swapTemplateAgent(ctx context.Context, newTemplateID, sourceTemplateID, sourceManifestS3Key string, sourceTotalSize int64, agentS3Key string) (map[string]any, error) {
+	if agentS3Key == "" {
+		return nil, fmt.Errorf("swap_agent: agentS3Key is required")
+	}
+	return patchTemplateFiles(ctx, newTemplateID, sourceTemplateID, sourceManifestS3Key, sourceTotalSize, []patchFile{
+		{S3Key: agentS3Key, GuestPath: agentGuestPath, Mode: 0o100755},
+	})
+}
+
+// debugfsReplaceScript builds the debugfs command script that swaps a single file
+// inside a raw ext4 image: drop the old inode, write the host file, then set the
+// full i_mode (incl. the regular-file type bit). debugfs `write` lands a 0644
+// file, so an executable must be restored to e.g. 0100755 or it can't exec.
 func debugfsReplaceScript(guestPath, hostSrc string, mode uint32) string {
 	return fmt.Sprintf("rm %s\nwrite %s %s\nsif %s mode 0%o\n", guestPath, hostSrc, guestPath, guestPath, mode)
 }
 
 // replaceFileInExt4 swaps a single file inside a raw ext4 image via debugfs (no
-// mount; debugfs ships with e2fsprogs and operates on the raw image). Mirrors
-// writeEnvIntoOverlay's primitive.
+// mount; debugfs ships with e2fsprogs and operates on the raw image).
 func replaceFileInExt4(ext4Path, guestPath, hostSrc string, mode uint32) error {
 	cmd := exec.Command("debugfs", "-w", "-f", "-", ext4Path)
 	cmd.Stdin = strings.NewReader(debugfsReplaceScript(guestPath, hostSrc, mode))
@@ -141,37 +163,26 @@ func replaceFileInExt4(ext4Path, guestPath, hostSrc string, mode uint32) error {
 	return nil
 }
 
-// assertValidAgentBinary checks the staged agent is a non-empty, plausible
-// executable (an ELF binary or a shebang script) and returns its size for the
-// post-swap verification. Guards against a 0-byte / truncated / non-executable
-// payload that would otherwise ship as a dead control daemon (a cold template
-// never execs the agent before serving, so nothing else would catch it).
-func assertValidAgentBinary(path string) (int64, error) {
+// assertStagedFileSize checks the staged payload is non-empty and returns its size
+// for the post-patch verification. Guards against a 0-byte / truncated payload
+// that would otherwise ship inside a `ready` template (a cold template never execs
+// or reads the patched file before it's served, so nothing else would catch it).
+// Content-type validation (e.g. ELF for a binary) is the caller's responsibility —
+// this primitive is file-type agnostic.
+func assertStagedFileSize(path string) (int64, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
 		return 0, err
 	}
 	if fi.Size() == 0 {
-		return 0, fmt.Errorf("agent binary %s is empty — refusing to swap", path)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-	magic := make([]byte, 4)
-	n, _ := io.ReadFull(f, magic)
-	isELF := n >= 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F'
-	isShebang := n >= 2 && magic[0] == '#' && magic[1] == '!'
-	if !isELF && !isShebang {
-		return 0, fmt.Errorf("agent binary %s is neither ELF nor a shebang script (magic %x) — refusing to swap", path, magic[:n])
+		return 0, fmt.Errorf("staged file %s is empty — refusing to patch", path)
 	}
 	return fi.Size(), nil
 }
 
 // fsckExt4 runs e2fsck and interprets its BITMASK exit: 0=clean, 1/2=errors
 // corrected (acceptable); anything else — 4=uncorrected, 8=operational, 16=usage,
-// or -1=couldn't run — fails the swap so a corrupt image never ships.
+// or -1=couldn't run — fails so a corrupt image never ships.
 func fsckExt4(ext4Path string) error {
 	cmd := exec.Command("e2fsck", "-fy", ext4Path)
 	out, err := cmd.CombinedOutput()
@@ -187,7 +198,7 @@ func fsckExt4(ext4Path string) error {
 var debugfsSizeRe = regexp.MustCompile(`Size:\s+(\d+)`)
 
 // ext4FileSize returns a file's size inside a raw ext4 image via `debugfs stat` —
-// used to confirm the swap wrote the FULL binary (debugfs script mode hides an
+// used to confirm the patch wrote the FULL file (debugfs script mode hides an
 // inner write failure behind a 0 exit code).
 func ext4FileSize(ext4Path, guestPath string) (int64, error) {
 	out, err := exec.Command("debugfs", "-R", "stat "+guestPath, ext4Path).CombinedOutput()
@@ -209,9 +220,8 @@ func truncateBytes(b []byte, n int) string {
 }
 
 // downloadAndGunzip fetches a gzip-compressed S3 object and writes the
-// decompressed bytes to destPath (mode 0755). The new kortix-agent is shipped as
-// .gz — identical to the build context's kortix-agent.gz — to keep the upload
-// small over the cross-cloud link.
+// decompressed bytes to destPath. Patched files are shipped as .gz to keep the
+// upload small over the cross-cloud link.
 func downloadAndGunzip(ctx context.Context, s3Key, destPath string) error {
 	gzPath := destPath + ".gz"
 	if _, err := s3Client.Download(ctx, s3Key, gzPath); err != nil {
