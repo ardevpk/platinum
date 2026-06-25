@@ -616,7 +616,7 @@ export const creditAccounts = pgTable('credit_accounts', {
   autoTopupEnabled:         boolean('auto_topup_enabled').notNull().default(false),
   autoTopupThresholdMicros: bigint('auto_topup_threshold_micros', { mode: 'number' }),
   autoTopupAmountMicros:    bigint('auto_topup_amount_micros', { mode: 'number' }),
-  // ── e2b-style spend limits (spendLimits.ts) ───────────────────────────────
+  // ── per-org spend limits (spendLimits.ts) ────────────────────────────────
   // Both nullable: NULL = unset (no cap / no alert). Periods are calendar-month
   // UTC; the *_micros caps are absolute spend-this-period thresholds, NOT
   // balances. usageLimitMicros is the HARD cap (over it, spend-increasing API

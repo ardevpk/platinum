@@ -2688,7 +2688,7 @@ function CreditsPanel({ api, authedAt }) {
 }
 
 // ── billing tab ────────────────────────────────────────────────────
-// Spend limits (e2b-style): a hard monthly Usage Limit (blocks spend-increasing
+// Spend limits: a hard monthly Usage Limit (blocks spend-increasing
 // API calls past it) + a soft Usage Alert (informational email only). Both in
 // USD, scoped to the calendar-month-UTC period the server reports. Each field
 // has its own Set button so one can be changed without touching the other; an

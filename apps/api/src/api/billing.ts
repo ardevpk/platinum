@@ -181,7 +181,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
 
-  // Spend limits (e2b-style). GET is read-only for any org member; PUT is
+  // Spend limits. GET is read-only for any org member; PUT is
   // owner/admin only (self-serve). Amounts are USD in the wire format, µ$ in
   // storage. null clears a threshold. periodSpendUsd is this calendar month's
   // metered spend so the dashboard can render the gauge against the limit.
