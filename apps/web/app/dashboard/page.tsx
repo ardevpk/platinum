@@ -2682,6 +2682,95 @@ function CreditsPanel({ api, authedAt }) {
 }
 
 // ── billing tab ────────────────────────────────────────────────────
+// Spend limits (e2b-style): a hard monthly Usage Limit (blocks spend-increasing
+// API calls past it) + a soft Usage Alert (informational email only). Both in
+// USD, scoped to the calendar-month-UTC period the server reports. Each field
+// has its own Set button so one can be changed without touching the other; an
+// empty value clears that threshold. Owner/admin only on the server (the PUT
+// 403s otherwise and the toast surfaces it).
+function LimitsPanel({ api, authedAt }) {
+  const [data, setData] = useState(null);
+  const [limitInput, setLimitInput] = useState('');
+  const [alertInput, setAlertInput] = useState('');
+  const [busy, setBusy] = useState('');   // '' | 'limit' | 'alert'
+
+  const refresh = () => {
+    api.get('/v1/billing/limits').then(d => {
+      setData(d);
+      setLimitInput(d.usage_limit_usd == null ? '' : String(d.usage_limit_usd));
+      setAlertInput(d.usage_alert_usd == null ? '' : String(d.usage_alert_usd));
+    }).catch(() => {});
+  };
+  useEffect(() => { setData(null); refresh(); }, [api, authedAt]);
+
+  // Empty string → null (clear the threshold). Only the touched field is sent;
+  // the server leaves the other unchanged.
+  const save = async (which) => {
+    const raw = which === 'limit' ? limitInput : alertInput;
+    const trimmed = String(raw).trim();
+    if (trimmed !== '' && !(Number(trimmed) >= 0)) { toast.error('enter a non-negative dollar amount'); return; }
+    const value = trimmed === '' ? null : Number(trimmed);
+    const key = which === 'limit' ? 'usage_limit_usd' : 'usage_alert_usd';
+    setBusy(which);
+    try {
+      const updated = await api.put('/v1/billing/limits', JSON.stringify({ [key]: value }));
+      setData(updated);
+      toast.success(which === 'limit'
+        ? (value == null ? 'Usage limit cleared' : 'Usage limit set')
+        : (value == null ? 'Usage alert cleared' : 'Usage alert set'));
+    } catch { /* api.put already toasted */ }
+    finally { setBusy(''); }
+  };
+
+  const spend = data ? Number(data.period_spend_usd || 0) : 0;
+  const limit = data && data.usage_limit_usd != null ? Number(data.usage_limit_usd) : null;
+  const pct = limit && limit > 0 ? Math.min(100, Math.round((spend / limit) * 100)) : null;
+
+  const field = (which, value, setValue, placeholder) =>
+    h('div', { className: 'flex items-center gap-2 max-w-[420px]' },
+      h('div', { className: 'relative flex-1' },
+        h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+        h('input', {
+          type: 'number', min: '0', step: '1', value, placeholder,
+          onChange: e => setValue(e.target.value),
+          className: 'input', style: { paddingLeft: '1.5rem' },
+        }),
+      ),
+      h('button', {
+        type: 'button', onClick: () => save(which), disabled: busy === which, className: 'btn-primary',
+      }, busy === which ? 'saving…' : 'Set'),
+    );
+
+  return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
+    h('div', { className: 'flex items-baseline justify-between mb-1' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'spend limits'),
+      data && h('div', { className: 'text-[11px] text-zinc-600 tabular-nums' },
+        '$', spend.toFixed(2), ' spent this period',
+        pct != null && h('span', { className: 'text-zinc-500' }, ` · ${pct}% of limit`)),
+    ),
+    !data
+      ? h('div', { className: 'text-zinc-500 text-[13px] mt-3' }, 'loading…')
+      : h(React.Fragment, null,
+          // Usage Limit (hard)
+          h('div', { className: 'mt-4' },
+            h('div', { className: 'label mb-1' }, 'usage limit'),
+            field('limit', limitInput, setLimitInput, 'no limit'),
+            h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+              'Spend-increasing API requests are blocked after reaching this limit.'),
+            h('div', { className: 'text-[12px] text-zinc-500' },
+              'Automatic email alerts at 50%, 80%, 90% and 100% to your team.'),
+          ),
+          // Usage Alert (soft)
+          h('div', { className: 'mt-5' },
+            h('div', { className: 'label mb-1' }, 'usage alert'),
+            field('alert', alertInput, setAlertInput, 'no alert'),
+            h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+              'An informational email is sent to your team when this threshold is reached. Nothing is blocked.'),
+          ),
+        ),
+  );
+}
+
 function Billing({ api, authedAt }) {
   const [usage, setUsage] = useState(null);
   const [bySandbox, setBySandbox] = useState(null);
@@ -2723,6 +2812,7 @@ function Billing({ api, authedAt }) {
 
   return h(React.Fragment, null,
     h(CreditsPanel, { api, authedAt }),
+    h(LimitsPanel, { api, authedAt }),
 
     h('div', { className: 'text-[13px] text-zinc-500 mb-1' }, 'Rolled up from ',
       h('code', { className: 'text-zinc-300' }, 'sandbox.create'), ' / ',
