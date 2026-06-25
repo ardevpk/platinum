@@ -45,6 +45,7 @@ type req struct {
 	Mask      int      `json:"mask,omitempty"`
 	Gateway   string   `json:"gateway,omitempty"`
 	Iface     string   `json:"iface,omitempty"`
+	Mac       string   `json:"mac,omitempty"` // unique per-clone MAC; restore clones share the baked one otherwise
 	// file ops
 	Path     string `json:"path,omitempty"`
 	Size     int64  `json:"size,omitempty"`
@@ -462,12 +463,28 @@ func doReconfigureNet(r req) resp {
 			return resp{OK: false, Error: "invalid gateway"}
 		}
 	}
-
-	steps := [][]string{
-		{"ip", "addr", "flush", "dev", iface},
-		{"ip", "addr", "add", fmt.Sprintf("%s/%d", r.IP, mask), "dev", iface},
-		{"ip", "link", "set", iface, "up"},
+	if r.Mac != "" {
+		if _, err := net.ParseMAC(r.Mac); err != nil {
+			return resp{OK: false, Error: "invalid mac"}
+		}
 	}
+
+	steps := [][]string{}
+	if r.Mac != "" {
+		// A restored clone keeps the snapshot's baked MAC, shared by every clone
+		// → the host bridge can deliver unicast to only one of them and the rest
+		// stall on inbound. Re-stamp the host-allocated unique MAC. The change
+		// needs the link down; the "up" step below re-raises it.
+		steps = append(steps,
+			[]string{"ip", "link", "set", iface, "down"},
+			[]string{"ip", "link", "set", iface, "address", r.Mac},
+		)
+	}
+	steps = append(steps,
+		[]string{"ip", "addr", "flush", "dev", iface},
+		[]string{"ip", "addr", "add", fmt.Sprintf("%s/%d", r.IP, mask), "dev", iface},
+		[]string{"ip", "link", "set", iface, "up"},
+	)
 	if r.Gateway != "" {
 		steps = append(steps, []string{"ip", "route", "replace", "default", "via", r.Gateway, "dev", iface})
 	}
@@ -477,7 +494,7 @@ func doReconfigureNet(r req) resp {
 		// Native netlink first — works in EVERY image (no iproute2/python
 		// dependency; slim images ship neither and used to silently end up
 		// with no network at all). The `ip` command chain stays as fallback.
-		if nerr := netconfApply(iface, r.IP, mask, r.Gateway); nerr != nil {
+		if nerr := netconfApply(iface, r.IP, mask, r.Gateway, r.Mac); nerr != nil {
 			log.Printf("[reconfigure_net] native netconf failed (%v) — falling back to ip(8)", nerr)
 			for _, s := range steps {
 				out, err := exec.Command(binPath(s[0]), s[1:]...).CombinedOutput()
