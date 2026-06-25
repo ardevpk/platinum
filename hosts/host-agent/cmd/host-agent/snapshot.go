@@ -619,7 +619,7 @@ func verifyGuestOnIP(sandboxID, newIP, newMac string, deadline time.Duration) er
 		// and re-probe.
 		if round > 0 {
 			_ = guestSendRaw(sandboxID, map[string]any{
-				"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0",
+				"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac,
 			}, 1*time.Second)
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -762,9 +762,14 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	conn.Close()
 	tReady := time.Now()
 
+	// Stamp the unique per-clone MAC BEFORE reconfigure_net (so the IP lands on it).
+	// Stateful clones share the snapshot's baked MAC otherwise → bridge can only
+	// unicast to one of them and the rest stall on inbound. Synchronous + idempotent.
+	setGuestMAC(sandboxID, newMac)
+
 	// Send reconfigure_net (host-agent reads only the OK reply; the actual ip flush+add
 	// runs in a goroutine on the guest side AFTER the reply is sent).
-	cfg := map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0"}
+	cfg := map[string]any{"op": "reconfigure_net", "ip": newIP, "mask": netmaskBits, "gateway": hostGwIP, "iface": "eth0", "mac": newMac}
 	if err := guestSendRaw(sandboxID, cfg, 2*time.Second); err != nil {
 		stopVM(sandboxID); return "", fmt.Errorf("reconfigure_net: %w", err)
 	}
@@ -1014,6 +1019,42 @@ func guestSyncClock(sandboxID string) {
 	}
 	log.Printf("[host-agent] %s clock-sync host_now=%d guest[before after]=%q exit=%d err=%q",
 		sandboxID, now, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error)
+}
+
+// setGuestMAC stamps the host-allocated unique MAC onto the guest's eth0 on every
+// restore. A stateful CLONE keeps the snapshot's baked MAC — shared by EVERY clone
+// of the template — so on one host bridge the neighbor/FDB can deliver UNICAST to
+// only one of them; the rest get broadcast only and their inbound TCP (:8000)
+// stalls (proven: 4/4 shared-MAC clones stall, 4/4 unique-MAC clones healthy).
+// Idempotent (skips if already correct → no link bounce) and best-effort: needs
+// `ip` in-guest (kortix ships it); slim images get the same via the native
+// invm-agent reconfigure_net mac path once re-captured. Runs BEFORE reconfigure_net
+// so the IP lands on the new MAC; the link is bounced while the TAP is still
+// detached from the bridge, so there is no external blip.
+func setGuestMAC(sandboxID, mac string) {
+	if mac == "" {
+		return
+	}
+	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
+	if err != nil {
+		log.Printf("[host-agent] %s set-mac dial: %v", sandboxID, err)
+		return
+	}
+	defer conn.Close()
+	script := fmt.Sprintf(`cur=$(cat /sys/class/net/eth0/address 2>/dev/null); `+
+		`if [ "$cur" != %q ]; then ip link set eth0 down && ip link set eth0 address %s && ip link set eth0 up; fi; `+
+		`printf '%%s' "$(cat /sys/class/net/eth0/address 2>/dev/null)"`, mac, mac)
+	if err := writeJSON(conn, guestReq{Op: "exec", Cmd: []string{"sh", "-lc", script}}); err != nil {
+		log.Printf("[host-agent] %s set-mac write: %v", sandboxID, err)
+		return
+	}
+	var r guestResp
+	if err := readJSON(conn, &r, 3*time.Second); err != nil {
+		log.Printf("[host-agent] %s set-mac read: %v", sandboxID, err)
+		return
+	}
+	log.Printf("[host-agent] %s set-mac want=%s got=%q exit=%d err=%q",
+		sandboxID, mac, strings.TrimSpace(r.Stdout), r.ExitCode, r.Error)
 }
 
 // startGuestNetKeepalive launches a low-rate, pure-TX UDP keepalive INSIDE the

@@ -176,9 +176,51 @@ func ifUp(name string) error {
 	return nil
 }
 
-// netconfApply is the full native sequence: flush old IPv4 addrs, add the new
-// one, link up (lo too — harmless if already up), default route via gw.
-func netconfApply(iface, ipStr string, prefix int, gwStr string) error {
+// ifSetMAC sets the interface hardware address via SIOCSIFHWADDR. The link must
+// be DOWN for the kernel to accept the change, so we clear IFF_UP here;
+// netconfApply's ifUp brings it back up afterward.
+//
+// Why this exists: a memory-restored clone keeps the MAC its kernel cached at
+// the snapshot's original boot, so EVERY clone of a template restores with the
+// SAME baked MAC. On one host bridge, many clones sharing one MAC means the
+// bridge/neighbor table can deliver UNICAST to only one of them — the others
+// receive broadcast only, so inbound TCP (e.g. the daemon's :8000) never arrives
+// and the box looks "stuck" (proven: 4/4 shared-MAC clones stall, 4/4 unique-MAC
+// clones healthy). Applying the host-allocated unique newMac per clone removes
+// the collision. Restore-only: cold boots already get a unique device MAC.
+func ifSetMAC(name string, mac net.HardwareAddr) error {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(fd)
+	var ifr [40]byte
+	copy(ifr[:16], name)
+	// link DOWN (required before SIOCSIFHWADDR)
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCGIFFLAGS, uintptr(unsafe.Pointer(&ifr))); e != 0 {
+		return e
+	}
+	flags := binary.LittleEndian.Uint16(ifr[16:])
+	binary.LittleEndian.PutUint16(ifr[16:], flags&^uint16(syscall.IFF_UP))
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCSIFFLAGS, uintptr(unsafe.Pointer(&ifr))); e != 0 {
+		return e
+	}
+	// ifr_hwaddr = sockaddr{ sa_family=ARPHRD_ETHER(1), sa_data[0:6]=mac }
+	var hw [40]byte
+	copy(hw[:16], name)
+	binary.LittleEndian.PutUint16(hw[16:], 1) // ARPHRD_ETHER
+	copy(hw[18:24], mac)
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), syscall.SIOCSIFHWADDR, uintptr(unsafe.Pointer(&hw))); e != 0 {
+		return e
+	}
+	return nil
+}
+
+// netconfApply is the full native sequence: set the unique per-clone MAC (restore
+// clones share the snapshot's baked MAC otherwise — see ifSetMAC), flush old IPv4
+// addrs, add the new one, link up (lo too — harmless if already up), default
+// route via gw.
+func netconfApply(iface, ipStr string, prefix int, gwStr, macStr string) error {
 	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
 		return fmt.Errorf("iface %s: %w", iface, err)
@@ -186,6 +228,20 @@ func netconfApply(iface, ipStr string, prefix int, gwStr string) error {
 	ip := net.ParseIP(ipStr)
 	if ip == nil || ip.To4() == nil {
 		return fmt.Errorf("bad ip %q", ipStr)
+	}
+	if macStr != "" {
+		mac, merr := net.ParseMAC(macStr)
+		if merr != nil {
+			return fmt.Errorf("bad mac %q: %w", macStr, merr)
+		}
+		// Idempotent: only restamp when it differs, so the host's retried
+		// reconfigure_net calls (verifyGuestOnIP re-issues every ~50ms) don't
+		// bounce the link each round.
+		if ifi.HardwareAddr.String() != mac.String() {
+			if err := ifSetMAC(iface, mac); err != nil {
+				return fmt.Errorf("set mac: %w", err)
+			}
+		}
 	}
 	if err := addrFlush(ifi.Index); err != nil {
 		return fmt.Errorf("flush: %w", err)
@@ -242,7 +298,7 @@ func bootNetconf() {
 			}
 		}
 	}
-	if err := netconfApply("eth0", ip, mask, gw); err != nil {
+	if err := netconfApply("eth0", ip, mask, gw, ""); err != nil {
 		fmt.Fprintf(os.Stderr, "[invm-agent] boot netconf failed: %v\n", err)
 	} else {
 		fmt.Fprintf(os.Stderr, "[invm-agent] boot netconf applied natively: eth0 %s/%d gw %s\n", ip, mask, gw)

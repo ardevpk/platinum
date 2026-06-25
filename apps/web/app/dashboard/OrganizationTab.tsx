@@ -81,6 +81,7 @@ export type OrganizationTabProps = {
   confirm: OrgConfirm;
   authedAt?: number;
   onAuthedAtBump?: () => void;
+  onRefreshMe?: () => void;
   onSwitchOrg: (orgId: string) => void;
 };
 
@@ -295,7 +296,13 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
   );
 }
 
-export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onSwitchOrg }: OrganizationTabProps) {
+export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, onSwitchOrg }: OrganizationTabProps) {
+  // Reconcile the identity snapshot every time this tab is opened. `me.orgs` is a
+  // one-shot fetch that only otherwise refreshes on login / own org-switch, so an
+  // org you were removed from by someone else lingers in "Your organizations"
+  // until you act on it. Refetching /me on mount drops those stale rows on view.
+  useEffect(() => { onRefreshMe?.(); }, [onRefreshMe]);
+
   const orgs = me?.orgs ?? [];
   const activeOrg = orgs.find((o) => o.id === me?.activeOrgId) ?? null;
   const myRole = me?.orgRole ?? activeOrg?.role ?? 'member';
