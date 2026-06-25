@@ -642,7 +642,7 @@ app.use('/v1/*', authMiddleware);
 
 // Spend-limit gate. When an org is over its hard usage limit, refuse
 // spend-INCREASING requests (POST/PUT/PATCH) with 402. Deliberately NOT a
-// blanket block of all methods (the e2b literal): GET/HEAD/DELETE stay open so
+// blanket block of all methods: GET/HEAD/DELETE stay open so
 // the team can still observe usage and DELETE sandboxes to shed cost, and the
 // whole /v1/billing/* surface stays open so they can raise the limit or buy
 // credits. /v1/auth/* stays open for session/org operations. Admins exempt.

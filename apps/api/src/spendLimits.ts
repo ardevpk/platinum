@@ -1,4 +1,4 @@
-// e2b-style per-org spend limits — a HARD usage limit (over it, spend-increasing
+// Per-org spend limits — a HARD usage limit (over it, spend-increasing
 // API calls 402) plus a SOFT usage alert (one informational email). Both are
 // absolute "spend this period" thresholds in µ$, scoped to a calendar-month-UTC
 // period. Independent of flags.billing_enforced / prepaid credits: an org can
