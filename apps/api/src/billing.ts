@@ -19,6 +19,7 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, K } from './config';
 import { useCredits } from './credits';
+import { evaluateSpendLimits } from './spendLimits';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
@@ -35,6 +36,9 @@ export function startBillingSampler(): void {
     while (true) {
       try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
+      // Spend-limit sweep runs AFTER uptime sampling so it sees this cycle's
+      // fresh usage rows when deciding whether an org has crossed its limit.
+      try { await evaluateSpendLimits(); } catch (e: any) { console.warn(`[billing] spend-limit err: ${e.message}`); }
       await Bun.sleep(60_000);
     }
   })();

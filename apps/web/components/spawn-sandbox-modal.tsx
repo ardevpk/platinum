@@ -157,7 +157,10 @@ export function SpawnSandboxModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready.length]);
 
-  useEffect(() => { if (open) { setErr(''); setName(''); } }, [open]);
+  // Reset transient state on CLOSE, not open. Clearing on open runs after the
+  // first paint, so a stale err (from a prior failed spawn) would flash for one
+  // frame when reopening. Clearing on close means the next open paints clean.
+  useEffect(() => { if (!open) { setErr(''); setName(''); } }, [open]);
 
   if (!open) return null;
 
@@ -226,6 +229,12 @@ export function SpawnSandboxModal({
     ),
   },
     h('div', { className: 'flex flex-col gap-4' },
+
+      // Error banner — pinned at the top so a spawn failure (e.g. the usage-limit
+      // 402) is visible immediately, not hidden below the fold past the form.
+      err && h('div', {
+        className: 'border border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2',
+      }, err),
 
       // ── 0. Name (optional) ───────────────────────────────────────────────
       h('label', { className: 'flex flex-col gap-1' },
@@ -430,10 +439,6 @@ export function SpawnSandboxModal({
           ),
         ),
       ),
-
-      err && h('div', {
-        className: 'border border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2',
-      }, err),
     ),
   );
 }
