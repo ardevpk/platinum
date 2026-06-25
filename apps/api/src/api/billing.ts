@@ -22,6 +22,7 @@ import { K } from '../config';
 import { getStripe } from '../stripe';
 import { getAccount, getLedger, setAutoTopup } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
+import { getUsageLimits, setUsageLimits } from '../spendLimits';
 import { err } from '../apiError';
 import type { AuthCtx } from '../auth';
 
@@ -178,6 +179,48 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const toMicros = (v: number | null | undefined) => (v == null ? null : Math.round(v * 1_000_000));
     await setAutoTopup(auth.orgId, body.enabled, toMicros(body.threshold_usd), toMicros(body.amount_usd));
     return c.json({ ok: true });
+  })
+
+  // Spend limits (e2b-style). GET is read-only for any org member; PUT is
+  // owner/admin only (self-serve). Amounts are USD in the wire format, µ$ in
+  // storage. null clears a threshold. periodSpendUsd is this calendar month's
+  // metered spend so the dashboard can render the gauge against the limit.
+  .get('/limits', async (c) => {
+    const auth = c.get('auth');
+    const l = await getUsageLimits(auth.orgId);
+    return c.json({
+      usage_limit_usd: l.usageLimitMicros == null ? null : l.usageLimitMicros / 1_000_000,
+      usage_alert_usd: l.usageAlertMicros == null ? null : l.usageAlertMicros / 1_000_000,
+      period_spend_usd: l.periodSpendMicros / 1_000_000,
+      period_start: l.periodStart,
+    });
+  })
+
+  .put('/limits', async (c) => {
+    const auth = c.get('auth');
+    if (auth.role !== 'admin' && auth.orgRole !== 'owner' && auth.orgRole !== 'admin') {
+      return err(c, 403, 'forbidden', 'owner/admin only');
+    }
+    const body = z.object({
+      usage_limit_usd: z.number().nonnegative().nullable().optional(),
+      usage_alert_usd: z.number().nonnegative().nullable().optional(),
+    }).parse(await c.req.json());
+    // `undefined` means "leave unchanged"; `null` means "clear". Read current
+    // values so a PUT touching only one field doesn't wipe the other.
+    const cur = await getUsageLimits(auth.orgId);
+    const limitMicros = body.usage_limit_usd === undefined
+      ? cur.usageLimitMicros
+      : (body.usage_limit_usd === null ? null : Math.round(body.usage_limit_usd * 1_000_000));
+    const alertMicros = body.usage_alert_usd === undefined
+      ? cur.usageAlertMicros
+      : (body.usage_alert_usd === null ? null : Math.round(body.usage_alert_usd * 1_000_000));
+    await setUsageLimits(auth.orgId, limitMicros, alertMicros);
+    return c.json({
+      usage_limit_usd: limitMicros == null ? null : limitMicros / 1_000_000,
+      usage_alert_usd: alertMicros == null ? null : alertMicros / 1_000_000,
+      period_spend_usd: cur.periodSpendMicros / 1_000_000,
+      period_start: cur.periodStart,
+    });
   })
 
   // Metered-usage roll-up (moved from server.ts to consolidate /v1/billing).

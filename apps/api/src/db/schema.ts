@@ -616,6 +616,22 @@ export const creditAccounts = pgTable('credit_accounts', {
   autoTopupEnabled:         boolean('auto_topup_enabled').notNull().default(false),
   autoTopupThresholdMicros: bigint('auto_topup_threshold_micros', { mode: 'number' }),
   autoTopupAmountMicros:    bigint('auto_topup_amount_micros', { mode: 'number' }),
+  // ── e2b-style spend limits (spendLimits.ts) ───────────────────────────────
+  // Both nullable: NULL = unset (no cap / no alert). Periods are calendar-month
+  // UTC; the *_micros caps are absolute spend-this-period thresholds, NOT
+  // balances. usageLimitMicros is the HARD cap (over it, spend-increasing API
+  // calls 402); usageAlertMicros is a single SOFT informational threshold.
+  usageLimitMicros:         bigint('usage_limit_micros', { mode: 'number' }),
+  usageAlertMicros:         bigint('usage_alert_micros', { mode: 'number' }),
+  // Anchor of the current spend period (1st of month, UTC). When it falls
+  // behind the current month, the sampler advances it and clears the alert
+  // dedup state below so a fresh period starts un-alerted.
+  periodStart:              timestamp('period_start', { withTimezone: true }),
+  // Dedup state, reset each period. alertedMask is a bitfield of which limit
+  // thresholds already emailed: 1=50% 2=80% 4=90% 8=100%. alertNotified covers
+  // the single soft usage-alert email.
+  alertedMask:              integer('alerted_mask').notNull().default(0),
+  alertNotified:            boolean('alert_notified').notNull().default(false),
   updatedAt:                timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

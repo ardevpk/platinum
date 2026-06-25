@@ -57,6 +57,13 @@
       "when": 1782027244395,
       "tag": "0007_noisy_catseye",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1782397378823,
+      "tag": "0008_org_spend_limits",
+      "breakpoints": true
     }
   ]
 }
