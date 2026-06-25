@@ -21,6 +21,7 @@ import { creditAccounts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { getOrgUsage } from './billing';
 import { sendEmail, appBaseUrl } from './email/client';
+import { renderUsageEmail } from './email/templates/usageLimit';
 import { fireWebhook } from './webhookEmitter';
 
 // Limit-alert thresholds (percent of the hard limit) and their alertedMask bits.
@@ -178,7 +179,9 @@ async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
 
 // ── notifications ───────────────────────────────────────────────────────────
 
-const usd = (micros: number) => `$${(micros / 1_000_000).toFixed(2)}`;
+// Dashboard routes tabs via the URL hash; the limits panel lives under the
+// Billing tab — so #billing, NOT ?tab=limits (which the hash router ignores).
+const manageUrl = () => `${appBaseUrl()}/dashboard#billing`;
 
 // Every member email for an org. Best-effort: a query failure yields no
 // recipients (we still fire the webhook), never throws into the sampler.
@@ -197,35 +200,28 @@ async function orgMemberEmails(orgId: string): Promise<string[]> {
 }
 
 async function notifyLimit(orgId: string, pct: number, spend: number, limit: number): Promise<void> {
-  const reached = pct >= 100;
-  const subject = reached
-    ? `Usage limit reached — new sandboxes are blocked`
-    : `You've used ${pct}% of your usage limit`;
-  const blurb = reached
-    ? `Your team has reached its usage limit of ${usd(limit)} this month. New sandbox creation and other spend-increasing requests are now blocked until the limit is raised or the period resets. Raise it in the dashboard under Billing → Limits.`
-    : `Your team has used ${usd(spend)} of its ${usd(limit)} monthly usage limit (${pct}%). At 100% new spend-increasing requests are blocked.`;
   fireWebhook(orgId, 'org.usage_limit_reached', {
-    pct, spend_micros: spend, limit_micros: limit, blocked: reached,
+    pct, spend_micros: spend, limit_micros: limit, blocked: pct >= 100,
   });
-  await emailOrg(orgId, subject, blurb);
+  await emailOrg(orgId, (to) =>
+    renderUsageEmail({ kind: 'limit', pct, spendUsd: spend / 1_000_000, limitUsd: limit / 1_000_000, manageUrl: manageUrl(), recipientEmail: to }));
 }
 
 async function notifyAlert(orgId: string, spend: number, alert: number): Promise<void> {
-  const subject = `Usage alert — ${usd(spend)} spent this month`;
-  const blurb = `Your team's usage has crossed the ${usd(alert)} alert threshold you set (currently ${usd(spend)} this month). This is informational only — nothing is blocked.`;
   fireWebhook(orgId, 'org.usage_alert', { spend_micros: spend, alert_micros: alert });
-  await emailOrg(orgId, subject, blurb);
+  await emailOrg(orgId, (to) =>
+    renderUsageEmail({ kind: 'alert', spendUsd: spend / 1_000_000, alertUsd: alert / 1_000_000, manageUrl: manageUrl(), recipientEmail: to }));
 }
 
-async function emailOrg(orgId: string, subject: string, blurb: string): Promise<void> {
+// Render per-recipient (the footer names the recipient) and send. Best-effort:
+// a send failure for one member never throws into the sampler.
+async function emailOrg(orgId: string, build: (to: string) => { subject: string; html: string; text: string }): Promise<void> {
   const emails = await orgMemberEmails(orgId);
   if (!emails.length) return;
-  const link = `${appBaseUrl()}/dashboard?tab=limits`;
-  const html = `<p>${blurb}</p><p><a href="${link}">Manage limits</a></p>`;
-  const text = `${blurb}\n\nManage limits: ${link}`;
   await Promise.all(
-    emails.map((to) =>
-      sendEmail({ to, subject, html, text, category: 'usage-limits' }).catch(() => ({ sent: false })),
-    ),
+    emails.map((to) => {
+      const m = build(to);
+      return sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'usage-limits' }).catch(() => ({ sent: false }));
+    }),
   );
 }
