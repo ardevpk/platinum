@@ -31,7 +31,8 @@ function whSecret(sub: any): string {
 export type WebhookEvent =
   | 'sandbox.created' | 'sandbox.state_updated' | 'sandbox.deleted'
   | 'snapshot.created' | 'snapshot.removed'
-  | 'template.state_updated';
+  | 'template.state_updated'
+  | 'org.usage_alert' | 'org.usage_limit_reached';
 
 const REQUEST_TIMEOUT_MS = 5_000;
 const MAX_ATTEMPTS = 5;       // initial + 4 retries

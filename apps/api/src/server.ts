@@ -19,6 +19,7 @@ import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
 import { startBillingSampler } from './billing';
+import { isOverLimit } from './spendLimits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
@@ -638,6 +639,32 @@ app.all('/api/auth/*', async (c: any) => betterAuth.handler(c.req.raw));
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
 
 app.use('/v1/*', authMiddleware);
+
+// Spend-limit gate. When an org is over its hard usage limit, refuse
+// spend-INCREASING requests (POST/PUT/PATCH) with 402. Deliberately NOT a
+// blanket block of all methods: GET/HEAD/DELETE stay open so
+// the team can still observe usage and DELETE sandboxes to shed cost, and the
+// whole /v1/billing/* surface stays open so they can raise the limit or buy
+// credits. /v1/auth/* stays open for session/org operations. Admins exempt.
+// isOverLimit() is fail-OPEN (unknown org → not blocked), so a cold cache or an
+// org with no limit set is never trapped.
+const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
+app.use('/v1/*', async (c: any, next: any) => {
+  const method = c.req.method;
+  if (method === 'GET' || method === 'HEAD' || method === 'DELETE') return next();
+  const auth = c.get('auth') as AuthCtx | undefined;
+  if (!auth || auth.role === 'admin') return next();
+  const path = new URL(c.req.url).pathname;
+  if (SPEND_GATE_OPEN_PREFIXES.some((p) => path.startsWith(p))) return next();
+  if (isOverLimit(auth.orgId)) {
+    return c.json({
+      error: 'usage limit reached — raise it under Billing → Limits or wait for the period to reset',
+      code: 'usage_limit_exceeded',
+    }, 402);
+  }
+  return next();
+});
+
 app.use('/internal/*', authMiddleware);
 // /internal/* must additionally be admin-role (host-agent uses ADMIN_TOKEN).
 // Any authed org user reaching here is a finding from the security audit:
