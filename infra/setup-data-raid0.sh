@@ -17,15 +17,20 @@ if blkid -L "$LABEL" >/dev/null 2>&1; then
 fi
 
 # Candidate data partitions: NVMe parts, unmounted, not RAID members, >100 GiB.
+# Per-device probes (lsblk -dno COLUMN <dev>) — NOT `lsblk -rno … | awk '$4==…'`:
+# a clean data partition has BLANK FSTYPE+MOUNTPOINT, those empty columns collapse
+# under awk's default field-splitting, $4 shifts off "part", and detection silently
+# found NOTHING (the node-2 install bug). One column per probe = position-proof.
 parts=()
-while read -r name fstype mnt; do
-  dev="/dev/$name"
-  [ -n "$mnt" ] && continue
-  [ "$fstype" = linux_raid_member ] && continue
+for dev in /dev/nvme*n*p[0-9]*; do
+  [ -b "$dev" ] || continue
+  [ "$(lsblk -dno TYPE "$dev" 2>/dev/null)" = part ] || continue
+  [ -n "$(lsblk -dno MOUNTPOINT "$dev" 2>/dev/null)" ] && continue
+  [ "$(lsblk -dno FSTYPE "$dev" 2>/dev/null)" = linux_raid_member ] && continue
   sz=$(blockdev --getsize64 "$dev" 2>/dev/null || echo 0)
   [ "$sz" -lt $((100*1024*1024*1024)) ] && continue
   parts+=("$dev")
-done < <(lsblk -rno NAME,FSTYPE,MOUNTPOINT,TYPE | awk '$4=="part" && $1 ~ /^nvme/ {print $1, $2, $3}')
+done
 
 if [ "${#parts[@]}" -eq 0 ]; then
   echo "No free large NVMe data partitions found — looks like a stock whole-disk install."
@@ -40,7 +45,12 @@ if [ "${1:-}" != "--yes" ]; then read -rp "These will be WIPED. Proceed? (y/N) "
 
 if [ "${#parts[@]}" -ge 2 ]; then
   TARGET=/dev/md/ptdata
-  mdadm --create "$TARGET" --level=0 --raid-devices="${#parts[@]}" --run "${parts[@]}"
+  # --homehost=any: do NOT stamp the array with the machine's hostname. mdadm aborts
+  # with "hostname contains invalid characters" on some hosts, and a hostname-pinned
+  # array also won't auto-assemble after a rename/reimage. The data volume is host-
+  # agnostic (reproducible from S3 CAS), so make it homehost-independent.
+  mdadm --create "$TARGET" --level=0 --raid-devices="${#parts[@]}" \
+    --homehost=any --name=ptdata --run "${parts[@]}"
   mdadm --detail --scan | grep -i ptdata >> /etc/mdadm/mdadm.conf 2>/dev/null || true
   update-initramfs -u >/dev/null 2>&1 || true
 else
@@ -48,6 +58,6 @@ else
 fi
 mkfs.xfs -m reflink=1 -L "$LABEL" -f "$TARGET"
 sz=$(blockdev --getsize64 "$TARGET" 2>/dev/null || echo 0)
-echo "Done: $LABEL on $TARGET (~$(( sz/1000/1000/1000/10*10/100 )).$(( sz/1000/1000/1000%100/10 )) TB)."
+echo "Done: $LABEL on $TARGET (~$(( sz/1000000000 )) GB / $(( sz/1000000000000 )).$(( sz/100000000000%10 )) TB)."
 echo "Run install.sh / 01-bootstrap.sh next — it auto-mounts LABEL=$LABEL at /var/platinum/data"
 echo "(native xfs reflink, full disk; no loop)."

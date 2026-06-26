@@ -494,6 +494,11 @@ func main() {
 	saveHostID(hostID)
 	log.Printf("[host-agent] registered as %s", hostID)
 
+	// Self-heal vsock trust: re-publish our :18048 cert to the CP (idempotent).
+	// Closes the window where a failed install-time cert POST would leave us
+	// registered-but-unschedulable with no automatic recovery.
+	republishVsockCert()
+
 	// 1.1. Self-test, then flip to 'ready'. /register parked us at
 	// state='verifying' (for bootstrap-token-authed registers), so the CP
 	// scheduler is currently skipping us. We won't get any sandbox.create
@@ -830,6 +835,43 @@ func register() (string, error) {
 		log.Printf("[host-agent] received + stored long-lived host api key (replacing one-shot bootstrap token)")
 	}
 	return resp.ID, nil
+}
+
+// republishVsockCert re-POSTs this host's :18048 TLS cert to the CP, authed with
+// our own host key, so the CP trusts it. The one-command installer already POSTs
+// it once (bootstrap-authed) before reboot; this is the SELF-HEAL path — if that
+// POST failed (CP briefly unreachable, etc.) the host would otherwise be
+// permanently unschedulable with no automatic recovery. The CP endpoint dedups +
+// reloads its trust bundle live, so re-running every boot is idempotent + cheap.
+// Best-effort: never blocks or fails startup.
+func republishVsockCert() {
+	certFile := os.Getenv("PT_VSOCK_RPC_TLS_CERT")
+	if certFile == "" || hostID == "" {
+		return // single-box (no :18048 proxy) or not yet registered
+	}
+	pem, err := os.ReadFile(certFile)
+	if err != nil {
+		log.Printf("[host-agent] vsock cert republish: read %s: %v", certFile, err)
+		return
+	}
+	req, err := http.NewRequest("POST", cpURL+"/internal/hosts/"+hostID+"/vsock-cert", bytes.NewReader(pem))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+bearerToken())
+	req.Header.Set("Content-Type", "application/x-pem-file")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		log.Printf("[host-agent] vsock cert republish: %v (host may stay unschedulable until CP trusts the cert)", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		log.Printf("[host-agent] vsock cert republished to CP — trusted")
+	} else {
+		b, _ := io.ReadAll(resp.Body)
+		log.Printf("[host-agent] vsock cert republish: CP returned %d: %s", resp.StatusCode, string(b))
+	}
 }
 
 func heartbeatLoop(ctx context.Context) {

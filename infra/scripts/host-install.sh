@@ -137,70 +137,21 @@ if [ -n "${PT_CP_DIRECT_IP:-}" ]; then
 fi
 
 # ── Split-box only: vsock-rpc TLS cert (CA:TRUE) + :18048 proxy ───────────────
-# The cert MUST be self-signed with basicConstraints=critical,CA:TRUE — the CP
-# pins each host cert as its own trust anchor, and a CA:FALSE cert is rejected
-# (x509 self-signed-certificate), SILENTLY excluding the host from scheduling.
-# That bug (waw-3) cost ~3 weeks; generating the cert here removes the chance of
-# a hand-rolled openssl forgetting the flag. ECDSA P-256 — Bun's TLS client
-# rejects ed25519. SAN binds the cert to this host's public IP.
+# Delegated to the SHARED infra/scripts/setup-vsock-rpc.sh so this installer and
+# the CP-served one-command /install.sh can NEVER drift on the :18048 wiring — a
+# drift there is exactly what once shipped one-command hosts with no vsock setup
+# (registered-but-unschedulable). The shared script gens the CA:TRUE ECDSA-P256
+# cert (SAN = this host's IPs) + firewalls :18048 to PT_CP_IP. It also auto-POSTs
+# the cert to the CP when HOST_ID + PT_BOOTSTRAP_TOKEN are set; HOST_ID is unset
+# here (the host-agent assigns it on register), so CP trust is instead established
+# by the host-agent's self-heal republish on first register — no manual hand-off.
 VSOCK_CERT=/etc/platinum/tls/host-vsock.crt
 VSOCK_KEY=/etc/platinum/tls/host-vsock.key
 if [ "$PT_VSOCK_RPC" = "1" ]; then
-  : "${PT_VSOCK_RPC_TOKEN:?split-box (PT_VSOCK_RPC=1) needs PT_VSOCK_RPC_TOKEN — must equal the CP PT_VSOCK_PROXY_TOKEN}"
-  : "${PT_CP_IP:?split-box needs PT_CP_IP — the control-plane IP allowed to reach :18048}"
-  log "4.5/7 vsock-rpc TLS cert (CA:TRUE) + :18048 proxy firewalled to $PT_CP_IP"
-  mkdir -p /etc/platinum/tls
-  if [ ! -s "$VSOCK_CERT" ] || [ ! -s "$VSOCK_KEY" ]; then
-    PUBIP="${PUBLIC_IP:-$(curl -fsS --retry 3 https://api.ipify.org || echo)}"
-    [ -n "$PUBIP" ] || { echo "could not determine public IP for the cert SAN — set PUBLIC_IP"; exit 1; }
-    # The SAN MUST list every IP the CP might dial :18048 on — the CP verifies the
-    # cert against the connection IP. When PT_INTERNAL_IP is set (private network),
-    # include it too, or CP→host RPC over the private path fails
-    # ERR_TLS_CERT_ALTNAME_INVALID and the host is excluded from scheduling.
-    SAN="IP:$PUBIP,IP:127.0.0.1${PT_INTERNAL_IP:+,IP:$PT_INTERNAL_IP}"
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
-      -keyout "$VSOCK_KEY" -out "$VSOCK_CERT" \
-      -subj '/CN=platinum-host-vsock-proxy' \
-      -addext 'basicConstraints=critical,CA:TRUE' \
-      -addext "subjectAltName=$SAN" \
-      -days 825
-    chmod 600 "$VSOCK_KEY"; chmod 644 "$VSOCK_CERT"
-    log "generated $VSOCK_CERT (CA:TRUE, SAN $SAN)"
-  else
-    log "vsock cert already present at $VSOCK_CERT — keeping it"
-  fi
-  # Lock :18048 to the CP IP only (L4 firewall — layer 1 of the proxy's
-  # defence-in-depth). platinum_filter already exists (step 3). Put the rules in
-  # a dedicated chain we flush each run → fully idempotent even if PT_CP_IP changed.
-  nft list chain inet platinum_filter input >/dev/null 2>&1 \
-    || nft add chain inet platinum_filter input '{ type filter hook input priority 0; policy accept; }'
-  nft list chain inet platinum_filter vsock_rpc >/dev/null 2>&1 \
-    && nft flush chain inet platinum_filter vsock_rpc \
-    || nft add chain inet platinum_filter vsock_rpc
-  # Insert the :18048 jump BEFORE any default-deny in the input chain. If the
-  # chain already has a `ct state new drop` / `policy drop` (the generic installer
-  # builds a default-deny input firewall that allows only 22/80/443/3000/8080),
-  # APPENDING the jump leaves it unreachable for new conns — the CP's probe SYN is
-  # dropped first → proxy_reachable=false → the host is silently excluded from
-  # scheduling ("no capacity"). Insert before the drop; append only if none exists.
-  if ! nft list chain inet platinum_filter input | grep -q 'jump vsock_rpc'; then
-    drop_h=$(nft -a list chain inet platinum_filter input | grep -E 'ct state new.*drop|policy drop' | grep -oE 'handle [0-9]+' | awk '{print $2}' | head -1)
-    if [ -n "$drop_h" ]; then
-      nft insert rule inet platinum_filter input handle "$drop_h" tcp dport 18048 jump vsock_rpc
-    else
-      nft add rule inet platinum_filter input tcp dport 18048 jump vsock_rpc
-    fi
-  fi
-  nft add rule inet platinum_filter vsock_rpc ip saddr "$PT_CP_IP" accept
-  nft add rule inet platinum_filter vsock_rpc drop
-  # Persist the LIVE ruleset (base firewall + the :18048 vsock allow) so it survives
-  # a reboot. 01-bootstrap wrote a STATIC /etc/nftables.conf (base only); these vsock
-  # rules are added at runtime, so without re-dumping here they're lost on reboot and
-  # the host silently drops out of scheduling (proxy_reachable=false). nftables.service
-  # restores /etc/nftables.conf on boot.
-  { printf '#!/usr/sbin/nft -f\nflush ruleset\n'; nft list ruleset; } > /etc/nftables.conf
-  chmod 600 /etc/nftables.conf
-  nft -c -f /etc/nftables.conf >/dev/null 2>&1 && log "persisted nft (incl :18048) to /etc/nftables.conf" || log "WARN: /etc/nftables.conf failed validation — check before reboot"
+  log "4.5/7 vsock-rpc :18048 (cert + firewall) via shared setup-vsock-rpc.sh"
+  PT_VSOCK_RPC_TOKEN="$PT_VSOCK_RPC_TOKEN" PT_CP_IP="$PT_CP_IP" \
+    PUBLIC_IP="${PUBLIC_IP:-}" PT_INTERNAL_IP="${PT_INTERNAL_IP:-}" \
+    bash "$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/setup-vsock-rpc.sh"
 fi
 
 log "5/7 /etc/platinum/host.env (provider tags survive reboots → host-agent re-registers w/ same provenance)"
@@ -289,26 +240,13 @@ journalctl -u platinum-host-agent --since '40 seconds ago' --no-pager | tail -20
 log "done. provider=$PROVIDER instance=$PROVIDER_INSTANCE_ID region=$PROVIDER_REGION"
 ls /sys/bus/pci/drivers/vfio-pci/ 2>&1 | grep '^0000:' || echo '(no vfio-pci devices — gpu_total=0)'
 
-# Split-box: the host serves :18048 but the CP won't trust it until its cert is
-# in the CP's PT_VSOCK_PROXY_CA bundle. Print the cert + the exact command so the
-# operator can't forget the second half (the other source of silent exclusion).
+# Split-box: the host serves :18048 and the CP trusts its cert AUTOMATICALLY — the
+# host-agent self-heal republishes the cert to the CP on first register (POST
+# /internal/hosts/:id/vsock-cert with its own host key; the CP appends it to
+# PT_VSOCK_PROXY_CA and reloads the trust bundle LIVE, no restart). The old manual
+# "append PEM + restart the CP" hand-off — and its silent-exclusion footgun — is
+# gone. Within ~30s of the agent starting, the CP's :18048 probe passes and the
+# host becomes schedulable.
 if [ "$PT_VSOCK_RPC" = "1" ]; then
-  echo
-  echo "════════════════════════════════════════════════════════════════════════"
-  echo " ACTION REQUIRED on the control-plane box — register this host's vsock cert"
-  echo "════════════════════════════════════════════════════════════════════════"
-  echo " Until you do this, the CP's :18048 reachability probe REJECTS this host"
-  echo " (x509 self-signed) and the scheduler silently excludes it."
-  echo
-  echo " 1. Append this PEM to the CP's PT_VSOCK_PROXY_CA bundle:"
-  echo "    ----------------------------------------------------------------"
-  cat "$VSOCK_CERT"
-  echo "    ----------------------------------------------------------------"
-  echo " 2. On the CP, with the bundle path from /etc/platinum.env PT_VSOCK_PROXY_CA:"
-  echo "      cat >> \$PT_VSOCK_PROXY_CA   # paste the PEM above, then Ctrl-D"
-  echo "      sudo systemctl restart platinum-control-plane@<active-color>"
-  echo "    (the CA bundle is read once at boot — the CP must restart to pick it up)"
-  echo " 3. Confirm: within ~30s the host should flip to proxy_reachable in"
-  echo "      GET /v1/admin/hosts  (and stop being excluded from scheduling)."
-  echo "════════════════════════════════════════════════════════════════════════"
+  log "vsock :18048 ready — host-agent auto-registers its cert with the CP on first register (live auto-trust, no manual step)"
 fi

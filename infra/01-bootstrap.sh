@@ -169,6 +169,20 @@ log "7/10 Data dir at /var/platinum/data (reflink=1 for sub-second CoW template 
 #      since RAID1 mirrors it) — reclaiming the mirrored half = reinstall with the (A)
 #      layout. Override the loop size with DATA_DISK_SIZE_GB only to pin smaller.
 mkdir -p /var/platinum/data
+# (A0) One-command full-disk: if the data drives shipped as FREE partitions (the
+# recommended small-OS layout — see docs/host-disk-layout.md) and pt-data isn't
+# built yet, build it NOW so `curl …/install.sh | sudo bash` (which calls this
+# script) lands on the WHOLE disk with NO manual setup-data-raid0 step. This is the
+# fix for "the one-command install only gave half the disk": the installer never
+# called setup-data-raid0, so a small-OS host silently fell to the loop fallback.
+# No-op when pt-data already exists OR there are no free data parts (stock whole-
+# disk RAID1 install → path (B) loop below, unchanged).
+if ! blkid -L pt-data >/dev/null 2>&1; then
+  _sdr_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+  if [ -f "$_sdr_dir/setup-data-raid0.sh" ]; then
+    bash "$_sdr_dir/setup-data-raid0.sh" --yes 2>&1 | grep -iE "Done:|No free|reflink|Building" || true
+  fi
+fi
 DATA_DEV="$(blkid -L pt-data 2>/dev/null || true)"
 if [ -n "$DATA_DEV" ]; then
   # ── (A) native dedicated data volume — full disk, no loop ──

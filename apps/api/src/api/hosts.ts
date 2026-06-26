@@ -410,6 +410,60 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id });
   })
 
+  // Auto-trust a host's self-signed vsock-rpc cert (CA:TRUE) so the CP can
+  // TLS-dial its :18048 RPC endpoint. The one-command installer POSTs the cert
+  // it just generated, authed with the single-use bootstrap token (the host has
+  // no per-host key yet — that's minted at /register post-reboot). Appending to
+  // the CA bundle + reloadVsockProxyTLS() makes the RUNNING CP trust the host
+  // LIVE: the next 30s reachability probe flips it schedulable with NO CP
+  // restart. Replaces the manual "cat >> vsock-ca.pem" + restart hand-off the
+  // old host-install.sh required (and the served installer skipped, leaving
+  // one-command hosts registered-but-unschedulable).
+  .post('/:id/vsock-cert', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const isBootstrap = auth?.apiKeyId?.startsWith('bootstrap:');
+    if (!isBootstrap) { const g = hostSelfGuard(c, id); if (g) return g; } // bootstrap OR the host's own key
+    const caPath = process.env.PT_VSOCK_PROXY_CA;
+    if (!caPath) return c.json({ error: 'CP has no PT_VSOCK_PROXY_CA configured' }, 503);
+    const pem = (await c.req.text()).trim();
+    // Exactly one cert per request — a multi-cert payload would smuggle extra
+    // (unvalidated) trust anchors past the single CA:TRUE check below.
+    if ((pem.match(/-----BEGIN CERTIFICATE-----/g) || []).length !== 1) {
+      return c.json({ error: 'exactly one PEM certificate per request' }, 400);
+    }
+    const { X509Certificate } = await import('node:crypto');
+    let x509: InstanceType<typeof X509Certificate>;
+    try { x509 = new X509Certificate(pem); }
+    catch { return c.json({ error: 'invalid PEM certificate' }, 400); }
+    // Must be a self-signed CA:TRUE cert — a CA:FALSE cert is silently rejected by
+    // Bun's TLS client ("self-signed certificate"), the ~3-week waw-3 footgun.
+    if (!x509.ca) return c.json({ error: 'cert must be basicConstraints critical,CA:TRUE — the CP pins each host cert as its own trust anchor' }, 400);
+    // Bind the trust anchor to the host id: its SAN IPs must all be IPs this host is
+    // actually registered on. Without this, any bootstrap-token holder could plant a
+    // trust anchor for an arbitrary IP.
+    const [hostRow] = await db.select({ publicIp: hosts.publicIp, internalIp: hosts.internalIp })
+      .from(hosts).where(eq(hosts.id, id)).limit(1);
+    if (!hostRow) return c.json({ error: 'unknown host id' }, 404);
+    const allowedIps = new Set([hostRow.publicIp, hostRow.internalIp, '127.0.0.1'].filter(Boolean));
+    const sanIps = (x509.subjectAltName ?? '').split(',').map((s) => s.trim())
+      .filter((s) => s.startsWith('IP Address:')).map((s) => s.slice('IP Address:'.length).trim());
+    if (sanIps.length === 0 || !sanIps.every((ip) => allowedIps.has(ip))) {
+      return c.json({ error: `cert SAN IPs ${JSON.stringify(sanIps)} are not all within this host's registered IPs` }, 400);
+    }
+    const fs = await import('node:fs/promises');
+    // Append EXACTLY the validated cert (re-serialized) — never raw request bytes, so
+    // nothing outside the CA:TRUE + SAN-checked cert can reach the trust bundle.
+    const block = x509.toString().trim();
+    const existing = await fs.readFile(caPath, 'utf8').catch(() => '');
+    if (!existing.includes(block)) {
+      await fs.appendFile(caPath, (existing && !existing.endsWith('\n') ? '\n' : '') + block + '\n');
+    }
+    const { reloadVsockProxyTLS } = await import('../invmAgent');
+    reloadVsockProxyTLS(); // running CP re-reads the CA on next dial → host trusted live
+    return c.json({ id, trusted: true });
+  })
+
   // Set host state (drain, quarantine, ready). Scheduler skips non-ready hosts.
   .post('/:id/state', async (c) => {
     const auth = c.get('auth');
