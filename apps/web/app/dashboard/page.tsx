@@ -2560,7 +2560,7 @@ function UsageHistoryChart({ api, authedAt }) {
 // the top of the Billing tab. Buying a pack POSTs /v1/billing/checkout and
 // redirects the browser to Stripe; on return the dashboard lands on
 // /dashboard?billing=success|cancel which we detect here to toast + refetch.
-function CreditsPanel({ api, authedAt }) {
+function CreditsPanel({ api, authedAt, canManage }) {
   const [account, setAccount] = useState(null);
   const [packs, setPacks] = useState(null);
   const [custom, setCustom] = useState(null);   // { enabled, min_usd, max_usd }
@@ -2626,7 +2626,12 @@ function CreditsPanel({ api, authedAt }) {
       low && h('div', { className: 'badge b-err text-[11px]' }, 'out of credits'),
     ),
 
-    // ── add credits ──
+    // ── add credits (owner/admin only — members can view the balance but not
+    // spend org money; the server also 403s POST /checkout for members) ──
+    !canManage && h('div', { className: 'text-[12px] text-zinc-500' },
+      'Only owners and admins can add credits.'),
+
+    canManage && h(React.Fragment, null,
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'add credits'),
     h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
       (packs || []).map(p =>
@@ -2661,6 +2666,7 @@ function CreditsPanel({ api, authedAt }) {
     ),
     h('div', { className: 'text-[11px] text-zinc-600 mt-2.5' },
       'Secure checkout by Stripe. Credits are drawn down as your sandboxes run.'),
+    ),
 
     // ── recent activity ──
     ledger && ledger.length > 0 && h('div', { className: 'mt-6' },
@@ -2694,7 +2700,7 @@ function CreditsPanel({ api, authedAt }) {
 // has its own Set button so one can be changed without touching the other; an
 // empty value clears that threshold. Owner/admin only on the server (the PUT
 // 403s otherwise and the toast surfaces it).
-function LimitsPanel({ api, authedAt }) {
+function LimitsPanel({ api, authedAt, canManage }) {
   const [data, setData] = useState(null);
   const [limitInput, setLimitInput] = useState('');
   const [alertInput, setAlertInput] = useState('');
@@ -2732,6 +2738,8 @@ function LimitsPanel({ api, authedAt }) {
   const limit = data && data.usage_limit_usd != null ? Number(data.usage_limit_usd) : null;
   const pct = limit && limit > 0 ? Math.min(100, Math.round((spend / limit) * 100)) : null;
 
+  // Members can VIEW the limits but not change them (server PUT is owner/admin
+  // only). For them the inputs are read-only and the Set button is hidden.
   const field = (which, value, setValue, placeholder) =>
     h('div', { className: 'flex items-center gap-2 max-w-[420px]' },
       h('div', { className: 'relative flex-1' },
@@ -2739,10 +2747,11 @@ function LimitsPanel({ api, authedAt }) {
         h('input', {
           type: 'number', min: '0', step: '1', value, placeholder,
           onChange: e => setValue(e.target.value),
-          className: 'input', style: { paddingLeft: '1.5rem' },
+          readOnly: !canManage, disabled: !canManage,
+          className: 'input' + (canManage ? '' : ' opacity-60 cursor-not-allowed'), style: { paddingLeft: '1.5rem' },
         }),
       ),
-      h('button', {
+      canManage && h('button', {
         type: 'button', onClick: () => save(which), disabled: busy === which, className: 'btn-primary',
       }, busy === which ? 'saving…' : 'Set'),
     );
@@ -2754,6 +2763,8 @@ function LimitsPanel({ api, authedAt }) {
         '$', spend.toFixed(2), ' spent this period',
         pct != null && h('span', { className: 'text-zinc-500' }, ` · ${pct}% of limit`)),
     ),
+    !canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
+      'Only owners and admins can change spend limits.'),
     !data
       ? h('div', { className: 'text-zinc-500 text-[13px] mt-3' }, 'loading…')
       : h(React.Fragment, null,
@@ -2777,7 +2788,7 @@ function LimitsPanel({ api, authedAt }) {
   );
 }
 
-function Billing({ api, authedAt }) {
+function Billing({ api, authedAt, canManage }) {
   const [usage, setUsage] = useState(null);
   const [bySandbox, setBySandbox] = useState(null);
   const [err, setErr] = useState('');
@@ -2817,8 +2828,8 @@ function Billing({ api, authedAt }) {
   ];
 
   return h(React.Fragment, null,
-    h(CreditsPanel, { api, authedAt }),
-    h(LimitsPanel, { api, authedAt }),
+    h(CreditsPanel, { api, authedAt, canManage }),
+    h(LimitsPanel, { api, authedAt, canManage }),
 
     h('div', { className: 'text-[13px] text-zinc-500 mb-1' }, 'Rolled up from ',
       h('code', { className: 'text-zinc-300' }, 'sandbox.create'), ' / ',
@@ -3967,7 +3978,7 @@ function App() {
     if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
     body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Cluster management moved to ', h('a', { href: '/_admin/', className: 'underline' }, '/_admin/'), '.');
   }
-  else if (tab === 'billing')   body = h(Billing,   { api, authedAt });
+  else if (tab === 'billing')   body = h(Billing,   { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, onSwitchOrg: switchOrg });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()) });
