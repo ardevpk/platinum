@@ -257,9 +257,58 @@ app.get('/install/source.tar.gz', async (c) => {
   });
 });
 
+// Detect the CP's own public IP once (cached) — the host firewalls :18048 to it
+// so only the CP can reach the vsock-rpc surface. Prefer the externally-visible
+// address (ipify = the source IP the host sees the CP dial from); fall back to the
+// box's default-route src. Stable per process → cache.
+let _cpPublicIp: string | undefined;
+async function cpPublicIp(): Promise<string> {
+  if (_cpPublicIp !== undefined) return _cpPublicIp;
+  let ip = await fetch('https://api.ipify.org', { signal: AbortSignal.timeout(4000) })
+    .then((r) => r.text()).then((s) => s.trim()).catch(() => '');
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(ip)) {
+    try {
+      const p = Bun.spawn(['ip', '-4', 'route', 'get', '1.1.1.1'], { stdout: 'pipe', stderr: 'ignore' });
+      ip = ((await new Response(p.stdout).text()).match(/\bsrc\s+(\d+\.\d+\.\d+\.\d+)/)?.[1]) ?? '';
+    } catch { ip = ''; }
+  }
+  if (ip) _cpPublicIp = ip; // only memoize a real address — a transient '' must not latch for the process lifetime
+  return ip;
+}
+
 app.get('/install.sh', async (c) => {
   const apiUrl = process.env.PT_PUBLIC_API_URL
     ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+  // Split-box vsock-rpc :18048 wiring — injected ONLY when the CP runs the proxy
+  // (has PT_VSOCK_PROXY_TOKEN). Single-box installs skip it entirely. Built here as
+  // flat strings so the heredoc body stays one template (no nested escaping).
+  const vsockToken = process.env.PT_VSOCK_PROXY_TOKEN ?? '';
+  const cpIp = vsockToken ? await cpPublicIp() : '';
+  // Wire :18048 only with BOTH the proxy token AND a real CP IP for the firewall. A
+  // blank cpIp must NOT emit PT_CP_IP='' — that would hard-abort the whole install
+  // at the vsock stage (set -e + the script's required-var check). Degrade instead
+  // to "installs + registers, unschedulable until vsock is wired".
+  const vsockEnabled = !!vsockToken && /^\d+\.\d+\.\d+\.\d+$/.test(cpIp);
+  if (vsockToken && !vsockEnabled) {
+    console.warn('[install.sh] PT_VSOCK_PROXY_TOKEN set but CP public IP undetermined — skipping :18048 wiring; host will register but stay unschedulable until vsock is configured');
+  }
+  const vsockStage = vsockEnabled ? `# vsock-rpc :18048 — the CP↔host control channel the scheduler gates on. The CP
+# probes every host here; no :18048 → registers-but-unschedulable. Shared
+# setup-vsock-rpc.sh makes the cert, firewalls the port to the CP, and POSTs the
+# cert to the CP for LIVE auto-trust (no manual PEM append, no CP restart). Guarded
+# with || so a vsock hiccup never aborts the install — the host still reboots +
+# registers (worst case: unschedulable until a re-run).
+stage "5c/10 vsock-rpc :18048 (cert + firewall + CP auto-trust)"
+PT_VSOCK_RPC_TOKEN='${vsockToken}' PT_CP_IP='${cpIp}' PT_API_URL="\$API_URL" \\
+  HOST_ID="\$HOST_ID" PT_BOOTSTRAP_TOKEN="\$TOKEN" PUBLIC_IP="\$(detect_public_ip)" \\
+  bash infra/scripts/setup-vsock-rpc.sh \\
+  || echo "[install] WARN vsock-rpc setup failed — host registers but stays unschedulable until :18048 is wired"
+` : '';
+  const vsockEnv = vsockEnabled ? `PT_VSOCK_RPC_LISTEN=:18048
+PT_VSOCK_RPC_TLS_CERT=/etc/platinum/tls/host-vsock.crt
+PT_VSOCK_RPC_TLS_KEY=/etc/platinum/tls/host-vsock.key
+PT_VSOCK_RPC_TOKEN=${vsockToken}
+` : '';
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
@@ -454,7 +503,7 @@ fi
 stage "5/10 hardening verify (lenient)"
 PT_VERIFY_LENIENT=1 PT_VERIFY_ROLE=sandbox bash infra/02-verify.sh || true
 
-# Per-host env. The bootstrap token doubles as the long-lived ADMIN_TOKEN
+${vsockStage}# Per-host env. The bootstrap token doubles as the long-lived ADMIN_TOKEN
 # the host-agent uses to call the CP — rotate it via /v1/admin/hosts later
 # if you want stricter separation. Path matches what platinum-host-agent.service
 # reads from (EnvironmentFile=-/etc/platinum/host.env). HOST_ID points at
@@ -485,7 +534,7 @@ ${[
   ['PT_S3_SECRET_KEY', process.env.PT_S3_SECRET_KEY],
   ['PT_S3_PREFIX',     process.env.PT_S3_PREFIX],
 ].filter(([_, v]) => v).map(([k, v]) => `${k}=${v}`).join('\n')}
-EOF
+${vsockEnv}EOF
 chmod 0600 /etc/platinum/host.env
 umask 022
 

@@ -466,16 +466,36 @@ const VSOCK_PROXY_CLIENT_KEY  = process.env.PT_VSOCK_PROXY_CLIENT_KEY ?? '';
 type VsockProxyTLS = { ca?: Buffer; cert?: Buffer; key?: Buffer } | undefined;
 let _vsockProxyTLS: VsockProxyTLS;
 let _vsockProxyTLSLoaded = false;
+let _vsockProxyTLSGen = 0;
 export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
   if (_vsockProxyTLSLoaded) return _vsockProxyTLS;
+  const gen = _vsockProxyTLSGen;
   const fs = await import('node:fs/promises');
   const opts: { ca?: Buffer; cert?: Buffer; key?: Buffer } = {};
   if (VSOCK_PROXY_CA)          opts.ca   = await fs.readFile(VSOCK_PROXY_CA);
   if (VSOCK_PROXY_CLIENT_CERT) opts.cert = await fs.readFile(VSOCK_PROXY_CLIENT_CERT);
   if (VSOCK_PROXY_CLIENT_KEY)  opts.key  = await fs.readFile(VSOCK_PROXY_CLIENT_KEY);
-  _vsockProxyTLS = Object.keys(opts).length ? opts : undefined;
+  const val: VsockProxyTLS = Object.keys(opts).length ? opts : undefined;
+  // Lost-update guard: if reloadVsockProxyTLS() fired while we were reading (a
+  // /vsock-cert append landed mid-read), do NOT cache this possibly-stale snapshot
+  // — return it for this call but leave the cache invalid so the next dial re-reads
+  // the fresh bundle. Without this a probe load racing the append could re-cache the
+  // OLD CA and leave the new host permanently unschedulable until the next reload.
+  if (gen !== _vsockProxyTLSGen) return val;
+  _vsockProxyTLS = val;
   _vsockProxyTLSLoaded = true;
   return _vsockProxyTLS;
+}
+
+// Invalidate the cached vsock-proxy TLS material so the NEXT dial re-reads
+// PT_VSOCK_PROXY_CA (+ client cert/key) from disk. Called after a new host's
+// self-signed vsock cert is appended to the CA bundle (POST .../vsock-cert) so
+// the running CP trusts the host WITHOUT a restart — the 30s reachability probe
+// re-calls vsockProxyTLSOpts() next cycle and picks up the new trust anchor live.
+export function reloadVsockProxyTLS(): void {
+  _vsockProxyTLSGen++;
+  _vsockProxyTLSLoaded = false;
+  _vsockProxyTLS = undefined;
 }
 
 async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number): Promise<T> {

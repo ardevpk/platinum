@@ -47,15 +47,21 @@ S3 CAS — re-bake the kortix-default warm template after):
    NVMes as free partitions (do NOT let it RAID1 the whole disk). If the console can't
    express it, install default, then on first boot the OS-small layout is what matters —
    the data partitions must be free + unmounted.
-2. **Build the single full-capacity data volume — one command:**
+2. **Run the one-command installer — that's the whole thing:**
    ```
-   sudo infra/setup-data-raid0.sh        # RAID0 all free NVMe data parts -> xfs reflink -L pt-data
+   curl -fsSL https://api.<dom>/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
    ```
-   (Safe: only touches >100 GiB NVMe partitions that are unmounted and not in any md array.)
-3. **Run the bootstrap installer** (`curl /install.sh | sudo bash …`) — `01-bootstrap.sh`
-   detects `LABEL=pt-data` and mounts it natively at `/var/platinum/data` (path A):
-   full ~7.5 TB, no loop. Done. (No `pt-data` present → it falls back to the auto-full
-   loop, path B.)
+   `01-bootstrap.sh` (which the installer calls) **auto-detects the free NVMe data
+   partitions and builds the full-capacity `pt-data` volume itself** (RAID0 → xfs
+   reflink=1, the WHOLE disk) before mounting it natively at `/var/platinum/data`
+   (path A): full ~7.5 TB, no loop. **No manual `setup-data-raid0.sh` step** — the
+   installer used to skip it, silently landing a small-OS host on the half-disk loop;
+   the bootstrap now runs it for you. No free data parts (stock whole-disk RAID1
+   install) → it falls back to the auto-full loop, path B.
+
+   (`setup-data-raid0.sh` is still runnable standalone — e.g. to (re)build the volume
+   without a full reinstall — but the one-command no longer requires it. Safe: only
+   touches >100 GiB NVMe partitions that are unmounted and not in any md array.)
 
 To automate end-to-end (`+ provision host` rents + installs + self-bootstraps), implement
 `POST /v1/admin/hosts/providers/scaleway/provision` (cluster.ts, currently 501) with the
