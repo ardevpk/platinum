@@ -34,6 +34,7 @@ import { startCasChunkGc, runCasChunkGc } from './casGC';
 import {
   matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
+  touchActivity,
 } from './sandboxProxy';
 
 type Variables = { auth: AuthCtx };
@@ -1231,6 +1232,10 @@ const server = Bun.serve({
           tls: tls as any,
           socket: {
             data(_s, data) {
+              // Box→client output keeps the idle clock fresh — a command
+              // streaming output (e.g. a long build the user is watching) is
+              // not idle. Throttled 30s; only flows while the WS/tab is open.
+              touchActivity(sandboxId);
               try {
                 const st = (ws.data as any) || {};
                 if (!st.upgradedSeen) {
@@ -1321,6 +1326,9 @@ const server = Bun.serve({
         forwardSandboxProxyMessage(ws as any, message);
         return;
       }
+      // Terminal keystrokes keep the idle clock fresh so an interactive
+      // session isn't auto-stopped under the user. Throttled 30s.
+      touchActivity((ws.data as any).sandboxId);
       const bytes = typeof message === 'string'
         ? new TextEncoder().encode(message)
         : (message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message as any));
