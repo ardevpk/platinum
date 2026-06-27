@@ -3812,7 +3812,7 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
                   h('path', { d: 'M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z' }),
                 ),
           ),
-          picMenu && h('div', { className: 'absolute z-20 top-full right-0 mt-1 frame bg-zinc-900 py-1 w-36 text-[12px] shadow-lg' },
+          picMenu && h('div', { className: 'absolute z-20 top-full left-0 mt-2 frame bg-zinc-900 py-1 w-36 text-[12px] shadow-lg' },
             h('button', { onClick: onPickFile, className: 'block w-full text-left px-3 py-1.5 text-zinc-200 hover:bg-zinc-800' }, 'Upload photo'),
             user.image && h('button', { onClick: removePic, className: 'block w-full text-left px-3 py-1.5 text-red-400 hover:bg-zinc-800' }, 'Remove photo'),
           ),
