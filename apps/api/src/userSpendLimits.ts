@@ -106,6 +106,16 @@ export async function sumOtherUserLimitMicros(orgId: string, exceptUserId: strin
   return Math.round(Number(rows[0]?.total ?? 0));
 }
 
+// Sum of ALL member caps in an org. Used when setting the ORG cap, to refuse
+// lowering it below what's already allocated across members.
+export async function sumUserLimitMicros(orgId: string): Promise<number> {
+  const rows = (await db.execute(sql`
+    SELECT COALESCE(SUM(usage_limit_micros), 0) AS total FROM user_spend_limits
+     WHERE org_id = ${orgId} AND usage_limit_micros IS NOT NULL
+  `)) as any[];
+  return Math.round(Number(rows[0]?.total ?? 0));
+}
+
 // Per-cycle sweep over every capped user. Cheap when few opt in. Never throws —
 // the caller is the 60s billing sampler.
 export async function evaluateUserSpendLimits(): Promise<void> {
