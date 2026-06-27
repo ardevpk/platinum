@@ -1036,17 +1036,33 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 
 // ── sidebar ────────────────────────────────────────────────────────
 function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
-  const items = [
-    ['sandboxes', 'Compute units'],
-    ['templates', 'Templates'],
-    ['volumes',   'Volumes'],
-    ['billing',   'Billing'],
-    ['webhooks',  'Webhooks'],
-    ['organization', 'Organization'],
-    ['account',   'Account'],
-    // Cluster/fleet management lives on /_admin/ for operators — not in the
-    // user-facing dashboard. End users (even admin ones) don't need to think
-    // about which host their sandbox lands on; that's the scheduler's job.
+  // Nav is grouped so the (now longer) list doesn't read as one crowded column.
+  // Each group is [HEADER, [[hashKey, label], …]]. Compute / Developers / Team /
+  // Billing / Account mirror how the sections relate conceptually.
+  // Cluster/fleet management lives on /_admin/ for operators — not here. End
+  // users (even admin ones) don't need to think about which host their sandbox
+  // lands on; that's the scheduler's job.
+  const groups = [
+    ['Compute', [
+      ['sandboxes', 'Compute units'],
+      ['templates', 'Templates'],
+      ['volumes',   'Volumes'],
+    ]],
+    ['Developers', [
+      ['apikeys',  'API Keys'],
+      ['webhooks', 'Webhooks'],
+    ]],
+    ['Team', [
+      ['organization', 'Organization'],
+      ['members',      'Members'],
+    ]],
+    ['Billing', [
+      ['billing', 'Billing'],
+      ['limits',  'Limits'],
+    ]],
+    ['Account', [
+      ['account', 'Account'],
+    ]],
   ];
   const orgs = me?.orgs ?? [];
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
@@ -1108,23 +1124,39 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
               ? h('span', { className: 'text-brand-500 ml-2' }, '●')
               : h('span', { className: 'text-zinc-600 text-[10px] uppercase ml-2' }, o.role),
           )),
+          // Account settings + sign out live here (the account "avatar menu"),
+          // so the Account section stays purely personal and logout has one home.
+          h('div', { className: 'border-t border-zinc-900 my-1' }),
+          h('button', {
+            onClick: () => { setOrgMenuOpen(false); onTab('account'); },
+            className: 'w-full text-left px-3 py-1.5 text-zinc-300 hover:bg-zinc-900',
+          }, 'Account settings'),
+          h('button', {
+            onClick: () => { setOrgMenuOpen(false); onLogout(); },
+            className: 'w-full text-left px-3 py-1.5 text-red-400 hover:bg-zinc-900',
+          }, 'Sign out'),
         ),
       ),
     ),
     h('nav', { className: 'flex-1 py-2' },
-      items.map(([k, label]) =>
-        h('button', {
-          key: k,
-          onClick: () => onTab(k),
-          className:
-            'w-full text-left px-4 py-1.5 text-[14px] ' +
-            (tab === k ? 'bg-brand-500/10 text-brand-400 border-l-2 border-brand-500' : 'text-zinc-400 hover:text-zinc-100'),
-        }, label),
+      groups.map(([header, items]) =>
+        h('div', { key: header, className: 'mb-2' },
+          h('div', { className: 'px-4 pt-2 pb-1 text-[11px] uppercase tracking-wider text-zinc-600' }, header),
+          items.map(([k, label]) =>
+            h('button', {
+              key: k,
+              onClick: () => onTab(k),
+              className:
+                'w-full text-left px-4 py-1.5 text-[14px] ' +
+                (tab === k ? 'bg-brand-500/10 text-brand-400 border-l-2 border-brand-500' : 'text-zinc-400 hover:text-zinc-100'),
+            }, label),
+          ),
+        ),
       ),
     ),
     h('div', { className: 'p-3 border-t border-zinc-900 text-[13px] flex-shrink-0' },
-      h('button', { onClick: onLogout, className: 'text-zinc-500 hover:text-zinc-100' }, '↩ sign out'),
-      h('div', { className: 'mt-3 text-[11px] text-zinc-600' },
+      // Sign out moved into the account dropdown above (single home for logout).
+      h('div', { className: 'text-[11px] text-zinc-600' },
         h('a', { href: '/', className: 'hover:text-zinc-300' }, '← landing'), ' · ',
         h('a', { href: '/openapi.json', className: 'hover:text-zinc-300' }, 'API'),
       ),
@@ -2848,7 +2880,7 @@ function Billing({ api, authedAt, canManage }) {
 
   return h(React.Fragment, null,
     h(CreditsPanel, { api, authedAt, canManage }),
-    h(LimitsPanel, { api, authedAt, canManage }),
+    // Limits (LimitsPanel) moved to its own "Limits" tab — see routing below.
 
     h('div', { className: 'text-[13px] text-zinc-500 mb-1' }, 'Rolled up from ',
       h('code', { className: 'text-zinc-300' }, 'sandbox.create'), ' / ',
@@ -3709,16 +3741,100 @@ async function fileToAvatarDataUrl(file, box = 256) {
   return canvas.toDataURL('image/jpeg', 0.85);
 }
 
-function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
+// ApiKeys — the "Developers / connect" surface. Holds the read-only connection
+// info (PT_API_URL + compute-unit URL pattern) and the per-org API key
+// minting/listing/revoking. Pulled out of Account so personal settings and
+// developer credentials don't share one crowded scroll. All logic/JSX is the
+// original Account code, moved verbatim.
+function ApiKeys({ api, me, authedAt }) {
   const [keys, setKeys] = useState([]);
   const [keysErr, setKeysErr] = useState('');
   const [newKeyName, setNewKeyName] = useState('');
   const [createdKey, setCreatedKey] = useState(null);
   const [busy, setBusy] = useState(false);
-  // Org membership, invites, and create/join moved to the Organization tab
-  // (apps/web/app/dashboard/OrganizationTab.tsx). Account keeps `orgs` only to
-  // label which org API keys are scoped to.
+  // `orgs` is kept only to label which org the keys are scoped to.
   const [orgs, setOrgs] = useState([]);
+
+  const refreshKeys = useCallback(() => {
+    api.get('/v1/auth/api-keys').then(setKeys).catch(e => setKeysErr(String(e?.message || e)));
+  }, [api]);
+  const refreshOrgs = useCallback(() => {
+    api.get('/v1/auth/orgs').then(setOrgs).catch(() => {});
+  }, [api]);
+  useEffect(() => { refreshKeys(); refreshOrgs(); }, [refreshKeys, refreshOrgs, authedAt]);
+
+  const createKey = async () => {
+    if (!newKeyName.trim()) return;
+    setBusy(true);
+    try {
+      const r = await api.post('/v1/auth/api-keys', { name: newKeyName.trim() });
+      setCreatedKey(r);
+      setNewKeyName('');
+      refreshKeys();
+    } catch (e) { setKeysErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  const revokeKey = async (id) => {
+    if (!await confirm({
+      title: 'Revoke API key?',
+      body: 'Any client using it will start getting 401 on the next request. This is not reversible — mint a new key if needed.',
+      confirmLabel: 'Revoke', danger: true,
+    })) return;
+    await api.del('/v1/auth/api-keys/' + id);
+    refreshKeys();
+  };
+
+  const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
+
+  return h(React.Fragment, null,
+    // Connection info — helps users discover where to point the SDK
+    // BEFORE they mint a key. They can copy PT_API_URL once and never
+    // think about it again.
+    h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'connection'),
+      h('div', { className: 'flex items-center gap-2 text-[12px] mb-1' },
+        h('span', { className: 'text-zinc-500 w-32' }, 'PT_API_URL'),
+        h('code', { className: 'flex-1 frame bg-black text-zinc-200 px-2 py-1' }, publicApiUrl()),
+        h(CopyButton, { value: publicApiUrl(), label: 'copy' }),
+      ),
+      h('div', { className: 'flex items-center gap-2 text-[12px]' },
+        h('span', { className: 'text-zinc-500 w-32' }, 'Compute unit URL pattern'),
+        h('code', { className: 'flex-1 frame bg-black text-zinc-400 px-2 py-1' }, 'https://<port>-<sbxid>.sbx.' + (publicApiUrl().replace(/^https?:\/\/api\./, '').replace(/^https?:\/\//, ''))),
+      ),
+    ),
+
+    h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
+      h('div', { className: 'flex items-center justify-between mb-2' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys'),
+        activeOrg && h('div', { className: 'text-[11px] text-zinc-600' }, 'scoped to ', h('span', { className: 'text-zinc-400' }, activeOrg.name)),
+      ),
+      h('div', { className: 'text-[11px] text-zinc-600 mb-3' },
+        'Keys belong to the active org only. Switch orgs in the sidebar to mint keys for a different one.'),
+      h('div', { className: 'space-y-1 mb-3' },
+        keys.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No API keys minted yet.')
+          : keys.map(k => h('div', { key: k.id, className: 'flex items-center justify-between text-[13px] py-1' },
+              h('div', null,
+                h('span', { className: 'text-zinc-100 mr-2' }, k.name || '(unnamed)'),
+                h('code', { className: 'text-[11px] text-zinc-500' }, k.prefix + '…'),
+                k.revokedAt && h('span', { className: 'ml-2 text-[10px] text-red-500 uppercase' }, 'revoked'),
+              ),
+              !k.revokedAt && h('button', { onClick: () => revokeKey(k.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
+            ))),
+      h('div', { className: 'flex gap-2' },
+        h('input', {
+          value: newKeyName, onChange: e => setNewKeyName(e.target.value),
+          placeholder: 'Key name (e.g. "ci")',
+          className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
+        }),
+        h('button', { onClick: createKey, disabled: !newKeyName.trim() || busy, className: 'btn-primary' }, 'create'),
+      ),
+      createdKey && h(NewKeyResult, { token: createdKey.token, onDismiss: () => setCreatedKey(null) }),
+      keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
+    ),
+  );
+}
+
+function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
   const [pwCur, setPwCur] = useState('');
   const [pwNew, setPwNew] = useState('');
   const [pwMsg, setPwMsg] = useState('');
@@ -3764,34 +3880,6 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
     finally { setSavingPic(false); }
   };
 
-  const refreshKeys = useCallback(() => {
-    api.get('/v1/auth/api-keys').then(setKeys).catch(e => setKeysErr(String(e?.message || e)));
-  }, [api]);
-  const refreshOrgs = useCallback(() => {
-    api.get('/v1/auth/orgs').then(setOrgs).catch(() => {});
-  }, [api]);
-  useEffect(() => { refreshKeys(); refreshOrgs(); }, [refreshKeys, refreshOrgs, authedAt]);
-
-  const createKey = async () => {
-    if (!newKeyName.trim()) return;
-    setBusy(true);
-    try {
-      const r = await api.post('/v1/auth/api-keys', { name: newKeyName.trim() });
-      setCreatedKey(r);
-      setNewKeyName('');
-      refreshKeys();
-    } catch (e) { setKeysErr(String(e?.message || e)); }
-    finally { setBusy(false); }
-  };
-  const revokeKey = async (id) => {
-    if (!await confirm({
-      title: 'Revoke API key?',
-      body: 'Any client using it will start getting 401 on the next request. This is not reversible — mint a new key if needed.',
-      confirmLabel: 'Revoke', danger: true,
-    })) return;
-    await api.del('/v1/auth/api-keys/' + id);
-    refreshKeys();
-  };
   const changePassword = async () => {
     setPwMsg('');
     if (pwNew.length < 8) { setPwMsg('New password must be ≥ 8 chars.'); return; }
@@ -3810,7 +3898,6 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
   };
 
   const user = me?.user;
-  const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
 
   return h(React.Fragment, null,
     user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
@@ -3866,60 +3953,12 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
       ),
     ),
 
-    // Organizations, members, invites, and create/join now live in the
-    // dedicated Organization tab (apps/web/app/dashboard/OrganizationTab.tsx).
-
-    // Connection info — helps users discover where to point the SDK
-    // BEFORE they mint a key. They can copy PT_API_URL once and never
-    // think about it again.
-    h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'connection'),
-      h('div', { className: 'flex items-center gap-2 text-[12px] mb-1' },
-        h('span', { className: 'text-zinc-500 w-32' }, 'PT_API_URL'),
-        h('code', { className: 'flex-1 frame bg-black text-zinc-200 px-2 py-1' }, publicApiUrl()),
-        h(CopyButton, { value: publicApiUrl(), label: 'copy' }),
-      ),
-      h('div', { className: 'flex items-center gap-2 text-[12px]' },
-        h('span', { className: 'text-zinc-500 w-32' }, 'Compute unit URL pattern'),
-        h('code', { className: 'flex-1 frame bg-black text-zinc-400 px-2 py-1' }, 'https://<port>-<sbxid>.sbx.' + (publicApiUrl().replace(/^https?:\/\/api\./, '').replace(/^https?:\/\//, ''))),
-      ),
-    ),
-
-    h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'flex items-center justify-between mb-2' },
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys'),
-        activeOrg && h('div', { className: 'text-[11px] text-zinc-600' }, 'scoped to ', h('span', { className: 'text-zinc-400' }, activeOrg.name)),
-      ),
-      h('div', { className: 'text-[11px] text-zinc-600 mb-3' },
-        'Keys belong to the active org only. Switch orgs in the sidebar to mint keys for a different one.'),
-      h('div', { className: 'space-y-1 mb-3' },
-        keys.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No API keys minted yet.')
-          : keys.map(k => h('div', { key: k.id, className: 'flex items-center justify-between text-[13px] py-1' },
-              h('div', null,
-                h('span', { className: 'text-zinc-100 mr-2' }, k.name || '(unnamed)'),
-                h('code', { className: 'text-[11px] text-zinc-500' }, k.prefix + '…'),
-                k.revokedAt && h('span', { className: 'ml-2 text-[10px] text-red-500 uppercase' }, 'revoked'),
-              ),
-              !k.revokedAt && h('button', { onClick: () => revokeKey(k.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
-            ))),
-      h('div', { className: 'flex gap-2' },
-        h('input', {
-          value: newKeyName, onChange: e => setNewKeyName(e.target.value),
-          placeholder: 'Key name (e.g. "ci")',
-          className: 'flex-1 frame bg-black px-3 py-1 text-[13px]',
-        }),
-        h('button', { onClick: createKey, disabled: !newKeyName.trim() || busy, className: 'btn-primary' }, 'create'),
-      ),
-      createdKey && h(NewKeyResult, { token: createdKey.token, onDismiss: () => setCreatedKey(null) }),
-      keysErr && h('div', { className: 'text-[12px] text-red-400 mt-2' }, keysErr),
-    ),
+    // Connection info + API keys now live in the dedicated API Keys tab
+    // (the ApiKeys component). Organizations/members/invites live in the
+    // Organization + Members tabs. Sign out moved to the sidebar account menu.
 
     // ── Danger zone — account deletion (GDPR + general hygiene) ──
     h(DangerZone, { api, me, onLogout }),
-
-    h('div', { className: 'flex gap-3 mt-4' },
-      h('button', { onClick: onLogout, className: 'frame frame-hover px-4 py-1.5 text-[14px] text-zinc-300' }, 'sign out'),
-    ),
   );
 }
 
@@ -4111,8 +4150,11 @@ function App() {
     body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Cluster management moved to ', h('a', { href: '/_admin/', className: 'underline' }, '/_admin/'), '.');
   }
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
+  else if (tab === 'limits')    body = h(LimitsPanel, { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
+  else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, onSwitchOrg: switchOrg });
+  else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, onSwitchOrg: switchOrg, view: 'members' });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
@@ -4122,7 +4164,8 @@ function App() {
       h('div', {
         className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm',
       },
-        h('h1', { className: 'text-[15px] font-medium text-zinc-100 capitalize' }, tab),
+        h('h1', { className: 'text-[15px] font-medium text-zinc-100 capitalize' },
+          tab === 'apikeys' ? 'API Keys' : tab),
         h('div', { className: 'text-[11px] text-zinc-600' },
           'logged into ', h('a', { href: '/', className: 'hover:text-zinc-300' }, 'Platinum'),
           me?.orgRole && [' · ', h('span', { key: 'r', className: 'text-zinc-400' }, me.orgRole)],
