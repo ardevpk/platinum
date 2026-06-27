@@ -598,8 +598,8 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                             <span className="flex items-stretch gap-1.5 h-[26px]">
                               {/* spent this period / cap */}
                               {userLimits[m.userId] && (
-                                <span className="self-center text-[10px] text-zinc-600 tabular-nums" title="spent this period">
-                                  ${userLimits[m.userId].period_spend_usd.toFixed(2)} /
+                                <span className="self-center whitespace-nowrap text-[10px] text-zinc-600 tabular-nums" title="spent this period">
+                                  ${userLimits[m.userId].period_spend_usd.toFixed(2)}&nbsp;/
                                 </span>
                               )}
                               {/* $ input + custom stepper, hairline-grouped as one control */}
