@@ -485,8 +485,9 @@ export function liveUtil(sbx: any): {
 // loadRunning fetches a running, owner-checked sandbox or returns a Response (404/409).
 // Also bumps the activity timer — every route that takes loadRunning is, by
 // definition, a user action against the guest, so resetting last_activity_at
-// here covers /files/* + /sessions + /git + /metrics + /terminal without
-// each handler having to remember.
+// here covers /files/* + /sessions + /git + /metrics without each handler
+// having to remember. (The terminal WS is intercepted in server.ts before
+// Hono, so it bumps there via touchActivity — not through loadRunning.)
 async function loadRunning(c: any): Promise<any> {
   const { sbx } = await loadSbx(c);
   if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);

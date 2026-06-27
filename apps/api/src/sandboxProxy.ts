@@ -115,7 +115,7 @@ async function lookupRoute(shortId: string): Promise<RouteRow | null> {
 // sandbox per 30 s; the lag is negligible vs the 15-min auto-stop window. The
 // map is bounded by recently-active sandboxes and clears on CP restart.
 const lastActivityWrite = new Map<string, number>();
-function touchActivity(sbxId: string): void {
+export function touchActivity(sbxId: string): void {
   const now = Date.now();
   if (now - (lastActivityWrite.get(sbxId) ?? 0) < 30_000) return;
   lastActivityWrite.set(sbxId, now);
