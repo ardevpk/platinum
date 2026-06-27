@@ -442,7 +442,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       await api.put('/v1/billing/user-limits/' + userId, JSON.stringify({ limit_usd }));
       toast.success(limit_usd == null ? 'Cap cleared' : 'Cap set');
       refreshUserLimits();
-    } catch (e: any) { toast.error(String(e?.message || e)); }
+    } catch { /* api.put already surfaced the server error as a toast */ }
     finally { setCapBusy(''); }
   }, [api, capInputs, refreshUserLimits, toast]);
 
