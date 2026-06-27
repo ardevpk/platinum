@@ -84,6 +84,10 @@ export type OrganizationTabProps = {
   onAuthedAtBump?: () => void;
   onRefreshMe?: () => void;
   onSwitchOrg: (orgId: string) => void;
+  // Which slice to render. 'organization' (default) = active org + quota +
+  // create/join. 'members' = the members roster + invites. Members got its own
+  // sidebar tab; both views share this component's data-loading + handlers.
+  view?: 'organization' | 'members';
 };
 
 export type InviteResult = {
@@ -297,7 +301,9 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
   );
 }
 
-export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, onSwitchOrg }: OrganizationTabProps) {
+export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, onSwitchOrg, view = 'organization' }: OrganizationTabProps) {
+  const showMembers = view === 'members';
+  const showOrg = view === 'organization';
   // Reconcile the identity snapshot every time this tab is opened. `me.orgs` is a
   // one-shot fetch that only otherwise refreshes on login / own org-switch, so an
   // org you were removed from by someone else lingers in "Your organizations"
@@ -497,6 +503,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   return (
     <>
       {/* Header — active org switcher + your access + quota */}
+      {showOrg && (
       <Card>
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
@@ -554,8 +561,10 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           </div>
         </div>
       </Card>
+      )}
 
       {/* Members roster + role management */}
+      {showMembers && (
       <Card
         label={`Members${members.length ? ` · ${members.length}` : ''}`}
         right={canInvite
@@ -660,9 +669,10 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           </div>
         )}
       </Card>
+      )}
 
       {/* Pending / past invites (owner & admin only) */}
-      {isOwnerOrAdmin && invites.length > 0 && (
+      {showMembers && isOwnerOrAdmin && invites.length > 0 && (
         <Card label="Invites">
           <div className="space-y-1">
             {invites.map((i) => (
@@ -681,35 +691,13 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
         </Card>
       )}
 
-      {/* Org list + create + join */}
+      {/* Create + join orgs. Switching between orgs is handled by the org menu
+          in the sidebar, so the per-org switch list that used to live here is
+          dropped — this card now just creates or joins. */}
+      {showOrg && (
       <Card label="Your organizations">
-        <div className="space-y-0.5 mb-3">
-          {orgs.map((o) => {
-            const active = o.id === me?.activeOrgId;
-            return (
-              <div
-                key={o.id}
-                onClick={() => { if (!active) onSwitchOrg(o.id); }}
-                className={'group flex items-center justify-between text-[13px] py-1.5 px-2 -mx-2 ' + (active ? '' : 'cursor-pointer hover:bg-zinc-900/60')}
-              >
-                <div className="min-w-0">
-                  <span className="text-zinc-100 mr-2">{o.name}</span>
-                  <span className="text-[11px] text-zinc-500">{o.role}</span>
-                </div>
-                {active
-                  ? (
-                    <span className="flex items-center gap-1.5 text-[11px] text-emerald-400 uppercase tracking-wider">
-                      <span className="relative inline-flex w-1.5 h-1.5">
-                        <span className="absolute inline-flex w-full h-full rounded-full bg-emerald-400 opacity-75 animate-ping" />
-                        <span className="relative inline-flex w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                      </span>
-                      active
-                    </span>
-                  )
-                  : <span className="text-[11px] text-zinc-600 opacity-0 group-hover:opacity-100 transition-opacity">switch →</span>}
-              </div>
-            );
-          })}
+        <div className="text-[12px] text-zinc-600 mb-3">
+          You belong to {orgs.length} organization{orgs.length === 1 ? '' : 's'}. Switch between them from the org menu in the sidebar.
         </div>
         <div className="flex gap-2 mb-2">
           <input
@@ -737,6 +725,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           </div>
         )}
       </Card>
+      )}
 
       {inviteOpen && (
         <InviteModal
