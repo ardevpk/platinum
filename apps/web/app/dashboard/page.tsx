@@ -1083,7 +1083,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
       document.removeEventListener('keydown', onKey);
     };
   }, [orgMenuOpen]);
-  return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-y-auto flex flex-col' },
+  return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-hidden flex flex-col' },
     h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 gap-2 flex-shrink-0' },
       h('span', { className: 'bg-brand-500 block', style: { width: 14, height: 14 } }),
       h('span', { className: 'text-zinc-100 font-medium text-[15px]' }, 'Platinum'),
@@ -1138,7 +1138,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
         ),
       ),
     ),
-    h('nav', { className: 'flex-1 py-2' },
+    h('nav', { className: 'flex-1 min-h-0 overflow-y-auto py-2' },
       groups.map(([header, items]) =>
         h('div', { key: header, className: 'mb-2' },
           h('div', { className: 'px-4 pt-2 pb-1 text-[11px] uppercase tracking-wider text-zinc-600' }, header),
