@@ -82,7 +82,9 @@ test('valid data: URL → 200; stores bytes out-of-band, image becomes a short U
   // bytes upserted to bauth_user_avatar, decoded from the data URL.
   expect(avatarUpserts.length).toBe(1);
   expect(avatarUpserts[0]).toMatchObject({ userId: 'usr_1', contentType: 'image/png' });
-  expect(avatarUpserts[0].data).toBe(PNG_1PX.split(',')[1]);   // base64 sans prefix
+  // stored as raw bytes (bytea), i.e. the decoded data URL — not base64 text.
+  expect(Buffer.isBuffer(avatarUpserts[0].data)).toBe(true);
+  expect((avatarUpserts[0].data as Buffer).toString('base64')).toBe(PNG_1PX.split(',')[1]);
   // bauth_user.image set to the URL (the value that rides in the cookie cache).
   expect(updateCalls.length).toBe(1);
   expect(updateCalls[0].image).toBe(json.image);
@@ -142,15 +144,31 @@ test('missing image key → 400 (schema requires it, even if to null)', async ()
 
 // ── GET /users/:id/avatar ────────────────────────────────────────────────
 
-test('serves the stored bytes with the stored content type', async () => {
-  selectQueue = [[{ userId: 'usr_1', contentType: 'image/png', data: PNG_1PX.split(',')[1], updatedAt: new Date() }]];
+test('serves the stored bytes (bytea Buffer) with the stored content type + an ETag', async () => {
+  const RAW = Buffer.from(PNG_1PX.split(',')[1], 'base64');
+  selectQueue = [[{ userId: 'usr_1', contentType: 'image/png', data: RAW, updatedAt: new Date(1700000000000) }]];
   currentAuth = USER;
   const res = await app.request('/users/usr_1/avatar');
   expect(res.status).toBe(200);
   expect(res.headers.get('content-type')).toBe('image/png');
   expect((res.headers.get('cache-control') || '')).toContain('private');
+  expect(res.headers.get('etag')).toBeTruthy();
   const buf = Buffer.from(await res.arrayBuffer());
-  expect(buf.equals(Buffer.from(PNG_1PX.split(',')[1], 'base64'))).toBe(true);
+  expect(buf.equals(RAW)).toBe(true);
+});
+
+test('conditional GET with matching If-None-Match → 304 with no body', async () => {
+  const RAW = Buffer.from(PNG_1PX.split(',')[1], 'base64');
+  const updatedAt = new Date(1700000000000);
+  currentAuth = USER;
+  // First fetch to learn the ETag.
+  selectQueue = [[{ userId: 'usr_1', contentType: 'image/png', data: RAW, updatedAt }]];
+  const etag = (await app.request('/users/usr_1/avatar')).headers.get('etag')!;
+  // Revalidate with that ETag → 304, empty body.
+  selectQueue = [[{ userId: 'usr_1', contentType: 'image/png', data: RAW, updatedAt }]];
+  const res = await app.request('/users/usr_1/avatar', { headers: { 'if-none-match': etag } });
+  expect(res.status).toBe(304);
+  expect((await res.arrayBuffer()).byteLength).toBe(0);
 });
 
 test('avatar with no row → 404', async () => {
@@ -187,6 +205,12 @@ test('avatar bytes are stored out-of-band, not on bauth_user.image (cookie safet
   expect(AUTH_SRC.includes('bauthUserAvatar')).toBe(true);
   // image is set to the serving URL, never the data URL.
   expect(/image:\s*url/.test(AUTH_SRC)).toBe(true);
+});
+
+test('avatar bytes are stored raw (bytea), and the serve path supports conditional GET', () => {
+  expect(SCHEMA_SRC.includes('bytea')).toBe(true);
+  expect(AUTH_SRC.includes("'if-none-match'")).toBe(true);
+  expect(AUTH_SRC.includes('304')).toBe(true);
 });
 
 test('PATCH /profile caps the stored avatar size', () => {

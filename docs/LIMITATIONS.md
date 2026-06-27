@@ -56,6 +56,29 @@ This is the **biggest known production gap**. Per-sandbox systemd slices with
 `cpu.weight` + `io.weight` and a per-TAP `tc htb` class are required before
 running mixed-tenant workloads on the same host. Not shipped.
 
+### Avatar storage (in Postgres, not object storage)
+
+User profile pictures live in Postgres — raw bytes in a `bauth_user_avatar`
+side table (`bytea`), with `bauth_user.image` holding only a short serving URL
+(`/v1/auth/users/:id/avatar?v=…`). They are **deliberately not** in the S3
+bucket used for snapshots/CAS. Rationale: avatars are small (client-downscaled
+256 px JPEG, ~10–25 KB, 190 KB hard cap) and private (auth-gated), so keeping
+them in the DB makes the feature work on every install without promoting S3 to
+a hard dependency, gives atomic cascade-delete with the user, and keeps one
+consistent backup. The serve endpoint emits the versioned URL + an `ETag`/`304`
+so a given avatar is read from Postgres roughly once per change, not per view.
+The bytes never ride in `bauth_user.image` because Better Auth serialises that
+row into the session cookie — a fat value there overflows the HTTP header limit
+and 500s sign-in.
+
+**Migrate to object storage** (reusing the existing S3 client) when any of these
+crosses the line: avatars go public; the cap is raised to allow real media
+(MB+); the deployment goes multi-region and wants a CDN edge; or the user count
+grows past ~50–100k (the avatar corpus stops fitting comfortably in cache and
+starts bloating `pg_dump`). The split — `image` is a URL, bytes sit behind one
+endpoint — is designed so that swap is a localized change to the avatar
+read/write path only.
+
 ## Security boundaries
 
 ### What's enforced

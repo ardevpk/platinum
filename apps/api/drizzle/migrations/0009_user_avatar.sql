@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS "bauth_user_avatar" (
 	"user_id" text PRIMARY KEY NOT NULL,
 	"content_type" text NOT NULL,
-	"data" text NOT NULL,
+	"data" "bytea" NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint

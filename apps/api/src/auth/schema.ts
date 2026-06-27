@@ -16,7 +16,13 @@
 // from these; the legacy tables are kept only so that `api_keys.user_id` FKs
 // don't break until we cut over the API-key plugin (next phase).
 
-import { pgTable, text, jsonb, timestamp, boolean, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, jsonb, timestamp, boolean, index, customType } from 'drizzle-orm/pg-core';
+
+// Postgres bytea ↔ Node Buffer. Drizzle pg-core has no native bytea type, so
+// map it: raw bytes on disk/wire (no base64 33% inflation), Buffer in JS.
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() { return 'bytea'; },
+});
 
 // ── Better Auth core ────────────────────────────────────────────────────
 export const bauthUser = pgTable('bauth_user', {
@@ -47,7 +53,7 @@ export const bauthUser = pgTable('bauth_user', {
 export const bauthUserAvatar = pgTable('bauth_user_avatar', {
   userId:      text('user_id').primaryKey().references(() => bauthUser.id, { onDelete: 'cascade' }),
   contentType: text('content_type').notNull(),       // e.g. image/jpeg
-  data:        text('data').notNull(),                // base64 payload (no data: prefix)
+  data:        bytea('data').notNull(),               // raw image bytes
   updatedAt:   timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
