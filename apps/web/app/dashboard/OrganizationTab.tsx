@@ -9,6 +9,7 @@
 // it stays decoupled from that file.
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Avatar } from './Avatar';
 
 // ── shared shapes (mirror what page.tsx already provides) ──────────────────
 export type OrgApi = {
@@ -28,7 +29,7 @@ export type OrgSummary = {
 };
 
 export type OrgMe = {
-  user?: { id: string; email: string; name?: string | null } | null;
+  user?: { id: string; email: string; name?: string | null; image?: string | null } | null;
   orgRole?: 'owner' | 'admin' | 'member';
   activeOrgId?: string;
   orgs?: OrgSummary[];
@@ -55,7 +56,7 @@ export type OrgMember = {
   userId: string;
   role: 'owner' | 'admin' | 'member' | string;
   createdAt?: string;
-  user?: { id: string; email: string; name?: string | null } | null;
+  user?: { id: string; email: string; name?: string | null; image?: string | null } | null;
 };
 
 export type OrgInvite = {
@@ -522,6 +523,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 return (
                   <div key={m.userId} className="flex items-center justify-between text-[13px] py-1">
                     <div className="min-w-0 flex items-center gap-2">
+                      <Avatar user={m.user} size={24} className="frame" />
                       <span className="text-zinc-100 truncate">{m.user?.name || m.user?.email || m.userId.slice(0, 12) + '…'}</span>
                       {m.user?.name && <span className="text-[11px] text-zinc-600 truncate">{m.user.email}</span>}
                     </div>

@@ -52,7 +52,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let orgs: any[] = [];
     if (auth.userId) {
       const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
-      if (u) user = { id: u.id, email: u.email, name: u.name, role: u.role, emailVerified: u.emailVerified };
+      if (u) user = { id: u.id, email: u.email, name: u.name, image: u.image, role: u.role, emailVerified: u.emailVerified };
       // Every org the caller is a member of — one round-trip so the sidebar
       // dropdown populates without N+1.
       const rows = await db.execute<any>(sql`
@@ -87,6 +87,46 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgs,
       features,
     });
+  })
+
+  // Update the caller's OWN profile. Today that's just the avatar (`image`):
+  // a small data: URL produced by the dashboard's client-side downscale, or
+  // null to clear it back to the placeholder. Google-OAuth users get an
+  // https://lh3.googleusercontent.com/… URL written straight to bauth_user.image
+  // by Better Auth on first sign-in; this lets anyone override or remove it.
+  .patch('/profile', async (c) => {
+    const auth = c.get('auth');
+    // user-scoped sessions only — an API key has no single "owner" to attach a
+    // face to, and we don't want a leaked key able to rewrite a human's avatar.
+    if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    const body = z.object({
+      // data:image/<png|jpeg|webp|gif>;base64,<payload> — nothing else. We
+      // deliberately DON'T accept arbitrary remote URLs: a user-supplied
+      // external avatar URL gets fetched by every other member's browser
+      // (a privacy / tracking-pixel vector) and gives us no size control.
+      // Uploads arrive here already resized to a data: URL; null clears it.
+      image: z.string()
+        .regex(/^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/]+=*$/, 'image must be a base64 data: URL')
+        .nullable(),
+    }).safeParse(await c.req.json().catch(() => null));
+    if (!body.success) {
+      return c.json({ error: 'invalid request body', issues: body.error.issues }, 400);
+    }
+    const image = body.data.image;
+
+    // Size cap — the column is unbounded text and `image` rides along in every
+    // /me + /orgs/members payload, so a fat avatar would bloat hot responses.
+    // The dashboard downscales to 256px before upload (~10–30 KB); 256 KB of
+    // base64 (~190 KB binary) is a generous ceiling that still blocks someone
+    // POSTing a raw multi-megabyte photo straight at the endpoint.
+    if (image && image.length > 256 * 1024) {
+      return c.json({ error: 'image too large — downscale before upload (max ~190 KB)', code: 'image_too_large' }, 413);
+    }
+
+    await db.update(bauthUser)
+      .set({ image, updatedAt: new Date() })
+      .where(eq(bauthUser.id, auth.userId));
+    return c.json({ ok: true, image });
   })
 
   // ── Org management ──────────────────────────────────────────────────────
@@ -184,7 +224,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/orgs/members', async (c) => {
     const auth = c.get('auth');
     const rows = await db.execute<any>(/* sql */ require('drizzle-orm').sql`
-      SELECT m.user_id, u.id AS u_id, u.email, u.name, m.role, m.created_at
+      SELECT m.user_id, u.id AS u_id, u.email, u.name, u.image, m.role, m.created_at
         FROM bauth_member m
         JOIN bauth_user u ON u.id = m.user_id
        WHERE m.organization_id = ${auth.orgId}
@@ -193,7 +233,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       userId:    r.user_id,
       role:      r.role,
       createdAt: r.created_at,
-      user:      { id: r.u_id, email: r.email, name: r.name },
+      user:      { id: r.u_id, email: r.email, name: r.name, image: r.image },
     })));
   })
 
