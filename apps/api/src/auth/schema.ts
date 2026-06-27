@@ -16,7 +16,13 @@
 // from these; the legacy tables are kept only so that `api_keys.user_id` FKs
 // don't break until we cut over the API-key plugin (next phase).
 
-import { pgTable, text, jsonb, timestamp, boolean, index } from 'drizzle-orm/pg-core';
+import { pgTable, text, jsonb, timestamp, boolean, index, customType } from 'drizzle-orm/pg-core';
+
+// Postgres bytea ↔ Node Buffer. Drizzle pg-core has no native bytea type, so
+// map it: raw bytes on disk/wire (no base64 33% inflation), Buffer in JS.
+const bytea = customType<{ data: Buffer; driverData: Buffer }>({
+  dataType() { return 'bytea'; },
+});
 
 // ── Better Auth core ────────────────────────────────────────────────────
 export const bauthUser = pgTable('bauth_user', {
@@ -35,6 +41,21 @@ export const bauthUser = pgTable('bauth_user', {
 }, (t) => ({
   emailIdx: index('bauth_user_email_idx').on(t.email),
 }));
+
+// Uploaded profile pictures live OUT of bauth_user on purpose. Better Auth's
+// session cookie cache (src/auth/index.ts) serialises the whole bauth_user row
+// — name, image, etc. — into the signed `pt.session_data` cookie. A data-URL
+// avatar stored on bauth_user.image (~30 KB) blew that cookie past Node's
+// ~16 KB header limit → HPE_HEADER_OVERFLOW → 500s on sign-in and dropped
+// sessions. So the bytes live here, and bauth_user.image only ever holds a
+// SHORT reference: our `/v1/auth/users/:id/avatar?v=…` URL for uploads, or the
+// provider's https URL for OAuth logins. One row per user; cascades on delete.
+export const bauthUserAvatar = pgTable('bauth_user_avatar', {
+  userId:      text('user_id').primaryKey().references(() => bauthUser.id, { onDelete: 'cascade' }),
+  contentType: text('content_type').notNull(),       // e.g. image/jpeg
+  data:        bytea('data').notNull(),               // raw image bytes
+  updatedAt:   timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
 
 export const bauthSession = pgTable('bauth_session', {
   id:                     text('id').primaryKey(),
