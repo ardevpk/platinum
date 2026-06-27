@@ -3683,9 +3683,15 @@ async function fileToAvatarDataUrl(file, box = 256) {
   const canvas = document.createElement('canvas');
   canvas.width = box; canvas.height = box;
   const ctx = canvas.getContext('2d');
+  // JPEG has no alpha channel — paint the avatar tile colour first so a
+  // transparent PNG doesn't get a black background once re-encoded.
+  ctx.fillStyle = '#27272a';
+  ctx.fillRect(0, 0, box, box);
   ctx.drawImage(drawable, sx, sy, side, side, 0, 0, box, box);
-  const isPng = file.type === 'image/png';
-  return canvas.toDataURL(isPng ? 'image/png' : 'image/jpeg', 0.85);
+  // ALWAYS JPEG: a 256px JPEG is ~10–25 KB whatever the source was, so a
+  // detailed PNG screenshot can't blow past the API's ~190 KB cap (re-encoding
+  // such a screenshot as PNG could, which 413'd the upload).
+  return canvas.toDataURL('image/jpeg', 0.85);
 }
 
 function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
