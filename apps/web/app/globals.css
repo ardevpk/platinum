@@ -242,6 +242,13 @@ details > summary::-webkit-details-marker { display: none; }
 }
 .input:focus { outline: 1px solid #e8e8ec; outline-offset: -1px; }
 
+/* Suppress native <input type=number> spinners — the chrome arrows clash with
+ * the mono/terminal aesthetic and crowd narrow inputs. Opt in per-field with
+ * `no-spinner` (e.g. the per-member cap field pairs it with a custom stepper). */
+.no-spinner::-webkit-outer-spin-button,
+.no-spinner::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.no-spinner { -moz-appearance: textfield; appearance: textfield; }
+
 /* server-side validation failure on a field — red border + red focus ring,
  * tuned to the same red-900/red-700 palette as the inline error banners.
  * `.input.input-error` (two classes) outranks `.input` regardless of order. */

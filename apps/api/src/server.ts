@@ -20,6 +20,7 @@ import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
 import { startBillingSampler } from './billing';
 import { isOverLimit } from './spendLimits';
+import { isUserOverLimit } from './userSpendLimits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh } from './config';
@@ -709,6 +710,15 @@ app.use('/v1/*', async (c: any, next: any) => {
     return c.json({
       error: 'usage limit reached — raise it under Billing → Limits or wait for the period to reset',
       code: 'usage_limit_exceeded',
+    }, 402);
+  }
+  // Per-user cap: only when we know which user is acting (sessions + user-minted
+  // API keys). System tokens (ADMIN_TOKEN/host/bootstrap) have no userId and are
+  // never per-user-capped. Fail-OPEN, same as the org gate.
+  if (auth.userId && isUserOverLimit(auth.orgId, auth.userId)) {
+    return c.json({
+      error: 'your personal spend cap for this period is reached — ask an org owner/admin to raise it',
+      code: 'user_usage_limit_exceeded',
     }, 402);
   }
   return next();
