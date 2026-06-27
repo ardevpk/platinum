@@ -231,9 +231,14 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const [host] = await db.select().from(hosts).where(eq(hosts.id, id)).limit(1);
     if (!host) return c.json({ error: 'host not found' }, 404);
-    const alias = (host.metadata as any)?.sshAlias as string | undefined;
-    if (!alias) {
-      return c.json({ error: 'host has no metadata.sshAlias — cannot map it to a deploy target. Set it (e.g. pt-h1) before rolling.' }, 400);
+    // Deploy target = the host's public IP (schema: public_ip is NOT NULL, so
+    // every registered host has one). deploy-hosts.yml ssh-keyscans it and uses
+    // a `Host *` deploy-key block, so ANY host is rollable with zero per-host
+    // config — a new host is rollable the moment it registers. metadata.sshAlias
+    // stays an optional override for a host only reachable via a named alias.
+    const target = ((host.metadata as any)?.sshAlias as string | undefined) || host.publicIp;
+    if (!target) {
+      return c.json({ error: 'host has no public_ip or metadata.sshAlias — cannot map it to a deploy target' }, 400);
     }
     const token = process.env.PT_GH_TOKEN;
     const repo = 'kortix-ai/platinum';
@@ -242,7 +247,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!token) {
       return c.json({
         error: 'one-click roll not configured: PT_GH_TOKEN absent on the control plane',
-        manual: `gh workflow run ${wf} -f hosts="${alias}"`,
+        manual: `gh workflow run ${wf} -f hosts="${target}"`,
         runs_url: runsUrl,
       }, 503);
     }
@@ -254,7 +259,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         'x-github-api-version': '2022-11-28',
         'user-agent': 'platinum-control-plane',
       },
-      body: JSON.stringify({ ref: 'main', inputs: { hosts: alias } }),
+      body: JSON.stringify({ ref: 'main', inputs: { hosts: target } }),
     });
     // GitHub returns 204 No Content on a successful dispatch.
     if (resp.status !== 204) {
@@ -262,9 +267,9 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'github workflow dispatch failed', status: resp.status, detail: detail.slice(0, 400), runs_url: runsUrl }, 502);
     }
     const auth = c.get('auth');
-    console.log(`[cluster] host-roll dispatched host=${id} alias=${alias} by=${auth?.userId ?? 'admin-token'}`);
+    console.log(`[cluster] host-roll dispatched host=${id} target=${target} by=${auth?.userId ?? 'admin-token'}`);
     return c.json({
-      ok: true, host: id, alias, ref: 'main', runs_url: runsUrl,
+      ok: true, host: id, target, ref: 'main', runs_url: runsUrl,
       note: 'deploy-hosts workflow dispatched (builds latest, rolls this host health-gated + 0-downtime). Watch the run for status.',
     });
   })

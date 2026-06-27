@@ -16,17 +16,20 @@ name: Deploy Hosts
 # a time, health-gated, abort-on-failure.
 #
 # Required repo config:
-#   secret CP_DEPLOY_SSH_KEY  — deploy key (same key is authorized on CP + all hosts)
-#   var    HOST_PT_H1 / HOST_PT_H2 / HOST_WAW3 — host IPs
-#   var    HOSTS_KNOWN_HOSTS — pinned host key lines for all hosts
+#   secret CP_DEPLOY_SSH_KEY  — deploy key (same key authorized on CP + all hosts;
+#                               Scaleway injects it as a project key on every host)
+# Targets are host PUBLIC IPs (the control-plane "roll" button passes
+# host.public_ip). Host keys are pinned at roll time via ssh-keyscan, so there
+# are NO per-host vars/aliases to maintain — a host is rollable the moment it
+# registers. (Replaced the old hardcoded pt-h1/pt-h2 aliases + HOST_PT_* vars,
+# which had silently gone missing and broke every non-waw-3 roll.)
 
 on:
   workflow_dispatch:
     inputs:
       hosts:
-        description: 'Hosts to roll (space-separated: pt-h1 pt-h2 waw-3). Roll one as a canary first.'
+        description: 'Hosts to roll — space-separated public IPs (the control-plane "roll" button passes host.public_ip automatically). Roll one as a canary first.'
         required: true
-        default: 'pt-h1 pt-h2 waw-3'
 
 concurrency:
   group: deploy-hosts
@@ -42,28 +45,37 @@ jobs:
           fetch-depth: 0 # build-host-binaries.sh stamps the version from `git rev-parse`
 
       - name: Configure SSH to the hosts
+        env:
+          HOSTS_INPUT: ${{ github.event.inputs.hosts }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
         run: |
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
-          printf '%s\n' "${{ secrets.CP_DEPLOY_SSH_KEY }}" > ~/.ssh/deploy
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
           chmod 600 ~/.ssh/deploy
-          printf '%s\n' "${{ vars.HOSTS_KNOWN_HOSTS }}" >> ~/.ssh/known_hosts
-          cat > ~/.ssh/config <<EOF
-          Host pt-h1
-            HostName ${{ vars.HOST_PT_H1 }}
-          Host pt-h2
-            HostName ${{ vars.HOST_PT_H2 }}
-          Host waw-3
-            HostName ${{ vars.HOST_WAW3 }}
-          Host pt-h1 pt-h2 waw-3
+          # All hosts authenticate the same deploy key as ubuntu. Targets are
+          # raw IPs from the control plane (host.public_ip), so a single Host *
+          # block covers any host — no per-host alias/HOST_* var to maintain.
+          cat > ~/.ssh/config <<'EOF'
+          Host *
             User ubuntu
             IdentityFile ~/.ssh/deploy
             IdentitiesOnly yes
             StrictHostKeyChecking yes
           EOF
           chmod 600 ~/.ssh/config
+          # Pin each target's host key at roll time (controlled, stable IPs).
+          # Replaces the hand-maintained HOSTS_KNOWN_HOSTS that rotted whenever a
+          # host was added/reimaged. StrictHostKeyChecking stays on, so a host
+          # whose key can't be scanned (down/unreachable) fails fast.
+          for h in $HOSTS_INPUT; do
+            ssh-keyscan -T 10 -t ed25519 "$h" 2>/dev/null >> ~/.ssh/known_hosts || true
+          done
+          chmod 600 ~/.ssh/known_hosts
 
       - name: Build host binaries (linux/amd64, version-stamped)
         run: infra/build-host-binaries.sh
 
       - name: Roll selected hosts (health-gated, abort-on-failure)
-        run: infra/deploy-hosts.sh ${{ github.event.inputs.hosts }}
+        env:
+          HOSTS_INPUT: ${{ github.event.inputs.hosts }}
+        run: infra/deploy-hosts.sh $HOSTS_INPUT
