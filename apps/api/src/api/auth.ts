@@ -137,13 +137,14 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const m = /^data:(image\/[a-z+]+);base64,(.+)$/i.exec(dataUrl);
     if (!m) return c.json({ error: 'invalid request body' }, 400);  // regex above already guarantees a match
     const [, contentType, base64] = m;
+    const bytes = Buffer.from(base64, 'base64');   // stored raw (bytea), not base64
 
     // Upsert the bytes, then point bauth_user.image at the serving URL with a
     // cache-busting ?v= so a new upload is fetched immediately (the old URL is
     // cached hard). The URL is short → cookie-cache safe.
     await db.insert(bauthUserAvatar)
-      .values({ userId: auth.userId, contentType, data: base64, updatedAt: now })
-      .onConflictDoUpdate({ target: bauthUserAvatar.userId, set: { contentType, data: base64, updatedAt: now } });
+      .values({ userId: auth.userId, contentType, data: bytes, updatedAt: now })
+      .onConflictDoUpdate({ target: bauthUserAvatar.userId, set: { contentType, data: bytes, updatedAt: now } });
     const url = `/v1/auth/users/${auth.userId}/avatar?v=${now.getTime()}`;
     await db.update(bauthUser).set({ image: url, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
     return c.json({ ok: true, image: url });
@@ -160,14 +161,24 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const userId = c.req.param('userId');
     const [row] = await db.select().from(bauthUserAvatar).where(eq(bauthUserAvatar.userId, userId)).limit(1);
     if (!row) return c.json({ error: 'no avatar' }, 404);
-    const bytes = Buffer.from(row.data, 'base64');
+
+    // ETag derived from updated_at — the same value drives the ?v= cache-buster,
+    // so it changes iff the avatar changes. A revalidating client (e.g. a big
+    // member grid loading after the browser cache lapsed) gets an empty 304
+    // instead of us re-streaming the bytes out of Postgres.
+    const etag  = `"${new Date(row.updatedAt).getTime().toString(36)}"`;
+    const cache = 'private, max-age=86400';
+    if (c.req.header('if-none-match') === etag) {
+      return new Response(null, { status: 304, headers: { etag, 'cache-control': cache } });
+    }
+    // bytea comes back as a Buffer/Uint8Array; normalise for the Response body.
+    const bytes = Buffer.from(row.data as unknown as Uint8Array);
     return new Response(bytes, {
       headers: {
         'content-type':   row.contentType,
-        // Versioned URL (?v=updatedAt) → safe to cache hard, but privately
-        // since the route is behind auth.
-        'cache-control':  'private, max-age=86400',
+        'cache-control':  cache,    // versioned URL → safe to cache hard; private (behind auth)
         'content-length': String(bytes.length),
+        etag,
       },
     });
   })

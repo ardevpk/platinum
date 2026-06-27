@@ -1,5 +1,5 @@
 {
-  "id": "32509019-f27f-49d7-91ca-6e7ac10da12d",
+  "id": "e6841a2d-53bd-45bb-b3ed-137af24e5bac",
   "prevId": "5df50320-e706-49e2-81d9-b0b72519b4f8",
   "version": "7",
   "dialect": "postgresql",
@@ -3567,7 +3567,7 @@
         },
         "data": {
           "name": "data",
-          "type": "text",
+          "type": "bytea",
           "primaryKey": false,
           "notNull": true
         },
