@@ -12,6 +12,7 @@
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { OrganizationTab } from './OrganizationTab';
+import { Avatar } from './Avatar';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
 const h = React.createElement as any;
@@ -1072,9 +1073,12 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
       h('span', { className: 'text-zinc-100 font-medium text-[15px]' }, 'Platinum'),
     ),
     h('div', { className: 'p-4 border-b border-zinc-900 flex-shrink-0' },
-      me?.user && h('div', { className: 'text-[12px] text-zinc-500 truncate mb-2' },
-        h('div', { className: 'text-zinc-300 truncate' }, me.user.name || me.user.email),
-        me.user.name && h('div', { className: 'text-zinc-600 truncate text-[11px]' }, me.user.email),
+      me?.user && h('div', { className: 'flex items-center gap-2 mb-2' },
+        h(Avatar, { user: me.user, size: 32, className: 'frame' }),
+        h('div', { className: 'text-[12px] text-zinc-500 truncate min-w-0' },
+          h('div', { className: 'text-zinc-300 truncate' }, me.user.name || me.user.email),
+          me.user.name && h('div', { className: 'text-zinc-600 truncate text-[11px]' }, me.user.email),
+        ),
       ),
       // Org switcher — popover, no page reload. Click-outside / Escape close.
       activeOrg && h('div', { className: 'relative', ref: orgMenuRef },
@@ -3652,7 +3656,39 @@ function AddHostModal({ api, onClose, onMinted }) {
 }
 
 // ── account tab ────────────────────────────────────────────────────
-function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
+// Downscale a chosen image File to a centered square <=256px data: URL via an
+// offscreen canvas, so avatars upload as ~10–30 KB strings (the API caps the
+// stored value at ~190 KB). Cropping to a centered square first stops non-square
+// photos from distorting. PNG sources keep their alpha; everything else encodes
+// as JPEG (far smaller for photos, which dominate avatars). Returns the data URL.
+async function fileToAvatarDataUrl(file, box = 256) {
+  // createImageBitmap handles EXIF-orientation + decodes off the main thread on
+  // modern browsers; fall back to an <img> for the rare engine without it.
+  let drawable, imgW, imgH;
+  try {
+    const bmp = await createImageBitmap(file);
+    drawable = bmp; imgW = bmp.width; imgH = bmp.height;
+  } catch {
+    drawable = await new Promise((res, rej) => {
+      const im = new Image();
+      im.onload = () => res(im);
+      im.onerror = () => rej(new Error('could not decode image'));
+      im.src = URL.createObjectURL(file);
+    });
+    imgW = drawable.naturalWidth; imgH = drawable.naturalHeight;
+  }
+  if (!imgW || !imgH) throw new Error('could not read image dimensions');
+  const side = Math.min(imgW, imgH);
+  const sx = (imgW - side) / 2, sy = (imgH - side) / 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = box; canvas.height = box;
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(drawable, sx, sy, side, side, 0, 0, box, box);
+  const isPng = file.type === 'image/png';
+  return canvas.toDataURL(isPng ? 'image/png' : 'image/jpeg', 0.85);
+}
+
+function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
   const [keys, setKeys] = useState([]);
   const [keysErr, setKeysErr] = useState('');
   const [newKeyName, setNewKeyName] = useState('');
@@ -3665,6 +3701,47 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
   const [pwCur, setPwCur] = useState('');
   const [pwNew, setPwNew] = useState('');
   const [pwMsg, setPwMsg] = useState('');
+  // Profile-picture editor state. `picMenu` toggles the upload/remove popover
+  // anchored to the pencil; `savingPic` disables the control mid-request.
+  const [picMenu, setPicMenu]   = useState(false);
+  const [savingPic, setSavingPic] = useState(false);
+  const fileRef = React.useRef(null);
+  const picRef  = React.useRef(null);
+  // Close the popover on outside click / Escape — mirrors the org switcher.
+  useEffect(() => {
+    if (!picMenu) return;
+    const onDown = (e) => { if (picRef.current && !picRef.current.contains(e.target)) setPicMenu(false); };
+    const onKey  = (e) => { if (e.key === 'Escape') setPicMenu(false); };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
+  }, [picMenu]);
+
+  const onPickFile = () => { setPicMenu(false); fileRef.current && fileRef.current.click(); };
+  const onFileChosen = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';   // reset so picking the same file again re-fires onChange
+    if (!file) return;
+    if (!file.type.startsWith('image/')) { toast.error('Please choose an image file.'); return; }
+    setSavingPic(true);
+    try {
+      const dataUrl = await fileToAvatarDataUrl(file);
+      await api.patch('/v1/auth/profile', { image: dataUrl });
+      toast.success('Profile picture updated');
+      onRefreshMe && onRefreshMe();
+    } catch (err) { toast.error('Could not update picture: ' + String(err?.message || err)); }
+    finally { setSavingPic(false); }
+  };
+  const removePic = async () => {
+    setPicMenu(false);
+    setSavingPic(true);
+    try {
+      await api.patch('/v1/auth/profile', { image: null });
+      toast.success('Profile picture removed');
+      onRefreshMe && onRefreshMe();
+    } catch (err) { toast.error('Could not remove picture: ' + String(err?.message || err)); }
+    finally { setSavingPic(false); }
+  };
 
   const refreshKeys = useCallback(() => {
     api.get('/v1/auth/api-keys').then(setKeys).catch(e => setKeysErr(String(e?.message || e)));
@@ -3716,9 +3793,43 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump }) {
 
   return h(React.Fragment, null,
     user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'signed in as'),
-      h('div', { className: 'text-[14px] text-zinc-100' }, user.name || user.email),
-      h('div', { className: 'text-[12px] text-zinc-500' }, user.email),
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-3' }, 'profile'),
+      h('div', { className: 'flex items-center gap-4' },
+        // Avatar with a pencil "edit" affordance pinned to the lower-right corner.
+        h('div', { className: 'relative', ref: picRef, style: { width: 72, height: 72 } },
+          h(Avatar, { user, size: 72, className: 'frame' }),
+          h('button', {
+            onClick: () => setPicMenu(v => !v),
+            disabled: savingPic,
+            title: 'Change profile picture',
+            'aria-label': 'Change profile picture',
+            className: 'absolute -bottom-1.5 -right-1.5 w-6 h-6 flex items-center justify-center frame bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-50',
+          },
+            savingPic
+              ? h('span', { className: 'text-[11px] animate-pulse' }, '…')
+              : h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+                  h('path', { d: 'M12 20h9' }),
+                  h('path', { d: 'M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z' }),
+                ),
+          ),
+          picMenu && h('div', { className: 'absolute z-20 top-full right-0 mt-1 frame bg-zinc-900 py-1 w-36 text-[12px] shadow-lg' },
+            h('button', { onClick: onPickFile, className: 'block w-full text-left px-3 py-1.5 text-zinc-200 hover:bg-zinc-800' }, 'Upload photo'),
+            user.image && h('button', { onClick: removePic, className: 'block w-full text-left px-3 py-1.5 text-red-400 hover:bg-zinc-800' }, 'Remove photo'),
+          ),
+        ),
+        h('div', { className: 'min-w-0' },
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-0.5' }, 'signed in as'),
+          h('div', { className: 'text-[14px] text-zinc-100 truncate' }, user.name || user.email),
+          h('div', { className: 'text-[12px] text-zinc-500 truncate' }, user.email),
+        ),
+      ),
+      h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
+        'JPG, PNG, WebP or GIF. Photos are cropped square and downscaled before upload.'),
+      // Hidden file input driven by the pencil → "Upload photo" item.
+      h('input', {
+        ref: fileRef, type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif',
+        onChange: onFileChosen, className: 'hidden',
+      }),
     ),
 
     // Change password
@@ -3981,7 +4092,7 @@ function App() {
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, onSwitchOrg: switchOrg });
-  else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()) });
+  else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
   return h('div', { className: 'flex h-screen overflow-hidden' },
