@@ -1,12 +1,16 @@
-// Tests for the profile-avatar feature (PATCH /v1/auth/profile + the `image`
-// exposure on /me and /orgs/members).
+// Tests for the profile-avatar feature.
+//
+// Storage model: uploaded bytes live in bauth_user_avatar; bauth_user.image
+// only ever holds a SHORT reference (our serving URL, or a provider URL). This
+// split keeps the avatar out of Better Auth's session-cookie cache, which would
+// otherwise overflow the HTTP header limit on a data-URL-sized image.
 //
 // Two layers:
 //  1. Behavioral — mount the real authRoute over a stubbed DB and exercise
-//     PATCH /profile: a valid data: URL persists, null clears, a non-data URL
-//     400s, an over-cap blob 413s, and an API-key (no userId) caller 403s.
-//  2. Source guards — cheap invariants so the `image` field can't silently lose
-//     its wiring in the /me + members payloads.
+//     PATCH /profile (store → URL, null → clear, reject remote/oversized,
+//     api-key 403) and GET /users/:id/avatar (serves the stored bytes).
+//  2. Source guards — cheap invariants on the /me + members `image` wiring and
+//     the cookie-safety split.
 
 import { test, expect, mock, beforeEach } from 'bun:test';
 import { Hono } from 'hono';
@@ -14,15 +18,31 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // ── programmable DB stub (no Postgres) ──────────────────────────────────────
-// The profile handler only writes (db.update().set().where()); capture the set
-// payload so we can assert what would be persisted.
-let updateCalls: any[] = [];
+let updateCalls: any[] = [];     // db.update(...).set(payload)
+let avatarUpserts: any[] = [];   // db.insert(bauth_user_avatar).values(payload)
+let deleteCount = 0;             // db.delete(bauth_user_avatar)
+let selectQueue: any[][] = [];   // successive .limit() resolutions (GET avatar row)
+
+const selectChain: any = {
+  from() { return this; },
+  where() { return this; },
+  orderBy() { return this; },
+  limit() { return Promise.resolve(selectQueue.shift() ?? []); },
+};
 
 mock.module('../db/client', () => {
   const db = {
+    select: () => selectChain,
     update: () => ({ set: (v: any) => { updateCalls.push(v); return { where: async () => undefined }; } }),
-    select: () => ({ from() { return this; }, where() { return this; }, limit() { return Promise.resolve([]); } }),
-    insert: () => ({ values: async () => undefined }),
+    insert: () => ({ values: (v: any) => {
+      // Thenable so both `await db.insert().values()` (other routes) and
+      // `db.insert().values().onConflictDoUpdate()` (avatar upsert) work.
+      avatarUpserts.push(v);
+      const p: any = Promise.resolve(undefined);
+      p.onConflictDoUpdate = async () => undefined;
+      return p;
+    } }),
+    delete: () => ({ where: async () => { deleteCount++; } }),
     execute: async () => [],
   };
   return { db, sql: {}, url: '' };
@@ -30,17 +50,16 @@ mock.module('../db/client', () => {
 
 const { authRoute } = await import('./auth');
 
-// Mount under a parent that injects auth + mirrors server.ts's ZodError→400.
 let currentAuth: any;
 const app = new Hono();
 app.use('*', async (c, next) => { c.set('auth', currentAuth); await next(); });
-app.onError((err: any, c: any) => {
-  if (err?.name === 'ZodError') return c.json({ error: 'invalid request body', code: 'bad_request', issues: err.issues ?? null }, 400);
-  return c.json({ error: String(err?.message ?? err), code: 'internal' }, 500);
-});
+app.onError((err: any, c: any) =>
+  c.json({ error: String(err?.message ?? err), code: 'internal' }, 500));
 app.route('/', authRoute);
 
-async function patchProfile(body: unknown, auth: any = { userId: 'usr_1', orgId: 'org_1', role: 'user', orgRole: 'owner' }) {
+const USER = { userId: 'usr_1', orgId: 'org_1', role: 'user', orgRole: 'owner' };
+
+async function patchProfile(body: unknown, auth: any = USER) {
   currentAuth = auth;
   const res = await app.request('/profile', {
     method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
@@ -48,80 +67,126 @@ async function patchProfile(body: unknown, auth: any = { userId: 'usr_1', orgId:
   return { res, json: await res.json().catch(() => null) };
 }
 
-beforeEach(() => { updateCalls = []; });
+beforeEach(() => { updateCalls = []; avatarUpserts = []; deleteCount = 0; selectQueue = []; });
 
-// A minimal-but-valid PNG data URL (1x1 transparent pixel).
 const PNG_1PX = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pY7AAAAAElFTkSuQmCC';
 
-test('valid data: URL → 200, persists image', async () => {
+// ── PATCH /profile ───────────────────────────────────────────────────────
+
+test('valid data: URL → 200; stores bytes out-of-band, image becomes a short URL', async () => {
   const { res, json } = await patchProfile({ image: PNG_1PX });
   expect(res.status).toBe(200);
   expect(json.ok).toBe(true);
-  expect(json.image).toBe(PNG_1PX);
+  // image is our serving URL with a cache-buster — NOT the data URL.
+  expect(json.image).toMatch(/^\/v1\/auth\/users\/usr_1\/avatar\?v=\d+$/);
+  // bytes upserted to bauth_user_avatar, decoded from the data URL.
+  expect(avatarUpserts.length).toBe(1);
+  expect(avatarUpserts[0]).toMatchObject({ userId: 'usr_1', contentType: 'image/png' });
+  expect(avatarUpserts[0].data).toBe(PNG_1PX.split(',')[1]);   // base64 sans prefix
+  // bauth_user.image set to the URL (the value that rides in the cookie cache).
   expect(updateCalls.length).toBe(1);
-  expect(updateCalls[0].image).toBe(PNG_1PX);
-  // updatedAt is bumped alongside the image.
-  expect(updateCalls[0].updatedAt instanceof Date).toBe(true);
+  expect(updateCalls[0].image).toBe(json.image);
+  // crucially: the stored reference is tiny, not a fat data URL.
+  expect(updateCalls[0].image.length).toBeLessThan(128);
 });
 
-test('null → 200, clears image back to the placeholder', async () => {
+test('null → 200; deletes the avatar row and nulls the reference', async () => {
   const { res, json } = await patchProfile({ image: null });
   expect(res.status).toBe(200);
   expect(json.image).toBe(null);
-  expect(updateCalls).toEqual([{ image: null, updatedAt: updateCalls[0].updatedAt }]);
+  expect(deleteCount).toBe(1);
+  expect(avatarUpserts.length).toBe(0);
+  expect(updateCalls[0].image).toBe(null);
 });
 
-test('a jpeg data URL is accepted too', async () => {
+test('a jpeg data URL is accepted, stored with its content type', async () => {
   const jpg = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQ==';
   const { res } = await patchProfile({ image: jpg });
   expect(res.status).toBe(200);
+  expect(avatarUpserts[0].contentType).toBe('image/jpeg');
 });
 
-test('arbitrary remote URL → 400, no write (no SSRF/tracking avatars)', async () => {
+test('arbitrary remote URL → 400, nothing stored (no SSRF/tracking avatars)', async () => {
   const { res, json } = await patchProfile({ image: 'https://evil.example.com/track.png' });
   expect(res.status).toBe(400);
   expect(json.error).toBe('invalid request body');
+  expect(avatarUpserts.length).toBe(0);
   expect(updateCalls.length).toBe(0);
 });
 
 test('non-image data URL → 400', async () => {
   const { res } = await patchProfile({ image: 'data:text/html;base64,PHNjcmlwdD4=' });
   expect(res.status).toBe(400);
-  expect(updateCalls.length).toBe(0);
+  expect(avatarUpserts.length).toBe(0);
 });
 
-test('over-cap image (>256 KB of base64) → 413, no write', async () => {
+test('over-cap image (>256 KB of base64) → 413, nothing stored', async () => {
   const huge = 'data:image/png;base64,' + 'A'.repeat(256 * 1024 + 4);
   const { res, json } = await patchProfile({ image: huge });
   expect(res.status).toBe(413);
   expect(json.code).toBe('image_too_large');
+  expect(avatarUpserts.length).toBe(0);
   expect(updateCalls.length).toBe(0);
 });
 
-test('API-key caller (no userId) → 403, no write', async () => {
+test('API-key caller (no userId) → 403, nothing stored', async () => {
   const { res } = await patchProfile({ image: PNG_1PX }, { orgId: 'org_1', role: 'org', apiKeyId: 'key_1' });
   expect(res.status).toBe(403);
-  expect(updateCalls.length).toBe(0);
+  expect(avatarUpserts.length).toBe(0);
 });
 
 test('missing image key → 400 (schema requires it, even if to null)', async () => {
   const { res } = await patchProfile({});
   expect(res.status).toBe(400);
-  expect(updateCalls.length).toBe(0);
 });
 
-// ── source guards: image is wired into the read payloads ─────────────────────
+// ── GET /users/:id/avatar ────────────────────────────────────────────────
+
+test('serves the stored bytes with the stored content type', async () => {
+  selectQueue = [[{ userId: 'usr_1', contentType: 'image/png', data: PNG_1PX.split(',')[1], updatedAt: new Date() }]];
+  currentAuth = USER;
+  const res = await app.request('/users/usr_1/avatar');
+  expect(res.status).toBe(200);
+  expect(res.headers.get('content-type')).toBe('image/png');
+  expect((res.headers.get('cache-control') || '')).toContain('private');
+  const buf = Buffer.from(await res.arrayBuffer());
+  expect(buf.equals(Buffer.from(PNG_1PX.split(',')[1], 'base64'))).toBe(true);
+});
+
+test('avatar with no row → 404', async () => {
+  selectQueue = [[]];
+  currentAuth = USER;
+  const res = await app.request('/users/usr_x/avatar');
+  expect(res.status).toBe(404);
+});
+
+test('avatar request with no auth identity → 401', async () => {
+  selectQueue = [[{ userId: 'usr_1', contentType: 'image/png', data: 'AA==' }]];
+  currentAuth = { orgId: 'org_1' };  // no userId, no apiKeyId
+  const res = await app.request('/users/usr_1/avatar');
+  expect(res.status).toBe(401);
+});
+
+// ── source guards ────────────────────────────────────────────────────────
 
 const AUTH_SRC = readFileSync(join(import.meta.dir, 'auth.ts'), 'utf8');
+const SCHEMA_SRC = readFileSync(join(import.meta.dir, '../auth/schema.ts'), 'utf8');
 
-test('/me returns the user image', () => {
-  // The user object built in GET /me must carry `image: u.image`.
+test('/me returns the user image reference', () => {
   expect(/image:\s*u\.image/.test(AUTH_SRC)).toBe(true);
 });
 
 test('/orgs/members selects + returns each member image', () => {
   expect(/SELECT[\s\S]*u\.image/.test(AUTH_SRC)).toBe(true);
   expect(/image:\s*r\.image/.test(AUTH_SRC)).toBe(true);
+});
+
+test('avatar bytes are stored out-of-band, not on bauth_user.image (cookie safety)', () => {
+  // The side table exists and the upload writes to it.
+  expect(SCHEMA_SRC.includes("pgTable('bauth_user_avatar'")).toBe(true);
+  expect(AUTH_SRC.includes('bauthUserAvatar')).toBe(true);
+  // image is set to the serving URL, never the data URL.
+  expect(/image:\s*url/.test(AUTH_SRC)).toBe(true);
 });
 
 test('PATCH /profile caps the stored avatar size', () => {

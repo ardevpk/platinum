@@ -36,6 +36,21 @@ export const bauthUser = pgTable('bauth_user', {
   emailIdx: index('bauth_user_email_idx').on(t.email),
 }));
 
+// Uploaded profile pictures live OUT of bauth_user on purpose. Better Auth's
+// session cookie cache (src/auth/index.ts) serialises the whole bauth_user row
+// — name, image, etc. — into the signed `pt.session_data` cookie. A data-URL
+// avatar stored on bauth_user.image (~30 KB) blew that cookie past Node's
+// ~16 KB header limit → HPE_HEADER_OVERFLOW → 500s on sign-in and dropped
+// sessions. So the bytes live here, and bauth_user.image only ever holds a
+// SHORT reference: our `/v1/auth/users/:id/avatar?v=…` URL for uploads, or the
+// provider's https URL for OAuth logins. One row per user; cascades on delete.
+export const bauthUserAvatar = pgTable('bauth_user_avatar', {
+  userId:      text('user_id').primaryKey().references(() => bauthUser.id, { onDelete: 'cascade' }),
+  contentType: text('content_type').notNull(),       // e.g. image/jpeg
+  data:        text('data').notNull(),                // base64 payload (no data: prefix)
+  updatedAt:   timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const bauthSession = pgTable('bauth_session', {
   id:                     text('id').primaryKey(),
   userId:                 text('user_id').notNull().references(() => bauthUser.id, { onDelete: 'cascade' }),
