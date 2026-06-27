@@ -69,6 +69,15 @@ function appOrigin(c: any): string {
   return process.env.PT_PUBLIC_APP_ORIGIN || new URL(c.req.url).origin;
 }
 
+// Money-moving / policy actions (buy credits, auto-topup, set spend limits) are
+// owner/admin only — a plain member must not be able to charge the org or change
+// its limits. Reads (balance/usage/limits/ledger) stay open to any member.
+// `auth.role === 'admin'` is the PLATFORM super-admin (ADMIN_TOKEN/host tokens),
+// not the org admin role — that lives in `auth.orgRole`.
+function canManageBilling(auth: AuthCtx): boolean {
+  return auth.role === 'admin' || auth.orgRole === 'owner' || auth.orgRole === 'admin';
+}
+
 export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/account', async (c) => {
@@ -104,6 +113,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // fall within billing.custom_amount {min,max}.
   .post('/checkout', async (c) => {
     const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only — members cannot add credits');
     const body = z.object({
       pack_id: z.string().optional(),
       amount_usd: z.number().positive().optional(),
@@ -171,6 +181,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/auto-topup', async (c) => {
     const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only — members cannot change auto-topup');
     const body = z.object({
       enabled: z.boolean(),
       threshold_usd: z.number().nonnegative().nullable().optional(),
@@ -198,9 +209,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .put('/limits', async (c) => {
     const auth = c.get('auth');
-    if (auth.role !== 'admin' && auth.orgRole !== 'owner' && auth.orgRole !== 'admin') {
-      return err(c, 403, 'forbidden', 'owner/admin only');
-    }
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
     const body = z.object({
       usage_limit_usd: z.number().nonnegative().nullable().optional(),
       usage_alert_usd: z.number().nonnegative().nullable().optional(),
