@@ -20,6 +20,7 @@ import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, K } from './config';
 import { useCredits } from './credits';
 import { evaluateSpendLimits } from './spendLimits';
+import { evaluateUserSpendLimits } from './userSpendLimits';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
@@ -39,6 +40,7 @@ export function startBillingSampler(): void {
       // Spend-limit sweep runs AFTER uptime sampling so it sees this cycle's
       // fresh usage rows when deciding whether an org has crossed its limit.
       try { await evaluateSpendLimits(); } catch (e: any) { console.warn(`[billing] spend-limit err: ${e.message}`); }
+      try { await evaluateUserSpendLimits(); } catch (e: any) { console.warn(`[billing] user-spend-limit err: ${e.message}`); }
       await Bun.sleep(60_000);
     }
   })();
@@ -60,11 +62,12 @@ async function sampleHostSpend(): Promise<void> {
 
 // Called from POST /v1/sandboxes when a fresh sandbox is materialized
 // (whether warm-claim, restore-clone, or cold-boot).
-export async function emitCreate(orgId: string, sandboxId: string, cpu: number, ramMb: number, diskGb: number): Promise<void> {
+export async function emitCreate(orgId: string, sandboxId: string, userId: string | null, cpu: number, ramMb: number, diskGb: number): Promise<void> {
   await db.insert(billingEvents).values({
     id: `bill_${ulid()}`,
     orgId,
     sandboxId,
+    userId: userId ?? null,
     eventType: 'sandbox.create',
     sizeClass: `${cpu}vcpu_${ramMb}mb_${diskGb}gb`,
     storageTier: 'local-nvme',
@@ -83,16 +86,18 @@ export async function emitDelete(orgId: string, sandboxId: string, cpu: number, 
       COALESCE(
         (SELECT MAX(ts) FROM ${billingEvents} WHERE sandbox_id = ${sandboxId} AND event_type IN ('sandbox.uptime', 'sandbox.create')),
         (SELECT created_at FROM ${sandboxes} WHERE id = ${sandboxId})
-      ) AS last_ts
+      ) AS last_ts,
+      (SELECT created_by FROM ${sandboxes} WHERE id = ${sandboxId}) AS created_by
   `);
   const lastTs = (last as any[])[0]?.last_ts;
+  const createdBy = (last as any[])[0]?.created_by ?? null;
   if (!lastTs) return;
   const elapsedSec = Math.max(0, Math.floor((Date.now() - new Date(lastTs).getTime()) / 1000));
   if (elapsedSec === 0) return;
-  await emitUptimeRow(orgId, sandboxId, cpu, ramMb, elapsedSec);
+  await emitUptimeRow(orgId, sandboxId, createdBy, cpu, ramMb, elapsedSec);
 }
 
-async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramMb: number, seconds: number): Promise<void> {
+async function emitUptimeRow(orgId: string, sandboxId: string, userId: string | null, cpu: number, ramMb: number, seconds: number): Promise<void> {
   const cpuQty = seconds * cpu;
   const cpuPrice = cfgNumber(K.CPU_PRICE);
   const ramQty = Math.round(seconds * ramMb / 1024);
@@ -101,7 +106,7 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
     await db.insert(billingEvents).values([
       {
         id: `bill_${ulid()}`,
-        orgId, sandboxId, eventType: 'sandbox.uptime',
+        orgId, sandboxId, userId: userId ?? null, eventType: 'sandbox.uptime',
         sizeClass: 'cpu',
         storageTier: null,
         quantity: cpuQty,
@@ -110,7 +115,7 @@ async function emitUptimeRow(orgId: string, sandboxId: string, cpu: number, ramM
       },
       {
         id: `bill_${ulid()}`,
-        orgId, sandboxId, eventType: 'sandbox.uptime',
+        orgId, sandboxId, userId: userId ?? null, eventType: 'sandbox.uptime',
         sizeClass: 'ram_gib',
         storageTier: null,
         // RAM billed in GiB-SECONDS with an integer µ$/GiB-second price. The old
@@ -151,14 +156,14 @@ async function debitCredits(orgId: string, micros: number, sandboxId: string): P
 // scaling the ram_mb (×10) / ram_gib (×1024) rows already use. Keeping the
 // per-HOUR price as the integer unit avoids the 0.025-µ$/GiB-second floor-to-
 // zero that bit the old ram_mb rows (storage at 90 µ$/GiB-h = 0.025 µ$/GiB-s).
-export async function emitStorageRow(orgId: string, sandboxId: string, diskGb: number, seconds: number): Promise<void> {
+export async function emitStorageRow(orgId: string, sandboxId: string, userId: string | null, diskGb: number, seconds: number): Promise<void> {
   if (diskGb <= 0 || seconds <= 0) return;
   const qty = seconds * diskGb;          // GiB-seconds
   const price = Math.round(cfgNumber(K.STORAGE_PRICE)); // µ$ per GiB-HOUR
   try {
     await db.insert(billingEvents).values({
       id: `bill_${ulid()}`,
-      orgId, sandboxId,
+      orgId, sandboxId, userId: userId ?? null,
       eventType: 'sandbox.uptime',
       sizeClass: 'storage',
       storageTier: 'local-nvme',
@@ -180,14 +185,14 @@ async function sampleUptime(): Promise<void> {
   // Flag OFF == prior behavior exactly: running sandboxes, cpu+ram only.
   const billStorage = cfgBool(K.BILL_STORAGE);
   const rows = await db.execute(sql`
-    SELECT id, org_id, cpu, ram_mb, disk_gb, state FROM ${sandboxes}
+    SELECT id, org_id, created_by, cpu, ram_mb, disk_gb, state FROM ${sandboxes}
      WHERE state ${billStorage ? sql`IN ('running', 'stopped')` : sql`= 'running'`}
        AND deleted_at IS NULL
        AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
   `);
   for (const row of (rows as any[])) {
-    if (row.state === 'running') await emitUptimeRow(row.org_id, row.id, row.cpu, row.ram_mb, 60).catch(() => {});
-    if (billStorage) await emitStorageRow(row.org_id, row.id, Number(row.disk_gb ?? 0), 60).catch(() => {});
+    if (row.state === 'running') await emitUptimeRow(row.org_id, row.id, row.created_by ?? null, row.cpu, row.ram_mb, 60).catch(() => {});
+    if (billStorage) await emitStorageRow(row.org_id, row.id, row.created_by ?? null, Number(row.disk_gb ?? 0), 60).catch(() => {});
   }
 }
 
@@ -217,6 +222,25 @@ export async function getOrgUsage(orgId: string, sinceMs?: number): Promise<any>
   }
   out.total_usd = out.total_micros / 1_000_000;
   return out;
+}
+
+// Total µ$ a single user has accrued in an org since `sinceMs` — same cost
+// formula as getOrgUsage (storage rows are GiB-seconds × per-GiB-HOUR price, so
+// /3600), filtered to billing_events.user_id. Powers per-user spend limits
+// (userSpendLimits.ts). Returns 0 when the user has no attributed events.
+export async function getUserSpendMicros(orgId: string, userId: string, sinceMs: number): Promise<number> {
+  const since = new Date(sinceMs);
+  const rows = await db.execute(sql`
+    SELECT COALESCE(SUM(
+      CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+           ELSE quantity * unit_price_micros END
+    ), 0) AS micros
+    FROM ${billingEvents}
+    WHERE org_id = ${orgId}
+      AND user_id = ${userId}
+      AND ts >= ${since.toISOString()}::timestamptz
+  `);
+  return Math.round(Number((rows as any[])[0]?.micros ?? 0));
 }
 
 // ── Per-sandbox usage ────────────────────────────────────────────────────

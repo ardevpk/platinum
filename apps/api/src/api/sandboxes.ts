@@ -866,6 +866,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         id: sbxId,
         name: body.name ?? null,
         orgId: auth.orgId,
+        createdBy: auth.userId ?? null,   // per-user spend attribution; null for system/host tokens
         templateId: tpl.id,
         hostId: placement.hostId,
         region: sbxRegion,
@@ -1060,7 +1061,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       })().catch(() => {});
     }
     await audit(auth, 'sandbox.create', sbxId, c);
-    fireForget('emitCreate', emitCreate(auth.orgId, sbxId, body.cpu, body.ram_mb, body.disk_gb));
+    fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
     fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
@@ -2198,6 +2199,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.insert(sandboxes).values({
       id: newId,
       orgId: auth.orgId,
+      createdBy: auth.userId ?? null,
       templateId: sbx.templateId,
       hostId: sbx.hostId,
       state: 'resuming',
@@ -2272,7 +2274,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
     await db.insert(sandboxes).values({
-      id: newId, orgId: auth.orgId, templateId: sbx.templateId, hostId: sbx.hostId,
+      id: newId, orgId: auth.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
       state: 'resuming', cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: newCid,
       // Lineage as a first-class column so the panel can render the tree
       // without having to grep through metadata blobs.

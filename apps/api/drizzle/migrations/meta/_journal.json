@@ -71,6 +71,13 @@
       "when": 1782559558606,
       "tag": "0009_user_avatar",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1782561278485,
+      "tag": "0010_per_user_spend_limits",
+      "breakpoints": true
     }
   ]
 }

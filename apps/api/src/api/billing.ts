@@ -23,8 +23,13 @@ import { getStripe } from '../stripe';
 import { getAccount, getLedger, setAutoTopup } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
 import { getUsageLimits, setUsageLimits } from '../spendLimits';
+import { getUserLimit, setUserLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { err } from '../apiError';
 import type { AuthCtx } from '../auth';
+
+// Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
+// value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
+const MAX_LIMIT_USD = 1_000_000_000;
 
 type CreditPack = { id: string; usd: number; bonus_pct?: number };
 type CustomAmountCfg = { enabled: boolean; min_usd: number; max_usd: number };
@@ -199,11 +204,17 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/limits', async (c) => {
     const auth = c.get('auth');
     const l = await getUsageLimits(auth.orgId);
+    // Also surface the CALLER's own per-user cap + spend so the Billing tab can
+    // show a member their personal usage read-only. Only when we know the user
+    // (sessions / user-minted keys); null otherwise.
+    const mine = auth.userId ? await getUserLimit(auth.orgId, auth.userId) : null;
     return c.json({
       usage_limit_usd: l.usageLimitMicros == null ? null : l.usageLimitMicros / 1_000_000,
       usage_alert_usd: l.usageAlertMicros == null ? null : l.usageAlertMicros / 1_000_000,
       period_spend_usd: l.periodSpendMicros / 1_000_000,
       period_start: l.periodStart,
+      my_limit_usd: mine?.usageLimitMicros == null ? null : mine.usageLimitMicros / 1_000_000,
+      my_period_spend_usd: mine == null ? null : mine.periodSpendMicros / 1_000_000,
     });
   })
 
@@ -211,8 +222,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
     const body = z.object({
-      usage_limit_usd: z.number().nonnegative().nullable().optional(),
-      usage_alert_usd: z.number().nonnegative().nullable().optional(),
+      usage_limit_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
+      usage_alert_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
     }).parse(await c.req.json());
     // `undefined` means "leave unchanged"; `null` means "clear". Read current
     // values so a PUT touching only one field doesn't wipe the other.
@@ -223,12 +234,102 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const alertMicros = body.usage_alert_usd === undefined
       ? cur.usageAlertMicros
       : (body.usage_alert_usd === null ? null : Math.round(body.usage_alert_usd * 1_000_000));
+    // Per-member caps are allocated against this org cap. Don't let the org cap
+    // drop below what's already handed out — that would silently violate the
+    // Σ(member caps) ≤ org cap invariant the per-user endpoint enforces.
+    if (limitMicros != null) {
+      const allocated = await sumUserLimitMicros(auth.orgId);
+      if (allocated > limitMicros) {
+        return err(c, 400, 'bad_request',
+          `org limit below allocated per-member caps — $${(allocated / 1_000_000).toFixed(2)} is already allocated; raise members' caps down first`);
+      }
+    }
     await setUsageLimits(auth.orgId, limitMicros, alertMicros);
     return c.json({
       usage_limit_usd: limitMicros == null ? null : limitMicros / 1_000_000,
       usage_alert_usd: alertMicros == null ? null : alertMicros / 1_000_000,
       period_spend_usd: cur.periodSpendMicros / 1_000_000,
       period_start: cur.periodStart,
+    });
+  })
+
+  // ── Per-user spend caps ────────────────────────────────────────────────────
+  // Owner/admin only. A member's monthly hard cap; over it their spend-increasing
+  // calls 402 (server.ts gate via userSpendLimits.isUserOverLimit). Caps are
+  // validated so their sum can't exceed the org's usage_limit.
+
+  // List every member with their cap + this-period spend, plus the org cap and
+  // how much of it is already allocated (for the allocation UI / validation).
+  .get('/user-limits', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const org = await getUsageLimits(auth.orgId);
+    const members = (await db.execute(sql`
+      SELECT m.user_id, m.role, u.name, u.email
+        FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+       WHERE m.organization_id = ${auth.orgId}
+       ORDER BY u.email
+    `)) as any[];
+    const rows = await Promise.all(members.map(async (m: any) => {
+      const ul = await getUserLimit(auth.orgId, m.user_id);
+      return {
+        user_id: m.user_id,
+        name: m.name ?? null,
+        email: m.email ?? null,
+        role: m.role,
+        limit_usd: ul.usageLimitMicros == null ? null : ul.usageLimitMicros / 1_000_000,
+        period_spend_usd: ul.periodSpendMicros / 1_000_000,
+      };
+    }));
+    const allocatedMicros = rows.reduce((s, r) => s + (r.limit_usd == null ? 0 : Math.round(r.limit_usd * 1_000_000)), 0);
+    return c.json({
+      org_limit_usd: org.usageLimitMicros == null ? null : org.usageLimitMicros / 1_000_000,
+      total_allocated_usd: allocatedMicros / 1_000_000,
+      members: rows,
+    });
+  })
+
+  // Set/clear one member's cap. body { limit_usd: number | null }. Validates the
+  // allocation against the org cap before writing.
+  .put('/user-limits/:userId', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const targetUserId = c.req.param('userId');
+    // limit_usd: a positive dollar cap, or null to clear. Reject 0 (a 0 cap would
+    // block the user forever with no signal — use null to remove a cap) and bound
+    // the max so a typo can't store a value that overflows the bigint column.
+    const body = z.object({ limit_usd: z.number().positive().max(MAX_LIMIT_USD).nullable() }).parse(await c.req.json());
+    const newMicros = body.limit_usd == null ? null : Math.round(body.limit_usd * 1_000_000);
+
+    // Target must be a member of this org. Capture their role: owners aren't
+    // capped (they manage billing), so refuse to set a cap on one — matches the
+    // UI, and prevents an owner accidentally 402-ing themselves.
+    const [m] = (await db.execute(sql`
+      SELECT role FROM bauth_member WHERE organization_id = ${auth.orgId} AND user_id = ${targetUserId} LIMIT 1
+    `)) as any[];
+    if (!m) return err(c, 404, 'not_found', 'not a member of this org');
+    if (newMicros != null && m.role === 'owner') return err(c, 400, 'bad_request', 'owners cannot be capped');
+
+    // Validation: the sum of per-member caps must not exceed the org's hard cap.
+    // Only meaningful when an org cap is set; an unlimited org allows any caps.
+    if (newMicros != null) {
+      const org = await getUsageLimits(auth.orgId);
+      if (org.usageLimitMicros != null) {
+        const others = await sumOtherUserLimitMicros(auth.orgId, targetUserId);
+        if (others + newMicros > org.usageLimitMicros) {
+          const remaining = Math.max(0, org.usageLimitMicros - others);
+          return err(c, 400, 'bad_request',
+            `exceeds org cap — $${(remaining / 1_000_000).toFixed(2)} of the org's $${(org.usageLimitMicros / 1_000_000).toFixed(2)} limit is left to allocate`);
+        }
+      }
+    }
+
+    await setUserLimit(auth.orgId, targetUserId, newMicros);
+    const ul = await getUserLimit(auth.orgId, targetUserId);
+    return c.json({
+      user_id: targetUserId,
+      limit_usd: ul.usageLimitMicros == null ? null : ul.usageLimitMicros / 1_000_000,
+      period_spend_usd: ul.periodSpendMicros / 1_000_000,
     });
   })
 
