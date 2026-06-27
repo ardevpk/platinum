@@ -9,7 +9,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { apiKeys, auditEvents } from '../db/schema';
-import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession } from '../auth/schema';
+import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
 import { eq, and, desc, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
@@ -89,17 +89,22 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
-  // Update the caller's OWN profile. Today that's just the avatar (`image`):
-  // a small data: URL produced by the dashboard's client-side downscale, or
-  // null to clear it back to the placeholder. Google-OAuth users get an
-  // https://lh3.googleusercontent.com/… URL written straight to bauth_user.image
-  // by Better Auth on first sign-in; this lets anyone override or remove it.
+  // Update the caller's OWN avatar.
+  //
+  // The uploaded bytes go into bauth_user_avatar (a side table); bauth_user.image
+  // only ever holds a SHORT reference — our `/v1/auth/users/:id/avatar?v=…` URL
+  // here, or a provider https URL for OAuth logins. This split is load-bearing:
+  // bauth_user.image is serialised into Better Auth's session-cookie cache, so a
+  // fat data: URL there overflows the HTTP header limit and 500s sign-in (see
+  // the bauthUserAvatar comment in auth/schema.ts).
+  //
+  // Body: { image: <data-url> | null }. null clears it back to the placeholder.
   .patch('/profile', async (c) => {
     const auth = c.get('auth');
     // user-scoped sessions only — an API key has no single "owner" to attach a
     // face to, and we don't want a leaked key able to rewrite a human's avatar.
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
-    const body = z.object({
+    const parsed = z.object({
       // data:image/<png|jpeg|webp|gif>;base64,<payload> — nothing else. We
       // deliberately DON'T accept arbitrary remote URLs: a user-supplied
       // external avatar URL gets fetched by every other member's browser
@@ -109,24 +114,62 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .regex(/^data:image\/(png|jpe?g|webp|gif);base64,[A-Za-z0-9+/]+=*$/, 'image must be a base64 data: URL')
         .nullable(),
     }).safeParse(await c.req.json().catch(() => null));
-    if (!body.success) {
-      return c.json({ error: 'invalid request body', issues: body.error.issues }, 400);
+    if (!parsed.success) {
+      return c.json({ error: 'invalid request body', issues: parsed.error.issues }, 400);
     }
-    const image = body.data.image;
+    const dataUrl = parsed.data.image;
+    const now = new Date();
 
-    // Size cap — the column is unbounded text and `image` rides along in every
-    // /me + /orgs/members payload, so a fat avatar would bloat hot responses.
-    // The dashboard downscales to 256px before upload (~10–30 KB); 256 KB of
-    // base64 (~190 KB binary) is a generous ceiling that still blocks someone
-    // POSTing a raw multi-megabyte photo straight at the endpoint.
-    if (image && image.length > 256 * 1024) {
+    // Clear → drop the avatar row and null the reference.
+    if (!dataUrl) {
+      await db.delete(bauthUserAvatar).where(eq(bauthUserAvatar.userId, auth.userId));
+      await db.update(bauthUser).set({ image: null, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
+      return c.json({ ok: true, image: null });
+    }
+
+    // Size cap on the base64 payload — keeps the stored row + the served
+    // response sane. The dashboard downscales to 256px JPEG first (~10–30 KB);
+    // 256 KB of base64 (~190 KB binary) is a generous ceiling that still blocks
+    // someone POSTing a raw multi-megabyte photo straight at the endpoint.
+    if (dataUrl.length > 256 * 1024) {
       return c.json({ error: 'image too large — downscale before upload (max ~190 KB)', code: 'image_too_large' }, 413);
     }
+    const m = /^data:(image\/[a-z+]+);base64,(.+)$/i.exec(dataUrl);
+    if (!m) return c.json({ error: 'invalid request body' }, 400);  // regex above already guarantees a match
+    const [, contentType, base64] = m;
 
-    await db.update(bauthUser)
-      .set({ image, updatedAt: new Date() })
-      .where(eq(bauthUser.id, auth.userId));
-    return c.json({ ok: true, image });
+    // Upsert the bytes, then point bauth_user.image at the serving URL with a
+    // cache-busting ?v= so a new upload is fetched immediately (the old URL is
+    // cached hard). The URL is short → cookie-cache safe.
+    await db.insert(bauthUserAvatar)
+      .values({ userId: auth.userId, contentType, data: base64, updatedAt: now })
+      .onConflictDoUpdate({ target: bauthUserAvatar.userId, set: { contentType, data: base64, updatedAt: now } });
+    const url = `/v1/auth/users/${auth.userId}/avatar?v=${now.getTime()}`;
+    await db.update(bauthUser).set({ image: url, updatedAt: now }).where(eq(bauthUser.id, auth.userId));
+    return c.json({ ok: true, image: url });
+  })
+
+  // Serve an uploaded avatar's bytes. bauth_user.image points here (with a ?v=
+  // cache-buster) for users who uploaded a picture; OAuth users' image is the
+  // provider URL and never hits this route. Any authenticated caller may fetch
+  // any user's avatar so member rosters render — the same exposure as the
+  // name/email already returned by /orgs/members.
+  .get('/users/:userId/avatar', async (c) => {
+    const auth = c.get('auth');
+    if (!auth.userId && !auth.apiKeyId) return c.json({ error: 'unauthenticated' }, 401);
+    const userId = c.req.param('userId');
+    const [row] = await db.select().from(bauthUserAvatar).where(eq(bauthUserAvatar.userId, userId)).limit(1);
+    if (!row) return c.json({ error: 'no avatar' }, 404);
+    const bytes = Buffer.from(row.data, 'base64');
+    return new Response(bytes, {
+      headers: {
+        'content-type':   row.contentType,
+        // Versioned URL (?v=updatedAt) → safe to cache hard, but privately
+        // since the route is behind auth.
+        'cache-control':  'private, max-age=86400',
+        'content-length': String(bytes.length),
+      },
+    });
   })
 
   // ── Org management ──────────────────────────────────────────────────────
