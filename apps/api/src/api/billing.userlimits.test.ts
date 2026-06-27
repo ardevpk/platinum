@@ -7,7 +7,7 @@
 // process-global, so we mock ONLY this router's direct deps and avoid touching
 // shared modules like ../config whose stubs leak into other suites.
 
-import { test, expect, mock } from 'bun:test';
+import { test, expect, mock, afterEach } from 'bun:test';
 import { Hono } from 'hono';
 
 // db.execute drives the members list (GET) + the member-existence check (PUT).
@@ -37,7 +37,8 @@ mock.module('../spendLimits', () => ({
 }));
 
 // Controllable per-user limit layer.
-let otherCapsMicros = 0;        // Σ of OTHER members' caps, for validation
+let otherCapsMicros = 0;        // Σ of OTHER members' caps, for /user-limits validation
+let allCapsMicros = 0;          // Σ of ALL members' caps, for /limits validation
 let setUserLimitCalls: any[] = [];
 mock.module('../userSpendLimits', () => ({
   getUserLimit: async (_o: string, userId: string) => ({
@@ -47,6 +48,7 @@ mock.module('../userSpendLimits', () => ({
   }),
   setUserLimit: async (o: string, u: string, micros: number | null) => { setUserLimitCalls.push({ o, u, micros }); },
   sumOtherUserLimitMicros: async () => otherCapsMicros,
+  sumUserLimitMicros: async () => allCapsMicros,
 }));
 
 const { billingRoute } = await import('./billing');
@@ -59,6 +61,12 @@ app.onError((err: any, c: any) => {
   return c.json({ error: String(err?.message ?? err), code: 'internal' }, 500);
 });
 app.route('/', billingRoute);
+
+// bun's mock.module is process-global, so the per-user mocks here are shared with
+// other suites that import the billing router (e.g. billing.access.test.ts). Reset
+// the mutable validation counters after every test so a value set here can't leak
+// into another file's PUT /limits / PUT /user-limits assertions.
+afterEach(() => { otherCapsMicros = 0; allCapsMicros = 0; });
 
 const ORG = 'org_test';
 const member = { orgId: ORG, userId: 'u_member', role: 'org', orgRole: 'member' };
@@ -95,7 +103,7 @@ test('owner GET /user-limits returns members + org cap', async () => {
 
 test('owner PUT within org cap succeeds', async () => {
   as(owner);
-  dbRows = [{ ok: 1 }];          // member-exists check passes
+  dbRows = [{ role: 'member' }];          // member-exists check passes
   otherCapsMicros = 400_000_000; // others use $400 of the $500 org cap
   const before = setUserLimitCalls.length;
   const r = await put('/user-limits/u_member', { limit_usd: 50 }); // 400 + 50 = 450 <= 500 ✓
@@ -107,7 +115,7 @@ test('owner PUT within org cap succeeds', async () => {
 // ── validation: sum of caps must not exceed the org cap ──────────────────────
 test('owner PUT that over-allocates the org cap is rejected (400)', async () => {
   as(owner);
-  dbRows = [{ ok: 1 }];
+  dbRows = [{ role: 'member' }];
   otherCapsMicros = 400_000_000; // others already $400
   const before = setUserLimitCalls.length;
   const r = await put('/user-limits/u_member', { limit_usd: 200 }); // 400 + 200 = 600 > 500 ✗
@@ -125,13 +133,53 @@ test('owner PUT for a non-member is 404', async () => {
 
 test('clearing a cap (null) skips org-cap validation', async () => {
   as(owner);
-  dbRows = [{ ok: 1 }];
+  dbRows = [{ role: 'member' }];
   otherCapsMicros = 999_000_000; // even wildly over — null should bypass the check
   const before = setUserLimitCalls.length;
   const r = await put('/user-limits/u_member', { limit_usd: null });
   expect(r.status).toBe(200);
   expect(setUserLimitCalls.at(-1).micros).toBe(null);
   expect(setUserLimitCalls.length).toBe(before + 1);
+});
+
+// ── owners can't be capped ───────────────────────────────────────────────────
+test('owner PUT a cap on an OWNER is rejected (400)', async () => {
+  as(owner);
+  dbRows = [{ role: 'owner' }];   // target is an owner
+  const before = setUserLimitCalls.length;
+  const r = await put('/user-limits/u_owner2', { limit_usd: 10 });
+  expect(r.status).toBe(400);
+  expect((await r.json()).error).toContain('owners cannot be capped');
+  expect(setUserLimitCalls.length).toBe(before);
+});
+
+test('clearing a cap on an owner (null) is allowed', async () => {
+  as(owner);
+  dbRows = [{ role: 'owner' }];
+  const r = await put('/user-limits/u_owner2', { limit_usd: null });
+  expect(r.status).toBe(200);
+});
+
+// ── input bounds ─────────────────────────────────────────────────────────────
+test('PUT cap of 0 is rejected (must be positive; use null to clear)', async () => {
+  as(owner);
+  dbRows = [{ role: 'member' }];
+  expect((await put('/user-limits/u_member', { limit_usd: 0 })).status).toBe(400);
+});
+
+// ── org cap can't drop below allocated member caps ───────────────────────────
+test('PUT /limits below Σ(member caps) is rejected (400)', async () => {
+  as(owner);
+  allCapsMicros = 300_000_000;      // $300 allocated across members
+  const r = await put('/limits', { usage_limit_usd: 1 }); // $1 < $300 ✗
+  expect(r.status).toBe(400);
+  expect((await r.json()).error).toContain('below allocated');
+});
+
+test('PUT /limits at/above Σ(member caps) succeeds', async () => {
+  as(owner);
+  allCapsMicros = 300_000_000;
+  expect((await put('/limits', { usage_limit_usd: 500 })).status).toBe(200); // $500 >= $300 ✓
 });
 
 // ── GET /limits exposes the caller's own cap + spend ─────────────────────────
