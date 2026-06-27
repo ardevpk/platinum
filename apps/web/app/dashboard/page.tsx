@@ -2765,6 +2765,21 @@ function LimitsPanel({ api, authedAt, canManage }) {
     ),
     !canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
       'Only owners and admins can change spend limits.'),
+    // Caller's OWN per-user cap + spend (read-only). Shown to members (who can't
+    // edit org limits) and to anyone who has a personal cap set on them.
+    data && (data.my_limit_usd != null || !canManage) && h('div', { className: 'mt-3 text-[12px]' },
+      h('span', { className: 'text-zinc-500' }, 'Your spend this period: '),
+      h('span', { className: 'text-zinc-200 tabular-nums' }, '$' + Number(data.my_period_spend_usd || 0).toFixed(2)),
+      data.my_limit_usd != null
+        ? h('span', { className: 'text-zinc-500 tabular-nums' },
+            ' of $' + Number(data.my_limit_usd).toFixed(2) +
+            (Number(data.my_limit_usd) > 0
+              ? ` · ${Math.min(100, Math.round((Number(data.my_period_spend_usd || 0) / Number(data.my_limit_usd)) * 100))}% of your cap`
+              : ''))
+        : h('span', { className: 'text-zinc-600' }, ' · no personal cap'),
+    ),
+    canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
+      'Per-member spend caps are managed in the Organization tab.'),
     !data
       ? h('div', { className: 'text-zinc-500 text-[13px] mt-3' }, 'loading…')
       : h(React.Fragment, null,
