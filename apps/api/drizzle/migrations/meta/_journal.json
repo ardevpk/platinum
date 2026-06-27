@@ -64,6 +64,13 @@
       "when": 1782397378823,
       "tag": "0008_org_spend_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1782600000000,
+      "tag": "0009_per_user_spend_limits",
+      "breakpoints": true
     }
   ]
 }
