@@ -446,6 +446,15 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     finally { setCapBusy(''); }
   }, [api, capInputs, refreshUserLimits, toast]);
 
+  // Custom stepper (the native number spinners are hidden via `.no-spinner`).
+  // Steps by $1, never below 0.
+  const stepCap = useCallback((userId: string, delta: number) => {
+    setCapInputs((prev) => {
+      const next = Math.max(0, (Number(prev[userId] ?? '') || 0) + delta);
+      return { ...prev, [userId]: String(next) };
+    });
+  }, []);
+
   // POSTs the invite; returns the created row (id + acceptUrl + emailed) so the
   // modal can either confirm "emailed" or fall back to a copy link. Throws on
   // failure so the modal can show it inline.
@@ -584,29 +593,45 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                           aren't capped (they manage billing) → show $—. */}
                       {isOwnerOrAdmin && (
                         m.role === 'owner'
-                          ? <span className="text-[11px] text-zinc-600 tabular-nums">$—</span>
+                          ? <span className="text-[11px] text-zinc-600 tabular-nums" title="owners aren't capped">$—</span>
                           : (
-                            <span className="flex items-center gap-1">
+                            <span className="flex items-stretch gap-1.5 h-[26px]">
+                              {/* spent this period / cap */}
                               {userLimits[m.userId] && (
-                                <span className="text-[10px] text-zinc-600 tabular-nums" title="spent this period">
-                                  ${userLimits[m.userId].period_spend_usd.toFixed(2)}
+                                <span className="self-center text-[10px] text-zinc-600 tabular-nums" title="spent this period">
+                                  ${userLimits[m.userId].period_spend_usd.toFixed(2)} /
                                 </span>
                               )}
-                              <span className="relative">
-                                <span className="absolute left-1.5 top-1/2 -translate-y-1/2 text-zinc-500 text-[11px]">$</span>
-                                <input
-                                  type="number" min="0" step="1"
-                                  value={capInputs[m.userId] ?? ''}
-                                  placeholder="no cap"
-                                  onChange={(e) => setCapInputs((prev) => ({ ...prev, [m.userId]: e.target.value }))}
-                                  onKeyDown={(e) => { if (e.key === 'Enter') saveCap(m.userId); }}
-                                  className="input !h-auto py-0 pl-4 pr-1 text-[11px] w-[78px]"
-                                />
+                              {/* $ input + custom stepper, hairline-grouped as one control */}
+                              <span className="flex items-stretch border border-zinc-800 bg-black focus-within:border-zinc-500 transition-colors">
+                                <span className="relative flex items-center">
+                                  <span className="absolute left-2 text-zinc-500 text-[11px] pointer-events-none">$</span>
+                                  <input
+                                    type="number" min="0" step="1"
+                                    value={capInputs[m.userId] ?? ''}
+                                    placeholder="no cap"
+                                    onChange={(e) => setCapInputs((prev) => ({ ...prev, [m.userId]: e.target.value }))}
+                                    onKeyDown={(e) => { if (e.key === 'Enter') saveCap(m.userId); }}
+                                    className="no-spinner bg-transparent text-zinc-100 text-[11px] w-[58px] pl-4 pr-1 outline-none border-0"
+                                  />
+                                </span>
+                                <span className="flex flex-col border-l border-zinc-800 divide-y divide-zinc-800">
+                                  <button
+                                    type="button" tabIndex={-1} aria-label="increase cap"
+                                    onClick={() => stepCap(m.userId, 1)}
+                                    className="flex-1 px-1 flex items-center justify-center text-[7px] leading-none text-zinc-500 hover:text-zinc-100 hover:bg-zinc-900 transition-colors"
+                                  >▲</button>
+                                  <button
+                                    type="button" tabIndex={-1} aria-label="decrease cap"
+                                    onClick={() => stepCap(m.userId, -1)}
+                                    className="flex-1 px-1 flex items-center justify-center text-[7px] leading-none text-zinc-500 hover:text-zinc-100 hover:bg-zinc-900 transition-colors"
+                                  >▼</button>
+                                </span>
                               </span>
                               <button
                                 onClick={() => saveCap(m.userId)}
                                 disabled={capBusy === m.userId}
-                                className="btn-ghost text-[11px] text-zinc-400 hover:text-zinc-200"
+                                className="btn-ghost text-[11px] text-zinc-400 hover:text-zinc-200 self-center"
                               >
                                 {capBusy === m.userId ? '…' : 'Set'}
                               </button>
