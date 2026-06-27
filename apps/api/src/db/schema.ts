@@ -299,6 +299,11 @@ export const sandboxes = pgTable('sandboxes', {
   // the sandbox holding it is destroyed. Renameable via PATCH /v1/sandboxes/:id.
   name: text('name'),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  // Which user created this sandbox — powers per-user spend attribution +
+  // limits (userSpendLimits.ts). Nullable: null for system-created VMs whose
+  // auth has no user (ADMIN_TOKEN / host / bootstrap tokens). Set once at
+  // create from auth.userId; copied onto each billing_event for the user roll-up.
+  createdBy: text('created_by'),
   templateId: text('template_id').notNull().references(() => templates.id),
   // ON DELETE SET NULL: soft-deleted sandbox rows live on for audit/billing
   // trail; the FK shouldn't pin the hosts row when an operator removes the
@@ -577,6 +582,10 @@ export const billingEvents = pgTable('billing_events', {
   id: text('id').primaryKey(),
   orgId: text('org_id').notNull().references(() => bauthOrganization.id),
   sandboxId: text('sandbox_id'),
+  // Which user the cost is attributed to — copied from sandboxes.created_by at
+  // emit time. Nullable (system-created VMs, or pre-existing sandboxes created
+  // before this column existed). Powers the per-user spend roll-up.
+  userId: text('user_id'),
   eventType: text('event_type').notNull(),
   sizeClass: text('size_class'),
   storageTier: text('storage_tier'),
@@ -585,6 +594,8 @@ export const billingEvents = pgTable('billing_events', {
   ts: timestamp('ts', { withTimezone: true }).notNull(),
 }, (t) => ({
   orgTsIdx: index('bill_org_ts_idx').on(t.orgId, t.ts),
+  // Per-user usage roll-up (userSpendLimits.ts): SUM over (org_id, user_id, ts).
+  userTsIdx: index('bill_user_ts_idx').on(t.userId, t.ts),
   // Per-sandbox usage roll-up (GET /v1/sandboxes/:id/usage). Without this the
   // single-sandbox aggregate would ride the (org_id, ts) index and filter
   // sandbox_id in a heap recheck.
@@ -634,6 +645,29 @@ export const creditAccounts = pgTable('credit_accounts', {
   alertNotified:            boolean('alert_notified').notNull().default(false),
   updatedAt:                timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+// Per-user spend caps within an org (userSpendLimits.ts). Mirrors the per-org
+// limit columns on credit_accounts, keyed by (org_id, user_id). A row exists
+// only for users an owner/admin has capped; absence == no cap (fail-open, never
+// blocked). Hard cap only (block at the gate); same calendar-month-UTC period as
+// the org limit. Per-member caps are validated at set-time so their sum can't
+// exceed the org's usage_limit_micros.
+export const userSpendLimits = pgTable('user_spend_limits', {
+  orgId:            text('org_id').notNull().references(() => bauthOrganization.id, { onDelete: 'cascade' }),
+  userId:           text('user_id').notNull(),
+  // HARD cap in µ$: spend-increasing API calls 402 once this period's attributed
+  // spend reaches it. NULL row shouldn't exist (we delete on clear), but treat
+  // NULL as "no cap" defensively.
+  usageLimitMicros: bigint('usage_limit_micros', { mode: 'number' }),
+  // Period anchor + alert dedup, identical semantics to credit_accounts.
+  periodStart:      timestamp('period_start', { withTimezone: true }),
+  alertedMask:      integer('alerted_mask').notNull().default(0),
+  updatedAt:        timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.userId] }),
+  // Sampler sweep + per-org listing both scan by org.
+  orgIdx: index('user_spend_limits_org_idx').on(t.orgId),
+}));
 
 // Append-only credit ledger: one row per balance change. amount_micros is
 // SIGNED (+ grant / − usage). balance_after_micros snapshots the running
