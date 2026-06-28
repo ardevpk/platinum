@@ -123,6 +123,7 @@ ssh -i "$PEM" -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/aec
   "sudo rm -rf /opt/platinum && sudo mv /tmp/aec-repo /opt/platinum && \
    sudo PROVIDER=aws PROVIDER_INSTANCE_ID=$INSTANCE_ID PROVIDER_REGION=$REGION PROVIDER_ID=${PROVIDER_ID:-} \
         PT_API_URL=$PT_API_URL PT_BOOTSTRAP_TOKEN=$PT_BOOTSTRAP_TOKEN PT_ADMIN_TOKEN=${PT_ADMIN_TOKEN:-} \
+        PT_EDGE_HMAC_SECRET=${PT_EDGE_HMAC_SECRET:-} PT_DATABASE_URL='${PT_DATABASE_URL:-}' \
         bash /opt/platinum/infra/scripts/host-install.sh > /tmp/install.log 2>&1 &
    echo install started" >&2
 

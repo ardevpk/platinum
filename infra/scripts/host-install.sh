@@ -228,6 +228,46 @@ if [ -n "${PT_ADMIN_TOKEN:-}" ] && [ "$PT_ADMIN_TOKEN" != "$PT_BOOTSTRAP_TOKEN" 
   systemctl restart platinum-host-agent
 fi
 
+# ── Per-host edge-proxy (REQUIRED on every sandbox host) ──────────────────────
+# Sandbox preview/agent HTTP (the *.sbx.<domain> edge) is proxied
+# CP -> this host's edge-proxy on :80 -> the VM. A VM's internal_ip is only
+# reachable from ITS OWN host, so every sandbox host MUST run its own edge-proxy.
+# Without it every sandbox scheduled here is unreachable (CP -> :80 ECONNREFUSED
+# -> 502; sessions hang at "Starting the agent"). This was historically only a
+# PRINTED bootstrap instruction that no installer executed — which is exactly how
+# pt-host-ams-2 came up schedulable with no edge and 502'd every session on it.
+# Fail LOUD if we can't set it up rather than silently ship a broken host.
+log "6b/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic"
+: "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
+: "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
+id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
+if ! [ -x /usr/local/bin/bun ]; then
+  curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || { echo "[!] Bun install failed — edge-proxy cannot run"; exit 5; }
+  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
+fi
+( cd "$REPO_DIR/apps/edge" && /usr/local/bin/bun install --production >/dev/null 2>&1 ) \
+  || { echo "[!] edge-proxy: bun install failed in $REPO_DIR/apps/edge"; exit 5; }
+chown -R platinum:platinum "$REPO_DIR/apps/edge/node_modules"
+install -d -m 0755 /etc/platinum
+cat > /etc/platinum/edge-proxy.env <<EDGEENV
+DATABASE_URL=$PT_DATABASE_URL
+EDGE_HMAC_SECRET=$PT_EDGE_HMAC_SECRET
+EDGE_PORT=80
+EDGEENV
+chmod 0600 /etc/platinum/edge-proxy.env
+install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable platinum-edge-proxy
+systemctl restart platinum-edge-proxy
+sleep 2
+if ss -ltn 2>/dev/null | grep -qE ':80 '; then
+  log "edge-proxy active on :80 ✓"
+else
+  echo "[!] edge-proxy did NOT bind :80 — this host would 502 every sandbox. Aborting bring-up."
+  journalctl -u platinum-edge-proxy --no-pager -n 20 | tail -20
+  exit 5
+fi
+
 log "7/7 settle + tail agent logs"
 # Settle window: step 2 just ran a 96-core cargo build of cloud-hypervisor, so the
 # box is still hot (KSM scanning the build's pages, page-cache churn). The FIRST
