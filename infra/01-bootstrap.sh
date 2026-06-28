@@ -288,20 +288,23 @@ else
   ok "Postgres reachable on 127.0.0.1:5432"
 fi
 
-if [ "$HOST_ROLE" = "sandbox" ]; then
-  log "11/11 Bun skipped (PT_HOST_ROLE=sandbox — bun only used by CP + edge-proxy)"
+# Bun is the runtime for the control-plane AND the per-host edge-proxy. EVERY
+# sandbox host runs its OWN edge-proxy: sandbox preview HTTP is proxied
+# CP -> host.public_ip:80 (edge-proxy) -> VM, and a VM's internal_ip is only
+# reachable from its OWN host. So a sandbox host with no bun/edge-proxy leaves
+# every sandbox on it unreachable — 502 at the *.sbx edge -> sessions hang at
+# "Starting the agent". That is exactly what the old "sandbox role skips bun"
+# branch did to node-2 (pt-host-ams-2). Never skip it: install bun on every host.
+log "11/11 install Bun (control-plane + per-host edge-proxy runtime)"
+if ! command -v bun >/dev/null 2>&1; then
+  curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || {
+    echo "[!] Bun install failed — install manually: https://bun.sh/install"; exit 4;
+  }
+  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
+  ok "Bun installed → /usr/local/bin/bun ($(/usr/local/bin/bun --version))"
 else
-  log "11/11 install Bun (control plane + edge proxy runtime)"
-  if ! command -v bun >/dev/null 2>&1; then
-    curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || {
-      echo "[!] Bun install failed — install manually: https://bun.sh/install"; exit 4;
-    }
-    install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
-    ok "Bun installed → /usr/local/bin/bun ($(/usr/local/bin/bun --version))"
-  else
-    ln -sf "$(command -v bun)" /usr/local/bin/bun 2>/dev/null || true
-    ok "Bun already present ($(bun --version))"
-  fi
+  ln -sf "$(command -v bun)" /usr/local/bin/bun 2>/dev/null || true
+  ok "Bun already present ($(bun --version))"
 fi
 
 cat <<EOF
