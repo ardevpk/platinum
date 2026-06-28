@@ -264,7 +264,12 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
-	args := []string{"podman", "build", "-t", localTag, "--no-cache=false", work}
+	// --network=host: a build only needs outbound internet (apt/pip/npm), never an
+	// isolated netns. Routing RUN steps through the host net skips netavark's
+	// per-build bridge setup, which under netavark 1.4.0 intermittently races on
+	// its iptables/nft chains ("Chain already exists") and fails the whole build —
+	// a transient host glitch that then sticks as a cached build_failed template.
+	args := []string{"podman", "build", "--network=host", "-t", localTag, "--no-cache=false", work}
 	if os.Geteuid() != 0 {
 		args = append([]string{"sudo"}, args...)
 	}
@@ -363,7 +368,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// 3. podman build.
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
-	bargs := []string{"podman", "build", "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir}
+	bargs := []string{"podman", "build", "--network=host", "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir} // host net — see spec-build (avoids netavark chain race)
 	if os.Geteuid() != 0 {
 		bargs = append([]string{"sudo"}, bargs...)
 	}
