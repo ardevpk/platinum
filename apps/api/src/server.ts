@@ -803,8 +803,16 @@ app.get('/v1/capacity', async (c) => {
 
 // (GET /v1/billing/usage moved into the /v1/billing router — see src/api/billing.ts)
 
-// Prometheus exposition format. No auth (typical for scrape endpoints behind a private net).
+// Prometheus exposition format. Gated on the ADMIN_TOKEN: it exposes per-host
+// public IPs + fleet/billing intel, yet CP :3000 has NO host firewall and is ALSO
+// reachable via Caddy :443 (api.platinum.dev/metrics) — so the "behind a private
+// net" assumption never held (verified: both vectors returned 200 unauthenticated).
+// A network ACL on :3000 can't cover the Caddy vector; gating in-app does, on every
+// path. /health + /status stay public (status page). A scraper passes the admin
+// token; there's no external monitor today, so this breaks nothing.
 app.get('/metrics', async (c) => {
+  const who = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+  if (who?.role !== 'admin') return c.text('# /metrics requires the admin token\n', 401);
   const { hosts: hostsT, sandboxes: sbxT, hostCommands: hcT, billingEvents } = await import('./db/schema');
   const { sql: sqlExpr } = await import('drizzle-orm');
   const hRows = await db.execute(sqlExpr`
