@@ -805,7 +805,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       source_template_name: z.string().min(1).max(64),
       files: z.array(z.object({
         s3_key:     z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a key from /from-build/presign'),
-        guest_path: z.string().min(1).max(512).regex(/^\//, 'guest_path must be absolute'),
+        // Strict allowlist: an absolute path of [A-Za-z0-9._-/] only. The value is
+        // interpolated into the host's debugfs patch script, so a permissive check
+        // (e.g. just /^\//) would let a newline/space smuggle extra debugfs commands
+        // that run as root on the build host. No whitespace, control chars, or `..`.
+        guest_path: z.string().min(1).max(512)
+          .regex(/^\/[A-Za-z0-9._\-/]+$/, 'guest_path must be a clean absolute path ([A-Za-z0-9._-/] only)')
+          .refine((p) => !p.split('/').includes('..'), 'guest_path must not contain ".."'),
         mode:       z.number().int().min(0).max(0o177777).optional(),
       })).min(1).max(32),
     }).parse(await c.req.json());

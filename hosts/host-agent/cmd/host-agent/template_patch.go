@@ -60,8 +60,12 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 		if f.S3Key == "" || f.GuestPath == "" {
 			return nil, fmt.Errorf("template.patch: files[%d] needs s3Key and guestPath", i)
 		}
-		if !strings.HasPrefix(f.GuestPath, "/") {
-			return nil, fmt.Errorf("template.patch: files[%d] guestPath %q must be absolute", i, f.GuestPath)
+		// GuestPath is interpolated into the debugfs script (see debugfsReplaceScript),
+		// so it MUST be a clean absolute path — no whitespace/control chars (a newline
+		// smuggles extra debugfs commands that run as root here), no debugfs/shell
+		// metacharacters, no `..`. The host does not trust the CP's own validation.
+		if !guestPathRe.MatchString(f.GuestPath) || hasDotDot(f.GuestPath) {
+			return nil, fmt.Errorf("template.patch: files[%d] guestPath %q is not a clean absolute path", i, f.GuestPath)
 		}
 	}
 
@@ -125,6 +129,22 @@ func patchTemplateFiles(ctx context.Context, newTemplateID, sourceTemplateID, so
 		return nil, fmt.Errorf("template.patch: chunk-upload failed (S3 unset or upload error — see host-agent logs)")
 	}
 	return extra, nil
+}
+
+// guestPathRe is the strict allowlist for a patch target: an absolute path made of
+// [A-Za-z0-9._-] segments only. It rejects whitespace (incl. newlines/tabs), control
+// chars, and debugfs/shell metacharacters — the values guestPath is interpolated into
+// debugfsReplaceScript, so anything looser is a root-level command-injection sink.
+var guestPathRe = regexp.MustCompile(`^/[A-Za-z0-9._\-/]+$`)
+
+// hasDotDot reports whether any path segment is the parent-traversal token "..".
+func hasDotDot(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // debugfsReplaceScript builds the debugfs command script that swaps a single file
