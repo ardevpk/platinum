@@ -338,3 +338,39 @@ export async function releaseCapacity(hostId: string, cpu: number, ramMb: number
      WHERE id = ${hostId}
   `);
 }
+
+// True when `e` is a unique-violation on the per-host vsock-cid index
+// (sandboxes_host_vsock_cid_uniq). allocVsockCid probes for a free cid, but the
+// probe and the row write are not atomic: two placements onto the SAME host can
+// draw the same random cid in that gap. The per-org spawn advisory lock
+// serializes same-org spawns, so a collision only escapes cross-org (or via the
+// admin path, which skips that lock). The partial unique index is the arbiter;
+// the loser raises 23505 and must re-roll its cid rather than 500.
+export function isVsockCidCollision(e: any): boolean {
+  return e?.code === '23505'
+    && String(e?.constraint_name ?? e?.constraint ?? '').includes('host_vsock_cid');
+}
+
+// Allocate a vsock cid, run `write(cid)` to stamp it onto a row, and re-roll +
+// retry if the write loses the cid race above. `write` MUST be a single
+// standalone statement (not nested inside an open transaction): a 23505 inside
+// a tx aborts the whole tx, so the in-transaction create path retries at the tx
+// level instead (withRetry + isVsockCidCollision). Returns the cid written.
+export async function writeWithVsockCid(
+  hostId: string,
+  write: (cid: number) => Promise<unknown>,
+): Promise<number> {
+  let lastErr: any;
+  for (let i = 0; i < 5; i++) {
+    const cid = await allocVsockCid(hostId);
+    try {
+      await write(cid);
+      return cid;
+    } catch (e) {
+      lastErr = e;
+      if (!isVsockCidCollision(e)) throw e;
+      // lost the cid race with a concurrent same-host placement — re-roll
+    }
+  }
+  throw lastErr;
+}
