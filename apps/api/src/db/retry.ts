@@ -22,7 +22,7 @@ const DEFAULT_MAX = 3;
 
 export async function withRetry<T>(
   fn: () => Promise<T>,
-  opts: { max?: number; baseDelayMs?: number } = {},
+  opts: { max?: number; baseDelayMs?: number; alsoRetry?: (e: any) => boolean } = {},
 ): Promise<T> {
   const max = opts.max ?? DEFAULT_MAX;
   const base = opts.baseDelayMs ?? 25;
@@ -32,7 +32,11 @@ export async function withRetry<T>(
       return await fn();
     } catch (e: any) {
       lastErr = e;
-      if (!RETRYABLE.has(e?.code) || i === max - 1) throw e;
+      // RETRYABLE covers the always-transient SQLSTATEs; `alsoRetry` lets a
+      // caller opt a specific tx into retrying its own transient conflicts
+      // (e.g. a vsock-cid 23505, where re-running the tx draws a fresh cid).
+      const retryable = RETRYABLE.has(e?.code) || (opts.alsoRetry?.(e) ?? false);
+      if (!retryable || i === max - 1) throw e;
       // exponential backoff with jitter: 25-50, 50-100, 100-200…
       const delay = base * Math.pow(2, i) * (1 + Math.random());
       console.warn(`[db.retry] ${e.code} on attempt ${i + 1}/${max} — backing off ${delay.toFixed(0)}ms`);
