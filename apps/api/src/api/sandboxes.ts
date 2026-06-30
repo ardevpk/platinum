@@ -16,7 +16,7 @@ import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES } from '../limits';
-import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, allocVsockCid, hostCpuRefusePct } from '../scheduler';
+import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
 import { cfgBool, orgLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { REGIONS, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
@@ -1020,7 +1020,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, tx);
 
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
-    }));
+    }), { alsoRetry: isVsockCidCollision });
     } catch (e: any) {
       // Backstop for the name uniqueness race the pre-check can't cover: the
       // admin path skips the per-org advisory lock, so two concurrent admin
@@ -1028,6 +1028,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // the partial unique index. Surface that as a clean 409, not a 500.
       if (e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '').includes('org_name')) {
         return c.json({ error: `name '${raw.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: raw.name }, 409);
+      }
+      // A vsock-cid collision that survived every in-tx retry means the host is
+      // genuinely saturated — a capacity condition, not a server fault. 503.
+      if (isVsockCidCollision(e)) {
+        return c.json({ error: 'host saturated — could not allocate a vsock cid', code: 'capacity' }, 503);
       }
       throw e;
     }
@@ -1730,21 +1735,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // — caller writes data to the about-to-die VM that the new VM never sees.
     // Clear internalIp here so callers get 409 'sandbox not running' until
     // the new host-agent posts a fresh ip.
-    await db.update(sandboxes).set({
+    // schedule() handed us a cid, but the probe→write gap means a concurrent
+    // same-host placement can grab it first; re-roll on collision so this is a
+    // transparent retry instead of a 500.
+    const restoreCid = await writeWithVsockCid(sched.hostId, (cid) => db.update(sandboxes).set({
       prevHostId: sbx.hostId ?? null,
       hostId: sched.hostId,
-      vsockCid: sched.vsockCid,
+      vsockCid: cid,
       internalIp: null,
       state: 'restoring',
       errorMessage: null,
-    }).where(eq(sandboxes.id, id));
+    }).where(eq(sandboxes.id, id)));
 
     await enqueueHostCommand({
       hostId: sched.hostId, sandboxId: id, op: 'sandbox.restore_from_backup',
       payload: {
         sandboxId: id,
         s3Key:     bkKey,
-        vsockCid:  sched.vsockCid,
+        vsockCid:  restoreCid,
         cpu:       sbx.cpu,
         ramMb:     sbx.ramMb,
         gpus:      sbx.gpus ?? 0,
@@ -2217,12 +2225,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Schedule new sandbox with same shape on same host (later: any host)
     const newId = `sbx_${ulid()}`;
-    const newCid = await allocVsockCid(sbx.hostId!);
     // Reserve capacity atomically BEFORE inserting the row — fail-closed so a
     // clone (or a fork loop) can't overcommit the source host into OOM.
     const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
     if (!ok) return c.json({ error: 'host saturated — cannot place clone', code: 'capacity' }, 503);
-    await db.insert(sandboxes).values({
+    // Re-roll the vsock cid if a concurrent same-host placement grabbed it
+    // between allocVsockCid's probe and this insert (else a 23505 → 500).
+    const newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.insert(sandboxes).values({
       id: newId,
       orgId: auth.orgId,
       createdBy: auth.userId ?? null,
@@ -2230,9 +2239,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       hostId: sbx.hostId,
       state: 'resuming',
       cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb,
-      vsockCid: newCid,
+      vsockCid: cid,
       metadata: { clonedFrom: id, snapshotId: snapId },
-    });
+    }));
 
     const [tpl2] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     await enqueueHostCommand({
@@ -2293,15 +2302,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // 2. clone into a new sandbox (same shape, same host for now)
     const newId = `sbx_${ulid()}`;
-    const newCid = await allocVsockCid(sbx.hostId!);
     // Reserve capacity fail-closed before placing the fork. Snapshot above is
     // already taken; a 503 here leaves the user a usable snapshot to clone later
     // rather than overcommitting the host into OOM.
     const ok = await reserveCapacity(sbx.hostId!, { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb });
     if (!ok) return c.json({ error: 'host saturated — cannot place fork', code: 'capacity', snapshot_id: snapId }, 503);
-    await db.insert(sandboxes).values({
+    // Re-roll the vsock cid on a concurrent same-host collision (else 23505 → 500).
+    const newCid = await writeWithVsockCid(sbx.hostId!, (cid) => db.insert(sandboxes).values({
       id: newId, orgId: auth.orgId, createdBy: auth.userId ?? null, templateId: sbx.templateId, hostId: sbx.hostId,
-      state: 'resuming', cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: newCid,
+      state: 'resuming', cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb, vsockCid: cid,
       // Lineage as a first-class column so the panel can render the tree
       // without having to grep through metadata blobs.
       forkedFromId: id,
@@ -2309,7 +2318,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       envVars: (sbx as any).envVars ?? {},
       lastActivityAt: new Date(),
       metadata: { forkedFrom: id, snapshotId: snapId },
-    });
+    }));
     const [tpl3] = await db.select().from(templates).where(eq(templates.id, sbx.templateId)).limit(1);
     await enqueueHostCommand({
       hostId: sbx.hostId!, sandboxId: newId, op: 'sandbox.clone',

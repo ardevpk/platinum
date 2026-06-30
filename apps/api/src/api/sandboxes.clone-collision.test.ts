@@ -1,0 +1,88 @@
+// Differential regression test for the vsock-cid collision (R4).
+//
+// Drives the REAL clone handler over a stubbed DB whose sandbox INSERT raises a
+// 23505 on sandboxes_host_vsock_cid_uniq the FIRST time — simulating a
+// concurrent same-host placement that grabbed the cid in the probe→insert gap.
+// The clone path had NO 23505 catch before the fix, so the same test bisects the
+// two checkouts:
+//   • OLD code (pre-fix): the 23505 propagates → HTTP 500   (the bug)
+//   • NEW code (fixed):   writeWithVsockCid re-rolls the cid → retry insert
+//                         succeeds → HTTP 201                 (the fix)
+//
+// It is route-level (the in-process equivalent of curl-ing POST /:id/clone) but,
+// unlike real curl, it can DETERMINISTICALLY force the 1-in-a-million race.
+
+import { test, expect, mock } from 'bun:test';
+import { Hono } from 'hono';
+
+// ── DB stub: the cid-bearing sandbox INSERT collides once, everything else ok ──
+let sbxInsertAttempts = 0;
+let selectQueue: any[][] = [];
+const selectChain: any = {
+  from() { return this; }, where() { return this; },
+  orderBy() { return this; }, offset() { return this; },
+  limit() { return Promise.resolve(selectQueue.shift() ?? []); },
+};
+mock.module('../db/client', () => ({
+  db: {
+    select: () => selectChain,
+    execute: async () => [],                      // allocVsockCid probe → cid looks free
+    insert: () => ({
+      values: async (v: any) => {
+        // Only the sandbox row carries a top-level vsockCid; host_commands and
+        // audit rows do not — so this fires on exactly the cid-bearing insert.
+        if (v && 'vsockCid' in v) {
+          sbxInsertAttempts++;
+          if (sbxInsertAttempts === 1) {
+            // postgres-js raises an Error instance with .code/.constraint_name;
+            // the server's onError turns any uncaught Error into a 500.
+            const e: any = new Error('duplicate key value violates unique constraint "sandboxes_host_vsock_cid_uniq"');
+            e.code = '23505';
+            e.constraint_name = 'sandboxes_host_vsock_cid_uniq';
+            throw e;
+          }
+        }
+        return undefined;
+      },
+      onConflictDoNothing: () => ({}),
+    }),
+    update: () => ({ set: () => ({ where: async () => undefined }) }),
+    transaction: async (cb: any) => cb({}),
+  },
+  sql: {}, url: '',
+}));
+
+// Capacity reservation is not what we're testing — stub it true so it never
+// touches the DB. allocVsockCid / writeWithVsockCid stay REAL.
+const actualSched = await import('../scheduler');
+mock.module('../scheduler', () => ({ ...actualSched, reserveCapacity: async () => true }));
+
+const { sandboxesRoute } = await import('./sandboxes');
+
+const ORG = 'org_clone';
+const app = new Hono();
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKeyId: 'key_x', userId: 'usr_x' }); await next(); });
+// Mirror server.ts: an uncaught error becomes a generic 500 — exactly the bug.
+app.onError((err: any, c: any) => {
+  if (err?.name === 'ZodError') return c.json({ error: 'bad', code: 'bad_request' }, 400);
+  return c.json({ error: String(err?.message ?? err), code: 'internal' }, 500);
+});
+app.route('/', sandboxesRoute);
+
+test('clone survives a vsock-cid collision: re-rolls and does NOT 500', async () => {
+  sbxInsertAttempts = 0;
+  // loadSbx → [sbx]; snapshot ownership check → [{id}]; templates → [tpl]
+  selectQueue = [
+    [{ id: 'sbx_src', orgId: ORG, templateId: 'tpl_1', hostId: 'host_1', cpu: 1, ramMb: 512, diskGb: 2, state: 'running', deletedAt: null }],
+    [{ id: 'snap_1' }],
+    [{ id: 'tpl_1', kernelPath: '/k', rootfsPath: '/r' }],
+  ];
+  const res = await app.request('/sbx_src/clone', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ snapshot_id: 'snap_1' }),
+  });
+  // Logged on BOTH checkouts so the bisection is visible regardless of pass/fail.
+  console.log(`[clone-collision] HTTP status = ${res.status}  (sandbox insert attempts = ${sbxInsertAttempts})`);
+  expect(res.status).not.toBe(500);  // OLD code returns 500 here — the bug
+  expect(res.status).toBe(201);      // NEW code re-rolls → success
+});
