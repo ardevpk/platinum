@@ -1,0 +1,147 @@
+// Multi-host data-layer test track — (4) scheduler PLACEMENT + per-host CEILING.
+//
+// The candidate gate in tryAllocateOnAnyHost (scheduler.ts:96-122) is the single
+// thing standing between "place a sandbox" and "overcommit a host / ship a box to
+// a dead host / herd every spawn onto one box". This test pins it two ways, the
+// same belt-and-suspenders shape as scheduler.region.test.ts:
+//   (1) SOURCE guard — the real predicate must keep every load-bearing exclusion
+//       (catches a silent removal; runs everywhere, no DB).
+//   (2) BEHAVIORAL — replicate the EXACT candidate WHERE + locality ORDER BY
+//       against a throwaway table of synthetic hosts and assert which are
+//       placeable + the ordering. DB-gated (runs on the CP / CI). Creates only a
+//       `_pt_sched_place_<pid>` temp table — never touches the live `hosts` row.
+//
+// Run: `bun test src/scheduler.placement.test.ts`
+import { test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import postgres from 'postgres';
+import { sql } from 'drizzle-orm';
+import { drizzle } from 'drizzle-orm/postgres-js';
+import { url } from './db/client';
+
+const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
+
+// ── (1) SOURCE GUARDS ────────────────────────────────────────────────────────
+// If any clause below is renamed/removed, the behavioral replica drifts from the
+// real scheduler and silently stops testing reality — so fail loudly here first.
+test('scheduler candidate gate keeps every load-bearing exclusion', () => {
+  const need: [RegExp, string][] = [
+    [/state = 'ready'/, 'only place on ready hosts'],
+    [/\(ram_total_mb - ram_allocated_mb\)\s*>=/, 'strict free-RAM ceiling (no RAM overcommit)'],
+    [/\(disk_total_gb - disk_allocated_gb\)\s*>=/, 'strict free-disk gate'],
+    [/extract\(epoch from now\(\) - last_heartbeat\) < 30/, 'fresh-heartbeat (30s) gate'],
+    [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
+    [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
+    [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
+  ];
+  for (const [re, why] of need) expect(re.test(SRC), `scheduler.ts must keep: ${why}`).toBe(true);
+});
+
+const DB_OK = await (async () => {
+  try { const p = postgres(url, { max: 1, connect_timeout: 3, idle_timeout: 1 }); await p`SELECT 1`; await p.end(); return true; }
+  catch { return false; }
+})();
+if (!DB_OK) console.warn('[scheduler.placement.test] no DB — skipping behavioral checks (run on CP/CI)');
+
+// Config defaults the real query reads: overcommit.cpu_alloc_ratio=1.0 (RAM/disk
+// strict), overcommit.host_cpu_refuse_pct=85. Mirror as literals so the replica
+// matches production placement exactly.
+const RATIO = 1.0, REFUSE = 85;
+const REQ = { cpu: 2, ramMb: 6144, diskGb: 10 };   // a typical kortix box
+
+const COLS = 'id,state,region,family,cpu_total,cpu_allocated,ram_total_mb,ram_allocated_mb,disk_total_gb,disk_allocated_gb,gpu_total,gpu_allocated,last_heartbeat,proxy_reachable,metadata';
+
+async function withTable(fn: (db: ReturnType<typeof drizzle>, pg: postgres.Sql, T: string, id: ReturnType<typeof sql.identifier>) => Promise<void>) {
+  const pg = postgres(url, { max: 2, connect_timeout: 5 });
+  const db = drizzle(pg);
+  const T = `_pt_sched_place_${process.pid}_${Math.floor(performance.now())}`;
+  const id = sql.identifier(T);
+  try {
+    await pg.unsafe(`CREATE TABLE ${T} (
+      id text, state text, region text, family text,
+      cpu_total int, cpu_allocated int, ram_total_mb int, ram_allocated_mb int,
+      disk_total_gb int, disk_allocated_gb int, gpu_total int, gpu_allocated int,
+      last_heartbeat timestamptz, proxy_reachable boolean, metadata jsonb)`);
+    await fn(db, pg, T, id);
+  } finally {
+    await pg.unsafe(`DROP TABLE IF EXISTS ${T}`).catch(() => {});
+    await pg.end();
+  }
+}
+
+// EXACT candidate WHERE from scheduler.ts:98-122 (datacenters=['nl-ams'], no
+// exclude/family/snapshot prefs) against the throwaway table.
+function placeable(id: ReturnType<typeof sql.identifier>, dcs: string[]) {
+  return sql`
+    SELECT id FROM ${id}
+    WHERE state = 'ready'
+      AND (cpu_total * ${RATIO} - cpu_allocated) >= ${REQ.cpu}
+      AND (ram_total_mb - ram_allocated_mb) >= ${REQ.ramMb}
+      AND (disk_total_gb - disk_allocated_gb) >= ${REQ.diskGb}
+      AND (gpu_total - gpu_allocated) >= 0
+      AND region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])
+      AND extract(epoch from now() - last_heartbeat) < 30
+      AND COALESCE((metadata->>'cpu_used_pct')::float, 100) < ${REFUSE}
+      AND COALESCE(proxy_reachable, true)
+    ORDER BY id`;
+}
+
+test.skipIf(!DB_OK)('only a ready+capable+fresh+unsaturated+reachable in-region host is placeable', async () => {
+  await withTable(async (db, _pg, _T, id) => {
+    const base = { state: 'ready', region: 'nl-ams', family: '', cpu_total: 240, cpu_allocated: 0,
+      ram_total_mb: 386303, ram_allocated_mb: 0, disk_total_gb: 5935, disk_allocated_gb: 0,
+      gpu_total: 0, gpu_allocated: 0, hb: 'now()', reach: true, meta: '{"cpu_used_pct":5}' } as const;
+    // one fully-placeable baseline + one host per exclusion reason (each fails
+    // for EXACTLY one gate, so the expected survivor is unambiguous).
+    const rows = [
+      { ...base, id: 'ok' },
+      { ...base, id: 'ram_full', ram_allocated_mb: 386303 - 4096 },     // free 4 GB < 6 GB req  → strict RAM ceiling
+      { ...base, id: 'disk_full', disk_allocated_gb: 5935 - 5 },        // free 5 GB < 10 GB req → strict disk
+      { ...base, id: 'cpu_over', cpu_allocated: 239 },                  // 240*1 - 239 = 1 < 2   → CPU (ratio=1)
+      { ...base, id: 'cpu_sat', meta: '{"cpu_used_pct":90}' },          // 90 >= 85              → saturation
+      { ...base, id: 'cpu_missing', meta: '{}' },                       // NULL→100 >= 85        → fail-CLOSED
+      { ...base, id: 'unreachable', reach: false },                     //                       → reachability
+      { ...base, id: 'draining', state: 'draining' },                   //                       → not ready
+      { ...base, id: 'stale', hb: "now() - interval '60 seconds'" },    // 60s > 30s             → stale heartbeat
+      { ...base, id: 'wrong_region', region: 'fr-par' },               // not in [nl-ams]       → region
+    ];
+    for (const r of rows) {
+      await db.execute(sql`INSERT INTO ${id} (${sql.raw(COLS)}) VALUES (
+        ${r.id},${r.state},${r.region},${r.family},${r.cpu_total},${r.cpu_allocated},${r.ram_total_mb},${r.ram_allocated_mb},
+        ${r.disk_total_gb},${r.disk_allocated_gb},${r.gpu_total},${r.gpu_allocated},${sql.raw(r.hb)},${r.reach},${r.meta}::jsonb)`);
+    }
+    const got = (await db.execute(placeable(id, ['nl-ams']))) as any[];
+    expect(got.map((x) => x.id)).toEqual(['ok']);   // every other host excluded for exactly one gate
+  });
+});
+
+test.skipIf(!DB_OK)('template-locality outranks an equally-idle host (deterministic boost beats the random lottery)', async () => {
+  await withTable(async (db, _pg, _T, id) => {
+    const TPL = 'org_x__kortix-default-abc';
+    // two equally-idle, equally-free, both-placeable hosts; only `local` carries
+    // the rootfs (templatePresence hasRootfs=true). The locality CASE (DESC) must
+    // rank it first on EVERY draw despite the random() term in the weight.
+    const common = "'ready','nl-ams','',240,0,386303,0,5935,0,0,0, now(), true";
+    await db.execute(sql`INSERT INTO ${id} (${sql.raw(COLS)}) VALUES
+      ('local', ${sql.raw(common)}, ${JSON.stringify({ cpu_used_pct: 5, templatePresence: { templates: [{ name: TPL, hasRootfs: true }] } })}::jsonb),
+      ('remote',${sql.raw(common)}, ${JSON.stringify({ cpu_used_pct: 5, templatePresence: { templates: [] } })}::jsonb)`);
+
+    // EXACT locality ORDER BY from scheduler.ts:162-177.
+    const order = sql`
+      SELECT id FROM ${id}
+      ORDER BY
+        (CASE WHEN EXISTS (
+           SELECT 1 FROM jsonb_array_elements(COALESCE(metadata->'templatePresence'->'templates', '[]'::jsonb)) p
+            WHERE p->>'name' = ${TPL} AND (p->>'hasRootfs')::boolean = true
+        ) THEN 1 ELSE 0 END) DESC,
+        ( power(GREATEST(100.0 - COALESCE((metadata->>'cpu_used_pct')::float, 100), 1)::float, 2)
+          * ((GREATEST(ram_total_mb - ram_allocated_mb, 1)::float * 100.0) / GREATEST(ram_total_mb, 1)::float)
+          * random() ) DESC
+      LIMIT 1`;
+    for (let i = 0; i < 25; i++) {
+      const top = (await db.execute(order)) as any[];
+      expect(top[0]?.id, 'host carrying the rootfs must always win the locality boost').toBe('local');
+    }
+  });
+});
