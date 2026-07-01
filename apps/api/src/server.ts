@@ -1059,15 +1059,16 @@ app.get('/', (c) => c.json({
   docs: 'https://github.com/kortix-ai/platinum',
 }));
 
-// OpenAPI 3.1 spec — AUTO-GENERATED from the live Hono route table (app.routes)
-// so it can NEVER drift from the actual routes; hand-authored request/response
-// schemas are merged per-op from src/openapi/overlay.json. Built once (routes are
-// static after boot) + cached. Let users generate clients with openapi-generator,
-// Postman, curl-vsplugin, etc. (Same URL Daytona uses: /openapi.json.)
-let openapiSpec: ReturnType<typeof generateOpenApi> | null = null;
-app.get('/openapi.json', (c) => {
-  openapiSpec ??= generateOpenApi(app);
-  return c.json(openapiSpec, 200, { 'cache-control': 'public, max-age=300' });
+// OpenAPI 3.1 spec — AUTO-GENERATED (100%, no hand-authoring) from the live Hono
+// route table. Written to apps/api/openapi.json at DEPLOY (the boot writer below)
+// and served as that static file — NOT computed per request. Falls back to a live
+// gen only if the file isn't present yet (first request before the boot write). Users can
+// generate clients with openapi-generator, Postman, etc. (Same URL as Daytona.)
+const OPENAPI_PATH = import.meta.dir + '/../openapi.json';
+app.get('/openapi.json', async (c) => {
+  const f = Bun.file(OPENAPI_PATH);
+  if (await f.exists()) return new Response(f, { headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' } });
+  return c.json(generateOpenApi(app), 200, { 'cache-control': 'public, max-age=60' });
 });
 
 // Cover image referenced from landing OG / twitter cards. Lives at the repo
@@ -1375,6 +1376,17 @@ const server = Bun.serve({
     },
   },
 });
+
+// Generate + write the OpenAPI spec once at boot (i.e. on every deploy), so
+// GET /openapi.json serves a static, always-fresh file instead of computing it
+// per request. All routes are registered by this point.
+if (import.meta.main) {
+  try {
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(OPENAPI_PATH, JSON.stringify(generateOpenApi(app), null, 2));
+    console.log('[openapi] generated', OPENAPI_PATH);
+  } catch (e: any) { console.warn('[openapi] write failed:', e?.message ?? e); }
+}
 
 // Per-instance private health port for blue-green deploys. The main port is
 // shared across the blue and green instances via SO_REUSEPORT, so a probe to it
