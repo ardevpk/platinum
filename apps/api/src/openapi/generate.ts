@@ -1,28 +1,32 @@
-// Auto-generate the OpenAPI 3.1 spec FROM Hono's live route table (`app.routes`),
-// so it can NEVER drift from the actual routes — the whole point.
+// Auto-generate the OpenAPI 3.1 spec ENTIRELY from Hono's live route table
+// (app.routes). Nothing is hand-authored — no overlay — so it can never drift.
+// Written at deploy/build (scripts/gen-openapi.ts -> apps/api/openapi.json); the
+// server also warms + writes it once at boot. NOT computed per request.
 //
-// - Every registered HTTP route is emitted (deduped, `:param` -> `{param}`,
-//   trailing `*` -> `{path}`), so a new route can't be silently undocumented.
-// - Hand-authored richness (request/response schemas, summaries) lives in
-//   `overlay.json` and is merged in per-operation; a route with no overlay entry
-//   still appears as a typed skeleton flagged `x-undocumented`.
-// - An overlay entry whose route no longer exists is simply not emitted (and is
-//   reported as `stale` by routeCoverage() so the drift test can flag it).
-//
-// Served live at GET /openapi.json (built once from the route table, cached).
+// Scope: documents every route (path, method, path params, auth) but NOT request/
+// response body schemas — those aren't wired to the routes today (routes validate
+// with inline zod `.parse()`, not @hono/zod-openapi). Adding body schemas would
+// require migrating routes to @hono/zod-openapi (a separate, larger change).
 import type { Hono } from 'hono';
-import defaultOverlay from './overlay.json';
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
-type Overlay = { openapi?: string; info?: unknown; servers?: unknown; security?: unknown; tags?: unknown; components?: unknown; paths?: Record<string, Record<string, unknown>> };
+const INFO = {
+  title: 'Platinum API',
+  version: '0.1.0',
+  description: 'Sandbox cloud for AI agents — Cloud Hypervisor microVMs on bare metal. E2B-SDK drop-in compatible.',
+};
+const SERVERS = [
+  { url: process.env.PT_API_URL || 'https://api.platinum.dev', description: 'Production' },
+  { url: 'http://127.0.0.1:3000', description: 'Local' },
+];
+
 type LiveOp = { method: string; path: string; params: string[] };
 
-// Hono ':id' -> '{id}', trailing '*' -> '{path}' (catch-all proxy routes).
+// Hono ':id' -> '{id}' (incl. a regex constraint `:name{re}` -> {name}); '*' -> '{path}'.
 function toOpenApiPath(honoPath: string): { path: string; params: string[] } {
   const params: string[] = [];
   const path = honoPath.split('/').map((seg) => {
-    // Hono param, incl. a regex constraint `:name{re}` — keep only the name.
     if (seg.startsWith(':')) { const name = seg.slice(1).split('{')[0].replace(/[?*]/g, ''); params.push(name); return `{${name}}`; }
     if (seg === '*') { params.push('path'); return '{path}'; }
     return seg;
@@ -51,7 +55,7 @@ function operationId(method: string, path: string): string {
   return method.toLowerCase() + base.charAt(0).toUpperCase() + base.slice(1);
 }
 
-/** Deduped list of real HTTP operations the app serves (skips ALL/HEAD/OPTIONS middleware). */
+/** Deduped list of real HTTP operations the app serves (skips ALL/HEAD/OPTIONS + non-API static routes). */
 export function liveOps(app: Hono<any>): LiveOp[] {
   const seen = new Set<string>();
   const out: LiveOp[] = [];
@@ -68,54 +72,34 @@ export function liveOps(app: Hono<any>): LiveOp[] {
   return out;
 }
 
-export function generateOpenApi(app: Hono<any>, overlay: Overlay = defaultOverlay as Overlay): Record<string, unknown> {
-  const ovPaths = overlay.paths ?? {};
+export function generateOpenApi(app: Hono<any>): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
-
   for (const { method, path, params } of liveOps(app)) {
     const m = method.toLowerCase();
-    (paths[path] ??= {});
-    const ovOp = ovPaths[path]?.[m];
-    if (ovOp) {
-      paths[path][m] = ovOp;                                  // hand-authored richness, verbatim
-    } else {
-      const secured = path.startsWith('/v1') || path.startsWith('/internal');
-      paths[path][m] = {
-        tags: [tagFor(path)],
-        summary: `${method} ${path}`,
-        operationId: operationId(method, path),
-        ...(params.length ? { parameters: params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } })) } : {}),
-        security: secured ? [{ bearerAuth: [] }] : [],
-        responses: { '200': { description: 'OK' }, ...(secured ? { '401': { description: 'Unauthorized' } } : {}) },
-        'x-undocumented': true,                                 // add a real definition in overlay.json
-      };
-    }
+    const secured = path.startsWith('/v1') || path.startsWith('/internal');
+    (paths[path] ??= {})[m] = {
+      tags: [tagFor(path)],
+      summary: `${method} ${path}`,
+      operationId: operationId(method, path),
+      ...(params.length ? { parameters: params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } })) } : {}),
+      ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
+      responses: { '200': { description: 'OK' }, ...(secured ? { '401': { description: 'Unauthorized' } } : {}) },
+    };
   }
-
   const sortedPaths: Record<string, Record<string, unknown>> = {};
   for (const p of Object.keys(paths).sort()) sortedPaths[p] = paths[p];
-
   return {
-    openapi: overlay.openapi ?? '3.1.0',
-    ...(overlay.info ? { info: overlay.info } : {}),
-    ...(overlay.servers ? { servers: overlay.servers } : {}),
-    ...(overlay.security ? { security: overlay.security } : {}),
-    ...(overlay.tags ? { tags: overlay.tags } : {}),
-    ...(overlay.components ? { components: overlay.components } : {}),
+    openapi: '3.1.0',
+    info: INFO,
+    servers: SERVERS,
+    security: [{ bearerAuth: [] }],
+    components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } } },
     paths: sortedPaths,
   };
 }
 
-/** Drift report: which live routes lack an overlay entry (skeletons), and which
- *  overlay entries no longer map to a live route (stale — should be removed). */
-export function routeCoverage(app: Hono<any>, overlay: Overlay = defaultOverlay as Overlay) {
-  const ovPaths = overlay.paths ?? {};
+/** Every operation the app serves (for tests / diagnostics). */
+export function routeCoverage(app: Hono<any>) {
   const live = liveOps(app);
-  const liveSet = new Set(live.map((o) => `${o.method.toLowerCase()} ${o.path}`));
-  const undocumented = live.filter((o) => !ovPaths[o.path]?.[o.method.toLowerCase()]).map((o) => `${o.method} ${o.path}`);
-  const stale: string[] = [];
-  for (const [p, ops] of Object.entries(ovPaths)) {
-    for (const m of Object.keys(ops)) if (!liveSet.has(`${m} ${p}`)) stale.push(`${m.toUpperCase()} ${p}`);
-  }
-  return { total: live.length, documented: live.length - undocumented.length, undocumented, stale };
+  return { total: live.length, operations: live.map((o) => `${o.method} ${o.path}`).sort() };
 }
