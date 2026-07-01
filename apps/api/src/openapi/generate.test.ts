@@ -78,3 +78,19 @@ test('unsecured public route (/health) skeleton carries no bearer security', () 
   expect(spec.paths['/health'].get.security).toEqual([]);
   expect(spec.paths['/health'].get.tags).toEqual(['ops']);
 });
+
+test('Hono regex params are stripped + static/docs/well-known routes excluded', () => {
+  const app = new Hono()
+    .get('/health', (c) => c.text('ok'))
+    .get('/v1/items/:id{[0-9]+}', (c) => c.text('item'))     // regex-constrained param
+    .get('/install.sh', (c) => c.text('#!/bin/sh'))          // static asset
+    .get('/docs/:slug{.+\\.md}', (c) => c.text('doc'))       // docs
+    .get('/.well-known/thing.json', (c) => c.text('{}'));    // well-known
+  const paths = Object.keys((generateOpenApi(app) as any).paths);
+  expect(paths).toContain('/v1/items/{id}');                 // regex stripped to {id}
+  expect(paths.some((p) => /\[0-9\]|\{id\[/.test(p))).toBe(false);
+  expect(paths).not.toContain('/install.sh');
+  expect(paths.some((p) => p.startsWith('/docs'))).toBe(false);
+  expect(paths.some((p) => p.startsWith('/.well-known'))).toBe(false);
+  expect(paths).toContain('/health');                        // real ops route kept
+});
