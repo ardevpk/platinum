@@ -2,6 +2,7 @@
 
 import { Hono } from 'hono';
 import { db, sql, preflightDB } from './db/client';
+import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import { authRoute } from './api/auth';
@@ -955,16 +956,15 @@ app.get('/', (c) => c.json({
   docs: 'https://github.com/kortix-ai/platinum',
 }));
 
-// OpenAPI 3.1 spec — let users generate clients with openapi-generator, Postman,
-// curl-vsplugin, etc. Same place Daytona puts theirs (/docs/openapi.json).
-app.get('/openapi.json', async (c) => {
-  for (const base of ['./', './apps/api/']) {
-    const file = Bun.file(`${base}openapi.json`);
-    if (await file.exists()) return new Response(file, {
-      headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' },
-    });
-  }
-  return c.notFound();
+// OpenAPI 3.1 spec — AUTO-GENERATED from the live Hono route table (app.routes)
+// so it can NEVER drift from the actual routes; hand-authored request/response
+// schemas are merged per-op from src/openapi/overlay.json. Built once (routes are
+// static after boot) + cached. Let users generate clients with openapi-generator,
+// Postman, curl-vsplugin, etc. (Same URL Daytona uses: /openapi.json.)
+let openapiSpec: ReturnType<typeof generateOpenApi> | null = null;
+app.get('/openapi.json', (c) => {
+  openapiSpec ??= generateOpenApi(app);
+  return c.json(openapiSpec, 200, { 'cache-control': 'public, max-age=300' });
 });
 
 // Cover image referenced from landing OG / twitter cards. Lives at the repo
