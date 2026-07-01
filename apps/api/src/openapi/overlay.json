@@ -3,12 +3,12 @@
   "info": {
     "title": "Platinum API",
     "version": "0.1.0",
-    "description": "Sandbox cloud for AI agents \u2014 Cloud Hypervisor microVMs on bare metal. E2B-SDK drop-in compatible.\n\nSee `/llms.txt` for an LLM-friendly summary and `research/{daytona,e2b}-features.md` for the parity matrix."
+    "description": "Sandbox cloud for AI agents — Cloud Hypervisor microVMs on bare metal. E2B-SDK drop-in compatible.\n\nSee `/llms.txt` for an LLM-friendly summary and `research/{daytona,e2b}-features.md` for the parity matrix."
   },
   "servers": [
     {
-      "url": "http://51.159.202.231:3000",
-      "description": "Live trial deployment"
+      "url": "https://api.platinum.dev",
+      "description": "Production"
     },
     {
       "url": "http://127.0.0.1:3000",
@@ -344,7 +344,7 @@
           },
           "cwd": {
             "type": "string",
-            "description": "Updated cwd after the exec \u2014 `cd` inside the cmd survives."
+            "description": "Updated cwd after the exec — `cd` inside the cmd survives."
           }
         }
       },
@@ -699,8 +699,8 @@
         "tags": [
           "sandboxes"
         ],
-        "summary": "Code interpreter \u2014 python/bash/node. `lang` falls back to sandbox.language.",
-        "description": "Runs a `code` STRING via the given interpreter. One of three exec surfaces \u2014 see POST /v1/sandboxes/{id}/exec for the cmd-shape comparison (argv array vs code string vs session shell line). Strictly synchronous: a backgrounded child does not outlive the response.",
+        "summary": "Code interpreter — python/bash/node. `lang` falls back to sandbox.language.",
+        "description": "Runs a `code` STRING via the given interpreter. One of three exec surfaces — see POST /v1/sandboxes/{id}/exec for the cmd-shape comparison (argv array vs code string vs session shell line). Strictly synchronous: a backgrounded child does not outlive the response.",
         "requestBody": {
           "required": true,
           "content": {
@@ -810,10 +810,19 @@
     },
     "/v1/sandboxes/{id}/resize": {
       "parameters": [
-        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
       ],
       "post": {
-        "tags": [ "sandboxes" ],
+        "tags": [
+          "sandboxes"
+        ],
         "summary": "Resize a STOPPED sandbox (cold-boots it at the new size)",
         "description": "Changes cpu / ram_mb / disk_gb and cold-boots the sandbox at the new size. The sandbox MUST be stopped (409 sandbox_not_stopped otherwise). Daytona semantics: resize = restart — the DISK is preserved, in-memory state is not. disk_gb may only grow. cpu/ram_mb are floored at the template minimum. Capacity for the new size is reserved fail-closed (503 capacity if the host is full). Provide at least one field.",
         "requestBody": {
@@ -823,19 +832,40 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "cpu":     { "type": "integer", "minimum": 1, "maximum": 16 },
-                  "ram_mb":  { "type": "integer", "minimum": 128, "maximum": 32768 },
-                  "disk_gb": { "type": "integer", "minimum": 1, "maximum": 100, "description": "May only grow vs the current size." }
+                  "cpu": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16
+                  },
+                  "ram_mb": {
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 32768
+                  },
+                  "disk_gb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "May only grow vs the current size."
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "starting at the new size — poll GET /v1/sandboxes/{id} until state=running" },
-          "400": { "description": "no fields, no-op, disk shrink (disk_shrink_unsupported), or below template minimum" },
-          "409": { "description": "sandbox not stopped (sandbox_not_stopped) or a concurrent start/resize (operation_in_progress)" },
-          "503": { "description": "host saturated — cannot fit the new size (capacity)" }
+          "200": {
+            "description": "starting at the new size — poll GET /v1/sandboxes/{id} until state=running"
+          },
+          "400": {
+            "description": "no fields, no-op, disk shrink (disk_shrink_unsupported), or below template minimum"
+          },
+          "409": {
+            "description": "sandbox not stopped (sandbox_not_stopped) or a concurrent start/resize (operation_in_progress)"
+          },
+          "503": {
+            "description": "host saturated — cannot fit the new size (capacity)"
+          }
         }
       }
     },
@@ -1189,7 +1219,7 @@
         "tags": [
           "sandboxes"
         ],
-        "summary": "WebSocket \u2192 in-VM PTY (xterm.js compatible)",
+        "summary": "WebSocket → in-VM PTY (xterm.js compatible)",
         "responses": {
           "101": {
             "description": "upgraded to ws"
@@ -2274,7 +2304,7 @@
                     "minimum": 1,
                     "maximum": 500,
                     "default": 1,
-                    "description": "Volume size in GiB. Backed by a dedicated per-volume ext4 file on the host \u2014 isolated per volume, NOT shared."
+                    "description": "Volume size in GiB. Backed by a dedicated per-volume ext4 file on the host — isolated per volume, NOT shared."
                   },
                   "mount_path": {
                     "type": "string",
@@ -2283,14 +2313,14 @@
                   },
                   "sandbox_id": {
                     "type": "string",
-                    "description": "Attach to this sandbox (pins to its host) and auto-mount if it's running \u2014 zero-to-mounted in one call. Omit + host_id to just create."
+                    "description": "Attach to this sandbox (pins to its host) and auto-mount if it's running — zero-to-mounted in one call. Omit + host_id to just create."
                   },
                   "host_id": {
                     "type": "string",
                     "description": "Pin to a specific host instead of a sandbox. v1 volumes are host-local (single-host)."
                   }
                 },
-                "description": "Create a persistent, per-sandbox-isolated volume. Prefer this over /mnt/pt-share for app data \u2014 a volume is a dedicated sized ext4 file, isolated and quota'd by its size; the share is unquota'd."
+                "description": "Create a persistent, per-sandbox-isolated volume. Prefer this over /mnt/pt-share for app data — a volume is a dedicated sized ext4 file, isolated and quota'd by its size; the share is unquota'd."
               }
             }
           }
