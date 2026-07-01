@@ -22,11 +22,20 @@ type LiveOp = { method: string; path: string; params: string[] };
 function toOpenApiPath(honoPath: string): { path: string; params: string[] } {
   const params: string[] = [];
   const path = honoPath.split('/').map((seg) => {
-    if (seg.startsWith(':')) { const name = seg.slice(1).replace(/[{}?*]/g, ''); params.push(name); return `{${name}}`; }
+    // Hono param, incl. a regex constraint `:name{re}` — keep only the name.
+    if (seg.startsWith(':')) { const name = seg.slice(1).split('{')[0].replace(/[?*]/g, ''); params.push(name); return `{${name}}`; }
     if (seg === '*') { params.push('path'); return '{path}'; }
     return seg;
   }).join('/');
   return { path: path || '/', params };
+}
+
+// Static assets / docs / well-known are served by the same Hono app but aren't API
+// operations — keep them out of the client-facing spec.
+function isApiRoute(path: string): boolean {
+  if (/\.(sh|png|jpe?g|ico|txt|md|css|js|map|woff2?|svg)$/i.test(path)) return false;
+  if (/^\/(docs|\.well-known|_admin|dashboard|assets|static|public)(\/|$)/.test(path)) return false;
+  return true;
 }
 
 function tagFor(path: string): string {
@@ -50,6 +59,7 @@ export function liveOps(app: Hono<any>): LiveOp[] {
     const method = r.method.toUpperCase();
     if (!HTTP_METHODS.has(method)) continue;
     const { path, params } = toOpenApiPath(r.path);
+    if (!isApiRoute(path)) continue;
     const key = `${method} ${path}`;
     if (seen.has(key)) continue;
     seen.add(key);
