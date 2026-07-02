@@ -49,13 +49,33 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
       return limit > 0 ? scroll / limit : 0;
     };
 
+    // On mobile the journey is a pinned backdrop; once the opaque content has
+    // fully scrolled over it (past the runway) we hide it, so later sections
+    // sit on pure black instead of showing the purple journey bleeding
+    // through any seam. Desktop always keeps the journey visible.
+    const aside = document.querySelector<HTMLElement>('.pt-left');
+    const syncBackdrop = (scroll: number) => {
+      if (!aside) return;
+      const runway = runwayRef.current;
+      const covered = isMobile() && !!runway && scroll >= runway.offsetHeight;
+      aside.classList.toggle('pt-journey-covered', covered);
+    };
+
+    const publish = (scroll: number, limit: number) => {
+      setProgress(progressFor(scroll, limit));
+      syncBackdrop(scroll);
+    };
+
     if (reduced) {
       const onScroll = () => {
-        setProgress(progressFor(wrapper.scrollTop, wrapper.scrollHeight - wrapper.clientHeight));
+        publish(wrapper.scrollTop, wrapper.scrollHeight - wrapper.clientHeight);
       };
       wrapper.addEventListener('scroll', onScroll, { passive: true });
       onScroll();
-      return () => wrapper.removeEventListener('scroll', onScroll);
+      return () => {
+        wrapper.removeEventListener('scroll', onScroll);
+        aside?.classList.remove('pt-journey-covered');
+      };
     }
 
     const lenis = new Lenis({
@@ -66,7 +86,7 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
     });
     setLenis(lenis as unknown as Parameters<typeof setLenis>[0]);
     lenis.on('scroll', ({ scroll, limit }: { scroll: number; limit: number }) => {
-      setProgress(progressFor(scroll, limit));
+      publish(scroll, limit);
     });
 
     let raf = 0;
@@ -80,6 +100,7 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
       cancelAnimationFrame(raf);
       setLenis(null);
       lenis.destroy();
+      aside?.classList.remove('pt-journey-covered');
     };
   }, []);
 

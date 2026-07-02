@@ -328,4 +328,20 @@
     background: var(--pt-950);
     border-top: var(--pt-hair);
   }
+
+  /* once the content has fully covered the journey, hide the backdrop so the
+   * later sections read as pure black (no purple journey bleeding through) */
+  .landing-root .pt-left.pt-journey-covered { visibility: hidden; }
+
+  /* the 3-column feature grid doesn't fit a phone — stack it (overrides the
+   * inline grid-template-columns, hence !important) */
+  .landing-root .pt-feature-grid { grid-template-columns: 1fr !important; }
+
+  /* the section nav is wider than a phone — let it scroll sideways instead of
+   * clipping the last tabs. Keep each tab at its natural width and drop the
+   * spacer that would otherwise push the CTA off-screen. */
+  .landing-root .pt-tabbar { overflow-x: auto; overflow-y: hidden; }
+  .landing-root .pt-tabbar::-webkit-scrollbar { height: 0; }
+  .landing-root .pt-tabbar > * { flex: 0 0 auto !important; }
+  .landing-root .pt-tabbar-spacer { display: none !important; }
 }
