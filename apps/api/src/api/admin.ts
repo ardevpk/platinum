@@ -180,6 +180,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const infraCost = burnUsdHr * hours;   // approx: current fleet burn × window
     const pnl = (rev: number) => ({ revenue_usd: rev, infra_cost_usd: infraCost, profit_usd: rev - infraCost, margin_pct: rev > 0 ? ((rev - infraCost) / rev) * 100 : 0 });
     const perHr = (p: { cpu: number; ram: number; storage: number }) => ({ cpu: (p.cpu * 3600) / 1e6, ram: (p.ram * 3600) / 1e6, storage: p.storage / 1e6 });
+    // per-bucket revenue for the chart (historical, cluster-wide, using the price
+    // frozen on each event) + the live per-host cost list for the inline editor.
+    const bucket = hours <= 48 ? 'hour' : 'day';
+    const seriesRows = (await db.execute(sql`
+      SELECT date_trunc(${bucket}, ts) AS bucket,
+             SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
+                      ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
+        FROM billing_events
+       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL
+       GROUP BY 1 ORDER BY 1
+    `)) as any[];
+    const hostRows = (await db.execute(sql`
+      SELECT id, provider, provider_sku, provider_region, state, cpu_total, ram_total_mb, disk_total_gb,
+             COALESCE(price_per_hour_cents,0)::int AS price_per_hour_cents,
+             COALESCE(lifetime_cost_cents,0)::int AS lifetime_cost_cents
+        FROM hosts WHERE state NOT IN ('lost','gone') ORDER BY price_per_hour_cents DESC NULLS LAST, id
+    `)) as any[];
     return c.json({
       generated_at: new Date().toISOString(),
       window_hours: hours,
@@ -206,6 +223,17 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         target: pnl(revUsd(target)),
         daytona_equivalent_revenue_usd: revUsd(day),
       },
+      series: {
+        bucket,
+        infra_cost_per_bucket_usd: burnUsdHr * (bucket === 'hour' ? 1 : 24),
+        points: seriesRows.map((r) => ({ bucket: r.bucket, revenue_usd: Number(r.revenue_usd) || 0 })),
+      },
+      hosts: hostRows.map((h) => ({
+        id: h.id, provider: h.provider, sku: h.provider_sku, region: h.provider_region, state: h.state,
+        vcpu: Number(h.cpu_total), ram_gib: Number(h.ram_total_mb) / 1024, disk_gb: Number(h.disk_total_gb),
+        price_per_hour_usd: Number(h.price_per_hour_cents) / 100,
+        lifetime_cost_usd: Number(h.lifetime_cost_cents) / 100,
+      })),
     });
   })
 
