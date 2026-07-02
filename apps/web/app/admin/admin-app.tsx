@@ -14,6 +14,7 @@
 
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
+import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
 import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
   Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw, TrendingUp,
@@ -2392,108 +2393,142 @@ const ProfitabilityView = ({ token }) => {
   const { data, err, loading, reload } = useFetch('/internal/admin/profitability.json?hours=' + hours, token, 0);
   const [factor, setFactor] = useState('');
   const [saving, setSaving] = useState(false);
+  const [hostPrice, setHostPrice] = useState({});
+  const [savingHost, setSavingHost] = useState(null);
   const usd = (n, d = 2) => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
   const num = (n, d = 0) => (Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: d });
   const mColor = (m) => (m >= 50 ? 'text-emerald-400' : m >= 0 ? 'text-amber-400' : 'text-red-400');
-  if (loading && !data) return html`<div class="p-10 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (loading && !data) return html`<div class="p-16 text-center text-zinc-500"><${Spinner} /></div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data) return null;
-  const p = data.pricing, cost = data.cost, pnl = data.pnl, usage = data.usage;
+  const p = data.pricing, cost = data.cost, pnl = data.pnl;
   const cur = pnl.current, tgt = pnl.target;
   const winLabel = hours === 24 ? '24h' : hours === 168 ? '7d' : '30d';
   const saveFactor = async () => {
     const n = parseFloat(factor);
     if (!(n > 0)) return;
     setSaving(true);
-    try {
-      await apiFetch('/internal/admin/config/' + encodeURIComponent('pricing.platinum_target_factor'), token, { method: 'PUT', body: JSON.stringify({ value: n }) });
-      setFactor(''); reload();
-    } catch (e) { /* surfaced by the fetch circuit breaker */ } finally { setSaving(false); }
+    try { await apiFetch('/internal/admin/config/' + encodeURIComponent('pricing.platinum_target_factor'), token, { method: 'PUT', body: JSON.stringify({ value: n }) }); setFactor(''); reload(); }
+    catch (e) { /* circuit breaker surfaces it */ } finally { setSaving(false); }
   };
-  // hero KPI tile — coloured hairline accent on top, big tabular number.
-  const kpi = (label, value, sub, accent) => html`
-    <div class="frame p-4 relative overflow-hidden">
-      <div class=${'absolute inset-x-0 top-0 h-0.5 ' + accent}></div>
-      <div class="text-[10px] uppercase tracking-[0.15em] text-zinc-500">${label}</div>
-      <div class="text-[26px] font-semibold tabular-nums mt-2 leading-none">${value}</div>
-      <div class="text-[11px] text-zinc-500 mt-2">${sub}</div>
+  const saveHost = async (id) => {
+    const v = parseFloat(hostPrice[id]);
+    if (!(v >= 0)) return;
+    setSavingHost(id);
+    try { await apiFetch('/v1/admin/hosts/' + encodeURIComponent(id) + '/pricing', token, { method: 'PATCH', body: JSON.stringify({ pricePerHourCents: Math.round(v * 100) }) }); setHostPrice((s) => ({ ...s, [id]: '' })); reload(); }
+    catch (e) { /* circuit breaker surfaces it */ } finally { setSavingHost(null); }
+  };
+  // segmented control — dashboard chrome (crisp white active segment).
+  const seg = (opts, val, on) => html`
+    <div class="inline-flex frame bg-black/40 overflow-hidden">
+      ${opts.map(([k, l], i) => html`<button key=${k} onClick=${() => on(k)} class=${'px-3 py-1 text-[12px] leading-5 transition-colors ' + (i > 0 ? 'border-l border-zinc-800 ' : '') + (val === k ? 'bg-zinc-100 text-zinc-900 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]')}>${l}</button>`)}
     </div>`;
-  // one bar in the pricing ladder (width scaled so daytona = 100%).
+  const chart = (data.series && data.series.points || []).map((pt) => ({
+    label: data.series.bucket === 'hour' ? new Date(pt.bucket).toISOString().slice(11, 16) + 'Z' : new Date(pt.bucket).toISOString().slice(5, 10),
+    revenue: Number(pt.revenue_usd) || 0,
+  }));
+  const costLine = (data.series && data.series.infra_cost_per_bucket_usd) || 0;
   const bar = (label, value, pct, color) => html`
     <div class="flex items-center gap-3">
-      <div class="w-16 shrink-0 text-[10px] text-zinc-500">${label}</div>
-      <div class="flex-1 h-4 rounded-sm bg-zinc-900 overflow-hidden">
-        <div class=${'h-full rounded-sm ' + color} style=${{ width: pct + '%' }}></div>
-      </div>
-      <div class="w-20 shrink-0 text-right text-[11px] tabular-nums text-zinc-300">${value}</div>
+      <div class="w-16 shrink-0 text-[11px] text-zinc-500">${label}</div>
+      <div class="flex-1 h-4 bg-zinc-900 overflow-hidden"><div class=${'h-full ' + color} style=${{ width: pct + '%' }}></div></div>
+      <div class="w-20 shrink-0 text-right text-[12px] tabular-nums text-zinc-300">${value}</div>
     </div>`;
   const ladder = (resource, unit, dayV, curV, tgtV, pct) => {
     const w = (v) => Math.max(1.5, (dayV ? v / dayV : 0) * 100);
     return html`
-      <div class="py-3 border-t border-zinc-800/60 first:border-t-0 first:pt-0">
-        <div class="flex items-baseline justify-between mb-2">
-          <span class="text-xs text-zinc-300">${resource}<span class="text-zinc-600 text-[10px]"> /${unit}</span></span>
-          <span class="text-[10px] text-zinc-500">platinum is <span class="text-zinc-300">${num(pct)}%</span> of daytona</span>
+      <div class="py-3.5 border-t border-zinc-800/60 first:border-t-0 first:pt-0">
+        <div class="flex items-baseline justify-between mb-2.5">
+          <span class="text-[13px] text-zinc-200">${resource}<span class="text-zinc-600 text-[11px]"> /${unit}</span></span>
+          <span class="text-[11px] text-zinc-500">platinum <span class="text-zinc-300">${num(pct)}%</span> of daytona</span>
         </div>
-        <div class="space-y-1.5">
+        <div class="space-y-2">
           ${bar('daytona', usd(dayV, 4), w(dayV), 'bg-zinc-600')}
           ${bar('current', usd(curV, 4), w(curV), 'bg-zinc-400')}
           ${bar('target ⅓', usd(tgtV, 4), w(tgtV), 'bg-brand-500')}
         </div>
       </div>`;
   };
-  // P&L card with a margin gauge.
+  const gridCards = [
+    ['revenue · ' + winLabel, usd(cur.revenue_usd), 'billed at current rates'],
+    ['infra cost · ' + winLabel, usd(cur.infra_cost_usd), usd(cost.burn_usd_per_month) + '/mo burn'],
+    ['daytona-equivalent', usd(pnl.daytona_equivalent_revenue_usd), 'same usage on daytona'],
+    ['cost / vCPU·hr', usd(cost.cost_per_vcpu_hour_usd, 4), num(cost.capacity.vcpu) + ' vCPU capacity'],
+  ];
   const pnlCard = (title, d, isTarget) => html`
     <div class=${'frame p-5 ' + (isTarget ? 'border-brand-500/30' : '')}>
-      <div class="flex items-center gap-2 mb-3">
-        <div class="text-[11px] uppercase tracking-[0.15em] text-zinc-500">${title}</div>
+      <div class="flex items-center gap-2 mb-4">
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500">${title}</div>
         ${isTarget ? html`<span class="badge border-brand-700 text-brand-400 text-[9px]">modeled</span>` : ''}
       </div>
-      <div class="space-y-2 text-[13px]">
+      <div class="space-y-2.5 text-[13px]">
         <div class="flex justify-between"><span class="text-zinc-500">revenue</span><span class="tabular-nums">${usd(d.revenue_usd)}</span></div>
         <div class="flex justify-between"><span class="text-zinc-500">infra cost</span><span class="tabular-nums text-zinc-400">−${usd(d.infra_cost_usd)}</span></div>
-        <div class="flex justify-between pt-2 border-t border-zinc-800">
-          <span class="text-zinc-200">profit · ${winLabel}</span>
-          <span class=${'tabular-nums font-semibold ' + mColor(d.margin_pct)}>${usd(d.profit_usd)}</span>
+        <div class="flex justify-between pt-2.5 border-t border-zinc-800">
+          <span class="text-zinc-200">profit</span>
+          <span class=${'tabular-nums font-semibold text-[15px] ' + mColor(d.margin_pct)}>${usd(d.profit_usd)}</span>
         </div>
       </div>
-      <div class="mt-3">
-        <div class="flex justify-between text-[10px] text-zinc-500 mb-1"><span>margin</span><span class=${'tabular-nums ' + mColor(d.margin_pct)}>${num(d.margin_pct, 1)}%</span></div>
-        <div class="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-          <div class=${'h-full rounded-full ' + (d.margin_pct >= 0 ? 'bg-emerald-500' : 'bg-red-500')} style=${{ width: Math.min(100, Math.abs(d.margin_pct)) + '%' }}></div>
-        </div>
+      <div class="mt-4">
+        <div class="flex justify-between text-[10px] text-zinc-500 mb-1.5"><span class="uppercase tracking-wider">margin</span><span class=${'tabular-nums ' + mColor(d.margin_pct)}>${num(d.margin_pct, 1)}%</span></div>
+        <div class="h-1.5 bg-zinc-800 overflow-hidden"><div class=${'h-full ' + (d.margin_pct >= 0 ? 'bg-emerald-500' : 'bg-red-500')} style=${{ width: Math.min(100, Math.abs(d.margin_pct)) + '%' }}></div></div>
       </div>
-    </div>`;
-  const foot = (label, big, sub) => html`
-    <div>
-      <div class="text-[10px] uppercase tracking-wider text-zinc-600 mb-1">${label}</div>
-      <div class="text-[13px] tabular-nums text-zinc-200">${big}</div>
-      <div class="text-[10px] text-zinc-500 mt-0.5">${sub}</div>
     </div>`;
   return html`
     <div class="space-y-6">
       <div class="flex items-center gap-3">
-        <div class="flex gap-1">
-          ${[[24, '24h'], [168, '7d'], [720, '30d']].map(([h, l]) => html`
-            <button key=${h} class=${'px-2.5 py-1 text-[11px] rounded-sm border ' + (hours === h ? 'border-brand-500 bg-brand-500/10 text-brand-300' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300')} onClick=${() => setHours(h)}>${l}</button>`)}
-        </div>
+        ${seg([[24, '24h'], [168, '7d'], [720, '30d']], hours, setHours)}
         <span class="ml-auto text-[10px] uppercase tracking-wider text-zinc-600">read-only model · live billing untouched</span>
       </div>
 
-      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        ${kpi('revenue · ' + winLabel, usd(cur.revenue_usd), 'at current pricing', 'bg-zinc-500')}
-        ${kpi('infra cost · ' + winLabel, usd(cur.infra_cost_usd), usd(cost.burn_usd_per_month) + '/mo burn', 'bg-zinc-500')}
-        ${kpi('profit · ' + winLabel, html`<span class=${mColor(cur.margin_pct)}>${usd(cur.profit_usd)}</span>`, num(cur.margin_pct, 1) + '% margin', cur.profit_usd >= 0 ? 'bg-emerald-500' : 'bg-red-500')}
-        ${kpi('profit @ ⅓-daytona', html`<span class=${mColor(tgt.margin_pct)}>${usd(tgt.profit_usd)}</span>`, num(tgt.margin_pct, 1) + '% margin', tgt.profit_usd >= 0 ? 'bg-emerald-500' : 'bg-red-500')}
+      <div class="frame bg-zinc-950/40 p-5 flex items-baseline gap-4">
+        <div>
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">profit · ${winLabel}</div>
+          <div class=${'text-4xl tabular-nums ' + mColor(cur.margin_pct)}>${usd(cur.profit_usd)}</div>
+        </div>
+        <div class="ml-auto text-right">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">margin</div>
+          <div class=${'text-2xl tabular-nums ' + mColor(cur.margin_pct)}>${num(cur.margin_pct, 1)}%</div>
+        </div>
+      </div>
+
+      <div class="frame bg-zinc-950/40 p-5">
+        <div class="flex items-center justify-between mb-5">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">revenue history</div>
+          <div class="text-[10px] text-zinc-600">bars = billed revenue / ${data.series && data.series.bucket || 'day'} · <span class="text-red-400/80">line = infra cost</span></div>
+        </div>
+        <div style=${{ width: '100%', height: 240 }}>
+          ${chart.length ? html`
+            <${ResponsiveContainer} width="100%" height="100%">
+              <${BarChart} data=${chart} margin=${{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <${CartesianGrid} strokeDasharray="3 3" stroke="#27272a" vertical=${false} />
+                <${XAxis} dataKey="label" tick=${{ fontSize: 11, fill: '#71717a' }} axisLine=${{ stroke: '#27272a' }} tickLine=${false} />
+                <${YAxis} tick=${{ fontSize: 11, fill: '#71717a' }} axisLine=${false} tickLine=${false} width=${56} tickFormatter=${(v) => '$' + (Number(v) < 1 ? Number(v).toFixed(2) : Number(v).toFixed(0))} />
+                <${Tooltip} cursor=${{ fill: '#ffffff08' }} contentStyle=${{ background: '#09090b', border: '1px solid #27272a', borderRadius: 0, fontSize: 12 }} labelStyle=${{ color: '#a1a1aa' }} formatter=${(v) => ['$' + Number(v).toFixed(2), 'revenue']} />
+                <${ReferenceLine} y=${costLine} stroke="#f87171" strokeDasharray="4 4" strokeOpacity=${0.7} />
+                <${Bar} dataKey="revenue" fill="#a78bfa" maxBarSize=${44} />
+              <//>
+            <//>
+          ` : html`<div class="h-full flex items-center justify-center text-zinc-600 text-[12px]">no billed usage in this window</div>`}
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-900 frame">
+        ${gridCards.map(([label, big, sub]) => html`
+          <div key=${label} class="bg-black px-4 py-3.5">
+            <div class="text-[11px] uppercase tracking-wider text-zinc-500">${label}</div>
+            <div class="text-2xl text-zinc-100 mt-1 tabular-nums">${big}</div>
+            <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
+          </div>`)}
       </div>
 
       <div class="frame p-5">
         <div class="flex items-center justify-between mb-4">
-          <div class="text-[11px] uppercase tracking-[0.15em] text-zinc-500">pricing · daytona vs platinum <span class="text-zinc-600">($/hr)</span></div>
-          <div class="flex items-center gap-2 text-[11px]">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">pricing · daytona vs platinum <span class="text-zinc-600">($/hr)</span></div>
+          <div class="flex items-center gap-2 text-[12px]">
             <span class="text-zinc-600">target × daytona</span>
-            <input class="w-16 bg-zinc-950 border border-zinc-700 rounded-sm px-2 py-0.5 text-xs tabular-nums text-center" placeholder=${p.factor.toFixed(3)} value=${factor} onInput=${(e) => setFactor(e.target.value)} />
-            <button class="px-2 py-0.5 rounded-sm border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40" disabled=${saving || !factor} onClick=${saveFactor}>set</button>
+            <input class="w-16 bg-zinc-950 border border-zinc-700 px-2 py-1 text-[12px] tabular-nums text-center" placeholder=${p.factor.toFixed(3)} value=${factor} onInput=${(e) => setFactor(e.target.value)} />
+            <button class="px-2.5 py-1 border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40" disabled=${saving || !factor} onClick=${saveFactor}>set</button>
           </div>
         </div>
         ${ladder('vCPU', 'hr', p.usd_per_hour.daytona.cpu, p.usd_per_hour.current.cpu, p.usd_per_hour.target.cpu, p.pct_of_daytona.cpu)}
@@ -2506,11 +2541,32 @@ const ProfitabilityView = ({ token }) => {
         ${pnlCard('at ⅓-daytona pricing', tgt, true)}
       </div>
 
-      <div class="frame p-4 grid grid-cols-2 md:grid-cols-4 gap-5">
-        ${foot('usage · ' + winLabel, num(usage.cpu_hours) + ' vCPU·h', num(usage.ram_gib_hours) + ' GiB·h')}
-        ${foot('cost / vCPU·hr', usd(cost.cost_per_vcpu_hour_usd, 4), num(cost.capacity.vcpu) + ' vCPU capacity')}
-        ${foot('daytona-equivalent', usd(pnl.daytona_equivalent_revenue_usd), 'same usage on daytona')}
-        ${foot('hosts priced', cost.hosts_priced + ' / ' + cost.hosts, cost.hosts_unpriced ? cost.hosts_unpriced + ' on $' + num(cost.fallback_host_usd_per_hour, 2) + '/h fallback' : 'all priced')}
+      <div class="frame p-5">
+        <div class="flex items-center justify-between mb-1">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">infra cost · per host</div>
+          <div class="text-[10px] text-zinc-600">set real $/hr — feeds the P&L above</div>
+        </div>
+        <div class="text-[11px] text-zinc-600 mb-4">unpriced hosts use the <span class="text-zinc-400">$${num(cost.fallback_host_usd_per_hour, 2)}/hr</span> fallback (settings · pricing.infra_cost_per_host_hour_usd)</div>
+        <div class="divide-y divide-zinc-900">
+          ${(data.hosts || []).map((h) => html`
+            <div key=${h.id} class="flex items-center gap-4 py-3">
+              <div class="min-w-0 flex-1">
+                <div class="text-[13px] text-zinc-200 truncate">${h.sku || h.id}${h.region ? html` <span class="text-zinc-600 text-[11px]">${h.region}</span>` : ''}</div>
+                <div class="text-[11px] text-zinc-500">${num(h.vcpu)} vCPU · ${num(h.ram_gib)} GiB · ${num(h.disk_gb)} GB${h.state !== 'ready' ? html` · <span class="text-amber-400">${h.state}</span>` : ''}</div>
+              </div>
+              <div class="text-right shrink-0 w-24">
+                <div class="text-[10px] uppercase tracking-wider text-zinc-600">current</div>
+                <div class=${'text-[13px] tabular-nums ' + (h.price_per_hour_usd > 0 ? 'text-zinc-200' : 'text-amber-400')}>${h.price_per_hour_usd > 0 ? usd(h.price_per_hour_usd) + '/hr' : 'unpriced'}</div>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <span class="text-zinc-600 text-[12px]">$</span>
+                <input class="w-20 bg-zinc-950 border border-zinc-700 px-2 py-1 text-[12px] tabular-nums text-right" placeholder=${h.price_per_hour_usd > 0 ? h.price_per_hour_usd.toFixed(2) : '0.00'} value=${hostPrice[h.id] ?? ''} onInput=${(e) => setHostPrice((s) => ({ ...s, [h.id]: e.target.value }))} />
+                <span class="text-zinc-600 text-[11px]">/hr</span>
+                <button class="px-2.5 py-1 border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40" disabled=${savingHost === h.id || (hostPrice[h.id] ?? '') === ''} onClick=${() => saveHost(h.id)}>${savingHost === h.id ? '…' : 'set'}</button>
+              </div>
+            </div>`)}
+          ${(data.hosts || []).length === 0 ? html`<div class="py-3 text-zinc-600 text-[12px]">no live hosts</div>` : ''}
+        </div>
       </div>
     </div>`;
 };
