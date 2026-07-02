@@ -16,7 +16,7 @@ import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react'
 import htm from 'htm';
 import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
-  Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw,
+  Server, Box, FileBox, Activity, ClipboardList, LogOut, RefreshCw, TrendingUp,
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search,
@@ -2382,6 +2382,108 @@ const StuckBadge = ({ token }) => {
 // Grouped, low-clutter nav: 6 sections (was 14 flat tabs). A section with `subs`
 // reveals an inline sub-tab list when it's active; `bottom` pins it under a
 // divider at the foot of the sidebar (Settings).
+// ── FINANCE · pricing vs Daytona + profitability ──────────────────────────
+// Read-only model: revenue (billing_events) vs infra cost (hosts burn), plus a
+// "target" column modeling price at ⅓ of Daytona. The factor input edits the
+// MODEL only; live billing rates are untouched (change those in settings if you
+// ever decide to actually apply ⅓-Daytona pricing).
+const ProfitabilityView = ({ token }) => {
+  const [hours, setHours] = useState(720);
+  const { data, err, loading, reload } = useFetch('/internal/admin/profitability.json?hours=' + hours, token, 0);
+  const [factor, setFactor] = useState('');
+  const [saving, setSaving] = useState(false);
+  const fmtUsd = (n, d = 2) => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  const fmtNum = (n, d = 0) => (Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: d });
+  const mColor = (m) => (m >= 60 ? 'text-emerald-400' : m >= 30 ? 'text-amber-400' : 'text-red-400');
+  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
+  if (!data) return null;
+  const p = data.pricing, cost = data.cost, pnl = data.pnl, usage = data.usage;
+  const cur = pnl.current, tgt = pnl.target;
+  const saveFactor = async () => {
+    const n = parseFloat(factor);
+    if (!(n > 0)) return;
+    setSaving(true);
+    try {
+      await apiFetch('/internal/admin/config/' + encodeURIComponent('pricing.platinum_target_factor'), token, { method: 'PUT', body: JSON.stringify({ value: n }) });
+      setFactor(''); reload();
+    } catch (e) { /* surfaced by the fetch circuit breaker */ } finally { setSaving(false); }
+  };
+  const priceRow = (label, unit, dayV, curV, tgtV, pct) => html`
+    <tr class="border-t border-zinc-800">
+      <td class="py-2 pr-4">${label} <span class="text-zinc-600 text-[10px]">/${unit}</span></td>
+      <td class="py-2 pr-4 tabular-nums text-zinc-400">${fmtUsd(dayV, 4)}</td>
+      <td class="py-2 pr-4 tabular-nums">${fmtUsd(curV, 4)} <span class="text-[10px] text-zinc-600">${fmtNum(pct)}% of daytona</span></td>
+      <td class="py-2 pr-4 tabular-nums text-emerald-300">${fmtUsd(tgtV, 4)}</td>
+    </tr>`;
+  return html`
+    <div class="space-y-5">
+      <div class="flex items-center gap-2 text-[11px]">
+        <span class="text-zinc-500">window:</span>
+        ${[[24, '24h'], [168, '7d'], [720, '30d']].map(([h, l]) => html`
+          <button key=${h} class=${'px-2 py-0.5 rounded ' + (hours === h ? 'bg-emerald-600 text-white' : 'bg-zinc-800 text-zinc-400')} onClick=${() => setHours(h)}>${l}</button>`)}
+        <span class="ml-auto text-zinc-600">model only — does not change live billing</span>
+      </div>
+
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <${Stat} label="revenue · current price" value=${fmtUsd(cur.revenue_usd)} sub=${'last ' + fmtNum(data.window_hours) + 'h'} />
+        <${Stat} label="infra cost" value=${fmtUsd(cur.infra_cost_usd)} sub=${fmtUsd(cost.burn_usd_per_month) + '/mo burn'} />
+        <${Stat} label="profit · current" value=${html`<span class=${mColor(cur.margin_pct)}>${fmtUsd(cur.profit_usd)}</span>`} sub=${fmtNum(cur.margin_pct, 1) + '% margin'} />
+        <${Stat} label="profit @ ⅓-daytona" value=${html`<span class=${mColor(tgt.margin_pct)}>${fmtUsd(tgt.profit_usd)}</span>`} sub=${fmtNum(tgt.margin_pct, 1) + '% margin'} />
+      </div>
+
+      <div class="frame p-4">
+        <div class="label mb-3">pricing · daytona vs platinum ($/hr)</div>
+        <table class="w-full text-xs">
+          <thead><tr class="text-zinc-500 text-[10px] uppercase tracking-wider text-left">
+            <th class="font-normal pb-1">resource</th><th class="font-normal pb-1">daytona</th>
+            <th class="font-normal pb-1">platinum · current</th><th class="font-normal pb-1">platinum · target (×${p.factor.toFixed(3)})</th>
+          </tr></thead>
+          <tbody>
+            ${priceRow('vCPU', 'hr', p.usd_per_hour.daytona.cpu, p.usd_per_hour.current.cpu, p.usd_per_hour.target.cpu, p.pct_of_daytona.cpu)}
+            ${priceRow('RAM', 'GiB·hr', p.usd_per_hour.daytona.ram, p.usd_per_hour.current.ram, p.usd_per_hour.target.ram, p.pct_of_daytona.ram)}
+            ${priceRow('storage', 'GB·hr', p.usd_per_hour.daytona.storage, p.usd_per_hour.current.storage, p.usd_per_hour.target.storage, p.pct_of_daytona.storage)}
+          </tbody>
+        </table>
+        <div class="mt-3 flex items-center gap-2 text-[11px]">
+          <span class="text-zinc-500">target factor (× daytona):</span>
+          <input class="w-24 bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 text-xs tabular-nums" placeholder=${p.factor.toFixed(4)} value=${factor} onInput=${(e) => setFactor(e.target.value)} />
+          <button class="px-2 py-0.5 rounded bg-zinc-800 text-zinc-200 disabled:opacity-40" disabled=${saving || !factor} onClick=${saveFactor}>set</button>
+          <span class="text-zinc-600">⅓ = 0.3333 · edits the model, not live rates</span>
+        </div>
+      </div>
+
+      <div class="frame p-4">
+        <div class="label mb-3">profitability · last ${fmtNum(data.window_hours)}h</div>
+        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          <div>
+            <div class="text-zinc-500 text-[10px] uppercase tracking-wider mb-1">usage</div>
+            <div class="tabular-nums">${fmtNum(usage.cpu_hours)} vCPU·h</div>
+            <div class="tabular-nums">${fmtNum(usage.ram_gib_hours)} GiB·h</div>
+            <div class="tabular-nums">${fmtNum(usage.storage_gb_hours)} GB·h</div>
+          </div>
+          <div>
+            <div class="text-zinc-500 text-[10px] uppercase tracking-wider mb-1">at current price</div>
+            <div>revenue · ${fmtUsd(cur.revenue_usd)}</div>
+            <div>infra cost · ${fmtUsd(cur.infra_cost_usd)}</div>
+            <div>profit · <span class=${mColor(cur.margin_pct)}>${fmtUsd(cur.profit_usd)} (${fmtNum(cur.margin_pct, 1)}%)</span></div>
+          </div>
+          <div>
+            <div class="text-zinc-500 text-[10px] uppercase tracking-wider mb-1">at ⅓-daytona</div>
+            <div>revenue · ${fmtUsd(tgt.revenue_usd)}</div>
+            <div>infra cost · ${fmtUsd(tgt.infra_cost_usd)}</div>
+            <div>profit · <span class=${mColor(tgt.margin_pct)}>${fmtUsd(tgt.profit_usd)} (${fmtNum(tgt.margin_pct, 1)}%)</span></div>
+          </div>
+        </div>
+        <div class="mt-3 text-[11px] text-zinc-500 leading-relaxed">
+          same usage on daytona · <span class="text-zinc-300">${fmtUsd(pnl.daytona_equivalent_revenue_usd)}</span>
+          &nbsp;·&nbsp; cost/vCPU·hr · <span class="text-zinc-300">${fmtUsd(cost.cost_per_vcpu_hour_usd, 4)}</span>
+          &nbsp;·&nbsp; ${cost.hosts_priced}/${cost.hosts} hosts priced${cost.hosts_unpriced ? html`<span class="text-amber-400"> · ${cost.hosts_unpriced} on $${fmtNum(cost.fallback_host_usd_per_hour, 2)}/h fallback</span>` : ''}
+        </div>
+      </div>
+    </div>`;
+};
+
 const NAV = [
   { id: 'overview',      label: 'overview',      icon: Gauge },
   { id: 'fleet',         label: 'fleet',         icon: Server, subs: [
@@ -2400,6 +2502,7 @@ const NAV = [
     { id: 'events',    label: 'events' },
     { id: 'audit',     label: 'audit' },
   ] },
+  { id: 'finance',       label: 'finance',       icon: TrendingUp },
   { id: 'settings',      label: 'settings',      icon: SlidersHorizontal, bottom: true },
 ];
 
@@ -2456,6 +2559,7 @@ const Shell = ({ token, onLogout }) => {
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
         if (activeSub === 'audit')  return html`<${Card} title="audit log"><${AuditView} token=${token} /><//>`;
         return html`<${Card} title="host commands · all hosts"><${CommandsTab} token=${token} /><//>`;
+      case 'finance':   return html`<${Card} title="finance · pricing vs daytona + profitability"><${ProfitabilityView} token=${token} /><//>`;
       case 'settings':  return html`<${Card} title="runtime config · pricing · overcommit · feature flags"><${ConfigView} token=${token} /><//>`;
       default:          return html`<div class="p-6 text-zinc-500 text-xs">unknown section: ${tab}</div>`;
     }
