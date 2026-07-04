@@ -34,7 +34,8 @@ const CONCEPT_TITLE: Record<string, string> = {
 const TAGS: { name: string; display: string; guide?: string }[] = [
   { name: 'sandboxes', display: 'Sandboxes', guide: 'sandboxes' },
   { name: 'files',     display: 'Files',     guide: 'exec-files' },
-  { name: 'sessions',  display: 'Sessions' },
+  // no 'sessions' tag: the session endpoints aren't implemented (no routes,
+  // no guide) — an empty sidebar header would just advertise vaporware.
   { name: 'git',       display: 'Git',       guide: 'git' },
   { name: 'templates', display: 'Templates', guide: 'templates' },
   { name: 'webhooks',  display: 'Webhooks',  guide: 'webhooks' },
@@ -43,7 +44,7 @@ const TAGS: { name: string; display: string; guide?: string }[] = [
 ];
 
 const TAG_GROUPS = [
-  { name: 'Compute units',     tags: ['sandboxes', 'files', 'sessions', 'git'] },
+  { name: 'Compute units',     tags: ['sandboxes', 'files', 'git'] },
   { name: 'Build & integrate', tags: ['templates', 'webhooks', 'volumes'] },
   { name: 'Platform',          tags: ['ops'] },
 ];

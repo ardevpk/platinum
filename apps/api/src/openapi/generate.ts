@@ -1,7 +1,10 @@
-// Auto-generate the OpenAPI 3.1 spec ENTIRELY from Hono's live route table
-// (app.routes). Nothing is hand-authored — no overlay — so it can never drift.
-// Written at deploy/build (scripts/gen-openapi.ts -> apps/api/openapi.json); the
-// server also warms + writes it once at boot. NOT computed per request.
+// Auto-generate the OpenAPI 3.1 spec from Hono's live route table (app.routes).
+// Paths, methods, params and auth are 100% live-derived and can never drift.
+// The ONLY hand-authored layer is SUMMARIES — cosmetic display names keyed by
+// "METHOD path". A key that stops matching a live route is simply unused (the
+// operation falls back to its generic "METHOD /path" summary), so drift there
+// degrades gracefully instead of lying. Written once at boot (server.ts) to
+// apps/api/openapi.json and served at GET /openapi.json. NOT computed per request.
 //
 // Scope: documents every route (path, method, path params, auth) but NOT request/
 // response body schemas — those aren't wired to the routes today (routes validate
@@ -44,9 +47,32 @@ function isApiRoute(path: string): boolean {
 
 function tagFor(path: string): string {
   if (path.startsWith('/internal')) return 'internal';
+  // Guest file ops are a product surface of their own (the docs pair them with
+  // the exec-files guide) — carve them out of the 40+-operation sandboxes tag.
+  if (/^\/v1\/sandboxes\/\{id\}\/files(\/|$)/.test(path)) return 'files';
   const m = path.match(/^\/v1\/([a-zA-Z0-9_-]+)/);
   return m ? m[1] : 'ops';
 }
+
+// Display-name overlay, keyed "METHOD path" (OpenAPI-style path). Cosmetic
+// only: an entry whose route disappears silently falls back to the generic
+// "METHOD /path" summary, so this can go stale but never wrong. Only routes
+// whose behavior has been verified end-to-end get an entry.
+const SUMMARIES: Record<string, string> = {
+  'POST /v1/sandboxes/{id}/exec':          'Run a command (argv, no shell)',
+  'POST /v1/sandboxes/{id}/run-code':      'Run a code snippet (python | bash | node | sh)',
+  'GET /v1/sandboxes/{id}/terminal':       'Interactive terminal (WebSocket PTY)',
+  'GET /v1/sandboxes/{id}/files':          'Download a file (raw bytes)',
+  'PUT /v1/sandboxes/{id}/files':          'Upload a file (raw body, ?path= & ?mode=)',
+  'DELETE /v1/sandboxes/{id}/files':       'Delete a file or directory (?recurse=true)',
+  'GET /v1/sandboxes/{id}/files/stat':     'Stat a path (size, mode, mtime)',
+  'GET /v1/sandboxes/{id}/files/list':     'List a directory',
+  'POST /v1/sandboxes/{id}/files/mkdir':   'Create a directory (recursive, ?path= & ?mode=)',
+  'GET /v1/sandboxes/{id}/files/find':     'Find files by name glob',
+  'GET /v1/sandboxes/{id}/files/grep':     'Search file contents (recursive grep)',
+  'POST /v1/sandboxes/{id}/files/replace': 'Find-and-replace across files (sed -E)',
+  'GET /v1/sandboxes/{id}/files/watch':    'Watch a directory for changes (SSE)',
+};
 
 function operationId(method: string, path: string): string {
   const words = path.replace(/[{}]/g, '').split('/').filter(Boolean);
@@ -79,7 +105,7 @@ export function generateOpenApi(app: Hono<any>): Record<string, unknown> {
     const secured = path.startsWith('/v1') || path.startsWith('/internal');
     (paths[path] ??= {})[m] = {
       tags: [tagFor(path)],
-      summary: `${method} ${path}`,
+      summary: SUMMARIES[`${method} ${path}`] ?? `${method} ${path}`,
       operationId: operationId(method, path),
       ...(params.length ? { parameters: params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } })) } : {}),
       ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
