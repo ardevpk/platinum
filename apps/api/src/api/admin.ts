@@ -12,7 +12,7 @@ import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
-import { effectiveConfig, setConfig, resetConfig } from '../config';
+import { effectiveConfig, setConfig, resetConfig, cfgNumber, cfgJson, K } from '../config';
 
 // db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
 // React panel expects camelCase (matches drizzle's .select() shape). camelize
@@ -127,6 +127,114 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       GROUP BY org_id ORDER BY micros_total DESC NULLS LAST
     `);
     return c.json(camelizeAll(r as any[]));
+  })
+
+  // ── finance: pricing-vs-Daytona + profitability P&L. Read-only model — joins
+  // revenue (billing_events, cluster-wide) with infra cost (hosts burn). Nothing
+  // here touches live billing; the "target" column just models pricing.* = Daytona
+  // × pricing.platinum_target_factor (default ⅓). ?hours window (default 30d).
+  .get('/profitability.json', async (c) => {
+    const hours = Math.max(1, Math.min(24 * 90, parseInt(c.req.query('hours') ?? '720') || 720));
+    // pricing model (µ$ units, same as pricing.*)
+    const cur = { cpu: cfgNumber(K.CPU_PRICE), ram: cfgNumber(K.RAM_PRICE), storage: cfgNumber(K.STORAGE_PRICE) };
+    const dref: any = cfgJson(K.DAYTONA_REF) ?? {};
+    const day = {
+      cpu: Number(dref.cpu_second_micros) || 0,
+      ram: Number(dref.ram_gib_second_micros) || 0,
+      storage: Number(dref.storage_gb_hour_micros) || 0,
+    };
+    const factor = cfgNumber(K.PLATINUM_FACTOR);
+    const target = { cpu: day.cpu * factor, ram: day.ram * factor, storage: day.storage * factor };
+    const fallbackHostUsd = cfgNumber(K.INFRA_COST_HOST_HR);
+    // infra cost + capacity (live hosts). Priced hosts use their real $/h; unpriced
+    // ones fall back to pricing.infra_cost_per_host_hour_usd so the P&L is never $0.
+    const [cap] = (await db.execute(sql`
+      SELECT COUNT(*)::int AS hosts,
+             COUNT(*) FILTER (WHERE price_per_hour_cents > 0)::int AS hosts_priced,
+             COUNT(*) FILTER (WHERE COALESCE(price_per_hour_cents,0) = 0)::int AS hosts_unpriced,
+             COALESCE(SUM(cpu_total),0)::bigint AS cpu_total,
+             COALESCE(SUM(ram_total_mb),0)::bigint AS ram_total_mb,
+             COALESCE(SUM(disk_total_gb),0)::bigint AS disk_total_gb,
+             COALESCE(SUM(price_per_hour_cents),0)::bigint AS priced_cents_hr
+        FROM hosts WHERE state NOT IN ('lost','gone')
+    `)) as any[];
+    const burnUsdHr = Number(cap.priced_cents_hr) / 100 + Number(cap.hosts_unpriced) * fallbackHostUsd;
+    const capCpu = Number(cap.cpu_total);
+    const costPerVcpuHr = capCpu > 0 ? burnUsdHr / capCpu : 0;   // marginal $/vCPU-h at full util (CPU = binding constraint)
+    // revenue/usage over the window (cluster-wide). Units: cpu rows = vCPU-seconds,
+    // ram_gib = GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds.
+    const [u] = (await db.execute(sql`
+      SELECT
+        COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
+        COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
+                          WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
+        COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s
+      FROM billing_events
+      WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL
+    `)) as any[];
+    const cpuS = Number(u.cpu_s), ramGibS = Number(u.ram_gib_s), storGibS = Number(u.storage_gib_s);
+    // revenue = usage × price. cpu/ram prices are µ$/second; storage is µ$/GiB-HOUR
+    // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6.
+    const revUsd = (p: { cpu: number; ram: number; storage: number }) =>
+      (cpuS * p.cpu + ramGibS * p.ram + (storGibS * p.storage) / 3600) / 1e6;
+    const infraCost = burnUsdHr * hours;   // approx: current fleet burn × window
+    const pnl = (rev: number) => ({ revenue_usd: rev, infra_cost_usd: infraCost, profit_usd: rev - infraCost, margin_pct: rev > 0 ? ((rev - infraCost) / rev) * 100 : 0 });
+    const perHr = (p: { cpu: number; ram: number; storage: number }) => ({ cpu: (p.cpu * 3600) / 1e6, ram: (p.ram * 3600) / 1e6, storage: p.storage / 1e6 });
+    // per-bucket revenue for the chart (historical, cluster-wide, using the price
+    // frozen on each event) + the live per-host cost list for the inline editor.
+    const bucket = hours <= 48 ? 'hour' : 'day';
+    const seriesRows = (await db.execute(sql`
+      SELECT date_trunc(${bucket}, ts) AS bucket,
+             SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
+                      ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
+        FROM billing_events
+       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL
+       GROUP BY 1 ORDER BY 1
+    `)) as any[];
+    const hostRows = (await db.execute(sql`
+      SELECT id, provider, provider_sku, provider_region, state, cpu_total, ram_total_mb, disk_total_gb,
+             COALESCE(price_per_hour_cents,0)::int AS price_per_hour_cents,
+             COALESCE(lifetime_cost_cents,0)::int AS lifetime_cost_cents
+        FROM hosts WHERE state NOT IN ('lost','gone') ORDER BY price_per_hour_cents DESC NULLS LAST, id
+    `)) as any[];
+    return c.json({
+      generated_at: new Date().toISOString(),
+      window_hours: hours,
+      pricing: {
+        micros: { daytona: day, current: cur, target },
+        usd_per_hour: { daytona: perHr(day), current: perHr(cur), target: perHr(target) },
+        factor,
+        pct_of_daytona: {
+          cpu: day.cpu ? (cur.cpu / day.cpu) * 100 : 0,
+          ram: day.ram ? (cur.ram / day.ram) * 100 : 0,
+          storage: day.storage ? (cur.storage / day.storage) * 100 : 0,
+        },
+      },
+      cost: {
+        hosts: Number(cap.hosts), hosts_priced: Number(cap.hosts_priced), hosts_unpriced: Number(cap.hosts_unpriced),
+        fallback_host_usd_per_hour: fallbackHostUsd,
+        burn_usd_per_hour: burnUsdHr, burn_usd_per_day: burnUsdHr * 24, burn_usd_per_month: burnUsdHr * 730,
+        capacity: { vcpu: capCpu, ram_gib: Number(cap.ram_total_mb) / 1024, disk_gb: Number(cap.disk_total_gb) },
+        cost_per_vcpu_hour_usd: costPerVcpuHr,
+      },
+      usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600 },
+      pnl: {
+        current: pnl(revUsd(cur)),
+        target: pnl(revUsd(target)),
+        daytona_equivalent_revenue_usd: revUsd(day),
+      },
+      series: {
+        bucket,
+        infra_cost_per_bucket_usd: burnUsdHr * (bucket === 'hour' ? 1 : 24),
+        points: seriesRows.map((r) => ({ bucket: r.bucket, revenue_usd: Number(r.revenue_usd) || 0 })),
+      },
+      hosts: hostRows.map((h) => ({
+        id: h.id, provider: h.provider, sku: h.provider_sku, region: h.provider_region, state: h.state,
+        vcpu: Number(h.cpu_total), ram_gib: Number(h.ram_total_mb) / 1024, disk_gb: Number(h.disk_total_gb),
+        price_per_hour_usd: Number(h.price_per_hour_cents) / 100,
+        lifetime_cost_usd: Number(h.lifetime_cost_cents) / 100,
+      })),
+    });
   })
 
   // Capacity dashboard — cluster aggregates + per-host utilization + recent

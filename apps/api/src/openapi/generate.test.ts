@@ -1,0 +1,73 @@
+// Unit tests for the OpenAPI auto-generator. 100% auto — no overlay, nothing
+// hand-authored. Uses a SYNTHETIC Hono app so it exercises the generator logic
+// deterministically without importing server.ts (whose boot fires background
+// workers). Runs in CI with no DB. Coverage against the real app is guaranteed by
+// construction (generation walks the live app.routes).
+import { test, expect } from 'bun:test';
+import { Hono } from 'hono';
+import { generateOpenApi, routeCoverage, liveOps } from './generate';
+
+function makeApp() {
+  const sandboxes = new Hono()
+    .get('/', (c) => c.text('list'))
+    .post('/', (c) => c.text('create'))
+    .get('/:id', (c) => c.text('get'))
+    .post('/:id/exec', (c) => c.text('exec'))
+    .get('/:id/logs/*', (c) => c.text('logs'))               // wildcard -> {path}
+    .get('/num/:id{[0-9]+}', (c) => c.text('num'));          // regex-constrained param
+  const hosts = new Hono().post('/:id/heartbeat', (c) => c.text('hb'));
+  return new Hono()
+    .get('/health', (c) => c.text('ok'))
+    .get('/install.sh', (c) => c.text('#!/bin/sh'))          // static asset — excluded
+    .get('/docs/:slug{.+\\.md}', (c) => c.text('doc'))       // docs — excluded
+    .use('/v1/*', (_c, next) => next())                      // middleware (ALL) — skipped
+    .route('/v1/sandboxes', sandboxes)
+    .route('/internal/hosts', hosts);
+}
+
+test('liveOps: real methods only; :param -> {param}; wildcard; regex stripped; middleware + static skipped', () => {
+  const set = new Set(liveOps(makeApp()).map((o) => `${o.method} ${o.path}`));
+  expect(set.has('GET /health')).toBe(true);
+  expect(set.has('POST /v1/sandboxes')).toBe(true);
+  expect(set.has('GET /v1/sandboxes/{id}')).toBe(true);
+  expect(set.has('POST /v1/sandboxes/{id}/exec')).toBe(true);
+  expect(set.has('GET /v1/sandboxes/{id}/logs/{path}')).toBe(true);   // wildcard
+  expect(set.has('GET /v1/sandboxes/num/{id}')).toBe(true);           // regex stripped to {id}
+  expect(set.has('POST /internal/hosts/{id}/heartbeat')).toBe(true);
+  expect([...set].some((k) => k.startsWith('ALL'))).toBe(false);      // no middleware
+  expect([...set].some((k) => k.includes('install.sh') || k.includes('/docs'))).toBe(false); // no static
+});
+
+test('100% auto: every route present with tags/operationId/params/security/responses — no hand-authored input', () => {
+  const spec = generateOpenApi(makeApp()) as any;
+  const exec = spec.paths['/v1/sandboxes/{id}/exec'].post;
+  expect(exec.operationId).toBeTruthy();
+  expect(exec.tags).toEqual(['sandboxes']);
+  expect(exec.security).toEqual([{ bearerAuth: [] }]);
+  expect(exec.responses['200']).toBeTruthy();
+  expect(exec.responses['401']).toBeTruthy();
+  expect(spec.paths['/v1/sandboxes/{id}'].get.parameters[0]).toMatchObject({ name: 'id', in: 'path', required: true });
+  expect(spec.paths['/v1/sandboxes/num/{id}'].get.parameters[0].name).toBe('id');      // no regex leak
+  // non-API excluded
+  const paths = Object.keys(spec.paths);
+  expect(paths).not.toContain('/install.sh');
+  expect(paths.some((p) => p.startsWith('/docs'))).toBe(false);
+  expect(paths.some((p) => /\[0-9\]|\{id\[/.test(p))).toBe(false);
+  // fixed meta (config, not hand-authored ops)
+  expect(spec.openapi).toBe('3.1.0');
+  expect(spec.info.title).toBe('Platinum API');
+  expect(spec.servers[0].url).toBeTruthy();
+  expect(spec.components.securitySchemes.bearerAuth).toEqual({ type: 'http', scheme: 'bearer' });
+});
+
+test('public route (/health) has no bearer security + ops tag', () => {
+  const g = generateOpenApi(makeApp()) as any;
+  expect(g.paths['/health'].get.security).toBeUndefined();
+  expect(g.paths['/health'].get.tags).toEqual(['ops']);
+});
+
+test('routeCoverage lists every operation', () => {
+  const cov = routeCoverage(makeApp());
+  expect(cov.total).toBeGreaterThan(6);
+  expect(cov.operations).toContain('POST /v1/sandboxes/{id}/exec');
+});

@@ -2,6 +2,7 @@
 
 import { Hono } from 'hono';
 import { db, sql, preflightDB } from './db/client';
+import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import { authRoute } from './api/auth';
@@ -1059,16 +1060,16 @@ app.get('/', (c) => c.json({
   docs: 'https://github.com/kortix-ai/platinum',
 }));
 
-// OpenAPI 3.1 spec — let users generate clients with openapi-generator, Postman,
-// curl-vsplugin, etc. Same place Daytona puts theirs (/docs/openapi.json).
+// OpenAPI 3.1 spec — AUTO-GENERATED (100%, no hand-authoring) from the live Hono
+// route table. Written to apps/api/openapi.json at DEPLOY (the boot writer below)
+// and served as that static file — NOT computed per request. Falls back to a live
+// gen only if the file isn't present yet (first request before the boot write). Users can
+// generate clients with openapi-generator, Postman, etc. (Same URL as Daytona.)
+const OPENAPI_PATH = import.meta.dir + '/../openapi.json';
 app.get('/openapi.json', async (c) => {
-  for (const base of ['./', './apps/api/']) {
-    const file = Bun.file(`${base}openapi.json`);
-    if (await file.exists()) return new Response(file, {
-      headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' },
-    });
-  }
-  return c.notFound();
+  const f = Bun.file(OPENAPI_PATH);
+  if (await f.exists()) return new Response(f, { headers: { 'cache-control': 'public, max-age=300', 'content-type': 'application/json' } });
+  return c.json(generateOpenApi(app), 200, { 'cache-control': 'public, max-age=60' });
 });
 
 // Cover image referenced from landing OG / twitter cards. Lives at the repo
@@ -1381,6 +1382,17 @@ const server = Bun.serve({
     },
   },
 });
+
+// Generate + write the OpenAPI spec once at boot (i.e. on every deploy), so
+// GET /openapi.json serves a static, always-fresh file instead of computing it
+// per request. All routes are registered by this point.
+if (import.meta.main) {
+  try {
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(OPENAPI_PATH, JSON.stringify(generateOpenApi(app), null, 2));
+    console.log('[openapi] generated', OPENAPI_PATH);
+  } catch (e: any) { console.warn('[openapi] write failed:', e?.message ?? e); }
+}
 
 // Per-instance private health port for blue-green deploys. The main port is
 // shared across the blue and green instances via SO_REUSEPORT, so a probe to it
