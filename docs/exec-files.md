@@ -1,4 +1,7 @@
-# Exec & files
+---
+title: Exec & Files
+description: Run commands, the code interpreter, and the full file API.
+---
 
 Everything that talks *to* a running sandbox goes over the in-VM `invm-agent` on `AF_VSOCK :18047`. It's not on the L2 bridge — a compromised neighbour can't reach it.
 

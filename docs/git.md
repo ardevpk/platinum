@@ -1,4 +1,7 @@
-# Git ops
+---
+title: Git in Sandboxes
+description: Run git inside the guest via exec — the HTTP git API is not implemented.
+---
 
 > **Status: not implemented.** The `/v1/sandboxes/:id/git/*` endpoints described
 > below are a planned convenience layer — the control plane does **not** serve

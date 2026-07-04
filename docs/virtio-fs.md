@@ -1,41 +1,41 @@
-# virtio-fs share
+---
+title: virtio-fs Share
+description: A host-guest shared directory for bulk file transfer — no RPC overhead.
+---
 
 Every sandbox has a virtio-fs share between the host and the guest.
 
 ```
 host: <DATA_ROOT>/vms/<sbx>/share/   ◀──── /v1/sandboxes/:id/share/*
        │
-       │ virtiofsd  (--socket-path=<jailDir>/virtiofs.sock --shared-dir=<…>/share)
-       │
-       │ CH --fs tag=pt-share,socket=<…>/virtiofs.sock
+       │ virtiofsd  (one per sandbox, vhost-user FUSE, --cache=auto)
        ▼
 guest: /mnt/pt-share            ◀──── any process in the VM reads/writes
         (mounted by pt-init OR backstopped by invm-agent)
 ```
 
-The bytes on each side are the same. A write from inside the VM is
-immediately visible to the share routes on the host, and vice versa.
+The bytes on each side are the same directory on the host's disk. A write
+from inside the VM is immediately visible to the share routes, and vice
+versa. Transfers go through a vhost-user FUSE channel with `--cache=auto`;
+there is no DAX / shared-memory window.
 
-## Why a share
+What the share gives you:
 
-The pre-virtio-fs path was framed-JSON over vsock — every byte of a `PUT`
-got serialised + base64'd to fit a JSON envelope, then re-marshalled on the
-guest side. Fine for a 4 KiB config file, painful for a 200 MiB model
-checkpoint or a multi-GiB training shard.
-
-virtio-fs gives us:
 - POSIX semantics (atomic rename, fsync, xattrs, POSIX ACLs)
-- Zero-copy DMA between host and guest page caches
-- The same dir survives `pause`/`resume` and is on disk even when the
-  sandbox is stopped — staging artefacts before `/start` is a valid flow
+- The dir survives `pause`/`resume` and is on disk even when the sandbox is
+  stopped — staging artefacts before `/start` is a valid flow
+- No per-file size ceiling for data written **from inside the guest**; HTTP
+  uploads through `share/put` are capped (see [Upload size cap](#upload-size-cap))
 
 ## API
 
-All paths are relative to the share root. Empty string = root.
+All request paths are relative to the share root. Empty string = root.
+Responses echo paths root-anchored with a leading slash: `put?path=a/b.txt`
+returns `{"path": "/a/b.txt"}`.
 
 | Method | Route | Body |
 |---|---|---|
-| `GET`    | `/v1/sandboxes/:id/share/info`               | — → `{guest_mount, sandbox_id, fs_type}` |
+| `GET`    | `/v1/sandboxes/:id/share/info`               | — → `{guest_mount, sandbox_id, fs_type, max_put_bytes}` |
 | `GET`    | `/v1/sandboxes/:id/share/list?path=…`        | — → `{entries:[{name,size,is_dir,mode,mtime_ms},…], path}` |
 | `GET`    | `/v1/sandboxes/:id/share/stat?path=…`        | — → `{size,is_dir,mode,mtime_ms}` |
 | `GET`    | `/v1/sandboxes/:id/share/get?path=…`         | — → raw bytes (`application/octet-stream`) |
@@ -46,19 +46,70 @@ All paths are relative to the share root. Empty string = root.
 Paths are sanitised on the host side: `..` and absolute paths can't escape
 the share root.
 
+Write semantics worth knowing:
+
+- `put` **auto-creates parent directories** — `put?path=a/b/c.txt` needs no
+  prior `mkdir`.
+- `put` opens the target with `O_TRUNC`: every put replaces the whole file.
+  There is no append or chunk operation.
+- Non-recursive `delete` of a non-empty directory fails; pass `recursive=1`.
+
+### Error bodies are plain text
+
+Share errors are forwarded straight from the host-agent as plain text, not
+JSON:
+
+| Case | Response |
+|---|---|
+| `get`/`stat` on a missing path | `404` `no such file or directory` |
+| `get` on a directory | `400` `is a directory` |
+| non-recursive `delete` of a non-empty dir | `409` `directory not empty` |
+
+Don't assume a JSON error envelope on `share/*` routes. The one exception is
+the upload-size rejection below, which the control plane returns as JSON.
+
+## Upload size cap
+
+`POST /share/put` rejects bodies larger than `max_put_bytes` — default
+**128 MiB** — up front on the `Content-Length` header, before a byte is
+read:
+
+```json
+HTTP 413
+{ "error": "file too large for the share upload",
+  "code": "payload_too_large",
+  "max_bytes": 134217728 }
+```
+
+Read the effective limit from `GET /share/info` (`max_put_bytes`) before a
+bulk upload. Because `put` is whole-file `O_TRUNC` with no append op, files
+above the cap **cannot be uploaded through the HTTP API at all**. Options:
+
+- Produce or download the data from inside the guest (e.g. `exec` a
+  `curl`/`wget` that writes to `/mnt/pt-share/…`). Guest-side writes to the
+  share are not size-capped.
+- Operators can raise the cap by setting **both** `PT_SHARE_MAX_PUT_BYTES`
+  and `PT_MAX_REQUEST_BODY_BYTES` (the former is clamped to the latter).
+
+No quota on the share: the put cap limits single HTTP uploads only. A
+process inside the guest can write unbounded data to `/mnt/pt-share`, which
+lands on the host's shared disk. There is no size ceiling or cleanup other
+than sandbox delete — budget accordingly for long training runs.
+
 ## Differences vs `/files/*`
 
 | | `/files/*` (vsock) | `/share/*` (virtio-fs) |
 |---|---|---|
 | Backing | the whole guest FS | per-sandbox shared dir |
-| Throughput | framed-JSON, ~50 MB/s | host page cache, ~3 GB/s |
+| Size limit | hard ~16 MiB per write — larger PUTs truncate and 502, see [exec & files](exec-files.md) | 128 MiB per HTTP put (default); unbounded from inside the guest |
 | Works while paused | no (needs running guest) | yes (host-side dir) |
 | Path scope | any path inside guest (`/etc/hosts`, `/root/…`) | only `/mnt/pt-share/*` |
 | Use for | small config writes, exec output | bulk transfer, model weights, training data, agent outputs |
 
 `/files/*` is still the right call when you need to write to a specific
 absolute path inside the guest (e.g. `/etc/nginx/conf.d/app.conf`). Use
-`/share/*` for everything bulk.
+`/share/*` for everything bulk. [exec & files](exec-files.md) is the
+reference for `/files/*` behavior.
 
 ## SDK
 
@@ -66,8 +117,9 @@ absolute path inside the guest (e.g. `/etc/nginx/conf.d/app.conf`). Use
 const sbx = await dn.sandboxes.create({ template: "kortix-computer", type: "ephemeral" });
 await sbx.waitRunning();
 
-// Drop a model file in.
-await sbx.share.put("models/llama-3.gguf", fs.readFileSync("./local.gguf"));
+// Drop an input file in. put() is capped per request — GET /share/info
+// reports the limit as max_put_bytes (see "Upload size cap" above).
+await sbx.share.put("inputs/inputs.parquet", fs.readFileSync("./inputs.parquet"));
 
 // Run training in the guest; outputs land in /mnt/pt-share/ on the host
 // without going through vsock.
@@ -80,48 +132,23 @@ for (const e of (await sbx.share.list("runs/r1")).entries) {
 }
 ```
 
-## Guest mount requires the kernel modules to be in the rootfs
+## Lifecycle and failure modes
 
-The host-side `/v1/sandboxes/:id/share/*` routes work on every sandbox the
-moment a virtiofsd-aware host-agent is rolled out (May 17 2026 onwards).
-The guest's `/mnt/pt-share` mount, however, requires `fuse.ko` +
-`virtiofs.ko` to be present in the rootfs's `/lib/modules/<kver>/kernel/fs/fuse/`.
-Templates baked **before** May 17 2026 don't have them and will silently
-fall back to a non-existent `/mnt/pt-share` directory. Re-run
-`infra/scripts/build-guest-rootfs.sh` for `pt-base`, or rebuild your
-custom template, to pick up the new kernel modules.
-
-In the meantime, every other share operation works — clients can `share.put`
-and `share.get` files directly on the host-mirrored directory while the
-guest's own view catches up.
-
-## Operational
-
-- **Process**: one `virtiofsd` per sandbox, launched by host-agent right
-  before CH. Logs to `<jailDir>/virtiofsd.log`.
-- **Pause/resume**: virtiofsd is killed on pause to free the socket; a fresh
-  daemon is spawned at the same socket path before CH `--restore` so the
-  device can reconnect. The share dir on disk survives pause untouched.
-- **Flags**: `--sandbox=none --cache=auto --xattr --posix-acl`. We don't
-  use `--sandbox=chroot` because the share root is already locked down at
-  file-mode level (`chmod 0o775`, owned by the host-agent user).
-- **Lifecycle**: killed in `stopVM` / `stopVMKeepDisk`. Survives pause +
-  resume — the dir + daemon both stay.
-- **Failure mode**: if `virtiofsd` fails to start (binary missing, socket
-  bind error, etc.) the host-agent logs loudly and continues spawning CH
-  without `--fs`. The guest sees no virtio-fs device; `mount` is a no-op
-  (`mount -t virtiofs … 2>/dev/null || true`); the share routes 502 with a
-  proxy error until the operator fixes the host.
-- **Kernel modules**: `fuse` + `virtiofs` are pulled in by both `pt-init`
-  (modprobe) and `invm-agent` (init_module) — belt-and-suspenders for
-  custom-PID-1 images that skip our init.
-
-## Verify
-
-```bash
-verify/p3-virtiofs-share-e2e.sh   # round-trips 1 KiB + 100 MiB, checks
-                                  #  - host PUT visible inside guest at /mnt/pt-share
-                                  #  - guest write visible to host GET
-                                  #  - path traversal rejected (.., absolute)
-                                  #  - works on paused sandbox (no vsock available)
-```
+- **The share routes never need a running guest.** They operate directly on
+  the host-side directory (created lazily if missing), so `put`/`get`/`list`
+  return `200` on a paused or stopped sandbox. Stage inputs before `/start`;
+  collect outputs after `pause`.
+- **Pause/resume:** the directory on disk survives untouched. The `virtiofsd`
+  daemon does not — it is killed on pause and a fresh one is started on
+  resume at a new per-restart socket path.
+- **If the guest mount is missing** (virtiofsd failed to start, or a custom
+  rootfs lacks the kernel modules), the failure is silent on the host side:
+  `share/*` routes keep returning `200`, but inside the guest
+  `/mnt/pt-share` is an unmounted empty directory — guest writes there stay
+  in the guest and never reach the host. If a guest-written file doesn't
+  show up in `share/list`, check the mount from inside the guest:
+  `exec` `mount | grep pt-share`.
+- **Custom rootfs:** your image must ship `fuse.ko` + `virtiofs.ko` under
+  `/lib/modules/<kver>/`. Both `pt-init` and `invm-agent` attempt the
+  mount, so custom-PID-1 images that skip our init still get it. The
+  default templates already include the modules.
