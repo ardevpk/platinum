@@ -1,4 +1,7 @@
-# Architecture limits & guarantees
+---
+title: Limitations
+description: What is and isn't true today — every limit, stated plainly.
+---
 
 This file is the "what is and isn't true today" reference. Every concern that
 came up in the last review is captured here so an evaluator can find it without

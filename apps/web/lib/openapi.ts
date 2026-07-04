@@ -1,0 +1,70 @@
+// OpenAPI server for the docs: fetches the live spec from the control plane,
+// trims it to the public API-key surface, and rewrites `servers` so the
+// playground's requests ride the same-origin rewrite proxy (next.config.ts)
+// — cookies/bearer go straight to the CP with no CORS dance.
+import { createOpenAPI } from 'fumadocs-openapi/server';
+
+const API = process.env.NEXT_PUBLIC_API_ORIGIN ?? 'https://api.platinum.dev';
+
+// Dashboard/operator surfaces don't belong in the public reference.
+const HIDDEN_TAGS = new Set(['internal', 'admin', 'auth', 'billing']);
+
+// Sidebar copy for the tags we keep (falls back to the tag name).
+const TAG_TITLES: Record<string, string> = {
+  sandboxes: 'Sandboxes',
+  files: 'Files',
+  templates: 'Templates',
+  volumes: 'Volumes',
+  webhooks: 'Webhooks',
+  ops: 'Platform',
+  runtimes: 'Platform',
+  regions: 'Platform',
+  gpu: 'Platform',
+  capacity: 'Platform',
+  me: 'Platform',
+};
+
+async function loadSpec() {
+  const res = await fetch(`${API}/openapi.json`, { next: { revalidate: 300 } });
+  if (!res.ok) throw new Error(`openapi.json fetch failed: ${res.status}`);
+  const spec = await res.json();
+
+  for (const [path, ops] of Object.entries<any>(spec.paths ?? {})) {
+    // Public reference = the /v1 surface. Health probes, installer scripts
+    // and other root-level plumbing don't belong here.
+    if (!path.startsWith('/v1/')) {
+      delete spec.paths[path];
+      continue;
+    }
+    for (const [method, op] of Object.entries<any>(ops)) {
+      const tag = op?.tags?.[0];
+      if (tag && HIDDEN_TAGS.has(tag)) {
+        delete ops[method];
+        continue;
+      }
+      // Group the long tail of single-op platform tags under one heading.
+      if (tag && TAG_TITLES[tag] === 'Platform') op.tags = ['platform'];
+    }
+    if (Object.keys(ops).length === 0) delete spec.paths[path];
+  }
+
+  // groupBy:'tag' page generation resolves tags against the spec-level tag
+  // registry — without this, zero pages are generated. Build it from what
+  // actually survived the filter.
+  const tags = new Set<string>();
+  for (const ops of Object.values<any>(spec.paths)) {
+    for (const op of Object.values<any>(ops)) for (const t of (op as any).tags ?? []) tags.add(t);
+  }
+  spec.tags = [...tags].map((t) => ({ name: t }));
+
+  // '/' first → playground defaults to same-origin (proxied to the CP).
+  spec.servers = [
+    { url: '/', description: 'This origin (proxied)' },
+    { url: 'https://api.platinum.dev', description: 'Production' },
+  ];
+  return spec;
+}
+
+export const openapi = createOpenAPI({
+  input: { platinum: loadSpec },
+});

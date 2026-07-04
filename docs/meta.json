@@ -14,13 +14,14 @@
     "templates",
     "runtimes",
     "stateful-templates",
-    "stateful-fork-snapshots",
     "---Integrate---",
     "agents",
     "sdks",
     "webhooks",
     "git",
+    "---API Reference---",
+    "api",
     "---Reference---",
-    "..."
+    "LIMITATIONS"
   ]
 }
