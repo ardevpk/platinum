@@ -3,8 +3,8 @@
 // marked + highlight.js SPA: one searchable, interactive reference with try-it.
 
 import type { Metadata } from 'next';
-import { buildSpec } from './_docs/build-spec';
-import ScalarDocs from './_docs/scalar-docs';
+import { buildSpec } from '../_docs/build-spec';
+import ScalarDocs from '../_docs/scalar-docs';
 
 export const revalidate = 300;
 
