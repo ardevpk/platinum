@@ -1,5 +1,6 @@
-// Unit tests for the OpenAPI auto-generator. 100% auto — no overlay, nothing
-// hand-authored. Uses a SYNTHETIC Hono app so it exercises the generator logic
+// Unit tests for the OpenAPI auto-generator. Paths/methods/params/auth are
+// 100% live-derived; the SUMMARIES display-name overlay is cosmetic with a
+// generic fallback. Uses a SYNTHETIC Hono app so it exercises the generator logic
 // deterministically without importing server.ts (whose boot fires background
 // workers). Runs in CI with no DB. Coverage against the real app is guaranteed by
 // construction (generation walks the live app.routes).
@@ -13,6 +14,9 @@ function makeApp() {
     .post('/', (c) => c.text('create'))
     .get('/:id', (c) => c.text('get'))
     .post('/:id/exec', (c) => c.text('exec'))
+    .get('/:id/files', (c) => c.text('files'))               // files sub-tag
+    .get('/:id/files/stat', (c) => c.text('stat'))
+    .post('/:id/filesystem', (c) => c.text('fsx'))           // NOT files (prefix boundary)
     .get('/:id/logs/*', (c) => c.text('logs'))               // wildcard -> {path}
     .get('/num/:id{[0-9]+}', (c) => c.text('num'));          // regex-constrained param
   const hosts = new Hono().post('/:id/heartbeat', (c) => c.text('hb'));
@@ -58,6 +62,17 @@ test('100% auto: every route present with tags/operationId/params/security/respo
   expect(spec.info.title).toBe('Platinum API');
   expect(spec.servers[0].url).toBeTruthy();
   expect(spec.components.securitySchemes.bearerAuth).toEqual({ type: 'http', scheme: 'bearer' });
+});
+
+test('files sub-tag: /files* carved out of sandboxes; prefix boundary respected; summary overlay + fallback', () => {
+  const spec = generateOpenApi(makeApp()) as any;
+  expect(spec.paths['/v1/sandboxes/{id}/files'].get.tags).toEqual(['files']);
+  expect(spec.paths['/v1/sandboxes/{id}/files/stat'].get.tags).toEqual(['files']);
+  expect(spec.paths['/v1/sandboxes/{id}/filesystem'].post.tags).toEqual(['sandboxes']); // no false prefix match
+  // verified route gets the curated display name
+  expect(spec.paths['/v1/sandboxes/{id}/files'].get.summary).toBe('Download a file (raw bytes)');
+  // route with no overlay entry falls back to the generic summary
+  expect(spec.paths['/v1/sandboxes/{id}/filesystem'].post.summary).toBe('POST /v1/sandboxes/{id}/filesystem');
 });
 
 test('public route (/health) has no bearer security + ops tag', () => {
