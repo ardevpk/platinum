@@ -310,3 +310,143 @@ select.input {
 
 /* Dashboard + admin both bump zoom for dense ops UI on 1440p+ screens. */
 html.dense-ui { zoom: 1.15; font-size: 14px; }
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * LIGHT MODE — scoped to .pt-light (dashboard + admin only)
+ * ──────────────────────────────────────────────────────────────────────────
+ * The dashboard/admin markup is hardcoded dark Tailwind utilities. Tailwind v4
+ * compiles color utilities to `var(--color-*)`, so re-declaring the ramp under
+ * an UNLAYERED `.pt-light` rule (which outranks `@layer theme`) flips every
+ * bg-/text-/border-zinc-* (and status-color) utility in the subtree at once —
+ * no markup churn. Custom props inherit, so one declaration reskins everything
+ * below the wrapper. Landing (.landing-root, own --pt-* scale) and docs
+ * (Scalar --scalar-*) never carry .pt-light and never read --color-zinc-*, so
+ * they stay dark. Literals the ramp can't reach (bg-black, arbitrary bg-[#…],
+ * inline/recharts hexes) are handled in the component files / per-class below.
+ * ════════════════════════════════════════════════════════════════════════ */
+.pt-light {
+  color-scheme: light;
+  min-height: 100vh;
+  background: #ffffff;
+  color: #18181b;
+
+  /* Neutrals. Low-N steps are TEXT → dark on white (with the muting hierarchy
+   * preserved but clamped so even the dimmest stays legible); high-N steps are
+   * SURFACES / BORDERS → light. */
+  --color-zinc-50:  #18181b;
+  --color-zinc-100: #1f1f23;
+  --color-zinc-200: #2a2a2e;
+  --color-zinc-300: #3f3f46;
+  --color-zinc-400: #52525b;
+  --color-zinc-500: #6d6d75;
+  --color-zinc-600: #64646b;
+  --color-zinc-700: #d4d4d8;
+  --color-zinc-800: #e4e4e7;
+  --color-zinc-900: #efeff1;
+  --color-zinc-950: #f7f7f8;
+
+  /* Accent. brand-* drives the nav-active pill, logo square, target bar, the
+   * "modeled" badge and dashboard brand chrome → VIOLET. */
+  --color-brand-400: #7c3aed;
+  --color-brand-500: #7c3aed;
+  --color-brand-600: #6d28d9;
+  --color-brand-700: #ede9fe;
+
+  /* Status ramps — FULL 11-step flip (partial remaps left un-remapped steps at
+   * their dark defaults → invisible/sub-AA on white). Per family, the RENDERED
+   * result on white: 700–950 → pale tints (banner bg/borders); 500 → keep the
+   * saturated default (fills/dots/meters still read on white); 200–400 + 600 →
+   * AA-dark text (every text step contrast-checked ≥4.5:1 on white). cyan,
+   * orange, yellow are remapped too (they were missing entirely before). */
+  --color-red-950:#fef2f2; --color-red-900:#fee2e2; --color-red-800:#fecaca; --color-red-700:#fca5a5; --color-red-600:#dc2626; --color-red-500:#ef4444; --color-red-400:#dc2626; --color-red-300:#b91c1c; --color-red-200:#b91c1c; --color-red-100:#991b1b; --color-red-50:#7f1d1d;
+  --color-amber-950:#fffbeb; --color-amber-900:#fef3c7; --color-amber-800:#fde68a; --color-amber-700:#fcd34d; --color-amber-600:#b45309; --color-amber-500:#f59e0b; --color-amber-400:#b45309; --color-amber-300:#92400e; --color-amber-200:#92400e; --color-amber-100:#78350f; --color-amber-50:#78350f;
+  --color-emerald-950:#ecfdf5; --color-emerald-900:#d1fae5; --color-emerald-800:#a7f3d0; --color-emerald-700:#6ee7b7; --color-emerald-600:#047857; --color-emerald-500:#10b981; --color-emerald-400:#047857; --color-emerald-300:#065f46; --color-emerald-200:#065f46; --color-emerald-100:#064e3b; --color-emerald-50:#064e3b;
+  --color-sky-950:#f0f9ff; --color-sky-900:#e0f2fe; --color-sky-800:#bae6fd; --color-sky-700:#7dd3fc; --color-sky-600:#0369a1; --color-sky-500:#0ea5e9; --color-sky-400:#0369a1; --color-sky-300:#075985; --color-sky-200:#075985; --color-sky-100:#0c4a6e; --color-sky-50:#0c4a6e;
+  --color-blue-950:#eff6ff; --color-blue-900:#dbeafe; --color-blue-800:#bfdbfe; --color-blue-700:#93c5fd; --color-blue-600:#2563eb; --color-blue-500:#3b82f6; --color-blue-400:#2563eb; --color-blue-300:#1d4ed8; --color-blue-200:#1d4ed8; --color-blue-100:#1e40af; --color-blue-50:#1e3a8a;
+  --color-cyan-950:#ecfeff; --color-cyan-900:#cffafe; --color-cyan-800:#a5f3fc; --color-cyan-700:#67e8f9; --color-cyan-600:#0e7490; --color-cyan-500:#06b6d4; --color-cyan-400:#0e7490; --color-cyan-300:#155e75; --color-cyan-200:#155e75; --color-cyan-100:#164e63; --color-cyan-50:#164e63;
+  --color-orange-950:#fff7ed; --color-orange-900:#ffedd5; --color-orange-800:#fed7aa; --color-orange-700:#fdba74; --color-orange-600:#c2410c; --color-orange-500:#f97316; --color-orange-400:#c2410c; --color-orange-300:#9a3412; --color-orange-200:#9a3412; --color-orange-100:#7c2d12; --color-orange-50:#7c2d12;
+  --color-yellow-950:#fefce8; --color-yellow-900:#fef9c3; --color-yellow-800:#fef08a; --color-yellow-700:#fde047; --color-yellow-600:#854d0e; --color-yellow-500:#eab308; --color-yellow-400:#854d0e; --color-yellow-300:#854d0e; --color-yellow-200:#713f12; --color-yellow-100:#713f12; --color-yellow-50:#713f12;
+  --color-violet-400:#7c3aed; --color-violet-300:#6d28d9;
+}
+/* Kill the dark-body sliver on overscroll / html.dense-ui zoom. */
+body:has(.pt-light) { background: #ffffff; }
+
+/* ── shared chrome (hardcoded-dark globals classes → light) ──────────────── */
+.pt-light .grid-bg {
+  background-image: radial-gradient(circle at 1px 1px, rgba(0,0,0,0.05) 1px, transparent 0);
+}
+.pt-light .frame { border-color: #e4e4e7; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }
+.pt-light .frame-hover:hover { border-color: #d4d4d8; background: rgba(0,0,0,0.02); }
+.pt-light .link { color: #6d28d9; }
+.pt-light .link:hover { color: #5b21b6; }
+.pt-light .caret::after { color: #18181b; }
+.pt-light tbody tr:hover { background: rgba(0,0,0,0.03); }
+.pt-light ::-webkit-scrollbar-thumb { background: #d4d4d8; }
+.pt-light ::-webkit-scrollbar-thumb:hover { background: #a1a1aa; }
+.pt-light :is(input, select, textarea):focus { outline-color: #7c3aed; }
+
+/* badge tones — hardcoded hex, darkened for contrast on white */
+.pt-light .b-run  { color: #047857; }
+.pt-light .b-stop { color: #b45309; }
+.pt-light .b-arch { color: #2563eb; }
+.pt-light .b-err  { color: #dc2626; }
+.pt-light .b-mut  { color: #64646b; }
+
+/* form controls */
+.pt-light .input { background: #ffffff; border-color: #d4d4d8; color: #18181b; }
+.pt-light .input:focus { outline-color: #7c3aed; }
+.pt-light .input.input-error { border-color: #dc2626; }
+.pt-light .input.input-error:focus { outline-color: #dc2626; }
+.pt-light select.input {
+  /* `.pt-light .input { background:#fff }` is the `background` SHORTHAND, which
+   * resets background-repeat→repeat and background-position→0 0 at specificity
+   * (0,2,0) — higher than the base `select.input` caret rule (0,1,1). That made
+   * the caret TILE across the field in light mode. Re-assert the whole caret
+   * background here (0,2,1) so it wins over the shorthand. */
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2352525b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><polyline points='6 9 12 15 18 9'/></svg>");
+  background-repeat: no-repeat;
+  background-position: right .65rem center;
+  background-size: 12px;
+}
+.pt-light .label { color: #52525b; }
+
+/* solid bg-black surfaces → white (bg-black/NN scrims keep their dark tint) */
+.pt-light .bg-black { background-color: #ffffff; }
+
+/* icon buttons */
+.pt-light .icon-btn { color: #52525b; }
+.pt-light .icon-btn:hover:not(:disabled) { color: #18181b; background: rgba(0,0,0,0.05); }
+.pt-light .icon-btn.danger { color: #dc2626; }
+.pt-light .icon-btn.danger:hover:not(:disabled) { color: #b91c1c; background: rgba(220,38,38,0.08); }
+
+/* modal shell — light surface + softened shadow (was rgba(0,0,0,.7)) */
+.pt-light .modal-shell { background: #ffffff; border-color: #e4e4e7; box-shadow: 0 24px 60px -20px rgba(0,0,0,0.25); }
+.pt-light .modal-head { border-color: #ececef; }
+.pt-light .modal-foot { border-color: #ececef; }
+.pt-light .search-wrap svg { color: #64646b; }
+
+/* ── buttons — filled VIOLET primary (per request) ──────────────────────── */
+.pt-light .btn-primary { background: #7c3aed; color: #ffffff; }
+.pt-light .btn-primary:hover:not(:disabled) { background: #6d28d9; }
+
+/* hero CTA (sign-in / create-account) — violet metallic, sheen sweep kept */
+.pt-light .btn-platinum {
+  background: linear-gradient(180deg, #8b5cf6 0%, #7c3aed 46%, #6d28d9 100%);
+  color: #ffffff;
+}
+.pt-light .btn-platinum:disabled {
+  color: #6d5ba6;
+  background: linear-gradient(180deg, #ede9fe 0%, #ddd6fe 100%);
+  box-shadow: inset 0 0 0 1px #e4e4e7;
+}
+.pt-light .btn-platinum:focus-visible { outline-color: #7c3aed; }
+
+/* secondary / ghost / danger — neutral light; violet reserved for primary */
+.pt-light .btn-secondary { color: #52525b; border-color: #d4d4d8; }
+.pt-light .btn-secondary:hover:not(:disabled) { color: #18181b; border-color: #a1a1aa; }
+.pt-light .btn-ghost { color: #52525b; }
+.pt-light .btn-ghost:hover { color: #18181b; }
+.pt-light .btn-danger { color: #dc2626; border-color: #fca5a5; }
+.pt-light .btn-danger:hover:not(:disabled) { color: #b91c1c; border-color: #f87171; }
+/* .btn-success (green fill) + .btn-danger-solid (red fill) keep their fills —
+ * their dark/white text already contrasts on the saturated background. */
