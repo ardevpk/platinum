@@ -1,0 +1,54 @@
+/* Fumadocs UI base + the platinum re-skin. Loaded only by the guides layout
+   (route group), so none of this leaks into dashboard/admin/globals.css. */
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+@source '../../../node_modules/fumadocs-ui/dist/**/*.js';
+
+/* ── Platinum tokens (dark-only site; override both scopes so the forced
+      dark theme wins regardless of next-themes timing) ── */
+:root,
+.dark {
+  --color-fd-background: hsl(240 8% 4%);          /* #0a0a0c — same deep black as Scalar page */
+  --color-fd-foreground: hsl(240 6% 87%);
+  --color-fd-card: hsl(240 7% 6%);
+  --color-fd-card-foreground: hsl(240 6% 87%);
+  --color-fd-popover: hsl(240 7% 7%);
+  --color-fd-popover-foreground: hsl(240 6% 87%);
+  --color-fd-primary: hsl(240 8% 92%);            /* platinum highlight */
+  --color-fd-primary-foreground: hsl(240 8% 6%);
+  --color-fd-secondary: hsl(240 6% 10%);
+  --color-fd-secondary-foreground: hsl(240 6% 80%);
+  --color-fd-muted: hsl(240 6% 10%);
+  --color-fd-muted-foreground: hsl(240 5% 60%);
+  --color-fd-accent: hsl(240 6% 12%);
+  --color-fd-accent-foreground: hsl(240 6% 90%);
+  --color-fd-border: hsl(240 6% 14%);
+  --color-fd-ring: hsl(252 80% 74%);              /* --pt-purple, accents only */
+}
+
+/* Machined edges — the landing's sharp-corner rule, scoped to the docs shell */
+#nd-docs-layout *,
+#nd-sidebar *,
+#nd-nav *,
+#nd-page * {
+  border-radius: 0 !important;
+}
+
+/* Mono identity: JetBrains Mono for chrome + headings, wide-tracked brand */
+.pt-docs-brand {
+  font-family: var(--font-jetbrains, 'JetBrains Mono', ui-monospace, monospace);
+  letter-spacing: 0.18em;
+  font-weight: 600;
+  background: linear-gradient(180deg, #f4f4f6 0%, #b9bac2 55%, #8b8c96 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+#nd-page .prose h1,
+#nd-page .prose h2,
+#nd-page .prose h3 {
+  font-family: var(--font-jetbrains, 'JetBrains Mono', ui-monospace, monospace);
+  letter-spacing: 0.02em;
+}

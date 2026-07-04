@@ -3,18 +3,22 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "bun run sync:docs && next dev",
     "dev:lite": "NODE_OPTIONS=\"--max-old-space-size=2560\" next dev",
-    "build": "next build",
+    "build": "bun run sync:docs && next build",
     "start": "next start",
     "lint": "eslint app components",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "sync:docs": "rsync -a --delete ../../docs/ content/docs/"
   },
   "dependencies": {
     "@paper-design/shaders-react": "^0.0.76",
     "@scalar/api-reference-react": "^0.9.41",
     "@types/three": "^0.184.1",
     "@vercel/analytics": "^2.0.1",
+    "fumadocs-core": "^16.10.7",
+    "fumadocs-mdx": "^15.0.13",
+    "fumadocs-ui": "^16.10.7",
     "htm": "^3.1.1",
     "lenis": "^1.3.23",
     "lucide-react": "1",
