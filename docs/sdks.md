@@ -1,9 +1,9 @@
 ---
 title: SDKs & CLI
-description: The in-repo TypeScript and Python SDKs plus the aec command line — install from source, full API surface, and what each client does and doesn't wrap.
+description: The in-repo TypeScript and Python SDKs plus the pt command line — install from source, full API surface, and what each client does and doesn't wrap.
 ---
 
-TypeScript SDK, Python SDK, and the `aec` CLI. All three are thin wrappers over the same REST API — anything not wrapped can be hit with `fetch` / `httpx` directly.
+TypeScript SDK, Python SDK, and the `pt` CLI. All three are thin wrappers over the same REST API — anything not wrapped can be hit with `fetch` / `httpx` directly.
 
 **None of them are published to a package registry yet.** They live in this monorepo and are used from source. In particular:
 
@@ -25,12 +25,12 @@ import { Platinum } from "@platinum/sdk";
 pip install -e packages/sdk-py
 ```
 
-**CLI** — TypeScript run with Bun; the compiled binary is named `aec`:
+**CLI** — TypeScript run with Bun; the compiled binary is named `pt`:
 
 ```bash
 bun run packages/cli/src/index.ts --help
 # or compile a single binary:
-cd packages/cli && bun run build   # bun build --compile → dist/aec
+cd packages/cli && bun run build   # bun build --compile → dist/pt
 ```
 
 ## TypeScript SDK
@@ -293,9 +293,9 @@ print(sbx.exposed_url(8000))          # ready, no extra round-trip
 
 As in TS, `expose=` and `wait_for_running=True` must be combined — without the wait, `sbx.exposed` is empty and `exposed_url()` returns `None`.
 
-## `aec` CLI
+## `pt` CLI
 
-A TypeScript CLI run with Bun (compiled to a single binary named `aec` via `bun build --compile`). Handy for ad-hoc operator tasks and CI hooks.
+A TypeScript CLI run with Bun (compiled to a single binary named `pt` via `bun build --compile`). Handy for ad-hoc operator tasks and CI hooks.
 
 ### Configure
 
@@ -303,7 +303,7 @@ Environment variables only — there is no config file:
 
 ```bash
 export PT_API_URL=https://api.platinum.dev   # default: http://127.0.0.1:3000
-export PT_TOKEN=pt_live_…                    # required; aec exits 2 without it
+export PT_TOKEN=pt_live_…                    # required; pt exits 2 without it
 ```
 
 ### Commands
@@ -311,14 +311,14 @@ export PT_TOKEN=pt_live_…                    # required; aec exits 2 without i
 The complete command set:
 
 ```bash
-aec health
-aec sandbox create [--template T] [--cpu N] [--ram M] [--disk G] [--no-wait]
-aec sandbox get <id>
-aec sandbox exec <id> -- <cmd> <args...>
-aec sandbox sh <id> "<script>"
-aec sandbox expose <id> <port>
-aec sandbox delete <id>        # alias: rm
-aec template list
+pt health
+pt sandbox create [--template T] [--cpu N] [--ram M] [--disk G] [--no-wait]
+pt sandbox get <id>
+pt sandbox exec <id> -- <cmd> <args...>
+pt sandbox sh <id> "<script>"
+pt sandbox expose <id> <port>
+pt sandbox delete <id>        # alias: rm
+pt template list
 ```
 
 That's all of it — there is no `sandbox list`, no file transfer, no pause/fork/terminal. Unknown subcommands print help and exit 2. `expose` takes a positional port and mints a private URL; there is no `--public` flag.
@@ -326,9 +326,9 @@ That's all of it — there is no `sandbox list`, no file transfer, no pause/fork
 Output varies by command: `get` and `health` print JSON (pipe those to `jq`); `create` prints status lines to stderr and the bare sandbox id to stdout; `template list` prints tab-separated rows. `exec` and `sh` stream the guest's stdout/stderr and exit with the guest's exit code.
 
 ```bash
-aec sandbox create --template pt-base --ram 256          # stdout: the new id
-aec sandbox exec sbx_01K… -- python3 -c 'print(2+2)'
-aec sandbox get sbx_01K… | jq .state
+pt sandbox create --template pt-base --ram 256          # stdout: the new id
+pt sandbox exec sbx_01K… -- python3 -c 'print(2+2)'
+pt sandbox get sbx_01K… | jq .state
 ```
 
 ## Other languages

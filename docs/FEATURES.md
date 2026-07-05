@@ -183,7 +183,7 @@ State: `running → migrating → starting → running` (migration.ts).
 
 - **sdk-ts**: typed `Platinum` client; `Sandbox` methods (exec/sh/runCode/files/share/expose/fork/snapshot/pause/resume/archive/backup/delete); declarative `Template`/Image builder; `PlatinumError`.
 - **sdk-py**: httpx client, `Sandbox`, `ExecResult.check()`.
-- **cli** (`aec …`): health, sandbox create/get/exec/sh/expose/delete, template list.
+- **cli** (`pt …`): health, sandbox create/get/exec/sh/expose/delete, template list.
 - **mcp**: JSON-RPC stdio server, ~32 tools (create/list/exec/run_code/fork/pause/resume/files/find/grep/metrics/template_*). Fails loudly if `PT_TOKEN` unset. **⚠ 3 tools call endpoints that don't exist** — see gaps.
 
 ---
