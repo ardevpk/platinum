@@ -8,7 +8,7 @@ Every sandbox has a virtio-fs share between the host and the guest.
 ```
 host: <DATA_ROOT>/vms/<sbx>/share/   ◀──── /v1/sandboxes/:id/share/*
        │
-       │ virtiofsd  (one per sandbox, vhost-user FUSE, --cache=auto)
+       │ share daemon  (one per sandbox)
        ▼
 guest: /mnt/pt-share            ◀──── any process in the VM reads/writes
         (mounted by pt-init OR backstopped by invm-agent)
@@ -98,7 +98,7 @@ than sandbox delete — budget accordingly for long training runs.
 
 ## Differences vs `/files/*`
 
-| | `/files/*` (vsock) | `/share/*` (virtio-fs) |
+| | `/files/*` | `/share/*` (virtio-fs) |
 |---|---|---|
 | Backing | the whole guest FS | per-sandbox shared dir |
 | Size limit | hard ~16 MiB per write — larger PUTs truncate and 502, see [exec & files](exec-files.md) | 128 MiB per HTTP put (default); unbounded from inside the guest |
@@ -114,7 +114,7 @@ reference for `/files/*` behavior.
 ## SDK
 
 ```ts
-const sbx = await dn.sandboxes.create({ template: "kortix-computer", type: "ephemeral" });
+const sbx = await dn.sandboxes.create({ template: "my-template", type: "ephemeral" });
 await sbx.waitRunning();
 
 // Drop an input file in. put() is capped per request — GET /share/info
@@ -122,7 +122,7 @@ await sbx.waitRunning();
 await sbx.share.put("inputs/inputs.parquet", fs.readFileSync("./inputs.parquet"));
 
 // Run training in the guest; outputs land in /mnt/pt-share/ on the host
-// without going through vsock.
+// without the per-file API.
 await sbx.exec(["python", "-m", "train", "--out", "/mnt/pt-share/runs/r1/"]);
 
 // Pull them back.
@@ -138,10 +138,10 @@ for (const e of (await sbx.share.list("runs/r1")).entries) {
   the host-side directory (created lazily if missing), so `put`/`get`/`list`
   return `200` on a paused or stopped sandbox. Stage inputs before `/start`;
   collect outputs after `pause`.
-- **Pause/resume:** the directory on disk survives untouched. The `virtiofsd`
-  daemon does not — it is killed on pause and a fresh one is started on
+- **Pause/resume:** the directory on disk survives untouched. The share daemon
+  does not — it is killed on pause and a fresh one is started on
   resume at a new per-restart socket path.
-- **If the guest mount is missing** (virtiofsd failed to start, or a custom
+- **If the guest mount is missing** (the share daemon failed to start, or a custom
   rootfs lacks the kernel modules), the failure is silent on the host side:
   `share/*` routes keep returning `200`, but inside the guest
   `/mnt/pt-share` is an unmounted empty directory — guest writes there stay

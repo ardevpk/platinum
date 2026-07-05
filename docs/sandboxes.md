@@ -3,7 +3,7 @@ title: Sandboxes
 description: "The core unit: create, lifecycle states, naming, resize, autostop, delete."
 ---
 
-A sandbox is one Cloud Hypervisor microVM. Each is hardware-isolated (KVM-backed), gets its own rootfs (`cp --reflink=auto` of the template — O(1)), and has its own IP on `pt-br0` (`10.42.0.0/16`).
+A sandbox is one hardware-isolated microVM. Each gets its own rootfs (an O(1) copy-on-write clone of the template) and its own IP on `pt-br0` (`10.42.0.0/16`).
 
 ## Create
 
@@ -156,7 +156,7 @@ States the sandbox can be in:
 | `archiving` · `archived` | tar+zstd in S3, local copy freed |
 | `restoring` | re-spawn from S3 backup in progress (set by `/restore-from-backup`; the reconciler retries stuck rows) |
 | `migrating` | mid cross-host move |
-| `failed-start` | CH crashed or vsock never came up; the VM is reaped, disk kept. `start` is retryable for previously-running sandboxes |
+| `failed-start` | The VM failed to come up and was reaped, disk kept. `start` is retryable for previously-running sandboxes |
 | `deleted` | tombstoned — `GET /:id` returns 404 and the row never appears in any list, admin included |
 
 ## List
@@ -180,7 +180,7 @@ Query params:
 DELETE /v1/sandboxes/:id
 ```
 
-Asynchronous. Returns immediately; host-agent reaps the CH process + rootfs + TAP within a few hundred ms. The DB row is soft-deleted (`deleted_at = NOW()`) — audit history preserved.
+Asynchronous. Returns immediately; the host reaps the VM and its rootfs within a few hundred ms. The DB row is soft-deleted (`deleted_at = NOW()`) — audit history preserved.
 
 ## Auto-stop, auto-archive, auto-delete
 
@@ -205,16 +205,16 @@ POST /v1/sandboxes/:id/stop      # or /pause
 POST /v1/sandboxes/:id/start     # or /resume  (auto-unarchives from S3 if needed)
 ```
 
-For cold-boot-origin sandboxes, `stop` writes a CH memory snapshot and `start` resumes it with processes intact. Warm-fork-origin sandboxes stop disk-only (synced rootfs kept, memory skipped — CH v52 can't re-snapshot UFFD-restored VMs) and `start` cold-boots the kept disk.
+For cold-boot-origin sandboxes, `stop` writes a memory snapshot and `start` resumes it with processes intact. Warm-fork-origin sandboxes stop disk-only (synced rootfs kept, memory skipped — their lazily-loaded memory can't be re-snapshotted reliably) and `start` cold-boots the kept disk.
 
 The aliases are close but not identical:
 
 - `/stop` and `/start` honor `?wait_for_state=`; `/pause` and `/resume` return immediately (`{"state":"stopping"}` / `{"state":"starting"}`).
 - `/start` accepts a retryable `failed-start` sandbox (one that has previously run — its disk is kept); `/resume` rejects it with 409. Point retry logic at `/start`.
 
-`start` against an `archived` sandbox **auto-unarchives** — fetches the `.tar.zst` from S3, extracts it, restores CH from the snapshot, brings the VM up. Duration depends on archive size and S3 latency.
+`start` against an `archived` sandbox **auto-unarchives** — fetches the `.tar.zst` from S3, extracts it, restores from the snapshot, brings the VM up. Duration depends on archive size and S3 latency.
 
-> **Cross-host snapshot resume between different CPU families** (e.g. Xeon Haswell → AMD Zen4) may land at `failed-start` because CH's memory snapshot is bound to the host CPU feature set. See [LIMITATIONS](LIMITATIONS.md). Same-family moves work cleanly.
+> **Cross-host snapshot resume between different CPU families** (e.g. Xeon Haswell → AMD Zen4) may land at `failed-start` because the memory snapshot is bound to the host CPU feature set. Same-family moves work cleanly.
 
 ## Resize
 
@@ -252,7 +252,7 @@ See [persistence.md](persistence.md) — disk point-in-time `snapshot` with true
 POST /v1/sandboxes/:id/restore-from-backup
 ```
 
-Used when a host disappears or CH dies under it. Re-spawns the sandbox on a fresh host using the latest filesystem-only S3 backup (taken by the continuous backup cron — see [persistence.md](persistence.md)). Returns `{ id, state: "restoring", host_id, prev_host_id }`; the sandbox passes through `restoring` on its way back to `running`.
+Used when a host disappears or the VM dies under it. Re-spawns the sandbox on a fresh host using the latest filesystem-only S3 backup (taken by the continuous backup cron — see [persistence.md](persistence.md)). Returns `{ id, state: "restoring", host_id, prev_host_id }`; the sandbox passes through `restoring` on its way back to `running`.
 
 Files written before the backup survive. In-memory state (process tree, sockets) does **not** — restore is a cold-boot from the backup rootfs.
 

@@ -1,0 +1,15 @@
+# Files in the repo docs/ that are NOT published to the docs site.
+# Internal planning / positioning / deploy-ops notes — kept in the repo for
+# engineers, but never synced into content/docs (so they stay out of the site,
+# search, /llms*.txt, and the Ask-AI corpus). See sync:docs in package.json.
+FEATURES.md
+host-disk-layout.md
+LIMITATIONS.md
+PERFORMANCE-PLAN.md
+POSITIONING.md
+prod-bringup-runbook.md
+prod-rollout-scaleway.md
+README.md
+rename-to-pt.md
+SCALEWAY-INTEGRATION.md
+stateful-fork-snapshots.md

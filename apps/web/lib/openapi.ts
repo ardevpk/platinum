@@ -29,6 +29,16 @@ async function loadSpec() {
   if (!res.ok) throw new Error(`openapi.json fetch failed: ${res.status}`);
   const spec = await res.json();
 
+  // The live spec's info.title/description carry positioning + implementation
+  // detail we don't surface in the public reference (substrate branding,
+  // third-party-SDK-compatibility claims). Replace with neutral copy — this
+  // flows through to the API pages and their bundled LLM text.
+  spec.info = {
+    ...(spec.info ?? {}),
+    title: 'Platinum API',
+    description: 'Hardware-isolated sandboxes for AI agents. REST API reference.',
+  };
+
   for (const [path, ops] of Object.entries<any>(spec.paths ?? {})) {
     // Public reference = the /v1 surface. Health probes, installer scripts
     // and other root-level plumbing don't belong here.

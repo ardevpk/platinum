@@ -3,7 +3,7 @@ title: Runtimes
 description: What a sandbox runs on today, and the pluggable-backend design.
 ---
 
-Today **every** Platinum sandbox is a Cloud Hypervisor microVM. This document
+Today **every** Platinum sandbox is a hardware-isolated microVM. This document
 describes the foundation that lets us add other execution backends (WebAssembly
 first, later isolates/containers) **without overhauling** the scheduler,
 lifecycle, billing or API. It is a *type-level* foundation: the seams exist and
@@ -58,12 +58,12 @@ The body is a wrapper object, not a bare array:
   "runtimes": [
     {
       "key": "microvm",
-      "label": "Cloud Hypervisor microVM",
+      "label": "Linux microVM",
       "status": "available",
       "isDefault": true,
-      "description": "Full Linux microVM (firecracker-class). The default and only implemented runtime.",
+      "description": "Full Linux microVM. The default and only implemented runtime.",
       "runnerKind": "microvm",
-      "isolation": "kvm-microvm",
+      "isolation": "microvm",
       "resources": {
         "cpuUnit": "vcpu",
         "memoryUnit": "mib",
@@ -88,7 +88,7 @@ decoupled:
 
 ```
 sandbox (identity)  →  runtime (kind)  →  backend (executor)  →  runner-on-host
-  id, org, region        microvm           SandboxBackend impl     host-agent + CH
+  id, org, region        microvm           SandboxBackend impl     host-agent
   volumes, state         wasm  (planned)   (none yet for wasm)     (future wasm runner)
 ```
 
@@ -120,7 +120,7 @@ filter — and nothing else.
 
 MicroVM execution still goes through the existing host-command protocol
 (`sandbox.create/start/stop/resume/resize_boot/snapshot/delete`) and the
-invm-agent vsock channel, not a `SandboxBackend` implementation.
+in-VM agent channel, not a `SandboxBackend` implementation.
 
 ## Capabilities & resource model
 

@@ -3,7 +3,7 @@ title: Exec & Files
 description: Run commands, the code interpreter, and the full file API.
 ---
 
-Everything that talks *to* a running sandbox goes over the in-VM `invm-agent` on `AF_VSOCK :18047`. It's not on the L2 bridge — a compromised neighbour can't reach it.
+Everything that talks *to* a running sandbox goes over an in-VM agent on a host-private channel. It's not on the network bridge — a compromised neighbour can't reach it.
 
 > **What's in the guest?** The default rootfs is a minimal Alpine/busybox image —
 > no `python3`, `node`, or `bash`. The `sh` examples below work everywhere; the
@@ -247,7 +247,7 @@ WebSocket. The dashboard's terminal tab is the same WS.
 ## Limits
 
 - **Writes** (`PUT /files`) are reliable up to **16 MiB per request**. Beyond
-  that, deployments that route CP→host over the vsock HTTP proxy time out (502)
+  that, deployments that route CP→host over the internal HTTP proxy time out (502)
   — for anything bigger use the [virtio-fs share](virtio-fs.md), which streams
   through the host page cache.
 - **Reads** (`GET /files`) stream and are capped at **256 MiB** per request.
@@ -259,6 +259,6 @@ WebSocket. The dashboard's terminal tab is the same WS.
 
 ## See also
 
-- **[virtio-fs share](virtio-fs.md)** — bulk-file transfer at `/v1/sandboxes/:id/share/*` (bypasses vsock)
+- **[virtio-fs share](virtio-fs.md)** — bulk-file transfer at `/v1/sandboxes/:id/share/*`
 - **[Networking](networking.md)** — preview URLs, egress, port revocation
 - **[Git](git.md)** — running git inside the sandbox

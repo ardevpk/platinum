@@ -3,7 +3,7 @@ title: Templates
 description: Bake custom rootfs images with packages, files, and default specs.
 ---
 
-A template is an `ext4` rootfs + a default spec (CPU/RAM/disk). When you create a sandbox with `"template":"<name>"`, the host-agent does `cp --reflink=auto` of that rootfs (O(1)) and boots a fresh CH on it.
+A template is an `ext4` rootfs + a default spec (CPU/RAM/disk). When you create a sandbox with `"template":"<name>"`, the host-agent makes an O(1) copy-on-write clone of that rootfs and boots a fresh VM on it.
 
 Four ways to build one:
 
@@ -190,7 +190,7 @@ Notes:
 
 ## `ready_cmd`
 
-> **Status: not a boot gate.** `ready_cmd` is stored on the template but nothing in the normal boot path runs it. A sandbox transitions to `running` as soon as the in-VM agent answers a vsock ping (polled every 250 ms, 30 s default budget). There is no `ready_timeout_ms` parameter.
+> **Status: not a boot gate.** `ready_cmd` is stored on the template but nothing in the normal boot path runs it. A sandbox transitions to `running` as soon as the in-VM agent answers a ping (polled every 250 ms, 30 s default budget). There is no `ready_timeout_ms` parameter.
 
 Fresh creates go `provisioning → running`. (`starting` appears only on `/start`, `/resize`, and resume paths for existing sandboxes.)
 

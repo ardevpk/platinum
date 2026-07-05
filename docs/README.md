@@ -1,6 +1,6 @@
 # Platinum docs
 
-Hardware-isolated sandboxes for AI agents — one Cloud Hypervisor microVM per sandbox. **14 ms warm-start, 4 ms exec roundtrip.** Drop-in for the E2B and Daytona SDKs.
+Hardware-isolated sandboxes for AI agents — one microVM per sandbox. **14 ms warm-start, 4 ms exec roundtrip.**
 
 ## Start here
 
@@ -10,7 +10,7 @@ Hardware-isolated sandboxes for AI agents — one Cloud Hypervisor microVM per s
 ## Sandboxes
 
 - **[Lifecycle](sandboxes.md)** — `create` · `list` · `get` · `delete` · `type` (persistent/ephemeral) · `auto_stop_minutes` · `auto_archive_days`
-- **[Exec & files](exec-files.md)** — `exec` · `run-code` · `sessions` · `files` (read · write · watch · find · grep · replace) over vsock
+- **[Exec & files](exec-files.md)** — `exec` · `run-code` · `sessions` · `files` (read · write · watch · find · grep · replace)
 - **[virtio-fs share](virtio-fs.md)** — per-sandbox host↔guest share at `/mnt/pt-share`, bulk-file fast path
 - **[Networking](networking.md)** — exposed ports · HMAC preview URLs · per-sandbox egress firewall
 - **[Persistence](persistence.md)** — `pause`/`resume` · `fork` · `snapshot`/`clone` · `archive` (S3) · `restore-from-backup`
@@ -40,7 +40,7 @@ The canonical reference is the generated **[OpenAPI 3.1 spec](https://api.platin
 |---|---|
 | Lifecycle | `POST /v1/sandboxes` · `GET /v1/sandboxes` · `GET\|DELETE /v1/sandboxes/:id` |
 | Run code | `POST /v1/sandboxes/:id/exec` · `POST /v1/sandboxes/:id/run-code` |
-| Files (vsock) | `GET\|PUT\|DELETE /v1/sandboxes/:id/files?path=` · `GET /v1/sandboxes/:id/files/watch` |
+| Files | `GET\|PUT\|DELETE /v1/sandboxes/:id/files?path=` · `GET /v1/sandboxes/:id/files/watch` |
 | Share (virtio-fs) | `GET\|POST\|DELETE /v1/sandboxes/:id/share/{info,list,stat,get,put,mkdir,delete}` |
 | Sessions | `POST /v1/sandboxes/:id/sessions` · `POST /:id/sessions/:sid/exec` |
 | Network | `POST /v1/sandboxes/:id/expose` · `POST /v1/sandboxes/:id/egress-policy` |

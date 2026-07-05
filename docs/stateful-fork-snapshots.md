@@ -16,15 +16,15 @@ the full guide. This page maps the shipped pieces and documents the one-shot
 | `POST /v1/sandboxes/:id/fork` | disk only — the fork **cold-boots**; files survive, processes do not | point-in-time branching of a sandbox's filesystem |
 
 Sandbox snapshots — and therefore `/fork`, `/clone`, and `/restore` — are
-disk-only: Cloud Hypervisor v52 cannot reliably re-snapshot the memory of a
-running or UFFD-restored VM. Memory-warm forking exists only on the
+disk-only: the hypervisor cannot reliably re-snapshot the memory of a
+running or restored VM. Memory-warm forking exists only on the
 stateful-template path.
 
 ## Memory-warm fork (stateful templates)
 
 Set `capture: 'stateful'` on a template. The baker boots a builder VM, waits
 for your readiness condition, snapshots the running VM — memory included — on
-every ready host, and every spawn CoW-forks that image (`restore_clone`,
+every ready host, and every spawn forks that image (`restore_clone`,
 ~0.4 s; ~0.9 s to a fully ready runtime). The feature flag
 (`flags.stateful_templates`) is on by default; cold-boot is always the
 fallback.
@@ -96,8 +96,8 @@ Full snapshot/restore/clone semantics: [persistence.md](persistence.md).
 
 ## Lifecycle caveat: warm-origin sandboxes stop disk-only
 
-A sandbox created by `restore_clone` or `/fork` stops **disk-only** — CH v52
-cannot re-snapshot a UFFD-restored VM's memory. `stop` → `start` cold-boots it
+A sandbox created by `restore_clone` or `/fork` stops **disk-only** — the
+hypervisor cannot re-snapshot a restored VM's memory. `stop` → `start` cold-boots it
 and loses exactly the in-memory state the fork was taken for. If the warm
 state matters, keep the sandbox running or re-fork from the seed. See
 [sandboxes.md](sandboxes.md).

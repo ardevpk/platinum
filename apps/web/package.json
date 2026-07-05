@@ -9,7 +9,7 @@
     "start": "next start",
     "lint": "eslint app components",
     "typecheck": "tsc --noEmit",
-    "sync:docs": "rsync -a --delete ../../docs/ content/docs/"
+    "sync:docs": "rsync -a --delete --delete-excluded --exclude-from=docs-site-exclude.txt ../../docs/ content/docs/"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3.0.5",

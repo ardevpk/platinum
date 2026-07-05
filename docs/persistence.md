@@ -19,8 +19,7 @@ operator action: org API keys get `403 forbidden — migration is an operator
 
 > **Why two stop behaviours?** Sandboxes spawned from a warm snapshot
 > (the default fast path, `via: "restore"` in the create response) run on
-> UFFD-lazily-loaded memory, and Cloud Hypervisor v52 cannot re-snapshot such
-> a VM reliably (the image aliases live pages). Their stop is therefore
+> lazily-loaded memory that cannot be re-snapshotted reliably. Their stop is therefore
 > **disk-only**: the rootfs is synced and kept, the memory image is skipped,
 > and `start` cold-boots the kept disk. Data always survives; daemons restart.
 > Cold-boot sandboxes keep the full memory resume.
@@ -46,7 +45,7 @@ POST /v1/sandboxes/:id/stop?wait_for_state=stopped
 POST /v1/sandboxes/:id/start?wait_for_state=running
 ```
 
-For cold-boot-origin sandboxes the stop writes a CH memory image and `start`
+For cold-boot-origin sandboxes the stop writes a memory image and `start`
 resumes it (~1.2 s, processes intact). For warm-pool-origin sandboxes the
 stop keeps only the (synced) disk and `start` cold-boots it (~2–3 s).
 A `start` that fails transiently leaves the row at `failed-start` with the
@@ -58,7 +57,7 @@ on a sandbox already mid-transition returns `409` with `code: "in_progress"`.
 ## Snapshot / restore / clone — disk point-in-time ★
 
 `snapshot` captures the sandbox's **disk at this instant** (guest `sync` →
-sub-second pause → `cp --reflink` of the rootfs → resume; ~0.2 s, the
+sub-second pause → instant rootfs snapshot → resume; ~0.2 s, the
 sandbox barely notices). `restore` rolls THIS sandbox's disk back to a
 snapshot; `clone` boots a NEW sandbox from a snapshot's disk.
 
@@ -78,7 +77,7 @@ Two limits to plan around:
 
 - **Rate limit.** Non-admin keys get a burst of 5 snapshots per sandbox, then
   1/s; beyond that the endpoint returns `429`.
-- **Disk.** Snapshots are full reflinked rootfs copies and accumulate on the
+- **Disk.** Snapshots are full rootfs copies and accumulate on the
   host disk until you `DELETE` them. Clean up snapshots you no longer need.
 
 Semantics, verified end-to-end:
@@ -90,7 +89,7 @@ Semantics, verified end-to-end:
 
 Restore and clone **cold-boot** the snapshot's disk (~4 s to running).
 Process state (running daemons, open sockets) is *not* part of a snapshot —
-CH v52 cannot reliably re-snapshot the memory of warm-pool VMs, and a
+The hypervisor cannot reliably re-snapshot the memory of warm-pool VMs, and a
 live-snapshotted VM's block device wedges afterwards, so memory imaging is
 deliberately excluded here and reserved for paths where the source VM stops
 (cold-VM stop, template warm-capture).
@@ -156,7 +155,7 @@ GET /v1/sandboxes/:id
    never lands on an incompatible microarchitecture.
 2. That host's host-agent fetches `<archiveS3Key>` from S3
 3. Untars to `/var/platinum/data/vms/<id>/`
-4. Boots a fresh CH from the rootfs + state.json
+4. Boots a fresh VM from the rootfs + state.json
 5. Sandbox transitions `archived` → `unarchiving` → `running`
 
 Wall-time is a few seconds for tens-of-MB archives (measured: a 72 MB archive
@@ -182,9 +181,9 @@ flight").
 
 How it works:
 
-1. `ch-remote pause` — freeze the VM (~4 ms)
-2. `cp --reflink=auto rootfs.ext4 rootfs.ext4.tmp` — instant snapshot, ~ms
-3. `ch-remote resume` — VM continues running (sandbox state stays `running` the whole time)
+1. Pause — freeze the VM (~4 ms)
+2. Instant copy-on-write rootfs snapshot (~ms)
+3. Resume — VM continues running (sandbox state stays `running` the whole time)
 4. Async: `tar | zstd` the cloned rootfs and upload to `s3://<bucket>/<prefix>/backups/<sbx>.tar.zst`
 
 The sandbox row tracks (via `GET /v1/sandboxes/:id`):
@@ -200,7 +199,7 @@ The sandbox row tracks (via `GET /v1/sandboxes/:id`):
 
 ### Restore from backup (host-loss recovery)
 
-If the host that owns the sandbox dies (CH killed, hardware fault, network partition):
+If the host that owns the sandbox dies (VM killed, hardware fault, network partition):
 
 ```bash
 POST /v1/sandboxes/:id/restore-from-backup
@@ -262,4 +261,3 @@ HTTP wakes the sandbox and unarchives from S3.
 - **[Sandboxes](sandboxes.md)** — `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`
 - **[Exec & files](exec-files.md)** — running commands and moving files in and out
 - **[Networking](networking.md)** — exposed-port URLs survive pause/resume and trigger auto-resume
-- **[LIMITATIONS](LIMITATIONS.md)** — fork & snapshot: what's preserved
