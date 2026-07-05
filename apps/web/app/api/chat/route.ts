@@ -22,6 +22,33 @@ const provider = createOpenAICompatible({
   apiKey: process.env.PT_AI_API_KEY ?? 'ollama', // ignored by Ollama; some servers require any non-empty value
 });
 
+// Per-IP rate limit. This endpoint is unauthenticated and every call drives an
+// LLM, so cap each client to keep one from starving the host. In-memory =
+// per-instance (fine for a single self-hosted docs server); put a shared store
+// or the edge/CDN in front if you run multiple replicas. Tunable via env.
+const RATE_MAX = Number(process.env.PT_AI_RATE_MAX ?? 15); // requests…
+const RATE_WINDOW_MS = Number(process.env.PT_AI_RATE_WINDOW_MS ?? 60_000); // …per window
+const ipBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function clientIp(req: Request): string {
+  const xff = req.headers.get('x-forwarded-for');
+  if (xff) return xff.split(',')[0].trim();
+  return req.headers.get('x-real-ip') ?? 'local';
+}
+
+function rateLimit(ip: string): { ok: boolean; retryAfter: number } {
+  const now = Date.now();
+  const b = ipBuckets.get(ip);
+  if (!b || now >= b.resetAt) {
+    ipBuckets.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    if (ipBuckets.size > 5000) for (const [k, v] of ipBuckets) if (now >= v.resetAt) ipBuckets.delete(k);
+    return { ok: true, retryAfter: 0 };
+  }
+  if (b.count >= RATE_MAX) return { ok: false, retryAfter: Math.ceil((b.resetAt - now) / 1000) };
+  b.count += 1;
+  return { ok: true, retryAfter: 0 };
+}
+
 let corpusCache: { url: string; title: string; text: string; terms: Set<string> }[] | null = null;
 
 async function corpus() {
@@ -99,6 +126,14 @@ function textStream(s: string): Response {
 }
 
 export async function POST(req: Request) {
+  const rl = rateLimit(clientIp(req));
+  if (!rl.ok) {
+    return new Response(
+      JSON.stringify({ error: 'rate_limited', detail: `Too many questions — give it ${rl.retryAfter}s and try again.` }),
+      { status: 429, headers: { 'content-type': 'application/json', 'retry-after': String(rl.retryAfter) } },
+    );
+  }
+
   const { messages } = await req.json();
   const last = [...(messages ?? [])].reverse().find((m: any) => m.role === 'user');
   const question =
