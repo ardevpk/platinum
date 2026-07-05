@@ -18,6 +18,10 @@ const inter = Inter({
 });
 
 export const metadata: Metadata = {
+  // Absolute base for resolving relative OG/Twitter image URLs (the per-page
+  // docs cards use relative paths). Overridable at deploy; defaults to the
+  // domain the docs use throughout.
+  metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://platinum.dev"),
   title: "Platinum — hardware-isolated compute units for AI agents",
   description:
     "Bare-metal compute cloud for AI agents. Cloud Hypervisor microVM per compute unit. 14ms warm-start. E2B + Daytona drop-in. Apache 2.0, self-hostable.",
@@ -51,7 +55,10 @@ export default function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className={`${jetbrains.variable} ${inter.variable}`}>
+    // next-themes (via Fumadocs' RootProvider) sets the theme class/style on
+    // <html> before React hydrates, so the server markup can't match — suppress
+    // the expected one-level warning on this element only.
+    <html lang="en" className={`${jetbrains.variable} ${inter.variable}`} suppressHydrationWarning>
       <body className="min-h-screen">
         {children}
         <Analytics />

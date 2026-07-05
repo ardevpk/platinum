@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { createMDX } from "fumadocs-mdx/next";
 
 // All API traffic proxies to the control-plane (api.platinum.dev) on the same
 // origin so Better Auth's `pt.session_token` cookie (Domain=.platinum.dev) is
@@ -47,4 +48,8 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+// Fumadocs-MDX compiles the repo's docs/*.md (see source.config.ts) into the
+// .source/ collection consumed by lib/source.ts.
+const withMDX = createMDX();
+
+export default withMDX(nextConfig);

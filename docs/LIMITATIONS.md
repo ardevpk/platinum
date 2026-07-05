@@ -1,4 +1,7 @@
-# Architecture limits & guarantees
+---
+title: Limitations
+description: What is and isn't true today — every limit, stated plainly.
+---
 
 This file is the "what is and isn't true today" reference. Every concern that
 came up in the last review is captured here so an evaluator can find it without
@@ -195,7 +198,7 @@ operational scenario:
    sends `sandbox.unarchive` with the S3 key; that host downloads the
    archive, extracts to its own vmdir, then `sandbox.start` boots CH.
 
-This is the *Daytona-equivalent* path. Cross-host fallout proven by
+This is the cross-host archive path. Cross-host fallout proven by
 `verify/p1-wave6-s3-archive-e2e.sh` (12/12 green).
 
 ### B. `POST /v1/sandboxes/:id/migrate` (older, host-to-host rsync)
@@ -227,7 +230,7 @@ Sandbox identity (id, filesystem, env) is preserved. Active sockets are not.
 | Single sandbox CH crash | watchCHExit publishes `failed-start`, releases capacity. | Other sandboxes unaffected. |
 
 No HA story for the control plane yet — same single-point-of-failure that
-Daytona / E2B's hosted control plane has, but at our scale.
+any hosted control plane has, but at our scale.
 
 ## Test coverage (this session)
 
@@ -287,7 +290,7 @@ Roadmap, ordered by priority:
    express `*.cloudfront.net`.
 5. Force-recycle on kernel CVE — auto-rebuild templates + recreate paused/
    archived sandboxes when the embedded kernel is older than threshold.
-6. Application-level SDK conformance against E2B's own test suite.
+6. Application-level SDK conformance against an external SDK test suite.
 7. Live migration (not just stopped migration). Active TCP sockets break on
    the IP swap today.
 8. HA story for the control plane. Single Bun process / Postgres today.

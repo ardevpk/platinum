@@ -34,7 +34,7 @@ zero-downtime swap means we don't even pull a node out of the LB to deploy it.
 ```
 user → Scaleway LB (L4/TCP passthrough :443, HA)
      → CP node A / CP node B   (Caddy → Bun CP, leader-elected reconciler)
-     → Elastic Metal hosts (cloud-hypervisor microVMs)
+     → bare-metal hosts (microVMs)
 DB:  Scaleway Managed PostgreSQL (HA standby), private-network only
 S3:  Scaleway Object Storage (CAS)
 ```
@@ -45,12 +45,12 @@ S3:  Scaleway Object Storage (CAS)
   (see `infra/caddy/`). Do not let the LB terminate TLS or wildcard ACME breaks.
 - **PG = Managed PostgreSQL, HA mode**, attached to the private network. Stop
   self-hosting on the CP box.
-- **Hosts = Elastic Metal** (KVM/VT-x), provisioned via the existing
+- **Hosts = bare-metal** (hardware virtualization), provisioned via the existing
   `/install.sh` bootstrap (or the Scaleway provision endpoint in
   `docs/SCALEWAY-INTEGRATION.md`).
 - **Everything on one VPC private network** — Scaleway attaches Instances + EM +
-  Managed DB + LB to the same PN (this is the reason Scaleway beats Hetzner here:
-  no Cloud/Robot split).
+  Managed DB + LB to the same PN (this is the reason Scaleway fits well here:
+  one network, no Cloud/Robot split).
 
 ## Provision (scw CLI — concrete)
 
@@ -102,8 +102,8 @@ Hosts already roll zero-downtime: `KillMode=process` keeps microVMs alive across
 host-agent restart (proven 6997/6997, max gap 26ms; `infra/zdt-probe`). Reboots
 use drain (`POST /v1/admin/hosts/:id/drain`) → reconciler cold-migrates stopped
 sandboxes off, ephemeral auto-stop empties the rest. **Gap to close later:**
-cloud-hypervisor updates aren't in the pipeline — they need a manual rebuild +
-drain-reboot. Fold a CH-version check into `deploy-hosts` when it matters.
+hypervisor updates aren't in the pipeline — they need a manual rebuild +
+drain-reboot. Fold a hypervisor-version check into `deploy-hosts` when it matters.
 
 ## Verify / rollback
 

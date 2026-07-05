@@ -8,17 +8,17 @@
 
 ## 1. Shape of the system
 
-Four binaries, Postgres as the queue, `cp --reflink=auto` as the storage layer,
+Four binaries, Postgres as the queue, filesystem clones as the storage layer,
 `systemd-run --scope` as per-VM isolation.
 
 ```
 client SDK ─▶ Control plane (Bun+Hono+Drizzle, apps/api)  ◀── dashboard/admin
                   │  writes host_commands rows (Postgres = the queue)
                   ▼
-            Host agent (Go, root, hosts/host-agent) — polls commands, runs CH
-                  │  one Cloud Hypervisor microVM per sandbox
+            Host agent (Go, root, hosts/host-agent) — polls commands, runs the hypervisor
+                  │  one microVM per sandbox
                   ▼
-            In-VM agent (Go, AF_VSOCK :18047) — exec / files / snapshot-prep
+            In-VM agent (Go, :18047) — exec / files / snapshot-prep
                   ▲
 Edge proxy (Bun, apps/edge) ─ HMAC preview URLs, auto-resume ─▶ guest ports
 ```
@@ -38,25 +38,25 @@ with `failed-start` / `lost` / `migrating` / `resuming` branches. (`apps/api/src
 | Feature | Endpoint | How / Why |
 |---|---|---|
 | **Warm-claim create** | `POST /v1/sandboxes` | Fast path: atomic `UPDATE` re-owns a pre-booted pool VM (`tryWarmClaim`, sandboxes.ts:602). Skipped when `volume_ids`, `gpus>0`, or `skipWarmPool`. ~sub-200 ms. |
-| **Cold-boot create** | `POST /v1/sandboxes` | Fallback: `schedule()` host pick → enqueue `sandbox.create`; env injected via pre-boot overlay `/etc/pt-env`; vsock CID allocated. |
+| **Cold-boot create** | `POST /v1/sandboxes` | Fallback: `schedule()` host pick → enqueue `sandbox.create`; env injected via pre-boot overlay `/etc/pt-env`; guest CID allocated. |
 | **Inline image build** | `POST /v1/sandboxes {image}` | Declarative spec hashed to `inline-<hash>` template; dedupes identical specs; waits on build (templates.ts). |
 | **from-image / from-snapshot / from-spec** | `POST /v1/sandboxes/from-*` | Alternate create entrypoints. |
 | **wait_for_state** | `?wait_for_state=running&wait_timeout_ms=` | Server holds the response until target state or timeout (cap 60 s) — removes client poll loop (`maybeWait`, sandboxes.ts:265). |
 | **Inline expose-on-create** | create body `expose:[{port}]` | Returns pre-exposed URLs in the create response (one RTT). |
-| **exec** | `POST /:id/exec` | Proxies to invm-agent over vsock. Returns `{result:{stdout,stderr,exit_code,...}, error}`. Tracks in-flight execs (`hasInFlightExec`) so the reaper won't kill a busy guest. Env injection + `ENV_KEY_RE` validation; timeout ≤ 5 min. |
+| **exec** | `POST /:id/exec` | Proxies to invm-agent inside the guest. Returns `{result:{stdout,stderr,exit_code,...}, error}`. Tracks in-flight execs (`hasInFlightExec`) so the reaper won't kill a busy guest. Env injection + `ENV_KEY_RE` validation; timeout ≤ 5 min. |
 | **run-code** | `POST /:id/run-code` | `{code, lang?, timeout_ms?}` → `python3 -c` / `node -e` / `bash -c`. Returns flat `{stdout,stderr,exit_code,duration_ms,lang}`. |
 | **fork** | `POST /:id/fork` | snapshot + clone (warm-restore on the same host). |
-| **snapshot / list** | `POST /:id/snapshot`, `GET /:id/snapshots` | CH pause+snapshot; Ed25519-signed manifest row inserted on completion. |
+| **snapshot / list** | `POST /:id/snapshot`, `GET /:id/snapshots` | pause+snapshot; Ed25519-signed manifest row inserted on completion. |
 | **pause/stop, resume/start** | `POST /:id/{pause,stop,resume,start}` | pause/stop = alias; resume/start = alias. Stop does pause+save (+ optional S3 stop-snap). |
 | **archive / restore-from-backup** | `POST /:id/archive`, `/:id/restore-from-backup` | tar+zstd jail → S3; restore re-materializes. |
 | **backup** | `POST /:id/backup` | Continuous backup; orthogonal `backupState`/`lastBackupAt` columns (sandbox stays running). |
 | **migrate** | `POST /:id/migrate` | Cross-host move; fast path (S3 CAS) or rsync fallback. See §6. |
 | **delete** | `DELETE /:id` | Soft-delete tombstone + capacity release + final billing fragment. |
-| **files** | `GET/PUT/DELETE /:id/files`, `/files/{list,stat,mkdir,find,grep,replace,watch}` | vsock-backed small file ops (`?path=`). watch = SSE; find/grep server-side. |
+| **files** | `GET/PUT/DELETE /:id/files`, `/files/{list,stat,mkdir,find,grep,replace,watch}` | small file ops (`?path=`). watch = SSE; find/grep server-side. |
 | **share (virtio-fs)** | `/:id/share/{get,put,list,stat,mkdir,delete,info}` | Bulk transfer; works while paused. |
 | **expose / unexpose / revoke** | `POST /:id/expose`, `DELETE /:id/expose/:port`, `POST /:id/expose/revoke` | Mints HMAC URL; revoke bumps a per-port generation counter. Returns `{url,port,sandbox_id,token,public}`. |
 | **ssh-keys / egress-policy** | `POST /:id/ssh-keys`, `/:id/egress-policy` | Inject keys; per-sandbox nft egress rules. |
-| **terminal** | `GET /:id/terminal` (WS) | PTY over the vsock-rpc PTY upgrade. |
+| **terminal** | `GET /:id/terminal` (WS) | PTY over the guest RPC PTY upgrade. |
 | **metrics / state / heartbeat** | `GET /:id/metrics`, `/:id/state`, host-only heartbeat | Per-sandbox CPU/RAM/disk; host capacity. |
 
 ---
@@ -68,12 +68,12 @@ with a +template-locality boost (scheduler.ts:142) — a pure "highest free %" s
 channelled every burst into one host. Two-layer cap:
 - **`PT_CPU_OVERCOMMIT`** (default **5**) — ticket ceiling; host-agent reports `cpu_total = physical × 5` (main.go:2351). *(Was 20×; lowered after prod measured ~18% real CPU/sandbox.)*
 - **`PT_HOST_CPU_REFUSE_PCT`** (default 85) — real-CPU failsafe; refuses placement when heartbeat `cpu_used_pct` exceeds it. Missing metric ⇒ treated as saturated (fail-closed).
-- Family pin (scheduler.ts:106), GPU bin-pack (`gpu_total − gpu_allocated`), region filter, vsock-CID allocation with collision retry, `scheduleOnHost` (pinned) for pool builders.
+- Family pin (scheduler.ts:106), GPU bin-pack (`gpu_total − gpu_allocated`), region filter, guest-CID allocation with collision retry, `scheduleOnHost` (pinned) for pool builders.
 
 **Warm pool** (`warmPool.ts`): build a snapshot template **once per host**, refill by
-`restore_clone` (~50–100 ms vs ~1.1 s cold; KSM CoW-shares pages across clones).
-- `POOL_CONFIGS`: `pt-base` (1c/256M, size 25), `kortix-computer` (4c/8G, size 6).
-- Maintenance loop every 2 s; atomic claim (`FOR UPDATE SKIP LOCKED`, random order); per-host snapshot tracking; failure backoff `[10s,30s,2m,5m]`; optional `readyHttp` probe + `postClaimExec`/`postClaimReady` (Kortix bounces its s6 service after CoW restore).
+`restore_clone` (~50–100 ms vs ~1.1 s cold; memory-dedup shares pages across clones).
+- `POOL_CONFIGS`: `pt-base` (1c/256M, size 25), `my-template` (4c/8G, size 6).
+- Maintenance loop every 2 s; atomic claim (`FOR UPDATE SKIP LOCKED`, random order); per-host snapshot tracking; failure backoff `[10s,30s,2m,5m]`; optional `readyHttp` probe + `postClaimExec`/`postClaimReady` (the app bounces its supervisor after restore).
 - Pool VMs live under `org_pool_warm_internal` (excluded from listings + billing).
 
 **Reconciler** (`reconciler.ts`) — 10 s cycle, runs every background job:
@@ -103,16 +103,16 @@ Other loops: warm-pool maintenance 2 s, billing sampler 60 s, webhook retry 30 s
 - **Heartbeat** (5 s) carries: `cpu_used_pct`/`steal`/`load`, capacity, template presence, CAS chunk inventory, snapshot templates, per-category disk usage, per-sandbox disk stats, warmed templates, installed version, `s3Configured`.
 - **Host states**: `installing→verifying→ready | draining | quarantined | gone | lost`. `lost` auto-reverts on heartbeat; `draining`/`quarantined` are sticky.
 - **Host events**: structured timeline (`failed_start`, `ch_died`, `phantom_reap`, `disk_pressure_archive`, `warm_pool_fail`, `host_lost/recovered`), 7-day retention.
-- **Snapshot-compatibility family**: `<vendor>-<microarch>-<region>` (family.go) — CH `/restore` requires a CPUID subset; CP refuses cross-family migration up front (migration.ts:42).
+- **Snapshot-compatibility family**: `<vendor>-<microarch>-<region>` (family.go) — `/restore` requires a CPUID subset; CP refuses cross-family migration up front (migration.ts:42).
 - **Providers**: `cloud_providers` holds AES-256-GCM-encrypted creds; `provision-host` decrypts in-process, mints a bootstrap token, forks `infra/scripts/providers/{aws,scaleway,hetzner}.sh`. **No terminate API** (delete the cloud instance manually; host falls off as `lost`).
-- **GPU**: VFIO pool detected at host start; atomic all-or-nothing `claimGPUs`; device reset (vfio unbind/rebind) on release clears CUDA context (NVRM Xid 140). CP gates `gpus>0` on org `gpu_enabled` + cluster capacity; CH gets `--device path=…,iommu=on`.
+- **GPU**: VFIO pool detected at host start; atomic all-or-nothing `claimGPUs`; device reset (vfio unbind/rebind) on release clears CUDA context (NVRM Xid 140). CP gates `gpus>0` on org `gpu_enabled` + cluster capacity; the hypervisor gets `--device path=…,iommu=on`.
 
 ---
 
 ## 5. Templates & volumes
 
 - **Templates**: states `building→ready|failed|deprecated`; admin-global (no limits) vs org-scoped (`ORG_MAX_SIZE_MB` 8 GB, `ORG_MAX_TEMPLATES` 10). Floating-tag rejection (`latest`/`lts`/…). Build via `/from-image` (Docker), `/from-spec` (declarative), or direct register. Chunked CAS distribution (`manifestS3Key`) makes them location-independent; legacy host-pinned templates keep `hostId`. `readyCmd` lets the template signal readiness.
-- **Volumes**: `pending→available→attached→deleted`; single-host (backing file is host-local ext4); hot-attach/detach on a running VM via virtio-blk; size 1–500 GB; create failure hard-deletes the row (avoids stuck-pending).
+- **Volumes**: `pending→available→attached→deleted`; single-host (backing file is host-local ext4); hot-attach/detach on a running VM; size 1–500 GB; create failure hard-deletes the row (avoids stuck-pending).
 
 ---
 
@@ -120,7 +120,7 @@ Other loops: warm-pool maintenance 2 s, billing sampler 60 s, webhook retry 30 s
 
 State: `running → migrating → starting → running` (migration.ts).
 - **Fast path** (`haveS3Refs && tgtS3Capable`): source already uploaded rootfs+memory CAS manifests on stop; target pulls chunks in parallel (local cache makes shared/zero chunks free). Family-scoped **warm replica** push pre-populates ≤2 family peers' caches; `sandbox_replicas` tracks `(sandbox, host, snap_version)` so `/resume` picks a peer with the matching version.
-- **Slow path** (rsync over ssh, 10-min timeout) when no S3 refs. Same-box uses `cp --reflink`.
+- **Slow path** (rsync over ssh, 10-min timeout) when no S3 refs. Same-box uses a filesystem clone.
 - Emits a summary line (`via=fast|rsync`, fetch_ms, bytes).
 
 ---
@@ -136,15 +136,15 @@ State: `running → migrating → starting → running` (migration.ts).
 
 ---
 
-## 8. Host agent — CH runtime, networking, isolation
+## 8. Host agent — VM runtime, networking, isolation
 
-- **Command loop**: long-poll `commands/poll?max=4` → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected CH death.
-- **CH launch** (`launchCH`): `--seccomp true`, `--memory shared=on,thp=on` (KSM/snapshot), `--net tap=`, `--vsock`, `--fs` virtio-fs (skipped for warm-pool snapshots), `--device …iommu=on` per GPU.
+- **Command loop**: long-poll `commands/poll?max=4` → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected VM death.
+- **VM launch** (`launchCH`): `--seccomp true`, shared-memory + THP (memory-dedup/snapshot), network interface, guest transport, virtio-fs share (skipped for warm-pool snapshots), `--device …iommu=on` per GPU.
 - **Per-VM cgroup** (`cgroup.go`, via `systemd-run --scope` in `pt-vms.slice`): `CPUWeight=cpu×100`, `CPUQuota=cpu×100%`, `MemoryMax=ramMb×2+256`, `MemoryHigh=−64`, `TasksMax=1024`; unique unit name avoids systemd deactivation-lag collisions; falls back to bare exec if the slice isn't loaded.
-- **Networking**: `pt-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent TAP setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).
-- **vsock-rpc proxy** (`:18048`): TLS + optional mTLS + Bearer + sandbox-id allowlist; single-RPC, streamed read_file (≤256 MB), PTY upgrade, and a direct `/share` virtio-fs path. Lets the CP run on a separate box.
-- **Startup flow**: CID collision check → template preflight → reflink rootfs → inject env into overlay (`debugfs`, avoids the ~1 KB kernel-cmdline limit) → TAP → volumes → virtiofsd → GPU claim → CH start → chmod vsock.
-- **Self-heal**: `sweepOrphanCH` (60 s), `sweepOrphanTaps` (5 min), `sweepUnusedTemplateRootfs` (1 h, `PT_TEMPLATE_EVICT_AFTER_HOURS` 72), `recoverRunningVMs` on boot (survives host-agent restart; `KillMode=process`). KSM tuned aggressively (`ksm.go`).
+- **Networking**: `pt-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent network-interface setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).
+- **Guest RPC proxy** (`:18048`): TLS + optional mTLS + Bearer + sandbox-id allowlist; single-RPC, streamed read_file (≤256 MB), PTY upgrade, and a direct `/share` virtio-fs path. Lets the CP run on a separate box.
+- **Startup flow**: CID collision check → template preflight → rootfs clone → inject env into overlay (avoids the ~1 KB kernel-cmdline limit) → network interface → volumes → file share → GPU claim → VM start → fix up the guest socket.
+- **Self-heal**: `sweepOrphanCH` (60 s), `sweepOrphanTaps` (5 min), `sweepUnusedTemplateRootfs` (1 h, `PT_TEMPLATE_EVICT_AFTER_HOURS` 72), `recoverRunningVMs` on boot (survives host-agent restart; `KillMode=process`). Memory-dedup tuned aggressively (`ksm.go`).
 
 ---
 
@@ -152,10 +152,10 @@ State: `running → migrating → starting → running` (migration.ts).
 
 - **CAS**: 1 MiB SHA-256 chunks + JSON manifest; chunk identity keys off **raw** plaintext SHA (so compression/version never multiplies chunk count). Local cache `/var/platinum/data/cas-chunks/<sha[:2]>/<sha>`.
 - **zstd v2 codec** (`codec.go`): 4-byte magic `0xCA5F0002`, auto-detect v1/v2, hash-stable; `PT_CAS_COMPRESS=zstd` on producers (readers always handle both). ~4.5× on guest memory dumps.
-- **Materialize**: idempotent (size + manifest-ETag sidecar); singleflight per template; parallelism 64 (`PT_CAS_PARALLELISM`); 256 MiB disk-space safety margin; reflink clone (~0 ms).
+- **Materialize**: idempotent (size + manifest-ETag sidecar); singleflight per template; parallelism 64 (`PT_CAS_PARALLELISM`); 256 MiB disk-space safety margin; filesystem clone (~0 ms).
 - **Upload**: HEAD-dedup; per-sandbox pause→S3 mutex (kills rapid stop/resume races); manifest signed by CP.
-- **Snapshots**: `snapshotVM` (pause→snapshot→resume, domain-separated manifest hash); `snapshotTemplate` (pool builder, reflink rootfs-template); `prepGuestForSnapshot` (sync+drop_caches+zero free RAM → more KSM-mergeable zero pages).
-- **Restore**: **UFFD ondemand** (`memory_restore_mode=ondemand`, CH v52 + cherry-pick) lazy-faults memory → resume in ~700–900 ms vs ~9 s memcpy; `waitForUFFDPrefault` drains before pause (pausing mid-fault crashed CH). UFFD history flip-flopped 5× in git log; the real culprit was the reaper, now fixed by tri-state `pingInvm`. Copy-mode restore is the fallback.
+- **Snapshots**: `snapshotVM` (pause→snapshot→resume, domain-separated manifest hash); `snapshotTemplate` (pool builder, clones the rootfs-template); `prepGuestForSnapshot` (sync+drop_caches+zero free RAM → more mergeable zero pages).
+- **Restore**: **on-demand memory restore** lazy-faults memory → resume in ~700–900 ms vs ~9 s memcpy; `waitForUFFDPrefault` drains before pause (pausing mid-fault crashed the VM). Restore-mode history flip-flopped 5× in git log; the real culprit was the reaper, now fixed by tri-state `pingInvm`. Copy-mode restore is the fallback.
 - **S3 stop-snap** (`PT_STOP_SNAP_S3`): async upload of rootfs+memory CAS after pause; `SnapRefs` only persisted if fully uploaded; cross-host fetch unpacks sidecar then materializes in parallel. `snap_version` bumped on upload; family-peer warm-chunk dispatch (≤2 peers).
 - **Chunk warmer** (`warmer.go`): drains CP-pushed warm targets; parallelism 2; throttled by `PT_WARMER_CPU_LIMIT_PCT` (70).
 
@@ -166,24 +166,24 @@ State: `running → migrating → starting → running` (migration.ts).
 - **HMAC verify**: parse `<payload>.<sig>`, check revocation set + expiry + sandbox + port + generation. Revocations via startup `SELECT` + `LISTEN pt_token_revoked` + 5-min safety poll.
 - **CP-signed route hint** (`x-pt-route` + `x-pt-route-sig`): lets the CP gateway pass the route inline so firewalled hosts skip the Postgres lookup; falls back to local DB query.
 - **Subdomain routing**: `<port>-<shortId>.sbx.<dom>` (regex parse, 200 ms route cache).
-- **Auto-resume** (E2B parity): inbound HTTP to a stopped/archived exposed port fires `/resume` and polls until running (`AUTO_RESUME_MS` 30 s).
-- **Token inputs**: `?t=`, `x-pt-token`, `x-daytona-preview-token` (Daytona compat). Public exposures skip the token. Bad token → 50 ms delay then 404.
+- **Auto-resume**: inbound HTTP to a stopped/archived exposed port fires `/resume` and polls until running (`AUTO_RESUME_MS` 30 s).
+- **Token inputs**: `?t=`, `x-pt-token`. Public exposures skip the token. Bad token → 50 ms delay then 404.
 - **Raw-TCP HTTP forward**: hand-parses HTTP/1.1 to accept >16 KiB headers (Bun `fetch` rejects them); `PT_EDGE_MAX_HEADERS_BYTES` (1 MiB). WebSocket upgrade with pre-open buffering (≤4 MiB).
 
 ---
 
 ## 11. In-VM agent (`hosts/invm-agent`)
 
-- **vsock-only** `:18047` (no TCP — off the L2 bridge by design); loads virtio/vsock/virtiofs modules via `init_module(2)` (no guest modprobe needed); runs as PID 1.
-- **Ops**: `exec` (+PTY), `read/write/list/stat/mkdir/delete` files, `disk_stats` (statfs), `free_temp_space` (conservative `/tmp` cleanup >24 h, never touches `/workspace`), `prep_snapshot` (scrub + sync + drop_caches + MADV_DONTNEED for KSM), `reconfigure_net` (post-restore IP swap — **replies before** flushing the iface, since the flush kills the connection).
+- **Host-channel-only** `:18047` (no TCP — off the L2 bridge by design); loads the guest transport modules via `init_module(2)` (no guest modprobe needed); runs as PID 1.
+- **Ops**: `exec` (+PTY), `read/write/list/stat/mkdir/delete` files, `disk_stats` (statfs), `free_temp_space` (conservative `/tmp` cleanup >24 h, never touches `/workspace`), `prep_snapshot` (scrub + sync + drop_caches + MADV_DONTNEED for memory-dedup), `reconfigure_net` (post-restore IP swap — **replies before** flushing the iface, since the flush kills the connection).
 
 ---
 
 ## 12. SDKs / CLI / MCP
 
-- **sdk-ts**: typed `Platinum` client; `Sandbox` methods (exec/sh/runCode/files/share/expose/fork/snapshot/pause/resume/archive/backup/delete); declarative `Template`/Image builder (E2B/Daytona parity); `PlatinumError`.
+- **sdk-ts**: typed `Platinum` client; `Sandbox` methods (exec/sh/runCode/files/share/expose/fork/snapshot/pause/resume/archive/backup/delete); declarative `Template`/Image builder; `PlatinumError`.
 - **sdk-py**: httpx client, `Sandbox`, `ExecResult.check()`.
-- **cli** (`aec …`): health, sandbox create/get/exec/sh/expose/delete, template list.
+- **cli** (`pt …`): health, sandbox create/get/exec/sh/expose/delete, template list.
 - **mcp**: JSON-RPC stdio server, ~32 tools (create/list/exec/run_code/fork/pause/resume/files/find/grep/metrics/template_*). Fails loudly if `PT_TOKEN` unset. **⚠ 3 tools call endpoints that don't exist** — see gaps.
 
 ---
@@ -221,7 +221,7 @@ These are **suspect**, surfaced by the audit — each needs a human decision.
 6. **`startSessionGc` no-op** (auth.ts) — legacy stub kept for caller compatibility.
 7. **No host terminate API** (providers.ts) — intentional; manual cloud-instance deletion.
 8. **"restoring forever"** edge case (reconciler.ts:169) — a restore that fails host-side once has no automatic remediation path; operator must intervene.
-9. **Egress IP-spoof**: per-sandbox egress matches `ip saddr`, not the TAP iface, so a malicious guest can spoof its source IP to bypass the policy (egress.go) — anti-spoof hardening tracked separately.
-10. **`restoreClone` passes `prefault=off`** while `loadAndResume` omits the flag (snapshot.go:542 vs pause.go:249) — worth confirming both clone paths agree on UFFD behavior.
+9. **Egress IP-spoof**: per-sandbox egress matches `ip saddr`, not the network interface, so a malicious guest can spoof its source IP to bypass the policy (egress.go) — anti-spoof hardening tracked separately.
+10. **`restoreClone` passes `prefault=off`** while `loadAndResume` omits the flag (snapshot.go:542 vs pause.go:249) — worth confirming both clone paths agree on memory-fault behavior.
 11. **`pt-base`**: resolved 2026-06-10 — a global `pt-base` (python:3.12-slim, 1c/512M/2G) is registered on prod via the from-image builder; the quickstart flow (create → run-code → delete) is verified against it.
 12. **sshd hardening** is not baked into the guest build — guest sshd posture is whatever the base image ships (see SECURITY.md gaps).
