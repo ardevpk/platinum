@@ -14,7 +14,7 @@ import { getLLMText } from '@/lib/llms';
 export const maxDuration = 60;
 
 const BASE_URL = process.env.PT_AI_BASE_URL ?? 'http://localhost:11434/v1';
-const MODEL = process.env.PT_AI_MODEL ?? 'llama3.2:1b';
+const MODEL = process.env.PT_AI_MODEL ?? 'llama3.2:3b';
 
 const provider = createOpenAICompatible({
   name: 'ollama',
@@ -67,6 +67,7 @@ export async function POST(req: Request) {
     'Answer ONLY from the documentation excerpts below. If the answer is not in them, say so and point to the closest relevant page.',
     'Be concise and concrete. Prefer real endpoints, request/response shapes, and short code. Cite the page URL you used.',
     'Never invent endpoints, parameters, or fields that are not in the excerpts.',
+    'In code, use the $PT_API_URL and $PT_TOKEN placeholders — never write a literal hostname (there is no api.platinum.io or similar). Do not reference "Section N" or invent page names; cite only the "## Title (/url)" headers shown below.',
     '',
     '# Documentation excerpts',
     context || '(no matching pages found)',
