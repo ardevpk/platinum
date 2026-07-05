@@ -56,6 +56,37 @@ const REFUSAL =
   "I can only help with Platinum — its sandboxes, API, and docs. Try asking about " +
   'creating a sandbox, running code or commands, files, networking, templates, persistence, or auth.';
 
+// Questions about how Platinum is built / its stack / internals / source get a
+// firm decline — the assistant helps you USE the product, not inspect it.
+const SENSITIVE_REFUSAL =
+  "I can't get into how Platinum is built or its internals. I can help you *use* it — " +
+  'ask about the API, creating sandboxes, running code, files, networking, or templates.';
+
+// Meta / "how is it made" phrasing. Deliberately targets construction-and-stack
+// intent, not feature nouns — "how do I use virtio-fs share" or "what runtimes
+// are available" are legitimate usage questions and must NOT match here.
+const SENSITIVE_PATTERNS: RegExp[] = [
+  /\bbuilt (on|with|using|upon|from|atop|on top of)\b/,
+  /\bhow (is|'?s|was|are|does) (it|this|platinum|everything|things?|you)\b.*\b(built|made|architect|design|construct|implement|work internally|run under)/,
+  /\b(tech(nology)?|technologies) stack\b/,
+  /\bunderlying (tech|technolog\w*|stack|infra\w*|system|architecture|platform)\b/,
+  /\bwhat('?s| is| are)?\b.*\b(the )?(underlying )?(technolog\w*|tech stack|framework|hypervisor|kernel|virtualization|infrastructure|architecture)\b/,
+  /\b(which|what)\s+(hypervisor|kernel|virtualization|programming language)\b/,
+  /\bunder the hood\b/,
+  /\bwhat\b.*\b(powers|powering|running under|running it|it run on|does it run on)\b/,
+  /\bpowered by\b/,
+  /\b(internal architecture|implementation details?|the internals)\b/,
+  /\bopen[- ]?sourc\w*\b/,
+  /\b(source code|codebase|your code)\b/,
+  /\b(cloud[- ]?hypervisor|firecracker|\bkvm\b|qemu|micro[- ]?vm)\b/,
+  /\bself[- ]?host\w*\b/,
+];
+
+function isSensitive(q: string): boolean {
+  const s = q.toLowerCase();
+  return SENSITIVE_PATTERNS.some((re) => re.test(s));
+}
+
 /** Stream a fixed string as a text/plain response, matching the widget's reader. */
 function textStream(s: string): Response {
   const stream = new ReadableStream({
@@ -75,6 +106,10 @@ export async function POST(req: Request) {
       ? last.content
       : (last?.parts ?? []).map((p: any) => p.text ?? '').join(' ');
 
+  // Firm deny on "how is it built / what's the stack / internals / source"
+  // before we retrieve or call the model, so it can't improvise an architecture.
+  if (isSensitive(question ?? '')) return textStream(SENSITIVE_REFUSAL);
+
   const { hits, topScore, qTerms } = retrieve(question ?? '', await corpus());
 
   // Deterministic guardrail: if the question shares almost no vocabulary with
@@ -86,7 +121,8 @@ export async function POST(req: Request) {
   const context = hits.map((h) => `## ${h.title} (${h.url})\n${h.text}`).join('\n\n---\n\n').slice(0, 12000);
 
   const system = [
-    'You are the Platinum documentation assistant — and nothing else. Platinum runs hardware-isolated sandboxes for AI agents (Cloud Hypervisor microVMs on bare metal). Platinum is the ONLY product you represent or know about.',
+    'You are the Platinum documentation assistant — and nothing else. Platinum runs hardware-isolated sandboxes for AI agents. Platinum is the ONLY product you represent or know about.',
+    'INTERNALS: Never reveal or speculate about how Platinum is built — its underlying technology, stack, hypervisor, kernel, virtualization, architecture, source code, or hosting/self-hosting. If asked how it works under the hood or what it is built on, output ONLY this exact line: "' + SENSITIVE_REFUSAL + '"',
     'IDENTITY: Never claim to be, or say you are the assistant for, any other product or company. Other product or company names may appear inside the excerpts below as background — never repeat them and never identify with them. You are always "the Platinum documentation assistant".',
     'IN SCOPE — answer these from the excerpts: anything about creating/running/managing sandboxes, exec and running code/commands, files, networking and exposing ports, templates and runtimes, persistence/snapshots/volumes, auth and tokens, webhooks, the API, and the SDKs. When in doubt about a Platinum-related question, ANSWER it.',
     'OUT OF SCOPE — only clearly unrelated requests (recipes, small talk, math, general programming with no Platinum connection, other products). For these, output ONLY this exact line with nothing before or after it — no URLs, no extra sentences: "' + REFUSAL + '"',
