@@ -1,9 +1,9 @@
 # Host disk layout
 
 Platinum hosts need a **reflink-capable** filesystem at `/var/platinum/data` (XFS) —
-`restore_clone` reflink-clones template rootfs for sub-second CoW forks — and should use
-the **full disk**. All local data (template rootfs, CAS chunks, snapshots, per-sandbox CoW
-disks) is **reproducible** (rootfs from S3 CAS, memory dumps re-baked on demand), so local
+`restore_clone` reflink-clones template rootfs for sub-second forks — and should use
+the **full disk**. All local data (template rootfs, CAS chunks, snapshots, per-sandbox
+writable disks) is **reproducible** (rootfs from S3 CAS, memory dumps re-baked on demand), so local
 redundancy buys little; mirroring half the disk away (RAID1) is wasted capacity for this
 workload.
 
@@ -16,7 +16,7 @@ OS slice + the rest of BOTH NVMes as one volume (md-RAID0 or LVM), `mkfs.xfs -m 
 -L pt-data`. Bootstrap finds the label and mounts it directly — **no loop, best I/O,
 the whole disk**.
 
-Recommended partitioning for a 2 × 3.84 TB NVMe Scaleway Elastic Metal node (~7.5 TB usable):
+Recommended partitioning for a 2 × 3.84 TB NVMe Scaleway bare-metal node (~7.5 TB usable):
 
 | partition | size | use |
 |---|---|---|
@@ -40,7 +40,7 @@ or the install API `partitioning` field) — it must be done at OS-install time,
 Reimaging a Scaleway bare-metal box is a **Scaleway console/API operation** (it wipes +
 re-images the OS) — it cannot be done over SSH, because the OS lives on the disk being
 repartitioned. Steps (≈10–20 min; the box comes back empty and re-fetches templates from
-S3 CAS — re-bake the kortix-default warm template after):
+S3 CAS — re-bake the default-template warm template after):
 
 1. **Scaleway console → the server → Install/Reinstall**, OS = Ubuntu, and choose **custom
    partitioning**: leave the OS on a small RAID1 slice (~64 GB) and leave the rest of BOTH
@@ -69,7 +69,7 @@ above partitioning baked into the install `partitioning` field — needs a Scale
 
 ## (B) LOOP FALLBACK — stock Scaleway install, zero reinstall
 
-The default Elastic Metal install RAID1-mirrors both NVMes into one **ext4** root, which has
+The default bare-metal install RAID1-mirrors both NVMes into one **ext4** root, which has
 **no reflink**. Bootstrap hosts an `xfs(reflink=1)` image on the root fs and loop-mounts it,
 **auto-sized to the whole filesystem** minus a 10% (≥80 GB) OS reserve. No hardcoded cap (the
 old fixed 1 TiB stranded most of a multi-TB host — 957 GB of 3.5 TB, then refused all
@@ -89,12 +89,12 @@ Going from (B) to full-disk (A) requires a reinstall: drain the host first
 (`POST /v1/admin/hosts/:id/drain` — ephemeral sandboxes auto-stop + cold-migrate off once a
 second host exists), reinstall with layout (A), re-run `install.sh`.
 
-## Capacity reality (kortix default box = 2 vCPU / 6 GB / 20 GB)
+## Capacity reality (app default box = 2 vCPU / 6 GB / 20 GB)
 
 **RAM is the per-host ceiling**, not disk: 377 GB ÷ 6 GB ≈ **62 boxes**, needing ~1.24 TB of
 disk-quota. So even layout (B)'s ~half-disk (e.g. 3 TB on a 3.5 TB RAID1 root) is 2–3× more
 disk than a RAM-full host can use. Layout (A)'s full capacity matters for larger-disk boxes,
-many custom templates, or headroom — not for raw kortix box count, which is RAM-bound.
+many custom templates, or headroom — not for raw app box count, which is RAM-bound.
 
 CPU is a non-issue: the host registers `cpu_total` at 5× overcommit (480 vCPU on 96 threads)
 and real usage is ~0.12 cores/idle-box; the `overcommit.host_cpu_refuse_pct` (85%) guard is

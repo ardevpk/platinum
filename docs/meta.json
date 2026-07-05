@@ -1,0 +1,24 @@
+{
+  "title": "Documentation",
+  "root": true,
+  "pages": [
+    "quickstart",
+    "auth",
+    "---Compute---",
+    "sandboxes",
+    "exec-files",
+    "networking",
+    "persistence",
+    "virtio-fs",
+    "---Build---",
+    "templates",
+    "runtimes",
+    "stateful-templates",
+    "---Integrate---",
+    "agents",
+    "sdks",
+    "webhooks",
+    "---API Reference---",
+    "api"
+  ]
+}

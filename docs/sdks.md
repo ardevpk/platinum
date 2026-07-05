@@ -1,16 +1,39 @@
-# SDKs
+---
+title: SDKs & CLI
+description: The in-repo TypeScript and Python SDKs plus the pt command line — install from source, full API surface, and what each client does and doesn't wrap.
+---
 
-TypeScript, Python, and a compiled `pt` CLI. All three thin wrappers over the same REST API — anything not in an SDK can be hit with `fetch` / `requests` directly.
+TypeScript SDK, Python SDK, and the `pt` CLI. All three are thin wrappers over the same REST API — anything not wrapped can be hit with `fetch` / `httpx` directly.
 
-## TypeScript — `@platinum/sdk`
+**None of them are published to a package registry yet.** They live in this monorepo and are used from source. In particular:
 
-### Install
+- `npm i @platinum/sdk` fails — the name is declared in `packages/sdk-ts/package.json` but nothing is published.
+- `pip install platinum` installs an **unrelated third-party package** from PyPI. Do not run it.
+
+## Install (from source)
+
+**TypeScript** — import from the workspace, or build `packages/sdk-ts` yourself:
+
+```ts
+// inside the monorepo (bun workspaces)
+import { Platinum } from "@platinum/sdk";
+```
+
+**Python** — editable install (Python ≥ 3.9, pulls `httpx>=0.25`):
 
 ```bash
-npm i @platinum/sdk
-# or
-bun add @platinum/sdk
+pip install -e packages/sdk-py
 ```
+
+**CLI** — TypeScript run with Bun; the compiled binary is named `pt`:
+
+```bash
+bun run packages/cli/src/index.ts --help
+# or compile a single binary:
+cd packages/cli && bun run build   # bun build --compile → dist/pt
+```
+
+## TypeScript SDK
 
 ### Initialize
 
@@ -18,10 +41,12 @@ bun add @platinum/sdk
 import { Platinum } from "@platinum/sdk";
 
 const dn = new Platinum({
-  url:   process.env.PT_API_URL ?? "https://api.platinum.dev",
+  url:   process.env.PT_API_URL,   // `url` and `apiUrl` both accepted
   token: process.env.PT_TOKEN!,
 });
 ```
+
+If `url`/`apiUrl` is omitted, the SDK falls back to `PT_API_URL`, then to `http://127.0.0.1:3000`. A copy-paste without the URL silently talks to localhost — set it explicitly outside dev.
 
 ### Sandboxes
 
@@ -47,23 +72,82 @@ console.log(r.stdout, r.exit_code);
 // Shell shorthand (wraps in `sh -c`)
 const { stdout } = await sbx.sh("ls -la /tmp && date");
 
+// Language runner — POST /v1/sandboxes/:id/run-code, wrapped
+const out = await sbx.runCode("print(2+2)", { lang: "python" });
+console.log(out.stdout, out.exit_code);
+
 // Networking
 const { url } = await sbx.expose(8000);    // private by default
+await sbx.unexpose(8000);
 
 // Delete
 await sbx.delete();
 ```
 
+To attach to a sandbox you didn't just create:
+
+```ts
+import { Sandbox } from "@platinum/sdk";
+const sbx = new Sandbox(dn, "sbx_01K…");
+```
+
+### List, rename, lifecycle
+
+```ts
+// Paginated list — { rows, total, has_more }
+const { rows, total, has_more } = await dn.sandboxes.list({ limit: 50, offset: 0, state: "running" });
+
+// Rename (null clears the label; 409 if the name is taken)
+await dn.sandboxes.rename("sbx_01K…", "worker-3");
+await sbx.rename("worker-3");
+
+// Lifecycle on the handle
+await sbx.pause();
+await sbx.resume();
+const twin = await sbx.fork();       // { id, parent_id, state }
+const snap = await sbx.snapshot();   // { id, size_bytes, took_ms }
+await sbx.archive();
+await sbx.backup();
+
+// Discovery
+await dn.templates.list();
+await dn.regions.list();
+await dn.me();                       // { orgId, role, ... } for the current bearer
+```
+
+### Files
+
+Two transfer paths on the sandbox handle:
+
+```ts
+// small reads/writes anywhere in the guest FS
+await sbx.files.write("/workspace/app.py", source);
+const bytes = await sbx.files.read("/workspace/out.csv");
+await sbx.files.mkdir("/workspace/data");
+await sbx.files.list("/workspace");
+await sbx.files.stat("/workspace/app.py");
+await sbx.files.delete("/workspace/tmp.bin");
+
+// share — virtio-fs bulk transfer; works while the sandbox is paused.
+// I/O calls default to a 5-minute timeout.
+await sbx.share.put("inputs/data.parquet", buf);
+const data = await sbx.share.get("outputs/result.parquet");
+await sbx.share.info();   // { guest_mount, sandbox_id, fs_type }
+await sbx.share.list();  await sbx.share.stat("inputs");
+await sbx.share.mkdir("outputs");
+await sbx.share.delete("inputs", { recursive: true });
+```
+
+Size limits, paths, and failure modes are documented in **[exec-files.md](exec-files.md)** — read it before moving large files.
+
 ### One-RTT spawn + expose
 
-For agent-style boot flows that *always* expose a port, fold the expose
-into the create request — saves one transatlantic RTT (~50–200 ms) and
-gets you a reachable URL in a single response.
+For boot flows that always expose a port, fold the expose into the create request — saves a round-trip and the not-yet-reachable window.
 
 ```ts
 const sbx = await dn.sandboxes.create(
   {
-    template: "kortix-computer",
+    template: "pt-base",
     cpu: 4, ram_mb: 8192, disk_gb: 4,
     env: { OPENAI_API_KEY: "sk-…" },
     expose: [{ port: 8000 }],            // ← inline expose
@@ -74,6 +158,8 @@ const sbx = await dn.sandboxes.create(
 const url = sbx.exposedUrl(8000);        // direct accessor
 // or: sbx.exposed[0].url
 ```
+
+The two options must be combined: the server fills `exposed` only when the sandbox reached `running` inside the same call. Without `waitForRunning`, `sbx.exposed` is empty and `exposedUrl()` returns `null` — expose the port afterwards with `sbx.expose(port)`.
 
 `expose` accepts up to 8 ports per spawn. Each entry: `{ port, public?, ttl_seconds? }` — same shape as `POST /v1/sandboxes/:id/expose`.
 
@@ -106,58 +192,67 @@ const tpl = await Template
   .copy("app.py", "/app/app.py")
   .entrypoint("uvicorn app:app --host 0.0.0.0 --port 8000")
   .readyCmd("curl -fsS http://127.0.0.1:8000/health")
-  .build(dn, { name: "my-agent" });
+  .build({ url: dn.apiUrl, token: dn.token }, { name: "my-agent" });
 
 const sbx = await dn.sandboxes.create({ template: tpl.id });
 ```
+
+Note the first argument to `build()`: it expects `{ url, token }`, but the `Platinum` client exposes `apiUrl`, not `url`. Passing `dn` directly makes `build()` fetch `undefined/v1/templates/from-spec` and throw — hand it the object shown above.
 
 See **[templates.md](templates.md)** for the full builder surface.
 
 ### Errors
 
+HTTP failures throw `PlatinumError` with the response status and parsed body:
+
 ```ts
 import { PlatinumError } from "@platinum/sdk";
 
 try {
-  await dn.sandboxes.create({ template: "doesnt-exist", ram_mb: 1024*1024 });
+  await dn.sandboxes.create({ template: "doesnt-exist" });
 } catch (e) {
   if (e instanceof PlatinumError) {
-    console.log(e.status, e.body);   // → 404 { error: "template not found" }
+    console.log(e.status, e.body);
+    // → 404 { error: "template not found", template: "doesnt-exist", code: "not_found" }
   }
 }
 ```
 
+Body validation runs first: an out-of-range field (e.g. `ram_mb` above 32768) returns `400` with `code: "bad_request"` and zod `issues`, before any template lookup.
+
+Not every `PlatinumError` carries an HTTP status. Guest-exec errors, terminal sandbox states, and `waitRunning` timeouts throw with `status = 0` — in both SDKs. Code that only matches `e.status === 4xx` misses them.
+
 ### Anything not in the SDK
 
-The SDK is a thin convenience layer. For endpoints not yet wrapped, use the underlying `dn.fetch(path, init)` or just `fetch`:
+The escape hatch is `dn.request(method, path, body?, opts?)` — it adds the base URL, bearer auth, JSON encoding, and the timeout:
 
 ```ts
-const r = await fetch(`${dn.apiUrl}/v1/sandboxes/${sbx.id}/run-code`, {
-  method: "POST",
-  headers: { authorization: `Bearer ${dn.token}`, "content-type": "application/json" },
-  body: JSON.stringify({ code: "print(2+2)", lang: "python" }),
+const regions = await dn.request("GET", "/v1/regions");
+```
+
+Or drop to raw `fetch` — `dn.apiUrl` and `dn.token` are public:
+
+```ts
+const r = await fetch(`${dn.apiUrl}/v1/regions`, {
+  headers: { authorization: `Bearer ${dn.token}` },
 }).then(r => r.json());
 ```
 
-## Python — `platinum`
+## Python SDK
 
-### Install
-
-```bash
-pip install platinum
-```
+The Python SDK is a smaller client than the TS one. It has `sandboxes.create/get/delete`, `templates.list`, `health`, and on the sandbox handle: `exec`, `sh`, `expose`, `wait_running`, `refresh`, `exposed_url`, `delete`. It does **not** have `list`, `pause/resume/fork`, `rename`, `files`, or `share` — use the TS SDK or raw HTTP for those.
 
 ### Initialize
 
 ```python
-import os
 from platinum import Platinum
 
-dn = Platinum(
-    url   = os.environ.get("PT_API_URL", "https://api.platinum.dev"),
-    token = os.environ["PT_TOKEN"],
-)
+dn = Platinum(token="pt_live_…", api_url="https://api.platinum.dev")
 ```
+
+The keyword is `api_url` — `url=` raises `TypeError`. Both arguments have env fallbacks: `token` falls back to `PT_TOKEN` (missing both raises `ValueError`), `api_url` falls back to `PT_API_URL`, then `http://127.0.0.1:3000`.
+
+The `Platinum` client itself is a context manager — `with Platinum(...) as dn:` closes the HTTP client on exit. Sandbox objects are not context managers, and nothing auto-deletes sandboxes; call `sbx.delete()` yourself.
 
 ### Sandboxes
 
@@ -172,10 +267,13 @@ sbx.wait_running()
 r = sbx.exec(["python3", "-c", "print(2+2)"])
 print(r.stdout, r.exit_code)
 
-print(sbx.sh("date && uname -a").stdout)
+# .check() raises PlatinumError on nonzero exit — chain it like check_output
+sbx.sh("make test").check()
 
 url = sbx.expose(port=8000)["url"]
 print(url)
+
+s = dn.sandboxes.get(sbx.id)   # full row as a dict
 
 sbx.delete()
 ```
@@ -184,99 +282,66 @@ sbx.delete()
 
 ```python
 sbx = dn.sandboxes.create(
-    template="kortix-computer",
+    template="pt-base",
     cpu=4, ram_mb=8192, disk_gb=4,
     env={"OPENAI_API_KEY": "sk-…"},
     expose=[{"port": 8000}],          # ← inline expose
-    wait_for_running=True,            # one server-side wait
+    wait_for_running=True,            # required for `exposed` to be filled
 )
 print(sbx.exposed_url(8000))          # ready, no extra round-trip
 ```
 
-### List / get
-
-```python
-for s in dn.sandboxes.list():
-    print(s["id"], s["state"])
-
-s = dn.sandboxes.get("sbx_01K…")
-```
-
-### Context manager
-
-```python
-with dn.sandboxes.create(template="pt-base") as sbx:
-    sbx.wait_running()
-    print(sbx.sh("uptime").stdout)
-# sbx auto-deletes on __exit__
-```
-
-### E2B drop-in
-
-```python
-# point E2B SDK at us — no code change needed
-import os
-os.environ["E2B_API_URL"] = "https://api.platinum.dev"
-os.environ["E2B_API_KEY"] = os.environ["PT_TOKEN"]
-
-from e2b_code_interpreter import Sandbox
-with Sandbox() as sbx:
-    print(sbx.run_code("print(2+2)").results)
-```
+As in TS, `expose=` and `wait_for_running=True` must be combined — without the wait, `sbx.exposed` is empty and `exposed_url()` returns `None`.
 
 ## `pt` CLI
 
-A compiled Go binary — single-file, no runtime deps. Handy for ad-hoc operator tasks and CI hooks.
-
-### Install
-
-```bash
-go install github.com/kortix-ai/platinum/packages/cli/cmd/pt@latest
-# or pull a release binary from GitHub
-```
+A TypeScript CLI run with Bun (compiled to a single binary named `pt` via `bun build --compile`). Handy for ad-hoc operator tasks and CI hooks.
 
 ### Configure
 
-```bash
-export PT_API_URL=https://api.platinum.dev
-export PT_TOKEN=pt_live_…
-```
-
-Or `~/.pt/config.toml`:
-
-```toml
-api_url = "https://api.platinum.dev"
-token   = "pt_live_…"
-```
-
-### Common commands
+Environment variables only — there is no config file:
 
 ```bash
-pt sandbox list                                              # list yours
-pt sandbox create --template pt-base --ram 256             # create
-pt sandbox exec sbx_01K… -- python3 -c 'print(2+2)'          # run
-pt sandbox sh sbx_01K… 'date && uname'                       # shell shorthand
-pt sandbox files put sbx_01K… /workspace/app.py < app.py     # upload a file
-pt sandbox files get sbx_01K… /workspace/output.csv > out    # download
-pt sandbox expose sbx_01K… --port 8000 --public              # mint URL
-pt sandbox fork sbx_01K…                                     # snapshot+clone
-pt sandbox pause sbx_01K…   /   resume sbx_01K…              # lifecycle
-pt sandbox delete sbx_01K…
-pt sandbox terminal sbx_01K…                                 # interactive PTY
+export PT_API_URL=https://api.platinum.dev   # default: http://127.0.0.1:3000
+export PT_TOKEN=pt_live_…                    # required; pt exits 2 without it
 ```
 
-`pt --help` for the full command list. Output is JSON by default — pipe to `jq`.
+### Commands
 
-## Drop-in for other ecosystems
+The complete command set:
 
-| If you're using | Set | Then |
-|---|---|---|
-| E2B JS SDK | `E2B_API_URL`, `E2B_API_KEY` | use `@e2b/code-interpreter` unchanged |
-| E2B Python SDK | same as above | use `e2b_code_interpreter` unchanged |
-| Daytona SDK | (work in progress) | use ours directly for now |
-| OpenAPI generator | — | `openapi-generator-cli generate -i https://api.platinum.dev/openapi.json -g <lang>` |
+```bash
+pt health
+pt sandbox create [--template T] [--cpu N] [--ram M] [--disk G] [--no-wait]
+pt sandbox get <id>
+pt sandbox exec <id> -- <cmd> <args...>
+pt sandbox sh <id> "<script>"
+pt sandbox expose <id> <port>
+pt sandbox delete <id>        # alias: rm
+pt template list
+```
+
+That's all of it — there is no `sandbox list`, no file transfer, no pause/fork/terminal. Unknown subcommands print help and exit 2. `expose` takes a positional port and mints a private URL; there is no `--public` flag.
+
+Output varies by command: `get` and `health` print JSON (pipe those to `jq`); `create` prints status lines to stderr and the bare sandbox id to stdout; `template list` prints tab-separated rows. `exec` and `sh` stream the guest's stdout/stderr and exit with the guest's exit code.
+
+```bash
+pt sandbox create --template pt-base --ram 256          # stdout: the new id
+pt sandbox exec sbx_01K… -- python3 -c 'print(2+2)'
+pt sandbox get sbx_01K… | jq .state
+```
+
+## Other languages
+
+Generate a client from the OpenAPI spec:
+
+```bash
+openapi-generator-cli generate -i https://api.platinum.dev/openapi.json -g <lang>
+```
 
 ## See also
 
-- **[Quickstart](quickstart.md)** — 60-second tour with all three SDKs
+- **[Quickstart](quickstart.md)** — end-to-end first sandbox
+- **[Exec & files](exec-files.md)** — exec/files/share behavior, limits, and failure modes
+- **[Templates](templates.md)** — full declarative builder surface
 - **[Agents](agents.md)** — MCP server replaces hand-rolled SDK calls for LLM agents

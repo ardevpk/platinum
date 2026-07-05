@@ -1,6 +1,9 @@
-# Exec & files
+---
+title: Exec & Files
+description: Run commands, the code interpreter, and the full file API.
+---
 
-Everything that talks *to* a running sandbox goes over the in-VM `invm-agent` on `AF_VSOCK :18047`. It's not on the L2 bridge — a compromised neighbour can't reach it.
+Everything that talks *to* a running sandbox goes over an in-VM agent on a host-private channel. It's not on the network bridge — a compromised neighbour can't reach it.
 
 > **What's in the guest?** The default rootfs is a minimal Alpine/busybox image —
 > no `python3`, `node`, or `bash`. The `sh` examples below work everywhere; the
@@ -81,19 +84,17 @@ Content-Type: application/json
 `code` is capped at 1 MiB. Sandbox `envVars` are injected here too. Heavier deps
 need a custom template — see [templates.md](templates.md).
 
-## Persistent shell sessions
+## Persisting state across exec calls
 
-> **Status: not implemented.** `POST /v1/sandboxes/:id/sessions` and friends do
-> **not** exist yet — the control plane serves no session routes today. For
-> stateful workflows (sticky cwd, env, shell history), either keep state in the
-> filesystem between `exec` calls, or hold a live shell over the interactive
-> terminal WebSocket (below):
->
-> ```ts
-> // cwd/env via the filesystem — each exec is a fresh process
-> await sbx.sh("cd /workspace && export FOO=bar && env > /tmp/.session-env");
-> await sbx.sh("cd /workspace && . /tmp/.session-env && make build");
-> ```
+Each `exec` is a fresh process — there's no sticky cwd, env, or shell history
+between calls. For stateful workflows, keep state in the filesystem between
+`exec` calls, or hold a live shell over the interactive terminal WebSocket (below):
+
+```ts
+// cwd/env via the filesystem — each exec is a fresh process
+await sbx.sh("cd /workspace && export FOO=bar && env > /tmp/.session-env");
+await sbx.sh("cd /workspace && . /tmp/.session-env && make build");
+```
 
 ## Files — read / write / delete
 
@@ -244,7 +245,7 @@ WebSocket. The dashboard's terminal tab is the same WS.
 ## Limits
 
 - **Writes** (`PUT /files`) are reliable up to **16 MiB per request**. Beyond
-  that, deployments that route CP→host over the vsock HTTP proxy time out (502)
+  that, deployments that route CP→host over the internal HTTP proxy time out (502)
   — for anything bigger use the [virtio-fs share](virtio-fs.md), which streams
   through the host page cache.
 - **Reads** (`GET /files`) stream and are capped at **256 MiB** per request.
@@ -256,6 +257,5 @@ WebSocket. The dashboard's terminal tab is the same WS.
 
 ## See also
 
-- **[virtio-fs share](virtio-fs.md)** — bulk-file transfer at `/v1/sandboxes/:id/share/*` (bypasses vsock)
+- **[virtio-fs share](virtio-fs.md)** — bulk-file transfer at `/v1/sandboxes/:id/share/*`
 - **[Networking](networking.md)** — preview URLs, egress, port revocation
-- **[Git](git.md)** — running git inside the sandbox
