@@ -51,7 +51,10 @@ export default function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className={`${jetbrains.variable} ${inter.variable}`}>
+    // next-themes (via Fumadocs' RootProvider) sets the theme class/style on
+    // <html> before React hydrates, so the server markup can't match — suppress
+    // the expected one-level warning on this element only.
+    <html lang="en" className={`${jetbrains.variable} ${inter.variable}`} suppressHydrationWarning>
       <body className="min-h-screen">
         {children}
         <Analytics />
