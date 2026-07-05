@@ -105,9 +105,9 @@ Auth failures are machine-readable — match on `code`:
 
 The bare `ADMIN_TOKEN` is the operator's god-mode key with cross-tenant reach — a leak exposes every org, not just one. (A super-admin signed in via session cookie is different: they are scoped to their active org on `/v1/*`.) Keep the admin token out of source control and out of client environments.
 
-In production the control plane fails closed: it refuses to start with dev-default secrets (`ADMIN_TOKEN`, `EDGE_HMAC_SECRET`, dev `DATABASE_URL`) — see [DEPLOY.md → Production checklist](../DEPLOY.md#production-checklist).
+In production the control plane fails closed: it refuses to start with dev-default secrets (`ADMIN_TOKEN`, `EDGE_HMAC_SECRET`, dev `DATABASE_URL`) — see [DEPLOY.md → Production checklist](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md#production-checklist).
 
 ## See also
 
-- **[SECURITY.md](../SECURITY.md)** — threat model + defence-in-depth
-- **[DEPLOY.md](../DEPLOY.md)** — production checklist and fail-closed env vars
+- **[SECURITY.md](https://github.com/kortix-ai/platinum/blob/main/SECURITY.md)** — threat model + defence-in-depth
+- **[DEPLOY.md](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md)** — production checklist and fail-closed env vars
