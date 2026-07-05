@@ -4,8 +4,10 @@
 // and a showroom finish (see docs.css).
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
 import { RootProvider } from 'fumadocs-ui/provider/next';
+import { Banner } from 'fumadocs-ui/components/banner';
 import { IBM_Plex_Sans } from 'next/font/google';
 import { source } from '@/lib/source';
+import { AskAI } from '@/components/ask-ai';
 import type { ReactNode } from 'react';
 import './docs.css';
 
@@ -19,6 +21,10 @@ export default function Layout({ children }: { children: ReactNode }) {
   return (
     <div className={`${plex.variable} pt-docs-root`}>
       <RootProvider>
+        <Banner id="pt-beta" variant="normal" className="pt-banner">
+          These docs are verified against the running system.{' '}
+          <a href="/docs/api">Try any endpoint live →</a>
+        </Banner>
         <DocsLayout
           tree={source.pageTree}
           nav={{
@@ -29,6 +35,12 @@ export default function Layout({ children }: { children: ReactNode }) {
               </span>
             ),
           }}
+          sidebar={{
+            tabs: [
+              { title: 'Guides', description: 'How-to & concepts', url: '/docs/quickstart' },
+              { title: 'API Reference', description: 'Every endpoint, live', url: '/docs/api' },
+            ],
+          }}
           links={[
             { text: 'Dashboard', url: '/dashboard' },
             { text: 'Status', url: '/status' },
@@ -36,6 +48,7 @@ export default function Layout({ children }: { children: ReactNode }) {
         >
           {children}
         </DocsLayout>
+        <AskAI />
       </RootProvider>
     </div>
   );
