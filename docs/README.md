@@ -28,8 +28,8 @@ Hardware-isolated sandboxes for AI agents — one Cloud Hypervisor microVM per s
 
 ## Self-host & operate
 
-- **[Deploy](../DEPLOY.md)** — bare-metal setup, split-box topology, mTLS, Caddy
-- **[Security model](../SECURITY.md)** — threat model + defence-in-depth posture
+- **[Deploy](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md)** — bare-metal setup, split-box topology, mTLS, Caddy
+- **[Security model](https://github.com/kortix-ai/platinum/blob/main/SECURITY.md)** — threat model + defence-in-depth posture
 - **[Limitations](LIMITATIONS.md)** — known constraints (pool exhaustion, cross-CPU snapshots, …)
 
 ## API reference

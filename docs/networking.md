@@ -114,7 +114,7 @@ Out of the box:
 
 ## Sandbox-to-CP RPC
 
-The control plane talks to in-VM agents through the host-agent's vsock-rpc proxy on `:18048` (TLS + mTLS + bearer token + per-sandbox path scope). See [DEPLOY.md](../DEPLOY.md) "Defence-in-depth on the vsock-rpc proxy".
+The control plane talks to in-VM agents through the host-agent's vsock-rpc proxy on `:18048` (TLS + mTLS + bearer token + per-sandbox path scope). See [DEPLOY.md](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md) "Defence-in-depth on the vsock-rpc proxy".
 
 ## See also
 
