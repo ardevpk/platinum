@@ -17,6 +17,15 @@ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGri
 
 const h = React.createElement as any;
 
+// Chart palette flips with the resolved theme. recharts takes color *props*,
+// not utility classes, so the .pt-light CSS ramp can't reach it — App provides
+// the resolved theme via context and each chart reads it, so a theme toggle
+// recolors the charts reactively.
+const ChartThemeCtx = React.createContext('dark');
+const chartTheme = (t) => t === 'light'
+  ? { grid: '#e4e4e7', axis: '#52525b', ttBg: '#ffffff', ttBorder: '#e4e4e7', ttLabel: '#52525b', cursor: 'rgba(0,0,0,0.04)' }
+  : { grid: '#27272a', axis: '#a1a1aa', ttBg: '#18181b', ttBorder: '#27272a', ttLabel: '#a1a1aa', cursor: 'rgba(255,255,255,0.05)' };
+
 
 // Cookie-only auth. The legacy localStorage paste-token flow is gone — real
 // users sign in with email + password (cookie); SDK / CLI use API keys
@@ -1450,7 +1459,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       h('span', { className: 'text-[12px] text-amber-300' },
         '⚠ ', h('strong', { className: 'font-medium' }, failedCount), ' compute unit',
         failedCount === 1 ? ' ' : 's ', 'failed to start.',
-        h('span', { className: 'text-amber-500/70 ml-2' }, 'Capacity is held until they\'re cleared.'),
+        h('span', { className: 'text-amber-400 ml-2' }, 'Capacity is held until they\'re cleared.'),
       ),
       h('button', { onClick: sweepFailed, className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap' },
         'Clear all ' + failedCount),
@@ -1463,8 +1472,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         '🛠 ', h('strong', { className: 'font-medium' }, maint.length), ' compute unit',
         maint.length === 1 ? ' is' : 's are', ' scheduled to restart for host maintenance ',
         h('strong', { className: 'font-medium' }, relRestart(soonestRestart)), '.',
-        h('span', { className: 'text-sky-500/70 ml-2' }, 'They resume automatically on another host — no action needed.'),
-        maint[0].reason ? h('span', { className: 'text-sky-500/60 ml-2 italic' }, '“' + maint[0].reason + '”') : null,
+        h('span', { className: 'text-sky-400 ml-2' }, 'They resume automatically on another host — no action needed.'),
+        maint[0].reason ? h('span', { className: 'text-sky-400 ml-2 italic' }, '“' + maint[0].reason + '”') : null,
       ),
     ),
 
@@ -1520,7 +1529,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                       onClick: () => rename(s),
                       title: s.name ? 'rename — click to edit' : 'add a name',
                       className: 'text-left truncate w-full ' + (s.name
-                        ? 'text-zinc-200 hover:text-white'
+                        ? 'text-zinc-200 hover:text-zinc-50'
                         : 'text-zinc-600 hover:text-zinc-400 italic'),
                     }, s.name || '—'),
                   ),
@@ -1795,7 +1804,7 @@ function ShareFilesModal({ api, sandbox, onClose }) {
               ? 'text-zinc-200 cursor-default'
               : 'text-zinc-400 hover:text-brand-300 hover:underline cursor-pointer'),
           }, label);
-          const sep = (key) => h('span', { key: 'sep-' + key, className: 'text-zinc-700' }, '/');
+          const sep = (key) => h('span', { key: 'sep-' + key, className: 'text-zinc-600' }, '/');
           const out = [crumb(rootLabel, rootCwd, parts.length === 0)];
           let acc = mode === 'guest' ? '' : '';
           parts.forEach((p, i) => {
@@ -2563,13 +2572,13 @@ const USAGE_RANGES = [
   { key: '30d', bucket: 'day',  windowMs: 30 * 24 * 60 * 60 * 1000 },
 ];
 const USAGE_METRICS = [
-  { key: 'cost', label: 'Cost', field: 'cost_usd',        color: '#a78bfa',
+  { key: 'cost', label: 'Cost', field: 'cost_usd',        color: '#7c3aed',
     axis: v => '$' + (Number(v) < 1 ? Number(v).toFixed(3) : Number(v).toFixed(2)),
     tip:  v => '$' + Number(v).toFixed(4) },
-  { key: 'cpu',  label: 'CPU',  field: 'cpu_seconds',     color: '#60a5fa',
+  { key: 'cpu',  label: 'CPU',  field: 'cpu_seconds',     color: '#2563eb',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString() + ' core·s' },
-  { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#34d399',
+  { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#059669',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 }) + ' GiB·s' },
 ];
@@ -2607,17 +2616,18 @@ function usageBucketLabel(iso, bucket) {
 // metric). One bordered group with hairline dividers and a crisp white active
 // segment. Sharp-edged to match the dashboard chrome.
 function Segmented({ options, value, onChange, ariaLabel }) {
-  return h('div', { className: 'inline-flex frame bg-black/40 overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
+  return h('div', { className: 'inline-flex frame bg-black/[0.03] overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
     options.map((o, i) => h('button', {
       key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
       className: 'px-3 py-1 text-[12px] leading-5 whitespace-nowrap transition-colors ' +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
-        (value === o.key ? 'bg-zinc-100 text-zinc-900 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'),
+        (value === o.key ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]'),
     }, o.label)),
   );
 }
 
 function UsageHistoryChart({ api, authedAt }) {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
   const [rangeIdx, setRangeIdx] = useState(1); // default 7d
   const [metric, setMetric] = useState('cost');
   const [series, setSeries] = useState(null);
@@ -2665,13 +2675,13 @@ function UsageHistoryChart({ api, authedAt }) {
         )
       : h(ResponsiveContainer, { width: '100%', height: '100%' },
           h(BarChart, { data, margin: { top: 8, right: 8, left: 0, bottom: 0 } },
-            h(CartesianGrid, { strokeDasharray: '3 3', stroke: '#27272a', vertical: false }),
-            h(XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: '#71717a' }, axisLine: { stroke: '#27272a' }, tickLine: false, interval: tickEvery }),
-            h(YAxis, { tick: { fontSize: 11, fill: '#71717a' }, axisLine: false, tickLine: false, width: 56, tickFormatter: m.axis }),
+            h(CartesianGrid, { strokeDasharray: '3 3', stroke: ct.grid, vertical: false }),
+            h(XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: ct.axis }, axisLine: { stroke: ct.grid }, tickLine: false, interval: tickEvery }),
+            h(YAxis, { tick: { fontSize: 11, fill: ct.axis }, axisLine: false, tickLine: false, width: 56, tickFormatter: m.axis }),
             h(Tooltip, {
-              cursor: { fill: '#ffffff08' },
-              contentStyle: { background: '#09090b', border: '1px solid #27272a', borderRadius: 0, fontSize: 12 },
-              labelStyle: { color: '#a1a1aa' },
+              cursor: { fill: ct.cursor },
+              contentStyle: { background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' },
+              labelStyle: { color: ct.ttLabel },
               formatter: v => [m.tip(v), m.label],
             }),
             h(Bar, { dataKey: 'value', fill: m.color, maxBarSize: 44 }),
@@ -2739,7 +2749,7 @@ function CreditsPanel({ api, authedAt, canManage }) {
   const low = balanceUsd != null && balanceUsd <= 0;
   const tile = (selected) =>
     'frame px-3 py-3 text-left transition-colors ' +
-    (selected ? 'border-brand-500 bg-zinc-900/60' : 'frame-hover bg-black hover:bg-zinc-950');
+    (selected ? 'border-brand-500 bg-brand-500/10' : 'frame-hover bg-black hover:bg-zinc-950');
 
   return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
     // ── balance ──
@@ -3632,7 +3642,7 @@ function Cluster({ api, me, authedAt }) {
                 const pct = host.metadata?.cpu_used_pct;
                 const l1  = host.metadata?.load1;
                 if (pct == null) return h('span', { className: 'text-zinc-600' }, '—');
-                const cls = pct >= 85 ? 'text-red-400' : pct >= 70 ? 'text-amber-400' : 'text-emerald-500';
+                const cls = pct >= 85 ? 'text-red-400' : pct >= 70 ? 'text-amber-400' : 'text-emerald-400';
                 return h('span', null,
                   h('span', { className: cls }, pct.toFixed(0), '%'),
                   l1 != null && h('span', { className: 'text-zinc-600 ml-1' }, '· ld ', l1.toFixed(1)),
@@ -3685,7 +3695,7 @@ function Cluster({ api, me, authedAt }) {
               })()),
               h('td', { className: 'text-zinc-500 text-[12px]' },
                 (host.hb_age_s == null) ? '—' :
-                host.hb_age_s < 60  ? h('span', { className: 'text-emerald-500' }, host.hb_age_s, 's ago') :
+                host.hb_age_s < 60  ? h('span', { className: 'text-emerald-400' }, host.hb_age_s, 's ago') :
                 host.hb_age_s < 300 ? h('span', { className: 'text-amber-400'  }, host.hb_age_s, 's ago') :
                                        h('span', { className: 'text-red-400'    }, Math.floor(host.hb_age_s/60), 'm ago')),
               h('td', { className: 'text-right whitespace-nowrap' },
@@ -3906,7 +3916,7 @@ function ApiKeys({ api, me, authedAt }) {
               h('div', null,
                 h('span', { className: 'text-zinc-100 mr-2' }, k.name || '(unnamed)'),
                 h('code', { className: 'text-[11px] text-zinc-500' }, k.prefix + '…'),
-                k.revokedAt && h('span', { className: 'ml-2 text-[10px] text-red-500 uppercase' }, 'revoked'),
+                k.revokedAt && h('span', { className: 'ml-2 text-[10px] text-red-400 uppercase' }, 'revoked'),
               ),
               !k.revokedAt && h('button', { onClick: () => revokeKey(k.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
             ))),
@@ -4116,6 +4126,32 @@ function DangerZone({ api, me, onLogout }) {
 }
 
 // ── root app — cookie-only auth, no token state. ─────────────────
+// Theme control — 3-state segmented: light (sun) · system (monitor) · dark
+// (moon), active mode highlighted violet. The light theme is scoped to the
+// authed app; the sign-in screen stays dark regardless. No lucide in this file,
+// so the icons are inline SVGs; the container uses the shared .frame class.
+const ThemeIcon = ({ mode }) => {
+  const p = { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' };
+  if (mode === 'light') return h('svg', p,
+    h('circle', { cx: 12, cy: 12, r: 4 }),
+    h('path', { d: 'M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41' }));
+  if (mode === 'dark') return h('svg', p,
+    h('path', { d: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' }));
+  return h('svg', p, // system → monitor
+    h('rect', { x: 2, y: 3, width: 20, height: 14, rx: 1 }),
+    h('path', { d: 'M8 21h8M12 17v4' }));
+};
+const ThemeToggle = ({ theme, onSet }) => h('div',
+  { className: 'inline-flex frame overflow-hidden', role: 'group', 'aria-label': 'Color theme' },
+  ['light', 'system', 'dark'].map((m) => h('button', {
+    key: m,
+    onClick: () => onSet(m),
+    title: 'Theme: ' + m,
+    'aria-label': 'Theme: ' + m,
+    'aria-pressed': theme === m,
+    className: 'px-1.5 py-1 transition-colors ' + (theme === m ? 'bg-violet-600 text-white' : 'text-zinc-500 hover:text-zinc-200'),
+  }, h(ThemeIcon, { mode: m }))));
+
 function App() {
   const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true=authed, false=needs login
   const [tab, setTab] = useState(() => {
@@ -4130,6 +4166,36 @@ function App() {
   const [authedAt, setAuthedAt] = useState(0);
   const [terminalFor, setTerminalFor] = useState(null);
   const [inviteHandled, setInviteHandled] = useState(false);
+  // Theme: 'light' | 'system' | 'dark'. First-time default = 'system' (new-user
+  // order system → dark → light: follow the OS; if the OS preference can't be
+  // read, fall back to dark, never light). A stored pt-theme always wins.
+  //
+  // State starts at the SSR-stable defaults ('system' + assume-dark) so the
+  // server pass and the first client (hydration) render agree. Reading
+  // localStorage/matchMedia in the useState initializer would diverge from the
+  // server's render and corrupt hydration (it froze the toggle's DOM state).
+  // A mount effect then reads the stored preference + live OS setting; the authed
+  // shell is gated behind the async auth probe, so the theme resolves before it
+  // paints (no real-world flash).
+  const [theme, setThemeState] = useState('system');
+  const [systemDark, setSystemDark] = useState(true);
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem('pt-theme');
+      if (stored === 'light' || stored === 'dark' || stored === 'system') setThemeState(stored);
+    } catch {}
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    setSystemDark(mq.matches);
+    const onChange = (e) => setSystemDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  const setTheme = (mode) => {
+    setThemeState(mode);
+    try { localStorage.setItem('pt-theme', mode); } catch {}
+  };
+  const resolvedTheme = theme === 'light' ? 'light' : theme === 'dark' ? 'dark' : (systemDark ? 'dark' : 'light');
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {
@@ -4248,17 +4314,21 @@ function App() {
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  return h('div', { className: 'flex h-screen overflow-hidden' },
+  return h(ChartThemeCtx.Provider, { value: resolvedTheme },
+    h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
     h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
-        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm',
+        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',
       },
         h('h1', { className: 'text-[15px] font-medium text-zinc-100 capitalize' },
           tab === 'apikeys' ? 'API Keys' : tab),
-        h('div', { className: 'text-[11px] text-zinc-600' },
-          'logged into ', h('a', { href: '/', className: 'hover:text-zinc-300' }, 'Platinum'),
-          me?.orgRole && [' · ', h('span', { key: 'r', className: 'text-zinc-400' }, me.orgRole)],
+        h('div', { className: 'flex items-center gap-4' },
+          h('div', { className: 'text-[11px] text-zinc-600' },
+            'logged into ', h('a', { href: '/', className: 'hover:text-zinc-300' }, 'Platinum'),
+            me?.orgRole && [' · ', h('span', { key: 'r', className: 'text-zinc-400' }, me.orgRole)],
+          ),
+          h(ThemeToggle, { theme, onSet: setTheme }),
         ),
       ),
       h('div', { className: 'px-8 lg:px-10 py-6' },
@@ -4269,7 +4339,7 @@ function App() {
     terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
     h(ToastHost, null),
     h(ConfirmHost, null),
-  );
+  ));
 }
 
 
