@@ -3,6 +3,7 @@
 # engineers, but never synced into content/docs (so they stay out of the site,
 # search, /llms*.txt, and the Ask-AI corpus). See sync:docs in package.json.
 FEATURES.md
+git.md
 host-disk-layout.md
 LIMITATIONS.md
 PERFORMANCE-PLAN.md
