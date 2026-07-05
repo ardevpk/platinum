@@ -39,7 +39,7 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
     <DocsPage toc={(page.data as any).toc}>
       {page.data.title ? <DocsTitle>{page.data.title}</DocsTitle> : null}
       {page.data.description ? <DocsDescription>{page.data.description}</DocsDescription> : null}
-      <PageActions mdUrl={mdUrl} pageUrl={page.url} editPath={`docs/${slug.join('/')}.md`} />
+      <PageActions mdUrl={mdUrl} pageUrl={page.url} />
       <DocsBody>
         <MDX
           components={{
