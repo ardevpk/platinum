@@ -5,6 +5,7 @@
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
 import { RootProvider } from 'fumadocs-ui/provider/next';
 import { Banner } from 'fumadocs-ui/components/banner';
+import { ThemeSwitch } from 'fumadocs-ui/layouts/shared/slots/theme-switch';
 import { IBM_Plex_Sans } from 'next/font/google';
 import { source } from '@/lib/source';
 import { AskAI } from '@/components/ask-ai';
@@ -41,13 +42,14 @@ export default function Layout({ children }: { children: ReactNode }) {
               { title: 'API Reference', description: 'Every endpoint, live', url: '/docs/api' },
             ],
           }}
-          links={[
-            { text: 'Dashboard', url: '/dashboard' },
-            { text: 'Status', url: '/status' },
-          ]}
+          // Default lives in the sidebar footer; we surface our own top-right.
+          themeSwitch={{ enabled: false }}
         >
           {children}
         </DocsLayout>
+        <div className="pt-theme-corner">
+          <ThemeSwitch mode="light-dark" />
+        </div>
         <AskAI />
       </RootProvider>
     </div>

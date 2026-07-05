@@ -23,11 +23,9 @@ function useCopy() {
 export function PageActions({
   mdUrl,
   pageUrl,
-  editPath,
 }: {
   mdUrl: string;
   pageUrl: string;
-  editPath?: string;
 }) {
   const { done, copy } = useCopy();
   const [open, setOpen] = useState(false);
@@ -36,7 +34,6 @@ export function PageActions({
   const prompt = `Read ${absolute}.md and help me use this Platinum API.`;
   const claude = `https://claude.ai/new?q=${encodeURIComponent(prompt)}`;
   const chatgpt = `https://chatgpt.com/?q=${encodeURIComponent(prompt)}`;
-  const github = editPath ? `https://github.com/kortix-ai/platinum/blob/main/${editPath}` : null;
 
   return (
     <div className="pt-actions">
@@ -61,11 +58,6 @@ export function PageActions({
           </div>
         )}
       </div>
-      {github && (
-        <a className="pt-action-btn pt-action-ghost" href={github} target="_blank" rel="noreferrer">
-          Edit on GitHub
-        </a>
-      )}
     </div>
   );
 }

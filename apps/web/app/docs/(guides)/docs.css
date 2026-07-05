@@ -515,3 +515,21 @@
   cursor: pointer;
 }
 .pt-ai-input button:disabled { opacity: 0.5; cursor: default; }
+
+/* Theme switch relocated to the top-right of the docs (default sits in the
+   sidebar footer — disabled via themeSwitch.enabled=false in the layout). */
+.pt-theme-corner {
+  position: fixed;
+  /* Sit in the header row; drop below the beta banner while it's shown. */
+  top: calc(var(--fd-banner-height, 0px) + 0.55rem);
+  right: 1rem;
+  z-index: 60;
+}
+/* Square, sharp edges only — matches the platinum finish (no pill/rounding). */
+.pt-theme-corner,
+.pt-theme-corner * {
+  border-radius: 0 !important;
+}
+.pt-theme-corner > * {
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
+}
