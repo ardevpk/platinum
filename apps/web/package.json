@@ -12,9 +12,12 @@
     "sync:docs": "rsync -a --delete ../../docs/ content/docs/"
   },
   "dependencies": {
+    "@ai-sdk/openai-compatible": "^3.0.5",
+    "@ai-sdk/react": "^4.0.16",
     "@paper-design/shaders-react": "^0.0.76",
     "@types/three": "^0.184.1",
     "@vercel/analytics": "^2.0.1",
+    "ai": "^7.0.15",
     "fumadocs-core": "^16.10.7",
     "fumadocs-mdx": "^15.0.13",
     "fumadocs-openapi": "^11.0.6",
