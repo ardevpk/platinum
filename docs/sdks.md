@@ -120,7 +120,7 @@ await dn.me();                       // { orgId, role, ... } for the current bea
 Two transfer paths on the sandbox handle:
 
 ```ts
-// vsock — small reads/writes anywhere in the guest FS
+// small reads/writes anywhere in the guest FS
 await sbx.files.write("/workspace/app.py", source);
 const bytes = await sbx.files.read("/workspace/out.csv");
 await sbx.files.mkdir("/workspace/data");

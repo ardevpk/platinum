@@ -96,13 +96,13 @@ Common patterns:
 { "mode": "deny",  "cidrs": ["104.18.0.0/16","160.79.104.0/23","1.1.1.1/32","8.8.8.8/32"] }
 ```
 
-Filtering is CIDR + port granularity. Domain-aware SNI filtering is on the roadmap (see [LIMITATIONS](LIMITATIONS.md)).
+Filtering is CIDR + port granularity. Domain-aware SNI filtering is on the roadmap.
 
 ## What's NOT reachable from a sandbox
 
 Out of the box:
-- The host's `:18047` (no in-VM TCP listener — vsock-only)
-- The host's `:18048` vsock-rpc proxy (firewalled to control plane IP only)
+- The host's internal agent port (no in-VM TCP listener — private channel only)
+- The host's internal RPC proxy (firewalled to the control plane IP only)
 - The host's `5432` Postgres (firewalled — Postgres is on the CP box, not the sandbox host)
 
 ## What IS reachable
@@ -114,7 +114,7 @@ Out of the box:
 
 ## Sandbox-to-CP RPC
 
-The control plane talks to in-VM agents through the host-agent's vsock-rpc proxy on `:18048` (TLS + mTLS + bearer token + per-sandbox path scope). See [DEPLOY.md](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md) "Defence-in-depth on the vsock-rpc proxy".
+The control plane reaches in-VM agents over an authenticated, per-sandbox-scoped internal channel — it is not exposed to your sandbox or the internet.
 
 ## See also
 

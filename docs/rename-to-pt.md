@@ -4,7 +4,7 @@
 coupling**: `/var/platinum/data/{templates,vms,cas,snapshots,builds,volumes}`,
 `/etc/platinum/{host,tls,postgres,edge}`, the `platinum` Linux user,
 `/var/lib/platinum/host-{id,api-key}`, the `pt-br0` bridge, `pt-ka`, and
-`pt-clo-*` TAP devices. A big-bang `sed` would brick the fleet — these paths
+`pt-clo-*` network devices. A big-bang `sed` would brick the fleet — these paths
 are baked into the running host-agent, invm-agent, and every template/VM on disk.
 
 **The unlock:** we already have **seamless host drain** (cold-migrate stopped
