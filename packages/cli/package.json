@@ -2,10 +2,10 @@
   "name": "@platinum/cli",
   "version": "0.1.0",
   "type": "module",
-  "bin": { "aec": "./dist/aec.js" },
+  "bin": { "pt": "./dist/pt.js" },
   "scripts": {
     "dev": "bun src/index.ts",
-    "build": "bun build --compile --target=bun-linux-x64 src/index.ts --outfile=dist/aec-linux-x64 && bun build --compile --target=bun-darwin-arm64 src/index.ts --outfile=dist/aec-darwin-arm64",
+    "build": "bun build --compile --target=bun-linux-x64 src/index.ts --outfile=dist/pt-linux-x64 && bun build --compile --target=bun-darwin-arm64 src/index.ts --outfile=dist/pt-darwin-arm64",
     "start": "bun src/index.ts"
   },
   "dependencies": {},
