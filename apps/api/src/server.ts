@@ -16,6 +16,8 @@ import { volumesRoute } from './api/volumes';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { billingRoute } from './api/billing';
+import { auditRoute } from './api/audit';
+import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
@@ -86,7 +88,12 @@ app.use('*', ensureErrorCode);
 // Unknown routes return the SAME JSON envelope as every other error — without
 // this, Hono's default 404 is plain text "404 Not Found", so a client that
 // fat-fingers a path gets a parse error instead of {error, code}.
-app.notFound((c: any) => c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.notFound((c: any) => {
+  // Mark route-miss 404s so the audit safety net can tell them apart from a
+  // matched handler that returns 404 (a cross-tenant probe worth auditing).
+  c.set('route_miss', true);
+  return c.json({ error: 'no such route', code: 'not_found' }, 404);
+});
 
 app.onError((err: any, c: any) => {
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
@@ -709,6 +716,13 @@ app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
 
 app.use('/v1/*', authMiddleware);
 
+// Audit safety net — must sit BETWEEN authMiddleware (needs c.get('auth'))
+// and the spend gate (so the gate's 402 denials are captured as status
+// 'denied'). Any mutating /v1/* request that finishes without an audit()
+// call gets a generic `unaudited_mutation` row — new endpoints can't
+// silently skip auditing. See src/audit.ts for the skip rules.
+app.use('/v1/*', auditSafetyNet);
+
 // Spend-limit gate. When an org is over its hard usage limit, refuse
 // spend-INCREASING requests (POST/PUT/PATCH) with 402. Deliberately NOT a
 // blanket block of all methods: GET/HEAD/DELETE stay open so
@@ -785,6 +799,7 @@ app.route('/v1/volumes', volumesRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
+app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
 // Identity probe — UI uses this to know what the current token is allowed
 // to do (admin vs org), pick which buttons to render, etc.
@@ -1446,6 +1461,10 @@ async function gracefulShutdown(signal: string) {
   } else {
     console.log(`[control-plane] drain complete`);
   }
+  // Flush the audit buffer AFTER the drain (in-flight requests keep enqueueing
+  // rows until they finish) and BEFORE the pool closes. Without this, every
+  // blue-green swap drops up to ~2s / 100 rows of audit tail.
+  try { stopAuditFlush(); await flushAudit(); } catch {}
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}

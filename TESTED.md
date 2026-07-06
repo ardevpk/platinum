@@ -137,7 +137,7 @@ tenant breach).
 | C2 | catastrophic | concurrent migrate of one sbx → race → failed-start strand | atomic claim `UPDATE…state IN(running,stopped)→migrating RETURNING` (migration.ts) | fault-inject: 2nd migrate refused, sbx stays running |
 | G1 | catastrophic | snap-refs let host point sbx A's refs at B's manifest → A restores B's RAM/disk (cross-tenant) | require manifest keys contain `/<sbxId>/` (hosts.ts) | **T1 PASS** — forged→403, own→200 |
 | G2/C5 | catastrophic | late target-start (post-rollback) writes running@target → split-brain | guard start/resume→running on row still on reporting host (hosts.ts:1077) | by-construction (0-row update on moved row) |
-| G6 | hazardous(sec) | `/migrate` not admin-gated → tenant picks arbitrary host + topology leak | `requireAdmin` + audit-on-fail (sandboxes.ts) | fault-inject: no-auth→401 |
+| G6 | hazardous(sec) | `/migrate` not admin-gated → tenant picks arbitrary host + topology leak | `requireAdmin` + audit-on-fail (sandboxes.ts, via src/audit.ts central helper) | fault-inject: no-auth→401 |
 | G5 | hazardous(sec) | egress policy lost on migrate (fresh TAP = ALLOW) | replay `sandbox.egress_policy` from metadata.egress on target (migration.ts) | by-construction |
 | G4 | hazardous | CP death mid-migrate → row stuck 'migrating' forever | claim stamps migratingSince; reconciler reaps >15min stuck → stopped | by-construction |
 | G7a | major | malformed maintenance.restartAfter `::bigint` aborts whole reconcile cycle | `~ '^[0-9]+$'` regex guard before cast (reconciler.ts) | **T9 PASS** — cycle survives 'soon' |

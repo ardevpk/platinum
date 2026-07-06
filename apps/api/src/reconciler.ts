@@ -28,7 +28,7 @@
 // Each pass is idempotent and logs what it changed.
 
 import { db } from './db/client';
-import { sandboxes, hostCommands, volumes, hosts } from './db/schema';
+import { sandboxes, hostCommands, volumes, hosts, auditEvents } from './db/schema';
 import { sql, eq } from 'drizzle-orm';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
@@ -686,7 +686,8 @@ async function cycle(): Promise<void> {
   // Pairs with the same pattern already used for the ghost-cmd sweep.
   if ((phantomTickCounter % 30) === 0) {
     // host_commands: drop done/failed > 7 days. audit_events keeps the
-    // long-term log; this table is just the queue.
+    // longer log (org rows: PT_AUDIT_RETENTION_DAYS below; platform rows:
+    // indefinitely); this table is just the queue.
     const reapedCmds = await db.execute(sql`
       DELETE FROM ${hostCommands}
        WHERE status IN ('done', 'failed')
@@ -695,6 +696,36 @@ async function cycle(): Promise<void> {
     `);
     if ((reapedCmds as any[]).length > 100) {
       console.log(`[reconciler] purged ${(reapedCmds as any[]).length} old host_commands (>7d)`);
+    }
+
+    // audit_events retention. ORG-SCOPED rows only (org_id IS NOT NULL):
+    // platform forensics — admin.access.*, config.*, admin.impersonation_*,
+    // admin.user_*, and other org-less rows — are deliberately exempt
+    // (SECURITY.md leans on them; 90 days is a customer-facing policy, not an
+    // ops one). auth.admin_token_used is written WITH the admin org id, so it
+    // does not satisfy org_id IS NULL — exclude it by action too.
+    // Batched via the id-subquery LIMIT so the first-ever purge of a long
+    // backlog can't blow the 30s statement_timeout and abort the remaining
+    // sweep steps — the tail drains over subsequent ticks (~5 min apart).
+    // Rides audit_created_idx. Strict parse: a non-digit env value (or 0)
+    // disables retention rather than silently NaN-skipping or SQL-erroring.
+    const rawDays = process.env.PT_AUDIT_RETENTION_DAYS ?? '90';
+    const auditDays = /^\d{1,5}$/.test(rawDays) ? parseInt(rawDays, 10) : NaN;
+    if (Number.isNaN(auditDays)) {
+      if (rawDays !== '0') console.warn(`[reconciler] invalid PT_AUDIT_RETENTION_DAYS=${JSON.stringify(rawDays)} — audit retention DISABLED (expected a whole number of days)`);
+    } else if (auditDays > 0) {
+      const reapedAudit = await db.execute(sql`
+        DELETE FROM ${auditEvents}
+         WHERE id IN (SELECT id FROM ${auditEvents}
+                       WHERE org_id IS NOT NULL
+                         AND action <> 'auth.admin_token_used'
+                         AND created_at < NOW() - make_interval(days => ${auditDays})
+                       LIMIT 10000)
+         RETURNING id
+      `);
+      if ((reapedAudit as any[]).length > 100) {
+        console.log(`[reconciler] purged ${(reapedAudit as any[]).length} audit_events (>${auditDays}d, org-scoped)`);
+      }
     }
 
     // sandboxes: hard-delete rows soft-deleted > 30 days. billing_events
