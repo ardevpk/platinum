@@ -7,7 +7,8 @@
 
 import { Hono } from 'hono';
 import { db } from '../db/client';
-import { hosts, auditEvents } from '../db/schema';
+import { hosts } from '../db/schema';
+import { auditRaw } from '../audit';
 import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
@@ -513,15 +514,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     // Audit so we can trace who flipped it and when.
     const auth = c.get('auth');
-    await db.insert(auditEvents).values({
-      id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
-      orgId: id,
-      apiKeyId: auth?.apiKeyId ?? null,
-      action: 'org.gpu_enabled_set',
-      resourceType: 'org',
-      resourceId: id,
+    await auditRaw({
+      orgId: id, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'org.gpu_enabled_set', resourceType: 'org', resourceId: id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
-    }).catch(() => {});
+    }, { sync: true });
     return c.json({ ok: true, org: camelize(row) });
   })
 
@@ -544,12 +542,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     try {
       const { old, value } = await setConfig(key, body.value, auth?.apiKeyId ?? auth?.role ?? 'admin');
-      await db.insert(auditEvents).values({
-        id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      await auditRaw({
         orgId: null, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.set', resourceType: 'config', resourceId: key,
+        actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
         metadata: { old, new: value, actor_role: auth?.role ?? 'unknown' },
-      }).catch(() => {});
+      }, { sync: true });
       return c.json({ ok: true, key, old, value });
     } catch (e: any) {
       return c.json({ error: e?.message ?? 'invalid value' }, 400);
@@ -562,12 +560,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     try {
       await resetConfig(key, auth?.apiKeyId ?? auth?.role ?? 'admin');
-      await db.insert(auditEvents).values({
-        id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      await auditRaw({
         orgId: null, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.reset', resourceType: 'config', resourceId: key,
+        actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
         metadata: { actor_role: auth?.role ?? 'unknown' },
-      }).catch(() => {});
+      }, { sync: true });
       return c.json({ ok: true, key, reverted_to_default: true });
     } catch (e: any) {
       return c.json({ error: e?.message ?? 'invalid key' }, 400);

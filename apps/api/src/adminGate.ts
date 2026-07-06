@@ -108,6 +108,8 @@ async function logAdminHit(ip: string, path: string, allowed: boolean) {
       resourceType: 'admin-panel',
       resourceId: path,
       ip,
+      actorType: 'admin_token',
+      status: allowed ? 'ok' : 'denied',
       metadata: { allowlist_active: ADMIN_RULES.length > 0 },
     });
   } catch { /* swallow */ }

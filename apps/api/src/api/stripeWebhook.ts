@@ -72,8 +72,8 @@ export async function stripeWebhookHandler(c: Context): Promise<Response> {
         const pi = event.data.object as any;
         // Audit only — nothing to revoke for a prepaid model.
         await db.execute(sql`
-          INSERT INTO audit_events (id, org_id, action, resource_type, resource_id, metadata, created_at)
-          VALUES (${'ae_' + ulid()}, ${pi.metadata?.org_id ?? null}, ${'billing.payment_failed'}, ${'payment_intent'}, ${pi.id}, ${JSON.stringify({ last_payment_error: pi.last_payment_error?.message ?? null })}::jsonb, now())
+          INSERT INTO audit_events (id, org_id, action, resource_type, resource_id, metadata, actor_type, status, created_at)
+          VALUES (${'ae_' + ulid()}, ${pi.metadata?.org_id ?? null}, ${'billing.payment_failed'}, ${'payment_intent'}, ${pi.id}, ${JSON.stringify({ last_payment_error: pi.last_payment_error?.message ?? null })}::jsonb, 'system', 'error', now())
         `).catch(() => {});
         break;
       }
