@@ -46,7 +46,7 @@ export default function Home() {
           style={{ height: 60, flexShrink: 0, position: 'relative', zIndex: 3 }}
         >
           <a href="/" className="flex items-center gap-3">
-            <span style={{ width: 12, height: 12, background: 'var(--pt-100)', display: 'block' }} />
+            <span className="logo-mark" style={{ width: 12, height: 12 }} />
             <span style={{ color: 'var(--pt-100)', letterSpacing: '0.22em', fontSize: 12 }}>
               PLATINUM
             </span>

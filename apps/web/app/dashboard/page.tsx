@@ -914,7 +914,7 @@ function Login({ onAuthed }) {
   return h('div', { className: 'min-h-screen flex items-center justify-center px-5' },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
       h('div', { className: 'flex items-center gap-2 mb-1 text-brand-500' },
-        h('span', { className: 'bg-brand-500 block', style: { width: 13, height: 13 } }),
+        h('span', { className: 'logo-mark', style: { width: 13, height: 13 } }),
         h('span', { className: 'text-zinc-100 font-medium' }, 'Platinum'),
       ),
       h('div', { className: 'text-[13px] text-zinc-500 mb-5' },
@@ -1152,7 +1152,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
   }, [orgMenuOpen]);
   return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-hidden flex flex-col' },
     h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 gap-2 flex-shrink-0' },
-      h('span', { className: 'bg-brand-500 block', style: { width: 14, height: 14 } }),
+      h('span', { className: 'logo-mark', style: { width: 14, height: 14 } }),
       h('span', { className: 'text-zinc-100 font-medium text-[15px]' }, 'Platinum'),
     ),
     h('div', { className: 'p-4 border-b border-zinc-900 flex-shrink-0' },
@@ -1509,9 +1509,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
               ? h('tr', null, h('td', { colSpan: 12, className: 'py-16 text-center' },
                   data.total === 0
                     ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
-                        h('div', { className: 'text-[14px] text-zinc-400' }, 'No compute units yet.'),
-                        h('div', { className: 'text-[12px] text-zinc-600 mb-2' },
-                          'Spawn one in <1 s — it boots a Cloud Hypervisor microVM with the chosen template.'),
+                        h('div', { className: 'text-[14px] text-zinc-400 mb-2' }, 'No compute units yet.'),
                         h('button', {
                           onClick: () => setSpawnOpen(true),
                           className: 'btn-primary',
@@ -2285,7 +2283,7 @@ function Templates({ api, me, authedAt }) {
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center gap-3 mb-4' },
       h('div', { className: 'text-[12px] text-zinc-500 leading-relaxed' },
-        'microVM rootfs images built from any pinned Docker image. New templates take 3–6 min for a 1–2 GiB image.'),
+        'Reusable environments for your compute units, built from Docker images.'),
       h('div', { className: 'ml-auto flex items-center gap-2' },
         h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search name · image · state…' })),
         h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new template'),
@@ -2520,7 +2518,7 @@ function NewTemplateModal({ api, onClose, onCreated }) {
 
   return h(Modal, {
     title: 'New template',
-    subtitle: 'Build a microVM rootfs from any pinned Docker image. Build runs on a host with capacity (~3-6 min for a 1-2 GiB image, longer for big ones).',
+    subtitle: 'Built from any Docker image. Builds usually take a few minutes.',
     onClose,
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
@@ -2553,7 +2551,7 @@ function NewTemplateModal({ api, onClose, onCreated }) {
         h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
           h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => { setDisk(e.target.value); clearField('default_disk_gb'); }, className: eClass('default_disk_gb') }),
           eHint('default_disk_gb')),
-        h('div', null, h('div', { className: 'label' }, 'rootfs (MiB)'),
+        h('div', null, h('div', { className: 'label' }, 'image size (MiB)'),
           h('input', { type: 'number', min: 256, max: 8192, step: 256, value: size, onChange: e => { setSize(e.target.value); clearField('size_mb'); }, className: eClass('size_mb') }),
           eHint('size_mb')),
       ),
@@ -4309,8 +4307,8 @@ function App() {
   else if (tab === 'limits')    body = h(LimitsPanel, { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
   else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
-  else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, onSwitchOrg: switchOrg });
-  else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, onSwitchOrg: switchOrg, view: 'members' });
+  else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
+  else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
