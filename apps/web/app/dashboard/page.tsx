@@ -665,6 +665,13 @@ const Ico = {
     h('circle', { cx: 12, cy: 10, r: 3 }),
     h('path',   { d: 'M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662' }),
   ]),
+  // scroll-text (Lucide "ScrollText") — Audit log
+  scroll: () => _icoSvg([
+    h('path', { d: 'M15 12h-5' }),
+    h('path', { d: 'M15 8h-5' }),
+    h('path', { d: 'M19 17V5a2 2 0 0 0-2-2H4' }),
+    h('path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }),
+  ]),
 };
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
@@ -1121,6 +1128,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
     ['Team', [
       ['organization', 'Organization', 'building'],
       ['members',      'Members',      'users'],
+      ['audit',        'Audit log',    'scroll'],
     ]],
     ['Billing', [
       ['billing', 'Billing', 'card'],
@@ -3821,6 +3829,107 @@ async function fileToAvatarDataUrl(file, box = 256) {
 // minting/listing/revoking. Pulled out of Account so personal settings and
 // developer credentials don't share one crowded scroll. All logic/JSX is the
 // original Account code, moved verbatim.
+// Audit log — org-facing view over GET /v1/audit. Owner/admin only (the
+// endpoint 403s members; we gate client-side too so a member sees a plain
+// notice, not an error toast + empty table). Server-side pagination via the
+// shared Pager; search + status filter map to the endpoint's q/status params.
+function AuditLog({ api, me, authedAt }) {
+  const canView = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
+  const [data, setData] = useState({ rows: [], total: 0, has_more: false });
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [limit, setLimit]   = useState(50);
+  const [queryRaw, setQuery] = useState('');
+  const query = useDebounced(queryRaw.trim().toLowerCase(), 300);
+  const [status, setStatus] = useState('all');
+  // Reset paging when filters change OR the org switches (authedAt bumps) —
+  // otherwise switching to a smaller org leaves a stranded empty page.
+  useEffect(() => { setOffset(0); }, [query, status, authedAt]);
+  useEffect(() => {
+    if (!canView) return;
+    let live = true;
+    setLoading(true);
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (query) params.set('q', query);
+    if (status !== 'all') params.set('status', status);
+    api.get(`/v1/audit?${params.toString()}`, { quiet: true })
+      .then(r => { if (live) { setData(r); setErr(''); } })
+      .catch(e => { if (live) setErr(String(e?.message || e)); })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [api, authedAt, canView, offset, limit, query, status]);
+
+  if (!canView) {
+    return h('div', { className: 'frame bg-zinc-950/40 p-6 text-[13px] text-zinc-500' },
+      'The audit log is visible to organization owners and admins only.');
+  }
+
+  // NULL-tolerant renderers: rows written before actor/status/source existed
+  // (and system-produced rows) have those fields empty by design.
+  const actorCell = (r) => {
+    const impersonated = r.metadata && r.metadata.impersonated_by;
+    const label = r.actorEmail
+      || ({ api_key: 'API key', admin_token: 'Platform admin', system: 'System' })[r.actorType]
+      || '—';
+    return h('span', null, label,
+      r.actorType === 'api_key' && r.apiKeyId ? h('span', { className: 'text-zinc-600' }, ' · ' + r.apiKeyId.slice(0, 12) + '…') : null,
+      impersonated ? h('span', { className: 'text-amber-500/80', title: 'performed by a platform admin impersonating this user' }, ' (impersonated)') : null,
+    );
+  };
+  const statusBadge = (r) => {
+    const v = r.status || 'ok';
+    const tone = v === 'ok' ? 'b-run' : v === 'denied' ? 'b-arch' : 'b-err';
+    return h('span', { className: 'badge ' + tone }, v);
+  };
+
+  return h(React.Fragment, null,
+    h('div', { className: 'flex items-center justify-end gap-2 mb-4' },
+      h('div', { className: 'flex-1' }),
+      h('div', { style: { width: 280 } }, h(SearchInput, { value: queryRaw, onChange: setQuery, placeholder: 'search actions / resources…' })),
+      h('select', {
+        value: status, onChange: e => setStatus(e.target.value),
+        className: 'frame bg-black px-2 py-1.5 text-[13px]',
+      }, ['all', 'ok', 'denied', 'error'].map(sv => h('option', { key: sv, value: sv }, sv === 'all' ? 'all statuses' : sv))),
+    ),
+
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h('th', { className: 'text-left' }, 'time'),
+            h('th', { className: 'text-left' }, 'action'),
+            h('th', { className: 'text-left' }, 'user'),
+            h('th', { className: 'text-left' }, 'source'),
+            h('th', { className: 'text-left' }, 'status'),
+            h('th', { className: 'text-left' }, 'resource'),
+            h('th', { className: 'text-left' }, 'ip'),
+          ),
+        ),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          loading && data.rows.length === 0
+            ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            : data.rows.length === 0
+              ? h('tr', null, h('td', { colSpan: 7, className: 'py-12 text-center text-zinc-500' },
+                  data.total === 0 && !query && status === 'all' ? 'No audit events yet.' : 'no matches'))
+              : data.rows.map(r => h('tr', { key: r.id },
+                  h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap', title: r.createdAt }, fmtDate(r.createdAt)),
+                  h('td', { className: 'text-zinc-200 font-mono text-[13px]' }, r.action),
+                  h('td', { className: 'text-zinc-400 text-[13px]' }, actorCell(r)),
+                  h('td', { className: 'text-zinc-500 text-[13px]' }, r.source || '—'),
+                  h('td', null, statusBadge(r)),
+                  h('td', { className: 'text-zinc-500 text-[13px] font-mono max-w-[260px] truncate', title: r.resourceId || '' },
+                    r.resourceId ? (r.resourceType ? r.resourceType + ' · ' : '') + r.resourceId : '—'),
+                  h('td', { className: 'text-zinc-600 text-[13px] font-mono' }, r.ip || '—'),
+                )),
+        ),
+      ),
+    ),
+    data.total > 0 && h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+  );
+}
+
 function ApiKeys({ api, me, authedAt }) {
   const [keys, setKeys] = useState([]);
   const [keysErr, setKeysErr] = useState('');
@@ -4136,6 +4245,7 @@ const TAB_META = {
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
   organization: ['Organization', 'Settings for this organization.'],
   members:      ['Members',      'People with access to this organization.'],
+  audit:        ['Audit log',    'Who did what in this organization, and when.'],
   billing:      ['Billing',      'Credits, usage, and costs for this organization.'],
   limits:       ['Limits',       'Keep spending under control with caps and alerts.'],
   account:      ['Account',      'Your profile and sign-in settings.'],
@@ -4300,6 +4410,7 @@ function App() {
   else if (tab === 'limits')    body = h(LimitsPanel, { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
   else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
+  else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
   else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });

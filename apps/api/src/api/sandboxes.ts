@@ -5,7 +5,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { sandboxes, templates, hosts, auditEvents, snapshots, volumes } from '../db/schema';
+import { sandboxes, templates, hosts, snapshots, volumes } from '../db/schema';
+import { audit as writeAudit } from '../audit';
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, shareRequest } from '../invmAgent';
@@ -586,15 +587,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!rateAllow(`spawn:${ip}`, SPAWN_RATE_PER_S, SPAWN_BURST)) {
         // Audit-log the 429 so the admin UI can build a leaderboard. Same
         // schema as the rest of the handler's audit inserts.
-        fireForget('audit.spawn_rate_limit', db.insert(auditEvents).values({
-          id: `aud_${ulid()}`,
-          orgId: auth.orgId,
-          apiKeyId: auth.apiKeyId,
-          action: 'sandbox.create.rate_limited',
+        fireForget('audit.spawn_rate_limit', writeAudit(c, 'sandbox.create.rate_limited', {
           resourceType: 'sandbox',
-          resourceId: null,
+          status: 'denied',
           metadata: { limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
-          ip,
         }));
         return c.json(
           { error: 'spawn rate limit exceeded', limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
@@ -2754,14 +2750,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, swept: ids.length, ids });
   });
 
-async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
-  await db.insert(auditEvents).values({
-    id: `aud_${ulid()}`,
-    orgId: auth.orgId,
-    apiKeyId: auth.apiKeyId,
-    action,
-    resourceType: 'sandbox',
-    resourceId,
-    ip: c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? 'local',
+// Thin shim over the central helper so ~28 call-sites keep their shape.
+// Hot-path events (exec/run_code/rename — the ones already fireForget'd
+// today) ride the lossy 2s buffer so they don't pay a per-request INSERT;
+// everything else commits before the response, as it did pre-helper.
+const BUFFERED_ACTIONS = new Set([
+  'sandbox.exec', 'sandbox.run_code', 'sandbox.rename', 'sandbox.create.no_capacity',
+]);
+async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any) {
+  const failed = action.endsWith('.failed') || action.endsWith('.no_capacity');
+  await writeAudit(c, action, {
+    resourceType: 'sandbox', resourceId,
+    status: failed ? 'error' : 'ok',
+    sync: !BUFFERED_ACTIONS.has(action),
   });
 }
