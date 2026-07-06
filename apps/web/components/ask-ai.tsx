@@ -20,13 +20,31 @@ export function AskAI() {
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  // null = still checking, false = backend not usable (hide everything),
+  // true = the docs AI is reachable so it's worth showing the button.
+  const [available, setAvailable] = useState<boolean | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  // Ask the backend whether it can actually answer before we advertise it. A
+  // misconfigured or offline brain means we render nothing at all — no dead
+  // button to click.
+  useEffect(() => {
+    let live = true;
+    fetch('/api/chat', { method: 'GET' })
+      .then((r) => r.json())
+      .then((j) => live && setAvailable(!!j?.ok))
+      .catch(() => live && setAvailable(false));
+    return () => {
+      live = false;
+    };
+  }, []);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [msgs, busy]);
 
   useEffect(() => {
+    if (!available) return; // no shortcut when there's nothing to open
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'i') {
         e.preventDefault();
@@ -36,7 +54,7 @@ export function AskAI() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [available]);
 
   const send = useCallback(
     async (text: string) => {
@@ -78,6 +96,9 @@ export function AskAI() {
     },
     [msgs, busy],
   );
+
+  // Still probing, or the backend isn't usable → show nothing at all.
+  if (!available) return null;
 
   return (
     <>

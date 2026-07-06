@@ -22,6 +22,42 @@ const provider = createOpenAICompatible({
   apiKey: process.env.PT_AI_API_KEY ?? 'ollama', // ignored by Ollama; some servers require any non-empty value
 });
 
+// Cheap, cached reachability probe. The widget calls GET /api/chat on mount and
+// only renders the "Ask AI" button when this says the backend is usable — so a
+// misconfigured or offline brain (bad URL, missing/invalid key, server down)
+// hides the feature entirely instead of dangling a button that errors on click.
+// We hit the OpenAI-compatible /models endpoint (fast, no inference, validates
+// URL + key) and cache the result per-instance so this never hammers the
+// provider. A generation failure invalidates the cache (see POST) so the button
+// disappears on the next check.
+const HEALTH_TTL_MS = Number(process.env.PT_AI_HEALTH_TTL_MS ?? 60_000);
+let healthCache: { ok: boolean; at: number } | null = null;
+
+async function backendHealthy(): Promise<boolean> {
+  const now = Date.now();
+  if (healthCache && now - healthCache.at < HEALTH_TTL_MS) return healthCache.ok;
+  let ok = false;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    const res = await fetch(`${BASE_URL.replace(/\/+$/, '')}/models`, {
+      headers: { authorization: `Bearer ${process.env.PT_AI_API_KEY ?? 'ollama'}` },
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    ok = res.ok;
+  } catch {
+    ok = false; // unreachable, DNS failure, timeout, abort
+  }
+  healthCache = { ok, at: now };
+  return ok;
+}
+
+// Called by the widget on mount to decide whether to show itself at all.
+export async function GET() {
+  return Response.json({ ok: await backendHealthy() });
+}
+
 // Per-IP rate limit. This endpoint is unauthenticated and every call drives an
 // LLM, so cap each client to keep one from starving the host. In-memory =
 // per-instance (fine for a single self-hosted docs server); put a shared store
@@ -170,28 +206,53 @@ export async function POST(req: Request) {
     context || '(no matching pages found)',
   ].join('\n');
 
-  try {
-    const result = streamText({
-      model: provider(MODEL),
-      system,
-      messages: (messages ?? []).map((m: any) => ({
-        role: m.role,
-        content:
-          typeof m.content === 'string'
-            ? m.content
-            : (m.parts ?? []).map((p: any) => p.text ?? '').join(''),
-      })),
-    });
-    // Plain text stream — the widget reads it with a raw fetch reader, so we
-    // never depend on a specific useChat wire format.
-    return result.toTextStreamResponse();
-  } catch (err: any) {
-    return new Response(
-      JSON.stringify({
-        error: 'ai_backend_unreachable',
-        detail: `No AI backend at ${BASE_URL}. Start Ollama (\`ollama serve\` + \`ollama pull ${MODEL}\`) or set PT_AI_BASE_URL to any OpenAI-compatible server.`,
-      }),
-      { status: 503, headers: { 'content-type': 'application/json' } },
-    );
-  }
+  const result = streamText({
+    model: provider(MODEL),
+    system,
+    messages: (messages ?? []).map((m: any) => ({
+      role: m.role,
+      content:
+        typeof m.content === 'string'
+          ? m.content
+          : (m.parts ?? []).map((p: any) => p.text ?? '').join(''),
+    })),
+    // The SDK surfaces backend failures as an `error` part on fullStream (the
+    // textStream iterator just ends quietly). onError keeps that from also being
+    // thrown in the background; we handle it explicitly below.
+    onError: () => {},
+  });
+
+  // Pipe fullStream ourselves (instead of toTextStreamResponse) so we can catch
+  // failures that only surface mid-stream — an unreachable server, an invalid
+  // key, or a model the backend doesn't have. On any such error we mark the
+  // backend unhealthy (so the widget hides on the next check) and finish with a
+  // gentle, plain-language line instead of a broken/empty stream.
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let sent = false;
+      for await (const part of result.fullStream) {
+        if (part.type === 'text-delta') {
+          sent = true;
+          controller.enqueue(encoder.encode(part.text));
+        } else if (part.type === 'error') {
+          healthCache = { ok: false, at: Date.now() };
+          controller.enqueue(
+            encoder.encode(
+              sent
+                ? '\n\n_(Sorry — the AI backend dropped mid-answer. Please try again.)_'
+                : "Sorry — the docs AI is offline right now, so I can't answer this one. Everything you need is still in the docs on the left, and this will come back once the backend is reachable again.",
+            ),
+          );
+        }
+      }
+      controller.close();
+    },
+  });
+
+  // Plain text stream — the widget reads it with a raw fetch reader, so we never
+  // depend on a specific useChat wire format.
+  return new Response(stream, {
+    headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+  });
 }
