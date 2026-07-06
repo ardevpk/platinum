@@ -18,6 +18,7 @@
     "agents",
     "sdks",
     "webhooks",
+    "audit",
     "---API Reference---",
     "api"
   ]
