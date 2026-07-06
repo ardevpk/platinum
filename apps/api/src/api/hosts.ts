@@ -1189,6 +1189,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         resourceId: origCmd.sandboxId ?? null,
         metadata: { hostId, commandId: origCmd.id, op: origCmd.op, errorMessage: body.errorMessage ?? null },
         ip: null,
+        actorType: 'system',
+        status: body.status === 'failed' ? 'error' : 'ok',
       }).catch(() => {});
     }
 
