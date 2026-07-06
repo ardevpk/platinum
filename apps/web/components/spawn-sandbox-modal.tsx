@@ -209,7 +209,7 @@ export function SpawnSandboxModal({
   };
 
   return h(Modal, {
-    title: 'Spawn compute unit',
+    title: 'New sandbox',
     subtitle: 'Typically ready in about a second.',
     onClose: () => !busy && onClose?.(),
     wide: true,
@@ -225,7 +225,7 @@ export function SpawnSandboxModal({
         onClick: submit,
         disabled: busy || !tpl,
         className: 'px-3 py-1.5 text-[12px] bg-violet-600 text-white font-medium hover:bg-violet-500 disabled:opacity-50 disabled:cursor-not-allowed',
-      }, busy ? 'spawning…' : 'Spawn compute unit'),
+      }, busy ? 'creating…' : 'Create sandbox'),
     ),
   },
     h('div', { className: 'flex flex-col gap-4' },
@@ -250,7 +250,7 @@ export function SpawnSandboxModal({
           onKeyDown: (e: any) => { if (e.key === 'Enter' && tpl && !busy) submit(); },
         }),
         h('span', { className: hintCls },
-          'Optional. If blank, the sandbox id is used. Must be unique among your active sandboxes — reusable once one is destroyed.'),
+          'Optional — must be unique among your active sandboxes.'),
       ),
 
       // ── 1. Template ──────────────────────────────────────────────────────
@@ -321,14 +321,11 @@ export function SpawnSandboxModal({
           ),
           h('div', { className: hintCls },
             'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
-            'stopped (disk only) → ',
+            'stopped → ',
             autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
-            'archived (S3 only) → ',
+            'archived → ',
             autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
             'deleted',
-          ),
-          h('div', { className: 'text-[10px] text-zinc-600 leading-snug' },
-            'activity that resets auto-stop: preview HTTP/WS, exec, terminal, fs ops · not background processes',
           ),
         ),
       ),
@@ -373,7 +370,7 @@ export function SpawnSandboxModal({
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Region'),
         h('select', { value: region, onChange: (e: any) => setRegion(e.target.value), className: inputCls },
-          h('option', { value: '' }, 'any (scheduler picks the best fit)'),
+          h('option', { value: '' }, 'automatic'),
           regions.map(r => h('option', { key: r.region, value: r.region },
             r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'),
           )),
@@ -429,7 +426,7 @@ export function SpawnSandboxModal({
             }),
           ),
           h('label', { className: 'flex flex-col gap-1' },
-            h('span', { className: 'text-[10px] text-zinc-500' }, 'Metadata · JSON, surfaced on /v1/sandboxes/:id'),
+            h('span', { className: 'text-[10px] text-zinc-500' }, 'Metadata · JSON'),
             h('textarea', {
               value: metadataRaw, onChange: (e: any) => setMetadataRaw(e.target.value),
               placeholder: '{"runId": "…"}',
