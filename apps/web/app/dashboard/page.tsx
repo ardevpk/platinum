@@ -3882,8 +3882,8 @@ function AuditLog({ api, me, authedAt }) {
   };
 
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.audit[1]),
+    h('div', { className: 'flex items-center justify-end gap-2 mb-4' },
+      h('div', { className: 'flex-1' }),
       h('div', { style: { width: 280 } }, h(SearchInput, { value: queryRaw, onChange: setQuery, placeholder: 'search actions / resources…' })),
       h('select', {
         value: status, onChange: e => setStatus(e.target.value),
@@ -3898,7 +3898,7 @@ function AuditLog({ api, me, authedAt }) {
           h('tr', null,
             h('th', null, 'time'),
             h('th', null, 'action'),
-            h('th', null, 'actor'),
+            h('th', null, 'user'),
             h('th', null, 'source'),
             h('th', null, 'status'),
             h('th', null, 'resource'),

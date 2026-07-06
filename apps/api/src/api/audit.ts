@@ -7,8 +7,9 @@
 // NULL semantics for readers: rows written before the actor/status/source
 // columns existed (and rows from context-free producers like the Stripe
 // webhook) have those fields NULL. Render NULL actor as system/legacy and
-// treat NULL status as 'ok'; filters on status/actor exclude NULL rows by
-// design (they filter on a value the row doesn't have).
+// treat NULL status as 'ok'. The status filter honors that — 'ok' also
+// matches NULL rows (they display as ok), so filtering never hides a row the
+// user sees as green. 'denied'/'error' match the literal value.
 //
 // Pagination is offset-based with the house envelope
 // { rows, total, offset, limit, has_more } — same as every sibling list
@@ -18,7 +19,7 @@ import { Hono } from 'hono';
 import { db } from '../db/client';
 import { auditEvents } from '../db/schema';
 import { bauthUser } from '../auth/schema';
-import { and, eq, desc, sql, gte, lte, like, or } from 'drizzle-orm';
+import { and, eq, desc, sql, gte, lte, like, or, isNull } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 
 // Platform super-admin, or org owner/admin. NOTE: auth.role is the COARSE
@@ -49,7 +50,13 @@ export const auditRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const conds = [eq(auditEvents.orgId, auth.orgId)];
     if (action) conds.push(like(auditEvents.action, `${action}%`));
     if (actor)  conds.push(eq(auditEvents.actorUserId, actor));
-    if (status && ['ok', 'denied', 'error'].includes(status)) {
+    // Status filter. Legacy + system rows have status NULL but render as 'ok'
+    // (see the dashboard's `r.status || 'ok'`), so filtering 'ok' must ALSO
+    // match NULL — otherwise a user picking 'ok' loses every green-OK row that
+    // predates the column. denied/error match the value exactly.
+    if (status === 'ok') {
+      conds.push(or(eq(auditEvents.status, 'ok'), isNull(auditEvents.status))!);
+    } else if (status === 'denied' || status === 'error') {
       conds.push(eq(auditEvents.status, status));
     }
     if (since) {
