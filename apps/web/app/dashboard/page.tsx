@@ -1509,19 +1509,6 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
               ? h('tr', null, h('td', { colSpan: 12, className: 'py-16 text-center' },
                   data.total === 0
                     ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
-                        // ASCII placeholder — an empty machine waiting to be spawned.
-                        h('pre', {
-                          'aria-hidden': 'true',
-                          className: 'text-zinc-700 text-[11px] leading-[1.2] text-left select-none',
-                        }, [
-                          '      +----------+',
-                          '     /          /|',
-                          '    +----------+ |',
-                          '    |          | |',
-                          '    |          | +',
-                          '    |          |/',
-                          '    +----------+',
-                        ].join('\n')),
                         h('div', { className: 'text-[14px] text-zinc-400 mb-2' }, 'No compute units yet.'),
                         h('button', {
                           onClick: () => setSpawnOpen(true),
@@ -3922,19 +3909,7 @@ function ApiKeys({ api, me, authedAt }) {
       h('div', { className: 'text-[11px] text-zinc-600 mb-3' },
         'Keys belong to the active org only. Switch orgs in the sidebar to mint keys for a different one.'),
       h('div', { className: 'space-y-1 mb-3' },
-        keys.length === 0
-          ? h('div', { className: 'flex flex-col items-center gap-2 py-6' },
-              // ASCII placeholder — a key waiting to be cut.
-              h('pre', {
-                'aria-hidden': 'true',
-                className: 'text-zinc-700 text-[11px] leading-[1.2] text-left select-none',
-              }, [
-                '  +------+',
-                '  |  ()  |=============[]==[]=',
-                '  +------+',
-              ].join('\n')),
-              h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No API keys minted yet.'),
-            )
+        keys.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No API keys minted yet.')
           : keys.map(k => h('div', { key: k.id, className: 'flex items-center justify-between text-[13px] py-1' },
               h('div', null,
                 h('span', { className: 'text-zinc-100 mr-2' }, k.name || '(unnamed)'),
