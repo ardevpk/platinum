@@ -68,6 +68,20 @@ export type OrgInvite = {
   expiresAt?: string;
 };
 
+// An invitation addressed to the CURRENT user (the inbox side), joined with the
+// org name + inviter identity by GET /v1/auth/orgs/invites/received.
+export type ReceivedInvite = {
+  id: string;
+  orgId: string;
+  orgName: string;
+  orgSlug?: string | null;
+  role: 'admin' | 'member' | string | null;
+  status?: string;
+  expiresAt?: string;
+  inviterName?: string | null;
+  inviterEmail?: string | null;
+};
+
 export type OrgQuotaField = { used: number; cap: number };
 export type OrgQuota = {
   tier: string | null;
@@ -104,6 +118,24 @@ const ROLE_OPTIONS: { value: 'member' | 'admin'; title: string; blurb: string }[
   { value: 'member', title: 'Member', blurb: 'Create and manage sandboxes, templates, and keys. Can see the team but not change it.' },
   { value: 'admin',  title: 'Admin',  blurb: 'Everything a member can do, plus invite, remove, and manage other members.' },
 ];
+
+// The banner glows only for invites the user hasn't opened yet. We remember
+// which invite ids have been "seen" in localStorage (keyed per user, so two
+// accounts on one browser don't share state) — opening the panel marks all
+// current invites seen, and the glow stays off across reloads until a genuinely
+// new invite id appears.
+const seenInvitesKey = (uid?: string) => `pt.invites.seen.${uid ?? 'anon'}`;
+function loadSeenInvites(uid?: string): Set<string> {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = window.localStorage.getItem(seenInvitesKey(uid));
+    return new Set(raw ? (JSON.parse(raw) as string[]) : []);
+  } catch { return new Set(); }
+}
+function saveSeenInvites(uid: string | undefined, ids: Set<string>) {
+  if (typeof window === 'undefined') return;
+  try { window.localStorage.setItem(seenInvitesKey(uid), JSON.stringify([...ids])); } catch { /* quota / private mode — glow just re-fires, harmless */ }
+}
 
 // ── small presentational helpers ───────────────────────────────────────────
 function Card({ label, right, children }: {
@@ -301,6 +333,77 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
   );
 }
 
+// ── received-invites panel ──────────────────────────────────────────────────
+// Opened from the glowing banner. Lists every org the current user has been
+// invited to — who invited them, what role — with Join / Decline per row.
+function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
+  invites: ReceivedInvite[];
+  busyId: string;
+  onJoin: (inv: ReceivedInvite) => void;
+  onDecline: (inv: ReceivedInvite) => void;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6 dlg-fade" onClick={onClose}>
+      <div className="modal-shell dlg-pop" onClick={(e) => e.stopPropagation()} style={{ maxWidth: 460 }}>
+        <div className="modal-head">
+          <div>
+            <div className="text-zinc-100 text-[15px]">Your invitations</div>
+            <div className="text-zinc-500 text-[12px] mt-0.5">Organizations that invited you to join</div>
+          </div>
+          <button onClick={onClose} className="btn-ghost text-[18px]" aria-label="close">×</button>
+        </div>
+        <div className="modal-body">
+          {invites.length === 0 ? (
+            <div className="text-[13px] text-zinc-500 py-4 text-center">You’re all caught up — no pending invitations.</div>
+          ) : (
+            <div className="space-y-2">
+              {invites.map((inv) => {
+                const busy = busyId === inv.id;
+                const inviter = inv.inviterName || inv.inviterEmail || 'a teammate';
+                return (
+                  <div key={inv.id} className="frame p-3 bg-zinc-950/40">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-[14px] text-zinc-100 truncate">{inv.orgName}</div>
+                        <div className="text-[12px] text-zinc-500 truncate mt-0.5">
+                          Invited by {inviter} · as {inv.role ?? 'member'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          onClick={() => onDecline(inv)}
+                          disabled={busy}
+                          className="btn-ghost text-[12px] text-zinc-400 hover:text-zinc-200"
+                        >
+                          Decline
+                        </button>
+                        <button
+                          onClick={() => onJoin(inv)}
+                          disabled={busy}
+                          className="invite-banner text-[12px] px-3 py-1.5 font-medium"
+                        >
+                          {busy ? 'Joining…' : 'Join'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, view = 'organization' }: OrganizationTabProps) {
   const showMembers = view === 'members';
   const showOrg = view === 'organization';
@@ -347,6 +450,63 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
   const [invites, setInvites] = useState<OrgInvite[]>([]);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [emailEnabled, setEmailEnabled] = useState(false);
+
+  // ── invitations addressed to ME (the inbox side) ──────────────────────────
+  // Drives the glowing banner + the review panel. `received` is the live list;
+  // `seenIds` tracks which the user has already looked at (glow = there's at
+  // least one unseen invite).
+  const [received, setReceived] = useState<ReceivedInvite[]>([]);
+  const [invitesPanelOpen, setInvitesPanelOpen] = useState(false);
+  const [joinBusyId, setJoinBusyId] = useState('');
+  const [seenIds, setSeenIds] = useState<Set<string>>(new Set());
+  useEffect(() => { setSeenIds(loadSeenInvites(myUserId)); }, [myUserId]);
+
+  const refreshReceived = useCallback(() => {
+    if (!myUserId) { setReceived([]); return; }
+    api.get('/v1/auth/orgs/invites/received', { quiet: true })
+      .then((r: ReceivedInvite[]) => setReceived(Array.isArray(r) ? r : []))
+      .catch(() => setReceived([]));
+  }, [api, myUserId]);
+  useEffect(() => { refreshReceived(); }, [refreshReceived, authedAt]);
+
+  const hasNewInvites = received.some((inv) => !seenIds.has(inv.id));
+
+  // Opening the panel = the user has seen everything currently pending → stop
+  // the glow and persist that so it stays quiet until a new invite arrives.
+  const openInvitesPanel = useCallback(() => {
+    setInvitesPanelOpen(true);
+    const next = new Set(received.map((i) => i.id));
+    setSeenIds(next);
+    saveSeenInvites(myUserId, next);
+  }, [received, myUserId]);
+
+  const acceptReceived = useCallback(async (inv: ReceivedInvite) => {
+    setJoinBusyId(inv.id);
+    try {
+      const r = await api.post('/v1/auth/orgs/invites/accept', { code: inv.id });
+      toast.success(`Joined ${r?.orgName ?? inv.orgName}`);
+      setReceived((prev) => prev.filter((x) => x.id !== inv.id));
+      onAuthedAtBump?.();   // server made it the active org — refresh sidebar + /me
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+    } finally { setJoinBusyId(''); }
+  }, [api, toast, onAuthedAtBump]);
+
+  const declineReceived = useCallback(async (inv: ReceivedInvite) => {
+    if (!await confirm({
+      title: `Decline invitation to ${inv.orgName}?`,
+      body: 'You can be re-invited later by any owner or admin.',
+      confirmLabel: 'Decline',
+    })) return;
+    setJoinBusyId(inv.id);
+    try {
+      await api.post('/v1/auth/orgs/invites/' + inv.id + '/decline', {});
+      setReceived((prev) => prev.filter((x) => x.id !== inv.id));
+      toast.info('Invitation declined');
+    } catch (e: any) {
+      toast.error(String(e?.message || e));
+    } finally { setJoinBusyId(''); }
+  }, [api, confirm, toast]);
 
   // Per-member spend caps (owner/admin only). userLimits maps userId → spend/cap;
   // capInputs holds the editable $ value per row; orgCap/allocated drive the
@@ -488,6 +648,29 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
 
   return (
     <>
+      {/* Glowing invitations banner — appears whenever the current user has
+          pending invites to other orgs. Glows platinum-purple while there are
+          unseen invites; opening the panel settles it. Shown on every org view
+          (Organization + Members) so it's not missable. */}
+      {received.length > 0 && (
+        <button
+          type="button"
+          onClick={openInvitesPanel}
+          aria-label={`Review ${received.length} organization invitation${received.length === 1 ? '' : 's'}`}
+          className={'invite-banner w-full flex items-center justify-between gap-3 px-4 py-3 mb-4 text-left' + (hasNewInvites ? ' is-new' : '')}
+        >
+          <span className="flex items-center gap-2.5 min-w-0">
+            <span className="invite-pip">{received.length}</span>
+            <span className="text-[13px] font-medium truncate">
+              {received.length === 1
+                ? `${received[0].orgName} invited you to join`
+                : `You have ${received.length} pending invitations`}
+            </span>
+          </span>
+          <span className="text-[12px] opacity-90 shrink-0">Review →</span>
+        </button>
+      )}
+
       {/* Header — active org + your access + quota. Read-only on purpose:
           switching orgs happens in the sidebar account dropdown only. */}
       {showOrg && (
@@ -695,6 +878,16 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           onSubmit={submitInvite}
           onClose={() => setInviteOpen(false)}
           toast={toast}
+        />
+      )}
+
+      {invitesPanelOpen && (
+        <ReceivedInvitesModal
+          invites={received}
+          busyId={joinBusyId}
+          onJoin={acceptReceived}
+          onDecline={declineReceived}
+          onClose={() => setInvitesPanelOpen(false)}
         />
       )}
     </>
