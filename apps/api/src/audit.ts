@@ -54,7 +54,11 @@ const BUFFER_CAP = 10_000;
 type PendingRow = typeof auditEvents.$inferInsert;
 let buffer: PendingRow[] = [];
 let timer: ReturnType<typeof setInterval> | null = null;
-let flushing = false;
+// Single in-flight flush promise. flushAudit() returns THIS when a flush is
+// already running, so a caller (esp. gracefulShutdown) that awaits it truly
+// blocks until the drain finishes instead of no-oping on the old boolean guard.
+let flushInFlight: Promise<void> | null = null;
+let droppedSinceLog = 0;
 
 function ensureTimer() {
   if (timer) return;
@@ -62,22 +66,57 @@ function ensureTimer() {
   timer.unref?.();
 }
 
-/** Drain the buffer with one multi-row INSERT per 500 rows. Never throws. */
-export async function flushAudit(): Promise<void> {
-  if (flushing || buffer.length === 0) return;
-  flushing = true;
+// Postgres jsonb (and text) input rejects U+0000; a single NUL in one buffered
+// row's metadata/text would otherwise fail the whole multi-row INSERT and drop
+// the batch (up to 499 unrelated rows) — an unauthenticated attacker can force
+// this via a NUL in a failed-login email. Strip NUL at the boundary.
+const stripNul = (s: string) => (s.indexOf('\0') === -1 ? s : s.replace(/\0/g, ''));
+function sanitizeMeta(m: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!m) return {};
   try {
-    while (buffer.length > 0) {
-      const batch = buffer.splice(0, 500);
-      try {
-        await db.insert(auditEvents).values(batch);
-      } catch (e: any) {
-        console.warn(`[audit] flush failed, dropping ${batch.length} rows:`, e?.message);
+    return JSON.parse(JSON.stringify(m, (_k, v) => (typeof v === 'string' ? stripNul(v) : v)));
+  } catch { return {}; }
+}
+
+// Distinguish a transient DB fault (connection dropped/refused — retry the
+// whole batch next tick) from a permanent per-row fault (constraint/data error
+// like a bad FK or an un-strippable value — drop just that row).
+function isTransient(e: any): boolean {
+  const code = String(e?.code ?? '');
+  return /CONNECT|ECONNREFUSED|ETIMEDOUT|CONNECTION|CLOSED/i.test(code) || code.startsWith('08');
+}
+
+/** Drain the buffer. Single-flight; never throws. */
+export function flushAudit(): Promise<void> {
+  if (flushInFlight) return flushInFlight;
+  if (buffer.length === 0) return Promise.resolve();
+  flushInFlight = (async () => {
+    try {
+      while (buffer.length > 0) {
+        const batch = buffer.splice(0, 500);
+        try {
+          await db.insert(auditEvents).values(batch);
+        } catch {
+          // The batch failed as a unit. Retry per-row so one poison/constraint
+          // row can't take out its 499 neighbours; on a connection-level fault
+          // requeue the remainder and stop (next tick retries, BUFFER_CAP sheds
+          // if the outage is long).
+          let dropped = 0;
+          for (let i = 0; i < batch.length; i++) {
+            try { await db.insert(auditEvents).values(batch[i]); }
+            catch (e2: any) {
+              if (isTransient(e2)) { buffer.unshift(...batch.slice(i)); return; }
+              dropped++;
+            }
+          }
+          if (dropped) console.warn(`[audit] dropped ${dropped}/${batch.length} unwritable rows`);
+        }
       }
+    } finally {
+      flushInFlight = null;
     }
-  } finally {
-    flushing = false;
-  }
+  })();
+  return flushInFlight;
 }
 
 /** Stop the periodic flush. Called from gracefulShutdown before the final flush. */
@@ -86,7 +125,12 @@ export function stopAuditFlush(): void {
 }
 
 function enqueue(row: PendingRow) {
-  if (buffer.length >= BUFFER_CAP) buffer.shift();
+  if (buffer.length >= BUFFER_CAP) {
+    buffer.shift();
+    if (++droppedSinceLog % 500 === 1) {
+      console.warn(`[audit] buffer at cap (${BUFFER_CAP}), shedding oldest rows (${droppedSinceLog} dropped)`);
+    }
+  }
   buffer.push(row);
   ensureTimer();
   if (buffer.length >= FLUSH_AT_ROWS) void flushAudit();
@@ -97,15 +141,19 @@ function toInsert(r: AuditRow): PendingRow {
     id: `aud_${ulid()}`,
     orgId: r.orgId,
     apiKeyId: r.apiKeyId ?? null,
-    action: r.action,
+    action: stripNul(r.action),
     resourceType: r.resourceType ?? null,
-    resourceId: r.resourceId ?? null,
-    metadata: r.metadata ?? {},
+    resourceId: r.resourceId ? stripNul(r.resourceId) : null,
+    metadata: sanitizeMeta(r.metadata),
     ip: r.ip ?? null,
     actorUserId: r.actorUserId ?? null,
     actorType: r.actorType ?? null,
     status: r.status ?? null,
     source: r.source ?? null,
+    // Stamp event time at enqueue, NOT flush time — otherwise buffered rows all
+    // get the flush timestamp and can sort AFTER a later sync row, inverting the
+    // timeline in /v1/audit.
+    createdAt: new Date(),
   };
 }
 
@@ -139,6 +187,25 @@ function sourceOf(auth: AuthCtx, headers: Headers): AuditRow['source'] {
   if (/\bpt(-cli)?\/|platinum-cli/.test(ua)) return 'cli';
   if (/platinum-sdk|platinum-python|platinum-ts/.test(ua)) return 'sdk';
   return null;
+}
+
+// Derive the actor/source/ip fields from a Hono context for the handful of
+// call-sites that write via auditRaw with an explicit orgId (org create,
+// invite accept — where the audited org differs from auth.orgId).
+export function ctxActor(c: any): {
+  actorUserId: string | null; actorType: ActorType; source: AuditRow['source'];
+  ip: string; apiKeyId: string | null; impersonatedBy?: string;
+} {
+  const auth = c.get('auth') as AuthCtx;
+  const headers: Headers = c.req.raw.headers;
+  return {
+    actorUserId: auth.userId ?? null,
+    actorType: actorTypeOf(auth),
+    source: sourceOf(auth, headers),
+    ip: clientIpFromHeaders(headers),
+    apiKeyId: auth.apiKeyId,
+    impersonatedBy: auth.impersonatedBy,
+  };
 }
 
 export type AuditOpts = {
@@ -184,6 +251,13 @@ export async function audit(c: any, action: string, opts: AuditOpts = {}): Promi
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
+// Per-operation data-plane surfaces (in-guest file/share I/O). These are NOT
+// control-plane actions — the audit boundary excludes them (a busy sandbox
+// does thousands of file ops), so the safety net must not emit one
+// unaudited_mutation row per call and bury the real events. exec/run_code DO
+// audit themselves and never reach the net.
+const NET_SKIP = /^\/v1\/sandboxes\/[^/]+\/(files|share|watch|fs)\b/;
+
 /**
  * Safety net: any mutating /v1/* request that completes without an audit()
  * call gets a generic `unaudited_mutation` row, so a new endpoint can't
@@ -203,16 +277,23 @@ export async function auditSafetyNet(c: any, next: any): Promise<void> {
     if (!auth) return;
     const status: number = c.res?.status ?? 0;
     if (status >= 300 && status < 400) return;
-    if (status === 404 || status === 405) return;
+    if (status === 405) return;
+    // A 404 from a route MISS (app.notFound sets route_miss) is path noise; a
+    // 404 from a matched handler is a real outcome — often a cross-tenant probe
+    // disguised as not-found by org-scoping — which we DO want to capture.
+    if (status === 404 && c.get('route_miss')) return;
     const path = new URL(c.req.url).pathname;
+    if (NET_SKIP.test(path)) return;
     const headers: Headers = c.req.raw.headers;
+    const metadata: Record<string, unknown> = { method: c.req.method, path, http_status: status };
+    if (auth.impersonatedBy) metadata.impersonated_by = auth.impersonatedBy;
     await auditRaw({
       orgId: auth.orgId,
       apiKeyId: auth.apiKeyId,
       action: 'unaudited_mutation',
       resourceType: 'http',
       resourceId: `${c.req.method} ${path}`,
-      metadata: { method: c.req.method, path, http_status: status },
+      metadata,
       ip: clientIpFromHeaders(headers),
       actorUserId: auth.userId ?? null,
       actorType: actorTypeOf(auth),

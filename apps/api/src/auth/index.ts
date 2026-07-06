@@ -49,6 +49,27 @@ const TRUSTED_ORIGINS = [
   ...(process.env.PT_AUTH_TRUSTED_ORIGINS?.split(',').map(s => s.trim()).filter(Boolean) ?? []),
 ];
 
+// Resolve the signing-out user from the session cookie. The /sign-out endpoint
+// runs no session middleware, so the after-hook has no ctx.context.session; the
+// cookie `pt.session_token=<token>.<sig>` still carries the raw token, which is
+// the unique bauth_session.token. Best-effort — returns nulls on any miss.
+async function resolveSignOutActor(hdrs: Headers | undefined): Promise<{ userId: string | null; orgId: string | null }> {
+  try {
+    const cookie = hdrs?.get('cookie') ?? '';
+    const m = /(?:^|;\s*)pt\.session_token=([^;]+)/.exec(cookie);
+    if (!m) return { userId: null, orgId: null };
+    const token = decodeURIComponent(m[1]).split('.')[0];
+    if (!token) return { userId: null, orgId: null };
+    const [row] = await db.select({
+      userId: schema.bauthSession.userId,
+      orgId: schema.bauthSession.activeOrganizationId,
+    }).from(schema.bauthSession).where(eq(schema.bauthSession.token, token)).limit(1);
+    return { userId: row?.userId ?? null, orgId: row?.orgId ?? null };
+  } catch {
+    return { userId: null, orgId: null };
+  }
+}
+
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
@@ -207,6 +228,26 @@ export const auth = betterAuth({
   // other hand, ONLY exists here — better-auth emits no event for it, so this
   // tap is the sole capture point.
   hooks: {
+    // Sign-out is captured in a BEFORE hook: the endpoint deletes the session
+    // row, so by the after-hook the cookie token no longer resolves to a user.
+    // Reaching this hook means CSRF/origin already passed, so the sign-out will
+    // succeed — emit optimistically.
+    before: createAuthMiddleware(async (ctx) => {
+      if (ctx.path !== '/sign-out') return;
+      try {
+        const hdrs: Headers | undefined = ctx.headers ?? (ctx.request as any)?.headers;
+        const so = await resolveSignOutActor(hdrs);
+        if (so.userId) {
+          await auditRaw({
+            orgId: so.orgId, action: 'auth.sign_out', resourceType: 'auth',
+            actorUserId: so.userId, actorType: 'user', status: 'ok', source: 'web',
+            ip: hdrs ? clientIpFromHeaders(hdrs) : null,
+          }, { sync: true });
+        }
+      } catch (e: any) {
+        console.warn('[bauth] sign-out audit failed:', e?.message);
+      }
+    }),
     after: createAuthMiddleware(async (ctx) => {
       try {
         const failed = ctx.context.returned instanceof APIError;
@@ -215,21 +256,25 @@ export const auth = betterAuth({
           newSession?.user?.id ?? (ctx.context.session as any)?.user?.id;
         const hdrs: Headers | undefined = ctx.headers ?? (ctx.request as any)?.headers;
         const ip = hdrs ? clientIpFromHeaders(hdrs) : null;
-        // Org attribution: a session's active org if we have one, else the
-        // user's first membership (same fallback authBetterAuth uses).
+        // Org attribution: the acting session's active org (new OR pre-existing),
+        // else the user's first membership.
         const orgFor = async (userId: string | undefined): Promise<string | null> => {
           if (!userId) return null;
-          const active = newSession?.session?.activeOrganizationId as string | undefined;
+          const active = (newSession?.session?.activeOrganizationId
+            ?? (ctx.context.session as any)?.session?.activeOrganizationId) as string | undefined;
           if (active) return active;
           const [m] = await db.select({ organizationId: schema.bauthMember.organizationId })
             .from(schema.bauthMember).where(eq(schema.bauthMember.userId, userId)).limit(1);
           return m?.organizationId ?? null;
         };
+        // Auth-lifecycle events are security records: commit synchronously
+        // (sync:true) so they never sit in the lossy buffer — this hook is the
+        // SOLE capture point for sign-ins, impersonation and bans.
         const emit = async (action: string, o: {
           userId?: string; orgId?: string | null; resourceType?: string; resourceId?: string | null;
           status?: 'ok' | 'denied' | 'error'; metadata?: Record<string, unknown>;
         } = {}) => {
-          void auditRaw({
+          await auditRaw({
             orgId: o.orgId !== undefined ? o.orgId : await orgFor(o.userId ?? sessUserId),
             action,
             resourceType: o.resourceType ?? 'auth',
@@ -240,7 +285,7 @@ export const auth = betterAuth({
             source: 'web',
             ip,
             metadata: o.metadata,
-          });
+          }, { sync: true });
         };
 
         switch (ctx.path) {
@@ -257,6 +302,18 @@ export const auth = betterAuth({
             }
             break;
           }
+          case '/sign-in/social': {
+            // The idToken flow mints a full session here (no /callback hop);
+            // the redirect flow returns an authorize URL with no session. Emit
+            // only when a session was actually created.
+            if (newSession?.user?.id) {
+              await emit('auth.sign_in', {
+                userId: newSession.user.id,
+                metadata: { method: 'oauth', provider: (ctx.body as any)?.provider ?? null },
+              });
+            }
+            break;
+          }
           case '/callback/:id': {
             // Social sign-in completes here. Success throws a redirect (an
             // APIError!) so decide by newSession, not by `failed`.
@@ -268,8 +325,9 @@ export const auth = betterAuth({
             }
             break;
           }
-          case '/sign-out':
-            await emit('auth.sign_out');
+          // sign-out is handled in the BEFORE hook (session is gone by now).
+          case '/change-password':
+            await emit('auth.password_changed', { status: failed ? 'denied' : 'ok' });
             break;
           case '/revoke-session':
           case '/revoke-sessions':
@@ -279,19 +337,30 @@ export const auth = betterAuth({
           case '/delete-user':
             await emit('user.account_deleted', { status: failed ? 'denied' : 'ok' });
             break;
-          case '/admin/impersonate-user':
+          case '/admin/impersonate-user': {
+            // better-auth mints the session FOR the victim, so newSession is the
+            // victim — the ADMIN is newSession.session.impersonatedBy (or the
+            // pre-impersonation session's user). Platform forensics → orgId null
+            // (super-admin view only, exempt from org retention), victim in
+            // metadata + resourceId.
+            const adminId = (newSession?.session?.impersonatedBy
+              ?? (ctx.context.session as any)?.user?.id) as string | undefined;
+            const victim = (ctx.body as any)?.userId ?? null;
             await emit('admin.impersonation_start', {
-              resourceType: 'user', resourceId: (ctx.body as any)?.userId ?? null,
+              userId: adminId, orgId: null,
+              resourceType: 'user', resourceId: victim,
               status: failed ? 'denied' : 'ok',
+              metadata: { impersonated_user: victim },
             });
             break;
+          }
           case '/admin/stop-impersonating':
-            await emit('admin.impersonation_stop');
+            await emit('admin.impersonation_stop', { orgId: null });
             break;
           case '/admin/ban-user':
           case '/admin/unban-user':
             await emit(ctx.path === '/admin/ban-user' ? 'admin.user_banned' : 'admin.user_unbanned', {
-              resourceType: 'user', resourceId: (ctx.body as any)?.userId ?? null,
+              orgId: null, resourceType: 'user', resourceId: (ctx.body as any)?.userId ?? null,
               status: failed ? 'denied' : 'ok',
             });
             break;
@@ -327,6 +396,16 @@ export const auth = betterAuth({
               metadata: { member: (ctx.body as any)?.memberId ?? null, role: (ctx.body as any)?.role ?? null },
             });
             break;
+          case '/organization/delete': {
+            // Most destructive org action — audit it against the org being
+            // deleted so its trail records its own end.
+            const orgId = (ctx.body as any)?.organizationId ?? null;
+            await emit('org.delete', {
+              orgId, resourceType: 'org', resourceId: orgId,
+              status: failed ? 'denied' : 'ok',
+            });
+            break;
+          }
         }
       } catch (e: any) {
         // The tap must never break an auth flow.
