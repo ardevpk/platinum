@@ -1432,9 +1432,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   });
 
   return h(React.Fragment, null,
-    // Clean toolbar — search · state filter · spawn (opens modal).
-    h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
-      h('div', { className: 'flex-1 min-w-[260px]' },
+    // Toolbar — tab description left · search · state filter · new sandbox.
+    // The description gets flex-1 + truncate so it shrinks on narrow widths
+    // instead of wrapping the action buttons onto a second row.
+    h('div', { className: 'flex items-center gap-2 mb-4' },
+      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.sandboxes[1]),
+      h('div', { style: { width: 280 } },
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search sandboxes…' }),
       ),
       h('select', {
@@ -2271,11 +2274,10 @@ function Templates({ api, me, authedAt }) {
   };
 
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-center gap-3 mb-4' },
-      h('div', { className: 'ml-auto flex items-center gap-2' },
-        h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search name · image · state…' })),
-        h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new template'),
-      ),
+    h('div', { className: 'flex items-center gap-2 mb-4' },
+      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.templates[1]),
+      h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search templates…' })),
+      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new template'),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -3311,7 +3313,8 @@ function Volumes({ api, me, authedAt }) {
     catch { /* toasted */ }
   };
   return h(React.Fragment, null,
-    h('div', { className: 'flex flex-wrap items-end justify-end gap-2 mb-4' },
+    h('div', { className: 'flex items-center gap-2 mb-4' },
+      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.volumes[1]),
       h('button', {
         onClick: () => { loadSbxs(); setCreateOpen(true); },
         className: 'btn-primary text-[12px]',
@@ -4123,10 +4126,12 @@ const ThemeToggle = ({ theme, onSet }) => h('div',
   }, h(ThemeIcon, { mode: m }))));
 
 // Per-tab title + one-line description. The title renders in the sticky top
-// bar; the description sits above the tab body — one calm sentence instead of
-// scattered explainer text inside each view.
+// bar. Tabs with their own toolbar render the description themselves, inline
+// on the toolbar row (left of the actions); for the rest the App shell shows
+// it as a line above the body — one calm sentence instead of scattered
+// explainer text inside each view.
 const TAB_META = {
-  sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
+  sandboxes:    ['Sandboxes',    'All sandboxes in this organization.'],
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
   volumes:      ['Volumes',      'Persistent storage you can attach to any running sandbox.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
@@ -4137,6 +4142,8 @@ const TAB_META = {
   limits:       ['Limits',       'Keep spending under control with caps and alerts.'],
   account:      ['Account',      'Your profile and sign-in settings.'],
 };
+// Tabs whose toolbar row shows the description inline.
+const INLINE_DESC_TABS = new Set(['sandboxes', 'templates', 'volumes']);
 
 function App() {
   const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true=authed, false=needs login
@@ -4312,7 +4319,8 @@ function App() {
         h(ThemeToggle, { theme, onSet: setTheme }),
       ),
       h('div', { className: 'px-8 lg:px-10 py-6' },
-        TAB_META[tab]?.[1] && h('div', { className: 'text-[13px] text-zinc-500 mb-5' }, TAB_META[tab][1]),
+        !INLINE_DESC_TABS.has(tab) && TAB_META[tab]?.[1] &&
+          h('div', { className: 'text-[13px] text-zinc-500 mb-5' }, TAB_META[tab][1]),
         body,
       ),
     ),
