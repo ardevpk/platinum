@@ -1432,12 +1432,10 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   });
 
   return h(React.Fragment, null,
-    // Toolbar — tab description left · search · state filter · new sandbox.
-    // The description gets flex-1 + truncate so it shrinks on narrow widths
-    // instead of wrapping the action buttons onto a second row.
-    h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.sandboxes[1]),
-      h('div', { style: { width: 280 } },
+    // Clean toolbar — full-width search · state filter · new sandbox. The tab
+    // description renders above this row (App shell), like the no-toolbar tabs.
+    h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
+      h('div', { className: 'flex-1 min-w-[260px]' },
         h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search sandboxes…' }),
       ),
       h('select', {
@@ -4131,7 +4129,7 @@ const ThemeToggle = ({ theme, onSet }) => h('div',
 // it as a line above the body — one calm sentence instead of scattered
 // explainer text inside each view.
 const TAB_META = {
-  sandboxes:    ['Sandboxes',    'All sandboxes in this organization.'],
+  sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
   volumes:      ['Volumes',      'Persistent storage you can attach to any running sandbox.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
@@ -4143,7 +4141,7 @@ const TAB_META = {
   account:      ['Account',      'Your profile and sign-in settings.'],
 };
 // Tabs whose toolbar row shows the description inline.
-const INLINE_DESC_TABS = new Set(['sandboxes', 'templates', 'volumes']);
+const INLINE_DESC_TABS = new Set(['templates', 'volumes']);
 
 function App() {
   const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true=authed, false=needs login
