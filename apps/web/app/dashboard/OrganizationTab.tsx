@@ -101,7 +101,7 @@ export type InviteResult = {
 // Descriptive (not granular) permissions — the backend models coarse roles, so
 // the picker explains what each role can do rather than offering scopes.
 const ROLE_OPTIONS: { value: 'member' | 'admin'; title: string; blurb: string }[] = [
-  { value: 'member', title: 'Member', blurb: 'Create and manage compute units, templates, and keys. Can see the team but not change it.' },
+  { value: 'member', title: 'Member', blurb: 'Create and manage sandboxes, templates, and keys. Can see the team but not change it.' },
   { value: 'admin',  title: 'Admin',  blurb: 'Everything a member can do, plus invite, remove, and manage other members.' },
 ];
 
@@ -394,7 +394,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     const self = userId === myUserId;
     const ok = await confirm(self
       ? { title: 'Leave this organization?', body: 'You can be re-invited later by any owner or admin.', confirmLabel: 'Leave', danger: true }
-      : { title: `Remove ${email ?? 'this member'}?`, body: 'They lose access to every compute unit + key scoped to this org.', confirmLabel: 'Remove', danger: true });
+      : { title: `Remove ${email ?? 'this member'}?`, body: 'They lose access to every sandbox and key in this organization.', confirmLabel: 'Remove', danger: true });
     if (!ok) return;
     try { await api.del('/v1/auth/orgs/members/' + userId); }
     catch (e: any) { toast.error(String(e?.message || e)); return; }
@@ -517,7 +517,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 : !quota && <span className="text-[11px] text-zinc-600">loading…</span>}
           </div>
           <div className="grid grid-cols-2 gap-2">
-            <QuotaCell label="Compute units" field={quota?.sandboxes} />
+            <QuotaCell label="Sandboxes" field={quota?.sandboxes} />
             <QuotaCell label="Templates" field={quota?.templates} />
           </div>
         </div>
