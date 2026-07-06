@@ -210,7 +210,7 @@ export function SpawnSandboxModal({
 
   return h(Modal, {
     title: 'Spawn compute unit',
-    subtitle: 'Cloud Hypervisor microVM · typically up in ~1 s on a warm pool',
+    subtitle: 'Typically ready in about a second.',
     onClose: () => !busy && onClose?.(),
     wide: true,
     footer: h(React.Fragment, null,
