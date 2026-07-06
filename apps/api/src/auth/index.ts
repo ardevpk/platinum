@@ -12,9 +12,12 @@
 import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { organization, admin, bearer } from 'better-auth/plugins';
+import { createAuthMiddleware, APIError } from 'better-auth/api';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { auditRaw } from '../audit';
+import { clientIpFromHeaders } from '../rateLimit';
 import * as schema from './schema';
 
 const isProd = process.env.PT_PRODUCTION === '1';
@@ -168,12 +171,168 @@ export const auth = betterAuth({
             await db.update(schema.bauthSession)
               .set({ activeOrganizationId: orgId })
               .where(eq(schema.bauthSession.userId, user.id));
+            // This databaseHook is the ONLY real signup path (email/password
+            // AND OAuth first-sign-in both land here) — audit account + org
+            // creation from it, not from route-path switching.
+            void auditRaw({
+              orgId, action: 'auth.sign_up', resourceType: 'user', resourceId: user.id,
+              actorUserId: user.id, actorType: 'user', status: 'ok', source: 'web',
+              metadata: { email: user.email ?? null },
+            });
+            void auditRaw({
+              orgId, action: 'org.create', resourceType: 'org', resourceId: orgId,
+              actorUserId: user.id, actorType: 'user', status: 'ok', source: 'web',
+              metadata: { name: orgName, personal: true },
+            });
           } catch (e: any) {
             console.warn('[bauth] personal-org auto-create failed:', e?.message);
           }
         },
       },
     },
+  },
+
+  // Audit tap for auth-lifecycle events. Fires after every better-auth
+  // endpoint under /api/auth/* — including FAILED calls: a thrown APIError is
+  // caught by the library and stored as ctx.context.returned before after-
+  // hooks run. ctx.path is the ROUTE TEMPLATE (e.g. '/callback/:id'), not the
+  // concrete URL.
+  //
+  // Scope note: the dashboard's org lifecycle (invite / member add-remove /
+  // role change) does NOT flow through better-auth — those are legacy
+  // /v1/auth/orgs/* routes doing direct Drizzle writes, audited in
+  // src/api/auth.ts. The /organization/* paths below only matter if a client
+  // starts using the better-auth org plugin routes; they're covered so that
+  // migration can't silently drop audit coverage. Admin impersonation, on the
+  // other hand, ONLY exists here — better-auth emits no event for it, so this
+  // tap is the sole capture point.
+  hooks: {
+    after: createAuthMiddleware(async (ctx) => {
+      try {
+        const failed = ctx.context.returned instanceof APIError;
+        const newSession = ctx.context.newSession as any;
+        const sessUserId: string | undefined =
+          newSession?.user?.id ?? (ctx.context.session as any)?.user?.id;
+        const hdrs: Headers | undefined = ctx.headers ?? (ctx.request as any)?.headers;
+        const ip = hdrs ? clientIpFromHeaders(hdrs) : null;
+        // Org attribution: a session's active org if we have one, else the
+        // user's first membership (same fallback authBetterAuth uses).
+        const orgFor = async (userId: string | undefined): Promise<string | null> => {
+          if (!userId) return null;
+          const active = newSession?.session?.activeOrganizationId as string | undefined;
+          if (active) return active;
+          const [m] = await db.select({ organizationId: schema.bauthMember.organizationId })
+            .from(schema.bauthMember).where(eq(schema.bauthMember.userId, userId)).limit(1);
+          return m?.organizationId ?? null;
+        };
+        const emit = async (action: string, o: {
+          userId?: string; orgId?: string | null; resourceType?: string; resourceId?: string | null;
+          status?: 'ok' | 'denied' | 'error'; metadata?: Record<string, unknown>;
+        } = {}) => {
+          void auditRaw({
+            orgId: o.orgId !== undefined ? o.orgId : await orgFor(o.userId ?? sessUserId),
+            action,
+            resourceType: o.resourceType ?? 'auth',
+            resourceId: o.resourceId ?? null,
+            actorUserId: o.userId ?? sessUserId ?? null,
+            actorType: 'user',
+            status: o.status ?? (failed ? 'error' : 'ok'),
+            source: 'web',
+            ip,
+            metadata: o.metadata,
+          });
+        };
+
+        switch (ctx.path) {
+          case '/sign-in/email': {
+            if (failed) {
+              // Failed sign-ins have no session → no org to attribute; they
+              // land org-less and are visible in the super-admin view only.
+              await emit('auth.sign_in_failed', {
+                orgId: null, status: 'denied',
+                metadata: { email: (ctx.body as any)?.email ?? null },
+              });
+            } else {
+              await emit('auth.sign_in', { metadata: { method: 'password' } });
+            }
+            break;
+          }
+          case '/callback/:id': {
+            // Social sign-in completes here. Success throws a redirect (an
+            // APIError!) so decide by newSession, not by `failed`.
+            if (newSession?.user?.id) {
+              await emit('auth.sign_in', {
+                userId: newSession.user.id,
+                metadata: { method: 'oauth', provider: (ctx.params as any)?.id ?? null },
+              });
+            }
+            break;
+          }
+          case '/sign-out':
+            await emit('auth.sign_out');
+            break;
+          case '/revoke-session':
+          case '/revoke-sessions':
+          case '/revoke-other-sessions':
+            await emit('auth.session_revoked', { metadata: { scope: ctx.path.slice(1) } });
+            break;
+          case '/delete-user':
+            await emit('user.account_deleted', { status: failed ? 'denied' : 'ok' });
+            break;
+          case '/admin/impersonate-user':
+            await emit('admin.impersonation_start', {
+              resourceType: 'user', resourceId: (ctx.body as any)?.userId ?? null,
+              status: failed ? 'denied' : 'ok',
+            });
+            break;
+          case '/admin/stop-impersonating':
+            await emit('admin.impersonation_stop');
+            break;
+          case '/admin/ban-user':
+          case '/admin/unban-user':
+            await emit(ctx.path === '/admin/ban-user' ? 'admin.user_banned' : 'admin.user_unbanned', {
+              resourceType: 'user', resourceId: (ctx.body as any)?.userId ?? null,
+              status: failed ? 'denied' : 'ok',
+            });
+            break;
+          // better-auth org plugin routes — unused by the dashboard today
+          // (see scope note above) but covered so future clients keep parity.
+          case '/organization/create':
+            if (!failed) {
+              const org = (ctx.context.returned as any)?.id ? ctx.context.returned as any : null;
+              await emit('org.create', {
+                orgId: org?.id ?? null, resourceType: 'org', resourceId: org?.id ?? null,
+                metadata: { name: (ctx.body as any)?.name ?? null },
+              });
+            }
+            break;
+          case '/organization/invite-member':
+            await emit('org.member_invited', {
+              resourceType: 'org',
+              metadata: { email: (ctx.body as any)?.email ?? null, role: (ctx.body as any)?.role ?? null },
+            });
+            break;
+          case '/organization/accept-invitation':
+            await emit('org.invite_accepted', { resourceType: 'org' });
+            break;
+          case '/organization/remove-member':
+            await emit('org.member_removed', {
+              resourceType: 'org',
+              metadata: { member: (ctx.body as any)?.memberIdOrEmail ?? null },
+            });
+            break;
+          case '/organization/update-member-role':
+            await emit('org.member_role_updated', {
+              resourceType: 'org',
+              metadata: { member: (ctx.body as any)?.memberId ?? null, role: (ctx.body as any)?.role ?? null },
+            });
+            break;
+        }
+      } catch (e: any) {
+        // The tap must never break an auth flow.
+        console.warn('[bauth] audit hook failed:', e?.message);
+      }
+    }),
   },
 
   // Session config — 30-day cookie, sliding refresh when half-elapsed. Same
@@ -225,13 +384,10 @@ export const auth = betterAuth({
     // but with Better Auth handling the active-org switch + invite flow.
     organization({
       allowUserToCreateOrganization: true,
-      // Personal org auto-created at signup so a fresh user can spawn sandboxes
-      // immediately without "create your first org" friction.
-      organizationCreation: {
-        afterCreate: async ({ organization, user }) => {
-          // hook for analytics / audit if we ever want it. No-op for now.
-        },
-      },
+      // (An `organizationCreation.afterCreate` block used to sit here — dead
+      // config: better-auth 1.6.11's org plugin never reads that key. Org
+      // creation is audited in databaseHooks.user.create.after for the signup
+      // personal org, and in /v1/auth POST /orgs for the rest.)
       // Cap a free user at one extra org until billing exists. Lift later
       // via per-plan limits.
       organizationLimit: 5,
