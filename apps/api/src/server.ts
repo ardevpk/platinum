@@ -88,7 +88,12 @@ app.use('*', ensureErrorCode);
 // Unknown routes return the SAME JSON envelope as every other error — without
 // this, Hono's default 404 is plain text "404 Not Found", so a client that
 // fat-fingers a path gets a parse error instead of {error, code}.
-app.notFound((c: any) => c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.notFound((c: any) => {
+  // Mark route-miss 404s so the audit safety net can tell them apart from a
+  // matched handler that returns 404 (a cross-tenant probe worth auditing).
+  c.set('route_miss', true);
+  return c.json({ error: 'no such route', code: 'not_found' }, 404);
+});
 
 app.onError((err: any, c: any) => {
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();

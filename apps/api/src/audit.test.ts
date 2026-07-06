@@ -121,16 +121,42 @@ describe('auditSafetyNet', () => {
     expect(rows[0].action).toBe('thing.create');
   });
 
-  test('skips GET, redirects, 404s, and unauthenticated requests', async () => {
+  test('skips GET, redirects, route-miss 404s, and unauthenticated requests', async () => {
     const authed = makeApp(org());
+    // Mirror server.ts: real route-miss 404s are flagged route_miss and skipped.
+    authed.notFound((c) => { (c as any).set('route_miss', true); return c.json({ e: 'nf' }, 404); });
     authed.get('/v1/list', (c) => c.json([]));
     authed.post('/v1/alias', (c) => c.redirect('/v1/auth/alias', 308));
     await authed.request('/v1/list');
     await authed.request('/v1/alias', { method: 'POST' });
-    await authed.request('/v1/nope', { method: 'POST' });   // 404
+    await authed.request('/v1/nope', { method: 'POST' });   // route-miss 404
     const anon = makeApp(null);
     anon.post('/v1/public', (c) => c.json({ ok: true }));
     await anon.request('/v1/public', { method: 'POST' });
     expect(_test.drain().length).toBe(0);
+  });
+
+  test('captures a matched-handler 404 (cross-tenant probe) but not the file-op flood', async () => {
+    const app = makeApp(org({ apiKeyId: 'key_1' }));
+    // A matched handler returning 404 (e.g. org-scoped "not your sandbox") is a
+    // real outcome — route_miss is NOT set, so the net records it.
+    app.delete('/v1/sandboxes/sbx_other', (c) => c.json({ e: 'not found' }, 404));
+    // Hot data-plane file op — must be skipped even though unaudited.
+    app.put('/v1/sandboxes/sbx_1/files', (c) => c.json({ ok: true }));
+    await app.request('/v1/sandboxes/sbx_other', { method: 'DELETE' });
+    await app.request('/v1/sandboxes/sbx_1/files', { method: 'PUT' });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    expect(rows[0].resourceId).toBe('DELETE /v1/sandboxes/sbx_other');
+    expect(rows[0].status).toBe('error');
+  });
+
+  test('stamps impersonated_by on safety-net rows', async () => {
+    const app = makeApp(org({ userId: 'u1', sessionId: 's1', impersonatedBy: 'admin_9' }));
+    app.post('/v1/thing', (c) => c.json({ ok: true }));
+    await app.request('/v1/thing', { method: 'POST' });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    expect((rows[0].metadata as any).impersonated_by).toBe('admin_9');
   });
 });

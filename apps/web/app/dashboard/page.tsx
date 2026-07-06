@@ -3843,7 +3843,9 @@ function AuditLog({ api, me, authedAt }) {
   const [queryRaw, setQuery] = useState('');
   const query = useDebounced(queryRaw.trim().toLowerCase(), 300);
   const [status, setStatus] = useState('all');
-  useEffect(() => { setOffset(0); }, [query, status]);
+  // Reset paging when filters change OR the org switches (authedAt bumps) —
+  // otherwise switching to a smaller org leaves a stranded empty page.
+  useEffect(() => { setOffset(0); }, [query, status, authedAt]);
   useEffect(() => {
     if (!canView) return;
     let live = true;

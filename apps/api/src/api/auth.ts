@@ -9,7 +9,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { apiKeys } from '../db/schema';
-import { audit, auditRaw } from '../audit';
+import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
 import { eq, and, desc, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -207,10 +207,19 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.insert(bauthMember).values({
       id: `mem_${ulid()}`, organizationId: id, userId: auth.userId, role: 'owner',
     });
-    // The new org is the audit subject, but the caller's ACTIVE org is what
-    // auth.orgId still points at — log against the new org so its own audit
-    // trail starts with its creation.
-    await audit(c, 'org.create', { resourceType: 'org', resourceId: id, sync: true, metadata: { name: body.name } });
+    // Attribute to the NEW org, not the caller's active org (which is what
+    // audit(c,…) would stamp via auth.orgId) — so the org's own trail starts
+    // with its creation. (c).set('audited') keeps the safety net from
+    // double-logging the POST.
+    (c as any).set('audited', true);
+    const a = ctxActor(c);
+    await auditRaw({
+      orgId: id, apiKeyId: a.apiKeyId, action: 'org.create',
+      resourceType: 'org', resourceId: id,
+      actorUserId: a.actorUserId, actorType: a.actorType, status: 'ok',
+      source: a.source, ip: a.ip,
+      metadata: { name: body.name, ...(a.impersonatedBy ? { impersonated_by: a.impersonatedBy } : {}) },
+    }, { sync: true });
     return c.json({ id, name: body.name, slug, my_role: 'owner' });
   })
 
@@ -493,13 +502,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .where(eq(bauthSession.id, auth.sessionId));
     }
     // Attribute to the JOINED org, not the accepter's previously-active org —
-    // audit(c,...) would stamp auth.orgId, which is the wrong org here.
+    // audit(c,...) would stamp auth.orgId, which is the wrong org here. Derive
+    // actor fields (an API-key or impersonated accept must not read as a plain
+    // web user).
     (c as any).set('audited', true);
+    const a = ctxActor(c);
     await auditRaw({
-      orgId: inv.organizationId, action: 'org.invite_accepted',
+      orgId: inv.organizationId, apiKeyId: a.apiKeyId, action: 'org.invite_accepted',
       resourceType: 'invite', resourceId: inv.id,
-      actorUserId: auth.userId, actorType: 'user', status: 'ok', source: 'web',
-      metadata: { email: inv.email, role: inv.role ?? 'member' },
+      actorUserId: a.actorUserId, actorType: a.actorType, status: 'ok',
+      source: a.source, ip: a.ip,
+      metadata: { email: inv.email, role: inv.role ?? 'member', ...(a.impersonatedBy ? { impersonated_by: a.impersonatedBy } : {}) },
     }, { sync: true });
     const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, inv.organizationId)).limit(1);
     return c.json({ orgId: inv.organizationId, orgName: org?.name ?? null, role: inv.role ?? 'member' });

@@ -66,17 +66,20 @@ attached) are denied. Everyone else receives `403`.
 Actions are dot-namespaced, prefix-filterable:
 
 - `auth.*` — `sign_in`, `sign_in_failed`, `sign_out`, `sign_up`,
-  `session_revoked`, `admin_token_used`
-- `org.*` — `create`, `member_invited`, `invite_accepted`, `invite_revoked`,
-  `member_removed`, `member_role_updated`
+  `password_changed`, `session_revoked`, `admin_token_used`
+- `org.*` — `create`, `delete`, `member_invited`, `invite_accepted`,
+  `invite_revoked`, `member_removed`, `member_role_updated`
 - `apikey.*` — `created`, `revoked`
 - `sandbox.*` — `create`, `exec`, `run_code`, `stop`, `start`, `pause`,
   `resume`, `fork`, `clone`, `snapshot`, `restore`, `archive`, `backup`,
   `resize`, `expose`, `unexpose`, `egress_policy`, `delete`, …
 - `volume.*` — `create`, `attach`, `detach`, `delete`
-- `admin.*` — `impersonation_start` / `impersonation_stop` (platform admins;
-  actions performed while impersonating carry
-  `metadata.impersonated_by`)
+- `admin.*` — `impersonation_start` / `impersonation_stop`, `user_banned` /
+  `user_unbanned` (platform admins). `impersonation_start` is attributed to the
+  **admin** who initiated it, with the target in `resourceId` /
+  `metadata.impersonated_user`; any action performed *while* impersonating
+  carries `metadata.impersonated_by`. These platform-forensics rows are
+  org-less and exempt from the retention sweep.
 - `unaudited_mutation` — safety net: a mutating API call whose handler didn't
   write a specific event (records method, path, and HTTP status)
 

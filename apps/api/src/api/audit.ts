@@ -28,7 +28,19 @@ import type { AuthCtx } from '../auth';
 // canManageBilling. Userless pt_live_ keys (orgRole undefined) are denied —
 // mint a key as an owner/admin user to read audit via the API.
 export function canReadAudit(auth: AuthCtx): boolean {
+  // Host-bound API keys carry role='admin' so they can drain internal command
+  // queues — but they are userless machine credentials stored in host.env and
+  // must NOT be able to read an org's audit log (member emails, IPs, admin
+  // actions). Exclude them explicitly; real platform admins have no hostId.
+  if (auth.hostId) return false;
   return auth.role === 'admin' || auth.orgRole === 'owner' || auth.orgRole === 'admin';
+}
+
+// parseInt that rejects NaN/negatives → fallback. Bare parseInt('abc') is NaN,
+// and Drizzle emits no LIMIT clause for a NaN limit, dumping the whole table.
+function intParam(raw: string | undefined, def: number, lo: number, hi: number): number {
+  const n = parseInt(raw ?? '', 10);
+  return Number.isFinite(n) ? Math.min(Math.max(n, lo), hi) : def;
 }
 
 export const auditRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -38,8 +50,8 @@ export const auditRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!canReadAudit(auth)) {
       return c.json({ error: 'audit log is owner/admin only', code: 'forbidden' }, 403);
     }
-    const limit  = Math.min(Math.max(parseInt(c.req.query('limit') ?? '50'), 1), 200);
-    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const limit  = intParam(c.req.query('limit'), 50, 1, 200);
+    const offset = intParam(c.req.query('offset'), 0, 0, 2_000_000_000);
     const q      = (c.req.query('q') ?? '').trim().toLowerCase();
     const action = (c.req.query('action') ?? '').trim();
     const actor  = (c.req.query('actor') ?? '').trim();
