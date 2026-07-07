@@ -681,6 +681,128 @@ function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   }, Ico[icon]?.());
 }
 
+// ── empty-state art ────────────────────────────────────────────────
+// Floating isometric pieces for the "nothing here yet" moments, ported from
+// the "ASCII Sandbox Art" Claude Design project (set 4x, floating minimal).
+// Every fill/stroke reads an --ea-* custom property declared on the .ea
+// wrapper in globals.css, so one set of SVGs carries both the dark palette
+// and the designer's light variant under .pt-light.
+const _eaStyle = (fill, stroke, w) => ({
+  ...(fill ? { fill: `var(${fill})` } : { fill: 'none' }),
+  ...(stroke ? { stroke: `var(${stroke})`, strokeWidth: w ?? 1 } : {}),
+});
+
+// Voxel renderer — isometric unit cubes in two passes: a fat-stroked
+// silhouette underlay (only its outer edge survives) below shaded faces with
+// no internal grid lines. Geometry is verbatim from the design project.
+function eaVoxelSvg(cells, maxH) {
+  const w = 13, vh2 = 7, z = 13;
+  const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  const faces = sorted.map((c) => {
+    const l = c.l || 0;
+    const cx = (c.x - c.y) * w, cy = (c.x + c.y) * vh2 - l * z;
+    minX = Math.min(minX, cx - w); maxX = Math.max(maxX, cx + w);
+    minY = Math.min(minY, cy - z); maxY = Math.max(maxY, cy + 2 * vh2);
+    return {
+      p: c.p,
+      top:   `${cx},${cy - z} ${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx - w},${cy + vh2 - z}`,
+      left:  `${cx - w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx - w},${cy + vh2}`,
+      right: `${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx + w},${cy + vh2}`,
+    };
+  });
+  const face = (points, v, sw) => h('polygon', { points, style: { fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw } });
+  const under = faces.map((f, i) => h('g', { key: 'u' + i },
+    face(f.left,  f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+    face(f.right, f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+    face(f.top,   f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+  ));
+  const over = faces.map((f, i) => h('g', { key: 'o' + i },
+    face(f.left,  f.p ? '--ea-vox-l-p' : '--ea-vox-l', 1),
+    face(f.right, f.p ? '--ea-vox-r-p' : '--ea-vox-r', 1),
+    face(f.top,   f.p ? '--ea-vox-t-p' : '--ea-vox-t', 1),
+  ));
+  const pad = 6;
+  const vw = maxX - minX + 2 * pad, vh = maxY - minY + 2 * pad;
+  const s = Math.min(0.72, (maxH || 118) / vh, 210 / vw);
+  return h('svg', {
+    width: Math.round(vw * s), height: Math.round(vh * s),
+    viewBox: `${minX - pad} ${minY - pad} ${vw} ${vh}`, fill: 'none',
+  }, under.concat(over));
+}
+
+const EaArt = {
+  // sandboxes — isometric cube, purple right face
+  cube: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('polygon', { points: '70,6 106,25 70,44 34,25',   style: _eaStyle('--ea-top', '--ea-line') }),
+    h('polygon', { points: '34,25 70,44 70,84 34,65',   style: _eaStyle('--ea-left', '--ea-line') }),
+    h('polygon', { points: '106,25 106,65 70,84 70,44', style: _eaStyle('--ea-p-face', '--ea-p-line') }),
+  ),
+  // volumes — database cylinder with an activity dot
+  db: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('path', { d: 'M38 22 C38 14 52 8 70 8 C88 8 102 14 102 22 L102 66 C102 74 88 80 70 80 C52 80 38 74 38 66 Z', style: _eaStyle('--ea-left', '--ea-line') }),
+    h('ellipse', { cx: 70, cy: 22, rx: 32, ry: 13, style: _eaStyle('--ea-top', '--ea-line') }),
+    h('path', { d: 'M38 44 C38 52 52 58 70 58 C88 58 102 52 102 44', style: _eaStyle(null, '--ea-line-dim') }),
+    h('circle', { cx: 92, cy: 63, r: 3, style: _eaStyle('--ea-accent') }),
+  ),
+  // api keys — the voxel key
+  key: () => {
+    const cells = [];
+    [[1, 0], [2, 0], [3, 0], [0, 1], [4, 1], [0, 2], [4, 2], [0, 3], [4, 3], [1, 4], [2, 4], [3, 4]]
+      .forEach(([x, y]) => cells.push({ x, y }));
+    for (let x = 5; x <= 14; x++) cells.push({ x, y: 2 });
+    cells.push({ x: 9, y: 3 }, { x: 11, y: 3 }, { x: 11, y: 4 }, { x: 14, y: 3, p: 1 }, { x: 14, y: 4, p: 1 });
+    return eaVoxelSvg(cells, 118);
+  },
+  // webhooks — signal arcs radiating from a hub
+  radar: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('circle', { cx: 70, cy: 44, r: 10, style: _eaStyle('--ea-top', '--ea-line', 1.5) }),
+    h('circle', { cx: 70, cy: 44, r: 3, style: _eaStyle('--ea-accent') }),
+    h('path', { d: 'M70 24 A20 20 0 0 1 90 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
+    h('path', { d: 'M70 12 A32 32 0 0 1 102 44', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('path', { d: 'M70 64 A20 20 0 0 1 50 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
+    h('path', { d: 'M70 76 A32 32 0 0 1 38 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+  ),
+  // templates — three stacked layers, the top edged purple
+  layers: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('polygon', { points: '70,50 106,66 70,82 34,66', style: _eaStyle('--ea-left', '--ea-line') }),
+    h('polygon', { points: '70,30 106,46 70,62 34,46', style: _eaStyle('--ea-mid', '--ea-line') }),
+    h('polygon', { points: '70,10 106,26 70,42 34,26', style: _eaStyle('--ea-top', '--ea-p-line') }),
+  ),
+  // billing — tilted card with masked lines and an accent dot
+  card: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('g', { transform: 'rotate(12 70 44)' },
+      h('rect', { x: 34, y: 20, width: 72, height: 46, rx: 6, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
+      h('rect', { x: 42, y: 30, width: 34, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
+      h('rect', { x: 42, y: 43, width: 56, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
+      h('circle', { cx: 98, cy: 33, r: 3, style: _eaStyle('--ea-accent') }),
+    ),
+  ),
+};
+
+// Shared empty-state block: floating art over a pulsing ground shadow, then
+// the "nothing yet" line, a muted hint, and an optional action. `delay`
+// carries the design's stagger offsets so pieces never bob in sync.
+function EmptyState({ art, delay = 0, title, hint, action }) {
+  const dl = delay ? { animationDelay: delay + 's' } : {};
+  return h('div', { className: 'ea flex flex-col items-center' },
+    h('div', { className: 'flex flex-col items-center' },
+      h('div', { className: 'ea-float', style: dl }, art),
+      // Shadow tucked to the piece's base (negative margin eats the art SVG's
+      // bottom whitespace) so the float reads as one grounded object, not a
+      // cube with a stray smudge floating below it.
+      h('svg', { width: 140, height: 16, viewBox: '0 0 140 16', style: { marginTop: '-10px' } },
+        h('ellipse', {
+          cx: 70, cy: 8, rx: 30, ry: 5, className: 'ea-shadow',
+          style: { fill: 'var(--ea-shadow)', opacity: 'var(--ea-shadow-hi)', transformOrigin: '70px 8px', ...dl },
+        })),
+    ),
+    h('div', { className: 'text-[14px] text-zinc-400 mt-3' }, title),
+    hint && h('div', { className: 'text-[12px] text-zinc-600 mt-1' }, hint),
+    action && h('div', { className: 'mt-5' }, action),
+  );
+}
+
 // Polls `fn` every `intervalMs` while the document is visible and the deps
 // haven't changed. Pauses when the user switches tabs (no wasted fetches),
 // fires once on resume so the UI catches up immediately. Uses Page
@@ -1509,15 +1631,17 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
           loading && sorted.length === 0
             ? h('tr', null, h('td', { colSpan: 12, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 12, className: 'py-16 text-center' },
+              ? h('tr', null, h('td', { colSpan: 12, className: 'py-10 text-center' },
                   data.total === 0
-                    ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
-                        h('div', { className: 'text-[14px] text-zinc-400 mb-2' }, 'No sandboxes yet.'),
-                        h('button', {
+                    ? h(EmptyState, {
+                        art: EaArt.cube(),
+                        title: 'No sandboxes yet.',
+                        hint: 'spawn one to get started',
+                        action: h('button', {
                           onClick: () => setSpawnOpen(true),
                           className: 'btn-primary',
                         }, '+ New sandbox'),
-                      )
+                      })
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
               : sorted.map(s => {
@@ -2305,8 +2429,15 @@ function Templates({ api, me, authedAt }) {
           loading && sorted.length === 0
             ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' },
-                  data.total === 0 ? 'No templates yet.' : 'no matches'))
+              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center text-zinc-500' },
+                  data.total === 0
+                    ? h(EmptyState, {
+                        art: EaArt.layers(), delay: -2.4,
+                        title: 'No templates yet.',
+                        hint: 'build a template to reuse setups',
+                        action: h('button', { onClick: () => setShowNew(true), className: 'btn-primary' }, '+ new template'),
+                      })
+                    : 'no matches'))
               : sorted.map(t => {
                 const editable = canMutate(t) && t.state !== 'deprecated' && t.state !== 'building';
                 const deletable = canMutate(t) && t.state !== 'deprecated';
@@ -3017,7 +3148,12 @@ function BillingBySandboxTable({ rows }) {
   const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
   if (rows == null) return h('div', { className: 'text-zinc-600 text-[12px] mb-2' }, 'loading…');
-  if (!list.length) return h('div', { className: 'frame text-zinc-600 text-[12px] px-3 py-2 mb-2' }, 'no per-sandbox usage in this window yet');
+  if (!list.length) return h('div', { className: 'frame py-8 mb-2' },
+    h(EmptyState, {
+      art: EaArt.card(), delay: -3,
+      title: 'No usage yet.',
+      hint: 'per-sandbox costs appear here',
+    }));
   return h(React.Fragment, null,
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
@@ -3190,10 +3326,12 @@ function Webhooks({ api, authedAt }) {
           rows == null
             ? h('tr', null, h('td', { colSpan: 5, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 5, className: 'py-12 text-center text-zinc-500' },
-                  h('div', { className: 'mb-1 text-zinc-400' }, 'No webhooks yet.'),
-                  h('div', { className: 'text-[12px] text-zinc-600 max-w-md mx-auto' },
-                    'Add an endpoint above to receive sandbox lifecycle events.'),
+              ? h('tr', null, h('td', { colSpan: 5, className: 'py-10 text-center' },
+                  h(EmptyState, {
+                    art: EaArt.radar(), delay: -1.8,
+                    title: 'No webhooks yet.',
+                    hint: 'add an endpoint to get events',
+                  }),
                 ))
               : sorted.map(w =>
                 h('tr', { key: w.id, className: w.enabled === false ? 'opacity-60' : '' },
@@ -3337,7 +3475,13 @@ function Volumes({ api, me, authedAt }) {
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows == null ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
-          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' }, 'No volumes yet.'))
+          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+              h(EmptyState, {
+                art: EaArt.db(), delay: -0.6,
+                title: 'No volumes yet.',
+                hint: 'create one to persist data',
+                action: h('button', { onClick: () => { loadSbxs(); setCreateOpen(true); }, className: 'btn-primary' }, '+ new volume'),
+              })))
           : rows.map(v => h('tr', { key: v.id },
               h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, v.id),
               h('td', null, h('span', { className: 'badge ' + (v.state === 'attached' ? 'border-emerald-700 text-emerald-400' : v.state === 'available' ? 'border-zinc-700 text-zinc-400' : 'border-amber-700 text-amber-400') }, v.state)),
@@ -3993,7 +4137,13 @@ function ApiKeys({ api, me, authedAt }) {
         activeOrg && h('div', { className: 'text-[11px] text-zinc-600' }, 'scoped to ', h('span', { className: 'text-zinc-400' }, activeOrg.name)),
       ),
       h('div', { className: 'space-y-1 mb-3' },
-        keys.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No API keys yet.')
+        keys.length === 0
+          ? h('div', { className: 'py-6' },
+              h(EmptyState, {
+                art: EaArt.key(), delay: -1.2,
+                title: 'No API keys yet.',
+                hint: 'generate a key to call the API',
+              }))
           : keys.map(k => h('div', { key: k.id, className: 'flex items-center justify-between text-[13px] py-1' },
               h('div', null,
                 h('span', { className: 'text-zinc-100 mr-2' }, k.name || '(unnamed)'),
