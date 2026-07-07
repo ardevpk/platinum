@@ -1637,10 +1637,6 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                         art: EaArt.cube(),
                         title: 'No sandboxes yet.',
                         hint: 'spawn one to get started',
-                        action: h('button', {
-                          onClick: () => setSpawnOpen(true),
-                          className: 'btn-primary',
-                        }, '+ New sandbox'),
                       })
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
@@ -2435,7 +2431,6 @@ function Templates({ api, me, authedAt }) {
                         art: EaArt.layers(), delay: -2.4,
                         title: 'No templates yet.',
                         hint: 'build a template to reuse setups',
-                        action: h('button', { onClick: () => setShowNew(true), className: 'btn-primary' }, '+ new template'),
                       })
                     : 'no matches'))
               : sorted.map(t => {
@@ -3480,7 +3475,6 @@ function Volumes({ api, me, authedAt }) {
                 art: EaArt.db(), delay: -0.6,
                 title: 'No volumes yet.',
                 hint: 'create one to persist data',
-                action: h('button', { onClick: () => { loadSbxs(); setCreateOpen(true); }, className: 'btn-primary' }, '+ new volume'),
               })))
           : rows.map(v => h('tr', { key: v.id },
               h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, v.id),
