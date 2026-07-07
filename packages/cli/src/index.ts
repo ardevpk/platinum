@@ -1,13 +1,12 @@
-#!/usr/bin/env bun
-// pt — Platinum CLI. Single binary via `bun build --compile`.
-// Reads creds from env or ~/.pt/config.json
-//   PT_API_URL  (default http://127.0.0.1:3000)
-//   PT_TOKEN    (required)
+#!/usr/bin/env node
+// pt — Platinum CLI.
+// Credentials: PT_TOKEN / PT_API_URL env vars, falling back to ~/.pt/config.json
+// ({"token": "pt_live_...", "api_url": "https://..."}). Env always wins.
 //
 // Commands:
 //   pt health
-//   pt sandbox create [--template T] [--cpu N] [--ram M] [--disk G]
-//   pt sandbox list
+//   pt sandbox create [--template T] [--cpu N] [--ram M] [--disk G] [--no-wait]
+//   pt sandbox list [--state S] [--limit N]
 //   pt sandbox get <id>
 //   pt sandbox exec <id> -- <cmd...>
 //   pt sandbox sh <id> "<script>"
@@ -15,19 +14,29 @@
 //   pt sandbox delete <id>
 //   pt template list
 
-import { Platinum, PlatinumError } from '../../sdk-ts/src/index';
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { Platinum, PlatinumError, Sandbox } from '../../sdk-ts/src/index';
 
-const API   = process.env.PT_API_URL ?? 'http://127.0.0.1:3000';
-const TOKEN = process.env.PT_TOKEN;
-if (!TOKEN) die('PT_TOKEN env var required');
-const dn = new Platinum({ apiUrl: API, token: TOKEN });
+const ANSI = { reset: '\x1b[0m', g: '\x1b[32m', r: '\x1b[31m', y: '\x1b[33m', d: '\x1b[2m' };
 
-const argv = Bun.argv.slice(2);
+const argv = process.argv.slice(2);
 const cmd  = argv[0];
 const sub  = argv[1];
 const rest = argv.slice(2);
 
-const ANSI = { reset: '\x1b[0m', g: '\x1b[32m', r: '\x1b[31m', y: '\x1b[33m', d: '\x1b[2m' };
+// Help must work without credentials.
+if (!cmd || cmd === 'help' || cmd === '-h' || cmd === '--help') {
+  help();
+  process.exit(0);
+}
+
+const fileCfg = loadConfigFile();
+const API   = process.env.PT_API_URL ?? fileCfg.api_url ?? 'http://127.0.0.1:3000';
+const TOKEN = process.env.PT_TOKEN ?? fileCfg.token;
+if (!TOKEN) die('PT_TOKEN env var (or "token" in ~/.pt/config.json) required');
+const dn = new Platinum({ apiUrl: API, token: TOKEN });
 
 try {
   if (cmd === 'health' || cmd === 'h') {
@@ -47,6 +56,14 @@ try {
       }
       console.log(sbx.id);
     }
+    else if (sub === 'list' || sub === 'ls') {
+      const opts = parseFlags(rest, { limit: '50' });
+      const { rows, total } = await dn.sandboxes.list({ limit: +opts.limit, state: opts.state });
+      for (const s of rows) {
+        console.log(`${s.id}\t${s.state}\t${s.name ?? ANSI.d + '-' + ANSI.reset}\t${s.region ?? '-'}\t${s.cpu}c/${s.ramMb}MB\t${s.createdAt}`);
+      }
+      log(`${ANSI.d}${rows.length} of ${total}${ANSI.reset}`);
+    }
     else if (sub === 'get') {
       const id = need(rest[0], 'sandbox id required');
       json(await dn.sandboxes.get(id));
@@ -56,9 +73,7 @@ try {
       const id  = need(rest[0], 'sandbox id required');
       const command = dashIdx > 0 ? rest.slice(dashIdx + 1) : rest.slice(1);
       if (command.length === 0) die('exec: command required after --');
-      const sbx = (await dn.sandboxes.get(id), { ...await dn.sandboxes.get(id) });
-      const handle = (await dn.sandboxes.create.bind(dn.sandboxes), undefined); // unused
-      const res = await new (await import('../../sdk-ts/src/index')).Sandbox(dn, id).exec(command);
+      const res = await new Sandbox(dn, id).exec(command);
       if (res.stderr) process.stderr.write(res.stderr);
       if (res.stdout) process.stdout.write(res.stdout);
       process.exit(res.exit_code);
@@ -66,7 +81,7 @@ try {
     else if (sub === 'sh') {
       const id = need(rest[0], 'sandbox id required');
       const script = need(rest[1], 'script required');
-      const res = await new (await import('../../sdk-ts/src/index')).Sandbox(dn, id).sh(script);
+      const res = await new Sandbox(dn, id).sh(script);
       if (res.stderr) process.stderr.write(res.stderr);
       if (res.stdout) process.stdout.write(res.stdout);
       process.exit(res.exit_code);
@@ -74,7 +89,7 @@ try {
     else if (sub === 'expose') {
       const id = need(rest[0], 'sandbox id required');
       const port = parseInt(need(rest[1], 'port required'));
-      const r = await new (await import('../../sdk-ts/src/index')).Sandbox(dn, id).expose(port);
+      const r = await new Sandbox(dn, id).expose(port);
       log(`${ANSI.g}✓${ANSI.reset} ${r.url}`);
     }
     else if (sub === 'delete' || sub === 'rm') {
@@ -92,9 +107,6 @@ try {
       for (const t of tpls) console.log(`${t.id}\t${t.name}@${t.version}\t${t.state}`);
     }
   }
-  else if (!cmd || cmd === 'help' || cmd === '-h' || cmd === '--help') {
-    help();
-  }
   else {
     log(`${ANSI.r}unknown command: ${cmd}${ANSI.reset}`);
     help(); process.exit(2);
@@ -109,6 +121,16 @@ try {
   process.exit(1);
 }
 
+function loadConfigFile(): { token?: string; api_url?: string } {
+  try {
+    const raw = readFileSync(join(homedir(), '.pt', 'config.json'), 'utf8');
+    const cfg = JSON.parse(raw);
+    return { token: typeof cfg.token === 'string' ? cfg.token : undefined,
+             api_url: typeof cfg.api_url === 'string' ? cfg.api_url : undefined };
+  } catch {
+    return {};
+  }
+}
 function log(s: string)  { process.stderr.write(s + '\n'); }
 function json(o: unknown) { console.log(JSON.stringify(o, null, 2)); }
 function need<T>(v: T | undefined, msg: string): T { if (v === undefined || v === null) die(msg); return v as T; }
@@ -132,6 +154,7 @@ function help() {
 Usage:
   pt health
   pt sandbox create [--template T] [--cpu N] [--ram M] [--disk G] [--no-wait]
+  pt sandbox list [--state S] [--limit N]
   pt sandbox get <id>
   pt sandbox exec <id> -- <cmd> <args...>
   pt sandbox sh <id> "<script>"
@@ -139,12 +162,12 @@ Usage:
   pt sandbox delete <id>
   pt template list
 
-Env:
-  PT_API_URL   ${API}
-  PT_TOKEN     ${TOKEN ? '<set>' : ANSI.r + '<UNSET>' + ANSI.reset}
+Credentials (env wins over ~/.pt/config.json):
+  PT_API_URL   control-plane URL, e.g. https://api.platinum.dev
+  PT_TOKEN     API key (pt_live_...) — mint one in the dashboard
 
 Example:
-  PT_API_URL=http://51.159.202.231:3000 PT_TOKEN=dev_admin_token_change_me \\
+  PT_API_URL=https://api.platinum.dev PT_TOKEN=pt_live_... \\
     pt sandbox create --template pt-base --ram 512
 `);
 }
