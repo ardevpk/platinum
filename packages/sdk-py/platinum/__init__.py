@@ -11,9 +11,8 @@ Quick start:
     print(sbx.expose(8000)["url"])
     sbx.delete()
 
-Async variant:
-    async with Platinum(token=..., async_=True) as dn:
-        sbx = await dn.sandboxes.create_async(...)
+The client is synchronous (httpx). An asyncio variant is planned but not yet
+available — this package currently exposes no async API.
 """
 
 from __future__ import annotations
