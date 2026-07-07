@@ -1,10 +1,10 @@
 {
   "mcpServers": {
-    "aec": {
+    "platinum": {
       "command": "bun",
-      "args": ["/ABSOLUTE/PATH/TO/platinum/mcp-server/index.ts"],
+      "args": ["/ABSOLUTE/PATH/TO/platinum/packages/mcp/index.ts"],
       "env": {
-        "PT_API_URL": "http://51.159.202.231:3000",
+        "PT_API_URL": "https://api.platinum.dev",
         "PT_TOKEN":   "REPLACE_WITH_YOUR_TOKEN"
       }
     }
