@@ -271,6 +271,29 @@ export function snapshotConfigForTemplate(name: string): SnapshotConfig | undefi
       ?? statefulResolved.get(name);
 }
 
+// desiredSnapshotNames — the authoritative set of snapshot-template dir names
+// the fleet wants ALIVE right now: every static/dynamic pool config PLUS every
+// capture='stateful' ready template's stateful-<id> snapshot. Used by the
+// heartbeat as the keep-list for the host-agent's snapshot-template evictor —
+// anything on a host NOT in this set (and stale) is orphaned dead weight
+// (retired warm-pool leftovers, deprecated stateful captures) and safe to reap.
+//
+// The stateful half is queried from the DB directly (not the in-memory
+// statefulResolved map) so a freshly-restarted CP whose maintain loop hasn't
+// ticked yet still reports the true live set — otherwise the host would see an
+// empty keep-list and, since the evictor is fail-closed on empty, simply skip
+// (never wrongly evicts, but this keeps the signal accurate immediately).
+export async function desiredSnapshotNames(): Promise<string[]> {
+  const names = new Set<string>();
+  for (const c of SNAPSHOT_CONFIGS) names.add(c.snapshotName);
+  for (const c of dynamicResolved.values()) names.add(c.snapshotName);
+  const rows = await db.select({ id: templates.id })
+    .from(templates)
+    .where(and(eq(templates.capture, 'stateful'), eq(templates.state, 'ready')));
+  for (const r of rows) names.add(`stateful-${r.id}`);
+  return [...names];
+}
+
 let started = false;
 
 // Per-host cache of which snapshot templates exist on each host's disk. Snapshot

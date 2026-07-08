@@ -9,6 +9,7 @@ import { eq, and, sql, ne, inArray } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { releaseCapacity } from '../scheduler';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { getAdminOrgId } from '../auth';
@@ -924,7 +925,48 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     } catch { reapTemplates = []; }
 
-    return c.json({ ok: true, stale, reapDisk, reapTemplates, warm });
+    // Snapshot-template keep-list. The host holds warm CH-snapshot dirs under
+    // snapshot-templates/<name> (24-26 GB each: rootfs-template.ext4 +
+    // memory-ranges). Only the ones the seed-baker actively wants alive
+    // (static/dynamic pools + every stateful-<id> for a ready capture=stateful
+    // template) are live; the rest are orphaned leftovers (retired warm pool,
+    // deprecated stateful captures) that pin ~25 GB apiece forever — the
+    // host's rootfs evictor never touched snapshot-templates/. We ship the
+    // AUTHORITATIVE keep-set and the host reaps anything NOT in it that's also
+    // atime-stale (>PT_TEMPLATE_EVICT_AFTER_HOURS). Fail-closed on the host:
+    // an empty/absent list evicts nothing, so a query hiccup can never wipe a
+    // live stateful snapshot (cold-boot from S3 is always the fallback anyway).
+    let keepSnapshots: string[] = [];
+    try { keepSnapshots = await desiredSnapshotNames(); } catch { keepSnapshots = []; }
+
+    // Manifest keys for the template rootfs dirs this host holds that are
+    // S3-backed + ready. Lets the host's sweepUnusedTemplateRootfs evict a
+    // stale rootfs.ext4 even when its local .manifest-etag sidecar is missing
+    // (older/legacy-materialized templates never wrote one, so they pinned
+    // forever) — the host HEADs this key to confirm S3-backing before deleting.
+    let templateManifests: Array<{ name: string; manifestS3Key: string }> = [];
+    try {
+      const present = (body.templatePresence?.templates ?? [])
+        .filter(t => t.hasRootfs)
+        .map(t => t.name)
+        .filter(n => n && n !== '_kernel' && /^[a-zA-Z0-9._-]+$/.test(n));
+      if (present.length) {
+        const rows = await db.execute(sql`
+          SELECT manifest_s3_key AS key,
+                 CASE WHEN org_id IS NULL THEN name
+                      ELSE lower(org_id) || '__' || name END AS dir
+            FROM templates
+           WHERE state = 'ready' AND manifest_s3_key IS NOT NULL`);
+        const byDir = new Map<string, string>();
+        for (const r of rows as any[]) if (r.dir && r.key) byDir.set(r.dir, r.key);
+        for (const n of present) {
+          const k = byDir.get(n);
+          if (k) templateManifests.push({ name: n, manifestS3Key: k });
+        }
+      }
+    } catch { templateManifests = []; }
+
+    return c.json({ ok: true, stale, reapDisk, reapTemplates, warm, keepSnapshots, templateManifests });
   })
 
   // Long-poll-style: returns up to N pending commands for this host. Marks them in_progress.
