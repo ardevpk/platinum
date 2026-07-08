@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
-import { desc, eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
+import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { resolveRegionToDatacenters } from '../regions';
 import type { AuthCtx } from '../auth';
 import { orgLimits } from '../config';
@@ -80,15 +80,32 @@ async function pickBuildHost(
         quota: maxTemplates, used,
       }, { status: 429 });
     }
-    // Ignore dead rows: a failed/deprecated row under this name must NOT 409 a
-    // fresh build/swap of the same name — otherwise a failed agent-swap (whose
-    // new-name row the caller reaps to 'deprecated') would brick the rebuild that
-    // is meant to recover from it.
+    // Name collision handling. Two rules:
+    //  (1) PER-ORG scope — a template name is unique WITHIN an org, not globally.
+    //      Clients use content-addressed names (kortix-default-<hash>,
+    //      kortix-tpl-<hash>) that are identical across orgs for identical
+    //      content, so a GLOBAL name check made org B's build fail because org A
+    //      already built the same-named image (real prod incident: kortix-dev
+    //      could not build kortix-default-ccb374fbbeb3 that the kortix org had).
+    //      On-disk rootfs is org-prefixed (`<orgId>__<name>`, see the insert
+    //      below), so two orgs owning the same name never clash on disk. We match
+    //      this org's rows plus admin/global rows (org_id NULL — pt-base etc.).
+    //  (2) IDEMPOTENT within the org — a rebuild of a name you already own is a
+    //      no-op ADOPT, not an error. Content-addressed names mean an existing
+    //      ready/building row under the same name IS the answer: return it (200
+    //      ready / 202 building, existing:true) so the caller reuses it instead of
+    //      failing the build. Same pattern as /derive. Dead rows (failed/deprecated)
+    //      are ignored so a fresh build recovers from a prior failure / reaped swap.
     const [collision] = await db.select().from(templates)
-      .where(and(eq(templates.name, args.name), ne(templates.state, 'deprecated'), ne(templates.state, 'failed')))
+      .where(and(
+        eq(templates.name, args.name),
+        or(eq(templates.orgId, auth.orgId), isNull(templates.orgId)),
+        ne(templates.state, 'deprecated'), ne(templates.state, 'failed')))
       .limit(1);
     if (collision) {
-      return Response.json({ error: `template name "${args.name}" already exists`, existing_id: collision.id }, { status: 409 });
+      return Response.json(
+        { id: collision.id, name: collision.name, state: collision.state, existing: true },
+        { status: collision.state === 'ready' ? 200 : 202 });
     }
   }
   if (FLOATING_TAGS.has(args.version.toLowerCase())) {
