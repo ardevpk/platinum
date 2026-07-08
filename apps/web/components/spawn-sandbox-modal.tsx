@@ -68,7 +68,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide }: any) {
       // otherwise a form taller than the screen overflows past `items-center`
       // and clips both the title and the action buttons with no way to reach
       // them. 90vh leaves room for the p-6 backdrop padding on short screens.
-      className: 'w-full bg-[#0a0a0a] border border-zinc-800 flex flex-col max-h-[90vh] overflow-hidden',
+      className: 'w-full bg-zinc-950 border border-zinc-800 flex flex-col max-h-[90vh] overflow-hidden',
       style: { maxWidth: wide ? '900px' : '640px' },
     },
       h('div', { className: 'shrink-0 flex items-center justify-between gap-3 px-4 py-3 border-b border-zinc-800' },
@@ -126,7 +126,7 @@ export function SpawnSandboxModal({
   //   running  → compute + disk        (auto_stop_minutes after idle)
   //   stopped  → disk only             (auto_archive_days after stop)
   //   archived → S3 storage bytes only (auto_delete_days after archive)
-  // 0 = manual transition. Ephemeral checkbox = Daytona defaults preset.
+  // 0 = manual transition. Ephemeral checkbox = the ephemeral defaults preset.
   const [autoStopMin,    setAutoStopMin]    = useState(0);
   const [autoArchiveDay, setAutoArchiveDay] = useState(0);
   const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
@@ -209,8 +209,8 @@ export function SpawnSandboxModal({
   };
 
   return h(Modal, {
-    title: 'Spawn compute unit',
-    subtitle: 'Cloud Hypervisor microVM · typically up in ~1 s on a warm pool',
+    title: 'New sandbox',
+    subtitle: 'Typically ready in about a second.',
     onClose: () => !busy && onClose?.(),
     wide: true,
     footer: h(React.Fragment, null,
@@ -224,8 +224,8 @@ export function SpawnSandboxModal({
         type: 'button',
         onClick: submit,
         disabled: busy || !tpl,
-        className: 'px-3 py-1.5 text-[12px] bg-zinc-100 text-zinc-950 font-medium hover:bg-zinc-50 disabled:opacity-50 disabled:cursor-not-allowed',
-      }, busy ? 'spawning…' : 'Spawn compute unit'),
+        className: 'px-3 py-1.5 text-[12px] bg-violet-600 text-white font-medium hover:bg-violet-500 disabled:opacity-50 disabled:cursor-not-allowed',
+      }, busy ? 'creating…' : 'Create sandbox'),
     ),
   },
     h('div', { className: 'flex flex-col gap-4' },
@@ -250,7 +250,7 @@ export function SpawnSandboxModal({
           onKeyDown: (e: any) => { if (e.key === 'Enter' && tpl && !busy) submit(); },
         }),
         h('span', { className: hintCls },
-          'Optional. If blank, the sandbox id is used. Must be unique among your active sandboxes — reusable once one is destroyed.'),
+          'Optional — must be unique among your active sandboxes.'),
       ),
 
       // ── 1. Template ──────────────────────────────────────────────────────
@@ -321,14 +321,11 @@ export function SpawnSandboxModal({
           ),
           h('div', { className: hintCls },
             'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
-            'stopped (disk only) → ',
+            'stopped → ',
             autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
-            'archived (S3 only) → ',
+            'archived → ',
             autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
             'deleted',
-          ),
-          h('div', { className: 'text-[10px] text-zinc-700 leading-snug' },
-            'activity that resets auto-stop: preview HTTP/WS, exec, terminal, fs ops · not background processes',
           ),
         ),
       ),
@@ -373,7 +370,7 @@ export function SpawnSandboxModal({
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Region'),
         h('select', { value: region, onChange: (e: any) => setRegion(e.target.value), className: inputCls },
-          h('option', { value: '' }, 'any (scheduler picks the best fit)'),
+          h('option', { value: '' }, 'automatic'),
           regions.map(r => h('option', { key: r.region, value: r.region },
             r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'),
           )),
@@ -429,7 +426,7 @@ export function SpawnSandboxModal({
             }),
           ),
           h('label', { className: 'flex flex-col gap-1' },
-            h('span', { className: 'text-[10px] text-zinc-500' }, 'Metadata · JSON, surfaced on /v1/sandboxes/:id'),
+            h('span', { className: 'text-[10px] text-zinc-500' }, 'Metadata · JSON'),
             h('textarea', {
               value: metadataRaw, onChange: (e: any) => setMetadataRaw(e.target.value),
               placeholder: '{"runId": "…"}',

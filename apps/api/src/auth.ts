@@ -100,6 +100,11 @@ export type AuthCtx = {
   // keys (they bypass the check). Parsed fail-OPEN: if the name doesn't match
   // the `host:<id>` shape we leave it undefined rather than risk a false 403.
   hostId?: string;
+  // Set when a platform admin is impersonating this session's user (better-auth
+  // admin plugin stamps bauth_session.impersonated_by). Audit rows written
+  // during impersonation carry it in metadata so "who really did this" is
+  // answerable per-row, not just by bracketing start/stop events.
+  impersonatedBy?: string;
 };
 
 export async function authenticate(token: string | undefined): Promise<AuthCtx | null> {
@@ -225,6 +230,8 @@ function logAdminTokenUse(req: Request | undefined): void {
       resourceId: null,
       metadata: { routePrefix, method: req.method },
       ip,
+      actorType: 'admin_token',
+      status: 'ok',
     }),
   ).catch(() => {});
 }
@@ -272,10 +279,16 @@ async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
     // straight from bauth_session, where /orgs/switch writes it synchronously,
     // so a switch reflects on the very next request. One indexed PK lookup.
     let resolvedOrgId = session.activeOrganizationId as string | null;
+    let impersonatedBy: string | undefined = (session.impersonatedBy as string | null) ?? undefined;
     if (session.id) {
-      const [fresh] = await db.select({ activeOrganizationId: bauthSession.activeOrganizationId })
-        .from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
-      if (fresh) resolvedOrgId = fresh.activeOrganizationId;
+      const [fresh] = await db.select({
+        activeOrganizationId: bauthSession.activeOrganizationId,
+        impersonatedBy: bauthSession.impersonatedBy,
+      }).from(bauthSession).where(eq(bauthSession.id, session.id)).limit(1);
+      if (fresh) {
+        resolvedOrgId = fresh.activeOrganizationId;
+        impersonatedBy = fresh.impersonatedBy ?? undefined;
+      }
     }
     let orgRole: AuthCtx['orgRole'] | undefined;
     if (resolvedOrgId) {
@@ -294,7 +307,7 @@ async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
     }
     if (!resolvedOrgId) return null;
     const role: 'admin' | 'org' = user.role === 'admin' ? 'admin' : 'org';
-    return { orgId: resolvedOrgId, apiKeyId: null, userId: user.id, sessionId: session.id, role, orgRole };
+    return { orgId: resolvedOrgId, apiKeyId: null, userId: user.id, sessionId: session.id, role, orgRole, impersonatedBy };
   } catch (e: any) {
     if (process.env.PT_AUTH_DEBUG === '1') console.warn('[bauth] getSession err:', e?.message);
     return null;

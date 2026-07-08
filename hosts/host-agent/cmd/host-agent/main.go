@@ -133,10 +133,15 @@ func saveHostKey(token string) {
 type vmEntry struct {
 	cmd *exec.Cmd
 	// virtiofsdCmd is the per-sandbox virtio-fs daemon. It exports
-	// <jailDir>/share to the guest (mounted at /mnt/pt-share by pt-init).
-	// nil when the host-agent was built/run against an older spawn path; we
-	// always start one on new spawns.
+	// <jailDir>/share to the guest (mounted at /mnt/pt-share). On the cold-boot
+	// path it is nil until attachShareHotplug hot-plugs the share AFTER the guest
+	// is ready (the boot must carry no fs device — see startVM's wantShare block).
+	// The snapshot/restore paths still populate it at launch. Guarded by vmsMu.
 	virtiofsdCmd *exec.Cmd
+	// wantShare records that this cold-boot sandbox should get the virtio-fs share
+	// hot-plugged once it's ready (false for warm-pool skipVirtiofs spawns). Read
+	// by the create/resize caller to decide whether to call attachShareHotplug.
+	wantShare bool
 	jailDir      string
 	apiSock      string
 	vsockCid     uint32
@@ -280,17 +285,99 @@ func consumeSkipVirtiofs(sandboxID string) bool {
 	return v
 }
 
-// consumePendingEnv drains and returns the per-sandbox env map. Caller is
-// responsible for writing it into the overlay rootfs before CH boots.
-func consumePendingEnv(sandboxID string) map[string]string {
+// bootRetrying marks sandboxes whose cold-boot is mid RETRY (the create handler
+// relaunches a stalled guest once — see sandbox.create). While set, an attempt's
+// CH death must NOT publish failed-start to the CP via releaseDeadVM: the retry
+// may still succeed and the handler will publish the authoritative final state.
+// Without this, attempt-1's natural CH death races the handler's `running` update
+// and can flip a healthy sandbox to failed-start on the CP. Resource cleanup in
+// releaseDeadVM (TAP/IP/GPU) still runs — only the CP state publish is suppressed.
+var (
+	bootRetryingMu sync.Mutex
+	bootRetrying   = map[string]bool{}
+)
+
+func setBootRetrying(sandboxID string, on bool) {
+	bootRetryingMu.Lock()
+	if on {
+		bootRetrying[sandboxID] = true
+	} else {
+		delete(bootRetrying, sandboxID)
+	}
+	bootRetryingMu.Unlock()
+}
+
+func isBootRetrying(sandboxID string) bool {
+	bootRetryingMu.Lock()
+	defer bootRetryingMu.Unlock()
+	return bootRetrying[sandboxID]
+}
+
+// bootActive counts guests currently in their cold-boot window (from the moment
+// the spawn goroutine starts materialize/clone until the guest reaches vsock-
+// ready or fails all attempts). It is the I/O-contention guard for cold boots.
+//
+// WHY: a co-resident `podman build` (per-project ppwarm bake) or the cas-warmer's
+// per-chunk stat sweep saturates the disk queue enough that a booting guest's
+// virtio-blk reads stall past the ready deadline — the guest never reaches
+// vsock-ready and the whole create fails 4/4 attempts (~60s + failed-start,
+// isolated on prod 2026-07-08: EVERY new-project first session failed because
+// comp kicks a ppwarm build on the same host as the boot). ionice/nice + the
+// pt-builds.slice CPU cap were NOT enough — the failure is disk-latency, not CPU.
+//
+// A cold boot only needs ~2-10s of unstarved I/O to bring the guest up. So while
+// ANY guest is booting we (1) pause the cas-warmer and (2) hold new build heavy-
+// phases off. Both are background/async — deferring them a few seconds costs
+// nothing user-facing but keeps the boot's rootfs reads off a saturated queue.
+var (
+	bootActiveMu sync.Mutex
+	bootActive   int
+)
+
+func addBootActive(delta int) {
+	bootActiveMu.Lock()
+	bootActive += delta
+	if bootActive < 0 {
+		bootActive = 0
+	}
+	bootActiveMu.Unlock()
+}
+
+// guestBooting reports whether any guest is in its cold-boot window right now.
+// Read by the cas-warmer throttle and the build slot acquire to yield the disk.
+func guestBooting() bool {
+	bootActiveMu.Lock()
+	defer bootActiveMu.Unlock()
+	return bootActive > 0
+}
+
+// peekPendingEnv returns the per-sandbox env map WITHOUT draining it. Caller
+// writes it into the overlay rootfs before CH boots.
+//
+// NON-DRAINING is load-bearing: the cold-boot RETRY (see sandbox.create)
+// re-clones a FRESH overlay from the template on every attempt (cp --reflink in
+// startVM), which wipes the /etc/pt-env that a prior attempt wrote. So each
+// attempt MUST re-inject the env — if this drained on the first read, the
+// retried guest would boot with NO env (no KORTIX_TOKEN → the in-VM daemon 503s
+// forever, "running" but never session-ready). The env is cleared exactly once,
+// via clearPendingEnv, after the boot loop terminates (running or failed-start).
+func peekPendingEnv(sandboxID string) map[string]string {
 	envVarsMu.Lock()
 	defer envVarsMu.Unlock()
 	m, ok := pendingEnvVars[sandboxID]
 	if !ok || len(m) == 0 {
 		return nil
 	}
-	delete(pendingEnvVars, sandboxID)
 	return m
+}
+
+// clearPendingEnv drops the stashed env for a sandbox. Called once the boot loop
+// has finished (every attempt re-reads via peekPendingEnv, so we only clear at
+// the very end) so the map doesn't grow unbounded.
+func clearPendingEnv(sandboxID string) {
+	envVarsMu.Lock()
+	delete(pendingEnvVars, sandboxID)
+	envVarsMu.Unlock()
 }
 
 // Valid POSIX env key: starts with [A-Za-z_], rest is [A-Za-z0-9_]. Same check
@@ -459,7 +546,12 @@ func main() {
 			}
 			log.Printf("[host-agent] warmer cpu-throttle threshold: >%.0f%%", warmerCpuLimit)
 			casWarm = cas.NewWarmer(c.Mc(), c.Bucket(), func() bool {
-				return latestCPUUsedPct() > warmerCpuLimit
+				// Pause on EITHER a CPU ceiling OR an in-flight cold boot. The
+				// warmer's per-chunk stat sweep (20480 stats per 20 GB template)
+				// is disk-metadata-heavy; letting it run while a guest boots
+				// stretches the guest's virtio-blk reads past the ready deadline
+				// (root cause of the 2026-07-08 new-project first-boot failures).
+				return guestBooting() || latestCPUUsedPct() > warmerCpuLimit
 			})
 			log.Printf("[host-agent] s3: enabled bucket=%s endpoint=%s region=%s prefix=%q (chunked-template materializer + warmer ready)",
 				cfg.Bucket, cfg.Endpoint, cfg.Region, cfg.Prefix)
@@ -567,6 +659,12 @@ func main() {
 		var lastCasGC time.Time
 		for range t.C {
 			sweepUnusedTemplateRootfs()
+			// Build-store GC: reap leaked build scratch + prune unused podman images
+			// (both accumulated unbounded and filled the OS root disk to 95%, ENOSPCing
+			// every base build on 2026-07-07). Host-local, no CP coordination needed.
+			// Also warns LOUD if the build disk is running low — before a build fails.
+			gcBuildStore()
+			checkBuildDiskHeadroom()
 			// Daily CAS chunk GC: reclaim local cas-chunks that no LIVE manifest
 			// references (old template versions, deleted templates) — without it
 			// the store grows unbounded (observed: 148-204 GB / host before the
@@ -638,6 +736,11 @@ func main() {
 
 	// 4. Heartbeat loop
 	go heartbeatLoop(ctx)
+
+	// Freeze in-flight template builds while any guest is in its cold-boot window
+	// so uncapped buildah I/O can't starve the boot's virtio-blk reads (the
+	// new-project first-session failure, 2026-07-08). See buildio.go.
+	go runBuildPauseWatcher()
 
 	// 5. Command poll loop
 	pollLoop(ctx)
@@ -747,28 +850,33 @@ func runSelfTestAndMarkReady() error {
 			return fmt.Errorf("neither zstd nor unzstd is on PATH — guest kernel modules would ship compressed and vsock wouldn't load (`apt-get install -y zstd`)")
 		}
 	}
-	// 10. Host kernel modules present for the in-guest stack: vsock + virtio
-	// chain + virtiofs. template-from-docker.sh copies these by glob from
-	// /lib/modules/$(uname -r)/kernel/ into the guest rootfs. A host whose
-	// linux-modules-extra-* package was removed (rare but possible on rescue
-	// images / DIY kernels) would silently produce rootfses missing vsock,
-	// and we'd be back at the "didn't respond within 15s" symptom.
-	hostKver, _ := exec.Command("uname", "-r").Output()
-	kver := strings.TrimSpace(string(hostKver))
-	if kver != "" {
-		modBase := "/lib/modules/" + kver + "/kernel"
-		// Look for either .ko or .ko.zst — zstd will decompress at build time.
-		mustHave := []struct{ subdir, base string }{
-			{"net/vmw_vsock", "vsock"},
-			{"net/vmw_vsock", "vmw_vsock_virtio_transport"},
-			{"fs/fuse", "virtiofs"},
+	// 10. GUEST kernel modules present + complete in the CANONICAL dir
+	// (_kernel/modules/<guest-kver>). This is the load-bearing check for the
+	// kernel-drift brick class: template-from-docker.sh copies vsock + virtio +
+	// virtiofs for the kernel the GUEST boots (derived from the pinned vmlinux),
+	// NOT the host's running kernel. Keying the old check off /lib/modules/
+	// $(uname -r) validated the WRONG kernel — a host that drifted (running
+	// 6.8.0-124, guest 6.8.0-88) passed this check while /lib/modules/6.8.0-88
+	// was an autoremove-stripped stub with no vsock.ko, and every build bricked.
+	//
+	// SELF-HEAL: instead of merely erroring, repair the canonical dir on boot
+	// (stage from an on-host tree, else apt-get linux-modules-<guest-kver>).
+	// Drift is corrected before the scheduler ever hands this host a build. Only
+	// if repair is genuinely impossible do we refuse to go ready — a loud
+	// register-time failure the operator sees in the dashboard, never a host
+	// that silently fails every build days later. See guestkmod.go.
+	vmlinux := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
+	if guestKver, gerr := guestKverFromVmlinux(vmlinux); gerr == nil {
+		modulesBase := filepath.Join(dataRoot, "templates", "_kernel", "modules")
+		if healed, herr := ensureGuestModules(guestKver, modulesBase); herr != nil {
+			return fmt.Errorf("guest kernel modules for %s unavailable and self-heal failed: %w", guestKver, herr)
+		} else if healed {
+			log.Printf("[host-agent] self-test: self-healed guest-kmod canonical dir for guest kver %s (host runs %s)", guestKver, strings.TrimSpace(func() string { o, _ := exec.Command("uname", "-r").Output(); return string(o) }()))
 		}
-		for _, m := range mustHave {
-			hits, _ := filepath.Glob(filepath.Join(modBase, m.subdir, m.base+".ko*"))
-			if len(hits) == 0 {
-				return fmt.Errorf("guest kernel module %s/%s.ko* missing under %s — install linux-modules-extra-%s", m.subdir, m.base, modBase, kver)
-			}
-		}
+	} else {
+		// vmlinux unreadable is already fatal at check #6 above; if we somehow
+		// reach here, don't wedge readiness on kver introspection.
+		log.Printf("[host-agent] self-test: skipping guest-kmod check — could not read guest kver: %v", gerr)
 	}
 
 	// All checks passed — flip state → ready. The state endpoint requires
@@ -1313,6 +1421,12 @@ func handle(ctx context.Context, c hostCommand) {
 			} `json:"volumes"`
 		}
 		_ = json.Unmarshal(c.Payload, &p)
+		// Mark a cold boot in progress for the WHOLE spawn (materialize → clone →
+		// boot-ready loop). While set, the cas-warmer pauses and new build heavy-
+		// phases hold off so the booting guest's virtio-blk reads aren't starved off
+		// a saturated disk queue (the ppwarm-build-during-boot failure, 2026-07-08).
+		addBootActive(1)
+		defer addBootActive(-1)
 		// Chunked-template fetch (no-op if file already present locally or
 		// if no manifest was supplied). Runs BEFORE startVM so the existing
 		// pre-flight stat check + reflink-clone path see a normal file.
@@ -1344,27 +1458,88 @@ func handle(ctx context.Context, c hostCommand) {
 			skipVirtiofsForSandbox[p.SandboxID] = true
 			skipVirtiofsMu.Unlock()
 		}
-		ip, err := startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
-		log.Printf("[perf] %s startVM=%dms", p.SandboxID, time.Since(t0).Milliseconds())
+		// Cold-boot the guest, retrying the WHOLE VM bring-up if it doesn't reach
+		// vsock-ready in time. The virtio-fs-at-boot failure this once papered
+		// over is now ROOT-FIXED (2026-07-08): virtio-fs is no longer attached at
+		// boot — a virtiofsd hiccup during device activation used to fatally
+		// BrokenPipe-kill CH (ActivateVirtioDevices), especially on slow/loaded cold
+		// boots; the share is now hot-plugged post-ready (see startVM's wantShare
+		// block + attachShareHotplug), which CH treats non-fatally. The retry stays
+		// as a backstop for the OTHER transient cause of "in-VM agent didn't respond":
+		// an intermittent CH-v52 virtio/vsock device-activation MISS where the guest
+		// kernel finishes early boot (reaches pt-init, registers PF_VSOCK) but the
+		// vsock device never becomes usable, so invm-agent's :18047 listener is
+		// unreachable and the box hangs for the whole ready timeout. Isolated on
+		// prod 2026-07-08: same template/host/config boots in ~1.6s most times but a
+		// fraction of cold boots hang; a FRESH CH relaunch (new virtio/vsock init)
+		// clears it deterministically — 3 forced relaunches in a row all came up.
+		//
+		// STAGED, FAST relaunch. A healthy guest answers vsock in ~1.6s; a hung one
+		// never will. So the old "2 attempts × the full 30s ready timeout" burned
+		// 60s AND still handed comp a dead box when BOTH attempts happened to hit the
+		// activation miss (comp's create waits 60s → gives up). Instead give each
+		// attempt a SHORT first-boot deadline and take MORE attempts: a transient
+		// hang is escaped in seconds, not 30s, so several fresh CH relaunches fit
+		// inside the same budget and the odds all of them hit the miss are tiny.
+		// Later attempts get a longer deadline so a genuinely slow-but-healthy boot
+		// (heavy host load) is never falsely failed. A truly broken guest (corrupt
+		// rootfs / kernel panic) fails every attempt and we surface failed-start
+		// honestly. Deadlines cap at ~48s total — comfortably under comp's 60s wait.
+		attemptDeadlines := []time.Duration{8 * time.Second, 8 * time.Second, 12 * time.Second, guestReadyTimeout()}
+		guestBootAttempts := len(attemptDeadlines)
+		var ip string
+		var err error
+		var ready bool
+		// Suppress an attempt's CH-death → CP failed-start publish while we still
+		// have a retry left; the handler publishes the authoritative final state.
+		setBootRetrying(p.SandboxID, true)
+		for attempt := 1; attempt <= guestBootAttempts; attempt++ {
+			ip, err = startVM(p.SandboxID, p.CPU, p.RamMb, p.Gpus, p.DiskGb, p.KernelPath, p.RootfsPath, p.VsockCid, vols)
+			log.Printf("[perf] %s startVM=%dms (attempt %d/%d)", p.SandboxID, time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
+			if err != nil {
+				// startVM itself failed (bad rootfs/kernel/TAP) — not a vsock stall.
+				// These aren't helped by a relaunch on the same inputs; fail now.
+				break
+			}
+			tReady := time.Now()
+			ready = waitForGuestReady(p.SandboxID, attemptDeadlines[attempt-1])
+			log.Printf("[perf] %s waitGuestReady=%dms total=%dms (attempt %d/%d)", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
+			if ready {
+				break
+			}
+			// Not ready: tear the whole VM down (frees CH+virtiofsd+TAP+IP) so the
+			// next attempt starts from a clean slate. On the last attempt this is
+			// the same teardown the failed-start path always did.
+			stopVM(p.SandboxID)
+			if attempt < guestBootAttempts {
+				log.Printf("[host-agent] %s guest not ready — relaunching (attempt %d/%d failed)", p.SandboxID, attempt, guestBootAttempts)
+			}
+		}
+		setBootRetrying(p.SandboxID, false)
+		// Boot loop is done — every attempt re-read the env via peekPendingEnv onto
+		// its fresh overlay, so drop the stash now (not on first read, else a
+		// retried attempt would boot env-less → daemon 503s forever, never ready).
+		clearPendingEnv(p.SandboxID)
 		if err != nil {
 			errMsg = err.Error()
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
-		} else {
-			tReady := time.Now()
-			ready := waitForGuestReady(p.SandboxID, guestReadyTimeout())
-			log.Printf("[perf] %s waitGuestReady=%dms total=%dms", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds())
-			if ready {
-				markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
-			} else {
-				errMsg = fmt.Sprintf("in-VM agent didn't respond within %s", guestReadyTimeout())
-				// Kill the dead-on-arrival VM NOW. Leaving it running leaked the
-				// CH + virtiofsd + TAP + IP forever: the CP's stale-reap treats a
-				// failed-start row as live, so nothing downstream ever cleaned it
-				// (proven: a kernel-panicked guest sat 2h on a prod host).
-				stopVM(p.SandboxID)
-				stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
+		} else if ready {
+			markBootReady(p.SandboxID) // exempt from the boot-watchdog: it came up
+			// Attach the virtio-fs share now that the guest is READY (never at boot —
+			// see startVM's wantShare block for the disconnect-loop root cause). Async +
+			// best-effort: the sandbox is already usable, so this can't block or fail it.
+			vmsMu.Lock()
+			v, vok := vms[p.SandboxID]
+			vmsMu.Unlock()
+			if vok && v != nil && v.wantShare {
+				go attachShareHotplug(p.SandboxID, v.jailDir, v.cpu, v.ramMb, v.epoch)
 			}
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
+		} else {
+			errMsg = fmt.Sprintf("in-VM agent didn't respond across %d boot attempts", guestBootAttempts)
+			// VM already torn down by the loop above. failed-start row cannot be
+			// treated as live by the CP's stale-reap.
+			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
 		}
 
 	case "sandbox.exec":
@@ -1470,7 +1645,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Tar+zstd the sandbox's vms/<id>/ dir → archive/<id>.tar.zst, then
 		// upload to S3 (if configured) so cross-host restore works, then
 		// remove the local hot dir AND the local archive copy. Sandbox must
-		// already be stopped (no live CH). Daytona-style: archive is the
+		// already be stopped (no live CH). Archive is the
 		// "source of truth in object storage" tier.
 		var p struct {
 			SandboxID string `json:"sandboxId"`
@@ -1739,6 +1914,13 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg}
 		} else if waitForGuestReady(p.SandboxID, 30*time.Second) {
 			_ = os.RemoveAll(stageDir)
+			// Hot-plug the virtio-fs share post-ready (never at boot — see startVM).
+			vmsMu.Lock()
+			bv, bok := vms[p.SandboxID]
+			vmsMu.Unlock()
+			if bok && bv != nil && bv.wantShare {
+				go attachShareHotplug(p.SandboxID, bv.jailDir, bv.cpu, bv.ramMb, bv.epoch)
+			}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 			result = map[string]any{"ok": true, "ip": ip, "took_ms": time.Since(t0).Milliseconds()}
 		} else {
@@ -1925,7 +2107,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// cpu/ram/disk. Unlike sandbox.start (which --restores the stop-snap and
 		// is therefore frozen at the old vCPU/RAM topology), this boots a fresh CH
 		// from the per-sandbox overlay — the user's DISK is preserved, in-memory
-		// state is not (Daytona semantics: resize = restart). startVM skips the
+		// state is not (resize = restart). startVM skips the
 		// reflink clone because rootfsPath == the overlay. The stale stop-snap
 		// (old topology) is discarded so a later /stop re-snaps cleanly.
 		var p struct {
@@ -1966,6 +2148,15 @@ func handle(ctx context.Context, c hostCommand) {
 			// cpu/ram) so a later host-loss→stopped→start can't --restore an
 			// incompatible snapshot. The next /stop writes a fresh one.
 			_ = os.RemoveAll(filepath.Join(jailDir, "stop-snap"))
+			// Hot-plug the virtio-fs share post-boot (never at boot — see startVM's
+			// wantShare block). attachShareHotplug self-waits for guest readiness, so
+			// it's safe to fire here even though resize_boot doesn't gate on ready.
+			vmsMu.Lock()
+			rv, rok := vms[p.SandboxID]
+			vmsMu.Unlock()
+			if rok && rv != nil && rv.wantShare {
+				go attachShareHotplug(p.SandboxID, rv.jailDir, rv.cpu, rv.ramMb, rv.epoch)
+			}
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ipR}
 		}
 
@@ -2088,8 +2279,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
+			// Built but doesn't boot → fail the build so the CP never marks it ready
+			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
+			errMsg = failReason
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
 			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
 				for k, v := range extra {
 					result.(map[string]any)[k] = v
@@ -2101,7 +2297,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// Build a template from an UPLOADED build context (a .tar.gz in S3,
 		// staged by the CP's /v1/templates/from-build). Download it, then build
 		// exactly like from-spec (podman build + template-from-docker.sh). This
-		// is the "do what Daytona does" path: the caller ships a Dockerfile +
+		// is the build-from-Dockerfile path: the caller ships a Dockerfile +
 		// files (incl. large baked binaries) we can't express as inline steps.
 		var p struct {
 			TemplateID   string `json:"templateId"`
@@ -2123,8 +2319,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
+			// Built but doesn't boot → fail the build so the CP never marks it ready
+			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
+			errMsg = failReason
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
 			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
 				for k, v := range extra {
 					result.(map[string]any)[k] = v
@@ -2147,8 +2348,13 @@ func handle(ctx context.Context, c hostCommand) {
 		if err != nil {
 			errMsg = err.Error()
 			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
+			// Built but doesn't boot → fail the build so the CP never marks it ready
+			// and never serves it to a spawn. Do NOT chunk-upload a broken rootfs.
+			errMsg = failReason
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
 		} else {
-			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": res}
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
 			// Optionally upload to S3 as chunked CAS so other hosts can spawn
 			// from this template without it being pinned here. Best-effort —
 			// if it fails the template still works on THIS host (legacy path).
@@ -2236,6 +2442,29 @@ func handle(ctx context.Context, c hostCommand) {
 			for k, v := range extra {
 				result.(map[string]any)[k] = v
 			}
+		}
+
+	case "template.boot_test":
+		// On-demand re-run of the build-time boot-test gate against an existing
+		// rootfs on this host. Same bootTestTemplate the build handlers gate on
+		// (spins a throwaway VM, confirms the guest vsock/in-VM agent comes up,
+		// tears it down). Lets ops re-verify a template's bootability without a
+		// rebuild, and is how the gate is adversarially verified in prod (boot a
+		// deliberately-broken rootfs → expect fail; a good one → expect pass).
+		var p struct {
+			TemplateID string `json:"templateId"`
+			RootfsPath string `json:"rootfsPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if p.RootfsPath == "" {
+			errMsg = "boot_test: rootfsPath required"
+		} else if _, statErr := os.Stat(p.RootfsPath); statErr != nil {
+			errMsg = fmt.Sprintf("boot_test: rootfs %s not on this host: %v", p.RootfsPath, statErr)
+		} else if btErr := bootTestTemplate(p.TemplateID, p.RootfsPath); btErr != nil {
+			errMsg = btErr.Error()
+			result = map[string]any{"templateId": p.TemplateID, "bootTest": "failed", "reason": btErr.Error()}
+		} else {
+			result = map[string]any{"templateId": p.TemplateID, "bootTest": "passed"}
 		}
 
 	case "sandbox.restore_clone":
@@ -2440,7 +2669,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			return "", fmt.Errorf("clone rootfs: %w: %s", err, out)
 		}
 	}
-	// Grow the cloned rootfs to the requested disk_gb (Daytona-style: your root
+	// Grow the cloned rootfs to the requested disk_gb (your root
 	// IS the disk you asked for — fixes the 240 MB-root surprise). Offline,
 	// host-side, before boot: truncate the backing file up, then resize2fs to
 	// fill it; the guest boots seeing a disk_gb root. Never shrinks (skip if
@@ -2465,7 +2694,9 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	}
 	// Inject user env into the freshly-cloned overlay BEFORE CH boots — see
 	// writeEnvIntoOverlay docs for the why. ~10ms on a fresh ext4 via debugfs.
-	if env := consumePendingEnv(sandboxID); env != nil {
+	// PEEK (non-draining): the boot retry re-clones a fresh overlay each attempt,
+	// so every attempt must re-write /etc/pt-env. Cleared once after the boot loop.
+	if env := peekPendingEnv(sandboxID); env != nil {
 		if err := writeEnvIntoOverlay(overlayPath, env, jailDir); err != nil {
 			log.Printf("[env] %s failed to inject env into overlay (continuing with empty env): %v", sandboxID, err)
 		}
@@ -2578,27 +2809,34 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	vsockSock := filepath.Join(jailDir, "vsock.sock")
 	args = append(args, "--vsock", fmt.Sprintf("cid=%d,socket=%s", vsockCid, vsockSock))
 
-	// virtio-fs share. Spawned before CH so the socket exists when CH binds.
-	// num_queues=1 keeps the daemon small; queue_size=1024 is the CH default
-	// and matches what virtiofsd expects. Tag must match the guest mount.
+	// virtio-fs share: DELIBERATELY NOT attached at boot.
 	//
-	// Warm-pool snapshot builders skip this — CH cannot snapshot/restore the
-	// vhost-user handshake state, so a snapshot taken with --fs attached can
-	// never be cleanly restored. Restored clones with stale virtio-fs state
-	// hang during resume.
-	var vfsdCmd *exec.Cmd
-	if !consumeSkipVirtiofs(sandboxID) {
-		var vfsdSock string
-		var vfsdErr error
-		vfsdCmd, vfsdSock, vfsdErr = startVirtiofsd(sandboxID, jailDir)
-		if vfsdErr != nil {
-			// Don't fail the whole spawn — virtio-fs is a feature, not the boot
-			// path. Log loudly so it shows up in ch.log review, but continue.
-			log.Printf("[host-agent] %s virtiofsd FAILED — sandbox will boot without share: %v", sandboxID, vfsdErr)
-		} else {
-			args = append(args, "--fs", fmt.Sprintf("tag=pt-share,socket=%s,num_queues=1,queue_size=1024", vfsdSock))
-		}
-	}
+	// ROOT CAUSE of the cold-boot disconnect-loop (deterministically reproduced
+	// 2026-07-08 on node-1, both sides): CH v52 treats a vhost-user socket that
+	// breaks DURING virtio device ACTIVATION as a FATAL VMM error. When the guest
+	// kernel probes the virtio-fs device at boot (pt-init's `mount -t virtiofs`,
+	// ~1.1-1.5s in), CH runs VhostUserSetFeatures on the backend; if virtiofsd's
+	// connection drops in that exact window the VMM thread aborts with:
+	//   ActivateVirtioDevices(...VhostUserSetFeatures(...SocketBroken(BrokenPipe)))
+	// → CH exits → guest gone → "vsock unreachable" → failed-start. On a SLOW/
+	// LOADED cold boot the activation window is wide, so a transient virtiofsd
+	// hiccup lands inside it far more often. superviseVirtiofsd cannot heal this:
+	// by the time it respawns the daemon, CH is ALREADY DEAD (proven: killing
+	// virtiofsd at boot+1.1s dies with the exact BrokenPipe chain, respawn or not).
+	//
+	// THE FIX: never put virtio-fs on the boot critical path. Boot the guest with
+	// ZERO fs device (nothing to BrokenPipe-kill CH), then HOT-PLUG the share via
+	// `ch-remote add-fs` AFTER the guest is ready (attachShareHotplug, called by
+	// the create/resize caller). A hot-plug against a broken/missing virtiofsd
+	// returns a graceful API error and CH STAYS ALIVE (proven on node-1) — the
+	// exact opposite of the fatal boot-time activation. The share still mounts and
+	// works end-to-end (proven: cat /mnt/pt-share/HOSTFILE after hot-plug). We keep
+	// --memory shared=on unconditionally (above) so the hot-plug's vhost-user
+	// backend has the shared-memory region it needs.
+	//
+	// skipVirtiofs (warm-pool snapshot builders) still means "no share at all":
+	// consume the flag here so those spawns never hot-plug either.
+	wantShare := !consumeSkipVirtiofs(sandboxID)
 	// VFIO GPU passthrough: pass `gpus` PCI devices from the host's vfio-pci
 	// bound pool (detectGPUs() at register time). CH gets `--device path=/sys/bus/...`.
 	if gpus > 0 {
@@ -2624,8 +2862,8 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	if err := cmd.Start(); err != nil {
 		// The vmEntry isn't tracked until below, so watchCHExit() won't run to
 		// reap these — release everything startVM acquired above, or a failed CH
-		// start leaks the virtiofsd process and (worse) the GPU BDF forever.
-		killVirtiofsd(vfsdCmd)
+		// start leaks the GPU BDF forever. (No virtiofsd is started at boot now —
+		// the share is hot-plugged post-ready — so there's nothing to kill here.)
 		vmGpuAssignmentsMu.Lock()
 		if bdfs, ok := vmGpuAssignments[sandboxID]; ok {
 			releaseGPUs(bdfs)
@@ -2656,16 +2894,23 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	epoch := bootEpochCounter.Add(1)
 	vmsMu.Lock()
 	vms[sandboxID] = &vmEntry{
-		cmd: cmd, virtiofsdCmd: vfsdCmd,
+		cmd: cmd, // virtiofsdCmd is nil until attachShareHotplug wires it
 		jailDir: jailDir, apiSock: apiSock,
 		vsockCid: vsockCid, tapName: tapName, ip: ip, mac: mac,
 		cpu: cpu, ramMb: ramMb, epoch: epoch,
+		wantShare: wantShare,
 	}
 	vmsMu.Unlock()
 
 	// Watch for CH death (kill -9, panic, OOM) and publish failed-start so the
 	// control plane releases capacity + the user sees the truth on /sandboxes/:id.
 	go watchCHExit(sandboxID, cmd)
+
+	// The virtio-fs share is attached AFTER the guest reaches ready, via
+	// attachShareHotplug (called by the create/resize caller once waitForGuestReady
+	// returns). It is NOT started here — see the wantShare comment above for why the
+	// boot path must carry no fs device. The supervisor is started by
+	// attachShareHotplug for the hot-plugged daemon.
 
 	// Boot-readiness watchdog: a corrupt-rootfs guest kernel-panics at init and
 	// pins a vCPU forever WITHOUT CH ever exiting — so watchCHExit (which blocks
@@ -2788,6 +3033,17 @@ func releaseDeadVM(sandboxID, who string) {
 			delete(vmGpuAssignments, sandboxID)
 		}
 		vmGpuAssignmentsMu.Unlock()
+	}
+
+	// If a cold-boot retry is mid-flight for this sandbox, DON'T publish
+	// failed-start — the create handler still has a relaunch attempt and will
+	// publish the authoritative final state (running on success, failed-start if
+	// every attempt stalls). Publishing here would race that update and could
+	// flip a sandbox the retry just recovered to failed-start on the CP. Resource
+	// cleanup above already ran; only the state publish is suppressed.
+	if isBootRetrying(sandboxID) {
+		log.Printf("[host-agent] %s CH death during boot-retry — suppressing failed-start publish (handler will finalize)", sandboxID)
+		return
 	}
 
 	// Best-effort capacity release via commands/complete. No commandId to

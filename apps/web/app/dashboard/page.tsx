@@ -17,6 +17,15 @@ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGri
 
 const h = React.createElement as any;
 
+// Chart palette flips with the resolved theme. recharts takes color *props*,
+// not utility classes, so the .pt-light CSS ramp can't reach it — App provides
+// the resolved theme via context and each chart reads it, so a theme toggle
+// recolors the charts reactively.
+const ChartThemeCtx = React.createContext('dark');
+const chartTheme = (t) => t === 'light'
+  ? { grid: '#e4e4e7', axis: '#52525b', ttBg: '#ffffff', ttBorder: '#e4e4e7', ttLabel: '#52525b', cursor: 'rgba(0,0,0,0.04)' }
+  : { grid: '#27272a', axis: '#a1a1aa', ttBg: '#18181b', ttBorder: '#27272a', ttLabel: '#a1a1aa', cursor: 'rgba(255,255,255,0.05)' };
+
 
 // Cookie-only auth. The legacy localStorage paste-token flow is gone — real
 // users sign in with email + password (cookie); SDK / CLI use API keys
@@ -599,6 +608,70 @@ const Ico = {
     h('path', { d: 'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143' }),
     h('path', { d: 'm2 2 20 20' }),
   ]),
+  // ── sidebar nav icons (Lucide, same vendored style) ──────────────────
+  // box (Lucide "Box") — Compute units
+  box: () => _icoSvg([
+    h('path', { d: 'M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z' }),
+    h('path', { d: 'm3.3 7 8.7 5 8.7-5' }),
+    h('path', { d: 'M12 22V12' }),
+  ]),
+  // layers (Lucide "Layers") — Templates
+  layers: () => _icoSvg([
+    h('path', { d: 'M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z' }),
+    h('path', { d: 'M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12' }),
+    h('path', { d: 'M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17' }),
+  ]),
+  // key-round (Lucide "KeyRound") — API Keys
+  key: () => _icoSvg([
+    h('path',   { d: 'M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z' }),
+    h('circle', { cx: 16.5, cy: 7.5, r: 0.5, fill: 'currentColor' }),
+  ]),
+  // webhook (Lucide "Webhook") — Webhooks
+  webhook: () => _icoSvg([
+    h('path', { d: 'M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2' }),
+    h('path', { d: 'm6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06' }),
+    h('path', { d: 'm12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8' }),
+  ]),
+  // building-2 (Lucide "Building2") — Organization
+  building: () => _icoSvg([
+    h('path', { d: 'M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z' }),
+    h('path', { d: 'M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2' }),
+    h('path', { d: 'M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2' }),
+    h('path', { d: 'M10 6h4' }),
+    h('path', { d: 'M10 10h4' }),
+    h('path', { d: 'M10 14h4' }),
+    h('path', { d: 'M10 18h4' }),
+  ]),
+  // users (Lucide "Users") — Members
+  users: () => _icoSvg([
+    h('path',   { d: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2' }),
+    h('circle', { cx: 9, cy: 7, r: 4 }),
+    h('path',   { d: 'M22 21v-2a4 4 0 0 0-3-3.87' }),
+    h('path',   { d: 'M16 3.13a4 4 0 0 1 0 7.75' }),
+  ]),
+  // credit-card (Lucide "CreditCard") — Billing
+  card: () => _icoSvg([
+    h('rect', { width: 20, height: 14, x: 2, y: 5, rx: 2 }),
+    h('line', { x1: 2, x2: 22, y1: 10, y2: 10 }),
+  ]),
+  // gauge (Lucide "Gauge") — Limits
+  gauge: () => _icoSvg([
+    h('path', { d: 'm12 14 4-4' }),
+    h('path', { d: 'M3.34 19a10 10 0 1 1 17.32 0' }),
+  ]),
+  // circle-user (Lucide "CircleUser") — Account
+  user: () => _icoSvg([
+    h('circle', { cx: 12, cy: 12, r: 10 }),
+    h('circle', { cx: 12, cy: 10, r: 3 }),
+    h('path',   { d: 'M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662' }),
+  ]),
+  // scroll-text (Lucide "ScrollText") — Audit log
+  scroll: () => _icoSvg([
+    h('path', { d: 'M15 12h-5' }),
+    h('path', { d: 'M15 8h-5' }),
+    h('path', { d: 'M19 17V5a2 2 0 0 0-2-2H4' }),
+    h('path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }),
+  ]),
 };
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
@@ -606,6 +679,128 @@ function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
     className: 'icon-btn' + (danger ? ' danger' : ''),
     title: label, 'aria-label': label,
   }, Ico[icon]?.());
+}
+
+// ── empty-state art ────────────────────────────────────────────────
+// Floating isometric pieces for the "nothing here yet" moments, ported from
+// the "ASCII Sandbox Art" Claude Design project (set 4x, floating minimal).
+// Every fill/stroke reads an --ea-* custom property declared on the .ea
+// wrapper in globals.css, so one set of SVGs carries both the dark palette
+// and the designer's light variant under .pt-light.
+const _eaStyle = (fill, stroke, w) => ({
+  ...(fill ? { fill: `var(${fill})` } : { fill: 'none' }),
+  ...(stroke ? { stroke: `var(${stroke})`, strokeWidth: w ?? 1 } : {}),
+});
+
+// Voxel renderer — isometric unit cubes in two passes: a fat-stroked
+// silhouette underlay (only its outer edge survives) below shaded faces with
+// no internal grid lines. Geometry is verbatim from the design project.
+function eaVoxelSvg(cells, maxH) {
+  const w = 13, vh2 = 7, z = 13;
+  const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  const faces = sorted.map((c) => {
+    const l = c.l || 0;
+    const cx = (c.x - c.y) * w, cy = (c.x + c.y) * vh2 - l * z;
+    minX = Math.min(minX, cx - w); maxX = Math.max(maxX, cx + w);
+    minY = Math.min(minY, cy - z); maxY = Math.max(maxY, cy + 2 * vh2);
+    return {
+      p: c.p,
+      top:   `${cx},${cy - z} ${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx - w},${cy + vh2 - z}`,
+      left:  `${cx - w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx - w},${cy + vh2}`,
+      right: `${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx + w},${cy + vh2}`,
+    };
+  });
+  const face = (points, v, sw) => h('polygon', { points, style: { fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw } });
+  const under = faces.map((f, i) => h('g', { key: 'u' + i },
+    face(f.left,  f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+    face(f.right, f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+    face(f.top,   f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+  ));
+  const over = faces.map((f, i) => h('g', { key: 'o' + i },
+    face(f.left,  f.p ? '--ea-vox-l-p' : '--ea-vox-l', 1),
+    face(f.right, f.p ? '--ea-vox-r-p' : '--ea-vox-r', 1),
+    face(f.top,   f.p ? '--ea-vox-t-p' : '--ea-vox-t', 1),
+  ));
+  const pad = 6;
+  const vw = maxX - minX + 2 * pad, vh = maxY - minY + 2 * pad;
+  const s = Math.min(0.72, (maxH || 118) / vh, 210 / vw);
+  return h('svg', {
+    width: Math.round(vw * s), height: Math.round(vh * s),
+    viewBox: `${minX - pad} ${minY - pad} ${vw} ${vh}`, fill: 'none',
+  }, under.concat(over));
+}
+
+const EaArt = {
+  // sandboxes — isometric cube, purple right face
+  cube: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('polygon', { points: '70,6 106,25 70,44 34,25',   style: _eaStyle('--ea-top', '--ea-line') }),
+    h('polygon', { points: '34,25 70,44 70,84 34,65',   style: _eaStyle('--ea-left', '--ea-line') }),
+    h('polygon', { points: '106,25 106,65 70,84 70,44', style: _eaStyle('--ea-p-face', '--ea-p-line') }),
+  ),
+  // volumes — database cylinder with an activity dot
+  db: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('path', { d: 'M38 22 C38 14 52 8 70 8 C88 8 102 14 102 22 L102 66 C102 74 88 80 70 80 C52 80 38 74 38 66 Z', style: _eaStyle('--ea-left', '--ea-line') }),
+    h('ellipse', { cx: 70, cy: 22, rx: 32, ry: 13, style: _eaStyle('--ea-top', '--ea-line') }),
+    h('path', { d: 'M38 44 C38 52 52 58 70 58 C88 58 102 52 102 44', style: _eaStyle(null, '--ea-line-dim') }),
+    h('circle', { cx: 92, cy: 63, r: 3, style: _eaStyle('--ea-accent') }),
+  ),
+  // api keys — the voxel key
+  key: () => {
+    const cells = [];
+    [[1, 0], [2, 0], [3, 0], [0, 1], [4, 1], [0, 2], [4, 2], [0, 3], [4, 3], [1, 4], [2, 4], [3, 4]]
+      .forEach(([x, y]) => cells.push({ x, y }));
+    for (let x = 5; x <= 14; x++) cells.push({ x, y: 2 });
+    cells.push({ x: 9, y: 3 }, { x: 11, y: 3 }, { x: 11, y: 4 }, { x: 14, y: 3, p: 1 }, { x: 14, y: 4, p: 1 });
+    return eaVoxelSvg(cells, 118);
+  },
+  // webhooks — signal arcs radiating from a hub
+  radar: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('circle', { cx: 70, cy: 44, r: 10, style: _eaStyle('--ea-top', '--ea-line', 1.5) }),
+    h('circle', { cx: 70, cy: 44, r: 3, style: _eaStyle('--ea-accent') }),
+    h('path', { d: 'M70 24 A20 20 0 0 1 90 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
+    h('path', { d: 'M70 12 A32 32 0 0 1 102 44', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('path', { d: 'M70 64 A20 20 0 0 1 50 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
+    h('path', { d: 'M70 76 A32 32 0 0 1 38 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+  ),
+  // templates — three stacked layers, the top edged purple
+  layers: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('polygon', { points: '70,50 106,66 70,82 34,66', style: _eaStyle('--ea-left', '--ea-line') }),
+    h('polygon', { points: '70,30 106,46 70,62 34,46', style: _eaStyle('--ea-mid', '--ea-line') }),
+    h('polygon', { points: '70,10 106,26 70,42 34,26', style: _eaStyle('--ea-top', '--ea-p-line') }),
+  ),
+  // billing — tilted card with masked lines and an accent dot
+  card: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('g', { transform: 'rotate(12 70 44)' },
+      h('rect', { x: 34, y: 20, width: 72, height: 46, rx: 6, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
+      h('rect', { x: 42, y: 30, width: 34, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
+      h('rect', { x: 42, y: 43, width: 56, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
+      h('circle', { cx: 98, cy: 33, r: 3, style: _eaStyle('--ea-accent') }),
+    ),
+  ),
+};
+
+// Shared empty-state block: floating art over a pulsing ground shadow, then
+// the "nothing yet" line, a muted hint, and an optional action. `delay`
+// carries the design's stagger offsets so pieces never bob in sync.
+function EmptyState({ art, delay = 0, title, hint, action }) {
+  const dl = delay ? { animationDelay: delay + 's' } : {};
+  return h('div', { className: 'ea flex flex-col items-center' },
+    h('div', { className: 'flex flex-col items-center' },
+      h('div', { className: 'ea-float', style: dl }, art),
+      // Shadow tucked to the piece's base (negative margin eats the art SVG's
+      // bottom whitespace) so the float reads as one grounded object, not a
+      // cube with a stray smudge floating below it.
+      h('svg', { width: 140, height: 16, viewBox: '0 0 140 16', style: { marginTop: '-10px' } },
+        h('ellipse', {
+          cx: 70, cy: 8, rx: 30, ry: 5, className: 'ea-shadow',
+          style: { fill: 'var(--ea-shadow)', opacity: 'var(--ea-shadow-hi)', transformOrigin: '70px 8px', ...dl },
+        })),
+    ),
+    h('div', { className: 'text-[14px] text-zinc-400 mt-3' }, title),
+    hint && h('div', { className: 'text-[12px] text-zinc-600 mt-1' }, hint),
+    action && h('div', { className: 'mt-5' }, action),
+  );
 }
 
 // Polls `fn` every `intervalMs` while the document is visible and the deps
@@ -848,12 +1043,11 @@ function Login({ onAuthed }) {
   return h('div', { className: 'min-h-screen flex items-center justify-center px-5' },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
       h('div', { className: 'flex items-center gap-2 mb-1 text-brand-500' },
-        h('span', { className: 'bg-brand-500 block', style: { width: 13, height: 13 } }),
+        h('span', { className: 'logo-mark', style: { width: 13, height: 13 } }),
         h('span', { className: 'text-zinc-100 font-medium' }, 'Platinum'),
       ),
       h('div', { className: 'text-[13px] text-zinc-500 mb-5' },
-        mode === 'login' ? 'Sign in to your account.'
-                         : 'Create an account — a personal org is created automatically.'),
+        mode === 'login' ? 'Sign in to your account.' : 'Create your account.'),
 
       h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
         tab('login', 'Sign in'),
@@ -908,11 +1102,11 @@ function Login({ onAuthed }) {
           oauthProviders.includes('google') && h('button', {
             disabled: busy, onClick: () => oauthSignIn('google'),
             className: 'frame frame-hover px-3 py-2 text-[13px] flex items-center justify-center gap-2',
-          }, h('span', { className: 'text-zinc-300' }, '🔑 Continue with Google')),
+          }, h('span', { className: 'text-zinc-300' }, 'Continue with Google')),
           oauthProviders.includes('github') && h('button', {
             disabled: busy, onClick: () => oauthSignIn('github'),
             className: 'frame frame-hover px-3 py-2 text-[13px] flex items-center justify-center gap-2',
-          }, h('span', { className: 'text-zinc-300' }, '⌥ Continue with GitHub')),
+          }, h('span', { className: 'text-zinc-300' }, 'Continue with GitHub')),
         ),
       ),
 
@@ -927,7 +1121,7 @@ function Login({ onAuthed }) {
         }, 'Create an account'),
       ),
       mode === 'login' && !signupsOpen && h('div', { className: 'text-center text-[12px] mt-4 frame border-amber-900/40 bg-amber-950/20 px-3 py-2' },
-        h('div', { className: 'text-amber-300' }, '✨ Sign-ups coming soon'),
+        h('div', { className: 'text-amber-300' }, 'Sign-ups coming soon'),
         h('div', { className: 'text-zinc-500 mt-1' }, 'We\'re onboarding teams in waves. Already invited? Sign in above.'),
       ),
       mode === 'signup' && h('div', { className: 'text-center text-[12px] text-zinc-500 mt-4' },
@@ -1042,26 +1236,28 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
   // Cluster/fleet management lives on /_admin/ for operators — not here. End
   // users (even admin ones) don't need to think about which host their sandbox
   // lands on; that's the scheduler's job.
+  // Each item is [hashKey, label, iconKey] — iconKey resolves against `Ico`.
   const groups = [
     ['Compute', [
-      ['sandboxes', 'Compute units'],
-      ['templates', 'Templates'],
-      ['volumes',   'Volumes'],
+      ['sandboxes', 'Sandboxes', 'box'],
+      ['templates', 'Templates',     'layers'],
+      ['volumes',   'Volumes',       'disk'],
     ]],
     ['Developers', [
-      ['apikeys',  'API Keys'],
-      ['webhooks', 'Webhooks'],
+      ['apikeys',  'API Keys',  'key'],
+      ['webhooks', 'Webhooks',  'webhook'],
     ]],
     ['Team', [
-      ['organization', 'Organization'],
-      ['members',      'Members'],
+      ['organization', 'Organization', 'building'],
+      ['members',      'Members',      'users'],
+      ['audit',        'Audit log',    'scroll'],
     ]],
     ['Billing', [
-      ['billing', 'Billing'],
-      ['limits',  'Limits'],
+      ['billing', 'Billing', 'card'],
+      ['limits',  'Limits',  'gauge'],
     ]],
     ['Account', [
-      ['account', 'Account'],
+      ['account', 'Account', 'user'],
     ]],
   ];
   const orgs = me?.orgs ?? [];
@@ -1085,7 +1281,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
   }, [orgMenuOpen]);
   return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-hidden flex flex-col' },
     h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 gap-2 flex-shrink-0' },
-      h('span', { className: 'bg-brand-500 block', style: { width: 14, height: 14 } }),
+      h('span', { className: 'logo-mark', style: { width: 14, height: 14 } }),
       h('span', { className: 'text-zinc-100 font-medium text-[15px]' }, 'Platinum'),
     ),
     h('div', { className: 'p-4 border-b border-zinc-900 flex-shrink-0' },
@@ -1103,7 +1299,6 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
           className: 'w-full text-left frame frame-hover px-2 py-1.5 flex items-center justify-between text-[12px]',
         },
           h('span', { className: 'truncate' },
-            h('span', { className: 'text-zinc-500 mr-1' }, 'org'),
             h('span', { className: 'text-zinc-200' }, activeOrg.name),
           ),
           h('span', { className: 'text-zinc-500 ml-2' }, orgMenuOpen ? '▾' : '▸'),
@@ -1142,14 +1337,21 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
       groups.map(([header, items]) =>
         h('div', { key: header, className: 'mb-2' },
           h('div', { className: 'px-4 pt-2 pb-1 text-[11px] uppercase tracking-wider text-zinc-600' }, header),
-          items.map(([k, label]) =>
+          items.map(([k, label, icon]) =>
             h('button', {
               key: k,
               onClick: () => onTab(k),
               className:
-                'w-full text-left px-4 py-1.5 text-[14px] ' +
-                (tab === k ? 'bg-brand-500/10 text-brand-400 border-l-2 border-brand-500' : 'text-zinc-400 hover:text-zinc-100'),
-            }, label),
+                'w-full text-left py-1.5 text-[14px] flex items-center gap-2.5 ' +
+                // active state adds a 2px left border, so trim 2px of left pad
+                // there to keep the icon column aligned across active/inactive.
+                (tab === k
+                  ? 'bg-brand-500/10 text-brand-400 border-l-2 border-brand-500 pl-[14px] pr-4'
+                  : 'text-zinc-400 hover:text-zinc-100 px-4'),
+            },
+              h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
+              h('span', { className: 'truncate' }, label),
+            ),
           ),
         ),
       ),
@@ -1245,7 +1447,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     const transitionVerb = { pause: 'pausing', resume: 'resuming', fork: 'forking', archive: 'archiving' }[op] ?? op;
     try {
       await api.post(`/v1/sandboxes/${id}/${op}`, {});
-      toast.success(`${transitionVerb} ${id.slice(0, 18)}… — state catches up in a few seconds`);
+      toast.success(`${transitionVerb} ${id.slice(0, 18)}…`);
       // Optimistically mark the row in a transition state so the badge updates
       // before the next 4 s poll tick. refresh() right after picks up reality.
       setData(d => ({ ...d, rows: d.rows.map(s => s.id === id
@@ -1257,9 +1459,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const del = async (id) => {
     // Two-step: require typing "delete" to avoid one-click oblivion.
     if (!await confirm({
-      title: 'Delete compute unit?',
+      title: 'Delete sandbox?',
       subtitle: id,
-      body: 'The unit is torn down and its disk is freed. This is irreversible.',
+      body: 'The sandbox and its disk are permanently deleted.',
       confirmWord: 'delete', confirmLabel: 'Delete', danger: true,
     })) return;
     try {
@@ -1283,7 +1485,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   };
   const rename = async (s) => {
     await confirm({
-      title: 'Rename compute unit',
+      title: 'Rename sandbox',
       subtitle: s.id,
       body: 'Optional display name. Leave blank to clear it — the id is shown instead.',
       input: {
@@ -1291,7 +1493,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         placeholder: 'my-sandbox',
         defaultValue: s.name || '',
         maxLength: 63,
-        hint: 'Unique among your active units · reusable once one is destroyed',
+        hint: 'Must be unique among your active sandboxes',
         validate: validateSbxName,
       },
       confirmLabel: 'Save',
@@ -1333,13 +1535,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   };
   const sweepFailed = async () => {
     if (!await confirm({
-      title: `Clear ${failedCount} failed-start compute unit${failedCount === 1 ? '' : 's'}?`,
-      body: 'They never started so this just hides the rows. Compute capacity was already released.',
+      title: `Clear ${failedCount} failed sandbox${failedCount === 1 ? '' : 'es'}?`,
+      body: 'They never started — clearing removes the rows and frees their capacity.',
       confirmLabel: 'Clear', danger: true,
     })) return;
     try {
       const r = await api.post('/v1/sandboxes/sweep-failed', {});
-      toast.success(`cleared ${r.swept} failed compute unit${r.swept === 1 ? '' : 's'}`);
+      toast.success(`cleared ${r.swept} failed sandbox${r.swept === 1 ? '' : 'es'}`);
       await refresh();
     } catch { /* toasted */ }
   };
@@ -1360,10 +1562,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   });
 
   return h(React.Fragment, null,
-    // Clean toolbar — search · state filter · spawn (opens modal).
+    // Clean toolbar — full-width search · state filter · new sandbox. The tab
+    // description renders above this row (App shell), like the no-toolbar tabs.
     h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
       h('div', { className: 'flex-1 min-w-[260px]' },
-        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search id · template · ip · metadata…' }),
+        h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search sandboxes…' }),
       ),
       h('select', {
         value: stateFilter, onChange: e => setStateFilter(e.target.value),
@@ -1374,7 +1577,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       ),
       h('button', {
         onClick: () => setSpawnOpen(true), className: 'btn-primary whitespace-nowrap',
-      }, '+ Spawn compute unit'),
+      }, '+ New sandbox'),
     ),
     spawnModal,
 
@@ -1383,9 +1586,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // now it's an amber strip across the top of the list.
     failedCount > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2 mb-3 flex items-center justify-between gap-3' },
       h('span', { className: 'text-[12px] text-amber-300' },
-        '⚠ ', h('strong', { className: 'font-medium' }, failedCount), ' compute unit',
-        failedCount === 1 ? ' ' : 's ', 'failed to start.',
-        h('span', { className: 'text-amber-500/70 ml-2' }, 'Capacity is held until they\'re cleared.'),
+        h('strong', { className: 'font-medium' }, failedCount), ' sandbox',
+        failedCount === 1 ? ' ' : 'es ', 'failed to start.',
+        h('span', { className: 'text-amber-400 ml-2' }, 'Capacity is held until they\'re cleared.'),
       ),
       h('button', { onClick: sweepFailed, className: 'text-[12px] px-2.5 py-1 frame frame-hover text-amber-200 hover:text-amber-100 whitespace-nowrap' },
         'Clear all ' + failedCount),
@@ -1395,16 +1598,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // restart at the deadline and resume automatically on another host.
     maint.length > 0 && h('div', { className: 'frame border-sky-900/60 bg-sky-950/15 px-3 py-2 mb-3' },
       h('span', { className: 'text-[12px] text-sky-300' },
-        '🛠 ', h('strong', { className: 'font-medium' }, maint.length), ' compute unit',
-        maint.length === 1 ? ' is' : 's are', ' scheduled to restart for host maintenance ',
+        h('strong', { className: 'font-medium' }, maint.length), ' sandbox',
+        maint.length === 1 ? ' is' : 'es are', ' scheduled to restart for host maintenance ',
         h('strong', { className: 'font-medium' }, relRestart(soonestRestart)), '.',
-        h('span', { className: 'text-sky-500/70 ml-2' }, 'They resume automatically on another host — no action needed.'),
-        maint[0].reason ? h('span', { className: 'text-sky-500/60 ml-2 italic' }, '“' + maint[0].reason + '”') : null,
+        h('span', { className: 'text-sky-400 ml-2' }, 'They resume automatically on another host — no action needed.'),
+        maint[0].reason ? h('span', { className: 'text-sky-400 ml-2 italic' }, '“' + maint[0].reason + '”') : null,
       ),
-    ),
-
-    h('div', { className: 'flex items-center justify-between text-[11px] text-zinc-600 mb-3' },
-      h('span', null, data.total, ' compute unit', data.total === 1 ? '' : 's', ' · auto-refresh 4 s · paused when tab hidden'),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -1432,17 +1631,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
           loading && sorted.length === 0
             ? h('tr', null, h('td', { colSpan: 12, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 12, className: 'py-16 text-center' },
+              ? h('tr', null, h('td', { colSpan: 12, className: 'py-10 text-center' },
                   data.total === 0
-                    ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
-                        h('div', { className: 'text-[14px] text-zinc-400' }, 'No compute units yet.'),
-                        h('div', { className: 'text-[12px] text-zinc-600 mb-2' },
-                          'Spawn one in <1 s — it boots a Cloud Hypervisor microVM with the chosen template.'),
-                        h('button', {
-                          onClick: () => setSpawnOpen(true),
-                          className: 'btn-primary',
-                        }, '+ Spawn compute unit'),
-                      )
+                    ? h(EmptyState, {
+                        art: EaArt.cube(),
+                        title: 'No sandboxes yet.',
+                        hint: 'spawn one to get started',
+                      })
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
               : sorted.map(s => {
@@ -1455,7 +1650,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                       onClick: () => rename(s),
                       title: s.name ? 'rename — click to edit' : 'add a name',
                       className: 'text-left truncate w-full ' + (s.name
-                        ? 'text-zinc-200 hover:text-white'
+                        ? 'text-zinc-200 hover:text-zinc-50'
                         : 'text-zinc-600 hover:text-zinc-400 italic'),
                     }, s.name || '—'),
                   ),
@@ -1465,7 +1660,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     (s.metadata && s.metadata.maintenance) ? h('span', {
                       className: 'badge border-sky-700 text-sky-400 ml-1',
                       title: 'scheduled to restart for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically on another host' + (s.metadata.maintenance.reason ? ' · ' + s.metadata.maintenance.reason : ''),
-                    }, '🛠 ' + relRestart(Number(s.metadata.maintenance.restartAfter))) : null,
+                    }, 'restarts ' + relRestart(Number(s.metadata.maintenance.restartAfter))) : null,
                   ),
                   h('td', null,
                     s.type === 'ephemeral'
@@ -1475,7 +1670,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                         }, 'ephemeral')
                       : h('span', {
                           className: 'badge border-zinc-700 text-zinc-400',
-                          title: 'no auto-lifecycle — kept around until you delete',
+                          title: 'kept until you delete it',
                         }, 'persistent'),
                   ),
                   h('td', { className: 'text-zinc-400 text-[13px]' }, s.templateName || s.template_name || s.template || '—'),
@@ -1488,7 +1683,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     const pct = Number(r.cpuPct);
                     const mem = r.memCurrentBytes != null ? (r.memCurrentBytes / (1024 * 1024 * 1024)).toFixed(1) + 'G' : '';
                     const col = pct >= 80 ? 'text-red-400' : pct >= 40 ? 'text-amber-400' : 'text-zinc-300';
-                    return h('span', { title: 'live cgroup cpu% · resident mem (≤30s old)' },
+                    return h('span', { title: 'live CPU and memory usage' },
                       h('span', { className: col }, pct.toFixed(0) + '%'),
                       mem ? h('span', { className: 'text-zinc-600' }, ' · ' + mem) : null);
                   })()),
@@ -1496,15 +1691,15 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   h('td', { className: 'text-right text-zinc-500 text-[13px] tabular-nums' }, portCount || '—'),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(s.createdAt || s.created_at)),
                   h('td', { className: 'text-right whitespace-nowrap' },
-                    s.state === 'running' && h(IconBtn, { icon: 'ports',  label: 'exposed ports',          onClick: () => setPortsFor(s) }),
-                    s.state === 'running' && h(IconBtn, { icon: 'shell',  label: 'open shell',             onClick: () => onTerminal(s) }),
-                    s.state === 'running' && h(IconBtn, { icon: 'files', label: 'browse share (virtio-fs)', onClick: () => setFilesFor(s) }),
-                    s.state === 'running' && h(IconBtn, { icon: 'camera', label: 'snapshots',              onClick: () => setSnapsFor(s) }),
-                    s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause compute unit',     onClick: () => act(s.id, 'pause') }),
-                    s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume compute unit',    onClick: () => act(s.id, 'resume') }),
-                    s.state === 'running' && h(IconBtn, { icon: 'fork',   label: 'fork (snapshot+clone)',  onClick: () => act(s.id, 'fork') }),
-                    h(IconBtn, { icon: 'edit',  label: 'rename compute unit', onClick: () => rename(s) }),
-                    h(IconBtn, { icon: 'trash', label: 'delete compute unit', onClick: () => del(s.id), danger: true }),
+                    s.state === 'running' && h(IconBtn, { icon: 'ports',  label: 'ports',     onClick: () => setPortsFor(s) }),
+                    s.state === 'running' && h(IconBtn, { icon: 'shell',  label: 'terminal',  onClick: () => onTerminal(s) }),
+                    s.state === 'running' && h(IconBtn, { icon: 'files',  label: 'files',     onClick: () => setFilesFor(s) }),
+                    s.state === 'running' && h(IconBtn, { icon: 'camera', label: 'snapshots', onClick: () => setSnapsFor(s) }),
+                    s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause',     onClick: () => act(s.id, 'pause') }),
+                    s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume',    onClick: () => act(s.id, 'resume') }),
+                    s.state === 'running' && h(IconBtn, { icon: 'fork',   label: 'fork',      onClick: () => act(s.id, 'fork') }),
+                    h(IconBtn, { icon: 'edit',  label: 'rename', onClick: () => rename(s) }),
+                    h(IconBtn, { icon: 'trash', label: 'delete', onClick: () => del(s.id), danger: true }),
                   ),
                 );
               }),
@@ -1541,7 +1736,21 @@ function ShareFilesModal({ api, sandbox, onClose }) {
   const [rows, setRows] = useState(null);
   const [err, setErr]   = useState('');
   const [busy, setBusy] = useState(false);
+  // Max bytes the share `put` accepts in one upload. The server rejects oversize
+  // on Content-Length, but that abort surfaces through the dashboard proxy as a
+  // confusing 500 — so we pre-check file.size here and never send it. Seeded
+  // from /share/info (max_put_bytes); the 128 MiB fallback matches the server
+  // default if the fetch fails or info is stale.
+  const [maxPut, setMaxPut] = useState(128 * 1024 * 1024);
   const fileInputRef    = React.useRef(null);
+
+  useEffect(() => {
+    let live = true;
+    api.get(`/v1/sandboxes/${sandbox.id}/share/info`, { quiet: true })
+      .then((info) => { if (live && info?.max_put_bytes > 0) setMaxPut(info.max_put_bytes); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [api, sandbox.id]);
 
   // Switch mode → reset cwd to that mode's natural root.
   const switchMode = (m) => { setMode(m); setRows(null); setErr(''); setCwd(m === 'guest' ? '/workspace' : ''); };
@@ -1625,14 +1834,25 @@ function ShareFilesModal({ api, sandbox, onClose }) {
   };
   const upload = async (files) => {
     if (!files || files.length === 0) return;
+    // Pre-check size: an over-limit upload is rejected by the server on
+    // Content-Length, but that surfaces through the proxy as a 500. Reject it
+    // here with a clear message and never send it.
+    const all = Array.from(files);
+    const tooBig = all.filter((f) => f.size > maxPut);
+    if (tooBig.length) {
+      const names = tooBig.map((f) => `${f.name} (${fmtBytes(f.size)})`).join(', ');
+      toast.error(`too large — max ${fmtBytes(maxPut)} per file: ${names}`);
+    }
+    const ok = all.filter((f) => f.size <= maxPut);
+    if (ok.length === 0) return;
     setBusy(true);
     try {
-      for (const f of files) {
+      for (const f of ok) {
         const dest = u.childPath(f.name);
         const r = await u.putReq(dest, f);
         if (!r.ok) throw new Error(`upload ${f.name}: ${r.status} ${r.statusText}`);
       }
-      toast.success(`uploaded ${files.length} file${files.length === 1 ? '' : 's'}`);
+      toast.success(`uploaded ${ok.length} file${ok.length === 1 ? '' : 's'}`);
       await refresh();
     } catch (e) { toast.error(String(e?.message || e)); } finally { setBusy(false); }
   };
@@ -1673,8 +1893,8 @@ function ShareFilesModal({ api, sandbox, onClose }) {
   return h(Modal, {
     title: `Files · ${sandbox.id}`,
     subtitle: mode === 'guest'
-      ? 'Browse the running guest filesystem over vsock. Paths are absolute (/etc, /workspace, …).'
-      : '/mnt/pt-share — explicit host↔guest exchange dir (virtio-fs). Drop files to upload.',
+      ? 'Browse and manage files inside the sandbox.'
+      : 'Shared folder at /mnt/pt-share — drop files to upload.',
     onClose, wide: true,
     footer: h(React.Fragment, null,
       h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
@@ -1687,8 +1907,8 @@ function ShareFilesModal({ api, sandbox, onClose }) {
   },
     h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2', style: { minHeight: 360 } },
       h('div', { className: 'flex items-center gap-2 mb-1' },
-        tabBtn('guest', 'Guest filesystem'),
-        tabBtn('share', 'Share (/mnt/pt-share)'),
+        tabBtn('guest', 'Filesystem'),
+        tabBtn('share', 'Shared folder'),
       ),
       // Clickable breadcrumb. Each segment jumps to that level — no .. button.
       // Guest mode: absolute paths starting at `/`; share mode: relative under share root.
@@ -1705,7 +1925,7 @@ function ShareFilesModal({ api, sandbox, onClose }) {
               ? 'text-zinc-200 cursor-default'
               : 'text-zinc-400 hover:text-brand-300 hover:underline cursor-pointer'),
           }, label);
-          const sep = (key) => h('span', { key: 'sep-' + key, className: 'text-zinc-700' }, '/');
+          const sep = (key) => h('span', { key: 'sep-' + key, className: 'text-zinc-600' }, '/');
           const out = [crumb(rootLabel, rootCwd, parts.length === 0)];
           let acc = mode === 'guest' ? '' : '';
           parts.forEach((p, i) => {
@@ -1723,8 +1943,8 @@ function ShareFilesModal({ api, sandbox, onClose }) {
           : rows.length === 0
             ? h('div', { className: 'p-8 text-center text-zinc-500 text-[12px]' },
                 mode === 'guest'
-                  ? 'Empty directory. Drop files to upload (writes to the guest FS over vsock).'
-                  : 'Empty. The share starts empty by design — it\'s an explicit exchange dir, not a mirror of the guest. Drop files here to push them to /mnt/pt-share, or write to /mnt/pt-share from inside the guest.')
+                  ? 'Empty directory. Drop files here to upload.'
+                  : 'Empty. Files dropped here appear at /mnt/pt-share inside the sandbox.')
             : h('table', { className: 'w-full data-table' },
                 h('thead', { className: 'bg-zinc-950 text-zinc-500' },
                   h('tr', null,
@@ -1747,10 +1967,6 @@ function ShareFilesModal({ api, sandbox, onClose }) {
                   )),
                 )),
       ),
-      h('div', { className: 'text-[11px] text-zinc-600' },
-        mode === 'guest'
-          ? 'Guest filesystem via vsock RPC — paths are absolute. Files written here land inside the running VM.'
-          : 'Bypasses vsock — file ops hit the host-side virtio-fs share directly. Works while the compute unit is paused too.'),
     ),
   );
 }
@@ -1782,7 +1998,7 @@ function SnapshotsModal({ api, sandbox, onClose }) {
   const restore = async (sid) => {
     if (!await confirm({
       title: 'Restore from snapshot?',
-      body: `Compute unit ${sandbox.id}\nfrom snapshot ${sid}\n\nLive in-VM state (RAM, running processes, scratch files) will be REPLACED with the snapshot. Volumes stay attached.`,
+      body: `Sandbox ${sandbox.id}\nfrom snapshot ${sid}\n\nThe sandbox's live state (memory, running processes, scratch files) is replaced with the snapshot. Volumes stay attached.`,
       confirmLabel: 'Restore', danger: true,
     })) return;
     try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); onClose(); }
@@ -1791,7 +2007,7 @@ function SnapshotsModal({ api, sandbox, onClose }) {
   return h(Modal, { title: `Snapshots · ${sandbox.id}`, onClose, wide: true },
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex justify-between items-center mb-3' },
-      h('div', { className: 'text-[12px] text-zinc-500' }, 'Each snapshot saves CPU + RAM + disk state. Signed (Ed25519) so /restore can verify before booting.'),
+      h('div', { className: 'text-[12px] text-zinc-500' }, 'A snapshot captures the full state of the sandbox — restore it at any time.'),
       h('button', { onClick: take, disabled: busy, className: 'btn-primary text-[12px]' }, busy ? 'snapshotting…' : '+ snapshot now'),
     ),
     rows == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading…')
@@ -1815,7 +2031,7 @@ function SnapshotsModal({ api, sandbox, onClose }) {
 }
 
 // ── ports / network expose modal ──────────────────────────────────
-// Mirrors Daytona's "Preview URLs" UX. Lists currently-exposed ports
+// "Preview URLs" UX. Lists currently-exposed ports
 // with their public URL + copy button. Form to add a new port (number,
 // public toggle, optional TTL when private). Reads sandbox metadata
 // for current state, posts/deletes through /v1/sandboxes/:id/expose.
@@ -1895,7 +2111,7 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
 
   return h(Modal, {
     title: 'Exposed ports',
-    subtitle: h('span', null, sandbox.id, ' · in-VM ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
+    subtitle: h('span', null, sandbox.id, ' · ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
     onClose,
     wide: true,
     footer: h('button', { onClick: onClose, className: 'btn-secondary' }, 'close'),
@@ -1951,7 +2167,7 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
             h('label', { className: 'flex items-center gap-1.5 text-[13px] text-zinc-300' },
               h('input', { type: 'radio', checked: pub === true,  onChange: () => setPub(true) }), 'public'),
             h('label', { className: 'flex items-center gap-1.5 text-[13px] text-zinc-300' },
-              h('input', { type: 'radio', checked: pub === false, onChange: () => setPub(false) }), 'private (HMAC token)'),
+              h('input', { type: 'radio', checked: pub === false, onChange: () => setPub(false) }), 'private (token)'),
           ),
         ),
         !pub && h('div', { style: { width: 130 } },
@@ -1961,8 +2177,8 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
         h('button', { type: 'submit', disabled: busy || !port, className: 'btn-primary' }, busy ? 'exposing…' : '+ expose'),
       ),
       h('div', { className: 'text-[11px] text-zinc-600 mt-3 leading-relaxed' },
-        'Public URLs are reachable by anyone who knows the URL. Private URLs require an HMAC token (',
-        h('code', { className: 'text-zinc-400' }, '?t=…'), ') minted at expose-time and validated by the edge proxy. Tokens expire after the TTL.',
+        'Public URLs are reachable by anyone with the link. Private URLs need a token (',
+        h('code', { className: 'text-zinc-400' }, '?t=…'), ') that expires after the TTL.',
       ),
     ),
 
@@ -2164,7 +2380,7 @@ function Templates({ api, me, authedAt }) {
     // be read.
     if (!await confirm({
       title: `Delete template "${name}"?`,
-      body: 'Compute units already running on it keep working; new spawns from this template will fail.',
+      body: 'Sandboxes already running on it keep working; new ones can no longer use it.',
       confirmWord: name, confirmLabel: 'Delete', danger: true,
       action: () => api.del(`/v1/templates/${id}`),
     })) return;
@@ -2184,13 +2400,10 @@ function Templates({ api, me, authedAt }) {
   };
 
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-center gap-3 mb-4' },
-      h('div', { className: 'text-[12px] text-zinc-500 leading-relaxed' },
-        'microVM rootfs images built from any pinned Docker image. New templates take 3–6 min for a 1–2 GiB image.'),
-      h('div', { className: 'ml-auto flex items-center gap-2' },
-        h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search name · image · state…' })),
-        h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new template'),
-      ),
+    h('div', { className: 'flex items-center gap-2 mb-4' },
+      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.templates[1]),
+      h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search templates…' })),
+      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new template'),
     ),
 
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -2212,8 +2425,14 @@ function Templates({ api, me, authedAt }) {
           loading && sorted.length === 0
             ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' },
-                  data.total === 0 ? 'no templates yet — click + new template to build one' : 'no matches'))
+              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center text-zinc-500' },
+                  data.total === 0
+                    ? h(EmptyState, {
+                        art: EaArt.layers(), delay: -2.4,
+                        title: 'No templates yet.',
+                        hint: 'build a template to reuse setups',
+                      })
+                    : 'no matches'))
               : sorted.map(t => {
                 const editable = canMutate(t) && t.state !== 'deprecated' && t.state !== 'building';
                 const deletable = canMutate(t) && t.state !== 'deprecated';
@@ -2263,7 +2482,7 @@ function Templates({ api, me, authedAt }) {
   );
 }
 
-// Pull the most telling line out of a build log for a Daytona-style headline:
+// Pull the most telling line out of a build log for a one-line headline:
 // the last line that reads like an error, else the last non-empty line.
 function salientErrorLine(log) {
   const lines = (log || '').split('\n').map(l => l.trim()).filter(Boolean);
@@ -2296,7 +2515,7 @@ function BuildErrorModal({ api, template, onClose }) {
   const img = t.image || t.base_image || t.baseImage;
   return h(Modal, {
     title: `Build failed · ${t.name}`,
-    subtitle: [img, t.version].filter(Boolean).join(' · ') || `GET /v1/templates/${t.id}`,
+    subtitle: [img, t.version].filter(Boolean).join(' · '),
     onClose, wide: true,
     footer: h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'close'),
   },
@@ -2306,7 +2525,7 @@ function BuildErrorModal({ api, template, onClose }) {
         ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err)
         : logs
           ? h(React.Fragment, null,
-              // Daytona-style headline: the salient error first, full log below.
+              // Headline: the salient error first, full log below.
               h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-3 break-words' }, salientErrorLine(logs)),
               h('div', { className: 'label mb-1' }, 'full build log'),
               h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto frame bg-black px-3 py-2' }, logs))
@@ -2343,7 +2562,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
 
   return h(Modal, {
     title: `Edit ${t.name}`,
-    subtitle: `PATCH /v1/templates/${t.id} · image is immutable (rebuild to change)`,
+    subtitle: 'The base image is fixed — rebuild the template to change it.',
     onClose,
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
@@ -2368,7 +2587,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
           h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
       ),
       h('div', null,
-        h('div', { className: 'label' }, 'ready_cmd (optional shell — must exit 0 for the compute unit to be considered ready)'),
+        h('div', { className: 'label' }, 'ready command (optional — must exit 0 before the sandbox is marked ready)'),
         h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -fsS http://localhost:8000/health', className: 'input font-mono' }),
       ),
       err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
@@ -2421,7 +2640,7 @@ function NewTemplateModal({ api, onClose, onCreated }) {
 
   return h(Modal, {
     title: 'New template',
-    subtitle: 'Build a microVM rootfs from any pinned Docker image. Build runs on a host with capacity (~3-6 min for a 1-2 GiB image, longer for big ones).',
+    subtitle: 'Built from any Docker image. Builds usually take a few minutes.',
     onClose,
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
@@ -2454,7 +2673,7 @@ function NewTemplateModal({ api, onClose, onCreated }) {
         h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
           h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => { setDisk(e.target.value); clearField('default_disk_gb'); }, className: eClass('default_disk_gb') }),
           eHint('default_disk_gb')),
-        h('div', null, h('div', { className: 'label' }, 'rootfs (MiB)'),
+        h('div', null, h('div', { className: 'label' }, 'image size (MiB)'),
           h('input', { type: 'number', min: 256, max: 8192, step: 256, value: size, onChange: e => { setSize(e.target.value); clearField('size_mb'); }, className: eClass('size_mb') }),
           eHint('size_mb')),
       ),
@@ -2473,13 +2692,13 @@ const USAGE_RANGES = [
   { key: '30d', bucket: 'day',  windowMs: 30 * 24 * 60 * 60 * 1000 },
 ];
 const USAGE_METRICS = [
-  { key: 'cost', label: 'Cost', field: 'cost_usd',        color: '#a78bfa',
+  { key: 'cost', label: 'Cost', field: 'cost_usd',        color: '#7c3aed',
     axis: v => '$' + (Number(v) < 1 ? Number(v).toFixed(3) : Number(v).toFixed(2)),
     tip:  v => '$' + Number(v).toFixed(4) },
-  { key: 'cpu',  label: 'CPU',  field: 'cpu_seconds',     color: '#60a5fa',
+  { key: 'cpu',  label: 'CPU',  field: 'cpu_seconds',     color: '#2563eb',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString() + ' core·s' },
-  { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#34d399',
+  { key: 'ram',  label: 'RAM',  field: 'ram_gib_seconds', color: '#059669',
     axis: v => usageShortNum(v),
     tip:  v => Number(v).toLocaleString(undefined, { maximumFractionDigits: 0 }) + ' GiB·s' },
 ];
@@ -2517,17 +2736,18 @@ function usageBucketLabel(iso, bucket) {
 // metric). One bordered group with hairline dividers and a crisp white active
 // segment. Sharp-edged to match the dashboard chrome.
 function Segmented({ options, value, onChange, ariaLabel }) {
-  return h('div', { className: 'inline-flex frame bg-black/40 overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
+  return h('div', { className: 'inline-flex frame bg-black/[0.03] overflow-hidden', role: 'tablist', 'aria-label': ariaLabel },
     options.map((o, i) => h('button', {
       key: o.key, onClick: () => onChange(o.key), role: 'tab', 'aria-selected': value === o.key,
       className: 'px-3 py-1 text-[12px] leading-5 whitespace-nowrap transition-colors ' +
         (i > 0 ? 'border-l border-zinc-800 ' : '') +
-        (value === o.key ? 'bg-zinc-100 text-zinc-900 font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'),
+        (value === o.key ? 'bg-violet-600 text-white font-medium' : 'text-zinc-400 hover:text-zinc-100 hover:bg-black/[0.04]'),
     }, o.label)),
   );
 }
 
 function UsageHistoryChart({ api, authedAt }) {
+  const ct = chartTheme(React.useContext(ChartThemeCtx));
   const [rangeIdx, setRangeIdx] = useState(1); // default 7d
   const [metric, setMetric] = useState('cost');
   const [series, setSeries] = useState(null);
@@ -2575,13 +2795,13 @@ function UsageHistoryChart({ api, authedAt }) {
         )
       : h(ResponsiveContainer, { width: '100%', height: '100%' },
           h(BarChart, { data, margin: { top: 8, right: 8, left: 0, bottom: 0 } },
-            h(CartesianGrid, { strokeDasharray: '3 3', stroke: '#27272a', vertical: false }),
-            h(XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: '#71717a' }, axisLine: { stroke: '#27272a' }, tickLine: false, interval: tickEvery }),
-            h(YAxis, { tick: { fontSize: 11, fill: '#71717a' }, axisLine: false, tickLine: false, width: 56, tickFormatter: m.axis }),
+            h(CartesianGrid, { strokeDasharray: '3 3', stroke: ct.grid, vertical: false }),
+            h(XAxis, { dataKey: 'label', tick: { fontSize: 11, fill: ct.axis }, axisLine: { stroke: ct.grid }, tickLine: false, interval: tickEvery }),
+            h(YAxis, { tick: { fontSize: 11, fill: ct.axis }, axisLine: false, tickLine: false, width: 56, tickFormatter: m.axis }),
             h(Tooltip, {
-              cursor: { fill: '#ffffff08' },
-              contentStyle: { background: '#09090b', border: '1px solid #27272a', borderRadius: 0, fontSize: 12 },
-              labelStyle: { color: '#a1a1aa' },
+              cursor: { fill: ct.cursor },
+              contentStyle: { background: ct.ttBg, border: '1px solid ' + ct.ttBorder, borderRadius: 0, fontSize: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.08)' },
+              labelStyle: { color: ct.ttLabel },
               formatter: v => [m.tip(v), m.label],
             }),
             h(Bar, { dataKey: 'value', fill: m.color, maxBarSize: 44 }),
@@ -2649,7 +2869,7 @@ function CreditsPanel({ api, authedAt, canManage }) {
   const low = balanceUsd != null && balanceUsd <= 0;
   const tile = (selected) =>
     'frame px-3 py-3 text-left transition-colors ' +
-    (selected ? 'border-brand-500 bg-zinc-900/60' : 'frame-hover bg-black hover:bg-zinc-950');
+    (selected ? 'border-brand-500 bg-brand-500/10' : 'frame-hover bg-black hover:bg-zinc-950');
 
   return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
     // ── balance ──
@@ -2872,34 +3092,27 @@ function Billing({ api, authedAt, canManage }) {
   const totalUsd = usage.total_usd ?? usage.totalUsd ?? 0;
 
   const cards = [
-    ['Compute units created',   sbxCreated.toLocaleString()],
-    ['CPU · core-seconds',      cpuSec.toLocaleString()],
-    ['RAM · GiB-seconds',       ramGibSec.toLocaleString(undefined, { maximumFractionDigits: 0 })],
-    ['Billing rows',            totalRows.toLocaleString()],
+    ['Sandboxes created',   sbxCreated.toLocaleString()],
+    ['CPU · core-seconds',  cpuSec.toLocaleString()],
+    ['RAM · GiB-seconds',   ramGibSec.toLocaleString(undefined, { maximumFractionDigits: 0 })],
   ];
 
   return h(React.Fragment, null,
     h(CreditsPanel, { api, authedAt, canManage }),
     // Limits (LimitsPanel) moved to its own "Limits" tab — see routing below.
 
-    h('div', { className: 'text-[13px] text-zinc-500 mb-1' }, 'Rolled up from ',
-      h('code', { className: 'text-zinc-300' }, 'sandbox.create'), ' / ',
-      h('code', { className: 'text-zinc-300' }, 'sandbox.uptime'), ' events (60s sampler).'),
-    since && h('div', { className: 'text-[11px] text-zinc-600 mb-5' }, 'since ',
-      h('code', { className: 'text-zinc-400' }, since.toISOString().slice(0, 19) + 'Z'),
-      ' · ', Math.round((Date.now() - since.getTime()) / 3600_000), 'h window'),
-
     h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6 flex items-baseline gap-4' },
       h('div', null,
         h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
         h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(totalUsd).toFixed(4)),
       ),
-      h('div', { className: 'text-[11px] text-zinc-600 ml-auto' }, 'at the published unit rates'),
+      since && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
+        'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
     ),
 
     h(UsageHistoryChart, { api, authedAt }),
 
-    h('div', { className: 'grid grid-cols-2 md:grid-cols-4 gap-px bg-zinc-900 frame mb-6' },
+    h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-6' },
       cards.map(([label, v]) =>
         h('div', { key: label, className: 'bg-black px-4 py-3.5' },
           h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, label),
@@ -2930,7 +3143,12 @@ function BillingBySandboxTable({ rows }) {
   const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
   if (rows == null) return h('div', { className: 'text-zinc-600 text-[12px] mb-2' }, 'loading…');
-  if (!list.length) return h('div', { className: 'frame text-zinc-600 text-[12px] px-3 py-2 mb-2' }, 'no per-sandbox usage in this window yet');
+  if (!list.length) return h('div', { className: 'frame py-8 mb-2' },
+    h(EmptyState, {
+      art: EaArt.card(), delay: -3,
+      title: 'No usage yet.',
+      hint: 'per-sandbox costs appear here',
+    }));
   return h(React.Fragment, null,
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
@@ -3073,8 +3291,8 @@ function Webhooks({ api, authedAt }) {
       ),
       h('button', { onClick: create, className: 'btn-primary' }, '+ add webhook'),
     ),
-    h('div', { className: 'text-[12px] text-zinc-500 mb-4' }, 'POSTs are HMAC-SHA-256 signed via ',
-      h('code', { className: 'text-zinc-300' }, 'x-pt-signature: sha256=…'), ' so receivers can verify origin.'),
+    h('div', { className: 'text-[12px] text-zinc-500 mb-4' }, 'Deliveries are signed with an ',
+      h('code', { className: 'text-zinc-300' }, 'x-pt-signature'), ' header so you can verify they came from Platinum.'),
     createdSecret && h('div', { className: 'frame p-3 mb-4 border-brand-500/40 bg-brand-500/5' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-brand-500 mb-1' },
         'shown once — copy this secret now'),
@@ -3103,12 +3321,12 @@ function Webhooks({ api, authedAt }) {
           rows == null
             ? h('tr', null, h('td', { colSpan: 5, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 5, className: 'py-12 text-center text-zinc-500' },
-                  h('div', { className: 'mb-1 text-zinc-400' }, 'No webhooks yet.'),
-                  h('div', { className: 'text-[12px] text-zinc-600 max-w-md mx-auto' },
-                    'Add a URL above and Platinum will POST lifecycle events ',
-                    '(sandbox.created / sandbox.state_updated / sandbox.deleted / snapshot.created / ',
-                    'snapshot.removed / template.state_updated) so your service can react.'),
+              ? h('tr', null, h('td', { colSpan: 5, className: 'py-10 text-center' },
+                  h(EmptyState, {
+                    art: EaArt.radar(), delay: -1.8,
+                    title: 'No webhooks yet.',
+                    hint: 'add an endpoint to get events',
+                  }),
                 ))
               : sorted.map(w =>
                 h('tr', { key: w.id, className: w.enabled === false ? 'opacity-60' : '' },
@@ -3222,7 +3440,7 @@ function Volumes({ api, me, authedAt }) {
   const detach = async (id) => {
     if (!await confirm({
       title: 'Detach volume?',
-      body: 'In-flight writes are flushed through the host page cache first (a few seconds). The volume stays allocated and can be re-attached.',
+      body: 'Pending writes are flushed first. The volume keeps its data and can be re-attached.',
       confirmLabel: 'Detach',
     })) return;
     try { await api.post(`/v1/volumes/${id}/detach`, {}); toast.success('detached'); await refresh(); }
@@ -3234,9 +3452,8 @@ function Volumes({ api, me, authedAt }) {
     catch { /* toasted */ }
   };
   return h(React.Fragment, null,
-    h('div', { className: 'flex flex-wrap items-end gap-2 mb-4' },
-      h('div', { className: 'text-[12px] text-zinc-500 mr-auto' },
-        'Persistent ext4 volumes. Attach to a running compute unit at /mnt/data (or any path). Survives compute unit stop / start / delete.'),
+    h('div', { className: 'flex items-center gap-2 mb-4' },
+      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.volumes[1]),
       h('button', {
         onClick: () => { loadSbxs(); setCreateOpen(true); },
         className: 'btn-primary text-[12px]',
@@ -3253,7 +3470,12 @@ function Volumes({ api, me, authedAt }) {
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows == null ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
-          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' }, 'no volumes yet — click + new volume above'))
+          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+              h(EmptyState, {
+                art: EaArt.db(), delay: -0.6,
+                title: 'No volumes yet.',
+                hint: 'create one to persist data',
+              })))
           : rows.map(v => h('tr', { key: v.id },
               h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, v.id),
               h('td', null, h('span', { className: 'badge ' + (v.state === 'attached' ? 'border-emerald-700 text-emerald-400' : v.state === 'available' ? 'border-zinc-700 text-zinc-400' : 'border-amber-700 text-amber-400') }, v.state)),
@@ -3303,7 +3525,7 @@ function VolumeCreateModal({ api, sbxs, onClose, onDone }) {
   };
   return h(Modal, {
     title: 'New volume',
-    subtitle: 'Allocates an ext4 file on the compute unit\'s host. If a compute unit is picked, the volume is also attached + mounted in one call.',
+    subtitle: 'Pick a sandbox to create, attach, and mount the volume in one step.',
     onClose: () => !busy && onClose(),
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-ghost', onClick: onClose, disabled: busy }, 'Cancel'),
@@ -3314,18 +3536,18 @@ function VolumeCreateModal({ api, sbxs, onClose, onDone }) {
   },
     h('div', { className: 'flex flex-col gap-4' },
       h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Attach to compute unit'),
+        h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'Attach to sandbox'),
         h('select', { value: sbxId, onChange: e => setSbxId(e.target.value), className: 'input' },
-          h('option', { value: '' }, 'none — just allocate (manual attach later)'),
+          h('option', { value: '' }, 'none — just create (attach later)'),
           sbxs.length === 0
-            ? h('option', { value: '', disabled: true }, '— no running compute units —')
+            ? h('option', { value: '', disabled: true }, '— no running sandboxes —')
             : sbxs.map(s => h('option', { key: s.id, value: s.id },
                 `${s.id.slice(0, 22)} · ${s.region ?? '—'}`)),
         ),
         h('span', { className: 'text-[11px] text-zinc-600' },
           sbxId
-            ? 'Volume will land on this compute unit\'s host and mount immediately.'
-            : 'No compute unit — you\'ll need to attach later via the table\'s "attach" button.'),
+            ? 'Attached and mounted immediately.'
+            : 'You can attach it later from the volumes table.'),
       ),
       h('div', { className: 'grid grid-cols-2 gap-3' },
         h('label', { className: 'flex flex-col gap-1' },
@@ -3371,15 +3593,14 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
   const sameHostCount = (sandboxes ?? []).filter(s => (s.hostId ?? s.host_id) === volHost).length;
   return h(Modal, { title: `Attach ${volume.id}`, onClose },
     h('div', { className: 'text-[12px] text-zinc-500 mb-3 leading-relaxed' },
-      'Hot-attach via CH ', h('code', { className: 'text-zinc-400' }, 'virtio-blk add-disk'),
-      ' + guest mount (~300 ms). Volumes are host-local in v1, so the compute unit must be on the same host.',
+      'Attaches and mounts in under a second. Volumes live on one host, so the sandbox must be on the same host.',
     ),
-    sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading compute units…')
+    sandboxes == null ? h('div', { className: 'text-zinc-500' }, 'loading sandboxes…')
     : h(React.Fragment, null,
-        h('div', { className: 'label' }, `compute unit (${sameHostCount} on same host · others greyed out)`),
+        h('div', { className: 'label' }, `sandbox (${sameHostCount} on the same host)`),
         h('select', { value: target, onChange: e => setTarget(e.target.value), className: 'input mb-3' },
           sandboxes.length === 0
-            ? h('option', { value: '', disabled: true }, 'no running compute units — spawn one first')
+            ? h('option', { value: '', disabled: true }, 'no running sandboxes')
             : sandboxes.map(s => {
                 const sHost = s.hostId ?? s.host_id;
                 const sameHost = sHost === volHost;
@@ -3388,7 +3609,7 @@ function VolumeAttachModal({ api, volume, onClose, onDone }) {
               }),
         ),
         sameHostCount === 0 && sandboxes.length > 0 && h('div', { className: 'frame border-amber-900/60 bg-amber-950/20 text-amber-300 text-[12px] px-3 py-2 mb-3' },
-          'All your running compute units are on a different host than this volume. Either delete + recreate the volume via "+ new volume" picking one of your compute units, or spawn a fresh compute unit on the volume\'s host.'),
+          'None of your running sandboxes share a host with this volume. Create a new volume and pick the sandbox there instead.'),
         h('div', { className: 'label' }, 'mount path'),
         h('input', { value: mount, onChange: e => setMount(e.target.value), className: 'input mb-4', placeholder: '/mnt/data' }),
         h('div', { className: 'flex justify-end gap-2' },
@@ -3446,10 +3667,10 @@ function Cluster({ api, me, authedAt }) {
     catch { /* toasted */ }
   };
   const delHost = async (id, sandboxCount) => {
-    if (sandboxCount > 0) { toast.error(`drain + delete ${sandboxCount} compute unit(s) first`); return; }
+    if (sandboxCount > 0) { toast.error(`drain + delete ${sandboxCount} sandbox(es) first`); return; }
     if (!await confirm({
       title: 'Remove host from registry?',
-      body: `${id}\n\nUnderlying machine is NOT shut down. Refuses if any compute unit or volume still references it.`,
+      body: `${id}\n\nUnderlying machine is NOT shut down. Refuses if any sandbox or volume still references it.`,
       confirmLabel: 'Remove', danger: true,
     })) return;
     try { await api.del(`/v1/admin/hosts/${id}`); toast.success('removed'); refresh(); }
@@ -3542,7 +3763,7 @@ function Cluster({ api, me, authedAt }) {
                 const pct = host.metadata?.cpu_used_pct;
                 const l1  = host.metadata?.load1;
                 if (pct == null) return h('span', { className: 'text-zinc-600' }, '—');
-                const cls = pct >= 85 ? 'text-red-400' : pct >= 70 ? 'text-amber-400' : 'text-emerald-500';
+                const cls = pct >= 85 ? 'text-red-400' : pct >= 70 ? 'text-amber-400' : 'text-emerald-400';
                 return h('span', null,
                   h('span', { className: cls }, pct.toFixed(0), '%'),
                   l1 != null && h('span', { className: 'text-zinc-600 ml-1' }, '· ld ', l1.toFixed(1)),
@@ -3595,7 +3816,7 @@ function Cluster({ api, me, authedAt }) {
               })()),
               h('td', { className: 'text-zinc-500 text-[12px]' },
                 (host.hb_age_s == null) ? '—' :
-                host.hb_age_s < 60  ? h('span', { className: 'text-emerald-500' }, host.hb_age_s, 's ago') :
+                host.hb_age_s < 60  ? h('span', { className: 'text-emerald-400' }, host.hb_age_s, 's ago') :
                 host.hb_age_s < 300 ? h('span', { className: 'text-amber-400'  }, host.hb_age_s, 's ago') :
                                        h('span', { className: 'text-red-400'    }, Math.floor(host.hb_age_s/60), 'm ago')),
               h('td', { className: 'text-right whitespace-nowrap' },
@@ -3746,6 +3967,107 @@ async function fileToAvatarDataUrl(file, box = 256) {
 // minting/listing/revoking. Pulled out of Account so personal settings and
 // developer credentials don't share one crowded scroll. All logic/JSX is the
 // original Account code, moved verbatim.
+// Audit log — org-facing view over GET /v1/audit. Owner/admin only (the
+// endpoint 403s members; we gate client-side too so a member sees a plain
+// notice, not an error toast + empty table). Server-side pagination via the
+// shared Pager; search + status filter map to the endpoint's q/status params.
+function AuditLog({ api, me, authedAt }) {
+  const canView = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
+  const [data, setData] = useState({ rows: [], total: 0, has_more: false });
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [limit, setLimit]   = useState(50);
+  const [queryRaw, setQuery] = useState('');
+  const query = useDebounced(queryRaw.trim().toLowerCase(), 300);
+  const [status, setStatus] = useState('all');
+  // Reset paging when filters change OR the org switches (authedAt bumps) —
+  // otherwise switching to a smaller org leaves a stranded empty page.
+  useEffect(() => { setOffset(0); }, [query, status, authedAt]);
+  useEffect(() => {
+    if (!canView) return;
+    let live = true;
+    setLoading(true);
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (query) params.set('q', query);
+    if (status !== 'all') params.set('status', status);
+    api.get(`/v1/audit?${params.toString()}`, { quiet: true })
+      .then(r => { if (live) { setData(r); setErr(''); } })
+      .catch(e => { if (live) setErr(String(e?.message || e)); })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [api, authedAt, canView, offset, limit, query, status]);
+
+  if (!canView) {
+    return h('div', { className: 'frame bg-zinc-950/40 p-6 text-[13px] text-zinc-500' },
+      'The audit log is visible to organization owners and admins only.');
+  }
+
+  // NULL-tolerant renderers: rows written before actor/status/source existed
+  // (and system-produced rows) have those fields empty by design.
+  const actorCell = (r) => {
+    const impersonated = r.metadata && r.metadata.impersonated_by;
+    const label = r.actorEmail
+      || ({ api_key: 'API key', admin_token: 'Platform admin', system: 'System' })[r.actorType]
+      || '—';
+    return h('span', null, label,
+      r.actorType === 'api_key' && r.apiKeyId ? h('span', { className: 'text-zinc-600' }, ' · ' + r.apiKeyId.slice(0, 12) + '…') : null,
+      impersonated ? h('span', { className: 'text-amber-500/80', title: 'performed by a platform admin impersonating this user' }, ' (impersonated)') : null,
+    );
+  };
+  const statusBadge = (r) => {
+    const v = r.status || 'ok';
+    const tone = v === 'ok' ? 'b-run' : v === 'denied' ? 'b-arch' : 'b-err';
+    return h('span', { className: 'badge ' + tone }, v);
+  };
+
+  return h(React.Fragment, null,
+    h('div', { className: 'flex items-center justify-end gap-2 mb-4' },
+      h('div', { className: 'flex-1' }),
+      h('div', { style: { width: 280 } }, h(SearchInput, { value: queryRaw, onChange: setQuery, placeholder: 'search actions / resources…' })),
+      h('select', {
+        value: status, onChange: e => setStatus(e.target.value),
+        className: 'frame bg-black px-2 py-1.5 text-[13px]',
+      }, ['all', 'ok', 'denied', 'error'].map(sv => h('option', { key: sv, value: sv }, sv === 'all' ? 'all statuses' : sv))),
+    ),
+
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h('th', { className: 'text-left' }, 'time'),
+            h('th', { className: 'text-left' }, 'action'),
+            h('th', { className: 'text-left' }, 'user'),
+            h('th', { className: 'text-left' }, 'source'),
+            h('th', { className: 'text-left' }, 'status'),
+            h('th', { className: 'text-left' }, 'resource'),
+            h('th', { className: 'text-left' }, 'ip'),
+          ),
+        ),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          loading && data.rows.length === 0
+            ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            : data.rows.length === 0
+              ? h('tr', null, h('td', { colSpan: 7, className: 'py-12 text-center text-zinc-500' },
+                  data.total === 0 && !query && status === 'all' ? 'No audit events yet.' : 'no matches'))
+              : data.rows.map(r => h('tr', { key: r.id },
+                  h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap', title: r.createdAt }, fmtDate(r.createdAt)),
+                  h('td', { className: 'text-zinc-200 font-mono text-[13px]' }, r.action),
+                  h('td', { className: 'text-zinc-400 text-[13px]' }, actorCell(r)),
+                  h('td', { className: 'text-zinc-500 text-[13px]' }, r.source || '—'),
+                  h('td', null, statusBadge(r)),
+                  h('td', { className: 'text-zinc-500 text-[13px] font-mono max-w-[260px] truncate', title: r.resourceId || '' },
+                    r.resourceId ? (r.resourceType ? r.resourceType + ' · ' : '') + r.resourceId : '—'),
+                  h('td', { className: 'text-zinc-600 text-[13px] font-mono' }, r.ip || '—'),
+                )),
+        ),
+      ),
+    ),
+    data.total > 0 && h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+  );
+}
+
 function ApiKeys({ api, me, authedAt }) {
   const [keys, setKeys] = useState([]);
   const [keysErr, setKeysErr] = useState('');
@@ -3798,7 +4120,7 @@ function ApiKeys({ api, me, authedAt }) {
         h(CopyButton, { value: publicApiUrl(), label: 'copy' }),
       ),
       h('div', { className: 'flex items-center gap-2 text-[12px]' },
-        h('span', { className: 'text-zinc-500 w-32' }, 'Compute unit URL pattern'),
+        h('span', { className: 'text-zinc-500 w-32' }, 'Preview URL pattern'),
         h('code', { className: 'flex-1 frame bg-black text-zinc-400 px-2 py-1' }, 'https://<port>-<sbxid>.sbx.' + (publicApiUrl().replace(/^https?:\/\/api\./, '').replace(/^https?:\/\//, ''))),
       ),
     ),
@@ -3808,15 +4130,19 @@ function ApiKeys({ api, me, authedAt }) {
         h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'API keys'),
         activeOrg && h('div', { className: 'text-[11px] text-zinc-600' }, 'scoped to ', h('span', { className: 'text-zinc-400' }, activeOrg.name)),
       ),
-      h('div', { className: 'text-[11px] text-zinc-600 mb-3' },
-        'Keys belong to the active org only. Switch orgs in the sidebar to mint keys for a different one.'),
       h('div', { className: 'space-y-1 mb-3' },
-        keys.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No API keys minted yet.')
+        keys.length === 0
+          ? h('div', { className: 'py-6' },
+              h(EmptyState, {
+                art: EaArt.key(), delay: -1.2,
+                title: 'No API keys yet.',
+                hint: 'generate a key to call the API',
+              }))
           : keys.map(k => h('div', { key: k.id, className: 'flex items-center justify-between text-[13px] py-1' },
               h('div', null,
                 h('span', { className: 'text-zinc-100 mr-2' }, k.name || '(unnamed)'),
                 h('code', { className: 'text-[11px] text-zinc-500' }, k.prefix + '…'),
-                k.revokedAt && h('span', { className: 'ml-2 text-[10px] text-red-500 uppercase' }, 'revoked'),
+                k.revokedAt && h('span', { className: 'ml-2 text-[10px] text-red-400 uppercase' }, 'revoked'),
               ),
               !k.revokedAt && h('button', { onClick: () => revokeKey(k.id), className: 'text-[12px] text-red-400 hover:text-red-300 px-2 py-0.5 frame frame-hover' }, 'revoke'),
             ))),
@@ -3931,8 +4257,6 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
           h('div', { className: 'text-[12px] text-zinc-500 truncate' }, user.email),
         ),
       ),
-      h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
-        'JPG, PNG, WebP or GIF. Photos are cropped square and downscaled before upload.'),
       // Hidden file input driven by the pencil → "Upload photo" item.
       h('input', {
         ref: fileRef, type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif',
@@ -4026,6 +4350,53 @@ function DangerZone({ api, me, onLogout }) {
 }
 
 // ── root app — cookie-only auth, no token state. ─────────────────
+// Theme control — 3-state segmented: light (sun) · system (monitor) · dark
+// (moon), active mode highlighted violet. The light theme is scoped to the
+// authed app; the sign-in screen stays dark regardless. No lucide in this file,
+// so the icons are inline SVGs; the container uses the shared .frame class.
+const ThemeIcon = ({ mode }) => {
+  const p = { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' };
+  if (mode === 'light') return h('svg', p,
+    h('circle', { cx: 12, cy: 12, r: 4 }),
+    h('path', { d: 'M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41' }));
+  if (mode === 'dark') return h('svg', p,
+    h('path', { d: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z' }));
+  return h('svg', p, // system → monitor
+    h('rect', { x: 2, y: 3, width: 20, height: 14, rx: 1 }),
+    h('path', { d: 'M8 21h8M12 17v4' }));
+};
+const ThemeToggle = ({ theme, onSet }) => h('div',
+  { className: 'inline-flex frame overflow-hidden', role: 'group', 'aria-label': 'Color theme' },
+  ['light', 'system', 'dark'].map((m) => h('button', {
+    key: m,
+    onClick: () => onSet(m),
+    title: 'Theme: ' + m,
+    'aria-label': 'Theme: ' + m,
+    'aria-pressed': theme === m,
+    className: 'px-1.5 py-1 transition-colors ' + (theme === m ? 'bg-violet-600 text-white' : 'text-zinc-500 hover:text-zinc-200'),
+  }, h(ThemeIcon, { mode: m }))));
+
+// Per-tab title + one-line description. The title renders in the sticky top
+// bar. Tabs with their own toolbar render the description themselves, inline
+// on the toolbar row (left of the actions); for the rest the App shell shows
+// it as a line above the body — one calm sentence instead of scattered
+// explainer text inside each view.
+const TAB_META = {
+  sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
+  templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
+  volumes:      ['Volumes',      'Persistent storage you can attach to any running sandbox.'],
+  apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
+  webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
+  organization: ['Organization', 'Settings for this organization.'],
+  members:      ['Members',      'People with access to this organization.'],
+  audit:        ['Audit log',    'Who did what in this organization, and when.'],
+  billing:      ['Billing',      'Credits, usage, and costs for this organization.'],
+  limits:       ['Limits',       'Keep spending under control with caps and alerts.'],
+  account:      ['Account',      'Your profile and sign-in settings.'],
+};
+// Tabs whose toolbar row shows the description inline.
+const INLINE_DESC_TABS = new Set(['templates', 'volumes']);
+
 function App() {
   const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true=authed, false=needs login
   const [tab, setTab] = useState(() => {
@@ -4040,6 +4411,36 @@ function App() {
   const [authedAt, setAuthedAt] = useState(0);
   const [terminalFor, setTerminalFor] = useState(null);
   const [inviteHandled, setInviteHandled] = useState(false);
+  // Theme: 'light' | 'system' | 'dark'. First-time default = 'system' (new-user
+  // order system → dark → light: follow the OS; if the OS preference can't be
+  // read, fall back to dark, never light). A stored pt-theme always wins.
+  //
+  // State starts at the SSR-stable defaults ('system' + assume-dark) so the
+  // server pass and the first client (hydration) render agree. Reading
+  // localStorage/matchMedia in the useState initializer would diverge from the
+  // server's render and corrupt hydration (it froze the toggle's DOM state).
+  // A mount effect then reads the stored preference + live OS setting; the authed
+  // shell is gated behind the async auth probe, so the theme resolves before it
+  // paints (no real-world flash).
+  const [theme, setThemeState] = useState('system');
+  const [systemDark, setSystemDark] = useState(true);
+  useEffect(() => {
+    try {
+      const stored = localStorage.getItem('pt-theme');
+      if (stored === 'light' || stored === 'dark' || stored === 'system') setThemeState(stored);
+    } catch {}
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    setSystemDark(mq.matches);
+    const onChange = (e) => setSystemDark(e.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+  const setTheme = (mode) => {
+    setThemeState(mode);
+    try { localStorage.setItem('pt-theme', mode); } catch {}
+  };
+  const resolvedTheme = theme === 'light' ? 'light' : theme === 'dark' ? 'dark' : (systemDark ? 'dark' : 'light');
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {
@@ -4153,33 +4554,33 @@ function App() {
   else if (tab === 'limits')    body = h(LimitsPanel, { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
   else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
-  else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, onSwitchOrg: switchOrg });
-  else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, onSwitchOrg: switchOrg, view: 'members' });
+  else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
+  else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
+  else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else body = h('div', { className: 'text-zinc-500' }, 'unknown tab');
 
-  return h('div', { className: 'flex h-screen overflow-hidden' },
+  return h(ChartThemeCtx.Provider, { value: resolvedTheme },
+    h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
     h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
-        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-[#0a0a0a]/95 backdrop-blur-sm',
+        className: 'px-8 lg:px-10 h-14 flex items-center justify-between gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',
       },
-        h('h1', { className: 'text-[15px] font-medium text-zinc-100 capitalize' },
-          tab === 'apikeys' ? 'API Keys' : tab),
-        h('div', { className: 'text-[11px] text-zinc-600' },
-          'logged into ', h('a', { href: '/', className: 'hover:text-zinc-300' }, 'Platinum'),
-          me?.orgRole && [' · ', h('span', { key: 'r', className: 'text-zinc-400' }, me.orgRole)],
-        ),
+        h('h1', { className: 'text-[15px] font-medium text-zinc-100' },
+          TAB_META[tab]?.[0] ?? tab),
+        h(ThemeToggle, { theme, onSet: setTheme }),
       ),
       h('div', { className: 'px-8 lg:px-10 py-6' },
-        h('div', { className: 'text-[12px] text-zinc-600 mb-4' }, 'You only see resources owned by your org.'),
+        !INLINE_DESC_TABS.has(tab) && TAB_META[tab]?.[1] &&
+          h('div', { className: 'text-[13px] text-zinc-500 mb-5' }, TAB_META[tab][1]),
         body,
       ),
     ),
     terminalFor && h(TerminalModal, { sandbox: terminalFor, onClose: () => setTerminalFor(null) }),
     h(ToastHost, null),
     h(ConfirmHost, null),
-  );
+  ));
 }
 
 

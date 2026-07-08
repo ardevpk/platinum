@@ -1,88 +1,114 @@
-# Stateful fork snapshots (fork-from-fully-warm)
+---
+title: Stateful Fork Snapshots
+description: Fork from a fully-warmed memory image (shipped as stateful templates), plus the disk-only one-shot fork API.
+---
 
-Status: **proposed** (2026-06-06). Origin: Marko/Vukasin discussion. The goal is
-to remove the part of kortix's session-start latency that platinum's fast VM
-restore does *not* currently cover.
+Status: **shipped.** This page began as a proposal; the memory-warm path landed
+as **stateful templates** — [stateful-templates.md](stateful-templates.md) is
+the full guide. This page maps the shipped pieces and documents the one-shot
+`/fork` API and its limits.
 
-## The problem
+## Two fork primitives — pick the right one
 
-Platinum's VM snapshot/restore is already sub-1s (CoW restore-clone, RAM
-included). But the *kortix* user-visible latency (p50 ~6s to usable) is **not**
-the VM boot — it's the two things that still run at session time:
+| primitive | carries | use for |
+|---|---|---|
+| stateful-template fork (`capture: 'stateful'` → `restore_clone`) | disk **and** memory — processes resume mid-flight | warm session starts, per-project seeds |
+| `POST /v1/sandboxes/:id/fork` | disk only — the fork **cold-boots**; files survive, processes do not | point-in-time branching of a sandbox's filesystem |
 
-1. **`git clone`** of the session's repo into the workspace.
-2. **opencode initializing** for that repo (daemon already runs in the snapshot,
-   but it has to load/point at the freshly-cloned project).
+Sandbox snapshots — and therefore `/fork`, `/clone`, and `/restore` — are
+disk-only: the hypervisor cannot reliably re-snapshot the memory of a
+running or restored VM. Memory-warm forking exists only on the
+stateful-template path.
 
-Today's snapshot is **generic**: a booted kortix-default VM with opencode
-*installed* (and its one-time sqlite migration baked — see
-`project_warm_claim_opencode_ready`). On restore we CoW-clone it, mem-replace
-the per-session env (the CF-tunnel URL bug we fixed lived here), then the
-session does its own clone + opencode-for-this-repo init. So the snapshot saves
-the OS + base-opencode boot, but **not** the session-specific warm state.
+## Memory-warm fork (stateful templates)
 
-## The idea (what's NOT done yet)
+Set `capture: 'stateful'` on a template. The baker boots a builder VM, waits
+for your readiness condition, snapshots the running VM — memory included — on
+every ready host, and every spawn forks that image (`restore_clone`,
+~0.4 s; ~0.9 s to a fully ready runtime). The feature flag
+(`flags.stateful_templates`) is on by default; cold-boot is always the
+fallback.
 
-Boot *everything* to a fully-ready state — opencode up **and** the workspace
-prepared — **then** take the stateful snapshot, and **fork** new sessions from
-that exact RAM image. Restore = opencode already live on a ready workspace; no
-clone, no opencode init. This is a "forking" feature: comp warms a
-representative session, platinum snapshots it, future sessions fork it (CoW).
+What the shipped design settles:
 
-The restore primitive already exists — platinum's restore-clone is a full-RAM
-CoW fork. The new parts are (a) *what* we snapshot (a fully-warmed session, not a
-generic base), (b) fork semantics, (c) invalidation.
+- **Per-project seeds.** `POST /v1/templates/:id/derive` creates an org-scoped
+  child template with its own `capture_condition`/`capture_env` (repo, tokens
+  baked into the warm snapshot). Freshness is content-addressed in the seed
+  name (e.g. `proj-seed-<projectId>-<repoSha12>-<runtimeHash12>`): look up via
+  `GET /v1/templates?name=…`, a miss means derive a new seed, stale seeds are
+  deleted lazily. `derive` is idempotent on the name — an existing ready row
+  returns 200. Staleness is a cache miss, not a correctness bug.
+- **Per-session env and secrets.** At fork time the host writes the sandbox's
+  own `envVars` into the guest's `/etc/pt-env` before boot; processes frozen
+  in the snapshot keep their capture-time environment, so your app reads
+  `/etc/pt-env` (or re-execs) to adopt per-sandbox values — the env-replace
+  contract in [stateful-templates.md](stateful-templates.md).
+- **Process survival.** Proven end-to-end: a process started before capture is
+  alive in the fork (older than the sandbox itself). The restored-VM network
+  stall is fixed (`prefault=on` in `restore_clone`; `flags.ondemand_restore`
+  on by default). Remaining caveat: restore latency degrades under heavy
+  concurrent restores — it does not freeze.
 
-## Sketch
+## One-shot fork (disk-only)
 
-1. comp (kortix) provisions a **warm seed** session: boot kortix-default, start
-   opencode, clone the project repo, let opencode finish indexing/init — i.e.
-   drive it to "ready."
-2. platinum takes a **stateful snapshot** of that seed (rootfs + full memory →
-   CAS chunks + memory-ranges, same machinery as templates/warm snapshots).
-3. A new session **forks** the seed: CoW restore-clone (the ~1.7s path) → the
-   guest comes up with opencode *already running on the ready workspace*. Layer
-   per-session deltas on top: mem-replace envs, `git pull`/checkout to fast-
-   forward the repo to the session's exact commit (cheap vs a full clone),
-   re-point any per-session identifiers.
+```
+POST /v1/sandboxes/:id/fork
+```
 
-Net: session-start collapses toward the VM-restore floor (~1-2s) instead of
-6s, because clone + opencode-init are paid **once** into the seed, not per
-session.
+Snapshots the running sandbox's disk and boots a new sandbox from it in one
+call. The parent keeps running.
 
-## Constraints / open questions
+```json
+201 {
+  "id": "sbx_…", "forked_from": "sbx_…", "snapshot_id": "snap_…",
+  "state": "resuming",
+  "snapshot_size_bytes": 2147483685, "snapshot_took_ms": 607
+}
+```
 
-- **Granularity.** Each session has a different repo, so a single global seed
-  can't be fully prepared. The natural unit is **per-project** (or per-org base
-  repo): one warm seed per project that its sessions fork; the per-session diff
-  is just a `git` fast-forward + env swap. Decide the seed key (project id /
-  content hash) and how many seeds to keep warm.
-- **CPU family pinning.** A stateful snapshot carries vCPU state + the guest's
-  booted CPUID; it can only be forked on a **CPU-compatible host** (same
-  `hosts.family`, e.g. `intel-haswell-fr-par`). fr-par mixes Intel (h2) and AMD
-  (h1), so a seed snapped on Intel must fork on Intel. Either pin forks to the
-  seed's family (scheduler already supports a `family` arg) or build one seed per
-  family. Cross-host fork uses the S3 CAS path (`PT_STOP_SNAP_S3`).
-- **Staleness / invalidation.** A seed pins a repo commit + a runtime-layer
-  version. Rebuild/refresh the seed when the project's base moves or the
-  runtime-layer version bumps, else sessions fork stale state. Needs a TTL or a
-  content-hash trigger like the template cache.
-- **Per-session secrets.** Anything tenant-specific baked into the seed's RAM
-  (tokens, env) must be scrubbed/replaced on fork — the mem-replace-env step
-  already does this for the CF URL; extend it to the full per-session set.
-- **opencode resumability.** Confirm opencode survives a CoW memory restore in a
-  *usable* state (cf. the stop→resume freeze where the daemon's event loop
-  didn't survive restore — see `project_kortix_platinum_validation_2026_06_06`).
-  The freeze is the same CH device-resume family; this feature depends on it
-  being solved (or on opencode being bounced post-fork).
-- **Cost.** One warm seed per project × per family is real RAM/disk on hosts.
-  Bounded by CAS dedup (seeds share base chunks) but the unique memory delta is
-  per-seed.
+- The source must be `running`; otherwise 409 `code: "sandbox_not_running"`.
+- Poll `GET /v1/sandboxes/:newId` until `state === "running"`.
+- Disk-only: files, installed packages, and repo state survive; running
+  daemons do not — the fork is a fresh boot of the snapshot's disk.
+- The fork lands on the **same host** as the source. If the host is saturated
+  you get 503 `code: "capacity"` — but the snapshot was already taken and the
+  response carries `snapshot_id`; use `POST /v1/sandboxes/:id/clone` with it
+  later. Cross-host fork is not supported; for multi-host fan-out use
+  stateful templates + `derive` (seeds are baked on every ready host).
 
-## Relation to existing pieces
+## Snapshot operational limits
 
-- Snapshot/CAS machinery: `project_snap_s3_cas`, `docs/templates.md`.
-- Why generic warm spares were dropped (saturation): `project_ondemand_restore`.
-- opencode-ready baking + the resume freeze: `project_warm_claim_opencode_ready`,
-  `project_kortix_platinum_validation_2026_06_06`.
-- Families / CPU compat: `hosts.family`, `migration.ts` cross-family refusal.
+- **Rate limit:** burst 5 per sandbox, then 1/s — beyond that, 429.
+- **Sync ceiling:** `POST /:id/snapshot` waits up to 180 s; past that it
+  returns 202 with the snapshot id and you poll
+  `GET /v1/sandboxes/:id/snapshots` for the finished row.
+- **Size:** roughly the sandbox's full RAM — a 2 GiB sandbox produces a
+  ~2 GiB snapshot. Clean up with
+  `DELETE /v1/sandboxes/:id/snapshots/:snapId`.
+- **Signing:** snapshots carry an ed25519 signature envelope; with
+  `PT_SIG_REQUIRED=1`, `/restore` refuses invalid or unsigned snapshots.
+- **Scrub flags:** `POST /:id/snapshot` accepts
+  `{"scrub_env": ["TOKEN"], "clear_tmp": true, "clear_ssh_keys": true}` for
+  publishing a snapshot others will boot. Default is fork-faithful —
+  everything is preserved.
+
+Full snapshot/restore/clone semantics: [persistence.md](persistence.md).
+
+## Lifecycle caveat: warm-origin sandboxes stop disk-only
+
+A sandbox created by `restore_clone` or `/fork` stops **disk-only** — the
+hypervisor cannot re-snapshot a restored VM's memory. `stop` → `start` cold-boots it
+and loses exactly the in-memory state the fork was taken for. If the warm
+state matters, keep the sandbox running or re-fork from the seed. See
+[sandboxes.md](sandboxes.md).
+
+## CPU compatibility
+
+A memory snapshot bakes vCPU state and the guest's booted CPUID, so it only
+restores on a compatible host. Compatibility is keyed on **microarch**
+(vendor + microarch derived from `hosts.family`), not raw family-string
+equality — two hosts with different family strings but the same microarch are
+compatible; cross-microarch migration is refused. Stateful templates sidestep
+placement pinning entirely by baking the warm snapshot on every ready host.
+(`PT_STOP_SNAP_S3` gates S3 upload of **stop** snapshots — the
+pause/archive/migration path — it plays no part in fork.)
