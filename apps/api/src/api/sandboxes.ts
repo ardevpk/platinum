@@ -392,38 +392,63 @@ const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
 
 // Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
-// ~2 ms off each /v1/sandboxes create. Keyed by the user-supplied template name OR id.
+// ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
+// The org MUST be part of the key: template names are per-org unique (not global —
+// see migration 0013 / #88), so two orgs can own a live row under the same content-
+// addressed name (kortix-default-<hash>). A name-only cache key would serve one
+// org's row to another org's caller (cross-tenant) — and, before this fix, that is
+// exactly the class of bug that 404'd every kortix-dev spawn once the kortix org
+// built the same-named template.
 const tplCache = new Map<string, { row: any; expires: number }>();
 const TPL_CACHE_TTL_MS = 5000;
-async function lookupTemplate(key: string) {
+async function lookupTemplate(key: string, auth: AuthCtx) {
   // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
   // miss. ID match stays case-sensitive (ULIDs are case-sensitive); name uses
   // LOWER both sides.
   const k = (key ?? '').trim();
-  const cacheKey = k.toLowerCase();
+  // Bare ADMIN_TOKEN super-admin (no session) resolves cross-org; everyone else
+  // (org users AND cookie-session admins) is scoped to their active org. Keep the
+  // cache bucket in lockstep with the query scope below.
+  const crossOrg = auth.role === 'admin' && !auth.sessionId;
+  const scopeKey = crossOrg ? '*' : auth.orgId;
+  const cacheKey = `${scopeKey}:${k.toLowerCase()}`;
   const hit = tplCache.get(cacheKey);
   if (hit && hit.expires > Date.now()) return hit.row;
+  // ORG SCOPE. A by-name lookup must resolve to a template the CALLER can use:
+  // its own-org row, or a global/admin row (org_id IS NULL). It must NEVER pick a
+  // different org's same-named row — names are per-org unique, so ordering by
+  // created_at alone would otherwise return the wrong org's newer duplicate and
+  // the downstream isolation check would 404 it (the #88 regression). Own-org rows
+  // rank ahead of globals so a tenant override wins over a shared vendor template.
+  // The bare ADMIN_TOKEN super-admin sees every org (crossOrg), matching orgScope().
+  const orgFilter = crossOrg
+    ? sqlExpr`true`
+    : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
+  const orgRank = crossOrg
+    ? sqlExpr`0`
+    : sqlExpr`CASE WHEN org_id = ${auth.orgId} THEN 0 ELSE 1 END`;
   // Multiple templates can share a name as rebuilds happen (v1 → v2 → v3,
   // older marked `deprecated`). The lookup wants:
-  //   - by name: most-recent ready template with that name
+  //   - by name: most-recent ready template with that name, in the caller's scope
   //   - by id: that specific row, BUT if it's deprecated transparently swap
   //     in the most-recent ready sibling with the same name (callers usually
   //     pin an id once in a config and don't want to chase rebuilds)
   // Without this redirect, a deprecated-id lookup 409s with "template not
   // ready" — surprising and forces every consumer to track template lineage.
   const [direct] = await db.select().from(templates)
-    .where(sqlExpr`(LOWER(name) = LOWER(${k}) OR id = ${k}) AND state IN ('ready', 'building')`)
-    .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
+    .where(sqlExpr`(LOWER(name) = LOWER(${k}) OR id = ${k}) AND state IN ('ready', 'building') AND ${orgFilter}`)
+    .orderBy(orgRank, sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
     .limit(1);
   let row = direct;
   if (!row) {
     // Fallback: maybe the caller pinned an id that's now deprecated. Pull
-    // that row, find a ready sibling under the same name.
-    const [deprecated] = await db.select().from(templates).where(eq(templates.id, k)).limit(1);
+    // that row (respecting org scope), find a ready sibling under the same name.
+    const [deprecated] = await db.select().from(templates)
+      .where(sqlExpr`id = ${k} AND ${orgFilter}`).limit(1);
     if (deprecated) {
       const [sibling] = await db.select().from(templates)
-        .where(sqlExpr`name = ${deprecated.name} AND state IN ('ready', 'building')`)
-        .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END`, sqlExpr`created_at DESC`)
+        .where(sqlExpr`name = ${deprecated.name} AND state IN ('ready', 'building') AND ${orgFilter}`)
+        .orderBy(orgRank, sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END`, sqlExpr`created_at DESC`)
         .limit(1);
       row = sibling;
     }
@@ -637,12 +662,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
-    const tpl = await lookupTemplate(raw.template);
+    // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
+    // never a different org's same-named template (per-org names, #88).
+    const tpl = await lookupTemplate(raw.template, auth);
     if (!tpl) return c.json({ error: 'template not found', template: raw.template }, 404);
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
-    // Org isolation: users can only spawn from their own templates or globals
-    // (org_id IS NULL). Admins can spawn anything. Without this check an org
-    // user who knew another org's template name could spawn from it.
+    // Org isolation (defense-in-depth, mainly for the by-id path): users can only
+    // spawn from their own templates or globals (org_id IS NULL). Admins can spawn
+    // anything. lookupTemplate already scopes by-name resolution, so a name can no
+    // longer surface a foreign-org row here.
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'template not found', template: raw.template }, 404);
     }
