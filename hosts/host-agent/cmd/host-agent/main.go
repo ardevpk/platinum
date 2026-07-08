@@ -203,6 +203,33 @@ var (
 	casWarm *cas.Warmer
 )
 
+// Latest CP-provided keep-list for snapshot-template eviction (the set of
+// snapshot-templates/<name> dirs the fleet wants alive) + template manifest
+// keys (dir → S3 manifest key) for sidecar-less rootfs eviction. Refreshed on
+// every heartbeat response. The 1 h sweep reads them under evictStateMu.
+// Both are fail-closed: an empty keepSnapshots evicts NO snapshots (so a CP
+// hiccup can't wipe a live stateful snapshot), and a missing manifest key
+// leaves the rootfs sidecar-guard in place (no eviction without proof of S3).
+var (
+	evictStateMu     sync.RWMutex
+	keepSnapshotSet  map[string]struct{}
+	templateManifest map[string]string // template dir name → S3 manifest key
+)
+
+func setEvictState(keep []string, manifests map[string]string) {
+	evictStateMu.Lock()
+	defer evictStateMu.Unlock()
+	if keep != nil {
+		keepSnapshotSet = make(map[string]struct{}, len(keep))
+		for _, k := range keep {
+			keepSnapshotSet[k] = struct{}{}
+		}
+	}
+	if manifests != nil {
+		templateManifest = manifests
+	}
+}
+
 // readInstalledVersion returns the contents of /etc/platinum/install-version
 // (first non-empty line, trimmed). Written by install.sh from the tarball's
 // shipped VERSION file. Cached after the first successful read because the
@@ -659,6 +686,7 @@ func main() {
 		var lastCasGC time.Time
 		for range t.C {
 			sweepUnusedTemplateRootfs()
+			sweepUnusedSnapshotTemplates()
 			// Build-store GC: reap leaked build scratch + prune unused podman images
 			// (both accumulated unbounded and filled the OS root disk to 95%, ENOSPCing
 			// every base build on 2026-07-07). Host-local, no CP coordination needed.
@@ -1185,9 +1213,32 @@ func heartbeatLoop(ctx context.Context) {
 					ManifestS3Key string `json:"manifestS3Key"`
 					TotalSize     int64  `json:"totalSizeBytes"`
 				} `json:"warm"`
+				// Authoritative keep-set for snapshot-template eviction + manifest
+				// keys for sidecar-less rootfs eviction (see setEvictState). Absent
+				// on older CPs → nil → the sweeps fail-closed (evict nothing new).
+				KeepSnapshots     []string `json:"keepSnapshots"`
+				TemplateManifests []struct {
+					Name          string `json:"name"`
+					ManifestS3Key string `json:"manifestS3Key"`
+				} `json:"templateManifests"`
 			}
 			if err := postJSON(fmt.Sprintf("/internal/hosts/%s/heartbeat", hostID), body, &resp); err != nil {
 				continue
+			}
+			// Refresh the evictor's keep-list + manifest map. Only overwrite when
+			// the CP actually sent the field (nil = old CP / transient omission),
+			// so a single fieldless response can't blank a good keep-set.
+			if resp.KeepSnapshots != nil || resp.TemplateManifests != nil {
+				var manifests map[string]string
+				if resp.TemplateManifests != nil {
+					manifests = make(map[string]string, len(resp.TemplateManifests))
+					for _, m := range resp.TemplateManifests {
+						if m.Name != "" && m.ManifestS3Key != "" {
+							manifests[m.Name] = m.ManifestS3Key
+						}
+					}
+				}
+				setEvictState(resp.KeepSnapshots, manifests)
 			}
 			if casWarm != nil && len(resp.Warm) > 0 {
 				targets := make([]cas.WarmTarget, 0, len(resp.Warm))
