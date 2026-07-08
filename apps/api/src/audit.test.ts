@@ -1,0 +1,162 @@
+// Unit tests for the central audit writer + safety net. DB-free: everything
+// asserts against the in-process buffer via _test.drain() — nothing flushes
+// (buffered rows only hit Postgres via the 2s timer / 100-row threshold /
+// explicit flushAudit(), none of which fire inside these tests).
+
+import { describe, test, expect, afterEach } from 'bun:test';
+import { Hono } from 'hono';
+import { audit, auditRaw, auditSafetyNet, actorTypeOf, _test } from './audit';
+import { canReadAudit } from './api/audit';
+import type { AuthCtx } from './auth';
+
+const org = (over: Partial<AuthCtx> = {}): AuthCtx =>
+  ({ orgId: 'org_1', apiKeyId: null, role: 'org', ...over }) as AuthCtx;
+
+afterEach(() => { _test.drain(); _test.stop(); });
+
+describe('actorTypeOf', () => {
+  test('session user → user', () => {
+    expect(actorTypeOf(org({ userId: 'u1', sessionId: 's1' }))).toBe('user');
+  });
+  test('api key → api_key', () => {
+    expect(actorTypeOf(org({ apiKeyId: 'key_1' }))).toBe('api_key');
+  });
+  test('host-bound key → system', () => {
+    expect(actorTypeOf(org({ apiKeyId: 'key_1', hostId: 'h1', role: 'admin' }))).toBe('system');
+  });
+  test('bootstrap token → system', () => {
+    expect(actorTypeOf(org({ apiKeyId: 'bootstrap:tok1', role: 'admin' }))).toBe('system');
+  });
+  test('bare ADMIN_TOKEN → admin_token', () => {
+    expect(actorTypeOf(org({ role: 'admin' }))).toBe('admin_token');
+  });
+});
+
+describe('canReadAudit', () => {
+  test('org owner and admin pass', () => {
+    expect(canReadAudit(org({ orgRole: 'owner' }))).toBe(true);
+    expect(canReadAudit(org({ orgRole: 'admin' }))).toBe(true);
+  });
+  test('plain member denied', () => {
+    expect(canReadAudit(org({ orgRole: 'member' }))).toBe(false);
+  });
+  test('userless api key (no orgRole) denied', () => {
+    expect(canReadAudit(org({ apiKeyId: 'key_1' }))).toBe(false);
+  });
+  test('platform super-admin passes without orgRole', () => {
+    expect(canReadAudit(org({ role: 'admin' }))).toBe(true);
+  });
+});
+
+describe('audit()', () => {
+  test('buffered write stamps actor, status, impersonation and marks audited', async () => {
+    const app = new Hono();
+    app.use('*', async (c, next) => {
+      (c as any).set('auth', org({ userId: 'u1', sessionId: 's1', impersonatedBy: 'admin_9' }));
+      await next();
+    });
+    app.post('/thing', async (c) => {
+      await audit(c, 'thing.create', { resourceType: 'thing', resourceId: 't1' });
+      return c.json({ ok: true });
+    });
+    const res = await app.request('/thing', { method: 'POST' });
+    expect(res.status).toBe(200);
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    expect(rows[0].action).toBe('thing.create');
+    expect(rows[0].actorUserId).toBe('u1');
+    expect(rows[0].actorType).toBe('user');
+    expect(rows[0].status).toBe('ok');
+    expect(rows[0].source).toBe('web');
+    expect((rows[0].metadata as any).impersonated_by).toBe('admin_9');
+    expect(rows[0].id).toStartWith('aud_');
+  });
+
+  test('auditRaw enqueues context-free rows', async () => {
+    await auditRaw({ orgId: null, action: 'config.set', actorType: 'admin_token', status: 'ok' });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    expect(rows[0].orgId).toBeNull();
+    expect(rows[0].actorType).toBe('admin_token');
+  });
+});
+
+describe('auditSafetyNet', () => {
+  const makeApp = (auth: AuthCtx | null) => {
+    const app = new Hono();
+    if (auth) app.use('*', async (c, next) => { (c as any).set('auth', auth); await next(); });
+    app.use('*', auditSafetyNet);
+    return app;
+  };
+
+  test('fires on an unaudited 2xx mutation', async () => {
+    const app = makeApp(org({ apiKeyId: 'key_1' }));
+    app.post('/v1/widgets', (c) => c.json({ ok: true }));
+    await app.request('/v1/widgets', { method: 'POST' });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    expect(rows[0].action).toBe('unaudited_mutation');
+    expect(rows[0].status).toBe('ok');
+    expect(rows[0].resourceId).toBe('POST /v1/widgets');
+  });
+
+  test('records 402/403 as denied', async () => {
+    const app = makeApp(org());
+    app.post('/v1/spendy', (c) => c.json({ error: 'limit' }, 402));
+    await app.request('/v1/spendy', { method: 'POST' });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    expect(rows[0].status).toBe('denied');
+  });
+
+  test('silent when the handler audited', async () => {
+    const app = makeApp(org({ userId: 'u1', sessionId: 's1' }));
+    app.post('/v1/thing', async (c) => {
+      await audit(c, 'thing.create', { resourceId: 't1' });
+      return c.json({ ok: true });
+    });
+    await app.request('/v1/thing', { method: 'POST' });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);          // only the real event
+    expect(rows[0].action).toBe('thing.create');
+  });
+
+  test('skips GET, redirects, route-miss 404s, and unauthenticated requests', async () => {
+    const authed = makeApp(org());
+    // Mirror server.ts: real route-miss 404s are flagged route_miss and skipped.
+    authed.notFound((c) => { (c as any).set('route_miss', true); return c.json({ e: 'nf' }, 404); });
+    authed.get('/v1/list', (c) => c.json([]));
+    authed.post('/v1/alias', (c) => c.redirect('/v1/auth/alias', 308));
+    await authed.request('/v1/list');
+    await authed.request('/v1/alias', { method: 'POST' });
+    await authed.request('/v1/nope', { method: 'POST' });   // route-miss 404
+    const anon = makeApp(null);
+    anon.post('/v1/public', (c) => c.json({ ok: true }));
+    await anon.request('/v1/public', { method: 'POST' });
+    expect(_test.drain().length).toBe(0);
+  });
+
+  test('captures a matched-handler 404 (cross-tenant probe) but not the file-op flood', async () => {
+    const app = makeApp(org({ apiKeyId: 'key_1' }));
+    // A matched handler returning 404 (e.g. org-scoped "not your sandbox") is a
+    // real outcome — route_miss is NOT set, so the net records it.
+    app.delete('/v1/sandboxes/sbx_other', (c) => c.json({ e: 'not found' }, 404));
+    // Hot data-plane file op — must be skipped even though unaudited.
+    app.put('/v1/sandboxes/sbx_1/files', (c) => c.json({ ok: true }));
+    await app.request('/v1/sandboxes/sbx_other', { method: 'DELETE' });
+    await app.request('/v1/sandboxes/sbx_1/files', { method: 'PUT' });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    expect(rows[0].resourceId).toBe('DELETE /v1/sandboxes/sbx_other');
+    expect(rows[0].status).toBe('error');
+  });
+
+  test('stamps impersonated_by on safety-net rows', async () => {
+    const app = makeApp(org({ userId: 'u1', sessionId: 's1', impersonatedBy: 'admin_9' }));
+    app.post('/v1/thing', (c) => c.json({ ok: true }));
+    await app.request('/v1/thing', { method: 'POST' });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    expect((rows[0].metadata as any).impersonated_by).toBe('admin_9');
+  });
+});

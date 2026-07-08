@@ -5,7 +5,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { sandboxes, templates, hosts, auditEvents, snapshots, volumes } from '../db/schema';
+import { sandboxes, templates, hosts, snapshots, volumes } from '../db/schema';
+import { audit as writeAudit } from '../audit';
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, shareRequest } from '../invmAgent';
@@ -15,6 +16,7 @@ const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
+import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
 import { cfgBool, orgLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
@@ -79,7 +81,7 @@ export function deriveAgentReady(sbx: any): boolean | null {
 const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null } =>
   ({ ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null, agent_ready: deriveAgentReady(s as any) });
 
-// Optional human-friendly sandbox label (Daytona-style "Name"). Letters,
+// Optional human-friendly sandbox label. Letters,
 // numbers, spaces, dots, underscores and hyphens; must start alphanumeric.
 // Unique per-org among non-deleted sandboxes (enforced by the partial unique
 // index sandboxes_org_name_uniq + a pre-check that returns a clean 409).
@@ -132,7 +134,7 @@ const CreateBody = z.object({
   volume_ids: z.array(z.string()).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
   // Auto-lifecycle. 0 = disabled. If the caller doesn't set these AND picks
-  // type='ephemeral', the transform below fills in Daytona Cloud defaults
+  // type='ephemeral', the transform below fills in the ephemeral defaults
   // (15 / 7 / 30). Explicit caller values always win.
   auto_stop_minutes:  z.number().int().min(0).max(43200).optional(),
   auto_archive_days:  z.number().int().min(0).max(365).optional(),
@@ -144,7 +146,7 @@ const CreateBody = z.object({
   // the datacenters in that region and places on any with capacity (fallback),
   // so callers never pin a single datacenter. Legacy raw DC codes still accepted.
   region:             z.string().min(1).max(64).optional(),
-  // Lifecycle type (Daytona-style shorthand). Default 'persistent' so omitting
+  // Lifecycle type (shorthand). Default 'persistent' so omitting
   // the field preserves the back-compat "stays running forever" behaviour
   // existing SDK callers depend on.
   //   persistent → auto* default to 0 (never auto-stop)
@@ -177,8 +179,13 @@ const CreateBody = z.object({
 }).transform((b) => {
   // Resolve effective auto* based on type, but ALWAYS prefer an explicit
   // caller value (zero counts as explicit since the schema is optional).
+  // Persistent boxes now auto-ARCHIVE after 7d stopped (offload to S3, local
+  // disk freed, resumable on start) instead of piling on local disk forever —
+  // auto-DELETE stays 0 (never; we never delete user data, only offload). The
+  // create handler further clamps auto_archive_days to the org's retention max
+  // and the hard 30d platform ceiling once orgId is known.
   const ephemeralDefaults = { stop: 15, archive: 7, del: 30 };
-  const persistentDefaults = { stop: 0, archive: 0, del: 0 };
+  const persistentDefaults = { stop: 0, archive: 7, del: 0 };
   const d = b.type === 'ephemeral' ? ephemeralDefaults : persistentDefaults;
   let stop    = b.auto_stop_minutes ?? d.stop;
   const archive = b.auto_archive_days ?? d.archive;
@@ -208,7 +215,7 @@ const CreateBody = z.object({
 });
 
 // `cmd` accepts either a string ("echo hi && ls") — which we wrap in
-// sh -c — or an array (["echo","hi"]) for direct execve. Daytona/E2B both
+// sh -c — or an array (["echo","hi"]) for direct execve. Common SDKs both
 // accept either; rejecting one form was a DX paper cut.
 const ExecBody = z.object({
   cmd: z.union([z.string().min(1), z.array(z.string()).min(1)]).transform(
@@ -508,6 +515,19 @@ async function shareDispatch(
 ): Promise<Response> {
   const { sbx } = await loadSbx(c);
   if (!sbx) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);
+  // Reject an oversized upload UP FRONT on the declared Content-Length, before a
+  // single byte is read or forwarded. Letting it stream to the Bun transport cap
+  // (limits.ts) instead aborts mid-stream and surfaces as a confusing 500 — the
+  // exact symptom this guard removes. Only `put` carries a body.
+  if (op === 'put') {
+    const declaredLen = Number(c.req.header('content-length') ?? '');
+    if (Number.isFinite(declaredLen) && declaredLen > SHARE_MAX_PUT_BYTES) {
+      return c.json(
+        { error: 'file too large for the share upload', code: 'payload_too_large', max_bytes: SHARE_MAX_PUT_BYTES },
+        413,
+      );
+    }
+  }
   if (opts.writes) bumpActivity(sbx.id);
   const r = await shareRequest({
     sandboxId: sbx.id, op, method,
@@ -572,15 +592,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!rateAllow(`spawn:${ip}`, SPAWN_RATE_PER_S, SPAWN_BURST)) {
         // Audit-log the 429 so the admin UI can build a leaderboard. Same
         // schema as the rest of the handler's audit inserts.
-        fireForget('audit.spawn_rate_limit', db.insert(auditEvents).values({
-          id: `aud_${ulid()}`,
-          orgId: auth.orgId,
-          apiKeyId: auth.apiKeyId,
-          action: 'sandbox.create.rate_limited',
+        fireForget('audit.spawn_rate_limit', writeAudit(c, 'sandbox.create.rate_limited', {
           resourceType: 'sandbox',
-          resourceId: null,
+          status: 'denied',
           metadata: { limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
-          ip,
         }));
         return c.json(
           { error: 'spawn rate limit exceeded', limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
@@ -659,6 +674,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ram_mb:  raw.ram_mb  ?? pool?.ramMb ?? tpl.defaultRamMb   ?? 512,
       disk_gb: raw.disk_gb ?? pool?.diskGb ?? tpl.defaultDiskGb ?? 2,
     };
+    // Retention clamp (offload, not delete). auto_archive_days resolved in the
+    // CreateBody.transform above (persistent default 7, ephemeral 7, or an
+    // explicit caller value) is capped here to the org's retention max — which
+    // orgLimits() has already hard-clamped to the 30d platform ceiling, so no
+    // second Math.min is needed. An org can LOWER its max via
+    // limits.org_overrides[orgId].maxRetentionDays; it can never raise a box
+    // past 30d. 0 ("never") is left as-is — a caller can still opt a box out of
+    // auto-archive; we only cap the upper bound. This lives in the handler (not
+    // the transform, where auto_stop_minutes is clamped) because it needs
+    // auth.orgId, which the pure schema transform can't see.
+    if (body.auto_archive_days > 0) {
+      const orgRetentionMax = orgLimits(auth.orgId).maxRetentionDays;
+      if (body.auto_archive_days > orgRetentionMax) body.auto_archive_days = orgRetentionMax;
+    }
     // Refuse if the requested specs are below the template's minimums — we'd
     // rather 400 with a clear message than start something that immediately
     // OOMs / fills disk and looks like a platform bug.
@@ -1322,6 +1351,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // validation by encoding %00 mid-path. Reject at the API edge.
     if (path.includes('\0')) return c.json({ error: 'path contains NUL byte' }, 400);
     if (path.split('/').includes('..')) return c.json({ error: 'path contains .. segment' }, 400);
+    // Reject oversize up front on Content-Length: this handler buffers the WHOLE
+    // body via arrayBuffer(), so without this an oversized upload either pins RAM
+    // or trips the Bun transport cap mid-read and 500s. The cap is the global body
+    // limit (same backstop the share put uses).
+    const declaredLen = Number(c.req.header('content-length') ?? '');
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_REQUEST_BODY_BYTES) {
+      return c.json({ error: 'file too large', code: 'payload_too_large', max_bytes: MAX_REQUEST_BODY_BYTES }, 413);
+    }
     const mode = parseInt(c.req.query('mode') ?? '0644', 8);
     try {
       // Buffer the full body — simplest correct path for files up to a few hundred MB.
@@ -1365,7 +1402,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true });
   })
   // GET /:id/files/find?path=&pattern=&max=  — find filenames matching a glob.
-  // Equivalent to Daytona's toolbox /files/search. Shell-wraps `find`; the
+  // Search files under a path. Shell-wraps `find`; the
   // pattern is whatever `find -name` accepts.
   .get('/:id/files/find', async (c) => {
     const sbx = await loadRunning(c);
@@ -1381,7 +1418,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // GET /:id/files/grep?path=&pattern=&max=  — recursive grep across files.
-  // Daytona's /files/find (their grep variant). Returns one line per match
+  // A grep-over-files variant. Returns one line per match
   // with file:line:content.
   .get('/:id/files/grep', async (c) => {
     const sbx = await loadRunning(c);
@@ -1398,7 +1435,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // POST /:id/files/replace  { path, find, replace, glob? }  — sed -i across files.
-  // Matches Daytona's /files/replace. `find`/`replace` are passed verbatim as
+  // In-place find/replace across files. `find`/`replace` are passed verbatim as
   // ERE patterns to `sed -E`. `glob` (default "*") restricts which files.
   .post('/:id/files/replace', async (c) => {
     const sbx = await loadRunning(c);
@@ -1523,7 +1560,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/:id/share/info', async (c) => {
     const { sbx } = await loadSbx(c);
     if (!sbx) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);
-    return c.json({ guest_mount: '/mnt/pt-share', sandbox_id: sbx.id, fs_type: 'virtio-fs' });
+    // max_put_bytes lets clients reject an oversized upload BEFORE sending it.
+    // Going over it server-side aborts the stream and (through the dashboard's
+    // proxy) surfaces as a 500, so the UI should pre-check file.size against this.
+    return c.json({ guest_mount: '/mnt/pt-share', sandbox_id: sbx.id, fs_type: 'virtio-fs', max_put_bytes: SHARE_MAX_PUT_BYTES });
   })
   .get('/:id/share/list',     (c) => shareDispatch(c, 'list',   'GET'))
   .get('/:id/share/stat',     (c) => shareDispatch(c, 'stat',   'GET'))
@@ -1639,7 +1679,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   // Note: unarchive is implicit on POST /:id/start when state=archived (below).
 
-  // ── continuous backup of *running* sandboxes (Daytona-equivalent) ──
+  // ── continuous backup of *running* sandboxes ──
   // Unlike archive (which freezes a stopped sandbox to cold storage), backup
   // runs while the sandbox keeps serving requests. CH pause window is tens
   // of ms; the heavy work — tar + S3 upload — happens after the resume.
@@ -1893,8 +1933,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // cold-boot it at the new size. This is deliberately a SEPARATE path from
   // /start (which --restores the stop-snap and is frozen at the old topology):
   // resize discards that snapshot and boots a fresh CH from the preserved
-  // overlay, so the DISK survives but in-memory state does not (Daytona
-  // semantics: resize = restart). Capacity for the new size is reserved here
+  // overlay, so the DISK survives but in-memory state does not (resize
+  // = restart). Capacity for the new size is reserved here
   // fail-closed; the old reservation was released by /stop. disk_gb can only
   // grow (offline resize2fs never shrinks). Sandbox must be stopped — we 409
   // a running one rather than silently rebooting it under the user.
@@ -1997,7 +2037,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Optional secret scrub flags. Default: preserve everything (fork-faithful).
     // Pass {scrub_env: [...], clear_tmp: true, clear_ssh_keys: true} to wipe
     // before the memory image is taken — useful when publishing a snapshot as
-    // a shared template. Same semantics as Daytona/E2B's prepare-snapshot
+    // a shared template. Same semantics as E2B's prepare-snapshot
     // hook; see SECURITY.md §"Fork & snapshot secret behaviour".
     const body = await c.req.json().catch(() => ({})) as {
       scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean;
@@ -2315,7 +2355,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       code: z.string().min(1).max(1024 * 1024), // up to 1 MiB inline
       // `lang` is optional — if omitted, we use whatever the sandbox was
-      // created with (Daytona parity). Default fallback is python.
+      // created with. Default fallback is python.
       // `language` is accepted as an alias: it's the name most callers guess
       // first, and an unknown key silently fell through to python — a bash
       // payload then "ran" through python3 -c with a confusing SyntaxError.
@@ -2365,7 +2405,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }, 502);
     }
     const duration_ms = Date.now() - t0;
-    // Bump last_activity_at — feeds the autostop reaper. Daytona's autostop
+    // Bump last_activity_at — feeds the autostop reaper. Our autostop
     // ignores background traffic; we count any user-driven exec / run-code.
     db.execute(sqlExpr`UPDATE ${sandboxes} SET last_activity_at = NOW() WHERE id = ${id}`).catch(() => {});
     fireForget('audit', audit(auth, 'sandbox.run_code', id, c));
@@ -2729,14 +2769,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, swept: ids.length, ids });
   });
 
-async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
-  await db.insert(auditEvents).values({
-    id: `aud_${ulid()}`,
-    orgId: auth.orgId,
-    apiKeyId: auth.apiKeyId,
-    action,
-    resourceType: 'sandbox',
-    resourceId,
-    ip: c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? 'local',
+// Thin shim over the central helper so ~28 call-sites keep their shape.
+// Hot-path events (exec/run_code/rename — the ones already fireForget'd
+// today) ride the lossy 2s buffer so they don't pay a per-request INSERT;
+// everything else commits before the response, as it did pre-helper.
+const BUFFERED_ACTIONS = new Set([
+  'sandbox.exec', 'sandbox.run_code', 'sandbox.rename', 'sandbox.create.no_capacity',
+]);
+async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any) {
+  const failed = action.endsWith('.failed') || action.endsWith('.no_capacity');
+  await writeAudit(c, action, {
+    resourceType: 'sandbox', resourceId,
+    status: failed ? 'error' : 'ok',
+    sync: !BUFFERED_ACTIONS.has(action),
   });
 }

@@ -1,14 +1,15 @@
 'use client';
 
 // Organization tab — the typed, JSX home for everything org-scoped: the active
-// org header + switcher, your access level, members/roles, invites, and quota
-// cards. Deliberately a standalone strict-TS component (the surrounding
+// org header, your access level, members/roles, invites, and quota cards.
+// Switching orgs lives ONLY in the sidebar account dropdown — this page just
+// shows the active org. Deliberately a standalone strict-TS component (the surrounding
 // dashboard/page.tsx is the legacy @ts-nocheck createElement port); it reuses
 // the shared design-system CSS classes (frame / btn-* / input / modal-*) rather
 // than the untyped JS primitives, and receives api/me/toast/confirm as props so
 // it stays decoupled from that file.
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Avatar } from './Avatar';
 
 // ── shared shapes (mirror what page.tsx already provides) ──────────────────
@@ -83,7 +84,6 @@ export type OrganizationTabProps = {
   authedAt?: number;
   onAuthedAtBump?: () => void;
   onRefreshMe?: () => void;
-  onSwitchOrg: (orgId: string) => void;
   // Which slice to render. 'organization' (default) = active org + quota +
   // create/join. 'members' = the members roster + invites. Members got its own
   // sidebar tab; both views share this component's data-loading + handlers.
@@ -101,7 +101,7 @@ export type InviteResult = {
 // Descriptive (not granular) permissions — the backend models coarse roles, so
 // the picker explains what each role can do rather than offering scopes.
 const ROLE_OPTIONS: { value: 'member' | 'admin'; title: string; blurb: string }[] = [
-  { value: 'member', title: 'Member', blurb: 'Create and manage compute units, templates, and keys. Can see the team but not change it.' },
+  { value: 'member', title: 'Member', blurb: 'Create and manage sandboxes, templates, and keys. Can see the team but not change it.' },
   { value: 'admin',  title: 'Admin',  blurb: 'Everything a member can do, plus invite, remove, and manage other members.' },
 ];
 
@@ -162,7 +162,7 @@ function QuotaCell({ label, field }: { label: string; field?: OrgQuotaField }) {
             <span className="text-[12px] text-zinc-600 tabular-nums">/ {cap}</span>
           </>
         ) : (
-          <span className="text-[20px] text-zinc-700 tabular-nums">—</span>
+          <span className="text-[20px] text-zinc-600 tabular-nums">—</span>
         )}
       </div>
       <div className="mt-2">
@@ -301,7 +301,7 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
   );
 }
 
-export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, onSwitchOrg, view = 'organization' }: OrganizationTabProps) {
+export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, view = 'organization' }: OrganizationTabProps) {
   const showMembers = view === 'members';
   const showOrg = view === 'organization';
   // Reconcile the identity snapshot every time this tab is opened. `me.orgs` is a
@@ -324,8 +324,6 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
 
   const [quota, setQuota] = useState<OrgQuota | null>(null);
   const [quotaErr, setQuotaErr] = useState(false);
-  const [orgMenuOpen, setOrgMenuOpen] = useState(false);
-  const orgMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Quota = current usage vs the org's tier caps (display-only). Track the error
   // separately from "still loading" so a failed/missing endpoint shows a real
@@ -340,18 +338,6 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
       .catch(() => { if (!cancelled) { setQuota(null); setQuotaErr(true); } });
     return () => { cancelled = true; };
   }, [api, authedAt]);
-
-  // Close the org switcher on click-outside / Escape.
-  useEffect(() => {
-    if (!orgMenuOpen) return;
-    const onClick = (e: MouseEvent) => {
-      if (orgMenuRef.current && !orgMenuRef.current.contains(e.target as Node)) setOrgMenuOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOrgMenuOpen(false); };
-    document.addEventListener('mousedown', onClick);
-    document.addEventListener('keydown', onKey);
-    return () => { document.removeEventListener('mousedown', onClick); document.removeEventListener('keydown', onKey); };
-  }, [orgMenuOpen]);
 
   const [newOrgName, setNewOrgName] = useState('');
   const [joinCode, setJoinCode] = useState('');
@@ -408,7 +394,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     const self = userId === myUserId;
     const ok = await confirm(self
       ? { title: 'Leave this organization?', body: 'You can be re-invited later by any owner or admin.', confirmLabel: 'Leave', danger: true }
-      : { title: `Remove ${email ?? 'this member'}?`, body: 'They lose access to every compute unit + key scoped to this org.', confirmLabel: 'Remove', danger: true });
+      : { title: `Remove ${email ?? 'this member'}?`, body: 'They lose access to every sandbox and key in this organization.', confirmLabel: 'Remove', danger: true });
     if (!ok) return;
     try { await api.del('/v1/auth/orgs/members/' + userId); }
     catch (e: any) { toast.error(String(e?.message || e)); return; }
@@ -502,41 +488,16 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
 
   return (
     <>
-      {/* Header — active org switcher + your access + quota */}
+      {/* Header — active org + your access + quota. Read-only on purpose:
+          switching orgs happens in the sidebar account dropdown only. */}
       {showOrg && (
       <Card>
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">Active organization</div>
-            {/* Org switcher — popover, no page reload. */}
-            <div className="relative inline-block" ref={orgMenuRef}>
-              <button
-                onClick={() => setOrgMenuOpen((v) => !v)}
-                className="frame frame-hover px-3 py-1.5 flex items-center gap-2 text-left"
-              >
-                <span className="text-[16px] text-zinc-100 truncate max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
-                {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
-                <span className="text-zinc-500 text-[12px] ml-1">{orgMenuOpen ? '▾' : '▸'}</span>
-              </button>
-              {orgMenuOpen && (
-                <div className="absolute z-20 left-0 mt-1 min-w-[16rem] frame bg-zinc-950 py-1 text-[13px] shadow-lg">
-                  {orgs.map((o) => (
-                    <button
-                      key={o.id}
-                      onClick={() => { setOrgMenuOpen(false); if (o.id !== me?.activeOrgId) onSwitchOrg(o.id); }}
-                      className="w-full text-left px-3 py-1.5 flex items-center justify-between hover:bg-zinc-900"
-                    >
-                      <span className="truncate">
-                        <span className="text-zinc-200">{o.name}</span>
-                        {o.personal && <span className="ml-2 text-[10px] text-zinc-600 uppercase">personal</span>}
-                      </span>
-                      {o.id === me?.activeOrgId
-                        ? <span className="text-brand-500 ml-2">●</span>
-                        : <span className="text-zinc-600 text-[10px] uppercase ml-2">{o.role}</span>}
-                    </button>
-                  ))}
-                </div>
-              )}
+            <div className="flex items-center gap-2">
+              <span className="text-[16px] text-zinc-100 truncate max-w-[18rem]">{activeOrg?.name ?? '—'}</span>
+              {activeOrg?.personal && <span className="text-[10px] text-zinc-600 uppercase tracking-wider">personal</span>}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -556,7 +517,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
                 : !quota && <span className="text-[11px] text-zinc-600">loading…</span>}
           </div>
           <div className="grid grid-cols-2 gap-2">
-            <QuotaCell label="Compute units" field={quota?.sandboxes} />
+            <QuotaCell label="Sandboxes" field={quota?.sandboxes} />
             <QuotaCell label="Templates" field={quota?.templates} />
           </div>
         </div>

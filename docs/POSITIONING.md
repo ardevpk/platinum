@@ -9,42 +9,22 @@ Sandbox / remote-execution products tend to land in one of these buckets:
 | Bucket | Examples | Isolation primitive | Multi-tenant story |
 |---|---|---|---|
 | **In-process code interpreters** | Pyodide, JupyterLite, `vm2`, `isolated-vm` | language VM / wasm | none — host process trust |
-| **Container sandboxes** | Replit, GitHub Codespaces, Daytona OSS (devcontainer mode) | namespaces + cgroups | trust the kernel |
+| **Container sandboxes** | devcontainer-style workspaces | namespaces + cgroups | trust the kernel |
 | **Hardened containers** | gVisor, kata-containers, Sysbox | user-space kernel / nested namespaces | trust user-space syscall reimplementation OR a 2nd kernel |
-| **Hosted microVM clouds (managed)** | E2B, Modal sandboxes, Daytona Cloud, Vercel sandboxes, Anthropic Code Execution | Firecracker / CH (their infra) | their problem, you can't see it |
-| **Self-host microVM cloud** | **Platinum**, Fly Machines (kinda), QEMU-by-hand DIY | Cloud Hypervisor microVMs on your KVM | you own the host, primitives are documented |
+| **Hosted microVM clouds (managed)** | managed SaaS sandbox clouds | microVM (their infra) | their problem, you can't see it |
+| **Self-host microVM cloud** | **Platinum** | microVMs on your own hardware | you own the host, primitives are documented |
 
 Platinum is the only thing in bucket 5 you can `git clone` and run on a fresh Ubuntu box in 30 minutes. That's the position.
 
-## Vs the named alternatives
+## What we add over the managed alternatives
 
-### Vs E2B
-- **API shape:** their SDKs work unchanged — `E2B_API_URL=$PT_API_URL` + `E2B_API_KEY=$PT_TOKEN`. We accept their `templateID` body and ship `/pause`, `/resume`, `/files/watch`, `/sessions`, `/git/*`.
-- **Isolation:** they're Firecracker-on-AWS-Nitro; we're Cloud Hypervisor on stock KVM. Same security class, no managed cloud markup.
-- **What we don't do:** their managed multi-region routing, sandbox-marketplace ecosystem. If you want SaaS you keep using E2B.
-- **What we add:** virtio-fs share (no GB-of-data-over-vsock), signed Ed25519 snapshots, host fleet you can audit, hot volume attach.
-
-### Vs Daytona (the OSS workspace tool, not Daytona Cloud)
-- Different problem class. Daytona OSS gives developers reproducible dev workspaces (devcontainer + ssh + IDE). Platinum gives agents ephemeral compute.
-- We borrow Daytona's lifecycle vocabulary (`auto_stop_minutes` / `auto_archive_days` / `auto_delete_days`, `type: ephemeral`) because their defaults are sensible and their SDK users can move over without a rewrite.
-
-### Vs Modal
-- Modal is a serverless compute platform — you ship Python functions, they run them. Platinum is a sandbox cloud — you get a microVM you `exec` into.
-- Both are CH-class isolation. Modal is much bigger surface (their Image API, mounts, distributed-functions, GPUs at scale). Platinum is the lower-level primitive.
-- If your workload is "a function that runs on demand" — use Modal. If it's "an agent that needs a persistent Linux VM with a shell" — Platinum.
-
-### Vs Anthropic Code Execution / OpenAI Code Interpreter
-- They are the managed in-process bucket. Fine for "run this snippet of Python on this dataframe."
-- Not fine for: spinning up your own services, hosting an HTTP server, persistent disk between calls, GPU access, custom Docker images, root inside the VM, anything that touches the network you don't tightly control.
-- Use them for the simple case; reach for Platinum when you outgrow.
-
-### Vs Fly Machines
-- Fly is closest in spirit — bare-metal-ish, microVM per workload, you can stop/start cheaply.
-- Fly is a managed platform with a CLI; their core isn't open. Platinum is the same primitive served from your own hardware with the control plane in the open.
-- Fly has dramatically more polish around networking, regions, anycast. Platinum has a Postgres you can `psql` into and a CH process you can `strace`.
+- **API shape:** existing sandbox SDKs work with a base-URL + key swap. We ship `/pause`, `/resume`, `/files/watch`, and more.
+- **Isolation:** microVM per sandbox on your own hardware. Same security class, no managed cloud markup.
+- **What we don't do:** managed multi-region routing and marketplace ecosystems. If you want SaaS, stay on a managed provider.
+- **What we add:** virtio-fs share (no gigabytes of data over the RPC channel), signed Ed25519 snapshots, host fleet you can audit, hot volume attach.
 
 ### Vs "just run Docker / Kubernetes"
-- Containers share the host kernel. A kernel CVE inside one container is potentially a CVE for every container on the box. CH gives you a separate kernel per sandbox.
+- Containers share the host kernel. A kernel CVE inside one container is potentially a CVE for every container on the box. A microVM gives you a separate kernel per sandbox.
 - If you're never running untrusted code and you control every byte that goes into your containers, this is irrelevant — keep using containers.
 - Once you put an LLM or a third party in the loop, the "untrusted code" assumption changes and so does the cost calculus.
 
@@ -59,9 +39,9 @@ Platinum is the only thing in bucket 5 you can `git clone` and run on a fresh Ub
 ## What we're not
 
 1. **A managed cloud.** No SaaS plan. You provision the hardware (Scaleway integration helps), we give you the control plane.
-2. **An IDE.** Daytona, Codespaces, Coder — they're great, but they're solving developer ergonomics, not agent compute. We don't ship a VS Code anywhere.
+2. **An IDE.** Cloud dev-environment tools are solving developer ergonomics, not agent compute. We don't ship a VS Code anywhere.
 3. **A scheduler at hyperscale.** Single Postgres / single Bun process today. HA is a real roadmap item ([`LIMITATIONS.md`](LIMITATIONS.md)), not done.
-4. **A reinvention.** We use Cloud Hypervisor, KVM, virtio-fs, virtiofsd, Linux. The novelty isn't in those primitives, it's in stitching them into a Daytona/E2B-shaped API surface that ships in 30 min on your own metal.
+4. **A reinvention.** We use standard microVM, virtio-fs, and Linux primitives. The novelty isn't in those primitives, it's in stitching them into a familiar sandbox API surface that ships in 30 min on your own metal.
 
 ## Use cases we built for
 
@@ -73,9 +53,9 @@ Platinum is the only thing in bucket 5 you can `git clone` and run on a fresh Ub
 
 ## Use cases we are *not* the answer for
 
-- **Stateless function compute.** You want Modal, Lambda, or Cloudflare Workers.
+- **Stateless function compute.** You want a serverless function platform like Lambda or Cloudflare Workers.
 - **Highly available web apps.** This isn't an app platform. Run your Bun/Node app under a normal orchestrator; use Platinum for the per-tenant sandbox compute it spawns.
-- **GUI dev environments for humans.** Daytona OSS / Coder / Codespaces are purpose-built for that, with the IDE plumbing we don't ship.
+- **GUI dev environments for humans.** Cloud dev-environment products are purpose-built for that, with the IDE plumbing we don't ship.
 
 ## The honest constraint list
 

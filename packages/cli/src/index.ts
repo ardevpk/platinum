@@ -1,19 +1,19 @@
 #!/usr/bin/env bun
-// aec — Platinum CLI. Single binary via `bun build --compile`.
-// Reads creds from env or ~/.aec/config.json
+// pt — Platinum CLI. Single binary via `bun build --compile`.
+// Reads creds from env or ~/.pt/config.json
 //   PT_API_URL  (default http://127.0.0.1:3000)
 //   PT_TOKEN    (required)
 //
 // Commands:
-//   aec health
-//   aec sandbox create [--template T] [--cpu N] [--ram M] [--disk G]
-//   aec sandbox list
-//   aec sandbox get <id>
-//   aec sandbox exec <id> -- <cmd...>
-//   aec sandbox sh <id> "<script>"
-//   aec sandbox expose <id> <port>
-//   aec sandbox delete <id>
-//   aec template list
+//   pt health
+//   pt sandbox create [--template T] [--cpu N] [--ram M] [--disk G]
+//   pt sandbox list
+//   pt sandbox get <id>
+//   pt sandbox exec <id> -- <cmd...>
+//   pt sandbox sh <id> "<script>"
+//   pt sandbox expose <id> <port>
+//   pt sandbox delete <id>
+//   pt template list
 
 import { Platinum, PlatinumError } from '../../sdk-ts/src/index';
 
@@ -127,17 +127,17 @@ function parseFlags(args: string[], defaults: Record<string,string>) {
 }
 
 function help() {
-  process.stderr.write(`aec — Platinum CLI
+  process.stderr.write(`pt — Platinum CLI
 
 Usage:
-  aec health
-  aec sandbox create [--template T] [--cpu N] [--ram M] [--disk G] [--no-wait]
-  aec sandbox get <id>
-  aec sandbox exec <id> -- <cmd> <args...>
-  aec sandbox sh <id> "<script>"
-  aec sandbox expose <id> <port>
-  aec sandbox delete <id>
-  aec template list
+  pt health
+  pt sandbox create [--template T] [--cpu N] [--ram M] [--disk G] [--no-wait]
+  pt sandbox get <id>
+  pt sandbox exec <id> -- <cmd> <args...>
+  pt sandbox sh <id> "<script>"
+  pt sandbox expose <id> <port>
+  pt sandbox delete <id>
+  pt template list
 
 Env:
   PT_API_URL   ${API}
@@ -145,6 +145,6 @@ Env:
 
 Example:
   PT_API_URL=http://51.159.202.231:3000 PT_TOKEN=dev_admin_token_change_me \\
-    aec sandbox create --template pt-base --ram 512
+    pt sandbox create --template pt-base --ram 512
 `);
 }

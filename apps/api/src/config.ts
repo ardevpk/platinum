@@ -32,7 +32,7 @@ interface CfgDef {
 export const REGISTRY: Record<string, CfgDef> = {
   // ── pricing (per-unit, micro-dollars) — read by billing.ts at emit time.
   // Changing these is NOT retroactive: rows already billed keep their price.
-  // Defaults set to undercut the AI-sandbox market (E2B/Daytona ≈ $0.05/vCPU-hr,
+  // Defaults set to undercut the AI-sandbox market (competitors ≈ $0.05/vCPU-hr,
   // $0.0162/GiB-hr, $0.000108/GiB-hr) by ~15–30%, cheaper but sustainable.
   //   cpu 10 µ$/vCPU-s   = $0.036/vCPU-hr  (~28% under)
   //   ram 4 µ$/GiB-s     = $0.0144/GiB-hr  (~11% under)
@@ -41,11 +41,12 @@ export const REGISTRY: Record<string, CfgDef> = {
   'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second' },
   'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour' },
   // ── competitor benchmark + profitability model (admin Finance panel). These do
-  // NOT change live billing — they drive the read-only pricing/margin view. Daytona
-  // public rates (2026): $0.0504/vCPU-hr=14µ$/s, $0.0162/GiB-hr=4.5µ$/s,
-  // $0.000108/GiB-hr=108µ$/GB-h. Modeled Platinum "target" price = daytona × factor.
-  'pricing.daytona_reference':            { type: 'json',   default: { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 }, category: 'pricing', description: 'Competitor (Daytona) reference rates in the same µ$ units — the benchmark the Finance panel prices against. Display/model only, never billed.' },
-  'pricing.platinum_target_factor':       { type: 'number', default: 0.3333, min: 0, max: 2, category: 'pricing', description: 'Modeled Platinum price as a fraction of Daytona (0.3333 = ⅓). Drives the target column + margin in the Finance panel. Does NOT change live pricing.* rates.' },
+  // NOT change live billing — they drive the read-only pricing/margin view.
+  // Reference rates seeded from a representative market competitor (2026):
+  // $0.0504/vCPU-hr=14µ$/s, $0.0162/GiB-hr=4.5µ$/s, $0.000108/GiB-hr=108µ$/GB-h.
+  // Modeled Platinum "target" price = competitor reference × factor.
+  'pricing.competitor_reference':         { type: 'json',   default: { cpu_second_micros: 14, ram_gib_second_micros: 4.5, storage_gb_hour_micros: 108 }, category: 'pricing', description: 'Competitor reference rates in the same µ$ units — the benchmark the Finance panel prices against. Display/model only, never billed.' },
+  'pricing.platinum_target_factor':       { type: 'number', default: 0.3333, min: 0, max: 2, category: 'pricing', description: 'Modeled Platinum price as a fraction of the competitor reference (0.3333 = ⅓). Drives the target column + margin in the Finance panel. Does NOT change live pricing.* rates.' },
   'pricing.infra_cost_per_host_hour_usd': { type: 'number', default: 1.0, min: 0, max: 1000, category: 'pricing', description: 'Fallback infra cost per host-hour (USD) for the profitability P&L when a host has no price_per_hour_cents set. Set real per-host cost via admin host pricing to override.' },
   // ── overcommit — read by scheduler.ts / status.ts. Default honors the
   // legacy PT_HOST_CPU_REFUSE_PCT env so existing deployments are unchanged.
@@ -61,7 +62,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
   // template"). Default 0 because idle spares run opencode with no valid endpoint,
   // which hot-loops the CPU and saturates hosts; on-demand restore makes spawns
-  // behave like Daytona (opencode boots with a real endpoint → calm). Raise above
+  // start clean (opencode boots with a real endpoint → calm). Raise above
   // 0 only if you want pre-warmed spares back (and have fixed the idle-CPU cost).
   'warmpool.spare_multiplier': { type: 'number', default: 0, min: 0, max: 8, category: 'overcommit', description: 'Warm-pool idle-spare target multiplier. 0 = no running spares (on-demand restore from the snapshot template). >0 = floor(cfg.size × this) pre-warmed spares.' },
   // On-demand restore_clone is FAST (~1.7s) but DISABLED by default: CH v52's
@@ -85,10 +86,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Storage metering. OFF by default: turning it on starts billing every
   // sandbox's disk (disk_gb) per GiB-hour at pricing.storage_gb_hour_micros —
   // for RUNNING sandboxes (on top of cpu+ram) AND STOPPED ones (disk-only, no
-  // compute), matching Daytona's running+standby storage model. Until it's
+  // compute), matching a running+standby storage model. Until it's
   // flipped on, billing is cpu+ram only (the prior behavior), so this ships
   // with zero invoice impact and you enable it deliberately.
-  'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk like Daytona standby storage.' },
+  'flags.bill_storage': { type: 'boolean', default: false, category: 'flags', description: 'Meter sandbox disk (disk_gb) per GiB-hour for running AND stopped sandboxes. OFF = cpu+ram only (legacy). Flip on to charge for persisted disk, standby storage included.' },
   // ── per-org capacity limits (tiers). Defaults equal the legacy env caps, so
   // an empty override map == current behavior. `org_overrides` is the tiers
   // mechanism: a JSON map {"<orgId>":{"sandboxes":N,"inflight":M}} — an org
@@ -102,6 +103,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // an org can also carry explicit per-field numbers that override its tier.
   'limits.tiers':             { type: 'json',   default: { free: { sandboxes: 25, inflight: 10, templates: 10 }, pro: { sandboxes: 100, inflight: 25, templates: 50 }, enterprise: { sandboxes: 500, inflight: 50, templates: 500 } }, category: 'limits', description: 'Named limit tiers: {"<tier>":{"sandboxes":N,"inflight":M,"templates":T}}. Assign an org to a tier via limits.org_overrides[orgId].tier.' },
   'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
+  // Retention: how many days a STOPPED sandbox may sit on local host disk
+  // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
+  // dir freed → state='archived'; a start re-fetches and resumes it — offload,
+  // never delete). This is the DEFAULT/MAX an org's boxes get. An org can LOWER
+  // it via limits.org_overrides[orgId].maxRetentionDays (or its tier), but the
+  // resolver hard-clamps to RETENTION_CEILING_DAYS (30) — no org can raise it
+  // above the platform ceiling. Persistent create defaults auto_archive_days to
+  // this; the create handler then min()'s it with the ceiling.
+  'limits.max_retention_days': { type: 'number', default: 7, min: 1, max: 30, category: 'limits', description: 'Default days a STOPPED sandbox stays on local disk before auto-archiving to S3 (offload, resumable, never deleted). Per-org lower via limits.org_overrides[orgId].maxRetentionDays or its tier. Hard platform ceiling is 30 days regardless.' },
   // ── prepaid credits / Stripe billing ───────────────────────────────────
   // OFF by default: when on, the 60s usage sampler DEBITS each org's credit
   // balance (billing.ts) AND POST /v1/sandboxes is refused with 402 once an
@@ -129,7 +139,7 @@ export const K = {
   CPU_PRICE:        'pricing.cpu_second_micros',
   RAM_PRICE:        'pricing.ram_gib_second_micros',
   STORAGE_PRICE:    'pricing.storage_gb_hour_micros',
-  DAYTONA_REF:      'pricing.daytona_reference',
+  COMPETITOR_REF:   'pricing.competitor_reference',
   PLATINUM_FACTOR:  'pricing.platinum_target_factor',
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
@@ -144,6 +154,7 @@ export const K = {
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
+  MAX_RETENTION_DAYS: 'limits.max_retention_days',
   BILLING_ENFORCED: 'flags.billing_enforced',
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
@@ -203,20 +214,38 @@ export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 // {tier:"pro",templates:9999} adopts pro but bumps templates, and a bare
 // {sandboxes:N,...} (legacy, no tier) keeps working unchanged. Never throws: any
 // malformed map/tier yields defaults.
-export function orgLimits(orgId: string): { sandboxes: number; inflight: number; templates: number } {
-  const def = { sandboxes: cfgNumber(K.ORG_MAX_SANDBOXES), inflight: cfgNumber(K.ORG_MAX_INFLIGHT), templates: cfgNumber(K.ORG_MAX_TEMPLATES) };
+// Hard platform ceiling on auto-archive retention. No org — via override, tier,
+// or the config default — can keep a stopped box on local disk longer than this
+// before it's offloaded to S3. Hardcoded (not an env knob) on purpose.
+export const RETENTION_CEILING_DAYS = 30;
+
+export function orgLimits(orgId: string): { sandboxes: number; inflight: number; templates: number; maxRetentionDays: number } {
+  const clampRet = (n: number) => Math.min(Math.max(1, n), RETENTION_CEILING_DAYS);
+  const def = {
+    sandboxes: cfgNumber(K.ORG_MAX_SANDBOXES),
+    inflight: cfgNumber(K.ORG_MAX_INFLIGHT),
+    templates: cfgNumber(K.ORG_MAX_TEMPLATES),
+    maxRetentionDays: clampRet(cfgNumber(K.MAX_RETENTION_DAYS)),
+  };
   try {
-    const map = cfgJson<Record<string, { tier?: string; sandboxes?: number; inflight?: number; templates?: number }>>(K.ORG_OVERRIDES) || {};
+    const map = cfgJson<Record<string, { tier?: string; sandboxes?: number; inflight?: number; templates?: number; maxRetentionDays?: number }>>(K.ORG_OVERRIDES) || {};
     const o = map?.[orgId];
     if (!o) return def;
-    const tiers = cfgJson<Record<string, { sandboxes?: number; inflight?: number; templates?: number }>>(K.TIERS) || {};
+    const tiers = cfgJson<Record<string, { sandboxes?: number; inflight?: number; templates?: number; maxRetentionDays?: number }>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
-    const pick = (k: 'sandboxes' | 'inflight' | 'templates'): number => {
+    const pick = (k: 'sandboxes' | 'inflight' | 'templates' | 'maxRetentionDays'): number => {
       const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit > 0) return explicit;
       const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
       return def[k];
     };
-    return { sandboxes: pick('sandboxes'), inflight: pick('inflight'), templates: pick('templates') };
+    // maxRetentionDays is hard-clamped to the ceiling: an org can LOWER it, never
+    // raise it above 30 (a bogus 9999 override falls back to the ceiling).
+    return {
+      sandboxes: pick('sandboxes'),
+      inflight: pick('inflight'),
+      templates: pick('templates'),
+      maxRetentionDays: clampRet(pick('maxRetentionDays')),
+    };
   } catch { return def; }
 }
 

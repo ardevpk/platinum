@@ -8,7 +8,7 @@ the *how*, with exact commands.
 > Layout: **1 CP box** (Scaleway STANDARD3-X4C-16G, Ubuntu 24.04, nl-ams) +
 > **1 sandbox host** (EM-I520E-NVMe EPYC Siena + 10 Gbps Private Network) +
 > **PlanetScale Postgres PS-10** (EU region, transaction pooler). CP and host are
-> separate boxes → the `:18048` vsock-rpc proxy is in play (split-box).
+> separate boxes → the `:18048` RPC proxy is in play (split-box).
 
 Conventions: `<CP_IP>` / `<HOST_IP>` are the public IPs; `api.platinum.dev` is the
 CP's public hostname. Run CP steps on the CP box, host steps on the host box.
@@ -25,7 +25,7 @@ echo "ADMIN_TOKEN=$(openssl rand -hex 32)"            # CP super-admin + host be
 echo "EDGE_HMAC_SECRET=$(openssl rand -hex 32)"       # edge<->CP request signing
 echo "PT_SECRETS_KEY=$(openssl rand -hex 32)"         # stored-secret encryption (64 hex)
 echo "PT_BAUTH_SECRET=$(openssl rand -hex 32)"        # Better Auth JWT signing
-echo "PT_VSOCK_PROXY_TOKEN=$(openssl rand -hex 32)"   # :18048 bearer (CP == host)
+echo "PT_PROXY_TOKEN=$(openssl rand -hex 32)"          # :18048 bearer (CP == host)
 # Snapshot-signing seed — 32-byte ed25519, base64url, NO padding. PIN IT: if unset
 # the CP uses an ephemeral key and every signed snapshot is invalidated on restart.
 echo "PT_SIG_PRIVATE_KEY=$(openssl rand 32 | basenc --base64url | tr -d '=')"
@@ -88,8 +88,8 @@ PT_SIG_PRIVATE_KEY=<from step 0>
 PT_AUTH_BASE_URL=https://api.platinum.dev
 PT_COOKIE_DOMAIN=.platinum.dev
 PT_AUTH_TRUSTED_ORIGINS=https://platinum.dev,https://www.platinum.dev
-# vsock-rpc to the host (filled in step 6 once you know HOST_IP + have the cert)
-PT_VSOCK_PROXY_TOKEN=<from step 0>
+# RPC to the host (filled in step 6 once you know HOST_IP + have the cert)
+PT_PROXY_TOKEN=<from step 0>
 # S3/CAS for templates + cross-host snapshots (set BEFORE the host registers)
 PT_S3_ENDPOINT=https://s3.nl-ams.scw.cloud
 PT_S3_BUCKET=<bucket>
@@ -139,8 +139,8 @@ via `apps/web/next.config.ts` rewrites — nothing to do on the CP for it.
 ## 5. Provision the host box
 
 EM-I520E-NVMe, Ubuntu 24.04, same region (nl-ams), attached to the 10 Gbps
-Private Network. `host-install.sh` installs Go/CH/virtiofsd/nft and builds the
-agents; just clone the repo first:
+Private Network. `host-install.sh` installs the runtime deps and nft and builds
+the agents; just clone the repo first:
 
 ```sh
 git clone https://github.com/kubet/platinum /opt/platinum    # PT_REPO default
@@ -156,7 +156,7 @@ curl -fsS -X POST https://api.platinum.dev/v1/admin/hosts/bootstrap-tokens \
 
 ---
 
-## 6. Install the host (auto-gens the CA:TRUE vsock cert)
+## 6. Install the host (auto-gens the CA:TRUE proxy cert)
 
 The headline footgun this automates: the `:18048` cert **must** be self-signed
 with `basicConstraints=critical,CA:TRUE`, or the CP's reachability probe rejects
@@ -171,8 +171,8 @@ PT_BOOTSTRAP_TOKEN=htok_...                # from step 5
 PT_API_URL=https://api.platinum.dev \
 PT_ADMIN_TOKEN=<ADMIN_TOKEN from step 0> \ # long-lived bearer (NOT the bootstrap token)
 PT_CP_DIRECT_IP=<CP_IP> \                  # /etc/hosts pin → host<->CP bypasses CDN
-PT_VSOCK_RPC=1 \                           # split-box: turn on the :18048 proxy
-PT_VSOCK_RPC_TOKEN=<PT_VSOCK_PROXY_TOKEN from step 0> \   # MUST match the CP
+PT_RPC=1 \                                 # split-box: turn on the :18048 proxy
+PT_RPC_TOKEN=<PT_PROXY_TOKEN from step 0> \              # MUST match the CP
 PT_CP_IP=<CP_IP> \                         # nft-allowlists :18048 to the CP only
 PT_S3_ENDPOINT=... PT_S3_BUCKET=... PT_S3_ACCESS_KEY=... PT_S3_SECRET_KEY=... \
 PT_S3_REGION=nl-ams PT_S3_PREFIX=prod \
@@ -186,10 +186,10 @@ Do exactly that on the CP:
 ```sh
 # on the CP — add the host cert to the CP's trust bundle, then point the CP at it
 mkdir -p /etc/platinum/tls
-cat >> /etc/platinum/tls/host-vsock-ca.pem    # paste the printed PEM, Ctrl-D
-# add these to /etc/platinum.env (PT_VSOCK_PROXY_TOKEN is already there from step 3):
-#   PT_VSOCK_PROXY_URL=https://<HOST_IP>:18048
-#   PT_VSOCK_PROXY_CA=/etc/platinum/tls/host-vsock-ca.pem
+cat >> /etc/platinum/tls/host-proxy-ca.pem    # paste the printed PEM, Ctrl-D
+# add these to /etc/platinum.env (PT_PROXY_TOKEN is already there from step 3):
+#   PT_PROXY_URL=https://<HOST_IP>:18048
+#   PT_PROXY_CA=/etc/platinum/tls/host-proxy-ca.pem
 systemctl restart platinum-control-plane@green   # CA bundle is read once at boot
 ```
 
@@ -203,12 +203,12 @@ curl -fsS https://api.platinum.dev/v1/admin/hosts -H "authorization: Bearer $ADM
 
 ---
 
-## 7. Build the kortix template against the prod domain
+## 7. Build the app template against the prod domain
 
-The kortix sandbox template is built from the comp repo via the Platinum API
-(`from-image` + `capture: stateful`). Build it against the **prod kortix domain**
-(stable `api.kortix.*`), not a dev cloudflare quick-tunnel — a throwaway tunnel
-makes `KORTIX_URL=localhost` and the capture step never exits 0 (the dev-only
+The app sandbox template is built from the comp repo via the Platinum API
+(`from-image` + `capture: stateful`). Build it against the **prod app domain**
+(stable `api.example.*`), not a dev cloudflare quick-tunnel — a throwaway tunnel
+makes `APP_URL=localhost` and the capture step never exits 0 (the dev-only
 flapping artifact). The opencode one-time sqlite migration is already baked into
 the comp image, so capture serves opencode-ready forks. Confirm the snapshot
 built on the host (`/v1/admin/...` template status = ready on all hosts) before
@@ -220,7 +220,7 @@ smoke-testing.
 
 ```sh
 T=$ADMIN_TOKEN; API=https://api.platinum.dev
-# pick a template that exists (the kortix one from step 7, or pt-base if seeded)
+# pick a template that exists (the app one from step 7, or pt-base if seeded)
 TPL=$(curl -fsS $API/v1/templates -H "authorization: Bearer $T" | jq -r '.[0].id // .[0].name')
 # create → exec → delete on the platinum API directly. Omit region: the scheduler
 # places on the only reachable host (your nl-ams host). Add region once nl-ams is
@@ -232,7 +232,7 @@ curl -fsS -X POST $API/v1/sandboxes/$SBX/exec -H "authorization: Bearer $T" \
 curl -fsS -X DELETE $API/v1/sandboxes/$SBX -H "authorization: Bearer $T"
 ```
 
-Then run one real **kortix** session end-to-end (create → opencode chat) and
+Then run one real **app** session end-to-end (create → opencode chat) and
 confirm p50 create→running is sub-second and runtime-ready on first run.
 `GET /status` and `/status.json` expose the public SLIs.
 
@@ -270,11 +270,11 @@ are live VMs → manual, never auto).
   Model B is a ~1-line agent change (have `hostKey` adopt `loadHostKey()` /
   `resp.ApiKey`) **plus** e2e validation against a real CP, then set per-host
   `PT_HOST_KEY` and drop `ADMIN_TOKEN` from host.env. The dedicated
-  `PT_VSOCK_RPC_TOKEN` (step 6) already keeps the `:18048` exec surface off the
+  `PT_RPC_TOKEN` (step 6) already keeps the `:18048` exec surface off the
   shared token, which is the higher-blast-radius half.
 - **mTLS on `:18048` (layer 3).** The proxy is already protected by nft IP-allow +
   pinned TLS + bearer + sandbox-id scope. To also require a CP client cert, set
-  `PT_VSOCK_RPC_CLIENT_CA` on the host and `PT_VSOCK_PROXY_CLIENT_CERT/_KEY` on the
+  `PT_RPC_CLIENT_CA` on the host and `PT_PROXY_CLIENT_CERT/_KEY` on the
   CP — see DEPLOY.md "Generating the mTLS keypair".
 - **`PT_VMLINUX_SHA256` pin.** `get-vmlinux.sh` accepts a sha256 pin so a changed
   mirror can't ship a mismatched kernel. Capture the hash on first build and set

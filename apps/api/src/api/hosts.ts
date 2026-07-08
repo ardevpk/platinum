@@ -1164,13 +1164,19 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (body.sandboxStateUpdate?.state === 'failed-start') {
       const { recordHostEvent } = await import('../hostEvents');
+      // Stash the template id so the health-drain can tell a HOST defect
+      // (cold-boots failing across MANY distinct templates → drain) from a
+      // single bad image (failures all on one template → don't drain).
+      const [fs] = origCmd?.sandboxId
+        ? await db.select({ templateId: sandboxes.templateId }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1)
+        : [undefined as any];
       recordHostEvent({
         hostId,
         sandboxId: body.sandboxStateUpdate.sandboxId,
         kind: 'failed_start',
         severity: 'error',
         message: body.sandboxStateUpdate.errorMessage ?? 'sandbox failed to start (no detail)',
-        context: { op: origCmd?.op, commandId: origCmd?.id },
+        context: { op: origCmd?.op, commandId: origCmd?.id, templateId: fs?.templateId ?? null, errorMessage: body.sandboxStateUpdate.errorMessage },
       });
     }
 
@@ -1189,6 +1195,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         resourceId: origCmd.sandboxId ?? null,
         metadata: { hostId, commandId: origCmd.id, op: origCmd.op, errorMessage: body.errorMessage ?? null },
         ip: null,
+        actorType: 'system',
+        status: body.status === 'failed' ? 'error' : 'ok',
       }).catch(() => {});
     }
 
@@ -1207,7 +1215,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // still running) — its result lives on a separate orthogonal column set
     // (backupState / lastBackupAt / backupS3*) so the lifecycle isn't
     // disturbed. Reconciler / cron uses backupState to decide what to do
-    // next. Mirrors Daytona's `BackupState` enum.
+    // next.
     // sandbox.snapshot completion: INSERT the snapshots row here, in the
     // complete handler, so the API timeout path can't lose the result.
     // The /snapshot POST handler waits up to 60-180 s for done, but kortix

@@ -1,6 +1,9 @@
-# Agents
+---
+title: AI Agents
+description: MCP server, agent skill, llms.txt, OpenAPI — wire Platinum into any agent.
+---
 
-Platinum ships first-class hooks for AI agents — MCP server, agent skill, `llms.txt`, OpenAPI 3.1. Drop in one line; the model gets a sandbox.
+Platinum ships hooks for AI agents: an MCP server, an agent skill, `llms.txt`, and an OpenAPI 3.1 spec.
 
 ## MCP server (Claude Code, Cursor, Windsurf, …)
 
@@ -8,8 +11,9 @@ The MCP server is a stdio JSON-RPC process that exposes 20 sandbox tools to any 
 
 ### Add to Claude Code
 
-```bash
-# ~/.mcp.config.json or .mcp.config.json in your project root
+Put this in `.mcp.json` at your project root (or register it user-wide with `claude mcp add --scope user`):
+
+```json
 {
   "mcpServers": {
     "platinum": {
@@ -24,24 +28,36 @@ The MCP server is a stdio JSON-RPC process that exposes 20 sandbox tools to any 
 }
 ```
 
-After Claude Code picks it up, the agent can call `sandbox_create`, `sandbox_exec`, `sandbox_files_write`, `sandbox_run_code`, etc. directly.
+`PT_TOKEN` is required — the server refuses to start without it (exit code 2). Mint one in the dashboard → Account → API keys.
+
+On startup the server prints its success signal to stderr:
+
+```
+[aec-mcp] ready · API=https://api.platinum.dev · tools=20
+```
+
+It identifies itself as `serverInfo.name: "aec"` in the `initialize` response.
 
 ### Tools exposed
 
 ```
-sandbox_create        sandbox_list          sandbox_get          sandbox_delete
-sandbox_exec          sandbox_run_code      sandbox_terminal     sandbox_metrics
-sandbox_files_write   sandbox_files_read    sandbox_files_list   sandbox_files_grep
-sandbox_files_find    sandbox_files_replace sandbox_files_mkdir  sandbox_files_delete
-sandbox_expose        sandbox_pause         sandbox_resume       sandbox_fork
+sandbox_create   sandbox_list   sandbox_get   sandbox_delete
+exec             run_code       fork          pause          resume
+file_read        file_write     file_list     file_find      file_grep
+session_create   session_exec   git_clone
+template_list    template_from_image          metrics
 ```
 
-Each tool's JSON schema is in `packages/mcp/index.ts` and reflected in the MCP `tools/list` response.
+Each tool's JSON schema is in `packages/mcp/index.ts` and reflected in the MCP `tools/list` response — run the smoke test below to see the live catalog. Tool names have no `sandbox_` prefix except the four lifecycle tools; calling a name that isn't in the list returns JSON-RPC error `-32601 unknown tool`. Exec and file semantics (limits, encodings, error shapes) are documented in [Exec & Files](exec-files.md).
+
+> **Status: broken tools.** `session_create`, `session_exec`, and `git_clone` still appear in the catalog, but their backing HTTP endpoints were removed — every call returns a 404. To clone a repo, use `exec` with `git` directly (`["git", "clone", "<url>", "/path"]`) on a template that has git installed. There is no persistent-session alternative; each `exec` starts fresh.
+
+**`run_code` needs a runtime.** `sandbox_create` defaults to the `pt-base` template, whose rootfs is busybox-only — no Python or Node. Create the sandbox from a runtime-capable template first (e.g. `template_from_image` with `python:3.13-slim`, or your org's Python template), or `run_code` fails out of the box.
 
 ### Verify it works
 
 ```bash
-# from outside Claude, just to smoke-test
+# from outside the agent, just to smoke-test
 PT_API_URL=https://api.platinum.dev PT_TOKEN=pt_live_… \
   bun run packages/mcp/index.ts <<EOF
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}
@@ -50,28 +66,28 @@ PT_API_URL=https://api.platinum.dev PT_TOKEN=pt_live_… \
 EOF
 ```
 
-## Agent skill (npx skills add)
+Look for the `[aec-mcp] ready · … · tools=20` banner on stderr and a `tools/list` response containing all 20 tools.
 
-Skills are short, model-facing instructions that tell an agent how to use a tool. Platinum ships one at `skills/aec/SKILL.md`.
+## Agent skill
+
+Skills are short, model-facing instructions that tell an agent how to use a tool. Platinum ships one at `skills/platinum/SKILL.md` (skill name: `platinum`). Copy it into wherever your agent reads skills from — typically `.claude/skills/platinum/SKILL.md`:
 
 ```bash
-# from your project root
-npx skills add platinum/aec
+mkdir -p .claude/skills/platinum
+cp <repo>/skills/platinum/SKILL.md .claude/skills/platinum/
 ```
 
-Drops `SKILL.md` into wherever your agent reads from (typically `.claude/skills/` or `skills/`). The agent now knows when to use sandboxes, how to format the calls, and what to expect back.
-
-The skill covers: when to spawn, when to fork instead of re-create, expose-URL semantics, fork+exec+delete patterns, error handling.
+The skill covers: quickstart, when to fork instead of re-create, templates, MCP config, and auto-resume behavior.
 
 ## `llms.txt` — single-file API summary
 
 ```bash
-GET https://api.platinum.dev/llms.txt
+GET https://www.platinum.dev/llms.txt
 ```
 
-LLM-tuned API reference — every endpoint, body shape, one-line description, parameter notes. ~6 KB plaintext. Inspired by Anthropic + Daytona's `llms.txt` convention.
+A curated plaintext summary of the core endpoints — body shapes, one-line descriptions, parameter notes. ~7 KB. It is a summary, not the full surface; the [OpenAPI spec](#openapi-31-spec) is authoritative.
 
-Drop the URL into your agent's system prompt or use Anthropic's `<resource>` tag for one-shot grounding.
+Drop its contents into your agent's system prompt for one-shot grounding.
 
 ## OpenAPI 3.1 spec
 
@@ -79,7 +95,7 @@ Drop the URL into your agent's system prompt or use Anthropic's `<resource>` tag
 GET https://api.platinum.dev/openapi.json
 ```
 
-Full schema — 51 paths, request/response bodies, auth scheme. Use with `openapi-generator-cli` to mint clients in any language:
+Full schema — every path, request/response bodies, auth scheme. Use with `openapi-generator-cli` to mint clients in any language:
 
 ```bash
 openapi-generator-cli generate \
@@ -88,32 +104,21 @@ openapi-generator-cli generate \
   -o ./rust-client
 ```
 
-## E2B drop-in
+## Create-body compatibility aliases
 
-For agents already wired against the E2B SDK (`@e2b/code-interpreter`, `e2b_code_interpreter`):
-
-```bash
-export E2B_API_URL=https://api.platinum.dev
-export E2B_API_KEY=$PT_TOKEN
-```
-
-```python
-from e2b_code_interpreter import Sandbox
-
-with Sandbox() as sbx:
-    print(sbx.run_code("import sys; print(sys.version)").results)
-```
-
-We accept E2B's body shapes:
-- `POST /v1/sandboxes` accepts `{templateID, metadata, envVars, timeoutMs}` alongside our native shape
-- `/pause`, `/resume`, `/files/watch`, `/files` (raw body) are spelled the same
+`POST /v1/sandboxes` accepts common SDK-style field spellings alongside the native shape: `templateID` is mapped to `template`, and `metadata` / `envVars` are accepted as-is. `timeoutMs` is **not** a field — it is silently stripped, and the sandbox is created with `auto_stop_minutes: 0` (never stops). Set `auto_stop_minutes` explicitly if you need an idle timeout.
 
 ## Common agent recipes
 
-**Fork-on-uncertain-action** —
+**Fork-on-uncertain-action** — `fork()` returns a plain `{ id, parent_id, state }` result, not a live handle. Rehydrate a `Sandbox` from the id and wait for it to run before exec:
+
 ```ts
-async function tryAction(parent, action) {
-  const fork = await parent.fork();
+import { Platinum, Sandbox } from "@platinum/sdk";
+
+async function tryAction(dn: Platinum, parent: Sandbox, action: string[]) {
+  const { id } = await parent.fork();
+  const fork = new Sandbox(dn, id);
+  await fork.waitRunning();
   try {
     const r = await fork.exec(action);
     if (r.exit_code === 0) return { keep: fork, result: r };
@@ -126,7 +131,7 @@ async function tryAction(parent, action) {
 }
 ```
 
-**Long-running agent with state** — set `auto_stop_minutes: 30` + `auto_archive_days: 7`. Agent's user comes back later, hits a preview URL → auto-resume unarchives the sandbox transparently. State preserved, $0 cost between sessions.
+**Long-running agent with state** — set `auto_stop_minutes: 30` + `auto_archive_days: 7`. When the agent's user comes back and hits a preview URL, the edge proxy auto-resumes the sandbox from `stopped` or `archived`, waiting up to 30 s for it to boot. Cost between sessions: stopped sandboxes bill disk storage (GiB-hours) until they archive when storage billing is enabled; archived sandboxes accrue nothing.
 
 **Per-user sandboxes with billing** —
 ```ts
@@ -137,9 +142,10 @@ const sbx = await dn.sandboxes.create({
 });
 ```
 
-Then `GET /v1/billing/usage` for the org roll-up — units, micros, USD by event type. Filter client-side on `metadata.user_id` to break it down per user.
+`GET /v1/billing/usage` returns the org roll-up: `{since, by_event, total_micros, total_usd}` — no per-sandbox detail. For per-user attribution, use `?group=sandbox` for a per-sandbox breakdown and join it with each sandbox's `metadata` from `GET /v1/sandboxes`. `?series=hour|day` gives a time series; `?org_id` is admin-only.
 
 ## See also
 
-- **[Webhooks](webhooks.md)** — listen for `sandbox.created` / `sandbox.stopped` events to drive your agent's state machine
+- **[Webhooks](webhooks.md)** — listen for `sandbox.created` / `sandbox.state_updated` / `sandbox.deleted` events to drive your agent's state machine (a stop shows up as `sandbox.state_updated`; there is no `sandbox.stopped` event)
+- **[Exec & Files](exec-files.md)** — ground truth for exec and file-transfer behavior
 - **[Persistence](persistence.md)** — fork is the killer agent primitive
