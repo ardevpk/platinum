@@ -1,4 +1,4 @@
-# platinum-mcp
+# @platinum-dev/mcp
 
 Exposes Platinum's sandbox API as Model Context Protocol tools over stdio
 (built on the official `@modelcontextprotocol/sdk`).

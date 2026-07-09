@@ -88,9 +88,9 @@ jobs:
             publish=true
           fi
           case "$pkg" in
-            sdk-ts) dir=packages/sdk-ts; registry=npm;  name=platinum-sdk ;;
-            cli)    dir=packages/cli;    registry=npm;  name=platinum-cli ;;
-            mcp)    dir=packages/mcp;    registry=npm;  name=platinum-mcp ;;
+            sdk-ts) dir=packages/sdk-ts; registry=npm;  name=@platinum-dev/sdk ;;
+            cli)    dir=packages/cli;    registry=npm;  name=@platinum-dev/cli ;;
+            mcp)    dir=packages/mcp;    registry=npm;  name=@platinum-dev/mcp ;;
             sdk-py) dir=packages/sdk-py; registry=pypi; name=platinum-sdk ;;
             *) echo "::error::unknown package: $pkg"; exit 1 ;;
           esac
