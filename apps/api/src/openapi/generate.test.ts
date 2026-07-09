@@ -86,3 +86,41 @@ test('routeCoverage lists every operation', () => {
   expect(cov.total).toBeGreaterThan(6);
   expect(cov.operations).toContain('POST /v1/sandboxes/{id}/exec');
 });
+
+test('registry overlay: request bodies, typed responses, query params, components', () => {
+  const s = generateOpenApi(makeApp()) as any;
+
+  // request body from the registry (curated create)
+  const create = s.paths['/v1/sandboxes'].post;
+  expect(create.requestBody.content['application/json'].schema.properties.template).toBeTruthy();
+  // typed response by $ref, not a bare 200:OK
+  expect(create.responses['201'].content['application/json'].schema.$ref).toBe('#/components/schemas/SandboxCreated');
+  // query params merged in alongside path params
+  const cq = create.parameters.filter((p: any) => p.in === 'query').map((p: any) => p.name);
+  expect(cq).toEqual(['wait_for_state', 'wait_timeout_ms']);
+
+  // exec: body + ExecResponse
+  const exec = s.paths['/v1/sandboxes/{id}/exec'].post;
+  expect(exec.requestBody.content['application/json'].schema.properties.cmd).toBeTruthy();
+  expect(exec.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/ExecResponse');
+
+  // get: SandboxState; path param preserved, no query
+  const get = s.paths['/v1/sandboxes/{id}'].get;
+  expect(get.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/SandboxState');
+  expect(get.parameters[0]).toMatchObject({ name: 'id', in: 'path' });
+
+  // components emitted
+  expect(s.components.schemas.SandboxState).toBeTruthy();
+  expect(s.components.schemas.ExecResult).toBeTruthy();
+
+  // public route still typed but unsecured
+  expect(s.paths['/health'].get.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/Health');
+  expect(s.paths['/health'].get.responses['401']).toBeUndefined();
+});
+
+test('registry overlay degrades gracefully: unregistered op keeps generic 200 + no body', () => {
+  const s = generateOpenApi(makeApp()) as any;
+  const fsx = s.paths['/v1/sandboxes/{id}/filesystem'].post; // no registry entry
+  expect(fsx.requestBody).toBeUndefined();
+  expect(fsx.responses['200']).toEqual({ description: 'OK' });
+});
