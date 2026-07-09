@@ -155,12 +155,15 @@ jobs:
             echo "already=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Publish to npm (provenance)
+      - name: Publish to npm
         if: needs.resolve.outputs.publish == 'true' && steps.pub.outputs.already == 'false'
         working-directory: ${{ needs.resolve.outputs.dir }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public
+          # Provenance attestation only works on PUBLIC repos (npm rejects it for
+          # private sources). Enable it automatically if this repo is ever public.
+          PROVENANCE: ${{ github.event.repository.visibility == 'public' && '--provenance' || '' }}
+        run: npm publish $PROVENANCE --access public
 
       - name: Dry-run summary
         if: needs.resolve.outputs.publish != 'true'
