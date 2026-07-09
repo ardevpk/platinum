@@ -1,0 +1,54 @@
+name: OpenAPI codegen
+
+# Keeps the spec overlay and the generated SDK types honest, DB-free:
+#   1. emit-openapi --check — committed openapi.json carries the registry overlay
+#   2. regenerate the TS types + Python models and assert no diff (they're committed)
+#   3. run the generator unit tests
+# Route-LIST freshness (new endpoints) is maintained by the boot writer at deploy;
+# this gate covers the body/response overlay and the generated artifacts.
+
+on:
+  pull_request:
+    paths:
+      - 'apps/api/openapi.codegen.json'
+      - 'apps/api/src/openapi/**'
+      - 'apps/api/scripts/emit-openapi.ts'
+      - 'packages/sdk-ts/src/generated/**'
+      - 'packages/sdk-py/platinum/_generated/**'
+      - '.github/workflows/openapi-codegen.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/api/src/openapi/**'
+      - '.github/workflows/openapi-codegen.yml'
+
+jobs:
+  codegen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+
+      - name: Spec overlay is applied (emit-openapi --check)
+        working-directory: apps/api
+        run: bun install && bun scripts/emit-openapi.ts --check
+
+      - name: Generator unit tests
+        working-directory: apps/api
+        run: bun test src/openapi/generate.test.ts
+
+      - name: Regenerate TS types + assert no drift
+        run: |
+          (cd packages/sdk-ts && bun install && bun run gen)
+          git diff --exit-code packages/sdk-ts/src/generated \
+            || { echo "::error::sdk-ts generated types stale — run 'bun run gen' in packages/sdk-ts and commit"; exit 1; }
+
+      - name: Regenerate Python models + assert no drift
+        run: |
+          python -m pip install 'datamodel-code-generator==0.68.1' black isort
+          packages/sdk-py/scripts/gen.sh
+          git diff --exit-code packages/sdk-py/platinum/_generated \
+            || { echo "::error::sdk-py generated models stale — run scripts/gen.sh and commit"; exit 1; }
