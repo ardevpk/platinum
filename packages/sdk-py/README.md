@@ -39,21 +39,36 @@ print(sbx.exposed_url(8000))
 | `api_url` / `PT_API_URL` | `http://127.0.0.1:3000` | Control-plane URL |
 | `timeout` | `60.0` | Per-request timeout (seconds) |
 
-Python ≥ 3.9. **Synchronous only** (httpx) — an asyncio client is planned but not yet
-available. Server-side use only; never ship an API key into client-side code.
+Python ≥ 3.9. **Synchronous only** (httpx). No automatic retries — a 429 or a failed
+create is surfaced to you, never silently retried. Server-side use only; never ship an
+API key into client-side code.
 
-## Surface today (thinner than the TypeScript SDK — parity is tracked)
+## Surface (at parity with the TypeScript SDK)
+
+The two SDKs expose the same operations — enforced in CI by `verify/sdk-parity.sh`.
 
 | Area | Methods |
 |---|---|
-| Sandboxes | `sandboxes.create(template, cpu, ram_mb, disk_gb, metadata, env, expose, wait_for_running)` · `get` · `delete` |
-| Handle | `exec(argv)` · `sh(script)` · `expose(port)` · `exposed_url(port)` · `wait_running()` · `refresh()` · `delete()` |
+| Sandboxes | `sandboxes.create(...)` · `get` · `list` · `rename` · `delete` |
+| Lifecycle | `pause` · `resume` · `fork` · `snapshot` · `archive` · `rename` · `backup` · `wait_running` · `refresh` |
+| Run | `exec(argv)` · `sh(script)` · `run_code(code, lang)` |
+| Networking | `expose(port)` · `unexpose(port)` · `exposed_url(port)` |
+| Files (vsock) | `files.read` · `write` · `delete` · `list` · `stat` · `mkdir` |
+| Share (virtio-fs) | `share.info` · `list` · `stat` · `get` · `put` · `mkdir` · `delete` |
+| Platform | `templates.list()` · `regions.list()` · `health.check()` · `me()` |
 | Results | `ExecResult(stdout, stderr, exit_code)` with `.check()` |
-| Platform | `templates.list()` · `health()` |
 
-Not yet in the Python SDK (available over REST and in the TypeScript SDK): list/rename,
-pause/resume/fork/snapshot/backup/archive, `run_code`, the files API, the share API,
-unexpose, regions, `me()`, the template builder. These are the next parity milestones.
+Build images declaratively with the `Template` builder (parity with the TS `Template`):
+
+```python
+from platinum import Platinum, Template
+
+dn = Platinum()
+image = (Template.from_python_image("3.12-slim")
+                 .pip_install(["fastapi", "uvicorn"])
+                 .workdir("/app"))
+sbx = dn.sandboxes.create(image=image, wait_for_running=True, wait_timeout_ms=600_000)
+```
 
 ## Limits worth knowing
 
