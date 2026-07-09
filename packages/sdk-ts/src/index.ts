@@ -485,3 +485,8 @@ function safeParse(s: string) { try { return JSON.parse(s); } catch { return und
 // Declarative image / template builder (E2B Template parity).
 export { Template } from './template';
 export type { BuildStep, BuildOpts, BuildResult } from './template';
+
+// Generated OpenAPI types, sourced from apps/api/openapi.json (regenerate with
+// `bun run gen`). Import these for exact request/response shapes straight off
+// the spec — e.g. `Schemas['SandboxState']`, `Schemas['ExecResult']`.
+export type { components as Schemas, paths as ApiPaths, operations as ApiOperations } from './generated/schema';
