@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "bin": { "platinum-mcp": "./dist/index.js" },
-  "files": ["dist/index.js", "LICENSE"],
+  "files": ["dist/index.js", "README.md", "LICENSE"],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/kortix-ai/platinum.git",
