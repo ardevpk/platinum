@@ -6,11 +6,12 @@
 // degrades gracefully instead of lying. Written once at boot (server.ts) to
 // apps/api/openapi.json and served at GET /openapi.json. NOT computed per request.
 //
-// Scope: documents every route (path, method, path params, auth) but NOT request/
-// response body schemas — those aren't wired to the routes today (routes validate
-// with inline zod `.parse()`, not @hono/zod-openapi). Adding body schemas would
-// require migrating routes to @hono/zod-openapi (a separate, larger change).
+// Scope: paths/methods/path-params/auth are live-derived. Request/response body
+// schemas and query params come from ./registry (keyed "METHOD path", same
+// graceful-degradation contract as SUMMARIES) — a static overlay, so this stays
+// DB-free and needs no @hono/zod-openapi route migration.
 import type { Hono } from 'hono';
+import { COMPONENTS, REQUEST_BODIES, RESPONSES, QUERY_PARAMS } from './registry';
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -103,14 +104,30 @@ export function generateOpenApi(app: Hono<any>): Record<string, unknown> {
   const paths: Record<string, Record<string, unknown>> = {};
   for (const { method, path, params } of liveOps(app)) {
     const m = method.toLowerCase();
+    const key = `${method} ${path}`;
     const secured = path.startsWith('/v1') || path.startsWith('/internal');
+    const pathParams = params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } }));
+    const parameters = [...pathParams, ...(QUERY_PARAMS[key] ?? [])];
+    const reqBody = REQUEST_BODIES[key];
+    // Responses: typed from the registry when present, else the generic 200.
+    const registered = RESPONSES[key];
+    const responses: Record<string, unknown> = {};
+    if (registered) {
+      for (const [status, schema] of Object.entries(registered)) {
+        responses[status] = { description: 'OK', content: { 'application/json': { schema } } };
+      }
+    } else {
+      responses['200'] = { description: 'OK' };
+    }
+    if (secured) responses['401'] = { description: 'Unauthorized' };
     (paths[path] ??= {})[m] = {
       tags: [tagFor(path)],
-      summary: SUMMARIES[`${method} ${path}`] ?? `${method} ${path}`,
+      summary: SUMMARIES[key] ?? key,
       operationId: operationId(method, path),
-      ...(params.length ? { parameters: params.map((name) => ({ name, in: 'path', required: true, schema: { type: 'string' } })) } : {}),
+      ...(parameters.length ? { parameters } : {}),
+      ...(reqBody ? { requestBody: { content: { 'application/json': { schema: reqBody } } } } : {}),
       ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
-      responses: { '200': { description: 'OK' }, ...(secured ? { '401': { description: 'Unauthorized' } } : {}) },
+      responses,
     };
   }
   const sortedPaths: Record<string, Record<string, unknown>> = {};
@@ -120,7 +137,10 @@ export function generateOpenApi(app: Hono<any>): Record<string, unknown> {
     info: INFO,
     servers: SERVERS,
     security: [{ bearerAuth: [] }],
-    components: { securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } } },
+    components: {
+      securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } },
+      schemas: COMPONENTS,
+    },
     paths: sortedPaths,
   };
 }
