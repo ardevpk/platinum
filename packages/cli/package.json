@@ -1,5 +1,6 @@
 {
-  "name": "platinum-cli",
+  "name": "@platinum-dev/cli",
+  "publishConfig": { "access": "public" },
   "version": "0.1.0",
   "description": "pt — command-line client for the Platinum sandbox platform.",
   "license": "MIT",

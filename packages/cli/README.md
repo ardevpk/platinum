@@ -1,4 +1,4 @@
-# platinum-cli
+# @platinum-dev/cli
 
 `pt` — command-line client for [Platinum](https://github.com/kortix-ai/platinum)
 sandbox microVMs.
