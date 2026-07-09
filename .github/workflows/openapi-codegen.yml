@@ -48,7 +48,7 @@ jobs:
 
       - name: Regenerate Python models + assert no drift
         run: |
-          python -m pip install 'datamodel-code-generator==0.68.1' black isort
+          python -m pip install 'datamodel-code-generator==0.68.1' 'black==26.5.1' 'isort==8.0.1'
           packages/sdk-py/scripts/gen.sh
           git diff --exit-code packages/sdk-py/platinum/_generated \
             || { echo "::error::sdk-py generated models stale — run scripts/gen.sh and commit"; exit 1; }
