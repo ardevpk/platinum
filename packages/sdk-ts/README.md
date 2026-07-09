@@ -1,4 +1,4 @@
-# platinum-sdk
+# @platinum-dev/sdk
 
 Typed TypeScript client for [Platinum](https://github.com/kortix-ai/platinum) —
 hardware-isolated sandbox microVMs (one Cloud Hypervisor VM per sandbox, sub-second
@@ -11,7 +11,7 @@ boots via a warm pool).
 ## Quickstart
 
 ```ts
-import { Platinum } from 'platinum-sdk';
+import { Platinum } from '@platinum-dev/sdk';
 
 const dn = new Platinum({
   token: process.env.PT_TOKEN!,          // API key (pt_live_…) — mint in the dashboard
@@ -43,7 +43,7 @@ console.log(sbx.exposedUrl(8000));   // reachable preview URL
 Build a custom image inline (cache-hit on repeat, built on first use):
 
 ```ts
-import { Template, Platinum } from 'platinum-sdk';
+import { Template, Platinum } from '@platinum-dev/sdk';
 
 const image = Template.fromPythonImage('3.12-slim').pipInstall(['fastapi', 'uvicorn']).workdir('/app');
 const sbx = await dn.sandboxes.create({ image }, { waitForRunning: true, waitTimeoutMs: 600_000 });
