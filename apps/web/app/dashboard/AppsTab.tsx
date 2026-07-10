@@ -243,16 +243,8 @@ const Logo = (slug, hex, sz) => h('img', {
 // have no TCP ingress in the app model. "Custom" covers any other image.
 const POPULAR_IMAGES = [
   { key: 'nginx',     name: 'Nginx',     image: 'nginx:1.31.2',                port: 80,   iconSlug: 'nginx',         hex: '009639', blurb: 'Web server',            category: 'Web servers' },
-  { key: 'httpd',     name: 'Apache',    image: 'httpd:2.4.68',                port: 80,   iconSlug: 'apache',        hex: 'D22128', blurb: 'Web server',            category: 'Web servers' },
   { key: 'caddy',     name: 'Caddy',     image: 'caddy:2.11.4',                port: 80,   iconSlug: 'caddy',         hex: '1F88C0', blurb: 'Auto-HTTPS web server', category: 'Web servers' },
-  { key: 'grafana',   name: 'Grafana',   image: 'grafana/grafana:13.1.0',      port: 3000, iconSlug: 'grafana',       hex: 'F46800', blurb: 'Metrics dashboards',    category: 'Apps' },
-  { key: 'gitea',     name: 'Gitea',     image: 'gitea/gitea:1.26.4',          port: 3000, iconSlug: 'gitea',         hex: '609926', blurb: 'Self-hosted Git',       category: 'Apps' },
-  { key: 'n8n',       name: 'n8n',       image: 'n8nio/n8n:2.30.3',            port: 5678, iconSlug: 'n8n',           hex: 'EA4B71', blurb: 'Workflow automation',   category: 'Apps' },
-  { key: 'ghost',     name: 'Ghost',     image: 'ghost:6.52.1',                port: 2368, iconSlug: 'ghost',         hex: 'BBBBBB', blurb: 'Publishing platform',   category: 'Apps' },
   { key: 'wordpress', name: 'WordPress', image: 'wordpress:6.9.4-apache',      port: 80,   iconSlug: 'wordpress',     hex: '21759B', blurb: 'Popular CMS',           category: 'Apps' },
-  { key: 'nextcloud', name: 'Nextcloud', image: 'nextcloud:34.0.1-apache',     port: 80,   iconSlug: 'nextcloud',     hex: '0082C9', blurb: 'File cloud',            category: 'Apps' },
-  { key: 'couchdb',   name: 'CouchDB',   image: 'couchdb:3.5.2.1',             port: 5984, iconSlug: 'apachecouchdb', hex: 'E42528', blurb: 'Document DB + HTTP API', category: 'Data' },
-  { key: 'neo4j',     name: 'Neo4j',     image: 'neo4j:5.26.28-community',     port: 7474, iconSlug: 'neo4j',         hex: '4581C3', blurb: 'Graph database browser', category: 'Data' },
 ];
 
 function NewAppModal({ api, ui, onClose, onCreated }) {
