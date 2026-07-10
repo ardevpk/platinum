@@ -294,8 +294,14 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   const loadConns = useCallback(() => api.get('/v1/apps/connections')
     .then((r) => { setConns(r?.connections || []); setGhApp(r?.github_app || null); })
     .catch(() => {}), [api]);
-  useEffect(() => { loadConns(); }, [loadConns]);
-  useEffect(() => {   // load repos when a connection is picked
+  // Load connections ONCE on mount. Empty deps so an unstable `api` ref can
+  // never turn this into a re-render loop.
+  useEffect(() => { loadConns(); }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+  // Load repos when the picked connection changes. Deps = [connId] ONLY —
+  // NOT [connId, api]: `api` can be a fresh object each render, which made the
+  // `setRepos([])` branch fire every render → "Maximum update depth exceeded"
+  // → the whole modal crashed and vanished (the "second screen disappears" bug).
+  useEffect(() => {
     if (!connId) { setRepos([]); return; }
     let cancelled = false; setReposLoading(true);
     api.get(`/v1/apps/connections/${connId}/repos`)
@@ -303,7 +309,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
       .catch(() => { if (!cancelled) setRepos([]); })
       .finally(() => { if (!cancelled) setReposLoading(false); });
     return () => { cancelled = true; };
-  }, [connId, api]);
+  }, [connId]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const addPat = async () => {
     if (!patInput.trim()) return;
