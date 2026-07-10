@@ -18,11 +18,12 @@ import { ulid } from 'ulid';
 import { eq, and, desc, sql as sqlExpr } from 'drizzle-orm';
 import { db } from '../db/client';
 import { createHmac, timingSafeEqual } from 'crypto';
-import { apps, appDeployments } from '../apps/schema';
+import { apps, appDeployments, gitConnections } from '../apps/schema';
 import { sandboxes, templates } from '../db/schema';
 import type { AppSource, AppEnvValue } from '../apps/schema';
-import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
-import { encrypt } from '../secrets';
+import { appsEnabled, orgMaxApps, cfgBool, cfgString, K } from '../config';
+import { encrypt, encryptJson } from '../secrets';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount } from '../apps/github';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
 import { deploy } from '../apps/rollout';
@@ -46,6 +47,9 @@ const SourceZ = z.discriminatedUnion('kind', [
     // Private-repo access token (write-only). Encrypted at rest immediately;
     // the plaintext never touches the DB or any response.
     token: z.string().min(1).max(512).optional(),
+    // OR a reusable git_connections row (PAT / GitHub App) — resolved to a token
+    // at build time. Preferred over an inline token.
+    connection_id: z.string().min(1).max(64).optional(),
   }),
 ]);
 
@@ -62,6 +66,51 @@ function maskSource(source: AppSource): any {
   if (source?.kind !== 'git') return source;
   const { token_enc, ...rest } = source as any;
   return { ...rest, has_token: !!token_enc };
+}
+// Never expose the stored token / raw row shape of a connection.
+function maskConnection(c: typeof gitConnections.$inferSelect) {
+  return { id: c.id, provider: c.provider, kind: c.kind, name: c.name, account_login: c.accountLogin, installation_id: c.installationId, created_at: c.createdAt };
+}
+
+// Signed CSRF state binding a GitHub App install to the initiating org.
+const CONNECT_SECRET = process.env.EDGE_HINT_SECRET || process.env.ADMIN_TOKEN || 'pt-app-connect-dev';
+function signState(orgId: string): string {
+  return `${orgId}.${createHmac('sha256', CONNECT_SECRET).update('gh-connect:' + orgId).digest('hex').slice(0, 24)}`;
+}
+function verifyState(state: string): string | null {
+  const i = state.lastIndexOf('.');
+  if (i < 0) return null;
+  const orgId = state.slice(0, i);
+  return signState(orgId) === state ? orgId : null;
+}
+
+// PUBLIC — GitHub redirects here after a user installs the App. Stores an
+// installation connection for the org named in the (signed) state. Returns a
+// tiny self-closing page (the FE opened this in a popup + polls /connections).
+export async function handleGithubCallback(c: any): Promise<Response> {
+  if (!cfgBool(K.APPS_ENABLED) || !githubAppConfigured()) return c.text('not found', 404);
+  const installationId = Number(c.req.query('installation_id') || 0);
+  const orgId = verifyState(c.req.query('state') || '');
+  const setup = c.req.query('setup_action') || '';
+  if (setup === 'request') return c.html('<p>Install requested — an org owner must approve it. You can close this window.</p><script>window.close()</script>');
+  if (!orgId || !installationId) return c.html('<p>Invalid install callback.</p>', 400);
+  // Best-effort: an org-scoped OAuth code proves the installer; we also resolve
+  // the installation account for display. installation_id alone is spoofable, so
+  // we only ever bind it to the org from the SIGNED state (not a query param).
+  const code = c.req.query('code') || '';
+  if (code) await exchangeOAuthCode(code).catch(() => null);
+  const acct = await installationAccount(installationId).catch(() => null);
+  // One connection per (org, installation) — reuse if it already exists.
+  const [existing] = await db.select().from(gitConnections)
+    .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
+  if (!existing) {
+    await db.insert(gitConnections).values({
+      id: `gc_${ulid()}`, orgId, provider: 'github', kind: 'github_app_installation',
+      name: acct?.login ? `${acct.login} · GitHub` : 'GitHub', accountLogin: acct?.login ?? null,
+      installationId, tokenEnc: null, createdBy: null,
+    });
+  }
+  return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
 }
 
 // runtime_env / build_env input: {KEY: {value} | {secret: true, value}}. Secret
@@ -262,6 +311,75 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const rows = await db.select().from(apps).where(and(orgScope(auth, apps), sqlExpr`${apps.deletedAt} IS NULL`))
       .orderBy(desc(apps.createdAt)).limit(200);
     return c.json(rows.map((a) => appView(a)));
+  })
+
+  // ── Git connections (org-level, reusable across apps) ─────────────────────
+  // A connection is a stored credential — a PAT, or a GitHub App installation.
+  // A git app references one via source.connection_id; the actual clone token is
+  // resolved FRESH at build time (PAT decrypt / App installation-token mint).
+  // Static '/connections' outranks the '/:id' param route in Hono's router.
+  .post('/connections', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const body = z.object({
+      name: z.string().max(128).optional(),
+      token: z.string().min(1).max(512),          // PAT (fine-grained github_pat_ or classic ghp_)
+    }).parse(await c.req.json());
+    let login = '';
+    try { login = (await patAccount(body.token)).login; }
+    catch (e: any) { return c.json({ error: `token rejected by GitHub: ${String(e?.message ?? e)}`, code: 'bad_token' }, 400); }
+    const id = `gc_${ulid()}`;
+    await db.insert(gitConnections).values({
+      id, orgId: auth.orgId, provider: 'github', kind: 'pat',
+      name: body.name || login || null, accountLogin: login || null,
+      tokenEnc: encryptJson({ pat: body.token }), createdBy: auth.userId ?? null,
+    });
+    await audit(auth, 'git_connection.create', id, c);
+    const [row] = await db.select().from(gitConnections).where(eq(gitConnections.id, id)).limit(1);
+    return c.json(maskConnection(row!), 201);
+  })
+
+  .get('/connections', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const rows = await db.select().from(gitConnections).where(and(orgScope(auth, gitConnections), sqlExpr`${gitConnections.deletedAt} IS NULL`))
+      .orderBy(desc(gitConnections.createdAt)).limit(100);
+    // github_app tells the FE whether the zero-friction "Connect GitHub" button
+    // is available (App registered) + where the install flow starts.
+    return c.json({ connections: rows.map(maskConnection), github_app: { configured: githubAppConfigured(), slug: githubAppSlug(), install_path: '/v1/apps/github/install' } });
+  })
+
+  .delete('/connections/:cid', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const cid = c.req.param('cid');
+    const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections))).limit(1);
+    if (!conn) return c.json({ error: 'connection not found' }, 404);
+    await db.update(gitConnections).set({ deletedAt: new Date() }).where(eq(gitConnections.id, cid));
+    await audit(auth, 'git_connection.delete', cid, c);
+    return c.json({ id: cid, deleted: true });
+  })
+
+  // Repo picker: list what this connection can reach.
+  .get('/connections/:cid/repos', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const cid = c.req.param('cid');
+    const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
+    if (!conn) return c.json({ error: 'connection not found' }, 404);
+    try { return c.json({ repos: await connectionRepos(conn) }); }
+    catch (e: any) { return c.json({ error: `could not list repos: ${String(e?.message ?? e)}`, code: 'github_error' }, 502); }
+  })
+
+  // Zero-friction "Connect GitHub": returns the App install URL (opened in a
+  // popup by the FE). GitHub redirects back to the public /github/callback,
+  // which stores the installation connection for this org.
+  .get('/github/install', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    if (!githubAppConfigured() || !githubAppSlug()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
+    const url = `https://github.com/apps/${githubAppSlug()}/installations/new?state=${encodeURIComponent(signState(auth.orgId))}`;
+    return c.json({ url });
   })
 
   .get('/:id', async (c) => {

@@ -17,11 +17,12 @@
 
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, and, desc, isNull } from 'drizzle-orm';
 import { db } from '../db/client';
-import { apps, appDeployments } from './schema';
+import { apps, appDeployments, gitConnections } from './schema';
 import { templates, sandboxes } from '../db/schema';
 import { decrypt } from '../secrets';
+import { connectionToken } from './github';
 import type { AuthCtx } from '../auth';
 import type { AppSource, AppEnvValue } from './schema';
 
@@ -69,9 +70,16 @@ async function buildTemplate(
   } else if (source.kind === 'git') {
     // Clone the repo on a build host → Dockerfile if present, else nixpacks
     // framework auto-detect → build. Same template output as the other kinds.
-    // Decrypt the private-repo token here (only place it's ever plaintext), pass
-    // it over the authenticated internal channel to the build host.
-    const token = source.token_enc ? decrypt(source.token_enc) : undefined;
+    // Resolve the clone token (only place it's ever plaintext): an inline
+    // encrypted token, or a reusable connection (PAT decrypt / App mint). Passed
+    // over the authenticated internal channel to the build host.
+    let token = source.token_enc ? decrypt(source.token_enc) : undefined;
+    if (!token && source.connection_id) {
+      const [conn] = await db.select().from(gitConnections)
+        .where(and(eq(gitConnections.id, source.connection_id), eq(gitConnections.orgId, auth.orgId), isNull(gitConnections.deletedAt))).limit(1);
+      if (!conn) throw new Error(`git connection ${source.connection_id} not found`);
+      token = await connectionToken(conn);
+    }
     res = await loopback(templatesRoute, auth, 'POST', '/from-git', {
       name, repo: source.repo, ref: source.ref, subdir: source.subdir, dockerfile: source.dockerfile, token,
     });
