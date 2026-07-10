@@ -424,8 +424,14 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
   const orgFilter = crossOrg
     ? sqlExpr`true`
     : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
+  // crossOrg = no org preference, so this term should be a constant no-op.
+  // It MUST be NULL, not 0: a bare integer literal in ORDER BY is a POSITIONAL
+  // column reference (1-indexed), so `ORDER BY 0` throws "position 0 is not in
+  // select list". NULL is a constant expression → all rows tie → the next
+  // ORDER BY term decides. (Broke every bare-ADMIN_TOKEN by-name lookup, incl.
+  // apps rollout bootVm, with a 500.)
   const orgRank = crossOrg
-    ? sqlExpr`0`
+    ? sqlExpr`NULL`
     : sqlExpr`CASE WHEN org_id = ${auth.orgId} THEN 0 ELSE 1 END`;
   // Multiple templates can share a name as rebuilds happen (v1 → v2 → v3,
   // older marked `deprecated`). The lookup wants:
