@@ -103,6 +103,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
   'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
+  // EXPERIMENTAL apps — GitHub App creds for the zero-friction "connect GitHub"
+  // flow (register the App ONCE by hand, paste id/key/secret here or via env).
+  // Empty = the App connect flow is disabled; PAT connections still work.
+  'github.app_id':          { type: 'string', default: process.env.GITHUB_APP_ID ?? '',          category: 'github', description: 'GitHub App id (or client id) — iss claim for installation-token JWTs.' },
+  'github.app_slug':        { type: 'string', default: process.env.GITHUB_APP_SLUG ?? '',        category: 'github', description: 'GitHub App slug → the install URL github.com/apps/<slug>/installations/new.' },
+  'github.app_private_key': { type: 'string', default: process.env.GITHUB_APP_PRIVATE_KEY ?? '', category: 'github', description: 'GitHub App private key (PEM). Signs the RS256 JWT that mints installation tokens.' },
+  'github.app_client_id':     { type: 'string', default: process.env.GITHUB_APP_CLIENT_ID ?? '',     category: 'github', description: 'GitHub App OAuth client id (verify installer via code→user token).' },
+  'github.app_client_secret': { type: 'string', default: process.env.GITHUB_APP_CLIENT_SECRET ?? '', category: 'github', description: 'GitHub App OAuth client secret.' },
+  'github.webhook_secret':  { type: 'string', default: process.env.GITHUB_WEBHOOK_SECRET ?? '',   category: 'github', description: 'GitHub App webhook secret — verifies X-Hub-Signature-256 on the shared app webhook.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
@@ -154,6 +163,12 @@ export const K = {
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
+  GITHUB_APP_ID:          'github.app_id',
+  GITHUB_APP_SLUG:        'github.app_slug',
+  GITHUB_APP_PRIVATE_KEY: 'github.app_private_key',
+  GITHUB_APP_CLIENT_ID:     'github.app_client_id',
+  GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
+  GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',

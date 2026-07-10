@@ -10,7 +10,7 @@
 // dir + the wiring lines and the feature is gone with zero residue in the core
 // path. Nothing in the core schema references these.
 
-import { pgTable, text, integer, jsonb, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, jsonb, timestamp, uniqueIndex, index } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
@@ -23,7 +23,9 @@ export type AppSource =
   // token_enc: an ENCRYPTED git access token (PAT / fine-grained / installation
   // token) for PRIVATE repos. Stored encrypted (secrets vault), decrypted only
   // at build time, injected as x-access-token into the clone URL, never logged.
-  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string } };
+  // connection_id: a reusable git_connections row (PAT or GitHub App install) —
+  // resolved to a fresh token at build time. Preferred over inline token_enc.
+  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string }; connection_id?: string };
 
 // runtime_env value: a secret value is encrypted at rest (EncryptedSecret shape
 // {n,c}); a plain value is a string. GET masks secrets (write-only).
@@ -81,4 +83,27 @@ export const appDeployments = pgTable('app_deployments', {
   createdBy: text('created_by'),
 }, (t) => ({
   seqUniq: uniqueIndex('app_deployments_app_seq_uniq').on(t.appId, t.seq),
+}));
+
+// A reusable git provider connection, per org. Two kinds:
+//   'pat'                      — token_enc = encrypted {pat}
+//   'github_app_installation'  — token_enc = {} (minted just-in-time from
+//                                installation_id via the App private key)
+// Referenced by a git AppSource's connection_id → resolved to a fresh clone
+// token at build time. Isolated + additive; drop with the apps feature.
+export type GitConnectionKind = 'pat' | 'github_app_installation';
+export const gitConnections = pgTable('git_connections', {
+  id: text('id').primaryKey(),                        // gc_<ulid>
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  provider: text('provider').notNull().default('github'),
+  kind: text('kind').$type<GitConnectionKind>().notNull(),
+  name: text('name'),                                 // user-facing label
+  accountLogin: text('account_login'),                // GitHub user/org the creds belong to
+  tokenEnc: jsonb('token_enc').$type<{ n: string; c: string }>(),   // encrypted {pat} for kind='pat'
+  installationId: integer('installation_id'),         // for kind='github_app_installation'
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  createdBy: text('created_by'),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+}, (t) => ({
+  orgIdx: index('git_connections_org_idx').on(t.orgId),
 }));

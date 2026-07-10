@@ -13,7 +13,7 @@ import { adminRoute } from './api/admin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
-import { appsRoute, handleGitPush } from './api/apps';
+import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { billingRoute } from './api/billing';
@@ -720,6 +720,10 @@ app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
 // X-Hub-Signature-256 HMAC over the raw body, verified in the handler; 404s
 // when flags.apps_enabled is off. Remove this line with the apps feature.
 app.post('/v1/apps/:id/git-push', handleGitPush);
+// GitHub App install redirect target — PUBLIC (GitHub calls it after a user
+// installs the App; the org is carried in a signed state param, verified in the
+// handler). 404s when apps / the App are unconfigured.
+app.get('/v1/apps/github/callback', handleGithubCallback);
 
 app.use('/v1/*', authMiddleware);
 
