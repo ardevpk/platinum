@@ -60,6 +60,85 @@ export function matchSandboxHost(hostHeader: string): { port: number; shortId: s
   return { port, shortId: m[2] };
 }
 
+// ── EXPERIMENTAL on-demand apps (flags.apps_enabled) ────────────────────────
+// An app has a STABLE URL `<slug>.apps.<SBX_DOMAIN>` that resolves to whichever
+// sandbox is currently live for the app (apps.current_sandbox_id) — so a
+// blue-green redeploy flips the VM without changing the URL. This is the ONLY
+// net-new routing piece: we resolve slug → current sandbox, then reuse the
+// exact same buildRouteHint + forward/WS path below. The edge is UNCHANGED (it
+// just receives a valid signed hint). Fires only for the `.apps.` suffix, so no
+// sandbox URL ever matches here. Delete this block + the matchAppHost calls in
+// the two entry points to remove.
+export function matchAppHost(hostHeader: string): { slug: string; port: number } | null {
+  if (!SBX_DOMAIN) return null;
+  const appsSuffix = '.apps.' + SBX_DOMAIN;
+  const host = hostHeader.toLowerCase().split(':')[0];
+  if (!host.endsWith(appsSuffix)) return null;
+  const slug = host.slice(0, host.length - appsSuffix.length);
+  // Single DNS label — no further dots (a `<port>-<id>` style prefix is a
+  // sandbox URL, not an app; those never carry the `.apps.` infix anyway).
+  if (!slug || slug.includes('.') || !/^[a-z0-9][a-z0-9-]*$/.test(slug)) return null;
+  return { slug, port: -1 };  // port comes from apps.port in lookupAppRoute
+}
+
+// Edge-facing Host for an app route. The host edge's parseHost ONLY accepts the
+// `<port>-<shortid>.<SBX_DOMAIN>` sandbox format and 404s ('host-format') on the
+// `<slug>.apps.<domain>` app host BEFORE it ever reads the signed x-pt-route
+// hint — so forwarding the original app Host makes every app URL 404 at the edge
+// even though the hint carries a valid route. Rewrite the forwarded Host to the
+// app's live sandbox in sandbox-preview shape (port = the app's fixed port from
+// route.exposedPorts, shortId = the sbx_<ulid> tail) so parseHost succeeds with
+// the right port; the CP-signed hint still supplies internalIp/exposures. Only
+// used for app routes; sandbox routes keep their original Host verbatim.
+function edgeHostForApp(route: RouteRow): string {
+  const port = route.exposedPorts[0];
+  const shortId = route.sbxId.replace(/^sbx_/, '').toLowerCase();
+  return `${port}-${shortId}.${SBX_DOMAIN}`;
+}
+
+// Resolve <slug> → the app's CURRENT live sandbox as a RouteRow. One JOIN,
+// same 1 s cache as sandbox routes; the app's fixed port overrides exposedPorts
+// so the edge forwards to the right in-guest port regardless of what the VM
+// registered. Returns null when the app/slug is unknown or has no live VM yet.
+async function lookupAppRoute(slug: string): Promise<RouteRow | null> {
+  const now = Date.now();
+  const key = 'app:' + slug;
+  const c = routeCache.get(key);
+  if (c && c.until > now) return c.row;
+  const rows = await sql`
+    SELECT s.id AS sbx_id, h.public_ip AS public_ip, s.state AS state,
+           s.internal_ip AS internal_ip, s.org_id AS org_id,
+           s.exposed_ports AS exposed_ports, s.metadata AS metadata,
+           s.deleted_at AS deleted_at, a.port AS app_port
+      FROM apps a
+      JOIN sandboxes s ON s.id = a.current_sandbox_id
+      LEFT JOIN hosts h ON h.id = s.host_id
+     WHERE a.slug = lower(${slug}) AND a.deleted_at IS NULL
+     LIMIT 1
+  `;
+  const r = rows[0] as any;
+  const row: RouteRow | null = r ? {
+    sbxId: r.sbx_id,
+    publicIp: r.public_ip,
+    state: r.state,
+    internalIp: r.internal_ip,
+    orgId: r.org_id,
+    // Force the app's fixed port + mark it public (apps are public by default).
+    exposedPorts: [Number(r.app_port)],
+    exposures: { [String(r.app_port)]: { public: true, has_token: false } },
+    deleted: !!r.deleted_at,
+  } : null;
+  routeCache.set(key, { row, until: now + ROUTE_CACHE_TTL_MS });
+  return row;
+}
+
+// True when the Host header is a proxied host — either a sandbox preview URL
+// (<port>-<shortid>.<domain>) OR an app URL (<slug>.apps.<domain>). server.ts
+// dispatches to the proxy on this; the app arm only adds the .apps. suffix.
+export function matchProxyHost(hostHeader: string): boolean {
+  return !!matchAppHost(hostHeader) || !!matchSandboxHost(hostHeader);
+}
+
 // Cache the (shortId → host public IP) mapping briefly so a burst of
 // requests doesn't hammer Postgres. 1 s TTL is plenty — host moves are rare
 // and a slightly stale answer just means one extra round-trip on the next
@@ -228,11 +307,14 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
 > {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
-  const parsed = matchSandboxHost(incomingHost);
-  if (!parsed) return { kind: 'response', response: notFound('host-format') };
+  // App-slug host (<slug>.apps.<domain>) resolves to the app's current VM; else
+  // the normal <port>-<shortid> sandbox host.
+  const appHost = matchAppHost(incomingHost);
+  const parsed = appHost ? null : matchSandboxHost(incomingHost);
+  if (!appHost && !parsed) return { kind: 'response', response: notFound('host-format') };
 
-  const route = await lookupRoute(parsed.shortId);
-  if (!route)          return { kind: 'response', response: notFound('no-such-sandbox') };
+  const route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  if (!route)          return { kind: 'response', response: notFound(appHost ? 'no-such-app' : 'no-such-sandbox') };
   if (!route.publicIp) return { kind: 'response', response: notFound('sandbox-not-placed-on-a-host-yet', 503) };
 
   // WS upgrade is activity — same contract as the HTTP path bump above.
@@ -248,7 +330,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent']) {
     const v = req.headers.get(h); if (v) fwd[h] = v;
   }
-  fwd['host'] = incomingHost;
+  // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);
+  // the .apps. host would 404 'host-format' at the edge before the hint is read.
+  fwd['host'] = appHost ? edgeHostForApp(route) : incomingHost;
   fwd['x-forwarded-for']   = req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '';
   fwd['x-forwarded-host']  = incomingHost;
   fwd['x-forwarded-proto'] = url.protocol.replace(':', '');
@@ -359,11 +443,12 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
 export async function proxySandboxRequest(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
-  const parsed = matchSandboxHost(incomingHost);
-  if (!parsed) return notFound('host-format');
+  const appHost = matchAppHost(incomingHost);
+  const parsed = appHost ? null : matchSandboxHost(incomingHost);
+  if (!appHost && !parsed) return notFound('host-format');
 
-  const route = await lookupRoute(parsed.shortId);
-  if (!route)             return notFound('no-such-sandbox');
+  const route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
+  if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
   // State filtering (deleted, archived, etc.) is the edge-proxy's job — it
   // also handles auto-resume on inbound HTTP. We just route.
@@ -390,7 +475,11 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
     if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
     fwdHeaders.set(k, v);
   }
-  fwdHeaders.set('host', incomingHost);
+  // App routes: present an edge-parseable Host (sandbox-preview shape) so the
+  // edge's parseHost doesn't 404 the .apps. host before reading the hint.
+  // Sandbox routes keep their original Host (the edge regex already matches it).
+  const edgeHost = appHost ? edgeHostForApp(route) : incomingHost;
+  fwdHeaders.set('host', edgeHost);
   fwdHeaders.set('x-forwarded-for', req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '');
   fwdHeaders.set('x-forwarded-host', incomingHost);
   fwdHeaders.set('x-forwarded-proto', url.protocol.replace(':', ''));
