@@ -539,10 +539,16 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		df = "Dockerfile"
 	}
 	dfPath := filepath.Join(appDir, df)
+	// A repo-provided Dockerfile in a monorepo SUBDIR almost always references
+	// paths from the REPO ROOT (e.g. `COPY apps/web/.next/standalone ./`, `COPY
+	// LICENSE /`), the way `docker build -f apps/web/Dockerfile .` works. So a
+	// repo Dockerfile builds with the repo ROOT as context; only nixpacks (which
+	// scopes to the app dir + emits .nixpacks/ there) builds from the subdir.
+	buildCtx := repoDir
 	if _, serr := os.Stat(dfPath); serr != nil {
 		nixpacks, nerr := exec.LookPath("nixpacks")
 		if nerr != nil {
-			return logs, fmt.Errorf("no %s in repo and nixpacks not installed on this host", df)
+			return logs, fmt.Errorf("no %s found in the repo and nixpacks is not installed on this host", df)
 		}
 		// --out writes .nixpacks/Dockerfile + assets without building (podman does
 		// the actual build below, so no docker/podman conflict).
@@ -552,15 +558,16 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 			return logs, fmt.Errorf("nixpacks generate: %w", nxerr)
 		}
 		dfPath = filepath.Join(appDir, ".nixpacks", "Dockerfile")
+		buildCtx = appDir
 		if _, e := os.Stat(dfPath); e != nil {
 			return logs, fmt.Errorf("nixpacks produced no Dockerfile")
 		}
 	}
 
-	// 3. podman build — identical to from-context from here.
+	// 3. podman build — context per the note above (repo root for a Dockerfile).
 	localTag := "aec-build/" + name + ":" + ulidShort()
-	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, appDir)
-	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, appDir)...))
+	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
+	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, buildCtx)...))
 	bout, berr := runLowPrioBuild(lowPrioBuildCommand(bargs...))
 	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))
 	if berr != nil {

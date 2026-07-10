@@ -427,24 +427,31 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
                 h('input', { value: repo, onChange: (e) => setRepo(e.target.value), placeholder: 'https://github.com/owner/repo', autoFocus: true, className: 'input font-mono' }),
                 h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'A Dockerfile is used if present; otherwise the framework is auto-detected — Next, Node, Python, Go…')),
 
+          // branch + subdirectory are CORE choices (monorepos especially) — shown
+          // inline, not buried. Branch blank = the repo's default branch.
+          h('div', { className: 'grid grid-cols-2 gap-2' },
+            h('div', null, h('div', { className: 'label' }, 'branch'),
+              h('input', { value: gitRef, onChange: (e) => setGitRef(e.target.value), placeholder: 'main (default)', className: 'input font-mono' })),
+            h('div', null, h('div', { className: 'label' }, 'subdirectory'),
+              h('input', { value: subdir, onChange: (e) => setSubdir(e.target.value), placeholder: 'repo root (monorepo? e.g. apps/web)', className: 'input font-mono' }))),
+
           // inline PAT connect (when triggered + no App configured)
           patMode && !ghApp?.configured && h('div', { className: 'flex items-center gap-2' },
             h('input', { value: patInput, onChange: (e) => setPatInput(e.target.value), type: 'password', placeholder: 'github_pat_… / ghp_… (contents: read)', autoComplete: 'off', spellCheck: false, className: 'input font-mono flex-1' }),
             h('button', { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), className: 'btn-primary text-[12px] whitespace-nowrap' }, connBusy ? '…' : 'connect')),
 
-          // one small affordance row: private-token + advanced + (connect, when none saved yet)
+          // affordances: private token · dockerfile path · connect (if none saved)
           h('div', { className: 'flex gap-4 items-center flex-wrap' },
             !connId && disclose(showToken, setShowToken, 'Private repo'),
-            disclose(advSource, setAdvSource, 'Advanced'),
+            disclose(advSource, setAdvSource, 'Dockerfile path'),
             conns.length === 0 && h('button', { type: 'button', onClick: ghApp?.configured ? connectApp : () => setPatMode(!patMode), className: 'text-[12px] text-brand-400 hover:underline' }, ghApp?.configured ? 'Connect GitHub →' : 'Connect an account →')),
           showToken && !connId && h('div', null,
             h('input', { value: token, onChange: (e) => setToken(e.target.value), type: 'password', placeholder: 'access token (ghp_… / fine-grained)', autoComplete: 'off', spellCheck: false, className: 'input font-mono' }),
             h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'Encrypted at rest, used only to clone. ',
               h('a', { href: 'https://github.com/settings/tokens?type=beta', target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline' }, 'Create one →'))),
-          advSource && h('div', { className: 'grid grid-cols-3 gap-2' },
-            h('div', null, h('div', { className: 'label' }, 'branch'), h('input', { value: gitRef, onChange: (e) => setGitRef(e.target.value), placeholder: 'default', className: 'input font-mono' })),
-            h('div', null, h('div', { className: 'label' }, 'subdirectory'), h('input', { value: subdir, onChange: (e) => setSubdir(e.target.value), placeholder: 'repo root', className: 'input font-mono' })),
-            h('div', null, h('div', { className: 'label' }, 'dockerfile'), h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'auto', className: 'input font-mono' }))),
+          advSource && h('div', null,
+            h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile (relative to the subdirectory)', className: 'input font-mono' }),
+            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'Blank = ./Dockerfile if present, else the framework is auto-detected (nixpacks).')),
         ),
         kind === 'image' && h('div', { className: 'space-y-3' },
           h('input', { value: imgSearch, onChange: (e) => setImgSearch(e.target.value), placeholder: 'Search images — nginx, grafana, gitea…', className: 'input' }),
