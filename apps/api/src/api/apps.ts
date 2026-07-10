@@ -1,0 +1,350 @@
+// EXPERIMENTAL on-demand app deployment API (/v1/apps).
+//
+// An App = a persistent, edge-exposed VM built from a Docker image (or a build
+// context), carrying deployment env, behind a STABLE name-based URL
+// (<slug>.apps.<domain>), with blue-green build→boot→health→URL-flip→retire
+// rollout. Handlers are THIN: validate → write apps/app_deployments → call the
+// rollout state machine, which drives the real /v1/templates + /v1/sandboxes
+// handlers in-process. No new build/boot/expose/proxy mechanism.
+//
+// ISOLATED + FLAG-GATED: mounted behind a gate that 404s when
+// flags.apps_enabled is off (server.ts). Each handler re-checks appsEnabled
+// (defense-in-depth). Nothing in the core imports this module. Delete the apps/
+// dir + api/apps.ts + the wiring lines + the migration + the flag to remove.
+
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { ulid } from 'ulid';
+import { eq, and, desc, sql as sqlExpr } from 'drizzle-orm';
+import { db } from '../db/client';
+import { apps, appDeployments } from '../apps/schema';
+import { sandboxes } from '../db/schema';
+import type { AppSource, AppEnvValue } from '../apps/schema';
+import { appsEnabled, orgMaxApps } from '../config';
+import { encrypt } from '../secrets';
+import { audit as writeAudit } from '../audit';
+import { orgScope } from './_helpers';
+import { deploy } from '../apps/rollout';
+import type { AuthCtx } from '../auth';
+
+// ── source union. image requires a PINNED ref (no :latest etc.); the template
+// build rejects floating tags too, but we surface it as a clean app error. ──
+const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+const SourceZ = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('image'), image: z.string().min(1).max(256) }),
+  z.object({ kind: z.literal('source'), context_s3_key: z.string().min(1).max(256).regex(/^build-contexts\//), dockerfile: z.string().min(1).max(256).optional() }),
+]);
+
+// runtime_env / build_env input: {KEY: {value} | {secret: true, value}}. Secret
+// values are encrypted at rest; build_env is plain (travels the build channel).
+const EnvInZ = z.record(z.object({ value: z.string(), secret: z.boolean().optional() }));
+
+function isPinned(image: string): boolean {
+  if (image.includes('@sha256:')) return true;
+  const tag = image.split(':')[1];
+  if (!tag) return false;                         // bare name = floating
+  return !FLOATING.has(tag.toLowerCase());
+}
+
+// Encrypt secret values for storage; plain values stay {value}.
+function encEnv(env: Record<string, { value: string; secret?: boolean }> | undefined): Record<string, AppEnvValue> {
+  const out: Record<string, AppEnvValue> = {};
+  for (const [k, v] of Object.entries(env ?? {})) {
+    out[k] = v.secret ? { secret: encrypt(v.value) } : { value: v.value };
+  }
+  return out;
+}
+
+// Mask env for GET — secret values are WRITE-ONLY (never echoed).
+function maskEnv(env: Record<string, AppEnvValue> | null | undefined): Record<string, { secret: boolean; value?: string }> {
+  const out: Record<string, { secret: boolean; value?: string }> = {};
+  for (const [k, v] of Object.entries(env ?? {})) {
+    out[k] = 'secret' in v ? { secret: true } : { secret: false, value: v.value };
+  }
+  return out;
+}
+
+function appUrl(slug: string): string {
+  const domain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (!domain) return '';
+  const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
+  const scheme = publicPort === 80 ? 'http' : 'https';
+  const suffix = publicPort === 443 || publicPort === 80 ? '' : `:${publicPort}`;
+  return `${scheme}://${slug}.apps.${domain}${suffix}/`;
+}
+
+function appView(a: typeof apps.$inferSelect, deployments?: typeof appDeployments.$inferSelect[]) {
+  const { runtimeEnv, ...rest } = a;
+  return {
+    ...rest,
+    url: appUrl(a.slug),
+    runtime_env: maskEnv(runtimeEnv),
+    ...(deployments ? {
+      deployments: deployments.map((d) => ({ ...d, envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })),
+    } : {}),
+  };
+}
+
+async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
+  await writeAudit(c, action, { resourceType: 'app', resourceId, sync: true });
+}
+
+// Defense-in-depth gate — even though server.ts 404s the whole namespace when
+// the flag is off, re-check per request so a misconfigured mount can't leak.
+function gate(c: any): Response | null {
+  const auth = c.get('auth') as AuthCtx;
+  if (!appsEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  return null;
+}
+
+// Drive a mounted route in-process as `auth` (mirrors authMiddleware). Same
+// helper rollout.ts uses; kept local so nothing else depends on it.
+async function loopback(route: Hono<any>, auth: AuthCtx, method: string, path: string): Promise<Response> {
+  const w = new Hono();
+  w.use('*', async (cc: any, n: any) => { cc.set('auth', auth); await n(); });
+  w.route('/', route);
+  return Promise.resolve(w.request(path, { method }));
+}
+
+async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
+  const auth = c.get('auth') as AuthCtx;
+  const id = c.req.param('id');
+  const [app] = await db.select().from(apps).where(and(
+    eq(apps.id, id), orgScope(auth, apps), sqlExpr`${apps.deletedAt} IS NULL`,
+  )).limit(1);
+  return { app, auth, id };
+}
+
+const CreateBody = z.object({
+  slug: z.string().min(1).max(63).regex(/^[a-z0-9][a-z0-9-]*$/, 'DNS label: lowercase alnum + hyphen, must start alnum'),
+  name: z.string().max(128).optional(),
+  source: SourceZ.optional(),
+  port: z.number().int().min(1).max(65535),
+  health_path: z.string().min(1).max(512).default('/'),
+  build_env: EnvInZ.optional(),
+  runtime_env: EnvInZ.optional(),
+  cpu: z.number().int().min(1).max(16).optional(),
+  ram_mb: z.number().int().min(128).max(32768).optional(),
+  disk_gb: z.number().int().min(1).max(100).optional(),
+  region: z.string().min(1).max(64).optional(),
+});
+
+// Plain build_env → string map for storage (build args are not secret at rest).
+const plainEnv = (env?: Record<string, { value: string; secret?: boolean }>): Record<string, string> =>
+  Object.fromEntries(Object.entries(env ?? {}).map(([k, v]) => [k, v.value]));
+
+export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  .post('/', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const body = CreateBody.parse(await c.req.json());
+    if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
+      return c.json({ error: 'image must be pinned (:x.y.z or @sha256:...) — floating tags rejected', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
+    }
+
+    // Per-org live-app quota.
+    if (auth.role !== 'admin') {
+      const [{ count }] = await db.execute(sqlExpr`
+        SELECT count(*)::int AS count FROM apps WHERE org_id = ${auth.orgId} AND deleted_at IS NULL`) as any[];
+      const max = orgMaxApps(auth.orgId);
+      if (Number(count) >= max) {
+        return c.json({ error: `org app quota reached (${count}/${max}); delete one first`, code: 'org_app_quota_exceeded', quota: max, used: Number(count) }, 429);
+      }
+    }
+
+    const id = `app_${ulid()}`;
+    try {
+      await db.insert(apps).values({
+        id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
+        source: (body.source ?? { kind: 'image', image: '' }) as AppSource,
+        buildEnv: plainEnv(body.build_env),
+        runtimeEnv: encEnv(body.runtime_env),
+        port: body.port, healthPath: body.health_path,
+        cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
+        region: body.region ?? null,
+        state: 'created', createdBy: auth.userId ?? null,
+      });
+    } catch (e: any) {
+      if (e?.code === '23505') return c.json({ error: `slug '${body.slug}' already in use in this org`, code: 'slug_taken' }, 409);
+      throw e;
+    }
+    await audit(auth, 'app.create', id, c);
+
+    // Deploy #1 when a source was given. ?wait_for_state=live blocks until the
+    // rollout finishes; otherwise it runs in the background.
+    if (body.source) {
+      const wait = c.req.query('wait_for_state') === 'live';
+      if (wait) {
+        const dpl = await deploy(auth, id);
+        const [app] = await db.select().from(apps).where(eq(apps.id, id)).limit(1);
+        return c.json({ ...appView(app!), deployment: { id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage } }, dpl.status === 'live' ? 201 : 502);
+      }
+      void deploy(auth, id).catch((e) => console.warn(`[apps] deploy#1 ${id} failed: ${e?.message ?? e}`));
+    }
+    const [app] = await db.select().from(apps).where(eq(apps.id, id)).limit(1);
+    return c.json(appView(app!), 201);
+  })
+
+  .get('/', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), sqlExpr`${apps.deletedAt} IS NULL`))
+      .orderBy(desc(apps.createdAt)).limit(200);
+    return c.json(rows.map((a) => appView(a)));
+  })
+
+  .get('/:id', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const deployments = await db.select().from(appDeployments).where(eq(appDeployments.appId, app.id))
+      .orderBy(desc(appDeployments.seq)).limit(50);
+    return c.json(appView(app, deployments));
+  })
+
+  // PATCH — edit name/env/shape. An env change triggers a redeploy (v1: always
+  // correct; a running VM's boot-time env is immutable).
+  .patch('/:id', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const body = z.object({
+      name: z.string().max(128).nullable().optional(),
+      runtime_env: EnvInZ.optional(),
+      build_env: EnvInZ.optional(),
+      health_path: z.string().min(1).max(512).optional(),
+      cpu: z.number().int().min(1).max(16).nullable().optional(),
+      ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
+      disk_gb: z.number().int().min(1).max(100).nullable().optional(),
+    }).parse(await c.req.json());
+    const set: Record<string, unknown> = { updatedAt: new Date() };
+    let needsRedeploy = false;
+    if (body.name !== undefined) set.name = body.name;
+    if (body.health_path !== undefined) { set.healthPath = body.health_path; needsRedeploy = true; }
+    if (body.cpu !== undefined) { set.cpu = body.cpu; needsRedeploy = true; }
+    if (body.ram_mb !== undefined) { set.ramMb = body.ram_mb; needsRedeploy = true; }
+    if (body.disk_gb !== undefined) { set.diskGb = body.disk_gb; needsRedeploy = true; }
+    if (body.build_env !== undefined) { set.buildEnv = plainEnv(body.build_env); needsRedeploy = true; }
+    if (body.runtime_env !== undefined) { set.runtimeEnv = encEnv(body.runtime_env); needsRedeploy = true; }
+    await db.update(apps).set(set).where(eq(apps.id, app.id));
+    await audit(auth, 'app.update', app.id, c);
+    if (needsRedeploy && app.currentSandboxId) {
+      const wait = c.req.query('wait_for_state') === 'live';
+      if (wait) { const dpl = await deploy(auth, app.id); return c.json({ redeployed: true, deployment: { id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage } }); }
+      void deploy(auth, app.id).catch((e) => console.warn(`[apps] redeploy ${app.id} failed: ${e?.message ?? e}`));
+    }
+    const [updated] = await db.select().from(apps).where(eq(apps.id, app.id)).limit(1);
+    return c.json({ ...appView(updated!), redeploy_queued: needsRedeploy && !!app.currentSandboxId });
+  })
+
+  .delete('/:id', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    await db.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
+    // Tear down the live VM (best-effort — reconciler reaps a leak).
+    if (app.currentSandboxId) {
+      const { sandboxesRoute } = await import('./sandboxes');
+      await loopback(sandboxesRoute, auth, 'DELETE', `/${app.currentSandboxId}`).catch(() => {});
+    }
+    await audit(auth, 'app.delete', app.id, c);
+    return c.json({ id: app.id, state: 'deleted' });
+  })
+
+  // Trigger a new release (blue-green). Optional {source} overrides the app's.
+  .post('/:id/deploy', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
+    if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
+      return c.json({ error: 'image must be pinned', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
+    }
+    if (body.source) await db.update(apps).set({ source: body.source as AppSource, updatedAt: new Date() }).where(eq(apps.id, app.id));
+    await audit(auth, 'app.deploy', app.id, c);
+    const wait = c.req.query('wait_for_state') === 'live';
+    if (wait) { const dpl = await deploy(auth, app.id, { source: body.source }); return c.json({ id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage }, dpl.status === 'live' ? 200 : 502); }
+    void deploy(auth, app.id, { source: body.source }).catch((e) => console.warn(`[apps] deploy ${app.id} failed: ${e?.message ?? e}`));
+    return c.json({ queued: true }, 202);
+  })
+
+  .get('/:id/deployments', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const rows = await db.select().from(appDeployments).where(eq(appDeployments.appId, app.id))
+      .orderBy(desc(appDeployments.seq)).limit(200);
+    return c.json(rows.map((d) => ({ ...d, envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })));
+  })
+
+  .get('/:id/deployments/:d', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const [d] = await db.select().from(appDeployments).where(and(
+      eq(appDeployments.id, c.req.param('d')), eq(appDeployments.appId, app.id))).limit(1);
+    if (!d) return c.json({ error: 'deployment not found' }, 404);
+    return c.json({ ...d, envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) });
+  })
+
+  // Roll back to a prior deployment's retained template + env (skips build).
+  .post('/:id/rollback', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const body = z.object({ to_release: z.number().int().optional(), to_deployment_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
+    // Resolve target: explicit id, else by seq, else the newest superseded one.
+    let target = body.to_deployment_id
+      ? (await db.select().from(appDeployments).where(and(eq(appDeployments.id, body.to_deployment_id), eq(appDeployments.appId, app.id))).limit(1))[0]
+      : body.to_release != null
+        ? (await db.select().from(appDeployments).where(and(eq(appDeployments.appId, app.id), eq(appDeployments.seq, body.to_release))).limit(1))[0]
+        : (await db.select().from(appDeployments).where(and(eq(appDeployments.appId, app.id), eq(appDeployments.status, 'superseded'))).orderBy(desc(appDeployments.seq)).limit(1))[0];
+    if (!target || !target.templateId) return c.json({ error: 'no rollback target with a built template', code: 'no_rollback_target' }, 409);
+    await audit(auth, 'app.rollback', app.id, c);
+    const wait = c.req.query('wait_for_state') === 'live';
+    if (wait) { const dpl = await deploy(auth, app.id, { reuseDeploymentId: target.id }); return c.json({ id: dpl.id, seq: dpl.seq, status: dpl.status, rolled_back_to: target.seq, error: dpl.errorMessage }, dpl.status === 'live' ? 200 : 502); }
+    void deploy(auth, app.id, { reuseDeploymentId: target.id }).catch((e) => console.warn(`[apps] rollback ${app.id} failed: ${e?.message ?? e}`));
+    return c.json({ queued: true, rolling_back_to: target.seq }, 202);
+  })
+
+  .post('/:id/stop', (c) => appSbxOp(c, 'stop'))
+  .post('/:id/start', (c) => appSbxOp(c, 'start'))
+  .post('/:id/restart', (c) => appSbxOp(c, 'restart'))
+
+  // Best-effort log tail from inside the guest.
+  .get('/:id/logs', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    if (!app.currentSandboxId) return c.json({ error: 'app has no live VM' }, 409);
+    const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, app.currentSandboxId)).limit(1);
+    if (sbx?.state !== 'running') return c.json({ error: 'app VM not running', state: sbx?.state }, 409);
+    const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200'), 1), 2000);
+    const { execInvm } = await import('../invmAgent');
+    try {
+      const r = await execInvm(app.currentSandboxId, ['sh', '-c', `(cat /var/log/pt-app.log 2>/dev/null; dmesg 2>/dev/null) | tail -n ${lines}`], 15000);
+      return c.json({ logs: String((r as any)?.stdout ?? ''), exit_code: (r as any)?.exit_code });
+    } catch (e: any) {
+      return c.json({ error: 'log fetch failed', detail: String(e?.message ?? e) }, 502);
+    }
+  });
+
+// stop/start/restart the app's live VM by driving the sandbox route in-process.
+async function appSbxOp(c: any, op: 'stop' | 'start' | 'restart'): Promise<Response> {
+  const g = gate(c); if (g) return g;
+  const { app, auth } = await loadApp(c);
+  if (!app) return c.json({ error: 'app not found' }, 404);
+  if (!app.currentSandboxId) return c.json({ error: 'app has no live VM' }, 409);
+  const { sandboxesRoute } = await import('./sandboxes');
+  const call = (path: string) => loopback(sandboxesRoute, auth, 'POST', path);
+  await audit(auth, `app.${op}`, app.id, c);
+  if (op === 'restart') {
+    await call(`/${app.currentSandboxId}/stop`);
+    const r = await call(`/${app.currentSandboxId}/start?wait_for_state=running`);
+    return c.json({ id: app.id, op, sandbox_status: r.status });
+  }
+  const r = await call(`/${app.currentSandboxId}/${op}${op === 'start' ? '?wait_for_state=running' : ''}`);
+  const j = await r.json().catch(() => ({}));
+  return c.json({ id: app.id, op, sandbox: j }, r.status);
+}
