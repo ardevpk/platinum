@@ -177,6 +177,21 @@ async function retireVm(auth: AuthCtx, sbxId: string | null | undefined): Promis
   }
 }
 
+// Best-effort delete of a template we built THIS deploy attempt but never
+// promoted (boot/health failed). Without it every failed deploy leaks a
+// multi-GB rootfs. Only ever called with a freshly-built id (never a reused
+// rollback template, which stays a valid rollback target). The template has no
+// running VM on a failed boot, so DELETE won't 409 on in-use.
+async function retireTemplate(auth: AuthCtx, tplId: string | null | undefined): Promise<void> {
+  if (!tplId) return;
+  try {
+    const { templatesRoute } = await import('../api/templates');
+    await loopback(templatesRoute, auth, 'DELETE', `/${tplId}`);
+  } catch (e: any) {
+    console.warn(`[apps] retireTemplate ${tplId} failed: ${e?.message ?? e}`);
+  }
+}
+
 // The rollout. Creates a new deployment row, builds (unless reusing a prior
 // template_id for rollback), boots + health-gates, flips, retires the old VM.
 // Returns the final deployment row. NEVER touches current_* on failure.
@@ -218,10 +233,14 @@ export async function deploy(
     return row!;
   };
 
+  let builtTpl: string | undefined;   // template built THIS attempt — retire it if we fail before promoting
   try {
-    // 1) Build (or reuse for rollback). Template name is content-addressed per
-    //    app+seq so concurrent apps never collide.
-    const tplId = reuseTpl ?? await buildTemplate(auth, `app-${app.slug}-${seq}`.toLowerCase(), source, app.buildEnv);
+    // 1) Build (or reuse for rollback). The name embeds the app's globally-unique
+    //    id (not just its slug) + seq, so a delete+recreate of the same slug —
+    //    or two apps sharing a slug — never collide on the global template-name
+    //    unique index. seq distinguishes redeploys within one app.
+    const tplId = reuseTpl ?? (builtTpl = await buildTemplate(
+      auth, `app-${app.slug}-${app.id.slice(-10)}-${seq}`.toLowerCase(), source, app.buildEnv));
     await db.update(appDeployments).set({ templateId: tplId, status: 'booting' }).where(eq(appDeployments.id, dplId));
 
     // 2) Boot the new (blue) VM + health-gate it. Old VM still serves.
@@ -229,6 +248,7 @@ export async function deploy(
     const boot = await bootVm(auth, app, tplId, env);
     if ('error' in boot) {
       // App never went down — leave current_* untouched, mark this failed.
+      await retireTemplate(auth, builtTpl);   // don't leak the rootfs we just built
       await db.update(apps).set({ state: app.currentSandboxId ? 'running' : 'failed', updatedAt: new Date() }).where(eq(apps.id, appId));
       return finish({ status: 'failed', errorMessage: boot.error });
     }
@@ -249,6 +269,7 @@ export async function deploy(
     const [row] = await db.select().from(appDeployments).where(eq(appDeployments.id, dplId)).limit(1);
     return row!;
   } catch (e: any) {
+    await retireTemplate(auth, builtTpl);   // don't leak the rootfs we just built
     await db.update(apps).set({ state: app.currentSandboxId ? 'running' : 'failed', updatedAt: new Date() }).where(eq(apps.id, appId));
     return finish({ status: 'failed', errorMessage: String(e?.message ?? e).slice(0, 500) });
   }
