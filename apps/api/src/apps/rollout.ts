@@ -183,7 +183,11 @@ async function waitHealthy(sbxId: string, port: number, path: string, timeoutMs:
     try {
       const r = await execInvm(sbxId, cmd, 8000);
       const code = parseInt(String((r as any)?.stdout ?? '').trim());
-      if (code >= 200 && code < 300) return true;
+      // Any 2xx–4xx means an HTTP server is UP and answering — that's what the
+      // deploy gate needs. Accept redirects (302 → /login for grafana, gitea)
+      // and auth challenges (401/403), which busybox wget won't follow. Only a
+      // dead port (no code) or a 5xx keeps us waiting until the app is ready.
+      if (code >= 200 && code < 500) return true;
     } catch { /* guest not answering yet */ }
     await Bun.sleep(1500);
   }
