@@ -69,8 +69,11 @@ async function buildTemplate(
   } else if (source.kind === 'git') {
     // Clone the repo on a build host → Dockerfile if present, else nixpacks
     // framework auto-detect → build. Same template output as the other kinds.
+    // Decrypt the private-repo token here (only place it's ever plaintext), pass
+    // it over the authenticated internal channel to the build host.
+    const token = source.token_enc ? decrypt(source.token_enc) : undefined;
     res = await loopback(templatesRoute, auth, 'POST', '/from-git', {
-      name, repo: source.repo, ref: source.ref, subdir: source.subdir, dockerfile: source.dockerfile,
+      name, repo: source.repo, ref: source.ref, subdir: source.subdir, dockerfile: source.dockerfile, token,
     });
   } else {
     throw new Error(`unsupported source kind: ${(source as any).kind}`);

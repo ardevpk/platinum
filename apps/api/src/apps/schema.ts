@@ -20,7 +20,10 @@ import { bauthOrganization } from '../auth/schema';
 export type AppSource =
   | { kind: 'image'; image: string }
   | { kind: 'source'; context_s3_key: string; dockerfile?: string }
-  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string };
+  // token_enc: an ENCRYPTED git access token (PAT / fine-grained / installation
+  // token) for PRIVATE repos. Stored encrypted (secrets vault), decrypted only
+  // at build time, injected as x-access-token into the clone URL, never logged.
+  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; token_enc?: { n: string; c: string } };
 
 // runtime_env value: a secret value is encrypted at rest (EncryptedSecret shape
 // {n,c}); a plain value is a string. GET masks secrets (write-only).

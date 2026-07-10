@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -467,7 +468,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 // nixpacks (framework auto-detect → generated Dockerfile). Everything from the
 // podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	acquireBuildSlot()
 	defer releaseBuildSlot()
 	defer prunePodmanImages()
@@ -480,20 +481,43 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	}
 	defer os.RemoveAll(work)
 
+	// PRIVATE repos: inject the token as an x-access-token basic-auth user into
+	// the clone URL. cloneURL carries the secret and must NEVER be logged; we log
+	// only the original `repo`. redact() also scrubs the raw token from git output.
+	cloneURL := repo
+	redact := func(s string) string {
+		s = redactSecrets(s)
+		if token != "" {
+			s = strings.ReplaceAll(s, token, "***")
+		}
+		return s
+	}
+	if token != "" {
+		if u, perr := url.Parse(repo); perr == nil && (u.Scheme == "https" || u.Scheme == "http") {
+			u.User = url.UserPassword("x-access-token", token)
+			cloneURL = u.String()
+		}
+	}
+
 	// 1. Shallow single-branch clone. ref empty → the repo's default branch.
 	repoDir := filepath.Join(work, "repo")
 	cloneArgs := []string{"git", "clone", "--depth", "1", "--single-branch"}
 	if ref != "" {
 		cloneArgs = append(cloneArgs, "--branch", ref)
 	}
-	cloneArgs = append(cloneArgs, repo, repoDir)
+	cloneArgs = append(cloneArgs, cloneURL, repoDir)
 	// GIT_TERMINAL_PROMPT=0: never hang waiting for credentials on a private repo.
 	ccmd := lowPrioBuildCommand(cloneArgs...)
 	ccmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	cout, cerr := runLowPrioBuild(ccmd)
-	logs := redactSecrets("---- git clone ----\n" + string(cout))
+	logs := redact("---- git clone (" + repo + ") ----\n" + string(cout))
 	if cerr != nil {
-		return logs, fmt.Errorf("git clone failed (repo private or ref missing?): %w", cerr)
+		return logs, fmt.Errorf("git clone failed (private repo without/with a bad token, or ref missing): %w", cerr)
+	}
+	if token != "" {
+		// Scrub the token from the clone's stored remote so it can't leak into the
+		// build context / image (.git/config would otherwise embed the authed URL).
+		_, _ = runLowPrioBuild(lowPrioBuildCommand("git", "-C", repoDir, "remote", "set-url", "origin", repo))
 	}
 
 	// Build context = repo root, or a subdir for monorepos. Guard against ../ escape.
