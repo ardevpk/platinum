@@ -17,10 +17,11 @@ import { z } from 'zod';
 import { ulid } from 'ulid';
 import { eq, and, desc, sql as sqlExpr } from 'drizzle-orm';
 import { db } from '../db/client';
+import { createHmac, timingSafeEqual } from 'crypto';
 import { apps, appDeployments } from '../apps/schema';
-import { sandboxes } from '../db/schema';
+import { sandboxes, templates } from '../db/schema';
 import type { AppSource, AppEnvValue } from '../apps/schema';
-import { appsEnabled, orgMaxApps } from '../config';
+import { appsEnabled, orgMaxApps, cfgBool, K } from '../config';
 import { encrypt } from '../secrets';
 import { audit as writeAudit } from '../audit';
 import { orgScope } from './_helpers';
@@ -97,6 +98,46 @@ function appView(a: typeof apps.$inferSelect, deployments?: typeof appDeployment
 
 async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
   await writeAudit(c, action, { resourceType: 'app', resourceId, sync: true });
+}
+
+// ── git push-to-deploy webhook (Vercel/Qovery style) ────────────────────────
+// Per-app secret DERIVED (no storage/migration) from a server root secret + the
+// app id. The user pastes it into their GitHub repo's webhook; GitHub signs each
+// push with it and we verify the HMAC over the raw body. Reuses EDGE_HINT_SECRET
+// as the root (already set wherever apps run); ADMIN_TOKEN is a dev fallback.
+const WEBHOOK_ROOT = process.env.EDGE_HINT_SECRET || process.env.ADMIN_TOKEN || 'pt-app-webhook-dev';
+function gitWebhookSecret(appId: string): string {
+  return createHmac('sha256', WEBHOOK_ROOT).update('app-git-webhook:' + appId).digest('hex').slice(0, 32);
+}
+function gitWebhookInfo(a: typeof apps.$inferSelect) {
+  if ((a.source as AppSource)?.kind !== 'git') return undefined;
+  return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a.id), content_type: 'application/json', events: ['push'] };
+}
+
+// PUBLIC handler (no auth middleware — registered before it in server.ts).
+// GitHub authenticates via the X-Hub-Signature-256 HMAC over the raw body. On a
+// push to the app's tracked branch we kick a blue-green redeploy (URL never drops).
+export async function handleGitPush(c: any): Promise<Response> {
+  if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  const id = c.req.param('id');
+  const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
+  if (!app || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
+  const raw = await c.req.text();
+  const sig = c.req.header('x-hub-signature-256') || '';
+  const expected = 'sha256=' + createHmac('sha256', gitWebhookSecret(app.id)).update(raw).digest('hex');
+  const a = Buffer.from(sig), b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return c.json({ error: 'bad signature' }, 401);
+  const event = c.req.header('x-github-event') || 'push';
+  if (event === 'ping') return c.json({ ok: true, pong: true });
+  if (event !== 'push') return c.json({ ok: true, ignored: event });
+  let payload: any = {}; try { payload = JSON.parse(raw); } catch { /* tolerate */ }
+  const branch = String(payload.ref || '').replace('refs/heads/', '');
+  const wantRef = (app.source as any).ref || '';
+  if (wantRef && branch && branch !== wantRef) return c.json({ ok: true, ignored: `branch ${branch}` });
+  // Deploy as the app owner (org-scoped, same as a normal redeploy).
+  const auth = { orgId: app.orgId, role: 'org', userId: null, apiKeyId: 'git-webhook' } as unknown as AuthCtx;
+  void deploy(auth, app.id).catch((e) => console.warn(`[apps] webhook redeploy ${app.id} failed: ${e?.message ?? e}`));
+  return c.json({ ok: true, deploying: true, branch: branch || null });
 }
 
 // Defense-in-depth gate — even though server.ts 404s the whole namespace when
@@ -210,7 +251,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     const deployments = await db.select().from(appDeployments).where(eq(appDeployments.appId, app.id))
       .orderBy(desc(appDeployments.seq)).limit(50);
-    return c.json(appView(app, deployments));
+    // git apps get a push-to-deploy webhook (url path + derived secret) so the
+    // dashboard can show "add this to your GitHub repo → auto-deploy on push".
+    return c.json({ ...appView(app, deployments), git_webhook: gitWebhookInfo(app) });
   })
 
   // PATCH — edit name/env/shape. An env change triggers a redeploy (v1: always
@@ -304,7 +347,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const [d] = await db.select().from(appDeployments).where(and(
       eq(appDeployments.id, c.req.param('d')), eq(appDeployments.appId, app.id))).limit(1);
     if (!d) return c.json({ error: 'deployment not found' }, 404);
-    return c.json({ ...d, envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) });
+    // Surface the BUILD logs (clone/nixpacks/podman/rootfs output) for this
+    // release — Vercel-style build output. Stored on the deployment's template.
+    let build_logs = '';
+    if (d.templateId) {
+      const [t] = await db.select({ logs: templates.buildLogs }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
+      build_logs = t?.logs ?? '';
+    }
+    return c.json({ ...d, envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot), build_logs });
   })
 
   // Roll back to a prior deployment's retained template + env (skips build).
