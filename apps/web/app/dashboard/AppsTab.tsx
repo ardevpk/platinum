@@ -382,19 +382,15 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
         ),
 
         kind === 'git' && h('div', { className: 'space-y-3' },
-          // account: a saved connection (repo picker) or "Public repo" (paste URL)
-          h('div', { className: 'flex items-center gap-2' },
+          // Saved-account switcher — ONLY rendered when connections exist, so
+          // there's never a pointless single-option dropdown.
+          conns.length > 0 && h('div', { className: 'flex items-center gap-2' },
             h('select', { value: connId, onChange: (e) => { setConnId(e.target.value); setRepo(''); }, className: 'input flex-1' },
               h('option', { value: '' }, 'Public repo (paste URL)'),
               conns.map((c) => h('option', { key: c.id, value: c.id }, (c.account_login || c.name || 'connection') + (c.kind === 'pat' ? ' · token' : ' · app')))),
-            ghApp?.configured
-              ? h('button', { type: 'button', onClick: connectApp, className: 'btn-secondary text-[12px] whitespace-nowrap' }, '+ Connect GitHub')
-              : h('button', { type: 'button', onClick: () => setPatMode(!patMode), className: 'btn-secondary text-[12px] whitespace-nowrap' }, '+ Add token')),
-          patMode && !ghApp?.configured && h('div', { className: 'flex items-center gap-2' },
-            h('input', { value: patInput, onChange: (e) => setPatInput(e.target.value), type: 'password', placeholder: 'github_pat_… / ghp_… (repo/contents read)', autoComplete: 'off', spellCheck: false, className: 'input font-mono flex-1' }),
-            h('button', { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), className: 'btn-primary text-[12px] whitespace-nowrap' }, connBusy ? '…' : 'connect')),
+            h('button', { type: 'button', onClick: ghApp?.configured ? connectApp : () => setPatMode(!patMode), className: 'btn-secondary text-[12px] whitespace-nowrap' }, ghApp?.configured ? '+ account' : '+ token')),
 
-          // repo: dropdown (connected) or URL (public)
+          // repo: picker when a connection is active, else a plain URL box
           connId
             ? (reposLoading
                 ? h('div', { className: 'text-[12px] text-zinc-500 px-1' }, 'loading repositories…')
@@ -405,9 +401,16 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
                 h('input', { value: repo, onChange: (e) => setRepo(e.target.value), placeholder: 'https://github.com/owner/repo', autoFocus: true, className: 'input font-mono' }),
                 h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'A Dockerfile is used if present; otherwise the framework is auto-detected — Next, Node, Python, Go…')),
 
-          h('div', { className: 'flex gap-4' },
+          // inline PAT connect (when triggered + no App configured)
+          patMode && !ghApp?.configured && h('div', { className: 'flex items-center gap-2' },
+            h('input', { value: patInput, onChange: (e) => setPatInput(e.target.value), type: 'password', placeholder: 'github_pat_… / ghp_… (contents: read)', autoComplete: 'off', spellCheck: false, className: 'input font-mono flex-1' }),
+            h('button', { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), className: 'btn-primary text-[12px] whitespace-nowrap' }, connBusy ? '…' : 'connect')),
+
+          // one small affordance row: private-token + advanced + (connect, when none saved yet)
+          h('div', { className: 'flex gap-4 items-center flex-wrap' },
             !connId && disclose(showToken, setShowToken, 'Private repo'),
-            disclose(advSource, setAdvSource, 'Advanced')),
+            disclose(advSource, setAdvSource, 'Advanced'),
+            conns.length === 0 && h('button', { type: 'button', onClick: ghApp?.configured ? connectApp : () => setPatMode(!patMode), className: 'text-[12px] text-brand-400 hover:underline' }, ghApp?.configured ? 'Connect GitHub →' : 'Connect an account →')),
           showToken && !connId && h('div', null,
             h('input', { value: token, onChange: (e) => setToken(e.target.value), type: 'password', placeholder: 'access token (ghp_… / fine-grained)', autoComplete: 'off', spellCheck: false, className: 'input font-mono' }),
             h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'Encrypted at rest, used only to clone. ',
