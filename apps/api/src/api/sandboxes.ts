@@ -424,15 +424,17 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
   const orgFilter = crossOrg
     ? sqlExpr`true`
     : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
-  // crossOrg = no org preference, so this term should be a constant no-op.
-  // It MUST be NULL, not 0: a bare integer literal in ORDER BY is a POSITIONAL
-  // column reference (1-indexed), so `ORDER BY 0` throws "position 0 is not in
-  // select list". NULL is a constant expression → all rows tie → the next
-  // ORDER BY term decides. (Broke every bare-ADMIN_TOKEN by-name lookup, incl.
-  // apps rollout bootVm, with a 500.)
-  const orgRank = crossOrg
-    ? sqlExpr`NULL`
-    : sqlExpr`CASE WHEN org_id = ${auth.orgId} THEN 0 ELSE 1 END`;
+  // Own-org rows outrank globals — but ONLY for org-scoped callers. crossOrg
+  // (bare ADMIN_TOKEN) has no org preference, so the rank term is OMITTED, not
+  // replaced by a placeholder: Postgres rejects EVERY constant in ORDER BY — a
+  // bare integer is a positional column ref (`ORDER BY 0` → "position 0 is not
+  // in select list") and any non-integer constant (`ORDER BY NULL`) throws
+  // "non-integer constant in ORDER BY". So we drop the term from the list.
+  // (`ORDER BY 0` here 500'd every super-admin by-name lookup, incl. apps
+  // rollout bootVm.) Spread `orgRankCols` into orderBy: 1 element or 0.
+  const orgRankCols = crossOrg
+    ? []
+    : [sqlExpr`CASE WHEN org_id = ${auth.orgId} THEN 0 ELSE 1 END`];
   // Multiple templates can share a name as rebuilds happen (v1 → v2 → v3,
   // older marked `deprecated`). The lookup wants:
   //   - by name: most-recent ready template with that name, in the caller's scope
@@ -443,7 +445,7 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
   // ready" — surprising and forces every consumer to track template lineage.
   const [direct] = await db.select().from(templates)
     .where(sqlExpr`(LOWER(name) = LOWER(${k}) OR id = ${k}) AND state IN ('ready', 'building') AND ${orgFilter}`)
-    .orderBy(orgRank, sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
+    .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
     .limit(1);
   let row = direct;
   if (!row) {
@@ -454,7 +456,7 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
     if (deprecated) {
       const [sibling] = await db.select().from(templates)
         .where(sqlExpr`name = ${deprecated.name} AND state IN ('ready', 'building') AND ${orgFilter}`)
-        .orderBy(orgRank, sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END`, sqlExpr`created_at DESC`)
+        .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END`, sqlExpr`created_at DESC`)
         .limit(1);
       row = sibling;
     }
