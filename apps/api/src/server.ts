@@ -13,7 +13,7 @@ import { adminRoute } from './api/admin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
-import { appsRoute } from './api/apps';
+import { appsRoute, handleGitPush } from './api/apps';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { billingRoute } from './api/billing';
@@ -714,6 +714,12 @@ app.all('/api/auth/*', async (c: any) => betterAuth.handler(c.req.raw));
 // bypasses auth (Stripe authenticates via its signature, verified inside the
 // handler against the raw body). Must come before the app.use below.
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
+
+// EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
+// authMiddleware (same pattern as Stripe). GitHub authenticates via the
+// X-Hub-Signature-256 HMAC over the raw body, verified in the handler; 404s
+// when flags.apps_enabled is off. Remove this line with the apps feature.
+app.post('/v1/apps/:id/git-push', handleGitPush);
 
 app.use('/v1/*', authMiddleware);
 

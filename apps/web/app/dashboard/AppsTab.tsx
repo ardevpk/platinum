@@ -382,8 +382,9 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
   const [err, setErr]   = useState('');
   const [tick, setTick] = useState(0);
   const [busy, setBusy] = useState('');
-  const [view, setView] = useState('releases');   // releases | env | logs
+  const [view, setView] = useState('releases');   // releases | env | logs | build | hook
   const [logs, setLogs] = useState('');
+  const [buildLog, setBuildLog] = useState(null);  // {seq, text} for the build-log view
 
   const reload = useCallback(() => setTick((x) => x + 1), []);
   useEffect(() => {
@@ -419,8 +420,16 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
     const r = await api.get(`/v1/apps/${appId}/logs?lines=400`);
     setLogs(r?.logs || '(no output)');
   });
+  // Build output for a specific release (clone/nixpacks/podman/rootfs), Vercel-style.
+  const showBuildLog = (d) => run('build:' + d.id, async () => {
+    const r = await api.get(`/v1/apps/${appId}/deployments/${d.id}`);
+    setBuildLog({ seq: d.seq, text: r?.build_logs || '(no build output captured)' });
+    setView('build');
+  });
 
   const deployments = app?.deployments || [];
+  const wh = app?.git_webhook;
+  const whUrl = wh && typeof window !== 'undefined' ? window.location.origin + wh.path : (wh ? wh.path : '');
 
   return h(Modal, {
     title: app ? `App · ${app.slug}` : 'App',
@@ -444,13 +453,16 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
           ),
           err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
 
-          // sub-nav
+          // sub-nav (git apps get a "deploy hook" tab for push-to-deploy)
           h('div', { className: 'inline-flex frame overflow-hidden mb-3' },
-            ['releases', 'environment', 'logs'].map((v) => h('button', {
-              key: v, type: 'button',
-              onClick: () => { setView(v === 'environment' ? 'env' : v); if (v === 'logs') loadLogs(); },
-              className: 'px-3 py-1 text-[12px] leading-5 ' + ((view === v || (v === 'environment' && view === 'env')) ? 'bg-white text-black' : 'text-zinc-400 hover:text-zinc-200'),
-            }, v)),
+            ['releases', 'environment', 'logs', ...(wh ? ['deploy hook'] : [])].map((v) => {
+              const key = v === 'environment' ? 'env' : v === 'deploy hook' ? 'hook' : v;
+              return h('button', {
+                key: v, type: 'button',
+                onClick: () => { setView(key); if (v === 'logs') loadLogs(); },
+                className: 'px-3 py-1 text-[12px] leading-5 ' + (view === key ? 'bg-white text-black' : 'text-zinc-400 hover:text-zinc-200'),
+              }, v);
+            }),
           ),
 
           view === 'releases' && h('div', { className: 'frame overflow-x-auto' },
@@ -467,13 +479,42 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
                         sourceLabel(d.source)),
                       h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(d.createdAt || d.created_at)),
                       h('td', { className: 'text-right whitespace-nowrap' },
+                        h('button', { className: 'btn-secondary text-[11px] mr-1', disabled: !!busy, onClick: () => showBuildLog(d) },
+                          busy === 'build:' + d.id ? '…' : 'build log'),
                         d.templateId && d.status === 'superseded' && h('button', {
                           className: 'btn-secondary text-[11px]', disabled: !!busy, onClick: () => rollback(d.seq),
                         }, 'roll back'),
-                        d.errorMessage && h('span', { className: 'text-[11px] text-red-400', title: d.errorMessage }, 'error'),
+                        d.errorMessage && h('span', { className: 'text-[11px] text-red-400 ml-1', title: d.errorMessage }, 'error'),
                       ),
                     )),
               ),
+            ),
+          ),
+
+          // build log for a selected release
+          view === 'build' && h('div', null,
+            h('div', { className: 'flex items-center gap-2 mb-2' },
+              h('span', { className: 'text-[13px] text-zinc-300' }, buildLog ? `build log · release #${buildLog.seq}` : 'build log'),
+              h('div', { className: 'flex-1' }),
+              h('button', { className: 'btn-secondary text-[12px]', onClick: () => setView('releases') }, '← releases')),
+            h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto frame bg-black px-3 py-2' },
+              (buildLog && buildLog.text) || 'select a release'),
+          ),
+
+          // deploy hook — GitHub push-to-deploy setup (git apps only)
+          view === 'hook' && wh && h('div', { className: 'space-y-3' },
+            h('div', { className: 'text-[13px] text-zinc-400' },
+              'Add this webhook to your GitHub repo (Settings → Webhooks → Add webhook) to auto-deploy on every push.'),
+            h('div', { className: 'frame px-3 py-3 space-y-3' },
+              h('div', null, h('div', { className: 'label mb-1' }, 'Payload URL'),
+                h('div', { className: 'flex items-center gap-2' },
+                  h('code', { className: 'text-[12px] text-brand-300 font-mono break-all flex-1' }, whUrl),
+                  h('button', { className: 'btn-secondary text-[11px]', onClick: () => { navigator.clipboard?.writeText(whUrl); toast.info('copied'); } }, 'copy'))),
+              h('div', null, h('div', { className: 'label mb-1' }, 'Secret'),
+                h('div', { className: 'flex items-center gap-2' },
+                  h('code', { className: 'text-[12px] text-zinc-300 font-mono break-all flex-1' }, wh.secret),
+                  h('button', { className: 'btn-secondary text-[11px]', onClick: () => { navigator.clipboard?.writeText(wh.secret); toast.info('copied'); } }, 'copy'))),
+              h('div', { className: 'text-[11px] text-zinc-600' }, 'Content type: application/json · Events: just the push event. Pushes to the app’s tracked branch trigger a blue-green redeploy — the URL never drops.'),
             ),
           ),
 
