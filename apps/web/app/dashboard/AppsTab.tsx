@@ -386,13 +386,19 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   return h(Modal, {
     title: 'New app', wide: true,
     onClose,
+    // DISTINCT keys on the footer buttons are load-bearing: without them React
+    // reconciles the step-1 "continue" and step-2 "deploy" buttons as the SAME
+    // DOM node and just flips its type from "button" to "submit" mid-click — so a
+    // valid "continue" click would advance to step 2 AND then fire the form submit
+    // (creating + closing the modal). Keys force unmount/mount instead; the
+    // e.preventDefault() on continue is a second guard against the same submit.
     footer: step === 1
       ? h(React.Fragment, null,
-          h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'cancel'),
-          h('button', { type: 'button', onClick: goConfig, disabled: !sourceValid, className: 'btn-primary' }, 'continue →'))
+          h('button', { key: 'cancel', type: 'button', onClick: onClose, className: 'btn-secondary' }, 'cancel'),
+          h('button', { key: 'continue', type: 'button', onClick: (e) => { e.preventDefault(); goConfig(); }, disabled: !sourceValid, className: 'btn-primary' }, 'continue →'))
       : h(React.Fragment, null,
-          h('button', { type: 'button', onClick: () => setStep(1), disabled: busy, className: 'btn-secondary' }, '← back'),
-          h('button', { type: 'submit', form: 'new-app-form', disabled: busy, className: 'btn-primary' }, busy ? 'deploying…' : 'deploy')),
+          h('button', { key: 'back', type: 'button', onClick: () => setStep(1), disabled: busy, className: 'btn-secondary' }, '← back'),
+          h('button', { key: 'deploy', type: 'submit', form: 'new-app-form', disabled: busy, className: 'btn-primary' }, busy ? 'deploying…' : 'deploy')),
   },
     // stepper
     h('div', { className: 'flex items-center gap-2 mb-5' },
