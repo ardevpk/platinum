@@ -126,13 +126,33 @@ async function bootVm(
   return { sbxId };
 }
 
-// Poll the app's health endpoint from INSIDE the guest (curl over exec) until
-// it returns a 2xx, or the deadline elapses. In-guest avoids depending on the
+// Poll the app's health endpoint from INSIDE the guest over exec until it
+// returns a 2xx, or the deadline elapses. In-guest avoids depending on the
 // proxy route being wired before the flip.
+//
+// Probe portably: minimal images ship EITHER curl OR wget (alpine httpd,
+// busybox → wget only; debian-slim → curl only), and some ship neither. Try
+// curl, then wget, then a raw /dev/tcp GET as a last resort — print just the
+// numeric HTTP status so the caller's 2xx check is agnostic to which tool ran.
+// Before this, waitHealthy hard-coded curl and every wget-only image (e.g.
+// httpd:alpine, which serves 200 fine) failed health → the rollout aborted a
+// perfectly healthy app.
 async function waitHealthy(sbxId: string, port: number, path: string, timeoutMs: number): Promise<boolean> {
   const { execInvm } = await import('../invmAgent');
-  const url = `http://127.0.0.1:${port}${path.startsWith('/') ? path : '/' + path}`;
-  const cmd = ['sh', '-c', `curl -fsS -o /dev/null -w '%{http_code}' --max-time 5 ${url} 2>/dev/null || true`];
+  const p = path.startsWith('/') ? path : '/' + path;
+  const url = `http://127.0.0.1:${port}${p}`;
+  const probe =
+    `if command -v curl >/dev/null 2>&1; then ` +
+    `curl -s -o /dev/null -w '%{http_code}' --max-time 5 ${url} 2>/dev/null; ` +
+    `elif command -v wget >/dev/null 2>&1; then ` +
+    // busybox wget: -S writes the status line to stderr; grab the code.
+    `wget -T 5 -S -q -O /dev/null ${url} 2>&1 | awk '/HTTP\\//{c=$2} END{print c}'; ` +
+    `else ` +
+    // last resort: raw HTTP/1.0 GET over bash /dev/tcp, echo the status code.
+    `exec 3<>/dev/tcp/127.0.0.1/${port} 2>/dev/null && ` +
+    `printf 'GET ${p} HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && ` +
+    `head -1 <&3 | awk '{print $2}'; fi`;
+  const cmd = ['sh', '-c', `${probe} 2>/dev/null || true`];
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {

@@ -81,6 +81,21 @@ export function matchAppHost(hostHeader: string): { slug: string; port: number }
   return { slug, port: -1 };  // port comes from apps.port in lookupAppRoute
 }
 
+// Edge-facing Host for an app route. The host edge's parseHost ONLY accepts the
+// `<port>-<shortid>.<SBX_DOMAIN>` sandbox format and 404s ('host-format') on the
+// `<slug>.apps.<domain>` app host BEFORE it ever reads the signed x-pt-route
+// hint — so forwarding the original app Host makes every app URL 404 at the edge
+// even though the hint carries a valid route. Rewrite the forwarded Host to the
+// app's live sandbox in sandbox-preview shape (port = the app's fixed port from
+// route.exposedPorts, shortId = the sbx_<ulid> tail) so parseHost succeeds with
+// the right port; the CP-signed hint still supplies internalIp/exposures. Only
+// used for app routes; sandbox routes keep their original Host verbatim.
+function edgeHostForApp(route: RouteRow): string {
+  const port = route.exposedPorts[0];
+  const shortId = route.sbxId.replace(/^sbx_/, '').toLowerCase();
+  return `${port}-${shortId}.${SBX_DOMAIN}`;
+}
+
 // Resolve <slug> → the app's CURRENT live sandbox as a RouteRow. One JOIN,
 // same 1 s cache as sandbox routes; the app's fixed port overrides exposedPorts
 // so the edge forwards to the right in-guest port regardless of what the VM
@@ -315,7 +330,9 @@ export async function resolveSandboxWebSocketUpgrade(req: Request): Promise<
   for (const h of ['cookie', 'sec-websocket-protocol', 'origin', 'user-agent']) {
     const v = req.headers.get(h); if (v) fwd[h] = v;
   }
-  fwd['host'] = incomingHost;
+  // App routes need an edge-parseable Host (see edgeHostForApp / the HTTP path);
+  // the .apps. host would 404 'host-format' at the edge before the hint is read.
+  fwd['host'] = appHost ? edgeHostForApp(route) : incomingHost;
   fwd['x-forwarded-for']   = req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '';
   fwd['x-forwarded-host']  = incomingHost;
   fwd['x-forwarded-proto'] = url.protocol.replace(':', '');
@@ -458,7 +475,11 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
     if (lk === 'x-pt-route' || lk === 'x-pt-route-sig') continue;
     fwdHeaders.set(k, v);
   }
-  fwdHeaders.set('host', incomingHost);
+  // App routes: present an edge-parseable Host (sandbox-preview shape) so the
+  // edge's parseHost doesn't 404 the .apps. host before reading the hint.
+  // Sandbox routes keep their original Host (the edge regex already matches it).
+  const edgeHost = appHost ? edgeHostForApp(route) : incomingHost;
+  fwdHeaders.set('host', edgeHost);
   fwdHeaders.set('x-forwarded-for', req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for') ?? '');
   fwdHeaders.set('x-forwarded-host', incomingHost);
   fwdHeaders.set('x-forwarded-proto', url.protocol.replace(':', ''));
