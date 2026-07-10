@@ -54,7 +54,7 @@ export function decryptEnv(env: Record<string, AppEnvValue> | null | undefined):
 // template_id or throws with a readable message. `name` is the per-deploy
 // template name (content of the deploy is what the template captures).
 async function buildTemplate(
-  auth: AuthCtx, name: string, source: AppSource, buildEnv: Record<string, string>,
+  auth: AuthCtx, name: string, source: AppSource, buildEnv: Record<string, string>, dplId?: string,
 ): Promise<string> {
   const { templatesRoute } = await import('../api/templates');
   let res: Response;
@@ -90,6 +90,10 @@ async function buildTemplate(
   if (res.status >= 400) throw new Error(`build failed (${res.status}): ${j?.error ?? 'unknown'}`);
   const tplId = j.id as string;
   if (!tplId) throw new Error('build returned no template id');
+  // Link the template to the deployment NOW (before the ready wait) so a FAILED
+  // build's logs are viewable via GET /deployments/:d → templates.build_logs
+  // (otherwise a build failure leaves templateId null and the log view is empty).
+  if (dplId) await db.update(appDeployments).set({ templateId: tplId }).where(eq(appDeployments.id, dplId)).catch(() => {});
   // Poll to ready — builds take tens of seconds to minutes (big CAS images).
   const ok = await waitTemplateReady(tplId, 15 * 60_000);
   if (!ok) {
@@ -275,7 +279,7 @@ export async function deploy(
     //    or two apps sharing a slug — never collide on the global template-name
     //    unique index. seq distinguishes redeploys within one app.
     const tplId = reuseTpl ?? (builtTpl = await buildTemplate(
-      auth, `app-${app.slug}-${app.id.slice(-10)}-${seq}`.toLowerCase(), source, app.buildEnv));
+      auth, `app-${app.slug}-${app.id.slice(-10)}-${seq}`.toLowerCase(), source, app.buildEnv, dplId));
     await db.update(appDeployments).set({ templateId: tplId, status: 'booting' }).where(eq(appDeployments.id, dplId));
 
     // 2) Boot the new (blue) VM + health-gate it. Old VM still serves.
