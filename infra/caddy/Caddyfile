@@ -1,8 +1,9 @@
 # Platinum Caddy — TLS termination + per-domain routing.
 #
 # DNS:
-#   api.platinum.dev   A   <cp-box-ip>          # programmatic API: /v1/* + read-only public routes
-#   *.sbx.platinum.dev A   <cp-box-ip>          # sandbox preview URLs (CP routes to whichever host)
+#   api.platinum.dev    A   <cp-box-ip>          # programmatic API: /v1/* + read-only public routes
+#   *.sbx.platinum.dev  A   <cp-box-ip>          # sandbox preview URLs (CP routes to whichever host)
+#   *.apps.platinum.dev A   <cp-box-ip>          # EXPERIMENTAL on-demand app URLs (flags.apps_enabled)
 #
 # The browser-facing UI (landing, dashboard, admin panel) lives on Vercel
 # under platinum.dev / www.platinum.dev. Vercel rewrites /v1/*, /internal/*,
@@ -103,6 +104,23 @@ api.platinum.dev {
 # Pattern: <port>-<sbxid>.sbx.platinum.dev
 # Bun's sandboxProxy looks up which host owns <sbxid> and forwards.
 *.sbx.platinum.dev {
+	tls {
+		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+	}
+	encode zstd gzip
+	import security_headers
+	header X-Robots-Tag "noindex, nofollow"
+	import proxy_to_bun
+}
+
+# ── *.apps.platinum.dev — EXPERIMENTAL on-demand app URLs ───────────
+# Pattern: <slug>.apps.platinum.dev — Bun's sandboxProxy (matchAppHost)
+# resolves the slug to the app's CURRENT live sandbox and forwards, so a
+# blue-green redeploy flips the VM without changing this URL. Identical
+# handling to *.sbx (both terminate here → Bun on :3000). Gated behind
+# flags.apps_enabled; when off, Bun 404s these hosts. Remove this block +
+# the DNS record to remove the feature at the edge.
+*.apps.platinum.dev {
 	tls {
 		dns cloudflare {env.CLOUDFLARE_API_TOKEN}
 	}

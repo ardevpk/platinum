@@ -738,3 +738,8 @@ export const leaderLease = pgTable('leader_lease', {
   renewedAt: timestamp('renewed_at', { withTimezone: true }).defaultNow().notNull(),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
 });
+
+// EXPERIMENTAL on-demand app deployment (flag flags.apps_enabled). Self-
+// contained module — re-exported here so drizzle-kit + migrate.ts see the
+// tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
+export { apps, appDeployments } from '../apps/schema';
