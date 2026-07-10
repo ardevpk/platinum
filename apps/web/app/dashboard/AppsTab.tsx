@@ -230,16 +230,18 @@ const DEFAULT_PORT = { git: 3000, image: 8080, source: 8080 };
 
 function NewAppModal({ api, ui, onClose, onCreated }) {
   const { Modal, Ico } = ui;
-  const [slug, setSlug]       = useState('');
-  const [name, setName]       = useState('');
+  const [step, setStep]       = useState(1);          // 1 source · 2 configure
   const [kind, setKind]       = useState('git');
+  const [repo, setRepo]       = useState('');
+  const [gitRef, setGitRef]   = useState('');
+  const [subdir, setSubdir]   = useState('');
+  const [dockerfile, setDockerfile] = useState('');
+  const [token, setToken]     = useState('');
   const [image, setImage]     = useState('');
   const [ctxKey, setCtxKey]   = useState('');
-  const [dockerfile, setDockerfile] = useState('');
-  const [repo, setRepo]       = useState('');
-  const [gitRef, setGitRef]   = useState('main');
-  const [subdir, setSubdir]   = useState('');
-  const [token, setToken]     = useState('');
+  const [slug, setSlug]       = useState('');
+  const [slugEdited, setSlugEdited] = useState(false);
+  const [name, setName]       = useState('');
   const [port, setPort]       = useState(3000);
   const [portDirty, setPortDirty] = useState(false);
   const [healthPath, setHealthPath] = useState('/');
@@ -248,27 +250,30 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   const [disk, setDisk]       = useState(4);
   const [buildRows, setBuildRows]   = useState([]);
   const [runtimeRows, setRuntimeRows] = useState([]);
+  const [showToken, setShowToken] = useState(false);
+  const [advSource, setAdvSource] = useState(false);
+  const [editSlug, setEditSlug] = useState(false);
+  const [advConfig, setAdvConfig] = useState(false);
   const [busy, setBusy]       = useState(false);
   const [err, setErr]         = useState('');
 
-  // Switching source resets the port to that source's default unless the user
-  // already typed one. Also derive a slug from the repo name for convenience.
-  const pickKind = (k) => {
-    setKind(k);
-    if (!portDirty) setPort(DEFAULT_PORT[k]);
-  };
-  const onRepo = (v) => {
-    setRepo(v);
-    if (!slug) {
-      const m = v.trim().replace(/\.git$/, '').match(/([^/]+)$/);
-      if (m) setSlug(m[1].toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, ''));
-    }
-  };
+  const pickKind = (k) => { setKind(k); if (!portDirty) setPort(DEFAULT_PORT[k]); };
 
-  const complete = kind === 'image' ? !!image.trim() : kind === 'source' ? !!ctxKey.trim() : !!repo.trim();
+  // Slug is DERIVED from the source (repo/image name) — never a required field.
+  // The user can override it via the little "edit" affordance on step 2.
+  const deriveSlug = () => {
+    let base = kind === 'git' ? (repo || '').replace(/\.git$/, '').replace(/\/+$/, '').split('/').pop() || ''
+             : kind === 'image' ? (image || '').split('/').pop().split(':')[0].split('@')[0]
+             : 'app';
+    return (base.toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)) || 'app';
+  };
+  const effectiveSlug = slugEdited ? slug : deriveSlug();
+  const sourceValid = kind === 'image' ? !!image.trim() : kind === 'source' ? !!ctxKey.trim() : !!repo.trim();
+  const goConfig = () => { if (!sourceValid) return; if (!slugEdited) setSlug(deriveSlug()); setErr(''); setStep(2); };
 
   const submit = async (e) => {
     e?.preventDefault?.();
+    if (step === 1) { goConfig(); return; }   // Enter on step 1 = continue, not deploy
     setBusy(true); setErr('');
     try {
       const source = kind === 'image'
@@ -277,7 +282,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
           ? { kind: 'git', repo: repo.trim(), ...(gitRef.trim() ? { ref: gitRef.trim() } : {}), ...(subdir.trim() ? { subdir: subdir.trim() } : {}), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}), ...(token.trim() ? { token: token.trim() } : {}) }
           : { kind: 'source', context_s3_key: ctxKey.trim(), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}) };
       const body = {
-        slug: slug.trim(), name: name.trim() || undefined, source,
+        slug: effectiveSlug, name: name.trim() || undefined, source,
         port: Number(port), health_path: healthPath.trim() || '/',
         build_env: rowsToEnv(buildRows), runtime_env: rowsToEnv(runtimeRows),
         cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
@@ -288,20 +293,35 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
     finally { setBusy(false); }
   };
 
+  // ▸/▾ disclosure toggle for collapsed option groups.
+  const disclose = (open, set, label) => h('button', { type: 'button', onClick: () => set(!open),
+    className: 'text-[12px] text-zinc-500 hover:text-zinc-300' }, (open ? '▾ ' : '▸ ') + label);
+
+  const stepDot = (n, label) => h('div', { className: 'flex items-center gap-1.5' },
+    h('span', { className: 'w-5 h-5 flex items-center justify-center text-[11px] frame ' +
+      (step === n ? 'bg-brand-500 text-white border-brand-500' : step > n ? 'text-brand-400' : 'text-zinc-600') }, n),
+    h('span', { className: (step === n ? 'text-zinc-200' : 'text-zinc-500') + ' text-[12px]' }, label));
+
   return h(Modal, {
     title: 'New app', wide: true,
-    subtitle: 'Deploy a long-running service behind a stable URL. The first release rolls out automatically.',
     onClose,
-    footer: h(React.Fragment, null,
-      h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'new-app-form', disabled: busy || !slug || !complete, className: 'btn-primary' },
-        busy ? 'deploying…' : 'create + deploy'),
-    ),
+    footer: step === 1
+      ? h(React.Fragment, null,
+          h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'cancel'),
+          h('button', { type: 'button', onClick: goConfig, disabled: !sourceValid, className: 'btn-primary' }, 'continue →'))
+      : h(React.Fragment, null,
+          h('button', { type: 'button', onClick: () => setStep(1), disabled: busy, className: 'btn-secondary' }, '← back'),
+          h('button', { type: 'submit', form: 'new-app-form', disabled: busy, className: 'btn-primary' }, busy ? 'deploying…' : 'deploy')),
   },
-    h('form', { id: 'new-app-form', onSubmit: submit, className: 'space-y-4' },
-      // ── step 1: source picker (cards) ──
-      h('div', null,
-        h('div', { className: 'label mb-2' }, 'deploy from'),
+    // stepper
+    h('div', { className: 'flex items-center gap-2 mb-5' },
+      stepDot(1, 'Source'),
+      h('div', { className: 'h-px w-8 ' + (step > 1 ? 'bg-brand-500' : 'bg-zinc-800') }),
+      stepDot(2, 'Configure')),
+
+    h('form', { id: 'new-app-form', onSubmit: submit },
+      // ── STEP 1 — source ──
+      step === 1 && h('div', { className: 'space-y-4' },
         h('div', { className: 'grid grid-cols-3 gap-2' },
           SOURCES.map((s) => h('button', {
             key: s.k, type: 'button', onClick: () => pickKind(s.k),
@@ -314,70 +334,64 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
             h('div', { className: 'text-[11px] text-zinc-500 leading-snug' }, s.blurb),
           )),
         ),
-      ),
 
-      // ── step 2: source-specific fields ──
-      kind === 'git' && h('div', { className: 'space-y-2' },
-        h('div', null, h('div', { className: 'label' }, 'repository'),
-          h('input', { value: repo, onChange: (e) => onRepo(e.target.value), placeholder: 'https://github.com/owner/repo', required: true, className: 'input font-mono' })),
-        h('div', { className: 'grid grid-cols-3 gap-2' },
-          h('div', null, h('div', { className: 'label' }, 'branch'),
-            h('input', { value: gitRef, onChange: (e) => setGitRef(e.target.value), placeholder: 'main', className: 'input font-mono' })),
-          h('div', null, h('div', { className: 'label' }, 'subdirectory'),
-            h('input', { value: subdir, onChange: (e) => setSubdir(e.target.value), placeholder: '(repo root)', className: 'input font-mono' })),
-          h('div', null, h('div', { className: 'label' }, 'dockerfile'),
-            h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'auto', className: 'input font-mono' })),
+        kind === 'git' && h('div', { className: 'space-y-3' },
+          h('div', null,
+            h('input', { value: repo, onChange: (e) => setRepo(e.target.value), placeholder: 'https://github.com/owner/repo', autoFocus: true, className: 'input font-mono' }),
+            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'A Dockerfile is used if present; otherwise the framework is auto-detected — Next, Node, Python, Go…')),
+          h('div', { className: 'flex gap-4' }, disclose(showToken, setShowToken, 'Private repo'), disclose(advSource, setAdvSource, 'Advanced')),
+          showToken && h('div', null,
+            h('input', { value: token, onChange: (e) => setToken(e.target.value), type: 'password', placeholder: 'access token (ghp_… / fine-grained)', autoComplete: 'off', spellCheck: false, className: 'input font-mono' }),
+            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'Encrypted at rest, used only to clone. ',
+              h('a', { href: 'https://github.com/settings/tokens?type=beta', target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline' }, 'Create one →'))),
+          advSource && h('div', { className: 'grid grid-cols-3 gap-2' },
+            h('div', null, h('div', { className: 'label' }, 'branch'), h('input', { value: gitRef, onChange: (e) => setGitRef(e.target.value), placeholder: 'default', className: 'input font-mono' })),
+            h('div', null, h('div', { className: 'label' }, 'subdirectory'), h('input', { value: subdir, onChange: (e) => setSubdir(e.target.value), placeholder: 'repo root', className: 'input font-mono' })),
+            h('div', null, h('div', { className: 'label' }, 'dockerfile'), h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'auto', className: 'input font-mono' }))),
         ),
-        h('div', null, h('div', { className: 'label' }, 'access token — for private repos'),
-          h('input', { value: token, onChange: (e) => setToken(e.target.value), type: 'password', placeholder: 'ghp_… (leave blank for public repos)', spellCheck: false, autoComplete: 'off', className: 'input font-mono' }),
-          h('div', { className: 'text-[11px] text-zinc-600 mt-1' },
-            'Encrypted at rest, used only to clone. Create a ',
-            h('a', { href: 'https://github.com/settings/tokens', target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline' }, 'GitHub token'),
-            ' with repo/contents read scope.')),
-        h('div', { className: 'text-[11px] text-zinc-600' }, 'A Dockerfile is used if present; otherwise the framework is auto-detected (nixpacks).'),
-      ),
-      kind === 'image' && h('div', null,
-        h('div', { className: 'label' }, 'image'),
-        h('input', { value: image, onChange: (e) => setImage(e.target.value), placeholder: 'docker.io/library/nginx:1.27.3', required: true, className: 'input font-mono' }),
-        h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'must be pinned (:x.y.z or @sha256:…) — floating tags are rejected.')),
-      kind === 'source' && h('div', { className: 'space-y-2' },
-        h('div', { className: 'label' }, 'build context'),
-        h('input', { value: ctxKey, onChange: (e) => setCtxKey(e.target.value), placeholder: 'build-contexts/<key>.tar.gz', required: true, className: 'input font-mono' }),
-        h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile (optional path within context)', className: 'input font-mono' }),
-        h('div', { className: 'text-[11px] text-zinc-600' }, 'upload a build context tarball first; paste its build-contexts/… key.')),
-
-      // ── step 3: app config ──
-      h('div', { className: 'grid grid-cols-2 gap-3' },
-        h('div', null, h('div', { className: 'label' }, 'slug (→ <slug>.apps.<domain>)'),
-          h('input', { value: slug, onChange: (e) => setSlug(e.target.value), placeholder: 'my-api', required: true,
-            pattern: '[a-z0-9][a-z0-9-]*', className: 'input font-mono' })),
-        h('div', null, h('div', { className: 'label' }, 'name (optional)'),
-          h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: 'My API', className: 'input' })),
+        kind === 'image' && h('div', null,
+          h('input', { value: image, onChange: (e) => setImage(e.target.value), placeholder: 'docker.io/library/nginx:1.27.3', autoFocus: true, className: 'input font-mono' }),
+          h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'Must be pinned (:x.y.z or @sha256:…) — floating tags are rejected.')),
+        kind === 'source' && h('div', { className: 'space-y-2' },
+          h('input', { value: ctxKey, onChange: (e) => setCtxKey(e.target.value), placeholder: 'build-contexts/<key>.tar.gz', autoFocus: true, className: 'input font-mono' }),
+          h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile (optional path within context)', className: 'input font-mono' }),
+          h('div', { className: 'text-[11px] text-zinc-600' }, 'Upload a build context tarball first; paste its build-contexts/… key.')),
       ),
 
-      h('div', { className: 'grid grid-cols-4 gap-3' },
-        h('div', null, h('div', { className: 'label' }, 'port'),
-          h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: (e) => setPort(e.target.value), className: 'input' })),
-        h('div', null, h('div', { className: 'label' }, 'cpu'),
-          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: (e) => setCpu(e.target.value), className: 'input' })),
-        h('div', null, h('div', { className: 'label' }, 'ram (MiB)'),
-          h('input', { type: 'number', min: 128, max: 32768, step: 128, value: ram, onChange: (e) => setRam(e.target.value), className: 'input' })),
-        h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
-          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value), className: 'input' })),
+      // ── STEP 2 — configure ──
+      step === 2 && h('div', { className: 'space-y-4' },
+        // auto-derived URL, editable
+        h('div', { className: 'frame px-3 py-2.5 flex items-center gap-2' },
+          h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-600' }, 'URL'),
+          editSlug
+            ? h('input', { value: slug, onChange: (e) => { setSlug(e.target.value); setSlugEdited(true); }, pattern: '[a-z0-9][a-z0-9-]*', autoFocus: true, className: 'input font-mono flex-1' })
+            : h('span', { className: 'font-mono text-[13px] flex-1 truncate' }, h('span', { className: 'text-brand-300' }, effectiveSlug), h('span', { className: 'text-zinc-600' }, '.apps.…')),
+          h('button', { type: 'button', onClick: () => { if (!editSlug && !slugEdited) setSlug(effectiveSlug); setEditSlug(!editSlug); }, className: 'text-[12px] text-zinc-500 hover:text-zinc-300' }, editSlug ? 'done' : 'edit')),
+
+        h('div', { className: 'grid grid-cols-2 gap-3' },
+          h('div', null, h('div', { className: 'label' }, 'port'),
+            h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: (e) => { setPort(e.target.value); setPortDirty(true); }, className: 'input' }),
+            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'the port your app listens on ($PORT is injected)')),
+          h('div', null, h('div', { className: 'label' }, 'name (optional)'),
+            h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: effectiveSlug, className: 'input' }))),
+
+        h('div', { className: 'frame px-3 py-3' },
+          h('div', { className: 'label mb-2' }, 'environment variables'),
+          h(EnvEditor, { ui, rows: runtimeRows, onChange: setRuntimeRows, kind: 'runtime' })),
+
+        disclose(advConfig, setAdvConfig, 'Advanced — resources, health check, build args'),
+        advConfig && h('div', { className: 'space-y-3' },
+          h('div', { className: 'grid grid-cols-4 gap-3' },
+            h('div', null, h('div', { className: 'label' }, 'cpu'), h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: (e) => setCpu(e.target.value), className: 'input' })),
+            h('div', null, h('div', { className: 'label' }, 'ram (MiB)'), h('input', { type: 'number', min: 128, max: 32768, step: 128, value: ram, onChange: (e) => setRam(e.target.value), className: 'input' })),
+            h('div', null, h('div', { className: 'label' }, 'disk (GiB)'), h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value), className: 'input' })),
+            h('div', null, h('div', { className: 'label' }, 'health'), h('input', { value: healthPath, onChange: (e) => setHealthPath(e.target.value), placeholder: '/', className: 'input font-mono' }))),
+          h('div', { className: 'frame px-3 py-3' },
+            h('div', { className: 'label mb-2' }, 'build variables'),
+            h(EnvEditor, { ui, rows: buildRows, onChange: setBuildRows, kind: 'build' }))),
       ),
-      h('div', null, h('div', { className: 'label' }, 'health path (must return 2xx before the release goes live)'),
-        h('input', { value: healthPath, onChange: (e) => setHealthPath(e.target.value), placeholder: '/', className: 'input font-mono' })),
 
-      // Distinct env sections — BUILD (build channel, plain) vs ENVIRONMENT
-      // (/etc/pt-env, secrets encrypted at rest).
-      h('div', { className: 'frame px-3 py-3' },
-        h('div', { className: 'label mb-2' }, 'build variables — passed to the image build'),
-        h(EnvEditor, { ui, rows: buildRows, onChange: setBuildRows, kind: 'build' })),
-      h('div', { className: 'frame px-3 py-3' },
-        h('div', { className: 'label mb-2' }, 'environment variables — injected into the running app (secrets encrypted)'),
-        h(EnvEditor, { ui, rows: runtimeRows, onChange: setRuntimeRows, kind: 'runtime' })),
-
-      err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+      err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2 mt-3' }, err),
     ),
   );
 }
