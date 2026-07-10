@@ -257,6 +257,52 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   const [busy, setBusy]       = useState(false);
   const [err, setErr]         = useState('');
 
+  // Reusable git connections → account + repo picker (Vercel/Qovery-style).
+  const [conns, setConns]     = useState([]);
+  const [ghApp, setGhApp]     = useState(null);
+  const [connId, setConnId]   = useState('');       // '' = public / paste-URL
+  const [repos, setRepos]     = useState([]);
+  const [reposLoading, setReposLoading] = useState(false);
+  const [patMode, setPatMode] = useState(false);
+  const [patInput, setPatInput] = useState('');
+  const [connBusy, setConnBusy] = useState(false);
+
+  const loadConns = useCallback(() => api.get('/v1/apps/connections')
+    .then((r) => { setConns(r?.connections || []); setGhApp(r?.github_app || null); })
+    .catch(() => {}), [api]);
+  useEffect(() => { loadConns(); }, [loadConns]);
+  useEffect(() => {   // load repos when a connection is picked
+    if (!connId) { setRepos([]); return; }
+    let cancelled = false; setReposLoading(true);
+    api.get(`/v1/apps/connections/${connId}/repos`)
+      .then((r) => { if (!cancelled) setRepos(r?.repos || []); })
+      .catch(() => { if (!cancelled) setRepos([]); })
+      .finally(() => { if (!cancelled) setReposLoading(false); });
+    return () => { cancelled = true; };
+  }, [connId, api]);
+
+  const addPat = async () => {
+    if (!patInput.trim()) return;
+    setConnBusy(true); setErr('');
+    try {
+      const r = await api.post('/v1/apps/connections', { token: patInput.trim() });
+      setPatInput(''); setPatMode(false); await loadConns();
+      if (r?.id) setConnId(r.id);
+    } catch (e) { setErr(String(e?.body?.error || e?.message || e)); }
+    finally { setConnBusy(false); }
+  };
+  const connectApp = async () => {
+    try {
+      const r = await api.get('/v1/apps/github/install');
+      if (r?.url) {
+        window.open(r.url, 'gh-connect', 'width=1020,height=720');
+        const iv = setInterval(loadConns, 2000);            // popup finishes → connection appears
+        setTimeout(() => clearInterval(iv), 60000);
+      }
+    } catch (e) { setErr(String(e?.body?.error || e?.message || e)); }
+  };
+  const cloneUrlOf = (r) => r.clone_url || ('https://github.com/' + r.full_name);
+
   const pickKind = (k) => { setKind(k); if (!portDirty) setPort(DEFAULT_PORT[k]); };
 
   // Slug is DERIVED from the source (repo/image name) — never a required field.
@@ -279,7 +325,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
       const source = kind === 'image'
         ? { kind: 'image', image: image.trim() }
         : kind === 'git'
-          ? { kind: 'git', repo: repo.trim(), ...(gitRef.trim() ? { ref: gitRef.trim() } : {}), ...(subdir.trim() ? { subdir: subdir.trim() } : {}), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}), ...(token.trim() ? { token: token.trim() } : {}) }
+          ? { kind: 'git', repo: repo.trim(), ...(connId ? { connection_id: connId } : {}), ...(gitRef.trim() ? { ref: gitRef.trim() } : {}), ...(subdir.trim() ? { subdir: subdir.trim() } : {}), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}), ...(!connId && token.trim() ? { token: token.trim() } : {}) }
           : { kind: 'source', context_s3_key: ctxKey.trim(), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}) };
       const body = {
         slug: effectiveSlug, name: name.trim() || undefined, source,
@@ -336,11 +382,33 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
         ),
 
         kind === 'git' && h('div', { className: 'space-y-3' },
-          h('div', null,
-            h('input', { value: repo, onChange: (e) => setRepo(e.target.value), placeholder: 'https://github.com/owner/repo', autoFocus: true, className: 'input font-mono' }),
-            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'A Dockerfile is used if present; otherwise the framework is auto-detected — Next, Node, Python, Go…')),
-          h('div', { className: 'flex gap-4' }, disclose(showToken, setShowToken, 'Private repo'), disclose(advSource, setAdvSource, 'Advanced')),
-          showToken && h('div', null,
+          // account: a saved connection (repo picker) or "Public repo" (paste URL)
+          h('div', { className: 'flex items-center gap-2' },
+            h('select', { value: connId, onChange: (e) => { setConnId(e.target.value); setRepo(''); }, className: 'input flex-1' },
+              h('option', { value: '' }, 'Public repo (paste URL)'),
+              conns.map((c) => h('option', { key: c.id, value: c.id }, (c.account_login || c.name || 'connection') + (c.kind === 'pat' ? ' · token' : ' · app')))),
+            ghApp?.configured
+              ? h('button', { type: 'button', onClick: connectApp, className: 'btn-secondary text-[12px] whitespace-nowrap' }, '+ Connect GitHub')
+              : h('button', { type: 'button', onClick: () => setPatMode(!patMode), className: 'btn-secondary text-[12px] whitespace-nowrap' }, '+ Add token')),
+          patMode && !ghApp?.configured && h('div', { className: 'flex items-center gap-2' },
+            h('input', { value: patInput, onChange: (e) => setPatInput(e.target.value), type: 'password', placeholder: 'github_pat_… / ghp_… (repo/contents read)', autoComplete: 'off', spellCheck: false, className: 'input font-mono flex-1' }),
+            h('button', { type: 'button', onClick: addPat, disabled: connBusy || !patInput.trim(), className: 'btn-primary text-[12px] whitespace-nowrap' }, connBusy ? '…' : 'connect')),
+
+          // repo: dropdown (connected) or URL (public)
+          connId
+            ? (reposLoading
+                ? h('div', { className: 'text-[12px] text-zinc-500 px-1' }, 'loading repositories…')
+                : h('select', { value: repo, onChange: (e) => { setRepo(e.target.value); const r = repos.find((x) => cloneUrlOf(x) === e.target.value); if (r?.default_branch) setGitRef(r.default_branch); }, className: 'input font-mono' },
+                    h('option', { value: '' }, repos.length ? 'select a repository…' : 'no repositories for this connection'),
+                    repos.map((r) => h('option', { key: r.full_name, value: cloneUrlOf(r) }, r.full_name + (r.private ? ' · private' : '')))))
+            : h('div', null,
+                h('input', { value: repo, onChange: (e) => setRepo(e.target.value), placeholder: 'https://github.com/owner/repo', autoFocus: true, className: 'input font-mono' }),
+                h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'A Dockerfile is used if present; otherwise the framework is auto-detected — Next, Node, Python, Go…')),
+
+          h('div', { className: 'flex gap-4' },
+            !connId && disclose(showToken, setShowToken, 'Private repo'),
+            disclose(advSource, setAdvSource, 'Advanced')),
+          showToken && !connId && h('div', null,
             h('input', { value: token, onChange: (e) => setToken(e.target.value), type: 'password', placeholder: 'access token (ghp_… / fine-grained)', autoComplete: 'off', spellCheck: false, className: 'input font-mono' }),
             h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'Encrypted at rest, used only to clone. ',
               h('a', { href: 'https://github.com/settings/tokens?type=beta', target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline' }, 'Create one →'))),
