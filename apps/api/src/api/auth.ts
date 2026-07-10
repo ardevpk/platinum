@@ -17,7 +17,7 @@ import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { sendEmail, emailEnabled, appBaseUrl } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
-import { orgLimits, cfgJson, K } from '../config';
+import { orgLimits, cfgJson, K, appsEnabled } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -75,6 +75,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // bauth_organization.metadata.gpuEnabled (set via /internal/admin/orgs/:id/gpu-enabled).
     const features = {
       gpuEnabled: !!(org?.metadata as any)?.gpuEnabled,
+      // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
+      // (flags.apps_enabled). Removable with the feature — delete this line.
+      appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
     };
     return c.json({
       userId:       auth.userId ?? null,

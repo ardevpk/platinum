@@ -1,0 +1,464 @@
+// @ts-nocheck — verbatim React.createElement port matching the dashboard's
+// untyped style (see page.tsx header). Strict types come in the redesign pass.
+'use client';
+
+/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities */
+
+// ── EXPERIMENTAL on-demand app deployments (dashboard tab) ──────────────────
+// Drives the flag-gated /v1/apps API. An App = a persistent, edge-exposed VM
+// built from a Docker image (or a build context), carrying deployment env,
+// behind a stable <slug>.apps.<domain> URL, with blue-green rollout.
+//
+// ISOLATED + REMOVABLE: this whole file plus the two wiring lines in page.tsx
+// (the import + the `tab === 'apps'` route) and the one sidebar nav entry are
+// the entire frontend footprint. The tab only renders when
+// me.features.appsEnabled is true (fed by the same flags.apps_enabled backend
+// flag), so it hides fleet-wide when apps are disabled. Delete this file + the
+// three wiring lines and the feature is gone from the UI with zero residue.
+//
+// It imports NOTHING app-specific from page.tsx beyond generic UI primitives
+// (Modal, Ico, badges, confirm/toast, fmtDate) passed in via the `ui` prop, so
+// the core dashboard never depends on this module.
+
+import React, { useEffect, useState, useMemo, useCallback } from 'react';
+
+const h = React.createElement as any;
+
+// ── env key/value/secret editor ─────────────────────────────────────────────
+// A minimal editor for {KEY: {value, secret?}} maps. Secrets are write-only:
+// on an existing app the API masks them ({secret:true, no value}), so we render
+// a "•••• (set)" placeholder and only send a new value if the user re-enters
+// one. Reused for both BUILD variables and ENVIRONMENT variables.
+function EnvEditor({ ui, rows, onChange, kind }) {
+  const set = (i, patch) => onChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
+  const add = () => onChange([...rows, { key: '', value: '', secret: false, sealed: false, touched: true }]);
+  const rm = (i) => onChange(rows.filter((_, j) => j !== i));
+  return h('div', { className: 'space-y-2' },
+    rows.length === 0 && h('div', { className: 'text-[12px] text-zinc-600' }, 'none — add a variable below.'),
+    rows.map((r, i) => h('div', { key: i, className: 'flex items-center gap-2' },
+      h('input', {
+        value: r.key, onChange: (e) => set(i, { key: e.target.value.trim() }),
+        placeholder: 'KEY', spellCheck: false,
+        className: 'input font-mono flex-1', style: { minWidth: 0 },
+      }),
+      h('input', {
+        value: r.value,
+        type: r.secret && !r.reveal ? 'password' : 'text',
+        onChange: (e) => set(i, { value: e.target.value, touched: true }),
+        placeholder: r.sealed && !r.touched ? '•••• (set — leave blank to keep)' : 'value',
+        spellCheck: false, autoComplete: 'off',
+        className: 'input font-mono flex-[2]', style: { minWidth: 0 },
+      }),
+      // BUILD variables are never secret at rest; only ENVIRONMENT vars get the
+      // secret toggle (matches the backend: build_env is plain, runtime_env may
+      // be encrypted).
+      kind === 'runtime' && h('button', {
+        type: 'button', title: r.secret ? 'secret (encrypted at rest, write-only)' : 'mark as secret',
+        onClick: () => set(i, { secret: !r.secret }),
+        className: 'icon-btn' + (r.secret ? ' text-brand-400' : ' text-zinc-600'),
+      }, ui.Ico[r.secret ? 'eyeOff' : 'eye']?.()),
+      h('button', {
+        type: 'button', title: 'remove', onClick: () => rm(i),
+        className: 'icon-btn danger',
+      }, ui.Ico.trash?.()),
+    )),
+    h('button', { type: 'button', onClick: add, className: 'btn-secondary text-[12px]' }, '+ add variable'),
+  );
+}
+
+// Map the API's masked env map → editor rows. { KEY: {secret:true} } (masked)
+// becomes a sealed row; { KEY: {value} } becomes a plain row.
+function envToRows(env) {
+  return Object.entries(env || {}).map(([key, v]) => ({
+    key,
+    value: v && v.secret ? '' : (v?.value ?? ''),
+    secret: !!(v && v.secret),
+    sealed: !!(v && v.secret),      // value is masked/write-only on the server
+    touched: false,
+  }));
+}
+// Editor rows → the API's {KEY:{value,secret?}} shape. Sealed-and-untouched
+// secret rows are OMITTED so we never overwrite a stored secret with a blank.
+function rowsToEnv(rows) {
+  const out = {};
+  for (const r of rows) {
+    if (!r.key) continue;
+    if (r.secret && r.sealed && !r.touched) continue;   // keep the stored secret
+    out[r.key] = { value: r.value, ...(r.secret ? { secret: true } : {}) };
+  }
+  return out;
+}
+// True if any sealed secret was left untouched — those are preserved server-side.
+function hasSealedUntouched(rows) {
+  return rows.some((r) => r.secret && r.sealed && !r.touched);
+}
+
+const stateTone = (s) => ({
+  running: 'b-run', deploying: 'b-stop', created: 'b-mut',
+  degraded: 'b-arch', stopped: 'b-mut', failed: 'b-err',
+}[s] || 'b-mut');
+const dplTone = (s) => ({
+  live: 'b-run', healthy: 'b-run', building: 'b-stop', booting: 'b-stop',
+  superseded: 'b-mut', failed: 'b-err',
+}[s] || 'b-mut');
+
+// ── apps list tab ───────────────────────────────────────────────────────────
+export function AppsTab({ api, me, ui }) {
+  const { Modal, Ico, confirm, toast, fmtDate } = ui;
+  const [rows, setRows]   = useState([]);
+  const [err, setErr]     = useState('');
+  const [loading, setLoading] = useState(true);
+  const [tick, setTick]   = useState(0);
+  const [showNew, setShowNew] = useState(false);
+  const [openId, setOpenId]   = useState(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    api.get('/v1/apps').then((r) => {
+      if (cancelled) return;
+      setRows(Array.isArray(r) ? r : []);
+      setErr('');
+    }).catch((e) => !cancelled && setErr(String(e?.message || e)))
+      .finally(() => !cancelled && setLoading(false));
+    return () => { cancelled = true; };
+  }, [api, tick]);
+
+  // Poll while any app is mid-rollout so state/url settle without a manual refresh.
+  useEffect(() => {
+    if (!rows.some((a) => a.state === 'deploying')) return;
+    const id = setInterval(() => setTick((x) => x + 1), 4000);
+    return () => clearInterval(id);
+  }, [rows]);
+
+  const del = async (a) => {
+    if (!await confirm({
+      title: `Delete app "${a.slug}"?`,
+      body: 'The live VM is torn down and the URL is freed. This cannot be undone.',
+      confirmWord: a.slug, confirmLabel: 'Delete', danger: true,
+      action: () => api.del(`/v1/apps/${a.id}`),
+    })) return;
+    setTick((x) => x + 1);
+  };
+
+  return h(React.Fragment, null,
+    h('div', { className: 'flex items-center gap-2 mb-4' },
+      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' },
+        'Long-running services on a stable URL — build → deploy → health → live, blue-green.'),
+      h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ new app'),
+    ),
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h('th', null, 'app'),
+            h('th', null, 'source'),
+            h('th', null, 'url'),
+            h('th', null, 'release'),
+            h('th', null, 'state'),
+            h('th', null, 'created'),
+            h('th', { className: 'text-right' }, 'actions'),
+          ),
+        ),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          loading && rows.length === 0
+            ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            : rows.length === 0
+              ? h('tr', null, h('td', { colSpan: 7, className: 'py-10 text-center text-zinc-500' },
+                  h('div', null,
+                    h('div', { className: 'text-zinc-400 mb-1' }, 'No apps yet.'),
+                    h('div', { className: 'text-[12px] text-zinc-600' }, 'deploy a Docker image behind a stable URL'))))
+              : rows.map((a) => {
+                const src = a.source?.kind === 'image' ? a.source.image
+                          : a.source?.kind === 'source' ? 'build context' : '—';
+                return h('tr', { key: a.id, className: 'cursor-pointer hover:bg-zinc-950/40', onClick: () => setOpenId(a.id) },
+                  h('td', { className: 'text-zinc-200' },
+                    h('div', null, a.slug),
+                    a.name && h('div', { className: 'text-[11px] text-zinc-600' }, a.name)),
+                  h('td', { className: 'text-zinc-400 text-[13px] font-mono truncate', style: { maxWidth: 220 } }, src),
+                  h('td', { className: 'text-[13px]' },
+                    a.url
+                      ? h('a', { href: a.url, target: '_blank', rel: 'noopener noreferrer',
+                          onClick: (e) => e.stopPropagation(),
+                          className: 'text-brand-400 hover:underline font-mono' },
+                          a.url.replace(/^https?:\/\//, '').replace(/\/$/, ''))
+                      : h('span', { className: 'text-zinc-600' }, '—')),
+                  h('td', { className: 'text-zinc-500 text-[13px] tabular-nums' },
+                    a.currentDeploymentId ? h('span', { className: 'badge b-run' }, 'live') : h('span', { className: 'text-zinc-600' }, 'no release')),
+                  h('td', null, h('span', { className: 'badge ' + stateTone(a.state) }, a.state)),
+                  h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(a.createdAt || a.created_at)),
+                  h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
+                    h('button', { className: 'icon-btn', title: 'deploy / redeploy',
+                      onClick: () => api.post(`/v1/apps/${a.id}/deploy`).then(() => { toast.info('deploy queued'); setTick((x) => x + 1); }).catch(() => {}) }, Ico.refresh?.()),
+                    h('button', { className: 'icon-btn danger', title: 'delete app', onClick: () => del(a) }, Ico.trash?.()),
+                  ),
+                );
+              }),
+        ),
+      ),
+    ),
+
+    showNew && h(NewAppModal, { api, ui, onClose: () => setShowNew(false),
+      onCreated: () => { setShowNew(false); setTick((x) => x + 1); } }),
+    openId && h(AppDetailModal, { api, ui, appId: openId,
+      onClose: () => setOpenId(null), onChanged: () => setTick((x) => x + 1) }),
+  );
+}
+
+// ── new-app modal ───────────────────────────────────────────────────────────
+function NewAppModal({ api, ui, onClose, onCreated }) {
+  const { Modal } = ui;
+  const [slug, setSlug]       = useState('');
+  const [name, setName]       = useState('');
+  const [kind, setKind]       = useState('image');
+  const [image, setImage]     = useState('');
+  const [ctxKey, setCtxKey]   = useState('');
+  const [dockerfile, setDockerfile] = useState('');
+  const [port, setPort]       = useState(8080);
+  const [healthPath, setHealthPath] = useState('/');
+  const [cpu, setCpu]         = useState(2);
+  const [ram, setRam]         = useState(2048);
+  const [disk, setDisk]       = useState(4);
+  const [buildRows, setBuildRows]   = useState([]);
+  const [runtimeRows, setRuntimeRows] = useState([]);
+  const [busy, setBusy]       = useState(false);
+  const [err, setErr]         = useState('');
+
+  const submit = async (e) => {
+    e?.preventDefault?.();
+    setBusy(true); setErr('');
+    try {
+      const source = kind === 'image'
+        ? { kind: 'image', image: image.trim() }
+        : { kind: 'source', context_s3_key: ctxKey.trim(), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}) };
+      const body = {
+        slug: slug.trim(), name: name.trim() || undefined, source,
+        port: Number(port), health_path: healthPath.trim() || '/',
+        build_env: rowsToEnv(buildRows), runtime_env: rowsToEnv(runtimeRows),
+        cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
+      };
+      const r = await api.post('/v1/apps', body);
+      if (r?.id) onCreated?.(r);
+    } catch (e) { setErr(String(e?.body?.error || e?.message || e)); }
+    finally { setBusy(false); }
+  };
+
+  const kindTab = (k, label) => h('button', {
+    type: 'button', onClick: () => setKind(k),
+    className: 'px-3 py-1 text-[12px] leading-5 ' + (kind === k ? 'bg-white text-black' : 'text-zinc-400 hover:text-zinc-200'),
+  }, label);
+
+  return h(Modal, {
+    title: 'New app', wide: true,
+    subtitle: 'Deploy a long-running service behind a stable URL. The first release rolls out automatically.',
+    onClose,
+    footer: h(React.Fragment, null,
+      h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
+      h('button', { type: 'submit', form: 'new-app-form', disabled: busy || !slug || (kind === 'image' ? !image : !ctxKey), className: 'btn-primary' },
+        busy ? 'deploying…' : 'create + deploy'),
+    ),
+  },
+    h('form', { id: 'new-app-form', onSubmit: submit, className: 'space-y-4' },
+      h('div', { className: 'grid grid-cols-2 gap-3' },
+        h('div', null, h('div', { className: 'label' }, 'slug (→ <slug>.apps.<domain>)'),
+          h('input', { value: slug, onChange: (e) => setSlug(e.target.value), placeholder: 'my-api', required: true,
+            pattern: '[a-z0-9][a-z0-9-]*', className: 'input font-mono' })),
+        h('div', null, h('div', { className: 'label' }, 'name (optional)'),
+          h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: 'My API', className: 'input' })),
+      ),
+
+      // Source — tagged union image | source.
+      h('div', null,
+        h('div', { className: 'label' }, 'source'),
+        h('div', { className: 'inline-flex frame overflow-hidden mb-2' }, kindTab('image', 'docker image'), kindTab('source', 'build context')),
+        kind === 'image'
+          ? h('div', null,
+              h('input', { value: image, onChange: (e) => setImage(e.target.value), placeholder: 'docker.io/library/nginx:1.27.3', required: true, className: 'input font-mono' }),
+              h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'must be pinned (:x.y.z or @sha256:…) — floating tags are rejected.'))
+          : h('div', { className: 'space-y-2' },
+              h('input', { value: ctxKey, onChange: (e) => setCtxKey(e.target.value), placeholder: 'build-contexts/<key>.tar.gz', required: true, className: 'input font-mono' }),
+              h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile (optional path within context)', className: 'input font-mono' }),
+              h('div', { className: 'text-[11px] text-zinc-600' }, 'upload a build context tarball first; paste its build-contexts/… key.')),
+      ),
+
+      h('div', { className: 'grid grid-cols-4 gap-3' },
+        h('div', null, h('div', { className: 'label' }, 'port'),
+          h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: (e) => setPort(e.target.value), className: 'input' })),
+        h('div', null, h('div', { className: 'label' }, 'cpu'),
+          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: (e) => setCpu(e.target.value), className: 'input' })),
+        h('div', null, h('div', { className: 'label' }, 'ram (MiB)'),
+          h('input', { type: 'number', min: 128, max: 32768, step: 128, value: ram, onChange: (e) => setRam(e.target.value), className: 'input' })),
+        h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
+          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value), className: 'input' })),
+      ),
+      h('div', null, h('div', { className: 'label' }, 'health path (must return 2xx before the release goes live)'),
+        h('input', { value: healthPath, onChange: (e) => setHealthPath(e.target.value), placeholder: '/', className: 'input font-mono' })),
+
+      // Distinct env sections — BUILD (build channel, plain) vs ENVIRONMENT
+      // (/etc/pt-env, secrets encrypted at rest).
+      h('div', { className: 'frame px-3 py-3' },
+        h('div', { className: 'label mb-2' }, 'build variables — passed to the image build'),
+        h(EnvEditor, { ui, rows: buildRows, onChange: setBuildRows, kind: 'build' })),
+      h('div', { className: 'frame px-3 py-3' },
+        h('div', { className: 'label mb-2' }, 'environment variables — injected into the running app (secrets encrypted)'),
+        h(EnvEditor, { ui, rows: runtimeRows, onChange: setRuntimeRows, kind: 'runtime' })),
+
+      err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+    ),
+  );
+}
+
+// ── app detail modal — releases, env, deploy/rollback/stop/start, logs ──────
+function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
+  const { Modal, confirm, toast, fmtDate } = ui;
+  const [app, setApp]   = useState(null);
+  const [err, setErr]   = useState('');
+  const [tick, setTick] = useState(0);
+  const [busy, setBusy] = useState('');
+  const [view, setView] = useState('releases');   // releases | env | logs
+  const [logs, setLogs] = useState('');
+
+  const reload = useCallback(() => setTick((x) => x + 1), []);
+  useEffect(() => {
+    let cancelled = false;
+    api.get(`/v1/apps/${appId}`).then((r) => { if (!cancelled) { setApp(r); setErr(''); } })
+      .catch((e) => !cancelled && setErr(String(e?.message || e)));
+    return () => { cancelled = true; };
+  }, [api, appId, tick]);
+
+  // Poll while mid-rollout.
+  useEffect(() => {
+    if (!app || app.state !== 'deploying') return;
+    const id = setInterval(reload, 4000);
+    return () => clearInterval(id);
+  }, [app]);
+
+  const run = async (label, fn) => {
+    setBusy(label); setErr('');
+    try { await fn(); reload(); onChanged?.(); }
+    catch (e) { if (!e?.silent) setErr(String(e?.body?.error || e?.message || e)); }
+    finally { setBusy(''); }
+  };
+  const deploy   = () => run('deploy',   () => api.post(`/v1/apps/${appId}/deploy`).then(() => toast.info('deploy queued')));
+  const stop     = () => run('stop',     () => api.post(`/v1/apps/${appId}/stop`));
+  const start    = () => run('start',    () => api.post(`/v1/apps/${appId}/start`));
+  const restart  = () => run('restart',  () => api.post(`/v1/apps/${appId}/restart`));
+  const rollback = (seq) => run('rollback', async () => {
+    if (!await confirm({ title: `Roll back to release #${seq}?`, body: 'Boots that release’s retained image + env and flips the URL to it.', confirmLabel: 'Roll back' })) throw { silent: true };
+    await api.post(`/v1/apps/${appId}/rollback`, { to_release: seq });
+    toast.info(`rolling back to #${seq}`);
+  });
+  const loadLogs = () => run('logs', async () => {
+    const r = await api.get(`/v1/apps/${appId}/logs?lines=400`);
+    setLogs(r?.logs || '(no output)');
+  });
+
+  const deployments = app?.deployments || [];
+
+  return h(Modal, {
+    title: app ? `App · ${app.slug}` : 'App',
+    subtitle: app?.url ? app.url.replace(/^https?:\/\//, '').replace(/\/$/, '') : '',
+    onClose, wide: true,
+    footer: h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'close'),
+  },
+    !app
+      ? h('div', { className: 'text-zinc-500 text-[13px] py-6 text-center' }, err || 'loading…')
+      : h(React.Fragment, null,
+          // action bar
+          h('div', { className: 'flex flex-wrap items-center gap-2 mb-4' },
+            h('span', { className: 'badge ' + stateTone(app.state) }, app.state),
+            app.url && h('a', { href: app.url, target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline text-[13px] font-mono' },
+              app.url.replace(/^https?:\/\//, '').replace(/\/$/, '')),
+            h('div', { className: 'flex-1' }),
+            h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: deploy }, busy === 'deploy' ? 'queuing…' : 'redeploy'),
+            h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: stop }, 'stop'),
+            h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: start }, 'start'),
+            h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: restart }, 'restart'),
+          ),
+          err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+
+          // sub-nav
+          h('div', { className: 'inline-flex frame overflow-hidden mb-3' },
+            ['releases', 'environment', 'logs'].map((v) => h('button', {
+              key: v, type: 'button',
+              onClick: () => { setView(v === 'environment' ? 'env' : v); if (v === 'logs') loadLogs(); },
+              className: 'px-3 py-1 text-[12px] leading-5 ' + ((view === v || (v === 'environment' && view === 'env')) ? 'bg-white text-black' : 'text-zinc-400 hover:text-zinc-200'),
+            }, v)),
+          ),
+
+          view === 'releases' && h('div', { className: 'frame overflow-x-auto' },
+            h('table', { className: 'w-full data-table' },
+              h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+                h('tr', null, h('th', null, '#'), h('th', null, 'status'), h('th', null, 'source'), h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'))),
+              h('tbody', { className: 'divide-y divide-zinc-900' },
+                deployments.length === 0
+                  ? h('tr', null, h('td', { colSpan: 5, className: 'py-6 text-center text-zinc-500' }, 'no releases yet'))
+                  : deployments.map((d) => h('tr', { key: d.id },
+                      h('td', { className: 'text-zinc-200 tabular-nums' }, '#' + d.seq),
+                      h('td', null, h('span', { className: 'badge ' + dplTone(d.status) }, d.status)),
+                      h('td', { className: 'text-zinc-400 text-[12px] font-mono truncate', style: { maxWidth: 260 } },
+                        d.source?.kind === 'image' ? d.source.image : d.source?.kind === 'source' ? 'build context' : '—'),
+                      h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(d.createdAt || d.created_at)),
+                      h('td', { className: 'text-right whitespace-nowrap' },
+                        d.templateId && d.status === 'superseded' && h('button', {
+                          className: 'btn-secondary text-[11px]', disabled: !!busy, onClick: () => rollback(d.seq),
+                        }, 'roll back'),
+                        d.errorMessage && h('span', { className: 'text-[11px] text-red-400', title: d.errorMessage }, 'error'),
+                      ),
+                    )),
+              ),
+            ),
+          ),
+
+          view === 'env' && h(EditEnvSection, { api, ui, app, onSaved: () => { reload(); onChanged?.(); } }),
+
+          view === 'logs' && h('div', null,
+            h('div', { className: 'flex items-center gap-2 mb-2' },
+              h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: loadLogs }, busy === 'logs' ? 'fetching…' : 'refresh')),
+            h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[45vh] overflow-y-auto frame bg-black px-3 py-2' },
+              logs || 'no logs loaded'),
+          ),
+        ),
+  );
+}
+
+// ── environment editor section (inside the detail modal) ────────────────────
+// PATCHing env triggers a redeploy server-side (v1: a running VM's boot env is
+// immutable). We surface that so the change isn't a surprise.
+function EditEnvSection({ api, ui, app, onSaved }) {
+  const [buildRows, setBuildRows]   = useState(() => Object.entries(app.buildEnv || app.build_env || {}).map(([key, value]) => ({ key, value: String(value), secret: false, sealed: false, touched: true })));
+  const [runtimeRows, setRuntimeRows] = useState(() => envToRows(app.runtime_env));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr]   = useState('');
+  const [msg, setMsg]   = useState('');
+
+  const save = async () => {
+    setBusy(true); setErr(''); setMsg('');
+    try {
+      const r = await api.patch(`/v1/apps/${app.id}`, {
+        build_env: rowsToEnv(buildRows),
+        runtime_env: rowsToEnv(runtimeRows),
+      });
+      setMsg(r?.redeploy_queued ? 'saved — redeploy queued (env applies on the next release)' : 'saved');
+      onSaved?.();
+    } catch (e) { setErr(String(e?.body?.error || e?.message || e)); }
+    finally { setBusy(false); }
+  };
+
+  return h('div', { className: 'space-y-4' },
+    h('div', { className: 'frame px-3 py-3' },
+      h('div', { className: 'label mb-2' }, 'build variables'),
+      h(EnvEditor, { ui, rows: buildRows, onChange: setBuildRows, kind: 'build' })),
+    h('div', { className: 'frame px-3 py-3' },
+      h('div', { className: 'label mb-2' }, 'environment variables (secrets encrypted, write-only)'),
+      h(EnvEditor, { ui, rows: runtimeRows, onChange: setRuntimeRows, kind: 'runtime' }),
+      hasSealedUntouched(runtimeRows) && h('div', { className: 'text-[11px] text-zinc-600 mt-2' }, 'existing secrets are kept unless you enter a new value.')),
+    h('div', { className: 'flex items-center gap-3' },
+      h('button', { type: 'button', className: 'btn-primary', disabled: busy, onClick: save }, busy ? 'saving…' : 'save + redeploy'),
+      msg && h('span', { className: 'text-[12px] text-brand-400' }, msg),
+    ),
+    err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
+  );
+}
