@@ -13,6 +13,7 @@ import { adminRoute } from './api/admin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
+import { appsRoute } from './api/apps';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { billingRoute } from './api/billing';
@@ -27,7 +28,7 @@ import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader, releaseLeadership } from './leader';
-import { loadConfig, startConfigRefresh } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { listRuntimes } from './runtimes';
@@ -36,7 +37,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc } from './casGC';
 import {
-  matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured,
+  matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
@@ -679,7 +680,7 @@ app.use('*', async (c: any, next: any) => {
   // preflight from a user's app silently 204s and the real request never goes.
   if (c.req.method === 'OPTIONS') {
     const incomingHost = c.req.header('host') ?? '';
-    const isSandboxHost = !!matchSandboxHost(incomingHost);
+    const isSandboxHost = matchProxyHost(incomingHost);
     if (!isSandboxHost) return new Response(null, { status: 204 });
   }
   await next();
@@ -796,6 +797,14 @@ app.all('/v1/api-keys/*', (c: any) => c.redirect(c.req.path.replace('/v1/api-key
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/templates', templatesRoute);
 app.route('/v1/volumes', volumesRoute);
+// EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
+// the whole namespace 404s BEFORE any apps handler/service/DB query runs —
+// feature invisible, not fingerprintable. Sits after authMiddleware +
+// auditSafetyNet, so apps inherit auth/audit/billing for free. Delete these two
+// lines + the import + the apps/ module + api/apps.ts + the migration to remove.
+app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/v1/apps', appsRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
@@ -1190,7 +1199,7 @@ const server = Bun.serve({
     // Falls through to the regular API on a non-matching Host.
     if (sandboxDomainConfigured()) {
       const incomingHost = req.headers.get('host') ?? '';
-      if (matchSandboxHost(incomingHost)) {
+      if (matchProxyHost(incomingHost)) {
         // WebSocket upgrade — must be done from the Bun.serve fetch handler
         // (only `srv.upgrade()` has the raw connection). HTTP path
         // (proxySandboxRequest) opens a fresh TCP socket to the host edge

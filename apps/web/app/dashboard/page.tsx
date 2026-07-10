@@ -12,6 +12,7 @@
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { OrganizationTab } from './OrganizationTab';
+import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
@@ -614,6 +615,13 @@ const Ico = {
     h('path', { d: 'M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z' }),
     h('path', { d: 'm3.3 7 8.7 5 8.7-5' }),
     h('path', { d: 'M12 22V12' }),
+  ]),
+  // rocket (Lucide "Rocket") — Apps (EXPERIMENTAL, flag-gated)
+  rocket: () => _icoSvg([
+    h('path', { d: 'M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z' }),
+    h('path', { d: 'm12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z' }),
+    h('path', { d: 'M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0' }),
+    h('path', { d: 'M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5' }),
   ]),
   // layers (Lucide "Layers") — Templates
   layers: () => _icoSvg([
@@ -1243,6 +1251,12 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
       ['templates', 'Templates',     'layers'],
       ['volumes',   'Volumes',       'disk'],
     ]],
+    // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
+    // distinct thing from sandboxes. (At the arch level an app IS just a persistent
+    // sandbox + the thin apps orchestration layer + a stable URL — this separation
+    // is purely presentational.) The whole section only renders when
+    // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
+    ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       ['webhooks', 'Webhooks',  'webhook'],
@@ -4384,6 +4398,7 @@ const ThemeToggle = ({ theme, onSet }) => h('div',
 const TAB_META = {
   sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
+  apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Persistent storage you can attach to any running sandbox.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
@@ -4543,6 +4558,17 @@ function App() {
   let body;
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
+  else if (tab === 'apps')      {
+    // EXPERIMENTAL, flag-gated. If the flag is off, a deep-link #apps bounces
+    // to sandboxes (mirrors the #cluster fall-through). When on, the tab drives
+    // /v1/apps with the dashboard's shared UI primitives passed in.
+    if (!me?.features?.appsEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
+    } else {
+      body = h(AppsTab, { api, me, ui: { Modal, Ico, confirm, toast, fmtDate } });
+    }
+  }
   else if (tab === 'volumes')   body = h(Volumes,   { api, me, authedAt });
   else if (tab === 'cluster')   {
     // Anyone deep-linking #cluster gets bounced — the tab is gone, and host

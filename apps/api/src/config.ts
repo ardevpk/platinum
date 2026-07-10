@@ -83,6 +83,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   'flags.stateful_templates': { type: 'boolean', default: true, category: 'flags', description: 'Spawn capture=stateful templates via warm-snapshot CoW-fork (restore_clone). ON by default; cold-boot is always the fallback (missing snapshot, shape mismatch, volumes attached).' },
   // ── feature flags. Operator kill-switch: default true == no change.
   'flags.sandbox_creation_enabled': { type: 'boolean', default: true, category: 'flags', description: 'Master switch for new customer sandbox creation (POST /v1/sandboxes). Admins exempt. Set false to pause creation fleet-wide during an incident without a deploy.' },
+  // EXPERIMENTAL on-demand app deployments (/v1/apps). OFF by default → the whole
+  // namespace 404s and no apps code, service, or DB query runs (feature invisible).
+  // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
+  'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
   // Storage metering. OFF by default: turning it on starts billing every
   // sandbox's disk (disk_gb) per GiB-hour at pricing.storage_gb_hour_micros —
   // for RUNNING sandboxes (on top of cpu+ram) AND STOPPED ones (disk-only, no
@@ -97,6 +101,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_sandboxes': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_SANDBOXES ?? '25'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max concurrent (non-archived) sandboxes per org. Per-org overrides via limits.org_overrides.' },
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org.' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
+  // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
+  'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
   // Named tiers: a tier bundles {sandboxes,inflight,templates}. An org is put on
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
@@ -148,10 +154,12 @@ export const K = {
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
   SANDBOX_CREATE:   'flags.sandbox_creation_enabled',
+  APPS_ENABLED:     'flags.apps_enabled',
   BILL_STORAGE:     'flags.bill_storage',
   ORG_MAX_SANDBOXES:'limits.org_max_sandboxes',
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
+  ORG_MAX_APPS:     'limits.org_max_apps',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
   MAX_RETENTION_DAYS: 'limits.max_retention_days',
@@ -246,6 +254,37 @@ export function orgLimits(orgId: string): { sandboxes: number; inflight: number;
       templates: pick('templates'),
       maxRetentionDays: clampRet(pick('maxRetentionDays')),
     };
+  } catch { return def; }
+}
+
+// EXPERIMENTAL apps gate. Global master off (flags.apps_enabled) → nobody, the
+// feature is invisible. Otherwise admins always pass (dogfood, mirrors
+// sandbox_creation_enabled); org callers pass unless a per-org override
+// explicitly opts them OUT (limits.org_overrides[orgId].apps === false), which
+// lets you dark-launch to a subset without a global flip. Never throws.
+export function appsEnabled(orgId: string, isAdmin: boolean): boolean {
+  if (!cfgBool(K.APPS_ENABLED)) return false;
+  if (isAdmin) return true;
+  try {
+    const map = cfgJson<Record<string, { apps?: boolean }>>(K.ORG_OVERRIDES) || {};
+    return map?.[orgId]?.apps !== false;
+  } catch { return true; }
+}
+
+// Per-org live-app quota. Explicit override number wins, else the tier's, else
+// the global default. Same resolution shape as orgLimits(); never throws.
+export function orgMaxApps(orgId: string): number {
+  const def = cfgNumber(K.ORG_MAX_APPS);
+  try {
+    const map = cfgJson<Record<string, { tier?: string; apps?: number }>>(K.ORG_OVERRIDES) || {};
+    const o = map?.[orgId];
+    if (!o) return def;
+    const explicit = Number(o.apps);
+    if (Number.isFinite(explicit) && explicit >= 0) return explicit;
+    const tiers = cfgJson<Record<string, { apps?: number }>>(K.TIERS) || {};
+    const fromTier = Number(o.tier && tiers[o.tier] ? tiers[o.tier].apps : NaN);
+    if (Number.isFinite(fromTier) && fromTier >= 0) return fromTier;
+    return def;
   } catch { return def; }
 }
 
