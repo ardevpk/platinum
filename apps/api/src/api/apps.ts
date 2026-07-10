@@ -248,6 +248,15 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const { sandboxesRoute } = await import('./sandboxes');
       await loopback(sandboxesRoute, auth, 'DELETE', `/${app.currentSandboxId}`).catch(() => {});
     }
+    // Reap the app's per-deployment templates (each a multi-GB rootfs kept as a
+    // rollback target). With the app gone there's nothing to roll back to, so
+    // leaving them would leak storage. Best-effort; DELETE deprecates + GCs CAS.
+    const tpls = await db.selectDistinct({ templateId: appDeployments.templateId }).from(appDeployments)
+      .where(eq(appDeployments.appId, app.id));
+    const { templatesRoute } = await import('./templates');
+    for (const { templateId } of tpls) {
+      if (templateId) await loopback(templatesRoute, auth, 'DELETE', `/${templateId}`).catch(() => {});
+    }
     await audit(auth, 'app.delete', app.id, c);
     return c.json({ id: app.id, state: 'deleted' });
   })
