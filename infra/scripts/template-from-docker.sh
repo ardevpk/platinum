@@ -892,7 +892,13 @@ case "$ENTRYPOINT_MODE" in
   auto)
     log "Inspecting image ENTRYPOINT + CMD"
     INSPECT_JSON=$(podman image inspect "$IMAGE")
-    EP=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; c=d.get("Config",{}); ep=c.get("Entrypoint") or []; cmd=c.get("Cmd") or []; print(" ".join(ep+cmd) if (ep+cmd) else "")')
+    # Shell-quote EACH argv element (shlex.quote) so multi-word args survive —
+    # e.g. nginx's CMD ["nginx","-g","daemon off;"] must stay 3 args, not split
+    # "daemon off;" into two. A bare space-join + `exec $EP` word-splits it and
+    # nginx dies with `invalid option: "off;"`. The quoted string is written
+    # LITERALLY into pt-app's exec line below, so the shell honours the quotes at
+    # runtime (quotes coming from a variable expansion would NOT be honoured).
+    EP=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys,shlex; d=json.load(sys.stdin)[0]; c=d.get("Config",{}) or {}; ep=c.get("Entrypoint") or []; cmd=c.get("Cmd") or []; a=ep+cmd; print(" ".join(shlex.quote(x) for x in a) if a else "")')
     WORKDIR=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print((d.get("Config",{}) or {}).get("WorkingDir","") or "/")')
     if [ -n "$EP" ]; then
       log "Entrypoint: $EP   (workdir: $WORKDIR)"
@@ -903,7 +909,13 @@ case "$ENTRYPOINT_MODE" in
 # a long-running daemon keeps this script's PID; if the app is short-lived it
 # simply exits and pt-init (PID 1) keeps the VM + agent alive.
 cd "$WORKDIR" 2>/dev/null || true
-exec \${PT_APP_CMD:-$EP}
+# PT_APP_CMD (from /etc/pt-env) overrides the baked default; eval re-parses its
+# quoting. The default below is the image's argv, each element already quoted.
+if [ -n "\${PT_APP_CMD:-}" ]; then
+  eval "exec \$PT_APP_CMD"
+else
+  exec $EP
+fi
 EOF
       chmod +x "$WORK/rfs/sbin/pt-app"
     else
