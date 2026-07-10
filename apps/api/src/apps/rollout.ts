@@ -119,10 +119,12 @@ async function bootVm(
   if (!sbxId) return { error: 'boot returned no sandbox id' };
   // Confirm running (wait_for_state may have returned early on timeout).
   const [row] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
-  if (row?.state !== 'running') return { error: `sandbox ${sbxId} not running (state=${row?.state})` };
+  if (row?.state !== 'running') { await retireVm(auth, sbxId); return { error: `sandbox ${sbxId} not running (state=${row?.state})` }; }
   // Health gate: poll the app's health path through the in-guest exec until 2xx.
   const healthy = await waitHealthy(sbxId, app.port, app.healthPath, 60_000);
-  if (!healthy) return { error: `health check ${app.healthPath}:${app.port} never returned 2xx` };
+  // Retire the VM we booted but never promoted — else a health-flapping deploy
+  // piles up orphan persistent VMs (auto_stop=0, they never self-reap).
+  if (!healthy) { await retireVm(auth, sbxId); return { error: `health check ${app.healthPath}:${app.port} never returned 2xx` }; }
   return { sbxId };
 }
 
