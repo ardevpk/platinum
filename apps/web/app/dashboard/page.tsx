@@ -1249,11 +1249,14 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
     ['Compute', [
       ['sandboxes', 'Sandboxes', 'box'],
       ['templates', 'Templates',     'layers'],
-      // EXPERIMENTAL apps — only shown when flags.apps_enabled is on for the
-      // org (fed via me.features.appsEnabled). Removable with the feature.
-      ...(me?.features?.appsEnabled ? [['apps', 'Apps', 'rocket']] : []),
       ['volumes',   'Volumes',       'disk'],
     ]],
+    // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
+    // distinct thing from sandboxes. (At the arch level an app IS just a persistent
+    // sandbox + the thin apps orchestration layer + a stable URL — this separation
+    // is purely presentational.) The whole section only renders when
+    // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
+    ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       ['webhooks', 'Webhooks',  'webhook'],
