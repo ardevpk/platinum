@@ -629,6 +629,13 @@ const Ico = {
     h('path', { d: 'M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12' }),
     h('path', { d: 'M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17' }),
   ]),
+  // git-branch (Lucide "GitBranch") — deploy-from-repo source
+  git: () => _icoSvg([
+    h('line', { x1: '6', x2: '6', y1: '3', y2: '15' }),
+    h('circle', { cx: '18', cy: '6', r: '3' }),
+    h('circle', { cx: '6', cy: '18', r: '3' }),
+    h('path', { d: 'M18 9a9 9 0 0 1-9 9' }),
+  ]),
   // key-round (Lucide "KeyRound") — API Keys
   key: () => _icoSvg([
     h('path',   { d: 'M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z' }),

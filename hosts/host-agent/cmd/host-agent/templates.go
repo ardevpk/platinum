@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -445,6 +446,127 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	}
 	sargs = maybeSudo(sargs)
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
+	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
+	sout, serr := runLowPrioBuild(scmd)
+	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
+	if len(logs) > 32*1024 {
+		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
+	}
+	if serr != nil {
+		return logs, fmt.Errorf("rootfs build: %w", serr)
+	}
+	if _, statErr := os.Stat(rootfsPath); statErr != nil {
+		return logs, fmt.Errorf("rootfs missing at %s: %w", rootfsPath, statErr)
+	}
+	return logs, nil
+}
+
+// buildTemplateFromGit clones a PUBLIC git repo and builds it into a template.
+// It mirrors buildTemplateFromContext, but the build context is a shallow clone
+// instead of an S3 tarball, and when the repo has no Dockerfile it falls back to
+// nixpacks (framework auto-detect → generated Dockerfile). Everything from the
+// podman build onward is identical to from-context. No S3 needed to BUILD (the
+// CAS chunk-upload afterwards still needs S3, same as every other build path).
+func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	acquireBuildSlot()
+	defer releaseBuildSlot()
+	defer prunePodmanImages()
+	if err := ensureGuestModulesForBuild(); err != nil {
+		return err.Error(), err
+	}
+	work, err := os.MkdirTemp("", "aec-git-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(work)
+
+	// 1. Shallow single-branch clone. ref empty → the repo's default branch.
+	repoDir := filepath.Join(work, "repo")
+	cloneArgs := []string{"git", "clone", "--depth", "1", "--single-branch"}
+	if ref != "" {
+		cloneArgs = append(cloneArgs, "--branch", ref)
+	}
+	cloneArgs = append(cloneArgs, repo, repoDir)
+	// GIT_TERMINAL_PROMPT=0: never hang waiting for credentials on a private repo.
+	ccmd := lowPrioBuildCommand(cloneArgs...)
+	ccmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cout, cerr := runLowPrioBuild(ccmd)
+	logs := redactSecrets("---- git clone ----\n" + string(cout))
+	if cerr != nil {
+		return logs, fmt.Errorf("git clone failed (repo private or ref missing?): %w", cerr)
+	}
+
+	// Build context = repo root, or a subdir for monorepos. Guard against ../ escape.
+	appDir := repoDir
+	if subdir != "" {
+		appDir = filepath.Join(repoDir, subdir)
+		if rel, rerr := filepath.Rel(repoDir, appDir); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return logs, fmt.Errorf("subdir escapes repo: %s", subdir)
+		}
+		if st, serr := os.Stat(appDir); serr != nil || !st.IsDir() {
+			return logs, fmt.Errorf("subdir not found in repo: %s", subdir)
+		}
+	}
+
+	// 2. Choose a Dockerfile: the given path or repo Dockerfile if present, else
+	//    nixpacks framework auto-detect writes one to <appDir>/.nixpacks/Dockerfile.
+	df := dockerfile
+	if df == "" {
+		df = "Dockerfile"
+	}
+	dfPath := filepath.Join(appDir, df)
+	if _, serr := os.Stat(dfPath); serr != nil {
+		nixpacks, nerr := exec.LookPath("nixpacks")
+		if nerr != nil {
+			return logs, fmt.Errorf("no %s in repo and nixpacks not installed on this host", df)
+		}
+		// --out writes .nixpacks/Dockerfile + assets without building (podman does
+		// the actual build below, so no docker/podman conflict).
+		nout, nxerr := runLowPrioBuild(lowPrioBuildCommand(nixpacks, "build", appDir, "--out", appDir))
+		logs += "\n---- nixpacks (framework detect) ----\n" + redactSecrets(string(nout))
+		if nxerr != nil {
+			return logs, fmt.Errorf("nixpacks generate: %w", nxerr)
+		}
+		dfPath = filepath.Join(appDir, ".nixpacks", "Dockerfile")
+		if _, e := os.Stat(dfPath); e != nil {
+			return logs, fmt.Errorf("nixpacks produced no Dockerfile")
+		}
+	}
+
+	// 3. podman build — identical to from-context from here.
+	localTag := "aec-build/" + name + ":" + ulidShort()
+	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, appDir)
+	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, appDir)...))
+	bout, berr := runLowPrioBuild(lowPrioBuildCommand(bargs...))
+	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))
+	if berr != nil {
+		if len(logs) > 32*1024 {
+			logs = logs[len(logs)-32*1024:]
+		}
+		return logs, fmt.Errorf("podman build: %w", berr)
+	}
+
+	// 4. Hand the built image to template-from-docker.sh (--skip-pull).
+	scriptCandidates := []string{
+		os.Getenv("PT_TEMPLATE_BUILDER"),
+		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
+		"/opt/platinum/infra/scripts/template-from-docker.sh",
+	}
+	var script string
+	for _, pth := range scriptCandidates {
+		if pth == "" {
+			continue
+		}
+		if _, e := os.Stat(pth); e == nil {
+			script = pth
+			break
+		}
+	}
+	if script == "" {
+		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
+	}
+	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...))
+	scmd := lowPrioBuildCommand(sargs...)
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuild(scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))

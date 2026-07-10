@@ -66,6 +66,12 @@ async function buildTemplate(
     res = await loopback(templatesRoute, auth, 'POST', '/from-build', {
       name, context_s3_key: source.context_s3_key, dockerfile: source.dockerfile ?? 'Dockerfile',
     });
+  } else if (source.kind === 'git') {
+    // Clone the repo on a build host → Dockerfile if present, else nixpacks
+    // framework auto-detect → build. Same template output as the other kinds.
+    res = await loopback(templatesRoute, auth, 'POST', '/from-git', {
+      name, repo: source.repo, ref: source.ref, subdir: source.subdir, dockerfile: source.dockerfile,
+    });
   } else {
     throw new Error(`unsupported source kind: ${(source as any).kind}`);
   }
@@ -104,7 +110,9 @@ async function bootVm(
     auto_stop_minutes: 0,
     auto_archive_days: 0,
     auto_delete_days: 0,
-    envVars: env,                    // → /etc/pt-env in the guest
+    // PORT defaulted to the exposed port so framework apps (Next/Node/etc.) that
+    // bind $PORT land where we health-check + proxy. A user-set PORT still wins.
+    envVars: { PORT: String(app.port), ...env },   // → /etc/pt-env in the guest
     expose: [{ port: app.port, public: true }],
     skipWarmPool: true,              // an app image isn't a warm-pool template
   };

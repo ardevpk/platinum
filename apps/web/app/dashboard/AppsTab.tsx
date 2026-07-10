@@ -93,6 +93,15 @@ function hasSealedUntouched(rows) {
   return rows.some((r) => r.secret && r.sealed && !r.touched);
 }
 
+// Short human label for a deploy source (image ref, repo owner/name, or build ctx).
+function sourceLabel(source) {
+  if (!source) return '—';
+  if (source.kind === 'image') return source.image;
+  if (source.kind === 'git') return (source.repo || '').replace(/^https?:\/\//, '').replace(/\.git$/, '') + (source.ref ? `#${source.ref}` : '');
+  if (source.kind === 'source') return 'build context';
+  return '—';
+}
+
 const stateTone = (s) => ({
   running: 'b-run', deploying: 'b-stop', created: 'b-mut',
   degraded: 'b-arch', stopped: 'b-mut', failed: 'b-err',
@@ -171,8 +180,7 @@ export function AppsTab({ api, me, ui }) {
                     h('div', { className: 'text-zinc-400 mb-1' }, 'No apps yet.'),
                     h('div', { className: 'text-[12px] text-zinc-600' }, 'deploy a Docker image behind a stable URL'))))
               : rows.map((a) => {
-                const src = a.source?.kind === 'image' ? a.source.image
-                          : a.source?.kind === 'source' ? 'build context' : '—';
+                const src = sourceLabel(a.source);
                 return h('tr', { key: a.id, className: 'cursor-pointer hover:bg-zinc-950/40', onClick: () => setOpenId(a.id) },
                   h('td', { className: 'text-zinc-200' },
                     h('div', null, a.slug),
@@ -207,16 +215,32 @@ export function AppsTab({ api, me, ui }) {
   );
 }
 
-// ── new-app modal ───────────────────────────────────────────────────────────
+// ── new-app modal (source-first wizard) ─────────────────────────────────────
+// Three sources: a GitHub repo (clone → Dockerfile if present, else nixpacks
+// framework auto-detect → build), a pinned Docker image, or a pre-uploaded
+// build context. The source picker is a row of cards; the fields below adapt.
+const SOURCES = [
+  { k: 'git',    title: 'GitHub repo',    blurb: 'Clone & build — Dockerfile or auto-detected (Next, Node, Python, Go…)', icon: 'git' },
+  { k: 'image',  title: 'Docker image',   blurb: 'Deploy a pinned image from any registry',                                icon: 'box' },
+  { k: 'source', title: 'Build context',  blurb: 'Build an uploaded Dockerfile context tarball',                           icon: 'layers' },
+];
+// Sensible default port per source: git/nixpacks apps usually listen on 3000
+// (Node/Next), a bare image is more often 8080. Health path stays "/".
+const DEFAULT_PORT = { git: 3000, image: 8080, source: 8080 };
+
 function NewAppModal({ api, ui, onClose, onCreated }) {
-  const { Modal } = ui;
+  const { Modal, Ico } = ui;
   const [slug, setSlug]       = useState('');
   const [name, setName]       = useState('');
-  const [kind, setKind]       = useState('image');
+  const [kind, setKind]       = useState('git');
   const [image, setImage]     = useState('');
   const [ctxKey, setCtxKey]   = useState('');
   const [dockerfile, setDockerfile] = useState('');
-  const [port, setPort]       = useState(8080);
+  const [repo, setRepo]       = useState('');
+  const [gitRef, setGitRef]   = useState('main');
+  const [subdir, setSubdir]   = useState('');
+  const [port, setPort]       = useState(3000);
+  const [portDirty, setPortDirty] = useState(false);
   const [healthPath, setHealthPath] = useState('/');
   const [cpu, setCpu]         = useState(2);
   const [ram, setRam]         = useState(2048);
@@ -226,13 +250,31 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   const [busy, setBusy]       = useState(false);
   const [err, setErr]         = useState('');
 
+  // Switching source resets the port to that source's default unless the user
+  // already typed one. Also derive a slug from the repo name for convenience.
+  const pickKind = (k) => {
+    setKind(k);
+    if (!portDirty) setPort(DEFAULT_PORT[k]);
+  };
+  const onRepo = (v) => {
+    setRepo(v);
+    if (!slug) {
+      const m = v.trim().replace(/\.git$/, '').match(/([^/]+)$/);
+      if (m) setSlug(m[1].toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, ''));
+    }
+  };
+
+  const complete = kind === 'image' ? !!image.trim() : kind === 'source' ? !!ctxKey.trim() : !!repo.trim();
+
   const submit = async (e) => {
     e?.preventDefault?.();
     setBusy(true); setErr('');
     try {
       const source = kind === 'image'
         ? { kind: 'image', image: image.trim() }
-        : { kind: 'source', context_s3_key: ctxKey.trim(), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}) };
+        : kind === 'git'
+          ? { kind: 'git', repo: repo.trim(), ...(gitRef.trim() ? { ref: gitRef.trim() } : {}), ...(subdir.trim() ? { subdir: subdir.trim() } : {}), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}) }
+          : { kind: 'source', context_s3_key: ctxKey.trim(), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}) };
       const body = {
         slug: slug.trim(), name: name.trim() || undefined, source,
         port: Number(port), health_path: healthPath.trim() || '/',
@@ -245,42 +287,65 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
     finally { setBusy(false); }
   };
 
-  const kindTab = (k, label) => h('button', {
-    type: 'button', onClick: () => setKind(k),
-    className: 'px-3 py-1 text-[12px] leading-5 ' + (kind === k ? 'bg-white text-black' : 'text-zinc-400 hover:text-zinc-200'),
-  }, label);
-
   return h(Modal, {
     title: 'New app', wide: true,
     subtitle: 'Deploy a long-running service behind a stable URL. The first release rolls out automatically.',
     onClose,
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'new-app-form', disabled: busy || !slug || (kind === 'image' ? !image : !ctxKey), className: 'btn-primary' },
+      h('button', { type: 'submit', form: 'new-app-form', disabled: busy || !slug || !complete, className: 'btn-primary' },
         busy ? 'deploying…' : 'create + deploy'),
     ),
   },
     h('form', { id: 'new-app-form', onSubmit: submit, className: 'space-y-4' },
+      // ── step 1: source picker (cards) ──
+      h('div', null,
+        h('div', { className: 'label mb-2' }, 'deploy from'),
+        h('div', { className: 'grid grid-cols-3 gap-2' },
+          SOURCES.map((s) => h('button', {
+            key: s.k, type: 'button', onClick: () => pickKind(s.k),
+            className: 'frame text-left px-3 py-2.5 transition-colors ' +
+              (kind === s.k ? 'border-brand-500 bg-brand-500/10' : 'hover:border-zinc-700'),
+          },
+            h('div', { className: 'flex items-center gap-2 mb-1' },
+              h('span', { className: kind === s.k ? 'text-brand-400' : 'text-zinc-400' }, Ico[s.icon]?.()),
+              h('span', { className: 'text-[13px] font-medium ' + (kind === s.k ? 'text-brand-300' : 'text-zinc-200') }, s.title)),
+            h('div', { className: 'text-[11px] text-zinc-500 leading-snug' }, s.blurb),
+          )),
+        ),
+      ),
+
+      // ── step 2: source-specific fields ──
+      kind === 'git' && h('div', { className: 'space-y-2' },
+        h('div', null, h('div', { className: 'label' }, 'repository'),
+          h('input', { value: repo, onChange: (e) => onRepo(e.target.value), placeholder: 'https://github.com/owner/repo', required: true, className: 'input font-mono' })),
+        h('div', { className: 'grid grid-cols-3 gap-2' },
+          h('div', null, h('div', { className: 'label' }, 'branch'),
+            h('input', { value: gitRef, onChange: (e) => setGitRef(e.target.value), placeholder: 'main', className: 'input font-mono' })),
+          h('div', null, h('div', { className: 'label' }, 'subdirectory'),
+            h('input', { value: subdir, onChange: (e) => setSubdir(e.target.value), placeholder: '(repo root)', className: 'input font-mono' })),
+          h('div', null, h('div', { className: 'label' }, 'dockerfile'),
+            h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'auto', className: 'input font-mono' })),
+        ),
+        h('div', { className: 'text-[11px] text-zinc-600' }, 'Public repos build directly. A Dockerfile is used if present; otherwise the framework is auto-detected (nixpacks).'),
+      ),
+      kind === 'image' && h('div', null,
+        h('div', { className: 'label' }, 'image'),
+        h('input', { value: image, onChange: (e) => setImage(e.target.value), placeholder: 'docker.io/library/nginx:1.27.3', required: true, className: 'input font-mono' }),
+        h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'must be pinned (:x.y.z or @sha256:…) — floating tags are rejected.')),
+      kind === 'source' && h('div', { className: 'space-y-2' },
+        h('div', { className: 'label' }, 'build context'),
+        h('input', { value: ctxKey, onChange: (e) => setCtxKey(e.target.value), placeholder: 'build-contexts/<key>.tar.gz', required: true, className: 'input font-mono' }),
+        h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile (optional path within context)', className: 'input font-mono' }),
+        h('div', { className: 'text-[11px] text-zinc-600' }, 'upload a build context tarball first; paste its build-contexts/… key.')),
+
+      // ── step 3: app config ──
       h('div', { className: 'grid grid-cols-2 gap-3' },
         h('div', null, h('div', { className: 'label' }, 'slug (→ <slug>.apps.<domain>)'),
           h('input', { value: slug, onChange: (e) => setSlug(e.target.value), placeholder: 'my-api', required: true,
             pattern: '[a-z0-9][a-z0-9-]*', className: 'input font-mono' })),
         h('div', null, h('div', { className: 'label' }, 'name (optional)'),
           h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: 'My API', className: 'input' })),
-      ),
-
-      // Source — tagged union image | source.
-      h('div', null,
-        h('div', { className: 'label' }, 'source'),
-        h('div', { className: 'inline-flex frame overflow-hidden mb-2' }, kindTab('image', 'docker image'), kindTab('source', 'build context')),
-        kind === 'image'
-          ? h('div', null,
-              h('input', { value: image, onChange: (e) => setImage(e.target.value), placeholder: 'docker.io/library/nginx:1.27.3', required: true, className: 'input font-mono' }),
-              h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'must be pinned (:x.y.z or @sha256:…) — floating tags are rejected.'))
-          : h('div', { className: 'space-y-2' },
-              h('input', { value: ctxKey, onChange: (e) => setCtxKey(e.target.value), placeholder: 'build-contexts/<key>.tar.gz', required: true, className: 'input font-mono' }),
-              h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile (optional path within context)', className: 'input font-mono' }),
-              h('div', { className: 'text-[11px] text-zinc-600' }, 'upload a build context tarball first; paste its build-contexts/… key.')),
       ),
 
       h('div', { className: 'grid grid-cols-4 gap-3' },
@@ -399,7 +464,7 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
                       h('td', { className: 'text-zinc-200 tabular-nums' }, '#' + d.seq),
                       h('td', null, h('span', { className: 'badge ' + dplTone(d.status) }, d.status)),
                       h('td', { className: 'text-zinc-400 text-[12px] font-mono truncate', style: { maxWidth: 260 } },
-                        d.source?.kind === 'image' ? d.source.image : d.source?.kind === 'source' ? 'build context' : '—'),
+                        sourceLabel(d.source)),
                       h('td', { className: 'text-zinc-500 text-[12px] whitespace-nowrap' }, fmtDate(d.createdAt || d.created_at)),
                       h('td', { className: 'text-right whitespace-nowrap' },
                         d.templateId && d.status === 'superseded' && h('button', {
