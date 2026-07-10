@@ -526,9 +526,25 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
   const [busy, setBusy] = useState('');
   const [view, setView] = useState('releases');   // releases | env | logs | build | hook
   const [logs, setLogs] = useState('');
+  const [logsFollow, setLogsFollow] = useState(true);   // live-tail the runtime console
+  const logsRef = React.useRef(null);
   const [buildLog, setBuildLog] = useState(null);  // {seq, text} for the build-log view
 
   const reload = useCallback(() => setTick((x) => x + 1), []);
+  // Silent runtime-log fetch (no spinner) for the live tail.
+  const refreshLogs = useCallback(async () => {
+    try { const r = await api.get(`/v1/apps/${appId}/logs?lines=500`); setLogs(r?.logs || '(no output)'); } catch { /* transient */ }
+  }, [api, appId]);
+  // Live-tail: fetch on entering the Logs view + poll every 4s while following.
+  useEffect(() => {
+    if (view !== 'logs') return;
+    refreshLogs();
+    if (!logsFollow) return;
+    const iv = setInterval(refreshLogs, 4000);
+    return () => clearInterval(iv);
+  }, [view, logsFollow, refreshLogs]);
+  // Auto-scroll to the bottom as new output arrives (only while following).
+  useEffect(() => { if (logsFollow && logsRef.current) logsRef.current.scrollTop = logsRef.current.scrollHeight; }, [logs, logsFollow]);
   useEffect(() => {
     let cancelled = false;
     api.get(`/v1/apps/${appId}`).then((r) => { if (!cancelled) { setApp(r); setErr(''); } })
@@ -557,10 +573,6 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
     if (!await confirm({ title: `Roll back to release #${seq}?`, body: 'Boots that release’s retained image + env and flips the URL to it.', confirmLabel: 'Roll back' })) throw { silent: true };
     await api.post(`/v1/apps/${appId}/rollback`, { to_release: seq });
     toast.info(`rolling back to #${seq}`);
-  });
-  const loadLogs = () => run('logs', async () => {
-    const r = await api.get(`/v1/apps/${appId}/logs?lines=400`);
-    setLogs(r?.logs || '(no output)');
   });
   // Build output for a specific release (clone/nixpacks/podman/rootfs), Vercel-style.
   const showBuildLog = (d) => run('build:' + d.id, async () => {
@@ -601,7 +613,7 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
               const key = v === 'environment' ? 'env' : v === 'deploy hook' ? 'hook' : v;
               return h('button', {
                 key: v, type: 'button',
-                onClick: () => { setView(key); if (v === 'logs') loadLogs(); },
+                onClick: () => setView(key),
                 className: 'px-3 py-1 text-[12px] leading-5 ' + (view === key ? 'bg-white text-black' : 'text-zinc-400 hover:text-zinc-200'),
               }, v);
             }),
@@ -664,9 +676,15 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
 
           view === 'logs' && h('div', null,
             h('div', { className: 'flex items-center gap-2 mb-2' },
-              h('button', { className: 'btn-secondary text-[12px]', disabled: !!busy, onClick: loadLogs }, busy === 'logs' ? 'fetching…' : 'refresh')),
-            h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[45vh] overflow-y-auto frame bg-black px-3 py-2' },
-              logs || 'no logs loaded'),
+              h('span', { className: 'text-[11px] uppercase tracking-wider text-zinc-600' }, 'runtime console'),
+              logsFollow && h('span', { className: 'flex items-center gap-1 text-[11px] text-brand-400' },
+                h('span', { className: 'w-1.5 h-1.5 rounded-full bg-brand-500 animate-pulse' }), 'live'),
+              h('span', { className: 'text-[11px] text-zinc-600' }, `${logs ? logs.split('\n').length : 0} lines`),
+              h('div', { className: 'flex-1' }),
+              h('button', { className: 'btn-secondary text-[12px]', onClick: () => setLogsFollow((f) => !f) }, logsFollow ? 'pause' : 'follow'),
+              h('button', { className: 'btn-secondary text-[12px]', onClick: refreshLogs }, 'refresh')),
+            h('pre', { ref: logsRef, className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words h-[46vh] overflow-y-auto frame bg-black px-3 py-2' },
+              logs || 'waiting for output…'),
           ),
         ),
   );
