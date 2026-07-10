@@ -2422,6 +2422,39 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "template.build_from_git":
+		// Build a template from a PUBLIC git repo: clone it, then build a
+		// Dockerfile (present or given path) or a nixpacks-auto-detected one,
+		// then hand the local image to template-from-docker.sh. Same shape as
+		// build_from_context, but the source is a clone (no S3 needed to build).
+		var p struct {
+			TemplateID   string `json:"templateId"`
+			TemplateName string `json:"templateName"`
+			Repo         string `json:"repo"`
+			Ref          string `json:"ref"`
+			Subdir       string `json:"subdir"`
+			Dockerfile   string `json:"dockerfile"`
+			SizeMb       int    `json:"sizeMb"`
+			MaxSizeMb    int    `json:"maxSizeMb"`
+			RootfsPath   string `json:"rootfsPath"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		res, err := buildTemplateFromGit(ctx, p.TemplateID, p.TemplateName, p.Repo, p.Ref, p.Subdir, p.Dockerfile, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+		if err != nil {
+			errMsg = err.Error()
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": res}
+		} else if proceed, failReason, logs := gateBuildOnBootTest(p.TemplateID, p.RootfsPath, res); !proceed {
+			errMsg = failReason
+			result = map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
+		} else {
+			result = map[string]any{"templateId": p.TemplateID, "rootfsPath": p.RootfsPath, "buildLogs": logs}
+			if extra := maybeChunkUpload(ctx, p.TemplateID, p.RootfsPath); extra != nil {
+				for k, v := range extra {
+					result.(map[string]any)[k] = v
+				}
+			}
+		}
+
 	case "template.build_from_image":
 		var p struct {
 			TemplateID   string `json:"templateId"`

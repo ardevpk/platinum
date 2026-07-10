@@ -14,11 +14,13 @@ import { pgTable, text, integer, jsonb, timestamp, uniqueIndex } from 'drizzle-o
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
 
-// A deploy source is a tagged union. v1 supports image + source (build-from-
-// context); git is v1.1. Stored as jsonb so adding a kind never migrates.
+// A deploy source is a tagged union. image + source (build-from-context) +
+// git (clone → Dockerfile if present, else nixpacks framework auto-detect).
+// Stored as jsonb so adding a kind never migrates.
 export type AppSource =
   | { kind: 'image'; image: string }
-  | { kind: 'source'; context_s3_key: string; dockerfile?: string };
+  | { kind: 'source'; context_s3_key: string; dockerfile?: string }
+  | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string };
 
 // runtime_env value: a secret value is encrypted at rest (EncryptedSecret shape
 // {n,c}); a plain value is a string. GET masks secrets (write-only).

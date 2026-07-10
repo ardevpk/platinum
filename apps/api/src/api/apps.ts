@@ -33,6 +33,16 @@ const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', '
 const SourceZ = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('image'), image: z.string().min(1).max(256) }),
   z.object({ kind: z.literal('source'), context_s3_key: z.string().min(1).max(256).regex(/^build-contexts\//), dockerfile: z.string().min(1).max(256).optional() }),
+  // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
+  // scopes a monorepo package; dockerfile forces a path, else auto (Dockerfile
+  // if present, otherwise nixpacks framework detection).
+  z.object({
+    kind: z.literal('git'),
+    repo: z.string().min(1).max(512).regex(/^https?:\/\/.+/i, 'repo must be an http(s) git URL'),
+    ref: z.string().min(1).max(200).optional(),
+    subdir: z.string().max(200).regex(/^[^\0]*$/).optional(),
+    dockerfile: z.string().min(1).max(256).optional(),
+  }),
 ]);
 
 // runtime_env / build_env input: {KEY: {value} | {secret: true, value}}. Secret

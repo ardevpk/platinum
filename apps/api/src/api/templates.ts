@@ -805,6 +805,65 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, 202);
   })
 
+  // POST /v1/templates/from-git — clone a PUBLIC git repo on a build host and
+  // build it: a Dockerfile if present (or the given path), else nixpacks
+  // framework auto-detect. Mirrors /from-build, minus the S3 context upload.
+  // Powers apps' `source:{kind:'git'}` but is a general template primitive.
+  .post('/from-git', async (c) => {
+    const auth = c.get('auth');
+    const body = z.object({
+      name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
+      repo:            z.string().min(1).max(512).regex(/^https?:\/\/.+/i, 'repo must be an http(s) git URL'),
+      ref:             z.string().min(1).max(200).optional(),
+      subdir:          z.string().max(200).optional(),
+      dockerfile:      z.string().min(1).max(256).optional(),
+      size_mb:         z.number().int().min(128).max(512000).default(8192),
+      default_cpu:     z.number().int().min(1).max(16).default(1),
+      default_ram_mb:  z.number().int().min(128).max(32768).default(512),
+      default_disk_gb: z.number().int().min(1).max(100).default(2),
+      region:          z.string().min(1).max(64).optional(),
+    }).parse(await c.req.json());
+
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region });
+    if (hostOrErr instanceof Response) return hostOrErr;
+    const host = hostOrErr;
+
+    const tplId = `tpl_${ulid()}`;
+    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
+    const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
+    await db.insert(templates).values({
+      id: tplId,
+      orgId: auth.role === 'admin' ? null : auth.orgId,
+      name: body.name, version: '1.0.0',
+      region: body.region ?? host.region ?? null,
+      kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
+      rootfsPath: expectedRootfs,
+      defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
+      state: 'building',
+      image: `git:${body.repo}`.slice(0, 256),
+      entrypoint: null,
+      capture: 'none',
+      captureCondition: null,
+      captureEnv: null,
+      buildLogs: '',
+    });
+    await enqueueHostCommand({
+      hostId: host.id, sandboxId: null,
+      op: 'template.build_from_git',
+      payload: {
+        templateId: tplId, templateName: tplDirName,
+        repo: body.repo, ref: body.ref ?? '', subdir: body.subdir ?? '', dockerfile: body.dockerfile ?? '',
+        sizeMb: body.size_mb ?? 0,
+        maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
+        rootfsPath: expectedRootfs,
+      },
+    });
+    return c.json({
+      id: tplId, name: body.name, state: 'building',
+      message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',
+    }, 202);
+  })
+
   // POST /v1/templates/from-patch — general file-patch fast path (NO podman
   // rebuild). Derive the NEW template (body.name) from a PREDECESSOR template's
   // rootfs by replacing the given files in place + re-chunking to CAS — seconds
