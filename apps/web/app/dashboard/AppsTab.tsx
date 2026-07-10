@@ -120,6 +120,7 @@ export function AppsTab({ api, me, ui }) {
   const [tick, setTick]   = useState(0);
   const [showNew, setShowNew] = useState(false);
   const [openId, setOpenId]   = useState(null);
+  const [openView, setOpenView] = useState('releases');   // which detail tab to open on
 
   useEffect(() => {
     let cancelled = false;
@@ -198,6 +199,8 @@ export function AppsTab({ api, me, ui }) {
                   h('td', null, h('span', { className: 'badge ' + stateTone(a.state) }, a.state)),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(a.createdAt || a.created_at)),
                   h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
+                    h('button', { className: 'icon-btn', title: a.state === 'failed' ? 'build logs (why it failed)' : 'logs',
+                      onClick: () => { setOpenView(a.state === 'running' ? 'logs' : a.state === 'failed' ? 'build' : 'releases'); setOpenId(a.id); } }, Ico.scroll?.()),
                     h('button', { className: 'icon-btn', title: 'deploy / redeploy',
                       onClick: () => api.post(`/v1/apps/${a.id}/deploy`).then(() => { toast.info('deploy queued'); setTick((x) => x + 1); }).catch(() => {}) }, Ico.refresh?.()),
                     h('button', { className: 'icon-btn danger', title: 'delete app', onClick: () => del(a) }, Ico.trash?.()),
@@ -210,7 +213,7 @@ export function AppsTab({ api, me, ui }) {
 
     showNew && h(NewAppModal, { api, ui, onClose: () => setShowNew(false),
       onCreated: () => { setShowNew(false); setTick((x) => x + 1); } }),
-    openId && h(AppDetailModal, { api, ui, appId: openId,
+    openId && h(AppDetailModal, { api, ui, appId: openId, initialView: openView,
       onClose: () => setOpenId(null), onChanged: () => setTick((x) => x + 1) }),
   );
 }
@@ -488,24 +491,29 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
             : h('span', { className: 'font-mono text-[13px] flex-1 truncate' }, h('span', { className: 'text-brand-300' }, effectiveSlug), h('span', { className: 'text-zinc-600' }, '.apps.…')),
           h('button', { type: 'button', onClick: () => { if (!editSlug && !slugEdited) setSlug(effectiveSlug); setEditSlug(!editSlug); }, className: 'text-[12px] text-zinc-500 hover:text-zinc-300' }, editSlug ? 'done' : 'edit')),
 
-        h('div', { className: 'grid grid-cols-2 gap-3' },
+        // Resources — VISIBLE so you actually choose specs before deploying.
+        h('div', { className: 'grid grid-cols-4 gap-3' },
           h('div', null, h('div', { className: 'label' }, 'port'),
-            h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: (e) => { setPort(e.target.value); setPortDirty(true); }, className: 'input' }),
-            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'the port your app listens on ($PORT is injected)')),
-          h('div', null, h('div', { className: 'label' }, 'name (optional)'),
-            h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: effectiveSlug, className: 'input' }))),
+            h('input', { type: 'number', min: 1, max: 65535, value: port, onChange: (e) => { setPort(e.target.value); setPortDirty(true); }, className: 'input' })),
+          h('div', null, h('div', { className: 'label' }, 'cpu'),
+            h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: (e) => setCpu(e.target.value), className: 'input' })),
+          h('div', null, h('div', { className: 'label' }, 'ram (MiB)'),
+            h('input', { type: 'number', min: 128, max: 32768, step: 128, value: ram, onChange: (e) => setRam(e.target.value), className: 'input' })),
+          h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
+            h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value), className: 'input' }))),
+        h('div', { className: 'text-[11px] text-zinc-600 -mt-1.5' }, 'port = where your app listens ($PORT is injected) · cpu / ram / disk = the VM size'),
+
+        h('div', null, h('div', { className: 'label' }, 'name (optional)'),
+          h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: effectiveSlug, className: 'input' })),
 
         h('div', { className: 'frame px-3 py-3' },
           h('div', { className: 'label mb-2' }, 'environment variables'),
           h(EnvEditor, { ui, rows: runtimeRows, onChange: setRuntimeRows, kind: 'runtime' })),
 
-        disclose(advConfig, setAdvConfig, 'Advanced — resources, health check, build args'),
+        disclose(advConfig, setAdvConfig, 'Advanced — health check, build args'),
         advConfig && h('div', { className: 'space-y-3' },
-          h('div', { className: 'grid grid-cols-4 gap-3' },
-            h('div', null, h('div', { className: 'label' }, 'cpu'), h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: (e) => setCpu(e.target.value), className: 'input' })),
-            h('div', null, h('div', { className: 'label' }, 'ram (MiB)'), h('input', { type: 'number', min: 128, max: 32768, step: 128, value: ram, onChange: (e) => setRam(e.target.value), className: 'input' })),
-            h('div', null, h('div', { className: 'label' }, 'disk (GiB)'), h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value), className: 'input' })),
-            h('div', null, h('div', { className: 'label' }, 'health'), h('input', { value: healthPath, onChange: (e) => setHealthPath(e.target.value), placeholder: '/', className: 'input font-mono' }))),
+          h('div', null, h('div', { className: 'label' }, 'health path (a URL that responds once the app is up)'),
+            h('input', { value: healthPath, onChange: (e) => setHealthPath(e.target.value), placeholder: '/', className: 'input font-mono' })),
           h('div', { className: 'frame px-3 py-3' },
             h('div', { className: 'label mb-2' }, 'build variables'),
             h(EnvEditor, { ui, rows: buildRows, onChange: setBuildRows, kind: 'build' }))),
@@ -517,13 +525,13 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
 }
 
 // ── app detail modal — releases, env, deploy/rollback/stop/start, logs ──────
-function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
+function AppDetailModal({ api, ui, appId, onClose, onChanged, initialView }) {
   const { Modal, confirm, toast, fmtDate } = ui;
   const [app, setApp]   = useState(null);
   const [err, setErr]   = useState('');
   const [tick, setTick] = useState(0);
   const [busy, setBusy] = useState('');
-  const [view, setView] = useState('releases');   // releases | env | logs | build | hook
+  const [view, setView] = useState(initialView || 'releases');   // releases | env | logs | build | hook
   const [logs, setLogs] = useState('');
   const [logsFollow, setLogsFollow] = useState(true);   // live-tail the runtime console
   const logsRef = React.useRef(null);
@@ -583,6 +591,11 @@ function AppDetailModal({ api, ui, appId, onClose, onChanged }) {
   const deployments = app?.deployments || [];
   const wh = app?.git_webhook;
   const whUrl = wh && typeof window !== 'undefined' ? window.location.origin + wh.path : (wh ? wh.path : '');
+  // Opened straight to the build log (e.g. clicking logs on a FAILED app) → load
+  // the latest release's build output automatically so the reason is right there.
+  useEffect(() => {
+    if (view === 'build' && !buildLog && deployments.length) showBuildLog(deployments[0]);
+  }, [view, deployments.length]);   // eslint-disable-line
 
   return h(Modal, {
     title: app ? `App · ${app.slug}` : 'App',
