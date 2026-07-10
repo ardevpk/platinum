@@ -204,7 +204,11 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
   }, [onClose]);
   return h('div', {
     className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6',
-    onClick: onClose,
+    // Close ONLY when the backdrop itself is clicked — not when a click bubbles
+    // up from inside. stopPropagation on the shell isn't enough: a footer button
+    // that unmounts itself (e.g. the wizard's "continue →" calling setStep) drops
+    // React's synthetic bubble, leaking the click to here and closing the modal.
+    onClick: e => { if (e.target === e.currentTarget) onClose?.(); },
   },
     h('div', {
       onClick: e => e.stopPropagation(),
