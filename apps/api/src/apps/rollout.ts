@@ -92,7 +92,13 @@ async function buildTemplate(
   if (!tplId) throw new Error('build returned no template id');
   // Poll to ready — builds take tens of seconds to minutes (big CAS images).
   const ok = await waitTemplateReady(tplId, 15 * 60_000);
-  if (!ok) throw new Error(`template ${tplId} did not reach ready`);
+  if (!ok) {
+    // Surface the real reason (clone/nixpacks/podman/rootfs output) in the
+    // deployment error — otherwise the user just sees "did not reach ready".
+    const [t] = await db.select({ logs: templates.buildLogs }).from(templates).where(eq(templates.id, tplId)).limit(1);
+    const tail = String(t?.logs ?? '').replace(/\s+$/, '').slice(-600);
+    throw new Error(`build failed${tail ? ' — ' + tail : ' (no build output captured)'}`);
+  }
   return tplId;
 }
 
