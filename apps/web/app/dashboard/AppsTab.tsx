@@ -220,13 +220,40 @@ export function AppsTab({ api, me, ui }) {
 // framework auto-detect → build), a pinned Docker image, or a pre-uploaded
 // build context. The source picker is a row of cards; the fields below adapt.
 const SOURCES = [
-  { k: 'git',    title: 'GitHub repo',    blurb: 'Clone & build — Dockerfile or auto-detected (Next, Node, Python, Go…)', icon: 'git' },
-  { k: 'image',  title: 'Docker image',   blurb: 'Deploy a pinned image from any registry',                                icon: 'box' },
-  { k: 'source', title: 'Build context',  blurb: 'Build an uploaded Dockerfile context tarball',                           icon: 'layers' },
+  { k: 'git',    title: 'GitHub repo',    blurb: 'Clone & build — Dockerfile or framework auto-detect', logo: ['github', 'ffffff'] },
+  { k: 'image',  title: 'Docker image',   blurb: 'Deploy a container image — popular or custom',         logo: ['docker', '2496ED'] },
+  { k: 'source', title: 'Build context',  blurb: 'Build an uploaded Dockerfile context',                 icon: 'layers' },
 ];
 // Sensible default port per source: git/nixpacks apps usually listen on 3000
 // (Node/Next), a bare image is more often 8080. Health path stays "/".
 const DEFAULT_PORT = { git: 3000, image: 8080, source: 8080 };
+
+// Brand logo via the Simple Icons CDN (monochrome SVG rendered in the brand
+// hex) — no bundled assets. slug = simpleicons id, hex = 6-char colour.
+const Logo = (slug, hex, sz) => h('img', {
+  src: `https://cdn.simpleicons.org/${slug}/${hex || 'ffffff'}`,
+  width: sz || 18, height: sz || 18, loading: 'lazy', alt: '', draggable: false,
+  style: { display: 'block', flexShrink: 0 },
+});
+
+// One-click popular images — curated + web-verified (real pinned tag on Docker
+// Hub, valid Simple Icons slug) AND deploy-tested on Platinum so each actually
+// serves HTTP + passes the health gate zero-config. Pure databases/caches
+// (postgres, redis…) are intentionally omitted: they aren't HTTP, need env, and
+// have no TCP ingress in the app model. "Custom" covers any other image.
+const POPULAR_IMAGES = [
+  { key: 'nginx',     name: 'Nginx',     image: 'nginx:1.31.2',                port: 80,   iconSlug: 'nginx',         hex: '009639', blurb: 'Web server',            category: 'Web servers' },
+  { key: 'httpd',     name: 'Apache',    image: 'httpd:2.4.68',                port: 80,   iconSlug: 'apache',        hex: 'D22128', blurb: 'Web server',            category: 'Web servers' },
+  { key: 'caddy',     name: 'Caddy',     image: 'caddy:2.11.4',                port: 80,   iconSlug: 'caddy',         hex: '1F88C0', blurb: 'Auto-HTTPS web server', category: 'Web servers' },
+  { key: 'grafana',   name: 'Grafana',   image: 'grafana/grafana:13.1.0',      port: 3000, iconSlug: 'grafana',       hex: 'F46800', blurb: 'Metrics dashboards',    category: 'Apps' },
+  { key: 'gitea',     name: 'Gitea',     image: 'gitea/gitea:1.26.4',          port: 3000, iconSlug: 'gitea',         hex: '609926', blurb: 'Self-hosted Git',       category: 'Apps' },
+  { key: 'n8n',       name: 'n8n',       image: 'n8nio/n8n:2.30.3',            port: 5678, iconSlug: 'n8n',           hex: 'EA4B71', blurb: 'Workflow automation',   category: 'Apps' },
+  { key: 'ghost',     name: 'Ghost',     image: 'ghost:6.52.1',                port: 2368, iconSlug: 'ghost',         hex: 'BBBBBB', blurb: 'Publishing platform',   category: 'Apps' },
+  { key: 'wordpress', name: 'WordPress', image: 'wordpress:6.9.4-apache',      port: 80,   iconSlug: 'wordpress',     hex: '21759B', blurb: 'Popular CMS',           category: 'Apps' },
+  { key: 'nextcloud', name: 'Nextcloud', image: 'nextcloud:34.0.1-apache',     port: 80,   iconSlug: 'nextcloud',     hex: '0082C9', blurb: 'File cloud',            category: 'Apps' },
+  { key: 'couchdb',   name: 'CouchDB',   image: 'couchdb:3.5.2.1',             port: 5984, iconSlug: 'apachecouchdb', hex: 'E42528', blurb: 'Document DB + HTTP API', category: 'Data' },
+  { key: 'neo4j',     name: 'Neo4j',     image: 'neo4j:5.26.28-community',     port: 7474, iconSlug: 'neo4j',         hex: '4581C3', blurb: 'Graph database browser', category: 'Data' },
+];
 
 function NewAppModal({ api, ui, onClose, onCreated }) {
   const { Modal, Ico } = ui;
@@ -238,6 +265,8 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   const [dockerfile, setDockerfile] = useState('');
   const [token, setToken]     = useState('');
   const [image, setImage]     = useState('');
+  const [imgSearch, setImgSearch] = useState('');
+  const [imgCustom, setImgCustom] = useState(false);
   const [ctxKey, setCtxKey]   = useState('');
   const [slug, setSlug]       = useState('');
   const [slugEdited, setSlugEdited] = useState(false);
@@ -304,6 +333,11 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   const cloneUrlOf = (r) => r.clone_url || ('https://github.com/' + r.full_name);
 
   const pickKind = (k) => { setKind(k); if (!portDirty) setPort(DEFAULT_PORT[k]); };
+  const pickImage = (im) => { setImage(im.image); setImgCustom(false); if (!portDirty) setPort(im.port); };
+  const filteredImages = POPULAR_IMAGES.filter((im) => {
+    const q = imgSearch.trim().toLowerCase();
+    return !q || (im.name + ' ' + im.image + ' ' + (im.category || '') + ' ' + (im.blurb || '')).toLowerCase().includes(q);
+  });
 
   // Slug is DERIVED from the source (repo/image name) — never a required field.
   // The user can override it via the little "edit" affordance on step 2.
@@ -375,7 +409,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
               (kind === s.k ? 'border-brand-500 bg-brand-500/10' : 'hover:border-zinc-700'),
           },
             h('div', { className: 'flex items-center gap-2 mb-1' },
-              h('span', { className: kind === s.k ? 'text-brand-400' : 'text-zinc-400' }, Ico[s.icon]?.()),
+              h('span', { className: (kind === s.k ? 'text-brand-400' : 'text-zinc-400') + ' opacity-90' }, s.logo ? Logo(s.logo[0], kind === s.k ? s.logo[1] : '9ca3af', 18) : Ico[s.icon]?.()),
               h('span', { className: 'text-[13px] font-medium ' + (kind === s.k ? 'text-brand-300' : 'text-zinc-200') }, s.title)),
             h('div', { className: 'text-[11px] text-zinc-500 leading-snug' }, s.blurb),
           )),
@@ -420,9 +454,25 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
             h('div', null, h('div', { className: 'label' }, 'subdirectory'), h('input', { value: subdir, onChange: (e) => setSubdir(e.target.value), placeholder: 'repo root', className: 'input font-mono' })),
             h('div', null, h('div', { className: 'label' }, 'dockerfile'), h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'auto', className: 'input font-mono' }))),
         ),
-        kind === 'image' && h('div', null,
-          h('input', { value: image, onChange: (e) => setImage(e.target.value), placeholder: 'docker.io/library/nginx:1.27.3', autoFocus: true, className: 'input font-mono' }),
-          h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'Must be pinned (:x.y.z or @sha256:…) — floating tags are rejected.')),
+        kind === 'image' && h('div', { className: 'space-y-3' },
+          h('input', { value: imgSearch, onChange: (e) => setImgSearch(e.target.value), placeholder: 'Search images — nginx, grafana, gitea…', className: 'input' }),
+          // Custom + popular catalog cards (brand logos via Simple Icons CDN)
+          h('div', { className: 'grid grid-cols-3 gap-2 max-h-[300px] overflow-y-auto pr-0.5' },
+            h('button', { type: 'button', onClick: () => { setImgCustom(true); setImage(''); },
+              className: 'frame text-left px-3 py-2.5 transition-colors ' + (imgCustom ? 'border-brand-500 bg-brand-500/10' : 'hover:border-zinc-700') },
+              h('div', { className: 'flex items-center gap-2' }, h('span', { className: 'text-zinc-400' }, Ico.box?.()), h('span', { className: 'text-[13px] font-medium text-zinc-200' }, 'Custom')),
+              h('div', { className: 'text-[11px] text-zinc-500 mt-0.5' }, 'Any registry image')),
+            filteredImages.map((im) => h('button', { key: im.key, type: 'button', onClick: () => pickImage(im),
+              className: 'frame text-left px-3 py-2.5 transition-colors ' + ((!imgCustom && image === im.image) ? 'border-brand-500 bg-brand-500/10' : 'hover:border-zinc-700') },
+              h('div', { className: 'flex items-center gap-2 min-w-0' }, Logo(im.iconSlug, im.hex, 18), h('span', { className: 'text-[13px] font-medium text-zinc-200 truncate' }, im.name)),
+              h('div', { className: 'text-[11px] text-zinc-500 mt-0.5 font-mono truncate' }, im.image.split(':')[1] || im.blurb))),
+            filteredImages.length === 0 && !imgCustom && h('div', { className: 'col-span-3 text-[12px] text-zinc-600 px-1 py-2' }, 'No match — use Custom to paste any image.'),
+          ),
+          // the image field: editable when Custom, or shows/tunes the picked tag
+          (imgCustom || image) && h('div', null,
+            h('input', { value: image, onChange: (e) => { setImage(e.target.value); setImgCustom(true); }, placeholder: 'docker.io/library/nginx:1.27.3', autoFocus: imgCustom, className: 'input font-mono' }),
+            h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, imgCustom ? 'Must be pinned (:x.y.z or @sha256:…) — floating tags are rejected.' : 'Picked — edit the tag for a different version.')),
+        ),
         kind === 'source' && h('div', { className: 'space-y-2' },
           h('input', { value: ctxKey, onChange: (e) => setCtxKey(e.target.value), placeholder: 'build-contexts/<key>.tar.gz', autoFocus: true, className: 'input font-mono' }),
           h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'Dockerfile (optional path within context)', className: 'input font-mono' }),

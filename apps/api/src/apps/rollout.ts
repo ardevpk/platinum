@@ -164,7 +164,9 @@ async function waitHealthy(sbxId: string, port: number, path: string, timeoutMs:
   const url = `http://127.0.0.1:${port}${p}`;
   const probe =
     `if command -v curl >/dev/null 2>&1; then ` +
-    `curl -s -o /dev/null -w '%{http_code}' --max-time 5 ${url} 2>/dev/null; ` +
+    // -L: follow redirects so an app that 302s to /login or /setup still reports
+    // the final 2xx (common: grafana, wordpress, nextcloud, gitea).
+    `curl -sL --max-redirs 5 -o /dev/null -w '%{http_code}' --max-time 6 ${url} 2>/dev/null; ` +
     `elif command -v wget >/dev/null 2>&1; then ` +
     // busybox wget: -S writes the status line to stderr; grab the code.
     `wget -T 5 -S -q -O /dev/null ${url} 2>&1 | awk '/HTTP\\//{c=$2} END{print c}'; ` +
