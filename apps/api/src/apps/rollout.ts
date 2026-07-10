@@ -140,7 +140,9 @@ async function bootVm(
   const [row] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
   if (row?.state !== 'running') { await retireVm(auth, sbxId); return { error: `sandbox ${sbxId} not running (state=${row?.state})` }; }
   // Health gate: poll the app's health path through the in-guest exec until 2xx.
-  const healthy = await waitHealthy(sbxId, app.port, app.healthPath, 60_000);
+  // 120s: heavy first-boot apps (grafana runs DB migrations, gitea generates
+  // its config, nextcloud unpacks) need well over a minute to first-serve.
+  const healthy = await waitHealthy(sbxId, app.port, app.healthPath, 120_000);
   // Retire the VM we booted but never promoted — else a health-flapping deploy
   // piles up orphan persistent VMs (auto_stop=0, they never self-reap).
   if (!healthy) { await retireVm(auth, sbxId); return { error: `health check ${app.healthPath}:${app.port} never returned 2xx` }; }
