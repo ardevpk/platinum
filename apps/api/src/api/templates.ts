@@ -817,6 +817,10 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ref:             z.string().min(1).max(200).optional(),
       subdir:          z.string().max(200).optional(),
       dockerfile:      z.string().min(1).max(256).optional(),
+      // Private-repo access token — travels the authenticated internal build
+      // channel to the host, injected as x-access-token into the clone. Not
+      // persisted on the template row; redacted from build logs on the host.
+      token:           z.string().min(1).max(512).optional(),
       size_mb:         z.number().int().min(128).max(512000).default(8192),
       default_cpu:     z.number().int().min(1).max(16).default(1),
       default_ram_mb:  z.number().int().min(128).max(32768).default(512),
@@ -853,6 +857,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       payload: {
         templateId: tplId, templateName: tplDirName,
         repo: body.repo, ref: body.ref ?? '', subdir: body.subdir ?? '', dockerfile: body.dockerfile ?? '',
+        token: body.token ?? '',
         sizeMb: body.size_mb ?? 0,
         maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
         rootfsPath: expectedRootfs,

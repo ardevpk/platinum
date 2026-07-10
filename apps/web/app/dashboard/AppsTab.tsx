@@ -239,6 +239,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   const [repo, setRepo]       = useState('');
   const [gitRef, setGitRef]   = useState('main');
   const [subdir, setSubdir]   = useState('');
+  const [token, setToken]     = useState('');
   const [port, setPort]       = useState(3000);
   const [portDirty, setPortDirty] = useState(false);
   const [healthPath, setHealthPath] = useState('/');
@@ -273,7 +274,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
       const source = kind === 'image'
         ? { kind: 'image', image: image.trim() }
         : kind === 'git'
-          ? { kind: 'git', repo: repo.trim(), ...(gitRef.trim() ? { ref: gitRef.trim() } : {}), ...(subdir.trim() ? { subdir: subdir.trim() } : {}), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}) }
+          ? { kind: 'git', repo: repo.trim(), ...(gitRef.trim() ? { ref: gitRef.trim() } : {}), ...(subdir.trim() ? { subdir: subdir.trim() } : {}), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}), ...(token.trim() ? { token: token.trim() } : {}) }
           : { kind: 'source', context_s3_key: ctxKey.trim(), ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}) };
       const body = {
         slug: slug.trim(), name: name.trim() || undefined, source,
@@ -327,7 +328,13 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
           h('div', null, h('div', { className: 'label' }, 'dockerfile'),
             h('input', { value: dockerfile, onChange: (e) => setDockerfile(e.target.value), placeholder: 'auto', className: 'input font-mono' })),
         ),
-        h('div', { className: 'text-[11px] text-zinc-600' }, 'Public repos build directly. A Dockerfile is used if present; otherwise the framework is auto-detected (nixpacks).'),
+        h('div', null, h('div', { className: 'label' }, 'access token — for private repos'),
+          h('input', { value: token, onChange: (e) => setToken(e.target.value), type: 'password', placeholder: 'ghp_… (leave blank for public repos)', spellCheck: false, autoComplete: 'off', className: 'input font-mono' }),
+          h('div', { className: 'text-[11px] text-zinc-600 mt-1' },
+            'Encrypted at rest, used only to clone. Create a ',
+            h('a', { href: 'https://github.com/settings/tokens', target: '_blank', rel: 'noopener noreferrer', className: 'text-brand-400 hover:underline' }, 'GitHub token'),
+            ' with repo/contents read scope.')),
+        h('div', { className: 'text-[11px] text-zinc-600' }, 'A Dockerfile is used if present; otherwise the framework is auto-detected (nixpacks).'),
       ),
       kind === 'image' && h('div', null,
         h('div', { className: 'label' }, 'image'),

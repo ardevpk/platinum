@@ -43,8 +43,26 @@ const SourceZ = z.discriminatedUnion('kind', [
     ref: z.string().min(1).max(200).optional(),
     subdir: z.string().max(200).regex(/^[^\0]*$/).optional(),
     dockerfile: z.string().min(1).max(256).optional(),
+    // Private-repo access token (write-only). Encrypted at rest immediately;
+    // the plaintext never touches the DB or any response.
+    token: z.string().min(1).max(512).optional(),
   }),
 ]);
+
+// Encrypt a git source's inline token → token_enc (write-only) before storage,
+// so a PRIVATE-repo PAT is never persisted or echoed in plaintext. Idempotent
+// for non-git / tokenless sources.
+function sealSource(source: AppSource | undefined): AppSource | undefined {
+  if (!source || source.kind !== 'git') return source;
+  const { token, ...rest } = source as any;
+  return token ? { ...rest, token_enc: encrypt(token) } : rest;
+}
+// Strip the encrypted token from a source before returning it (show has_token).
+function maskSource(source: AppSource): any {
+  if (source?.kind !== 'git') return source;
+  const { token_enc, ...rest } = source as any;
+  return { ...rest, has_token: !!token_enc };
+}
 
 // runtime_env / build_env input: {KEY: {value} | {secret: true, value}}. Secret
 // values are encrypted at rest; build_env is plain (travels the build channel).
@@ -88,10 +106,11 @@ function appView(a: typeof apps.$inferSelect, deployments?: typeof appDeployment
   const { runtimeEnv, ...rest } = a;
   return {
     ...rest,
+    source: maskSource(a.source),
     url: appUrl(a.slug),
     runtime_env: maskEnv(runtimeEnv),
     ...(deployments ? {
-      deployments: deployments.map((d) => ({ ...d, envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })),
+      deployments: deployments.map((d) => ({ ...d, source: maskSource(d.source), envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })),
     } : {}),
   };
 }
@@ -208,7 +227,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     try {
       await db.insert(apps).values({
         id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
-        source: (body.source ?? { kind: 'image', image: '' }) as AppSource,
+        source: (sealSource(body.source) ?? { kind: 'image', image: '' }) as AppSource,
         buildEnv: plainEnv(body.build_env),
         runtimeEnv: encEnv(body.runtime_env),
         port: body.port, healthPath: body.health_path,
@@ -323,11 +342,12 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
       return c.json({ error: 'image must be pinned', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
     }
-    if (body.source) await db.update(apps).set({ source: body.source as AppSource, updatedAt: new Date() }).where(eq(apps.id, app.id));
+    const sealed = sealSource(body.source);
+    if (sealed) await db.update(apps).set({ source: sealed as AppSource, updatedAt: new Date() }).where(eq(apps.id, app.id));
     await audit(auth, 'app.deploy', app.id, c);
     const wait = c.req.query('wait_for_state') === 'live';
-    if (wait) { const dpl = await deploy(auth, app.id, { source: body.source }); return c.json({ id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage }, dpl.status === 'live' ? 200 : 502); }
-    void deploy(auth, app.id, { source: body.source }).catch((e) => console.warn(`[apps] deploy ${app.id} failed: ${e?.message ?? e}`));
+    if (wait) { const dpl = await deploy(auth, app.id, { source: sealed }); return c.json({ id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage }, dpl.status === 'live' ? 200 : 502); }
+    void deploy(auth, app.id, { source: sealed }).catch((e) => console.warn(`[apps] deploy ${app.id} failed: ${e?.message ?? e}`));
     return c.json({ queued: true }, 202);
   })
 
@@ -337,7 +357,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!app) return c.json({ error: 'app not found' }, 404);
     const rows = await db.select().from(appDeployments).where(eq(appDeployments.appId, app.id))
       .orderBy(desc(appDeployments.seq)).limit(200);
-    return c.json(rows.map((d) => ({ ...d, envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })));
+    return c.json(rows.map((d) => ({ ...d, source: maskSource(d.source), envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })));
   })
 
   .get('/:id/deployments/:d', async (c) => {
@@ -354,7 +374,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [t] = await db.select({ logs: templates.buildLogs }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
       build_logs = t?.logs ?? '';
     }
-    return c.json({ ...d, envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot), build_logs });
+    return c.json({ ...d, source: maskSource(d.source), envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot), build_logs });
   })
 
   // Roll back to a prior deployment's retained template + env (skips build).
