@@ -1,0 +1,14 @@
+[Unit]
+Description=Platinum host-agent failure alert
+# Triggered by platinum-host-agent.service's OnFailure= when that unit enters
+# the failed state — i.e. it crash-looped past the restart rate limit
+# (Restart=always means a single crash just restarts; only a sustained loop
+# reaches "failed"). This is the fast-path signal for "the agent can't stay up";
+# the poll heartbeat covers "up but not polling".
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/platinum/host.env
+# POST to a Better Stack incident/alert webhook. No-op when PT_ONFAILURE_URL is
+# unset. `|| true` so a failed alert-post never itself enters a failed state.
+ExecStart=/bin/sh -c 'test -n "$PT_ONFAILURE_URL" && curl -fsS --max-time 10 -X POST "$PT_ONFAILURE_URL" -H "Content-Type: application/json" -d "{\"host\":\"$(hostname)\",\"unit\":\"platinum-host-agent\",\"state\":\"failed\"}" || true'

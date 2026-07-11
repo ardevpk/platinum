@@ -579,6 +579,11 @@ func main() {
 	initObservability(agentVersion, hostID, region)
 	defer flushObservability()
 	defer guard("main")
+	if heartbeatEnabled() {
+		log.Printf("[heartbeat] uptime heartbeat enabled (every ~%s)", heartbeatInterval)
+	} else {
+		log.Printf("[heartbeat] disabled (PT_HEARTBEAT_URL not set)")
+	}
 
 	tuneKSM()
 	initLaunchMode()
@@ -1434,6 +1439,9 @@ func pollLoop(ctx context.Context) {
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}
+		// Healthy poll cycle (agent alive + CP reachable) → ping the uptime
+		// heartbeat, throttled. Absence of this is the "host went quiet" alarm.
+		maybeHeartbeat(ctx)
 		if len(cmds) == 0 {
 			time.Sleep(25 * time.Millisecond)
 			continue
