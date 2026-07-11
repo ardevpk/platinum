@@ -77,6 +77,10 @@ func initObservability(version, hostID, region string) {
 		// Errors/panics only — no perf tracing on a polling agent.
 		EnableTracing: false,
 		BeforeSend:    obsFilterNoise,
+		// PT_SENTRY_DEBUG=1 makes the SDK log every envelope + the ingest
+		// response to stderr — the one-liner to prove events actually reach the
+		// backend when validating a rollout. Off by default (noisy).
+		Debug: os.Getenv("PT_SENTRY_DEBUG") == "1",
 	}); err != nil {
 		log.Printf("[observability] init failed: %v", err)
 		return
