@@ -12,6 +12,7 @@
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { OrganizationTab } from './OrganizationTab';
+import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid } from 'recharts';
 
@@ -203,7 +204,11 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
   }, [onClose]);
   return h('div', {
     className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6',
-    onClick: onClose,
+    // Close ONLY when the backdrop itself is clicked — not when a click bubbles
+    // up from inside. stopPropagation on the shell isn't enough: a footer button
+    // that unmounts itself (e.g. the wizard's "continue →" calling setStep) drops
+    // React's synthetic bubble, leaking the click to here and closing the modal.
+    onClick: e => { if (e.target === e.currentTarget) onClose?.(); },
   },
     h('div', {
       onClick: e => e.stopPropagation(),
@@ -615,11 +620,25 @@ const Ico = {
     h('path', { d: 'm3.3 7 8.7 5 8.7-5' }),
     h('path', { d: 'M12 22V12' }),
   ]),
+  // rocket (Lucide "Rocket") — Apps (EXPERIMENTAL, flag-gated)
+  rocket: () => _icoSvg([
+    h('path', { d: 'M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z' }),
+    h('path', { d: 'm12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z' }),
+    h('path', { d: 'M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0' }),
+    h('path', { d: 'M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5' }),
+  ]),
   // layers (Lucide "Layers") — Templates
   layers: () => _icoSvg([
     h('path', { d: 'M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z' }),
     h('path', { d: 'M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12' }),
     h('path', { d: 'M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17' }),
+  ]),
+  // git-branch (Lucide "GitBranch") — deploy-from-repo source
+  git: () => _icoSvg([
+    h('line', { x1: '6', x2: '6', y1: '3', y2: '15' }),
+    h('circle', { cx: '18', cy: '6', r: '3' }),
+    h('circle', { cx: '6', cy: '18', r: '3' }),
+    h('path', { d: 'M18 9a9 9 0 0 1-9 9' }),
   ]),
   // key-round (Lucide "KeyRound") — API Keys
   key: () => _icoSvg([
@@ -665,6 +684,13 @@ const Ico = {
     h('circle', { cx: 12, cy: 10, r: 3 }),
     h('path',   { d: 'M7 20.662V19a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.662' }),
   ]),
+  // scroll-text (Lucide "ScrollText") — Audit log
+  scroll: () => _icoSvg([
+    h('path', { d: 'M15 12h-5' }),
+    h('path', { d: 'M15 8h-5' }),
+    h('path', { d: 'M19 17V5a2 2 0 0 0-2-2H4' }),
+    h('path', { d: 'M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3' }),
+  ]),
 };
 function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
   return h('button', {
@@ -672,6 +698,128 @@ function IconBtn({ icon, label, onClick, danger = false, disabled = false }) {
     className: 'icon-btn' + (danger ? ' danger' : ''),
     title: label, 'aria-label': label,
   }, Ico[icon]?.());
+}
+
+// ── empty-state art ────────────────────────────────────────────────
+// Floating isometric pieces for the "nothing here yet" moments, ported from
+// the "ASCII Sandbox Art" Claude Design project (set 4x, floating minimal).
+// Every fill/stroke reads an --ea-* custom property declared on the .ea
+// wrapper in globals.css, so one set of SVGs carries both the dark palette
+// and the designer's light variant under .pt-light.
+const _eaStyle = (fill, stroke, w) => ({
+  ...(fill ? { fill: `var(${fill})` } : { fill: 'none' }),
+  ...(stroke ? { stroke: `var(${stroke})`, strokeWidth: w ?? 1 } : {}),
+});
+
+// Voxel renderer — isometric unit cubes in two passes: a fat-stroked
+// silhouette underlay (only its outer edge survives) below shaded faces with
+// no internal grid lines. Geometry is verbatim from the design project.
+function eaVoxelSvg(cells, maxH) {
+  const w = 13, vh2 = 7, z = 13;
+  const sorted = cells.slice().sort((a, b) => (a.x + a.y) - (b.x + b.y) || (a.l || 0) - (b.l || 0));
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  const faces = sorted.map((c) => {
+    const l = c.l || 0;
+    const cx = (c.x - c.y) * w, cy = (c.x + c.y) * vh2 - l * z;
+    minX = Math.min(minX, cx - w); maxX = Math.max(maxX, cx + w);
+    minY = Math.min(minY, cy - z); maxY = Math.max(maxY, cy + 2 * vh2);
+    return {
+      p: c.p,
+      top:   `${cx},${cy - z} ${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx - w},${cy + vh2 - z}`,
+      left:  `${cx - w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx - w},${cy + vh2}`,
+      right: `${cx + w},${cy + vh2 - z} ${cx},${cy + 2 * vh2 - z} ${cx},${cy + 2 * vh2} ${cx + w},${cy + vh2}`,
+    };
+  });
+  const face = (points, v, sw) => h('polygon', { points, style: { fill: `var(${v})`, stroke: `var(${v})`, strokeWidth: sw } });
+  const under = faces.map((f, i) => h('g', { key: 'u' + i },
+    face(f.left,  f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+    face(f.right, f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+    face(f.top,   f.p ? '--ea-vox-edge-p' : '--ea-vox-edge', 2),
+  ));
+  const over = faces.map((f, i) => h('g', { key: 'o' + i },
+    face(f.left,  f.p ? '--ea-vox-l-p' : '--ea-vox-l', 1),
+    face(f.right, f.p ? '--ea-vox-r-p' : '--ea-vox-r', 1),
+    face(f.top,   f.p ? '--ea-vox-t-p' : '--ea-vox-t', 1),
+  ));
+  const pad = 6;
+  const vw = maxX - minX + 2 * pad, vh = maxY - minY + 2 * pad;
+  const s = Math.min(0.72, (maxH || 118) / vh, 210 / vw);
+  return h('svg', {
+    width: Math.round(vw * s), height: Math.round(vh * s),
+    viewBox: `${minX - pad} ${minY - pad} ${vw} ${vh}`, fill: 'none',
+  }, under.concat(over));
+}
+
+const EaArt = {
+  // sandboxes — isometric cube, purple right face
+  cube: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('polygon', { points: '70,6 106,25 70,44 34,25',   style: _eaStyle('--ea-top', '--ea-line') }),
+    h('polygon', { points: '34,25 70,44 70,84 34,65',   style: _eaStyle('--ea-left', '--ea-line') }),
+    h('polygon', { points: '106,25 106,65 70,84 70,44', style: _eaStyle('--ea-p-face', '--ea-p-line') }),
+  ),
+  // volumes — database cylinder with an activity dot
+  db: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('path', { d: 'M38 22 C38 14 52 8 70 8 C88 8 102 14 102 22 L102 66 C102 74 88 80 70 80 C52 80 38 74 38 66 Z', style: _eaStyle('--ea-left', '--ea-line') }),
+    h('ellipse', { cx: 70, cy: 22, rx: 32, ry: 13, style: _eaStyle('--ea-top', '--ea-line') }),
+    h('path', { d: 'M38 44 C38 52 52 58 70 58 C88 58 102 52 102 44', style: _eaStyle(null, '--ea-line-dim') }),
+    h('circle', { cx: 92, cy: 63, r: 3, style: _eaStyle('--ea-accent') }),
+  ),
+  // api keys — the voxel key
+  key: () => {
+    const cells = [];
+    [[1, 0], [2, 0], [3, 0], [0, 1], [4, 1], [0, 2], [4, 2], [0, 3], [4, 3], [1, 4], [2, 4], [3, 4]]
+      .forEach(([x, y]) => cells.push({ x, y }));
+    for (let x = 5; x <= 14; x++) cells.push({ x, y: 2 });
+    cells.push({ x: 9, y: 3 }, { x: 11, y: 3 }, { x: 11, y: 4 }, { x: 14, y: 3, p: 1 }, { x: 14, y: 4, p: 1 });
+    return eaVoxelSvg(cells, 118);
+  },
+  // webhooks — signal arcs radiating from a hub
+  radar: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('circle', { cx: 70, cy: 44, r: 10, style: _eaStyle('--ea-top', '--ea-line', 1.5) }),
+    h('circle', { cx: 70, cy: 44, r: 3, style: _eaStyle('--ea-accent') }),
+    h('path', { d: 'M70 24 A20 20 0 0 1 90 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
+    h('path', { d: 'M70 12 A32 32 0 0 1 102 44', strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+    h('path', { d: 'M70 64 A20 20 0 0 1 50 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line', 1.5) }),
+    h('path', { d: 'M70 76 A32 32 0 0 1 38 44',  strokeLinecap: 'round', style: _eaStyle(null, '--ea-line-dim', 1.5) }),
+  ),
+  // templates — three stacked layers, the top edged purple
+  layers: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('polygon', { points: '70,50 106,66 70,82 34,66', style: _eaStyle('--ea-left', '--ea-line') }),
+    h('polygon', { points: '70,30 106,46 70,62 34,46', style: _eaStyle('--ea-mid', '--ea-line') }),
+    h('polygon', { points: '70,10 106,26 70,42 34,26', style: _eaStyle('--ea-top', '--ea-p-line') }),
+  ),
+  // billing — tilted card with masked lines and an accent dot
+  card: () => h('svg', { width: 140, height: 96, viewBox: '0 0 140 96', fill: 'none' },
+    h('g', { transform: 'rotate(12 70 44)' },
+      h('rect', { x: 34, y: 20, width: 72, height: 46, rx: 6, style: _eaStyle('--ea-left', '--ea-line', 1.5) }),
+      h('rect', { x: 42, y: 30, width: 34, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
+      h('rect', { x: 42, y: 43, width: 56, height: 7, rx: 3.5, style: _eaStyle('--ea-top') }),
+      h('circle', { cx: 98, cy: 33, r: 3, style: _eaStyle('--ea-accent') }),
+    ),
+  ),
+};
+
+// Shared empty-state block: floating art over a pulsing ground shadow, then
+// the "nothing yet" line, a muted hint, and an optional action. `delay`
+// carries the design's stagger offsets so pieces never bob in sync.
+function EmptyState({ art, delay = 0, title, hint, action }) {
+  const dl = delay ? { animationDelay: delay + 's' } : {};
+  return h('div', { className: 'ea flex flex-col items-center' },
+    h('div', { className: 'flex flex-col items-center' },
+      h('div', { className: 'ea-float', style: dl }, art),
+      // Shadow tucked to the piece's base (negative margin eats the art SVG's
+      // bottom whitespace) so the float reads as one grounded object, not a
+      // cube with a stray smudge floating below it.
+      h('svg', { width: 140, height: 16, viewBox: '0 0 140 16', style: { marginTop: '-10px' } },
+        h('ellipse', {
+          cx: 70, cy: 8, rx: 30, ry: 5, className: 'ea-shadow',
+          style: { fill: 'var(--ea-shadow)', opacity: 'var(--ea-shadow-hi)', transformOrigin: '70px 8px', ...dl },
+        })),
+    ),
+    h('div', { className: 'text-[14px] text-zinc-400 mt-3' }, title),
+    hint && h('div', { className: 'text-[12px] text-zinc-600 mt-1' }, hint),
+    action && h('div', { className: 'mt-5' }, action),
+  );
 }
 
 // Polls `fn` every `intervalMs` while the document is visible and the deps
@@ -1114,6 +1262,12 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
       ['templates', 'Templates',     'layers'],
       ['volumes',   'Volumes',       'disk'],
     ]],
+    // EXPERIMENTAL apps — its OWN section directly below Compute so it reads as a
+    // distinct thing from sandboxes. (At the arch level an app IS just a persistent
+    // sandbox + the thin apps orchestration layer + a stable URL — this separation
+    // is purely presentational.) The whole section only renders when
+    // flags.apps_enabled is on (me.features.appsEnabled); removable with the feature.
+    ...(me?.features?.appsEnabled ? [['Apps', [['apps', 'Apps', 'rocket']]]] : []),
     ['Developers', [
       ['apikeys',  'API Keys',  'key'],
       ['webhooks', 'Webhooks',  'webhook'],
@@ -1121,6 +1275,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg }) {
     ['Team', [
       ['organization', 'Organization', 'building'],
       ['members',      'Members',      'users'],
+      ['audit',        'Audit log',    'scroll'],
     ]],
     ['Billing', [
       ['billing', 'Billing', 'card'],
@@ -1501,15 +1656,13 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
           loading && sorted.length === 0
             ? h('tr', null, h('td', { colSpan: 12, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 12, className: 'py-16 text-center' },
+              ? h('tr', null, h('td', { colSpan: 12, className: 'py-10 text-center' },
                   data.total === 0
-                    ? h('div', { className: 'flex flex-col items-center gap-3 text-zinc-500' },
-                        h('div', { className: 'text-[14px] text-zinc-400 mb-2' }, 'No sandboxes yet.'),
-                        h('button', {
-                          onClick: () => setSpawnOpen(true),
-                          className: 'btn-primary',
-                        }, '+ New sandbox'),
-                      )
+                    ? h(EmptyState, {
+                        art: EaArt.cube(),
+                        title: 'No sandboxes yet.',
+                        hint: 'spawn one to get started',
+                      })
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
               : sorted.map(s => {
@@ -1903,7 +2056,7 @@ function SnapshotsModal({ api, sandbox, onClose }) {
 }
 
 // ── ports / network expose modal ──────────────────────────────────
-// Mirrors Daytona's "Preview URLs" UX. Lists currently-exposed ports
+// "Preview URLs" UX. Lists currently-exposed ports
 // with their public URL + copy button. Form to add a new port (number,
 // public toggle, optional TTL when private). Reads sandbox metadata
 // for current state, posts/deletes through /v1/sandboxes/:id/expose.
@@ -2297,8 +2450,14 @@ function Templates({ api, me, authedAt }) {
           loading && sorted.length === 0
             ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' },
-                  data.total === 0 ? 'No templates yet.' : 'no matches'))
+              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center text-zinc-500' },
+                  data.total === 0
+                    ? h(EmptyState, {
+                        art: EaArt.layers(), delay: -2.4,
+                        title: 'No templates yet.',
+                        hint: 'build a template to reuse setups',
+                      })
+                    : 'no matches'))
               : sorted.map(t => {
                 const editable = canMutate(t) && t.state !== 'deprecated' && t.state !== 'building';
                 const deletable = canMutate(t) && t.state !== 'deprecated';
@@ -2348,7 +2507,7 @@ function Templates({ api, me, authedAt }) {
   );
 }
 
-// Pull the most telling line out of a build log for a Daytona-style headline:
+// Pull the most telling line out of a build log for a one-line headline:
 // the last line that reads like an error, else the last non-empty line.
 function salientErrorLine(log) {
   const lines = (log || '').split('\n').map(l => l.trim()).filter(Boolean);
@@ -2391,7 +2550,7 @@ function BuildErrorModal({ api, template, onClose }) {
         ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err)
         : logs
           ? h(React.Fragment, null,
-              // Daytona-style headline: the salient error first, full log below.
+              // Headline: the salient error first, full log below.
               h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-3 break-words' }, salientErrorLine(logs)),
               h('div', { className: 'label mb-1' }, 'full build log'),
               h('pre', { className: 'text-[12px] text-zinc-300 font-mono whitespace-pre-wrap break-words max-h-[50vh] overflow-y-auto frame bg-black px-3 py-2' }, logs))
@@ -3009,7 +3168,12 @@ function BillingBySandboxTable({ rows }) {
   const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
   if (rows == null) return h('div', { className: 'text-zinc-600 text-[12px] mb-2' }, 'loading…');
-  if (!list.length) return h('div', { className: 'frame text-zinc-600 text-[12px] px-3 py-2 mb-2' }, 'no per-sandbox usage in this window yet');
+  if (!list.length) return h('div', { className: 'frame py-8 mb-2' },
+    h(EmptyState, {
+      art: EaArt.card(), delay: -3,
+      title: 'No usage yet.',
+      hint: 'per-sandbox costs appear here',
+    }));
   return h(React.Fragment, null,
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
@@ -3182,10 +3346,12 @@ function Webhooks({ api, authedAt }) {
           rows == null
             ? h('tr', null, h('td', { colSpan: 5, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 5, className: 'py-12 text-center text-zinc-500' },
-                  h('div', { className: 'mb-1 text-zinc-400' }, 'No webhooks yet.'),
-                  h('div', { className: 'text-[12px] text-zinc-600 max-w-md mx-auto' },
-                    'Add an endpoint above to receive sandbox lifecycle events.'),
+              ? h('tr', null, h('td', { colSpan: 5, className: 'py-10 text-center' },
+                  h(EmptyState, {
+                    art: EaArt.radar(), delay: -1.8,
+                    title: 'No webhooks yet.',
+                    hint: 'add an endpoint to get events',
+                  }),
                 ))
               : sorted.map(w =>
                 h('tr', { key: w.id, className: w.enabled === false ? 'opacity-60' : '' },
@@ -3329,7 +3495,12 @@ function Volumes({ api, me, authedAt }) {
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows == null ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
-          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-12 text-center text-zinc-500' }, 'No volumes yet.'))
+          : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+              h(EmptyState, {
+                art: EaArt.db(), delay: -0.6,
+                title: 'No volumes yet.',
+                hint: 'create one to persist data',
+              })))
           : rows.map(v => h('tr', { key: v.id },
               h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, v.id),
               h('td', null, h('span', { className: 'badge ' + (v.state === 'attached' ? 'border-emerald-700 text-emerald-400' : v.state === 'available' ? 'border-zinc-700 text-zinc-400' : 'border-amber-700 text-amber-400') }, v.state)),
@@ -3821,6 +3992,107 @@ async function fileToAvatarDataUrl(file, box = 256) {
 // minting/listing/revoking. Pulled out of Account so personal settings and
 // developer credentials don't share one crowded scroll. All logic/JSX is the
 // original Account code, moved verbatim.
+// Audit log — org-facing view over GET /v1/audit. Owner/admin only (the
+// endpoint 403s members; we gate client-side too so a member sees a plain
+// notice, not an error toast + empty table). Server-side pagination via the
+// shared Pager; search + status filter map to the endpoint's q/status params.
+function AuditLog({ api, me, authedAt }) {
+  const canView = me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin';
+  const [data, setData] = useState({ rows: [], total: 0, has_more: false });
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [limit, setLimit]   = useState(50);
+  const [queryRaw, setQuery] = useState('');
+  const query = useDebounced(queryRaw.trim().toLowerCase(), 300);
+  const [status, setStatus] = useState('all');
+  // Reset paging when filters change OR the org switches (authedAt bumps) —
+  // otherwise switching to a smaller org leaves a stranded empty page.
+  useEffect(() => { setOffset(0); }, [query, status, authedAt]);
+  useEffect(() => {
+    if (!canView) return;
+    let live = true;
+    setLoading(true);
+    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (query) params.set('q', query);
+    if (status !== 'all') params.set('status', status);
+    api.get(`/v1/audit?${params.toString()}`, { quiet: true })
+      .then(r => { if (live) { setData(r); setErr(''); } })
+      .catch(e => { if (live) setErr(String(e?.message || e)); })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [api, authedAt, canView, offset, limit, query, status]);
+
+  if (!canView) {
+    return h('div', { className: 'frame bg-zinc-950/40 p-6 text-[13px] text-zinc-500' },
+      'The audit log is visible to organization owners and admins only.');
+  }
+
+  // NULL-tolerant renderers: rows written before actor/status/source existed
+  // (and system-produced rows) have those fields empty by design.
+  const actorCell = (r) => {
+    const impersonated = r.metadata && r.metadata.impersonated_by;
+    const label = r.actorEmail
+      || ({ api_key: 'API key', admin_token: 'Platform admin', system: 'System' })[r.actorType]
+      || '—';
+    return h('span', null, label,
+      r.actorType === 'api_key' && r.apiKeyId ? h('span', { className: 'text-zinc-600' }, ' · ' + r.apiKeyId.slice(0, 12) + '…') : null,
+      impersonated ? h('span', { className: 'text-amber-500/80', title: 'performed by a platform admin impersonating this user' }, ' (impersonated)') : null,
+    );
+  };
+  const statusBadge = (r) => {
+    const v = r.status || 'ok';
+    const tone = v === 'ok' ? 'b-run' : v === 'denied' ? 'b-arch' : 'b-err';
+    return h('span', { className: 'badge ' + tone }, v);
+  };
+
+  return h(React.Fragment, null,
+    h('div', { className: 'flex items-center justify-end gap-2 mb-4' },
+      h('div', { className: 'flex-1' }),
+      h('div', { style: { width: 280 } }, h(SearchInput, { value: queryRaw, onChange: setQuery, placeholder: 'search actions / resources…' })),
+      h('select', {
+        value: status, onChange: e => setStatus(e.target.value),
+        className: 'frame bg-black px-2 py-1.5 text-[13px]',
+      }, ['all', 'ok', 'denied', 'error'].map(sv => h('option', { key: sv, value: sv }, sv === 'all' ? 'all statuses' : sv))),
+    ),
+
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
+    h('div', { className: 'frame overflow-x-auto' },
+      h('table', { className: 'w-full data-table' },
+        h('thead', { className: 'bg-zinc-950 text-zinc-500' },
+          h('tr', null,
+            h('th', { className: 'text-left' }, 'time'),
+            h('th', { className: 'text-left' }, 'action'),
+            h('th', { className: 'text-left' }, 'user'),
+            h('th', { className: 'text-left' }, 'source'),
+            h('th', { className: 'text-left' }, 'status'),
+            h('th', { className: 'text-left' }, 'resource'),
+            h('th', { className: 'text-left' }, 'ip'),
+          ),
+        ),
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          loading && data.rows.length === 0
+            ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            : data.rows.length === 0
+              ? h('tr', null, h('td', { colSpan: 7, className: 'py-12 text-center text-zinc-500' },
+                  data.total === 0 && !query && status === 'all' ? 'No audit events yet.' : 'no matches'))
+              : data.rows.map(r => h('tr', { key: r.id },
+                  h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap', title: r.createdAt }, fmtDate(r.createdAt)),
+                  h('td', { className: 'text-zinc-200 font-mono text-[13px]' }, r.action),
+                  h('td', { className: 'text-zinc-400 text-[13px]' }, actorCell(r)),
+                  h('td', { className: 'text-zinc-500 text-[13px]' }, r.source || '—'),
+                  h('td', null, statusBadge(r)),
+                  h('td', { className: 'text-zinc-500 text-[13px] font-mono max-w-[260px] truncate', title: r.resourceId || '' },
+                    r.resourceId ? (r.resourceType ? r.resourceType + ' · ' : '') + r.resourceId : '—'),
+                  h('td', { className: 'text-zinc-600 text-[13px] font-mono' }, r.ip || '—'),
+                )),
+        ),
+      ),
+    ),
+    data.total > 0 && h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+  );
+}
+
 function ApiKeys({ api, me, authedAt }) {
   const [keys, setKeys] = useState([]);
   const [keysErr, setKeysErr] = useState('');
@@ -3884,7 +4156,13 @@ function ApiKeys({ api, me, authedAt }) {
         activeOrg && h('div', { className: 'text-[11px] text-zinc-600' }, 'scoped to ', h('span', { className: 'text-zinc-400' }, activeOrg.name)),
       ),
       h('div', { className: 'space-y-1 mb-3' },
-        keys.length === 0 ? h('div', { className: 'text-[12px] text-zinc-600 italic' }, 'No API keys yet.')
+        keys.length === 0
+          ? h('div', { className: 'py-6' },
+              h(EmptyState, {
+                art: EaArt.key(), delay: -1.2,
+                title: 'No API keys yet.',
+                hint: 'generate a key to call the API',
+              }))
           : keys.map(k => h('div', { key: k.id, className: 'flex items-center justify-between text-[13px] py-1' },
               h('div', null,
                 h('span', { className: 'text-zinc-100 mr-2' }, k.name || '(unnamed)'),
@@ -4131,11 +4409,13 @@ const ThemeToggle = ({ theme, onSet }) => h('div',
 const TAB_META = {
   sandboxes:    ['Sandboxes',    'View and manage all sandboxes in this organization.'],
   templates:    ['Templates',    'Reusable environments your sandboxes start from.'],
+  apps:         ['Apps',         'Long-running services on a stable URL, deployed from an image or build.'],
   volumes:      ['Volumes',      'Persistent storage you can attach to any running sandbox.'],
   apikeys:      ['API Keys',     'Credentials for the SDK, CLI, and REST API.'],
   webhooks:     ['Webhooks',     'Get notified when your sandboxes change state.'],
   organization: ['Organization', 'Settings for this organization.'],
   members:      ['Members',      'People with access to this organization.'],
+  audit:        ['Audit log',    'Who did what in this organization, and when.'],
   billing:      ['Billing',      'Credits, usage, and costs for this organization.'],
   limits:       ['Limits',       'Keep spending under control with caps and alerts.'],
   account:      ['Account',      'Your profile and sign-in settings.'],
@@ -4289,6 +4569,17 @@ function App() {
   let body;
   if      (tab === 'sandboxes') body = h(Sandboxes, { api, me, onTerminal: setTerminalFor, authedAt });
   else if (tab === 'templates') body = h(Templates, { api, me, authedAt });
+  else if (tab === 'apps')      {
+    // EXPERIMENTAL, flag-gated. If the flag is off, a deep-link #apps bounces
+    // to sandboxes (mirrors the #cluster fall-through). When on, the tab drives
+    // /v1/apps with the dashboard's shared UI primitives passed in.
+    if (!me?.features?.appsEnabled) {
+      if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
+      body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Apps are not enabled for this organization.');
+    } else {
+      body = h(AppsTab, { api, me, ui: { Modal, Ico, confirm, toast, fmtDate } });
+    }
+  }
   else if (tab === 'volumes')   body = h(Volumes,   { api, me, authedAt });
   else if (tab === 'cluster')   {
     // Anyone deep-linking #cluster gets bounced — the tab is gone, and host
@@ -4300,6 +4591,7 @@ function App() {
   else if (tab === 'limits')    body = h(LimitsPanel, { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
   else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
+  else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
   else if (tab === 'organization') body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });
   else if (tab === 'members')   body = h(OrganizationTab, { api, me, toast, confirm, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe, view: 'members' });
   else if (tab === 'account')   body = h(Account,   { api, me, onLogout: logout, authedAt, onAuthedAtBump: () => setAuthedAt(Date.now()), onRefreshMe: refreshMe });

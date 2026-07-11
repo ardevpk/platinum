@@ -8,7 +8,8 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
-import { apiKeys, auditEvents } from '../db/schema';
+import { apiKeys } from '../db/schema';
+import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
 import { eq, and, desc, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -16,7 +17,7 @@ import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { sendEmail, emailEnabled, appBaseUrl } from '../email/client';
 import { renderInviteEmail } from '../email/templates/invite';
-import { orgLimits, cfgJson, K } from '../config';
+import { orgLimits, cfgJson, K, appsEnabled } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -74,6 +75,9 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // bauth_organization.metadata.gpuEnabled (set via /internal/admin/orgs/:id/gpu-enabled).
     const features = {
       gpuEnabled: !!(org?.metadata as any)?.gpuEnabled,
+      // EXPERIMENTAL on-demand app deployments. Gates the dashboard Apps tab
+      // (flags.apps_enabled). Removable with the feature — delete this line.
+      appsEnabled: appsEnabled(auth.orgId, auth.role === 'admin'),
     };
     return c.json({
       userId:       auth.userId ?? null,
@@ -206,6 +210,19 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.insert(bauthMember).values({
       id: `mem_${ulid()}`, organizationId: id, userId: auth.userId, role: 'owner',
     });
+    // Attribute to the NEW org, not the caller's active org (which is what
+    // audit(c,…) would stamp via auth.orgId) — so the org's own trail starts
+    // with its creation. (c).set('audited') keeps the safety net from
+    // double-logging the POST.
+    (c as any).set('audited', true);
+    const a = ctxActor(c);
+    await auditRaw({
+      orgId: id, apiKeyId: a.apiKeyId, action: 'org.create',
+      resourceType: 'org', resourceId: id,
+      actorUserId: a.actorUserId, actorType: a.actorType, status: 'ok',
+      source: a.source, ip: a.ip,
+      metadata: { name: body.name, ...(a.impersonatedBy ? { impersonated_by: a.impersonatedBy } : {}) },
+    }, { sync: true });
     return c.json({ id, name: body.name, slug, my_role: 'owner' });
   })
 
@@ -314,6 +331,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.delete(bauthMember).where(and(
       eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
     ));
+    await audit(c, 'org.member_removed', {
+      resourceType: 'user', resourceId: target, sync: true,
+      metadata: { removed_role: m.role },
+    });
     return c.json({ ok: true });
   })
 
@@ -341,6 +362,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.update(bauthMember).set({ role: body.role }).where(and(
       eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
     ));
+    await audit(c, 'org.member_role_updated', {
+      resourceType: 'user', resourceId: target, sync: true,
+      metadata: { role: body.role },
+    });
     return c.json({ ok: true });
   })
 
@@ -464,6 +489,10 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } catch (e: any) {
       console.warn(`[invite] email render/send failed for ${id}: ${e?.message ?? e}`);
     }
+    await audit(c, 'org.member_invited', {
+      resourceType: 'invite', resourceId: id, sync: true,
+      metadata: { email: body.email, role: body.role, emailed },
+    });
     return c.json({ id, email: body.email, role: body.role, expiresAt, acceptUrl, emailed, emailSkipped });
   })
 
@@ -474,6 +503,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       eq(bauthInvitation.id, c.req.param('id')),
       eq(bauthInvitation.organizationId, auth.orgId),
     ));
+    await audit(c, 'org.invite_revoked', { resourceType: 'invite', resourceId: c.req.param('id'), sync: true });
     return c.json({ ok: true });
   })
 
@@ -512,6 +542,19 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       await db.update(bauthSession).set({ activeOrganizationId: inv.organizationId })
         .where(eq(bauthSession.id, auth.sessionId));
     }
+    // Attribute to the JOINED org, not the accepter's previously-active org —
+    // audit(c,...) would stamp auth.orgId, which is the wrong org here. Derive
+    // actor fields (an API-key or impersonated accept must not read as a plain
+    // web user).
+    (c as any).set('audited', true);
+    const a = ctxActor(c);
+    await auditRaw({
+      orgId: inv.organizationId, apiKeyId: a.apiKeyId, action: 'org.invite_accepted',
+      resourceType: 'invite', resourceId: inv.id,
+      actorUserId: a.actorUserId, actorType: a.actorType, status: 'ok',
+      source: a.source, ip: a.ip,
+      metadata: { email: inv.email, role: inv.role ?? 'member', ...(a.impersonatedBy ? { impersonated_by: a.impersonatedBy } : {}) },
+    }, { sync: true });
     const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, inv.organizationId)).limit(1);
     return c.json({ orgId: inv.organizationId, orgName: org?.name ?? null, role: inv.role ?? 'member' });
   })
@@ -582,15 +625,12 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       prefix, hash, scopes: body.scopes, name: body.name,
     });
     // Audit credential MINT — who created which key with which scopes. The most
-    // sensitive self-service action (a key is a bearer credential); without this
-    // there was no trail of key issuance for incident response.
-    await db.insert(auditEvents).values({
-      id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
-      orgId: auth.orgId, apiKeyId: auth.apiKeyId ?? null,
-      action: 'apikey.created', resourceType: 'apikey', resourceId: id,
-      metadata: { name: body.name, scopes: body.scopes, actor_role: auth.role ?? 'unknown', by_user: auth.userId ?? null },
-      ip: c.req.header('x-forwarded-for') ?? null,
-    }).catch(() => {});
+    // sensitive self-service action (a key is a bearer credential); committed
+    // before the response (sync) so issuance can never outrun its trail.
+    await audit(c, 'apikey.created', {
+      resourceType: 'apikey', resourceId: id, sync: true,
+      metadata: { name: body.name, scopes: body.scopes },
+    });
     // Returned exactly once — caller must save it.
     return c.json({ id, name: body.name, prefix, token, scopes: body.scopes });
   })
@@ -604,12 +644,6 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     ));
     // Audit credential REVOKE — a revoked key that an attacker re-enabled, or a
     // surprise revocation locking out a service, both need a trail.
-    await db.insert(auditEvents).values({
-      id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
-      orgId: auth.orgId, apiKeyId: auth.apiKeyId ?? null,
-      action: 'apikey.revoked', resourceType: 'apikey', resourceId: keyId,
-      metadata: { actor_role: auth.role ?? 'unknown', by_user: auth.userId ?? null },
-      ip: c.req.header('x-forwarded-for') ?? null,
-    }).catch(() => {});
+    await audit(c, 'apikey.revoked', { resourceType: 'apikey', resourceId: keyId, sync: true });
     return c.json({ ok: true });
   });

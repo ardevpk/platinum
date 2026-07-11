@@ -5,7 +5,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { sandboxes, templates, hosts, auditEvents, snapshots, volumes } from '../db/schema';
+import { sandboxes, templates, hosts, snapshots, volumes } from '../db/schema';
+import { audit as writeAudit } from '../audit';
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
 import { execInvm, statFile, listDir, deletePath, mkdir, readFile, writeFile, shareRequest } from '../invmAgent';
@@ -178,8 +179,13 @@ const CreateBody = z.object({
 }).transform((b) => {
   // Resolve effective auto* based on type, but ALWAYS prefer an explicit
   // caller value (zero counts as explicit since the schema is optional).
+  // Persistent boxes now auto-ARCHIVE after 7d stopped (offload to S3, local
+  // disk freed, resumable on start) instead of piling on local disk forever —
+  // auto-DELETE stays 0 (never; we never delete user data, only offload). The
+  // create handler further clamps auto_archive_days to the org's retention max
+  // and the hard 30d platform ceiling once orgId is known.
   const ephemeralDefaults = { stop: 15, archive: 7, del: 30 };
-  const persistentDefaults = { stop: 0, archive: 0, del: 0 };
+  const persistentDefaults = { stop: 0, archive: 7, del: 0 };
   const d = b.type === 'ephemeral' ? ephemeralDefaults : persistentDefaults;
   let stop    = b.auto_stop_minutes ?? d.stop;
   const archive = b.auto_archive_days ?? d.archive;
@@ -386,38 +392,71 @@ const sbxCache = new Map<string, CacheEntry>();
 const CACHE_TTL_MS = 1000;
 
 // Template lookup cache — templates change rarely. 5 s TTL on the lookup-by-key cuts
-// ~2 ms off each /v1/sandboxes create. Keyed by the user-supplied template name OR id.
+// ~2 ms off each /v1/sandboxes create. Keyed by (org, user-supplied template name OR id).
+// The org MUST be part of the key: template names are per-org unique (not global —
+// see migration 0013 / #88), so two orgs can own a live row under the same content-
+// addressed name (kortix-default-<hash>). A name-only cache key would serve one
+// org's row to another org's caller (cross-tenant) — and, before this fix, that is
+// exactly the class of bug that 404'd every kortix-dev spawn once the kortix org
+// built the same-named template.
 const tplCache = new Map<string, { row: any; expires: number }>();
 const TPL_CACHE_TTL_MS = 5000;
-async function lookupTemplate(key: string) {
+async function lookupTemplate(key: string, auth: AuthCtx) {
   // Normalize for cache so 'Kortix-Computer' and 'kortix-computer' don't both
   // miss. ID match stays case-sensitive (ULIDs are case-sensitive); name uses
   // LOWER both sides.
   const k = (key ?? '').trim();
-  const cacheKey = k.toLowerCase();
+  // Bare ADMIN_TOKEN super-admin (no session) resolves cross-org; everyone else
+  // (org users AND cookie-session admins) is scoped to their active org. Keep the
+  // cache bucket in lockstep with the query scope below.
+  const crossOrg = auth.role === 'admin' && !auth.sessionId;
+  const scopeKey = crossOrg ? '*' : auth.orgId;
+  const cacheKey = `${scopeKey}:${k.toLowerCase()}`;
   const hit = tplCache.get(cacheKey);
   if (hit && hit.expires > Date.now()) return hit.row;
+  // ORG SCOPE. A by-name lookup must resolve to a template the CALLER can use:
+  // its own-org row, or a global/admin row (org_id IS NULL). It must NEVER pick a
+  // different org's same-named row — names are per-org unique, so ordering by
+  // created_at alone would otherwise return the wrong org's newer duplicate and
+  // the downstream isolation check would 404 it (the #88 regression). Own-org rows
+  // rank ahead of globals so a tenant override wins over a shared vendor template.
+  // The bare ADMIN_TOKEN super-admin sees every org (crossOrg), matching orgScope().
+  const orgFilter = crossOrg
+    ? sqlExpr`true`
+    : sqlExpr`(org_id = ${auth.orgId} OR org_id IS NULL)`;
+  // Own-org rows outrank globals — but ONLY for org-scoped callers. crossOrg
+  // (bare ADMIN_TOKEN) has no org preference, so the rank term is OMITTED, not
+  // replaced by a placeholder: Postgres rejects EVERY constant in ORDER BY — a
+  // bare integer is a positional column ref (`ORDER BY 0` → "position 0 is not
+  // in select list") and any non-integer constant (`ORDER BY NULL`) throws
+  // "non-integer constant in ORDER BY". So we drop the term from the list.
+  // (`ORDER BY 0` here 500'd every super-admin by-name lookup, incl. apps
+  // rollout bootVm.) Spread `orgRankCols` into orderBy: 1 element or 0.
+  const orgRankCols = crossOrg
+    ? []
+    : [sqlExpr`CASE WHEN org_id = ${auth.orgId} THEN 0 ELSE 1 END`];
   // Multiple templates can share a name as rebuilds happen (v1 → v2 → v3,
   // older marked `deprecated`). The lookup wants:
-  //   - by name: most-recent ready template with that name
+  //   - by name: most-recent ready template with that name, in the caller's scope
   //   - by id: that specific row, BUT if it's deprecated transparently swap
   //     in the most-recent ready sibling with the same name (callers usually
   //     pin an id once in a config and don't want to chase rebuilds)
   // Without this redirect, a deprecated-id lookup 409s with "template not
   // ready" — surprising and forces every consumer to track template lineage.
   const [direct] = await db.select().from(templates)
-    .where(sqlExpr`(LOWER(name) = LOWER(${k}) OR id = ${k}) AND state IN ('ready', 'building')`)
-    .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
+    .where(sqlExpr`(LOWER(name) = LOWER(${k}) OR id = ${k}) AND state IN ('ready', 'building') AND ${orgFilter}`)
+    .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END`, sqlExpr`created_at DESC`)
     .limit(1);
   let row = direct;
   if (!row) {
     // Fallback: maybe the caller pinned an id that's now deprecated. Pull
-    // that row, find a ready sibling under the same name.
-    const [deprecated] = await db.select().from(templates).where(eq(templates.id, k)).limit(1);
+    // that row (respecting org scope), find a ready sibling under the same name.
+    const [deprecated] = await db.select().from(templates)
+      .where(sqlExpr`id = ${k} AND ${orgFilter}`).limit(1);
     if (deprecated) {
       const [sibling] = await db.select().from(templates)
-        .where(sqlExpr`name = ${deprecated.name} AND state IN ('ready', 'building')`)
-        .orderBy(sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END`, sqlExpr`created_at DESC`)
+        .where(sqlExpr`name = ${deprecated.name} AND state IN ('ready', 'building') AND ${orgFilter}`)
+        .orderBy(...orgRankCols, sqlExpr`CASE state WHEN 'ready' THEN 0 ELSE 1 END`, sqlExpr`created_at DESC`)
         .limit(1);
       row = sibling;
     }
@@ -586,15 +625,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!rateAllow(`spawn:${ip}`, SPAWN_RATE_PER_S, SPAWN_BURST)) {
         // Audit-log the 429 so the admin UI can build a leaderboard. Same
         // schema as the rest of the handler's audit inserts.
-        fireForget('audit.spawn_rate_limit', db.insert(auditEvents).values({
-          id: `aud_${ulid()}`,
-          orgId: auth.orgId,
-          apiKeyId: auth.apiKeyId,
-          action: 'sandbox.create.rate_limited',
+        fireForget('audit.spawn_rate_limit', writeAudit(c, 'sandbox.create.rate_limited', {
           resourceType: 'sandbox',
-          resourceId: null,
+          status: 'denied',
           metadata: { limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
-          ip,
         }));
         return c.json(
           { error: 'spawn rate limit exceeded', limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
@@ -636,12 +670,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     // Resolve template by name OR id (E2B SDK passes templateID, which may be either).
-    const tpl = await lookupTemplate(raw.template);
+    // Org-scoped: by-name resolves to the CALLER's own-org row or a global one —
+    // never a different org's same-named template (per-org names, #88).
+    const tpl = await lookupTemplate(raw.template, auth);
     if (!tpl) return c.json({ error: 'template not found', template: raw.template }, 404);
     if (tpl.state !== 'ready') return c.json({ error: 'template not ready', state: tpl.state }, 409);
-    // Org isolation: users can only spawn from their own templates or globals
-    // (org_id IS NULL). Admins can spawn anything. Without this check an org
-    // user who knew another org's template name could spawn from it.
+    // Org isolation (defense-in-depth, mainly for the by-id path): users can only
+    // spawn from their own templates or globals (org_id IS NULL). Admins can spawn
+    // anything. lookupTemplate already scopes by-name resolution, so a name can no
+    // longer surface a foreign-org row here.
     if (auth.role !== 'admin' && tpl.orgId && tpl.orgId !== auth.orgId) {
       return c.json({ error: 'template not found', template: raw.template }, 404);
     }
@@ -673,6 +710,20 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ram_mb:  raw.ram_mb  ?? pool?.ramMb ?? tpl.defaultRamMb   ?? 512,
       disk_gb: raw.disk_gb ?? pool?.diskGb ?? tpl.defaultDiskGb ?? 2,
     };
+    // Retention clamp (offload, not delete). auto_archive_days resolved in the
+    // CreateBody.transform above (persistent default 7, ephemeral 7, or an
+    // explicit caller value) is capped here to the org's retention max — which
+    // orgLimits() has already hard-clamped to the 30d platform ceiling, so no
+    // second Math.min is needed. An org can LOWER its max via
+    // limits.org_overrides[orgId].maxRetentionDays; it can never raise a box
+    // past 30d. 0 ("never") is left as-is — a caller can still opt a box out of
+    // auto-archive; we only cap the upper bound. This lives in the handler (not
+    // the transform, where auto_stop_minutes is clamped) because it needs
+    // auth.orgId, which the pure schema transform can't see.
+    if (body.auto_archive_days > 0) {
+      const orgRetentionMax = orgLimits(auth.orgId).maxRetentionDays;
+      if (body.auto_archive_days > orgRetentionMax) body.auto_archive_days = orgRetentionMax;
+    }
     // Refuse if the requested specs are below the template's minimums — we'd
     // rather 400 with a clear message than start something that immediately
     // OOMs / fills disk and looks like a platform bug.
@@ -1102,9 +1153,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     //    The snapshot's daemon resumes with the VM, so it's up by 'running'.
     if (useRestore && finalState === 'running' && Object.keys(body.envVars).length) {
       const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+      // Multiline values (e.g. the Slack initial prompt, ~2.8 KB across ~44 lines)
+      // must NOT be dropped — the daemon then boots with an empty prompt, never
+      // runs the first turn, and the message loads forever. Base64-encode any
+      // value with a newline/NUL behind an `!b64!` marker so it stays on ONE
+      // /etc/pt-env line; pt-apply-env (below) decodes the marker. Values without
+      // newlines pass through verbatim.
+      const encEnvValue = (v: string) =>
+        /[\n\x00]/.test(v) ? `!b64!${Buffer.from(v, 'utf8').toString('base64')}` : v;
       const lines = Object.entries(body.envVars)
-        .filter(([k, v]) => ENV_KEY_RE.test(k) && !/[\n\r\x00]/.test(v as string))
-        .map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+        .filter(([k]) => ENV_KEY_RE.test(k))
+        .map(([k, v]) => `${k}=${encEnvValue(v as string)}`).join('\n') + '\n';
       await writeFile(sbxId, '/etc/pt-env', new TextEncoder().encode(lines), 0o644)
         .catch((e) => console.warn('[restore /etc/pt-env write]', sbxId, e?.message ?? e));
       fireForget('pt-apply-env-restore',
@@ -2754,14 +2813,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, swept: ids.length, ids });
   });
 
-async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
-  await db.insert(auditEvents).values({
-    id: `aud_${ulid()}`,
-    orgId: auth.orgId,
-    apiKeyId: auth.apiKeyId,
-    action,
-    resourceType: 'sandbox',
-    resourceId,
-    ip: c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? 'local',
+// Thin shim over the central helper so ~28 call-sites keep their shape.
+// Hot-path events (exec/run_code/rename — the ones already fireForget'd
+// today) ride the lossy 2s buffer so they don't pay a per-request INSERT;
+// everything else commits before the response, as it did pre-helper.
+const BUFFERED_ACTIONS = new Set([
+  'sandbox.exec', 'sandbox.run_code', 'sandbox.rename', 'sandbox.create.no_capacity',
+]);
+async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any) {
+  const failed = action.endsWith('.failed') || action.endsWith('.no_capacity');
+  await writeAudit(c, action, {
+    resourceType: 'sandbox', resourceId,
+    status: failed ? 'error' : 'ok',
+    sync: !BUFFERED_ACTIONS.has(action),
   });
 }

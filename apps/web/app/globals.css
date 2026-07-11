@@ -495,3 +495,45 @@ body:has(.pt-light) { background: #ffffff; }
   border-radius: 999px; background: rgba(255, 255, 255, .22);
   font-size: 11px; font-weight: 600; line-height: 1; color: #ffffff;
 }
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * EMPTY-STATE ART — floating isometric pieces (from the "ASCII Sandbox Art"
+ * Claude Design project, set 4x). Every fill/stroke reads an --ea-* custom
+ * property declared on the .ea wrapper, so the same SVGs reskin under
+ * .pt-light (values taken from the design's own light variant, set 3c).
+ * ════════════════════════════════════════════════════════════════════════ */
+@keyframes ea-float {
+  0%, 100% { transform: translateY(0); }
+  50%      { transform: translateY(-6px); }
+}
+@keyframes ea-shadow {
+  0%, 100% { transform: scaleX(1);    opacity: var(--ea-shadow-hi); }
+  50%      { transform: scaleX(0.82); opacity: var(--ea-shadow-lo); }
+}
+.ea-float  { display: flex; animation: ea-float 3.4s ease-in-out infinite; }
+.ea-shadow { animation: ea-shadow 3.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .ea-float, .ea-shadow { animation: none; }
+}
+.ea {
+  /* flat faces + lines */
+  --ea-top: #232b2f;  --ea-mid: #1d2528;  --ea-left: #181f22;
+  --ea-line: #3a444a; --ea-line-dim: #2a3338;
+  /* purple accents */
+  --ea-accent: #a78bfa; --ea-p-face: #57468f; --ea-p-line: #8b7cf0;
+  /* ground shadow */
+  --ea-shadow: #000000; --ea-shadow-hi: 0.45; --ea-shadow-lo: 0.22;
+  /* voxel key (two-pass render: edge silhouette under shaded faces) */
+  --ea-vox-edge: #4a555c;  --ea-vox-edge-p: #8b7cf0;
+  --ea-vox-l: #151b1e;     --ea-vox-r: #1c2327;     --ea-vox-t: #262e33;
+  --ea-vox-l-p: #3a2f63;   --ea-vox-r-p: #473a78;   --ea-vox-t-p: #57468f;
+}
+.pt-light .ea {
+  --ea-top: #f4f4f5;  --ea-mid: #eaeaec;  --ea-left: #e4e4e7;
+  --ea-line: #c8c8cd; --ea-line-dim: #dcdce0;
+  --ea-accent: #7c3aed; --ea-p-face: #ede9fe; --ea-p-line: #c4b5fd;
+  --ea-shadow: #d4d4d8; --ea-shadow-hi: 1; --ea-shadow-lo: 0.55;
+  --ea-vox-edge: #a1a1aa;  --ea-vox-edge-p: #a78bfa;
+  --ea-vox-l: #e4e4e7;     --ea-vox-r: #d4d4d8;     --ea-vox-t: #f4f4f5;
+  --ea-vox-l-p: #ddd6fe;   --ea-vox-r-p: #c4b5fd;   --ea-vox-t-p: #ede9fe;
+}

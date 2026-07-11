@@ -7,7 +7,8 @@
 
 import { Hono } from 'hono';
 import { db } from '../db/client';
-import { hosts, auditEvents } from '../db/schema';
+import { hosts } from '../db/schema';
+import { auditRaw } from '../audit';
 import { sql } from 'drizzle-orm';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
@@ -129,22 +130,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(camelizeAll(r as any[]));
   })
 
-  // ── finance: pricing-vs-Daytona + profitability P&L. Read-only model — joins
+  // ── finance: pricing-vs-competitor + profitability P&L. Read-only model — joins
   // revenue (billing_events, cluster-wide) with infra cost (hosts burn). Nothing
-  // here touches live billing; the "target" column just models pricing.* = Daytona
-  // × pricing.platinum_target_factor (default ⅓). ?hours window (default 30d).
+  // here touches live billing; the "target" column just models pricing.* =
+  // competitor reference × pricing.platinum_target_factor (default ⅓). ?hours
+  // window (default 30d).
   .get('/profitability.json', async (c) => {
     const hours = Math.max(1, Math.min(24 * 90, parseInt(c.req.query('hours') ?? '720') || 720));
     // pricing model (µ$ units, same as pricing.*)
     const cur = { cpu: cfgNumber(K.CPU_PRICE), ram: cfgNumber(K.RAM_PRICE), storage: cfgNumber(K.STORAGE_PRICE) };
-    const dref: any = cfgJson(K.DAYTONA_REF) ?? {};
-    const day = {
-      cpu: Number(dref.cpu_second_micros) || 0,
-      ram: Number(dref.ram_gib_second_micros) || 0,
-      storage: Number(dref.storage_gb_hour_micros) || 0,
+    const cref: any = cfgJson(K.COMPETITOR_REF) ?? {};
+    const comp = {
+      cpu: Number(cref.cpu_second_micros) || 0,
+      ram: Number(cref.ram_gib_second_micros) || 0,
+      storage: Number(cref.storage_gb_hour_micros) || 0,
     };
     const factor = cfgNumber(K.PLATINUM_FACTOR);
-    const target = { cpu: day.cpu * factor, ram: day.ram * factor, storage: day.storage * factor };
+    const target = { cpu: comp.cpu * factor, ram: comp.ram * factor, storage: comp.storage * factor };
     const fallbackHostUsd = cfgNumber(K.INFRA_COST_HOST_HR);
     // infra cost + capacity (live hosts). Priced hosts use their real $/h; unpriced
     // ones fall back to pricing.infra_cost_per_host_hour_usd so the P&L is never $0.
@@ -201,13 +203,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       generated_at: new Date().toISOString(),
       window_hours: hours,
       pricing: {
-        micros: { daytona: day, current: cur, target },
-        usd_per_hour: { daytona: perHr(day), current: perHr(cur), target: perHr(target) },
+        micros: { competitor: comp, current: cur, target },
+        usd_per_hour: { competitor: perHr(comp), current: perHr(cur), target: perHr(target) },
         factor,
-        pct_of_daytona: {
-          cpu: day.cpu ? (cur.cpu / day.cpu) * 100 : 0,
-          ram: day.ram ? (cur.ram / day.ram) * 100 : 0,
-          storage: day.storage ? (cur.storage / day.storage) * 100 : 0,
+        pct_of_competitor: {
+          cpu: comp.cpu ? (cur.cpu / comp.cpu) * 100 : 0,
+          ram: comp.ram ? (cur.ram / comp.ram) * 100 : 0,
+          storage: comp.storage ? (cur.storage / comp.storage) * 100 : 0,
         },
       },
       cost: {
@@ -221,7 +223,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       pnl: {
         current: pnl(revUsd(cur)),
         target: pnl(revUsd(target)),
-        daytona_equivalent_revenue_usd: revUsd(day),
+        competitor_equivalent_revenue_usd: revUsd(comp),
       },
       series: {
         bucket,
@@ -513,15 +515,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     // Audit so we can trace who flipped it and when.
     const auth = c.get('auth');
-    await db.insert(auditEvents).values({
-      id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
-      orgId: id,
-      apiKeyId: auth?.apiKeyId ?? null,
-      action: 'org.gpu_enabled_set',
-      resourceType: 'org',
-      resourceId: id,
+    await auditRaw({
+      orgId: id, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'org.gpu_enabled_set', resourceType: 'org', resourceId: id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
-    }).catch(() => {});
+    }, { sync: true });
     return c.json({ ok: true, org: camelize(row) });
   })
 
@@ -544,12 +543,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     try {
       const { old, value } = await setConfig(key, body.value, auth?.apiKeyId ?? auth?.role ?? 'admin');
-      await db.insert(auditEvents).values({
-        id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      await auditRaw({
         orgId: null, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.set', resourceType: 'config', resourceId: key,
+        actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
         metadata: { old, new: value, actor_role: auth?.role ?? 'unknown' },
-      }).catch(() => {});
+      }, { sync: true });
       return c.json({ ok: true, key, old, value });
     } catch (e: any) {
       return c.json({ error: e?.message ?? 'invalid value' }, 400);
@@ -562,12 +561,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     try {
       await resetConfig(key, auth?.apiKeyId ?? auth?.role ?? 'admin');
-      await db.insert(auditEvents).values({
-        id: 'audit_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+      await auditRaw({
         orgId: null, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.reset', resourceType: 'config', resourceId: key,
+        actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
         metadata: { actor_role: auth?.role ?? 'unknown' },
-      }).catch(() => {});
+      }, { sync: true });
       return c.json({ ok: true, key, reverted_to_default: true });
     } catch (e: any) {
       return c.json({ error: e?.message ?? 'invalid key' }, 400);

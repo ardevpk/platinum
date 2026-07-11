@@ -1,21 +1,33 @@
 {
-  "name": "@platinum/sdk",
+  "name": "@platinum-dev/sdk",
+  "publishConfig": { "access": "public" },
   "version": "0.2.0",
   "description": "Platinum TypeScript SDK — typed client for hardware-isolated sandbox microVMs.",
+  "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
   "module": "dist/index.js",
   "types": "dist/index.d.ts",
-  "files": ["dist", "README.md"],
+  "files": ["dist", "README.md", "LICENSE"],
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kortix-ai/platinum.git",
+    "directory": "packages/sdk-ts"
   },
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --target node --format esm && bun x tsc --emitDeclarationOnly --declaration --outDir dist src/index.ts",
+    "gen": "openapi-typescript ../../apps/api/openapi.codegen.json -o src/generated/schema.d.ts",
     "test": "bun test"
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "openapi-typescript": "7.13.0",
     "typescript": "^5.7.2"
   }
 }

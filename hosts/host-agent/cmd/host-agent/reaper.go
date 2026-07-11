@@ -20,6 +20,7 @@ package main
 //      the same jail hits AlreadyLocked → failed-start.
 
 import (
+	"context"
 	"log"
 	"os"
 	"os/exec"
@@ -240,11 +241,20 @@ func sweepUnusedTemplateRootfs() {
 		lastTouched := time.Unix(0, lastTouchedNs)
 		if lastTouched.After(recentCutoff) { continue }  // touched in last hour, skip
 		if lastTouched.After(cutoff) { continue }        // within retention window, skip
-		// Final guard: don't evict if no S3 manifest sidecar exists (we
-		// won't be able to re-materialize). The sidecar is written by the
-		// CAS materializer after a successful download; its presence is a
-		// proxy for "this template lives in S3".
-		if _, sErr := os.Stat(rootfsPath + ".manifest-etag"); sErr != nil { continue }
+		// Final guard: don't evict unless we can prove the template lives in
+		// S3 (so we can re-materialize on the next spawn). The fast proof is
+		// the .manifest-etag sidecar the CAS materializer writes after a
+		// successful download. But legacy/build-materialized rootfs files
+		// (e.g. kortix-ppwarm / kortix-default from before the sidecar path)
+		// never wrote one, so they pinned 8-20 GB forever despite being fully
+		// S3-backed. Fallback: if the sidecar is absent, HEAD the template's
+		// S3 manifest (key handed down by the CP in the heartbeat) — a 200
+		// proves S3-backing just as well, and only then do we evict.
+		if _, sErr := os.Stat(rootfsPath + ".manifest-etag"); sErr != nil {
+			if !templateManifestBackedInS3(name) {
+				continue
+			}
+		}
 		if err := os.Remove(rootfsPath); err != nil {
 			log.Printf("[template-evict] %s: remove failed: %v", name, err)
 			continue
@@ -257,6 +267,137 @@ func sweepUnusedTemplateRootfs() {
 	if evicted > 0 {
 		log.Printf("[template-evict] freed %d template rootfs file(s)", evicted)
 	}
+}
+
+// templateManifestBackedInS3 reports whether the template dir `name` has a
+// live S3 manifest — used as the sidecar-less fallback proof-of-S3-backing in
+// sweepUnusedTemplateRootfs. The manifest key comes from the CP heartbeat
+// (templateManifest map). Conservative on every failure mode: no S3 client, no
+// key for this dir, or a HEAD error all return false so we keep the rootfs.
+func templateManifestBackedInS3(name string) bool {
+	if s3Client == nil {
+		return false
+	}
+	evictStateMu.RLock()
+	key := templateManifest[name]
+	evictStateMu.RUnlock()
+	if key == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _, exists, err := s3Client.Stat(ctx, key)
+	if err != nil {
+		log.Printf("[template-evict] %s: manifest HEAD %s failed (%v) — keeping rootfs", name, key, err)
+		return false
+	}
+	return exists
+}
+
+// sweepUnusedSnapshotTemplates evicts snapshot-templates/<name> dirs (warm
+// CH-snapshot artefacts: rootfs-template.ext4 + memory-ranges + config/state,
+// ~25 GB each) that are BOTH:
+//   1. NOT in the CP-provided keep-set (the seed-baker's desired snapshots:
+//      static/dynamic pools + every stateful-<id> for a ready capture=stateful
+//      template), and
+//   2. atime-stale beyond PT_TEMPLATE_EVICT_AFTER_HOURS (default 72; the SAME
+//      knob the rootfs evictor uses — no new env).
+//
+// Orphaned snapshots (retired warm-pool leftovers, deprecated stateful
+// captures) otherwise pin ~25 GB apiece forever — the rootfs evictor only ever
+// touched templates/, never snapshot-templates/ (57 dirs × 25 GB = 1.2 TB/host
+// observed in prod). Removing an orphan is safe: a template's rootfs is durable
+// in S3 CAS, so a spawn cold-boots from S3 if the warm snapshot is gone (the
+// "missing snapshot ⇒ cold-boot fallback" invariant).
+//
+// FAIL-CLOSED: if the keep-set is empty (CP hasn't sent one yet, or a query
+// hiccup blanked it), we evict NOTHING — a wrong keep-set can never wipe a live
+// stateful snapshot. Called from the same 1 h ticker as sweepUnusedTemplateRootfs.
+func sweepUnusedSnapshotTemplates() {
+	evictStateMu.RLock()
+	keep := keepSnapshotSet
+	evictStateMu.RUnlock()
+	// No keep-set yet → do nothing. Never evict without an authoritative list.
+	if len(keep) == 0 {
+		return
+	}
+	evictAfterH, err := strconv.Atoi(os.Getenv("PT_TEMPLATE_EVICT_AFTER_HOURS"))
+	if err != nil || evictAfterH <= 0 {
+		evictAfterH = 72
+	}
+	cutoff := time.Now().Add(-time.Duration(evictAfterH) * time.Hour)
+	snapDir := filepath.Join(dataRoot, "snapshot-templates")
+	entries, err := os.ReadDir(snapDir)
+	if err != nil {
+		return
+	}
+	evicted := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == "" || strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
+			continue
+		}
+		if _, live := keep[name]; live {
+			continue // seed-baker wants this snapshot alive — keep it
+		}
+		// Staleness by atime of the snapshot's rootfs (bumped on every
+		// restore_clone read). Fall back to the dir mtime if atime is
+		// unavailable (noatime mounts / missing rootfs file).
+		dir := filepath.Join(snapDir, name)
+		lastTouched := snapshotLastTouched(dir)
+		if lastTouched.IsZero() || lastTouched.After(cutoff) {
+			continue // touched within the retention window — keep it
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			log.Printf("[snapshot-evict] %s: remove failed: %v", name, err)
+			continue
+		}
+		evicted++
+		log.Printf("[snapshot-evict] %s last-touched=%s (>%dh, not in keep-set) → snapshot dir removed (cold-boot from S3 is the fallback)",
+			name, lastTouched.Format(time.RFC3339), evictAfterH)
+	}
+	if evicted > 0 {
+		log.Printf("[snapshot-evict] freed %d orphaned snapshot-template dir(s)", evicted)
+	}
+}
+
+// snapshotLastTouched returns the newest atime among a snapshot dir's rootfs
+// files (rootfs-template.ext4, then any *.ext4), falling back to the dir's own
+// mtime. A restore_clone reflink-reads the rootfs, bumping its atime, so this
+// is a faithful "last actually used" signal. Zero time ⇒ can't tell ⇒ caller
+// treats it as not-stale (keeps the dir).
+func snapshotLastTouched(dir string) time.Time {
+	candidates := []string{filepath.Join(dir, "rootfs-template.ext4")}
+	if ents, err := os.ReadDir(dir); err == nil {
+		for _, ent := range ents {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".ext4") {
+				candidates = append(candidates, filepath.Join(dir, ent.Name()))
+			}
+		}
+	}
+	var newest time.Time
+	for _, p := range candidates {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		t := fi.ModTime()
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Atim.Nano() != 0 {
+			t = time.Unix(0, st.Atim.Nano())
+		}
+		if t.After(newest) {
+			newest = t
+		}
+	}
+	if newest.IsZero() {
+		if fi, err := os.Stat(dir); err == nil {
+			newest = fi.ModTime()
+		}
+	}
+	return newest
 }
 
 // killOrphanCHForJail finds and kills any cloud-hypervisor processes whose

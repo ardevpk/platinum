@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from platinum import Platinum
 
 dn = Platinum()
-print("health:", dn.health())
+print("health:", dn.health.check())
 
 sbx = dn.sandboxes.create(template=os.environ.get("PT_TEMPLATE", "pt-base"), ram_mb=int(os.environ.get("PT_RAM_MB", "768")))
 print("created:", sbx.id)

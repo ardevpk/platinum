@@ -1,0 +1,557 @@
+// EXPERIMENTAL on-demand app deployment API (/v1/apps).
+//
+// An App = a persistent, edge-exposed VM built from a Docker image (or a build
+// context), carrying deployment env, behind a STABLE name-based URL
+// (<slug>.apps.<domain>), with blue-green build→boot→health→URL-flip→retire
+// rollout. Handlers are THIN: validate → write apps/app_deployments → call the
+// rollout state machine, which drives the real /v1/templates + /v1/sandboxes
+// handlers in-process. No new build/boot/expose/proxy mechanism.
+//
+// ISOLATED + FLAG-GATED: mounted behind a gate that 404s when
+// flags.apps_enabled is off (server.ts). Each handler re-checks appsEnabled
+// (defense-in-depth). Nothing in the core imports this module. Delete the apps/
+// dir + api/apps.ts + the wiring lines + the migration + the flag to remove.
+
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { ulid } from 'ulid';
+import { eq, and, desc, sql as sqlExpr } from 'drizzle-orm';
+import { db } from '../db/client';
+import { createHmac, timingSafeEqual } from 'crypto';
+import { apps, appDeployments, gitConnections } from '../apps/schema';
+import { sandboxes, templates } from '../db/schema';
+import type { AppSource, AppEnvValue } from '../apps/schema';
+import { appsEnabled, orgMaxApps, cfgBool, cfgString, K } from '../config';
+import { encrypt, encryptJson } from '../secrets';
+import { patAccount, connectionRepos, githubAppConfigured, githubAppSlug, exchangeOAuthCode, installationAccount } from '../apps/github';
+import { audit as writeAudit } from '../audit';
+import { orgScope } from './_helpers';
+import { deploy } from '../apps/rollout';
+import type { AuthCtx } from '../auth';
+
+// ── source union. image requires a PINNED ref (no :latest etc.); the template
+// build rejects floating tags too, but we surface it as a clean app error. ──
+const FLOATING = new Set(['latest', 'lts', 'stable', 'main', 'master', 'edge', 'rolling']);
+const SourceZ = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('image'), image: z.string().min(1).max(256) }),
+  z.object({ kind: z.literal('source'), context_s3_key: z.string().min(1).max(256).regex(/^build-contexts\//), dockerfile: z.string().min(1).max(256).optional() }),
+  // git: clone a PUBLIC repo (private auth is a later phase) + build it. subdir
+  // scopes a monorepo package; dockerfile forces a path, else auto (Dockerfile
+  // if present, otherwise nixpacks framework detection).
+  z.object({
+    kind: z.literal('git'),
+    repo: z.string().min(1).max(512).regex(/^https?:\/\/.+/i, 'repo must be an http(s) git URL'),
+    ref: z.string().min(1).max(200).optional(),
+    subdir: z.string().max(200).regex(/^[^\0]*$/).optional(),
+    dockerfile: z.string().min(1).max(256).optional(),
+    // Private-repo access token (write-only). Encrypted at rest immediately;
+    // the plaintext never touches the DB or any response.
+    token: z.string().min(1).max(512).optional(),
+    // OR a reusable git_connections row (PAT / GitHub App) — resolved to a token
+    // at build time. Preferred over an inline token.
+    connection_id: z.string().min(1).max(64).optional(),
+  }),
+]);
+
+// Encrypt a git source's inline token → token_enc (write-only) before storage,
+// so a PRIVATE-repo PAT is never persisted or echoed in plaintext. Idempotent
+// for non-git / tokenless sources.
+function sealSource(source: AppSource | undefined): AppSource | undefined {
+  if (!source || source.kind !== 'git') return source;
+  const { token, ...rest } = source as any;
+  return token ? { ...rest, token_enc: encrypt(token) } : rest;
+}
+// Strip the encrypted token from a source before returning it (show has_token).
+function maskSource(source: AppSource): any {
+  if (source?.kind !== 'git') return source;
+  const { token_enc, ...rest } = source as any;
+  return { ...rest, has_token: !!token_enc };
+}
+// Never expose the stored token / raw row shape of a connection.
+function maskConnection(c: typeof gitConnections.$inferSelect) {
+  return { id: c.id, provider: c.provider, kind: c.kind, name: c.name, account_login: c.accountLogin, installation_id: c.installationId, created_at: c.createdAt };
+}
+
+// Signed CSRF state binding a GitHub App install to the initiating org.
+const CONNECT_SECRET = process.env.EDGE_HINT_SECRET || process.env.ADMIN_TOKEN || 'pt-app-connect-dev';
+function signState(orgId: string): string {
+  return `${orgId}.${createHmac('sha256', CONNECT_SECRET).update('gh-connect:' + orgId).digest('hex').slice(0, 24)}`;
+}
+function verifyState(state: string): string | null {
+  const i = state.lastIndexOf('.');
+  if (i < 0) return null;
+  const orgId = state.slice(0, i);
+  return signState(orgId) === state ? orgId : null;
+}
+
+// PUBLIC — GitHub redirects here after a user installs the App. Stores an
+// installation connection for the org named in the (signed) state. Returns a
+// tiny self-closing page (the FE opened this in a popup + polls /connections).
+export async function handleGithubCallback(c: any): Promise<Response> {
+  if (!cfgBool(K.APPS_ENABLED) || !githubAppConfigured()) return c.text('not found', 404);
+  const installationId = Number(c.req.query('installation_id') || 0);
+  const orgId = verifyState(c.req.query('state') || '');
+  const setup = c.req.query('setup_action') || '';
+  if (setup === 'request') return c.html('<p>Install requested — an org owner must approve it. You can close this window.</p><script>window.close()</script>');
+  if (!orgId || !installationId) return c.html('<p>Invalid install callback.</p>', 400);
+  // Best-effort: an org-scoped OAuth code proves the installer; we also resolve
+  // the installation account for display. installation_id alone is spoofable, so
+  // we only ever bind it to the org from the SIGNED state (not a query param).
+  const code = c.req.query('code') || '';
+  if (code) await exchangeOAuthCode(code).catch(() => null);
+  const acct = await installationAccount(installationId).catch(() => null);
+  // One connection per (org, installation) — reuse if it already exists.
+  const [existing] = await db.select().from(gitConnections)
+    .where(and(eq(gitConnections.orgId, orgId), eq(gitConnections.installationId, installationId), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
+  if (!existing) {
+    await db.insert(gitConnections).values({
+      id: `gc_${ulid()}`, orgId, provider: 'github', kind: 'github_app_installation',
+      name: acct?.login ? `${acct.login} · GitHub` : 'GitHub', accountLogin: acct?.login ?? null,
+      installationId, tokenEnc: null, createdBy: null,
+    });
+  }
+  return c.html('<p>✓ GitHub connected. You can close this window.</p><script>setTimeout(()=>window.close(),400)</script>');
+}
+
+// runtime_env / build_env input: {KEY: {value} | {secret: true, value}}. Secret
+// values are encrypted at rest; build_env is plain (travels the build channel).
+const EnvInZ = z.record(z.object({ value: z.string(), secret: z.boolean().optional() }));
+
+function isPinned(image: string): boolean {
+  if (image.includes('@sha256:')) return true;
+  const tag = image.split(':')[1];
+  if (!tag) return false;                         // bare name = floating
+  return !FLOATING.has(tag.toLowerCase());
+}
+
+// Encrypt secret values for storage; plain values stay {value}.
+function encEnv(env: Record<string, { value: string; secret?: boolean }> | undefined): Record<string, AppEnvValue> {
+  const out: Record<string, AppEnvValue> = {};
+  for (const [k, v] of Object.entries(env ?? {})) {
+    out[k] = v.secret ? { secret: encrypt(v.value) } : { value: v.value };
+  }
+  return out;
+}
+
+// Mask env for GET — secret values are WRITE-ONLY (never echoed).
+function maskEnv(env: Record<string, AppEnvValue> | null | undefined): Record<string, { secret: boolean; value?: string }> {
+  const out: Record<string, { secret: boolean; value?: string }> = {};
+  for (const [k, v] of Object.entries(env ?? {})) {
+    out[k] = 'secret' in v ? { secret: true } : { secret: false, value: v.value };
+  }
+  return out;
+}
+
+function appUrl(slug: string): string {
+  const domain = (process.env.PT_SBX_DOMAIN ?? '').toLowerCase().replace(/^\.+|\.+$/g, '');
+  if (!domain) return '';
+  const publicPort = parseInt(process.env.PT_SBX_PUBLIC_PORT ?? '443');
+  const scheme = publicPort === 80 ? 'http' : 'https';
+  const suffix = publicPort === 443 || publicPort === 80 ? '' : `:${publicPort}`;
+  return `${scheme}://${slug}.apps.${domain}${suffix}/`;
+}
+
+function appView(a: typeof apps.$inferSelect, deployments?: typeof appDeployments.$inferSelect[]) {
+  const { runtimeEnv, ...rest } = a;
+  return {
+    ...rest,
+    source: maskSource(a.source),
+    url: appUrl(a.slug),
+    runtime_env: maskEnv(runtimeEnv),
+    ...(deployments ? {
+      deployments: deployments.map((d) => ({ ...d, source: maskSource(d.source), envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })),
+    } : {}),
+  };
+}
+
+async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
+  await writeAudit(c, action, { resourceType: 'app', resourceId, sync: true });
+}
+
+// ── git push-to-deploy webhook (Vercel/Qovery style) ────────────────────────
+// Per-app secret DERIVED (no storage/migration) from a server root secret + the
+// app id. The user pastes it into their GitHub repo's webhook; GitHub signs each
+// push with it and we verify the HMAC over the raw body. Reuses EDGE_HINT_SECRET
+// as the root (already set wherever apps run); ADMIN_TOKEN is a dev fallback.
+const WEBHOOK_ROOT = process.env.EDGE_HINT_SECRET || process.env.ADMIN_TOKEN || 'pt-app-webhook-dev';
+function gitWebhookSecret(appId: string): string {
+  return createHmac('sha256', WEBHOOK_ROOT).update('app-git-webhook:' + appId).digest('hex').slice(0, 32);
+}
+function gitWebhookInfo(a: typeof apps.$inferSelect) {
+  if ((a.source as AppSource)?.kind !== 'git') return undefined;
+  return { path: `/v1/apps/${a.id}/git-push`, secret: gitWebhookSecret(a.id), content_type: 'application/json', events: ['push'] };
+}
+
+// PUBLIC handler (no auth middleware — registered before it in server.ts).
+// GitHub authenticates via the X-Hub-Signature-256 HMAC over the raw body. On a
+// push to the app's tracked branch we kick a blue-green redeploy (URL never drops).
+export async function handleGitPush(c: any): Promise<Response> {
+  if (!cfgBool(K.APPS_ENABLED)) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  const id = c.req.param('id');
+  const [app] = await db.select().from(apps).where(and(eq(apps.id, id), sqlExpr`${apps.deletedAt} IS NULL`)).limit(1);
+  if (!app || (app.source as AppSource)?.kind !== 'git') return c.json({ error: 'no such app', code: 'not_found' }, 404);
+  const raw = await c.req.text();
+  const sig = c.req.header('x-hub-signature-256') || '';
+  const expected = 'sha256=' + createHmac('sha256', gitWebhookSecret(app.id)).update(raw).digest('hex');
+  const a = Buffer.from(sig), b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return c.json({ error: 'bad signature' }, 401);
+  const event = c.req.header('x-github-event') || 'push';
+  if (event === 'ping') return c.json({ ok: true, pong: true });
+  if (event !== 'push') return c.json({ ok: true, ignored: event });
+  let payload: any = {}; try { payload = JSON.parse(raw); } catch { /* tolerate */ }
+  const branch = String(payload.ref || '').replace('refs/heads/', '');
+  const wantRef = (app.source as any).ref || '';
+  if (wantRef && branch && branch !== wantRef) return c.json({ ok: true, ignored: `branch ${branch}` });
+  // Deploy as the app owner (org-scoped, same as a normal redeploy).
+  const auth = { orgId: app.orgId, role: 'org', userId: null, apiKeyId: 'git-webhook' } as unknown as AuthCtx;
+  void deploy(auth, app.id).catch((e) => console.warn(`[apps] webhook redeploy ${app.id} failed: ${e?.message ?? e}`));
+  return c.json({ ok: true, deploying: true, branch: branch || null });
+}
+
+// Defense-in-depth gate — even though server.ts 404s the whole namespace when
+// the flag is off, re-check per request so a misconfigured mount can't leak.
+function gate(c: any): Response | null {
+  const auth = c.get('auth') as AuthCtx;
+  if (!appsEnabled(auth.orgId, auth.role === 'admin')) return c.json({ error: 'no such route', code: 'not_found' }, 404);
+  return null;
+}
+
+// Drive a mounted route in-process as `auth` (mirrors authMiddleware). Same
+// helper rollout.ts uses; kept local so nothing else depends on it.
+async function loopback(route: Hono<any>, auth: AuthCtx, method: string, path: string): Promise<Response> {
+  const w = new Hono();
+  w.use('*', async (cc: any, n: any) => { cc.set('auth', auth); await n(); });
+  w.route('/', route);
+  return Promise.resolve(w.request(path, { method }));
+}
+
+async function loadApp(c: any): Promise<{ app: typeof apps.$inferSelect | undefined; auth: AuthCtx; id: string }> {
+  const auth = c.get('auth') as AuthCtx;
+  const id = c.req.param('id');
+  const [app] = await db.select().from(apps).where(and(
+    eq(apps.id, id), orgScope(auth, apps), sqlExpr`${apps.deletedAt} IS NULL`,
+  )).limit(1);
+  return { app, auth, id };
+}
+
+const CreateBody = z.object({
+  slug: z.string().min(1).max(63).regex(/^[a-z0-9][a-z0-9-]*$/, 'DNS label: lowercase alnum + hyphen, must start alnum'),
+  name: z.string().max(128).optional(),
+  source: SourceZ.optional(),
+  port: z.number().int().min(1).max(65535),
+  health_path: z.string().min(1).max(512).default('/'),
+  build_env: EnvInZ.optional(),
+  runtime_env: EnvInZ.optional(),
+  cpu: z.number().int().min(1).max(16).optional(),
+  ram_mb: z.number().int().min(128).max(32768).optional(),
+  disk_gb: z.number().int().min(1).max(100).optional(),
+  region: z.string().min(1).max(64).optional(),
+});
+
+// Plain build_env → string map for storage (build args are not secret at rest).
+const plainEnv = (env?: Record<string, { value: string; secret?: boolean }>): Record<string, string> =>
+  Object.fromEntries(Object.entries(env ?? {}).map(([k, v]) => [k, v.value]));
+
+export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  .post('/', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const body = CreateBody.parse(await c.req.json());
+    if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
+      return c.json({ error: 'image must be pinned (:x.y.z or @sha256:...) — floating tags rejected', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
+    }
+
+    // Per-org live-app quota.
+    if (auth.role !== 'admin') {
+      const [{ count }] = await db.execute(sqlExpr`
+        SELECT count(*)::int AS count FROM apps WHERE org_id = ${auth.orgId} AND deleted_at IS NULL`) as any[];
+      const max = orgMaxApps(auth.orgId);
+      if (Number(count) >= max) {
+        return c.json({ error: `org app quota reached (${count}/${max}); delete one first`, code: 'org_app_quota_exceeded', quota: max, used: Number(count) }, 429);
+      }
+    }
+
+    const id = `app_${ulid()}`;
+    try {
+      await db.insert(apps).values({
+        id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
+        source: (sealSource(body.source) ?? { kind: 'image', image: '' }) as AppSource,
+        buildEnv: plainEnv(body.build_env),
+        runtimeEnv: encEnv(body.runtime_env),
+        port: body.port, healthPath: body.health_path,
+        cpu: body.cpu ?? null, ramMb: body.ram_mb ?? null, diskGb: body.disk_gb ?? null,
+        region: body.region ?? null,
+        state: 'created', createdBy: auth.userId ?? null,
+      });
+    } catch (e: any) {
+      if (e?.code === '23505') return c.json({ error: `slug '${body.slug}' already in use in this org`, code: 'slug_taken' }, 409);
+      throw e;
+    }
+    await audit(auth, 'app.create', id, c);
+
+    // Deploy #1 when a source was given. ?wait_for_state=live blocks until the
+    // rollout finishes; otherwise it runs in the background.
+    if (body.source) {
+      const wait = c.req.query('wait_for_state') === 'live';
+      if (wait) {
+        const dpl = await deploy(auth, id);
+        const [app] = await db.select().from(apps).where(eq(apps.id, id)).limit(1);
+        return c.json({ ...appView(app!), deployment: { id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage } }, dpl.status === 'live' ? 201 : 502);
+      }
+      void deploy(auth, id).catch((e) => console.warn(`[apps] deploy#1 ${id} failed: ${e?.message ?? e}`));
+    }
+    const [app] = await db.select().from(apps).where(eq(apps.id, id)).limit(1);
+    return c.json(appView(app!), 201);
+  })
+
+  .get('/', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const rows = await db.select().from(apps).where(and(orgScope(auth, apps), sqlExpr`${apps.deletedAt} IS NULL`))
+      .orderBy(desc(apps.createdAt)).limit(200);
+    return c.json(rows.map((a) => appView(a)));
+  })
+
+  // ── Git connections (org-level, reusable across apps) ─────────────────────
+  // A connection is a stored credential — a PAT, or a GitHub App installation.
+  // A git app references one via source.connection_id; the actual clone token is
+  // resolved FRESH at build time (PAT decrypt / App installation-token mint).
+  // Static '/connections' outranks the '/:id' param route in Hono's router.
+  .post('/connections', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const body = z.object({
+      name: z.string().max(128).optional(),
+      token: z.string().min(1).max(512),          // PAT (fine-grained github_pat_ or classic ghp_)
+    }).parse(await c.req.json());
+    let login = '';
+    try { login = (await patAccount(body.token)).login; }
+    catch (e: any) { return c.json({ error: `token rejected by GitHub: ${String(e?.message ?? e)}`, code: 'bad_token' }, 400); }
+    const id = `gc_${ulid()}`;
+    await db.insert(gitConnections).values({
+      id, orgId: auth.orgId, provider: 'github', kind: 'pat',
+      name: body.name || login || null, accountLogin: login || null,
+      tokenEnc: encryptJson({ pat: body.token }), createdBy: auth.userId ?? null,
+    });
+    await audit(auth, 'git_connection.create', id, c);
+    const [row] = await db.select().from(gitConnections).where(eq(gitConnections.id, id)).limit(1);
+    return c.json(maskConnection(row!), 201);
+  })
+
+  .get('/connections', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const rows = await db.select().from(gitConnections).where(and(orgScope(auth, gitConnections), sqlExpr`${gitConnections.deletedAt} IS NULL`))
+      .orderBy(desc(gitConnections.createdAt)).limit(100);
+    // github_app tells the FE whether the zero-friction "Connect GitHub" button
+    // is available (App registered) + where the install flow starts.
+    return c.json({ connections: rows.map(maskConnection), github_app: { configured: githubAppConfigured(), slug: githubAppSlug(), install_path: '/v1/apps/github/install' } });
+  })
+
+  .delete('/connections/:cid', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const cid = c.req.param('cid');
+    const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections))).limit(1);
+    if (!conn) return c.json({ error: 'connection not found' }, 404);
+    await db.update(gitConnections).set({ deletedAt: new Date() }).where(eq(gitConnections.id, cid));
+    await audit(auth, 'git_connection.delete', cid, c);
+    return c.json({ id: cid, deleted: true });
+  })
+
+  // Repo picker: list what this connection can reach.
+  .get('/connections/:cid/repos', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    const cid = c.req.param('cid');
+    const [conn] = await db.select().from(gitConnections).where(and(eq(gitConnections.id, cid), orgScope(auth, gitConnections), sqlExpr`${gitConnections.deletedAt} IS NULL`)).limit(1);
+    if (!conn) return c.json({ error: 'connection not found' }, 404);
+    try { return c.json({ repos: await connectionRepos(conn) }); }
+    catch (e: any) { return c.json({ error: `could not list repos: ${String(e?.message ?? e)}`, code: 'github_error' }, 502); }
+  })
+
+  // Zero-friction "Connect GitHub": returns the App install URL (opened in a
+  // popup by the FE). GitHub redirects back to the public /github/callback,
+  // which stores the installation connection for this org.
+  .get('/github/install', async (c) => {
+    const g = gate(c); if (g) return g;
+    const auth = c.get('auth');
+    if (!githubAppConfigured() || !githubAppSlug()) return c.json({ error: 'GitHub App not configured on this instance', code: 'github_app_unconfigured' }, 400);
+    const url = `https://github.com/apps/${githubAppSlug()}/installations/new?state=${encodeURIComponent(signState(auth.orgId))}`;
+    return c.json({ url });
+  })
+
+  .get('/:id', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const deployments = await db.select().from(appDeployments).where(eq(appDeployments.appId, app.id))
+      .orderBy(desc(appDeployments.seq)).limit(50);
+    // git apps get a push-to-deploy webhook (url path + derived secret) so the
+    // dashboard can show "add this to your GitHub repo → auto-deploy on push".
+    return c.json({ ...appView(app, deployments), git_webhook: gitWebhookInfo(app) });
+  })
+
+  // PATCH — edit name/env/shape. An env change triggers a redeploy (v1: always
+  // correct; a running VM's boot-time env is immutable).
+  .patch('/:id', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const body = z.object({
+      name: z.string().max(128).nullable().optional(),
+      runtime_env: EnvInZ.optional(),
+      build_env: EnvInZ.optional(),
+      health_path: z.string().min(1).max(512).optional(),
+      cpu: z.number().int().min(1).max(16).nullable().optional(),
+      ram_mb: z.number().int().min(128).max(32768).nullable().optional(),
+      disk_gb: z.number().int().min(1).max(100).nullable().optional(),
+    }).parse(await c.req.json());
+    const set: Record<string, unknown> = { updatedAt: new Date() };
+    let needsRedeploy = false;
+    if (body.name !== undefined) set.name = body.name;
+    if (body.health_path !== undefined) { set.healthPath = body.health_path; needsRedeploy = true; }
+    if (body.cpu !== undefined) { set.cpu = body.cpu; needsRedeploy = true; }
+    if (body.ram_mb !== undefined) { set.ramMb = body.ram_mb; needsRedeploy = true; }
+    if (body.disk_gb !== undefined) { set.diskGb = body.disk_gb; needsRedeploy = true; }
+    if (body.build_env !== undefined) { set.buildEnv = plainEnv(body.build_env); needsRedeploy = true; }
+    if (body.runtime_env !== undefined) { set.runtimeEnv = encEnv(body.runtime_env); needsRedeploy = true; }
+    await db.update(apps).set(set).where(eq(apps.id, app.id));
+    await audit(auth, 'app.update', app.id, c);
+    if (needsRedeploy && app.currentSandboxId) {
+      const wait = c.req.query('wait_for_state') === 'live';
+      if (wait) { const dpl = await deploy(auth, app.id); return c.json({ redeployed: true, deployment: { id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage } }); }
+      void deploy(auth, app.id).catch((e) => console.warn(`[apps] redeploy ${app.id} failed: ${e?.message ?? e}`));
+    }
+    const [updated] = await db.select().from(apps).where(eq(apps.id, app.id)).limit(1);
+    return c.json({ ...appView(updated!), redeploy_queued: needsRedeploy && !!app.currentSandboxId });
+  })
+
+  .delete('/:id', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    await db.update(apps).set({ deletedAt: new Date(), state: 'stopped', currentSandboxId: null, updatedAt: new Date() }).where(eq(apps.id, app.id));
+    // Tear down the live VM (best-effort — reconciler reaps a leak).
+    if (app.currentSandboxId) {
+      const { sandboxesRoute } = await import('./sandboxes');
+      await loopback(sandboxesRoute, auth, 'DELETE', `/${app.currentSandboxId}`).catch(() => {});
+    }
+    // Reap the app's per-deployment templates (each a multi-GB rootfs kept as a
+    // rollback target). With the app gone there's nothing to roll back to, so
+    // leaving them would leak storage. Best-effort; DELETE deprecates + GCs CAS.
+    const tpls = await db.selectDistinct({ templateId: appDeployments.templateId }).from(appDeployments)
+      .where(eq(appDeployments.appId, app.id));
+    const { templatesRoute } = await import('./templates');
+    for (const { templateId } of tpls) {
+      if (templateId) await loopback(templatesRoute, auth, 'DELETE', `/${templateId}`).catch(() => {});
+    }
+    await audit(auth, 'app.delete', app.id, c);
+    return c.json({ id: app.id, state: 'deleted' });
+  })
+
+  // Trigger a new release (blue-green). Optional {source} overrides the app's.
+  .post('/:id/deploy', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const body = z.object({ source: SourceZ.optional() }).parse(await c.req.json().catch(() => ({})));
+    if (body.source?.kind === 'image' && !isPinned(body.source.image)) {
+      return c.json({ error: 'image must be pinned', code: 'floating_tag_rejected', rejected: body.source.image }, 400);
+    }
+    const sealed = sealSource(body.source);
+    if (sealed) await db.update(apps).set({ source: sealed as AppSource, updatedAt: new Date() }).where(eq(apps.id, app.id));
+    await audit(auth, 'app.deploy', app.id, c);
+    const wait = c.req.query('wait_for_state') === 'live';
+    if (wait) { const dpl = await deploy(auth, app.id, { source: sealed }); return c.json({ id: dpl.id, seq: dpl.seq, status: dpl.status, error: dpl.errorMessage }, dpl.status === 'live' ? 200 : 502); }
+    void deploy(auth, app.id, { source: sealed }).catch((e) => console.warn(`[apps] deploy ${app.id} failed: ${e?.message ?? e}`));
+    return c.json({ queued: true }, 202);
+  })
+
+  .get('/:id/deployments', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const rows = await db.select().from(appDeployments).where(eq(appDeployments.appId, app.id))
+      .orderBy(desc(appDeployments.seq)).limit(200);
+    return c.json(rows.map((d) => ({ ...d, source: maskSource(d.source), envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot) })));
+  })
+
+  .get('/:id/deployments/:d', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const [d] = await db.select().from(appDeployments).where(and(
+      eq(appDeployments.id, c.req.param('d')), eq(appDeployments.appId, app.id))).limit(1);
+    if (!d) return c.json({ error: 'deployment not found' }, 404);
+    // Surface the BUILD logs (clone/nixpacks/podman/rootfs output) for this
+    // release — Vercel-style build output. Stored on the deployment's template.
+    let build_logs = '';
+    if (d.templateId) {
+      const [t] = await db.select({ logs: templates.buildLogs }).from(templates).where(eq(templates.id, d.templateId)).limit(1);
+      build_logs = t?.logs ?? '';
+    }
+    return c.json({ ...d, source: maskSource(d.source), envSnapshot: undefined, env_snapshot: maskEnv(d.envSnapshot), build_logs });
+  })
+
+  // Roll back to a prior deployment's retained template + env (skips build).
+  .post('/:id/rollback', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app, auth } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    const body = z.object({ to_release: z.number().int().optional(), to_deployment_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
+    // Resolve target: explicit id, else by seq, else the newest superseded one.
+    let target = body.to_deployment_id
+      ? (await db.select().from(appDeployments).where(and(eq(appDeployments.id, body.to_deployment_id), eq(appDeployments.appId, app.id))).limit(1))[0]
+      : body.to_release != null
+        ? (await db.select().from(appDeployments).where(and(eq(appDeployments.appId, app.id), eq(appDeployments.seq, body.to_release))).limit(1))[0]
+        : (await db.select().from(appDeployments).where(and(eq(appDeployments.appId, app.id), eq(appDeployments.status, 'superseded'))).orderBy(desc(appDeployments.seq)).limit(1))[0];
+    if (!target || !target.templateId) return c.json({ error: 'no rollback target with a built template', code: 'no_rollback_target' }, 409);
+    await audit(auth, 'app.rollback', app.id, c);
+    const wait = c.req.query('wait_for_state') === 'live';
+    if (wait) { const dpl = await deploy(auth, app.id, { reuseDeploymentId: target.id }); return c.json({ id: dpl.id, seq: dpl.seq, status: dpl.status, rolled_back_to: target.seq, error: dpl.errorMessage }, dpl.status === 'live' ? 200 : 502); }
+    void deploy(auth, app.id, { reuseDeploymentId: target.id }).catch((e) => console.warn(`[apps] rollback ${app.id} failed: ${e?.message ?? e}`));
+    return c.json({ queued: true, rolling_back_to: target.seq }, 202);
+  })
+
+  .post('/:id/stop', (c) => appSbxOp(c, 'stop'))
+  .post('/:id/start', (c) => appSbxOp(c, 'start'))
+  .post('/:id/restart', (c) => appSbxOp(c, 'restart'))
+
+  // Best-effort log tail from inside the guest.
+  .get('/:id/logs', async (c) => {
+    const g = gate(c); if (g) return g;
+    const { app } = await loadApp(c);
+    if (!app) return c.json({ error: 'app not found' }, 404);
+    if (!app.currentSandboxId) return c.json({ error: 'app has no live VM' }, 409);
+    const [sbx] = await db.select({ state: sandboxes.state }).from(sandboxes).where(eq(sandboxes.id, app.currentSandboxId)).limit(1);
+    if (sbx?.state !== 'running') return c.json({ error: 'app VM not running', state: sbx?.state }, 409);
+    const lines = Math.min(Math.max(parseInt(c.req.query('lines') ?? '200'), 1), 2000);
+    const { execInvm } = await import('../invmAgent');
+    try {
+      const r = await execInvm(app.currentSandboxId, ['sh', '-c', `(cat /var/log/pt-app.log 2>/dev/null; dmesg 2>/dev/null) | tail -n ${lines}`], 15000);
+      return c.json({ logs: String((r as any)?.stdout ?? ''), exit_code: (r as any)?.exit_code });
+    } catch (e: any) {
+      return c.json({ error: 'log fetch failed', detail: String(e?.message ?? e) }, 502);
+    }
+  });
+
+// stop/start/restart the app's live VM by driving the sandbox route in-process.
+async function appSbxOp(c: any, op: 'stop' | 'start' | 'restart'): Promise<Response> {
+  const g = gate(c); if (g) return g;
+  const { app, auth } = await loadApp(c);
+  if (!app) return c.json({ error: 'app not found' }, 404);
+  if (!app.currentSandboxId) return c.json({ error: 'app has no live VM' }, 409);
+  const { sandboxesRoute } = await import('./sandboxes');
+  const call = (path: string) => loopback(sandboxesRoute, auth, 'POST', path);
+  await audit(auth, `app.${op}`, app.id, c);
+  if (op === 'restart') {
+    await call(`/${app.currentSandboxId}/stop`);
+    const r = await call(`/${app.currentSandboxId}/start?wait_for_state=running`);
+    return c.json({ id: app.id, op, sandbox_status: r.status });
+  }
+  const r = await call(`/${app.currentSandboxId}/${op}${op === 'start' ? '?wait_for_state=running' : ''}`);
+  const j = await r.json().catch(() => ({}));
+  return c.json({ id: app.id, op, sandbox: j }, r.status);
+}
