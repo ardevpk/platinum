@@ -1,5 +1,5 @@
 [project]
-name = "platinum-dev-sdk"
+name = "platinum-sdk"
 version = "0.1.0"
 description = "Platinum Python SDK — client for hardware-isolated sandbox microVMs."
 readme = "README.md"
