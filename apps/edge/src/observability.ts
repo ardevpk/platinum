@@ -39,6 +39,17 @@ export function initObservability(): void {
     tracesSampleRate: 0,
     sendDefaultPii: false,
     ignoreErrors: NOISE,
+    // Defensive: the edge only captures process-level errors (no request is
+    // attached today), but scrub request secrets in case that ever changes.
+    beforeSend(event) {
+      if (event.request) {
+        const h = event.request.headers as Record<string, string> | undefined;
+        if (h) for (const k of ['authorization', 'cookie', 'x-api-key', 'x-platinum-token']) if (h[k]) h[k] = '[redacted]';
+        if (event.request.cookies) event.request.cookies = '[redacted]' as any;
+        if (event.request.data != null) event.request.data = '[redacted]' as any;
+      }
+      return event;
+    },
   });
   Sentry.setTag('service', 'edge-proxy');
   enabled = true;

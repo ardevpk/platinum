@@ -94,11 +94,15 @@ export function initObservability(opts: { release: string }): void {
     ],
 
     beforeSend(event) {
-      const headers = event.request?.headers as Record<string, string> | undefined;
-      if (headers) {
-        for (const h of REDACT_HEADERS) {
-          if (headers[h]) headers[h] = '[redacted]';
-        }
+      // Scrub request-borne secrets. Only relevant if request data is ever
+      // attached (a future HTTP integration, or PT_SENTRY_TRACES_SAMPLE_RATE>0)
+      // — but redact defensively so the scrubber can't advertise protection it
+      // doesn't deliver. Sentry lowercases header keys, so the list matches.
+      if (event.request) {
+        const headers = event.request.headers as Record<string, string> | undefined;
+        if (headers) for (const h of REDACT_HEADERS) if (headers[h]) headers[h] = '[redacted]';
+        if (event.request.cookies) event.request.cookies = '[redacted]' as any;
+        if (event.request.data != null) event.request.data = '[redacted]' as any;
       }
       return event;
     },

@@ -1517,11 +1517,11 @@ process.on('SIGINT',  () => gracefulShutdown('SIGINT'));
 process.on('unhandledRejection', (reason) => {
   const msg = (reason as any)?.stack ?? (reason as any)?.message ?? String(reason);
   console.error('[control-plane] unhandledRejection — keeping process alive:', msg);
-  captureException(reason, { source: 'unhandledRejection' });
+  try { captureException(reason, { source: 'unhandledRejection' }); } catch {}
 });
 process.on('uncaughtException', (err) => {
   console.error('[control-plane] uncaughtException — keeping process alive:', err?.stack ?? err);
-  captureException(err, { source: 'uncaughtException' });
+  try { captureException(err, { source: 'uncaughtException' }); } catch {}
 });
 
 export default server;
