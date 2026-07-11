@@ -573,6 +573,13 @@ func main() {
 		publicIP = detectPublicIP()
 	}
 	log.Printf("[host-agent] v%s host_id=%s region=%s/%s public_ip=%s family=%q", agentVersion, hostID, region, zone, publicIP, hostFamily)
+
+	// Error tracking. No-op until PT_SENTRY_DSN is set. guard("main") reports a
+	// panic on the main goroutine before it crashes; flush drains on shutdown.
+	initObservability(agentVersion, hostID, region)
+	defer flushObservability()
+	defer guard("main")
+
 	tuneKSM()
 	initLaunchMode()
 
@@ -645,6 +652,8 @@ func main() {
 	}
 	id, err := register()
 	if err != nil {
+		captureErr(err, "register", nil)
+		flushObservability()
 		log.Fatalf("register: %v", err)
 	}
 	hostID = id
@@ -677,6 +686,7 @@ func main() {
 	// up between restarts.
 	sweepOrphanCH()
 	go func() {
+		defer guard("sweepOrphanCH")
 		t := time.NewTicker(60 * time.Second)
 		for range t.C {
 			sweepOrphanCH()
@@ -688,6 +698,7 @@ func main() {
 	// any that died. Idempotent → steady-state no-op. Boot-time + every 30s.
 	ensureNetKeepalives()
 	go func() {
+		defer guard("ensureNetKeepalives")
 		t := time.NewTicker(30 * time.Second)
 		for range t.C {
 			ensureNetKeepalives()
@@ -698,7 +709,7 @@ func main() {
 	// it's cold (host reboot, freshly built) the FIRST fork's working-set
 	// faults hit disk and the guest crawls — measured 17s to first HTTP
 	// response vs ~2.5s warm, same template. One sequential read fixes it.
-	go warmSnapshotPageCache()
+	go func() { defer guard("warmSnapshotPageCache"); warmSnapshotPageCache() }()
 	// 1.7. Sweep orphan tuntap devices — created by setupTAP but never
 	// successfully claimed by CH (rootfs flock, bridge cap, OOM, …). Without
 	// this they leak indefinitely and eventually saturate the 1024-port
@@ -706,6 +717,7 @@ func main() {
 	// Boot-time + every 5 min.
 	sweepOrphanTaps()
 	go func() {
+		defer guard("sweepOrphanTaps")
 		t := time.NewTicker(5 * time.Minute)
 		for range t.C {
 			sweepOrphanTaps()
@@ -720,6 +732,7 @@ func main() {
 	// where most orgs only use 1-2 templates each. 1 h cadence is plenty
 	// (the threshold is measured in days).
 	go func() {
+		defer guard("templateEvictSweep")
 		t := time.NewTicker(1 * time.Hour)
 		var lastCasGC time.Time
 		for range t.C {
@@ -753,6 +766,7 @@ func main() {
 	// is plenty for "stragglers"; the previous 2 s interval was scanning
 	// every VM directory 30×/min for nothing.
 	go func() {
+		defer guard("vsockSockChmod")
 		t := time.NewTicker(30 * time.Second)
 		for range t.C {
 			entries, err := os.ReadDir(filepath.Join(dataRoot, "vms"))
@@ -789,7 +803,7 @@ func main() {
 	//      - URL is scoped to a single sandboxId; the proxy refuses anything
 	//        that doesn't have a matching local vsock socket.
 	if addr := os.Getenv("PT_VSOCK_RPC_LISTEN"); addr != "" {
-		go startVsockRPCProxy(addr)
+		go func() { defer guard("vsockRPCProxy"); startVsockRPCProxy(addr) }()
 	}
 
 	// 3. Background chunk pre-warmer. Pulls chunks for region-matched
@@ -797,16 +811,16 @@ func main() {
 	// spawn hits the chunks-cached materialize fast-path. CP feeds it
 	// targets via the heartbeat response (`warm` field).
 	if casWarm != nil {
-		go casWarm.Run(ctx)
+		go func() { defer guard("casWarmer"); casWarm.Run(ctx) }()
 	}
 
 	// 4. Heartbeat loop
-	go heartbeatLoop(ctx)
+	go func() { defer guard("heartbeat"); heartbeatLoop(ctx) }()
 
 	// Freeze in-flight template builds while any guest is in its cold-boot window
 	// so uncapped buildah I/O can't starve the boot's virtio-blk reads (the
 	// new-project first-session failure, 2026-07-08). See buildio.go.
-	go runBuildPauseWatcher()
+	go func() { defer guard("buildPauseWatcher"); runBuildPauseWatcher() }()
 
 	// 5. Command poll loop
 	pollLoop(ctx)
