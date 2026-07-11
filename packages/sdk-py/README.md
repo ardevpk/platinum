@@ -1,4 +1,4 @@
-# platinum-sdk (Python)
+# platinum-dev-sdk (Python)
 
 Python client for [Platinum](https://github.com/kortix-ai/platinum) — hardware-isolated
 sandbox microVMs (one Cloud Hypervisor VM per sandbox, sub-second boots via a warm pool).
