@@ -7,6 +7,10 @@
 
 import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
+import { initObservability, captureException, flushSentry } from './observability';
+
+// Error tracking. No-op until PT_SENTRY_DSN is set.
+initObservability();
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 // Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
@@ -562,10 +566,17 @@ async function forwardViaRawSocket(opts: {
 process.on('unhandledRejection', (reason) => {
   const msg = (reason as any)?.stack ?? (reason as any)?.message ?? String(reason);
   console.error('[edge] unhandledRejection — keeping process alive:', msg);
+  captureException(reason, { source: 'unhandledRejection' });
 });
 process.on('uncaughtException', (err) => {
   console.error('[edge] uncaughtException — keeping process alive:', (err as any)?.stack ?? err);
+  captureException(err, { source: 'uncaughtException' });
 });
+// Drain buffered error events on shutdown, then exit (edge has no other
+// graceful-shutdown path; default signal handling would exit immediately).
+for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+  process.on(sig, async () => { await flushSentry(); process.exit(0); });
+}
 
 const server = Bun.serve<WSData>({
   port: PORT,
