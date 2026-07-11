@@ -1,0 +1,16 @@
+[Unit]
+Description=Platinum custom domain alerts (stuck sandboxes, silent hosts, queue backlog)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# DATABASE_URL lives in /etc/platinum.env; PT_ALERT_WEBHOOK_URL + thresholds in
+# /etc/platinum/alert.env. Both optional-loaded so a missing file doesn't fail
+# the unit (the script exits 2 if DATABASE_URL is truly absent).
+EnvironmentFile=-/etc/platinum.env
+EnvironmentFile=-/etc/platinum/alert.env
+WorkingDirectory=/opt/platinum/apps/api
+ExecStart=/root/.bun/bin/bun scripts/alert-cron.ts
+# Cron-style: a single failed run must not disable the timer.
+SuccessExitStatus=0
