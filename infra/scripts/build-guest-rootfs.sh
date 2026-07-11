@@ -121,6 +121,13 @@ mount -t virtiofs pt-share /mnt/pt-share 2>/dev/null || true
 exec /usr/local/bin/invm-agent
 EOF
 chmod +x "$WORK/sbin/pt-init"
+# Back-compat alias so BOTH entrypoint names always resolve. The guest boots with
+# `init=/sbin/pt-init`; a half-applied dnah→pt rename once shipped a rootfs whose
+# init was `dnah-init` while boot asked for `pt-init` → kernel panic "Requested
+# init /sbin/pt-init failed (error -2)". A legacy symlink means a rename in either
+# direction can never strand the init.
+ln -sf pt-init "$WORK/sbin/dnah-init"
+[ -x "$WORK/sbin/pt-init" ] || { echo "[!] FATAL: /sbin/pt-init missing or not executable — refusing to ship a DOA rootfs"; exit 3; }
 
 # Bake in the in-VM agent. Abort if it's missing — building a rootfs with the
 # sleep-forever stub used to ship silently and every sandbox would hang at PID 1

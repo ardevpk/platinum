@@ -1601,6 +1601,7 @@ func handle(ctx context.Context, c hostCommand) {
 		var ip string
 		var err error
 		var ready bool
+		var bootDiag string // precise panic reason scraped from the guest console, if any
 		// Suppress an attempt's CH-death → CP failed-start publish while we still
 		// have a retry left; the handler publishes the authoritative final state.
 		setBootRetrying(p.SandboxID, true)
@@ -1617,6 +1618,16 @@ func handle(ctx context.Context, c hostCommand) {
 			log.Printf("[perf] %s waitGuestReady=%dms total=%dms (attempt %d/%d)", p.SandboxID, time.Since(tReady).Milliseconds(), time.Since(t0).Milliseconds(), attempt, guestBootAttempts)
 			if ready {
 				break
+			}
+			// Not ready: before teardown wipes the jail, scrape the guest console
+			// for a kernel-panic-at-init (the dnah→pt stale-template signature) so
+			// the failure reports the real cause instead of the generic timeout.
+			if bootDiag == "" {
+				vmsMu.Lock()
+				if v := vms[p.SandboxID]; v != nil {
+					bootDiag = diagnoseGuestBootFailure(v.jailDir)
+				}
+				vmsMu.Unlock()
 			}
 			// Not ready: tear the whole VM down (frees CH+virtiofsd+TAP+IP) so the
 			// next attempt starts from a clean slate. On the last attempt this is
@@ -1648,6 +1659,9 @@ func handle(ctx context.Context, c hostCommand) {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": ip}
 		} else {
 			errMsg = fmt.Sprintf("in-VM agent didn't respond across %d boot attempts", guestBootAttempts)
+			if bootDiag != "" {
+				errMsg = bootDiag // a kernel-panic-at-init cause beats the generic timeout
+			}
 			// VM already torn down by the loop above. failed-start row cannot be
 			// treated as live by the CP's stale-reap.
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "failed-start", "errorMessage": errMsg, "internalIp": ip}
@@ -3544,6 +3558,41 @@ func guestReadyTimeout() time.Duration {
 // restore the historical loop-forever behaviour, or a positive N for
 // reboot-after-N-seconds).
 func guestPanicArg() string { return bootwatch.PanicArg(os.Getenv("PT_GUEST_PANIC")) }
+
+// A kernel that can't exec PID 1 panics with e.g.
+//   Kernel panic - not syncing: Requested init /sbin/pt-init failed (error -2).
+// error -2 = ENOENT: the init named in our boot cmdline is missing from the
+// rootfs (or its dynamic loader is) — the exact signature of the dnah→pt init
+// rename shipping a stale template. Without this, that panic masquerades as the
+// generic "in-VM agent didn't respond", which took a full manual-boot
+// investigation to diagnose.
+var reInitPanic = regexp.MustCompile(`Requested init (\S+) failed \(([^)]*)\)`)
+
+// diagnoseGuestBootFailure inspects a failed guest's serial console (present only
+// when PT_SERIAL_LOG=1) for a kernel-panic-at-init and returns a precise,
+// actionable errMsg, or "" if the console is absent or shows no such panic (in
+// which case the caller keeps the generic message). Best-effort, never blocks.
+func diagnoseGuestBootFailure(jailDir string) string {
+	if jailDir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(jailDir, "console.log"))
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	s := string(b)
+	if m := reInitPanic.FindStringSubmatch(s); m != nil {
+		return fmt.Sprintf("guest kernel-panicked: cannot exec init %s (%s) — the template rootfs is missing that init or its dynamic loader; rebuild the template", m[1], strings.TrimSpace(m[2]))
+	}
+	if i := strings.Index(s, "Kernel panic"); i >= 0 {
+		line := s[i:]
+		if j := strings.IndexByte(line, '\n'); j >= 0 {
+			line = line[:j]
+		}
+		return "guest " + strings.TrimSpace(line) + " — check the template rootfs"
+	}
+	return ""
+}
 
 func bootGrace() time.Duration {
 	return bootwatch.Grace(os.Getenv("PT_BOOT_GRACE_S"), guestReadyTimeout())
