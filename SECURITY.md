@@ -105,7 +105,14 @@ Trust levels (highest to lowest):
 
 **Posture**:
 - API keys hashed in DB (`api_keys.token_hash` is sha256, raw token never stored).
-- All write paths audit to `audit_events`.
+- All write paths audit to `audit_events`, now with actor attribution
+  (`actor_user_id`/`actor_type`), outcome (`status`) and client `source`; a
+  safety-net middleware logs any mutating `/v1/*` request whose handler forgot
+  to audit, and better-auth sign-in/impersonation events are captured too.
+  Org-scoped rows are retained `PT_AUDIT_RETENTION_DAYS` (default 90); org-less
+  platform forensics rows (admin access, config changes, admin-token use) are
+  kept indefinitely. Org owners/admins can read their org's trail at
+  `GET /v1/audit` (+ the dashboard Audit tab).
 - HMAC secret for edge-proxy tokens is separate from admin auth.
 
 **Posture (cont)**:

@@ -1,11 +1,21 @@
 {
-  "name": "@platinum/cli",
+  "name": "@platinum-dev/cli",
+  "publishConfig": { "access": "public" },
   "version": "0.1.0",
+  "description": "pt — command-line client for the Platinum sandbox platform.",
+  "license": "MIT",
   "type": "module",
   "bin": { "pt": "./dist/pt.js" },
+  "files": ["dist/pt.js", "README.md", "LICENSE"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kortix-ai/platinum.git",
+    "directory": "packages/cli"
+  },
   "scripts": {
     "dev": "bun src/index.ts",
-    "build": "bun build --compile --target=bun-linux-x64 src/index.ts --outfile=dist/pt-linux-x64 && bun build --compile --target=bun-darwin-arm64 src/index.ts --outfile=dist/pt-darwin-arm64",
+    "build": "bun build src/index.ts --outfile=dist/pt.js --target=node --format=esm",
+    "build:bin": "bun build --compile --target=bun-linux-x64 src/index.ts --outfile=dist/pt-linux-x64 && bun build --compile --target=bun-darwin-arm64 src/index.ts --outfile=dist/pt-darwin-arm64",
     "start": "bun src/index.ts"
   },
   "dependencies": {},

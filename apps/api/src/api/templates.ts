@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
-import { desc, eq, and, ne, sql as sqlExpr } from 'drizzle-orm';
+import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
 import { resolveRegionToDatacenters } from '../regions';
 import type { AuthCtx } from '../auth';
 import { orgLimits } from '../config';
@@ -80,15 +80,32 @@ async function pickBuildHost(
         quota: maxTemplates, used,
       }, { status: 429 });
     }
-    // Ignore dead rows: a failed/deprecated row under this name must NOT 409 a
-    // fresh build/swap of the same name — otherwise a failed agent-swap (whose
-    // new-name row the caller reaps to 'deprecated') would brick the rebuild that
-    // is meant to recover from it.
+    // Name collision handling. Two rules:
+    //  (1) PER-ORG scope — a template name is unique WITHIN an org, not globally.
+    //      Clients use content-addressed names (kortix-default-<hash>,
+    //      kortix-tpl-<hash>) that are identical across orgs for identical
+    //      content, so a GLOBAL name check made org B's build fail because org A
+    //      already built the same-named image (real prod incident: kortix-dev
+    //      could not build kortix-default-ccb374fbbeb3 that the kortix org had).
+    //      On-disk rootfs is org-prefixed (`<orgId>__<name>`, see the insert
+    //      below), so two orgs owning the same name never clash on disk. We match
+    //      this org's rows plus admin/global rows (org_id NULL — pt-base etc.).
+    //  (2) IDEMPOTENT within the org — a rebuild of a name you already own is a
+    //      no-op ADOPT, not an error. Content-addressed names mean an existing
+    //      ready/building row under the same name IS the answer: return it (200
+    //      ready / 202 building, existing:true) so the caller reuses it instead of
+    //      failing the build. Same pattern as /derive. Dead rows (failed/deprecated)
+    //      are ignored so a fresh build recovers from a prior failure / reaped swap.
     const [collision] = await db.select().from(templates)
-      .where(and(eq(templates.name, args.name), ne(templates.state, 'deprecated'), ne(templates.state, 'failed')))
+      .where(and(
+        eq(templates.name, args.name),
+        or(eq(templates.orgId, auth.orgId), isNull(templates.orgId)),
+        ne(templates.state, 'deprecated'), ne(templates.state, 'failed')))
       .limit(1);
     if (collision) {
-      return Response.json({ error: `template name "${args.name}" already exists`, existing_id: collision.id }, { status: 409 });
+      return Response.json(
+        { id: collision.id, name: collision.name, state: collision.state, existing: true },
+        { status: collision.state === 'ready' ? 200 : 202 });
     }
   }
   if (FLOATING_TAGS.has(args.version.toLowerCase())) {
@@ -777,6 +794,70 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // sizeMb 0 → host sizes from the built image. maxSizeMb is the per-org
         // cap (0 = unlimited for admins), enforced on the host against the
         // size actually needed — so auto-sized builds still can't blow it.
+        sizeMb: body.size_mb ?? 0,
+        maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
+        rootfsPath: expectedRootfs,
+      },
+    });
+    return c.json({
+      id: tplId, name: body.name, state: 'building',
+      message: 'build queued — poll GET /v1/templates for state=ready (or failed with build_logs)',
+    }, 202);
+  })
+
+  // POST /v1/templates/from-git — clone a PUBLIC git repo on a build host and
+  // build it: a Dockerfile if present (or the given path), else nixpacks
+  // framework auto-detect. Mirrors /from-build, minus the S3 context upload.
+  // Powers apps' `source:{kind:'git'}` but is a general template primitive.
+  .post('/from-git', async (c) => {
+    const auth = c.get('auth');
+    const body = z.object({
+      name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
+      repo:            z.string().min(1).max(512).regex(/^https?:\/\/.+/i, 'repo must be an http(s) git URL'),
+      ref:             z.string().min(1).max(200).optional(),
+      subdir:          z.string().max(200).optional(),
+      dockerfile:      z.string().min(1).max(256).optional(),
+      // Private-repo access token — travels the authenticated internal build
+      // channel to the host, injected as x-access-token into the clone. Not
+      // persisted on the template row; redacted from build logs on the host.
+      token:           z.string().min(1).max(512).optional(),
+      size_mb:         z.number().int().min(128).max(512000).default(8192),
+      default_cpu:     z.number().int().min(1).max(16).default(1),
+      default_ram_mb:  z.number().int().min(128).max(32768).default(512),
+      default_disk_gb: z.number().int().min(1).max(100).default(2),
+      region:          z.string().min(1).max(64).optional(),
+    }).parse(await c.req.json());
+
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region });
+    if (hostOrErr instanceof Response) return hostOrErr;
+    const host = hostOrErr;
+
+    const tplId = `tpl_${ulid()}`;
+    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
+    const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
+    await db.insert(templates).values({
+      id: tplId,
+      orgId: auth.role === 'admin' ? null : auth.orgId,
+      name: body.name, version: '1.0.0',
+      region: body.region ?? host.region ?? null,
+      kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
+      rootfsPath: expectedRootfs,
+      defaultCpu: body.default_cpu, defaultRamMb: body.default_ram_mb, defaultDiskGb: body.default_disk_gb,
+      state: 'building',
+      image: `git:${body.repo}`.slice(0, 256),
+      entrypoint: null,
+      capture: 'none',
+      captureCondition: null,
+      captureEnv: null,
+      buildLogs: '',
+    });
+    await enqueueHostCommand({
+      hostId: host.id, sandboxId: null,
+      op: 'template.build_from_git',
+      payload: {
+        templateId: tplId, templateName: tplDirName,
+        repo: body.repo, ref: body.ref ?? '', subdir: body.subdir ?? '', dockerfile: body.dockerfile ?? '',
+        token: body.token ?? '',
         sizeMb: body.size_mb ?? 0,
         maxSizeMb: auth.role === 'admin' ? 0 : ORG_MAX_SIZE_MB,
         rootfsPath: expectedRootfs,

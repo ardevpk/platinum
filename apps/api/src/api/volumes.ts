@@ -7,7 +7,8 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
-import { volumes, hosts, auditEvents, sandboxes } from '../db/schema';
+import { volumes, hosts, sandboxes } from '../db/schema';
+import { audit as writeAudit } from '../audit';
 import { eq, and, sql as sqlExpr, desc } from 'drizzle-orm';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { orgScope, waitForCommand } from './_helpers';
@@ -233,14 +234,8 @@ export const volumesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id, state: 'deleted' });
   });
 
-async function audit(auth: AuthCtx, action: string, resourceId: string, c: any) {
-  await db.insert(auditEvents).values({
-    id: `aud_${ulid()}`,
-    orgId: auth.orgId,
-    apiKeyId: auth.apiKeyId,
-    action,
-    resourceType: 'volume',
-    resourceId,
-    ip: c.req.header('x-forwarded-for') ?? 'local',
-  });
+// Thin shim over the central helper so the five call-sites keep their shape.
+// sync: volume lifecycle events keep the committed-before-response guarantee.
+async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any) {
+  await writeAudit(c, action, { resourceType: 'volume', resourceId, sync: true });
 }

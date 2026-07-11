@@ -167,7 +167,7 @@ State: `running → migrating → starting → running` (migration.ts).
 - **CP-signed route hint** (`x-pt-route` + `x-pt-route-sig`): lets the CP gateway pass the route inline so firewalled hosts skip the Postgres lookup; falls back to local DB query.
 - **Subdomain routing**: `<port>-<shortId>.sbx.<dom>` (regex parse, 200 ms route cache).
 - **Auto-resume**: inbound HTTP to a stopped/archived exposed port fires `/resume` and polls until running (`AUTO_RESUME_MS` 30 s).
-- **Token inputs**: `?t=`, `x-pt-token`. Public exposures skip the token. Bad token → 50 ms delay then 404.
+- **Token inputs**: `?t=`, `x-pt-token`, and `x-pt-preview-token` (preview header). Public exposures skip the token. Bad token → 50 ms delay then 404.
 - **Raw-TCP HTTP forward**: hand-parses HTTP/1.1 to accept >16 KiB headers (Bun `fetch` rejects them); `PT_EDGE_MAX_HEADERS_BYTES` (1 MiB). WebSocket upgrade with pre-open buffering (≤4 MiB).
 
 ---
@@ -198,6 +198,7 @@ State: `running → migrating → starting → running` (migration.ts).
 | `PT_HOST_DISK_PRESSURE_PCT` / `PT_VM_DISK_WARN_PCT` / `_CRIT_PCT` | 85 / 85 / 95 | reconciler |
 | `PT_BACKUP_STALE_MULTIPLIER` / `PT_RESTORE_MAX_ATTEMPTS` | 1.5 / 3 | failover |
 | `PT_FAILED_START_TTL_HOURS` / `PT_HOST_EVENTS_RETENTION_DAYS` | 24 / 7 | purges |
+| `PT_AUDIT_RETENTION_DAYS` | 90 | org audit rows purge (0 = keep forever; org-less platform rows always kept) |
 | `PT_HOST_HEALTH_AUTO_DRAIN_ERRORS` | 10 | auto-drain |
 | `PT_CAS_COMPRESS` / `PT_CAS_PARALLELISM` | off / 64 | CAS |
 | `PT_STOP_SNAP_S3` | on (if S3) | cross-host resume |

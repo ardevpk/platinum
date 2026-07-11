@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,7 +96,12 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	defer cancel()
 
 	tStart := time.Now()
-	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{})
+	// Idle-class the chunk read (whole 6-20 GB rootfs) + local-cache writes so a
+	// build's CAS upload can't starve a co-resident guest boot's disk I/O — the
+	// in-process counterpart to the build subprocess ionice (see buildio.go).
+	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{
+		LowerIOPriority: ioprioSetIdleSelf,
+	})
 	if err != nil {
 		log.Printf("[host-agent] chunk-upload failed for template=%s (%v) — template stays host-pinned", templateID, err)
 		return nil
@@ -149,6 +155,11 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
+	// The pulled/built image is only needed for the duration of this build (the
+	// script materializes the ext4 from it). Prune it — and any other unused build
+	// images — as soon as we're done so the image store can't accumulate and fill
+	// the disk (the 2026-07-07 root-disk-full outage). Best-effort, non-fatal.
+	defer prunePodmanImages()
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -167,21 +178,25 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	if script == "" {
 		return "", fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
+	// Serialize against the host build-concurrency cap so a burst of builds can't
+	// form an I/O storm that starves co-resident guest boots (see buildio.go).
+	acquireBuildSlot()
+	defer releaseBuildSlot()
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
+	// nice/ionice the whole build tree to the idle I/O class so its disk I/O can
+	// NEVER starve a booting guest's vsock bring-up (see lowPrioBuildCommand).
 	args := append([]string{"bash", script, image, templateName}, sizeFlags(sizeMb, maxSizeMb)...)
 	if entrypoint != "" {
 		args = append(args, "--entrypoint", entrypoint)
 	}
-	if os.Geteuid() != 0 {
-		args = append([]string{"sudo"}, args...)
-	}
+	args = maybeSudo(args)
 	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
-	cmd := exec.Command(args[0], args[1:]...)
+	cmd := lowPrioBuildCommand(args...)
 	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...). Forward
 	// the env var so the script picks up a custom location if set.
 	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	out, err := cmd.CombinedOutput()
+	out, err := runLowPrioBuild(cmd)
 	logs := redactSecrets(string(out))
 	// Trim to last ~32 KiB so the row insertion in Postgres doesn't fight a giant JSON payload.
 	if len(logs) > 32*1024 {
@@ -208,6 +223,12 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
+	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
+	acquireBuildSlot()
+	defer releaseBuildSlot()
+	// Prune the just-built aec-build/* image (+ any other unused images) once the
+	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
+	defer prunePodmanImages()
 	work, err := os.MkdirTemp("", "aec-build-*")
 	if err != nil {
 		return "", err
@@ -279,12 +300,11 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// per-build bridge setup, which under netavark 1.4.0 intermittently races on
 	// its iptables/nft chains ("Chain already exists") and fails the whole build —
 	// a transient host glitch that then sticks as a cached build_failed template.
-	args := []string{"podman", "build", "--network=host", "-t", localTag, "--no-cache=false", work}
-	if os.Geteuid() != 0 {
-		args = append([]string{"sudo"}, args...)
-	}
-	bcmd := exec.Command(args[0], args[1:]...)
-	bout, berr := bcmd.CombinedOutput()
+	// Idle-class I/O (see lowPrioBuildCommand): podman's layer extraction + overlay
+	// writes must not starve a co-resident guest boot's disk I/O.
+	args := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "--no-cache=false", work)...))
+	bcmd := lowPrioBuildCommand(args...)
+	bout, berr := runLowPrioBuild(bcmd)
 	logs := redactSecrets(dockerfile + "\n\n---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -317,12 +337,10 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	if os.Geteuid() != 0 {
-		sargs = append([]string{"sudo"}, sargs...)
-	}
-	scmd := exec.Command(sargs[0], sargs[1:]...)
+	sargs = maybeSudo(sargs)
+	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	sout, serr := scmd.CombinedOutput()
+	sout, serr := runLowPrioBuild(scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
@@ -344,6 +362,13 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
 func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
+	acquireBuildSlot()
+	defer releaseBuildSlot()
+	// Prune the just-built aec-build/* image (+ any other unused images) once the
+	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
+	// This is the kortix-default base build path.
+	defer prunePodmanImages()
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
 	}
@@ -369,7 +394,9 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if err := os.MkdirAll(ctxDir, 0755); err != nil {
 		return "", err
 	}
-	if out, err := exec.Command("tar", "-xzf", tarPath, "-C", ctxDir).CombinedOutput(); err != nil {
+	// Idle-class I/O: extracting a large build context (baked binaries) is heavy
+	// disk write that must not starve a co-resident guest boot (lowPrioBuildCommand).
+	if out, err := runLowPrioBuild(lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir)); err != nil {
 		return string(out), fmt.Errorf("extract build context: %w: %s", err, out)
 	}
 
@@ -381,12 +408,11 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// 3. podman build.
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
-	bargs := []string{"podman", "build", "--network=host", "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir} // host net — see spec-build (avoids netavark chain race)
-	if os.Geteuid() != 0 {
-		bargs = append([]string{"sudo"}, bargs...)
-	}
-	bcmd := exec.Command(bargs[0], bargs[1:]...)
-	bout, berr := bcmd.CombinedOutput()
+	// host net — see spec-build (avoids netavark chain race). idle I/O class via
+	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
+	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir)...))
+	bcmd := lowPrioBuildCommand(bargs...)
+	bout, berr := runLowPrioBuild(bcmd)
 	logs := redactSecrets("---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -419,12 +445,161 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	if os.Geteuid() != 0 {
-		sargs = append([]string{"sudo"}, sargs...)
-	}
-	scmd := exec.Command(sargs[0], sargs[1:]...)
+	sargs = maybeSudo(sargs)
+	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	sout, serr := scmd.CombinedOutput()
+	sout, serr := runLowPrioBuild(scmd)
+	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
+	if len(logs) > 32*1024 {
+		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
+	}
+	if serr != nil {
+		return logs, fmt.Errorf("rootfs build: %w", serr)
+	}
+	if _, statErr := os.Stat(rootfsPath); statErr != nil {
+		return logs, fmt.Errorf("rootfs missing at %s: %w", rootfsPath, statErr)
+	}
+	return logs, nil
+}
+
+// buildTemplateFromGit clones a PUBLIC git repo and builds it into a template.
+// It mirrors buildTemplateFromContext, but the build context is a shallow clone
+// instead of an S3 tarball, and when the repo has no Dockerfile it falls back to
+// nixpacks (framework auto-detect → generated Dockerfile). Everything from the
+// podman build onward is identical to from-context. No S3 needed to BUILD (the
+// CAS chunk-upload afterwards still needs S3, same as every other build path).
+func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	acquireBuildSlot()
+	defer releaseBuildSlot()
+	defer prunePodmanImages()
+	if err := ensureGuestModulesForBuild(); err != nil {
+		return err.Error(), err
+	}
+	work, err := os.MkdirTemp("", "aec-git-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(work)
+
+	// PRIVATE repos: inject the token as an x-access-token basic-auth user into
+	// the clone URL. cloneURL carries the secret and must NEVER be logged; we log
+	// only the original `repo`. redact() also scrubs the raw token from git output.
+	cloneURL := repo
+	redact := func(s string) string {
+		s = redactSecrets(s)
+		if token != "" {
+			s = strings.ReplaceAll(s, token, "***")
+		}
+		return s
+	}
+	if token != "" {
+		if u, perr := url.Parse(repo); perr == nil && (u.Scheme == "https" || u.Scheme == "http") {
+			u.User = url.UserPassword("x-access-token", token)
+			cloneURL = u.String()
+		}
+	}
+
+	// 1. Shallow single-branch clone. ref empty → the repo's default branch.
+	repoDir := filepath.Join(work, "repo")
+	cloneArgs := []string{"git", "clone", "--depth", "1", "--single-branch"}
+	if ref != "" {
+		cloneArgs = append(cloneArgs, "--branch", ref)
+	}
+	cloneArgs = append(cloneArgs, cloneURL, repoDir)
+	// GIT_TERMINAL_PROMPT=0: never hang waiting for credentials on a private repo.
+	ccmd := lowPrioBuildCommand(cloneArgs...)
+	ccmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cout, cerr := runLowPrioBuild(ccmd)
+	logs := redact("---- git clone (" + repo + ") ----\n" + string(cout))
+	if cerr != nil {
+		return logs, fmt.Errorf("git clone failed (private repo without/with a bad token, or ref missing): %w", cerr)
+	}
+	if token != "" {
+		// Scrub the token from the clone's stored remote so it can't leak into the
+		// build context / image (.git/config would otherwise embed the authed URL).
+		_, _ = runLowPrioBuild(lowPrioBuildCommand("git", "-C", repoDir, "remote", "set-url", "origin", repo))
+	}
+
+	// Build context = repo root, or a subdir for monorepos. Guard against ../ escape.
+	appDir := repoDir
+	if subdir != "" {
+		appDir = filepath.Join(repoDir, subdir)
+		if rel, rerr := filepath.Rel(repoDir, appDir); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return logs, fmt.Errorf("subdir escapes repo: %s", subdir)
+		}
+		if st, serr := os.Stat(appDir); serr != nil || !st.IsDir() {
+			return logs, fmt.Errorf("subdir not found in repo: %s", subdir)
+		}
+	}
+
+	// 2. Choose a Dockerfile: the given path or repo Dockerfile if present, else
+	//    nixpacks framework auto-detect writes one to <appDir>/.nixpacks/Dockerfile.
+	df := dockerfile
+	if df == "" {
+		df = "Dockerfile"
+	}
+	dfPath := filepath.Join(appDir, df)
+	// A repo-provided Dockerfile in a monorepo SUBDIR almost always references
+	// paths from the REPO ROOT (e.g. `COPY apps/web/.next/standalone ./`, `COPY
+	// LICENSE /`), the way `docker build -f apps/web/Dockerfile .` works. So a
+	// repo Dockerfile builds with the repo ROOT as context; only nixpacks (which
+	// scopes to the app dir + emits .nixpacks/ there) builds from the subdir.
+	buildCtx := repoDir
+	if _, serr := os.Stat(dfPath); serr != nil {
+		nixpacks, nerr := exec.LookPath("nixpacks")
+		if nerr != nil {
+			return logs, fmt.Errorf("no %s found in the repo and nixpacks is not installed on this host", df)
+		}
+		// --out writes .nixpacks/Dockerfile + assets without building (podman does
+		// the actual build below, so no docker/podman conflict).
+		nout, nxerr := runLowPrioBuild(lowPrioBuildCommand(nixpacks, "build", appDir, "--out", appDir))
+		logs += "\n---- nixpacks (framework detect) ----\n" + redactSecrets(string(nout))
+		if nxerr != nil {
+			return logs, fmt.Errorf("nixpacks generate: %w", nxerr)
+		}
+		dfPath = filepath.Join(appDir, ".nixpacks", "Dockerfile")
+		buildCtx = appDir
+		if _, e := os.Stat(dfPath); e != nil {
+			return logs, fmt.Errorf("nixpacks produced no Dockerfile")
+		}
+	}
+
+	// 3. podman build — context per the note above (repo root for a Dockerfile).
+	localTag := "aec-build/" + name + ":" + ulidShort()
+	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
+	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, buildCtx)...))
+	bout, berr := runLowPrioBuild(lowPrioBuildCommand(bargs...))
+	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))
+	if berr != nil {
+		if len(logs) > 32*1024 {
+			logs = logs[len(logs)-32*1024:]
+		}
+		return logs, fmt.Errorf("podman build: %w", berr)
+	}
+
+	// 4. Hand the built image to template-from-docker.sh (--skip-pull).
+	scriptCandidates := []string{
+		os.Getenv("PT_TEMPLATE_BUILDER"),
+		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
+		"/opt/platinum/infra/scripts/template-from-docker.sh",
+	}
+	var script string
+	for _, pth := range scriptCandidates {
+		if pth == "" {
+			continue
+		}
+		if _, e := os.Stat(pth); e == nil {
+			script = pth
+			break
+		}
+	}
+	if script == "" {
+		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
+	}
+	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...))
+	scmd := lowPrioBuildCommand(sargs...)
+	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
+	sout, serr := runLowPrioBuild(scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]

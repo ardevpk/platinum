@@ -13,9 +13,12 @@ import { adminRoute } from './api/admin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
+import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { billingRoute } from './api/billing';
+import { auditRoute } from './api/audit';
+import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
@@ -25,7 +28,7 @@ import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader, releaseLeadership } from './leader';
-import { loadConfig, startConfigRefresh } from './config';
+import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { listRuntimes } from './runtimes';
@@ -34,7 +37,7 @@ import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc } from './casGC';
 import {
-  matchSandboxHost, proxySandboxRequest, sandboxDomainConfigured,
+  matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
   touchActivity,
 } from './sandboxProxy';
@@ -86,7 +89,12 @@ app.use('*', ensureErrorCode);
 // Unknown routes return the SAME JSON envelope as every other error — without
 // this, Hono's default 404 is plain text "404 Not Found", so a client that
 // fat-fingers a path gets a parse error instead of {error, code}.
-app.notFound((c: any) => c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.notFound((c: any) => {
+  // Mark route-miss 404s so the audit safety net can tell them apart from a
+  // matched handler that returns 404 (a cross-tenant probe worth auditing).
+  c.set('route_miss', true);
+  return c.json({ error: 'no such route', code: 'not_found' }, 404);
+});
 
 app.onError((err: any, c: any) => {
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
@@ -672,7 +680,7 @@ app.use('*', async (c: any, next: any) => {
   // preflight from a user's app silently 204s and the real request never goes.
   if (c.req.method === 'OPTIONS') {
     const incomingHost = c.req.header('host') ?? '';
-    const isSandboxHost = !!matchSandboxHost(incomingHost);
+    const isSandboxHost = matchProxyHost(incomingHost);
     if (!isSandboxHost) return new Response(null, { status: 204 });
   }
   await next();
@@ -707,7 +715,24 @@ app.all('/api/auth/*', async (c: any) => betterAuth.handler(c.req.raw));
 // handler against the raw body). Must come before the app.use below.
 app.post('/v1/billing/webhook/stripe', stripeWebhookHandler);
 
+// EXPERIMENTAL apps git push-to-deploy — PUBLIC, registered BEFORE the /v1/*
+// authMiddleware (same pattern as Stripe). GitHub authenticates via the
+// X-Hub-Signature-256 HMAC over the raw body, verified in the handler; 404s
+// when flags.apps_enabled is off. Remove this line with the apps feature.
+app.post('/v1/apps/:id/git-push', handleGitPush);
+// GitHub App install redirect target — PUBLIC (GitHub calls it after a user
+// installs the App; the org is carried in a signed state param, verified in the
+// handler). 404s when apps / the App are unconfigured.
+app.get('/v1/apps/github/callback', handleGithubCallback);
+
 app.use('/v1/*', authMiddleware);
+
+// Audit safety net — must sit BETWEEN authMiddleware (needs c.get('auth'))
+// and the spend gate (so the gate's 402 denials are captured as status
+// 'denied'). Any mutating /v1/* request that finishes without an audit()
+// call gets a generic `unaudited_mutation` row — new endpoints can't
+// silently skip auditing. See src/audit.ts for the skip rules.
+app.use('/v1/*', auditSafetyNet);
 
 // Spend-limit gate. When an org is over its hard usage limit, refuse
 // spend-INCREASING requests (POST/PUT/PATCH) with 402. Deliberately NOT a
@@ -782,9 +807,18 @@ app.all('/v1/api-keys/*', (c: any) => c.redirect(c.req.path.replace('/v1/api-key
 app.route('/v1/sandboxes', sandboxesRoute);
 app.route('/v1/templates', templatesRoute);
 app.route('/v1/volumes', volumesRoute);
+// EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
+// the whole namespace 404s BEFORE any apps handler/service/DB query runs —
+// feature invisible, not fingerprintable. Sits after authMiddleware +
+// auditSafetyNet, so apps inherit auth/audit/billing for free. Delete these two
+// lines + the import + the apps/ module + api/apps.ts + the migration to remove.
+app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/v1/apps', appsRoute);
 app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
+app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
 // Identity probe — UI uses this to know what the current token is allowed
 // to do (admin vs org), pick which buttons to render, etc.
@@ -1175,7 +1209,7 @@ const server = Bun.serve({
     // Falls through to the regular API on a non-matching Host.
     if (sandboxDomainConfigured()) {
       const incomingHost = req.headers.get('host') ?? '';
-      if (matchSandboxHost(incomingHost)) {
+      if (matchProxyHost(incomingHost)) {
         // WebSocket upgrade — must be done from the Bun.serve fetch handler
         // (only `srv.upgrade()` has the raw connection). HTTP path
         // (proxySandboxRequest) opens a fresh TCP socket to the host edge
@@ -1446,6 +1480,10 @@ async function gracefulShutdown(signal: string) {
   } else {
     console.log(`[control-plane] drain complete`);
   }
+  // Flush the audit buffer AFTER the drain (in-flight requests keep enqueueing
+  // rows until they finish) and BEFORE the pool closes. Without this, every
+  // blue-green swap drops up to ~2s / 100 rows of audit tail.
+  try { stopAuditFlush(); await flushAudit(); } catch {}
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}

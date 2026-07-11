@@ -549,6 +549,13 @@ export const auditEvents = pgTable('audit_events', {
   resourceId: text('resource_id'),
   metadata: jsonb('metadata').default({}),
   ip: text('ip'),
+  // Actor attribution + outcome, nullable — rows written before these columns
+  // existed (and rows from context-free producers like the Stripe webhook)
+  // legitimately have no value. Readers must treat NULL status as 'ok'.
+  actorUserId: text('actor_user_id'),
+  actorType: text('actor_type'),   // user | api_key | admin_token | system
+  status: text('status'),          // ok | denied | error
+  source: text('source'),          // web | sdk | cli
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgTimeIdx: index('audit_org_time_idx').on(t.orgId, t.createdAt),
@@ -731,3 +738,8 @@ export const leaderLease = pgTable('leader_lease', {
   renewedAt: timestamp('renewed_at', { withTimezone: true }).defaultNow().notNull(),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
 });
+
+// EXPERIMENTAL on-demand app deployment (flag flags.apps_enabled). Self-
+// contained module — re-exported here so drizzle-kit + migrate.ts see the
+// tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
+export { apps, appDeployments } from '../apps/schema';

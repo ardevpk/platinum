@@ -1,0 +1,52 @@
+name: SDK CI
+
+# Fast checks for the client SDKs on every PR / push that touches them:
+#   1. TS↔Python parity  — verify/sdk-parity.sh (both SDKs expose the same surface)
+#   2. builds            — each package builds cleanly (the release path's build step)
+# This is the guard that stops the two SDKs from drifting apart again.
+
+on:
+  pull_request:
+    paths:
+      - 'packages/**'
+      - 'verify/sdk-parity.sh'
+      - 'verify/_parity_*.ts'
+      - 'verify/_parity_*.py'
+      - '.github/workflows/sdk-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/**'
+      - '.github/workflows/sdk-ci.yml'
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Install Python SDK (for import)
+        run: pip install -e packages/sdk-py
+      - name: SDK parity (TS ↔ Python)
+        run: ./verify/sdk-parity.sh
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Build TS packages
+        run: |
+          for p in sdk-ts cli mcp; do
+            echo "── build $p ──"; (cd "packages/$p" && bun install && bun run build)
+          done
+      - name: Build Python package
+        run: |
+          python -m pip install --upgrade build twine
+          (cd packages/sdk-py && python -m build && twine check dist/*)

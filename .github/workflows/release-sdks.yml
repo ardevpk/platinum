@@ -1,0 +1,209 @@
+name: Release SDKs
+
+# Publishes the client packages to npm / PyPI.
+#
+#   platinum-sdk      (packages/sdk-ts)  -> npm   · tag  platinum-sdk-v<X.Y.Z>
+#   platinum-cli      (packages/cli)     -> npm   · tag  platinum-cli-v<X.Y.Z>
+#   platinum-mcp      (packages/mcp)     -> npm   · tag  platinum-mcp-v<X.Y.Z>
+#   platinum-sdk (py) (packages/sdk-py)  -> PyPI  · tag  platinum-sdk-py-v<X.Y.Z>
+#
+# Release flow (per package):
+#   1. bump the version in the package manifest (package.json / pyproject.toml),
+#   2. merge that to main,
+#   3. push a tag matching the package, e.g.  git tag platinum-sdk-v0.2.1 && git push --tags
+# The tag firing this workflow builds, guards, and publishes that one package.
+# The tag's <X.Y.Z> MUST equal the manifest version or the run fails (no silent
+# mismatch). Re-running a tag whose version is already on the registry is a
+# safe no-op (skip-existing), so this never reds on a duplicate.
+#
+# Dry run: Actions ▸ Release SDKs ▸ Run workflow ▸ pick a package, dry_run=true.
+# Builds + packs + validates everything up to (but not including) publish.
+#
+# One-time setup the repo owner must do before the first real publish:
+#   npm  — add repo secret NPM_TOKEN (a granular automation token that can publish
+#          the three unscoped names). Provenance is attached via OIDC (id-token).
+#   PyPI — configure a *trusted publisher* for project "platinum-sdk" pointing at
+#          this repo + workflow file "release-sdks.yml" + environment "pypi".
+#          For the very first upload (project doesn't exist yet) add a *pending*
+#          publisher instead. No PyPI token is stored anywhere (OIDC only).
+#
+# Path-scoping note: this workflow is TAG-triggered, so it never collides with
+# deploy-cp.yml (which triggers on branch pushes touching packages/**).
+
+on:
+  push:
+    tags:
+      - 'platinum-sdk-v*'
+      - 'platinum-cli-v*'
+      - 'platinum-mcp-v*'
+      - 'platinum-sdk-py-v*'
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Which package to build/publish
+        required: true
+        type: choice
+        options: [sdk-ts, cli, mcp, sdk-py]
+      version:
+        description: Version to publish (must match the manifest)
+        required: true
+        type: string
+      dry_run:
+        description: Build + validate only, do not publish
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-sdks-${{ github.ref_name }}-${{ github.event.inputs.package }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      dir: ${{ steps.r.outputs.dir }}
+      registry: ${{ steps.r.outputs.registry }}
+      npm_name: ${{ steps.r.outputs.npm_name }}
+      version: ${{ steps.r.outputs.version }}
+      publish: ${{ steps.r.outputs.publish }}
+    steps:
+      - id: r
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            pkg="${{ github.event.inputs.package }}"
+            ver="${{ github.event.inputs.version }}"
+            [ "${{ github.event.inputs.dry_run }}" = "true" ] && publish=false || publish=true
+          else
+            # Parse "platinum-<pkg>-v<ver>" from the tag. Longest match first so
+            # 'platinum-sdk-py-v*' wins over 'platinum-sdk-v*'.
+            tag="${{ github.ref_name }}"
+            case "$tag" in
+              platinum-sdk-py-v*) pkg=sdk-py; ver="${tag#platinum-sdk-py-v}" ;;
+              platinum-sdk-v*)    pkg=sdk-ts; ver="${tag#platinum-sdk-v}" ;;
+              platinum-cli-v*)    pkg=cli;    ver="${tag#platinum-cli-v}" ;;
+              platinum-mcp-v*)    pkg=mcp;    ver="${tag#platinum-mcp-v}" ;;
+              *) echo "::error::unrecognized tag: $tag"; exit 1 ;;
+            esac
+            publish=true
+          fi
+          case "$pkg" in
+            sdk-ts) dir=packages/sdk-ts; registry=npm;  name=@platinum-dev/sdk ;;
+            cli)    dir=packages/cli;    registry=npm;  name=@platinum-dev/cli ;;
+            mcp)    dir=packages/mcp;    registry=npm;  name=@platinum-dev/mcp ;;
+            sdk-py) dir=packages/sdk-py; registry=pypi; name=platinum-sdk ;;
+            *) echo "::error::unknown package: $pkg"; exit 1 ;;
+          esac
+          echo "dir=$dir"           >> "$GITHUB_OUTPUT"
+          echo "registry=$registry" >> "$GITHUB_OUTPUT"
+          echo "npm_name=$name"     >> "$GITHUB_OUTPUT"
+          echo "version=$ver"       >> "$GITHUB_OUTPUT"
+          echo "publish=$publish"   >> "$GITHUB_OUTPUT"
+          echo "→ pkg=$pkg dir=$dir registry=$registry version=$ver publish=$publish"
+
+  npm:
+    needs: resolve
+    if: needs.resolve.outputs.registry == 'npm'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # provenance attestation
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Build
+        working-directory: ${{ needs.resolve.outputs.dir }}
+        run: |
+          bun install
+          bun run build
+
+      - name: Guard — manifest version matches the tag
+        working-directory: ${{ needs.resolve.outputs.dir }}
+        run: |
+          have=$(node -p "require('./package.json').version")
+          want="${{ needs.resolve.outputs.version }}"
+          [ "$have" = "$want" ] || { echo "::error::package.json version $have != tag version $want"; exit 1; }
+
+      - name: Guard — README is in the tarball
+        working-directory: ${{ needs.resolve.outputs.dir }}
+        run: |
+          npm pack --dry-run --json > /tmp/pack.json
+          node -e '
+            const p = require("/tmp/pack.json")[0];
+            const has = p.files.some(f => /(^|\/)README\.md$/i.test(f.path));
+            if (!has) { console.error("::error::README.md missing from tarball"); process.exit(1); }
+            console.log("README.md present in tarball ✓");
+          '
+
+      - name: Skip if version already published
+        id: pub
+        working-directory: ${{ needs.resolve.outputs.dir }}
+        run: |
+          name="${{ needs.resolve.outputs.npm_name }}"
+          ver="${{ needs.resolve.outputs.version }}"
+          if npm view "$name@$ver" version >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "→ $name@$ver already on npm, skipping publish"
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to npm
+        if: needs.resolve.outputs.publish == 'true' && steps.pub.outputs.already == 'false'
+        working-directory: ${{ needs.resolve.outputs.dir }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # Provenance attestation only works on PUBLIC repos (npm rejects it for
+          # private sources). Enable it automatically if this repo is ever public.
+          PROVENANCE: ${{ github.event.repository.visibility == 'public' && '--provenance' || '' }}
+        run: npm publish $PROVENANCE --access public
+
+      - name: Dry-run summary
+        if: needs.resolve.outputs.publish != 'true'
+        run: echo "DRY RUN — built + validated, did not publish."
+
+  pypi:
+    needs: resolve
+    if: needs.resolve.outputs.registry == 'pypi'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write   # OIDC trusted publishing (no stored token)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build sdist + wheel
+        working-directory: ${{ needs.resolve.outputs.dir }}
+        run: |
+          python -m pip install --upgrade build twine
+          python -m build
+          twine check dist/*
+
+      - name: Guard — manifest version matches the tag
+        working-directory: ${{ needs.resolve.outputs.dir }}
+        run: |
+          have=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          want="${{ needs.resolve.outputs.version }}"
+          [ "$have" = "$want" ] || { echo "::error::pyproject version $have != tag version $want"; exit 1; }
+
+      - name: Publish to PyPI (OIDC trusted publishing)
+        if: needs.resolve.outputs.publish == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: ${{ needs.resolve.outputs.dir }}/dist
+          skip-existing: true
+
+      - name: Dry-run summary
+        if: needs.resolve.outputs.publish != 'true'
+        run: echo "DRY RUN — built + twine-checked, did not publish."
