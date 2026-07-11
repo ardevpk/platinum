@@ -217,17 +217,22 @@ if [ -n "${PT_INTERNAL_IP:-}" ]; then
   echo "PT_INTERNAL_IP=$PT_INTERNAL_IP" >> /etc/platinum/host.env
 fi
 # Observability (all optional, all no-ops in the host-agent until set). Forwarded
-# from the CP env at provision time so a whole fleet inherits one config — set
-# PT_SENTRY_DSN once on the control plane and every host provisioned after it
-# reports errors, tagged by host id + region. Only non-empty values are written.
-for kv in \
-  "PT_SENTRY_DSN=${PT_SENTRY_DSN:-}" \
-  "PT_SENTRY_ENV=${PT_SENTRY_ENV:-}" \
-  "PT_HEARTBEAT_URL=${PT_HEARTBEAT_URL:-}" \
-  "PT_HEARTBEAT_INTERVAL_S=${PT_HEARTBEAT_INTERVAL_S:-}" \
-  "PT_ONFAILURE_URL=${PT_ONFAILURE_URL:-}"; do
-  case "$kv" in *=) ;; *) echo "$kv" >> /etc/platinum/host.env ;; esac
-done
+# from the CP env at provision time (base64-encoded so arbitrary characters can't
+# inject) so a whole fleet inherits one config — set PT_SENTRY_DSN once on the
+# control plane and every host provisioned after it reports errors, tagged by
+# host id + region. A plain PT_* value is still honored for manual runs.
+obs_emit() {  # $1=KEY  $2=plain value  $3=base64 value
+  _v=""
+  [ -n "$3" ] && _v=$(printf %s "$3" | base64 -d 2>/dev/null)
+  [ -z "$_v" ] && _v=$2
+  _v=$(printf %s "$_v" | tr -d '\r\n')   # single line only — never inject env lines
+  [ -n "$_v" ] && printf '%s=%s\n' "$1" "$_v" >> /etc/platinum/host.env
+}
+obs_emit PT_SENTRY_DSN           "${PT_SENTRY_DSN:-}"           "${PT_SENTRY_DSN_B64:-}"
+obs_emit PT_SENTRY_ENV           "${PT_SENTRY_ENV:-}"           "${PT_SENTRY_ENV_B64:-}"
+obs_emit PT_HEARTBEAT_URL        "${PT_HEARTBEAT_URL:-}"        "${PT_HEARTBEAT_URL_B64:-}"
+obs_emit PT_HEARTBEAT_INTERVAL_S "${PT_HEARTBEAT_INTERVAL_S:-}" "${PT_HEARTBEAT_INTERVAL_S_B64:-}"
+obs_emit PT_ONFAILURE_URL        "${PT_ONFAILURE_URL:-}"        "${PT_ONFAILURE_URL_B64:-}"
 # Split-box: wire the proxy on. PT_VSOCK_RPC_TOKEN is a DEDICATED secret (matches
 # the CP's PT_VSOCK_PROXY_TOKEN) so the :18048 exec surface doesn't ride on the
 # shared ADMIN_TOKEN — the host-agent prefers it over ADMIN_TOKEN for the proxy.

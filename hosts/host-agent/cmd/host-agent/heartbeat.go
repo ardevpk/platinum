@@ -18,14 +18,15 @@ import (
 	"context"
 	"net/http"
 	"os"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
 var (
 	heartbeatURL      = os.Getenv("PT_HEARTBEAT_URL")
 	heartbeatInterval = heartbeatIntervalFromEnv()
-	lastHeartbeatUnix int64
+	heartbeatMu       sync.Mutex
+	lastHeartbeat     time.Time // monotonic reading; zero = never sent
 	heartbeatClient   = &http.Client{Timeout: 5 * time.Second}
 )
 
@@ -50,15 +51,15 @@ func maybeHeartbeat(ctx context.Context) {
 	if heartbeatURL == "" {
 		return
 	}
-	now := time.Now().Unix()
-	last := atomic.LoadInt64(&lastHeartbeatUnix)
-	if now-last < int64(heartbeatInterval.Seconds()) {
+	// Throttle on the MONOTONIC clock (time.Since), not wall time — an NTP step
+	// backward must not suppress pings and trip the very alarm this feeds.
+	heartbeatMu.Lock()
+	if !lastHeartbeat.IsZero() && time.Since(lastHeartbeat) < heartbeatInterval {
+		heartbeatMu.Unlock()
 		return
 	}
-	// Claim this tick; if a concurrent caller beat us to it, skip.
-	if !atomic.CompareAndSwapInt64(&lastHeartbeatUnix, last, now) {
-		return
-	}
+	lastHeartbeat = time.Now()
+	heartbeatMu.Unlock()
 	go func() {
 		c, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
