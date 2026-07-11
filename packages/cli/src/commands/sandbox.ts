@@ -1,6 +1,9 @@
 import { defineCommand } from 'citty';
+import { readFileSync, writeFileSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { GLOBAL_ARGS, handler, spinner, note } from '../util';
 import { render, paint, type Column } from '../output';
+import { openUrl } from '../browser';
 import { CliError, type Ctx } from '../context';
 
 const AGE = (iso?: string) => {
@@ -22,7 +25,9 @@ const COLS: Column[] = [
   { key: 'age', header: 'age', get: (r) => AGE(r.createdAt || r.created_at) },
 ];
 
-const TERMINAL_FAIL = new Set(['failed', 'error', 'deleted']);
+// Any *fail*/*error* state (failed, failed-start, error, boot-error…) or a
+// delete is terminal — bail immediately instead of polling until the timeout.
+const isDoomed = (s: string) => s === 'deleted' || /fail|error/i.test(String(s || ''));
 
 // Poll a sandbox until it reaches `state` (or a terminal-failure state), or the
 // deadline elapses. The killer feature for a sandbox CLI.
@@ -33,7 +38,7 @@ async function waitFor(ctx: Ctx, id: string, state: string, timeoutMs: number): 
     for (;;) {
       const sb = await ctx.client.get(`/v1/sandboxes/${id}`);
       if (sb.state === state) return sb;
-      if (TERMINAL_FAIL.has(sb.state)) throw new CliError(`sandbox ${id} reached "${sb.state}" while waiting for "${state}"`);
+      if (isDoomed(sb.state)) throw new CliError(`sandbox ${id} → ${sb.state}${sb.errorMessage ? `: ${sb.errorMessage}` : ''} (waiting for ${state})`, 'check `pt sandbox get` — the host may be unhealthy');
       if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} → ${state} (last: ${sb.state})`, 'raise --timeout, or check `pt sandbox get`');
       sp.update(`waiting for ${id} → ${state}  (now ${sb.state})`);
       await new Promise((r) => setTimeout(r, 1500));
@@ -130,13 +135,179 @@ const expose = defineCommand({
   }),
 });
 
-function lifecycle(name: string, verb: string) {
+// Find a public URL on a sandbox row, whatever the API happens to name the field.
+function previewUrlOf(sb: any, port?: number): string | undefined {
+  const ports: any[] = sb?.ports || sb?.exposedPorts || sb?.exposed_ports || [];
+  if (port) { const m = ports.find((p) => Number(p.port ?? p.targetPort) === port); if (m?.url) return m.url; }
+  if (ports[0]?.url) return ports[0].url;
+  return sb?.previewUrl || sb?.preview_url || sb?.url || undefined;
+}
+
+const open = defineCommand({
+  meta: { name: 'open', description: 'Open a sandbox port URL in the browser (exposes it if a port is given).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, port: { type: 'positional', required: false, description: 'Port to expose + open' } },
+  run: handler(async (ctx, args) => {
+    let url: string | undefined;
+    if (args.port) {
+      const r = await ctx.client.post(`/v1/sandboxes/${args.id}/expose`, { port: Number(args.port) });
+      url = r.url;
+    } else {
+      url = previewUrlOf(await ctx.client.get(`/v1/sandboxes/${args.id}`));
+    }
+    if (!url) throw new CliError('no exposed URL on this sandbox', 'pass a port: `pt sandbox open <id> <port>`');
+    note(ctx, paint.dim('opening ') + url);
+    openUrl(url);
+  }),
+});
+
+// ── files ────────────────────────────────────────────────────────────────
+const REMOTE = /^([^:/]+):(.+)$/;   // <sandbox-id>:/path  (local paths never lead with "id:")
+const readInput = (from?: string): Uint8Array =>
+  new Uint8Array(from ? readFileSync(from) : readFileSync(0));   // fd 0 = stdin
+
+const cp = defineCommand({
+  meta: { name: 'cp', description: 'Copy a file to/from a sandbox: `pt sandbox cp ./f id:/path` or `id:/path ./f`.' },
+  args: { ...GLOBAL_ARGS, src: { type: 'positional', required: true }, dst: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    const src = String(args.src), dst = String(args.dst);
+    const s = REMOTE.exec(src), d = REMOTE.exec(dst);
+    if (s && d) throw new CliError('both paths are remote', 'one side must be local');
+    if (!s && !d) throw new CliError('neither path is remote', 'use id:/path for the sandbox side');
+    if (d) { // upload local → sandbox
+      const [, id, path] = d;
+      const bytes = new Uint8Array(readFileSync(src));
+      await ctx.client.put(`/v1/sandboxes/${id}/files`, bytes, { path });
+      note(ctx, paint.green('✓') + ` ${src} → ${id}:${path} (${bytes.byteLength} B)`);
+    } else { // download sandbox → local
+      const [, id, path] = s!;
+      const buf = await ctx.client.getBuffer(`/v1/sandboxes/${id}/files`, { path });
+      let out = dst;
+      try { if (statSync(dst).isDirectory()) out = join(dst, basename(path)); } catch {}
+      writeFileSync(out, buf);
+      note(ctx, paint.green('✓') + ` ${id}:${path} → ${out} (${buf.byteLength} B)`);
+    }
+  }),
+});
+
+const fsLs = defineCommand({
+  meta: { name: 'ls', description: 'List a directory in a sandbox.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: false, description: 'default /' } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.get(`/v1/sandboxes/${args.id}/files/list`, { path: args.path || '/' });
+    const rows = r.entries || r.files || r;
+    render(rows, ctx.output, [
+      { key: 'name', get: (e) => (e.type === 'dir' || e.isDir ? paint.cyan((e.name || '') + '/') : e.name) },
+      { key: 'size', get: (e) => e.size ?? '-' },
+      { key: 'mode', get: (e) => (e.mode != null ? e.mode.toString(8) : '-') },
+    ]);
+  }),
+});
+const fsRead = defineCommand({
+  meta: { name: 'read', description: 'Print a file from a sandbox to stdout.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    const buf = await ctx.client.getBuffer(`/v1/sandboxes/${args.id}/files`, { path: args.path });
+    process.stdout.write(buf);
+  }),
+});
+const fsWrite = defineCommand({
+  meta: { name: 'write', description: 'Write stdin (or --from file) to a file in a sandbox.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, from: { type: 'string', description: 'Local file to upload (default: stdin)' } },
+  run: handler(async (ctx, args) => {
+    await ctx.client.put(`/v1/sandboxes/${args.id}/files`, readInput(args.from as string | undefined), { path: args.path });
+    note(ctx, paint.green('✓') + ` wrote ${args.path}`);
+  }),
+});
+const fsRm = defineCommand({
+  meta: { name: 'rm', description: 'Delete a path in a sandbox.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true }, recursive: { type: 'boolean', alias: 'r', description: 'Recurse into directories' } },
+  run: handler(async (ctx, args) => {
+    await ctx.client.del(`/v1/sandboxes/${args.id}/files`, { path: args.path, recurse: args.recursive ? 'true' : undefined });
+    note(ctx, paint.green('✓') + ` removed ${args.path}`);
+  }),
+});
+const fsMkdir = defineCommand({
+  meta: { name: 'mkdir', description: 'Create a directory (-p) in a sandbox.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    await ctx.client.post(`/v1/sandboxes/${args.id}/files/mkdir`, {}, { path: args.path });
+    note(ctx, paint.green('✓') + ` mkdir ${args.path}`);
+  }),
+});
+const fsStat = defineCommand({
+  meta: { name: 'stat', description: 'Stat a path in a sandbox.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/files/stat`, { path: args.path }), ctx.output)),
+});
+const fsCmd = defineCommand({
+  meta: { name: 'fs', description: 'Browse + edit a sandbox filesystem (ls/read/write/rm/mkdir/stat).' },
+  subCommands: { ls: fsLs, read: fsRead, write: fsWrite, rm: fsRm, mkdir: fsMkdir, stat: fsStat },
+});
+
+// ── snapshot / fork / clone ────────────────────────────────────────────────
+const snapshot = defineCommand({
+  meta: { name: 'snapshot', description: 'Snapshot a running sandbox (disk + memory).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Snapshot name' } },
+  run: handler(async (ctx, args) => {
+    const sp = spinner('snapshotting');
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/snapshot`, args.name ? { name: args.name } : {}).finally(() => sp.stop());
+    note(ctx, paint.green('✓') + ` snapshot ${r.snapshot_id || r.id || ''}`);
+    render(r, ctx.output);
+  }),
+});
+const snapshots = defineCommand({
+  meta: { name: 'snapshots', description: 'List a sandbox\'s snapshots.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/snapshots`), ctx.output)),
+});
+const fork = defineCommand({
+  meta: { name: 'fork', description: 'Fork a running sandbox into a new one (snapshot + restore).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, name: { type: 'string', description: 'Name for the fork' } },
+  run: handler(async (ctx, args) => {
+    const sp = spinner('forking');
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/fork`, args.name ? { name: args.name } : {}).finally(() => sp.stop());
+    note(ctx, paint.green('✓') + ` forked → ${r.id || ''} ${r.state ? stateColor(r.state) : ''}`);
+    render(r, ctx.output);
+  }),
+});
+const clone = defineCommand({
+  meta: { name: 'clone', description: 'Clone a sandbox from its latest (or a given) snapshot.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'string', description: 'Snapshot id (default: latest)' } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/clone`, args.snapshot ? { snapshot_id: args.snapshot } : {});
+    note(ctx, paint.green('✓') + ` cloned → ${r.id || ''}`);
+    render(r, ctx.output);
+  }),
+});
+
+// ── resize / lifecycle / metrics ──────────────────────────────────────────
+const resize = defineCommand({
+  meta: { name: 'resize', description: 'Resize a stopped sandbox (cpu / ram / disk).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' }, disk: { type: 'string', description: 'Disk in GB' } },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, number> = {};
+    if (args.cpu) body.cpu = Number(args.cpu);
+    if (args.ram) body.ram_mb = Number(args.ram);
+    if (args.disk) body.disk_gb = Number(args.disk);
+    if (!Object.keys(body).length) throw new CliError('nothing to resize', 'pass --cpu, --ram, and/or --disk');
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/resize`, body);
+    note(ctx, paint.green('✓') + ` resized ${args.id}`);
+    render(r, ctx.output);
+  }),
+});
+const metrics = defineCommand({
+  meta: { name: 'metrics', description: 'Show live CPU / memory / disk for a sandbox.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/metrics`), ctx.output)),
+});
+
+function lifecycle(name: string, verb: string, doneVerb = verb) {
   return defineCommand({
-    meta: { name, description: `${verb[0].toUpperCase() + verb.slice(1)} a sandbox.` },
+    meta: { name, description: `${name[0].toUpperCase() + name.slice(1)} a sandbox.` },
     args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
     run: handler(async (ctx, args) => {
       await ctx.client.post(`/v1/sandboxes/${args.id}/${verb}`, {});
-      note(ctx, paint.green('✓') + ` ${verb} ${args.id}`);
+      note(ctx, paint.green('✓') + ` ${doneVerb} ${args.id}`);
     }),
   });
 }
@@ -153,8 +324,11 @@ const rm = defineCommand({
 export const sandboxCommand = defineCommand({
   meta: { name: 'sandbox', description: 'Create and manage sandboxes.' },
   subCommands: {
-    list, ls: list, get, create, exec, wait: waitCmd, expose,
-    stop: lifecycle('stop', 'stop'), start: lifecycle('start', 'start'),
+    list, ls: list, get, create, exec, wait: waitCmd, expose, open,
+    cp, fs: fsCmd,
+    snapshot, snapshots, fork, clone, resize, metrics,
+    stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
+    pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     rm, delete: rm,
   },
 });

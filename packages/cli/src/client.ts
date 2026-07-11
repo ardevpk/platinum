@@ -10,13 +10,18 @@ export class ApiError extends Error {
   }
 }
 
+export interface RequestOpts { query?: Record<string, unknown>; body?: unknown; raw?: boolean | 'buffer' }
+
 export interface Client {
   apiUrl: string;
-  request(method: string, path: string, opts?: { query?: Record<string, unknown>; body?: unknown; raw?: boolean }): Promise<any>;
+  request(method: string, path: string, opts?: RequestOpts): Promise<any>;
   get(path: string, query?: Record<string, unknown>): Promise<any>;
   post(path: string, body?: unknown, query?: Record<string, unknown>): Promise<any>;
+  put(path: string, body?: unknown, query?: Record<string, unknown>): Promise<any>;
   patch(path: string, body?: unknown): Promise<any>;
   del(path: string, query?: Record<string, unknown>): Promise<any>;
+  // Binary-safe download (raw bytes) — used by `pt sandbox cp/fs read`.
+  getBuffer(path: string, query?: Record<string, unknown>): Promise<Buffer>;
 }
 
 const redact = (t?: string) => (t ? t.slice(0, 12) + '…' : '(none)');
@@ -25,25 +30,46 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
   const base = opts.apiUrl.replace(/\/+$/, '');
   const debug = opts.debug ?? !!process.env.PLATINUM_DEBUG;
 
-  async function request(method: string, path: string, o: { query?: Record<string, unknown>; body?: unknown; raw?: boolean } = {}) {
+  async function request(method: string, path: string, o: RequestOpts = {}) {
     const url = new URL(/^https?:\/\//.test(path) ? path : base + (path.startsWith('/') ? path : '/' + path));
     for (const [k, v] of Object.entries(o.query ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
-    const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: 'application/json' };
+    const headers: Record<string, string> = { 'user-agent': `platinum-cli/${VERSION}`, accept: o.raw === 'buffer' ? '*/*' : 'application/json' };
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
-    let bodyStr: string | undefined;
+
+    // Body: raw bytes go up as octet-stream (file uploads); everything else JSON.
+    let bodyInit: string | Uint8Array | undefined;
+    let bodyLog = '';
     if (o.body !== undefined && o.body !== null) {
-      headers['content-type'] = 'application/json';
-      bodyStr = typeof o.body === 'string' ? o.body : JSON.stringify(o.body);
+      if (o.body instanceof Uint8Array) {
+        headers['content-type'] = 'application/octet-stream';
+        bodyInit = o.body;
+        bodyLog = `<${o.body.byteLength} bytes>`;
+      } else {
+        headers['content-type'] = 'application/json';
+        bodyInit = typeof o.body === 'string' ? o.body : JSON.stringify(o.body);
+        bodyLog = bodyInit.slice(0, 500);
+      }
     }
-    if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${url}  auth=${redact(opts.token)}${bodyStr ? `  body=${bodyStr.slice(0, 500)}` : ''}\x1b[0m\n`);
+    if (debug) process.stderr.write(`\x1b[2m[debug] → ${method} ${url}  auth=${redact(opts.token)}${bodyLog ? `  body=${bodyLog}` : ''}\x1b[0m\n`);
     const t0 = Date.now();
     let res: Response;
     try {
-      res = await fetch(url, { method, headers, body: bodyStr });
+      res = await fetch(url, { method, headers, body: bodyInit });
     } catch (e: any) {
       throw new ApiError(0, `network error reaching ${base}: ${e?.message ?? e}`, 'network');
     }
     if (debug) process.stderr.write(`\x1b[2m[debug] ← ${res.status} ${res.statusText} (${Date.now() - t0}ms)\x1b[0m\n`);
+
+    if (o.raw === 'buffer') {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (!res.ok) {
+        let msg = `HTTP ${res.status} ${res.statusText}`, code: string | undefined;
+        try { const j = JSON.parse(buf.toString('utf8')); msg = j.error || j.message || msg; code = j.code; } catch {}
+        throw new ApiError(res.status, String(msg), code, undefined, url.pathname);
+      }
+      return buf;
+    }
+
     const text = await res.text();
     let json: any;
     try { json = text ? JSON.parse(text) : undefined; } catch { json = text; }
@@ -59,7 +85,9 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     request,
     get: (p, q) => request('GET', p, { query: q }),
     post: (p, b, q) => request('POST', p, { body: b, query: q }),
+    put: (p, b, q) => request('PUT', p, { body: b, query: q }),
     patch: (p, b) => request('PATCH', p, { body: b }),
     del: (p, q) => request('DELETE', p, { query: q }),
+    getBuffer: (p, q) => request('GET', p, { query: q, raw: 'buffer' }),
   };
 }
