@@ -23,7 +23,7 @@ name: Release SDKs
 #   npm  — add repo secret NPM_TOKEN (a granular automation token that can publish
 #          the three unscoped names). Provenance is attached via OIDC (id-token).
 #   PyPI — configure a *trusted publisher* for project "platinum-sdk" pointing at
-#          this repo + workflow file "release-sdks.yml" + environment "pypi".
+#          this repo + workflow file "release-sdks.yml", with a BLANK environment.
 #          For the very first upload (project doesn't exist yet) add a *pending*
 #          publisher instead. No PyPI token is stored anywhere (OIDC only).
 #
@@ -173,7 +173,8 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.registry == 'pypi'
     runs-on: ubuntu-latest
-    environment: pypi
+    # No GitHub environment — private repos need admin (and a paid plan) to
+    # create one. Configure the PyPI trusted publisher with a BLANK environment.
     permissions:
       contents: read
       id-token: write   # OIDC trusted publishing (no stored token)
