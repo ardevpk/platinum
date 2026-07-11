@@ -1,6 +1,7 @@
 import { defineCommand } from 'citty';
-import { GLOBAL_ARGS, handler, note } from '../util';
+import { GLOBAL_ARGS, handler, note, spinner } from '../util';
 import { render, paint, type Column } from '../output';
+import { CliError, type Ctx } from '../context';
 
 const st = (s: string) => s === 'ready' ? paint.green(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
 const COLS: Column[] = [
@@ -20,6 +21,77 @@ const get = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/templates/${args.id}`), ctx.output)),
 });
+
+async function waitReady(ctx: Ctx, id: string, timeoutMs: number): Promise<any> {
+  const deadline = Date.now() + timeoutMs;
+  const sp = spinner(`building ${id}`);
+  try {
+    for (;;) {
+      const t = await ctx.client.get(`/v1/templates/${id}`);
+      if (t.state === 'ready') return t;
+      if (/fail|error/.test(String(t.state))) throw new CliError(`template ${id} build ${t.state}`, 'check the build logs in the dashboard');
+      if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} to build (last: ${t.state})`, 'raise --timeout');
+      sp.update(`building ${id}  (${t.state})`);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  } finally { sp.stop(); }
+}
+
+const build = defineCommand({
+  meta: { name: 'build', description: 'Build a template from a container image (--image) or a git repo (--repo).' },
+  args: {
+    ...GLOBAL_ARGS,
+    name: { type: 'positional', required: true, description: 'Template name (lowercase, . _ -)' },
+    image: { type: 'string', description: 'Container image (from-image build)' },
+    repo: { type: 'string', description: 'https git URL (from-git build)' },
+    ref: { type: 'string', description: 'git ref (branch/tag/sha)' },
+    subdir: { type: 'string', description: 'Build context subdir in the repo' },
+    dockerfile: { type: 'string', description: 'Dockerfile path (relative to context)' },
+    token: { type: 'string', description: 'Access token for a private repo' },
+    entrypoint: { type: 'string', description: 'Override entrypoint (from-image)' },
+    cpu: { type: 'string', description: 'default vCPUs' },
+    ram: { type: 'string', description: 'default RAM in MB' },
+    disk: { type: 'string', description: 'default disk in GB' },
+    'size-mb': { type: 'string', description: 'Max rootfs size in MB' },
+    region: { type: 'string', description: 'Pin the build + template to a region' },
+    wait: { type: 'boolean', description: 'Wait until the template is ready' },
+    timeout: { type: 'string', description: 'Wait timeout seconds (default 1800)' },
+  },
+  run: handler(async (ctx, args) => {
+    if (!args.image && !args.repo) throw new CliError('nothing to build from', 'pass --image <ref> or --repo <url>');
+    if (args.image && args.repo) throw new CliError('choose one source', 'either --image or --repo, not both');
+    const body: Record<string, unknown> = { name: args.name };
+    if (args.cpu) body.default_cpu = Number(args.cpu);
+    if (args.ram) body.default_ram_mb = Number(args.ram);
+    if (args.disk) body.default_disk_gb = Number(args.disk);
+    if (args['size-mb']) body.size_mb = Number(args['size-mb']);
+    if (args.region) body.region = args.region;
+
+    let path: string;
+    if (args.image) {
+      path = '/v1/templates/from-image';
+      body.image = args.image;
+      if (args.entrypoint) body.entrypoint = args.entrypoint;
+    } else {
+      path = '/v1/templates/from-git';
+      body.repo = args.repo;
+      if (args.ref) body.ref = args.ref;
+      if (args.subdir) body.subdir = args.subdir;
+      if (args.dockerfile) body.dockerfile = args.dockerfile;
+      if (args.token) body.token = args.token;
+    }
+    const sp = spinner('submitting build');
+    const r = await ctx.client.post(path, body).finally(() => sp.stop());
+    note(ctx, paint.green('✓') + ` build submitted → ${r.id || r.name || args.name} ${r.state ? st(r.state) : ''}`);
+    if (args.wait && r.id && r.state !== 'ready') {
+      const ready = await waitReady(ctx, r.id, Number(args.timeout || 1800) * 1000);
+      note(ctx, paint.green('✓') + ` ${ready.name} is ${st('ready')}`);
+      return render(ready, ctx.output);
+    }
+    render(r, ctx.output);
+  }),
+});
+
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a template.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -27,6 +99,6 @@ const rm = defineCommand({
 });
 
 export const templateCommand = defineCommand({
-  meta: { name: 'template', description: 'Manage VM templates. (Build via `pt api POST /v1/templates/from-image …`.)' },
-  subCommands: { list, ls: list, get, rm, delete: rm },
+  meta: { name: 'template', description: 'Build and manage VM templates.' },
+  subCommands: { list, ls: list, get, build, rm, delete: rm },
 });
