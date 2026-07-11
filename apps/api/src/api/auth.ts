@@ -379,6 +379,44 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(rows);
   })
 
+  // Invitations addressed to the CURRENT USER (by email), across every org —
+  // the inbox side of the invite flow. The org-scoped `/orgs/invites` above lists
+  // invites this org sent; this lists invites *I* received and can act on. Joins
+  // the org name and inviter identity so the dashboard can show "Acme — invited
+  // by Dana". Only live invites: still pending, not expired, and for an org I'm
+  // not already a member of (a stale pending row shouldn't nag someone who joined
+  // via link). Available to any user-scoped session (no owner/admin gate — these
+  // are the caller's own invites).
+  .get('/orgs/invites/received', async (c) => {
+    const auth = c.get('auth');
+    if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    const [u] = await db.select({ email: bauthUser.email })
+      .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
+    if (!u) return c.json([]);
+    const rows = await db.execute<any>(sql`
+      SELECT i.id,
+             i.organization_id AS "orgId",
+             i.role,
+             i.status,
+             i.expires_at      AS "expiresAt",
+             o.name            AS "orgName",
+             o.slug            AS "orgSlug",
+             iu.name           AS "inviterName",
+             iu.email          AS "inviterEmail"
+        FROM bauth_invitation i
+        JOIN bauth_organization o ON o.id = i.organization_id
+        LEFT JOIN bauth_user iu   ON iu.id = i.inviter_id
+       WHERE lower(i.email) = ${u.email.toLowerCase()}
+         AND i.status = 'pending'
+         AND i.expires_at > now()
+         AND NOT EXISTS (
+           SELECT 1 FROM bauth_member m
+            WHERE m.organization_id = i.organization_id
+              AND m.user_id = ${auth.userId})
+       ORDER BY i.expires_at DESC`);
+    return c.json(rows as any[]);
+  })
+
   .post('/orgs/members/invite', async (c) => {
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
@@ -519,6 +557,26 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }, { sync: true });
     const [org] = await db.select().from(bauthOrganization).where(eq(bauthOrganization.id, inv.organizationId)).limit(1);
     return c.json({ orgId: inv.organizationId, orgName: org?.name ?? null, role: inv.role ?? 'member' });
+  })
+
+  // Decline an invite addressed to me. The recipient-side counterpart to the
+  // owner/admin revoke (DELETE /orgs/invites/:id): it flips status to 'rejected'
+  // rather than deleting, so the sending org still sees it was declined. Only the
+  // addressed user may decline — same email guard as accept, so a leaked link
+  // can't let a third party burn someone else's invite.
+  .post('/orgs/invites/:id/decline', async (c) => {
+    const auth = c.get('auth');
+    if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
+    const id = c.req.param('id');
+    const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
+    if (!inv) return c.json({ error: 'invite not found' }, 404);
+    if (inv.status !== 'pending') return c.json({ error: `invite already ${inv.status}` }, 409);
+    const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
+    if (!u || u.email.toLowerCase() !== inv.email.toLowerCase()) {
+      return c.json({ error: `this invite is for ${inv.email} — sign in as that user to decline` }, 403);
+    }
+    await db.update(bauthInvitation).set({ status: 'rejected' }).where(eq(bauthInvitation.id, inv.id));
+    return c.json({ ok: true });
   })
 
   // ── API keys (`pt_live_*`) — programmatic SDK credentials ──────────────

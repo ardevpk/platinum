@@ -462,6 +462,40 @@ body:has(.pt-light) { background: #ffffff; }
 /* .btn-success (green fill) + .btn-danger-solid (red fill) keep their fills —
  * their dark/white text already contrasts on the saturated background. */
 
+/* ── Received-invites banner ────────────────────────────────────────────────
+ * A platinum-purple call-to-action that surfaces org invitations addressed to
+ * the signed-in user. It PULSES (glows) while there are invites the user hasn't
+ * opened yet; once opened the glow stops and it settles to a quiet hairline rim.
+ * Purple is hard-coded (not the brand token) because the dashboard's dark brand
+ * ramp is grey — this accent should read purple in both themes. */
+@keyframes pt-invite-glow {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(124, 58, 237, .70), 0 0 10px rgba(124, 58, 237, .35), 0 0 22px rgba(124, 58, 237, .22); }
+  50%      { box-shadow: 0 0 0 1px rgba(139, 92, 246, .95), 0 0 20px rgba(124, 58, 237, .60), 0 0 44px rgba(124, 58, 237, .45); }
+}
+.invite-banner {
+  background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 50%, #6d28d9 100%);
+  color: #ffffff;
+  border: 0;
+  border-radius: 8px;
+  transition: box-shadow .25s ease, transform .12s ease, filter .12s ease;
+  box-shadow: 0 0 0 1px rgba(124, 58, 237, .40);
+}
+.invite-banner:hover { filter: brightness(1.06); }
+.invite-banner:active { transform: translateY(1px); }
+.invite-banner:focus-visible { outline: 2px solid #a78bfa; outline-offset: 2px; }
+/* glowing = there are unseen invites */
+.invite-banner.is-new { animation: pt-invite-glow 1.8s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .invite-banner.is-new { animation: none; box-shadow: 0 0 0 1px rgba(139, 92, 246, .95), 0 0 20px rgba(124, 58, 237, .5); }
+}
+/* the small count pip on the banner */
+.invite-pip {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 18px; height: 18px; padding: 0 5px;
+  border-radius: 999px; background: rgba(255, 255, 255, .22);
+  font-size: 11px; font-weight: 600; line-height: 1; color: #ffffff;
+}
+
 /* ══════════════════════════════════════════════════════════════════════════
  * EMPTY-STATE ART — floating isometric pieces (from the "ASCII Sandbox Art"
  * Claude Design project, set 4x). Every fill/stroke reads an --ea-* custom
