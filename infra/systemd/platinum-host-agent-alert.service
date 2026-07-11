@@ -11,4 +11,6 @@ Type=oneshot
 EnvironmentFile=-/etc/platinum/host.env
 # POST to a Better Stack incident/alert webhook. No-op when PT_ONFAILURE_URL is
 # unset. `|| true` so a failed alert-post never itself enters a failed state.
-ExecStart=/bin/sh -c 'test -n "$PT_ONFAILURE_URL" && curl -fsS --max-time 10 -X POST "$PT_ONFAILURE_URL" -H "Content-Type: application/json" -d "{\"host\":\"$(hostname)\",\"unit\":\"platinum-host-agent\",\"state\":\"failed\"}" || true'
+# `text` makes the body render directly in a Slack incoming webhook; the extra
+# fields are ignored by Slack and used by Better Stack / generic webhooks.
+ExecStart=/bin/sh -c 'test -n "$PT_ONFAILURE_URL" && curl -fsS --max-time 10 -X POST "$PT_ONFAILURE_URL" -H "Content-Type: application/json" -d "{\"text\":\"🚨 platinum-host-agent entered failed state on $(hostname)\",\"host\":\"$(hostname)\",\"unit\":\"platinum-host-agent\",\"state\":\"failed\"}" || true'
