@@ -1,0 +1,163 @@
+// Error tracking for the Platinum control plane.
+//
+// Ships unhandled exceptions (with stack, tenant, request context) to a
+// Sentry-compatible backend. We run this against Better Stack's Sentry
+// ingest endpoint, but the DSN is vendor-neutral — point PT_SENTRY_DSN at
+// hosted Sentry, GlitchTip, or Better Stack and the code is identical.
+//
+// Design choices that make this fit Platinum rather than a generic bolt-on:
+//
+//   - Errors only, NO transaction/request tracing by default
+//     (tracesSampleRate = 0). server.ts deliberately dropped the per-request
+//     logger middleware because at 600+ req/s it was pure write amplification;
+//     re-adding a span per request would undo that. This layer costs nothing
+//     on the hot path — it fires only when something actually throws. Opt into
+//     perf tracing with PT_SENTRY_TRACES_SAMPLE_RATE if you ever want it.
+//
+//   - Capture is EXPLICIT, at the handful of sites that own an error
+//     (onError, unhandledRejection, uncaughtException). We do NOT monkeypatch
+//     console.error into the transport — that indirection is what turns a
+//     transport hiccup into a feedback loop (a send failure logs an error,
+//     which sends again…). Explicit calls can't spiral.
+//
+//   - The network-flap ignore list is load-bearing here, not cosmetic. On a
+//     public API these are the internet being the internet, not bugs:
+//     the sandbox-proxy dials guests that are constantly booting/dying/reaped
+//     (ECONNREFUSED — a stray one already crashed prod once; see the
+//     uncaughtException note in server.ts), public clients hang up mid-request
+//     (ECONNRESET/EPIPE), and calls to hosts/Postgres/Stripe/S3 time out
+//     (ETIMEDOUT). Without this filter every flap is a fresh "issue" and the
+//     real bugs drown. (Genuinely fatal cases — startup DB-pool exhaustion —
+//     surface via other paths and are not masked.)
+//
+//   - No-op until PT_SENTRY_DSN is set, so this can land and deploy before the
+//     backend source even exists — zero behavior change at empty config.
+
+import * as Sentry from '@sentry/bun';
+
+let enabled = false;
+
+// Headers that must never leave the process. Platinum authenticates hosts with
+// HMAC and bootstraps them with tokens, so the usual auth/cookie set is not
+// enough — strip the platinum-specific carriers too.
+const REDACT_HEADERS = [
+  'authorization',
+  'cookie',
+  'x-api-key',
+  'x-platinum-token',
+  'x-hmac-signature',
+  'x-hmac-timestamp',
+];
+
+/**
+ * Initialize error tracking. Safe to call once at process start; a no-op (with
+ * a one-line log) when PT_SENTRY_DSN is unset. `release` should be the CP
+ * source-version stamp so a spike of errors ties back to the deploy that caused
+ * it — the exact signal we lacked when a code-before-migrate deploy 500'd prod.
+ */
+export function initObservability(opts: { release: string }): void {
+  // Read config at init (not import) time so the process is fully configured
+  // and the module has no import-time side effects.
+  const DSN = process.env.PT_SENTRY_DSN;
+  const ENV = process.env.PT_SENTRY_ENV || process.env.PT_ENV || process.env.NODE_ENV || 'dev';
+  // Errors-only by default. Any value >0 opts into perf tracing (adds a span per
+  // sampled request) — leave at 0 unless you specifically want latency traces.
+  const TRACES_SAMPLE_RATE = Number(process.env.PT_SENTRY_TRACES_SAMPLE_RATE ?? '0');
+
+  if (!DSN) {
+    enabled = false;
+    console.log('[observability] disabled (PT_SENTRY_DSN not set)');
+    return;
+  }
+
+  Sentry.init({
+    dsn: DSN,
+    environment: ENV,
+    release: `control-plane@${opts.release}`,
+    tracesSampleRate: TRACES_SAMPLE_RATE,
+    // Never attach IPs/emails automatically; we enrich with non-PII tenant ids
+    // (orgId, apiKeyId) explicitly at the capture site instead.
+    sendDefaultPii: false,
+
+    // Transport / connectivity churn between the CP, hosts (Tailscale) and
+    // guests (vsock proxy). These are expected and self-healing — not bugs.
+    ignoreErrors: [
+      'ECONNREFUSED',
+      'ECONNRESET',
+      'ETIMEDOUT',
+      'EPIPE',
+      'ENETUNREACH',
+      'EHOSTUNREACH',
+      'AbortError',
+      'The operation was aborted',
+      'socket hang up',
+    ],
+
+    beforeSend(event) {
+      // Scrub request-borne secrets. Only relevant if request data is ever
+      // attached (a future HTTP integration, or PT_SENTRY_TRACES_SAMPLE_RATE>0)
+      // — but redact defensively so the scrubber can't advertise protection it
+      // doesn't deliver. Sentry lowercases header keys, so the list matches.
+      if (event.request) {
+        const headers = event.request.headers as Record<string, string> | undefined;
+        if (headers) for (const h of REDACT_HEADERS) if (headers[h]) headers[h] = '[redacted]';
+        if (event.request.cookies) event.request.cookies = '[redacted]' as any;
+        if (event.request.data != null) event.request.data = '[redacted]' as any;
+      }
+      return event;
+    },
+
+    // Only consulted when tracing is enabled — keep the cheap, high-volume
+    // liveness/scrape endpoints out of the trace stream.
+    beforeSendTransaction(event) {
+      const t = event.transaction ?? '';
+      if (t.includes('/health') || t.includes('/metrics')) return null;
+      return event;
+    },
+  });
+
+  enabled = true;
+  console.log(`[observability] error tracking on (env=${ENV}, release=control-plane@${opts.release}, tracing=${TRACES_SAMPLE_RATE > 0 ? TRACES_SAMPLE_RATE : 'off'})`);
+}
+
+/** Non-PII context attached to a captured error. */
+export interface CaptureContext {
+  orgId?: string;
+  apiKeyId?: string | null;
+  method?: string;
+  path?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Report an exception. No-op when disabled, so call sites don't have to guard.
+ * orgId/apiKeyId become searchable tags (which tenant hit it); everything else
+ * lands as extra context on the event.
+ */
+export function captureException(error: unknown, context?: CaptureContext): void {
+  if (!enabled) return;
+  Sentry.withScope((scope) => {
+    if (context?.orgId) scope.setTag('orgId', context.orgId);
+    if (context?.apiKeyId) scope.setTag('apiKeyId', context.apiKeyId);
+    if (context) {
+      for (const [k, v] of Object.entries(context)) {
+        if (k === 'orgId' || k === 'apiKeyId') continue;
+        scope.setExtra(k, v);
+      }
+    }
+    Sentry.captureException(error);
+  });
+}
+
+/**
+ * Flush buffered events before the process exits. Mirrors the audit-buffer
+ * flush in gracefulShutdown so a blue-green swap doesn't drop the error tail.
+ */
+export async function flushSentry(timeoutMs = 2000): Promise<void> {
+  if (!enabled) return;
+  try {
+    await Sentry.flush(timeoutMs);
+  } catch {
+    /* a flush failure must not block or crash shutdown */
+  }
+}

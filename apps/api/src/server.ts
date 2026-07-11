@@ -36,6 +36,7 @@ import { listRegions } from './regions';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
 import { startWebhookRetryLoop } from './webhookEmitter';
 import { startCasChunkGc, runCasChunkGc } from './casGC';
+import { initObservability, captureException, flushSentry } from './observability';
 import {
   matchSandboxHost, matchProxyHost, proxySandboxRequest, sandboxDomainConfigured,
   resolveSandboxWebSocketUpgrade, openSandboxProxyUpstream, forwardSandboxProxyMessage, closeSandboxProxyUpstream,
@@ -111,6 +112,12 @@ app.onError((err: any, c: any) => {
   const isAuth = m === 'auth';
   if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
+  // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
+  // reaching here is an actual server bug worth an alert.
+  try {
+    const auth = c.get('auth') as AuthCtx | undefined;
+    captureException(err, { method: c.req.method, path, orgId: auth?.orgId, apiKeyId: auth?.apiKeyId });
+  } catch { /* enrichment must never mask the original error */ }
   return c.json({ error: m.slice(0, 500), code: 'internal' }, 500);
 });
 
@@ -148,6 +155,10 @@ const SOURCE_VERSION = (() => {
   return 'boot:' + new Date().toISOString().replace(/[:.]/g, '').slice(0, 15);
 })();
 console.log(`[control-plane] source-version = ${SOURCE_VERSION}`);
+
+// Error tracking. Uses SOURCE_VERSION as the release so an error spike ties
+// back to the deploy that caused it. No-op until PT_SENTRY_DSN is set.
+initObservability({ release: SOURCE_VERSION });
 
 // Write a stable VERSION file once at boot. The tarball endpoint includes
 // it as ./VERSION via tar's filename arg + --transform. Written to /tmp so
@@ -1484,6 +1495,9 @@ async function gracefulShutdown(signal: string) {
   // rows until they finish) and BEFORE the pool closes. Without this, every
   // blue-green swap drops up to ~2s / 100 rows of audit tail.
   try { stopAuditFlush(); await flushAudit(); } catch {}
+  // Flush buffered error events before the pool/process goes away, same reason
+  // as the audit flush above — don't drop the tail on a blue-green swap.
+  try { await flushSentry(); } catch {}
   // Hand off leadership before closing the pool so a standby CP takes over the
   // singleton loops in ~one renew tick instead of waiting out the lease TTL.
   try { await releaseLeadership(); } catch {}
@@ -1503,9 +1517,11 @@ process.on('SIGINT',  () => gracefulShutdown('SIGINT'));
 process.on('unhandledRejection', (reason) => {
   const msg = (reason as any)?.stack ?? (reason as any)?.message ?? String(reason);
   console.error('[control-plane] unhandledRejection — keeping process alive:', msg);
+  try { captureException(reason, { source: 'unhandledRejection' }); } catch {}
 });
 process.on('uncaughtException', (err) => {
   console.error('[control-plane] uncaughtException — keeping process alive:', err?.stack ?? err);
+  try { captureException(err, { source: 'uncaughtException' }); } catch {}
 });
 
 export default server;

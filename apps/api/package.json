@@ -11,6 +11,7 @@
     "db:push": "drizzle-kit push"
   },
   "dependencies": {
+    "@sentry/bun": "^10.65.0",
     "better-auth": "^1.6.11",
     "drizzle-orm": "^0.36.4",
     "hono": "^4.6.14",
