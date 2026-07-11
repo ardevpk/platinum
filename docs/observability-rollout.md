@@ -1,0 +1,123 @@
+# Observability rollout
+
+How to turn on error tracking, uptime, and domain alerts across the control
+plane and the host fleet — and how to verify each one is actually reporting.
+Everything ships **dark**: no env set → no-op, so this is opt-in per surface.
+
+## What's in the stack
+
+| Layer | Catches | Runs on | Sends to |
+|---|---|---|---|
+| **Error tracking** | panics + hand-picked error paths, tagged by service/host/region | CP, edge, every host-agent | Sentry-compatible DSN (Better Stack) |
+| **Domain alert-cron** | stuck spawns, silent hosts, queue backlog, failed-command bursts, disk-full | CP (systemd timer, every 2 min) | `PT_ALERT_WEBHOOK_URL` (Slack / Better Stack) |
+| **Crash-loop alert** | host-agent unit entering `failed` (crash-looped past the restart limit) | every host (systemd `OnFailure=`) | `PT_ONFAILURE_URL` (Slack / webhook) |
+| **Uptime canary** *(optional)* | "polls are flowing" — coarse fleet-liveness ping | every host-agent, throttled | `PT_HEARTBEAT_URL` (Better Stack heartbeat) |
+
+Per-host *down* detection does **not** need a per-host monitor — the alert-cron
+`host_silent` check reads `hosts.last_heartbeat` (updated by each poll) and fires
+when a `ready` host goes quiet. It scales with the fleet for free. `PT_HEARTBEAT_URL`
+is only a coarse "at least one host is polling" canary; skip it if you rely on
+`host_silent` (which you should).
+
+## Environment variables
+
+Error tracking (CP `/etc/platinum.env`; hosts `/etc/platinum/host.env`):
+
+| Var | Default | Notes |
+|---|---|---|
+| `PT_SENTRY_DSN` | *(unset → off)* | one DSN, shared; events are split by a `service` tag |
+| `PT_SENTRY_ENV` | `dev` | `production` / `staging` / `smoke` |
+| `PT_SENTRY_DEBUG` | `0` | `1` logs every envelope + ingest response — use to prove delivery, then unset |
+
+Host-only (`/etc/platinum/host.env`):
+
+| Var | Default | Notes |
+|---|---|---|
+| `PT_HEARTBEAT_URL` | *(unset → off)* | Better Stack heartbeat URL; coarse fleet canary |
+| `PT_HEARTBEAT_INTERVAL_S` | `30` | throttle; the agent pings at most this often |
+| `PT_ONFAILURE_URL` | *(unset → off)* | Slack/webhook for host-agent crash-loop |
+
+Alert-cron (CP `/etc/platinum/alert.env`, `0600`):
+
+| Var | Default | |
+|---|---|---|
+| `PT_ALERT_WEBHOOK_URL` | *(unset → dry-run, prints only)* | Slack incoming webhook or Better Stack |
+| `PT_ALERT_STUCK_PROVISIONING_MIN` | `3` | spawn stuck in `provisioning` this long → critical |
+| `PT_ALERT_HOST_SILENT_MIN` | `3` | `ready` host with no heartbeat this long → critical |
+| `PT_ALERT_QUEUE_BACKLOG_MIN` | `2` | pending command unpicked this long → warning |
+| `PT_ALERT_FAILED_WINDOW_MIN` / `PT_ALERT_FAILED_COUNT` | `5` / `5` | ≥N failed commands in the window → warning |
+| `PT_ALERT_DISK_FULL_PCT` | `90` | `ready` host at ≥N% disk allocation → warning |
+
+## Multi-host: it auto-provisions
+
+Set `PT_SENTRY_DSN` (and optionally `PT_HEARTBEAT_URL` / `PT_ONFAILURE_URL`)
+**once, in the CP's env**. Those values are already in the CP process env, and
+the provisioner (`apps/api/src/api/providers.ts` → `providers/{scaleway,aws}.sh`)
+base64-forwards them over ssh; `host-install.sh` decodes them into the new host's
+`/etc/platinum/host.env`. So **every host provisioned after you set the DSN
+inherits it** — no per-host step. Values are base64'd end-to-end specifically so
+a stray quote/newline can't inject an extra env line or shell metacharacter.
+
+Hosts that predate the DSN don't get it retroactively — add the three lines to
+their `/etc/platinum/host.env` and `systemctl restart platinum-host-agent`, or
+just let them cycle.
+
+## Slack (Path A — Better Stack native)
+
+1. **Error issues + incidents** → Better Stack's built-in Slack integration
+   (Integrations → Slack). No code; Better Stack posts new issues/incidents to
+   your channel.
+2. **Domain alerts + crash-loop** → point `PT_ALERT_WEBHOOK_URL` and
+   `PT_ONFAILURE_URL` at a Slack **incoming webhook** directly. Both payloads
+   carry a top-level `text` field, so Slack renders them as-is; the extra
+   structured fields are ignored by Slack and consumed by Better Stack.
+
+## Verify each surface
+
+**Error tracking (host-agent) — the definitive check.** A gated live test fires
+realistic errors + a guarded panic through the real capture/guard/filter code:
+
+```bash
+GOOS=linux GOARCH=amd64 go test -c -o /tmp/ha.test ./cmd/host-agent/   # build once
+scp /tmp/ha.test <host>:/tmp/ && ssh <host> \
+  "PT_LIVE_SENTRY=1 PT_SENTRY_DEBUG=1 PT_SENTRY_DSN=<dsn> PT_SENTRY_ENV=smoke \
+   PT_SMOKE_HOST_ID=<host_id> PT_SMOKE_REGION=<region> \
+   /tmp/ha.test -test.run TestLiveSentrySmoke -test.v"
+```
+
+Expect `Sending error event [id] to …project: N` per error, exactly one
+`Event dropped due to BeforeSend callback.` (the noise filter working), a fatal
+event for the panic, and `Buffer flushed successfully.` Then check the dashboard
+for `release=host-agent@smoke-*`, `env=smoke`. Remove `/tmp/ha.test` after.
+
+**CP / edge error tracking.** With `PT_SENTRY_DSN` set, an unhandled error is
+reported automatically; `PT_SENTRY_DEBUG=1` in the unit env shows the send.
+
+**Alert-cron (dry-run, no webhook needed).** On the CP host:
+
+```bash
+cd /opt/platinum/apps/api && DATABASE_URL=<url> bun scripts/alert-cron.ts
+```
+
+Prints `metrics={…} alerts=N`; with `PT_ALERT_WEBHOOK_URL` unset it shows the
+payload instead of posting. `systemctl start platinum-alert-cron.service` runs
+the real timer path once.
+
+**Crash-loop alert.** `sudo systemctl start platinum-host-agent-alert.service`
+posts a test payload to `PT_ONFAILURE_URL`. Confirm the unit parsed correctly
+with `systemctl show -p ExecStart --value platinum-host-agent-alert.service` — it
+must call the helper script, **not** an inline `-d "{…}"`. (systemd C-unescapes
+`\"`→`"` in `ExecStart` before `/bin/sh`, which mangles inline JSON into an
+invalid body; the POST lives in `infra/scripts/onfailure-alert.sh` for exactly
+this reason.)
+
+**Uptime canary.** After a restart, `journalctl -u platinum-host-agent` shows
+`[heartbeat] uptime heartbeat enabled (every ~Ns)` and the Better Stack heartbeat
+monitor goes green within one interval.
+
+## Rollback
+
+Every layer is env-gated: unset the relevant var and restart the unit
+(`platinum-control-plane@`, `platinum-host-agent`, or `platinum-alert-cron.timer`)
+to silence it. No schema or code rollback needed — the instrumentation is additive
+and the capture paths are no-ops when the DSN/URL is absent.
