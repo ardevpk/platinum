@@ -1,0 +1,259 @@
+// Exhaustive tests for the error-tracking layer.
+//
+// Strategy: stand up a fake Sentry-ingest HTTP server, point PT_SENTRY_DSN at
+// it, and assert on the *parsed* envelopes the SDK actually sends — shipped
+// events, their tags/extras/redactions, and the client-reports that prove a
+// discarded (ignored) event. The disabled/no-op path is checked in a fresh
+// subprocess so it's a real cold import with no DSN.
+
+import { test, expect, describe, beforeAll, afterAll, beforeEach } from 'bun:test';
+
+// ─── Fake ingest server ──────────────────────────────────────────────────────
+
+interface ParsedEvent {
+  message?: string;
+  exceptionValue?: string;
+  release?: string;
+  environment?: string;
+  tags: Record<string, string>;
+  extra: Record<string, unknown>;
+  requestHeaders?: Record<string, string>;
+  hasUserPii: boolean;
+  raw: any;
+}
+
+let server: ReturnType<typeof Bun.serve>;
+let rawEnvelopes: string[] = [];
+
+function reset() { rawEnvelopes = []; }
+
+function parseItems(): { events: ParsedEvent[]; discarded: number; transactions: any[] } {
+  const events: ParsedEvent[] = [];
+  const transactions: any[] = [];
+  let discarded = 0;
+  for (const env of rawEnvelopes) {
+    const lines = env.split('\n').filter(Boolean);
+    for (let i = 1; i < lines.length; i += 2) {
+      let hdr: any;
+      try { hdr = JSON.parse(lines[i]); } catch { continue; }
+      const payload = lines[i + 1] ?? '';
+      if (hdr.type === 'event') {
+        let p: any; try { p = JSON.parse(payload); } catch { continue; }
+        events.push({
+          message: p.message,
+          exceptionValue: p.exception?.values?.[0]?.value,
+          release: p.release,
+          environment: p.environment,
+          tags: p.tags ?? {},
+          extra: p.extra ?? {},
+          requestHeaders: p.request?.headers,
+          hasUserPii: Boolean(p.user?.ip_address || p.user?.email),
+          raw: p,
+        });
+      } else if (hdr.type === 'transaction') {
+        try { transactions.push(JSON.parse(payload)); } catch {}
+      } else if (hdr.type === 'client_report') {
+        try {
+          const r = JSON.parse(payload);
+          discarded += (r.discarded_events ?? []).reduce((s: number, d: any) => s + (d.quantity ?? 0), 0);
+        } catch {}
+      }
+    }
+  }
+  return { events, discarded, transactions };
+}
+
+// Flush the SDK and give the fake server a beat to record the POST.
+async function settle(o: any) {
+  await o.flushSentry(5000);
+  await Bun.sleep(150);
+}
+
+let obs: typeof import('./observability');
+
+beforeAll(async () => {
+  server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      if (new URL(req.url).pathname.includes('/envelope')) rawEnvelopes.push(await req.text());
+      return new Response('ok', { status: 200 });
+    },
+  });
+  process.env.PT_SENTRY_DSN = `http://deadbeefdeadbeefdeadbeefdeadbeef@127.0.0.1:${server.port}/1`;
+  process.env.PT_SENTRY_ENV = 'test-suite';
+  delete process.env.PT_SENTRY_TRACES_SAMPLE_RATE; // default (errors-only)
+  obs = await import('./observability');
+  obs.initObservability({ release: 'git:testsha123' });
+});
+
+afterAll(() => { server?.stop(true); });
+beforeEach(() => reset());
+
+// ─── Core: an error actually ships ───────────────────────────────────────────
+
+describe('shipping real errors', () => {
+  test('a thrown Error is delivered with its message + stack', async () => {
+    obs.captureException(new Error('boom-unique-marker-A'));
+    await settle(obs);
+    const { events } = parseItems();
+    expect(events).toHaveLength(1);
+    expect(events[0].exceptionValue).toBe('boom-unique-marker-A');
+    expect(events[0].raw.exception.values[0].stacktrace?.frames?.length).toBeGreaterThan(0);
+  });
+
+  test('release is tagged as control-plane@<version>', async () => {
+    obs.captureException(new Error('boom-release'));
+    await settle(obs);
+    expect(parseItems().events[0].release).toBe('control-plane@git:testsha123');
+  });
+
+  test('environment carries through', async () => {
+    obs.captureException(new Error('boom-env'));
+    await settle(obs);
+    expect(parseItems().events[0].environment).toBe('test-suite');
+  });
+
+  test('orgId + apiKeyId become searchable tags; other context lands as extras', async () => {
+    obs.captureException(new Error('boom-ctx'), {
+      orgId: 'org_abc', apiKeyId: 'key_123', path: '/v1/sandboxes', method: 'POST',
+    });
+    await settle(obs);
+    const e = parseItems().events[0];
+    expect(e.tags.orgId).toBe('org_abc');
+    expect(e.tags.apiKeyId).toBe('key_123');
+    expect(e.extra.path).toBe('/v1/sandboxes');
+    expect(e.extra.method).toBe('POST');
+    // ids used as tags should NOT be duplicated into extras
+    expect(e.extra.orgId).toBeUndefined();
+  });
+
+  test('no PII (ip/email) is attached by default', async () => {
+    obs.captureException(new Error('boom-pii'), { orgId: 'org_x' });
+    await settle(obs);
+    expect(parseItems().events[0].hasUserPii).toBe(false);
+  });
+});
+
+// ─── ignoreErrors: the noise filter ──────────────────────────────────────────
+
+describe('ignoreErrors drops expected network/abort noise', () => {
+  const NOISE = [
+    'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE',
+    'ENETUNREACH', 'EHOSTUNREACH', 'AbortError',
+    'The operation was aborted', 'socket hang up',
+  ];
+  for (const pattern of NOISE) {
+    test(`"${pattern}" is discarded, not shipped`, async () => {
+      obs.captureException(new Error(`connection problem: ${pattern} happened`));
+      await settle(obs);
+      const { events, discarded } = parseItems();
+      expect(events).toHaveLength(0);
+      expect(discarded).toBeGreaterThanOrEqual(1);
+    });
+  }
+
+  test('a NON-noise error still ships (filter is not swallowing everything)', async () => {
+    obs.captureException(new Error('TypeError: cannot read property of undefined'));
+    await settle(obs);
+    const { events } = parseItems();
+    expect(events).toHaveLength(1);
+    expect(events[0].exceptionValue).toContain('cannot read property');
+  });
+});
+
+// ─── beforeSend: header redaction ────────────────────────────────────────────
+
+describe('sensitive headers are redacted', () => {
+  const SECRET = ['authorization', 'cookie', 'x-api-key', 'x-platinum-token', 'x-hmac-signature', 'x-hmac-timestamp'];
+  test('each secret header is scrubbed; a normal header survives', async () => {
+    const headers: Record<string, string> = { 'user-agent': 'platinum-cli/1.0', 'x-request-id': 'req_keep' };
+    for (const h of SECRET) headers[h] = 'super-secret-value';
+    // Attach a request with headers via scope, then capture.
+    const Sentry = await import('@sentry/bun');
+    Sentry.withScope((scope) => {
+      scope.setSDKProcessingMetadata({});
+      scope.addEventProcessor((ev) => { ev.request = { headers }; return ev; });
+      Sentry.captureException(new Error('boom-headers'));
+    });
+    await settle(obs);
+    const e = parseItems().events.find(x => x.exceptionValue === 'boom-headers');
+    expect(e).toBeDefined();
+    for (const h of SECRET) expect(e!.requestHeaders?.[h]).toBe('[redacted]');
+    expect(e!.requestHeaders?.['user-agent']).toBe('platinum-cli/1.0');
+    expect(e!.requestHeaders?.['x-request-id']).toBe('req_keep');
+  });
+});
+
+// ─── Robustness: capture must never throw / spiral ───────────────────────────
+
+describe('captureException is crash-proof', () => {
+  test('a non-Error string is accepted', async () => {
+    expect(() => obs.captureException('plain string failure')).not.toThrow();
+    await settle(obs);
+    expect(parseItems().events.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test('null / undefined do not throw', () => {
+    expect(() => obs.captureException(null)).not.toThrow();
+    expect(() => obs.captureException(undefined)).not.toThrow();
+  });
+
+  test('a circular context object does not throw', () => {
+    const circular: any = { a: 1 }; circular.self = circular;
+    expect(() => obs.captureException(new Error('boom-circular'), circular)).not.toThrow();
+  });
+});
+
+describe('transport failure does not crash the caller (no logging spiral)', () => {
+  test('capture + flush against a dead endpoint neither throws nor hangs', async () => {
+    // Re-init against a black-hole port (connection refused) in a subprocess so
+    // this test does not poison the shared server for the others.
+    const script = `
+      const o = await import('${import.meta.dir}/observability.ts');
+      process.env.PT_SENTRY_DSN = 'http://x@127.0.0.1:1/1';
+      o.initObservability({ release: 'git:dead' });
+      o.captureException(new Error('into the void'));
+      await o.flushSentry(1500);
+      console.log('SURVIVED');
+    `;
+    const proc = Bun.spawn(['bun', '-e', script], { stdout: 'pipe', stderr: 'pipe' });
+    const out = await new Response(proc.stdout).text();
+    await proc.exited;
+    expect(out).toContain('SURVIVED');
+    expect(proc.exitCode).toBe(0);
+  });
+});
+
+// ─── Errors-only by default (no per-request tracing) ─────────────────────────
+
+describe('tracing defaults off', () => {
+  test('no transaction envelopes are produced during normal error capture', async () => {
+    obs.captureException(new Error('boom-notrace'));
+    await settle(obs);
+    expect(parseItems().transactions).toHaveLength(0);
+  });
+});
+
+// ─── Disabled / no-op path (fresh cold import, no DSN) ────────────────────────
+
+describe('disabled when PT_SENTRY_DSN is unset', () => {
+  test('init logs disabled and capture/flush are silent no-ops', async () => {
+    const script = `
+      delete process.env.PT_SENTRY_DSN;
+      const o = await import('${import.meta.dir}/observability.ts');
+      o.initObservability({ release: 'git:x' });
+      o.captureException(new Error('should never ship'));
+      await o.flushSentry();
+      console.log('NOOP_OK');
+    `;
+    const proc = Bun.spawn(['bun', '-e', script], {
+      stdout: 'pipe', stderr: 'pipe',
+      env: { ...process.env, PT_SENTRY_DSN: '' },
+    });
+    const out = await new Response(proc.stdout).text();
+    await proc.exited;
+    expect(out).toContain('[observability] disabled');
+    expect(out).toContain('NOOP_OK');
+    expect(proc.exitCode).toBe(0);
+  });
+});
