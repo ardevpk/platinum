@@ -8,6 +8,7 @@
     "start": "bun src/server.ts"
   },
   "dependencies": {
+    "@sentry/bun": "^10.65.0",
     "drizzle-orm": "^0.36.4",
     "postgres": "^3.4.5"
   },
