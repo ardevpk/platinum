@@ -216,6 +216,18 @@ HOSTENV
 if [ -n "${PT_INTERNAL_IP:-}" ]; then
   echo "PT_INTERNAL_IP=$PT_INTERNAL_IP" >> /etc/platinum/host.env
 fi
+# Observability (all optional, all no-ops in the host-agent until set). Forwarded
+# from the CP env at provision time so a whole fleet inherits one config — set
+# PT_SENTRY_DSN once on the control plane and every host provisioned after it
+# reports errors, tagged by host id + region. Only non-empty values are written.
+for kv in \
+  "PT_SENTRY_DSN=${PT_SENTRY_DSN:-}" \
+  "PT_SENTRY_ENV=${PT_SENTRY_ENV:-}" \
+  "PT_HEARTBEAT_URL=${PT_HEARTBEAT_URL:-}" \
+  "PT_HEARTBEAT_INTERVAL_S=${PT_HEARTBEAT_INTERVAL_S:-}" \
+  "PT_ONFAILURE_URL=${PT_ONFAILURE_URL:-}"; do
+  case "$kv" in *=) ;; *) echo "$kv" >> /etc/platinum/host.env ;; esac
+done
 # Split-box: wire the proxy on. PT_VSOCK_RPC_TOKEN is a DEDICATED secret (matches
 # the CP's PT_VSOCK_PROXY_TOKEN) so the :18048 exec surface doesn't ride on the
 # shared ADMIN_TOKEN — the host-agent prefers it over ADMIN_TOKEN for the proxy.
@@ -241,6 +253,10 @@ log "6/7 systemd unit + start"
 install -m 0644 infra/systemd/pt-vms.slice infra/systemd/pt-builds.slice /etc/systemd/system/
 systemctl daemon-reload
 install -m 0644 infra/systemd/platinum-host-agent.service /etc/systemd/system/
+# OnFailure alert unit (oneshot). Referenced by platinum-host-agent.service's
+# OnFailure=; must be present or the failed-state alert silently does nothing.
+# No-op unless PT_ONFAILURE_URL is in host.env.
+install -m 0644 infra/systemd/platinum-host-agent-alert.service /etc/systemd/system/
 mkdir -p /etc/systemd/system/platinum-host-agent.service.d
 cat > /etc/systemd/system/platinum-host-agent.service.d/override.conf <<'OVR'
 [Service]
