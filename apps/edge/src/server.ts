@@ -566,11 +566,11 @@ async function forwardViaRawSocket(opts: {
 process.on('unhandledRejection', (reason) => {
   const msg = (reason as any)?.stack ?? (reason as any)?.message ?? String(reason);
   console.error('[edge] unhandledRejection — keeping process alive:', msg);
-  captureException(reason, { source: 'unhandledRejection' });
+  try { captureException(reason, { source: 'unhandledRejection' }); } catch {}
 });
 process.on('uncaughtException', (err) => {
   console.error('[edge] uncaughtException — keeping process alive:', (err as any)?.stack ?? err);
-  captureException(err, { source: 'uncaughtException' });
+  try { captureException(err, { source: 'uncaughtException' }); } catch {}
 });
 // Drain buffered error events on shutdown, then exit (edge has no other
 // graceful-shutdown path; default signal handling would exit immediately).
