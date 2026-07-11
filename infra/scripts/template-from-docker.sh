@@ -807,6 +807,17 @@ while :; do
 done
 EOF
 chmod +x "$WORK/rfs/sbin/pt-init"
+# Back-compat alias so BOTH entrypoint names always resolve. The guest is booted
+# with `init=/sbin/pt-init` (host-agent main.go). A half-applied dnah→pt rename
+# once shipped templates whose init was named `dnah-init` while boot asked for
+# `pt-init` → kernel "Requested init /sbin/pt-init failed (error -2)" panic loop,
+# surfacing only as the cryptic "in-VM agent didn't respond". Keeping the legacy
+# name a symlink means a rename in EITHER direction can never strand an init.
+ln -sf pt-init "$WORK/rfs/sbin/dnah-init"
+# Never ship a rootfs the kernel will panic on at PID 1: the init we just wrote
+# MUST exist and be executable. Fail the build loudly instead (mirrors the
+# invm-agent + kmod hard guards above).
+[ -x "$WORK/rfs/sbin/pt-init" ] || { echo "[!] FATAL: /sbin/pt-init missing or not executable — refusing to ship a DOA rootfs"; exit 3; }
 
 # /sbin/pt-apply-env — runtime env propagator. Called by the control plane
 # AFTER a warm-pool sandbox is claimed (the VM is already booted with the
