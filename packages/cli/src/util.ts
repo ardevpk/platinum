@@ -21,6 +21,14 @@ export function fail(e: unknown): never {
     process.stderr.write(paint.red('✗ ') + e.message + '\n');
     if (e.hint) process.stderr.write('  ' + paint.dim('→ ' + e.hint) + '\n');
   } else if (e instanceof ApiError) {
+    // A feature-gated namespace 404s wholesale when the feature is off — turn
+    // that into a clear message instead of a bare "no such route".
+    const gated = e.status === 404 && /no such route/i.test(e.message) && /^\/v1\/(volumes|apps)\b/.exec(e.path || '');
+    if (gated) {
+      process.stderr.write(paint.red('✗ ') + `the ${gated[1]} feature isn't enabled for this organization\n`);
+      process.stderr.write('  ' + paint.dim('→ enable it in the dashboard (it can be gated per-org), then retry — the CLI reflects it live') + '\n');
+      process.exit(1);
+    }
     process.stderr.write(paint.red(`✗ (${e.status}) `) + e.message + (e.code ? ' ' + paint.dim(`[${e.code}]`) : '') + '\n');
   } else {
     process.stderr.write(paint.red('✗ ') + ((e as any)?.message ?? String(e)) + '\n');

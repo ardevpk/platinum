@@ -103,7 +103,8 @@ const exec = defineCommand({
     command: { type: 'positional', required: true, description: 'Command to run (quote it)' },
   },
   run: handler(async (ctx, args) => {
-    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/exec`, { cmd: ['sh', '-c', String(args.command)] });
+    const raw = await ctx.client.post(`/v1/sandboxes/${args.id}/exec`, { cmd: ['sh', '-c', String(args.command)] });
+    const r = raw?.result ?? raw ?? {};   // exec wraps its result: { result: { stdout, exit_code } }
     if (r.stdout) process.stdout.write(r.stdout);
     if (r.stderr) process.stderr.write(r.stderr);
     process.exit(typeof r.exit_code === 'number' ? r.exit_code : 0);

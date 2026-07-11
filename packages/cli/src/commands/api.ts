@@ -13,16 +13,24 @@ export const apiCommand = defineCommand({
   meta: { name: 'api', description: 'Make an authenticated request to any API endpoint (e.g. `pt api /v1/sandboxes`).' },
   args: {
     ...GLOBAL_ARGS,
-    endpoint: { type: 'positional', required: true, description: 'Path (/v1/sandboxes) or "METHOD path" (POST /v1/sandboxes)' },
+    endpoint: { type: 'positional', required: true, description: 'Path (/v1/sandboxes), or a METHOD when a path follows' },
+    target: { type: 'positional', required: false, description: 'Path, when the first arg is a METHOD (pt api POST /v1/sandboxes)' },
     method: { type: 'string', alias: 'X', description: 'HTTP method (default GET, or POST when --data is given)' },
     data: { type: 'string', alias: 'd', description: 'JSON body: literal, @file, or - for stdin' },
     query: { type: 'string', description: 'Query string, e.g. "state=running&limit=20"' },
   },
   run: handler(async (ctx, args) => {
-    let path = String(args.endpoint);
+    let path = String(args.endpoint).trim();
     let method = args.method as string | undefined;
-    const m = /^(GET|POST|PUT|PATCH|DELETE|HEAD)\s+(.+)$/i.exec(path.trim());
-    if (m) { method = method || m[1].toUpperCase(); path = m[2]; }
+    if (/^(GET|POST|PUT|PATCH|DELETE|HEAD)$/i.test(path) && args.target) {
+      // `pt api POST /v1/x` — method + path as two positionals.
+      method = method || path.toUpperCase();
+      path = String(args.target);
+    } else {
+      // `pt api "POST /v1/x"` — method + path quoted as one arg.
+      const m = /^(GET|POST|PUT|PATCH|DELETE|HEAD)\s+(.+)$/i.exec(path);
+      if (m) { method = method || m[1].toUpperCase(); path = m[2]; }
+    }
 
     let body: unknown;
     const raw = args.data as string | undefined;
