@@ -4,6 +4,7 @@
 // funnels errors through fail() for consistent, actionable messages.
 import { runMain, defineCommand } from 'citty';
 import { VERSION } from './version';
+import { updateCheck } from './update';
 import { loginCommand, logoutCommand } from './commands/login';
 import { configureCommand } from './commands/configure';
 import { whoamiCommand } from './commands/whoami';
@@ -34,4 +35,5 @@ const main = defineCommand({
   },
 });
 
+updateCheck();   // non-blocking; notifies if a newer pt is out
 runMain(main);

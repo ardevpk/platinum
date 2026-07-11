@@ -4,7 +4,7 @@
 import { VERSION } from './version';
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string, public code?: string, public body?: unknown) {
+  constructor(public status: number, message: string, public code?: string, public body?: unknown, public path?: string) {
     super(message);
     this.name = 'ApiError';
   }
@@ -49,7 +49,7 @@ export function makeClient(opts: { apiUrl: string; token?: string; debug?: boole
     try { json = text ? JSON.parse(text) : undefined; } catch { json = text; }
     if (!res.ok) {
       const msg = (json && typeof json === 'object' && (json.error || json.message)) || `HTTP ${res.status} ${res.statusText}`;
-      throw new ApiError(res.status, String(msg), json?.code, json);
+      throw new ApiError(res.status, String(msg), json?.code, json, url.pathname);
     }
     return o.raw ? text : json;
   }
