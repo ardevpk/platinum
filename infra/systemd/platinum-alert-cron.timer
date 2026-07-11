@@ -1,0 +1,13 @@
+[Unit]
+Description=Run Platinum domain alerts every 2 minutes
+
+[Timer]
+# Every 2 minutes, starting 2 minutes after boot. Persistent=false: if the box
+# was off we don't want a backlog burst of catch-up runs — the next tick is
+# fine (these are point-in-time checks, not a job that must not be missed).
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target
