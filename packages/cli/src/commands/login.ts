@@ -1,14 +1,18 @@
-// `pt login` / `pt logout`. v1 = browser-assisted paste: open the dashboard's
-// API-keys page, user creates a scoped key, pastes it; we verify + store it.
-// (The zero-paste loopback flow — dashboard mints a key and posts it back to a
-// localhost callback — lands next, once the /cli-auth page ships.)
+// `pt login` / `pt logout`. Default: a zero-paste loopback flow — we open the
+// dashboard's /cli-auth page, which (once the user authorizes) mints a scoped
+// key and redirects it back to a localhost server we run for the duration. A
+// `state` nonce guards against CSRF. Falls back to browser-assisted paste when
+// there's no browser (--no-browser / no TTY / --token).
 import { defineCommand } from 'citty';
 import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { hostname } from 'node:os';
 import { GLOBAL_ARGS, handler, ask, note } from '../util';
 import { setToken, deleteToken } from '../auth';
 import { setProfileSettings, resolveSettings } from '../config';
 import { makeClient } from '../client';
-import { CliError } from '../context';
+import { CliError, type Ctx } from '../context';
 import { paint } from '../output';
 
 function openBrowser(url: string): void {
@@ -25,21 +29,68 @@ function dashboardUrl(apiUrl: string): string {
   return apiUrl.replace(/^(https?:\/\/)api\./, '$1').replace(/\/+$/, '');
 }
 
+// Spin a localhost server, open /cli-auth, resolve when the token comes back.
+function loopbackLogin(ctx: Ctx, dash: string): Promise<string> {
+  const state = randomBytes(16).toString('hex');
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const done = (fn: () => void) => { if (!settled) { settled = true; fn(); server.close(); } };
+
+    const server = createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname !== '/callback') { res.writeHead(404); res.end(); return; }
+      const token = u.searchParams.get('token');
+      const ok = u.searchParams.get('state') === state && !!token;
+      res.writeHead(ok ? 200 : 400, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><meta charset=utf8><body style="font-family:ui-monospace,monospace;background:#0a0a0c;color:#e8e8ec;text-align:center;padding-top:5rem">`
+        + (ok
+          ? `<h2 style="color:#34d399">&#10003; Platinum CLI authorized</h2><p style="color:#a1a1aa">You can close this window and return to your terminal.</p><script>setTimeout(()=>window.close(),1200)</script>`
+          : `<h2 style="color:#f87171">Login failed</h2><p style="color:#a1a1aa">State mismatch — re-run <code>pt login</code>.</p>`)
+        + `</body>`);
+      if (ok) done(() => resolve(token!));
+      else done(() => reject(new CliError('login callback failed (state mismatch)')));
+    });
+
+    server.on('error', (e) => done(() => reject(new CliError(`could not start local login server: ${e.message}`))));
+    server.listen(0, '127.0.0.1', () => {
+      const port = (server.address() as { port: number }).port;
+      const cb = `http://127.0.0.1:${port}/callback`;
+      const url = `${dash}/cli-auth?callback=${encodeURIComponent(cb)}&state=${state}&name=${encodeURIComponent(hostname())}`;
+      note(ctx, `Opening ${paint.cyan(dash + '/cli-auth')} to authorize…`);
+      note(ctx, paint.dim(`  if your browser didn't open, visit:\n  ${url}`));
+      openBrowser(url);
+    });
+    setTimeout(() => done(() => reject(new CliError('login timed out after 2 min', 'try `pt login --no-browser` to paste a key'))), 120_000);
+  });
+}
+
 export const loginCommand = defineCommand({
-  meta: { name: 'login', description: 'Authenticate the CLI (opens the dashboard to create a key).' },
-  args: { ...GLOBAL_ARGS, token: { type: 'string', description: 'Paste an existing pt_live_ key instead of the browser flow' } },
+  meta: { name: 'login', description: 'Authenticate the CLI (opens the browser; no copy-paste needed).' },
+  args: {
+    ...GLOBAL_ARGS,
+    token: { type: 'string', description: 'Use an existing pt_live_ key instead of the browser flow' },
+    'no-browser': { type: 'boolean', description: 'Skip the browser; paste a key created in the dashboard' },
+  },
   run: handler(async (ctx, args) => {
     const profile = ctx.profile;
     const s = resolveSettings({ profile, apiUrl: args['api-url'], output: args.output });
+    const dash = dashboardUrl(s.apiUrl);
+
     let token = (args.token as string | undefined)?.trim();
     if (!token) {
-      if (ctx.noInput) throw new CliError('no token provided', 'pass --token pt_live_…, or run in a TTY');
-      const keysUrl = `${dashboardUrl(s.apiUrl)}/dashboard#apikeys`;
-      note(ctx, `Opening ${paint.cyan(keysUrl)}\n  Create an API key there, then paste it below.`);
-      openBrowser(keysUrl);
-      token = (await ask('Paste your pt_live_ key: ')).trim();
+      const canBrowser = !ctx.noInput && !args['no-browser'] && !process.env.SSH_CONNECTION;
+      if (canBrowser) {
+        token = await loopbackLogin(ctx, dash);
+      } else {
+        if (ctx.noInput) throw new CliError('no token provided', 'pass --token pt_live_…, or run in a TTY');
+        const keysUrl = `${dash}/dashboard#apikeys`;
+        note(ctx, `Create an API key at ${paint.cyan(keysUrl)}, then paste it below.`);
+        openBrowser(keysUrl);
+        token = (await ask('Paste your pt_live_ key: ')).trim();
+      }
     }
     if (!token) throw new CliError('an API key is required');
+
     const me = await makeClient({ apiUrl: s.apiUrl, token }).get('/v1/auth/me')
       .catch(() => { throw new CliError('that key was rejected', 'copy it whole; check it is not revoked or expired'); });
     const where = setToken(profile, token);
