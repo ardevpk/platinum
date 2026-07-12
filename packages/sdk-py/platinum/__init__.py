@@ -1027,3 +1027,11 @@ class Template:
             {"id": tid, "name": name, "state": "building"},
             f"Template.build: template {tid} still building after {wait_ms}ms "
             f"(build continues server-side; poll templates.get('{tid}'))")
+
+
+# ── async client ──────────────────────────────────────────────────────────
+# Imported last so platinum.aio can reference every name defined above (this
+# module is already in sys.modules and fully populated at this point).
+from .aio import AsyncPlatinum, AsyncSandbox  # noqa: E402
+
+__all__ += ["AsyncPlatinum", "AsyncSandbox"]
