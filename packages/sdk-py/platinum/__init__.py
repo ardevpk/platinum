@@ -31,7 +31,13 @@ from typing import Any, Dict, List, Optional, Union
 
 import httpx
 
-__all__ = ["Platinum", "Sandbox", "Template", "PlatinumError", "ExecResult"]
+__all__ = [
+    "Platinum", "Sandbox", "Template", "ExecResult",
+    # errors
+    "PlatinumError", "ValidationError", "AuthenticationError", "ForbiddenError",
+    "NotFoundError", "ConflictError", "RateLimitError", "ServerError",
+    "PlatinumTimeoutError", "PlatinumConnectionError",
+]
 
 # Default per-request timeout (seconds). Share/file bulk I/O overrides per call.
 _DEFAULT_TIMEOUT = 60.0
@@ -41,13 +47,104 @@ _Bytes = Union[bytes, bytearray, str]
 
 
 class PlatinumError(Exception):
-    """Raised on any non-2xx response, or on a client-side terminal condition
-    (status=0 for the latter, e.g. a wait timeout or a terminal sandbox state)."""
+    """Base class for everything the SDK raises.
 
-    def __init__(self, status: int, body: Any, message: str):
+    Raised directly on client-side terminal conditions (status=0 — e.g. a wait
+    timeout or a terminal sandbox state); HTTP failures raise the matching
+    subclass below. ``.code`` carries the API's machine-readable error code
+    (e.g. ``sandbox_not_running``) — the API guarantees one on every error body.
+    """
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = None):
         super().__init__(message)
         self.status = status
         self.body = body
+        self.code = code
+
+
+class ValidationError(PlatinumError):
+    """400/422 — request body or params failed validation. ``body`` carries the
+    API's structured detail (zod issues)."""
+
+
+class AuthenticationError(PlatinumError):
+    """401 — missing/invalid/revoked API key."""
+
+
+class ForbiddenError(PlatinumError):
+    """403 — authenticated but not allowed (scope or role)."""
+
+
+class NotFoundError(PlatinumError):
+    """404 — sandbox/template/resource does not exist (or was deleted)."""
+
+
+class ConflictError(PlatinumError):
+    """409 — valid request, wrong state (``sandbox_not_running``, name taken,
+    operation already in progress). Branch on ``.code``."""
+
+
+class RateLimitError(PlatinumError):
+    """429 — rate limited. The SDK never auto-retries (by contract); back off
+    using ``retry_after_seconds`` when the server provided it."""
+
+    def __init__(self, status: int, body: Any, message: str, code: Optional[str] = None,
+                 retry_after_seconds: Optional[int] = None):
+        super().__init__(status, body, message, code)
+        self.retry_after_seconds = retry_after_seconds
+
+
+class ServerError(PlatinumError):
+    """5xx — the API or data plane failed; the request may or may not have
+    taken effect."""
+
+
+class PlatinumTimeoutError(PlatinumError):
+    """Client-side timeout — the HTTP request hit the SDK's own deadline, or a
+    wait helper (wait_running/wait_state/Template.build) expired. status == 0."""
+
+    def __init__(self, body: Any, message: str, code: str = "client_timeout"):
+        super().__init__(0, body, message, code)
+
+
+class PlatinumConnectionError(PlatinumError):
+    """Transport failure — DNS, refused connection, TLS, socket reset.
+    status == 0; ``__cause__`` carries the underlying httpx error."""
+
+    def __init__(self, body: Any, message: str):
+        super().__init__(0, body, message, "connection_error")
+
+
+def _error_from_response(method: str, path: str, status: int, body: Any,
+                         retry_after_seconds: Optional[int] = None) -> PlatinumError:
+    """Build the right subclass for an HTTP status, folding the API's ``code``
+    and human message into str(err) so a bare log line is actionable."""
+    code = body.get("code") if isinstance(body, dict) else None
+    detail = None
+    if isinstance(body, dict):
+        detail = body.get("error") or body.get("message")
+    elif isinstance(body, str) and body:
+        detail = body[:300]
+    message = f"{method} {path} -> {status}"
+    if code:
+        message += f" [{code}]"
+    if detail and isinstance(detail, str):
+        message += f": {detail}"
+    if status in (400, 422):
+        return ValidationError(status, body, message, code)
+    if status == 401:
+        return AuthenticationError(status, body, message, code)
+    if status == 403:
+        return ForbiddenError(status, body, message, code)
+    if status == 404:
+        return NotFoundError(status, body, message, code)
+    if status == 409:
+        return ConflictError(status, body, message, code)
+    if status == 429:
+        return RateLimitError(status, body, message, code, retry_after_seconds)
+    if status >= 500:
+        return ServerError(status, body, message, code)
+    return PlatinumError(status, body, message, code)
 
 
 @dataclass
@@ -69,14 +166,21 @@ class ExecResult:
 
 class Platinum:
     def __init__(self, token: Optional[str] = None, api_url: Optional[str] = None,
-                 timeout: float = _DEFAULT_TIMEOUT):
+                 timeout: float = _DEFAULT_TIMEOUT,
+                 transport: Optional[httpx.BaseTransport] = None):
+        """``transport`` injects an httpx transport (e.g. ``httpx.MockTransport``
+        in tests) — the counterpart of the TS SDK's ``fetch`` option."""
         self.token = token or os.environ.get("PT_TOKEN")
         if not self.token:
             raise ValueError("Platinum(token=...) or PT_TOKEN env required")
         self.api_url = (api_url or os.environ.get("PT_API_URL") or "http://127.0.0.1:3000").rstrip("/")
         # No retries: httpx.Client does not retry by default, and we never wrap
         # it in a retrying transport — the no-auto-retry / no-429-retry contract.
-        self._http = httpx.Client(timeout=timeout, headers={"authorization": f"Bearer {self.token}"})
+        # follow_redirects matches fetch() in the TS SDK, so a 307/308 from the
+        # API is transparent instead of surfacing as an exception.
+        self._http = httpx.Client(timeout=timeout, follow_redirects=True,
+                                  headers={"authorization": f"Bearer {self.token}"},
+                                  transport=transport)
         self.sandboxes = _Sandboxes(self)
         self.templates = _Templates(self)
         self.regions = _Regions(self)
@@ -99,8 +203,10 @@ class Platinum:
                 raw: bool = False,
                 timeout: Optional[float] = None) -> Any:
         """Issue a raw request. Returns parsed JSON, or raw ``bytes`` when
-        ``raw=True``. Drops ``None``/empty query values. Raises PlatinumError
-        on any status >= 300."""
+        ``raw=True``. Drops ``None``/empty query values. Redirects are followed
+        (like fetch in the TS SDK); any status >= 400 raises the matching
+        PlatinumError subclass, and transport failures raise
+        PlatinumTimeoutError / PlatinumConnectionError."""
         kwargs: dict = {}
         if json is not None:
             kwargs["json"] = json
@@ -112,18 +218,27 @@ class Platinum:
                 kwargs["params"] = params
         if timeout is not None:
             kwargs["timeout"] = timeout
-        r = self._http.request(method, self.api_url + path, **kwargs)
+        try:
+            r = self._http.request(method, self.api_url + path, **kwargs)
+        except httpx.TimeoutException as e:
+            raise PlatinumTimeoutError(
+                None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
+        except httpx.HTTPError as e:
+            raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+        if r.status_code >= 400:
+            try:
+                body: Any = r.json()
+            except Exception:
+                body = r.text
+            ra = r.headers.get("retry-after")
+            retry_after = int(ra) if ra and ra.isdigit() else None
+            raise _error_from_response(method, path, r.status_code, body, retry_after)
         if raw:
-            if r.status_code >= 300:
-                raise PlatinumError(r.status_code, r.text, f"{method} {path} -> {r.status_code}")
             return r.content
         try:
-            body: Any = r.json()
+            return r.json()
         except Exception:
-            body = r.text
-        if r.status_code >= 300:
-            raise PlatinumError(r.status_code, body, f"{method} {path} -> {r.status_code}")
-        return body
+            return r.text
 
     # Backward-compatible internal alias.
     def _req(self, method: str, path: str, json: Optional[dict] = None) -> Any:

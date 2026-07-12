@@ -171,13 +171,16 @@ export interface ShareInfo       { guest_mount: string; sandbox_id: string; fs_t
 
 export interface RegionInfo { region: string; hosts: number; }
 
-class PlatinumError extends Error {
-  constructor(public readonly status: number, public readonly body: unknown, message: string) {
-    super(message);
-    this.name = 'PlatinumError';
-  }
-}
-export { PlatinumError };
+// Typed error hierarchy lives in ./errors — PlatinumError remains the base
+// class of everything the SDK throws.
+import {
+  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError, errorFromResponse,
+} from './errors';
+export {
+  PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
+  NotFoundError, ConflictError, RateLimitError, ServerError,
+  PlatinumTimeoutError, PlatinumConnectionError,
+} from './errors';
 
 // ───────────────────────── client ─────────────────────────
 
@@ -206,8 +209,10 @@ export class Platinum {
     body?: unknown,
     opts?: { timeoutMs?: number; rawBody?: Uint8Array | string | ArrayBuffer | Blob; rawResponse?: boolean; query?: Record<string, string | number | boolean | undefined> },
   ): Promise<T> {
+    const timeoutMs = opts?.timeoutMs ?? this.timeoutMs;
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), opts?.timeoutMs ?? this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, timeoutMs);
     try {
       const q = opts?.query
         ? '?' + Object.entries(opts.query)
@@ -227,12 +232,26 @@ export class Platinum {
         headers['content-type'] = 'application/json';
         payload = JSON.stringify(body);
       }
-      const res = await this._fetch(this.apiUrl + path + q, { method, headers, body: payload, signal: ctl.signal });
+      let res: Response;
+      try {
+        res = await this._fetch(this.apiUrl + path + q, { method, headers, body: payload, signal: ctl.signal });
+      } catch (e: unknown) {
+        // Transport never yields a Response: our own timer fired (abort), or the
+        // connection itself failed (DNS/refused/TLS). Both become typed errors so
+        // callers only ever deal with the PlatinumError family.
+        if (timedOut) {
+          throw new PlatinumTimeoutError(undefined, `${method} ${path} timed out after ${timeoutMs}ms (client-side)`);
+        }
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new PlatinumConnectionError(undefined, `${method} ${path} failed: ${msg}`, e);
+      }
       if (opts?.rawResponse) return res as unknown as T;
       const text = await res.text();
       const parsed = text ? safeParse(text) : null;
       if (!res.ok) {
-        throw new PlatinumError(res.status, parsed ?? text, `${method} ${path} → ${res.status}`);
+        const ra = res.headers?.get?.('retry-after');
+        const retryAfter = ra != null && /^\d+$/.test(ra) ? parseInt(ra, 10) : undefined;
+        throw errorFromResponse(method, path, res.status, parsed ?? text, retryAfter);
       }
       return parsed as T;
     } finally {
