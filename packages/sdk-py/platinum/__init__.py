@@ -24,6 +24,7 @@ a 429 or a failed create is surfaced to the caller, never silently retried.
 from __future__ import annotations
 
 import base64
+import json as _json
 import os
 import time
 from dataclasses import dataclass, field
@@ -551,11 +552,49 @@ class Sandbox:
                           duration_ms=r.get("duration_ms"), lang=r.get("lang"))
 
     # ── networking ──
-    def expose(self, port: int) -> dict:
-        return self._c.request("POST", f"/v1/sandboxes/{self.id}/expose", json={"port": port})
+    def expose(self, port: int, public: Optional[bool] = None,
+               ttl_seconds: Optional[int] = None) -> dict:
+        """POST /:id/expose — publish a port through the edge proxy. Default is
+        a private HMAC-token URL; ``public=True`` skips the token.
+        ``ttl_seconds`` bounds how long the signed URL stays valid."""
+        return self._c.request("POST", f"/v1/sandboxes/{self.id}/expose",
+                               json=_compact({"port": port, "public": public,
+                                              "ttl_seconds": ttl_seconds}))
 
     def unexpose(self, port: int) -> None:
         self._c.request("DELETE", f"/v1/sandboxes/{self.id}/expose/{port}")
+
+    def revoke_expose_token(self, token: str, reason: Optional[str] = None) -> dict:
+        """POST /:id/expose/revoke — kill ONE leaked preview token without
+        tearing down the port (other clients' tokens keep working)."""
+        return self._c.request("POST", f"/v1/sandboxes/{self.id}/expose/revoke",
+                               json=_compact({"token": token, "reason": reason}))
+
+    def set_egress_policy(self, mode: str, cidrs: List[str]) -> dict:
+        """POST /:id/egress-policy — outbound network policy (nftables on the
+        host). ``mode`` names the LIST's role, not the default verdict:
+        'allow' → listed CIDRs are BLOCKED, everything else allowed (deny-list);
+        'deny'  → listed CIDRs are ALLOWED, everything else blocked (allow-list).
+        Kill all egress: mode='deny', cidrs=[] (or mode='allow', ['0.0.0.0/0'])."""
+        return self._c.request("POST", f"/v1/sandboxes/{self.id}/egress-policy",
+                               json={"mode": mode, "cidrs": cidrs})
+
+    def add_ssh_keys(self, keys: List[str]) -> dict:
+        """POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys."""
+        return self._c.request("POST", f"/v1/sandboxes/{self.id}/ssh-keys", json={"keys": keys})
+
+    # ── observability ──
+    def metrics(self) -> dict:
+        """GET /:id/metrics — allocated resources + live cpu/mem/disk
+        utilisation (live values are None until the first heartbeat sample,
+        ~30s after start)."""
+        return self._c.request("GET", f"/v1/sandboxes/{self.id}/metrics")
+
+    def usage(self, since_ms: Optional[int] = None) -> dict:
+        """GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours,
+        cost) plus live utilisation; ``since_ms`` bounds the window."""
+        return self._c.request("GET", f"/v1/sandboxes/{self.id}/usage",
+                               query={"since_ms": since_ms})
 
     def __repr__(self) -> str:
         return f"<Sandbox id={self.id}>"
@@ -568,16 +607,94 @@ class _SandboxFiles:
         self._c = sbx._c
         self._id = sbx.id
 
-    def read(self, path: str) -> bytes:
+    def read(self, path: str, timeout: Optional[float] = None) -> bytes:
         return self._c.request("GET", f"/v1/sandboxes/{self._id}/files",
-                               query={"path": path}, raw=True)
+                               query={"path": path}, raw=True, timeout=timeout)
 
-    def write(self, path: str, body: _Bytes) -> None:
+    def write(self, path: str, body: _Bytes, timeout: Optional[float] = None) -> None:
         self._c.request("PUT", f"/v1/sandboxes/{self._id}/files",
-                        query={"path": path}, content=body)
+                        query={"path": path}, content=body, timeout=timeout)
 
-    def delete(self, path: str) -> None:
-        self._c.request("DELETE", f"/v1/sandboxes/{self._id}/files", query={"path": path})
+    def delete(self, path: str, recurse: bool = False) -> None:
+        self._c.request("DELETE", f"/v1/sandboxes/{self._id}/files",
+                        query={"path": path, "recurse": "true" if recurse else None})
+
+    def exists(self, path: str) -> bool:
+        """stat() that answers False instead of raising NotFoundError."""
+        try:
+            self._c.request("GET", f"/v1/sandboxes/{self._id}/files/stat", query={"path": path})
+            return True
+        except PlatinumError as e:
+            if e.status == 404:
+                return False
+            raise
+
+    def find(self, path: str, pattern: str, max: Optional[int] = None) -> List[str]:
+        """GET /:id/files/find — filenames under ``path`` matching a glob
+        (whatever ``find -name`` accepts). Returns matched paths."""
+        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/find",
+                            query={"path": path, "pattern": pattern, "max": max})
+        return r.get("matches") or []
+
+    def grep(self, path: str, pattern: str, max: Optional[int] = None) -> List[str]:
+        """GET /:id/files/grep — recursive content search. Returns one
+        ``file:line:content`` string per match."""
+        r = self._c.request("GET", f"/v1/sandboxes/{self._id}/files/grep",
+                            query={"path": path, "pattern": pattern, "max": max})
+        return r.get("lines") or []
+
+    def replace(self, path: str, find: str, replace: str, glob: str = "*") -> dict:
+        """POST /:id/files/replace — in-place ``sed -E`` find/replace across
+        files under ``path`` (``glob`` restricts which files)."""
+        return self._c.request("POST", f"/v1/sandboxes/{self._id}/files/replace",
+                               json={"path": path, "find": find, "replace": replace, "glob": glob})
+
+    def watch(self, path: str, interval_ms: Optional[int] = None, max_seconds: int = 300):
+        """Generator of file-change events under ``path``. Yields dicts:
+        ``{"event": "ready"|"heartbeat", "data": str}`` and
+        ``{"event": "change", "data": {"ts", "type", "path"}}``. Ends after
+        ``max_seconds`` (server-side); break out of the loop to stop early.
+
+            for ev in sbx.files.watch("/workspace", max_seconds=60):
+                if ev["event"] == "change":
+                    print(ev["data"]["path"])
+        """
+        params: Dict[str, Any] = {"path": path, "max_seconds": max_seconds}
+        if interval_ms is not None:
+            params["interval_ms"] = interval_ms
+        route = f"/v1/sandboxes/{self._id}/files/watch"
+        try:
+            with self._c._http.stream("GET", self._c.api_url + route, params=params,
+                                      timeout=max_seconds + 30.0) as r:
+                if r.status_code >= 400:
+                    r.read()
+                    try:
+                        body: Any = r.json()
+                    except Exception:
+                        body = r.text
+                    raise _error_from_response("GET", route, r.status_code, body)
+                event, data_lines = "message", []  # type: str, List[str]
+                for line in r.iter_lines():
+                    if line == "":
+                        data = "\n".join(data_lines)
+                        if event == "error":
+                            raise PlatinumError(0, data, f"files.watch: {data}", "watch_error")
+                        if event == "change":
+                            try:
+                                yield {"event": "change", "data": _json.loads(data)}
+                            except ValueError:
+                                pass
+                        elif event in ("ready", "heartbeat"):
+                            yield {"event": event, "data": data}
+                        event, data_lines = "message", []
+                    elif line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].strip())
+        except httpx.TimeoutException as e:
+            raise PlatinumTimeoutError(None, f"GET {route} timed out client-side") from e
+        except httpx.HTTPError as e:
+            raise PlatinumConnectionError(None, f"GET {route} failed: {e}") from e
 
     def list(self, path: str) -> list:
         # API returns {ok, entries?}; unwrap to the entries list (or []).

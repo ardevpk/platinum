@@ -231,6 +231,13 @@ export interface ShareInfo {
   max_put_bytes?: number;
 }
 
+/** One event from files.watch(). 'ready' fires once the server has armed the
+ *  baseline (safe to create files from then on); 'change' carries the changed
+ *  path; 'heartbeat' ticks every poll interval. */
+export type WatchEvent =
+  | { event: 'ready' | 'heartbeat'; data: string }
+  | { event: 'change'; data: { ts: number; type: 'file' | 'dir' | 'link' | 'other'; path: string } };
+
 export interface RegionInfo {
   region: string;
   hosts: number;
@@ -600,26 +607,110 @@ export class Sandbox {
   }
 
   // ── networking ──
-  async expose(port: number): Promise<ExposeResult> {
-    return this.client.request<ExposeResult>('POST', `/v1/sandboxes/${this.id}/expose`, { port });
+  /** POST /:id/expose — publish a port through the edge proxy. Default is a
+   *  private HMAC-token URL; `public: true` skips the token. `ttlSeconds`
+   *  bounds how long the signed URL stays valid. */
+  async expose(port: number, opts?: { public?: boolean; ttlSeconds?: number }): Promise<ExposeResult> {
+    const body: Record<string, unknown> = { port };
+    if (opts?.public !== undefined) body.public = opts.public;
+    if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
+    return this.client.request<ExposeResult>('POST', `/v1/sandboxes/${this.id}/expose`, body);
   }
   async unexpose(port: number): Promise<void> {
     await this.client.request('DELETE', `/v1/sandboxes/${this.id}/expose/${port}`);
   }
+  /** POST /:id/expose/revoke — kill ONE leaked preview token without tearing
+   *  down the port (other clients' tokens keep working). */
+  async revokeExposeToken(token: string, reason?: string): Promise<{ ok: boolean }> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/expose/revoke`,
+      reason !== undefined ? { token, reason } : { token });
+  }
+  /** POST /:id/egress-policy — outbound network policy (nftables on the host).
+   *  mode names the LIST's role, not the default verdict:
+   *  'allow' → listed CIDRs are BLOCKED, everything else allowed (deny-list);
+   *  'deny'  → listed CIDRs are ALLOWED, everything else blocked (allow-list).
+   *  Kill all egress: {mode:'deny', cidrs:[]} or {mode:'allow', cidrs:['0.0.0.0/0']}. */
+  async setEgressPolicy(policy: { mode: 'allow' | 'deny'; cidrs: string[] }): Promise<{ ok: boolean; mode: string; cidrs: string[] }> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/egress-policy`, policy);
+  }
+  /** POST /:id/ssh-keys — replace /root/.ssh/authorized_keys with these keys. */
+  async addSshKeys(keys: string[]): Promise<{ ok: boolean; count: number }> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/ssh-keys`, { keys });
+  }
+
+  // ── observability ──
+  /** GET /:id/metrics — allocated resources + live cpu/mem/disk utilisation
+   *  (live values are null until the first heartbeat sample, ~30 s after start). */
+  async metrics(): Promise<SandboxMetrics> {
+    return this.client.request('GET', `/v1/sandboxes/${this.id}/metrics`);
+  }
+  /** GET /:id/usage — cumulative billed usage (cpu-hours, ram-gb-hours, cost)
+   *  plus live utilisation; `sinceMs` bounds the window (epoch millis). */
+  async usage(opts?: { sinceMs?: number }): Promise<Record<string, unknown>> {
+    return this.client.request('GET', `/v1/sandboxes/${this.id}/usage`, undefined,
+      { query: { since_ms: opts?.sinceMs } });
+  }
 
   // ── files (vsock — small reads/writes anywhere in the guest FS) ──
   readonly files = {
-    read:  async (path: string): Promise<Uint8Array> => {
-      const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined, { query: { path }, rawResponse: true });
+    read:  async (path: string, opts?: { timeoutMs?: number }): Promise<Uint8Array> => {
+      const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined,
+        { query: { path }, rawResponse: true, timeoutMs: opts?.timeoutMs });
       if (!res.ok) throw new PlatinumError(res.status, await res.text(), `read ${path}: ${res.status}`);
       return new Uint8Array(await res.arrayBuffer());
     },
-    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob): Promise<void> => {
-      await this.client.request('PUT', `/v1/sandboxes/${this.id}/files`, undefined, { query: { path }, rawBody: body });
+    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number }): Promise<void> => {
+      await this.client.request('PUT', `/v1/sandboxes/${this.id}/files`, undefined,
+        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs });
     },
-    delete: async (path: string): Promise<void> => {
-      await this.client.request('DELETE', `/v1/sandboxes/${this.id}/files`, undefined, { query: { path } });
+    delete: async (path: string, opts?: { recurse?: boolean }): Promise<void> => {
+      await this.client.request('DELETE', `/v1/sandboxes/${this.id}/files`, undefined,
+        { query: { path, recurse: opts?.recurse ? 'true' : undefined } });
     },
+    /** stat() that answers false instead of throwing NotFoundError. */
+    exists: async (path: string): Promise<boolean> => {
+      try {
+        await this.client.request('GET', `/v1/sandboxes/${this.id}/files/stat`, undefined, { query: { path } });
+        return true;
+      } catch (e) {
+        if (e instanceof PlatinumError && e.status === 404) return false;
+        throw e;
+      }
+    },
+    /** GET /:id/files/find — filenames under `path` matching a glob
+     *  (whatever `find -name` accepts). Returns matched paths. */
+    find: async (path: string, pattern: string, opts?: { max?: number }): Promise<string[]> => {
+      const r = await this.client.request<{ ok: boolean; matches: string[]; error?: string }>(
+        'GET', `/v1/sandboxes/${this.id}/files/find`, undefined,
+        { query: { path, pattern, max: opts?.max } });
+      return r.matches ?? [];
+    },
+    /** GET /:id/files/grep — recursive content search. Returns one
+     *  `file:line:content` string per match. */
+    grep: async (path: string, pattern: string, opts?: { max?: number }): Promise<string[]> => {
+      const r = await this.client.request<{ ok: boolean; lines: string[]; error?: string }>(
+        'GET', `/v1/sandboxes/${this.id}/files/grep`, undefined,
+        { query: { path, pattern, max: opts?.max } });
+      return r.lines ?? [];
+    },
+    /** POST /:id/files/replace — in-place sed -E find/replace across files
+     *  under `path` (glob restricts which files, default '*'). */
+    replace: async (path: string, find: string, replace: string, opts?: { glob?: string }): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
+      return this.client.request('POST', `/v1/sandboxes/${this.id}/files/replace`,
+        { path, find, replace, glob: opts?.glob ?? '*' });
+    },
+    /** GET /:id/files/watch — stream file-change events under `path` as an
+     *  async iterator. Yields {event, data} where event is
+     *  'ready' | 'change' | 'heartbeat'; 'change' data is
+     *  {ts, type: 'file'|'dir'|'link'|'other', path}. Ends after
+     *  maxSeconds (default 300). Break out of the loop to stop early.
+     *
+     *    for await (const ev of sbx.files.watch('/workspace', { maxSeconds: 60 })) {
+     *      if (ev.event === 'change') console.log(ev.data.path);
+     *    }
+     */
+    watch: (path: string, opts?: { intervalMs?: number; maxSeconds?: number }) =>
+      this._watchFiles(path, opts),
     list:  async (path: string): Promise<Array<{ name: string; size: number; mode: number; is_dir: boolean }>> => {
       // The API returns { ok, entries } (entries omitted when the dir is empty),
       // NOT a bare array — unwrap it so callers can iterate the result directly.
@@ -659,6 +750,53 @@ export class Sandbox {
         { query: { path, recursive: opts?.recursive ? '1' : undefined } });
     },
   };
+
+  /** SSE reader behind files.watch(). */
+  private async *_watchFiles(path: string, opts?: { intervalMs?: number; maxSeconds?: number }): AsyncGenerator<WatchEvent, void, unknown> {
+    const maxSeconds = opts?.maxSeconds ?? 300;
+    const watchPath = `/v1/sandboxes/${this.id}/files/watch`;
+    const res = await this.client.request<Response>('GET', watchPath, undefined, {
+      query: { path, interval_ms: opts?.intervalMs, max_seconds: maxSeconds },
+      rawResponse: true,
+      timeoutMs: (maxSeconds + 30) * 1000,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new PlatinumError(res.status, text, `GET ${watchPath} → ${res.status}: ${text.slice(0, 200)}`);
+    }
+    const reader = res.body?.getReader();
+    if (!reader) throw new PlatinumError(0, undefined, 'files.watch: response has no body stream', 'no_stream');
+    const decoder = new TextDecoder();
+    let buf = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let event = 'message';
+          let data = '';
+          for (const line of chunk.split('\n')) {
+            if (line.startsWith('event:')) event = line.slice(6).trim();
+            else if (line.startsWith('data:')) data += (data ? '\n' : '') + line.slice(5).trim();
+          }
+          if (event === 'error') throw new PlatinumError(0, data, `files.watch: ${data}`, 'watch_error');
+          if (event === 'change') {
+            let parsed: WatchEvent['data'];
+            try { parsed = JSON.parse(data); } catch { continue; }
+            yield { event: 'change', data: parsed as { ts: number; type: 'file' | 'dir' | 'link' | 'other'; path: string } };
+          } else if (event === 'ready' || event === 'heartbeat') {
+            yield { event, data };
+          }
+        }
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+  }
 }
 
 // ───────────────────────── helpers ─────────────────────────
