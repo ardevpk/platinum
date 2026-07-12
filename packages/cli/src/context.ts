@@ -33,6 +33,7 @@ export function pickGlobalFrom(a: Record<string, unknown>): GlobalArgs {
 export interface Ctx {
   client: Client;
   apiUrl: string;
+  webUrl: string;
   region?: string;
   output: string;
   profile: string;
@@ -55,6 +56,7 @@ export function resolveCtx(g: GlobalArgs, requireAuth = true): Ctx {
   return {
     client: makeClient({ apiUrl: s.apiUrl, token, debug: g.debug }),
     apiUrl: s.apiUrl,
+    webUrl: s.webUrl,
     region: s.region,
     output: s.output,
     profile: s.profile,

@@ -16,7 +16,7 @@ export function configDir(): string {
 export function configPath(): string { return join(configDir(), 'config.toml'); }
 export function credentialsPath(): string { return join(configDir(), 'credentials'); }
 
-export interface ProfileSettings { api_url?: string; region?: string; output?: string }
+export interface ProfileSettings { api_url?: string; web_url?: string; region?: string; output?: string }
 export interface CliConfig { default_profile?: string; profile?: Record<string, ProfileSettings> }
 
 export function loadConfig(): CliConfig {
@@ -28,7 +28,15 @@ export function saveConfig(cfg: CliConfig): void {
   writeFileSync(configPath(), stringifyToml(cfg as Record<string, unknown>), 'utf8');
 }
 
-export interface Resolved { profile: string; apiUrl: string; region?: string; output: string }
+export interface Resolved { profile: string; apiUrl: string; webUrl: string; region?: string; output: string }
+
+// The dashboard/web origin that pairs with an API origin. Regular deploys pair
+// api.<dom> with <dom>; irregular ones (e.g. a dev api-dev.<dom> served by a
+// preview.<dom> dashboard) don't follow the rule — set `web_url` explicitly with
+// `pt config web …` for those.
+export function defaultWebUrl(apiUrl: string): string {
+  return apiUrl.replace(/^(https?:\/\/)api\./, '$1').replace(/\/+$/, '');
+}
 
 // Merge flags/env/profile/defaults into the effective settings for a run.
 export function resolveSettings(opts: { profile?: string; apiUrl?: string; output?: string }): Resolved {
@@ -36,9 +44,10 @@ export function resolveSettings(opts: { profile?: string; apiUrl?: string; outpu
   const profile = opts.profile || process.env.PLATINUM_PROFILE || cfg.default_profile || 'default';
   const p = cfg.profile?.[profile] ?? {};
   const apiUrl = opts.apiUrl || process.env.PLATINUM_API_URL || process.env.PT_API_URL || p.api_url || DEFAULT_API_URL;
+  const webUrl = (process.env.PLATINUM_WEB_URL || p.web_url || defaultWebUrl(apiUrl)).replace(/\/+$/, '');
   const region = process.env.PLATINUM_REGION || p.region;
   const output = opts.output || process.env.PLATINUM_OUTPUT || p.output || 'table';
-  return { profile, apiUrl, region, output };
+  return { profile, apiUrl, webUrl, region, output };
 }
 
 export function setProfileSettings(profile: string, patch: ProfileSettings, makeDefault = false): void {
