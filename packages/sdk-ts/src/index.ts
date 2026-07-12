@@ -34,7 +34,7 @@
 export interface PlatinumOptions {
   apiUrl?: string;       // default: process.env.PT_API_URL ?? 'http://127.0.0.1:3000'
   url?: string;          // alias for apiUrl — the form the README/quickstart/docs use
-  token: string;         // API key (pt_live_…) OR admin token
+  token?: string;        // API key (pt_live_…) OR admin token; falls back to PT_TOKEN env
   fetch?: typeof fetch;  // override (for tests)
   timeoutMs?: number;    // per-request default; share I/O overrides per call
 }
@@ -127,13 +127,34 @@ export interface SandboxState {
   startedAt: string | null;
   stoppedAt: string | null;
   deletedAt: string | null;
+  /** Public region + datacenter labels the API derives per row. */
+  datacenter?: string | null;
+  /** True once the in-VM agent has answered on vsock (exec/files are usable). */
+  agent_ready?: boolean;
+  templateName?: string | null;
 }
 
-export interface ExecResult {
-  stdout:    string;
-  stderr:    string;
-  exit_code: number;
-  error?:    string;
+/** Result of exec/sh/runCode. stdout/stderr are ALWAYS strings — the in-VM
+ *  agent omits empty fields on the wire and the SDK normalizes them back. */
+export class ExecResult {
+  constructor(
+    public readonly stdout: string,
+    public readonly stderr: string,
+    public readonly exit_code: number,
+    public readonly error?: string,
+    /** runCode only — wall time measured by the API. */
+    public readonly duration_ms?: number,
+    /** runCode only — the language that actually ran (after server-side fallback). */
+    public readonly lang?: string,
+  ) {}
+
+  /** Throw if exit_code != 0 (analogous to subprocess.check_output). */
+  check(): this {
+    if (this.exit_code !== 0) {
+      throw new PlatinumError(0, this, `exec exit_code=${this.exit_code}: ${this.stderr || this.error || ''}`, 'exec_nonzero_exit');
+    }
+    return this;
+  }
 }
 
 export interface ExposeResult {
@@ -152,9 +173,44 @@ export interface SnapshotResult {
 }
 
 export interface ForkResult {
-  id: string;        // new sandbox id
-  parent_id: string;
+  id: string;           // new sandbox id
+  forked_from: string;  // source sandbox id
+  snapshot_id: string;  // the snapshot the fork booted from
+  state: string;        // 'resuming' — poll the new sandbox until 'running'
+  snapshot_size_bytes?: number;
+  snapshot_took_ms?: number;
+}
+
+export interface CloneResult {
+  id: string;
+  cloned_from: string;
+  snapshot_id: string;
   state: string;
+}
+
+export interface SandboxSnapshotRow {
+  id: string;
+  sandboxId: string;
+  sizeBytes?: number;
+  createdAt?: string;
+  [k: string]: unknown;
+}
+
+export interface SandboxMetrics {
+  ts: string;
+  state: string;
+  cpu_count: number;
+  mem_total_mb: number;
+  disk_total_gb: number;
+  gpus?: number;
+  created_at: string;
+  started_at: string | null;
+  last_activity_at?: string | null;
+  age_seconds: number;
+  /** null until the first heartbeat sample lands (~30 s after start) or when stale. */
+  cpu_pct: number | null;
+  mem_used_mb: number | null;
+  disk_used_mb: number | null;
 }
 
 export interface ShareEntry {
@@ -167,9 +223,23 @@ export interface ShareEntry {
 export interface ShareListResult { entries: ShareEntry[]; path: string; }
 export interface ShareStatResult { size: number; is_dir: boolean; mode: string; mtime_ms: number; }
 export interface SharePutResult  { path: string; bytes: number; }
-export interface ShareInfo       { guest_mount: string; sandbox_id: string; fs_type: 'virtio-fs'; }
+export interface ShareInfo {
+  guest_mount: string;
+  sandbox_id: string;
+  fs_type: 'virtio-fs';
+  /** Server-side upload cap — pre-check payload sizes against this before put(). */
+  max_put_bytes?: number;
+}
 
-export interface RegionInfo { region: string; hosts: number; }
+export interface RegionInfo {
+  region: string;
+  hosts: number;
+  label?: string;
+  readyHosts?: number;
+  gpuTotal?: number;
+  gpuAllocated?: number;
+  datacenters?: unknown[];
+}
 
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
 // class of everything the SDK throws.
@@ -190,15 +260,20 @@ export class Platinum {
   private readonly _fetch: typeof fetch;
   readonly timeoutMs: number;
 
-  constructor(opts: PlatinumOptions) {
+  constructor(opts: PlatinumOptions = {}) {
     // Accept both `apiUrl` and `url` — every doc/quickstart uses `url`, so
     // honoring it stops a copy-pasted `new Platinum({url})` from silently
-    // falling back to localhost and never reaching prod.
-    this.apiUrl = (opts.apiUrl
-      ?? opts.url
-      ?? (typeof process !== 'undefined' ? process.env?.PT_API_URL : '')
-      ?? 'http://127.0.0.1:3000').replace(/\/+$/, '');
-    this.token = opts.token;
+    // falling back to localhost and never reaching prod. `|| undefined`
+    // guards runtimes without `process` (an empty string is not nullish, so
+    // `??` alone left apiUrl === '').
+    const envUrl = typeof process !== 'undefined' ? process.env?.PT_API_URL : undefined;
+    this.apiUrl = (opts.apiUrl ?? opts.url ?? (envUrl || undefined) ?? 'http://127.0.0.1:3000').replace(/\/+$/, '');
+    const token = opts.token
+      ?? (typeof process !== 'undefined' ? process.env?.PT_TOKEN : undefined);
+    if (!token) {
+      throw new PlatinumError(0, undefined, 'Platinum: token required — pass { token } or set PT_TOKEN', 'missing_token');
+    }
+    this.token = token;
     this._fetch = opts.fetch ?? fetch;
     this.timeoutMs = opts.timeoutMs ?? 60_000;
   }
@@ -378,19 +453,28 @@ export class Sandbox {
 
   /** Block until the sandbox reaches state='running'. */
   async waitRunning(opts?: { timeoutMs?: number; intervalMs?: number }): Promise<SandboxState> {
+    return this.waitState('running', opts);
+  }
+
+  /** Block until the sandbox reaches `target` (e.g. 'stopped' after .stop()
+   *  or .pause()). Throws PlatinumError on a terminal failure state and
+   *  PlatinumTimeoutError when the deadline expires. Always polls at least
+   *  once, even with timeoutMs <= 0. */
+  async waitState(target: SandboxState['state'], opts?: { timeoutMs?: number; intervalMs?: number }): Promise<SandboxState> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     const intervalMs = opts?.intervalMs ?? 250;
     const deadline = Date.now() + timeoutMs;
     let last: SandboxState;
-    while (Date.now() < deadline) {
+    do {
       last = await this.refresh();
-      if (last.state === 'running') return last;
+      if (last.state === target) return last;
       if (last.state.startsWith('failed') || last.state === 'lost' || last.state === 'deleted') {
-        throw new PlatinumError(0, last, `sandbox ${this.id} entered terminal state: ${last.state}`);
+        throw new PlatinumError(0, last, `sandbox ${this.id} entered terminal state: ${last.state}`, 'terminal_state');
       }
+      if (Date.now() + intervalMs >= deadline) break;
       await sleep(intervalMs);
-    }
-    throw new PlatinumError(0, last!, `timeout waiting for running (last: ${last!.state})`);
+    } while (Date.now() < deadline);
+    throw new PlatinumTimeoutError(last, `timeout waiting for ${target} (last: ${last.state})`);
   }
 
   async delete(): Promise<void> { await this.client.sandboxes.delete(this.id); }
@@ -415,23 +499,36 @@ export class Sandbox {
   }
 
   // ── exec / run-code ──
-  async exec(cmd: string[], opts?: { timeoutMs?: number }): Promise<ExecResult> {
-    const r = await this.client.request<{ result: ExecResult; error?: string }>(
+  /** Run a command. Pass argv (`['ls','-la']`, direct execve) or a plain
+   *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
+  async exec(cmd: string | string[], opts?: { timeoutMs?: number }): Promise<ExecResult> {
+    const timeoutMs = opts?.timeoutMs ?? 30_000;
+    const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string }>(
       'POST', `/v1/sandboxes/${this.id}/exec`,
-      { cmd, timeout_ms: opts?.timeoutMs ?? 30_000 },
-      { timeoutMs: (opts?.timeoutMs ?? 30_000) + 5_000 },
+      { cmd, timeout_ms: timeoutMs },
+      // Client deadline sits comfortably above the server's own guest timeout
+      // + queued-path hold so the server always answers first.
+      { timeoutMs: timeoutMs + 10_000 },
     );
-    if (r.error) throw new PlatinumError(0, r, r.error);
-    return r.result;
+    if (r.error) throw new PlatinumError(0, r, r.error, 'exec_failed');
+    const rr = r.result ?? {};
+    return new ExecResult(rr.stdout ?? '', rr.stderr ?? '', rr.exit_code ?? 0, rr.error);
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
   async sh(script: string, opts?: { timeoutMs?: number }): Promise<ExecResult> {
     return this.exec(['sh', '-c', script], opts);
   }
-  /** POST /v1/sandboxes/:id/run-code — run a snippet in a given language. */
-  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number }): Promise<{ stdout: string; stderr: string; exit_code: number }> {
-    return this.client.request('POST', `/v1/sandboxes/${this.id}/run-code`,
-      { code, lang: opts?.lang ?? 'python', timeout_ms: opts?.timeoutMs ?? 30_000 });
+  /** POST /v1/sandboxes/:id/run-code — run a snippet. When `lang` is omitted
+   *  the sandbox's create-time `language` applies (server default: python). */
+  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number }): Promise<ExecResult> {
+    const timeoutMs = opts?.timeoutMs ?? 30_000;
+    // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
+    const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string }>(
+      'POST', `/v1/sandboxes/${this.id}/run-code`,
+      { code, lang: opts?.lang, timeout_ms: timeoutMs },
+      { timeoutMs: timeoutMs + 10_000 },
+    );
+    return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang);
   }
 
   // ── networking ──
@@ -463,7 +560,7 @@ export class Sandbox {
       if (r && r.ok === false) throw new PlatinumError(0, r, (r as { error?: string }).error || `files.list ${path} failed`);
       return r?.entries ?? [];
     },
-    stat:  async (path: string): Promise<{ size: number; mode: string; mtime_ms: number }> =>
+    stat:  async (path: string): Promise<{ size: number; mode: number; mtime?: number; is_dir?: boolean; ok?: boolean; exit_code?: number }> =>
       this.client.request('GET', `/v1/sandboxes/${this.id}/files/stat`, undefined, { query: { path } }),
     mkdir: async (path: string): Promise<void> => {
       await this.client.request('POST', `/v1/sandboxes/${this.id}/files/mkdir`, undefined, { query: { path } });
