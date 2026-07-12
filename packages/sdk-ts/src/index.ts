@@ -107,7 +107,7 @@ export interface SandboxState {
   templateId: string;
   hostId: string | null;
   state: 'pending' | 'provisioning' | 'starting' | 'running' | 'stopping'
-       | 'stopped' | 'resuming' | 'archived'
+       | 'stopped' | 'resuming' | 'restoring' | 'archiving' | 'archived' | 'unarchiving'
        | 'failed-provision' | 'failed-start' | 'lost' | 'deleted';
   type?: SandboxType;
   region: string | null;
@@ -167,9 +167,13 @@ export interface ExposeResult {
 
 export interface SnapshotResult {
   id: string;
-  size_bytes: number;
-  took_ms: number;
+  /** Present on the synchronous path; a slow snapshot returns 202 with
+   *  state:'in_progress' instead — poll listSnapshots() for the row. */
+  size_bytes?: number;
+  took_ms?: number;
   signed?: boolean;
+  state?: 'in_progress';
+  detail?: string;
 }
 
 export interface ForkResult {
@@ -328,7 +332,19 @@ export class Platinum {
         throw new PlatinumConnectionError(undefined, `${method} ${path} failed: ${msg}`, e);
       }
       if (opts?.rawResponse) return res as unknown as T;
-      const text = await res.text();
+      let text: string;
+      try {
+        text = await res.text();
+      } catch (e: unknown) {
+        // The body read can also be cut by our own timer (server sent headers,
+        // then stalled) or by a dropped connection — keep the typed-error
+        // contract on this path too.
+        if (timedOut) {
+          throw new PlatinumTimeoutError(undefined, `${method} ${path} timed out after ${timeoutMs}ms while reading the response body`);
+        }
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new PlatinumConnectionError(undefined, `${method} ${path} failed reading response body: ${msg}`, e);
+      }
       const parsed = text ? safeParse(text) : null;
       if (!res.ok) {
         const ra = res.headers?.get?.('retry-after');
@@ -352,6 +368,9 @@ export class Platinum {
      * RTT, no client-side polling. Inline-image creates pay the build cost
      * the first time and cache-hit thereafter, so bump the timeout when you
      * expect a fresh build (default 60s; recommend 600000 for inline).
+     * Note: inline-image builds run in-handler for the full timeout, but the
+     * post-boot STATE wait is clamped to 60s server-side — check the returned
+     * state (or waitRunning()) if your boot can exceed that.
      */
     create: async (
       spec: SandboxSpec,
@@ -568,7 +587,11 @@ export class Sandbox {
   async pause():    Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/pause`, {}); }
   async resume():   Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/resume`, {}); }
   async fork():     Promise<ForkResult> { return this.client.request('POST', `/v1/sandboxes/${this.id}/fork`, {}); }
-  async snapshot(opts?: { name?: string }): Promise<SnapshotResult> {
+  /** Take a disk+memory snapshot. Optional scrub flags wipe secrets before
+   *  the memory image is taken (useful when the snapshot will be shared).
+   *  Note: snapshots capture DISK state — tmpfs paths like /tmp do not
+   *  survive into clones/restores. */
+  async snapshot(opts?: { scrub_env?: string[]; clear_tmp?: boolean; clear_ssh_keys?: boolean }): Promise<SnapshotResult> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/snapshot`, opts ?? {});
   }
   async archive():  Promise<void> { await this.client.request('POST', `/v1/sandboxes/${this.id}/archive`, {}); }
@@ -729,7 +752,10 @@ export class Sandbox {
     read:  async (path: string, opts?: { timeoutMs?: number }): Promise<Uint8Array> => {
       const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined,
         { query: { path }, rawResponse: true, timeoutMs: opts?.timeoutMs });
-      if (!res.ok) throw new PlatinumError(res.status, await res.text(), `read ${path}: ${res.status}`);
+      if (!res.ok) {
+        const text = await res.text();
+        throw errorFromResponse('GET', `/v1/sandboxes/${this.id}/files?path=${path}`, res.status, safeParse(text) ?? text);
+      }
       return new Uint8Array(await res.arrayBuffer());
     },
     write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number }): Promise<void> => {
@@ -809,7 +835,10 @@ export class Sandbox {
     get:   async (path: string, opts?: { timeoutMs?: number }): Promise<Uint8Array> => {
       const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/share/get`, undefined,
         { query: { path }, rawResponse: true, timeoutMs: opts?.timeoutMs ?? 5 * 60_000 });
-      if (!res.ok) throw new PlatinumError(res.status, await res.text(), `share get ${path}: ${res.status}`);
+      if (!res.ok) {
+        const text = await res.text();
+        throw errorFromResponse('GET', `/v1/sandboxes/${this.id}/share/get?path=${path}`, res.status, safeParse(text) ?? text);
+      }
       return new Uint8Array(await res.arrayBuffer());
     },
     put:   async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number }): Promise<SharePutResult> =>
@@ -835,7 +864,7 @@ export class Sandbox {
     });
     if (!res.ok) {
       const text = await res.text();
-      throw new PlatinumError(res.status, text, `GET ${watchPath} → ${res.status}: ${text.slice(0, 200)}`);
+      throw errorFromResponse('GET', watchPath, res.status, safeParse(text) ?? text);
     }
     const reader = res.body?.getReader();
     if (!reader) throw new PlatinumError(0, undefined, 'files.watch: response has no body stream', 'no_stream');

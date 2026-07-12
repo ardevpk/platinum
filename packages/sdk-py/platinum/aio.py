@@ -241,9 +241,17 @@ class _AsyncTemplates:
         while time.time() < deadline:
             for t in await self.list():
                 if t.get("id") == tid and t.get("state") in ("ready", "failed"):
+                    # List rows strip buildLogs — fetch the detail row for logs/hash.
+                    detail = t
+                    try:
+                        got = await self.get(tid)
+                        if isinstance(got, dict):
+                            detail = got
+                    except PlatinumError:
+                        pass
                     return {"id": tid, "name": name, "state": t["state"],
-                            "build_logs": t.get("buildLogs") or t.get("build_logs"),
-                            "content_hash": t.get("contentHash") or t.get("content_hash")}
+                            "build_logs": detail.get("buildLogs") or detail.get("build_logs"),
+                            "content_hash": detail.get("contentHash") or detail.get("content_hash")}
             await asyncio.sleep(3.0)
         raise PlatinumTimeoutError(
             {"id": tid, "name": name, "state": "building"},
@@ -421,9 +429,13 @@ class AsyncSandbox:
         return await self._c.request("POST", f"/v1/sandboxes/{self.id}/clone",
                                      json={"snapshot_id": snapshot_id} if snapshot_id else {})
 
-    async def snapshot(self, name: Optional[str] = None) -> dict:
+    async def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
+                       clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict:
+        """Async twin of Sandbox.snapshot — see its docstring for semantics."""
         return await self._c.request("POST", f"/v1/sandboxes/{self.id}/snapshot",
-                                     json={"name": name} if name else {})
+                                     json=_compact({"name": name, "scrub_env": scrub_env,
+                                                    "clear_tmp": clear_tmp,
+                                                    "clear_ssh_keys": clear_ssh_keys}))
 
     async def list_snapshots(self) -> list:
         return await self._c.request("GET", f"/v1/sandboxes/{self.id}/snapshots")

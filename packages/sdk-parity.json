@@ -1,5 +1,5 @@
 {
-  "_comment": "Canonical SDK surface. Every entry must resolve on BOTH the TS and Python clients (verify/sdk-parity.sh). ts/py are dotted member paths from the root object (client | sandbox | template). The Python async client (platinum.aio) mirrors the sync surface 1:1 — enforced separately by packages/sdk-py/tests/test_unit.py::test_async_mirrors_sync.",
+  "_comment": "Canonical SDK surface. Every entry must resolve on BOTH the TS and Python clients (verify/sdk-parity.sh). ts/py are dotted member paths from the root object (client | sandbox | template). The Python async client (platinum.aio) mirrors the sync surface 1:1 — enforced separately by packages/sdk-py/tests/test_unit.py::test_async_mirrors_sync_surface.",
   "client": [
     { "op": "request",            "ts": "request",            "py": "request" },
     { "op": "me",                 "ts": "me",                 "py": "me" },

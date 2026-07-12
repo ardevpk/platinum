@@ -44,13 +44,18 @@ describe.skipIf(!enabled)('Platinum SDK e2e', () => {
       const r2 = await sbx.sh('echo aec-sdk-marker; cat /etc/os-release | head -1');
       expect(r2.stdout).toContain('aec-sdk-marker');
 
-      // Serve a file with whatever the image has (busybox httpd on pt-base,
-      // python3 elsewhere), then expose + fetch through the edge proxy.
-      await sbx.sh(`mkdir -p /srv/sdkt && echo via-sdk > /srv/sdkt/index.html; cd /srv/sdkt; if command -v python3 >/dev/null; then (setsid python3 -m http.server ${port} >/tmp/srv.log 2>&1 &); else (setsid httpd -p ${port} -h /srv/sdkt >/tmp/srv.log 2>&1 &); fi; sleep 1.5`);
+      // Serve a marker with whatever the image has: python3 on real distros,
+      // an nc loop on busybox pt-base (its busybox has NO httpd applet).
+      await sbx.sh(`if command -v python3 >/dev/null; then mkdir -p /srv/sdkt && echo via-sdk > /srv/sdkt/index.html && cd /srv/sdkt && (setsid python3 -m http.server ${port} >/tmp/srv.log 2>&1 &); else (setsid sh -c 'while true; do printf "HTTP/1.1 200 OK\\r\\nContent-Length: 8\\r\\n\\r\\nvia-sdk\\n" | nc -l -p ${port}; done' >/tmp/srv.log 2>&1 &); fi; sleep 1.5`);
       const exp = await sbx.expose(port);
       expect(exp.url).toContain('-' + sbx.id.replace(/^sbx_/, '').toLowerCase() + '.');
 
-      const body = await fetch(exp.url).then((res) => res.text());
+      // Edge + guest server can need a beat — retry the fetch a few times.
+      let body = '';
+      for (let i = 0; i < 5 && !body.includes('via-sdk'); i++) {
+        if (i) await new Promise((r) => setTimeout(r, 1000));
+        body = await fetch(exp.url).then((res) => res.text()).catch(() => '');
+      }
       expect(body).toContain('via-sdk');
 
       // files.list must return a real array (regression guard: it used to leak
