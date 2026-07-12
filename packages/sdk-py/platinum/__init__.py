@@ -535,7 +535,12 @@ class _SandboxShare:
 # ───────────────────────── template builder ─────────────────────────
 
 
-@dataclass
+def _compact(d: dict) -> dict:
+    """Drop None values so unset optionals are ABSENT on the wire — the API
+    validates optional fields with schemas that reject explicit null."""
+    return {k: v for k, v in d.items() if v is not None}
+
+
 class Template:
     """Declarative image builder — parity with the TS ``Template``.
 
@@ -550,10 +555,14 @@ class Template:
     Platinum derives a deterministic ``inline-<hash>`` template).
     """
 
-    base: str
-    steps: List[dict] = field(default_factory=list)
-    _entrypoint: Optional[str] = None
-    _ready_cmd: Optional[str] = None
+    def __init__(self, base: str):
+        self.base = base
+        self.steps: List[dict] = []
+        self._entrypoint: Optional[str] = None
+        self._ready_cmd: Optional[str] = None
+
+    def __repr__(self) -> str:
+        return f"<Template base={self.base!r} steps={len(self.steps)}>"
 
     # ── base image factories ──
     @staticmethod
@@ -616,7 +625,11 @@ class Template:
     def copy(self, src: Union[str, bytes], dst: str, mode: Optional[str] = None) -> "Template":
         """Inline copy. Small files only (<256 KiB). ``src`` is a local path
         (read from disk) or raw ``bytes``."""
-        raw = open(src, "rb").read() if isinstance(src, str) else bytes(src)
+        if isinstance(src, str):
+            with open(src, "rb") as f:
+                raw = f.read()
+        else:
+            raw = bytes(src)
         if len(raw) > 256 * 1024:
             raise ValueError("copy(): file too large for inline (>256 KiB). PUT it after build.")
         step = {"op": "copy", "content_b64": base64.b64encode(raw).decode(), "dst": dst}
@@ -637,7 +650,10 @@ class Template:
     def to_spec(self, name: str, version: str = "1.0.0", *,
                 default_cpu: int = 1, default_ram_mb: int = 512,
                 default_disk_gb: int = 2, size_mb: int = 1024) -> dict:
-        return {
+        # _compact: unset entrypoint/ready_cmd must be ABSENT, not null — the
+        # API's schema rejects explicit null (this 400'd every build that
+        # didn't set both).
+        return _compact({
             "name": name,
             "version": version,
             "base_image": self.base,
@@ -648,7 +664,7 @@ class Template:
             "default_ram_mb": default_ram_mb,
             "default_disk_gb": default_disk_gb,
             "size_mb": size_mb,
-        }
+        })
 
     def to_image_spec(self, *, default_cpu: Optional[int] = None,
                       default_ram_mb: Optional[int] = None,
@@ -656,7 +672,7 @@ class Template:
                       size_mb: Optional[int] = None) -> dict:
         """Inline-image shape for ``POST /v1/sandboxes`` (no name/version —
         Platinum derives a deterministic ``inline-<hash>`` template)."""
-        return {
+        return _compact({
             "base_image": self.base,
             "steps": self.steps,
             "entrypoint": self._entrypoint,
@@ -665,7 +681,7 @@ class Template:
             "default_ram_mb": default_ram_mb,
             "default_disk_gb": default_disk_gb,
             "size_mb": size_mb,
-        }
+        })
 
     def build(self, dn: "Platinum", name: str, version: str = "1.0.0", *,
               default_cpu: int = 1, default_ram_mb: int = 512,
@@ -673,7 +689,9 @@ class Template:
               wait_ms: int = 5 * 60_000) -> dict:
         """POST the spec to /v1/templates/from-spec and poll until the template
         leaves 'building'. Returns ``{id, name, state, build_logs?, content_hash?}``.
-        ``wait_ms=0`` fires and returns immediately with state='building'."""
+        ``wait_ms=0`` fires and returns immediately with state='building'; a
+        non-zero wait that expires raises PlatinumTimeoutError (the build keeps
+        running server-side — poll ``dn.templates.get(id)``)."""
         spec = self.to_spec(name, version, default_cpu=default_cpu,
                             default_ram_mb=default_ram_mb, default_disk_gb=default_disk_gb,
                             size_mb=size_mb)
@@ -689,4 +707,9 @@ class Template:
                             "build_logs": t.get("buildLogs") or t.get("build_logs"),
                             "content_hash": t.get("contentHash") or t.get("content_hash")}
             time.sleep(3.0)
-        return {"id": tid, "name": name, "state": "building"}
+        # Timing out is an error, not a result — silently returning 'building'
+        # was indistinguishable from a real in-progress answer.
+        raise PlatinumTimeoutError(
+            {"id": tid, "name": name, "state": "building"},
+            f"Template.build: template {tid} still building after {wait_ms}ms "
+            f"(build continues server-side; poll templates.get('{tid}'))")
