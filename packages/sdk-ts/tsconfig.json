@@ -1,0 +1,19 @@
+{
+  // Declaration build for `bun run build:types` (tsc -p .). skipLibCheck is
+  // required: bun-types and @types/node ship conflicting lib globals, and a
+  // bare file-arg tsc invocation (no tsconfig) lib-checks both and dies.
+  // types:["node"] keeps bun-types out of the build entirely (tests run under
+  // bun, not tsc).
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "outDir": "dist",
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": ["src"]
+}

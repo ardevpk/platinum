@@ -1,29 +1,33 @@
 ---
 title: SDKs & CLI
-description: The in-repo TypeScript and Python SDKs plus the pt command line — install from source, full API surface, and what each client does and doesn't wrap.
+description: The TypeScript and Python SDKs plus the pt command line — install, full API surface, and what each client does and doesn't wrap.
 ---
 
 TypeScript SDK, Python SDK, and the `pt` CLI. All three are thin wrappers over the same REST API — anything not wrapped can be hit with `fetch` / `httpx` directly.
 
-**None of them are published to a package registry yet.** They live in this monorepo and are used from source. In particular:
+## Install
 
-- `npm i @platinum/sdk` fails — the name is declared in `packages/sdk-ts/package.json` but nothing is published.
-- `pip install platinum` installs an **unrelated third-party package** from PyPI. Do not run it.
-
-## Install (from source)
-
-**TypeScript** — import from the workspace, or build `packages/sdk-ts` yourself:
-
-```ts
-// inside the monorepo (bun workspaces)
-import { Platinum } from "@platinum/sdk";
-```
-
-**Python** — editable install (Python ≥ 3.9, pulls `httpx>=0.25`):
+**TypeScript** — published as [`@platinum-dev/sdk`](https://www.npmjs.com/package/@platinum-dev/sdk):
 
 ```bash
-pip install -e packages/sdk-py
+npm install @platinum-dev/sdk     # or: bun add @platinum-dev/sdk
 ```
+
+```ts
+import { Platinum } from "@platinum-dev/sdk";
+```
+
+**Python** — published as [`platinum-sdk`](https://pypi.org/project/platinum-sdk/) (the *import* name is `platinum`; Python ≥ 3.9, pulls `httpx>=0.25`):
+
+```bash
+pip install platinum-sdk
+```
+
+> ⚠️ `pip install platinum` (without `-sdk`) installs an **unrelated third-party
+> package** from PyPI. The distribution name is `platinum-sdk`.
+
+Working inside the monorepo instead: `import "@platinum-dev/sdk"` resolves via bun
+workspaces, and `pip install -e packages/sdk-py` gives an editable install.
 
 **CLI** — TypeScript run with Bun; the compiled binary is named `pt`:
 
@@ -38,7 +42,7 @@ cd packages/cli && bun run build   # bun build --compile → dist/pt
 ### Initialize
 
 ```ts
-import { Platinum } from "@platinum/sdk";
+import { Platinum } from "@platinum-dev/sdk";
 
 const dn = new Platinum({
   url:   process.env.PT_API_URL,   // `url` and `apiUrl` both accepted
@@ -87,7 +91,7 @@ await sbx.delete();
 To attach to a sandbox you didn't just create:
 
 ```ts
-import { Sandbox } from "@platinum/sdk";
+import { Sandbox } from "@platinum-dev/sdk";
 const sbx = new Sandbox(dn, "sbx_01K…");
 ```
 
@@ -170,7 +174,7 @@ Two patterns. Both produce the same ext4 template under the hood.
 **(a) Inline image — one call, build + boot.** The hashed spec dedupes across callers, so a re-run with identical steps is a cache hit (no rebuild).
 
 ```ts
-import { Platinum, Template } from "@platinum/sdk";
+import { Platinum, Template } from "@platinum-dev/sdk";
 
 const image = Template.fromPythonImage("3.12-slim")
   .pipInstall(["fastapi", "uvicorn"])
@@ -206,7 +210,7 @@ See **[templates.md](templates.md)** for the full builder surface.
 HTTP failures throw `PlatinumError` with the response status and parsed body:
 
 ```ts
-import { PlatinumError } from "@platinum/sdk";
+import { PlatinumError } from "@platinum-dev/sdk";
 
 try {
   await dn.sandboxes.create({ template: "doesnt-exist" });

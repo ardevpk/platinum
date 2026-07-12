@@ -1,6 +1,6 @@
-// Declarative template builder — E2B Template() parity.
+// Declarative template builder.
 //
-//   import { Template, Platinum } from "@platinum/sdk";
+//   import { Template, Platinum } from "@platinum-dev/sdk";
 //
 //   const dn = new Platinum({ url, token });
 //   const tpl = await Template.fromPythonImage("3.13-slim")
@@ -16,6 +16,7 @@
 // build() POSTs the spec to /v1/templates/from-spec and polls until ready.
 
 import { readFileSync } from 'node:fs';
+import { PlatinumError, PlatinumTimeoutError, errorFromResponse } from './errors.js';
 
 export type BuildStep =
   | { op: 'env';      key: string; value: string }
@@ -34,7 +35,10 @@ export interface BuildOpts {
   default_ram_mb?: number;
   default_disk_gb?: number;
   size_mb?: number;
-  /** Polls the template list until state != "building" — set 0 to fire-and-forget. */
+  /** Polls the template list until state != "building" — set 0 to fire-and-forget
+   *  (returns immediately with state:'building'). A non-zero wait that expires
+   *  throws PlatinumTimeoutError (the build keeps running server-side; poll
+   *  `templates.get(id)` to pick it up). */
   wait_ms?: number;
 }
 
@@ -46,9 +50,22 @@ export interface BuildResult {
   content_hash?: string;
 }
 
+/** Anything that looks like a Platinum client. A real `Platinum` instance is
+ *  preferred (its request() is used directly, so timeouts, error typing and
+ *  fetch injection all apply); a bare `{ url|apiUrl, token }` literal works too. */
 interface PlatinumLike {
-  url: string;
+  apiUrl?: string;
+  url?: string;
   token: string;
+  request?<T = unknown>(method: string, path: string, body?: unknown, opts?: { timeoutMs?: number }): Promise<T>;
+}
+
+/** Drop undefined/null values so unset optionals are ABSENT on the wire — the
+ *  API validates optional fields with schemas that reject explicit null. */
+function compact(obj: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) if (v !== undefined && v !== null) out[k] = v;
+  return out;
 }
 
 export class Template {
@@ -77,20 +94,20 @@ export class Template {
   npmInstall(packages: string[]): this   { this.steps.push({ op: 'npm',  packages }); return this; }
   aptInstall(packages: string[]): this   { this.steps.push({ op: 'apt',  packages }); return this; }
   /** Inline copy. For small files only (<256 KiB). Pass a path to read it from disk. */
-  copy(src: string | Buffer, dst: string, mode?: string): this {
-    const raw = typeof src === 'string' ? readFileSync(src) : src;
-    if (raw.length > 256 * 1024) throw new Error('copy(): file too large for inline (>256 KiB). Use a separate file PUT after build.');
-    this.steps.push({ op: 'copy', content_b64: raw.toString('base64'), dst, mode });
+  copy(src: string | Uint8Array, dst: string, mode?: string): this {
+    const raw: Uint8Array = typeof src === 'string' ? readFileSync(src) : src;
+    if (raw.length > 256 * 1024) throw new PlatinumError(0, undefined, 'copy(): file too large for inline (>256 KiB). Use a separate file PUT after build.', 'copy_too_large');
+    this.steps.push({ op: 'copy', content_b64: Buffer.from(raw).toString('base64'), dst, mode });
     return this;
   }
   entrypoint(cmd: string): this { this._entrypoint = cmd; return this; }
-  /** Probe that runs inside the guest after entrypoint launches. Sandbox reports ready
-   *  only when this exits 0. Mirrors E2B's `setReadyCmd`. */
+  /** Probe that runs inside the guest after entrypoint launches. Sandbox reports
+   *  ready only when this exits 0. */
   readyCmd(cmd: string): this   { this._readyCmd  = cmd; return this; }
 
   // ── build ───────────────────────────────────────────────────────────────
   toSpec(opts: BuildOpts): Record<string, unknown> {
-    return {
+    return compact({
       name: opts.name,
       version: opts.version ?? '1.0.0',
       base_image: this.base,
@@ -101,7 +118,7 @@ export class Template {
       default_ram_mb: opts.default_ram_mb ?? 512,
       default_disk_gb: opts.default_disk_gb ?? 2,
       size_mb: opts.size_mb ?? 1024,
-    };
+    });
   }
 
   /**
@@ -111,7 +128,7 @@ export class Template {
    * one row. Pass this directly via `sandboxes.create({ image: tpl, ... })`.
    */
   toImageSpec(opts?: { default_cpu?: number; default_ram_mb?: number; default_disk_gb?: number; size_mb?: number }): Record<string, unknown> {
-    return {
+    return compact({
       base_image: this.base,
       steps: this.steps,
       entrypoint: this._entrypoint,
@@ -120,30 +137,55 @@ export class Template {
       default_ram_mb: opts?.default_ram_mb,
       default_disk_gb: opts?.default_disk_gb,
       size_mb: opts?.size_mb,
-    };
+    });
   }
 
   async build(dn: PlatinumLike, opts: BuildOpts): Promise<BuildResult> {
-    const r = await fetch(`${dn.url}/v1/templates/from-spec`, {
-      method: 'POST',
-      headers: { 'Authorization': 'Bearer ' + dn.token, 'Content-Type': 'application/json' },
-      body: JSON.stringify(this.toSpec(opts)),
-    });
-    const j: any = await r.json();
-    if (!r.ok) throw new Error(`build queue: ${r.status} ${j.error || ''}`);
-    const id = j.id as string;
+    // Prefer the client's own request(): typed errors, timeout handling and
+    // fetch injection all apply. The raw-fetch fallback exists only for bare
+    // { url, token } literals.
+    const req = typeof dn.request === 'function'
+      ? <T,>(method: string, path: string, body?: unknown) => dn.request!<T>(method, path, body)
+      : async <T,>(method: string, path: string, body?: unknown): Promise<T> => {
+          const base = (dn.apiUrl ?? dn.url ?? '').replace(/\/+$/, '');
+          if (!base) throw new PlatinumError(0, undefined, 'Template.build: client has neither request() nor apiUrl/url', 'bad_client');
+          const r = await fetch(`${base}${path}`, {
+            method,
+            headers: { 'Authorization': 'Bearer ' + dn.token, ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+          });
+          const text = await r.text();
+          let parsed: unknown; try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
+          if (!r.ok) throw errorFromResponse(method, path, r.status, parsed);
+          return parsed as T;
+        };
+
+    const queued = await req<{ id: string }>('POST', '/v1/templates/from-spec', this.toSpec(opts));
+    const id = queued.id;
     const waitMs = opts.wait_ms ?? 5 * 60_000;
     if (waitMs === 0) return { id, name: opts.name, state: 'building' };
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
-      const list = await fetch(`${dn.url}/v1/templates`, { headers: { 'Authorization': 'Bearer ' + dn.token } });
-      const all: any[] = await list.json();
-      const me = all.find((t: any) => t.id === id);
-      if (me && (me.state === 'ready' || me.state === 'failed')) {
-        return { id, name: opts.name, state: me.state, build_logs: me.buildLogs ?? me.build_logs, content_hash: me.contentHash ?? me.content_hash };
+      const all = await req<Array<Record<string, unknown>>>('GET', '/v1/templates');
+      const me = all.find((t) => t.id === id);
+      const state = me?.state as string | undefined;
+      if (me && (state === 'ready' || state === 'failed')) {
+        // The list view strips buildLogs — fetch the detail row for logs/hash
+        // (fall back to whatever the list row carried).
+        let detail: Record<string, unknown> = me;
+        try { detail = await req<Record<string, unknown>>('GET', `/v1/templates/${id}`); } catch { /* keep list row */ }
+        return {
+          id, name: opts.name, state,
+          build_logs: (detail.buildLogs ?? detail.build_logs ?? undefined) as string | undefined,
+          content_hash: (detail.contentHash ?? detail.content_hash ?? undefined) as string | undefined,
+        };
       }
       await new Promise(res => setTimeout(res, 3000));
     }
-    return { id, name: opts.name, state: 'building' };
+    // Timing out is an error, not a result — silently returning 'building' was
+    // indistinguishable from a real in-progress answer. The build itself keeps
+    // running server-side; poll templates.get(id) to pick it up.
+    throw new PlatinumTimeoutError({ id, name: opts.name, state: 'building' },
+      `Template.build: template ${id} still building after ${waitMs}ms (build continues server-side; poll templates.get('${id}'))`);
   }
 }

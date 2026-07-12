@@ -6,7 +6,7 @@
 #      with `setsid` (and detach stdio) if a server must outlive the exec.
 #   2. pt-base is busybox-based with no `httpd` applet — `nc` serves fine.
 #
-#   pip install -e packages/sdk-py
+#   pip install platinum-sdk        (from source: pip install -e packages/sdk-py)
 #   PT_API_URL=… PT_TOKEN=… python packages/sdk-py/examples/02_expose_service.py
 
 import time
