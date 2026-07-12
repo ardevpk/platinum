@@ -8,13 +8,13 @@ type Tab = 'cli' | 'sdk' | 'mcp' | 'skill';
 
 const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
   cli: {
-    code: (<><span className="pt-kw">npx</span> @platinum/cli init</>),
+    code: (<><span className="pt-kw">npx</span> @platinum-dev/cli init</>),
     lang: 'shell',
   },
   sdk: {
     code: (
       <>
-        <span className="pt-kw">import</span> {'{'} Platinum {'}'} <span className="pt-kw">from</span> <span style={{ color: 'var(--pt-400)' }}>{'"@platinum/sdk"'}</span>;{'\n'}
+        <span className="pt-kw">import</span> {'{'} Platinum {'}'} <span className="pt-kw">from</span> <span style={{ color: 'var(--pt-400)' }}>{'"@platinum-dev/sdk"'}</span>;{'\n'}
         <span className="pt-kw">const</span> dn  = <span className="pt-kw">new</span> Platinum({'{'} token: <span className="pt-mute">process.env.</span>PT_TOKEN {'}'});{'\n'}
         <span className="pt-kw">const</span> sbx = <span className="pt-kw">await</span> dn.sandboxes.create({'{'} template: <span style={{ color: 'var(--pt-400)' }}>{'"pt-base"'}</span> {'}'});
       </>
@@ -28,7 +28,7 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
         {'  '}<span style={{ color: 'var(--pt-400)' }}>{'"mcpServers"'}</span>: {'{'}{'\n'}
         {'    '}<span style={{ color: 'var(--pt-400)' }}>{'"platinum"'}</span>: {'{'}{'\n'}
         {'      '}<span style={{ color: 'var(--pt-400)' }}>{'"command"'}</span>: <span style={{ color: 'var(--pt-400)' }}>{'"npx"'}</span>,{'\n'}
-        {'      '}<span style={{ color: 'var(--pt-400)' }}>{'"args"'}</span>: [<span style={{ color: 'var(--pt-400)' }}>{'"@platinum/mcp"'}</span>]{'\n'}
+        {'      '}<span style={{ color: 'var(--pt-400)' }}>{'"args"'}</span>: [<span style={{ color: 'var(--pt-400)' }}>{'"@platinum-dev/mcp"'}</span>]{'\n'}
         {'    '}{'}'}{'\n'}
         {'  '}{'}'}{'\n'}
         {'}'}

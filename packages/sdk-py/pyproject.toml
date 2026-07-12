@@ -1,18 +1,43 @@
 [project]
 name = "platinum-sdk"
-version = "0.1.0"
+version = "0.2.0"
 description = "Platinum Python SDK — client for hardware-isolated sandbox microVMs."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 dependencies = ["httpx>=0.25"]
+keywords = ["sandbox", "microvm", "vm", "code-execution", "agents", "platinum"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
 
 [project.urls]
 Homepage = "https://github.com/kortix-ai/platinum"
+Repository = "https://github.com/kortix-ai/platinum"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["platinum"]
+[tool.setuptools.packages.find]
+# platinum._generated is a codegen scratch area (scripts/gen.sh) — deliberately
+# NOT shipped: the models are unused by the client and would drag in pydantic.
+include = ["platinum"]
+exclude = ["platinum._generated*"]
+
+[tool.setuptools.package-data]
+# PEP 561 — ship the py.typed marker so mypy/pyright consume our annotations.
+platinum = ["py.typed"]

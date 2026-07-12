@@ -49,7 +49,7 @@ curl -sS -X DELETE $PT_API_URL/v1/sandboxes/$SBX -H "Authorization: Bearer $PT_T
 ### TypeScript
 
 ```ts
-import { Platinum } from "@platinum/sdk";
+import { Platinum } from "@platinum-dev/sdk";
 
 const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 
