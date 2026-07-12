@@ -327,6 +327,13 @@ class _Sandboxes:
     def get(self, sandbox_id: str) -> dict:
         return self._c.request("GET", f"/v1/sandboxes/{sandbox_id}")
 
+    def connect(self, sandbox_id: str) -> "Sandbox":
+        """Fetch an existing sandbox by id and return a hydrated handle
+        (name/host_id populated; verifies existence — 404 → NotFoundError)."""
+        s = self.get(sandbox_id)
+        return Sandbox(self._c, s["id"], state=s.get("state"), name=s.get("name"),
+                       host_id=s.get("hostId"))
+
     def list(self, *, limit: int = 50, offset: int = 0,
              state: Optional[str] = None) -> dict:
         """List sandboxes (paginated). Returns ``{rows, total, has_more}``."""
@@ -452,6 +459,66 @@ class Sandbox:
 
     def backup(self) -> dict:
         return self._c.request("POST", f"/v1/sandboxes/{self.id}/backup", json={})
+
+    def kill(self) -> None:
+        """Alias of delete() — the name most sandbox users reach for first."""
+        self.delete()
+
+    def stop(self, wait_for_stopped: bool = False,
+             wait_timeout_ms: Optional[int] = None) -> dict:
+        """POST /:id/stop — stop the VM, keep identity + disk (restart later
+        with .start()). ``wait_for_stopped`` holds the response server-side
+        until the host confirms (no client polling; server caps at 60s)."""
+        wait = wait_for_stopped or wait_timeout_ms is not None
+        wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
+        return self._c.request(
+            "POST", f"/v1/sandboxes/{self.id}/stop", json={},
+            query={"wait_for_state": "stopped", "wait_timeout_ms": wait_ms} if wait else None,
+            timeout=(wait_ms / 1000.0 + 30.0) if wait else None)
+
+    def start(self, wait_for_running: bool = False,
+              wait_timeout_ms: Optional[int] = None) -> dict:
+        """POST /:id/start — start a stopped/archived sandbox (also retries a
+        transiently failed resume). Same wait semantics as .stop()."""
+        wait = wait_for_running or wait_timeout_ms is not None
+        wait_ms = wait_timeout_ms if wait_timeout_ms is not None else 30_000
+        return self._c.request(
+            "POST", f"/v1/sandboxes/{self.id}/start", json={},
+            query={"wait_for_state": "running", "wait_timeout_ms": wait_ms} if wait else None,
+            timeout=(wait_ms / 1000.0 + 30.0) if wait else None)
+
+    def resize(self, cpu: Optional[int] = None, ram_mb: Optional[int] = None,
+               disk_gb: Optional[int] = None) -> dict:
+        """POST /:id/resize — change cpu/ram_mb/disk_gb of a STOPPED sandbox
+        and cold-boot it at the new size. Disk survives; in-memory state does
+        not. disk_gb can only grow."""
+        return self._c.request("POST", f"/v1/sandboxes/{self.id}/resize",
+                               json=_compact({"cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb}))
+
+    def clone(self, snapshot_id: Optional[str] = None) -> dict:
+        """POST /:id/clone — boot a NEW sandbox from one of this sandbox's
+        snapshots (latest when omitted). The source keeps running."""
+        return self._c.request("POST", f"/v1/sandboxes/{self.id}/clone",
+                               json={"snapshot_id": snapshot_id} if snapshot_id else {})
+
+    def list_snapshots(self) -> list:
+        """GET /:id/snapshots — snapshots taken of this sandbox (newest first)."""
+        return self._c.request("GET", f"/v1/sandboxes/{self.id}/snapshots")
+
+    def delete_snapshot(self, snapshot_id: str) -> dict:
+        """DELETE /:id/snapshots/:snapId — free the snapshot row + on-host blob."""
+        return self._c.request("DELETE", f"/v1/sandboxes/{self.id}/snapshots/{snapshot_id}")
+
+    def restore(self, snapshot_id: Optional[str] = None) -> dict:
+        """POST /:id/restore — roll THIS sandbox back to a snapshot (latest
+        when omitted). Returns state='resuming'; wait_running() to block."""
+        return self._c.request("POST", f"/v1/sandboxes/{self.id}/restore",
+                               json={"snapshot_id": snapshot_id} if snapshot_id else {})
+
+    def restore_from_backup(self) -> dict:
+        """POST /:id/restore-from-backup — rebuild this sandbox from its
+        off-host backup (409 when no backup exists)."""
+        return self._c.request("POST", f"/v1/sandboxes/{self.id}/restore-from-backup", json={})
 
     # ── exec / run-code ──
     def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:

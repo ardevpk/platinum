@@ -375,6 +375,12 @@ export class Platinum {
       });
     },
     get:    async (id: string): Promise<SandboxState> => this.request<SandboxState>('GET', `/v1/sandboxes/${id}`),
+    /** Fetch an existing sandbox by id and return a hydrated handle (name,
+     *  hostId populated; verifies the sandbox exists — 404 → NotFoundError). */
+    connect: async (id: string): Promise<Sandbox> => {
+      const s = await this.sandboxes.get(id);
+      return new Sandbox(this, s.id, { state: s.state, name: s.name ?? null, hostId: s.hostId ?? null });
+    },
     list:   async (opts?: { limit?: number; offset?: number; state?: string }): Promise<{ rows: SandboxState[]; total: number; has_more: boolean }> => {
       return this.request('GET', '/v1/sandboxes', undefined, {
         query: { paginated: 'true', limit: opts?.limit ?? 50, offset: opts?.offset ?? 0, state: opts?.state },
@@ -496,6 +502,68 @@ export class Sandbox {
   }
   async backup():   Promise<{ id: string; backup_state: string }> {
     return this.client.request('POST', `/v1/sandboxes/${this.id}/backup`, {});
+  }
+  /** Alias of delete() — the name most sandbox users reach for first. */
+  async kill(): Promise<void> { await this.delete(); }
+
+  /** POST /:id/stop — stop the VM, keep identity + disk (restart later with
+   *  .start()). `waitForStopped` holds the response server-side until the host
+   *  confirms (no client polling; server caps the hold at 60 s). */
+  async stop(opts?: { waitForStopped?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string }> {
+    const wait = opts?.waitForStopped || opts?.waitTimeoutMs !== undefined;
+    const waitMs = opts?.waitTimeoutMs ?? 30_000;
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/stop`, {}, {
+      query: wait ? { wait_for_state: 'stopped', wait_timeout_ms: waitMs } : undefined,
+      timeoutMs: wait ? waitMs + 30_000 : undefined,
+    });
+  }
+
+  /** POST /:id/start — start a stopped/archived sandbox (also retries a
+   *  transiently failed resume). Same wait semantics as .stop(). */
+  async start(opts?: { waitForRunning?: boolean; waitTimeoutMs?: number }): Promise<{ id: string; state: string; host_id?: string }> {
+    const wait = opts?.waitForRunning || opts?.waitTimeoutMs !== undefined;
+    const waitMs = opts?.waitTimeoutMs ?? 30_000;
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/start`, {}, {
+      query: wait ? { wait_for_state: 'running', wait_timeout_ms: waitMs } : undefined,
+      timeoutMs: wait ? waitMs + 30_000 : undefined,
+    });
+  }
+
+  /** POST /:id/resize — change cpu/ram_mb/disk_gb of a STOPPED sandbox and
+   *  cold-boot it at the new size. Disk survives; in-memory state does not.
+   *  disk_gb can only grow. */
+  async resize(spec: { cpu?: number; ram_mb?: number; disk_gb?: number }): Promise<{ id: string; state: string; cpu: number; ram_mb: number; disk_gb: number; host_id?: string }> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/resize`, spec);
+  }
+
+  /** POST /:id/clone — boot a NEW sandbox from one of this sandbox's
+   *  snapshots (latest when snapshotId is omitted). The source keeps running. */
+  async clone(opts?: { snapshotId?: string }): Promise<CloneResult> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/clone`,
+      opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {});
+  }
+
+  /** GET /:id/snapshots — snapshots taken of this sandbox (newest first). */
+  async listSnapshots(): Promise<SandboxSnapshotRow[]> {
+    return this.client.request('GET', `/v1/sandboxes/${this.id}/snapshots`);
+  }
+
+  /** DELETE /:id/snapshots/:snapId — free the snapshot row + on-host blob. */
+  async deleteSnapshot(snapshotId: string): Promise<{ id: string; deleted: boolean }> {
+    return this.client.request('DELETE', `/v1/sandboxes/${this.id}/snapshots/${snapshotId}`);
+  }
+
+  /** POST /:id/restore — roll THIS sandbox back to a snapshot (latest when
+   *  omitted). Returns state:'resuming'; waitRunning() to block until up. */
+  async restore(opts?: { snapshotId?: string }): Promise<{ id: string; snapshot_id: string; state: string }> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/restore`,
+      opts?.snapshotId ? { snapshot_id: opts.snapshotId } : {});
+  }
+
+  /** POST /:id/restore-from-backup — rebuild this sandbox from its off-host
+   *  backup (409 when no backup exists). */
+  async restoreFromBackup(): Promise<{ id: string; state: string; host_id?: string; prev_host_id?: string | null }> {
+    return this.client.request('POST', `/v1/sandboxes/${this.id}/restore-from-backup`, {});
   }
 
   // ── exec / run-code ──
