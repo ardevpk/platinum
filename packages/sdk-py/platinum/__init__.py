@@ -193,6 +193,8 @@ class Platinum:
         self.templates = _Templates(self)
         self.regions = _Regions(self)
         self.health = _Health(self)
+        self.webhooks = _Webhooks(self)
+        self.volumes = _Volumes(self)
 
     def __enter__(self) -> "Platinum":
         return self
@@ -342,6 +344,22 @@ class _Sandboxes:
                                query={"paginated": "true", "limit": limit,
                                       "offset": offset, "state": state})
 
+    def iter(self, *, state: Optional[str] = None, page_size: int = 100):
+        """Iterate ALL sandboxes (auto-pagination over list()):
+
+            for s in dn.sandboxes.iter(state="running"): ...
+        """
+        limit = min(page_size, 200)   # server caps limit at 200
+        offset = 0
+        while True:
+            page = self.list(limit=limit, offset=offset, state=state)
+            rows = page.get("rows") or []
+            for row in rows:
+                yield row
+            if not page.get("has_more") or not rows:
+                return
+            offset += len(rows)
+
     def delete(self, sandbox_id: str) -> None:
         self._c.request("DELETE", f"/v1/sandboxes/{sandbox_id}")
 
@@ -357,6 +375,92 @@ class _Templates:
 
     def list(self) -> list:
         return self._c.request("GET", "/v1/templates")
+
+    def get(self, template_id: str) -> dict:
+        """GET /v1/templates/:id — one template incl. state/build fields
+        (build internals are stripped unless you own it)."""
+        return self._c.request("GET", f"/v1/templates/{template_id}")
+
+    def delete(self, template_id: str) -> None:
+        """DELETE /v1/templates/:id — refuses while a build is in flight or a
+        live sandbox still uses the template (409)."""
+        self._c.request("DELETE", f"/v1/templates/{template_id}")
+
+
+class _Webhooks:
+    """Org webhooks — lifecycle events POSTed to your endpoint, HMAC-signed
+    (``x-pt-signature: sha256=<hex>`` over the JSON body)."""
+
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, url: str, secret: Optional[str] = None,
+               events: Optional[List[str]] = None) -> dict:
+        """POST /v1/webhooks — subscribe a URL. ``events`` defaults to ['*'];
+        ``secret`` is generated when omitted and returned ONCE."""
+        return self._c.request("POST", "/v1/webhooks",
+                               json=_compact({"url": url, "secret": secret, "events": events}))
+
+    def list(self, limit: Optional[int] = None, offset: Optional[int] = None) -> list:
+        return self._c.request("GET", "/v1/webhooks", query={"limit": limit, "offset": offset})
+
+    def update(self, webhook_id: str, enabled: Optional[bool] = None,
+               url: Optional[str] = None, events: Optional[List[str]] = None) -> dict:
+        """PATCH /v1/webhooks/:id — pause/resume (enabled), change url or events."""
+        return self._c.request("PATCH", f"/v1/webhooks/{webhook_id}",
+                               json=_compact({"enabled": enabled, "url": url, "events": events}))
+
+    def delete(self, webhook_id: str) -> None:
+        self._c.request("DELETE", f"/v1/webhooks/{webhook_id}")
+
+    def test(self, webhook_id: str) -> dict:
+        """POST /v1/webhooks/:id/test — synthetic ping through the real
+        delivery path. Poll deliveries() for the result."""
+        return self._c.request("POST", f"/v1/webhooks/{webhook_id}/test", json={})
+
+    def deliveries(self, webhook_id: str, status: Optional[str] = None,
+                   limit: Optional[int] = None, offset: Optional[int] = None) -> dict:
+        return self._c.request("GET", f"/v1/webhooks/{webhook_id}/deliveries",
+                               query={"status": status, "limit": limit, "offset": offset})
+
+    def retry_delivery(self, webhook_id: str, delivery_id: str) -> dict:
+        """POST — retry a failed/dead-lettered delivery now, fresh attempt budget."""
+        return self._c.request("POST", f"/v1/webhooks/{webhook_id}/deliveries/{delivery_id}/retry", json={})
+
+
+class _Volumes:
+    """Persistent volumes (feature-gated server-side — routes 404 when the
+    deployment has volumes disabled). Host-local, single-attach."""
+
+    def __init__(self, client: "Platinum"):
+        self._c = client
+
+    def create(self, size_gb: Optional[int] = None, mount_path: Optional[str] = None,
+               sandbox_id: Optional[str] = None, host_id: Optional[str] = None) -> dict:
+        """POST /v1/volumes — allocate. Pass ``sandbox_id`` to pin to that
+        sandbox's host AND auto-attach when it's running."""
+        return self._c.request("POST", "/v1/volumes",
+                               json=_compact({"size_gb": size_gb, "mount_path": mount_path,
+                                              "sandbox_id": sandbox_id, "host_id": host_id}))
+
+    def list(self, include_deleted: bool = False) -> list:
+        return self._c.request("GET", "/v1/volumes",
+                               query={"include_deleted": "true" if include_deleted else None})
+
+    def get(self, volume_id: str) -> dict:
+        return self._c.request("GET", f"/v1/volumes/{volume_id}")
+
+    def delete(self, volume_id: str) -> dict:
+        return self._c.request("DELETE", f"/v1/volumes/{volume_id}")
+
+    def attach(self, volume_id: str, sandbox_id: str, mount_path: Optional[str] = None) -> dict:
+        """POST /v1/volumes/:id/attach — hot-attach to a RUNNING sandbox on
+        the same host (virtio-blk + guest mount, ~1s)."""
+        return self._c.request("POST", f"/v1/volumes/{volume_id}/attach",
+                               json=_compact({"sandbox_id": sandbox_id, "mount_path": mount_path}))
+
+    def detach(self, volume_id: str) -> dict:
+        return self._c.request("POST", f"/v1/volumes/{volume_id}/detach", json={})
 
 
 class _Regions:
