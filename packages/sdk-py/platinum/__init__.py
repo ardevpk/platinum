@@ -149,15 +149,22 @@ def _error_from_response(method: str, path: str, status: int, body: Any,
 
 @dataclass
 class ExecResult:
+    """Result of exec/sh/run_code. stdout/stderr are ALWAYS strings — the
+    in-VM agent omits empty fields on the wire and the SDK normalizes them."""
+
     stdout: str
     stderr: str
     exit_code: int
     error: Optional[str] = None
+    # run_code only — wall time measured by the API / language that actually ran.
+    duration_ms: Optional[int] = None
+    lang: Optional[str] = None
 
     def check(self) -> "ExecResult":
         """Raise if exit_code != 0 (analogous to subprocess.check_output)."""
         if self.exit_code != 0:
-            raise PlatinumError(0, self, f"exec exit_code={self.exit_code}: {self.stderr or self.error}")
+            raise PlatinumError(0, self, f"exec exit_code={self.exit_code}: {self.stderr or self.error}",
+                                "exec_nonzero_exit")
         return self
 
 
@@ -274,7 +281,7 @@ class _Sandboxes:
                metadata: Optional[dict] = None,
                expose: Optional[list] = None,
                wait_for_running: bool = False,
-               wait_timeout_ms: int = 60_000) -> "Sandbox":
+               wait_timeout_ms: Optional[int] = None) -> "Sandbox":
         """Create a sandbox. Pass ``template`` (pre-built name/id) or ``image``
         (a ``Template`` builder or a raw image-spec dict) — mutually exclusive.
 
@@ -305,10 +312,13 @@ class _Sandboxes:
 
         query = None
         rpc_timeout = None
-        if wait_for_running:
-            query = {"wait_for_state": "running", "wait_timeout_ms": wait_timeout_ms}
+        # Passing wait_timeout_ms alone implies waiting (same rule as the TS
+        # SDK, where waitTimeoutMs without waitForRunning already waited).
+        if wait_for_running or wait_timeout_ms is not None:
+            effective_wait = wait_timeout_ms if wait_timeout_ms is not None else 60_000
+            query = {"wait_for_state": "running", "wait_timeout_ms": effective_wait}
             # Keep the connection open slightly beyond the server-side hold.
-            rpc_timeout = wait_timeout_ms / 1000.0 + 30.0
+            rpc_timeout = effective_wait / 1000.0 + 30.0
 
         r = self._c.request("POST", "/v1/sandboxes", json=body, query=query, timeout=rpc_timeout)
         return Sandbox(self._c, r["id"], state=r.get("state"), name=r.get("name"),
@@ -395,17 +405,24 @@ class Sandbox:
 
     def wait_running(self, timeout: float = 30.0, interval: float = 0.25) -> dict:
         """Block until the sandbox reaches state='running'."""
+        return self.wait_state("running", timeout=timeout, interval=interval)
+
+    def wait_state(self, target: str, timeout: float = 30.0, interval: float = 0.25) -> dict:
+        """Block until the sandbox reaches ``target`` (e.g. 'stopped' after
+        .stop()/.pause()). Raises PlatinumError on a terminal failure state and
+        PlatinumTimeoutError on deadline. Always polls at least once."""
         deadline = time.time() + timeout
-        last: dict = {}
-        while time.time() < deadline:
+        while True:
             last = self.refresh()
             st = last.get("state")
-            if st == "running":
+            if st == target:
                 return last
             if (st or "").startswith("failed") or st in ("lost", "deleted"):
-                raise PlatinumError(0, last, f"sandbox {self.id} terminal: {st}")
+                raise PlatinumError(0, last, f"sandbox {self.id} terminal: {st}", "terminal_state")
+            if time.time() + interval >= deadline:
+                break
             time.sleep(interval)
-        raise PlatinumError(0, last, f"timeout waiting for running ({last.get('state')})")
+        raise PlatinumTimeoutError(last, f"timeout waiting for {target} ({last.get('state')})")
 
     def delete(self) -> None:
         self._c.sandboxes.delete(self.id)
@@ -437,25 +454,34 @@ class Sandbox:
         return self._c.request("POST", f"/v1/sandboxes/{self.id}/backup", json={})
 
     # ── exec / run-code ──
-    def exec(self, cmd: list, timeout_ms: int = 30_000) -> ExecResult:
+    def exec(self, cmd: Union[str, List[str]], timeout_ms: int = 30_000) -> ExecResult:
+        """Run a command. Pass argv (``["ls","-la"]``, direct execve) or a
+        plain string (``"echo hi && ls"``, wrapped in sh -c by the API)."""
+        # Client deadline sits comfortably above the server's own guest timeout
+        # + queued-path hold so the server always answers first.
         r = self._c.request("POST", f"/v1/sandboxes/{self.id}/exec",
                             json={"cmd": cmd, "timeout_ms": timeout_ms},
-                            timeout=timeout_ms / 1000.0 + 5.0)
+                            timeout=timeout_ms / 1000.0 + 10.0)
         if r.get("error"):
-            raise PlatinumError(0, r, r["error"])
-        rr = r["result"]
+            raise PlatinumError(0, r, r["error"], "exec_failed")
+        rr = r.get("result") or {}
         return ExecResult(stdout=rr.get("stdout", ""), stderr=rr.get("stderr", ""),
                           exit_code=rr.get("exit_code", 0), error=rr.get("error"))
 
     def sh(self, script: str, timeout_ms: int = 30_000) -> ExecResult:
         return self.exec(["sh", "-c", script], timeout_ms=timeout_ms)
 
-    def run_code(self, code: str, lang: str = "python", timeout_ms: int = 30_000) -> ExecResult:
+    def run_code(self, code: str, lang: Optional[str] = None, timeout_ms: int = 30_000) -> ExecResult:
+        """Run a snippet. When ``lang`` is omitted the sandbox's create-time
+        ``language`` applies (server default: python)."""
+        body: Dict[str, Any] = {"code": code, "timeout_ms": timeout_ms}
+        if lang is not None:
+            body["lang"] = lang
         r = self._c.request("POST", f"/v1/sandboxes/{self.id}/run-code",
-                            json={"code": code, "lang": lang, "timeout_ms": timeout_ms},
-                            timeout=timeout_ms / 1000.0 + 5.0)
+                            json=body, timeout=timeout_ms / 1000.0 + 10.0)
         return ExecResult(stdout=r.get("stdout", ""), stderr=r.get("stderr", ""),
-                          exit_code=r.get("exit_code", 0), error=r.get("error"))
+                          exit_code=r.get("exit_code", 0), error=r.get("error"),
+                          duration_ms=r.get("duration_ms"), lang=r.get("lang"))
 
     # ── networking ──
     def expose(self, port: int) -> dict:
