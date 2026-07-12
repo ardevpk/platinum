@@ -345,6 +345,3 @@
   .landing-root .pt-tabbar > * { flex: 0 0 auto !important; }
   .landing-root .pt-tabbar-spacer { display: none !important; }
 }
-
-/* CLI-auth spinner */
-@keyframes pt-spin { to { transform: rotate(360deg); } }
