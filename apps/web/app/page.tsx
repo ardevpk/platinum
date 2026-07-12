@@ -225,7 +225,7 @@ export default function Home() {
                 <rect x="40" y="40" width="220" height="92" fill="#0a0a0c" stroke="#27272a"/>
                 <text x="56" y="62"  fill="#71717a" fontSize="10" letterSpacing="1.2">CLIENT</text>
                 <text x="56" y="88"  fill="#e4e4e7" fontSize="14">SDK · CLI · MCP</text>
-                <text x="56" y="110" fill="#a1a1aa" fontSize="11">curl · @platinum/sdk · skill</text>
+                <text x="56" y="110" fill="#a1a1aa" fontSize="11">curl · @platinum-dev/sdk · skill</text>
               </g>
               <g>
                 <rect x="640" y="40" width="420" height="200" fill="#0a0a0c" stroke="#27272a"/>

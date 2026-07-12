@@ -1,6 +1,6 @@
 # The smallest useful loop: create a sandbox, run a command, clean up.
 #
-#   pip install -e packages/sdk-py
+#   pip install platinum-sdk        (from source: pip install -e packages/sdk-py)
 #   PT_API_URL=… PT_TOKEN=… python packages/sdk-py/examples/01_create_exec_delete.py
 
 from platinum import Platinum
