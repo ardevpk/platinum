@@ -16,7 +16,7 @@
 // build() POSTs the spec to /v1/templates/from-spec and polls until ready.
 
 import { readFileSync } from 'node:fs';
-import { PlatinumError, PlatinumTimeoutError, errorFromResponse } from './errors';
+import { PlatinumError, PlatinumTimeoutError, errorFromResponse } from './errors.js';
 
 export type BuildStep =
   | { op: 'env';      key: string; value: string }

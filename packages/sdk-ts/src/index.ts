@@ -245,12 +245,12 @@ export interface RegionInfo {
 // class of everything the SDK throws.
 import {
   PlatinumError, PlatinumTimeoutError, PlatinumConnectionError, errorFromResponse,
-} from './errors';
+} from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
   PlatinumTimeoutError, PlatinumConnectionError,
-} from './errors';
+} from './errors.js';
 
 // ───────────────────────── client ─────────────────────────
 
@@ -599,10 +599,10 @@ function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
 function safeParse(s: string) { try { return JSON.parse(s); } catch { return undefined; } }
 
 // Declarative image / template builder (E2B Template parity).
-export { Template } from './template';
-export type { BuildStep, BuildOpts, BuildResult } from './template';
+export { Template } from './template.js';
+export type { BuildStep, BuildOpts, BuildResult } from './template.js';
 
 // Generated OpenAPI types, sourced from apps/api/openapi.json (regenerate with
 // `bun run gen`). Import these for exact request/response shapes straight off
 // the spec — e.g. `Schemas['SandboxState']`, `Schemas['ExecResult']`.
-export type { components as Schemas, paths as ApiPaths, operations as ApiOperations } from './generated/schema';
+export type { components as Schemas, paths as ApiPaths, operations as ApiOperations } from './generated/schema.js';
