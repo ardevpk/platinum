@@ -395,14 +395,87 @@ export class Platinum {
     },
     delete: async (id: string): Promise<void> => { await this.request('DELETE', `/v1/sandboxes/${id}`); },
     /** Set or clear a sandbox's display label by id. Pass null/'' to clear it.
-     *  Throws PlatinumError(409) if another active sandbox already uses the name. */
+     *  Throws ConflictError(409) if another active sandbox already uses the name. */
     rename: async (id: string, name: string | null): Promise<SandboxState> =>
       this.request('PATCH', `/v1/sandboxes/${id}`, { name }),
+    /** Iterate ALL sandboxes (auto-pagination over list()):
+     *    for await (const s of dn.sandboxes.iterate({ state: 'running' })) ...
+     */
+    iterate: (opts?: { state?: string; pageSize?: number }): AsyncGenerator<SandboxState, void, unknown> =>
+      this._iterateSandboxes(opts),
   };
+
+  private async *_iterateSandboxes(opts?: { state?: string; pageSize?: number }): AsyncGenerator<SandboxState, void, unknown> {
+    const limit = Math.min(opts?.pageSize ?? 100, 200);   // server caps limit at 200
+    let offset = 0;
+    for (;;) {
+      const page = await this.sandboxes.list({ limit, offset, state: opts?.state });
+      for (const row of page.rows) yield row;
+      if (!page.has_more || page.rows.length === 0) return;
+      offset += page.rows.length;
+    }
+  }
 
   readonly templates = {
     list: async (): Promise<Array<{ id: string; name: string; version: string; state: string; defaultCpu?: number; defaultRamMb?: number; defaultDiskGb?: number; region?: string | null }>> =>
       this.request('GET', '/v1/templates'),
+    /** GET /v1/templates/:id — one template incl. state/build fields
+     *  (build internals are stripped unless you own it). */
+    get: async (id: string): Promise<Record<string, unknown>> =>
+      this.request('GET', `/v1/templates/${id}`),
+    /** DELETE /v1/templates/:id — refuses while a build is in flight or a
+     *  live sandbox still uses the template (409). */
+    delete: async (id: string): Promise<void> => {
+      await this.request('DELETE', `/v1/templates/${id}`);
+    },
+  };
+
+  /** Org webhooks — lifecycle events POSTed to your endpoint, HMAC-signed
+   *  (x-pt-signature: sha256=<hex> over the JSON body). */
+  readonly webhooks = {
+    /** POST /v1/webhooks — subscribe a URL. `events` defaults to ['*'];
+     *  `secret` is generated when omitted and returned ONCE. */
+    create: async (spec: { url: string; secret?: string; events?: string[] }): Promise<{ id: string; url: string; events: string[]; secret_returned_once: string }> =>
+      this.request('POST', '/v1/webhooks', spec),
+    list: async (opts?: { limit?: number; offset?: number }): Promise<Array<Record<string, unknown>>> =>
+      this.request('GET', '/v1/webhooks', undefined, { query: { limit: opts?.limit, offset: opts?.offset } }),
+    /** PATCH /v1/webhooks/:id — pause/resume (enabled), change url or events. */
+    update: async (id: string, patch: { enabled?: boolean; url?: string; events?: string[] }): Promise<Record<string, unknown>> =>
+      this.request('PATCH', `/v1/webhooks/${id}`, patch),
+    delete: async (id: string): Promise<void> => {
+      await this.request('DELETE', `/v1/webhooks/${id}`);
+    },
+    /** POST /v1/webhooks/:id/test — synthetic `ping` through the real
+     *  delivery path (HMAC + reachability). Poll deliveries() for the result. */
+    test: async (id: string): Promise<{ delivery_id: string; status: string }> =>
+      this.request('POST', `/v1/webhooks/${id}/test`, {}),
+    deliveries: async (id: string, opts?: { status?: 'pending' | 'success' | 'failed' | 'dead_letter'; limit?: number; offset?: number }): Promise<{ rows: Array<Record<string, unknown>>; total: number; has_more: boolean }> =>
+      this.request('GET', `/v1/webhooks/${id}/deliveries`, undefined, { query: { status: opts?.status, limit: opts?.limit, offset: opts?.offset } }),
+    /** POST /v1/webhooks/:id/deliveries/:dlvId/retry — retry a failed or
+     *  dead-lettered delivery now, with a fresh attempt budget. */
+    retryDelivery: async (id: string, deliveryId: string): Promise<Record<string, unknown>> =>
+      this.request('POST', `/v1/webhooks/${id}/deliveries/${deliveryId}/retry`, {}),
+  };
+
+  /** Persistent volumes (feature-gated server-side — routes 404 when the
+   *  deployment has volumes disabled). Host-local, single-attach. */
+  readonly volumes = {
+    /** POST /v1/volumes — allocate. Pass sandbox_id to pin to that sandbox's
+     *  host AND auto-attach when it's running (one call to mounted). */
+    create: async (spec?: { size_gb?: number; mount_path?: string; sandbox_id?: string; host_id?: string }): Promise<Record<string, unknown>> =>
+      this.request('POST', '/v1/volumes', spec ?? {}),
+    list: async (opts?: { includeDeleted?: boolean }): Promise<Array<Record<string, unknown>>> =>
+      this.request('GET', '/v1/volumes', undefined, { query: { include_deleted: opts?.includeDeleted ? 'true' : undefined } }),
+    get: async (id: string): Promise<Record<string, unknown>> =>
+      this.request('GET', `/v1/volumes/${id}`),
+    delete: async (id: string): Promise<Record<string, unknown>> =>
+      this.request('DELETE', `/v1/volumes/${id}`),
+    /** POST /v1/volumes/:id/attach — hot-attach to a RUNNING sandbox on the
+     *  same host (virtio-blk + guest mount, ~1 s). */
+    attach: async (id: string, sandboxId: string, opts?: { mountPath?: string }): Promise<Record<string, unknown>> =>
+      this.request('POST', `/v1/volumes/${id}/attach`, { sandbox_id: sandboxId, ...(opts?.mountPath ? { mount_path: opts.mountPath } : {}) }),
+    detach: async (id: string): Promise<Record<string, unknown>> =>
+      this.request('POST', `/v1/volumes/${id}/detach`, {}),
   };
 
   readonly regions = {
