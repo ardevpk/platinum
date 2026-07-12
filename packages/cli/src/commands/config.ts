@@ -6,8 +6,10 @@ import { loadConfig, setProfileSettings, resolveSettings } from '../config';
 import { CliError } from '../context';
 import { render, paint } from '../output';
 
-const KEYS: Record<string, 'api_url' | 'region' | 'output'> = {
-  url: 'api_url', 'api-url': 'api_url', api_url: 'api_url', region: 'region', output: 'output',
+const KEYS: Record<string, 'api_url' | 'web_url' | 'region' | 'output'> = {
+  url: 'api_url', 'api-url': 'api_url', api_url: 'api_url',
+  web: 'web_url', 'web-url': 'web_url', web_url: 'web_url',
+  region: 'region', output: 'output',
 };
 
 const url = defineCommand({
@@ -19,12 +21,24 @@ const url = defineCommand({
   }, { auth: false }),
 });
 
+// Dashboard/web origin `pt login` opens (/cli-auth). Defaults from the api url
+// (api.<dom> → <dom>); set it when the dashboard is a different host — e.g. dev's
+// api-dev.platinum.dev is served by preview.platinum.dev.
+const web = defineCommand({
+  meta: { name: 'web', description: 'Set the dashboard/web URL for the current profile (used by `pt login`).' },
+  args: { ...GLOBAL_ARGS, url: { type: 'positional', required: true, description: 'e.g. https://preview.platinum.dev' } },
+  run: handler(async (ctx, args) => {
+    setProfileSettings(ctx.profile, { web_url: String(args.url).replace(/\/+$/, '') });
+    note(ctx, paint.green('✓') + ` profile "${ctx.profile}" web → ${args.url}`);
+  }, { auth: false }),
+});
+
 const set = defineCommand({
-  meta: { name: 'set', description: 'Set a profile setting: url | region | output.' },
+  meta: { name: 'set', description: 'Set a profile setting: url | web | region | output.' },
   args: { ...GLOBAL_ARGS, key: { type: 'positional', required: true }, value: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => {
     const field = KEYS[String(args.key)];
-    if (!field) throw new CliError(`unknown setting "${args.key}"`, 'one of: url | region | output');
+    if (!field) throw new CliError(`unknown setting "${args.key}"`, 'one of: url | web | region | output');
     setProfileSettings(ctx.profile, { [field]: String(args.value) });
     note(ctx, paint.green('✓') + ` ${ctx.profile}.${field} = ${args.value}`);
   }, { auth: false }),
@@ -35,7 +49,7 @@ const get = defineCommand({
   args: { ...GLOBAL_ARGS },
   run: handler(async (ctx) => {
     const s = resolveSettings({ profile: ctx.profile });
-    render({ profile: s.profile, api_url: s.apiUrl, region: s.region ?? '-', output: s.output }, ctx.output);
+    render({ profile: s.profile, api_url: s.apiUrl, web_url: s.webUrl, region: s.region ?? '-', output: s.output }, ctx.output);
   }, { auth: false }),
 });
 
@@ -56,5 +70,5 @@ const list = defineCommand({
 
 export const configCommand = defineCommand({
   meta: { name: 'config', description: 'View or change CLI settings + profiles.' },
-  subCommands: { url, set, get, list },
+  subCommands: { url, web, set, get, list },
 });

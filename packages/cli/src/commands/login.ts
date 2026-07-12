@@ -24,11 +24,6 @@ function openBrowser(url: string): void {
   try { spawn(cmd, args as string[], { stdio: 'ignore', detached: true }).unref(); } catch { /* headless */ }
 }
 
-// api.platinum.dev → platinum.dev; localhost stays as-is.
-function dashboardUrl(apiUrl: string): string {
-  return apiUrl.replace(/^(https?:\/\/)api\./, '$1').replace(/\/+$/, '');
-}
-
 // Spin a localhost server, open /cli-auth, resolve when the token comes back.
 function loopbackLogin(ctx: Ctx, dash: string): Promise<string> {
   const state = randomBytes(16).toString('hex');
@@ -74,7 +69,7 @@ export const loginCommand = defineCommand({
   run: handler(async (ctx, args) => {
     const profile = ctx.profile;
     const s = resolveSettings({ profile, apiUrl: args['api-url'], output: args.output });
-    const dash = dashboardUrl(s.apiUrl);
+    const dash = s.webUrl;   // dashboard origin (defaults from api url; over/ride with `pt config web`)
 
     let token = (args.token as string | undefined)?.trim();
     if (!token) {
