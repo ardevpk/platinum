@@ -170,10 +170,14 @@ export class Template {
       const me = all.find((t) => t.id === id);
       const state = me?.state as string | undefined;
       if (me && (state === 'ready' || state === 'failed')) {
+        // The list view strips buildLogs — fetch the detail row for logs/hash
+        // (fall back to whatever the list row carried).
+        let detail: Record<string, unknown> = me;
+        try { detail = await req<Record<string, unknown>>('GET', `/v1/templates/${id}`); } catch { /* keep list row */ }
         return {
           id, name: opts.name, state,
-          build_logs: (me.buildLogs ?? me.build_logs) as string | undefined,
-          content_hash: (me.contentHash ?? me.content_hash) as string | undefined,
+          build_logs: (detail.buildLogs ?? detail.build_logs ?? undefined) as string | undefined,
+          content_hash: (detail.contentHash ?? detail.content_hash ?? undefined) as string | undefined,
         };
       }
       await new Promise(res => setTimeout(res, 3000));

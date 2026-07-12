@@ -548,9 +548,18 @@ class Sandbox:
     def fork(self) -> dict:
         return self._c.request("POST", f"/v1/sandboxes/{self.id}/fork", json={})
 
-    def snapshot(self, name: Optional[str] = None) -> dict:
+    def snapshot(self, name: Optional[str] = None, scrub_env: Optional[List[str]] = None,
+                 clear_tmp: Optional[bool] = None, clear_ssh_keys: Optional[bool] = None) -> dict:
+        """Take a disk+memory snapshot. ``name`` is accepted for compatibility
+        but currently ignored by the API. The scrub flags wipe secrets before
+        the memory image is taken (useful for snapshots that will be shared).
+        Snapshots capture DISK state — tmpfs paths like /tmp do not survive
+        into clones/restores. A slow snapshot returns 202 with
+        state='in_progress' — poll list_snapshots() for the row."""
         return self._c.request("POST", f"/v1/sandboxes/{self.id}/snapshot",
-                               json={"name": name} if name else {})
+                               json=_compact({"name": name, "scrub_env": scrub_env,
+                                              "clear_tmp": clear_tmp,
+                                              "clear_ssh_keys": clear_ssh_keys}))
 
     def archive(self) -> None:
         self._c.request("POST", f"/v1/sandboxes/{self.id}/archive", json={})
@@ -855,6 +864,7 @@ def _compact(d: dict) -> dict:
     return {k: v for k, v in d.items() if v is not None}
 
 
+@dataclass
 class Template:
     """Declarative image builder — parity with the TS ``Template``.
 
@@ -867,16 +877,16 @@ class Template:
 
     Or pass it inline to ``sandboxes.create(image=tpl, ...)`` (no explicit name;
     Platinum derives a deterministic ``inline-<hash>`` template).
+
+    Kept a dataclass (same field layout as 0.1.0) so existing construction,
+    equality and ``dataclasses.asdict`` use keeps working — prefer the
+    ``entrypoint()``/``ready_cmd()`` chain methods over the underscore fields.
     """
 
-    def __init__(self, base: str):
-        self.base = base
-        self.steps: List[dict] = []
-        self._entrypoint: Optional[str] = None
-        self._ready_cmd: Optional[str] = None
-
-    def __repr__(self) -> str:
-        return f"<Template base={self.base!r} steps={len(self.steps)}>"
+    base: str
+    steps: List[dict] = field(default_factory=list)
+    _entrypoint: Optional[str] = None
+    _ready_cmd: Optional[str] = None
 
     # ── base image factories ──
     @staticmethod
@@ -1017,9 +1027,18 @@ class Template:
         while time.time() < deadline:
             for t in dn.request("GET", "/v1/templates"):
                 if t.get("id") == tid and t.get("state") in ("ready", "failed"):
+                    # The list view strips buildLogs — fetch the detail row for
+                    # logs/hash (fall back to whatever the list row carried).
+                    detail = t
+                    try:
+                        got = dn.request("GET", f"/v1/templates/{tid}")
+                        if isinstance(got, dict):
+                            detail = got
+                    except PlatinumError:
+                        pass
                     return {"id": tid, "name": name, "state": t["state"],
-                            "build_logs": t.get("buildLogs") or t.get("build_logs"),
-                            "content_hash": t.get("contentHash") or t.get("content_hash")}
+                            "build_logs": detail.get("buildLogs") or detail.get("build_logs"),
+                            "content_hash": detail.get("contentHash") or detail.get("content_hash")}
             time.sleep(3.0)
         # Timing out is an error, not a result — silently returning 'building'
         # was indistinguishable from a real in-progress answer.

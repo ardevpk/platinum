@@ -13,9 +13,8 @@
   "files": ["dist", "README.md", "LICENSE"],
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs",
+      "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+      "require": { "types": "./dist/index.d.cts", "default": "./dist/index.cjs" },
       "default": "./dist/index.js"
     }
   },
@@ -29,7 +28,7 @@
     "build": "bun run build:esm && bun run build:cjs && bun run build:types",
     "build:esm": "bun build src/index.ts --outdir dist --target node --format esm",
     "build:cjs": "bun build src/index.ts --outfile dist/index.cjs --target node --format cjs",
-    "build:types": "bun x tsc --emitDeclarationOnly --declaration --outDir dist src/index.ts && mkdir -p dist/generated && cp src/generated/schema.d.ts dist/generated/schema.d.ts",
+    "build:types": "bun x tsc -p tsconfig.json && mkdir -p dist/generated && cp src/generated/schema.d.ts dist/generated/schema.d.ts && node scripts/build-cts.mjs",
     "gen": "openapi-typescript ../../apps/api/openapi.codegen.json -o src/generated/schema.d.ts",
     "test": "bun test",
     "prepublishOnly": "bun run build"

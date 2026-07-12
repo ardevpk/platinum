@@ -273,9 +273,15 @@ def test_template_specs_never_emit_none():
     assert "ready_cmd" not in with_ep.to_image_spec()
 
 
-def test_template_ctor_has_no_private_params():
-    import inspect
-    assert list(inspect.signature(Template.__init__).parameters) == ["self", "base"]
+def test_template_dataclass_compat():
+    """0.1.0 shipped Template as a dataclass — construction patterns, equality
+    and asdict from that release must keep working."""
+    import dataclasses
+    t1 = Template("alpine:3.20", [{"op": "run", "cmd": "true"}])   # positional, 0.1.0-style
+    t2 = Template("alpine:3.20", [{"op": "run", "cmd": "true"}])
+    assert t1 == t2
+    assert dataclasses.asdict(t1)["base"] == "alpine:3.20"
+    assert Template("a") != Template("b")
 
 
 def test_template_build_ready_and_timeout():
@@ -283,12 +289,15 @@ def test_template_build_ready_and_timeout():
     def handler(req):
         if req.method == "POST":
             return httpx.Response(200, json={"id": "tpl_9"})
+        if req.url.path == "/v1/templates/tpl_9":   # detail row carries the logs
+            return httpx.Response(200, json={"id": "tpl_9", "state": "ready", "buildLogs": "step 1/1 done"})
         polls["n"] += 1
         state = "ready" if polls["n"] > 1 else "building"
         return httpx.Response(200, json=[{"id": "tpl_9", "state": state}])
     dn = make_client(handler)
     r = Template.from_alpine_image("3.20").build(dn, "sdk-unit", wait_ms=60_000)
     assert r["state"] == "ready"
+    assert r["build_logs"] == "step 1/1 done"
 
     dn2 = make_client(lambda req: httpx.Response(200, json={"id": "tpl_9"})
                       if req.method == "POST" else httpx.Response(200, json=[{"id": "tpl_9", "state": "building"}]))
@@ -337,7 +346,6 @@ def test_async_iter_and_watch():
         async with make_async_client(handler) as dn:
             got = [s["id"] async for s in dn.sandboxes.iter(page_size=1)]
             assert got == ["a", "b"]
-            sbx = await dn.sandboxes.connect("sbx_1") if False else None
             from platinum.aio import AsyncSandbox
             sb = AsyncSandbox(dn, "sbx_1")
             events = [e async for e in sb.files.watch("/w", max_seconds=5)]
