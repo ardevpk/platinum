@@ -116,11 +116,11 @@ The scheduler exposes free capacity at `/v1/gpu/capacity` and `/v1/regions`, and
 ## Quick start
 
 ```bash
-npm i @platinum/sdk          # or:  pip install platinum-sdk
+npm i @platinum-dev/sdk          # or:  pip install platinum-sdk
 ```
 
 ```ts
-import { Platinum } from "@platinum/sdk";
+import { Platinum } from "@platinum-dev/sdk";
 const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 
 const sbx = await dn.sandboxes.create({ template: "pt-base", type: "ephemeral" });

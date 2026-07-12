@@ -113,7 +113,7 @@ openapi-generator-cli generate \
 **Fork-on-uncertain-action** — `fork()` returns a plain `{ id, parent_id, state }` result, not a live handle. Rehydrate a `Sandbox` from the id and wait for it to run before exec:
 
 ```ts
-import { Platinum, Sandbox } from "@platinum/sdk";
+import { Platinum, Sandbox } from "@platinum-dev/sdk";
 
 async function tryAction(dn: Platinum, parent: Sandbox, action: string[]) {
   const { id } = await parent.fork();

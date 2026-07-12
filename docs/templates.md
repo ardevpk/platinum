@@ -90,7 +90,7 @@ For org builds, `<dir>` is org-prefixed (`<orgid>__<name>`) so two orgs can't co
 Dockerfile-as-code. Same target output as `from-image`, but composable from your code:
 
 ```ts
-import { Template } from "@platinum/sdk";
+import { Template } from "@platinum-dev/sdk";
 
 const tpl = await Template
   .fromPythonImage("3.13-slim")                   // base image

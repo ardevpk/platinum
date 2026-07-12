@@ -2,7 +2,7 @@
 //
 //   PT_API_URL=… PT_TOKEN=… bun examples/01-create-exec-delete.ts
 
-import { Platinum } from '../src/index';   // published: import { Platinum } from 'platinum-sdk'
+import { Platinum } from '../src/index.js';   // published: import { Platinum } from '@platinum-dev/sdk'
 
 const dn = new Platinum({ token: process.env.PT_TOKEN!, url: process.env.PT_API_URL });
 
