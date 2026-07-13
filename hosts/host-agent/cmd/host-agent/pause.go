@@ -177,25 +177,42 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
 	return nil
 }
 
-// guestDStateCount reports how many guest processes are stuck in uninterruptible
-// (D) sleep — the signature of a stuck-IO/FUSE pileup (see the mountpoint-pileup
-// incident). Bounded: the guest's own `ps`, 6s host ceiling. On any transport
-// error returns (0, err); the wedge gate is fail-open (proceeds with a normal
-// snapshot on error) so a transient probe hiccup never needlessly cold-boots a
-// healthy box — only a CONFIRMED pileup degrades to a disk-only stop.
+// guestDStateCount reports how "wedged" a guest is, for the snapshot gate. Two
+// signatures both mean "a memory snapshot would be poisoned":
+//   1. many processes stuck in uninterruptible (D) sleep — a stuck-IO/FUSE pileup
+//      (the mountpoint-pileup incident); the `ps` returns a big count.
+//   2. the guest is so FD/PID-exhausted it can't even FORK the probe ("too many
+//      open files" / "pipe alloc failed" / "cannot allocate") — the WORST wedge.
+//      This is the suffocated end-state of (1); its empty stdout would otherwise
+//      read as D=0 and sail through the gate, so we map it to "maximally wedged".
+// Bounded: the guest's own `ps`, 6s host ceiling. On a vsock TRANSPORT error
+// returns (0, err) → the gate is fail-open (a transient dial/timeout hiccup never
+// needlessly cold-boots a healthy box); only a guest that actually ANSWERS with a
+// pileup or an exhaustion error degrades to a disk-only stop.
 func guestDStateCount(sandboxID string) (int, error) {
 	out, err := guestExec(sandboxID, []string{"sh", "-c",
 		`c=$(ps -eo stat 2>/dev/null | grep -c '^D'); echo $c`}, 6*time.Second)
 	if err != nil {
 		return 0, err
 	}
-	if r, ok := out.(map[string]any); ok {
-		if s, ok := r["stdout"].(string); ok {
-			n, _ := strconv.Atoi(strings.TrimSpace(s))
-			return n, nil
+	r, ok := out.(map[string]any)
+	if !ok {
+		return 0, nil
+	}
+	if ec, _ := r["exit_code"].(int); ec != 0 {
+		blob, _ := r["error"].(string)
+		if se, ok := r["stderr"].(string); ok {
+			blob += " " + se
+		}
+		if strings.Contains(blob, "too many open files") ||
+			strings.Contains(blob, "pipe alloc") ||
+			strings.Contains(blob, "annot allocate") { // (c/C)annot allocate
+			return 1 << 20, nil // suffocated → force the gate to disk-only
 		}
 	}
-	return 0, nil
+	s, _ := r["stdout"].(string)
+	n, _ := strconv.Atoi(strings.TrimSpace(s))
+	return n, nil
 }
 
 func pauseAndSave(sandboxID string) error {
