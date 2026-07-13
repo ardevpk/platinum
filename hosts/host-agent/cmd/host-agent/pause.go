@@ -177,29 +177,32 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
 	return nil
 }
 
-// guestDStateCount reports how "wedged" a guest is, for the snapshot gate. Two
-// signatures both mean "a memory snapshot would be poisoned":
-//   1. many processes stuck in uninterruptible (D) sleep — a stuck-IO/FUSE pileup
-//      (the mountpoint-pileup incident); the `ps` returns a big count.
-//   2. the guest is so FD/PID-exhausted it can't even FORK the probe ("too many
-//      open files" / "pipe alloc failed" / "cannot allocate") — the WORST wedge.
-//      This is the suffocated end-state of (1); its empty stdout would otherwise
-//      read as D=0 and sail through the gate, so we map it to "maximally wedged".
-// Bounded: the guest's own `ps`, 6s host ceiling. On a vsock TRANSPORT error
-// returns (0, err) → the gate is fail-open (a transient dial/timeout hiccup never
-// needlessly cold-boots a healthy box); only a guest that actually ANSWERS with a
-// pileup or an exhaustion error degrades to a disk-only stop.
-func guestDStateCount(sandboxID string) (int, error) {
+// guestWedged reports whether a guest is too wedged to memory-snapshot safely:
+// snapshotting it captures a process pileup that the next resume RESTORES (a
+// "poisoned" snapshot — the box comes back wedged/FD-exhausted and 502s). Three
+// signatures, any of which trips a disk-only stop (→ clean cold-boot on resume):
+//   1. STUCK `mountpoint` procs — the incident's EXACT signature. A clean guest
+//      has ZERO (the host no longer runs `mountpoint -q`), so even a few is poison;
+//      this catches mild cases (e.g. 25) that a raw total-D threshold would miss.
+//   2. a large generic uninterruptible-sleep (D) pileup — backstop for any other
+//      stuck-IO wedge.
+//   3. the guest so FD/PID-exhausted it can't even FORK the probe ("too many open
+//      files" / "pipe alloc" / "cannot allocate") — the suffocated end-state,
+//      whose empty stdout would otherwise read as healthy.
+// Bounded: the guest's own `ps`, 6s host ceiling. Fail-OPEN on a vsock TRANSPORT
+// error (a transient dial/timeout must never needlessly cold-boot a healthy box) —
+// only a guest that actually ANSWERS wedged degrades to a disk-only stop.
+func guestWedged(sandboxID string) (bool, error) {
 	out, err := guestExec(sandboxID, []string{"sh", "-c",
-		`c=$(ps -eo stat 2>/dev/null | grep -c '^D'); echo $c`}, 6*time.Second)
+		`o=$(ps -eo stat,comm 2>/dev/null); m=$(printf '%s\n' "$o"|grep '^D'|grep -c mountpoint); d=$(printf '%s\n' "$o"|grep -c '^D'); echo "$m $d"`}, 6*time.Second)
 	if err != nil {
-		return 0, err
+		return false, err
 	}
 	r, ok := out.(map[string]any)
 	if !ok {
-		return 0, nil
+		return false, nil
 	}
-	if ec, _ := r["exit_code"].(int); ec != 0 {
+	if ec, _ := r["exit_code"].(int); ec != 0 { // couldn't even run the probe
 		blob, _ := r["error"].(string)
 		if se, ok := r["stderr"].(string); ok {
 			blob += " " + se
@@ -207,12 +210,19 @@ func guestDStateCount(sandboxID string) (int, error) {
 		if strings.Contains(blob, "too many open files") ||
 			strings.Contains(blob, "pipe alloc") ||
 			strings.Contains(blob, "annot allocate") { // (c/C)annot allocate
-			return 1 << 20, nil // suffocated → force the gate to disk-only
+			return true, nil // suffocated
 		}
 	}
-	s, _ := r["stdout"].(string)
-	n, _ := strconv.Atoi(strings.TrimSpace(s))
-	return n, nil
+	if s, ok := r["stdout"].(string); ok {
+		if f := strings.Fields(s); len(f) == 2 {
+			mp, _ := strconv.Atoi(f[0]) // stuck `mountpoint` procs (precise poison signal)
+			dt, _ := strconv.Atoi(f[1]) // total D-state procs (generic backstop)
+			if mp >= 3 || dt >= 50 {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func pauseAndSave(sandboxID string) error {
@@ -288,8 +298,8 @@ func pauseAndSave(sandboxID string) error {
 	// Cheap guest probe, fail-OPEN (only a CONFIRMED pileup degrades to disk-only,
 	// so a transient probe hiccup never needlessly cold-boots a healthy box — a
 	// clean guest is D≈0, far below the threshold).
-	if dcnt, derr := guestDStateCount(sandboxID); derr == nil && dcnt >= 50 {
-		return stopDiskOnly(sandboxID, v, fmt.Sprintf("wedged guest (%d D-state procs); memory snap would poison the resume — cold-boot on next start", dcnt))
+	if wedged, derr := guestWedged(sandboxID); derr == nil && wedged {
+		return stopDiskOnly(sandboxID, v, "wedged guest (mountpoint/D-state pileup or FD exhaustion); memory snap would poison the resume — cold-boot on next start")
 	}
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")

@@ -2868,7 +2868,15 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	if err != nil {
 		return "", err
 	}
-	tapName := fmt.Sprintf("pt-tap-%d", vsockCid&0xffff) // fits in 15-char IFNAMSIZ
+	// Full cid, NOT vsockCid&0xffff. The 16-bit mask lost uniqueness: cids are
+	// unique per host on the full [100,1000100) range, but two boxes whose cids
+	// are congruent mod 65536 masked to the SAME tap name — and setupTAP's
+	// `ip link del` then deleted the colliding box's LIVE tap (→ CH net `tx: EIO`
+	// → NEEDS_RESET, seen under concurrent boots / bulk recovery). The full cid is
+	// ≤7 digits so "pt-tap-1000099" = 14 chars ≤ 15 (IFNAMSIZ). Safe across the
+	// change: loadAndResume reads the STORED meta.Tap and entryFromDisk reads the
+	// live CH config's tap, so already-running boxes keep their old masked names.
+	tapName := fmt.Sprintf("pt-tap-%d", vsockCid)
 	if err := setupTAP(tapName, mac); err != nil {
 		releaseIP(ipOct)
 		return "", fmt.Errorf("setupTAP: %w", err)
