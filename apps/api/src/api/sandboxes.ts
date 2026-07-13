@@ -1995,13 +1995,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    if (sbx.state !== 'stopped') {
-      return err(c, 409, 'sandbox_not_stopped', `resize requires a stopped sandbox — stop it first (state=${sbx.state})`, { state: sbx.state });
+    // resize cold-boots from the sandbox's OWN overlay (rootfs), so it works on
+    // any box whose disk is intact — not just a cleanly-stopped one. A
+    // 'failed-start' box (a resume whose stop-snap was lost, or a boot that
+    // crashed) is otherwise PERMANENTLY STRANDED: it can't /start (no snapshot to
+    // resume) and, pre-this, couldn't /resize either. Allow it so a cold boot
+    // from the intact overlay recovers the workspace instead of stranding it.
+    if (sbx.state !== 'stopped' && sbx.state !== 'failed-start') {
+      return err(c, 409, 'sandbox_not_resizable', `resize requires a stopped or failed-start sandbox (state=${sbx.state})`, { state: sbx.state });
     }
     const newCpu  = body.cpu     ?? sbx.cpu;
     const newRam  = body.ram_mb  ?? sbx.ramMb;
     const newDisk = body.disk_gb ?? sbx.diskGb;
-    if (newCpu === sbx.cpu && newRam === sbx.ramMb && newDisk === sbx.diskGb) {
+    // A same-size request is a no-op for a stopped box, but for a failed-start
+    // box it's a valid RECOVERY: cold-boot the intact overlay at the same size to
+    // un-strand it. So only reject the no-op when the box is already stopped.
+    if (sbx.state === 'stopped' && newCpu === sbx.cpu && newRam === sbx.ramMb && newDisk === sbx.diskGb) {
       return err(c, 400, 'no_change', 'resize is a no-op — requested size equals current size');
     }
     // disk can only grow: the host grows the ext4 offline (resize2fs), which
@@ -2019,12 +2028,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (tpl.defaultRamMb && newRam < tpl.defaultRamMb) {
       return err(c, 400, 'below_template_minimum', `ram_mb ${newRam} is below the template minimum (${tpl.defaultRamMb})`, { minimum: tpl.defaultRamMb });
     }
-    // Atomically claim stopped → starting so a concurrent /start or /resize
-    // can't both reserve capacity + boot (same race the /start claim guards).
+    // Atomically claim stopped|failed-start → starting so a concurrent /start or
+    // /resize can't both reserve capacity + boot (same race the /start claim guards).
     const claimed = await db.execute(sqlExpr`
       UPDATE ${sandboxes} SET state = 'starting'
-       WHERE id = ${id} AND state = 'stopped' AND deleted_at IS NULL RETURNING id`);
-    if (!(claimed as any[]).length) return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped (concurrent start/resize?)');
+       WHERE id = ${id} AND state IN ('stopped','failed-start') AND deleted_at IS NULL RETURNING id`);
+    if (!(claimed as any[]).length) return err(c, 409, 'operation_in_progress', 'sandbox is no longer stopped/failed-start (concurrent start/resize?)');
     // Reserve the NEW capacity on the sandbox's host. Fail-closed: revert to
     // stopped so the user can pick a smaller size or another time.
     const ok = await reserveCapacity(sbx.hostId!, { cpu: newCpu, ramMb: newRam, diskGb: newDisk, gpus: sbx.gpus ?? 0 });
