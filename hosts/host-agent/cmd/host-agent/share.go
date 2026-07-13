@@ -200,6 +200,7 @@ func attachShareHotplug(sandboxID, jailDir string, cpu, ramMb int, epoch uint64)
 	// `umount`) against the wedged session can hang the exec. `mountpoint -q ||`
 	// keeps this a cheap no-op when the stale mount lingers.
 	mounted := false
+	execErrs := 0
 	for i := 0; i < 25; i++ {
 		// CRITICAL: do NOT probe the share with `mountpoint -q` / any stat/statfs.
 		// On a resume-degraded FUSE (the RESUME CAVEAT above) statfs("/mnt/pt-share")
@@ -213,17 +214,31 @@ func attachShareHotplug(sandboxID, jailDir string, cpu, ramMb int, epoch uint64)
 		// correctly detects an already-mounted (even degraded) share so we no-op.
 		out, mErr := guestExec(sandboxID, []string{"sh", "-c",
 			"grep -q ' /mnt/pt-share virtiofs ' /proc/mounts || mount -t virtiofs pt-share /mnt/pt-share"}, 10*time.Second)
-		if mErr == nil {
-			// guestExec returns map[string]any{"exit_code": int, ...} (see vsockclient.go).
-			if r, ok := out.(map[string]any); ok {
-				if ec, ok := r["exit_code"].(int); ok && ec == 0 {
-					mounted = true
-					break
-				}
-			} else {
-				mounted = true // unexpected envelope — treat as mounted
+		if mErr != nil {
+			// DEFENSE IN DEPTH (the class fix): a guestExec error here means the
+			// guest/vsock isn't answering — or a probe hung and timed out. Do NOT
+			// keep hammering: if any probe ever blocks guest-side it leaves an
+			// immortal D-state process per attempt, which is exactly the pileup this
+			// function must never create. A couple of retries ride out a briefly-busy
+			// guest; then bail — the device is attached and a later attach can still
+			// settle the mount. This caps a hung-probe at 3 zombies, never thousands.
+			if execErrs++; execErrs >= 3 {
+				log.Printf("[host-agent] %s share mount: guest unresponsive after %d tries — bailing (no D-state pileup)", sandboxID, execErrs)
 				break
 			}
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+		execErrs = 0
+		// guestExec returns map[string]any{"exit_code": int, ...} (see vsockclient.go).
+		if r, ok := out.(map[string]any); ok {
+			if ec, ok := r["exit_code"].(int); ok && ec == 0 {
+				mounted = true
+				break
+			}
+		} else {
+			mounted = true // unexpected envelope — treat as mounted
+			break
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
