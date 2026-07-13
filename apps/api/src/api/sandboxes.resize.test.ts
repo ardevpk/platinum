@@ -2,7 +2,9 @@
 // at a new cpu/ram/disk from its PRESERVED overlay (resize = restart).
 // These are source guards on the invariants that, if broken, cause real harm:
 //  - capacity MUST be reserved for the new size (else resize overcommits the host)
-//  - resize MUST require a stopped sandbox (resume snapshot is frozen at old topology)
+//  - resize MUST only run on a stopped OR failed-start sandbox (never a live/
+//    starting one) — but a failed-start box IS resizable so a cold boot from its
+//    intact overlay can recover it instead of stranding the workspace
 //  - disk MUST only grow (offline resize2fs can't shrink populated fs safely)
 //  - host-agent startVM MUST skip the clone when rootfs==overlay (else it wipes
 //    the user's disk by cp-ing the overlay onto itself)
@@ -29,10 +31,12 @@ test('/resize reserves capacity for the new size (no overcommit)', () => {
   expect(/reserveCapacity\(/.test(resizeHandler()), 'resize must reserveCapacity for the new size').toBe(true);
 });
 
-test('/resize requires a stopped sandbox', () => {
+test('/resize runs on stopped OR failed-start (recover a stranded box), rejects others', () => {
   const h = resizeHandler();
-  expect(h.includes("sbx.state !== 'stopped'"), 'resize must reject non-stopped sandboxes').toBe(true);
-  expect(h.includes('sandbox_not_stopped'), 'with the sandbox_not_stopped code').toBe(true);
+  // A failed-start box with an intact overlay must be recoverable via cold boot,
+  // not permanently stranded (it can't /start — no snapshot to resume).
+  expect(h.includes("sbx.state !== 'stopped' && sbx.state !== 'failed-start'"), 'resize must reject only non-(stopped|failed-start) sandboxes').toBe(true);
+  expect(h.includes('sandbox_not_resizable'), 'with the sandbox_not_resizable code').toBe(true);
 });
 
 test('/resize refuses to shrink disk', () => {
