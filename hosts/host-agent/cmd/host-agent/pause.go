@@ -100,6 +100,10 @@ type stopSnapMeta struct {
 	// without these fields fall back to no-per-VM-cgroup launch.
 	Cpu   int `json:"cpu,omitempty"`
 	RamMb int `json:"ram_mb,omitempty"`
+	// Cid: the box's assigned vsock CID, persisted so a DISK-ONLY resume can
+	// cold-boot at the SAME cid — a stable, ≤7-digit tap name that fits the
+	// 15-char IFNAMSIZ. Older meta without it falls back to a bounded random cid.
+	Cid uint32 `json:"cid,omitempty"`
 	// DiskOnly: no memory image was saved — resume must cold-boot the kept
 	// rootfs instead of CH-restoring. Set for restore_clone-origin VMs
 	// (warm forks): CH v52 cannot reliably RE-snapshot a UFFD-ondemand-
@@ -155,7 +159,7 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
 	}
 	if err := os.RemoveAll(snapDir); err != nil { return err }
 	if err := os.MkdirAll(snapDir, 0755); err != nil { return err }
-	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, DiskOnly: true}
+	meta := stopSnapMeta{IP: v.ip, Mac: v.mac, Tap: v.tapName, Rootfs: filepath.Join(v.jailDir, "rootfs.ext4"), Cpu: cpu, RamMb: ramMb, Cid: v.vsockCid, DiskOnly: true}
 	mb, _ := json.Marshal(meta)
 	if err := os.WriteFile(filepath.Join(snapDir, "stop-meta.json"), mb, 0644); err != nil { return err }
 	stopVMKeepDisk(sandboxID)
@@ -437,7 +441,15 @@ func loadAndResume(sandboxID string) (string, error) {
 			return "", fmt.Errorf("disk-only resume: rootfs missing at %s", live)
 		} // else: prior attempt already staged src — reuse it
 		kernel := filepath.Join(dataRoot, "templates", "_kernel", "vmlinux")
-		cid := uint32(3 + rand.Int31n(1<<30))
+		// Reuse the box's assigned cid (≤7 digits from allocVsockCid → the
+		// pt-tap-<cid> name fits the 15-char IFNAMSIZ). Fallback to a BOUNDED
+		// random for pre-Cid meta or an out-of-range value — never the old 2^30
+		// range, whose 9-10 digit cid overflowed the tap name (→ setupTAP fail →
+		// disk-only resume died after the tap-name change).
+		cid := meta.Cid
+		if cid < 3 || cid > 99999999 {
+			cid = uint32(100 + rand.Int31n(1000000))
+		}
 		ip, err := startVM(sandboxID, meta.Cpu, meta.RamMb, 0, 0, kernel, src, cid, nil)
 		if err != nil {
 			_ = os.Rename(src, live) // restore the disk for a retry

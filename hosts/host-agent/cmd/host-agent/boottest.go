@@ -175,8 +175,10 @@ func gateBuildOnBootTest(templateID, rootfsPath, buildLogs string) (proceed bool
 // allocBootTestCid picks a vsock CID for a boot-test canary. startVM already
 // rejects a CID already in use by a tracked VM, so we just pick a high random
 // CID (well away from the CP's own random range collisions are astronomically
-// unlikely, and startVM is the authority) and let startVM be the guard. Range
-// starts at 0x40000000 to stay clear of the low CIDs the CP hands out.
+// unlikely, and startVM is the authority) and let startVM be the guard. Kept in
+// a high 8-DIGIT band, clear of the CP's low CIDs ([100,1000100)), so the derived
+// pt-tap-<cid> name fits the 15-char IFNAMSIZ — a 10-digit cid (the old
+// 0x40000000 range) overflows it → setupTAP fails → the boot test spuriously fails.
 func allocBootTestCid() uint32 {
-	return 0x40000000 + uint32(rand.Int31n(0x3fffffff))
+	return 10000000 + uint32(rand.Int31n(89999999))
 }
