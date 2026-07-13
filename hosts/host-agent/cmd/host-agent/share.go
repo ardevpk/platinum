@@ -201,8 +201,18 @@ func attachShareHotplug(sandboxID, jailDir string, cpu, ramMb int, epoch uint64)
 	// keeps this a cheap no-op when the stale mount lingers.
 	mounted := false
 	for i := 0; i < 25; i++ {
+		// CRITICAL: do NOT probe the share with `mountpoint -q` / any stat/statfs.
+		// On a resume-degraded FUSE (the RESUME CAVEAT above) statfs("/mnt/pt-share")
+		// blocks UNINTERRUPTIBLY (D-state) forever — the 10s exec timeout abandons
+		// it host-side but the guest process is immortal (D ignores SIGKILL). Since
+		// this loop re-runs on every resume/create, those zombies pile up (measured:
+		// 1139 D-state `mountpoint` procs on one prod guest, load 1138) until the
+		// guest exhausts its process/FD table ("too many open files") and the in-VM
+		// agent dies → edge 502 → the box looks stopped/gone. Read the kernel mount
+		// table instead — it never touches the FUSE, so it can't hang, and it still
+		// correctly detects an already-mounted (even degraded) share so we no-op.
 		out, mErr := guestExec(sandboxID, []string{"sh", "-c",
-			"mountpoint -q /mnt/pt-share || mount -t virtiofs pt-share /mnt/pt-share"}, 10*time.Second)
+			"grep -q ' /mnt/pt-share virtiofs ' /proc/mounts || mount -t virtiofs pt-share /mnt/pt-share"}, 10*time.Second)
 		if mErr == nil {
 			// guestExec returns map[string]any{"exit_code": int, ...} (see vsockclient.go).
 			if r, ok := out.(map[string]any); ok {
