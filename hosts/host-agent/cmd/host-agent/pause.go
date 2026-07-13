@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"sync"
@@ -176,6 +177,27 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string) error {
 	return nil
 }
 
+// guestDStateCount reports how many guest processes are stuck in uninterruptible
+// (D) sleep — the signature of a stuck-IO/FUSE pileup (see the mountpoint-pileup
+// incident). Bounded: the guest's own `ps`, 6s host ceiling. On any transport
+// error returns (0, err); the wedge gate is fail-open (proceeds with a normal
+// snapshot on error) so a transient probe hiccup never needlessly cold-boots a
+// healthy box — only a CONFIRMED pileup degrades to a disk-only stop.
+func guestDStateCount(sandboxID string) (int, error) {
+	out, err := guestExec(sandboxID, []string{"sh", "-c",
+		`c=$(ps -eo stat 2>/dev/null | grep -c '^D'); echo $c`}, 6*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	if r, ok := out.(map[string]any); ok {
+		if s, ok := r["stdout"].(string); ok {
+			n, _ := strconv.Atoi(strings.TrimSpace(s))
+			return n, nil
+		}
+	}
+	return 0, nil
+}
+
 func pauseAndSave(sandboxID string) error {
 	vmsMu.Lock(); v, ok := vms[sandboxID]; vmsMu.Unlock()
 	if !ok {
@@ -237,6 +259,20 @@ func pauseAndSave(sandboxID string) error {
 		if !confirmed {
 			return stopDiskOnly(sandboxID, v, "ondemand restore, prefault unconfirmed; memory snap would be incomplete")
 		}
+	}
+
+	// WEDGE GATE (2026-07-13 mountpoint-pileup incident). NEVER memory-snapshot a
+	// guest drowning in uninterruptible (D-state) processes — the stuck-IO/FUSE
+	// pileup signature. The snapshot would capture those immortal procs; resuming
+	// that image RESTORES the wedge — a "poisoned" snapshot that comes back
+	// FD-exhausted and 502s, and re-poisons itself on every subsequent stop. Do a
+	// disk-only stop instead, so the next /start cold-boots CLEAN from the intact
+	// overlay. This makes any wedged box self-heal on its next stop→resume cycle.
+	// Cheap guest probe, fail-OPEN (only a CONFIRMED pileup degrades to disk-only,
+	// so a transient probe hiccup never needlessly cold-boots a healthy box — a
+	// clean guest is D≈0, far below the threshold).
+	if dcnt, derr := guestDStateCount(sandboxID); derr == nil && dcnt >= 50 {
+		return stopDiskOnly(sandboxID, v, fmt.Sprintf("wedged guest (%d D-state procs); memory snap would poison the resume — cold-boot on next start", dcnt))
 	}
 
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
