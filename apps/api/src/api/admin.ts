@@ -163,22 +163,53 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const burnUsdHr = Number(cap.priced_cents_hr) / 100 + Number(cap.hosts_unpriced) * fallbackHostUsd;
     const capCpu = Number(cap.cpu_total);
     const costPerVcpuHr = capCpu > 0 ? burnUsdHr / capCpu : 0;   // marginal $/vCPU-h at full util (CPU = binding constraint)
-    // revenue/usage over the window (cluster-wide). Units: cpu rows = vCPU-seconds,
-    // ram_gib = GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds.
-    const [u] = (await db.execute(sql`
+    // revenue/usage over the window. Units: cpu rows = vCPU-seconds, ram_gib =
+    // GiB-seconds (legacy ram_mb ×10/1024), storage = GiB-seconds. Orgs flagged
+    // internal (bauth_organization.metadata.internal) plus the warm pool are
+    // pulled OUT of revenue and reported separately as "internal spend" — their
+    // usage is real infra load but not billable income (e.g. Kortix's own orgs),
+    // so counting it as revenue would overstate the P&L.
+    const internalRows = (await db.execute(sql`
+      SELECT id, name FROM bauth_organization
+       WHERE COALESCE((metadata->>'internal')::boolean, false) = true
+    `)) as any[];
+    const internalPred = sql`(org_id = 'org_pool_warm_internal' OR org_id IN (
+      SELECT id FROM bauth_organization WHERE COALESCE((metadata->>'internal')::boolean, false)))`;
+    const usageQ = (pred: any) => sql`
       SELECT
         COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
         COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
                           WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
         COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s
       FROM billing_events
-      WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL
-    `)) as any[];
-    const cpuS = Number(u.cpu_s), ramGibS = Number(u.ram_gib_s), storGibS = Number(u.storage_gib_s);
-    // revenue = usage × price. cpu/ram prices are µ$/second; storage is µ$/GiB-HOUR
+      WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${pred}`;
+    const [u]   = (await db.execute(usageQ(sql`NOT ${internalPred}`))) as any[];   // external → revenue
+    const [uin] = (await db.execute(usageQ(internalPred))) as any[];               // internal → spend
+    const useOf = (r: any) => ({ cpu: Number(r.cpu_s), ram: Number(r.ram_gib_s), storage: Number(r.storage_gib_s) });
+    const extUse = useOf(u), intUse = useOf(uin);
+    const cpuS = extUse.cpu, ramGibS = extUse.ram, storGibS = extUse.storage;
+    // cost = usage × price. cpu/ram prices are µ$/second; storage is µ$/GiB-HOUR
     // while usage is GiB-seconds → ÷3600. µ$ → USD ÷ 1e6.
-    const revUsd = (p: { cpu: number; ram: number; storage: number }) =>
-      (cpuS * p.cpu + ramGibS * p.ram + (storGibS * p.storage) / 3600) / 1e6;
+    const costOf = (us: { cpu: number; ram: number; storage: number }, p: { cpu: number; ram: number; storage: number }) =>
+      (us.cpu * p.cpu + us.ram * p.ram + (us.storage * p.storage) / 3600) / 1e6;
+    const revUsd = (p: { cpu: number; ram: number; storage: number }) => costOf(extUse, p);   // external only
+    const internalSpendUsd = costOf(intUse, cur);
+    // per-internal-org spend at current rates, for the finance panel breakdown.
+    const intByOrg = (await db.execute(sql`
+      SELECT org_id,
+             COALESCE(SUM(CASE WHEN size_class='cpu'     THEN quantity END),0)::bigint AS cpu_s,
+             COALESCE(SUM(CASE WHEN size_class='ram_gib' THEN quantity
+                               WHEN size_class='ram_mb'  THEN quantity*10/1024 END),0)::bigint AS ram_gib_s,
+             COALESCE(SUM(CASE WHEN size_class='storage' THEN quantity END),0)::bigint AS storage_gib_s
+        FROM billing_events
+       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND ${internalPred}
+       GROUP BY org_id
+    `)) as any[];
+    const intName = new Map<string, string | null>(internalRows.map((r: any) => [r.id, r.name]));
+    intName.set('org_pool_warm_internal', 'warm pool');
+    const internalOrgs = intByOrg
+      .map((r: any) => ({ org_id: r.org_id, name: intName.get(r.org_id) ?? null, spend_usd: costOf(useOf(r), cur) }))
+      .sort((a, b) => b.spend_usd - a.spend_usd);
     const infraCost = burnUsdHr * hours;   // approx: current fleet burn × window
     const pnl = (rev: number) => ({ revenue_usd: rev, infra_cost_usd: infraCost, profit_usd: rev - infraCost, margin_pct: rev > 0 ? ((rev - infraCost) / rev) * 100 : 0 });
     const perHr = (p: { cpu: number; ram: number; storage: number }) => ({ cpu: (p.cpu * 3600) / 1e6, ram: (p.ram * 3600) / 1e6, storage: p.storage / 1e6 });
@@ -190,7 +221,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              SUM(CASE WHEN size_class='storage' THEN quantity*unit_price_micros/3600.0
                       ELSE quantity*unit_price_micros END)/1e6 AS revenue_usd
         FROM billing_events
-       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL
+       WHERE event_type='sandbox.uptime' AND ts > NOW() - (${hours} || ' hours')::INTERVAL AND NOT ${internalPred}
        GROUP BY 1 ORDER BY 1
     `)) as any[];
     const hostRows = (await db.execute(sql`
@@ -220,6 +251,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cost_per_vcpu_hour_usd: costPerVcpuHr,
       },
       usage: { cpu_hours: cpuS / 3600, ram_gib_hours: ramGibS / 3600, storage_gb_hours: storGibS / 3600 },
+      internal: {
+        spend_usd: internalSpendUsd,
+        org_count: internalRows.length,
+        orgs: internalOrgs,
+      },
       pnl: {
         current: pnl(revUsd(cur)),
         target: pnl(revUsd(target)),
@@ -475,6 +511,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const rows = await db.execute(sql`
       SELECT o.id, o.name, o.slug,
              COALESCE((o.metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled,
+             COALESCE((o.metadata->>'internal')::boolean, false) AS internal,
              o.created_at,
              COALESCE(s.active, 0)::int AS active_sandboxes,
              COALESCE(s.gpus_in_use, 0)::int AS gpus_in_use
@@ -518,6 +555,38 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await auditRaw({
       orgId: id, apiKeyId: auth?.apiKeyId ?? null,
       action: 'org.gpu_enabled_set', resourceType: 'org', resourceId: id,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
+    }, { sync: true });
+    return c.json({ ok: true, org: camelize(row) });
+  })
+
+  // Mark an org's usage as INTERNAL spend (Kortix's own orgs, demos, etc.) — its
+  // usage is pulled out of finance revenue and reported separately as internal
+  // spend, so the P&L reflects real external income. Stored in
+  // bauth_organization.metadata.internal (jsonb merge, coexists with gpuEnabled).
+  //   POST /internal/admin/orgs/:id/internal  {"enabled": true|false}
+  .post('/orgs/:id/internal', async (c) => {
+    const id = c.req.param('id');
+    let body: any;
+    try { body = await c.req.json(); }
+    catch { return c.json({ error: 'invalid JSON body' }, 400); }
+    if (typeof body?.enabled !== 'boolean') {
+      return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
+    }
+    const r = await db.execute(sql`
+      UPDATE bauth_organization
+         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('internal', ${body.enabled})
+       WHERE id = ${id}
+   RETURNING id, name,
+             COALESCE((metadata->>'internal')::boolean, false) AS internal
+    `);
+    const row = (r as any[])[0];
+    if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
+    const auth = c.get('auth');
+    await auditRaw({
+      orgId: id, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'org.internal_set', resourceType: 'org', resourceId: id,
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
