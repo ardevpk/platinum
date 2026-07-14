@@ -4379,7 +4379,7 @@ function ApiKeys({ api, me, authedAt }) {
             { key: 'revoked', label: 'Revoked' + (revoked.length ? ' · ' + revoked.length : '') },
           ],
         }),
-        h('a', { href: '/docs', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API docs ↗'),
+        h('a', { href: '/docs/auth', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
       ),
       shown.length === 0
         ? h('div', { className: 'py-6' }, h(EmptyState, {
