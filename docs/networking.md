@@ -1,122 +1,137 @@
 ---
+icon: Globe
 title: Networking
-description: Per-sandbox IPs, preview URLs, exposed ports, and egress control.
+description: Expose ports with signed preview URLs, revoke access, and control egress per sandbox.
 ---
 
-Each sandbox gets its own IP on `pt-br0` (`10.42.0.0/16`, ~65k IPs). Outbound NAT via nftables masquerade. Per-sandbox egress policy is enforced as nftables rules in the IP `forward` chain.
+Every sandbox has its own IP behind NAT. You expose guest ports through signed preview URLs and restrict outbound traffic with a per-sandbox egress policy.
 
-> **Sandboxes on the same host can reach each other.** Same-subnet traffic between sandboxes stays on `pt-br0` at L2 and never enters the `forward` chain — so it is not dropped, and egress policy does not restrict it. Sandbox A can ping sandbox B on the same host even under a default-deny egress policy. Do not treat co-located sandboxes as network-isolated from each other.
+Self-hosting note: sandboxes sit on the host bridge `pt-br0` (`10.42.0.0/16`, NAT'd via nftables masquerade). Keep that range off your LAN and write host firewall rules against it if you need to fence bridge traffic.
+
+> **Warning: sandboxes on the same host can reach each other.** Same-host traffic stays on the bridge at L2 and never enters the nftables `forward` chain, so egress policy does not restrict it. Sandbox A can reach sandbox B's `10.42.x.x` IP even under a default-deny policy. Do not treat co-located sandboxes as network-isolated.
 
 ## Expose a port
 
-```bash
-POST /v1/sandboxes/:id/expose
-Content-Type: application/json
+The sandbox must be `running` — a sandbox still provisioning or stopped returns `409` (`sandbox_not_running`).
 
-{
-  "port":         8000,
-  "public":       false,            // default — URL requires HMAC token
-  "ttl_seconds":  3600              // optional, 1..31536000; omitted → 86400 (1 day)
-}
+```ts
+const { url, token } = await sbx.expose(8000, { ttlSeconds: 3600 });
 ```
+
+```python
+res = sbx.expose(8000, ttl_seconds=3600)
+print(res["url"])
+```
+
+```bash
+curl -X POST "$API/v1/sandboxes/$ID/expose" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"port": 8000, "ttl_seconds": 3600}'
+```
+
+Response:
 
 ```jsonc
 {
-  "url":          "https://8000-<sbxid>.sbx.platinum.dev/?t=<hmac>",
-  "port":         8000,
-  "sandbox_id":   "sbx_…",
-  "token":        "<hmac>",         // the raw token; undefined when public:true
-  "public":       false
+  "url":        "https://8000-<sbxid>.sbx.platinum.dev/?t=<hmac>",
+  "port":       8000,
+  "sandbox_id": "sbx_…",
+  "token":      "<hmac>",   // omitted when public: true
+  "public":     false
 }
 ```
 
-- The sandbox must be `running`. Otherwise the call returns `409 {"error":"sandbox not running","code":"sandbox_not_running"}` — a freshly-created sandbox that is still provisioning, or a stopped one, hits this immediately.
-- `ttl_seconds` must be a positive integer. `0` is not "no expiry" — it is rejected with `400` (`too_small`). The lower bound is 1.
-- `public: true` → URL has no `?t=` query — anyone with the URL can reach the port. Use for static demos.
-- `public: false` (default) → URL includes an HMAC-SHA-256 token valid for `ttl_seconds`. Re-call `/expose` to mint a fresh one with a new expiry.
+- `ttl_seconds` is 1..31536000, default 86400 (1 day). `0` is not "no expiry" — it is rejected with `400 {"error":"invalid request body","code":"bad_request"}` (`too_small` in `issues[]`).
+- `public: true` drops the token: anyone with the URL can reach the port.
+- Re-calling `/expose` on the same port mints a fresh token with a new expiry.
+- Ports exposed at create time via the `expose` field ([Quickstart](quickstart.md)) are readable with `sbx.exposedUrl(port)` (Python: `sbx.exposed_url(port)`).
 
-The URL is a **CP-routed** address — it stays valid even if the sandbox migrates to another host.
-
-### Revoke a token (private exposures)
-
-```bash
-POST /v1/sandboxes/:id/expose/revoke
-Content-Type: application/json
-
-{ "token": "<the t= value>" }
-```
-
-Revocation propagates to the edge three ways: an instant Postgres `NOTIFY` push on revoke, a 30-second poll of the revocation table (the primary path), and a 5-minute safety-net refresh. In practice a revoked token stops working immediately; the polls cover a missed NOTIFY.
-
-### Stop exposing a port
-
-```bash
-DELETE /v1/sandboxes/:id/expose/:port
-```
-
-## Preview URL shape
+## Preview URLs and tokens
 
 ```
 https://<port>-<sbxid-short>.sbx.platinum.dev/<path>?t=<hmac>
 ```
 
 - `<sbxid-short>` is the lowercase ULID tail of `sbx_<ULID>` (drop the `sbx_` prefix).
-- `<port>` must be exposed via `/expose` first; otherwise the URL 404s.
-- `?t=` is required for private exposures, omitted for public.
-- WebSocket upgrades are proxied end-to-end: the CP routing layer resolves the upgrade, opens an upstream WebSocket to the host edge, and pumps frames both ways.
+- `?t=` is required for private exposures, absent for public ones. Unexposed ports 404.
+- WebSocket upgrades are proxied end-to-end.
+- URLs stay valid if the sandbox migrates to another host.
 
-## Auto-resume on inbound HTTP
+If a request hits an exposed-port URL of a `stopped` or `archived` sandbox, the edge proxy resumes it, waits for `running`, then forwards the request. The wait is bounded by `AUTO_RESUME_MS` (default 30 s).
 
-If a sandbox is `stopped` (or `archived`) and a request hits one of its exposed-port URLs, the edge-proxy fires `/resume` against the control plane, polls for `running`, then forwards the request. Bounded by `AUTO_RESUME_MS` (default 30 s).
+## Revoke access
 
-## Egress firewall
+Kill one leaked token without tearing down the exposure. `reason` is optional, max 200 characters.
+
+```ts
+await sbx.revokeExposeToken(token, "leaked in a screenshot");
+```
+
+```python
+sbx.revoke_expose_token(token, reason="leaked in a screenshot")
+```
 
 ```bash
-POST /v1/sandboxes/:id/egress-policy
-Content-Type: application/json
-
-{
-  "mode":  "allow",                 // "allow" — default-allow, deny listed CIDRs
-                                    // "deny"  — default-deny, allow listed CIDRs
-  "cidrs": ["10.0.0.0/8", "169.254.169.254/32"]
-}
+curl -X POST "$API/v1/sandboxes/$ID/expose/revoke" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"token": "<the t= value>", "reason": "leaked"}'
 ```
 
-Installed as nftables rules in the `forward` chain, matched on the sandbox's source IP. Takes effect immediately (next packet). The sandbox must be `running` — otherwise `409 {"error":"sandbox not running","code":"sandbox_not_running"}`.
+To stop exposing the port entirely:
 
-**Scope: routed traffic only.** The policy governs traffic that leaves the bridge — internet-bound and any other routed destination. It does **not** restrict same-host sandbox-to-sandbox traffic, which stays on `pt-br0` at L2 and never traverses the `forward` chain. A default-deny policy still leaves sibling sandboxes reachable.
-
-Common patterns:
-
-```jsonc
-// block all RFC-1918 + cloud metadata
-{ "mode": "allow", "cidrs": ["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","169.254.169.254/32","100.64.0.0/10"] }
-
-// allow ONLY specific API endpoints + DNS
-{ "mode": "deny",  "cidrs": ["104.18.0.0/16","160.79.104.0/23","1.1.1.1/32","8.8.8.8/32"] }
+```ts
+await sbx.unexpose(8000);
 ```
 
-Filtering is CIDR + port granularity. Domain-aware SNI filtering is on the roadmap.
+```python
+sbx.unexpose(8000)
+```
 
-## What's NOT reachable from a sandbox
+```bash
+curl -X DELETE "$API/v1/sandboxes/$ID/expose/8000" \
+  -H "Authorization: Bearer $PT_TOKEN"
+```
 
-Out of the box:
-- The host's internal agent port (no in-VM TCP listener — private channel only)
-- The host's internal RPC proxy (firewalled to the control plane IP only)
-- The host's `5432` Postgres (firewalled — Postgres is on the CP box, not the sandbox host)
+Unexposing bumps the port's token generation: every previously minted token stays dead even if you re-expose the same port later.
 
-## What IS reachable
+Revocations propagate to the edge two ways — an instant Postgres `NOTIFY` push and a 30-second poll. Usually a revoked token stops working immediately; if the push is lost (for example behind a transaction pooler), the worst-case staleness is about 30 s.
 
-- The internet (NAT'd via the host's external IF), subject to your egress policy
-- Other ports on the **same** sandbox via `127.0.0.1` or its own internal IP
-- Other sandboxes on the **same host** via their `10.42.x.x` IPs (L2 on `pt-br0`; not restricted by egress policy)
-- Any service the operator deliberately routes onto `pt-br0`
+## Set an egress policy
 
-## Sandbox-to-CP RPC
+Filtering is CIDR-only — there is no port granularity. The sandbox must be `running`.
 
-The control plane reaches in-VM agents over an authenticated, per-sandbox-scoped internal channel — it is not exposed to your sandbox or the internet.
+```ts
+await sbx.setEgressPolicy({ mode: "allow", cidrs: ["10.0.0.0/8", "169.254.169.254/32"] });
+```
+
+```python
+sbx.set_egress_policy("allow", ["10.0.0.0/8", "169.254.169.254/32"])
+```
+
+```bash
+curl -X POST "$API/v1/sandboxes/$ID/egress-policy" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"mode": "allow", "cidrs": ["10.0.0.0/8", "169.254.169.254/32"]}'
+```
+
+The mode names describe the list's role, not the default verdict:
+
+- `allow` — listed CIDRs are dropped, everything else is accepted.
+- `deny` — listed CIDRs are accepted, everything else is dropped.
+
+To kill all egress, send `{"mode":"deny","cidrs":[]}` or `{"mode":"allow","cidrs":["0.0.0.0/0"]}`.
+
+> **Warning: `{"mode":"deny","cidrs":["0.0.0.0/0"]}` does NOT kill egress.** In `deny` mode the listed CIDRs are *accepted* — `0.0.0.0/0` matches every packet, so this policy allows everything. Use one of the two kill-all forms above.
+
+The apply is synchronous: the control plane waits up to 5 s for the host to install the nftables rules, then returns `504 apply timed out` or `500 apply failed` on error. The applied policy is persisted at `metadata.egress` and readable via `GET /v1/sandboxes/:id`.
+
+> **Warning: egress policy is not a hard security boundary.** A process in the guest can spoof its source IP to slip past its own rules — there is no anti-spoof rule yet. It also never restricts same-host sandbox-to-sandbox traffic (see above).
+
+## Reachability
+
+From inside a sandbox you can reach the internet (NAT'd, subject to your egress policy), other ports on the same sandbox via `127.0.0.1`, and other sandboxes on the same host. You cannot reach the in-VM agent over TCP (it has no TCP listener — the control plane talks to it over an authenticated host-private channel) or the control plane's Postgres.
 
 ## See also
 
 - **[Templates](templates.md)** — bake services into the rootfs that start on boot
-- **[Persistence](persistence.md)** — exposed ports survive pause/resume; auto-resume on inbound HTTP wakes a stopped sandbox
+- **[Persistence](persistence.md)** — exposed ports survive pause/resume; auto-resume wakes a stopped sandbox

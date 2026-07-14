@@ -49,7 +49,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
       { href: '/docs/agents', title: 'AI Agents', desc: 'MCP server, agent skills, tool-use patterns.' },
       { href: '/docs/sdks', title: 'SDKs & CLI', desc: 'TypeScript, Python, and the pt command line.' },
       { href: '/docs/webhooks', title: 'Webhooks', desc: 'Signed lifecycle events pushed to your endpoint.' },
-      { href: '/docs/git', title: 'Git in Sandboxes', desc: 'Clone, commit, push from inside the guest.' },
     ],
   },
 ];
