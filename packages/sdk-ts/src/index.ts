@@ -1,7 +1,7 @@
-// @platinum/sdk — typed TypeScript client.
+// @platinum-dev/sdk — typed TypeScript client.
 //
 // Pre-built template:
-//   import { Platinum } from '@platinum/sdk';
+//   import { Platinum } from '@platinum-dev/sdk';
 //   const dn = new Platinum({ token: process.env.PT_TOKEN! });
 //   const sbx = await dn.sandboxes.create({
 //     template: 'kortix-computer',
@@ -12,7 +12,7 @@
 //   await sbx.waitRunning();
 //
 // Inline declarative image — one call, build + boot (cache-hit on repeat):
-//   import { Template, Platinum } from '@platinum/sdk';
+//   import { Template, Platinum } from '@platinum-dev/sdk';
 //   const image = Template.fromPythonImage('3.12-slim')
 //     .pipInstall(['fastapi', 'uvicorn'])
 //     .workdir('/app');

@@ -244,7 +244,7 @@ const r = await fetch(`${dn.apiUrl}/v1/regions`, {
 
 ## Python SDK
 
-The Python SDK is a smaller client than the TS one. It has `sandboxes.create/get/delete`, `templates.list`, `health`, and on the sandbox handle: `exec`, `sh`, `expose`, `wait_running`, `refresh`, `exposed_url`, `delete`. It does **not** have `list`, `pause/resume/fork`, `rename`, `files`, or `share` — use the TS SDK or raw HTTP for those.
+The Python SDK mirrors the TS surface: `sandboxes.create/get/list/delete/rename`, `templates.list`, `health`, and on the sandbox handle: `exec`, `sh`, `run_code`, `pause`, `resume`, `fork`, `expose`, `wait_running`, `refresh`, `exposed_url`, `files.*`, `share.*`, `delete`. A full async mirror ships as `AsyncPlatinum` (`from platinum import AsyncPlatinum`).
 
 ### Initialize
 
