@@ -2427,6 +2427,9 @@ const ProfitabilityView = ({ token }) => {
   const p = data.pricing, cost = data.cost, pnl = data.pnl;
   const cur = pnl.current, tgt = pnl.target;
   const intl = data.internal || { spend_usd: 0, org_count: 0, orgs: [] };
+  // margin is meaningless when there's ~no external revenue (near-zero denominator
+  // blows the % up) — show a dash instead of a nonsense number like -322277%.
+  const mpct = (d) => ((d && d.revenue_usd) || 0) < 1 ? '—' : num(d.margin_pct, 1) + '%';
   const winLabel = hours === 24 ? '24h' : hours === 168 ? '7d' : '30d';
   const saveFactor = async () => {
     const n = parseFloat(factor);
@@ -2494,7 +2497,7 @@ const ProfitabilityView = ({ token }) => {
         </div>
       </div>
       <div class="mt-4">
-        <div class="flex justify-between text-[10px] text-zinc-500 mb-1.5"><span class="uppercase tracking-wider">margin</span><span class=${'tabular-nums ' + mColor(d.margin_pct)}>${num(d.margin_pct, 1)}%</span></div>
+        <div class="flex justify-between text-[10px] text-zinc-500 mb-1.5"><span class="uppercase tracking-wider">margin</span><span class=${'tabular-nums ' + mColor(d.margin_pct)}>${mpct(d)}</span></div>
         <div class="h-1.5 bg-zinc-800 overflow-hidden"><div class=${'h-full ' + (d.margin_pct >= 0 ? 'bg-emerald-500' : 'bg-red-500')} style=${{ width: Math.min(100, Math.abs(d.margin_pct)) + '%' }}></div></div>
       </div>
     </div>`;
@@ -2512,7 +2515,7 @@ const ProfitabilityView = ({ token }) => {
         </div>
         <div class="ml-auto text-right">
           <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-1">margin</div>
-          <div class=${'text-2xl tabular-nums ' + mColor(cur.margin_pct)}>${num(cur.margin_pct, 1)}%</div>
+          <div class=${'text-2xl tabular-nums ' + mColor(cur.margin_pct)}>${mpct(cur)}</div>
         </div>
       </div>
 
