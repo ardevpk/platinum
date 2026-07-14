@@ -15,6 +15,12 @@ import type { MdxJsxFlowElement, MdxJsxAttribute } from 'mdast-util-mdx-jsx'
  * Emits real mdast MDX-JSX nodes (`mdxJsxFlowElement`), which fumadocs-mdx /
  * @mdx-js/mdx understands directly. The `items` prop is an expression
  * attribute carrying a hand-built estree so no runtime re-parse is required.
+ *
+ * Every generated group carries `groupId="language" persist`, so picking a
+ * language in one group switches every group on the page and the choice
+ * sticks across pages (localStorage). Labels are normalized (LABELS) so the
+ * same language shares one tab value everywhere; Fumadocs ignores a synced
+ * value that a given group doesn't offer, so partial groups stay safe.
  */
 
 const LABELS: Record<string, string> = {
@@ -143,7 +149,12 @@ function groupRun(run: Code[]): MdxJsxFlowElement | null {
   return {
     type: 'mdxJsxFlowElement',
     name: 'Tabs',
-    attributes: [arrayAttr('items', items)],
+    attributes: [
+      arrayAttr('items', items),
+      // Sync every language group on the page + persist across pages.
+      { type: 'mdxJsxAttribute', name: 'groupId', value: 'language' },
+      { type: 'mdxJsxAttribute', name: 'persist', value: null },
+    ],
     children: tabs,
   }
 }

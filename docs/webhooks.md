@@ -80,8 +80,6 @@ is no timestamp header.
 
 The signature is `sha256=` + hex-encoded `HMAC-SHA-256(secret, raw_body)`. The MAC covers the raw JSON body only.
 
-### Node / TypeScript
-
 ```ts
 import crypto from "node:crypto";
 
@@ -95,8 +93,6 @@ function verify(req, secret) {
     && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect));
 }
 ```
-
-### Python
 
 ```python
 import hmac, hashlib
