@@ -4,11 +4,8 @@ title: virtio-fs Share
 description: A host-guest shared directory for bulk file transfer — no RPC overhead.
 ---
 
-Every sandbox has a virtio-fs share: one directory on the host's disk at
-`<DATA_ROOT>/vms/<sbx>/share/`, served over HTTP as `share/*` and mounted in the guest at
-`/mnt/pt-share` — both sides see the same bytes instantly. One share daemon per sandbox
-(vhost-user FUSE, `--cache=auto`) gives full POSIX semantics — atomic rename, fsync, xattrs,
-POSIX ACLs — with no DAX / shared-memory window.
+Every sandbox has a shared directory: `/mnt/pt-share` inside the guest, the `share/*` routes
+outside. Both sides see the same bytes instantly.
 
 ```mermaid
 flowchart LR
@@ -87,7 +84,8 @@ host path, e.g. `404` `open /…/vms/<id>/share/a.txt: no such file or directory
 
 ## Use the share from inside the sandbox
 
-Guest processes read and write `/mnt/pt-share` directly. The mount is attached after boot: the
+Guest processes read and write `/mnt/pt-share` directly — full POSIX: atomic rename, fsync,
+xattrs, ACLs. The mount is attached after boot: the
 host hot-plugs the fs device (`ch-remote add-fs`) and issues the `mount` as a guest exec
 through the in-VM agent — custom-PID-1 images that skip the stock init still get it.
 
