@@ -1,259 +1,216 @@
 ---
+icon: SquareTerminal
 title: Exec & Files
-description: Run commands, the code interpreter, and the full file API.
+description: Run commands, run code, and use the file API inside a sandbox.
 ---
 
-Everything that talks *to* a running sandbox goes over an in-VM agent on a host-private channel. It's not on the network bridge — a compromised neighbour can't reach it.
+Everything that talks to a running sandbox goes through an in-VM agent on a host-private channel. The agent is not on the network bridge, so a compromised neighbour can't reach it. The default rootfs is a minimal busybox image — see the guest note in the [quickstart](quickstart.md) for which interpreters ship.
 
-> **What's in the guest?** The default rootfs is a minimal Alpine/busybox image —
-> no `python3`, `node`, or `bash`. The `sh` examples below work everywhere; the
-> python/node examples need a sandbox created from a template that ships them
-> (e.g. a python template — see [templates.md](templates.md)).
-
-## Direct exec
+## Run a command
 
 One-shot command. Returns when the process exits or the timeout fires.
 
-```bash
-POST /v1/sandboxes/:id/exec
-Content-Type: application/json
-
-{ "cmd": ["python3", "-c", "print(2+2)"], "timeout_ms": 30000 }
-```
-
-```jsonc
-{
-  "result": {
-    "ok":        true,
-    "stdout":    "4\n",
-    "stderr":    "",
-    "exit_code": 0
-  }
-}
-```
-
-On failure the envelope carries the error twice — inside `result` and at the top
-level: `{ "result": { "ok": false, "exit_code": 127, "error": "…" }, "error": "…" }`.
-A timed-out command returns `result.timed_out: true` with `exit_code: -1`.
-
-Same in the SDK:
-
 ```ts
-const { stdout, exit_code } = await sbx.exec(["python3","-c","print(2+2)"]);
-// shorthand for `sh -c <script>`:
-const { stdout } = await sbx.sh("ls -la /tmp && date");
+const { stdout, exit_code } = await sbx.exec(["python3", "-c", "print(2+2)"]);
+const r = await sbx.sh("ls -la /tmp && date"); // sugar for exec(["sh","-c",…])
 ```
 
 ```python
-r = sbx.exec(["python3","-c","print(2+2)"])
-print(r.stdout, r.exit_code)
+r = sbx.exec(["python3", "-c", "print(2+2)"])
+r = sbx.sh("ls -la /tmp && date")
 ```
 
-`cmd` is an **argv array** (no shell). Use `sh -c "…"` if you need globbing / pipes.
-`timeout_ms` accepts 100–300000 (default 30000). Env vars set at sandbox create
-time (`envVars`) are injected in front of your argv automatically, so they're
-visible to the command without sourcing anything.
-
-## Code interpreter
-
-`run-code` is a one-call interpreter — pass code, get stdout/stderr back. If
-`lang` is omitted it falls back to the language the sandbox was created with,
-then to python. `language` is accepted as an alias for `lang`.
-
 ```bash
-POST /v1/sandboxes/:id/run-code
-Content-Type: application/json
-
-{
-  "code":       "import pandas as pd; print(pd.DataFrame({'a':[1,2,3]}).describe())",
-  "lang":       "python",        // "python" | "bash" | "node" | "sh"
-  "timeout_ms": 30000
-}
+curl -X POST "$API/v1/sandboxes/$ID/exec" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" -d '{"cmd": ["python3", "-c", "print(2+2)"], "timeout_ms": 30000}'
 ```
 
 ```jsonc
-{
-  "stdout":      "          a\ncount  3.00\nmean   2.00\nstd    1.00\nmin    1.00\n…\n",
-  "stderr":      "",
-  "exit_code":   0,
-  "duration_ms": 161,
-  "lang":        "python"
-}
+{ "result": { "ok": true, "stdout": "4\n", "stderr": "", "exit_code": 0 } }
 ```
 
-`code` is capped at 1 MiB. Sandbox `envVars` are injected here too. Heavier deps
-need a custom template — see [templates.md](templates.md).
+`cmd` is either an argv array (direct exec, no shell) or a plain string, which is auto-wrapped in `sh -c`. `timeout_ms` accepts 100–300000 ms (default 30000). Env vars from sandbox create (`envVars`) are injected automatically.
 
-## Persisting state across exec calls
+On failure the envelope carries the error twice — in `result.error` and at the top level. A timeout returns `result.timed_out: true` with `exit_code: -1`. If the host agent isn't responding, exec returns 504.
 
-Each `exec` is a fresh process — there's no sticky cwd, env, or shell history
-between calls. For stateful workflows, keep state in the filesystem between
-`exec` calls, or hold a live shell over the interactive terminal WebSocket (below):
+> **Warning:** Each exec is a fresh process — no sticky cwd, env, or shell history — and the whole process group is killed when the foreground command exits, so jobs backgrounded with `&` die too. Detach with `setsid` to keep a daemon running. For stateful workflows, keep state in the filesystem or hold a live shell over the [terminal WebSocket](#interactive-terminal).
+
+## Run code
+
+`run-code` is a one-call interpreter. If `lang` is omitted it falls back to the sandbox's create-time language, then python. `language` is an accepted alias.
 
 ```ts
-// cwd/env via the filesystem — each exec is a fresh process
-await sbx.sh("cd /workspace && export FOO=bar && env > /tmp/.session-env");
-await sbx.sh("cd /workspace && . /tmp/.session-env && make build");
+const r = await sbx.runCode("print(2+2)", { lang: "python" });
 ```
 
-## Files — read / write / delete
-
-```bash
-# write — body is the file content, query-string is the path (+ optional octal mode)
-PUT /v1/sandboxes/:id/files?path=/workspace/app.py&mode=0755
-Content-Type: application/octet-stream
-
-print("hello")
-```
-
-```jsonc
-{ "ok": true, "size": 14, "mode": "755" }
-```
-
-Parent directories are created automatically.
-
-```bash
-# read — body is the file content; the mode comes back in the `x-pt-mode` header
-GET /v1/sandboxes/:id/files?path=/workspace/app.py
+```python
+r = sbx.run_code("print(2+2)", lang="python")
 ```
 
 ```bash
-# delete a file
-DELETE /v1/sandboxes/:id/files?path=/tmp/junk
-# delete a non-empty directory (without recurse=true this 500s: "directory not empty")
-DELETE /v1/sandboxes/:id/files?path=/tmp/junkdir&recurse=true
+curl -X POST "$API/v1/sandboxes/$ID/run-code" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" -d '{"code": "print(2+2)", "lang": "python"}'
 ```
 
-Body is **raw bytes** in both directions. For binary files (`.png`, `.tar`, …)
-treat as `application/octet-stream` and pipe through.
+The response is flat: `{ stdout, stderr, exit_code, duration_ms, lang }`. `lang` is one of `python | bash | node | sh`. `code` is capped at 1 MiB, and sandbox `envVars` are injected here too. If the guest transport fails, the call returns 502 with `exit_code: -1` and `error: "exec failed"`.
+
+## Read and write files
 
 ```ts
-await fetch(`${pt.apiUrl}/v1/sandboxes/${sbx.id}/files?path=/workspace/app.py`, {
-  method: "PUT",
-  headers: { authorization: `Bearer ${pt.token}` },
-  body: "print('hello')",
-});
-
-const code = await fetch(`${pt.apiUrl}/v1/sandboxes/${sbx.id}/files?path=/workspace/app.py`, {
-  headers: { authorization: `Bearer ${pt.token}` },
-}).then(r => r.text());
+await sbx.files.write("/workspace/app.py", "print('hello')");
+const buf = await sbx.files.read("/workspace/app.py"); // Uint8Array
 ```
 
-## Files — stat / list / mkdir
+```python
+sbx.files.write("/workspace/app.py", b"print('hello')")
+data = sbx.files.read("/workspace/app.py")  # bytes
+```
 
 ```bash
-GET    /v1/sandboxes/:id/files/stat?path=/workspace/app.py
-GET    /v1/sandboxes/:id/files/list?path=/workspace
-POST   /v1/sandboxes/:id/files/mkdir?path=/workspace/data&mode=0755
+curl -X PUT "$API/v1/sandboxes/$ID/files?path=/workspace/app.py&mode=0755" -H "authorization: Bearer $TOKEN" --data-binary @app.py
+curl "$API/v1/sandboxes/$ID/files?path=/workspace/app.py" -H "authorization: Bearer $TOKEN" -o app.py
 ```
 
-`stat` returns:
+Bodies are raw bytes in both directions. Parent directories are created automatically. A write returns `{ ok, size, mode }`; a read returns the content with the file mode in the `x-pt-mode` header. The octal `&mode=` on PUT is HTTP-only — neither SDK sets a file mode on write.
 
-```jsonc
-{ "ok": true, "exit_code": 0, "size": 14, "mode": 493, "mtime": 1783177726761 }
+## Delete files
+
+```ts
+await sbx.files.delete("/tmp/junk");
+await sbx.files.delete("/tmp/junkdir", { recurse: true });
 ```
 
-`mode` is the **decimal** st_mode bits (493 = `0755`), `mtime` is **unix
-milliseconds**, and `is_dir` appears only when true (directories). `list`
-returns `{ ok, entries: [{ name, size, mode, is_dir }] }` — note list entries
-carry no mtime.
-
-`mkdir` takes `path` (and optional octal `mode`) as **query parameters** — not a
-JSON body — and is always recursive (`mkdir -p`).
-
-## Files — find / grep
+```python
+sbx.files.delete("/tmp/junk")
+sbx.files.delete("/tmp/junkdir", recurse=True)
+```
 
 ```bash
-GET /v1/sandboxes/:id/files/find?path=/workspace&pattern=*.py&max=500
-GET /v1/sandboxes/:id/files/grep?path=/workspace&pattern=TODO&max=500
+curl -X DELETE "$API/v1/sandboxes/$ID/files?path=/tmp/junkdir&recurse=true" -H "authorization: Bearer $TOKEN"
 ```
 
-`find` returns `{ ok, matches: ["/path", …] }` (filename glob, whatever
-`find -name` accepts). `grep` returns `{ ok, lines: ["file:line:content", …] }`.
-`max` caps the results (default 500, max 5000). Both run inside the guest
-(busybox-compatible — `find`, `grep -r`). For large trees, prefer running
-ripgrep yourself via `exec` if the template has it.
+Deleting a non-empty directory without `recurse=true` fails with a 500 `"directory not empty"`.
 
-## Files — find-and-replace
+## Stat and list
+
+```ts
+const st = await sbx.files.stat("/workspace/app.py"); // { size, mode, mtime, is_dir? }
+const entries = await sbx.files.list("/workspace");
+const there = await sbx.files.exists("/workspace/app.py");
+```
+
+```python
+st = sbx.files.stat("/workspace/app.py")
+entries = sbx.files.list("/workspace")
+there = sbx.files.exists("/workspace/app.py")
+```
 
 ```bash
-POST /v1/sandboxes/:id/files/replace
-Content-Type: application/json
+curl "$API/v1/sandboxes/$ID/files/stat?path=/workspace/app.py" -H "authorization: Bearer $TOKEN"
+curl "$API/v1/sandboxes/$ID/files/list?path=/workspace" -H "authorization: Bearer $TOKEN"
+```
 
-{
-  "path":    "/workspace",
-  "find":    "TODO",
-  "replace": "DONE",
-  "glob":    "*.py"
+`stat` returns `{ ok, size, mode, mtime }`. `mode` is the decimal permission bits only (493 = `0755`), not the full st_mode. `mtime` is unix milliseconds. `is_dir` appears only when true. `list` returns `{ ok, entries: [{ name, size, mode, is_dir }] }` — list entries carry no mtime.
+
+## Create directories
+
+```ts
+await sbx.files.mkdir("/workspace/data");
+```
+
+```python
+sbx.files.mkdir("/workspace/data")
+```
+
+```bash
+curl -X POST "$API/v1/sandboxes/$ID/files/mkdir?path=/workspace/data&mode=0755" -H "authorization: Bearer $TOKEN"
+```
+
+`mkdir` takes `path` (and optional octal `mode`, HTTP-only) as query parameters, not a JSON body. It is always recursive (`mkdir -p`).
+
+## Search files
+
+```ts
+const files = await sbx.files.find("/workspace", "*.py");
+const hits  = await sbx.files.grep("/workspace", "TODO");
+```
+
+```python
+files = sbx.files.find("/workspace", "*.py")
+hits = sbx.files.grep("/workspace", "TODO")
+```
+
+```bash
+curl "$API/v1/sandboxes/$ID/files/find?path=/workspace&pattern=*.py&max=500" -H "authorization: Bearer $TOKEN"
+curl "$API/v1/sandboxes/$ID/files/grep?path=/workspace&pattern=TODO&max=500" -H "authorization: Bearer $TOKEN"
+```
+
+`find` returns matching paths (filename glob, whatever `find -name` accepts); `grep` returns `file:line:content` lines. `max` caps results (default 500, max 5000). Both run inside the guest with busybox tools and time out in-guest at 15 s (`find`) / 30 s (`grep`). For large trees, run ripgrep yourself via `exec` if the template ships it.
+
+## Find and replace
+
+```ts
+await sbx.files.replace("/workspace", "TODO", "DONE", { glob: "*.py" });
+```
+
+```python
+sbx.files.replace("/workspace", "TODO", "DONE", glob="*.py")
+```
+
+```bash
+curl -X POST "$API/v1/sandboxes/$ID/files/replace" -H "authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" -d '{"path": "/workspace", "find": "TODO", "replace": "DONE", "glob": "*.py"}'
+```
+
+Returns `{ ok, stdout, stderr }` — no per-file change count. `find` is an ERE regex handed to `sed -E`, so `TODO.` also matches `TODOX` — escape metacharacters for literal matches. `glob` defaults to `*`. The in-guest timeout is 60 s.
+
+## Watch for changes
+
+Streams file-change events under a path (default `/workspace`) as Server-Sent Events.
+
+```ts
+for await (const ev of sbx.files.watch("/workspace", { maxSeconds: 300 })) {
+  if (ev.event === "change") console.log(ev.data.path);
 }
 ```
 
-Returns `{ ok, stdout, stderr }` — there is no per-file change count. `find` is
-an **ERE regex** handed to `sed -E` (so `TODO.` also matches `TODOX`); escape
-metacharacters for literal matches. `glob` (default `*`) restricts which files
-are touched.
-
-## File-system watch (SSE)
-
-Streams change events as Server-Sent Events.
-
-```bash
-GET /v1/sandboxes/:id/files/watch?path=/workspace&interval_ms=1000&max_seconds=300
+```python
+for ev in sbx.files.watch("/workspace", max_seconds=300):
+    if ev["event"] == "change":
+        print(ev["data"]["path"])
 ```
 
-```text
-event: ready
-data: ok
-
-event: change
-data: {"ts":1783177794,"type":"file","path":"/workspace/app.py"}
-
-event: heartbeat
-data: ok
-```
-
-- `ready` fires once when the watch baseline is set — only changes after it are
-  reported. A `heartbeat` follows every poll tick.
-- `change` payloads are `{ ts, type, path }` — `ts` is unix **seconds**, `type`
-  is `file` | `dir` | `link` | `other`.
-- Polling is `find -newer` inside the guest (`interval_ms` 500–10000, default
-  1000). **Deletions are not detected**, and mtime granularity is one second, so
-  a change landing in the same second as a poll tick can be missed — treat the
-  stream as best-effort, not exact.
-- The stream ends after `max_seconds` (5–3600, default **300**) — reconnect to
-  keep watching.
-- The browser `EventSource` API can't send an `Authorization` header — consume
-  the stream server-side, or with any HTTP client that can:
-
 ```bash
-curl -N "$API/v1/sandboxes/$ID/files/watch?path=/workspace" \
+curl -N "$API/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=1000&max_seconds=300" \
   -H "authorization: Bearer $TOKEN"
 ```
 
-## Interactive terminal (WebSocket → PTY)
+`ready` fires once when the baseline is set — only changes after it are reported. A `heartbeat` follows every poll tick. `change` payloads are `{ ts, type, path }` with `ts` in unix seconds and `type` one of `file | dir | link | other`. `interval_ms` accepts 500–10000 (default 1000); the stream ends after `max_seconds` (5–3600, default 300) — reconnect to keep watching.
 
-For browser-based shells.
+> **Warning:** Watching polls `find -newer` inside the guest. Deletions are not detected, and mtime granularity is one second, so a change landing in the same second as a poll tick can be missed — treat the stream as best-effort. The browser `EventSource` API can't send an `Authorization` header, and `/files/watch` does not accept `?token=` (header auth only, unlike `/terminal`) — consume the stream server-side.
+
+## Interactive terminal
+
+A raw WebSocket to a PTY in the guest — for browser-based shells. There is no SDK wrapper; connect a WebSocket client directly.
 
 ```bash
 GET /v1/sandboxes/:id/terminal?token=<bearer>
 Upgrade: websocket
 ```
 
-Bytes flow both ways. `?token=` exists because browsers can't set headers on a
-WebSocket. The dashboard's terminal tab is the same WS.
+Bytes flow both ways. `?token=` exists because browsers can't set headers on a WebSocket. The dashboard's terminal tab uses the same endpoint.
 
 ## Limits
 
-- **Writes** (`PUT /files`) are reliable up to **16 MiB per request**. Beyond
-  that, deployments that route CP→host over the internal HTTP proxy time out (502)
-  — for anything bigger use the [virtio-fs share](virtio-fs.md), which streams
-  through the host page cache.
-- **Reads** (`GET /files`) stream and are capped at **256 MiB** per request.
-- JSON RPC replies (exec output, stat, list, find, grep) are capped at **16 MiB**
-  per call — `stdout` + `stderr` beyond that fails the call, so redirect big
-  output to a file and download it instead.
-- Exec `timeout_ms` is **100 ms – 5 minutes** (default 30 s), enforced
-  server-side.
+| Limit | Value |
+|---|---|
+| File writes (`PUT /files`) | 16 MiB practical per request |
+| File reads (`GET /files`) | 256 MiB per request, streamed |
+| RPC replies (exec output, stat, list, find, grep) | 16 MiB per call |
+| exec / run-code `timeout_ms` | 100–300000 ms, default 30000 |
+| exec / run-code rate | 50 requests/s per sandbox, burst 100 — then 429 |
+
+The API accepts writes up to 128 MiB (413 above), but the host-side proxy truncates the transfer at 16 MiB — a 16–128 MiB upload passes validation, then breaks mid-transport. For bigger files use the [virtio-fs share](virtio-fs.md). Exec output beyond the 16 MiB reply cap fails the call — redirect big output to a file and download it instead.
 
 ## See also
 
