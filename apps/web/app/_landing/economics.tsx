@@ -90,13 +90,6 @@ export default function Economics() {
           ))}
         </div>
 
-        {/* takeaway — the ⅓ positioning, not tied to any single competitor */}
-        <div className="px-6 py-5 pt-frame-t flex items-baseline justify-between flex-wrap gap-x-4 gap-y-1" style={{ background: 'var(--pt-900)' }}>
-          <div className="text-[11px]" style={{ color: 'var(--pt-500)' }}>2 vCPU · 4 GB · billed by the second</div>
-          <div className="text-[13px]" style={{ color: 'var(--pt-300)' }}>
-            <span className="pt-metal" style={{ fontWeight: 600 }}>≈ a third</span> the cost of a managed sandbox
-          </div>
-        </div>
       </div>
 
       {/* Platinum's own rate card */}
