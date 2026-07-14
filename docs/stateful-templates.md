@@ -1,165 +1,165 @@
 ---
+icon: Camera
 title: Stateful Templates
 description: Boot sandboxes from a warm snapshot of a running VM — capture once, CoW-fork many.
 ---
 
-A stateful template is snapshotted **while running**: the baker boots the
-template, waits for your readiness condition, then snapshots the live VM —
-memory included. Every spawn from that template CoW-forks the snapshot instead
-of cold-booting, so processes resume mid-flight with their in-memory state.
-
-The feature is on by default (`flags.stateful_templates` in `app_config` is the
-cluster-wide kill switch; there is no env var). Cold-boot is always the
-fallback: a missing, stale, or wrong-shape snapshot degrades to a normal boot —
-it never errors.
+A stateful template is snapshotted **while running**: the baker boots it,
+waits for your readiness condition, then snapshots the live VM — memory
+included. Spawns CoW-fork that snapshot instead of cold-booting, so processes
+resume mid-flight. On by default; `flags.stateful_templates` in `app_config`
+is the cluster-wide kill switch (no env var).
 
 ## Enable capture on a template
 
-Set `capture: "stateful"` plus a capture condition when creating the template:
+Set `capture: "stateful"` plus a capture condition on a build route. Capture
+fields are raw-HTTP-only: the SDK template builder goes through `/from-spec`,
+which silently strips them.
 
-```jsonc
-// POST /v1/templates/from-build
-{
+```bash
+curl -X POST "$API/v1/templates/from-build" -H "Authorization: Bearer $KEY" -d '{
   "name": "my-app-2026-06",
-  // …build fields…
   "capture": "stateful",
-  "capture_condition": {
-    "http": { "port": 4096, "path": "/", "timeoutSec": 180 }
-    // OR "cmd": "test -f /run/app-ready", "timeoutSec": 180
-  },
-  "capture_env": { "APP_MODE": "warm" }   // baked into the snapshot —
-}                                          // inherited by EVERY fork
+  "capture_condition": { "http": { "port": 4096, "path": "/", "timeoutSec": 180 } },
+  "capture_env": { "APP_MODE": "warm" }
+}'
 ```
 
-Accepted on `POST /v1/templates` (register; field names `capture`,
-`captureCondition`, `captureEnv`), `/v1/templates/from-image` (`capture`,
-`captureCondition`, `capture_env`), `/v1/templates/from-build`, and
-`/v1/templates/:id/derive` (both snake_case as shown above).
-**Not accepted on `/v1/templates/from-spec`** — unknown keys are silently
-stripped there; use `from-build` or derive from a spec-built parent instead.
+Field casing differs per route:
 
-Capture condition semantics:
+| Route | Capture fields |
+|---|---|
+| `POST /v1/templates` (register — admin-only) | `capture`, `captureCondition`, `captureEnv` |
+| `POST /v1/templates/from-image` | `capture`, `captureCondition`, `capture_env` |
+| `POST /v1/templates/from-build` | `capture`, `capture_condition`, `capture_env` |
+| `POST /v1/templates/:id/derive` | `capture_condition`, `capture_env` |
+| `POST /v1/templates/from-spec` | not accepted — silently stripped |
 
-- `http` — polled by exec'ing `curl` **inside the guest**, so your image must
-  ship curl. Slim images should use the `cmd` form.
+`POST /v1/templates/from-patch` inherits the source template's statefulness
+and re-captures. Condition semantics:
+
+- `http` — polled by exec'ing `curl` **inside the guest**, so the image must
+  ship curl. Slim images: use `cmd`.
 - `cmd` — a shell command polled until it exits 0. It runs in the builder, so
-  any state it writes is captured in the snapshot.
-- Timeout defaults to **180 s** for both forms (`http.timeoutSec` for the http
-  form, top-level `timeoutSec` for the cmd form).
+  any state it writes is captured.
+- Both poll every 2 s; the timeout defaults to 180 s (`http.timeoutSec` for
+  http, top-level `timeoutSec` for cmd).
 
 Once the condition passes, the baker snapshots the running VM as
-`stateful-<templateId>` on the host. The maintain loop bakes the snapshot onto
-every ready host; snapshots are **host-local** (no cross-host store yet), and
-each host advertises what it carries via its heartbeat, so coverage converges
-within a few ticks and the scheduler prefers hosts that already have it.
+`stateful-<templateId>`. The build host serves warm spawns immediately;
+snapshots are host-local, so the maintain loop bakes them onto every other
+ready host and the scheduler prefers hosts that carry them.
 
-> Security: a fork inherits the seed's entire in-memory state and its
+> **Security:** a fork inherits the seed's entire in-memory state and its
 > `capture_env`. Never put per-session secrets in the capture — inject them
 > per sandbox after the fork.
 
-## Per-customer seeds: `derive`
+## Derive per-customer seeds
 
 When readiness depends on per-customer data (a cloned repo, a hydrated DB),
-derive a child template per customer. No build runs — the parent's rootfs,
-kernel, and manifest are reused under a new name, and only the warm capture
-differs:
+derive a child template. No build runs — the parent's rootfs, kernel, and
+manifest are reused under a new name; only the warm capture differs.
 
-```
-POST /v1/templates/:id/derive
-{
-  "name": "proj-seed-<projectId>-<contentHash>",
+```bash
+curl -X POST "$API/v1/templates/$PARENT/derive" -H "Authorization: Bearer $KEY" -d '{
+  "name": "proj-seed-a1b2c3",
   "capture_condition": { "cmd": "test -d /work/repo/.git" },
   "capture_env": { "REPO_URL": "…", "REPO_TOKEN": "…" },
   "default_cpu": 1, "default_ram_mb": 512, "default_disk_gb": 2
-}
+}'
 ```
 
-Rules:
+Derive is raw-HTTP-only (`dn.request(…)` from either SDK). Rules:
 
 - The parent must be `state: "ready"`, otherwise **409**.
-- Names are meant to be content-addressed (bake whatever defines freshness —
-  repo SHA, runtime hash — into the name). A name collision with an existing
-  **ready** row returns **200** with `"existing": true` (idempotent); a
-  collision with a non-ready row returns **409**.
-- Derived seeds don't consume the build quota, but each org is capped at
-  **200 ready derived seeds**; past that, derive returns **429** with
-  `"code": "derived_template_quota_exceeded"` — delete stale seeds first.
-- **Set `default_cpu` / `default_ram_mb` / `default_disk_gb` to the exact
-  shape you will spawn at** — see the resource-shape gate below.
+- An omitted `capture_condition` inherits the parent's; `capture_env` is
+  **not** inherited.
+- A name collision with a **ready** row is an idempotent **200** with
+  `"existing": true`; with a non-ready row, **409**. The check spans all orgs.
+- Derived seeds skip the build quota but cap at **200 ready seeds per org** —
+  then **429** with `"code": "derived_template_quota_exceeded"`.
+- Set `default_cpu` / `default_ram_mb` / `default_disk_gb` to the exact spawn
+  shape — see the resource-shape gate below.
 
-Delete stale seeds with `DELETE /v1/templates/:id`. The row goes to
-`state: "deprecated"` (freeing the name for a fresh derive) and the response
-reports how many derived children were cascaded:
-`{ "id": "…", "state": "deprecated", "derived_deprecated": 3 }`. After the
-delete, `GET /v1/templates?name=…` no longer returns it.
+Delete stale seeds: the row goes `deprecated`, the name is freed, and warm
+snapshots drop fleet-wide, cascaded children included:
 
-## Spawning warm
-
+```ts
+await dn.templates.delete(id);
 ```
-POST /v1/sandboxes  { "template": "proj-seed-…" }
+```python
+dn.templates.delete(template_id)
 ```
-
-The create response tells you which path you got:
-
-```json
-{ "id": "sbx_…", "state": "provisioning", "via": "restore" }
+```bash
+curl -X DELETE "$API/v1/templates/$TPL" -H "Authorization: Bearer $KEY"
+# → { "id": "…", "state": "deprecated", "derived_deprecated": 3 }
 ```
 
-`"via": "restore"` = warm CoW-fork; `"via": "boot"` = cold boot. Check this
-field — the fallback is silent by design.
+The cascade count appears only on the raw response — SDK delete discards it.
+
+## Spawn warm
+
+```bash
+curl -X POST "$API/v1/sandboxes" -H "Authorization: Bearer $KEY" \
+  -d '{ "template": "proj-seed-…" }'
+```
+```jsonc
+{ "id": "sbx_…", "name": null, "state": "provisioning", "host_id": "host_…", "via": "restore" }   // 201
+```
+
+`"via": "restore"` = warm CoW-fork; `"via": "cold-boot"` = cold boot. The
+fallback is silent by design — check `via` (the `sandbox.created` webhook
+carries it too). Neither SDK surfaces `via`: both read a `warm` key the API
+never returns, so `Sandbox.warm` is always false/None. Read `via` from the
+raw create response (`dn.request`) or `GET /v1/sandboxes/:id` instead.
 
 A spawn is warm only when **all** of these hold:
 
 - `flags.stateful_templates` is on (default: on).
 - The placed host carries the `stateful-<templateId>` snapshot.
-- The requested `cpu` / `ram_mb` / `disk_gb` **exactly match the template's
-  defaults** — the snapshot was captured at that shape. Any override silently
-  cold-boots. This is the most common reason a warm spawn "doesn't work".
-- No volumes attached (`volume_ids` must be empty) and `skipWarmPool` not set.
+- Requested `cpu` / `ram_mb` / `disk_gb` **exactly match the template's
+  defaults** — any override silently cold-boots; omitting them is safe. The
+  most common reason a warm spawn "doesn't work".
+- No volumes attached (`volume_ids` empty) and `skipWarmPool` not set.
 
-Latency: the host-side `restore_clone` itself is sub-second; observed
-end-to-end `create` → `state: "running"` on the live control plane was about
-2.9 s for a 1 vCPU / 512 MB derived seed (including API overhead and poll
-granularity). Cold boot of the same template takes materially longer.
+Warm forks serve HTTP in ~2.3 s vs 14–18 s cold boot on the same template.
 
-### Per-sandbox env after the fork
+> **Warning: warm forks have no `/mnt/pt-share`.** Builder VMs boot without
+> the virtio-fs share device (the hypervisor cannot replay its handshake
+> across snapshot/restore), so every warm fork lacks the mount too. Need the
+> share? Create with `skipWarmPool: true` — raw HTTP, or the TS SDK which
+> passes unknown spec keys through; the Python SDK cannot send it.
 
-Processes frozen in the snapshot keep their capture-time environment. At fork,
-the platform writes the sandbox's own `envVars` to `/etc/pt-env`; adopting
-them (read the file, or re-exec on change) is the guest image's job. To verify
-warmth or inspect `/etc/pt-env`, exec into the sandbox — see
-[exec & files](exec-files.md).
+### Set per-sandbox env after the fork
+
+Processes frozen in the snapshot keep their capture-time environment. At fork
+the platform writes the sandbox's own `envVars` to `/etc/pt-env` before
+`running` and re-pushes them via `/sbin/pt-apply-env` after; adopting them is
+the guest image's job.
 
 ## When capture fails
 
-An unmet capture condition never snapshots: the builder VM is deleted and the
-capture retries on the next maintain tick. After **3 consecutive unmet
-captures**, the baker gives up the warm intent: the template's `capture` flips
-to `"none"`, the reason is written to its `buildLogs`, and the template **stays
-`ready`** and serves cold-boot spawns. It is *not* marked failed.
+An unmet capture condition never snapshots a stateful template (plain warm
+pools snapshot regardless). The builder VM is deleted and the capture retries
+with backoff: 10 s, 30 s, 2 m, then every 5 m. After **3 consecutive unmet
+captures** the baker gives up: `capture` flips to `"none"`, the reason lands
+in `buildLogs`, and the template stays **`ready`** serving cold boots — not
+`failed`. The strike counter is in-memory per snapshot name: any success
+clears it, a control-plane restart resets it.
 
-Nothing re-arms capture automatically. If your seeds are cold-booting when you
-expected warm, check the template's `buildLogs`; fix the condition and rebuild
-(a rebuild re-sets `capture: "stateful"`).
+Nothing re-arms capture automatically — a same-name rebuild does **not**:
+`POST` with an existing name is an idempotent adopt that never touches
+capture. Re-arm by `DELETE`-then-rebuild, a new name, or `/from-patch`. A real
+rebuild drops the stale snapshot on every host and re-captures; spawns
+cold-boot until it lands.
 
-Rebuilding a stateful template invalidates its snapshot: the stale snapshot is
-dropped on every host and a fresh capture starts; spawns cold-boot the new
-rootfs until the re-capture lands.
+Admins can force a capture:
+`POST /internal/admin/templates/:id/capture?host=<hostId>` returns **202** and
+runs in the background — watch the build host's `metadata.snapshotTemplates`
+for `stateful-<templateId>`.
 
-## Admin: trigger a capture manually
+## See also
 
-```
-POST /internal/admin/templates/:id/capture      # optional ?host=<hostId>
-```
-
-Returns **202** immediately (the capture runs in the background — boot, wait
-for the condition, snapshot). Observe completion by polling the build host's
-`metadata.snapshotTemplates` for `stateful-<templateId>`, or the control-plane
-logs.
-
-## End-to-end verification
-
-`verify/stateful-client-e2e.ts` exercises the full path against a live control
-plane (run with an org key): memory survives the fork (a process older than
-the sandbox), env replaced per sandbox, multi-host warm coverage, cold
-fallback, lifecycle, and the no-junk-capture guarantee.
+- **[Templates](templates.md)** — the build routes capture rides on
+- **[Persistence](persistence.md)** — why warm-origin sandboxes stop disk-only
+- **[Exec & files](exec-files.md)** — verify warmth or inspect `/etc/pt-env` in-guest

@@ -1,68 +1,93 @@
 ---
+icon: KeyRound
 title: Authentication
-description: API keys, bearer tokens, session cookies, and org scoping for every /v1 call.
+description: API keys, scopes, session cookies, and org membership for every /v1 call.
 ---
 
-`/v1/*` accepts two credentials:
+Every `/v1/*` call is authenticated and **org-scoped** — a credential sees only its own org's resources. Keys can be scoped to specific resources and set to expire.
 
-1. **Bearer token** — `Authorization: Bearer pt_live_…` (SDKs, CI, scripts).
-2. **Session cookie** — `pt.session_token`, set when you sign in to the dashboard (email + password via `/api/auth/sign-in/*`). This is how the dashboard talks to the API; browser clients can use it too.
+## Authenticate requests
 
-If both are present, the Bearer token wins. Tokens are **org-scoped** — you see only your own org's resources. A few `/v1/auth/*` paths are public by design (`config`, signup, login, password reset); everything else is 401 without a credential.
+Two credentials work:
 
-## Token format
+1. **Bearer token** — `Authorization: Bearer pt_live_…` for SDKs, CI, and scripts.
+2. **Session cookie** — `pt.session_token`, set when you sign in to the dashboard. The legacy `pt_session` cookie is still accepted.
 
+If both are present, the Bearer token wins. Only five `/v1/auth/*` paths are public: signup, login, `password-reset/request`, `password-reset/confirm`, and `config`. Everything else returns 401 without a credential.
+
+`?token=` in the query string is rejected on `/v1/*` — query strings leak via reverse-proxy logs. The single exception is the `/terminal` WebSocket upgrade, where the browser can't set headers. The SSE endpoint `GET /v1/sandboxes/:id/files/watch` still needs the `Authorization` header or a cookie.
+
+Check which identity a credential resolves to:
+
+```ts
+const me = await dn.me();
 ```
-pt_live_<13-char>_<52-char>
+
+```python
+me = dn.me()
 ```
 
-Both parts are random bytes (8 and 32) base32-encoded. The first 21 characters (`pt_live_` + the 13-char public part) are the **prefix** — that's what the dashboard and the key-list endpoint show for identification. The full token is hashed with SHA-256 in Postgres — we never store plaintext.
+```bash
+curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/me
+```
 
-## How to get one
+## Mint an API key
 
-### Self-serve (dashboard)
+Tokens look like `pt_live_<13-char>_<52-char>`. The first 21 characters are the **prefix** — what the dashboard and key list show for identification. Only a SHA-256 hash is stored; plaintext is never persisted.
 
-Dashboard → **API Keys** tab → mint → copy. The token is shown **once** — store it immediately.
+The SDKs don't manage keys — use the CLI or raw HTTP. `pt login` opens the dashboard's `/cli-auth` page and stores the minted key in your OS keychain (or a `0600` credentials file); `PLATINUM_API_KEY` overrides it in CI.
 
-### Programmatic (`POST /v1/auth/api-keys`)
+```bash
+pt login
+pt key create ci-bot --scope "sandboxes:*" --expires-in 90
+```
 
-Mint a key in your own org with any valid credential:
+The same mint over raw HTTP, with an explicit expiry:
 
 ```bash
 curl -X POST $PT_API_URL/v1/auth/api-keys \
   -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{ "name": "ci-bot" }'
-# → { "id": "key_…", "name": "ci-bot",
-#     "prefix": "pt_live_wjfh7akyzj8h4",
-#     "token":  "pt_live_wjfh7akyzj8h4_6vzv63zcfddjwy1eq9fr987ey3psv56ny6dr4gdcmkjsvywrxsh0",
-#     "scopes": ["*"] }
+  -d '{ "name": "ci-bot", "scopes": ["sandboxes:*"], "expires_at": "2026-10-12T00:00:00Z" }'
+# → { "id": "key_…", "name": "ci-bot", "prefix": "pt_live_wjfh7akyzj8h4",
+#     "token": "pt_live_wjfh7akyzj8h4_6vzv63…", "scopes": ["sandboxes:*"],
+#     "expiresAt": "2026-10-12T00:00:00.000Z" }
 ```
 
-- `name` is **required** (1–120 chars) — omitting it returns a 400.
-- `scopes` is optional and defaults to `["*"]` for every caller.
-- The key is created in the caller's org — there is no `org_id` field; the org is taken from your credential.
-- Save the `token` immediately — it's returned only once.
+> **Warning:** the `token` field is returned exactly once, at mint time. It is never shown again — not in the dashboard, not in the key list. Store it immediately.
 
-### List your org's keys (`GET /v1/auth/api-keys`)
+`name` is required (1–120 chars). `scopes` defaults to `["*"]`. `expires_at` is optional ISO 8601 and must be in the future; omit it for a key that never expires. The key is minted in the caller's org and bound to the minting user — owner/admin-minted keys inherit that role on `/v1/audit`.
+
+List keys with `pt key list` or `GET /v1/auth/api-keys` — each row carries `id`, `prefix`, `name`, `scopes`, `expiresAt`, `lastUsedAt`, and `revokedAt`, never the token.
+
+## Scope a key
+
+Scopes are enforced on every request. Four resources are scopeable — `sandboxes`, `templates`, `volumes`, `apps` — each matching its `/v1/<resource>` route group:
+
+| Scope | Grants |
+|---|---|
+| `*` | Everything (the default) |
+| `<resource>:read` | `GET`/`HEAD` on that resource |
+| `<resource>:write` | All methods on that resource (implies read) |
+| `<resource>` or `<resource>:*` | Same as `:write` |
+
+Account-level routes (auth, billing, org, admin, audit — including key management) require `*`. The one exception: any scoped key may still `GET /v1/auth/me` to identify itself. A request outside a key's scopes fails with:
+
+```json
+403 { "code": "insufficient_scope", "required": "sandboxes:write" }
+```
+
+Invalid scopes are rejected at mint with `400 {"code":"bad_scope"}` — the grammar above is the whole language. Discover resources and UI presets programmatically with `pt key scopes` or `GET /v1/auth/scopes`, which returns `{ resources, presets }`.
+
+Minting a key with `host` or `host:*` is refused with `403 {"code":"scope_forbidden"}` — those scopes grant cross-tenant admin reach and only the operator's bare `ADMIN_TOKEN` can mint them. Cross-org access is always refused, even with `["*"]`.
+
+## Revoke a key
 
 ```bash
-curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/auth/api-keys
-# → [ { "id": "key_…", "prefix": "pt_live_…", "name": "ci-bot",
-#       "scopes": ["*"], "createdAt": "…", "lastUsedAt": "…", "revokedAt": null }, … ]
+pt key rm key_01J…
 ```
 
-This is where you find a key's `id` to revoke it. Plaintext tokens are never returned here — only the prefix.
-
-## Scopes
-
-> **Status: not enforced.** The `scopes` array is stored and returned, but no `/v1/*` endpoint checks it. Every `pt_live_` key has **full org access** regardless of its scopes — a key minted with `["sandbox:read"]` can still create and delete sandboxes. Do not use scopes to hand a limited key to a semi-trusted system; use a separate org instead.
-
-The one scope rule that does exist: minting a key with `host` or `host:*` in its scopes is refused with `403 {"code":"scope_forbidden"}` — those scopes grant cross-tenant admin reach and can only be minted by the operator's bare `ADMIN_TOKEN` (in practice, by the host bootstrap path).
-
-Cross-org access with an org key is always refused, even with `["*"]` — admin-only endpoints live under `/internal/admin/*`.
-
-## Revoke
+Or over raw HTTP, using the `id` from the key list:
 
 ```bash
 curl -X DELETE $PT_API_URL/v1/auth/api-keys/$KEY_ID \
@@ -70,42 +95,30 @@ curl -X DELETE $PT_API_URL/v1/auth/api-keys/$KEY_ID \
 # → { "ok": true }
 ```
 
-Sets `revoked_at = NOW()`. There is no auth cache — every request re-checks the database, so the very next request with the revoked key fails with `401 {"error":"unauthorized","code":"unauthorized"}`.
+API keys are re-checked against the database on every request, so the very next request with a revoked key fails with `401 {"code":"unauthorized"}`. Dashboard sessions are different: the session cookie is cached for ~30 seconds, so a revoked session can linger that long.
 
-## Header conventions
+## Manage your org
 
-```http
-Authorization: Bearer pt_live_…
-```
+Org and member management lives under `/v1/auth/*` — no SDK surface, use the dashboard, `pt api`, or curl:
 
-We **do not** accept tokens in query strings on `/v1/*` — `?token=` there returns 401 (query strings leak via reverse-proxy logs). The single exception is the `/terminal` WebSocket upgrade, where the browser can't set headers; only there is `?token=` accepted.
+| Operation | Endpoint |
+|---|---|
+| Create an org / switch active org | `POST /v1/auth/orgs`, `POST /v1/auth/orgs/switch` |
+| List members | `GET /v1/auth/orgs/members` |
+| Invite (`role`: `admin` or `member`) | `POST /v1/auth/orgs/members/invite` |
+| List sent / received invites | `GET /v1/auth/orgs/invites`, `GET /v1/auth/orgs/invites/received` |
+| Accept / decline / revoke an invite | `POST /v1/auth/orgs/invites/accept`, `POST /v1/auth/orgs/invites/:id/decline`, `DELETE /v1/auth/orgs/invites/:id` |
+| Change role / remove a member | `PATCH /v1/auth/orgs/members/:userId`, `DELETE /v1/auth/orgs/members/:userId` |
 
-Note: `GET /v1/sandboxes/:id/files/watch` is Server-Sent Events over a plain GET and goes through the normal middleware — it needs the `Authorization` header (or a session cookie); `?token=` does not work there. See [exec-files.md](exec-files.md) for the watch endpoint's behavior.
+Invites are accepted with the invitation id (`inv_…`) as the code. Both role changes and removals guard the last owner — an org can never end up ownerless.
 
-## Errors
+Legacy paths: `/v1/api-keys` and `/v1/orgs` respond with a `308` redirect to the `/v1/auth/…` equivalents — use the new paths directly.
 
-Auth failures are machine-readable — match on `code`:
+## Admin token
 
-- Missing/invalid/revoked credential on `/v1/*` → `401 {"error":"unauthorized","code":"unauthorized"}`
-- Org token on `/internal/*` → `403 {"error":"admin only","code":"forbidden"}`
-- `host`/`host:*` scopes at mint → `403 {"code":"scope_forbidden"}`
+The bare `ADMIN_TOKEN` bearer is the operator's god-mode credential: it bypasses org scoping on `/v1/*`, is the only caller allowed on `/internal/*`, and can pass cross-org `?org_id=` on billing usage. A leak exposes every org. A super-admin signed in via session cookie does not get this — they stay scoped to their active org.
 
-## Legacy paths
-
-`/v1/api-keys` and `/v1/orgs` respond with a `308` redirect to `/v1/auth/api-keys` and `/v1/auth/orgs`. A `308` preserves the method and body only if your HTTP client replays them — use the `/v1/auth/…` paths directly.
-
-## Admin vs org tokens
-
-| | Org token | Admin token (`ADMIN_TOKEN` bearer) |
-|---|---|---|
-| `/v1/*` | ✅ org-scoped | ✅ **bypasses org scoping** — sees and acts on every org's resources |
-| `/internal/admin/*` | ❌ 403 | ✅ |
-| `/internal/hosts/*` | ❌ 403 | ✅ (used by host-agent only) |
-| Cross-org `?org_id=` on `/v1/billing/usage` | ❌ | ✅ |
-
-The bare `ADMIN_TOKEN` is the operator's god-mode key with cross-tenant reach — a leak exposes every org, not just one. (A super-admin signed in via session cookie is different: they are scoped to their active org on `/v1/*`.) Keep the admin token out of source control and out of client environments.
-
-In production the control plane fails closed: it refuses to start with dev-default secrets (`ADMIN_TOKEN`, `EDGE_HMAC_SECRET`, dev `DATABASE_URL`) — see [DEPLOY.md → Production checklist](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md#production-checklist).
+In production the control plane fails closed: with `PT_PRODUCTION=1` it refuses to start on dev-default secrets (`ADMIN_TOKEN`, `EDGE_HMAC_SECRET`, dev `DATABASE_URL`) — see [DEPLOY.md → Production checklist](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md#production-checklist).
 
 ## See also
 

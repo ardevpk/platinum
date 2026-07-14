@@ -1,260 +1,251 @@
 ---
+icon: HardDrive
 title: Persistence
-description: Stop/start, snapshot, fork, archive, backup — what survives what.
+description: Stop/start, snapshot, clone/fork, archive, backup — what survives what.
 ---
 
-Five knobs for "this sandbox should outlive this request":
+Persistence is every way a sandbox outlives the current request: stop/start,
+disk snapshots with restore/clone/fork, S3 archive, and automatic backup. The
+[summary table](#what-survives-what) shows what each one preserves.
 
-| Knob | Where it lives | Restore time | What survives |
-|---|---|---|---|
-| **`stop` / `start`** (cold-boot sandboxes) | host disk (memory + disk snapshot) | ~1.2 s | disk **and** process state |
-| **`stop` / `start`** (warm-pool sandboxes) | host disk (disk only) | ~2–3 s (cold boot) | disk; processes restart |
-| **`snapshot` + `restore`/`clone`** | host disk (disk, point-in-time) | ~0.2 s snapshot · ~4 s restore | disk at snapshot time |
-| **`archive` → S3** | S3-compatible object storage | a few seconds for tens-of-MB archives; scales with size and S3 bandwidth | disk (+ memory for cold-boot origin) |
-| **Automatic backup** | S3, every 60 min while running (default) | cold-boot from backed-up rootfs | disk as of last backup |
+## Stop and start
 
-There is also `POST /v1/sandboxes/:id/migrate` (cross-host move), but it is an
-operator action: org API keys get `403 forbidden — migration is an operator
-(admin) action`. See **[Sandboxes → Migrate](sandboxes.md#migrate)**.
+`stop` shuts the VM down and keeps its identity and disk; `start` brings it
+back. The wait option holds the response server-side instead of polling.
 
-> **Why two stop behaviours?** Sandboxes spawned from a warm snapshot
-> (the default fast path, `via: "restore"` in the create response) run on
-> lazily-loaded memory that cannot be re-snapshotted reliably. Their stop is therefore
-> **disk-only**: the rootfs is synced and kept, the memory image is skipped,
-> and `start` cold-boots the kept disk. Data always survives; daemons restart.
-> Cold-boot sandboxes keep the full memory resume.
->
-> "Warm" here means warm-**pool**-restored creates only. A sandbox created by
-> `POST /:id/fork` or `POST /:id/clone` is **not** warm-pool origin: it keeps
-> its running processes across stop/start (full memory resume). Check the
-> `via` field on the create response if you need to know which path you got.
-
-## Stop / start
-
-```bash
-POST /v1/sandboxes/:id/stop
-POST /v1/sandboxes/:id/start
-```
-
-After stop: state goes `running` → `stopping` → `stopped`. After start: `stopped` → `starting`/`resuming` → `running`.
-
-Both endpoints support a server-side long-poll instead of client polling:
-
-```bash
-POST /v1/sandboxes/:id/stop?wait_for_state=stopped
-POST /v1/sandboxes/:id/start?wait_for_state=running
-```
-
-For cold-boot-origin sandboxes the stop writes a memory image and `start`
-resumes it (~1.2 s, processes intact). For warm-pool-origin sandboxes the
-stop keeps only the (synced) disk and `start` cold-boots it (~2–3 s).
-A `start` that fails transiently leaves the row at `failed-start` with the
-disk intact — `start` may be retried on a previously-run sandbox.
-
-Transitions are claimed atomically: a concurrent `stop`, `start`, or `resume`
-on a sandbox already mid-transition returns `409` with `code: "in_progress"`.
-
-## Snapshot / restore / clone — disk point-in-time ★
-
-`snapshot` captures the sandbox's **disk at this instant** (guest `sync` →
-sub-second pause → instant rootfs snapshot → resume; ~0.2 s, the
-sandbox barely notices). `restore` rolls THIS sandbox's disk back to a
-snapshot; `clone` boots a NEW sandbox from a snapshot's disk.
-
-```bash
-POST   /v1/sandboxes/:id/snapshot            # → { id: "snap_…", sandbox_id, size_bytes, took_ms, signed }
-GET    /v1/sandboxes/:id/snapshots           # list this sandbox's snapshots (newest first)
-POST   /v1/sandboxes/:id/restore             # body {"snapshot_id": "snap_…"} (default: latest)
-POST   /v1/sandboxes/:id/clone               # → new sandbox from the snapshot's disk
-DELETE /v1/sandboxes/:id/snapshots/:snapId   # free the snapshot's row + on-disk blob
-```
-
-If the host takes longer than 180 s (large rootfs), `snapshot` returns
-`202 { id, sandbox_id, state: "in_progress", detail }` — poll
-`GET /v1/sandboxes/:id/snapshots` until the row appears.
-
-Two limits to plan around:
-
-- **Rate limit.** Non-admin keys get a burst of 5 snapshots per sandbox, then
-  1/s; beyond that the endpoint returns `429`.
-- **Disk.** Snapshots are full rootfs copies and accumulate on the
-  host disk until you `DELETE` them. Clean up snapshots you no longer need.
-
-Semantics, verified end-to-end:
-
-- a file deleted after the snapshot **comes back** on restore;
-- a file created after the snapshot **is gone** after restore;
-- the restored/cloned guest is fully healthy (writes + `sync` work);
-- `clone` gives a fresh sandbox id/IP; the parent keeps running untouched.
-
-Restore and clone **cold-boot** the snapshot's disk (~4 s to running).
-Process state (running daemons, open sockets) is *not* part of a snapshot —
-The hypervisor cannot reliably re-snapshot the memory of warm-pool VMs, and a
-live-snapshotted VM's block device wedges afterwards, so memory imaging is
-deliberately excluded here and reserved for paths where the source VM stops
-(cold-VM stop, template warm-capture).
-
-Use it for: agent-rollback ("let me try this branch"), parallel exploration
-("try N variants from this state"), state-checkpointing without losing the
-parent.
-
-`POST /v1/sandboxes/:id/fork` is the one-call composite: snapshot + clone
-(~3.5 s to a running fork with the parent's disk; parent keeps running).
-It returns `201 { id, forked_from, snapshot_id, state: "resuming",
-snapshot_size_bytes, snapshot_took_ms }` — poll the new id (or long-poll)
-until `running`.
-
-**Placement:** clones and forks always land on the **same host** as the
-parent, and each one reserves the parent's full cpu/ram/disk fail-closed.
-Once the host fills, `clone`/`fork` return `503` with `code: "capacity"` —
-so fan-out ("try 8 variants") caps out at the parent host's headroom. A
-`fork` that 503s has already taken its snapshot and includes `snapshot_id`
-in the error body: call `clone` with that id later, after freeing capacity.
-
-## Archive — cold storage in S3
-
-When a sandbox stops being interesting but you might want it back:
-
-```bash
-POST /v1/sandboxes/:id/stop       # archive requires state=stopped
-POST /v1/sandboxes/:id/archive
-```
-
-```jsonc
-{ "id": "sbx_…", "state": "archiving" }
-```
-
-Archiving a running sandbox returns `409 { "error": "sandbox must be stopped to archive" }`.
-
-Async. State goes `stopped` → `archiving` → `archived`. Once `archived`:
-
-- The rootfs + state.json is tar+zstd'd and uploaded to `s3://<bucket>/<prefix>/archives/<sbx>.tar.zst`
-- The DB row records `archiveS3Key`, `archivedSizeBytes`, `etag`
-- The local tarball is deleted **after a successful S3 upload**. If the host
-  has no S3 configured, the local tarball is the only copy and is kept. After
-  an unarchive, the host also keeps the tarball as a hot cache for the next
-  resume.
-
-```bash
-GET /v1/sandboxes/:id
-```
-```jsonc
-{
-  "state":             "archived",
-  "archiveS3Key":      "prod/archives/sbx_01K….tar.zst",
-  "archivedSizeBytes": 72288033
-}
-```
-
-### Resume from archive
-
-`POST /v1/sandboxes/:id/resume` against an archived sandbox **auto-unarchives**:
-
-1. Scheduler picks a host with room (NOT necessarily the original host).
-   Re-homing is pinned to the source host's CPU family, so the resumed VM
-   never lands on an incompatible microarchitecture.
-2. That host's host-agent fetches `<archiveS3Key>` from S3
-3. Untars to `/var/platinum/data/vms/<id>/`
-4. Boots a fresh VM from the rootfs + state.json
-5. Sandbox transitions `archived` → `unarchiving` → `running`
-
-Wall-time is a few seconds for tens-of-MB archives (measured: a 72 MB archive
-took ~2.3 s to archive and ~2.9 s to resume to `running` against local S3).
-Larger archives or WAN S3 add proportionally.
-
-## Automatic backup — running-VM safety net
-
-Backs up a **running** sandbox's filesystem (rootfs only) to S3 without
-disrupting it. Requires S3 (`PT_S3_*`) configured on the host — without it,
-backups fail.
-
-```bash
-POST /v1/sandboxes/:id/backup
-```
-
-```jsonc
-{ "id": "sbx_…", "backup_state": "pending" }
-```
-
-A second `backup` while one is running returns `409` ("backup already in
-flight").
-
-How it works:
-
-1. Pause — freeze the VM (~4 ms)
-2. Instant copy-on-write rootfs snapshot (~ms)
-3. Resume — VM continues running (sandbox state stays `running` the whole time)
-4. Async: `tar | zstd` the cloned rootfs and upload to `s3://<bucket>/<prefix>/backups/<sbx>.tar.zst`
-
-The sandbox row tracks (via `GET /v1/sandboxes/:id`):
-
-```jsonc
-{
-  "backupState":     "completed",           // none | pending | in_progress | completed | error
-  "backupS3Key":     "prod/backups/sbx_….tar.zst",
-  "backupSizeBytes": 11853055,
-  "lastBackupAt":    "2026-…"
-}
-```
-
-### Restore from backup (host-loss recovery)
-
-If the host that owns the sandbox dies (VM killed, hardware fault, network partition):
-
-```bash
-POST /v1/sandboxes/:id/restore-from-backup
-```
-
-The scheduler picks a fresh host, downloads the latest backup from S3, untars,
-**cold-boots** the sandbox. Files written before the backup survive; in-memory
-state (process trees, open sockets) does NOT. If the sandbox has never been
-backed up (`backupS3Key` is null), this returns `409` ("no backup on this
-sandbox").
-
-If you need live memory state to survive, `stop`/`start` keeps it for cold-boot-origin sandboxes (see the two stop behaviours above). Snapshots are deliberately disk-only.
-
-### Auto-backup cron
-
-Backups are **on by default**: every running sandbox is backed up hourly
-(`backupIntervalMin` defaults to 60) whenever its host has S3 configured. A
-60-second reconciler cron scans running sandboxes whose `lastBackupAt` is
-older than their interval and queues a backup.
-
-The interval is currently **not settable through the API** — `POST
-/v1/sandboxes` and `PATCH /v1/sandboxes/:id` silently ignore a
-`backup_interval_min` field. For a tighter cadence, call
-`POST /v1/sandboxes/:id/backup` on your own timer.
-
-## Recipes
-
-**"Save my agent's state every 5 min"** — the platform already backs up every
-running sandbox hourly (see above). For a 5-minute cadence, drive it yourself:
-
-```bash
-while true; do
-  curl -X POST "$API/v1/sandboxes/$SBX/backup" -H "Authorization: Bearer $KEY"
-  sleep 300   # a 409 here means the previous backup is still uploading — fine
-done
-```
-
-**"Try this branch, throw it away if it fails"** —
 ```ts
-const r = await sbx.fork();                   // { id, parent_id, state: "resuming" }
-const fork = new Sandbox(client, r.id);
-await fork.waitRunning();
-try {
-  await fork.exec(["risky", "thing"]);
-  await fork.exec(["promote-to-prod"]);
-} catch {
-  await fork.delete();   // original sbx is untouched
-}
+import { Platinum } from "@platinum-dev/sdk";
+const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
+const sbx = await dn.sandboxes.connect("sbx_01K…");
+await sbx.stop({ waitForStopped: true });
+await sbx.start({ waitForRunning: true });
+```
+```python
+from platinum import Platinum
+dn = Platinum(token="pt_live_…", api_url="https://api.platinum.dev")
+sbx = dn.sandboxes.connect("sbx_01K…")
+sbx.stop(wait_for_stopped=True)
+sbx.start(wait_for_running=True)
+```
+```bash
+curl -X POST "$API/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Authorization: Bearer $KEY"
+curl -X POST "$API/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $KEY"
 ```
 
-**"Park this sandbox for a week, bring it back when the user comes back"** —
-set `auto_stop_minutes: 10` and `auto_archive_days: 1` (archives one day after
-stop; `0` *disables* auto-archive — there is no archive-immediately-on-stop
-setting). When the user visits an exposed-port URL, auto-resume on inbound
-HTTP wakes the sandbox and unarchives from S3.
+States: `running` → `stopping` → `stopped` on stop; `stopped` → `starting` →
+`running` on start. Raw HTTP adds an optional `wait_timeout_ms` to the query.
+
+> **Two stop behaviours.** A warm-pool-origin sandbox (`via: "restore"` on the
+> create response) runs on lazily loaded memory the hypervisor cannot
+> re-snapshot, so its stop is **disk-only**: files survive, `start` cold-boots
+> in ~2–3 s, processes restart. Cold-boot-origin sandboxes — including every
+> clone and fork — stop with a full memory image and resume processes intact
+> in ~1.2 s. Any sandbox degrades to a disk-only stop if the guest is wedged
+> at stop time.
+
+A concurrent `stop`/`start`/`resume` mid-transition returns `409` with
+`code: "in_progress"`. A transiently failed start leaves `failed-start` with
+the disk intact — retry `start` on any sandbox that has run before.
+
+## Snapshot a sandbox
+
+`snapshot` captures the disk at this instant: guest `sync`, sub-second VM
+pause, rootfs copy, resume. The sandbox must be `running`.
+
+```ts
+const snap = await sbx.snapshot();
+// { id: "snap_…", sandbox_id, size_bytes, took_ms, signed }
+```
+```python
+snap = sbx.snapshot()
+```
+```bash
+curl -X POST "$API/v1/sandboxes/$SBX/snapshot" -H "Authorization: Bearer $KEY"
+```
+
+Small rootfs finish in ~0.2 s; an 8 GiB rootfs runs 80–90 s. Past 180 s the
+call returns `202 { id, sandbox_id, state: "in_progress", detail }` — poll the
+snapshot list for the row. Scrub flags `{ scrub_env: [...], clear_tmp: true,
+clear_ssh_keys: true }` (Python: bare kwargs) wipe secrets first — use them
+when you will share the snapshot.
+
+> **Snapshots are disk-only.** Daemons and open sockets are not captured —
+> deliberately: the hypervisor cannot reliably re-snapshot lazily loaded
+> warm-pool memory, and a live-snapshotted VM's block device wedges
+> afterwards. Memory imaging is reserved for paths where the source VM stops
+> (cold-VM stop, template warm-capture).
+
+Non-admin keys get a burst of 5 snapshots per sandbox, then 1/s, then `429`.
+Snapshots are full rootfs copies and stay on the host disk until deleted:
+
+```ts
+const snaps = await sbx.listSnapshots();   // newest first
+await sbx.deleteSnapshot(snap.id);         // frees the row + on-disk blob
+```
+```python
+snaps = sbx.list_snapshots()
+sbx.delete_snapshot(snap["id"])
+```
+```bash
+curl "$API/v1/sandboxes/$SBX/snapshots" -H "Authorization: Bearer $KEY"
+curl -X DELETE "$API/v1/sandboxes/$SBX/snapshots/$SNAP" -H "Authorization: Bearer $KEY"
+```
+
+## Restore a snapshot
+
+`restore` rolls **this** sandbox's disk back to a snapshot (latest when
+omitted) and cold-boots it — state `resuming`, ~4 s to `running`.
+
+```ts
+await sbx.restore({ snapshotId: snap.id });
+await sbx.waitRunning();
+```
+```python
+sbx.restore(snapshot_id=snap["id"])
+sbx.wait_running()
+```
+```bash
+curl -X POST "$API/v1/sandboxes/$SBX/restore" -H "Authorization: Bearer $KEY" \
+  -d '{"snapshot_id": "snap_…"}'
+```
+
+Files created after the snapshot are gone; files deleted after it come back.
+
+## Clone and fork
+
+`clone` boots a **new** sandbox from one of this sandbox's snapshots (latest
+when omitted). `fork` is the one-call composite — snapshot plus clone, ~3.5 s
+to a running child. The parent keeps running untouched in both cases.
+
+```ts
+const c = await sbx.clone({ snapshotId: snap.id });  // omit → latest snapshot
+const f = await sbx.fork();
+// 201 → { id, forked_from, snapshot_id, state: "resuming", snapshot_size_bytes, snapshot_took_ms }
+const child = await dn.sandboxes.connect(f.id);
+await child.waitRunning();
+```
+```python
+c = sbx.clone(snapshot_id=snap["id"])   # omit → latest snapshot
+f = sbx.fork()
+child = dn.sandboxes.connect(f["id"])
+child.wait_running()
+```
+```bash
+curl -X POST "$API/v1/sandboxes/$SBX/clone" -H "Authorization: Bearer $KEY" \
+  -d '{"snapshot_id": "snap_…"}'        # body optional — defaults to latest
+curl -X POST "$API/v1/sandboxes/$SBX/fork" -H "Authorization: Bearer $KEY"
+```
+
+Fork has no `wait_for_state` long-poll — poll the child (or `waitRunning()`).
+Clones and forks land on the **same host** as the parent, each reserving the
+parent's full cpu/ram/disk fail-closed; a full host returns `503` with
+`code: "capacity"`, so fan-out caps at the parent host's headroom. A fork that
+503s has already taken its snapshot and returns `snapshot_id` in the error
+body — `clone` from it after freeing capacity.
+
+## Archive a sandbox
+
+Archive moves a stopped sandbox to S3 cold storage. Archiving a running
+sandbox returns `409 { error: "sandbox must be stopped to archive", state }`.
+
+```ts
+await sbx.stop({ waitForStopped: true });
+await sbx.archive();
+```
+```python
+sbx.stop(wait_for_stopped=True)
+sbx.archive()
+```
+```bash
+curl -X POST "$API/v1/sandboxes/$SBX/archive" -H "Authorization: Bearer $KEY"
+# → { "id": "sbx_…", "state": "archiving" }
+```
+
+Async: `stopped` → `archiving` → `archived`. The host tars the whole
+`vms/<id>/` directory — rootfs plus the stop snapshot, memory image included —
+to `s3://<bucket>/<prefix>/archives/<sbx>.tar.zst`; the row records
+`archiveS3Key`, `archivedSizeBytes`, `archiveS3Etag`. The local tarball is
+deleted only after a successful S3 upload; without S3 it is the only copy, and
+after an unarchive it stays on the host as a hot cache.
+
+`start`, `resume`, or inbound HTTP on an exposed port auto-unarchives:
+`archived` → `unarchiving` → `starting` → `running`, on the original host when
+it is alive. Only S3-backed archives (`archiveS3Key` set) can re-home, pinned
+to the source host's CPU family. A tarball carrying a stop snapshot resumes
+processes; disk-only archives cold-boot. A 72 MB archive measured ~2.3 s to
+archive, ~2.9 s back to `running`.
+
+`auto_archive_days` archives automatically N days after stop; `0` disables it,
+and there is no archive-immediately-on-stop setting.
+
+## Back up a sandbox
+
+Backup copies a **running** sandbox's rootfs to S3 without disrupting it:
+pause (~4 ms) → copy-on-write rootfs clone → resume, then tar+zstd upload
+async — the state stays `running`. Requires `PT_S3_*` on the host; without it
+the backup fails fast.
+
+```ts
+const b = await sbx.backup();   // { id, backup_state: "pending" }
+```
+```python
+b = sbx.backup()
+```
+```bash
+curl -X POST "$API/v1/sandboxes/$SBX/backup" -H "Authorization: Bearer $KEY"
+```
+
+A second `backup` while one is in flight returns `409` — the check is atomic.
+`GET /v1/sandboxes/:id` tracks progress via `backupState`
+(`none | pending | in_progress | completed | error`), `backupS3Key`,
+`backupSizeBytes`, and `lastBackupAt`.
+
+Backups are **on by default**: `backupIntervalMin` is 60, and a reconciler
+pass every 10 s queues sandboxes whose `lastBackupAt` is past their interval —
+at most one backup per host per pass, so hourly is best-effort on dense hosts.
+The interval is not settable through the API (create and `PATCH` ignore
+`backup_interval_min`); for a tighter cadence call `backup` on your own timer.
+
+## Restore from backup
+
+Rebuilds a sandbox from its latest S3 backup when its host is gone.
+
+```ts
+const r = await sbx.restoreFromBackup();
+// { id, state: "restoring", host_id, prev_host_id }
+```
+```python
+r = sbx.restore_from_backup()
+```
+```bash
+curl -X POST "$API/v1/sandboxes/$SBX/restore-from-backup" -H "Authorization: Bearer $KEY"
+```
+
+The scheduler picks a fresh host pinned to the old host's CPU family (`503` if
+none has capacity), downloads the backup, and **cold-boots** it: `restoring` →
+`running`. Files written before the backup survive; process state does not. A
+never-backed-up sandbox returns `409` ("no backup on this sandbox") with its
+`backup_state`.
+
+Host loss recovers itself: a host missing heartbeats for 5 min is marked
+`lost`, and after 10 more minutes of silence the reconciler restores its
+running sandboxes from backup automatically — if the backup is fresher than
+1.5× the sandbox's backup interval (`PT_BACKUP_STALE_MULTIPLIER`). A staler
+backup, or none, marks the sandbox `failed-start` instead of silently losing
+data.
+
+## What survives what
+
+| Operation | Where it lives | Comes back as | Survives |
+|---|---|---|---|
+| `stop`/`start` — cold-boot origin, clones, forks | host disk (memory + disk) | memory resume, ~1.2 s | disk **and** processes |
+| `stop`/`start` — warm-pool origin | host disk (disk only) | cold boot, ~2–3 s | disk; processes restart |
+| `snapshot` → `restore`/`clone`/`fork` | host disk | cold boot, ~4 s | disk at snapshot time |
+| `archive` | S3 (local tarball without S3) | unarchive; memory resume when the stop snapshot is in the tarball | disk (+ memory for cold-boot origin) |
+| `backup` → `restore-from-backup` | S3, hourly by default | cold boot on a fresh host | disk as of last backup |
+
+`POST /v1/sandboxes/:id/migrate` (cross-host move) is operator-only: org API
+keys get `403 forbidden — migration is an operator (admin) action`.
 
 ## See also
 

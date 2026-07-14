@@ -533,3 +533,13 @@
 .pt-theme-corner > * {
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
 }
+
+/* Mermaid diagrams (components/mermaid.tsx) — keep them inside the column. */
+.pt-mermaid {
+  margin: 1.25rem 0;
+  overflow-x: auto;
+}
+.pt-mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
