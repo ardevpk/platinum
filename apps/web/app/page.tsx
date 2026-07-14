@@ -9,6 +9,7 @@ import JourneyQuote from './_landing/journey-quote';
 import ScaleHud from './_landing/scale-hud';
 import RightPane from './_landing/right-pane';
 import InstallCode from './_landing/install-code';
+import Economics from './_landing/economics';
 import WheelForwarder from './_landing/wheel-forwarder';
 
 export default function Home() {
@@ -133,72 +134,16 @@ export default function Home() {
           </div>
         </section>
 
-        {/* ── BENCHMARKS (perf + lifecycle) ────────────────────────────── */}
-        <section id="benchmarks" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-8">Benchmarks</div>
-
-          <div className="pt-frame overflow-x-auto" style={{ maxWidth: 880 }}>
-            <table className="w-full" style={{ fontSize: 13 }}>
-              <thead>
-                <tr style={{ background: 'var(--pt-900)' }}>
-                  <th className="pt-frame-b px-5 py-3 text-left"  style={{ fontSize: 10, letterSpacing: '0.16em', color: 'var(--pt-500)' }}>Path</th>
-                  <th className="pt-frame-b px-5 py-3 text-left"  style={{ fontSize: 10, letterSpacing: '0.16em', color: 'var(--pt-500)' }}>What&apos;s happening</th>
-                  <th className="pt-frame-b px-5 py-3 text-right" style={{ fontSize: 10, letterSpacing: '0.16em', color: 'var(--pt-500)' }}>P50</th>
-                  <th className="pt-frame-b px-5 py-3 text-right" style={{ fontSize: 10, letterSpacing: '0.16em', color: 'var(--pt-500)' }}>P95</th>
-                </tr>
-              </thead>
-              <tbody style={{ color: 'var(--pt-300)' }}>
-                {[
-                  { p: 'Warm allocation',         w: 'Pool claim — Postgres row flip, no spawn',         p50: '14 ms',   p95: '24 ms' },
-                  { p: 'Cold spawn',              w: 'Reflink rootfs · TAP · CH boot · vsock RPC up',    p50: '98 ms',   p95: '313 ms' },
-                  { p: 'First exec (warm)',       w: 'create → exec returning exit 0',                   p50: '22 ms',   p95: '39 ms' },
-                  { p: '/exec roundtrip',         w: 'Framed-JSON RPC over vsock',                       p50: '4 ms',    p95: '5 ms' },
-                  { p: 'Resume from stop-snap',   w: 'Memory + disk restore, identity preserved',        p50: '309 ms',  p95: '—' },
-                  { p: 'Restore signed snapshot', w: 'Ed25519 verify · CH --restore · resume',           p50: '1.0 s',   p95: '—' },
-                  { p: 'Fork',                    w: 'Snapshot + clone in one call',                     p50: '~2.5 s',  p95: '—' },
-                  { p: 'Sequential throughput',   w: '100× create+delete, pool refills',                 p50: '26.3 /s', p95: '—' },
-                ].map(r => (
-                  <tr key={r.p} style={{ borderTop: '1px solid var(--pt-850)' }}>
-                    <td className="px-5 py-3" style={{ color: 'var(--pt-200)' }}>{r.p}</td>
-                    <td className="px-5 py-3" style={{ color: 'var(--pt-500)', fontSize: 12 }}>{r.w}</td>
-                    <td className="px-5 py-3 text-right pt-metal" style={{ fontWeight: 500 }}>{r.p50}</td>
-                    <td className="px-5 py-3 text-right" style={{ color: 'var(--pt-400)' }}>{r.p95}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="pt-label mt-12 mb-4">Lifecycle</div>
-          <div className="pt-frame overflow-x-auto" style={{ maxWidth: 880 }}>
-            <table className="w-full" style={{ fontSize: 13 }}>
-              <thead>
-                <tr style={{ background: 'var(--pt-900)' }}>
-                  <th className="pt-frame-b px-5 py-3 text-left"  style={{ fontSize: 10, letterSpacing: '0.16em', color: 'var(--pt-500)' }}>type</th>
-                  <th className="pt-frame-b px-5 py-3 text-right" style={{ fontSize: 10, letterSpacing: '0.16em', color: 'var(--pt-500)' }}>auto-stop</th>
-                  <th className="pt-frame-b px-5 py-3 text-right" style={{ fontSize: 10, letterSpacing: '0.16em', color: 'var(--pt-500)' }}>auto-archive</th>
-                  <th className="pt-frame-b px-5 py-3 text-right" style={{ fontSize: 10, letterSpacing: '0.16em', color: 'var(--pt-500)' }}>auto-delete</th>
-                  <th className="pt-frame-b px-5 py-3 text-left"  style={{ fontSize: 10, letterSpacing: '0.16em', color: 'var(--pt-500)' }}>use for</th>
-                </tr>
-              </thead>
-              <tbody style={{ color: 'var(--pt-300)' }}>
-                <tr style={{ borderTop: '1px solid var(--pt-850)' }}>
-                  <td className="px-5 py-3"><code style={{ color: 'var(--pt-100)' }}>persistent</code> <span style={{ color: 'var(--pt-600)', fontSize: 11, marginLeft: 6 }}>(default)</span></td>
-                  <td className="px-5 py-3 text-right" style={{ color: 'var(--pt-600)' }}>0</td>
-                  <td className="px-5 py-3 text-right" style={{ color: 'var(--pt-600)' }}>0</td>
-                  <td className="px-5 py-3 text-right" style={{ color: 'var(--pt-600)' }}>0</td>
-                  <td className="px-5 py-3" style={{ color: 'var(--pt-400)' }}>Long-lived dev workspaces — never auto-anything.</td>
-                </tr>
-                <tr style={{ borderTop: '1px solid var(--pt-850)' }}>
-                  <td className="px-5 py-3"><code style={{ color: 'var(--pt-100)' }}>ephemeral</code></td>
-                  <td className="px-5 py-3 text-right pt-metal" style={{ fontWeight: 500 }}>15 min</td>
-                  <td className="px-5 py-3 text-right pt-metal" style={{ fontWeight: 500 }}>7 d</td>
-                  <td className="px-5 py-3 text-right pt-metal" style={{ fontWeight: 500 }}>30 d</td>
-                  <td className="px-5 py-3" style={{ color: 'var(--pt-400)' }}>Agent runs, CI jobs, throwaway compute.</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+        {/* ── ECONOMICS (interactive pricing vs the competition) ─────────── */}
+        <section id="pricing" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-label mb-3">Economics</div>
+          <h2 className="text-[22px] sm:text-[27px] leading-tight mb-2.5" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
+            <span className="pt-metal">One-third</span> the cost. Same SDK.
+          </h2>
+          <p className="text-[13px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
+            A Cloud Hypervisor microVM per sandbox, priced at the metal — a drop-in for the E2B and Daytona SDKs. Move the sliders.
+          </p>
+          <Economics />
         </section>
 
         {/* ── ARCHITECTURE ─────────────────────────────────────────────── */}
