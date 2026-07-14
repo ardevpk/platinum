@@ -24,7 +24,34 @@ export PT_TOKEN=pt_live_…
 > [templates.md](templates.md)). A missing interpreter fails as `exit_code: 127`
 > with **empty stdout and stderr** — there is no error message.
 
-### curl
+```ts
+import { Platinum } from "@platinum-dev/sdk";
+
+const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
+
+const sbx = await dn.sandboxes.create(
+  { template: "pt-base", ram_mb: 512, auto_stop_minutes: 30 },
+  { waitForRunning: true },   // server holds the POST until state=running
+);
+
+const { stdout } = await sbx.exec(["uname", "-a"]);
+console.log(stdout);
+
+await sbx.delete();
+```
+
+```python
+import os
+from platinum import Platinum
+
+dn = Platinum(api_url="https://api.platinum.dev", token=os.environ["PT_TOKEN"])
+
+sbx = dn.sandboxes.create(template="pt-base", ram_mb=512, wait_for_running=True)
+
+print(sbx.exec(["uname", "-a"]).stdout)
+
+sbx.delete()
+```
 
 ```bash
 # create — ?wait_for_state=running holds the response until the sandbox is up,
@@ -46,39 +73,6 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/exec \
 curl -sS -X DELETE $PT_API_URL/v1/sandboxes/$SBX -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-### TypeScript
-
-```ts
-import { Platinum } from "@platinum-dev/sdk";
-
-const dn = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
-
-const sbx = await dn.sandboxes.create(
-  { template: "pt-base", ram_mb: 512, auto_stop_minutes: 30 },
-  { waitForRunning: true },   // server holds the POST until state=running
-);
-
-const { stdout } = await sbx.exec(["uname", "-a"]);
-console.log(stdout);
-
-await sbx.delete();
-```
-
-### Python
-
-```python
-import os
-from platinum import Platinum
-
-dn = Platinum(api_url="https://api.platinum.dev", token=os.environ["PT_TOKEN"])
-
-sbx = dn.sandboxes.create(template="pt-base", ram_mb=512, wait_for_running=True)
-
-print(sbx.exec(["uname", "-a"]).stdout)
-
-sbx.delete()
-```
-
 The Python SDK's `create()` takes `cpu`, `ram_mb`, `disk_gb`, `metadata`, `env`,
 `expose`, `wait_for_running`, `wait_timeout_ms` — no `auto_stop_minutes`. Set
 auto-stop via the raw API body if you need it from Python.
@@ -98,9 +92,13 @@ const r = await sbx.runCode("import math; print(math.pi)", { lang: "python" });
 // → { stdout: "3.141592653589793\n", stderr: "", exit_code: 0 }
 ```
 
-Or over raw HTTP:
+```python
+r = sbx.run_code("import math; print(math.pi)", lang="python")
+print(r.stdout)  # → 3.141592653589793
+```
 
 ```bash
+# raw HTTP
 curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/run-code \
   -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
