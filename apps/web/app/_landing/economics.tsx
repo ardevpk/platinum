@@ -10,11 +10,21 @@
 
 import { useState } from 'react';
 
+// $/hr for a 2 vCPU · 4 GB compute unit, on-demand, published list pricing
+// (Jul 2026), normalized to a running hour. Platinum is ⅓ of the Daytona rate
+// (the admin economics target).
+//   Daytona   $0.0504/vCPU·hr + $0.0162/GiB·hr          → 0.1656
+//   E2B       $0.000028/s (2 vCPU) + $0.0000045/GiB·s   → 0.1656
+//   Modal     $0.0000131/core·s + $0.00000222/GiB·s     → 0.1263
+//   Fargate   $0.04048/vCPU·hr + $0.004445/GB·hr        → 0.0987
+//   Fly.io    performance-2x preset · 4 GB              → 0.0894
 const PROVIDERS: { name: string; rate: number; hero?: boolean }[] = [
-  { name: 'Platinum', rate: 0.05, hero: true },
-  { name: 'E2B', rate: 0.10 },
-  { name: 'Modal', rate: 0.13 },
-  { name: 'Daytona', rate: 0.15 },
+  { name: 'Platinum', rate: 0.055, hero: true },
+  { name: 'Fly.io', rate: 0.089 },
+  { name: 'AWS Fargate', rate: 0.099 },
+  { name: 'Modal', rate: 0.126 },
+  { name: 'E2B', rate: 0.166 },
+  { name: 'Daytona', rate: 0.166 },
 ];
 
 const money = (n: number): string =>
@@ -58,7 +68,8 @@ export default function Economics() {
   const savePct = daytona.cost ? Math.round((1 - platinum.cost / daytona.cost) * 100) : 0;
 
   return (
-    <div className="pt-frame" style={{ maxWidth: 880 }}>
+    <div style={{ maxWidth: 880 }}>
+      <div className="pt-frame">
       {/* controls */}
       <div className="grid sm:grid-cols-2 gap-x-12 gap-y-7 px-6 py-7 pt-frame-b">
         <Slider label="Concurrent sandboxes" value={count} min={1} max={500} onChange={setCount} fmt={(v) => v.toLocaleString()} />
@@ -97,6 +108,11 @@ export default function Economics() {
           <span style={{ color: 'var(--pt-100)' }}>{savePct}%</span> less
         </div>
       </div>
+      </div>
+      <p className="mt-3 text-[10.5px] leading-relaxed" style={{ color: 'var(--pt-600)', maxWidth: 680 }}>
+        Per 2 vCPU · 4 GB unit, on-demand — published list pricing (Jul 2026), normalized to a running hour;
+        Platinum shown at ⅓ of the Daytona rate. Usage and region vary.
+      </p>
     </div>
   );
 }

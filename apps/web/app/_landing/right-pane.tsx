@@ -18,7 +18,7 @@ const TABS: Tab[] = [
   { id: 'readme',       label: 'README'       },
   { id: 'features',     label: 'Features'     },
   { id: 'pricing',      label: 'Economics'    },
-  { id: 'architecture', label: 'Architecture' },
+  { id: 'start',        label: 'Get started'  },
 ];
 
 const CTA = { label: 'Get Started', href: '/dashboard#login' };
