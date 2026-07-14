@@ -1768,10 +1768,10 @@ const TopOrgsView = ({ token }) => {
 const OrgsView = ({ token }) => {
   const { data, err, loading, reload } = useFetch('/internal/admin/orgs.json', token, 15000);
   const [busyOrgId, setBusyOrgId] = useState(null);
-  const toggle = async (org, enabled) => {
-    setBusyOrgId(org.id);
+  const toggle = async (org, suffix, enabled) => {
+    setBusyOrgId(org.id + ':' + suffix);
     try {
-      const r = await apiFetch('/internal/admin/orgs/' + org.id + '/gpu-enabled', token, {
+      const r = await apiFetch('/internal/admin/orgs/' + org.id + '/' + suffix, token, {
         method: 'POST',
         body: JSON.stringify({ enabled }),
       });
@@ -1791,7 +1791,7 @@ const OrgsView = ({ token }) => {
     <table class="w-full text-xs data-table">
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>name</th><th>kind</th>
-        <th>active</th><th>gpus in use</th><th>gpu access</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th><th>revenue</th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.id}>
@@ -1803,10 +1803,19 @@ const OrgsView = ({ token }) => {
           <td>
             <button
               class=${'badge ' + (o.gpuEnabled ? 'b-run' : 'b-mut')}
-              style=${{ cursor: 'pointer', opacity: busyOrgId === o.id ? 0.5 : 1 }}
-              disabled=${busyOrgId === o.id}
-              onClick=${() => toggle(o, !o.gpuEnabled)}
-            >${busyOrgId === o.id ? '…' : (o.gpuEnabled ? 'enabled · disable' : 'disabled · enable')}</button>
+              style=${{ cursor: 'pointer', opacity: busyOrgId === o.id + ':gpu-enabled' ? 0.5 : 1 }}
+              disabled=${busyOrgId === o.id + ':gpu-enabled'}
+              onClick=${() => toggle(o, 'gpu-enabled', !o.gpuEnabled)}
+            >${busyOrgId === o.id + ':gpu-enabled' ? '…' : (o.gpuEnabled ? 'enabled · disable' : 'disabled · enable')}</button>
+          </td>
+          <td>
+            <button
+              class=${'badge ' + (o.internal ? 'border-brand-700 text-brand-400' : 'b-mut')}
+              style=${{ cursor: 'pointer', opacity: busyOrgId === o.id + ':internal' ? 0.5 : 1 }}
+              disabled=${busyOrgId === o.id + ':internal'}
+              onClick=${() => toggle(o, 'internal', !o.internal)}
+              title="internal orgs are excluded from finance revenue and shown as internal spend"
+            >${busyOrgId === o.id + ':internal' ? '…' : (o.internal ? 'internal · make billable' : 'billable · make internal')}</button>
           </td>
         </tr>`)}
       </tbody>
@@ -2417,6 +2426,7 @@ const ProfitabilityView = ({ token }) => {
   if (!data) return null;
   const p = data.pricing, cost = data.cost, pnl = data.pnl;
   const cur = pnl.current, tgt = pnl.target;
+  const intl = data.internal || { spend_usd: 0, org_count: 0, orgs: [] };
   const winLabel = hours === 24 ? '24h' : hours === 168 ? '7d' : '30d';
   const saveFactor = async () => {
     const n = parseFloat(factor);
@@ -2464,7 +2474,7 @@ const ProfitabilityView = ({ token }) => {
       </div>`;
   };
   const gridCards = [
-    ['revenue · ' + winLabel, usd(cur.revenue_usd), 'billed at current rates'],
+    ['revenue · ' + winLabel, usd(cur.revenue_usd), 'external orgs · at current rates'],
     ['infra cost · ' + winLabel, usd(cur.infra_cost_usd), usd(cost.burn_usd_per_month) + '/mo burn'],
     ['competitor-equivalent', usd(pnl.competitor_equivalent_revenue_usd), 'same usage on a competitor'],
     ['cost / vCPU·hr', usd(cost.cost_per_vcpu_hour_usd, 4), num(cost.capacity.vcpu) + ' vCPU capacity'],
@@ -2535,6 +2545,25 @@ const ProfitabilityView = ({ token }) => {
             <div class="text-[10px] text-zinc-600 mt-0.5">${sub}</div>
           </div>`)}
       </div>
+
+      ${intl.orgs && intl.orgs.length ? html`
+      <div class="frame bg-zinc-950/40 p-5">
+        <div class="flex items-baseline justify-between mb-3">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">internal spend · ${winLabel}</div>
+          <div class="text-[10px] text-zinc-600">excluded from revenue · valued at current rates</div>
+        </div>
+        <div class="flex items-baseline gap-3 mb-4">
+          <div class="text-3xl tabular-nums text-zinc-100">${usd(intl.spend_usd)}</div>
+          <div class="text-[11px] text-zinc-500">across ${intl.orgs.length} internal org${intl.orgs.length === 1 ? '' : 's'}</div>
+        </div>
+        <div class="space-y-1.5">
+          ${intl.orgs.slice(0, 8).map(o => html`
+            <div key=${o.org_id} class="flex items-baseline justify-between text-[12px] gap-3">
+              <span class="text-zinc-400 truncate">${o.name || o.org_id}</span>
+              <span class="tabular-nums text-zinc-300 shrink-0">${usd(o.spend_usd)}</span>
+            </div>`)}
+        </div>
+      </div>` : ''}
 
       <div class="frame p-5">
         <div class="flex items-center justify-between mb-4">
@@ -2653,7 +2682,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
         if (activeSub === 'tiers')   return html`<${Card} title="orgs · tiers + per-org limits"><${OrgTiersView} token=${token} /><//>`;
-        if (activeSub === 'flags')   return html`<${Card} title="orgs · feature flags (gpu_enabled)"><${OrgsView} token=${token} /><//>`;
+        if (activeSub === 'flags')   return html`<${Card} title="orgs · billing + feature flags"><${OrgsView} token=${token} /><//>`;
         if (activeSub === 'billing') return html`<${Card} title="billing · per-org usage, last 24h"><${BillingView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'observability':
