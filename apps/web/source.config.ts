@@ -3,6 +3,7 @@
 // frontmatter schema has an optional title, so the guides need no frontmatter —
 // the page title falls back to each file's first H1 / filename.
 import { defineConfig, defineDocs, frontmatterSchema } from 'fumadocs-mdx/config';
+import { remarkMdxMermaid } from 'fumadocs-core/mdx-plugins';
 import remarkCodeTabs from './lib/remark-code-tabs';
 import remarkCallouts from './lib/remark-callouts';
 
@@ -25,6 +26,6 @@ export default defineConfig({
     // Plain .md → Fumadocs components: adjacent multi-language code blocks
     // become Tabs; **Lead-in:** blockquotes become Callouts. Keeps the source
     // markdown portable (still renders fine as raw .md on the control plane).
-    remarkPlugins: [remarkCodeTabs, remarkCallouts],
+    remarkPlugins: [remarkMdxMermaid, remarkCodeTabs, remarkCallouts],
   },
 });

@@ -10,6 +10,23 @@ Every sandbox has a virtio-fs share: one directory on the host's disk at
 (vhost-user FUSE, `--cache=auto`) gives full POSIX semantics — atomic rename, fsync, xattrs,
 POSIX ACLs — with no DAX / shared-memory window.
 
+```mermaid
+flowchart LR
+    client["SDK / curl"] -->|"share/* routes"| cp["control plane"]
+    subgraph host["host"]
+        ha["host agent"]
+        dir["&lt;DATA_ROOT&gt;/vms/&lt;sbx&gt;/share/"]
+        vfsd["virtiofsd — one per sandbox<br/>vhost-user FUSE, --cache=auto"]
+        ha -->|"direct file ops<br/>works while stopped"| dir
+        dir <--> vfsd
+    end
+    cp --> ha
+    subgraph guest["guest microVM"]
+        mnt["/mnt/pt-share"]
+    end
+    vfsd <-->|"virtio-fs device, hot-plugged after boot:<br/>ch-remote add-fs + mount via in-VM agent"| mnt
+```
+
 ## Read and write from outside
 
 Seven routes, each with an SDK method. Paths are relative to the share root; empty path = root.
