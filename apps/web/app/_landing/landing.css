@@ -66,7 +66,7 @@
 .landing-root .pt-frame-b { border-bottom: var(--pt-hair); }
 .landing-root .pt-frame-l { border-left:   var(--pt-hair); }
 .landing-root .pt-frame-r { border-right:  var(--pt-hair); }
-.landing-root .pt-frame:hover,
+/* opt-in only — plain .pt-frame cards must NOT light up their border on hover */
 .landing-root .pt-frame-hover:hover { border-color: var(--pt-machined); }
 
 /* ── machined corner ticks ───────────────────────────────────────────── */
