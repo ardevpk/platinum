@@ -525,8 +525,8 @@ body:has(.pt-light) { background: #ffffff; }
  * Purple is hard-coded (not the brand token) because the dashboard's dark brand
  * ramp is grey — this accent should read purple in both themes. */
 @keyframes pt-invite-glow {
-  0%, 100% { box-shadow: 0 0 0 1px rgba(124, 58, 237, .70), 0 0 10px rgba(124, 58, 237, .35), 0 0 22px rgba(124, 58, 237, .22); }
-  50%      { box-shadow: 0 0 0 1px rgba(139, 92, 246, .95), 0 0 20px rgba(124, 58, 237, .60), 0 0 44px rgba(124, 58, 237, .45); }
+  0%, 100% { box-shadow: 0 0 0 1px rgba(124, 58, 237, .45), 0 0 6px rgba(124, 58, 237, .12); }
+  50%      { box-shadow: 0 0 0 1px rgba(139, 92, 246, .70), 0 0 12px rgba(124, 58, 237, .25); }
 }
 .invite-banner {
   background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 50%, #6d28d9 100%);
@@ -540,9 +540,9 @@ body:has(.pt-light) { background: #ffffff; }
 .invite-banner:active { transform: translateY(1px); }
 .invite-banner:focus-visible { outline: 2px solid #a78bfa; outline-offset: 2px; }
 /* glowing = there are unseen invites */
-.invite-banner.is-new { animation: pt-invite-glow 1.8s ease-in-out infinite; }
+.invite-banner.is-new { animation: pt-invite-glow 2.6s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) {
-  .invite-banner.is-new { animation: none; box-shadow: 0 0 0 1px rgba(139, 92, 246, .95), 0 0 20px rgba(124, 58, 237, .5); }
+  .invite-banner.is-new { animation: none; box-shadow: 0 0 0 1px rgba(139, 92, 246, .70), 0 0 8px rgba(124, 58, 237, .2); }
 }
 /* the small count pip on the banner */
 .invite-pip {
