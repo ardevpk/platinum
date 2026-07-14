@@ -78,21 +78,38 @@ export async function emitCreate(orgId: string, sandboxId: string, userId: strin
 }
 
 // Called from POST /v1/sandboxes/:id (delete handler).
-// Writes a final uptime fragment for whatever time has elapsed since the last uptime sample.
+// Writes a final uptime fragment for whatever running time has elapsed since
+// the last uptime sample. For an already-stopped sandbox, the end-time is
+// stoppedAt (not now) — the stopped→delete window is NOT consumption. Without
+// this bound, a box stopped for days then deleted was billed cpu+ram for every
+// idle second at running rates.
 export async function emitDelete(orgId: string, sandboxId: string, cpu: number, ramMb: number): Promise<void> {
-  // Last uptime sample time = max(billing_events.ts for this sandbox, eventType=uptime) OR created_at.
   const last = await db.execute(sql`
     SELECT
       COALESCE(
         (SELECT MAX(ts) FROM ${billingEvents} WHERE sandbox_id = ${sandboxId} AND event_type IN ('sandbox.uptime', 'sandbox.create')),
         (SELECT created_at FROM ${sandboxes} WHERE id = ${sandboxId})
       ) AS last_ts,
-      (SELECT created_by FROM ${sandboxes} WHERE id = ${sandboxId}) AS created_by
+      (SELECT created_by FROM ${sandboxes} WHERE id = ${sandboxId}) AS created_by,
+      (SELECT state      FROM ${sandboxes} WHERE id = ${sandboxId}) AS state,
+      (SELECT stopped_at FROM ${sandboxes} WHERE id = ${sandboxId}) AS stopped_at
   `);
-  const lastTs = (last as any[])[0]?.last_ts;
-  const createdBy = (last as any[])[0]?.created_by ?? null;
+  const row = (last as any[])[0];
+  const lastTs = row?.last_ts;
+  const createdBy = row?.created_by ?? null;
+  const state = row?.state ?? null;
+  const stoppedAt = row?.stopped_at ?? null;
   if (!lastTs) return;
-  const elapsedSec = Math.max(0, Math.floor((Date.now() - new Date(lastTs).getTime()) / 1000));
+  // Non-running states are terminal for compute — bill up to stoppedAt only.
+  // Running deletes bill up to now (whatever time has elapsed since the last
+  // sample IS legitimate uptime that just wasn't sampled yet). failed-start
+  // rows never actually ran; treated as stopped for safety (stoppedAt may
+  // still be null there, in which case no fragment is billed).
+  const runningStates = new Set(['running', 'stopping', 'starting', 'provisioning', 'resuming']);
+  const endMs = runningStates.has(state)
+    ? Date.now()
+    : (stoppedAt ? new Date(stoppedAt).getTime() : Date.now());
+  const elapsedSec = Math.max(0, Math.floor((endMs - new Date(lastTs).getTime()) / 1000));
   if (elapsedSec === 0) return;
   await emitUptimeRow(orgId, sandboxId, createdBy, cpu, ramMb, elapsedSec);
 }

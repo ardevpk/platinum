@@ -697,8 +697,11 @@ export const creditLedger = pgTable('credit_ledger', {
   orgTimeIdx: index('credit_ledger_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
 }));
 
-// Processed Stripe webhook event ids — dedup for events that DON'T grant
-// credits (the ledger's unique covers those). Insert-or-skip before handling.
+// DEPRECATED — no longer written to. Used to be a pre-INSERT dedup layer, but
+// that committed in its own tx BEFORE the credit grant, poisoning every Stripe
+// retry once a grant failed transiently (customer paid, wallet empty). All
+// dedup now runs through credit_ledger.stripe_event_id UNIQUE inside addCredits.
+// Table kept (expand-only) so old rows remain queryable; drop in a later PR.
 export const stripeWebhookEvents = pgTable('stripe_webhook_events', {
   eventId:     text('event_id').primaryKey(),
   type:        text('type').notNull(),
