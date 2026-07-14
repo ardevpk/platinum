@@ -138,10 +138,10 @@ export default function Home() {
         <section id="pricing" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-label mb-3">Economics</div>
           <h2 className="text-[22px] sm:text-[27px] leading-tight mb-2.5" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
-            Priced at the <span className="pt-metal">metal</span>.
+            <span className="pt-metal">One-third</span> the cost. Same SDK.
           </h2>
           <p className="text-[13px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            Our own per-second rates, anchored to hardware — not a discount off someone else&apos;s. One microVM per sandbox, drop-in for the E2B and Daytona SDKs. Move the sliders.
+            One microVM per sandbox, billed by the second — a drop-in for the E2B and Daytona SDKs at a third of their price. Move the sliders.
           </p>
           <Economics />
         </section>
