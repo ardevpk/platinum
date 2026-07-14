@@ -1,4 +1,5 @@
 ---
+icon: ScrollText
 title: Audit log
 description: Who did what in your organization, and when.
 ---
@@ -10,7 +11,7 @@ the API or the dashboard's **Audit log** tab.
 
 Auditing covers control-plane actions only: `exec` / `run_code` invocations are
 logged as events, but per-file operations and traffic inside the sandbox are
-not (they would dwarf everything else).
+not.
 
 ## Read the log
 
@@ -29,6 +30,7 @@ Authorization: Bearer $PT_TOKEN
       "resourceType": "sandbox",
       "resourceId": "sbx_01K…",
       "actorUserId": "usr_01K…",
+      "actorName": "Ada Dev",
       "actorEmail": "dev@acme.com",       // null for API-key / system actors
       "actorType": "user",                 // user | api_key | admin_token | system
       "status": "ok",                      // ok | denied | error
@@ -50,15 +52,19 @@ The endpoint requires an **owner/admin** credential: a session, or an API key
 minted by an owner/admin user. Keys minted with `ADMIN_TOKEN` (no user
 attached) are denied. Everyone else receives `403`.
 
+## Query it programmatically
+
+No SDK or CLI method wraps the audit log — use the raw request helpers: `dn.request("GET", "/v1/audit")` in either SDK, or `pt api /v1/audit`. There is no CSV or export endpoint; page through the API with `limit` / `offset`.
+
 ## Filters
 
 | Param    | Meaning                                                        |
 |----------|----------------------------------------------------------------|
 | `q`      | substring match on action / resource id                        |
-| `action` | action **prefix** — `action=sandbox.` selects all sandbox events |
+| `action` | action **prefix** match                                        |
 | `actor`  | exact `actorUserId`                                            |
 | `status` | `ok` \| `denied` \| `error`                                    |
-| `since` / `until` | ISO-8601 timestamps                                   |
+| `since` / `until` | timestamp bounds — any parseable date; use ISO-8601   |
 | `limit` / `offset` | pagination — `limit` 1–200 (default 50)              |
 
 ## Event taxonomy
@@ -68,12 +74,18 @@ Actions are dot-namespaced, prefix-filterable:
 - `auth.*` — `sign_in`, `sign_in_failed`, `sign_out`, `sign_up`,
   `password_changed`, `session_revoked`, `admin_token_used`
 - `org.*` — `create`, `delete`, `member_invited`, `invite_accepted`,
-  `invite_revoked`, `member_removed`, `member_role_updated`
+  `invite_revoked`, `member_removed`, `member_role_updated`, `gpu_enabled_set`
 - `apikey.*` — `created`, `revoked`
-- `sandbox.*` — `create`, `exec`, `run_code`, `stop`, `start`, `pause`,
-  `resume`, `fork`, `clone`, `snapshot`, `restore`, `archive`, `backup`,
-  `resize`, `expose`, `unexpose`, `egress_policy`, `delete`, …
+- `sandbox.*` — `create`, `create.no_capacity`, `create.rate_limited`,
+  `exec`, `run_code`, `stop`, `start`, `pause`, `resume`, `fork`, `clone`,
+  `snapshot`, `restore`, `restore_from_backup`, `archive`, `backup`,
+  `resize`, `rename`, `expose`, `unexpose`, `revoke_token`, `egress_policy`,
+  `migrate`, `migrate.failed`, `sweep_failed`, `delete`
+- `snapshot.*` — `delete`
 - `volume.*` — `create`, `attach`, `detach`, `delete`
+- `app.*` — `create`, `update`, `delete`, `deploy`, `rollback`
+- `git_connection.*` — `create`, `delete`
+- `user.*` — `account_deleted`
 - `admin.*` — `impersonation_start` / `impersonation_stop`, `user_banned` /
   `user_unbanned` (platform admins). `impersonation_start` is attributed to the
   **admin** who initiated it, with the target in `resourceId` /
@@ -83,12 +95,13 @@ Actions are dot-namespaced, prefix-filterable:
 - `unaudited_mutation` — safety net: a mutating API call whose handler didn't
   write a specific event (records method, path, and HTTP status)
 
-Notes for readers:
+Notes:
 
 - **Failed sign-ins** carry no organization (there's no session to attribute),
   so they don't appear in the org view.
-- Events written before actor attribution shipped have `actorType` /
-  `status` / `source` as `null` — treat `null` status as `ok`.
+- Rows with `null` `actorType` / `status` / `source` come from system
+  producers with no request context — billing webhooks, for example — or
+  predate actor attribution. Treat `null` status as `ok`.
 
 ## Retention
 

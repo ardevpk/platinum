@@ -1,154 +1,159 @@
 ---
+icon: FolderSync
 title: virtio-fs Share
 description: A host-guest shared directory for bulk file transfer — no RPC overhead.
 ---
 
-Every sandbox has a virtio-fs share between the host and the guest.
+Every sandbox has a virtio-fs share: one directory on the host's disk at
+`<DATA_ROOT>/vms/<sbx>/share/`, served over HTTP as `share/*` and mounted in the guest at
+`/mnt/pt-share` — both sides see the same bytes instantly. One share daemon per sandbox
+(vhost-user FUSE, `--cache=auto`) gives full POSIX semantics — atomic rename, fsync, xattrs,
+POSIX ACLs — with no DAX / shared-memory window.
 
-```
-host: <DATA_ROOT>/vms/<sbx>/share/   ◀──── /v1/sandboxes/:id/share/*
-       │
-       │ share daemon  (one per sandbox)
-       ▼
-guest: /mnt/pt-share            ◀──── any process in the VM reads/writes
-        (mounted by pt-init OR backstopped by invm-agent)
-```
+## Read and write from outside
 
-The bytes on each side are the same directory on the host's disk. A write
-from inside the VM is immediately visible to the share routes, and vice
-versa. Transfers go through a vhost-user FUSE channel with `--cache=auto`;
-there is no DAX / shared-memory window.
+Seven routes, each with an SDK method. Paths are relative to the share root; empty path = root.
+Responses echo paths root-anchored: `put?path=a/b.txt` returns `{"path": "/a/b.txt"}`.
 
-What the share gives you:
-
-- POSIX semantics (atomic rename, fsync, xattrs, POSIX ACLs)
-- The dir survives `pause`/`resume` and is on disk even when the sandbox is
-  stopped — staging artefacts before `/start` is a valid flow
-- No per-file size ceiling for data written **from inside the guest**; HTTP
-  uploads through `share/put` are capped (see [Upload size cap](#upload-size-cap))
-
-## API
-
-All request paths are relative to the share root. Empty string = root.
-Responses echo paths root-anchored with a leading slash: `put?path=a/b.txt`
-returns `{"path": "/a/b.txt"}`.
-
-| Method | Route | Body |
+| Method | Route | Returns |
 |---|---|---|
-| `GET`    | `/v1/sandboxes/:id/share/info`               | — → `{guest_mount, sandbox_id, fs_type, max_put_bytes}` |
-| `GET`    | `/v1/sandboxes/:id/share/list?path=…`        | — → `{entries:[{name,size,is_dir,mode,mtime_ms},…], path}` |
-| `GET`    | `/v1/sandboxes/:id/share/stat?path=…`        | — → `{size,is_dir,mode,mtime_ms}` |
-| `GET`    | `/v1/sandboxes/:id/share/get?path=…`         | — → raw bytes (`application/octet-stream`) |
-| `POST`   | `/v1/sandboxes/:id/share/put?path=…`         | raw bytes → `{path, bytes}` |
-| `POST`   | `/v1/sandboxes/:id/share/mkdir?path=…`       | — → `{}` |
-| `DELETE` | `/v1/sandboxes/:id/share/delete?path=…&recursive=1?` | — → `{}` |
-
-Paths are sanitised on the host side: `..` and absolute paths can't escape
-the share root.
-
-Write semantics worth knowing:
-
-- `put` **auto-creates parent directories** — `put?path=a/b/c.txt` needs no
-  prior `mkdir`.
-- `put` opens the target with `O_TRUNC`: every put replaces the whole file.
-  There is no append or chunk operation.
-- Non-recursive `delete` of a non-empty directory fails; pass `recursive=1`.
-
-### Error bodies are plain text
-
-Share errors are forwarded straight from the host-agent as plain text, not
-JSON:
-
-| Case | Response |
-|---|---|
-| `get`/`stat` on a missing path | `404` `no such file or directory` |
-| `get` on a directory | `400` `is a directory` |
-| non-recursive `delete` of a non-empty dir | `409` `directory not empty` |
-
-Don't assume a JSON error envelope on `share/*` routes. The one exception is
-the upload-size rejection below, which the control plane returns as JSON.
-
-## Upload size cap
-
-`POST /share/put` rejects bodies larger than `max_put_bytes` — default
-**128 MiB** — up front on the `Content-Length` header, before a byte is
-read:
-
-```json
-HTTP 413
-{ "error": "file too large for the share upload",
-  "code": "payload_too_large",
-  "max_bytes": 134217728 }
-```
-
-Read the effective limit from `GET /share/info` (`max_put_bytes`) before a
-bulk upload. Because `put` is whole-file `O_TRUNC` with no append op, files
-above the cap **cannot be uploaded through the HTTP API at all**. Options:
-
-- Produce or download the data from inside the guest (e.g. `exec` a
-  `curl`/`wget` that writes to `/mnt/pt-share/…`). Guest-side writes to the
-  share are not size-capped.
-- Operators can raise the cap by setting **both** `PT_SHARE_MAX_PUT_BYTES`
-  and `PT_MAX_REQUEST_BODY_BYTES` (the former is clamped to the latter).
-
-No quota on the share: the put cap limits single HTTP uploads only. A
-process inside the guest can write unbounded data to `/mnt/pt-share`, which
-lands on the host's shared disk. There is no size ceiling or cleanup other
-than sandbox delete — budget accordingly for long training runs.
-
-## Differences vs `/files/*`
-
-| | `/files/*` | `/share/*` (virtio-fs) |
-|---|---|---|
-| Backing | the whole guest FS | per-sandbox shared dir |
-| Size limit | hard ~16 MiB per write — larger PUTs truncate and 502, see [exec & files](exec-files.md) | 128 MiB per HTTP put (default); unbounded from inside the guest |
-| Works while paused | no (needs running guest) | yes (host-side dir) |
-| Path scope | any path inside guest (`/etc/hosts`, `/root/…`) | only `/mnt/pt-share/*` |
-| Use for | small config writes, exec output | bulk transfer, model weights, training data, agent outputs |
-
-`/files/*` is still the right call when you need to write to a specific
-absolute path inside the guest (e.g. `/etc/nginx/conf.d/app.conf`). Use
-`/share/*` for everything bulk. [exec & files](exec-files.md) is the
-reference for `/files/*` behavior.
-
-## SDK
+| `GET`    | `…/share/info`                          | `{guest_mount, sandbox_id, fs_type, max_put_bytes}` |
+| `GET`    | `…/share/list?path=…`                   | `{entries: [{name, size, is_dir, mode, mtime_ms}, …], path}` |
+| `GET`    | `…/share/stat?path=…`                   | `{size, is_dir, mode, mtime_ms}` |
+| `GET`    | `…/share/get?path=…`                    | raw bytes (`application/octet-stream`) |
+| `POST`   | `…/share/put?path=…`                    | `{path, bytes}` |
+| `POST`   | `…/share/mkdir?path=…`                  | `{}` |
+| `DELETE` | `…/share/delete?path=…&recursive=1?`    | `{}` |
 
 ```ts
-const sbx = await dn.sandboxes.create({ template: "my-template", type: "ephemeral" });
-await sbx.waitRunning();
+const sbx = await dn.sandboxes.create({ template: "my-template" });
+await sbx.share.put("inputs/data.parquet", fs.readFileSync("./data.parquet"));
+const { entries } = await sbx.share.list("inputs");
+const buf = await sbx.share.get("inputs/data.parquet");   // Uint8Array
+await sbx.share.delete("inputs", { recursive: true });
+```
 
-// Drop an input file in. put() is capped per request — GET /share/info
-// reports the limit as max_put_bytes (see "Upload size cap" above).
-await sbx.share.put("inputs/inputs.parquet", fs.readFileSync("./inputs.parquet"));
+```python
+sbx = dn.sandboxes.create(template="my-template")
+sbx.share.put("inputs/data.parquet", open("data.parquet", "rb").read())
+entries = sbx.share.list("inputs")["entries"]
+buf = sbx.share.get("inputs/data.parquet")   # bytes
+sbx.share.delete("inputs", recursive=True)
+```
 
-// Run training in the guest; outputs land in /mnt/pt-share/ on the host
-// without the per-file API.
+```bash
+H="Authorization: Bearer $KEY"
+curl -H "$H" --data-binary @data.parquet "$API/v1/sandboxes/$SBX/share/put?path=inputs/data.parquet"
+curl -H "$H" "$API/v1/sandboxes/$SBX/share/list?path=inputs"
+curl -H "$H" -o data.parquet "$API/v1/sandboxes/$SBX/share/get?path=inputs/data.parquet"
+curl -H "$H" -X DELETE "$API/v1/sandboxes/$SBX/share/delete?path=inputs&recursive=1"
+```
+
+Write semantics:
+
+- `put` auto-creates parents and opens the target `O_TRUNC` — every put replaces the whole
+  file. No append or chunk operation.
+- Files land as `0664`, directories as `0775`; no `?mode=` parameter (unlike `/files/*` PUT).
+- `put`, `mkdir`, and `delete` reset the sandbox's idle-activity clock; reads don't.
+- SDK `get`/`put` default to a 5-minute timeout — TS `{ timeoutMs }`, Python `timeout` seconds.
+
+`..` and absolute paths cannot escape the share root. Symlinks resolving inside the share work;
+one escaping it returns `400` `path escapes share root (symlink)`.
+
+Most errors come back as **plain text** — the full Go error string with syscall and absolute
+host path, e.g. `404` `open /…/vms/<id>/share/a.txt: no such file or directory`, `409`
+`remove /…/share/runs: directory not empty`. Only `get` on a directory is a bare `400`
+`is a directory`. JSON exceptions: the `413` below and `404 sandbox_not_found`.
+
+> **Warning — root delete:** `delete` with an empty `path` and `recursive=1` removes the whole
+> share root, including everything the guest wrote. It is recreated empty on next access.
+
+## Use the share from inside the sandbox
+
+Guest processes read and write `/mnt/pt-share` directly. The mount is attached after boot: the
+host hot-plugs the fs device (`ch-remote add-fs`) and issues the `mount` as a guest exec
+through the in-VM agent — custom-PID-1 images that skip the stock init still get it.
+
+```ts
 await sbx.exec(["python", "-m", "train", "--out", "/mnt/pt-share/runs/r1/"]);
+```
 
-// Pull them back.
-for (const e of (await sbx.share.list("runs/r1")).entries) {
-  if (e.is_dir) continue;
-  fs.writeFileSync(e.name, await sbx.share.get("runs/r1/" + e.name));
-}
+```python
+sbx.exec(["python", "-m", "train", "--out", "/mnt/pt-share/runs/r1/"])
+```
+
+Guest-side writes are **not size-capped and have no quota** — a process in the VM can fill the
+host's shared disk. Nothing cleans the directory up except sandbox delete.
+
+The attach is best-effort, and **a missing guest mount fails silently**: `share/*` routes keep
+returning `200` against the host directory while guest writes to `/mnt/pt-share` stay in the
+guest. If a guest-written file doesn't appear in `share/list`, probe with `exec`
+`mount | grep pt-share` — `mountpoint` and `stat` can hang on a degraded share.
+
+Custom rootfs images need virtiofs in the kernel: built in, or shipped as a plain
+`/lib/modules/<kver>/kernel/fs/fuse/virtiofs.ko` (not `.ko.zst`; add `fuse.ko` there too if
+FUSE isn't built in). Default templates include it.
+
+## Stage files before boot
+
+The `share/*` routes never need a running guest — they operate on the host-side directory
+(created lazily) and return `200` on a paused or stopped sandbox. Load inputs before `start`,
+collect outputs after `pause`.
+
+```ts
+await sbx.stop();
+await sbx.share.put("model/weights.bin", weights);   // 200 while stopped
+await sbx.start();
+```
+
+```python
+sbx.stop()
+sbx.share.put("model/weights.bin", weights)   # 200 while stopped
+sbx.start()
 ```
 
 ## Lifecycle and failure modes
 
-- **The share routes never need a running guest.** They operate directly on
-  the host-side directory (created lazily if missing), so `put`/`get`/`list`
-  return `200` on a paused or stopped sandbox. Stage inputs before `/start`;
-  collect outputs after `pause`.
-- **Pause/resume:** the directory on disk survives untouched. The share daemon
-  does not — it is killed on pause and a fresh one is started on
-  resume at a new per-restart socket path.
-- **If the guest mount is missing** (the share daemon failed to start, or a custom
-  rootfs lacks the kernel modules), the failure is silent on the host side:
-  `share/*` routes keep returning `200`, but inside the guest
-  `/mnt/pt-share` is an unmounted empty directory — guest writes there stay
-  in the guest and never reach the host. If a guest-written file doesn't
-  show up in `share/list`, check the mount from inside the guest:
-  `exec` `mount | grep pt-share`.
-- **Custom rootfs:** your image must ship `fuse.ko` + `virtiofs.ko` under
-  `/lib/modules/<kver>/`. Both `pt-init` and `invm-agent` attempt the
-  mount, so custom-PID-1 images that skip our init still get it. The
-  default templates already include the modules.
+The directory on disk survives every transition. The share daemon does not: it is killed on
+`pause` and a fresh one starts on `resume` at a new socket. A crashed daemon is respawned in
+place, up to 5 times per 2 minutes, then the share runs degraded.
+
+> **Warning — degraded after resume:** the in-guest FUSE session frequently fails to rebind to
+> the new daemon after `pause`/`resume`, leaving `/mnt/pt-share` degraded until the sandbox
+> reboots. Host-side `share/*` routes are unaffected — stage and collect over HTTP if you
+> pause/resume often.
+
+> **Warning — no share on warm-pool sandboxes:** sandboxes served from the warm pool boot with
+> no share device (the vhost-user handshake can't be replayed across snapshot restore). If you
+> need `/mnt/pt-share`, create with `skipWarmPool: true` — see
+> [Stateful templates](stateful-templates.md). Python's `create()` doesn't forward the field;
+> send it via `client.request()` or raw HTTP.
+
+## Limits
+
+| | `/share/*` (virtio-fs) | `/files/*` |
+|---|---|---|
+| Backing | per-sandbox shared dir | the whole guest FS |
+| Size limit | 128 MiB per HTTP put (default); unbounded from inside the guest | ~16 MiB per write — larger PUTs truncate and 502 |
+| Works while paused | yes (host-side dir) | no (needs running guest) |
+| Path scope | `/mnt/pt-share/*` only | any guest path (`/etc/hosts`, `/root/…`) |
+
+`POST /share/put` rejects bodies larger than `max_put_bytes` (default **128 MiB**) on the
+`Content-Length` header, before reading a byte:
+
+```json
+HTTP 413
+{ "error": "file too large for the share upload", "code": "payload_too_large", "max_bytes": 134217728 }
+```
+
+Chunked uploads without a `Content-Length` bypass this check and die mid-stream as an abort or
+`500` — always send one. Files above the cap can't go through HTTP at all (`put` is whole-file,
+no append): produce or download them from inside the guest instead. Operators raise the cap by
+setting **both** `PT_SHARE_MAX_PUT_BYTES` and `PT_MAX_REQUEST_BODY_BYTES` (the former is
+clamped to the latter).
+
+## See also
+
+- **[Exec & files](exec-files.md)** — `/files/*` for small writes to arbitrary guest paths
+- **[Stateful templates](stateful-templates.md)** — warm pool mechanics and `skipWarmPool`
+- **[Persistence](persistence.md)** — what survives stop/start, snapshot, archive

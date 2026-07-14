@@ -1,72 +1,73 @@
 ---
+icon: Code
 title: Runtimes
-description: What a sandbox runs on today, and the pluggable-backend design.
+description: What a sandbox runs on today, and the pluggable-backend seams.
 ---
 
-Today **every** Platinum sandbox is a hardware-isolated microVM. This document
-describes the foundation that lets us add other execution backends (WebAssembly
-first, later isolates/containers) **without overhauling** the scheduler,
-lifecycle, billing or API. It is a *type-level* foundation: the seams exist and
-are pinned, but nothing non-microVM is implemented or wired yet.
+Every Platinum sandbox today runs as a hardware-isolated Cloud Hypervisor microVM. The runtime registry is the type-level foundation for other execution backends (WebAssembly first) — the seams exist and are pinned, but nothing non-microVM is implemented.
 
-## Choosing a runtime at create time
+## Choose a runtime at create time
 
-`runtime` is an optional string field on `POST /v1/sandboxes` (1–32 chars).
-Omit it and you get `microvm` — the default and only bootable runtime.
+`runtime` is an optional string field on `POST /v1/sandboxes` (1–32 chars). Omit it and you get `microvm`, the default and only bootable runtime. Neither SDK types the field or has a runtimes method — use the raw-request escape hatch:
 
-```bash
-POST /v1/sandboxes
-Content-Type: application/json
-
-{ "runtime": "microvm" }
+```ts
+await client.request("POST", "/v1/sandboxes", { runtime: "microvm" });
 ```
 
-The create path validates the field fail-closed:
-
-- **Unknown runtime → 400.** The body lists the registered keys so an SDK can
-  recover:
-
-  ```json
-  { "error": "unknown runtime 'bogus'", "known": ["microvm", "wasm"], "code": "bad_request" }
-  ```
-
-- **Registered but not implemented → 501.** A `planned` runtime is never
-  silently booted as a microVM:
-
-  ```json
-  { "error": "runtime 'wasm' is registered but not yet supported", "code": "runtime_not_implemented" }
-  ```
-
-Branch on `code` (`bad_request` / `runtime_not_implemented`), not on the error
-string.
-
-## Discovering runtimes: `GET /v1/runtimes`
-
-Returns the full registry, capabilities included. Requires a Bearer token like
-every other API route — unauthenticated requests get **401** (see
-[auth.md](auth.md)).
-
-```bash
-GET /v1/runtimes
-Authorization: Bearer $TOKEN
+```python
+client.request("POST", "/v1/sandboxes", json={"runtime": "microvm"})
 ```
 
-The body is a wrapper object, not a bare array:
+```bash
+curl -X POST $PT_API_URL/v1/sandboxes \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{ "runtime": "microvm" }'
+```
+
+Validation is fail-closed. An unknown runtime returns `400` with the registered keys:
+
+```json
+{ "error": "unknown runtime 'bogus'", "known": ["microvm", "wasm"], "code": "bad_request" }
+```
+
+A registered-but-`planned` runtime returns `501` — it is never silently booted as a microVM:
+
+```json
+{ "error": "runtime 'wasm' is registered but not yet supported", "code": "runtime_not_implemented" }
+```
+
+Branch on `code`, not the error string.
+
+## List runtimes
+
+`GET /v1/runtimes` returns the full registry, capabilities included. Requires a Bearer token.
+
+```ts
+const { runtimes } = await client.request("GET", "/v1/runtimes");
+```
+
+```python
+runtimes = client.request("GET", "/v1/runtimes")["runtimes"]
+```
+
+```bash
+curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/runtimes
+```
 
 ```jsonc
 {
   "runtimes": [
     {
       "key": "microvm",
-      "label": "Linux microVM",
-      "status": "available",
+      "label": "Cloud Hypervisor microVM",
+      "status": "available",                 // available | planned | experimental
       "isDefault": true,
-      "description": "Full Linux microVM. The default and only implemented runtime.",
+      "description": "Full Linux microVM (firecracker-class). The default and only implemented runtime.",
       "runnerKind": "microvm",
-      "isolation": "microvm",
+      "isolation": "kvm-microvm",
       "resources": {
-        "cpuUnit": "vcpu",
-        "memoryUnit": "mib",
+        "cpuUnit": "vcpu",                   // vcpu | cpu-ms | none
+        "memoryUnit": "mib",                 // mib | pages | none
         "hasPersistentDisk": true,
         "billed": ["cpu", "ram", "storage"]
       },
@@ -81,10 +82,9 @@ The body is a wrapper object, not a bare array:
 }
 ```
 
-## The model (why it's shaped this way)
+`gpu: true` is a real declared capability of the microVM runtime. Legal `isolation` values: `kvm-microvm`, `wasm-sandbox`, `v8-isolate`, `oci-container`. Legal `runnerKind` values: `microvm`, `wasm`, `isolate`, `container`.
 
-An addressable workload split from an interchangeable executor. Four layers,
-decoupled:
+## The model
 
 ```
 sandbox (identity)  →  runtime (kind)  →  backend (executor)  →  runner-on-host
@@ -92,69 +92,20 @@ sandbox (identity)  →  runtime (kind)  →  backend (executor)  →  runner-on
   volumes, state         wasm  (planned)   (none yet for wasm)     (future wasm runner)
 ```
 
-- **Sandbox** — the addressable thing: id, org, region, volumes, billed usage,
-  lifecycle state. Stable across stop/start and independent of *what* runs it.
-- **Runtime** — the declared kind (`sandboxes.runtime`), with **capabilities**
-  and a **resource model**. Single source of truth: `src/runtimes.ts`.
-- **Backend** — the code that executes a runtime: provision/start/stop/destroy
-  + a guest channel (exec/files/pty/ping — see [exec-files.md](exec-files.md)
-  for the guest-facing API). Contract: `src/backends.ts`.
-- **Runner / host** — a host advertises which **runner kinds** it can run. The
-  scheduler places a sandbox only where its runtime's runner kind is supported.
+- **Sandbox** — the addressable thing: id, org, region, volumes, lifecycle state. Stable regardless of what runs it.
+- **Runtime** — the declared kind, with capabilities and a resource model. Source of truth: `src/runtimes.ts`.
+- **Backend** — the executor contract (`SandboxBackend` in `src/backends.ts`): provision/start/stop/destroy plus a `GuestChannel` with `exec`, `ping`, `readFile`, `writeFile`. The `BACKENDS` registry is deliberately empty — microVM execution still goes through the existing host-command protocol, not a backend implementation.
+- **Runner / host** — a host advertises the runner kinds it can execute via `hosts.metadata.runnerKinds` (absent → `['microvm']`).
 
-The split that keeps additions cheap: the **scheduler owns placement** (which
-host), a **backend owns execution** (what to do once placed). A new backend
-therefore touches the scheduler in exactly one spot — the `hostSupportsRuntime`
-filter — and nothing else.
+Three seams are declared but not yet wired:
 
-## What exists today
+- `hostSupportsRuntime` is **not** consulted by `schedule()` — placement is not runtime-aware.
+- `/snapshot` and `/resize` do not gate on declared capabilities.
+- Flipping a runtime to `available` without hosts advertising its runner kind would strand every create — wire the scheduler filter first.
 
-| Piece | Where | State |
-|------|-------|-------|
-| Runtime registry + capabilities + resource model | `src/runtimes.ts` | microvm `available`, wasm `planned` |
-| Backend lifecycle contract (`SandboxBackend`, `GuestChannel`) | `src/backends.ts` | types only; `BACKENDS` registry empty |
-| `sandboxes.runtime` column | `db/schema.ts` (migration 0003) | default `microvm` |
-| Create-time validation + 501 gate | `api/sandboxes.ts` | unknown→400, planned→501 |
-| `GET /v1/runtimes` (exposes the full registry incl. capabilities) | `server.ts` | live |
-| Runner/host capability seam (`hostSupportsRuntime`, `hostRunnerKinds`) | `src/runtimes.ts` | **inert** — true for microVM on every host, not yet wired into `schedule()` |
+Adding a runtime needs no schema change: `sandboxes.runtime` already carries the kind (default `microvm`). The steps are: fill the `RUNTIMES` entry and flip `status`, implement and register a `SandboxBackend`, have capable hosts advertise the runner kind, filter placement through `hostSupportsRuntime`, and gate capability-specific routes on `runtimeCapabilities`. Until the status flips, create returns `501`.
 
-MicroVM execution still goes through the existing host-command protocol
-(`sandbox.create/start/stop/resume/resize_boot/snapshot/delete`) and the
-in-VM agent channel, not a `SandboxBackend` implementation.
+## See also
 
-## Capabilities & resource model
-
-A runtime declares (see `RuntimeCapabilities`): `exec, pty, files, snapshot,
-pauseResume, volumes, gpu, resize, customImage`. The intent is for lifecycle
-routes to branch on these declared capabilities instead of on
-`runtime === 'microvm'`. **Today no route does** — `/snapshot` and `/resize`
-do not consult `runtimeCapabilities`; wiring that gate is step 5 of the
-checklist below.
-
-Resources (`ResourceModel`) say how a runtime meters: microVM = `vcpu` + `mib` +
-persistent disk, billed `cpu/ram/storage`. WASM is *planned* as `cpu-ms` +
-`pages`, no persistent disk, billed `cpu/ram/requests` — so `billing.ts` and the
-scheduler's capacity math don't inherit microVM units for a new backend.
-
-## How to add a runtime (the checklist)
-
-Adding WASM later should be these steps and **no schema change** (the column
-already carries the runtime):
-
-1. **Registry** — fill the entry in `RUNTIMES` (capabilities, resource model,
-   `runnerKind`) and flip `status` → `available`.
-2. **Backend** — implement `SandboxBackend` for it and register it in
-   `BACKENDS[runtime]` (`src/backends.ts`).
-3. **Runner/host** — make hosts that can run it advertise the runner kind
-   (host-agent heartbeat → `hosts.metadata.runnerKinds`).
-4. **Scheduler** — have `schedule()` filter candidate hosts through
-   `hostSupportsRuntime(host, runtime)` (the seam already exists).
-5. **Lifecycle dispatch** — route create/start/stop/exec/… through
-   `BACKENDS[sbx.runtime]` instead of the inline microVM calls, and gate
-   capability-specific routes (`/snapshot`, `/resize`, volume attach) on
-   `runtimeCapabilities(rt)` so a backend that lacks a capability returns a
-   clean "not supported" instead of a hung host command.
-
-Until step 1 flips a runtime to `available`, the create path returns **501** for
-it — fail-closed, so an unimplemented runtime is never silently booted as a
-microVM.
+- **[Sandboxes](sandboxes.md)** — `POST /v1/sandboxes` and lifecycle
+- **[Exec and files](exec-files.md)** — the guest-facing API a backend fulfils
