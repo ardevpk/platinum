@@ -1,34 +1,48 @@
 'use client';
 
-// Tabbed install snippet — CLI / SDK / MCP / Skill. Pure local state.
+// Tabbed install snippet — CLI / TypeScript / Python / MCP / Skill. Pure local state.
 
 import { useState } from 'react';
 
-type Tab = 'cli' | 'sdk' | 'mcp' | 'skill';
+type Tab = 'cli' | 'ts' | 'py' | 'mcp' | 'skill';
+
+const STR = { color: 'var(--pt-400)' };
 
 const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
   cli: {
     code: (<><span className="pt-kw">npx</span> @platinum-dev/cli init</>),
     lang: 'shell',
   },
-  sdk: {
+  ts: {
     code: (
       <>
-        <span className="pt-kw">import</span> {'{'} Platinum {'}'} <span className="pt-kw">from</span> <span style={{ color: 'var(--pt-400)' }}>{'"@platinum-dev/sdk"'}</span>;{'\n'}
+        <span className="pt-mute">{'// npm i @platinum-dev/sdk'}</span>{'\n'}
+        <span className="pt-kw">import</span> {'{'} Platinum {'}'} <span className="pt-kw">from</span> <span style={STR}>{'"@platinum-dev/sdk"'}</span>;{'\n'}
         <span className="pt-kw">const</span> dn  = <span className="pt-kw">new</span> Platinum({'{'} token: <span className="pt-mute">process.env.</span>PT_TOKEN {'}'});{'\n'}
-        <span className="pt-kw">const</span> sbx = <span className="pt-kw">await</span> dn.sandboxes.create({'{'} template: <span style={{ color: 'var(--pt-400)' }}>{'"pt-base"'}</span> {'}'});
+        <span className="pt-kw">const</span> sbx = <span className="pt-kw">await</span> dn.sandboxes.create({'{'} template: <span style={STR}>{'"pt-base"'}</span> {'}'});
       </>
     ),
     lang: 'typescript',
+  },
+  py: {
+    code: (
+      <>
+        <span className="pt-mute"># pip install platinum-sdk</span>{'\n'}
+        <span className="pt-kw">from</span> platinum <span className="pt-kw">import</span> Platinum{'\n'}
+        dn  = Platinum()  <span className="pt-mute"># PT_TOKEN / PT_API_URL from env</span>{'\n'}
+        sbx = dn.sandboxes.create(template=<span style={STR}>{'"pt-base"'}</span>, wait_for_running=<span className="pt-kw">True</span>)
+      </>
+    ),
+    lang: 'python',
   },
   mcp: {
     code: (
       <>
         {'{'}{'\n'}
-        {'  '}<span style={{ color: 'var(--pt-400)' }}>{'"mcpServers"'}</span>: {'{'}{'\n'}
-        {'    '}<span style={{ color: 'var(--pt-400)' }}>{'"platinum"'}</span>: {'{'}{'\n'}
-        {'      '}<span style={{ color: 'var(--pt-400)' }}>{'"command"'}</span>: <span style={{ color: 'var(--pt-400)' }}>{'"npx"'}</span>,{'\n'}
-        {'      '}<span style={{ color: 'var(--pt-400)' }}>{'"args"'}</span>: [<span style={{ color: 'var(--pt-400)' }}>{'"@platinum-dev/mcp"'}</span>]{'\n'}
+        {'  '}<span style={STR}>{'"mcpServers"'}</span>: {'{'}{'\n'}
+        {'    '}<span style={STR}>{'"platinum"'}</span>: {'{'}{'\n'}
+        {'      '}<span style={STR}>{'"command"'}</span>: <span style={STR}>{'"npx"'}</span>,{'\n'}
+        {'      '}<span style={STR}>{'"args"'}</span>: [<span style={STR}>{'"@platinum-dev/mcp"'}</span>]{'\n'}
         {'    '}{'}'}{'\n'}
         {'  '}{'}'}{'\n'}
         {'}'}
@@ -37,16 +51,22 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
     lang: 'json',
   },
   skill: {
-    code: (<><span className="pt-kw">npx</span> skills add @platinum/skill</>),
+    code: (
+      <>
+        <span className="pt-kw">mkdir</span> -p .claude/skills/platinum{'\n'}
+        <span className="pt-kw">cp</span> skills/platinum/SKILL.md .claude/skills/platinum/
+      </>
+    ),
     lang: 'shell',
   },
 };
 
 const tabs: { id: Tab; label: string }[] = [
-  { id: 'cli',   label: 'CLI'   },
-  { id: 'sdk',   label: 'SDK'   },
-  { id: 'mcp',   label: 'MCP'   },
-  { id: 'skill', label: 'SKILL' },
+  { id: 'cli',   label: 'CLI'        },
+  { id: 'ts',    label: 'TypeScript' },
+  { id: 'py',    label: 'Python'     },
+  { id: 'mcp',   label: 'MCP'        },
+  { id: 'skill', label: 'Skill'      },
 ];
 
 export default function InstallCode() {
