@@ -1,30 +1,31 @@
 'use client';
 
-// Interactive economics — Platinum vs the competition. Two sliders (concurrent
-// sandboxes × hours/month) drive a live monthly-cost comparison. Platinum is the
-// ⅓-of-Daytona target from the admin economics model; the SDK is a drop-in.
+// Interactive economics — Platinum vs the field, plus Platinum's own rate card.
+// Two sliders (concurrent sandboxes × hours/month) drive a live monthly-cost
+// comparison. All $/hr are for a 2 vCPU · 4 GB unit, on-demand, published list
+// pricing (Jul 2026), normalized to a running hour.
 //
-// $/hr is per compute unit (2 vCPU · 4 GB), on-demand. Competitor figures are
-// illustrative reference list-pricing — the load-bearing claim is the ratio:
-// Platinum = ⅓ × Daytona.
+//   Platinum   $0.036/vCPU·hr + $0.0144/GiB·hr           → 0.1296  (real rate card)
+//   Fly.io     performance-2x preset · 4 GB              → 0.0894  (raw microVM)
+//   AWS Fargate$0.04048/vCPU·hr + $0.004445/GB·hr        → 0.0987  (raw)
+//   E2B        $0.000028/s (2 vCPU) + $0.0000045/GiB·s   → 0.1656  (managed sandbox)
+//   Daytona    $0.0504/vCPU·hr + $0.0162/GiB·hr          → 0.1656  (managed sandbox)
 
 import { useState } from 'react';
 
-// $/hr for a 2 vCPU · 4 GB compute unit, on-demand, published list pricing
-// (Jul 2026), normalized to a running hour. Platinum is ⅓ of the Daytona rate
-// (the admin economics target).
-//   Daytona   $0.0504/vCPU·hr + $0.0162/GiB·hr          → 0.1656
-//   E2B       $0.000028/s (2 vCPU) + $0.0000045/GiB·s   → 0.1656
-//   Modal     $0.0000131/core·s + $0.00000222/GiB·s     → 0.1263
-//   Fargate   $0.04048/vCPU·hr + $0.004445/GB·hr        → 0.0987
-//   Fly.io    performance-2x preset · 4 GB              → 0.0894
-const PROVIDERS: { name: string; rate: number; hero?: boolean }[] = [
-  { name: 'Platinum', rate: 0.055, hero: true },
-  { name: 'Fly.io', rate: 0.089 },
-  { name: 'AWS Fargate', rate: 0.099 },
-  { name: 'Modal', rate: 0.126 },
+const PROVIDERS: { name: string; rate: number; hero?: boolean; raw?: boolean }[] = [
+  { name: 'Fly.io', rate: 0.089, raw: true },
+  { name: 'AWS Fargate', rate: 0.099, raw: true },
+  { name: 'Platinum', rate: 0.130, hero: true },
   { name: 'E2B', rate: 0.166 },
   { name: 'Daytona', rate: 0.166 },
+];
+
+// Platinum's own rates — billed per second, shown per hour (disk per month).
+const RATE_CARD = [
+  { v: '$0.036', u: 'vCPU · hr' },
+  { v: '$0.0144', u: 'GB RAM · hr' },
+  { v: '$0.066', u: 'GB disk · mo' },
 ];
 
 const money = (n: number): string =>
@@ -33,9 +34,9 @@ const money = (n: number): string =>
     : '$' + n.toLocaleString('en-US', { maximumFractionDigits: n < 100 ? 2 : 0 });
 
 function Slider({
-  label, value, min, max, step = 1, onChange, fmt,
+  label, value, min, max, onChange, fmt,
 }: {
-  label: string; value: number; min: number; max: number; step?: number;
+  label: string; value: number; min: number; max: number;
   onChange: (v: number) => void; fmt: (v: number) => string;
 }) {
   const pct = ((value - min) / (max - min)) * 100;
@@ -46,7 +47,7 @@ function Slider({
         <span className="pt-metal text-[16px] tabular-nums" style={{ fontWeight: 600 }}>{fmt(value)}</span>
       </div>
       <input
-        type="range" min={min} max={max} step={step} value={value}
+        type="range" min={min} max={max} value={value}
         onChange={(e) => onChange(Number(e.target.value))}
         className="pt-range"
         style={{ background: `linear-gradient(90deg, var(--pt-400) ${pct}%, var(--pt-800) ${pct}%)` }}
@@ -57,8 +58,8 @@ function Slider({
 }
 
 export default function Economics() {
-  const [count, setCount] = useState(50); // concurrent sandboxes
-  const [hours, setHours] = useState(200); // hours / month, each
+  const [count, setCount] = useState(50);
+  const [hours, setHours] = useState(200);
 
   const rows = PROVIDERS.map((p) => ({ ...p, cost: count * hours * p.rate }));
   const max = Math.max(...rows.map((r) => r.cost)) || 1;
@@ -70,48 +71,58 @@ export default function Economics() {
   return (
     <div style={{ maxWidth: 880 }}>
       <div className="pt-frame">
-      {/* controls */}
-      <div className="grid sm:grid-cols-2 gap-x-12 gap-y-7 px-6 py-7 pt-frame-b">
-        <Slider label="Concurrent sandboxes" value={count} min={1} max={500} onChange={setCount} fmt={(v) => v.toLocaleString()} />
-        <Slider label="Hours / month · each" value={hours} min={1} max={730} onChange={setHours} fmt={(v) => (v >= 730 ? 'always-on' : v + ' h')} />
-      </div>
+        {/* controls */}
+        <div className="grid sm:grid-cols-2 gap-x-12 gap-y-7 px-6 py-7 pt-frame-b">
+          <Slider label="Concurrent sandboxes" value={count} min={1} max={500} onChange={setCount} fmt={(v) => v.toLocaleString()} />
+          <Slider label="Hours / month · each" value={hours} min={1} max={730} onChange={setHours} fmt={(v) => (v >= 730 ? 'always-on' : v + ' h')} />
+        </div>
 
-      {/* live comparison */}
-      <div className="px-6 py-7 space-y-3.5">
-        {rows.map((r) => (
-          <div key={r.name} className="flex items-center gap-4">
-            <div className="w-[76px] shrink-0 text-[12.5px]" style={{ color: r.hero ? 'var(--pt-100)' : 'var(--pt-400)' }}>{r.name}</div>
-            <div className="flex-1 h-6" style={{ background: 'var(--pt-900)' }}>
-              <div
-                className="h-full"
-                style={{
-                  width: (r.cost / max) * 100 + '%',
-                  minWidth: 2,
-                  background: r.hero ? 'linear-gradient(90deg, var(--pt-200), var(--pt-500))' : 'var(--pt-800)',
-                  transition: 'width .12s ease-out',
-                }}
-              />
+        {/* live comparison */}
+        <div className="px-6 py-7 space-y-3.5">
+          {rows.map((r) => (
+            <div key={r.name} className="flex items-center gap-4">
+              <div className="w-[104px] shrink-0 text-[12.5px] flex items-baseline gap-1.5" style={{ color: r.hero ? 'var(--pt-100)' : 'var(--pt-400)' }}>
+                {r.name}{r.raw && <span className="text-[9px] uppercase tracking-wider" style={{ color: 'var(--pt-600)' }}>raw</span>}
+              </div>
+              <div className="flex-1 h-6" style={{ background: 'var(--pt-900)' }}>
+                <div className="h-full" style={{ width: (r.cost / max) * 100 + '%', minWidth: 2, background: r.hero ? 'linear-gradient(90deg, var(--pt-200), var(--pt-500))' : 'var(--pt-800)', transition: 'width .12s ease-out' }} />
+              </div>
+              <div className="w-[92px] shrink-0 text-right text-[13px] tabular-nums" style={{ color: r.hero ? 'var(--pt-100)' : 'var(--pt-400)', fontWeight: r.hero ? 600 : 400 }}>
+                {money(r.cost)}<span style={{ color: 'var(--pt-600)', fontSize: 10 }}>/mo</span>
+              </div>
             </div>
-            <div className="w-[92px] shrink-0 text-right text-[13px] tabular-nums" style={{ color: r.hero ? 'var(--pt-100)' : 'var(--pt-400)', fontWeight: r.hero ? 600 : 400 }}>
-              {money(r.cost)}<span style={{ color: 'var(--pt-600)', fontSize: 10 }}>/mo</span>
-            </div>
+          ))}
+        </div>
+
+        {/* savings vs the managed sandboxes */}
+        <div className="px-6 py-5 pt-frame-t flex items-baseline justify-between flex-wrap gap-x-4 gap-y-1" style={{ background: 'var(--pt-900)' }}>
+          <div className="text-[11px]" style={{ color: 'var(--pt-500)' }}>vs Daytona · 2 vCPU · 4 GB · on-demand</div>
+          <div className="text-[13px]" style={{ color: 'var(--pt-300)' }}>
+            save <span className="pt-metal" style={{ fontWeight: 600 }}>{money(saveAbs)}/mo</span>
+            <span style={{ color: 'var(--pt-600)' }}> · </span>
+            <span style={{ color: 'var(--pt-100)' }}>{savePct}%</span> less
           </div>
-        ))}
-      </div>
-
-      {/* headline savings */}
-      <div className="px-6 py-5 pt-frame-t flex items-baseline justify-between flex-wrap gap-x-4 gap-y-1" style={{ background: 'var(--pt-900)' }}>
-        <div className="text-[11px]" style={{ color: 'var(--pt-500)' }}>vs Daytona · 2 vCPU · 4 GB compute unit · on-demand</div>
-        <div className="text-[13px]" style={{ color: 'var(--pt-300)' }}>
-          save <span className="pt-metal" style={{ fontWeight: 600 }}>{money(saveAbs)}/mo</span>
-          <span style={{ color: 'var(--pt-600)' }}> · </span>
-          <span style={{ color: 'var(--pt-100)' }}>{savePct}%</span> less
         </div>
       </div>
+
+      {/* Platinum's own rate card */}
+      <div className="pt-frame pt-frame-t" style={{ marginTop: -1 }}>
+        <div className="px-6 py-3.5 pt-frame-b flex items-baseline justify-between">
+          <span className="pt-label" style={{ fontSize: 10 }}>Platinum rates</span>
+          <span className="text-[10.5px]" style={{ color: 'var(--pt-600)' }}>billed by the second</span>
+        </div>
+        <div className="grid grid-cols-3">
+          {RATE_CARD.map((r, i) => (
+            <div key={r.u} className={'px-6 py-5 ' + (i > 0 ? 'pt-frame-l' : '')}>
+              <div className="pt-metal text-[19px] tabular-nums" style={{ fontWeight: 600 }}>{r.v}</div>
+              <div className="text-[10.5px] mt-1" style={{ color: 'var(--pt-500)' }}>{r.u}</div>
+            </div>
+          ))}
+        </div>
       </div>
+
       <p className="mt-3 text-[10.5px] leading-relaxed" style={{ color: 'var(--pt-600)', maxWidth: 680 }}>
-        Per 2 vCPU · 4 GB unit, on-demand — published list pricing (Jul 2026), normalized to a running hour;
-        Platinum shown at ⅓ of the Daytona rate. Usage and region vary.
+        Per 2 vCPU · 4 GB unit, on-demand — published list pricing, Jul 2026. Fly and AWS are raw microVMs; you build the sandbox layer.
       </p>
     </div>
   );

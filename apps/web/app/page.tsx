@@ -138,28 +138,28 @@ export default function Home() {
         <section id="pricing" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-label mb-3">Economics</div>
           <h2 className="text-[22px] sm:text-[27px] leading-tight mb-2.5" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
-            <span className="pt-metal">One-third</span> the cost. Same SDK.
+            Priced at the <span className="pt-metal">metal</span>.
           </h2>
           <p className="text-[13px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            A Cloud Hypervisor microVM per sandbox, priced at the metal — a drop-in for the E2B and Daytona SDKs. Move the sliders.
+            Our own per-second rates, anchored to hardware — not a discount off someone else&apos;s. One microVM per sandbox, drop-in for the E2B and Daytona SDKs. Move the sliders.
           </p>
           <Economics />
         </section>
 
-        {/* ── GET STARTED · cloud / self-host / enterprise ─────────────── */}
+        {/* ── GET STARTED ──────────────────────────────────────────────── */}
         <section id="start" className="px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-label mb-3">Get started</div>
           <h2 className="text-[26px] sm:text-[33px] leading-[1.08] mb-3.5" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            <span className="pt-metal">Bare-metal</span> sandboxes.<br className="hidden sm:block" /> Your cloud, or ours.
+            Start building.
           </h2>
           <p className="text-[13.5px] leading-relaxed mb-10" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            A Cloud Hypervisor microVM per sandbox on real hardware — a drop-in for the E2B and Daytona SDKs, at a third of the price. Run it on our cloud, or self-host the whole stack. Apache 2.0.
+            A drop-in for the E2B and Daytona SDKs — same calls, no rewrite. Spin one up from the CLI, the SDK, or MCP.
           </p>
           <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
             {[
-              { k: 'Cloud', t: 'Start building', b: 'A sandbox in ~100 ms. First credits on us — no card to try.', href: '/dashboard#signup', cta: 'Open dashboard' },
-              { k: 'Self-host', t: 'Run it yourself', b: 'The full control plane + host agent. Your metal, your data.', href: 'https://github.com/kubet/platinum', cta: 'GitHub · Apache 2.0' },
-              { k: 'Enterprise', t: 'Talk to us', b: 'Dedicated hosts, GPUs, volume pricing, SLAs, on-prem.', href: 'mailto:founders@platinum.dev', cta: 'founders@platinum.dev' },
+              { k: 'Cloud', t: 'Open the dashboard', b: 'Create a sandbox from the dashboard, CLI, or SDK.', href: '/dashboard#login', cta: 'Dashboard' },
+              { k: 'SDK', t: 'Drop-in SDKs', b: 'Point @platinum-dev/sdk at your existing E2B or Daytona code.', href: '/docs', cta: 'Read the docs' },
+              { k: 'Enterprise', t: 'Talk to us', b: 'Volume pricing, dedicated hosts, GPUs, SLAs.', href: 'mailto:hello@platinum.dev', cta: 'Get in touch' },
             ].map((c) => (
               <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
                 <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>

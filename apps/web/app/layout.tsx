@@ -24,7 +24,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://platinum.dev"),
   title: "Platinum — hardware-isolated compute units for AI agents",
   description:
-    "Bare-metal compute cloud for AI agents. Cloud Hypervisor microVM per compute unit. 14ms warm-start. E2B + Daytona drop-in. Apache 2.0, self-hostable.",
+    "Bare-metal compute cloud for AI agents. One microVM per compute unit. 14ms warm-start. E2B + Daytona drop-in.",
   icons: {
     icon:
       "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
@@ -42,7 +42,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary_large_image",
     title: "Platinum — hardware-isolated compute units for AI agents",
-    description: "Apache 2.0 · self-hostable · 14ms warm-start",
+    description: "14ms warm-start · E2B + Daytona drop-in",
     images: ["/aec-cover.png"],
   },
 };
