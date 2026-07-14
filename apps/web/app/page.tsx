@@ -146,136 +146,28 @@ export default function Home() {
           <Economics />
         </section>
 
-        {/* ── ARCHITECTURE ─────────────────────────────────────────────── */}
-        <section id="architecture" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-8">Architecture</div>
-
-          <div className="pt-frame p-4 sm:p-6" style={{ background: 'var(--pt-900)', maxWidth: 1080, overflowX: 'auto' }}>
-            <svg
-              viewBox="0 0 1100 720"
-              className="w-full h-auto"
-              style={{ minWidth: 720 }}
-              xmlns="http://www.w3.org/2000/svg"
-              fontFamily="JetBrains Mono, ui-monospace, Menlo, monospace"
-            >
-              <defs>
-                <marker id="lp-purple"  viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#a78bfa"/></marker>
-                <marker id="lp-cyan"    viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#22d3ee"/></marker>
-                <marker id="lp-amber"   viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#f59e0b"/></marker>
-                <marker id="lp-emerald" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#34d399"/></marker>
-                <marker id="lp-zinc"    viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#71717a"/></marker>
-              </defs>
-
-              <g>
-                <rect x="40" y="40" width="220" height="92" fill="#0a0a0c" stroke="#27272a"/>
-                <text x="56" y="62"  fill="#71717a" fontSize="10" letterSpacing="1.2">CLIENT</text>
-                <text x="56" y="88"  fill="#e4e4e7" fontSize="14">SDK · CLI · MCP</text>
-                <text x="56" y="110" fill="#a1a1aa" fontSize="11">curl · @platinum-dev/sdk · skill</text>
-              </g>
-              <g>
-                <rect x="640" y="40" width="420" height="200" fill="#0a0a0c" stroke="#27272a"/>
-                <text x="656"  y="62"  fill="#71717a" fontSize="10" letterSpacing="1.2">CONTROL PLANE</text>
-                <text x="1044" y="62"  fill="#52525b" fontSize="10" textAnchor="end">CP BOX</text>
-                <text x="656"  y="92"  fill="#e8e8ec" fontSize="14">Caddy</text>
-                <text x="710"  y="92"  fill="#71717a" fontSize="12">:443</text>
-                <text x="752"  y="92"  fill="#52525b" fontSize="12">→</text>
-                <text x="772"  y="92"  fill="#e8e8ec" fontSize="14">Bun</text>
-                <text x="810"  y="92"  fill="#71717a" fontSize="12">:3000</text>
-                <text x="676"  y="118" fill="#a1a1aa" fontSize="12">scheduler · warm pool · reconciler</text>
-                <text x="676"  y="138" fill="#a1a1aa" fontSize="12">billing · audit · webhook retry</text>
-                <text x="676"  y="158" fill="#a1a1aa" fontSize="12">snapshot signer <tspan fill="#52525b">(Ed25519)</tspan></text>
-                <line x1="656" y1="178" x2="1044" y2="178" stroke="#1a1a1d"/>
-                <text x="656" y="200" fill="#fafafa" fontSize="13">Postgres</text>
-                <text x="724" y="200" fill="#71717a" fontSize="11">— orgs · compute units · audit · billing</text>
-                <text x="656" y="222" fill="#52525b" fontSize="10.5">single source of truth</text>
-              </g>
-              <path d="M 260 86 C 380 86, 540 86, 640 86" stroke="#71717a" strokeWidth="1.5" fill="none" markerEnd="url(#lp-zinc)"/>
-              <text x="450" y="76" fill="#a1a1aa" fontSize="11" textAnchor="middle">HTTPS · Bearer · cookie session</text>
-
-              <g>
-                <rect x="40" y="290" width="1020" height="200" fill="#0a0a0c" stroke="#27272a"/>
-                <text x="56"   y="312" fill="#71717a" fontSize="10" letterSpacing="1.2">COMPUTE HOST</text>
-                <text x="1044" y="312" fill="#52525b" fontSize="10" textAnchor="end">BARE METAL · KVM · STOCK KERNEL</text>
-
-                <rect x="56" y="330" width="280" height="140" fill="#08080a" stroke="#1a1a1d"/>
-                <text x="68" y="350" fill="#22d3ee" fontSize="12">edge-proxy</text>
-                <text x="140" y="350" fill="#52525b" fontSize="11">:80</text>
-                <text x="68" y="372" fill="#a1a1aa" fontSize="11">&lt;port&gt;-&lt;sbx&gt;.&lt;host&gt;.nip.io</text>
-                <text x="68" y="390" fill="#52525b" fontSize="11">HMAC token · auto-resume</text>
-                <line x1="68" y1="404" x2="324" y2="404" stroke="#18181b"/>
-                <text x="68" y="424" fill="#22d3ee" fontSize="12">virtiofsd</text>
-                <text x="68" y="442" fill="#a1a1aa" fontSize="11">per compute unit · exports</text>
-                <text x="68" y="458" fill="#a1a1aa" fontSize="11">&lt;jail&gt;/share via virtio-fs</text>
-
-                <rect x="356" y="330" width="404" height="140" fill="#08080a" stroke="#1a1a1d"/>
-                <text x="368" y="350" fill="#e8e8ec" fontSize="12">host-agent</text>
-                <text x="438" y="350" fill="#52525b" fontSize="11">(Go, root)</text>
-                <text x="368" y="372" fill="#a1a1aa" fontSize="11">▸ spawns cloud-hypervisor per compute unit</text>
-                <text x="368" y="390" fill="#a1a1aa" fontSize="11">▸ TAP/IP allocator on pt-br0 (10.42/16)</text>
-                <text x="368" y="408" fill="#a1a1aa" fontSize="11">▸ XFS reflink rootfs · KSM dedup · S3 archive</text>
-                <text x="368" y="426" fill="#a1a1aa" fontSize="11">▸ vsock-rpc proxy :18048 (TLS+mTLS+bearer)</text>
-                <text x="368" y="444" fill="#a1a1aa" fontSize="11">▸ /v1/share/* — direct host FS ops, no vsock</text>
-                <text x="368" y="462" fill="#a1a1aa" fontSize="11">▸ GPU VFIO passthrough · hot volume attach</text>
-
-                <rect x="780" y="330" width="262" height="140" fill="#08080a" stroke="#3c3c44"/>
-                <text x="792"  y="350" fill="#e8e8ec" fontSize="12">CH microVM</text>
-                <text x="1030" y="350" fill="#52525b" fontSize="10" textAnchor="end">per compute unit</text>
-                <text x="792" y="372" fill="#e8e8ec" fontSize="11">invm-agent</text>
-                <text x="868" y="372" fill="#52525b" fontSize="10">(Go, 2.8 MB)</text>
-                <text x="792" y="390" fill="#71717a" fontSize="10.5">listens on AF_VSOCK :18047</text>
-                <line x1="792" y1="402" x2="1030" y2="402" stroke="#18181b"/>
-                <text x="792" y="420" fill="#22d3ee" fontSize="11">/mnt/pt-share</text>
-                <text x="906" y="420" fill="#52525b" fontSize="10">virtio-fs</text>
-                <text x="792" y="438" fill="#f59e0b" fontSize="11">/dev/vda</text>
-                <text x="858" y="438" fill="#52525b" fontSize="10">virtio-blk · rootfs</text>
-                <text x="792" y="456" fill="#34d399" fontSize="11">eth0</text>
-                <text x="828" y="456" fill="#52525b" fontSize="10">virtio-net · 10.42.X.Y</text>
-              </g>
-
-              <path d="M 850 240 L 850 290" stroke="#71717a" strokeWidth="1.5" fill="none" markerEnd="url(#lp-zinc)"/>
-              <text x="858" y="270" fill="#a1a1aa" fontSize="11">mTLS · bearer · nft allowlist</text>
-
-              <path d="M 760 372 L 780 372" stroke="#a78bfa" strokeWidth="1.5" fill="none" markerEnd="url(#lp-purple)"/>
-              <path d="M 760 420 L 780 420" stroke="#22d3ee" strokeWidth="1.5" fill="none" markerEnd="url(#lp-cyan)"/>
-              <path d="M 760 438 L 780 438" stroke="#f59e0b" strokeWidth="1.5" fill="none" markerEnd="url(#lp-amber)"/>
-              <path d="M 760 456 L 780 456" stroke="#34d399" strokeWidth="1.5" fill="none" markerEnd="url(#lp-emerald)"/>
-
-              <g transform="translate(40, 540)">
-                <text x="0" y="0" fill="#71717a" fontSize="10" letterSpacing="1.2">FOUR PLANES INTO THE GUEST</text>
-                <g transform="translate(0, 24)">
-                  <rect width="248" height="120" fill="#0a0a0c" stroke="#1a1a1d"/>
-                  <line x1="0" y1="0" x2="0" y2="120" stroke="#a78bfa" strokeWidth="3"/>
-                  <text x="14" y="22"  fill="#a78bfa" fontSize="12">control RPC</text>
-                  <text x="14" y="42"  fill="#a1a1aa" fontSize="11">AF_VSOCK :18047 · framed-JSON</text>
-                  <text x="14" y="60"  fill="#a1a1aa" fontSize="11">exec · stat · sessions · snapshot</text>
-                  <text x="14" y="78"  fill="#52525b" fontSize="10.5">~4 ms roundtrip · no TCP</text>
-                </g>
-                <g transform="translate(258, 24)">
-                  <rect width="248" height="120" fill="#0a0a0c" stroke="#1a1a1d"/>
-                  <line x1="0" y1="0" x2="0" y2="120" stroke="#22d3ee" strokeWidth="3"/>
-                  <text x="14" y="22"  fill="#22d3ee" fontSize="12">bulk file</text>
-                  <text x="14" y="42"  fill="#a1a1aa" fontSize="11">virtio-fs · /mnt/pt-share</text>
-                  <text x="14" y="60"  fill="#a1a1aa" fontSize="11">host page cache · zero JSON</text>
-                  <text x="14" y="78"  fill="#52525b" fontSize="10.5">works while VM is paused</text>
-                </g>
-                <g transform="translate(516, 24)">
-                  <rect width="248" height="120" fill="#0a0a0c" stroke="#1a1a1d"/>
-                  <line x1="0" y1="0" x2="0" y2="120" stroke="#f59e0b" strokeWidth="3"/>
-                  <text x="14" y="22"  fill="#f59e0b" fontSize="12">block storage</text>
-                  <text x="14" y="42"  fill="#a1a1aa" fontSize="11">virtio-blk · /dev/vd&#123;a,b,c…&#125;</text>
-                  <text x="14" y="60"  fill="#a1a1aa" fontSize="11">XFS reflink · O(1) clone</text>
-                  <text x="14" y="78"  fill="#52525b" fontSize="10.5">live add-disk for hot volumes</text>
-                </g>
-                <g transform="translate(774, 24)">
-                  <rect width="246" height="120" fill="#0a0a0c" stroke="#1a1a1d"/>
-                  <line x1="0" y1="0" x2="0" y2="120" stroke="#34d399" strokeWidth="3"/>
-                  <text x="14" y="22"  fill="#34d399" fontSize="12">network</text>
-                  <text x="14" y="42"  fill="#a1a1aa" fontSize="11">virtio-net · pt-br0</text>
-                  <text x="14" y="60"  fill="#a1a1aa" fontSize="11">10.42.0.0/16 · nft egress per sbx</text>
-                  <text x="14" y="78"  fill="#52525b" fontSize="10.5">cross-compute L2 drop</text>
-                </g>
-              </g>
-            </svg>
+        {/* ── GET STARTED · cloud / self-host / enterprise ─────────────── */}
+        <section id="start" className="px-14 py-20 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-label mb-3">Get started</div>
+          <h2 className="text-[26px] sm:text-[33px] leading-[1.08] mb-3.5" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            <span className="pt-metal">Bare-metal</span> sandboxes.<br className="hidden sm:block" /> Your cloud, or ours.
+          </h2>
+          <p className="text-[13.5px] leading-relaxed mb-10" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
+            A Cloud Hypervisor microVM per sandbox on real hardware — a drop-in for the E2B and Daytona SDKs, at a third of the price. Run it on our cloud, or self-host the whole stack. Apache 2.0.
+          </p>
+          <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
+            {[
+              { k: 'Cloud', t: 'Start building', b: 'A sandbox in ~100 ms. First credits on us — no card to try.', href: '/dashboard#signup', cta: 'Open dashboard' },
+              { k: 'Self-host', t: 'Run it yourself', b: 'The full control plane + host agent. Your metal, your data.', href: 'https://github.com/kubet/platinum', cta: 'GitHub · Apache 2.0' },
+              { k: 'Enterprise', t: 'Talk to us', b: 'Dedicated hosts, GPUs, volume pricing, SLAs, on-prem.', href: 'mailto:founders@platinum.dev', cta: 'founders@platinum.dev' },
+            ].map((c) => (
+              <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
+                <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
+                <div className="text-[15px] mb-2" style={{ color: 'var(--pt-100)' }}>{c.t}</div>
+                <div className="text-[12.5px] leading-relaxed mb-5" style={{ color: 'var(--pt-500)', minHeight: 52 }}>{c.b}</div>
+                <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span className="transition-transform group-hover:translate-x-1">→</span></div>
+              </a>
+            ))}
           </div>
         </section>
 
