@@ -17,7 +17,7 @@ import { setProgress, setLenis } from './journey-store';
 const TABS: Tab[] = [
   { id: 'readme',       label: 'README'       },
   { id: 'features',     label: 'Features'     },
-  { id: 'benchmarks',   label: 'Benchmarks'   },
+  { id: 'pricing',      label: 'Economics'    },
   { id: 'architecture', label: 'Architecture' },
 ];
 
