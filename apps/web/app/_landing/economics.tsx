@@ -5,7 +5,7 @@
 // comparison. All $/hr are for a 2 vCPU · 4 GB unit, on-demand, published list
 // pricing (Jul 2026), normalized to a running hour.
 //
-//   Platinum   $0.036/vCPU·hr + $0.0144/GiB·hr           → 0.1296  (real rate card)
+//   Platinum   $0.0168/vCPU·hr + $0.0054/GiB·hr          → 0.0552  (⅓ of Daytona — live billed rate)
 //   Fly.io     performance-2x preset · 4 GB              → 0.0894  (raw microVM)
 //   AWS Fargate$0.04048/vCPU·hr + $0.004445/GB·hr        → 0.0987  (raw)
 //   E2B        $0.000028/s (2 vCPU) + $0.0000045/GiB·s   → 0.1656  (managed sandbox)
@@ -14,18 +14,18 @@
 import { useState } from 'react';
 
 const PROVIDERS: { name: string; rate: number; hero?: boolean; raw?: boolean }[] = [
-  { name: 'Fly.io', rate: 0.089, raw: true },
-  { name: 'AWS Fargate', rate: 0.099, raw: true },
-  { name: 'Platinum', rate: 0.130, hero: true },
-  { name: 'E2B', rate: 0.166 },
-  { name: 'Daytona', rate: 0.166 },
+  { name: 'Platinum', rate: 0.0552, hero: true },
+  { name: 'Fly.io', rate: 0.0894, raw: true },
+  { name: 'AWS Fargate', rate: 0.0987, raw: true },
+  { name: 'E2B', rate: 0.1656 },
+  { name: 'Daytona', rate: 0.1656 },
 ];
 
 // Platinum's own rates — billed per second, shown per hour (disk per month).
 const RATE_CARD = [
-  { v: '$0.036', u: 'vCPU · hr' },
-  { v: '$0.0144', u: 'GB RAM · hr' },
-  { v: '$0.066', u: 'GB disk · mo' },
+  { v: '$0.0168', u: 'vCPU · hr' },
+  { v: '$0.0054', u: 'GB RAM · hr' },
+  { v: '$0.026', u: 'GB disk · mo' },
 ];
 
 const money = (n: number): string =>
