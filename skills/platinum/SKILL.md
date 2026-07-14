@@ -16,11 +16,12 @@ Use this skill when the user wants to spin up an isolated Linux environment to:
 ## Quickstart (TypeScript SDK)
 
 ```ts
-import { Platinum, Template } from "@platinum/sdk";
+// npm i @platinum-dev/sdk
+import { Platinum, Template } from "@platinum-dev/sdk";
 
 const dn = new Platinum({
-  url:   process.env.AEC_API_URL!,
-  token: process.env.AEC_TOKEN!,
+  url:   process.env.PT_API_URL!,
+  token: process.env.PT_TOKEN!,
 });
 
 // 1. Create a sandbox. Warm pool is ~14 ms p50; cold is ~98 ms p50.
@@ -37,7 +38,7 @@ const sbx = await dn.sandboxes.create({
 await sbx.waitRunning();
 
 // 2. Exec.
-const { result } = await sbx.exec(["uname", "-a"]);
+const { stdout } = await sbx.exec(["uname", "-a"]);
 
 // 3. Run code.
 await sbx.runCode("print(2+2)", { lang: "python" });
@@ -77,57 +78,46 @@ console.log(built.state);   // "ready" or "failed"
 
 ## MCP integration
 
-`aec` ships a Model Context Protocol server: drop into Claude Desktop / Cursor / Windsurf:
+Platinum ships a Model Context Protocol server (`@platinum-dev/mcp` on npm): drop into Claude Desktop / Cursor / Windsurf:
 
 ```json
 {
   "mcpServers": {
-    "aec": {
-      "command": "bun",
-      "args": ["/path/to/platinum/mcp-server/index.ts"],
+    "platinum": {
+      "command": "npx",
+      "args": ["@platinum-dev/mcp"],
       "env": {
-        "AEC_API_URL": "http://51.159.202.231:3000",
-        "AEC_TOKEN":   "your-token-here"
+        "PT_API_URL": "https://api.platinum.dev",
+        "PT_TOKEN":   "your-token-here"
       }
     }
   }
 }
 ```
 
-Then the agent has the full toolset: `sandbox_create`, `exec`, `run_code`, `fork`, `pause`, `resume`, `file_{read,write,list,find,grep,replace,watch}`, `share_{put,get,list,stat,mkdir,delete}` (virtio-fs), `session_create`/`session_exec`, `git_clone`, `template_list`/`template_from_image`, `metrics`.
+Then the agent has the full toolset: `sandbox_{create,get,list,delete}`, `exec`, `run_code`, `fork`, `pause`, `resume`, `file_{read,write,list,find,grep}`, `session_create`/`session_exec`, `git_clone`, `template_list`/`template_from_image`, `metrics`.
 
 ## Live API reference
 
-- OpenAPI spec: <http://51.159.202.231:3000/openapi.json>
-- LLM context: <http://51.159.202.231:3000/llms.txt>
-- Admin: <http://51.159.202.231:3000/_admin/>
+- OpenAPI spec: <https://api.platinum.dev/openapi.json>
+- LLM context: <https://www.platinum.dev/llms.txt>
+- Docs: <https://www.platinum.dev/docs>
 
 ## Common patterns
 
 **Run code, capture output:**
 ```ts
-const rc = await fetch(`${dn.url}/v1/sandboxes/${id}/run-code`, {
-  method: "POST", headers: dn.authHeaders(),
-  body: JSON.stringify({ code: "<source>", lang: "python" }),
-}).then(r => r.json());
+const rc = await sbx.runCode("print(2+2)", { lang: "python" });
 console.log(rc.stdout);
 ```
 
-**Persistent shell (cwd survives):**
-```ts
-const sess = await fetch(`${dn.url}/v1/sandboxes/${id}/sessions`, {
-  method: "POST", headers: dn.authHeaders(), body: JSON.stringify({ cwd: "/workspace" }),
-}).then(r => r.json());
-await fetch(`${dn.url}/v1/sandboxes/${id}/sessions/${sess.id}/exec`, {
-  method: "POST", headers: dn.authHeaders(), body: JSON.stringify({ cmd: "cd src && ls" }),
-});
-```
+**Persistent working directory:** each `exec` starts fresh — chain `cd` into the
+command (`sbx.sh("cd src && ls")`), or use the MCP server's `session_create` /
+`session_exec` tools, which track a cwd per session and re-enter it on every call.
 
 **Parallel exploration via fork:**
 ```ts
-const forks = await Promise.all(Array(5).fill(0).map(() =>
-  fetch(`${dn.url}/v1/sandboxes/${parentId}/fork`, { method: "POST", headers: dn.authHeaders() }).then(r => r.json())
-));
+const forks = await Promise.all(Array(5).fill(0).map(() => sbx.fork()));
 // Each fork is an independent sandbox with the parent's filesystem state.
 ```
 
