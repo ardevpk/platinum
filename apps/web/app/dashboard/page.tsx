@@ -2022,7 +2022,9 @@ function ShareFilesModal({ api, sandbox, onClose }) {
     h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2', style: { minHeight: 360 } },
       h('div', { className: 'flex items-center gap-2 mb-1' },
         tabBtn('guest', 'Filesystem'),
-        tabBtn('share', 'Shared folder'),
+        // 'Shared folder' tab removed 2026-07-15 — the virtio-fs share is disabled
+        // (see docs/virtio-fs.md); its /share/* routes are unregistered. The
+        // share-mode code below is kept but unreachable. Re-add to restore.
       ),
       // Clickable breadcrumb. Each segment jumps to that level — no .. button.
       // Guest mode: absolute paths starting at `/`; share mode: relative under share root.

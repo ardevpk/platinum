@@ -136,7 +136,18 @@ func startVirtiofsd(sandboxID, jailDir string, cpu, ramMb int) (*exec.Cmd, strin
 // Runs in its own goroutine off the ready path; the guest is already usable without
 // the share, so none of this blocks or can fail the spawn. epoch guards against a
 // stop→start that reused the sandbox id landing this attach onto the wrong VM.
+// virtio-fs share DISABLED (2026-07-15): nothing in production uses /mnt/pt-share
+// — verified that Kortix and every client work through exec + the /files API, and
+// no code references the share. Hot-plugging it on every sandbox has repeatedly
+// caused boot/resume incidents (mountpoint pileup, CH --restore stalls), so we
+// stop attaching it. Everything below is kept intact but never runs; set
+// shareEnabled back to true (and re-enable the CP routes + SDK) to restore it.
+const shareEnabled = false
+
 func attachShareHotplug(sandboxID, jailDir string, cpu, ramMb int, epoch uint64) {
+	if !shareEnabled {
+		return // share disabled — see the shareEnabled note above
+	}
 	// Re-check the VM is still the live one we were asked to attach to.
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]

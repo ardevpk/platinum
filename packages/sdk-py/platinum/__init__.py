@@ -498,7 +498,12 @@ class Sandbox:
         # {port, url, token?, public}. Empty when the spawn wasn't expose-on-create.
         self.exposed: list = exposed or []
         self.files = _SandboxFiles(self)
-        self.share = _SandboxShare(self)
+        # virtio-fs share DISABLED 2026-07-15 — `sbx.share` removed from the SDK
+        # surface: nothing uses /mnt/pt-share (clients use exec + the files API),
+        # it caused repeated boot/resume incidents, so the platform no longer
+        # attaches it and the API doesn't register the /share/* routes. The
+        # _SandboxShare class is kept below; restore this line to re-enable.
+        # self.share = _SandboxShare(self)
 
     def exposed_url(self, port: int) -> Optional[str]:
         """URL of a port pre-exposed at create-time, or None. For ports added
