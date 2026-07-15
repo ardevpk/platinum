@@ -707,8 +707,16 @@ const PUBLIC_AUTH_PATHS = new Set([
   '/v1/auth/password-reset/request', '/v1/auth/password-reset/confirm',
   '/v1/auth/config',
 ]);
+// Public GETs that vary by :id. Kept public so the login screen can render an
+// invite banner ("You were invited to <org> — sign in as <email>") BEFORE the
+// visitor authenticates. Returns only fields the recipient already knows.
+const PUBLIC_AUTH_PATTERNS: RegExp[] = [
+  /^\/v1\/auth\/orgs\/invites\/[A-Za-z0-9_-]+\/preview$/,
+];
 const authMiddleware = async (c: any, next: any) => {
-  if (PUBLIC_AUTH_PATHS.has(new URL(c.req.url).pathname)) return next();
+  const path = new URL(c.req.url).pathname;
+  if (PUBLIC_AUTH_PATHS.has(path)) return next();
+  if (PUBLIC_AUTH_PATTERNS.some((re) => re.test(path))) return next();
   const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
   if (!auth) return c.json({ error: 'unauthorized' }, 401);
   c.set('auth', auth);

@@ -8,12 +8,17 @@
 import { Hono } from 'hono';
 import { db } from '../db/client';
 import { hosts } from '../db/schema';
+import { bauthInvitation, bauthOrganization } from '../auth/schema';
 import { auditRaw } from '../audit';
-import { sql } from 'drizzle-orm';
+import { sql, eq } from 'drizzle-orm';
+import { ulid } from 'ulid';
+import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { captureStatefulTemplate } from '../seedBaker';
 import { publicRegionForDatacenter } from '../regions';
 import { effectiveConfig, setConfig, resetConfig, cfgNumber, cfgJson, K } from '../config';
+import { createInvite, sendInviteEmail } from '../invites';
+import { appBaseUrl } from '../email/client';
 
 // db.execute(sql`SELECT *`) returns rows with raw snake_case column names. The
 // React panel expects camelCase (matches drizzle's .select() shape). camelize
@@ -847,4 +852,229 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        LIMIT ${limit}
     `);
     return c.json(rows);
+  })
+
+  // ── Beta invites ──────────────────────────────────────────────────────────
+  // Platform admin invites a user into any org, or creates a new org on the fly
+  // and invites them in as the first member. The org-scoped path at
+  // POST /v1/auth/orgs/members/invite handles the "invite into MY org" case;
+  // this one lets a platform admin invite across orgs from the admin panel.
+
+  // POST /internal/admin/invites  body: { email, role?, orgId? | orgName? }
+  //   - Exactly ONE of orgId or orgName is required (user's beta plan calls
+  //     for admins to always be deliberate about placement — no default org).
+  //   - orgName → creates a new bauth_organization on the fly. The invited
+  //     user is NOT added as a member yet — that happens on invite accept.
+  .post('/invites', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    // Two admin credential shapes hit this route:
+    //   - session cookie (admin panel): auth.userId is set → use it as the inviter.
+    //   - ADMIN_TOKEN bearer (ops curl): no userId → fall back to the first
+    //     platform admin user, since bauth_invitation.inviter_id is NOT NULL.
+    let inviterUserId = auth.userId as string | undefined;
+    if (!inviterUserId) {
+      const [firstAdmin] = await db.execute<any>(sql`
+        SELECT id FROM bauth_user WHERE role = 'admin' ORDER BY created_at LIMIT 1`);
+      if (!firstAdmin?.id) return c.json({
+        error: 'no admin user exists to attribute this invite to — sign in via the panel or bootstrap an admin via PT_ADMIN_EMAILS first',
+        code: 'no_inviter_available',
+      }, 409);
+      inviterUserId = firstAdmin.id;
+    }
+    const Body = z.object({
+      email: z.string().email().transform(s => s.toLowerCase().trim()),
+      role:  z.enum(['admin', 'member']).default('member'),
+      orgId: z.string().min(1).optional(),
+      orgName: z.string().min(1).max(120).trim().optional(),
+    }).refine(v => !!v.orgId !== !!v.orgName, {
+      message: 'exactly one of orgId or orgName is required',
+    });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json()); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+
+    let orgId = body.orgId;
+    let orgCreated = false;
+    if (!orgId) {
+      // Create the org first — slug uniquified with an ulid tail so two admins
+      // typing the same name don't collide on bauth_organization.slug_unique.
+      const rawSlug = body.orgName!.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'org';
+      const slug = `${rawSlug.slice(0, 40)}-${ulid().slice(-6).toLowerCase()}`;
+      orgId = `org_${ulid()}`;
+      await db.insert(bauthOrganization).values({ id: orgId, name: body.orgName!, slug });
+      orgCreated = true;
+      // Audit the org create separately so the timeline shows both events.
+      await auditRaw({
+        orgId, apiKeyId: auth.apiKeyId, actorUserId: inviterUserId,
+        actorType: 'admin_token', action: 'admin.org_created',
+        resourceType: 'org', resourceId: orgId, status: 'ok',
+        metadata: { name: body.orgName, slug, reason: 'invite-create' },
+      }, { sync: true });
+    } else {
+      // Verify the target org exists — surface a clean 404 instead of hitting
+      // the FK violation deep inside createInvite().
+      const [o] = await db.select({ id: bauthOrganization.id }).from(bauthOrganization)
+        .where(eq(bauthOrganization.id, orgId)).limit(1);
+      if (!o) return c.json({ error: `org ${orgId} not found` }, 404);
+    }
+
+    const res = await createInvite(c, {
+      orgId, email: body.email, role: body.role, inviterUserId,
+    });
+    if (!res.ok) {
+      if (res.code === 'already_member') {
+        return c.json({ error: `${res.email} is already a member of this org`, code: 'already_member', orgId, orgCreated }, 409);
+      }
+      return c.json({ error: `too many pending invites (max ${res.cap})`, code: 'invite_cap_reached', orgId, orgCreated }, 429);
+    }
+    return c.json({
+      id: res.id, email: res.email, role: res.role, expiresAt: res.expiresAt,
+      acceptUrl: res.acceptUrl, emailed: res.emailed, emailSkipped: res.emailSkipped,
+      orgId, orgCreated,
+      ...(res.deduped ? { deduped: true } : {}),
+    });
+  })
+
+  // GET /internal/admin/invites?status=&org=&q=&limit=&offset=
+  //   status: 'pending' | 'accepted' | 'cancelled' | 'rejected' (unfiltered omitted)
+  //   org:    exact org_id match
+  //   q:      substring on email
+  .get('/invites', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const status = c.req.query('status');
+    const orgFilter = c.req.query('org');
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const limit  = Math.min(Math.max(parseInt(c.req.query('limit')  ?? '50'), 1), 500);
+    const offset = Math.max(parseInt(c.req.query('offset') ?? '0'), 0);
+    const filters = sql`
+      1 = 1
+      ${status     ? sql`AND i.status = ${status}`             : sql``}
+      ${orgFilter  ? sql`AND i.organization_id = ${orgFilter}` : sql``}
+      ${q          ? sql`AND lower(i.email) LIKE ${'%' + q + '%'}` : sql``}
+    `;
+    const rows = await db.execute(sql`
+      SELECT i.id, i.email, i.role, i.status, i.expires_at, i.organization_id,
+             o.name  AS org_name,
+             o.slug  AS org_slug,
+             i.inviter_id,
+             u.name  AS inviter_name,
+             u.email AS inviter_email
+        FROM bauth_invitation i
+   LEFT JOIN bauth_organization o ON o.id = i.organization_id
+   LEFT JOIN bauth_user u ON u.id = i.inviter_id
+       WHERE ${filters}
+    ORDER BY i.expires_at DESC
+       LIMIT ${limit} OFFSET ${offset}`);
+    const cnt = await db.execute(sql`
+      SELECT count(*)::int AS n FROM bauth_invitation i WHERE ${filters}`);
+    const total = Number((cnt as any[])[0]?.n ?? 0);
+    return c.json({
+      rows: camelizeAll(rows as any[]),
+      total, offset, limit,
+      // Snake_case: usePaginated in admin-app.tsx reads `has_more`.
+      has_more: offset + (rows as any[]).length < total,
+    });
+  })
+
+  // POST /internal/admin/invites/:id/resend — re-send the email for a pending
+  // invite. Throttled per-invite to prevent an admin from thumb-fumbling repeat
+  // sends (also protects sender reputation).
+  .post('/invites/:id/resend', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    // Same session/ADMIN_TOKEN fallback pattern as POST /invites.
+    let inviterUserId = auth.userId as string | undefined;
+    if (!inviterUserId) {
+      const [firstAdmin] = await db.execute<any>(sql`
+        SELECT id FROM bauth_user WHERE role = 'admin' ORDER BY created_at LIMIT 1`);
+      if (!firstAdmin?.id) return c.json({
+        error: 'no admin user available to attribute this resend',
+        code: 'no_inviter_available',
+      }, 409);
+      inviterUserId = firstAdmin.id;
+    }
+    const id = c.req.param('id');
+    const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
+    if (!inv) return c.json({ error: 'invite not found' }, 404);
+    if (inv.status !== 'pending') return c.json({ error: `invite is ${inv.status}, cannot resend`, code: 'not_pending' }, 409);
+    if (inv.expiresAt.getTime() < Date.now()) return c.json({ error: 'invite expired — create a new one', code: 'expired' }, 410);
+
+    const now = Date.now();
+    const prev = resendThrottle.get(id) ?? 0;
+    if (now - prev < RESEND_THROTTLE_MS) {
+      const retryAfter = Math.ceil((RESEND_THROTTLE_MS - (now - prev)) / 1000);
+      return c.json({ error: `resend throttled, try again in ${retryAfter}s`, code: 'throttled', retryAfterSeconds: retryAfter }, 429);
+    }
+    resendThrottle.set(id, now);
+
+    const acceptUrl = `${appBaseUrl()}/dashboard?invite=${inv.id}`;
+    const { emailed, emailSkipped } = await sendInviteEmail({
+      inviteId: inv.id, orgId: inv.organizationId, email: inv.email,
+      role: (inv.role as 'admin' | 'member' | null) ?? 'member',
+      inviterUserId, acceptUrl,
+    });
+    (c as any).set('audited', true);
+    await auditRaw({
+      orgId: inv.organizationId, apiKeyId: auth.apiKeyId, actorUserId: inviterUserId,
+      actorType: 'admin_token', action: 'admin.invite_resent',
+      resourceType: 'invite', resourceId: inv.id, status: 'ok',
+      metadata: { email: inv.email, emailed },
+    }, { sync: true });
+    return c.json({ ok: true, id: inv.id, emailed, emailSkipped });
+  })
+
+  // DELETE /internal/admin/invites/:id — soft revoke (status='cancelled') so
+  // the audit trail survives. A hard-delete would also nuke the resourceId
+  // linkage from prior audit rows.
+  .delete('/invites/:id', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const id = c.req.param('id');
+    const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
+    if (!inv) return c.json({ error: 'invite not found' }, 404);
+    if (inv.status !== 'pending') {
+      // Idempotent: revoking an already-cancelled invite is a no-op success.
+      return c.json({ ok: true, id, already: inv.status });
+    }
+    await db.update(bauthInvitation).set({ status: 'cancelled' }).where(eq(bauthInvitation.id, id));
+    (c as any).set('audited', true);
+    await auditRaw({
+      orgId: inv.organizationId, apiKeyId: auth.apiKeyId, actorUserId: auth.userId ?? null,
+      actorType: 'admin_token', action: 'admin.invite_revoked',
+      resourceType: 'invite', resourceId: id, status: 'ok',
+      metadata: { email: inv.email },
+    }, { sync: true });
+    return c.json({ ok: true, id });
+  })
+
+  // GET /internal/admin/orgs/search?q= — small typeahead helper for the
+  // Invites tab's org combobox. Case-insensitive substring on name and slug.
+  .get('/orgs/search', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const q = (c.req.query('q') ?? '').trim().toLowerCase();
+    const limit = Math.min(Math.max(parseInt(c.req.query('limit') ?? '20'), 1), 100);
+    const rows = await db.execute(sql`
+      SELECT id, name, slug
+        FROM bauth_organization
+       WHERE id != 'org_pool_warm_internal'
+         ${q ? sql`AND (lower(name) LIKE ${'%' + q + '%'} OR lower(slug) LIKE ${'%' + q + '%'})` : sql``}
+    ORDER BY created_at DESC
+       LIMIT ${limit}`);
+    return c.json(camelizeAll(rows as any[]));
   });
+
+// ── invite-resend throttle ────────────────────────────────────────────────
+// One minute between resends of a given invite id. Prevents an admin from
+// firing repeat "Resend" clicks that would burn Mailtrap send quota and
+// possibly land in spam for the recipient.
+const RESEND_THROTTLE_MS = 60_000;
+const resendThrottle = new Map<string, number>();
+// Idle sweep so the map doesn't grow monotonically as new invites appear.
+// Same shape as apiKey lastTouched at auth.ts:75-88.
+setInterval(() => {
+  const cutoff = Date.now() - RESEND_THROTTLE_MS;
+  for (const [k, v] of resendThrottle) if (v < cutoff) resendThrottle.delete(k);
+}, RESEND_THROTTLE_MS).unref();

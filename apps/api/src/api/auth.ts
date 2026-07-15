@@ -16,8 +16,8 @@ import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
-import { sendEmail, emailEnabled, appBaseUrl } from '../email/client';
-import { renderInviteEmail } from '../email/templates/invite';
+import { emailEnabled } from '../email/client';
+import { createInvite } from '../invites';
 import { orgLimits, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -429,74 +429,21 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       role:  z.enum(['admin', 'member']).default('member'),
     }).parse(await c.req.json());
 
-    // ── anti-spam / abuse guards (each call would otherwise send mail from the
-    // verified domain to an arbitrary address — domain-reputation risk). ──
-    // 1. Already a member? No invite, no email. (case-insensitive email match)
-    const memberRows = await db.execute<any>(sql`
-      SELECT 1 FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
-       WHERE m.organization_id = ${auth.orgId} AND lower(u.email) = ${body.email} LIMIT 1`);
-    if ((memberRows as any[]).length > 0) {
-      return c.json({ error: `${body.email} is already a member of this org`, code: 'already_member' }, 409);
-    }
-    // 2. Dedup: a still-pending invite for this email → return it instead of
-    // inserting a duplicate row and emailing again.
-    const [dupe] = await db.select().from(bauthInvitation).where(and(
-      eq(bauthInvitation.organizationId, auth.orgId),
-      eq(bauthInvitation.email, body.email),
-      eq(bauthInvitation.status, 'pending'),
-    )).limit(1);
-    if (dupe) {
-      return c.json({
-        id: dupe.id, email: dupe.email, role: dupe.role, expiresAt: dupe.expiresAt,
-        acceptUrl: `${appBaseUrl()}/dashboard?invite=${dupe.id}`, emailed: false, deduped: true,
-      });
-    }
-    // 3. Per-org pending-invite cap — bounds how many emails one org can blast.
-    const PENDING_CAP = 100;
-    const pendingRows = await db.execute<any>(sql`
-      SELECT count(*)::int AS n FROM bauth_invitation
-       WHERE organization_id = ${auth.orgId} AND status = 'pending'`);
-    if (Number((pendingRows as any[])[0]?.n ?? 0) >= PENDING_CAP) {
-      return c.json({ error: `too many pending invites (max ${PENDING_CAP}) — revoke some first`, code: 'invite_cap_reached' }, 429);
-    }
-
-    const id = `inv_${ulid()}`;
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-    await db.insert(bauthInvitation).values({
-      id, organizationId: auth.orgId, email: body.email,
-      role: body.role, status: 'pending', expiresAt, inviterId: auth.userId,
+    const res = await createInvite(c, {
+      orgId: auth.orgId, email: body.email, role: body.role, inviterUserId: auth.userId,
     });
-
-    // Email the invite. The accept link carries the invite id exactly as the
-    // accept handler (POST /orgs/invites/accept) and dashboard paste-box expect.
-    // Sending is best-effort: a Mailtrap failure (or no provider configured) must
-    // NOT fail the invite — the row exists and the UI can still share the link.
-    const acceptUrl = `${appBaseUrl()}/dashboard?invite=${id}`;
-    let emailed = false;
-    let emailSkipped = false;   // true when no provider is configured (vs. a send failure)
-    try {
-      const [inviter] = await db.select({ name: bauthUser.name, email: bauthUser.email })
-        .from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
-      const [org] = await db.select({ name: bauthOrganization.name })
-        .from(bauthOrganization).where(eq(bauthOrganization.id, auth.orgId)).limit(1);
-      const { subject, html, text } = renderInviteEmail({
-        orgName: org?.name ?? 'your organization',
-        inviterName: inviter?.name || inviter?.email || 'A teammate',
-        role: body.role,
-        acceptUrl,
-        recipientEmail: body.email,
-      });
-      const res = await sendEmail({ to: body.email, subject, html, text, category: 'org-invite' });
-      emailed = res.sent;
-      emailSkipped = !!res.skipped;
-    } catch (e: any) {
-      console.warn(`[invite] email render/send failed for ${id}: ${e?.message ?? e}`);
+    if (!res.ok) {
+      if (res.code === 'already_member') {
+        return c.json({ error: `${res.email} is already a member of this org`, code: 'already_member' }, 409);
+      }
+      // cap_reached
+      return c.json({ error: `too many pending invites (max ${res.cap}) — revoke some first`, code: 'invite_cap_reached' }, 429);
     }
-    await audit(c, 'org.member_invited', {
-      resourceType: 'invite', resourceId: id, sync: true,
-      metadata: { email: body.email, role: body.role, emailed },
+    return c.json({
+      id: res.id, email: res.email, role: res.role, expiresAt: res.expiresAt,
+      acceptUrl: res.acceptUrl, emailed: res.emailed, emailSkipped: res.emailSkipped,
+      ...(res.deduped ? { deduped: true } : {}),
     });
-    return c.json({ id, email: body.email, role: body.role, expiresAt, acceptUrl, emailed, emailSkipped });
   })
 
   .delete('/orgs/invites/:id', async (c) => {
@@ -508,6 +455,34 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     ));
     await audit(c, 'org.invite_revoked', { resourceType: 'invite', resourceId: c.req.param('id'), sync: true });
     return c.json({ ok: true });
+  })
+
+  // Public preview — the login page shows "You were invited to <orgName>. Sign
+  // in with the Google account for <email>." above the sign-in form. It hits
+  // this BEFORE the visitor authenticates, so the route is unauth (see
+  // PUBLIC_AUTH_PATTERNS in server.ts). Only fields the recipient already knows
+  // are returned: their own email + the org name they're being invited to.
+  // Absent/expired/consumed invites return valid=false with no side data so a
+  // stale/leaked link doesn't leak org existence.
+  .get('/orgs/invites/:id/preview', async (c) => {
+    const id = c.req.param('id');
+    const [inv] = await db.select().from(bauthInvitation).where(eq(bauthInvitation.id, id)).limit(1);
+    if (!inv || inv.status !== 'pending' || inv.expiresAt.getTime() < Date.now()) {
+      return c.json({
+        valid: false,
+        status: inv?.status ?? 'not_found',
+        expired: !!inv && inv.expiresAt.getTime() < Date.now(),
+      });
+    }
+    const [org] = await db.select({ name: bauthOrganization.name })
+      .from(bauthOrganization).where(eq(bauthOrganization.id, inv.organizationId)).limit(1);
+    return c.json({
+      valid: true,
+      email: inv.email,
+      orgName: org?.name ?? null,
+      role: inv.role ?? 'member',
+      expiresAt: inv.expiresAt,
+    });
   })
 
   // Accept an invite. The "code" is the invitation id (`inv_…`) — it's what the
@@ -524,10 +499,17 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (inv.status !== 'pending') return c.json({ error: `invite already ${inv.status}` }, 409);
     if (inv.expiresAt.getTime() < Date.now()) return c.json({ error: 'invite expired — ask for a new one' }, 410);
     // Invites are email-targeted: only the addressed user may accept, so a
-    // leaked link can't walk an arbitrary account into the org.
+    // leaked link can't walk an arbitrary account into the org. The client
+    // uses the `invitedEmail` field to render a helpful "sign out and back in
+    // with <email>" prompt instead of a bare error string.
     const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
     if (!u || u.email.toLowerCase() !== inv.email.toLowerCase()) {
-      return c.json({ error: `this invite is for ${inv.email} — sign in as that user to accept` }, 403);
+      return c.json({
+        error: `This invite is for ${inv.email}. Please sign out and sign back in with that Google account.`,
+        code: 'invite_email_mismatch',
+        invitedEmail: inv.email,
+        currentEmail: u?.email ?? null,
+      }, 403);
     }
     // Idempotent: if already a member, skip the insert and just mark accepted.
     const [existing] = await db.select().from(bauthMember).where(and(
