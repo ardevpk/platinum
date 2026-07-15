@@ -20,7 +20,7 @@ import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
 import { cfgBool, orgLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
-import { REGIONS, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
+import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 
 // The re-place lifecycle paths (start / clone / fork) all use the same atomic
 // fail-closed reserveCapacity() that cold-boot uses — 503 rather than physically
@@ -769,7 +769,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // region; else null = anywhere. The scheduler expands the public region to
     // its DC set.
     if (body.region && !isPublicRegion(body.region) && !isKnownDatacenter(body.region)) {
-      return c.json({ error: `unknown region '${body.region}'`, valid_regions: Object.keys(REGIONS) }, 400);
+      return c.json({ error: `unknown region '${body.region}'`, valid_regions: regionKeys() }, 400);
     }
     const effectiveRegion = normalizeToPublicRegion(body.region) ?? normalizeToPublicRegion((tpl as any).region) ?? null;
 
