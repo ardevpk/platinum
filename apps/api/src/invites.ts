@@ -1,0 +1,135 @@
+// Shared invite-create helper. One code path for two callers:
+//   - POST /v1/auth/orgs/members/invite  — org owner/admin invites into their own org
+//   - POST /internal/admin/invites        — platform admin invites into any org
+//
+// Both need identical guards (already-member, dedup, per-org pending cap), the
+// same insert, the same Mailtrap send, and the same audit row shape. Factoring
+// this out prevents drift between the two paths.
+//
+// The helper stamps audit rows with the TARGET org (via auditRaw + ctxActor),
+// which differs from auth.orgId on the admin path.
+import { db } from './db/client';
+import { bauthInvitation, bauthMember, bauthOrganization, bauthUser } from './auth/schema';
+import { eq, and, sql } from 'drizzle-orm';
+import { ulid } from 'ulid';
+import { auditRaw, ctxActor } from './audit';
+import { sendEmail, appBaseUrl } from './email/client';
+import { renderInviteEmail } from './email/templates/invite';
+
+export const INVITE_PENDING_CAP_PER_ORG = 100;
+export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export type CreateInviteInput = {
+  orgId: string;
+  email: string;   // caller must lowercase + trim (both callers already do via zod)
+  role: 'admin' | 'member';
+  inviterUserId: string;
+};
+
+export type CreateInviteResult =
+  | {
+      ok: true;
+      id: string;
+      email: string;
+      role: 'admin' | 'member';
+      expiresAt: Date;
+      acceptUrl: string;
+      emailed: boolean;
+      emailSkipped: boolean;
+      deduped: boolean;
+    }
+  | { ok: false; code: 'already_member'; email: string }
+  | { ok: false; code: 'cap_reached'; cap: number };
+
+/** Create an invite. Best-effort email send (never throws). Audit is written
+ *  synchronously so the invite create can be traced in the timeline. */
+export async function createInvite(c: any, input: CreateInviteInput): Promise<CreateInviteResult> {
+  const { orgId, email, role, inviterUserId } = input;
+
+  // 1. Already a member? Same 409 semantics as the legacy handler.
+  const memberRows = await db.execute<any>(sql`
+    SELECT 1 FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+     WHERE m.organization_id = ${orgId} AND lower(u.email) = ${email} LIMIT 1`);
+  if ((memberRows as any[]).length > 0) return { ok: false, code: 'already_member', email };
+
+  // 2. Dedup: return the still-pending invite instead of creating a duplicate.
+  const [dupe] = await db.select().from(bauthInvitation).where(and(
+    eq(bauthInvitation.organizationId, orgId),
+    eq(bauthInvitation.email, email),
+    eq(bauthInvitation.status, 'pending'),
+  )).limit(1);
+  if (dupe) {
+    return {
+      ok: true,
+      id: dupe.id,
+      email: dupe.email,
+      role: (dupe.role as 'admin' | 'member' | null) ?? 'member',
+      expiresAt: dupe.expiresAt,
+      acceptUrl: `${appBaseUrl()}/dashboard?invite=${dupe.id}`,
+      emailed: false,
+      emailSkipped: false,
+      deduped: true,
+    };
+  }
+
+  // 3. Per-org pending cap — bounds blast radius from one org.
+  const pendingRows = await db.execute<any>(sql`
+    SELECT count(*)::int AS n FROM bauth_invitation
+     WHERE organization_id = ${orgId} AND status = 'pending'`);
+  if (Number((pendingRows as any[])[0]?.n ?? 0) >= INVITE_PENDING_CAP_PER_ORG) {
+    return { ok: false, code: 'cap_reached', cap: INVITE_PENDING_CAP_PER_ORG };
+  }
+
+  const id = `inv_${ulid()}`;
+  const expiresAt = new Date(Date.now() + INVITE_TTL_MS);
+  await db.insert(bauthInvitation).values({
+    id, organizationId: orgId, email, role, status: 'pending', expiresAt, inviterId: inviterUserId,
+  });
+
+  const acceptUrl = `${appBaseUrl()}/dashboard?invite=${id}`;
+  const { emailed, emailSkipped } = await sendInviteEmail({ inviteId: id, orgId, email, role, inviterUserId, acceptUrl });
+
+  // Audit with the TARGET org, not auth.orgId (the admin path lands here with
+  // auth.orgId = admin org, invite for a customer org). Mark the request
+  // audited so the safety-net middleware doesn't add an `unaudited_mutation`.
+  c.set('audited', true);
+  const actor = ctxActor(c);
+  await auditRaw({
+    orgId,
+    action: 'org.member_invited',
+    resourceType: 'invite',
+    resourceId: id,
+    actorUserId: actor.actorUserId,
+    apiKeyId: actor.apiKeyId,
+    actorType: actor.actorType,
+    source: actor.source,
+    ip: actor.ip,
+    metadata: { email, role, emailed, inviterUserId, impersonatedBy: actor.impersonatedBy },
+  }, { sync: true });
+
+  return { ok: true, id, email, role, expiresAt, acceptUrl, emailed, emailSkipped, deduped: false };
+}
+
+type SendArgs = { inviteId: string; orgId: string; email: string; role: 'admin' | 'member'; inviterUserId: string; acceptUrl: string };
+
+/** Render + send the invite email. Never throws; returns delivery outcome. */
+export async function sendInviteEmail(a: SendArgs): Promise<{ emailed: boolean; emailSkipped: boolean }> {
+  try {
+    const [inviter] = await db.select({ name: bauthUser.name, email: bauthUser.email })
+      .from(bauthUser).where(eq(bauthUser.id, a.inviterUserId)).limit(1);
+    const [org] = await db.select({ name: bauthOrganization.name })
+      .from(bauthOrganization).where(eq(bauthOrganization.id, a.orgId)).limit(1);
+    const { subject, html, text } = renderInviteEmail({
+      orgName: org?.name ?? 'your organization',
+      inviterName: inviter?.name || inviter?.email || 'A teammate',
+      role: a.role,
+      acceptUrl: a.acceptUrl,
+      recipientEmail: a.email,
+    });
+    const res = await sendEmail({ to: a.email, subject, html, text, category: 'org-invite' });
+    return { emailed: res.sent, emailSkipped: !!res.skipped };
+  } catch (e: any) {
+    console.warn(`[invite] email render/send failed for ${a.inviteId}: ${e?.message ?? e}`);
+    return { emailed: false, emailSkipped: false };
+  }
+}
