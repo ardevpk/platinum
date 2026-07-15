@@ -109,7 +109,7 @@ export default function Economics() {
       </div>
 
       <p className="mt-3 text-[10.5px] leading-relaxed" style={{ color: 'var(--pt-600)', maxWidth: 680 }}>
-        Per 2 vCPU · 4 GB unit, on-demand — published list pricing, Jul 2026.
+        Per 2 vCPU · 4 GB unit, on-demand, published list pricing, Jul 2026.
       </p>
     </div>
   );

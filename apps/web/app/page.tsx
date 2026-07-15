@@ -91,21 +91,12 @@ export default function Home() {
             maxWidth: 720,
             marginBottom: 14,
           }}>
-            The sandbox cloud for AI agents — every one isolated in a{' '}
-            <strong className="pt-metal" style={{ fontWeight: 600 }}>real VM</strong>, billed by the second.
+            The sandbox cloud for AI agents. Every one isolated in a{' '}
+            <strong style={{ fontWeight: 600, color: 'var(--pt-50)' }}>real VM</strong>, billed by the second.
           </p>
 
-          <p className="text-[13.5px] leading-relaxed" style={{ color: 'var(--pt-500)', maxWidth: 660, marginBottom: 22 }}>
-            Stronger isolation than Daytona containers, the same microVM class as E2B and Fly — at a{' '}
-            <strong className="pt-metal" style={{ fontWeight: 600 }}>third</strong> of their price, and a drop-in for their SDKs.
-          </p>
-
-          <div className="mb-4 text-[10px] uppercase tracking-[0.14em]" style={{ color: 'var(--pt-600)' }}>
-            <span style={{ color: 'var(--pt-500)' }}>Replaces</span>&nbsp;&nbsp; Daytona · E2B · Modal Sandboxes · Fly Machines · self-hosted Firecracker
-          </div>
-
-          <p className="text-[12.5px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 660 }}>
-            Already on E2B or Daytona? Repoint one base URL — your code runs unchanged.
+          <p className="text-[13.5px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 660 }}>
+            Stronger isolation than containers. A third of E2B and Daytona's price. Drop-in for their SDKs.
           </p>
 
           <div className="pt-frame" style={{ maxWidth: 760 }}>
@@ -116,12 +107,9 @@ export default function Home() {
         {/* ── FEATURES (3×3) ───────────────────────────────────────────── */}
         <section id="features" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-label mb-3">Features</div>
-          <h2 className="text-[22px] sm:text-[27px] leading-tight mb-2.5" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
-            <span className="pt-metal">A real VM</span> around every agent.
+          <h2 className="text-[22px] sm:text-[27px] leading-tight mb-8" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
+            <span style={{ color: 'var(--pt-50)', fontWeight: 600 }}>A real VM</span> around every agent.
           </h2>
-          <p className="text-[13px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 560 }}>
-            Not a shared container, not a syscall filter — each sandbox is its own KVM microVM: the strongest isolation for untrusted agent code, with a drop-in SDK and per-second billing.
-          </p>
 
           <div
             className="pt-frame grid pt-feature-grid"
@@ -133,15 +121,15 @@ export default function Home() {
             }}
           >
             {[
-              { n: '01', t: 'Real isolation.',           b: 'Every sandbox is its own microVM with its own kernel, fenced off by KVM in hardware. A kernel bug that would own a container never crosses the VM — untrusted agent code stays put.' },
-              { n: '02', t: 'No lateral movement.',         b: 'Sandboxes share no network. The agent reaches the host over a private socket, so there is nothing to port-scan and no path from one tenant to the next.' },
-              { n: '03', t: 'Stock kernel.',           b: 'No custom modules, no out-of-tree drivers, Secure Boot stays on. Nothing exotic to patch or audit, so your compliance story does not change.' },
-              { n: '04', t: 'Pause here, resume anywhere.',    b: 'Stop a sandbox in one region and bring it back — memory and disk intact — in another. State follows the work across the fleet, so a lost host is not lost work. 4 ms to pause.' },
-              { n: '05', t: 'Drop-in for E2B & Daytona.',               b: 'Keep your SDK. Same create call, same templateID, same /pause, /resume, /files/watch — repoint the base URL and you are on Platinum. No rewrite.' },
-              { n: '06', t: 'Agent-native.',             b: 'MCP server, OpenAPI 3.1, llms.txt, and a drop-in skill. One line wires a sandbox into Claude Code, Cursor, or Windsurf — your agent drives it, no glue code.' },
-              { n: '07', t: 'Move data, not JSON.',          b: 'Every sandbox mounts a shared folder backed by the host page cache. Push gigabytes of files in and out at disk speed instead of base64 over HTTP.' },
-              { n: '08', t: 'Tamper-proof state.',         b: 'Every snapshot is cryptographically signed. On restore we verify it byte-for-byte — a tampered memory or disk image is rejected, not resumed.' },
-              { n: '09', t: 'Add hosts in 5 seconds.',   b: 'Mint a token, pipe one install script into a fresh Ubuntu box, and it joins the fleet on its own. No Ansible, no runbook — scale out or self-host on your own metal.' },
+              { n: '01', t: 'Real isolation.',           b: 'One KVM microVM per sandbox, own kernel. A kernel exploit ends at the VM wall.' },
+              { n: '02', t: 'No lateral movement.',      b: 'No shared network. Nothing to port-scan, no path between tenants.' },
+              { n: '03', t: 'Stock kernel.',             b: 'No custom modules, no out-of-tree drivers. Secure Boot stays on.' },
+              { n: '04', t: 'Pause here, resume anywhere.', b: 'Stop in one region, resume in another. Memory and disk intact. 4 ms pause.' },
+              { n: '05', t: 'Drop-in for E2B & Daytona.', b: 'Same calls, same templateID, /pause, /resume, /files/watch. Repoint the base URL.' },
+              { n: '06', t: 'Agent-native.',             b: 'MCP server, llms.txt, OpenAPI 3.1, agent skill. One line into Claude Code, Cursor, Windsurf.' },
+              { n: '07', t: 'Move data, not JSON.',      b: 'A shared mount in every sandbox. Gigabytes at disk speed, not base64 over HTTP.' },
+              { n: '08', t: 'Tamper-proof state.',       b: 'Every snapshot signed. A tampered image is rejected, not resumed.' },
+              { n: '09', t: 'Add hosts in 5 seconds.',   b: 'One curl on fresh Ubuntu, self-registers. No Ansible. Scale out or self-host.' },
             ].map(c => (
               <div key={c.n} className="pt-cell">
                 <div className="pt-cell-num">{c.n}</div>
@@ -163,9 +151,9 @@ export default function Home() {
             }}
           >
             {[
-              { t: 'Agent fleets.',     b: 'Thousands of concurrent sessions, each in its own VM. Idle agents pause to cheap storage and wake in about a second.' },
-              { t: 'RL rollouts.',      b: 'Warm an environment once, then fork live copies in seconds. Every rollout isolated, billed by the second, discarded for free.' },
-              { t: 'AI app previews.',  b: 'Every generated app runs in a real VM with a live URL. Sleeping sandboxes wake on the first request.' },
+              { t: 'Agent fleets.',     b: 'Thousands of concurrent sessions. Idle agents pause for cents, wake in a second.' },
+              { t: 'RL rollouts.',      b: 'Warm once, fork live copies in seconds. Isolated, per-second billed, free to discard.' },
+              { t: 'AI app previews.',  b: 'Every app gets a real VM and a live URL. Sleeps, wakes on request.' },
             ].map(c => (
               <div key={c.t} className="pt-cell" style={{ minHeight: 0 }}>
                 <div className="pt-cell-title">{c.t}</div>
@@ -182,7 +170,7 @@ export default function Home() {
             <span className="pt-metal">One-third</span> the cost. Same SDK.
           </h2>
           <p className="text-[13px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            One microVM per sandbox, billed by the second — a drop-in for the E2B and Daytona SDKs at a third of their price. Move the sliders.
+            One microVM per sandbox, billed by the second. A drop-in for the E2B and Daytona SDKs at a third of their price. Move the sliders.
           </p>
           <Economics />
         </section>
@@ -194,12 +182,12 @@ export default function Home() {
             Start building.
           </h2>
           <p className="text-[13.5px] leading-relaxed mb-10" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            A drop-in for the E2B and Daytona SDKs — same calls, no rewrite. Spin one up from the CLI, the SDK, or MCP.
+            A drop-in for the E2B and Daytona SDKs. Same calls, no rewrite. Spin one up from the CLI, the SDK, or MCP.
           </p>
           <div className="grid sm:grid-cols-3" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
             {[
               { k: 'Cloud', t: 'Open the dashboard', b: 'Create a sandbox from the dashboard, CLI, or SDK.', href: '/dashboard#login', cta: 'Dashboard' },
-              { k: 'Migrate', t: 'Switch in an afternoon', b: 'Point @platinum-dev/sdk at your existing E2B or Daytona code. Same calls — nothing to rewrite.', href: '/docs', cta: 'Read the docs' },
+              { k: 'Migrate', t: 'Switch in an afternoon', b: 'Point @platinum-dev/sdk at your E2B or Daytona code. Nothing to rewrite.', href: '/docs', cta: 'Read the docs' },
               { k: 'Enterprise', t: 'Talk to us', b: 'Volume pricing, dedicated hosts, GPUs, SLAs.', href: 'mailto:hello@platinum.dev', cta: 'Get in touch' },
             ].map((c) => (
               <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
