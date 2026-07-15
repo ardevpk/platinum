@@ -4,17 +4,18 @@
 // API — exactly the leak/fallback gap this replaced). Run: `bun test src/regions.test.ts`.
 import { test, expect } from 'bun:test';
 import {
-  REGIONS, KNOWN_DATACENTERS, resolveRegionToDatacenters,
+  resolveRegionToDatacenters, listRegions,
   normalizeToPublicRegion, publicRegionForDatacenter, isPublicRegion, isKnownDatacenter,
 } from './regions';
+import { DEFAULT_REGIONS } from './regionsDefault';
 
 // The datacenters live in prod TODAY (hosts.region). If a new DC is added it
 // MUST be mapped into a public region here, or public-region placement skips it.
 const LIVE_DATACENTERS = ['fr-par', 'waw-3', 'nl-ams'];
 
 test('every public region maps to ≥1 datacenter', () => {
-  for (const [key, def] of Object.entries(REGIONS)) {
-    expect(def.datacenters.length, `region ${key} has no datacenters`).toBeGreaterThan(0);
+  for (const { key, datacenters } of listRegions()) {
+    expect(datacenters.length, `region ${key} has no datacenters`).toBeGreaterThan(0);
   }
 });
 
@@ -26,7 +27,7 @@ test('every live datacenter is mapped to a public region (none orphaned)', () =>
 });
 
 test('resolveRegionToDatacenters: public → its DCs, legacy DC → [dc], unknown/empty → null', () => {
-  expect(resolveRegionToDatacenters('eu-west')).toEqual(REGIONS['eu-west'].datacenters);
+  expect(resolveRegionToDatacenters('eu-west')).toEqual(DEFAULT_REGIONS['eu-west'].datacenters);
   expect(resolveRegionToDatacenters('fr-par')).toEqual(['fr-par']);   // legacy raw DC pin
   expect(resolveRegionToDatacenters('us-moon')).toBeNull();           // unknown → anywhere
   expect(resolveRegionToDatacenters('')).toBeNull();

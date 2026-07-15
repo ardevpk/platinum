@@ -17,6 +17,7 @@
 import { db } from './db/client';
 import { appConfig } from './db/schema';
 import { eq } from 'drizzle-orm';
+import { DEFAULT_REGIONS } from './regionsDefault';
 
 type CfgType = 'number' | 'boolean' | 'string' | 'json';
 interface CfgDef {
@@ -150,6 +151,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // hides it; min/max bound what a buyer may enter (no bonus on custom amounts).
   'billing.custom_amount':  { type: 'json',   default: { enabled: true, min_usd: 5, max_usd: 1000 },
     category: 'billing', description: 'Custom credit top-up: {"enabled":bool,"min_usd":N,"max_usd":M}. Lets buyers enter any amount in [min,max]; credited 1:1 (no bonus).' },
+  // ── placement / regions ──────────────────────────────────────────────────
+  // The public↔datacenter map used both for scheduling and for the region a user
+  // picks. Users only ever see/select the PUBLIC region; a host self-reports a raw
+  // datacenter (hosts.region) that MUST appear under exactly one region here to be
+  // placeable + to render (else its templates/sandboxes would show the raw DC).
+  // Edit to add a region or move a datacenter between regions — live, no deploy.
+  // Default seeded from code (regionsDefault.ts); blanking to {} falls back to it.
+  'placement.regions': { type: 'json', default: DEFAULT_REGIONS, category: 'placement', description: 'Public region → datacenters map: {"<region>":{"label":"...","datacenters":["<dc>",...]}}. Users pick the public region; each host self-reports a raw datacenter that must be listed under exactly one region to be reachable and to display as that region.' },
 };
 
 // Key constants so wiring code can't typo a key (a typo would silently read the
@@ -186,6 +195,7 @@ export const K = {
   BILLING_ENFORCED: 'flags.billing_enforced',
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
+  REGIONS:          'placement.regions',
 } as const;
 
 const REFRESH_MS = 20_000;
@@ -224,7 +234,7 @@ export function startConfigRefresh(): void {
   setInterval(() => { void loadConfig(); }, REFRESH_MS).unref();
 }
 
-function effective(key: string): number | boolean | string {
+function effective(key: string): number | boolean | string | object {
   const def = REGISTRY[key];
   if (!def) throw new Error(`config: unknown key '${key}' (not in REGISTRY)`); // programmer error; keys are constants
   return cache.has(key) ? (cache.get(key) as any) : def.default;

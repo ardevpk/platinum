@@ -1,37 +1,41 @@
 // Public regions → internal datacenters. The top of the placement hierarchy:
-//   public region (eu-west)  →  datacenters (fr-par, waw-3)  →  families (per-DC
-//   CPU-compat groups)  →  hosts.
+//   public region (eu-west)  →  datacenters (fr-par, waw-3, nl-ams)  →  families
+//   (per-DC CPU-compat groups)  →  hosts.
 //
-// Why this exists: we were leaking raw datacenter codes (fr-par, waw-3) as the
-// "region" a caller picks, with NO grouping — so a template pinned to a full DC
-// 503'd instead of falling back to a sibling DC in the same region (QA #6). A
-// public region maps to one-or-more datacenters; the scheduler places on ANY of
-// them with capacity, so a single DC running hot is invisible to users.
+// Users pick a STANDARDIZED public region and NEVER see raw datacenter codes; a
+// region maps to one-or-more DCs and the scheduler places on ANY of them with
+// capacity, so a single DC running hot is invisible to users.
 //
-// This registry is the ONLY place the public↔datacenter mapping lives. Adding a
-// datacenter = add its code to a region's `datacenters` (a guard test asserts
-// every live host's DC is mapped to some public region, so a new DC can never
-// be silently orphaned from placement). Capacity fallback is structural: a
-// region IS a set of DCs.
+// The map is ADMIN-EDITABLE LIVE via app_config key `placement.regions`
+// (K.REGIONS) in the generic admin Config panel — add a region, or move a
+// datacenter between regions, with NO deploy. DEFAULT_REGIONS (in ./regionsDefault,
+// a leaf module so config.ts can seed the default without a config↔regions import
+// cycle) is the code fallback used when the key is unset or blanked to {}. Every
+// helper below reads the live map through the config cache (a cheap Map lookup)
+// and stays SYNCHRONOUS — the scheduler hot path is unchanged.
+import { DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
+import { cfgJson, K } from './config';
 
-export interface RegionDef {
-  label: string;
-  datacenters: string[]; // internal DC codes (hosts.region values)
+export type { RegionDef };
+
+// The current map: the live app_config value, or the code default if unset/empty.
+// The empty-object guard means an admin can't accidentally break ALL placement by
+// blanking the key to {} — it falls back to DEFAULT_REGIONS.
+function getRegions(): Record<string, RegionDef> {
+  const m = cfgJson<Record<string, RegionDef>>(K.REGIONS);
+  return m && typeof m === 'object' && Object.keys(m).length ? m : DEFAULT_REGIONS;
 }
 
-// Launch set. The EU datacenters pool under one public region so a caller picking
-// eu-west gets any of them with automatic fallback. nl-ams (Scaleway Amsterdam,
-// AMS-2) is the prod cluster's DC — callers pick `eu-west`, never the raw DC. Add
-// us-east / etc. here as datacenters come online.
-export const REGIONS: Record<string, RegionDef> = {
-  'eu-west': { label: 'EU West', datacenters: ['fr-par', 'waw-3', 'nl-ams'] },
-};
+// Valid public region keys — for API validation + "unknown region" error messages.
+export const regionKeys = (): string[] => Object.keys(getRegions());
 
 // Every internal DC code that belongs to some public region.
-export const KNOWN_DATACENTERS = [...new Set(Object.values(REGIONS).flatMap((r) => r.datacenters))];
+export const knownDatacenters = (): string[] =>
+  [...new Set(Object.values(getRegions()).flatMap((r) => r.datacenters))];
 
-export const isPublicRegion = (s: string): boolean => Object.prototype.hasOwnProperty.call(REGIONS, s);
-export const isKnownDatacenter = (s: string): boolean => KNOWN_DATACENTERS.includes(s);
+export const isPublicRegion = (s: string): boolean =>
+  Object.prototype.hasOwnProperty.call(getRegions(), s);
+export const isKnownDatacenter = (s: string): boolean => knownDatacenters().includes(s);
 
 // Resolve a requested region to the set of datacenter codes to place on:
 //   public region        → its datacenters (fallback across them)
@@ -39,8 +43,9 @@ export const isKnownDatacenter = (s: string): boolean => KNOWN_DATACENTERS.inclu
 //   null / empty / unknown→ null                 (anywhere — fail-open placement)
 export function resolveRegionToDatacenters(input: string | null | undefined): string[] | null {
   if (!input) return null;
-  if (REGIONS[input]) return REGIONS[input].datacenters;
-  if (isKnownDatacenter(input)) return [input];
+  const R = getRegions();
+  if (R[input]) return R[input].datacenters;
+  if (knownDatacenters().includes(input)) return [input];
   return null;
 }
 
@@ -48,7 +53,7 @@ export function resolveRegionToDatacenters(input: string | null | undefined): st
 // Falls back to the DC code itself for an unmapped DC (never throws / hides it).
 export function publicRegionForDatacenter(dc: string | null | undefined): string | null {
   if (!dc) return null;
-  for (const [pub, def] of Object.entries(REGIONS)) if (def.datacenters.includes(dc)) return pub;
+  for (const [pub, def] of Object.entries(getRegions())) if (def.datacenters.includes(dc)) return pub;
   return dc;
 }
 
@@ -57,10 +62,11 @@ export function publicRegionForDatacenter(dc: string | null | undefined): string
 // fallback across its whole region. Unknown → null (anywhere). Used at create.
 export function normalizeToPublicRegion(input: string | null | undefined): string | null {
   if (!input) return null;
-  if (REGIONS[input]) return input;
-  if (isKnownDatacenter(input)) return publicRegionForDatacenter(input);
+  const R = getRegions();
+  if (R[input]) return input;
+  if (knownDatacenters().includes(input)) return publicRegionForDatacenter(input);
   return null;
 }
 
 export const listRegions = () =>
-  Object.entries(REGIONS).map(([key, d]) => ({ key, label: d.label, datacenters: d.datacenters }));
+  Object.entries(getRegions()).map(([key, d]) => ({ key, label: d.label, datacenters: d.datacenters }));
