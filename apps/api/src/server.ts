@@ -103,8 +103,14 @@ app.onError((err: any, c: any) => {
   const path = (() => { try { return new URL(c.req.url).pathname; } catch { return c.req.path ?? '?'; } })();
   if (err?.name === 'ZodError') {
     // All 400-class responses now share the same shape: {error, code, ...}.
-    // Issues array is the per-field zod detail.
-    return c.json({ error: 'invalid request body', code: 'bad_request', issues: err.issues ?? null }, 400);
+    // The top-level `error` is a human-readable rendering of the FIRST issue
+    // ("disk_gb: Number must be less than or equal to 100") rather than a
+    // generic "invalid request body" — one choke point covers every .parse()
+    // route. `issues` keeps the full per-field zod detail for programmatic use.
+    const first = err.issues?.[0];
+    const field = first?.path?.length ? first.path.join('.') : '';
+    const msg = first ? (field ? `${field}: ${first.message}` : first.message) : 'invalid request body';
+    return c.json({ error: msg, code: 'bad_request', issues: err.issues ?? null }, 400);
   }
   // Bun / SyntaxError from c.req.json() on bad payload — caller's bug, not ours.
   const m = String(err?.message || err);
@@ -879,14 +885,15 @@ app.get('/v1/regions', async (c) => {
   const { cpuAllocRatio, hostCpuRefusePct } = await import('./scheduler');
   const ratio = cpuAllocRatio();
   const refuse = hostCpuRefusePct();
-  // `hosts` counts only AVAILABLE hosts — ones that would pass placement for a
-  // minimal (1 vCPU / 512 MB) sandbox right now: ready, CP-reachable, fresh
-  // heartbeat, under the cpu-refuse saturation gate, and not capacity-full.
-  // Mirrors the scheduler's cand WHERE so the picker never offers a region we'd
-  // then 503 on. Previously this counted ALL ready hosts, so an unreachable DC
-  // (e.g. waw-3 with a mismatched mTLS proxy cert) or a fully-packed region
-  // still showed as selectable and dead-ended the user. `readyHosts` is kept
-  // alongside for admin/diagnostics (ready-but-not-available = a real signal).
+  // We compute an AVAILABLE-host count per DC purely to decide, server-side,
+  // whether a public region is selectable at all — a host that would pass
+  // placement for a minimal (1 vCPU / 512 MB) sandbox right now: ready,
+  // CP-reachable, fresh heartbeat, under the cpu-refuse saturation gate, and not
+  // capacity-full. Mirrors the scheduler's cand WHERE so the picker never offers
+  // a region we'd then 503 on. This count (and the raw datacenter codes) NEVER
+  // leave the server: the client response below exposes only { region, label,
+  // gpuAvailable } — how many hosts we run, and in which datacenters, is not the
+  // customer's business. Operators see real numbers via /internal/admin/*.
   const r = await db.execute(sqlExpr`
     SELECT region AS dc,
            COUNT(*) FILTER (
@@ -905,16 +912,18 @@ app.get('/v1/regions', async (c) => {
      GROUP BY region
   `);
   const byDc = new Map((r as any[]).map((x) => [x.dc, x]));
-  const out = listRegions().map((reg) => {
-    let hosts = 0, readyHosts = 0, gpuTotal = 0, gpuAllocated = 0;
-    const datacenters = reg.datacenters.map((dc) => {
+  const out = listRegions().flatMap((reg) => {
+    // Sum the region's DCs only to gate selectability + advertise GPU as a
+    // boolean. We intentionally return NO host/DC counts and NO raw DC codes.
+    let available = 0, gpuTotal = 0;
+    for (const dc of reg.datacenters) {
       const x = byDc.get(dc);
-      hosts += x?.hosts ?? 0; readyHosts += x?.ready_hosts ?? 0;
-      gpuTotal += x?.gpu_total ?? 0; gpuAllocated += x?.gpu_allocated ?? 0;
-      return { datacenter: dc, hosts: x?.hosts ?? 0, readyHosts: x?.ready_hosts ?? 0 };
-    });
-    return { region: reg.key, label: reg.label, hosts, readyHosts, gpuTotal, gpuAllocated, datacenters };
-  }).filter((reg) => reg.hosts > 0);
+      available += x?.hosts ?? 0;
+      gpuTotal  += x?.gpu_total ?? 0;
+    }
+    if (available <= 0) return []; // no placeable host right now → hide the region
+    return [{ region: reg.key, label: reg.label, gpuAvailable: gpuTotal > 0 }];
+  });
   return c.json(out);
 });
 
@@ -930,10 +939,11 @@ app.get('/v1/gpu/capacity', async (c) => {
      WHERE state = 'ready'
   `);
   const row = (r as any[])[0] ?? { gpu_total: 0, gpu_allocated: 0, gpu_hosts: 0 };
+  // GPU *units* free/total is a legit sizing signal; the host COUNT (gpu_hosts)
+  // is fleet topology and is deliberately not returned to clients.
   return c.json({
     gpuTotal: row.gpu_total, gpuAllocated: row.gpu_allocated,
     gpuFree: Math.max(row.gpu_total - row.gpu_allocated, 0),
-    gpuHosts: row.gpu_hosts,
   });
 });
 
@@ -973,12 +983,14 @@ app.get('/v1/capacity', async (c) => {
   `);
   const row = (r as any[])[0] ?? {};
   const toN = (v: any) => Number(v ?? 0);
+  // Aggregate free/total + max-single-host slot are legit sizing signals. The
+  // explicit fleet host COUNT (row.hosts / gpu_hosts) is topology we don't hand
+  // to customers — operators read it from /internal/admin/capacity.json.
   return c.json({
-    hosts: toN(row.hosts),
     cpu:  { total: toN(row.cpu_total),  free: Math.max(toN(row.cpu_total)  - toN(row.cpu_alloc),  0), maxOneHost: toN(row.cpu_max_one_host) },
     ramMb:{ total: toN(row.ram_total_mb), free: Math.max(toN(row.ram_total_mb) - toN(row.ram_alloc_mb), 0), maxOneHost: toN(row.ram_max_one_host_mb) },
     diskGb:{ total: toN(row.disk_total_gb), free: Math.max(toN(row.disk_total_gb) - toN(row.disk_alloc_gb), 0), maxOneHost: toN(row.disk_max_one_host_gb) },
-    gpu:  { total: toN(row.gpu_total), free: Math.max(toN(row.gpu_total) - toN(row.gpu_alloc), 0), maxOneHost: toN(row.gpu_max_one_host), hosts: toN(row.gpu_hosts) },
+    gpu:  { total: toN(row.gpu_total), free: Math.max(toN(row.gpu_total) - toN(row.gpu_alloc), 0), maxOneHost: toN(row.gpu_max_one_host) },
   });
 });
 

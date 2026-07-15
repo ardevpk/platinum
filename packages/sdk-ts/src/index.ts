@@ -244,12 +244,9 @@ export type WatchEvent =
 
 export interface RegionInfo {
   region: string;
-  hosts: number;
   label?: string;
-  readyHosts?: number;
-  gpuTotal?: number;
-  gpuAllocated?: number;
-  datacenters?: unknown[];
+  /** True if the region has GPU capacity. Host/DC counts are not exposed. */
+  gpuAvailable?: boolean;
 }
 
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base

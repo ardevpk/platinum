@@ -113,8 +113,11 @@ export const COMPONENTS: Record<string, JSON> = {
   },
   Region: {
     type: 'object',
-    properties: { region: { type: 'string' }, hosts: { type: 'integer' } },
-    required: ['region', 'hosts'],
+    properties: {
+      region: { type: 'string' }, label: { type: 'string' },
+      gpuAvailable: { type: 'boolean' },
+    },
+    required: ['region'],
   },
   TemplateInfo: {
     type: 'object',
