@@ -21,6 +21,7 @@ import {
   ChevronRight, Cpu, MemoryStick, HardDrive,
   Gauge, AlertTriangle, AlertCircle, CheckCircle2, Users,
   ShieldOff, SlidersHorizontal, Truck, Search, Sun, Moon, Monitor,
+  Mail, Send, Copy, Plus,
 } from 'lucide-react';
 import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
@@ -2617,6 +2618,266 @@ const ProfitabilityView = ({ token }) => {
     </div>`;
 };
 
+// ── INVITES ────────────────────────────────────────────────────────────────
+// Beta admission panel. Admin picks an existing org (or types a new one) and
+// an email; backend creates the bauth_invitation row and Mailtraps the invite.
+// Expected pending count is small (dozens, not thousands) so no aggressive
+// polling — 15s refresh keeps the tab live without burning quota.
+
+// Client-side "expired" derivation — the API keeps expired invites in
+// status='pending' until an admin acts, so the badge is computed on the fly.
+const inviteEffectiveStatus = (inv) => {
+  if (inv.status === 'pending' && inv.expiresAt && new Date(inv.expiresAt).getTime() < Date.now()) return 'expired';
+  return inv.status;
+};
+// Map invite states onto the existing stateColour() palette so badges match
+// the rest of the panel: pending=amber, accepted=green, expired=red, revoked=mut.
+const INVITE_BADGE_ALIAS = {
+  pending:  'pending',      // b-stop (amber)
+  accepted: 'done',         // b-run  (green)
+  expired:  'failed',       // b-err  (red)
+  cancelled:'stopped',      // b-mut  (grey)
+  rejected: 'stopped',      // b-mut  (grey)
+};
+
+const InviteRoleSelect = ({ value, onChange }) => html`
+  <${Select} value=${value} onChange=${(e) => onChange(e.target.value)} style=${{ width: 'auto' }}>
+    <option value="member">member</option>
+    <option value="admin">admin</option>
+  <//>`;
+
+// Combobox: search existing orgs OR type a new org name to create on submit.
+// Uses /internal/admin/orgs/search?q= (added alongside the invite endpoints).
+const OrgPicker = ({ token, mode, setMode, orgId, setOrgId, orgName, setOrgName }) => {
+  const [q, setQ] = useState('');
+  const dq = useDebounced(q, 200);
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(false);
+  useEffect(() => {
+    if (mode !== 'existing') return;
+    setLoading(true);
+    apiJSON(`/internal/admin/orgs/search?q=${encodeURIComponent(dq)}&limit=20`, token)
+      .then((r) => setRows(Array.isArray(r) ? r : []))
+      .catch(() => setRows([]))
+      .finally(() => setLoading(false));
+  }, [dq, mode, token]);
+  const selected = rows.find((r) => r.id === orgId);
+  return html`
+    <div class="space-y-2">
+      <div class="flex gap-1 text-[11px]">
+        <button onClick=${() => setMode('existing')}
+          class=${`px-2 py-1 border ${mode === 'existing' ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'}`}>existing org</button>
+        <button onClick=${() => setMode('new')}
+          class=${`px-2 py-1 border ${mode === 'new' ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'}`}>+ new org</button>
+      </div>
+      ${mode === 'existing' ? html`
+        <div class="search-wrap">
+          <${Search} />
+          <input value=${q} onChange=${(e) => setQ(e.target.value)} placeholder="search orgs by name or slug…" class="input" />
+        </div>
+        <div class="border border-zinc-800 max-h-56 overflow-y-auto divide-y divide-zinc-900">
+          ${loading ? html`<div class="p-3 text-center"><${Spinner} /></div>` :
+            rows.length === 0 ? html`<div class="p-3 text-[11px] text-zinc-500 text-center">no orgs match</div>` :
+            rows.map((r) => html`
+              <button key=${r.id} onClick=${() => setOrgId(r.id)}
+                class=${`w-full text-left px-3 py-2 flex items-center justify-between text-[11px] transition ${orgId === r.id ? 'bg-brand-500/10 text-brand-400' : 'text-zinc-300 hover:bg-zinc-900'}`}>
+                <span class="truncate">${r.name} <span class="text-zinc-600">· ${r.slug}</span></span>
+                ${orgId === r.id ? html`<${CheckCircle2} className="w-3 h-3" strokeWidth=${1.5} />` : null}
+              </button>`)}
+        </div>
+        ${selected ? html`<div class="text-[10px] text-zinc-500 tracking-wider uppercase">selected: <span class="text-zinc-300">${selected.name}</span> <span class="font-mono">${selected.id}</span></div>` : null}
+      ` : html`
+        <${Input} value=${orgName} onChange=${(e) => setOrgName(e.target.value)}
+          placeholder="new org name (e.g. Acme Inc)" autoFocus />
+        <div class="text-[10px] text-zinc-500">a fresh org is created; the invitee becomes its first member on accept.</div>
+      `}
+    </div>`;
+};
+
+const InviteCreateModal = ({ token, onClose, onCreated }) => {
+  const [email, setEmail] = useState('');
+  const [role, setRole] = useState('member');
+  const [mode, setMode] = useState('existing');
+  const [orgId, setOrgId] = useState('');
+  const [orgName, setOrgName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [ok, setOk]   = useState(null);
+  const submit = async () => {
+    setErr('');
+    const e = email.trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e)) return setErr('invalid email');
+    if (mode === 'existing' && !orgId) return setErr('pick an org (or switch to "+ new org")');
+    if (mode === 'new' && !orgName.trim()) return setErr('name the new org');
+    const body = { email: e, role, ...(mode === 'existing' ? { orgId } : { orgName: orgName.trim() }) };
+    setBusy(true);
+    try {
+      const r = await apiFetch('/internal/admin/invites', token, { method: 'POST', body: JSON.stringify(body) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { setErr(j?.error || `${r.status}`); return; }
+      setOk(j);
+      onCreated?.();
+    } catch (e) { setErr(String(e?.message ?? e)); }
+    finally { setBusy(false); }
+  };
+  if (ok) return html`
+    <${Modal} title="invite created" onClose=${onClose}>
+      <div class="p-5 space-y-3 text-xs">
+        <div class="flex items-start gap-2 text-emerald-400">
+          <${CheckCircle2} className="w-4 h-4 mt-[1px]" strokeWidth=${1.5} />
+          <div>
+            ${ok.emailed
+              ? html`<div>emailed to <span class="text-zinc-200">${ok.email}</span>.</div>`
+              : ok.emailSkipped
+                ? html`<div>invite saved (mail provider not configured — share the link).</div>`
+                : html`<div>invite saved (email send failed — share the link).</div>`}
+            ${ok.orgCreated ? html`<div class="text-zinc-500 mt-1">new org created · <span class="font-mono">${ok.orgId}</span></div>` : null}
+            ${ok.deduped ? html`<div class="text-amber-400 mt-1">already-pending invite reused (dedup).</div>` : null}
+          </div>
+        </div>
+        <div class="border border-zinc-800 p-3 space-y-1.5">
+          <div class="text-[10px] text-zinc-500 uppercase tracking-wider">accept link</div>
+          <div class="font-mono text-[11px] text-zinc-300 break-all">${ok.acceptUrl}</div>
+          <button onClick=${() => { navigator.clipboard?.writeText(ok.acceptUrl); }}
+            class="text-[11px] text-brand-400 hover:text-brand-300 inline-flex items-center gap-1">
+            <${Copy} className="w-3 h-3" strokeWidth=${1.5} /> copy
+          </button>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <${Btn} variant="subtle" onClick=${onClose}>close<//>
+        </div>
+      </div>
+    <//>`;
+  return html`
+    <${Modal} title="new invite" onClose=${onClose}>
+      <div class="p-5 space-y-4 text-xs">
+        <${Field} label="email">
+          <${Input} type="email" value=${email} onChange=${(e) => setEmail(e.target.value)}
+            placeholder="person@example.com" autoFocus />
+        <//>
+        <${Field} label="role in org">
+          <${InviteRoleSelect} value=${role} onChange=${setRole} />
+        <//>
+        <${Field} label="destination org" hint="admins must pick an org — no default is created">
+          <${OrgPicker} token=${token} mode=${mode} setMode=${setMode}
+            orgId=${orgId} setOrgId=${setOrgId} orgName=${orgName} setOrgName=${setOrgName} />
+        <//>
+        ${err ? html`<div class="text-red-400 text-[11px]">${err}</div>` : null}
+        <div class="flex justify-end gap-2 pt-1">
+          <${Btn} variant="subtle" onClick=${onClose} disabled=${busy}>cancel<//>
+          <${Btn} variant="primary" onClick=${submit} disabled=${busy}>
+            ${busy ? html`<${Spinner} />` : html`<${Send} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} />`}
+            send invite
+          <//>
+        </div>
+      </div>
+    <//>`;
+};
+
+const InvitesTab = ({ token }) => {
+  const [statusFilter, setStatusFilter] = useState('pending');
+  const [q, setQ] = useState('');
+  const dq = useDebounced(q, 300);
+  const [limit, setLimit] = useState(50);
+  const [offset, setOffset] = useState(0);
+  const [creating, setCreating] = useState(false);
+  const [busyRow, setBusyRow] = useState('');
+  useEffect(() => { setOffset(0); }, [dq, statusFilter, limit]);
+  const { data, err, loading, reload } = usePaginated('/internal/admin/invites', token,
+    { limit, offset, q: dq, extra: { status: statusFilter === 'all' || statusFilter === 'expired' ? '' : statusFilter } }, 15000);
+  // "expired" is a client-side derived view — the API stores expired invites as
+  // status='pending' with expires_at in the past.
+  const filteredRows = statusFilter === 'expired'
+    ? (data.rows || []).filter((r) => inviteEffectiveStatus(r) === 'expired')
+    : (data.rows || []);
+  const totalForPager = statusFilter === 'expired' ? filteredRows.length : data.total;
+
+  const resend = async (inv) => {
+    setBusyRow(inv.id);
+    try {
+      const r = await apiFetch(`/internal/admin/invites/${encodeURIComponent(inv.id)}/resend`, token, { method: 'POST' });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) await uiAlert({ title: 'resend failed', body: j?.error || `${r.status}`, tone: 'danger' });
+      else await uiAlert({ title: 'resent', body: j.emailed ? `emailed to ${inv.email}` : 'email skipped (provider not configured — share the link)', tone: 'success' });
+    } finally { setBusyRow(''); reload(); }
+  };
+  const revoke = async (inv) => {
+    if (!(await uiConfirm({
+      title: 'revoke invite?', subtitle: inv.email,
+      body: `${inv.email} will no longer be able to accept this invite. This does NOT remove them if they've already accepted.`,
+      confirmLabel: 'revoke', tone: 'danger',
+    }))) return;
+    setBusyRow(inv.id);
+    try {
+      const r = await apiFetch(`/internal/admin/invites/${encodeURIComponent(inv.id)}`, token, { method: 'DELETE' });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); await uiAlert({ title: 'revoke failed', body: j?.error || `${r.status}`, tone: 'danger' }); }
+    } finally { setBusyRow(''); reload(); }
+  };
+  const copyLink = (inv) => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const url = `${origin}/dashboard?invite=${inv.id}`;
+    navigator.clipboard?.writeText(url);
+  };
+
+  const STATES = ['all', 'pending', 'accepted', 'expired', 'cancelled'];
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex flex-wrap items-center gap-3">
+        <div class="search-wrap flex-1 max-w-md min-w-[240px]">
+          <${Search} />
+          <input value=${q} onChange=${(e) => setQ(e.target.value)}
+                 placeholder="search email…" class="input" />
+        </div>
+        <div class="flex gap-1">
+          ${STATES.map((s) => html`
+            <button key=${s} onClick=${() => setStatusFilter(s)}
+              class=${`px-2 py-1 text-[11px] border ${statusFilter === s ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'}`}>
+              ${s}
+            </button>`)}
+        </div>
+        <div class="ml-auto">
+          <${Btn} variant="primary" onClick=${() => setCreating(true)}>
+            <${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} /> new invite
+          <//>
+        </div>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && (data.rows || []).length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        filteredRows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no invites match.</div>` : html`
+        <div class="overflow-x-auto">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>email</th><th>org</th><th>role</th><th>status</th><th>expires</th><th>invited by</th><th class="text-right pr-3">actions</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">${filteredRows.map((inv) => {
+            const eff = inviteEffectiveStatus(inv);
+            const pending = eff === 'pending';
+            return html`
+            <tr key=${inv.id}>
+              <td class="text-zinc-200">${inv.email}</td>
+              <td class="text-zinc-400">
+                <div class="truncate">${inv.orgName || inv.organizationId}</div>
+                ${inv.orgSlug ? html`<div class="text-[10px] text-zinc-600 font-mono">${inv.orgSlug}</div>` : null}
+              </td>
+              <td class="text-zinc-400">${inv.role ?? 'member'}</td>
+              <td><${Badge} state=${INVITE_BADGE_ALIAS[eff] || 'stopped'}>${eff}<//></td>
+              <td class="text-zinc-500 tabular-nums">${pending ? ageStr(inv.expiresAt) : (eff === 'expired' ? 'expired' : '—')}</td>
+              <td class="text-zinc-500 truncate max-w-[180px]" title=${inv.inviterEmail}>${inv.inviterName || inv.inviterEmail || '—'}</td>
+              <td class="text-right pr-2 whitespace-nowrap">
+                <${IconBtn} icon=${Copy}    label="copy accept link" onClick=${() => copyLink(inv)} disabled=${busyRow === inv.id} />
+                <${IconBtn} icon=${RefreshCw} label="resend email"    onClick=${() => resend(inv)}   disabled=${!pending || busyRow === inv.id} loading=${busyRow === inv.id} />
+                <${IconBtn} icon=${Trash2}  label="revoke"            tone="danger" onClick=${() => revoke(inv)} disabled=${!pending || busyRow === inv.id} />
+              </td>
+            </tr>`;
+          })}</tbody>
+        </table></div>`}
+      ${statusFilter !== 'expired' && html`<${Pager} total=${totalForPager} offset=${offset} limit=${limit}
+        has_more=${data.has_more} onOffset=${setOffset} onLimit=${setLimit} />`}
+      ${creating ? html`<${InviteCreateModal} token=${token} onClose=${() => setCreating(false)}
+        onCreated=${() => { setCreating(false); reload(); }} />` : null}
+    </div>`;
+};
+
 const NAV = [
   { id: 'overview',      label: 'overview',      icon: Gauge },
   { id: 'fleet',         label: 'fleet',         icon: Server, subs: [
@@ -2626,6 +2887,7 @@ const NAV = [
   { id: 'workloads',     label: 'compute units', icon: Box },
   { id: 'orgs',          label: 'orgs',          icon: Users, subs: [
     { id: 'activity',  label: 'activity' },
+    { id: 'invites',   label: 'invites' },
     { id: 'tiers',     label: 'tiers · limits' },
     { id: 'flags',     label: 'flags' },
     { id: 'billing',   label: 'billing' },
@@ -2684,6 +2946,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
           : html`<${Card} title="hosts"><${HostsTab} hosts=${data?.hosts || []} token=${token} onAddHost=${() => setShowAddHost(true)} onScaleway=${() => setShowScaleway(true)} /><//>`;
       case 'workloads': return html`<${Card} title="compute units · all orgs"><${SandboxesTab} token=${token} onShell=${setShellTarget} onCreate=${() => setShowNewSbx(true)} /><//>`;
       case 'orgs':
+        if (activeSub === 'invites') return html`<${Card} title="beta invites · admin"><${InvitesTab} token=${token} /><//>`;
         if (activeSub === 'tiers')   return html`<${Card} title="orgs · tiers + per-org limits"><${OrgTiersView} token=${token} /><//>`;
         if (activeSub === 'flags')   return html`<${Card} title="orgs · billing + feature flags"><${OrgsView} token=${token} /><//>`;
         if (activeSub === 'billing') return html`<${Card} title="billing · per-org usage, last 24h"><${BillingView} token=${token} /><//>`;
