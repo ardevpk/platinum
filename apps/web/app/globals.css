@@ -519,37 +519,79 @@ body:has(.pt-light) { background: #ffffff; }
  * their dark/white text already contrasts on the saturated background. */
 
 /* ── Received-invites banner ────────────────────────────────────────────────
- * A platinum-purple call-to-action that surfaces org invitations addressed to
- * the signed-in user. It PULSES (glows) while there are invites the user hasn't
- * opened yet; once opened the glow stops and it settles to a quiet hairline rim.
- * Purple is hard-coded (not the brand token) because the dashboard's dark brand
- * ramp is grey — this accent should read purple in both themes. */
+ * Surfaces org invitations addressed to the signed-in user (from the
+ * "Invite Banner" Claude Design project). Quiet translucent accent instead of
+ * a filled gradient: hairline purple border + faint tinted fill, sharp edges
+ * like every other frame. Breathes a soft outer glow while there are unseen
+ * invites; once the panel is opened it settles to a muted hairline. Purple is
+ * hard-coded (not the brand token) because the dashboard's dark brand ramp is
+ * grey — this accent should read purple in both themes. */
 @keyframes pt-invite-glow {
-  0%, 100% { box-shadow: 0 0 0 1px rgba(124, 58, 237, .45), 0 0 6px rgba(124, 58, 237, .12); }
-  50%      { box-shadow: 0 0 0 1px rgba(139, 92, 246, .70), 0 0 12px rgba(124, 58, 237, .25); }
+  0%, 100% { box-shadow: 0 0 8px 0 rgba(139, 92, 246, .10); }
+  50%      { box-shadow: 0 0 0 1px rgba(139, 92, 246, .16), 0 0 12px 1px rgba(139, 92, 246, .20); }
 }
 .invite-banner {
-  background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 50%, #6d28d9 100%);
-  color: #ffffff;
-  border: 0;
-  border-radius: 8px;
-  transition: box-shadow .25s ease, transform .12s ease, filter .12s ease;
-  box-shadow: 0 0 0 1px rgba(124, 58, 237, .40);
+  --inv-accent: #8b5cf6;
+  --inv-text: #c9c4d8;
+  --inv-cta: rgba(139, 92, 246, .75);
+  background: rgba(139, 92, 246, .10);
+  color: var(--inv-text);
+  border: 1px solid rgba(139, 92, 246, .30);
+  transition: border-color .25s ease, box-shadow .25s ease, background .12s ease;
 }
-.invite-banner:hover { filter: brightness(1.06); }
+button.invite-banner { cursor: pointer; }
+.invite-banner:hover { background: rgba(139, 92, 246, .14); }
 .invite-banner:active { transform: translateY(1px); }
 .invite-banner:focus-visible { outline: 2px solid #a78bfa; outline-offset: 2px; }
 /* glowing = there are unseen invites */
-.invite-banner.is-new { animation: pt-invite-glow 2.6s ease-in-out infinite; }
-@media (prefers-reduced-motion: reduce) {
-  .invite-banner.is-new { animation: none; box-shadow: 0 0 0 1px rgba(139, 92, 246, .70), 0 0 8px rgba(124, 58, 237, .2); }
+.invite-banner.is-new {
+  --inv-text: #e6e1f5;
+  --inv-cta: #a78bfa;
+  border-color: rgba(139, 92, 246, .55);
+  animation: pt-invite-glow 2.6s ease-in-out infinite;
 }
-/* the small count pip on the banner */
+@media (prefers-reduced-motion: reduce) {
+  .invite-banner.is-new { animation: none; box-shadow: 0 0 10px 0 rgba(139, 92, 246, .16); }
+}
+/* the count pip — a square hairline chip, matching the frame language */
 .invite-pip {
   display: inline-flex; align-items: center; justify-content: center;
-  min-width: 18px; height: 18px; padding: 0 5px;
-  border-radius: 999px; background: rgba(255, 255, 255, .22);
-  font-size: 11px; font-weight: 600; line-height: 1; color: #ffffff;
+  min-width: 24px; height: 24px; padding: 0 6px;
+  border: 1px solid rgba(139, 92, 246, .40); background: rgba(139, 92, 246, .12);
+  font-size: 12px; font-weight: 600; line-height: 1; color: var(--inv-cta, #a78bfa);
+}
+/* accent action chip — the banner's "Review →" affordance and the Join button
+ * in the invitations panel. Bordered, uppercase, tracked: btn-secondary's
+ * shape in the invite accent. */
+.invite-cta {
+  display: inline-flex; align-items: center; justify-content: center; gap: .4rem;
+  padding: 8px 14px; border: 1px solid rgba(139, 92, 246, .45);
+  background: rgba(139, 92, 246, .12); color: var(--inv-cta, #a78bfa);
+  font-family: inherit; font-size: 12px; letter-spacing: .14em; text-transform: uppercase;
+  cursor: pointer; box-sizing: border-box;
+  transition: background .12s ease, color .12s ease, border-color .12s ease;
+}
+.invite-cta:hover:not(:disabled),
+.invite-banner:hover .invite-cta {
+  background: rgba(139, 92, 246, .22); color: #cfc2ff; border-color: rgba(139, 92, 246, .65);
+}
+.invite-cta:disabled { opacity: .5; cursor: not-allowed; }
+.invite-cta:focus-visible { outline: 2px solid #a78bfa; outline-offset: 2px; }
+
+/* light theme — same hairline construction, deeper purple for contrast */
+.pt-light .invite-banner {
+  --inv-text: #4c4470;
+  --inv-cta: #6d28d9;
+  background: rgba(124, 58, 237, .06);
+  border-color: rgba(124, 58, 237, .30);
+}
+.pt-light .invite-banner:hover { background: rgba(124, 58, 237, .10); }
+.pt-light .invite-banner.is-new { --inv-text: #3b2f66; --inv-cta: #6d28d9; border-color: rgba(124, 58, 237, .50); }
+.pt-light .invite-pip { border-color: rgba(124, 58, 237, .35); background: rgba(124, 58, 237, .08); }
+.pt-light .invite-cta { border-color: rgba(124, 58, 237, .40); background: rgba(124, 58, 237, .08); color: #6d28d9; }
+.pt-light .invite-cta:hover:not(:disabled),
+.pt-light .invite-banner:hover .invite-cta {
+  background: rgba(124, 58, 237, .16); color: #5b21b6; border-color: rgba(124, 58, 237, .60);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════

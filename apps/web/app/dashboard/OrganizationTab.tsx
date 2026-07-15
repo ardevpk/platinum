@@ -387,7 +387,7 @@ function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
                         <button
                           onClick={() => onJoin(inv)}
                           disabled={busy}
-                          className="invite-banner text-[12px] px-3 py-1.5 font-medium"
+                          className="invite-cta"
                         >
                           {busy ? 'Joining…' : 'Join'}
                         </button>
@@ -657,17 +657,17 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           type="button"
           onClick={openInvitesPanel}
           aria-label={`Review ${received.length} organization invitation${received.length === 1 ? '' : 's'}`}
-          className={'invite-banner w-full flex items-center justify-between gap-3 px-4 py-3 mb-4 text-left' + (hasNewInvites ? ' is-new' : '')}
+          className={'invite-banner w-full flex items-center justify-between gap-4 px-4 py-2.5 mb-4 text-left' + (hasNewInvites ? ' is-new' : '')}
         >
-          <span className="flex items-center gap-2.5 min-w-0">
+          <span className="flex items-center gap-3 min-w-0">
             <span className="invite-pip">{received.length}</span>
-            <span className="text-[13px] font-medium truncate">
+            <span className="text-[13px] truncate">
               {received.length === 1
                 ? `${received[0].orgName} invited you to join`
                 : `You have ${received.length} pending invitations`}
             </span>
           </span>
-          <span className="text-[12px] opacity-90 shrink-0">Review →</span>
+          <span className="invite-cta shrink-0">Review →</span>
         </button>
       )}
 
