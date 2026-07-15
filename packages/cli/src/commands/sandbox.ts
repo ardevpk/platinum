@@ -16,6 +16,15 @@ const AGE = (iso?: string) => {
 };
 const stateColor = (s: string) => s === 'running' ? paint.green(s) : /fail|error/.test(s) ? paint.red(s) : paint.yellow(s);
 
+// Ready templates visible to the current key's org. Used to resolve a default
+// (don't hardcode `pt-base` — templates are org-scoped, so it may not exist) and
+// to show a real list when a template name is wrong.
+async function readyTemplates(ctx: Ctx): Promise<any[]> {
+  const r = await ctx.client.get('/v1/templates').catch(() => []);
+  const rows = Array.isArray(r) ? r : (r?.rows ?? []);
+  return rows.filter((t: any) => t.state === 'ready');
+}
+
 const COLS: Column[] = [
   { key: 'id' },
   { key: 'name', get: (r) => r.name || paint.dim('-') },
@@ -67,7 +76,7 @@ const create = defineCommand({
   meta: { name: 'create', description: 'Create a sandbox (waits until running unless --no-wait).' },
   args: {
     ...GLOBAL_ARGS,
-    template: { type: 'string', alias: 't', description: 'Template name or id (default pt-base)' },
+    template: { type: 'string', alias: 't', description: 'Template name or id (default: a ready template in your org)' },
     name: { type: 'string', description: 'Human name' },
     cpu: { type: 'string', description: 'vCPUs' },
     ram: { type: 'string', description: 'RAM in MB' },
@@ -78,7 +87,17 @@ const create = defineCommand({
     timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
   },
   run: handler(async (ctx, args) => {
-    const body: Record<string, unknown> = { template: args.template || 'pt-base' };
+    // Resolve the template. No --template? Pick a real ready one from the org
+    // (prefer pt-base if present, else the first) rather than assuming pt-base
+    // exists — it's org-scoped and often doesn't.
+    let template = args.template as string | undefined;
+    if (!template) {
+      const ready = await readyTemplates(ctx);
+      if (!ready.length) throw new CliError('no ready templates in this org', 'build one with `pt template build <name> --image <image>`, or pass -t <template>');
+      template = String((ready.find((t) => t.name === 'pt-base') ?? ready[0]).name);
+      note(ctx, paint.dim(`using template ${paint.cyan(template)}  (no -t given; ${ready.length} ready)`));
+    }
+    const body: Record<string, unknown> = { template };
     if (args.name) body.name = args.name;
     if (args.cpu) body.cpu = Number(args.cpu);
     if (args.ram) body.ram_mb = Number(args.ram);
@@ -90,7 +109,20 @@ const create = defineCommand({
       body.envVars = env;
     }
     const sp = spinner('creating sandbox');
-    let sb = await ctx.client.post('/v1/sandboxes', body).finally(() => sp.stop());
+    let sb;
+    try {
+      sb = await ctx.client.post('/v1/sandboxes', body);
+    } catch (e: any) {
+      sp.stop();
+      // If the template was the problem, show what actually exists in this org.
+      if (/template/i.test(String(e?.message ?? e))) {
+        const names = (await readyTemplates(ctx).catch(() => [])).map((t) => t.name);
+        throw new CliError(`template "${template}" not usable: ${e?.message ?? e}`,
+          names.length ? `available in this org: ${names.join(', ')}` : 'no ready templates — build one with `pt template build`');
+      }
+      throw e;
+    }
+    sp.stop();
     if (!args['no-wait'] && sb.state !== 'running') {
       sb = await waitFor(ctx, sb.id, 'running', Number(args.timeout || 120) * 1000);
     }
