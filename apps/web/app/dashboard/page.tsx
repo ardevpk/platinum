@@ -1042,6 +1042,22 @@ function Login({ onAuthed }) {
   const [name, setName] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+
+  // Invite-aware login banner. If the URL carries ?invite=<id> the visitor
+  // arrived from an email invite — fetch the public preview so we can show
+  // "You were invited to <orgName>. Sign in with the Google account for
+  // <email>." above the form. Expired/invalid/consumed invites collapse
+  // silently to the normal form (no misleading banner).
+  const [invitePreview, setInvitePreview] = useState(null);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const code = new URLSearchParams(location.search).get('invite');
+    if (!code || !/^inv_[A-Za-z0-9]+$/.test(code)) return;
+    fetch(API + '/v1/auth/orgs/invites/' + encodeURIComponent(code) + '/preview')
+      .then((r) => r.ok ? r.json() : null)
+      .then((j) => { if (j?.valid) { setInvitePreview(j); setEmail(j.email); } })
+      .catch(() => {});
+  }, []);
   // Server tells us if signups are open (env PT_SIGNUP_MODE). If closed
   // we hide the Sign-up tab + the "Create an account" link so users don't
   // waste time typing into a dead end.
@@ -1153,7 +1169,14 @@ function Login({ onAuthed }) {
         h('span', { className: 'text-zinc-100 font-medium' }, 'Platinum'),
       ),
       h('div', { className: 'text-[13px] text-zinc-500 mb-5' },
-        mode === 'login' ? 'Sign in to your account.' : 'Create your account.'),
+        invitePreview
+          ? h('span', null,
+              'You were invited to ',
+              h('span', { className: 'text-zinc-200' }, invitePreview.orgName || 'a workspace'),
+              '. Sign in with Google as ',
+              h('span', { className: 'text-zinc-200 font-mono text-[12px]' }, invitePreview.email),
+              '.')
+          : (mode === 'login' ? 'Sign in to your account.' : 'Create your account.')),
 
       h('div', { className: 'flex items-center gap-1 border-b border-zinc-900 mb-4' },
         tab('login', 'Sign in'),
@@ -4738,12 +4761,21 @@ function App() {
     setInviteHandled(true);
     (async () => {
       try {
-        const r = await api.post('/v1/auth/orgs/invites/accept', { code });
+        // { quiet: true } — we render the invite-specific toast ourselves so
+        // the generic apiErrorSummary toast in useApi doesn't fire alongside it.
+        const r = await api.post('/v1/auth/orgs/invites/accept', { code }, { quiet: true });
         toast.success(`Joined ${r.orgName ?? 'organization'}${r.role ? ' as ' + r.role : ''}`);
         setTab('organization');
         setAuthedAt(Date.now());   // refresh sidebar + active org
       } catch (e) {
-        toast.error('Invite: ' + String(e?.message || e));
+        // Backend surfaces { code:'invite_email_mismatch', invitedEmail, currentEmail }
+        // when the signed-in Google account isn't the invited address. Render
+        // the actionable copy from the response body instead of the raw shape.
+        const body = e?.body ?? null;
+        const msg = body?.code === 'invite_email_mismatch' && body?.invitedEmail
+          ? `This invite is for ${body.invitedEmail}. Sign out and sign back in with that Google account to accept.`
+          : (body?.error || e?.message || String(e));
+        toast.error(msg);
       } finally {
         const u = new URL(location.href); u.searchParams.delete('invite');
         window.history.replaceState({}, '', u.toString());

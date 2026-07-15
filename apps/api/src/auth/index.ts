@@ -101,7 +101,11 @@ export const auth = betterAuth({
     maxPasswordLength: 256,
     autoSignIn: true,
     requireEmailVerification: false,
-    disableSignUp: ['closed', 'invite-only'].includes((process.env.PT_SIGNUP_MODE ?? 'open').toLowerCase()),
+    // PT_SIGNUP_MODE=invite-only relies on the user.create.before hook (below)
+    // as the sole gate, so an invitee can still sign up. Setting disableSignUp
+    // here would refuse the invitee at the framework layer, before the hook
+    // ever runs.
+    disableSignUp: false,
     password: {
       // @ts-ignore — Bun-only API
       hash:   async (pw: string)            => Bun.password.hash(pw, { algorithm: 'argon2id', timeCost: 2, memoryCost: 19 * 1024 }),
@@ -156,9 +160,22 @@ export const auth = betterAuth({
             return { data: { ...user, role: 'admin' } };
           }
 
-          // Mode gate — closed/invite-only block ALL self-serve signups. Better
-          // Auth's emailAndPassword.disableSignUp only covers email/password, so
-          // OAuth (Google) signups MUST be blocked here too or "no signups" leaks.
+          // Invite gate — an emailed invite for this exact address (pending,
+          // unexpired) bypasses the mode gate below. Beta uses this: signups
+          // stay closed to the world, but anyone the admin panel invited can
+          // create their account (email/password OR OAuth). Case-insensitive.
+          const invRows = await db.execute<any>(sql`
+            SELECT 1 FROM bauth_invitation
+             WHERE lower(email) = ${email}
+               AND status = 'pending'
+               AND expires_at > now()
+             LIMIT 1`);
+          if ((invRows as any[]).length > 0) return { data: user };
+
+          // Mode gate — closed/invite-only refuses every signup that wasn't
+          // matched above (PT_ADMIN_EMAILS founder or a pending invite). Covers
+          // both email/password AND OAuth (Google), since emailAndPassword.
+          // disableSignUp is set to false — this hook is the sole gate.
           const mode = (process.env.PT_SIGNUP_MODE ?? 'open').toLowerCase();
           if (mode === 'closed' || mode === 'invite-only') {
             throw new Error(`Signups are currently restricted. Contact the team if you need access.`);
