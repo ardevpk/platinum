@@ -124,10 +124,10 @@ const CreateBody = z.object({
   gpus: z.number().int().min(0).max(8).default(0),
   // metadata serialized capped at 16 KiB so callers can't slip arbitrary blobs
   // (50 MiB JSON would land in sandboxes.metadata jsonb + pollute listings).
-  // Use the share filesystem for anything larger.
+  // Keep it small; upload bulk data with the /files API instead.
   metadata: z.record(z.unknown()).default({}).refine(
     (m) => JSON.stringify(m).length <= 16 * 1024,
-    { message: 'metadata too large (16 KiB max — use the share filesystem)' },
+    { message: 'metadata too large (16 KiB max)' },
   ),
   envVars: z.record(z.string()).default({}),
   env: z.record(z.string()).optional(),   // E2B-style key
@@ -540,6 +540,13 @@ async function loadRunning(c: any): Promise<any> {
 // Wraps the 6 /share/* endpoints: loadSbx → 404 → (bump on writes) →
 // shareRequest → wrap Response with sensible defaults. Each handler is
 // reduced to one line — `(c) => shareDispatch(c, 'op', 'METHOD', opts)`.
+// virtio-fs file share is DISABLED (2026-07-15): the /share/* route registrations
+// (further down) are commented out, so the feature is NOT plugged into the router
+// at all — the endpoints are unreachable and absent from OpenAPI (no filter, no
+// stub). Nothing uses /mnt/pt-share (clients work through exec + the /files API)
+// and hot-plugging it per sandbox caused repeated boot/resume incidents; the
+// host-agent no longer attaches it either (see shareEnabled). This handler +
+// shareRequest are kept intact so re-enabling is just uncommenting the routes.
 async function shareDispatch(
   c: any,
   op: 'list' | 'stat' | 'get' | 'put' | 'mkdir' | 'delete',
@@ -1611,6 +1618,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   //   loadSbx → 404 → (bump activity on writes) → shareRequest → stream Response
   // back through. shareDispatch keeps that contract in one place so adding a
   // new share op is one extra line, not a copy-paste.
+  // DISABLED 2026-07-15 — the share routes below are NOT registered (commented
+  // out), so the feature is unreachable and never appears in OpenAPI. shareDispatch
+  // above + shareRequest are kept intact; uncomment this block (and flip host-agent
+  // shareEnabled + re-add the SDK methods) to restore the share. See docs/virtio-fs.md.
+  /*
   .get('/:id/share/info', async (c) => {
     const { sbx } = await loadSbx(c);
     if (!sbx) return c.json({ error: 'sandbox not found', code: 'sandbox_not_found' }, 404);
@@ -1625,6 +1637,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/share/put',     (c) => shareDispatch(c, 'put',    'POST',   { writes: true, body: c.req.raw.body }))
   .post('/:id/share/mkdir',   (c) => shareDispatch(c, 'mkdir',  'POST',   { writes: true }))
   .delete('/:id/share/delete',(c) => shareDispatch(c, 'delete', 'DELETE', { writes: true }))
+  */
 
   // GET /:id/metrics — per-sandbox stats (allocated resources + live usage).
   // Live CPU/RAM/disk come from the passive heartbeat sample (liveUtil), the

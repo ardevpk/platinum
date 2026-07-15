@@ -9,7 +9,6 @@
     "exec-files",
     "networking",
     "persistence",
-    "virtio-fs",
     "---Build---",
     "templates",
     "runtimes",

@@ -1,3 +1,8 @@
+// NOTE (2026-07-15): the virtio-fs SHARE (`sbx.share`) is DISABLED — removed from
+// the SDK, the API doesn't register /share/*, and the platform no longer attaches
+// /mnt/pt-share. This example is kept for when it's re-enabled; only the `files.*`
+// half runs today. Use `sbx.files.*` for file I/O.
+//
 // Two file channels, two jobs:
 //   files.*  — vsock RPC, any path in the guest FS, small payloads (≤ 16 MiB per write)
 //   share.*  — virtio-fs mount (/mnt/pt-share in the guest), bulk data, works while paused
