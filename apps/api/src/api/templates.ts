@@ -4,8 +4,9 @@ import { db } from '../db/client';
 import { templates, snapshots } from '../db/schema';
 import { ulid } from 'ulid';
 import { desc, eq, and, or, ne, isNull, sql as sqlExpr } from 'drizzle-orm';
-import { resolveRegionToDatacenters } from '../regions';
+import { resolveRegionToDatacenters, publicRegionForDatacenter } from '../regions';
 import type { AuthCtx } from '../auth';
+import { err } from '../apiError';
 import { orgLimits } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { createHash } from 'node:crypto';
@@ -140,6 +141,9 @@ async function pickBuildHost(
 }
 
 const CreateBody = z.object({
+  // Admin-only global opt-in (org_id NULL). A non-admin is hard-denied by
+  // resolveTemplateScope, never silently downgraded. Default: caller's own org.
+  global: z.boolean().optional(),
   name: z.string(),
   version: z.string().default('1.0.0'),
   kernelPath: z.string(),
@@ -229,7 +233,9 @@ export async function resolveImageSpecToTemplate(
 ): Promise<{ templateId: string; built: boolean; hash: string }> {
   const hash = hashImageSpec(spec);
   const name = `inline-${hash}`;
-  const orgScope = auth.role === 'admin' ? null : auth.orgId;
+  // Inline sandbox-image builds (POST /v1/sandboxes with body.image) are always
+  // org-scoped — an implementation detail of that org's sandbox, never a global.
+  const orgScope = auth.orgId;
 
   // Cache lookup: same org + same hash-derived name.
   const [existing] = await db.select().from(templates).where(and(
@@ -269,7 +275,7 @@ export async function resolveImageSpecToTemplate(
   // Lowercase the dir name — podman uses it as part of the image tag and
   // rejects uppercase (orgId ULIDs are uppercase by convention). ULIDs are
   // case-insensitive in semantics so this stays unique.
-  const tplDirName = auth.role === 'admin' ? name : `${auth.orgId}__${name}`.toLowerCase();
+  const tplDirName = templateDirName(orgScope, name);
   const rootfsPath = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
 
   await db.insert(templates).values({
@@ -352,6 +358,31 @@ async function fileSha256(path: string): Promise<string | null> {
 const ownsTemplate = (auth: AuthCtx, tpl: { orgId: string | null }) =>
   auth.role === 'admin' || (tpl.orgId != null && tpl.orgId === auth.orgId);
 
+// resolveTemplateScope — THE single decision point for a new template's owner.
+// Default is the caller's OWN org (scoped: visible only to that org). GLOBAL
+// (org_id NULL — visible to and usable by EVERY org) is a deliberate,
+// platform-admin-only action requested explicitly with `global: true`; it is
+// NEVER a side effect of being an admin. A non-admin asking for global is a hard
+// 403 (fail-closed), never a silent downgrade — so a global template can never
+// originate outside an explicit admin action, and an admin's ordinary template
+// is never global by accident. EVERY insert into `templates` MUST take its
+// org_id from here — enforced structurally by templates.global-scope-guard.test.ts.
+export function resolveTemplateScope(c: any, auth: AuthCtx, wantGlobal?: boolean):
+  { orgId: string | null } | { deny: Response } {
+  if (!wantGlobal) return { orgId: auth.orgId };
+  if (auth.role !== 'admin')
+    return { deny: err(c, 403, 'global_template_forbidden', 'only platform admins can create global templates') as unknown as Response };
+  return { orgId: null };
+}
+
+// On-disk rootfs dir for a template. Org-scoped templates live under an
+// org-prefixed dir so two orgs can never collide on a name; global templates
+// keep the flat layout. Keyed off the RESOLVED scope, not the caller's role —
+// so an admin's org-scoped template is prefixed exactly like a tenant's.
+export function templateDirName(orgId: string | null, name: string): string {
+  return orgId == null ? name : `${orgId}__${name}`.toLowerCase();
+}
+
 export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .get('/', async (c) => {
     const auth = c.get('auth');
@@ -389,15 +420,22 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // expose the vendor's recipe to every tenant. buildLogs is likewise out.
       createdAt: templates.createdAt,
     }).from(templates).where(where).orderBy(desc(templates.createdAt)).limit(limit).offset(offset);
-    if (!paginated) return c.json(rows);
+    // Tenant surface shows the STANDARDIZED public region only — never the raw
+    // datacenter (nl-ams / fr-par / …), which is a host-local placement detail.
+    // Operators see the raw DC in the admin cluster view, not here. Mirrors the
+    // sandbox serializer (publicRegionForDatacenter).
+    const shaped = (rows as any[]).map((t) => ({ ...t, region: publicRegionForDatacenter(t.region) }));
+    if (!paginated) return c.json(shaped);
     const r = await db.execute(sqlExpr`SELECT count(*)::int AS count FROM templates WHERE ${where}`);
     const total = Number((r as any[])[0]?.count ?? 0);
-    return c.json({ rows, total, offset, limit, has_more: offset + rows.length < total });
+    return c.json({ rows: shaped, total, offset, limit, has_more: offset + shaped.length < total });
   })
   .post('/', async (c) => {
     const auth = c.get('auth');
     if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const body = CreateBody.parse(await c.req.json());
+    const scope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in scope) return scope.deny;
     // Floating-tag rejection — see FLOATING_TAGS comment up top. Use the
     // module-level set so a new floating tag is one edit, not four.
     if (FLOATING_TAGS.has(body.version.toLowerCase())) {
@@ -415,7 +453,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: 'contentHash mismatch', expected: body.contentHash, actual: actualHash }, 400);
     }
     await db.insert(templates).values({
-      id, name: body.name, version: body.version,
+      id, orgId: scope.orgId, name: body.name, version: body.version,
       kernelPath: body.kernelPath, rootfsPath: body.rootfsPath,
       defaultCpu: body.defaultCpu, defaultRamMb: body.defaultRamMb, defaultDiskGb: body.defaultDiskGb,
       state: 'ready',
@@ -442,6 +480,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const parentId = c.req.param('id');
     const body = z.object({
+      global: z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name: z.string().min(1).max(128).regex(/^[a-zA-Z0-9._-]+$/),
       capture_condition: z.object({
         http: z.object({ port: z.number().int(), path: z.string(), timeoutSec: z.number().int().optional() }).optional(),
@@ -480,10 +519,12 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: 'derived template cap reached (200); delete stale seeds first', code: 'derived_template_quota_exceeded' }, 429);
       }
     }
+    const scope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in scope) return scope.deny;
     const id = `tpl_${ulid()}`;
     await db.insert(templates).values({
       id,
-      orgId: auth.role === 'admin' ? parent.orgId : auth.orgId,
+      orgId: scope.orgId,
       name: body.name,
       version: parent.version,
       region: parent.region,
@@ -525,6 +566,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/from-image', async (c) => {
     const auth = c.get('auth');
     const body = z.object({
+      global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       image:          z.string().min(1).max(256),
       entrypoint:     z.string().optional(),
@@ -563,13 +605,15 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // /var/platinum/data/templates/<name>/ layout for backwards compat.
     // Lowercased because podman uses this as the image tag and rejects upper
     // (orgId ULIDs are uppercase). ULIDs are case-insensitive, stays unique.
-    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
+    const scope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in scope) return scope.deny;
+    const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     const expectedKernel = '/var/platinum/data/templates/_kernel/vmlinux';
 
     await db.insert(templates).values({
       id: tplId,
-      orgId: auth.role === 'admin' ? null : auth.orgId,  // admin builds = global
+      orgId: scope.orgId,
       name: body.name,
       version: body.version,
       // Persist the build host's region (or whatever the caller asked for —
@@ -644,6 +688,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/from-spec', async (c) => {
     const auth = c.get('auth');
     const body = z.object({
+      global:         z.boolean().optional(),   // admin-only global; see resolveTemplateScope
       name:           z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/),
       version:        z.string().default('1.0.0'),
       base_image:     z.string().min(1).max(256),
@@ -668,11 +713,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     const tplId = `tpl_${ulid()}`;
     // Lowercased — see /from-image comment. podman image tags reject uppercase.
-    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
+    const scope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in scope) return scope.deny;
+    const tplDirName = templateDirName(scope.orgId, body.name);
     const rootfsPath = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     await db.insert(templates).values({
       id: tplId,
-      orgId: auth.role === 'admin' ? null : auth.orgId,
+      orgId: scope.orgId,
       name: body.name, version: body.version,
       region: body.region ?? host.region ?? null,
       kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
@@ -735,6 +782,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/from-build', async (c) => {
     const auth = c.get('auth');
     const body = z.object({
+      global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       context_s3_key:  z.string().min(1).max(256).regex(/^build-contexts\//, 'must be a build-contexts/ key from /from-build/presign'),
       dockerfile:      z.string().min(1).max(256).default('Dockerfile'),
@@ -767,11 +815,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const host = hostOrErr;
 
     const tplId = `tpl_${ulid()}`;
-    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
+    const scope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in scope) return scope.deny;
+    const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     await db.insert(templates).values({
       id: tplId,
-      orgId: auth.role === 'admin' ? null : auth.orgId,
+      orgId: scope.orgId,
       name: body.name, version: '1.0.0',
       region: body.region ?? host.region ?? null,
       kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
@@ -812,6 +862,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/from-git', async (c) => {
     const auth = c.get('auth');
     const body = z.object({
+      global:          z.boolean().optional(),  // admin-only global; see resolveTemplateScope
       name:            z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       repo:            z.string().min(1).max(512).regex(/^https?:\/\/.+/i, 'repo must be an http(s) git URL'),
       ref:             z.string().min(1).max(200).optional(),
@@ -833,11 +884,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const host = hostOrErr;
 
     const tplId = `tpl_${ulid()}`;
-    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
+    const scope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in scope) return scope.deny;
+    const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     await db.insert(templates).values({
       id: tplId,
-      orgId: auth.role === 'admin' ? null : auth.orgId,
+      orgId: scope.orgId,
       name: body.name, version: '1.0.0',
       region: body.region ?? host.region ?? null,
       kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
@@ -882,6 +935,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/from-patch', async (c) => {
     const auth = c.get('auth');
     const body = z.object({
+      global:               z.boolean().optional(), // admin-only global; see resolveTemplateScope
       name:                 z.string().min(1).max(64).regex(/^[a-z0-9][a-z0-9._-]*$/, 'lowercase + . _ - only'),
       source_template_name: z.string().min(1).max(64),
       files: z.array(z.object({
@@ -913,11 +967,13 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const host = hostOrErr;
 
     const tplId = `tpl_${ulid()}`;
-    const tplDirName = auth.role === 'admin' ? body.name : `${auth.orgId}__${body.name}`.toLowerCase();
+    const scope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in scope) return scope.deny;
+    const tplDirName = templateDirName(scope.orgId, body.name);
     const expectedRootfs = `/var/platinum/data/templates/${tplDirName}/rootfs.ext4`;
     await db.insert(templates).values({
       id: tplId,
-      orgId: auth.role === 'admin' ? null : auth.orgId,
+      orgId: scope.orgId,
       name: body.name, version: '1.0.0',
       region: src.region ?? host.region ?? null,
       kernelPath: '/var/platinum/data/templates/_kernel/vmlinux',
@@ -965,7 +1021,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // The template is visible (own-org or global), but its build internals are
     // owner/admin-only — strip them for everyone else (e.g. a tenant viewing a
     // global vendor template) so we don't disclose the build recipe or logs.
-    return c.json(ownsTemplate(auth, tpl) ? tpl : { ...tpl, buildLogs: null, buildSpec: null });
+    // Standardized public region only — never the raw datacenter (see list view).
+    const shaped = { ...tpl, region: publicRegionForDatacenter(tpl.region) };
+    return c.json(ownsTemplate(auth, shaped) ? shaped : { ...shaped, buildLogs: null, buildSpec: null });
   })
 
   // PATCH /v1/templates/:id  — edit defaults, version, ready_cmd, entrypoint.
@@ -1106,7 +1164,9 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/from-snapshot', async (c) => {
     const auth = c.get('auth');
     if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
-    const body = (await c.req.json()) as { snapshot_id: string; name: string; version?: string };
+    const body = (await c.req.json()) as { snapshot_id: string; name: string; version?: string; global?: boolean };
+    const scope = resolveTemplateScope(c, auth, body.global);
+    if ('deny' in scope) return scope.deny;
     const [snap] = await db.select().from(snapshots).where(eq(snapshots.id, body.snapshot_id)).limit(1);
     if (!snap) return c.json({ error: 'snapshot not found' }, 404);
     // The snapshot's manifest_key is the on-disk path; rootfs lives next to it.
@@ -1114,7 +1174,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const rootfsPath = (snap as any).manifestKey ?? `/var/platinum/data/snapshots/${snap.sandboxId}/${snap.id}/rootfs-template.ext4`;
     const kernelPath = '/var/platinum/data/templates/_kernel/vmlinux';
     await db.insert(templates).values({
-      id: tplId, name: body.name, version: body.version ?? '1.0.0',
+      id: tplId, orgId: scope.orgId, name: body.name, version: body.version ?? '1.0.0',
       kernelPath, rootfsPath,
       defaultCpu: 1, defaultRamMb: 512, defaultDiskGb: 2,
       state: 'ready',
