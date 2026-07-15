@@ -106,10 +106,7 @@ export default function Home() {
 
         {/* ── FEATURES (3×3) ───────────────────────────────────────────── */}
         <section id="features" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-3">Features</div>
-          <h2 className="text-[22px] sm:text-[27px] leading-tight mb-8" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
-            <span style={{ color: 'var(--pt-50)', fontWeight: 600 }}>A real VM</span> around every agent.
-          </h2>
+          <div className="pt-label mb-8">Features</div>
 
           <div
             className="pt-frame grid pt-feature-grid"
@@ -128,34 +125,11 @@ export default function Home() {
               { n: '05', t: 'Drop-in for E2B & Daytona.', b: 'Same calls, same templateID, /pause, /resume, /files/watch. Repoint the base URL.' },
               { n: '06', t: 'Agent-native.',             b: 'MCP server, llms.txt, OpenAPI 3.1, agent skill. One line into Claude Code, Cursor, Windsurf.' },
               { n: '07', t: 'Move data, not JSON.',      b: 'A shared mount in every sandbox. Gigabytes at disk speed, not base64 over HTTP.' },
-              { n: '08', t: 'Tamper-proof state.',       b: 'Every snapshot signed. A tampered image is rejected, not resumed.' },
+              { n: '08', t: 'Fork live VMs.',            b: 'Warm once, fork running copies in seconds. Built for RL rollouts and agent fleets.' },
               { n: '09', t: 'Add hosts in 5 seconds.',   b: 'One curl on fresh Ubuntu, self-registers. No Ansible. Scale out or self-host.' },
             ].map(c => (
               <div key={c.n} className="pt-cell">
                 <div className="pt-cell-num">{c.n}</div>
-                <div className="pt-cell-title">{c.t}</div>
-                <div className="pt-cell-body">{c.b}</div>
-              </div>
-            ))}
-          </div>
-
-          {/* what people actually run on it */}
-          <div className="pt-label mt-10 mb-3">Built for</div>
-          <div
-            className="pt-frame grid pt-feature-grid"
-            style={{
-              gridTemplateColumns: 'repeat(3, 1fr)',
-              borderColor: 'var(--pt-800)',
-              gap: 1,
-              background: 'var(--pt-800)',
-            }}
-          >
-            {[
-              { t: 'Agent fleets.',     b: 'Thousands of concurrent sessions. Idle agents pause for cents, wake in a second.' },
-              { t: 'RL rollouts.',      b: 'Warm once, fork live copies in seconds. Isolated, per-second billed, free to discard.' },
-              { t: 'AI app previews.',  b: 'Every app gets a real VM and a live URL. Sleeps, wakes on request.' },
-            ].map(c => (
-              <div key={c.t} className="pt-cell" style={{ minHeight: 0 }}>
                 <div className="pt-cell-title">{c.t}</div>
                 <div className="pt-cell-body">{c.b}</div>
               </div>
