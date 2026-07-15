@@ -829,18 +829,28 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
 
         // ── Prepaid-credit gate — TEMPORARILY DISABLED (2026-06) ─────────────
-        // Billing (Stripe + credits + metering) stays in the codebase, but it's
-        // a FUTURE task: for now sandboxes MUST be creatable regardless of an
-        // org's wallet balance, so the "no credits → 402" block is paused.
-        //
-        // Everything else billing-related is untouched and still works:
+        // Billing (Stripe + credits + metering) stays in the codebase, but the
+        // create-time refuse is paused: sandboxes MUST be creatable regardless
+        // of wallet balance for now. Everything else still works:
         //   - usage metering into billing_events (the 60s sampler)
         //   - the credit ledger, balance, and Stripe Checkout / webhooks
         //   - the per-cycle debit (only when flags.billing_enforced is on)
-        // ONLY this creation block is off — an empty wallet never blocks a spawn.
         //
-        // TO RE-ENABLE: uncomment the block below AND set flags.billing_enforced
-        // = true (admin config). Nothing else needs to change.
+        // Flipping flags.billing_enforced=true today is UNSAFE — billingGuard.ts
+        // refuses to boot in that state, precisely to prevent silent damage.
+        //
+        // TO RE-ENABLE (dedicated PR, do NOT half-do this):
+        //   1. Uncomment the block below AND replicate it in /start /clone /fork
+        //      (all currently bypass any balance check — verified 2026-07).
+        //   2. Add internal-org bypass (bauth_organization.metadata.internal=true)
+        //      alongside the admin bypass at the top of this handler.
+        //   3. Grant a trial credit on org signup so new signups don't 402 on
+        //      first spawn (no such hook exists yet).
+        //   4. Consider a rollout-mode flag ('off'|'warn'|'enforce') or an
+        //      allowlist for pilot orgs — a global bool cluster-wide flip is
+        //      too coarse for real-money enforcement.
+        //   5. Remove the guard in billingGuard.ts (or keep it and check for
+        //      the wiring instead of the flag alone).
         //
         // if (cfgBool(K.BILLING_ENFORCED)) {
         //   const [{ balance }] = await tx.execute(sqlExpr`

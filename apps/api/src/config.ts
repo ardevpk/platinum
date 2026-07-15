@@ -137,7 +137,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // org's balance hits zero. OFF == today's behavior exactly: usage events are
   // still written, but no balance is touched and creation is never gated. Flip
   // on deliberately once orgs have funded balances. Admins are exempt.
-  'flags.billing_enforced': { type: 'boolean', default: false, category: 'flags', description: 'Charge prepaid credits for usage and refuse POST /v1/sandboxes (402) when an org has no credits. OFF = metering only, no debit, no gate (legacy). Admins exempt.' },
+  'flags.billing_enforced': { type: 'boolean', default: false, category: 'flags', description: 'Charge prepaid credits for usage and refuse POST /v1/sandboxes (402) when an org has no credits. OFF = metering only, no debit, no gate (legacy). Admins exempt. UNSAFE TO FLIP TODAY — the create-gate at sandboxes.ts:831-851 is dead code, /start /clone /fork have no gate, no trial-credit-on-signup exists, and useCredits permits negative balances. billingGuard.ts refuses to boot with this true until those land.' },
   // Purchasable credit packs shown in the dashboard. usd is the price charged
   // via Stripe Checkout; the org receives usd × (1 + bonus_pct/100) of credit
   // (bonus_pct is a volume discount, optional). Edited live via the admin config.
