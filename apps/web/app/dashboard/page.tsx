@@ -2713,7 +2713,6 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
 function NewTemplateModal({ api, onClose, onCreated }) {
   const [name,    setName]    = useState('');
   const [image,   setImage]   = useState('');
-  const [version, setVersion] = useState('1.0.0');
   const [cpu,     setCpu]     = useState(2);
   const [ram,     setRam]     = useState(2048);
   const [disk,    setDisk]    = useState(4);
@@ -2735,7 +2734,6 @@ function NewTemplateModal({ api, onClose, onCreated }) {
       const body = {
         name:           name.trim(),
         image:          image.trim(),
-        version:        version.trim(),
         default_cpu:    Number(cpu),
         default_ram_mb: Number(ram),
         default_disk_gb:Number(disk),
@@ -2762,21 +2760,16 @@ function NewTemplateModal({ api, onClose, onCreated }) {
     ),
   },
     h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'space-y-4' },
-      h('div', { className: 'grid grid-cols-2 gap-3' },
-        h('div', null, h('div', { className: 'label' }, 'name'),
-          h('input', { value: name, onChange: e => { setName(e.target.value); clearField('name'); }, placeholder: 'my-python', required: true,
-            pattern: '[a-z0-9][a-z0-9._\\-]*', className: eClass('name') }),
-          eHint('name')),
-        h('div', null, h('div', { className: 'label' }, 'version'),
-          h('input', { value: version, onChange: e => { setVersion(e.target.value); clearField('version'); }, placeholder: '1.0.0', required: true,
-            className: eClass('version') }),
-          eHint('version')),
-      ),
+      h('div', null, h('div', { className: 'label' }, 'name'),
+        h('input', { value: name, onChange: e => { setName(e.target.value); clearField('name'); }, placeholder: 'my-python', required: true,
+          pattern: '[a-z0-9][a-z0-9._\\-]*', className: eClass('name') }),
+        eHint('name')),
       h('div', null, h('div', { className: 'label' }, 'docker image (must be pinned — no :latest)'),
         h('input', { value: image, onChange: e => { setImage(e.target.value); clearField('image'); }, placeholder: 'docker.io/library/python:3.13-slim', required: true,
           className: eClass('image', 'font-mono') }),
         eHint('image')),
 
+      h('div', { className: 'label pt-1' }, 'defaults'),
       h('div', { className: 'grid grid-cols-4 gap-3' },
         h('div', null, h('div', { className: 'label' }, 'default cpu'),
           h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => { setCpu(e.target.value); clearField('default_cpu'); }, className: eClass('default_cpu') }),

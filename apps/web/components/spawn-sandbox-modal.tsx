@@ -28,7 +28,8 @@ interface Template {
 
 interface Region {
   region: string;
-  hosts: number;
+  label?: string;
+  gpuAvailable?: boolean;
 }
 
 interface Volume {
@@ -124,14 +125,24 @@ export function SpawnSandboxModal({
   const [envRaw,      setEnvRaw]      = useState('');
   const [metadataRaw, setMetadataRaw] = useState('');
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  // Env vars edit as a key/value table by default (raw JSON stays one click away
+  // for paste-in). envPairs is the source of truth in table mode; envRaw in raw
+  // mode. We sync one into the other only on toggle so neither view loses input.
+  const [envPairs, setEnvPairs] = useState<{ key: string; value: string }[]>([{ key: '', value: '' }]);
+  const [envMode,  setEnvMode]  = useState<'table' | 'raw'>('table');
 
   // Lifecycle — three independent stages mirroring the cost tiers:
   //   running  → compute + disk        (auto_stop_minutes after idle)
   //   stopped  → disk only             (auto_archive_days after stop)
   //   archived → S3 storage bytes only (auto_delete_days after archive)
   // 0 = manual transition. Ephemeral checkbox = the ephemeral defaults preset.
+  // Archive defaults to 7d (matching the API's persistent default): a stopped
+  // box offloads to S3 — non-destructive, resumed on next access — instead of
+  // pinning host disk indefinitely. Stop/delete default to 0 (persistent boxes
+  // don't auto-stop and are never auto-deleted). 30d is the platform ceiling
+  // for archive; the API clamps anything higher.
   const [autoStopMin,    setAutoStopMin]    = useState(0);
-  const [autoArchiveDay, setAutoArchiveDay] = useState(0);
+  const [autoArchiveDay, setAutoArchiveDay] = useState(7);
   const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
   const ephemeral =
     autoStopMin === 15 && autoArchiveDay === 7 && autoDeleteDay === 30;
@@ -173,11 +184,41 @@ export function SpawnSandboxModal({
   const toggleVol = (id: string) =>
     setVolIds(curr => curr.includes(id) ? curr.filter(x => x !== id) : [...curr, id]);
 
+  // Env-var table helpers. pairsToObj drops rows with a blank key (empty rows are
+  // for typing, not payload); later keys win on collision.
+  const addPair    = () => setEnvPairs(ps => [...ps, { key: '', value: '' }]);
+  const removePair = (i: number) => setEnvPairs(ps => ps.length > 1 ? ps.filter((_, idx) => idx !== i) : [{ key: '', value: '' }]);
+  const updatePair = (i: number, field: 'key' | 'value', val: string) =>
+    setEnvPairs(ps => ps.map((p, idx) => idx === i ? { ...p, [field]: val } : p));
+  const pairsToObj = (ps: { key: string; value: string }[]) =>
+    Object.fromEntries(ps.filter(p => p.key.trim()).map(p => [p.key.trim(), p.value]));
+  const switchEnvMode = () => {
+    if (envMode === 'table') {
+      const obj = pairsToObj(envPairs);
+      setEnvRaw(Object.keys(obj).length ? JSON.stringify(obj, null, 2) : '');
+      setEnvMode('raw');
+    } else {
+      try {
+        const obj = envRaw.trim() ? JSON.parse(envRaw) : {};
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          const pairs = Object.entries(obj).map(([k, v]) => ({ key: k, value: typeof v === 'string' ? v : JSON.stringify(v) }));
+          setEnvPairs(pairs.length ? pairs : [{ key: '', value: '' }]);
+        }
+      } catch { /* raw was invalid JSON — keep the table rows we had */ }
+      setEnvMode('table');
+    }
+  };
+
   const submit = async () => {
     setErr('');
     let env: any, metadata: any;
-    try { env      = envRaw.trim()      ? JSON.parse(envRaw)      : undefined; }
-    catch { setErr('env: invalid JSON (use {"KEY":"value"})'); return; }
+    if (envMode === 'table') {
+      const obj = pairsToObj(envPairs);
+      env = Object.keys(obj).length ? obj : undefined;
+    } else {
+      try { env = envRaw.trim() ? JSON.parse(envRaw) : undefined; }
+      catch { setErr('env: invalid JSON (use {"KEY":"value"})'); return; }
+    }
     try { metadata = metadataRaw.trim() ? JSON.parse(metadataRaw) : undefined; }
     catch { setErr('metadata: invalid JSON'); return; }
 
@@ -191,7 +232,9 @@ export function SpawnSandboxModal({
         cpu:    Number(cpu),
         ram_mb: Number(ram),
         disk_gb: Number(disk),
-        type: 'persistent',
+        // Badge reflects intent: the ephemeral preset makes an ephemeral box.
+        // (Behaviour is driven entirely by the auto_* fields below, not by type.)
+        type: ephemeral ? 'ephemeral' : 'persistent',
         auto_stop_minutes: Number(autoStopMin)    || 0,
         auto_archive_days: Number(autoArchiveDay) || 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
@@ -287,7 +330,7 @@ export function SpawnSandboxModal({
               checked: ephemeral,
               onChange: (e: any) => {
                 if (e.target.checked) { setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30); }
-                else                  { setAutoStopMin(0);  setAutoArchiveDay(0); setAutoDeleteDay(0); }
+                else                  { setAutoStopMin(0);  setAutoArchiveDay(7); setAutoDeleteDay(0); }
               },
               className: 'mt-0.5 accent-amber-500',
             }),
@@ -308,7 +351,7 @@ export function SpawnSandboxModal({
             h('label', { className: 'flex flex-col gap-0.5' },
               h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'archive · stopped d'),
               h('input', {
-                type: 'number', min: 0, max: 365, value: autoArchiveDay,
+                type: 'number', min: 0, max: 30, value: autoArchiveDay,
                 onChange: (e: any) => setAutoArchiveDay(parseInt(e.target.value) || 0),
                 className: numericCls,
               }),
@@ -375,7 +418,7 @@ export function SpawnSandboxModal({
         h('select', { value: region, onChange: (e: any) => setRegion(e.target.value), className: inputCls },
           h('option', { value: '' }, 'automatic'),
           regions.map(r => h('option', { key: r.region, value: r.region },
-            r.region + ' · ' + r.hosts + ' host' + (r.hosts === 1 ? '' : 's'),
+            r.label || r.region,
           )),
         ),
       ),
@@ -419,14 +462,43 @@ export function SpawnSandboxModal({
           className: 'text-[11px] uppercase tracking-wider text-zinc-500 hover:text-zinc-300 self-start flex items-center gap-1',
         }, advancedOpen ? '▾' : '▸', ' Advanced (env vars · metadata)'),
         advancedOpen && h('div', { className: 'flex flex-col gap-3 mt-1' },
-          h('label', { className: 'flex flex-col gap-1' },
-            h('span', { className: 'text-[10px] text-zinc-500' }, 'Env vars · JSON'),
-            h('textarea', {
-              value: envRaw, onChange: (e: any) => setEnvRaw(e.target.value),
-              placeholder: '{"OPENAI_API_KEY": "sk-…"}',
-              rows: 2,
-              className: inputCls + ' font-mono',
-            }),
+          h('div', { className: 'flex flex-col gap-1.5' },
+            h('div', { className: 'flex items-center justify-between' },
+              h('span', { className: 'text-[10px] text-zinc-500' }, 'Env vars'),
+              h('button', {
+                type: 'button', onClick: switchEnvMode,
+                className: 'text-[10px] text-zinc-600 hover:text-zinc-300',
+              }, envMode === 'table' ? 'edit as JSON' : 'edit as table'),
+            ),
+            envMode === 'table'
+              ? h('div', { className: 'flex flex-col gap-1.5' },
+                  envPairs.map((p, i) => h('div', { key: i, className: 'flex items-center gap-1.5' },
+                    h('input', {
+                      value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
+                      placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
+                      className: inputCls + ' font-mono flex-1',
+                    }),
+                    h('input', {
+                      value: p.value, onChange: (e: any) => updatePair(i, 'value', e.target.value),
+                      placeholder: 'value', spellCheck: false, autoComplete: 'off',
+                      className: inputCls + ' font-mono flex-1',
+                    }),
+                    h('button', {
+                      type: 'button', onClick: () => removePair(i),
+                      className: 'btn-ghost text-zinc-600 hover:text-zinc-300 px-1.5 text-[15px] leading-none shrink-0',
+                      'aria-label': 'remove variable', title: 'remove',
+                    }, '×'),
+                  )),
+                  h('button', {
+                    type: 'button', onClick: addPair,
+                    className: 'text-[11px] text-zinc-500 hover:text-zinc-300 self-start',
+                  }, '+ add variable'),
+                )
+              : h('textarea', {
+                  value: envRaw, onChange: (e: any) => setEnvRaw(e.target.value),
+                  placeholder: '{"OPENAI_API_KEY": "sk-…"}',
+                  rows: 3, className: inputCls + ' font-mono',
+                }),
           ),
           h('label', { className: 'flex flex-col gap-1' },
             h('span', { className: 'text-[10px] text-zinc-500' }, 'Metadata · JSON'),
