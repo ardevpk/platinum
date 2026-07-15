@@ -210,9 +210,8 @@ Bytes flow both ways. `?token=` exists because browsers can't set headers on a W
 | exec / run-code `timeout_ms` | 100–300000 ms, default 30000 |
 | exec / run-code rate | 50 requests/s per sandbox, burst 100 — then 429 |
 
-The API accepts writes up to 128 MiB (413 above), but the host-side proxy truncates the transfer at 16 MiB — a 16–128 MiB upload passes validation, then breaks mid-transport. For bigger files use the [virtio-fs share](virtio-fs.md). Exec output beyond the 16 MiB reply cap fails the call — redirect big output to a file and download it instead.
+The API accepts writes up to 128 MiB (413 above), but the host-side proxy truncates the transfer at 16 MiB — a 16–128 MiB upload passes validation, then breaks mid-transport. For bigger files, write in chunks or stage them on an attached volume. Exec output beyond the 16 MiB reply cap fails the call — redirect big output to a file and download it instead.
 
 ## See also
 
-- **[virtio-fs share](virtio-fs.md)** — bulk-file transfer at `/v1/sandboxes/:id/share/*`
 - **[Networking](networking.md)** — preview URLs, egress, port revocation

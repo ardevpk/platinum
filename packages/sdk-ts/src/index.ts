@@ -825,7 +825,13 @@ export class Sandbox {
     },
   };
 
-  // ── share (virtio-fs — bulk file transfer; works while sandbox is paused) ──
+  // ── share (virtio-fs) — DISABLED 2026-07-15 ────────────────────────────────
+  // Removed from the SDK surface (`sbx.share` no longer exists): nothing uses
+  // /mnt/pt-share (clients use exec + the files API), it caused repeated
+  // boot/resume incidents, so the platform no longer attaches it and the API
+  // doesn't register the /share/* routes. Implementation kept below (commented)
+  // so re-enabling is a straight revert.
+  /*
   readonly share = {
     info:  async (): Promise<ShareInfo> => this.client.request('GET', `/v1/sandboxes/${this.id}/share/info`),
     list:  async (path = ''): Promise<ShareListResult> =>
@@ -852,6 +858,7 @@ export class Sandbox {
         { query: { path, recursive: opts?.recursive ? '1' : undefined } });
     },
   };
+  */
 
   /** SSE reader behind files.watch(). */
   private async *_watchFiles(path: string, opts?: { intervalMs?: number; maxSeconds?: number }): AsyncGenerator<WatchEvent, void, unknown> {
