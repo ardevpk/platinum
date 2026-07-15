@@ -179,8 +179,14 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         payment_intent_data: {
           metadata: { org_id: auth.orgId, pack_id: metaPackId },
         },
-        success_url: `${origin}/dashboard?billing=success`,
-        cancel_url: `${origin}/dashboard?billing=cancel`,
+        // Land the user back on the Billing tab specifically — the dashboard
+        // reads location.hash to select the tab, so #billing pre-selects it;
+        // the ?billing= query param drives the toast + refresh inside
+        // CreditsPanel (dashboard/page.tsx). Without the hash, buyers were
+        // dropped on the default 'sandboxes' tab and had to click to Billing
+        // to see their new balance.
+        success_url: `${origin}/dashboard?billing=success#billing`,
+        cancel_url: `${origin}/dashboard?billing=cancel#billing`,
       });
       url = session.url;
     } catch (e: any) {
