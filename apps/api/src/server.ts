@@ -30,6 +30,7 @@ import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { runAsLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
+import { guardBillingEnforcement } from './billingGuard';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { listRuntimes } from './runtimes';
@@ -1206,12 +1207,16 @@ if (import.meta.main) await reconcileAdminEmails();
 console.log(`[control-plane] listening on :${port}`);
 
 initSnapshotSig();
-// Runtime config + feature flags (src/config.ts). Load once at boot — accessors
-// fall back to code defaults until it completes, so this is safe to fire-and-
-// forget — and refresh on EVERY instance (pricing/scheduler/flags run on the
-// HTTP layer, not just the leader).
-void loadConfig();
+// Runtime config + feature flags (src/config.ts). We AWAIT the initial load
+// (was fire-and-forget) so the billing-enforcement guard below sees the true
+// DB-backed flag value. Subsequent refreshes on the ticker keep every instance
+// in sync.
+if (import.meta.main) await loadConfig();
 startConfigRefresh();
+// Refuse to boot with flags.billing_enforced=true while the gate + trial-credit
+// path aren't wired — flipping that flag today would silently allow unbounded
+// negative balances and 402 every new signup. See src/billingGuard.ts.
+if (import.meta.main) guardBillingEnforcement();
 // Singleton background workers — run on the elected leader only, so a second CP
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
 // Fail-open: if leadership can't be determined, they start anyway (see leader.ts).

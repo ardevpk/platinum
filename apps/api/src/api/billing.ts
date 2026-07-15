@@ -156,6 +156,12 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const session = await getStripe().checkout.sessions.create({
         mode: 'payment',
         customer: customerId,
+        // Card-only: async methods (SEPA/ACH/OXXO/Bacs) settle days after the
+        // checkout completes, requiring separate async_payment_succeeded/failed
+        // handling. The webhook now handles them defensively, but pinning here
+        // keeps the surface small — enable async methods only when we're ready
+        // to hold provisional state for the settlement window.
+        payment_method_types: ['card'],
         // Inline price_data — no pre-created Stripe Price object needed. usd is
         // charged; credit_micros in metadata is what the webhook grants on completion.
         line_items: [{
@@ -167,6 +173,12 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           },
         }],
         metadata: { org_id: auth.orgId, pack_id: metaPackId, credit_micros: String(creditMicros) },
+        // Propagate org_id to the PaymentIntent too — Stripe does NOT auto-copy
+        // Session metadata onto the underlying PI, so the payment_intent.payment_failed
+        // audit row would land with org_id=NULL and be unattributable.
+        payment_intent_data: {
+          metadata: { org_id: auth.orgId, pack_id: metaPackId },
+        },
         success_url: `${origin}/dashboard?billing=success`,
         cancel_url: `${origin}/dashboard?billing=cancel`,
       });
