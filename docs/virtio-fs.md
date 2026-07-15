@@ -4,6 +4,13 @@ title: virtio-fs Share
 description: A host-guest shared directory for bulk file transfer — no RPC overhead.
 ---
 
+> **Disabled (2026-07-15).** The virtio-fs share is currently turned off: the platform no
+> longer attaches `/mnt/pt-share` to sandboxes, the `share/*` API routes are not registered,
+> and `sbx.share` is removed from the SDKs. Nothing in production used it and hot-plugging it
+> per sandbox caused repeated boot/resume incidents. This page documents the feature for when
+> it is re-enabled; the implementation is kept intact behind the `shareEnabled`/commented-route
+> switches. Use the [files API](exec-files.md) for file I/O in the meantime.
+
 Every sandbox has a shared directory: `/mnt/pt-share` inside the guest, the `share/*` routes
 outside. Both sides see the same bytes instantly.
 
