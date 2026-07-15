@@ -2,7 +2,7 @@
 // default output). The key itself is managed by `pt login` / `pt configure`.
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
-import { loadConfig, setProfileSettings, resolveSettings } from '../config';
+import { loadConfig, saveConfig, setProfileSettings, resolveSettings } from '../config';
 import { CliError } from '../context';
 import { render, paint } from '../output';
 
@@ -68,7 +68,25 @@ const list = defineCommand({
   }, { auth: false }),
 });
 
+// Switch which profile is the default. Each profile carries its own API key
+// (org-scoped) + endpoint, so this is how you switch account/org: keep one
+// profile per org (`pt login --profile <org>`), then `pt config use <org>`.
+const use = defineCommand({
+  meta: { name: 'use', description: 'Switch the default profile (its key + org become the CLI default).' },
+  args: { ...GLOBAL_ARGS, profile: { type: 'positional', required: true, description: 'Profile name (see `pt config list`)' } },
+  run: handler(async (ctx, args) => {
+    const name = String(args.profile);
+    const cfg = loadConfig();
+    if (name !== 'default' && !cfg.profile?.[name]) {
+      throw new CliError(`no profile "${name}"`, `see \`pt config list\`, or create it with \`pt login --profile ${name}\``);
+    }
+    cfg.default_profile = name;
+    saveConfig(cfg);
+    note(ctx, paint.green('✓') + ` default profile → ${name}`);
+  }, { auth: false }),
+});
+
 export const configCommand = defineCommand({
   meta: { name: 'config', description: 'View or change CLI settings + profiles.' },
-  subCommands: { url, web, set, get, list },
+  subCommands: { url, web, set, get, list, use },
 });

@@ -12,7 +12,7 @@ function quickstart(): string {
   return [
     '',
     'Next steps:',
-    cmd('pt sandbox create -t pt-base', "create a sandbox (waits until it's running)"),
+    cmd('pt sandbox create', "create a sandbox (auto-picks a ready template; waits until running)"),
     cmd('pt sandbox list', 'see your sandboxes'),
     cmd('pt template list', 'list available VM templates'),
     cmd('pt open', 'open the dashboard'),

@@ -27,6 +27,7 @@ import { webhookCommand } from './commands/webhook';
 import { apiCommand } from './commands/api';
 import { openCommand } from './commands/open';
 import { completionCommand } from './commands/completion';
+import { updateCommand } from './commands/update';
 
 const main = defineCommand({
   meta: { name: 'pt', version: VERSION, description: 'Platinum — sandboxes, templates & apps from your terminal.' },
@@ -46,6 +47,8 @@ const main = defineCommand({
     api: apiCommand,
     open: openCommand,
     completion: completionCommand,
+    update: updateCommand,
+    upgrade: updateCommand,
   },
 });
 
@@ -70,13 +73,13 @@ function hoistGlobalFlags(argv: string[]): string[] {
 const EXAMPLES: Record<string, [string, string][]> = {
   'pt': [
     ['pt init', 'authenticate + print next steps'],
-    ['pt sandbox create -t pt-base', "create a sandbox, wait until it's running"],
+    ['pt sandbox create', "create a sandbox (auto-picks a ready template), wait until running"],
     ["pt sandbox exec <id> 'echo hi'", 'run a command inside it'],
     ['pt sandbox list -o json', 'machine-readable output for scripting'],
     ['pt api /v1/sandboxes', 'authenticated call to any API endpoint'],
   ],
   'pt sandbox': [
-    ['pt sandbox create -t pt-base', 'create + wait until running (--no-wait to return at once)'],
+    ['pt sandbox create', 'create + wait until running (--no-wait to return at once)'],
     ["pt sandbox exec <id> 'uname -a'", 'run a shell command inside'],
     ['pt sandbox expose <id> 8080', "expose a port, print its public URL"],
     ['pt sandbox cp ./app.py <id>:/workspace/', 'copy files in (or out: <id>:/path ./local)'],
