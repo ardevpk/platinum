@@ -1883,41 +1883,87 @@ function SandboxDetail({ s, onClose, onTerminal, onFiles, onSnaps, onPorts, onFo
   const res = s.metadata && s.metadata.res;
   const fresh = res && res.at && (Date.now() - new Date(res.at).getTime()) < 95000;
   const ports = s.exposedPorts || s.exposed_ports || [];
-  const cpu = (running && res && fresh && res.cpuPct != null)
-    ? Number(res.cpuPct).toFixed(0) + '%' + (res.memCurrentBytes != null ? '  ·  ' + (res.memCurrentBytes / (1024 ** 3)).toFixed(1) + ' GiB' : '')
-    : '—';
-  const Row = (label, val, mono) => h('div', { className: 'flex items-start justify-between gap-6 py-2 border-b border-zinc-900 text-[12.5px]' },
-    h('span', { className: 'text-zinc-600 uppercase tracking-wider text-[10px] pt-0.5 shrink-0' }, label),
-    h('span', { className: 'text-right break-all ' + (mono ? 'font-mono text-zinc-300' : 'text-zinc-200') }, val),
-  );
-  return h(Drawer, {
-    title: s.name || s.id,
-    subtitle: (s.name ? s.id + '  ·  ' : '') + (s.type === 'ephemeral' ? 'ephemeral' : 'persistent'),
-    onClose, width: '440px',
-    footer: h(React.Fragment, null,
-      stopped && h('button', { className: 'btn-primary', onClick: () => { act(s.id, 'resume'); onClose(); } }, 'start'),
-      running && h('button', { className: 'btn-secondary', onClick: () => onTerminal(s) }, 'terminal'),
-      running && h('button', { className: 'btn-secondary', onClick: () => { act(s.id, 'pause'); onClose(); } }, 'stop'),
-      h('button', { className: 'btn-ghost text-[12px] text-red-400 ml-auto', onClick: () => { onDelete(s.id); onClose(); } }, 'delete'),
-    ),
+  const ram = s.ramMb ?? s.ram_mb;
+  const fmtStop = (m) => (!m || m <= 0) ? 'disabled' : (m < 60 ? m + 'm' : (m % 60 === 0 ? (m / 60) + 'h' : (m / 60).toFixed(1) + 'h'));
+  const fmtDays = (d) => (!d || d <= 0) ? 'disabled' : d + 'd';
+
+  const copyBtn = (val) => val ? h('button', {
+    onClick: (e) => { e.stopPropagation(); try { navigator.clipboard.writeText(String(val)); } catch (_) {} },
+    title: 'copy', 'aria-label': 'copy', className: 'shrink-0 text-zinc-600 hover:text-zinc-200 ml-2',
   },
+    h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2 },
+      h('rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }),
+      h('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }),
+    ),
+  ) : null;
+
+  const kv = (label, val, opts) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
+    h('span', { className: 'text-zinc-500 shrink-0' }, label),
+    h('span', { className: 'flex items-center min-w-0 justify-end ' + ((opts && opts.mono) ? 'font-mono text-zinc-300 text-[12px]' : 'text-zinc-200') },
+      h('span', { className: 'truncate' }, val), (opts && opts.copy) ? copyBtn(opts.copy) : null),
+  );
+  const section = (title, body) => h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
+    title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
+  const chip = (text) => h('span', { className: 'inline-flex items-center border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[12px] text-zinc-300 tabular-nums' }, text);
+
+  return h(Drawer, { title: 'Sandbox details', onClose, width: '440px' },
     h('div', { className: 'flex flex-col' },
-      Row('state', h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?')),
-      Row('id', s.id, true),
-      Row('template', s.templateName || s.template_name || s.template || '—'),
-      Row('region', s.region || '—'),
-      Row('ram', (s.ram_mb ?? s.ramMb ?? '—') + ' MiB'),
-      Row('cpu · live', cpu),
-      Row('ip', s.internalIp || '—', true),
-      Row('ports', ports.length ? ports.map(p => (p.port ?? p)).join(', ') : '—'),
-      Row('created', fmtDate(s.createdAt || s.created_at)),
-      running && h('div', { className: 'flex flex-wrap gap-2 mt-4' },
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFiles(s) }, 'files'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onSnaps(s) }, 'snapshots'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onPorts(s) }, 'ports'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFork(s) }, 'fork'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onRename(s) }, 'rename'),
+      // Identity
+      h('div', { className: 'min-w-0' },
+        h('div', { className: 'text-zinc-100 text-[15px] font-medium truncate' }, s.name || s.id),
+        h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
+          h('span', { className: 'truncate' }, s.id), copyBtn(s.id)),
       ),
+      // Status + primary actions
+      h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
+        h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
+        h('div', { className: 'flex items-center gap-2' },
+          stopped && h('button', { className: 'btn-primary text-[12px]', onClick: () => { act(s.id, 'resume'); onClose(); } }, 'Start'),
+          running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => onTerminal(s) }, 'Terminal'),
+          running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => { act(s.id, 'pause'); onClose(); } }, 'Stop'),
+          h('button', { className: 'btn-ghost text-[12px] text-red-400', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete'),
+        ),
+      ),
+      // Placement
+      section(null, h('div', null,
+        kv('Region', s.region || '—'),
+        kv('Template', s.templateName || s.template_name || s.template || '—', { copy: s.templateName || s.template_name || s.template }),
+        kv('Type', s.type === 'ephemeral' ? 'ephemeral' : 'persistent'),
+        kv('IP', s.internalIp || '—', { mono: true, copy: s.internalIp }),
+        ports.length ? kv('Ports', ports.map(p => (p.port ?? p)).join(', ')) : null,
+        s.forkedFromId ? kv('Forked from', s.forkedFromId, { mono: true, copy: s.forkedFromId }) : null,
+      )),
+      // Resources
+      section('Resources', h('div', { className: 'flex flex-wrap gap-2' },
+        chip((s.cpu ?? '—') + ' vCPU'),
+        chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
+        chip((s.diskGb ?? s.disk_gb ?? '—') + ' GiB disk'),
+        (s.gpus > 0) ? chip(s.gpus + ' GPU') : null,
+      )),
+      // Lifecycle
+      section('Lifecycle', h('div', null,
+        kv('Auto-stop', fmtStop(s.autoStopMinutes ?? s.auto_stop_minutes)),
+        kv('Auto-archive', fmtDays(s.autoArchiveDays ?? s.auto_archive_days)),
+        kv('Auto-delete', fmtDays(s.autoDeleteDays ?? s.auto_delete_days)),
+      )),
+      // Live (running only)
+      (running && fresh && res && res.cpuPct != null) ? section('Live', h('div', null,
+        kv('CPU', Number(res.cpuPct).toFixed(0) + '%'),
+        res.memCurrentBytes != null ? kv('Memory', (res.memCurrentBytes / (1024 ** 3)).toFixed(1) + ' GiB') : null,
+      )) : null,
+      // Activity
+      section('Activity', h('div', null,
+        kv('Created', fmtDate(s.createdAt || s.created_at)),
+        kv('Last active', (s.lastActivityAt || s.last_activity_at) ? fmtDate(s.lastActivityAt || s.last_activity_at) : '—'),
+      )),
+      // Secondary actions (running)
+      running ? section(null, h('div', { className: 'flex flex-wrap gap-2' },
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFiles(s) }, 'Files'),
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onSnaps(s) }, 'Snapshots'),
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onPorts(s) }, 'Ports'),
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFork(s) }, 'Fork'),
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onRename(s) }, 'Rename'),
+      )) : null,
     ),
   );
 }
