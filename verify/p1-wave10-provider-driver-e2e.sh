@@ -126,13 +126,13 @@ hr "10. AES-256-GCM round-trip: encrypt → decrypt yields original plaintext"
 # Round-trip via creating + immediately decrypting through DB inspection.
 RES=$(curl -sS -X POST -H "$H" -H "$J" -d '{
   "kind":"scaleway","name":"aec-roundtrip","defaultRegion":"fr-par-2",
-  "credentials":{"accessKey":"SCWPCERF7PBGXN1F3SAS","secretKey":"9c7e387c-0dc8-479d-acd2-8e8fb2b214bc","projectId":"98514f7c-1694-474c-8eb4-28b234f6d406"}
+  "credentials":{"accessKey":"SCW00000000000000000","secretKey":"00000000-0000-4000-8000-000000000000","projectId":"00000000-0000-4000-8000-000000000001"}
 }' "$API/internal/admin/providers")
 PID=$(echo "$RES" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("id",""))')
 cleanup_ids+=("$PID")
 ENC=$(psql_cp "SELECT secrets_enc::text FROM cloud_providers WHERE id = '$PID'")
-echo "$ENC" | grep -q "98514f7c" && nok "plaintext UUID visible in DB: $ENC" || ok "scaleway secrets opaque in DB"
-echo "$ENC" | grep -q "SCWPCERF7PBGXN1F3SAS" && nok "plaintext access key visible: $ENC" || ok "scaleway access key encrypted"
+echo "$ENC" | grep -q "00000000-0000-4000" && nok "plaintext UUID visible in DB: $ENC" || ok "scaleway secrets opaque in DB"
+echo "$ENC" | grep -q "SCW00000000000000000" && nok "plaintext access key visible: $ENC" || ok "scaleway access key encrypted"
 
 echo
 echo "═══ result ═══"
