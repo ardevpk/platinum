@@ -2758,7 +2758,7 @@ const InviteCreateModal = ({ token, onClose, onCreated }) => {
         <${Field} label="role in org">
           <${InviteRoleSelect} value=${role} onChange=${setRole} />
         <//>
-        <${Field} label="destination org" hint="admins must pick an org — no default is created">
+        <${Field} label="destination org">
           <${OrgPicker} token=${token} mode=${mode} setMode=${setMode}
             orgId=${orgId} setOrgId=${setOrgId} orgName=${orgName} setOrgName=${setOrgName} />
         <//>
