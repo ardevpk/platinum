@@ -12,33 +12,18 @@
 // shape the handlers use (not the live `sandboxes` table — no prod data
 // touched). Skipped when no DB is reachable (e.g. a dev box); runs for real on
 // the control plane. Run: `bun test src/claim.concurrency.test.ts`.
-import { test, expect, beforeAll, afterAll } from 'bun:test';
-import postgres from 'postgres';
-import { url } from './db/client';
+import { expect, beforeAll, afterAll } from 'bun:test';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from './test/integration';
 
-const TABLE = `_pt_claim_test_${process.pid}`;
+const TABLE = `_pt_claim_test_${process.pid}`; // throwaway table — this proves a Postgres row-lock property, not app schema
 let pg: ReturnType<typeof postgres> | null = null;
-
-// Probe for a reachable DB at load so we can skipIf cleanly (no flaky failures
-// where the dev machine has no Postgres).
-const DB_OK = await (async () => {
-  try {
-    const probe = postgres(url, { max: 1, connect_timeout: 3, idle_timeout: 1 });
-    await probe`SELECT 1`;
-    await probe.end();
-    return true;
-  } catch {
-    return false;
-  }
-})();
-
-if (!DB_OK) console.warn('[claim.concurrency.test] no DB reachable — skipping (run on the CP to exercise)');
 
 const N = 16; // concurrent claimers
 
 beforeAll(async () => {
-  if (!DB_OK) return;
-  pg = postgres(url, { max: N, connect_timeout: 5 });
+  if (!DB_READY) return; // local/opt-out skip — dbTest() skips too; don't connect
+  pg = intPg(N);
   await pg.unsafe(`CREATE TABLE IF NOT EXISTS ${TABLE} (id text PRIMARY KEY, state text NOT NULL)`);
 });
 afterAll(async () => {
@@ -55,7 +40,7 @@ async function raceClaims(id: string, fromStates: string[], toState: string): Pr
   return results.filter((r) => (r as unknown as any[]).length > 0).length;
 }
 
-test.skipIf(!DB_OK)('start-claim: N concurrent claims on a stopped row → exactly 1 winner', async () => {
+dbTest('start-claim: N concurrent claims on a stopped row → exactly 1 winner', async () => {
   const id = 'race-start';
   await pg!.unsafe(`INSERT INTO ${TABLE}(id,state) VALUES('${id}','stopped') ON CONFLICT(id) DO UPDATE SET state='stopped'`);
   const winners = await raceClaims(id, ['stopped', 'archived'], 'starting');
@@ -64,21 +49,21 @@ test.skipIf(!DB_OK)('start-claim: N concurrent claims on a stopped row → exact
   expect((row as any).state).toBe('starting');
 });
 
-test.skipIf(!DB_OK)('stop-claim: N concurrent claims on a running row → exactly 1 winner', async () => {
+dbTest('stop-claim: N concurrent claims on a running row → exactly 1 winner', async () => {
   const id = 'race-stop';
   await pg!.unsafe(`INSERT INTO ${TABLE}(id,state) VALUES('${id}','running') ON CONFLICT(id) DO UPDATE SET state='running'`);
   const winners = await raceClaims(id, ['running'], 'stopping');
   expect(winners).toBe(1);
 });
 
-test.skipIf(!DB_OK)('claim on a row already mid-transition → 0 winners (caller 409s)', async () => {
+dbTest('claim on a row already mid-transition → 0 winners (caller 409s)', async () => {
   const id = 'race-inflight';
   await pg!.unsafe(`INSERT INTO ${TABLE}(id,state) VALUES('${id}','starting') ON CONFLICT(id) DO UPDATE SET state='starting'`);
   const winners = await raceClaims(id, ['stopped', 'archived'], 'starting');
   expect(winners).toBe(0);
 });
 
-test.skipIf(!DB_OK)('interleaved start vs stop on a running row → exactly one transition fires', async () => {
+dbTest('interleaved start vs stop on a running row → exactly one transition fires', async () => {
   const id = 'race-mixed';
   await pg!.unsafe(`INSERT INTO ${TABLE}(id,state) VALUES('${id}','running') ON CONFLICT(id) DO UPDATE SET state='running'`);
   // start-claim requires stopped/archived → must lose; stop-claim requires running → wins once.

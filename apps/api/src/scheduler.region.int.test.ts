@@ -10,10 +10,9 @@
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import postgres from 'postgres';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/postgres-js';
-import { url } from './db/client';
+import { dbTest, intPg } from './test/integration';
 
 const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
 
@@ -25,14 +24,8 @@ test('scheduler does not interpolate a raw JS array into ::text[] (the record-ca
   expect(SRC.includes('ANY(ARRAY['), 'scheduler must build region membership via ANY(ARRAY[...]) + sql.join').toBe(true);
 });
 
-const DB_OK = await (async () => {
-  try { const p = postgres(url, { max: 1, connect_timeout: 3, idle_timeout: 1 }); await p`SELECT 1`; await p.end(); return true; }
-  catch { return false; }
-})();
-if (!DB_OK) console.warn('[scheduler.region.test] no DB — skipping behavioral check (runs on CP)');
-
-test.skipIf(!DB_OK)('region = ANY(ARRAY[...]::text[]) binds + matches against real Postgres', async () => {
-  const pg = postgres(url, { max: 2, connect_timeout: 5 });
+dbTest('region = ANY(ARRAY[...]::text[]) binds + matches against real Postgres', async () => {
+  const pg = intPg(2);
   const db = drizzle(pg);
   const T = `_pt_sched_rgn_${process.pid}`;
   try {

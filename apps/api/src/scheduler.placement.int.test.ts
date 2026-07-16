@@ -15,10 +15,10 @@
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import postgres from 'postgres';
+import type postgres from 'postgres';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/postgres-js';
-import { url } from './db/client';
+import { dbTest, intPg } from './test/integration';
 
 const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
 
@@ -38,12 +38,6 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
   for (const [re, why] of need) expect(re.test(SRC), `scheduler.ts must keep: ${why}`).toBe(true);
 });
 
-const DB_OK = await (async () => {
-  try { const p = postgres(url, { max: 1, connect_timeout: 3, idle_timeout: 1 }); await p`SELECT 1`; await p.end(); return true; }
-  catch { return false; }
-})();
-if (!DB_OK) console.warn('[scheduler.placement.test] no DB — skipping behavioral checks (run on CP/CI)');
-
 // Config defaults the real query reads: overcommit.cpu_alloc_ratio=1.0 (RAM/disk
 // strict), overcommit.host_cpu_refuse_pct=85. Mirror as literals so the replica
 // matches production placement exactly.
@@ -53,7 +47,7 @@ const REQ = { cpu: 2, ramMb: 6144, diskGb: 10 };   // a typical kortix box
 const COLS = 'id,state,region,family,cpu_total,cpu_allocated,ram_total_mb,ram_allocated_mb,disk_total_gb,disk_allocated_gb,gpu_total,gpu_allocated,last_heartbeat,proxy_reachable,metadata';
 
 async function withTable(fn: (db: ReturnType<typeof drizzle>, pg: postgres.Sql, T: string, id: ReturnType<typeof sql.identifier>) => Promise<void>) {
-  const pg = postgres(url, { max: 2, connect_timeout: 5 });
+  const pg = intPg(2);
   const db = drizzle(pg);
   const T = `_pt_sched_place_${process.pid}_${Math.floor(performance.now())}`;
   const id = sql.identifier(T);
@@ -87,7 +81,7 @@ function placeable(id: ReturnType<typeof sql.identifier>, dcs: string[]) {
     ORDER BY id`;
 }
 
-test.skipIf(!DB_OK)('only a ready+capable+fresh+unsaturated+reachable in-region host is placeable', async () => {
+dbTest('only a ready+capable+fresh+unsaturated+reachable in-region host is placeable', async () => {
   await withTable(async (db, _pg, _T, id) => {
     const base = { state: 'ready', region: 'nl-ams', family: '', cpu_total: 240, cpu_allocated: 0,
       ram_total_mb: 386303, ram_allocated_mb: 0, disk_total_gb: 5935, disk_allocated_gb: 0,
@@ -116,7 +110,7 @@ test.skipIf(!DB_OK)('only a ready+capable+fresh+unsaturated+reachable in-region 
   });
 });
 
-test.skipIf(!DB_OK)('template-locality outranks an equally-idle host (deterministic boost beats the random lottery)', async () => {
+dbTest('template-locality outranks an equally-idle host (deterministic boost beats the random lottery)', async () => {
   await withTable(async (db, _pg, _T, id) => {
     const TPL = 'org_x__kortix-default-abc';
     // two equally-idle, equally-free, both-placeable hosts; only `local` carries
