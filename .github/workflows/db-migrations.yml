@@ -1,0 +1,109 @@
+name: DB Migrations
+
+# The blocking schema gate — the repo has TWO migration systems and BOTH must
+# apply (expand-only, migrate-before-deploy; code-first once 500'd prod, PR #33):
+#   shadow-db — apply the drizzle migrations (bun run db:migrate) to an empty
+#               postgres:16 shadow DB, then every hand migration in
+#               apps/api/migrations/ in filename order via psql, then BOTH
+#               again: db:migrate must no-op and the hand migrations are
+#               contractually idempotent (ADD COLUMN IF NOT EXISTS …) — the
+#               re-run enforces that contract. bauth_cutover.sql is skipped:
+#               it is the one-shot legacy-auth data cutover (reads tables the
+#               baseline never creates, then drops them) and can never re-run.
+#   drift     — bun run db:gen (drizzle-kit generate) must produce nothing:
+#               a schema.ts edit without its committed generated migration +
+#               meta snapshot would ship a column read before the column
+#               exists. Never db:push — versioned migrations only.
+
+on:
+  pull_request:
+    paths:
+      - 'apps/api/drizzle/**'
+      - 'apps/api/migrations/**'
+      - 'apps/api/src/db/**'
+      - 'apps/api/drizzle.config.ts' # drift diffs the schema files listed here
+      - 'apps/api/src/auth/schema.ts' # drizzle.config.ts diffs this file too
+      - '.github/workflows/db-migrations.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/api/drizzle/**'
+      - 'apps/api/migrations/**'
+      - 'apps/api/src/db/**'
+      - 'apps/api/drizzle.config.ts' # drift diffs the schema files listed here
+      - 'apps/api/src/auth/schema.ts'
+      - '.github/workflows/db-migrations.yml'
+
+concurrency:
+  group: db-migrations-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shadow-db:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: platinum
+          POSTGRES_PASSWORD: platinum
+          POSTGRES_DB: pt_shadow
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://platinum:platinum@localhost:5432/pt_shadow
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: bun install
+        working-directory: apps/api
+        run: bun install
+      - name: drizzle migrations on an empty shadow DB
+        working-directory: apps/api
+        run: bun run db:migrate
+      - name: hand migrations, filename order
+        working-directory: apps/api
+        run: |
+          for f in migrations/*.sql; do
+            case "$f" in migrations/bauth_cutover.sql) echo "skip $f (one-shot legacy cutover)"; continue;; esac
+            echo "== $f"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+          done
+      - name: idempotency — both systems must re-apply cleanly
+        working-directory: apps/api
+        run: |
+          bun run db:migrate
+          for f in migrations/*.sql; do
+            case "$f" in migrations/bauth_cutover.sql) continue;; esac
+            echo "== $f (re-apply)"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f" || {
+              echo "::error file=apps/api/$f::hand migration is not idempotent — every file in apps/api/migrations/ must re-apply cleanly (IF NOT EXISTS / DO \$\$ guards)"
+              exit 1
+            }
+          done
+
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: schema.ts ↔ committed migrations drift
+        working-directory: apps/api
+        env:
+          # drizzle.config.ts fail-louds without DATABASE_URL; generate only
+          # diffs schema.ts against drizzle/migrations/meta, never connects.
+          DATABASE_URL: postgres://drift-check:none@localhost:9/none
+        run: |
+          bun install
+          bun run db:gen
+          if [ -n "$(git status --porcelain drizzle)" ]; then
+            git status --porcelain drizzle
+            echo "::error::schema.ts changed without a generated migration — run 'bun run db:gen' in apps/api and commit the result (never db:push)"
+            exit 1
+          fi

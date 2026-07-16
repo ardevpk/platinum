@@ -1515,6 +1515,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // the shared module so the two panels can't drift.
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [tpls,     setTpls]       = useState([]);
+  const [tplsLoaded, setTplsLoaded] = useState(false);   // false while /v1/templates is in flight → modal shows "loading" vs "no templates"
   const [regions,  setRegions]    = useState([]);
   const [vols,     setVols]       = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
@@ -1529,7 +1530,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // Load templates + regions + volumes once + on org switch. Three independent
   // GETs run in parallel — none blocks the others.
   useEffect(() => {
-    api.get('/v1/templates').then(rows => setTpls((rows || []).filter(t => t.state === 'ready'))).catch(() => {});
+    setTplsLoaded(false);
+    api.get('/v1/templates').then(rows => setTpls((rows || []).filter(t => t.state === 'ready'))).catch(() => {}).finally(() => setTplsLoaded(true));
     api.get('/v1/regions').then(rows => setRegions(rows || [])).catch(() => {});
     // Only when volumes is enabled — otherwise /v1/volumes 404s and the api
     // wrapper pops a "no such route" toast even on the sandboxes page.
@@ -1654,6 +1656,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [portsFor, setPortsFor] = useState(null);
   const [snapsFor, setSnapsFor] = useState(null);
   const [filesFor, setFilesFor] = useState(null);
+  const [detailFor, setDetailFor] = useState(null);   // row-click → detail drawer
 
   const failedCount = data.rows.filter(s => s.state === 'failed-start').length;
   // Maintenance notices: a host being drained for an update stamps each running
@@ -1693,6 +1696,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     onCreated: onSpawnCreated,
     apiPost: (path, body) => api.post(path, body),
     templates: tpls,
+    templatesLoaded: tplsLoaded,
     regions,
     volumes: vols,
     gpuEnabled,
@@ -1749,26 +1753,22 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
-            // Nameless units sort last (￿) so named ones group together.
-            h(SortTh, { sort, onSort, k: (s) => (s.name ? s.name.toLowerCase() : '￿'), label: 'name' }),
-            h(SortTh, { sort, onSort, k: 'id',          label: 'id' }),
+            // Merged identity col — sorts by name; nameless units last (￿) so named group.
+            h(SortTh, { sort, onSort, k: (s) => (s.name ? s.name.toLowerCase() : '￿' + s.id), label: 'sandbox' }),
             h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
             h(SortTh, { sort, onSort, k: 'type',        label: 'type' }),
             h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
             h(SortTh, { sort, onSort, k: 'region',      label: 'region' }),
-            h(SortTh, { sort, onSort, k: (s) => s.ramMb ?? s.ram_mb, label: 'ram', align: 'right' }),
-            h(SortTh, { sort, onSort, k: (s) => ((s.metadata && s.metadata.res && s.metadata.res.cpuPct) != null ? Number(s.metadata.res.cpuPct) : -1), label: 'cpu·live', align: 'right' }),
-            h(SortTh, { sort, onSort, k: 'internalIp',  label: 'ip' }),
-            h(SortTh, { sort, onSort, k: (s) => (s.exposedPorts || []).length, label: 'ports', align: 'right' }),
+            h(SortTh, { sort, onSort, k: (s) => s.lastActivityAt || s.last_activity_at || '', label: 'last active' }),
             h(SortTh, { sort, onSort, k: (s) => s.createdAt || s.created_at, label: 'age' }),
             h('th',   { className: 'text-right' }, 'actions'),
           ),
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 12, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 12, className: 'py-10 text-center' },
+              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
                   data.total === 0
                     ? h(EmptyState, {
                         art: EaArt.cube(),
@@ -1778,65 +1778,56 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     : h('span', { className: 'text-zinc-500' }, 'no matches on this page'),
                 ))
               : sorted.map(s => {
-                const portCount = (s.exposedPorts || s.exposed_ports || []).length;
-                return h('tr', { key: s.id },
-                  // Name — the optional label; click to rename. Falls back to a
-                  // muted dash when unset (the id column still identifies it).
-                  h('td', { className: 'text-[13px] max-w-[200px]' },
-                    h('button', {
-                      onClick: () => rename(s),
-                      title: s.name ? 'rename — click to edit' : 'add a name',
-                      className: 'text-left truncate w-full ' + (s.name
-                        ? 'text-zinc-200 hover:text-zinc-50'
-                        : 'text-zinc-600 hover:text-zinc-400 italic'),
-                    }, s.name || '—'),
+                const running = s.state === 'running';
+                const stopped = s.state === 'stopped';
+                return h('tr', {
+                  key: s.id,
+                  onClick: () => setDetailFor(s),
+                  className: 'cursor-pointer hover:bg-zinc-900/40',
+                },
+                  // Identity — name, or id when unnamed. Full name + id on hover;
+                  // clicking the row opens the detail drawer.
+                  h('td', { className: 'text-[13px] max-w-[300px]' },
+                    h('div', {
+                      title: (s.name ? s.name + '  ·  ' : '') + s.id,
+                      className: 'truncate ' + (s.name ? 'text-zinc-100' : 'text-zinc-400 font-mono text-[12px]'),
+                    }, s.name || s.id),
                   ),
-                  h('td', { className: 'text-zinc-300 text-[13px] font-mono' }, s.id),
                   h('td', null,
                     h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
                     (s.metadata && s.metadata.maintenance) ? h('span', {
                       className: 'badge border-sky-700 text-sky-400 ml-1',
-                      title: 'scheduled to restart for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically on another host' + (s.metadata.maintenance.reason ? ' · ' + s.metadata.maintenance.reason : ''),
-                    }, 'restarts ' + relRestart(Number(s.metadata.maintenance.restartAfter))) : null,
+                      title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
+                    }, '↻') : null,
                   ),
+                  // Type — one letter (E / P); full meaning on hover.
                   h('td', null,
                     s.type === 'ephemeral'
-                      ? h('span', {
-                          className: 'badge border-amber-700 text-amber-400',
-                          title: `auto-stop ${s.autoStopMinutes ?? s.auto_stop_minutes ?? 0}m · auto-archive ${s.autoArchiveDays ?? s.auto_archive_days ?? 0}d · auto-delete ${s.autoDeleteDays ?? s.auto_delete_days ?? 0}d`,
-                        }, 'ephemeral')
-                      : h('span', {
-                          className: 'badge border-zinc-700 text-zinc-400',
-                          title: 'kept until you delete it',
-                        }, 'persistent'),
+                      ? h('span', { className: 'badge border-amber-700 text-amber-400', title: `ephemeral — auto-stop ${s.autoStopMinutes ?? s.auto_stop_minutes ?? 0}m · archive ${s.autoArchiveDays ?? s.auto_archive_days ?? 0}d · delete ${s.autoDeleteDays ?? s.auto_delete_days ?? 0}d` }, 'E')
+                      : h('span', { className: 'badge border-zinc-700 text-zinc-400', title: 'persistent — kept until you delete it' }, 'P'),
                   ),
-                  h('td', { className: 'text-zinc-400 text-[13px]' }, s.templateName || s.template_name || s.template || '—'),
+                  // Template — truncated; full on hover.
+                  h('td', { className: 'text-zinc-400 text-[13px] max-w-[190px]' },
+                    h('div', { className: 'truncate', title: s.templateName || s.template_name || s.template || '' },
+                      s.templateName || s.template_name || s.template || '—'),
+                  ),
                   h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' }, s.region || '—'),
-                  h('td', { className: 'text-right text-zinc-400 text-[13px] tabular-nums' }, (s.ram_mb ?? s.ramMb ?? '—'), ' MiB'),
-                  h('td', { className: 'text-right text-[12px] tabular-nums' }, (() => {
-                    const r = (s.metadata && s.metadata.res) || null;
-                    const fresh = r && r.at && (Date.now() - new Date(r.at).getTime()) < 95000;
-                    if (!r || s.state !== 'running' || r.cpuPct == null || !fresh) return h('span', { className: 'text-zinc-600' }, '—');
-                    const pct = Number(r.cpuPct);
-                    const mem = r.memCurrentBytes != null ? (r.memCurrentBytes / (1024 * 1024 * 1024)).toFixed(1) + 'G' : '';
-                    const col = pct >= 80 ? 'text-red-400' : pct >= 40 ? 'text-amber-400' : 'text-zinc-300';
-                    return h('span', { title: 'live CPU and memory usage' },
-                      h('span', { className: col }, pct.toFixed(0) + '%'),
-                      mem ? h('span', { className: 'text-zinc-600' }, ' · ' + mem) : null);
-                  })()),
-                  h('td', { className: 'text-zinc-500 text-[13px] font-mono' }, s.internalIp || '—'),
-                  h('td', { className: 'text-right text-zinc-500 text-[13px] tabular-nums' }, portCount || '—'),
+                  h('td', { className: 'text-zinc-400 text-[13px] whitespace-nowrap' },
+                    (s.lastActivityAt || s.last_activity_at)
+                      ? fmtDate(s.lastActivityAt || s.last_activity_at)
+                      : h('span', { className: 'text-zinc-600' }, '—')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(s.createdAt || s.created_at)),
-                  h('td', { className: 'text-right whitespace-nowrap' },
-                    s.state === 'running' && h(IconBtn, { icon: 'ports',  label: 'ports',     onClick: () => setPortsFor(s) }),
-                    s.state === 'running' && h(IconBtn, { icon: 'shell',  label: 'terminal',  onClick: () => onTerminal(s) }),
-                    s.state === 'running' && h(IconBtn, { icon: 'files',  label: 'files',     onClick: () => setFilesFor(s) }),
-                    s.state === 'running' && h(IconBtn, { icon: 'camera', label: 'snapshots', onClick: () => setSnapsFor(s) }),
-                    s.state === 'running' && h(IconBtn, { icon: 'pause',  label: 'pause',     onClick: () => act(s.id, 'pause') }),
-                    s.state === 'stopped' && h(IconBtn, { icon: 'resume', label: 'resume',    onClick: () => act(s.id, 'resume') }),
-                    s.state === 'running' && h(IconBtn, { icon: 'fork',   label: 'fork',      onClick: () => act(s.id, 'fork') }),
-                    h(IconBtn, { icon: 'edit',  label: 'rename', onClick: () => rename(s) }),
-                    h(IconBtn, { icon: 'trash', label: 'delete', onClick: () => del(s.id), danger: true }),
+                  // Actions — essentials only (start/stop + terminal); the rest are in
+                  // the ⋯ menu. stopPropagation so clicks don't also open the drawer.
+                  h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
+                    running && h(IconBtn, { icon: 'pause',  label: 'stop',     onClick: () => act(s.id, 'pause') }),
+                    stopped && h(IconBtn, { icon: 'resume', label: 'start',    onClick: () => act(s.id, 'resume') }),
+                    running && h(IconBtn, { icon: 'shell',  label: 'terminal', onClick: () => onTerminal(s) }),
+                    h(RowMenu, {
+                      s, running,
+                      onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
+                      onFork: (x) => act(x.id, 'fork'), onRename: rename, onDelete: del,
+                    }),
                   ),
                 );
               }),
@@ -1850,6 +1841,130 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     portsFor && h(PortsModal, { api, sandbox: portsFor, onClose: () => setPortsFor(null), onChange: refresh }),
     snapsFor && h(SnapshotsModal, { api, sandbox: snapsFor, onClose: () => setSnapsFor(null) }),
     filesFor && h(ShareFilesModal, { api, sandbox: filesFor, onClose: () => setFilesFor(null) }),
+    detailFor && h(SandboxDetail, {
+      s: detailFor, onClose: () => setDetailFor(null),
+      onTerminal, onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
+      onFork: (x) => act(x.id, 'fork'), onRename: rename, onDelete: del, act,
+    }),
+  );
+}
+
+// Per-row overflow menu (the "⋯"): secondary actions that don't earn an
+// always-visible icon (Daytona-style). Owns its open state; a fixed backdrop
+// closes it on outside click. stopPropagation so it never triggers row-click.
+function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onDelete }) {
+  const [open, setOpen] = useState(false);
+  const item = (label, fn, danger) => h('button', {
+    onClick: (e) => { e.stopPropagation(); setOpen(false); fn(); },
+    className: 'block w-full text-left px-3 py-1.5 text-[12px] hover:bg-zinc-800/60 ' + (danger ? 'text-red-400' : 'text-zinc-300'),
+  }, label);
+  return h('span', { className: 'relative inline-block align-middle', onClick: (e) => e.stopPropagation() },
+    h('button', { onClick: () => setOpen(o => !o), 'aria-label': 'more actions', title: 'more', className: 'icon-btn' }, '⋯'),
+    open && h(React.Fragment, null,
+      h('div', { className: 'fixed inset-0 z-30', onClick: () => setOpen(false) }),
+      h('div', { className: 'absolute right-0 mt-1 z-40 min-w-[150px] border border-zinc-800 bg-zinc-950 py-1 shadow-2xl' },
+        running && item('Files',     () => onFiles(s)),
+        running && item('Snapshots', () => onSnaps(s)),
+        running && item('Ports',     () => onPorts(s)),
+        running && item('Fork',      () => onFork(s)),
+        item('Rename', () => onRename(s)),
+        h('div', { className: 'my-1 border-t border-zinc-900' }),
+        item('Delete', () => onDelete(s.id), true),
+      ),
+    ),
+  );
+}
+
+// Row-click detail drawer — the full record + every action, so the table itself
+// stays lean (no cpu·live / ip / ports columns cluttering every row).
+function SandboxDetail({ s, onClose, onTerminal, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
+  const running = s.state === 'running';
+  const stopped = s.state === 'stopped';
+  const res = s.metadata && s.metadata.res;
+  const fresh = res && res.at && (Date.now() - new Date(res.at).getTime()) < 95000;
+  const ports = s.exposedPorts || s.exposed_ports || [];
+  const ram = s.ramMb ?? s.ram_mb;
+  const fmtStop = (m) => (!m || m <= 0) ? 'disabled' : (m < 60 ? m + 'm' : (m % 60 === 0 ? (m / 60) + 'h' : (m / 60).toFixed(1) + 'h'));
+  const fmtDays = (d) => (!d || d <= 0) ? 'disabled' : d + 'd';
+
+  const copyBtn = (val) => val ? h('button', {
+    onClick: (e) => { e.stopPropagation(); try { navigator.clipboard.writeText(String(val)); } catch (_) {} },
+    title: 'copy', 'aria-label': 'copy', className: 'shrink-0 text-zinc-600 hover:text-zinc-200 ml-2',
+  },
+    h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2 },
+      h('rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }),
+      h('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }),
+    ),
+  ) : null;
+
+  const kv = (label, val, opts) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
+    h('span', { className: 'text-zinc-500 shrink-0' }, label),
+    h('span', { className: 'flex items-center min-w-0 justify-end ' + ((opts && opts.mono) ? 'font-mono text-zinc-300 text-[12px]' : 'text-zinc-200') },
+      h('span', { className: 'truncate' }, val), (opts && opts.copy) ? copyBtn(opts.copy) : null),
+  );
+  const section = (title, body) => h('div', { className: 'border-t border-zinc-900 pt-3 mt-3' },
+    title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
+  const chip = (text) => h('span', { className: 'inline-flex items-center border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[12px] text-zinc-300 tabular-nums' }, text);
+
+  return h(Drawer, { title: 'Sandbox details', onClose, width: '440px' },
+    h('div', { className: 'flex flex-col' },
+      // Identity
+      h('div', { className: 'min-w-0' },
+        h('div', { className: 'text-zinc-100 text-[15px] font-medium truncate' }, s.name || s.id),
+        h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
+          h('span', { className: 'truncate' }, s.id), copyBtn(s.id)),
+      ),
+      // Status + primary actions
+      h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
+        h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
+        h('div', { className: 'flex items-center gap-2' },
+          stopped && h('button', { className: 'btn-primary text-[12px]', onClick: () => { act(s.id, 'resume'); onClose(); } }, 'Start'),
+          running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => onTerminal(s) }, 'Terminal'),
+          running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => { act(s.id, 'pause'); onClose(); } }, 'Stop'),
+          h('button', { className: 'btn-ghost text-[12px] text-red-400', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete'),
+        ),
+      ),
+      // Placement
+      section(null, h('div', null,
+        kv('Region', s.region || '—'),
+        kv('Template', s.templateName || s.template_name || s.template || '—', { copy: s.templateName || s.template_name || s.template }),
+        kv('Type', s.type === 'ephemeral' ? 'ephemeral' : 'persistent'),
+        kv('IP', s.internalIp || '—', { mono: true, copy: s.internalIp }),
+        ports.length ? kv('Ports', ports.map(p => (p.port ?? p)).join(', ')) : null,
+        s.forkedFromId ? kv('Forked from', s.forkedFromId, { mono: true, copy: s.forkedFromId }) : null,
+      )),
+      // Resources
+      section('Resources', h('div', { className: 'flex flex-wrap gap-2' },
+        chip((s.cpu ?? '—') + ' vCPU'),
+        chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
+        chip((s.diskGb ?? s.disk_gb ?? '—') + ' GiB disk'),
+        (s.gpus > 0) ? chip(s.gpus + ' GPU') : null,
+      )),
+      // Lifecycle
+      section('Lifecycle', h('div', null,
+        kv('Auto-stop', fmtStop(s.autoStopMinutes ?? s.auto_stop_minutes)),
+        kv('Auto-archive', fmtDays(s.autoArchiveDays ?? s.auto_archive_days)),
+        kv('Auto-delete', fmtDays(s.autoDeleteDays ?? s.auto_delete_days)),
+      )),
+      // Live (running only)
+      (running && fresh && res && res.cpuPct != null) ? section('Live', h('div', null,
+        kv('CPU', Number(res.cpuPct).toFixed(0) + '%'),
+        res.memCurrentBytes != null ? kv('Memory', (res.memCurrentBytes / (1024 ** 3)).toFixed(1) + ' GiB') : null,
+      )) : null,
+      // Activity
+      section('Activity', h('div', null,
+        kv('Created', fmtDate(s.createdAt || s.created_at)),
+        kv('Last active', (s.lastActivityAt || s.last_activity_at) ? fmtDate(s.lastActivityAt || s.last_activity_at) : '—'),
+      )),
+      // Secondary actions (running)
+      running ? section(null, h('div', { className: 'flex flex-wrap gap-2' },
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFiles(s) }, 'Files'),
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onSnaps(s) }, 'Snapshots'),
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onPorts(s) }, 'Ports'),
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFork(s) }, 'Fork'),
+        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onRename(s) }, 'Rename'),
+      )) : null,
+    ),
   );
 }
 
