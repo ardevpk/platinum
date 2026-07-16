@@ -1528,10 +1528,12 @@ function Checkbox({ checked, indeterminate, onChange, label }) {
     'aria-checked': indeterminate ? 'mixed' : !!checked, 'aria-label': label || 'select',
     onClick: (e) => { e.stopPropagation(); onChange(); },
     className: 'w-4 h-4 shrink-0 border flex items-center justify-center transition-colors ' +
-      ((checked || indeterminate) ? 'bg-zinc-100 border-zinc-100 text-black' : 'border-zinc-700 hover:border-zinc-400'),
+      // fill is zinc-100 (dark square in light theme, light square in dark theme);
+      // the check/dash is zinc-950 so it's the INVERSE of the fill in both themes.
+      ((checked || indeterminate) ? 'bg-zinc-100 border-zinc-100 text-zinc-950' : 'border-zinc-700 hover:border-zinc-400'),
   },
     indeterminate
-      ? h('span', { className: 'w-2 h-0.5 bg-black' })
+      ? h('span', { className: 'w-2 h-0.5 bg-zinc-950' })
       : checked
         ? h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 3.5, strokeLinecap: 'round', strokeLinejoin: 'round' }, h('path', { d: 'M20 6L9 17l-5-5' }))
         : null,
@@ -2619,11 +2621,35 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
 // ── terminal pane (xterm via WebSocket → in-VM PTY) ──────────────
 // Embeddable: renders a thin status bar + the xterm surface, fills its parent.
 // Used both standalone (TerminalModal) and inside the sandbox detail panel.
+const XTERM_DARK = {
+  background: '#0a0a0c', foreground: '#e8e8ec',
+  cursor: '#e8e8ec', selectionBackground: '#e8e8ec44',
+  black: '#27272a', red: '#f87171', green: '#34d399', yellow: '#fbbf24',
+  blue: '#60a5fa', magenta: '#c4b5fd', cyan: '#67e8f9', white: '#e4e4e7',
+};
+// Light terminal — white surface, near-black text; ANSI palette darkened so every
+// colour stays legible on white (the connected/disconnected banners are cyan/yellow).
+const XTERM_LIGHT = {
+  background: '#ffffff', foreground: '#18181b',
+  cursor: '#18181b', selectionBackground: '#3b82f633',
+  black: '#18181b', red: '#c0392b', green: '#1a7f37', yellow: '#8a6d00',
+  blue: '#0b5cad', magenta: '#8250df', cyan: '#0e7490', white: '#3f3f46',
+  brightBlack: '#57606a', brightRed: '#cf222e', brightGreen: '#1a7f37', brightYellow: '#8a6d00',
+  brightBlue: '#0b5cad', brightMagenta: '#8250df', brightCyan: '#0e7490', brightWhite: '#24292f',
+};
+
 function TerminalPane({ sandbox, bare }) {
+  const theme = React.useContext(ChartThemeCtx);
   const containerRef = React.useRef(null);
+  const termRef = React.useRef(null);
   const cleanupRef = React.useRef(null);
   const resizeCleanupRef = React.useRef(null);
   const [status, setStatus] = useState('connecting');
+
+  // Live theme swap — recolours the OPEN terminal on theme toggle, no reconnect.
+  useEffect(() => {
+    if (termRef.current) { try { termRef.current.options.theme = theme === 'light' ? XTERM_LIGHT : XTERM_DARK; } catch (_) {} }
+  }, [theme]);
 
   useEffect(() => {
     if (!sandbox || !containerRef.current) return;
@@ -2657,12 +2683,7 @@ function TerminalPane({ sandbox, bare }) {
         term = new window.Terminal({
           fontFamily: 'JetBrains Mono, ui-monospace, Menlo, monospace',
           fontSize: 13,
-          theme: {
-            background: '#0a0a0c', foreground: '#e8e8ec',
-            cursor: '#e8e8ec', selectionBackground: '#e8e8ec44',
-            black: '#27272a', red: '#f87171', green: '#34d399', yellow: '#fbbf24',
-            blue: '#60a5fa', magenta: '#c4b5fd', cyan: '#67e8f9', white: '#e4e4e7',
-          },
+          theme: theme === 'light' ? XTERM_LIGHT : XTERM_DARK,
           cursorBlink: true,
           scrollback: 5000,
         });
@@ -2670,6 +2691,7 @@ function TerminalPane({ sandbox, bare }) {
         term.loadAddon(fit);
         term.open(containerRef.current);
         fit.fit();
+        termRef.current = term;
 
         // The dashboard is served by the Vercel frontend (platinum.dev /
         // www.platinum.dev); its /v1 rewrite proxies HTTP only and CANNOT carry
@@ -2716,6 +2738,7 @@ function TerminalPane({ sandbox, bare }) {
       cancelled = true;
       try { ws && ws.close(); } catch {}
       try { term && term.dispose(); } catch {}
+      termRef.current = null;
       if (resizeCleanupRef.current) window.removeEventListener('resize', resizeCleanupRef.current);
       if (cleanupRef.current && containerRef.current) {
         containerRef.current.removeEventListener('click', cleanupRef.current);
@@ -2728,7 +2751,7 @@ function TerminalPane({ sandbox, bare }) {
     // object would reconnect (and wipe) the terminal every 4 s.
   }, [sandbox.id]);
 
-  return h('div', { className: 'flex flex-col h-full min-h-0 bg-[#0a0a0c]' },
+  return h('div', { className: 'flex flex-col h-full min-h-0 ' + (theme === 'light' ? 'bg-white' : 'bg-[#0a0a0c]') },
     // `bare` (inside the detail-panel tab bar) drops this status header so there's
     // no double bar above the terminal — the xterm prints its own connected line.
     bare ? null : h('div', { className: 'h-9 flex items-center gap-2 px-3 border-b border-zinc-900 text-[11px] shrink-0' },
@@ -5283,7 +5306,7 @@ function App() {
   }, [sessionAuthed, inviteHandled, api]);
 
   if (sessionAuthed === null) {
-    return h('div', { className: 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
+    return h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'min-h-screen flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading…');
   }
   if (!sessionAuthed) {
     return h(Login, { onAuthed: () => { setSessionAuthed(true); setAuthedAt(Date.now()); } });
