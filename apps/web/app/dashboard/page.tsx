@@ -3081,16 +3081,12 @@ function CreditsPanel({ api, authedAt, canManage }) {
   };
   useEffect(refresh, [api, authedAt]);
 
-  // One-shot: read ?billing= from the Stripe redirect, toast, clean the URL.
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const p = new URLSearchParams(window.location.search).get('billing');
-    if (!p) return;
-    if (p === 'success') { toast.success('Payment received — credits added.'); refresh(); }
-    else if (p === 'cancel') { toast.error('Checkout canceled — no charge made.'); }
-    const u = new URL(window.location.href); u.searchParams.delete('billing');
-    window.history.replaceState({}, '', u.toString());
-  }, []);
+  // Stripe-return handling moved to PendingPurchaseWatcher (App root): the old
+  // one-shot here toasted "credits added" straight off the untrusted ?billing=
+  // query param, before (or without) the webhook actually granting. The
+  // watcher polls the checkout-session status endpoint and only celebrates a
+  // server-observed ledger row; this panel just refetches when App bumps
+  // authedAt on grant.
 
   // Resolve the currently selected purchase → { usd, body } or null if invalid.
   const resolve = () => {
@@ -4766,6 +4762,158 @@ const TAB_META = {
 // Tabs whose toolbar row shows the description inline.
 const INLINE_DESC_TABS = new Set(['templates', 'volumes']);
 
+// ── pending-purchase watcher (post-Stripe-checkout processing UX) ──
+// Stripe redirects back with ?billing=pending&cs={CHECKOUT_SESSION_ID}. The
+// redirect asserts NOTHING — this watcher polls the read-only status endpoint
+// until the webhook's grant is OBSERVED (ledger row), then celebrates. Design
+// rules (from the adversarial panel that killed the old lying toast):
+//   - success copy only after a server-confirmed state; before that, neutral
+//     "confirming" language (a pasted/forged ?cs= must never render "charged").
+//   - pending records live in localStorage keyed by cs WITH the org id —
+//     multi-org users must not get false failures polling the wrong org.
+//   - mounted at App root (all tabs): the "closed the laptop, came back
+//     tomorrow" journey must not depend on the Billing tab being open.
+//   - never stop while visible: 2s×15 → 10s to 5min → 60s after (Stripe's
+//     FIRST webhook retry lands ~5min — a hard cutoff there shows worst-case
+//     copy for the most common recovery). Paused while document.hidden;
+//     pageshow/focus re-poll covers bfcache Back-button returns.
+const PENDING_LS = 'pt.pending_checkouts';
+const lsRead = () => { try { return JSON.parse(localStorage.getItem(PENDING_LS) || '{}') || {}; } catch { return {}; } };
+const lsWrite = (m) => { try { localStorage.setItem(PENDING_LS, JSON.stringify(m)); } catch {} };
+
+function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
+  const [recs, setRecs] = useState({});          // cs → {orgId, startedAt, state, amountUsd, failedPolls, dismissed}
+  const orgId = me?.orgId;
+
+  // One-shot URL intake: pending&cs → record; cancel&cs → toast only if OURS;
+  // legacy billing=success (sessions minted pre-deploy, ≤24h window) → neutral
+  // confirming toast + refetch, never an instant "credits added" claim.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !orgId) return;
+    const q = new URLSearchParams(location.search);
+    const p = q.get('billing');
+    if (!p) return;
+    const cs = q.get('cs');
+    const stored = lsRead();
+    if (p === 'pending' && cs && /^cs_[A-Za-z0-9_]{8,250}$/.test(cs)) {
+      if (!stored[cs]) { stored[cs] = { orgId, startedAt: Date.now() }; lsWrite(stored); }
+    } else if (p === 'cancel') {
+      if (cs && stored[cs]) {
+        delete stored[cs]; lsWrite(stored);
+        toast.error('Checkout canceled — no charge made.');
+      } else if (!cs) {
+        // transitional: pre-deploy sessions carry the old cancel_url
+        toast.error('Checkout canceled — no charge made.');
+      }
+    } else if (p === 'success') {
+      // transitional legacy success_url — we can't pin a session, so stay
+      // neutral and let the balance refetch tell the truth.
+      toast.info('Payment received — your credits will appear shortly.');
+      setTimeout(onGranted, 4000);
+    }
+    const u = new URL(location.href); u.searchParams.delete('billing'); u.searchParams.delete('cs');
+    history.replaceState({}, '', u.toString());
+    setRecs({ ...lsRead() });
+  }, [orgId]);
+
+  // Load records for the ACTIVE org on mount/org-switch (others left intact).
+  useEffect(() => { if (orgId) setRecs({ ...lsRead() }); }, [orgId]);
+
+  // Poll loop. Single timeout chain across all active-org records.
+  useEffect(() => {
+    if (!orgId) return;
+    let dead = false, timer = null;
+    const tick = async () => {
+      if (dead) return;
+      const stored = lsRead();
+      const mine = Object.entries(stored).filter(([, r]) => r.orgId === orgId);
+      if (!mine.length) return;
+      if (typeof document !== 'undefined' && document.hidden) { timer = setTimeout(tick, 15_000); return; }
+      let changed = false;
+      for (const [cs, r] of mine) {
+        const age = Date.now() - (r.startedAt || 0);
+        if (age > 78 * 3600_000) {   // 72h Stripe retry ladder + margin
+          r.state = 'lost'; r.dismissed = false; changed = true;
+          continue;
+        }
+        try {
+          const j = await api.get('/v1/billing/checkout-session/' + encodeURIComponent(cs), { quiet: true });
+          r.failedPolls = 0;
+          if (j.state && j.state !== 'unknown') { r.state = j.state; r.resumeUrl = j.resume_url || null; changed = true; }
+          if (j.state === 'granted') {
+            r.amountUsd = j.amount_usd; changed = true;
+            toast.success(`$${Number(j.amount_usd).toFixed(2)} in credits added.`);
+            onGranted?.();
+            r.clearAt = Date.now() + 6000;   // show the green strip briefly
+          }
+          if (j.state === 'expired') { delete stored[cs]; changed = true; }
+        } catch (e) {
+          r.failedPolls = (r.failedPolls || 0) + 1; changed = true;
+          if (e?.status === 404) { delete stored[cs]; }   // foreign/garbage cs — quiet drop
+        }
+      }
+      // Sweep records whose green flash elapsed.
+      for (const [cs, r] of Object.entries(stored)) {
+        if (r.clearAt && Date.now() > r.clearAt) { delete stored[cs]; changed = true; }
+      }
+      lsWrite(stored);
+      if (changed && !dead) setRecs({ ...stored });
+      // Cadence from the OLDEST unresolved record: 2s <30s, 10s <5min, 60s after.
+      const live = Object.values(lsRead()).filter((r) => r.orgId === orgId && !r.clearAt);
+      if (!live.length) return;
+      const oldest = Math.min(...live.map((r) => Date.now() - (r.startedAt || 0)));
+      const delay = oldest < 30_000 ? 2000 : oldest < 300_000 ? 10_000 : 60_000;
+      timer = setTimeout(tick, delay);
+    };
+    tick();
+    const wake = () => { if (!dead) { clearTimeout(timer); tick(); } };
+    window.addEventListener('pageshow', wake);
+    window.addEventListener('focus', wake);
+    return () => { dead = true; clearTimeout(timer); window.removeEventListener('pageshow', wake); window.removeEventListener('focus', wake); };
+  }, [api, orgId]);
+
+  const mine = Object.entries(recs).filter(([, r]) => r.orgId === orgId && !r.dismissedByUser);
+  if (!mine.length) return null;
+
+  const dismiss = (cs) => { const s = lsRead(); delete s[cs]; lsWrite(s); setRecs({ ...s }); };
+  const strip = (cls, body) => h('div', { className: 'frame px-3 py-2 mb-5 flex items-center justify-between gap-3 ' + cls }, body);
+
+  return h(React.Fragment, null, mine.map(([cs, r]) => {
+    const age = Date.now() - (r.startedAt || 0);
+    const ref = cs.slice(0, 18) + '…';
+    // granted — green flash
+    if (r.state === 'granted') return h('div', { key: cs, className: 'frame border-emerald-900/60 bg-emerald-950/15 px-3 py-2 mb-5' },
+      h('span', { className: 'text-[12px] text-emerald-300' }, '✓ ',
+        h('strong', { className: 'font-medium' }, `$${Number(r.amountUsd ?? 0).toFixed(2)} in credits added.`)));
+    // lost — 78h with no confirmation
+    if (r.state === 'lost') return h('div', { key: cs, className: 'frame border-red-900/60 bg-red-950/15 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
+      h('span', { className: 'text-[12px] text-red-300' },
+        `We couldn't confirm a checkout from ${new Date(r.startedAt).toLocaleDateString()}. If your card was charged, contact support with reference ${ref}`),
+      h('button', { onClick: () => dismiss(cs), className: 'text-[12px] px-2.5 py-1 frame frame-hover text-red-200 whitespace-nowrap' }, 'Dismiss'));
+    // open — buyer bailed; resumable (managers only get the link)
+    if (r.state === 'open') return h('div', { key: cs, className: 'frame border-zinc-800 bg-zinc-950/40 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
+      h('span', { className: 'text-[12px] text-zinc-400' }, 'Checkout not finished — no charge made.'),
+      h('span', { className: 'flex gap-2' },
+        canManage && r.resumeUrl && h('a', { href: r.resumeUrl, className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-200 whitespace-nowrap' }, 'Resume payment'),
+        h('button', { onClick: () => dismiss(cs), className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-400 whitespace-nowrap' }, 'Dismiss')));
+    // pending_async — slow rail
+    if (r.state === 'pending_async') return strip('border-sky-900/60 bg-sky-950/15', h('span', { className: 'text-[12px] text-sky-300' },
+      'Payment initiated — your payment method takes longer to settle. Credits will be added automatically once it clears.'));
+    // network trouble — zero successful polls in a row
+    if ((r.failedPolls || 0) >= 3) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
+      "Can't reach the server to confirm your payment — retrying…"));
+    // delayed — >5min without a grant (webhook slow / CP was down)
+    if (age > 300_000) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
+      r.state === 'processing'
+        ? 'Payment approved — confirmation from Stripe is delayed. Credits will be added automatically (retries continue for up to 72 hours). Safe to close this page.'
+        : "We haven't seen confirmation for this checkout yet. If you completed payment, credits will be added automatically — safe to close this page."));
+    // fresh — confirming. Copy stays conditional until the server has spoken.
+    return strip('border-zinc-800 bg-zinc-950/40', h('span', { className: 'text-[12px] text-zinc-300 flex items-center gap-2' },
+      h('span', { className: 'inline-block w-3 h-3 border-2 border-zinc-600 border-t-zinc-200 rounded-full animate-spin' }),
+      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment with Stripe…'));
+  }));
+}
+
 // ── low-credit banner ──────────────────────────────────────────────
 // Global red strip (same frame idiom as the failed-start banner, in red) shown
 // on EVERY tab when billing enforcement applies to this org and the balance
@@ -5007,6 +5155,9 @@ function App() {
           TAB_META[tab]?.[0] ?? tab),
       ),
       h('div', { className: 'px-8 lg:px-10 py-6' },
+        h(PendingPurchaseWatcher, { api, me,
+          canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
+          onGranted: () => setAuthedAt(Date.now()) }),
         h(LowCreditBanner, { api, authedAt, onGoBilling: () => setTab('billing'),
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' }),
         !INLINE_DESC_TABS.has(tab) && TAB_META[tab]?.[1] &&
