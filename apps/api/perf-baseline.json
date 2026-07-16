@@ -1,0 +1,24 @@
+{
+  "source": "local",
+  "measured_at": "2026-07-16T11:40:01.101Z",
+  "url": "http://localhost:3111",
+  "n": 2000,
+  "concurrency": 20,
+  "endpoints": {
+    "/health": {
+      "p50": 0.5,
+      "p95": 1.11,
+      "p99": 2.51,
+      "mean": 0.58,
+      "rps": 34185.4
+    },
+    "/": {
+      "p50": 0.27,
+      "p95": 0.54,
+      "p99": 0.88,
+      "mean": 0.29,
+      "rps": 67553.6
+    }
+  },
+  "note": "Measured locally; CI should regenerate on a runner. source:\"local\" => advisory-only, never fails the job."
+}
