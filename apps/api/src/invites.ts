@@ -87,7 +87,7 @@ export async function createInvite(c: any, input: CreateInviteInput): Promise<Cr
   });
 
   const acceptUrl = `${appBaseUrl()}/dashboard?invite=${id}`;
-  const { emailed, emailSkipped } = await sendInviteEmail({ inviteId: id, orgId, email, role, inviterUserId, acceptUrl });
+  const { emailed, emailSkipped } = await sendInviteEmail({ inviteId: id, orgId, email, role, inviterUserId, acceptUrl, expiresAt });
 
   // Audit with the TARGET org, not auth.orgId (the admin path lands here with
   // auth.orgId = admin org, invite for a customer org). Mark the request
@@ -110,7 +110,7 @@ export async function createInvite(c: any, input: CreateInviteInput): Promise<Cr
   return { ok: true, id, email, role, expiresAt, acceptUrl, emailed, emailSkipped, deduped: false };
 }
 
-type SendArgs = { inviteId: string; orgId: string; email: string; role: 'admin' | 'member'; inviterUserId: string; acceptUrl: string };
+type SendArgs = { inviteId: string; orgId: string; email: string; role: 'admin' | 'member'; inviterUserId: string; acceptUrl: string; expiresAt: Date };
 
 /** Render + send the invite email. Never throws; returns delivery outcome. */
 export async function sendInviteEmail(a: SendArgs): Promise<{ emailed: boolean; emailSkipped: boolean }> {
@@ -125,6 +125,7 @@ export async function sendInviteEmail(a: SendArgs): Promise<{ emailed: boolean; 
       role: a.role,
       acceptUrl: a.acceptUrl,
       recipientEmail: a.email,
+      expiresAt: a.expiresAt,
     });
     const res = await sendEmail({ to: a.email, subject, html, text, category: 'org-invite' });
     return { emailed: res.sent, emailSkipped: !!res.skipped };

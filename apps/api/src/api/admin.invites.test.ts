@@ -183,7 +183,7 @@ test('POST /invites — with orgId, existing org, unique email → creates invit
   expect(invInsert!.values.status).toBe('pending');
 });
 
-test('POST /invites — with orgName creates the org, then invites into it', async () => {
+test('POST /invites — with orgName creates the org, seeds the inviter as owner, then invites', async () => {
   currentAuth = ADMIN_AUTH;
   selectQueue = [
     [],                                                    // dupe select (no existing pending)
@@ -206,6 +206,37 @@ test('POST /invites — with orgName creates the org, then invites into it', asy
   expect(orgInsert).toBeTruthy();
   expect(orgInsert!.values.name).toBe('Acme Inc');
   expect(orgInsert!.values.slug).toMatch(/^acme-inc-[a-z0-9]{6}$/);
+  // The creator must be seeded as owner — without this, the org sits with
+  // zero members until the invitee accepts, and if the invitee joins as
+  // 'member' it ends up with no owner at all.
+  const memInsert = inserts.find(i => i.table === 'bauth_member');
+  expect(memInsert).toBeTruthy();
+  expect(memInsert!.values.organizationId).toBe(j.orgId);
+  expect(memInsert!.values.userId).toBe(ADMIN_AUTH.userId);
+  expect(memInsert!.values.role).toBe('owner');
+});
+
+test('POST /invites — with orgId (existing org) does NOT seed a new member', async () => {
+  currentAuth = ADMIN_AUTH;
+  selectQueue = [
+    [{ id: 'org_1' }],                                     // org exists
+    [],                                                    // no pending dupe
+    [{ name: 'me', email: 'admin@example.com' }],          // inviter
+    [{ name: 'Existing Org' }],                            // org for email render
+  ];
+  executeQueue = [
+    [],                                                    // member check
+    [{ n: 0 }],                                            // cap
+  ];
+  const res = await app.request('/invites', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'invitee@example.com', orgId: 'org_1' }),
+  });
+  expect(res.status).toBe(200);
+  // The bauth_member seed happens only on the org-CREATE path. An existing
+  // org already has its members; we shouldn't be silently forcing the caller
+  // into it.
+  expect(inserts.find(i => i.table === 'bauth_member')).toBeUndefined();
 });
 
 test('POST /invites — target org not found returns 404', async () => {
