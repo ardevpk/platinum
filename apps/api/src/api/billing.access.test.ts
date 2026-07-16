@@ -33,11 +33,15 @@ mock.module('../billing', () => ({
   getOrgUsage: async () => ({ by_event: {}, total_micros: 0, total_usd: 0 }),
   getOrgUsageBySandbox: async () => ({ by_sandbox: [] }),
   getOrgUsageSeries: async () => ({ series: [] }),
+  getUserSpendMicros: async () => 0, // for ../userSpendLimits (via billing.ts)
 }));
 
 mock.module('../spendLimits', () => ({
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-06-01' }),
   setUsageLimits: async () => { setUsageLimitsCalls++; },
+  // Re-exported for ../userSpendLimits (pulled in via billing.ts) — the mock
+  // must cover every export the import graph touches or the file fails to load.
+  monthStartMs: (now = Date.now()) => { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); },
 }));
 
 const { billingRoute } = await import('./billing');

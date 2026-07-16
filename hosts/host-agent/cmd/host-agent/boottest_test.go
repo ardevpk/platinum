@@ -14,12 +14,19 @@ import (
 // healthy build.
 
 func TestBootTestCidRange(t *testing.T) {
-	// Must be >= 0x40000000 so it never collides with the low CIDs the control
-	// plane hands out to real sandboxes (Math.random over a much smaller range).
+	// Two bounds, both load-bearing (see allocBootTestCid):
+	//  - floor: must clear the CP's real-sandbox CID range [100, 1000100)
+	//    (scheduler.ts allocVsockCid) so a canary never collides with a live VM;
+	//  - ceiling: must stay 8 digits so the derived pt-tap-<cid> name fits the
+	//    15-char IFNAMSIZ — the old 0x40000000 floor produced 10-digit CIDs
+	//    that overflowed it and spuriously failed healthy boot tests.
 	for i := 0; i < 10000; i++ {
 		cid := allocBootTestCid()
-		if cid < 0x40000000 {
-			t.Fatalf("boot-test CID %#x below the reserved floor 0x40000000 — could collide with a real sandbox CID", cid)
+		if cid < 10000000 {
+			t.Fatalf("boot-test CID %d below 10000000 — inside/near the CP's real sandbox CID range [100, 1000100)", cid)
+		}
+		if cid > 99999999 {
+			t.Fatalf("boot-test CID %d has more than 8 digits — pt-tap-%d overflows IFNAMSIZ and setupTAP would fail", cid, cid)
 		}
 	}
 }

@@ -74,11 +74,13 @@ afterAll(async () => {
 // ordered by [own-org first], [ready before building], [created_at DESC].
 async function resolveByName(key: string, org: string, crossOrg = false): Promise<any | null> {
   const orgFilter = crossOrg ? 'true' : `(org_id = '${org}' OR org_id IS NULL)`;
-  const orgRank = crossOrg ? '0' : `CASE WHEN org_id = '${org}' THEN 0 ELSE 1 END`;
+  // Mirror lookupTemplate: crossOrg OMITS the org-rank term entirely — Postgres
+  // reads a bare integer in ORDER BY as a column position ('ORDER BY 0' → 42P10).
+  const orgRank = crossOrg ? '' : `CASE WHEN org_id = '${org}' THEN 0 ELSE 1 END, `;
   const rows = (await pg!.unsafe(
     `SELECT * FROM ${TABLE}
       WHERE (LOWER(name) = LOWER('${key}') OR id = '${key}') AND state IN ('ready','building') AND ${orgFilter}
-      ORDER BY ${orgRank}, CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END, created_at DESC
+      ORDER BY ${orgRank}CASE state WHEN 'ready' THEN 0 WHEN 'building' THEN 1 ELSE 2 END, created_at DESC
       LIMIT 1`,
   )) as unknown as any[];
   return rows[0] ?? null;
