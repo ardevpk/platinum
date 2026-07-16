@@ -39,6 +39,62 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Static, no-DB checks on the migration FILES themselves.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: migration files are well-formed
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rc=0
+          for f in apps/api/drizzle/migrations/*.sql apps/api/migrations/*.sql; do
+            if grep -qE '^(<<<<<<<|=======|>>>>>>>)' "$f"; then
+              echo "::error file=$f::unresolved merge-conflict marker in a migration"; rc=1
+            fi
+            if ! grep -qE '[^[:space:]]' "$f"; then
+              echo "::error file=$f::empty migration file"; rc=1
+            fi
+            if grep -qiE '\b(TODO|FIXME|PLACEHOLDER)\b' "$f"; then
+              echo "::error file=$f::leftover TODO/FIXME/PLACEHOLDER in a migration"; rc=1
+            fi
+          done
+          # drizzle migrations follow NNNN_name.sql; hand migrations are free-form.
+          for f in apps/api/drizzle/migrations/*.sql; do
+            b=$(basename "$f")
+            echo "$b" | grep -qE '^[0-9]{4}_[a-z0-9_]+\.sql$' \
+              || { echo "::error file=$f::drizzle migration must be named NNNN_snake_name.sql"; rc=1; }
+          done
+          [ "$rc" -eq 0 ] && echo "migration lint: clean"
+          exit "$rc"
+
+  # Already-merged migrations are append-only — editing/deleting one rewrites
+  # history the checksum-tracked migrator has already applied in prod. New files
+  # are fine; touching an existing *.sql is not. PR-only (needs a base to diff).
+  immutability:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 } # need the merge-base to diff against
+      - name: merged migrations are immutable
+        run: |
+          set -euo pipefail
+          base='${{ github.event.pull_request.base.sha }}'
+          # three-dot: only PR-side changes vs the merge-base (base advancing
+          # doesn't produce phantom deletions). M = modified, D = deleted.
+          changed=$(git diff --diff-filter=MD --name-only "$base"...HEAD -- \
+            apps/api/drizzle/migrations apps/api/migrations | grep -E '\.sql$' || true)
+          if [ -n "$changed" ]; then
+            echo "::error::a merged migration was edited or deleted — migrations are append-only. Revert these and add a NEW migration instead:"
+            echo "$changed"
+            exit 1
+          fi
+          echo "immutability: clean"
+
   shadow-db:
     runs-on: ubuntu-latest
     services:
@@ -54,6 +110,9 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+          --tmpfs /var/lib/postgresql/data
+      # A throwaway shadow DB: put its data dir on tmpfs so migration replays
+      # aren't paying for real fsync. Nothing here is persisted.
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/pt_shadow
     steps:
