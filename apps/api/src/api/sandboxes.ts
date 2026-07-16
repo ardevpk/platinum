@@ -129,7 +129,15 @@ const CreateBody = z.object({
   metadata: z.record(z.unknown()).default({}).refine(
     (m) => JSON.stringify(m).length <= 16 * 1024,
     { message: 'metadata too large (16 KiB max)' },
-  ),
+  ).transform((m) => {
+    // Strip RESERVED keys the control plane writes and trusts. 'pool' exempts
+    // a VM from the usage sampler AND the negative-balance reaper (perpetual
+    // free, unstoppable compute if user-settable — audit finding); the others
+    // drive drain force-stops and disk-pressure events. Silent strip, not 400:
+    // SDKs pass metadata through opaquely and a reject would break them.
+    const { pool, maintenance, vmDisk, ...rest } = m as Record<string, unknown>;
+    return rest;
+  }),
   envVars: z.record(z.string()).default({}),
   env: z.record(z.string()).optional(),   // E2B-style key
   volume_ids: z.array(z.string()).default([]),
@@ -792,6 +800,18 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Side effects (vsock writeFile, audit, webhook) run AFTER commit to keep
     // the tx short. withRetry handles 40P01 deadlocks from concurrent
     // hosts-row locking between the scheduler and other writers.
+    // Prepaid-credit gate — PRE-tx deliberately. Running it inside the spawn
+    // transaction poisoned the tx on a transient query error: the fail-open
+    // catch returned false, but Postgres had already aborted the tx, so every
+    // later statement died with 25P02 and withRetry (which only retries
+    // 40001/40P01) surfaced a 500. Outside the tx the fail-open is genuinely
+    // open, and the gate needs no lock — the reaper's grace window covers the
+    // gate-then-debit race. Strict at <= 0 for NEW spend; admin exempt;
+    // internal orgs + allowlist scoping live inside creditGateBlocked.
+    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+      return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
+    }
+
     type SpawnOutcome =
       | { kind: 'cap_exceeded';      count: number; cap: number }
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
@@ -835,15 +855,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              AND state IN ('provisioning', 'starting')
         `) as any;
         if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
-
-        // Prepaid-credit gate. Strict at <= 0 for NEW spend; already-running
-        // boxes get the negative-grace window in the reconciler instead. Admin
-        // is already exempt (this whole block runs under auth.role !== 'admin');
-        // internal orgs + allowlist scoping live inside creditGateBlocked.
-        if (await creditGateBlocked(auth.orgId, tx)) {
-          outcome = { kind: 'insufficient_credits' };
-          return;
-        }
+        // (Prepaid-credit gate runs PRE-tx above — an in-tx copy here poisoned
+        // the transaction on transient query errors; see the gate's comment.)
       }
 
       // Cold-boot path: resolve volumes (host-pin), schedule, INSERT.
@@ -1774,6 +1787,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = c.req.param('id');
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    // Prepaid-credit gate — restoring from backup boots new billable compute
+    // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
+    // gate on the SANDBOX's org, no caller-role exemption.
+    if (await creditGateBlocked(sbx.orgId)) {
+      return c.json({ error: 'insufficient credits — add credits to restore sandboxes', code: 'insufficient_credits' }, 402);
+    }
     const bkKey = (sbx as any).backupS3Key as string | null;
     if (!bkKey) return c.json({ error: 'no backup on this sandbox', backup_state: (sbx as any).backupState }, 409);
 
@@ -2208,6 +2227,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    // Prepaid-credit gate — /restore boots the VM from a snapshot even when
+    // stopped (seventh spawn path; audit found it ungated — a broke org could
+    // restart what the reaper stopped). Same shape as /start/resume: gate on
+    // the SANDBOX's org, no caller-role exemption.
+    if (await creditGateBlocked(sbx.orgId)) {
+      return c.json({ error: 'insufficient credits — add credits to restore sandboxes', code: 'insufficient_credits' }, 402);
+    }
 
     // Find target snapshot: latest if not specified
     let snapId = body.snapshot_id;

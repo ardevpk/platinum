@@ -4660,7 +4660,7 @@ const INLINE_DESC_TABS = new Set(['templates', 'volumes']);
 // (flag + allowlist + internal bypass), so the banner never threatens
 // consequences that don't apply. Quiet fetch — a billing hiccup must not
 // toast on every tab.
-function LowCreditBanner({ api, authedAt, onGoBilling }) {
+function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   const [acct, setAcct] = useState(null);
   useEffect(() => {
     let dead = false;
@@ -4690,10 +4690,15 @@ function LowCreditBanner({ api, authedAt, onGoBilling }) {
             h('span', { className: 'text-red-400 ml-2' },
               'Your sandboxes stop once the balance runs out. Top up to avoid interruption.')),
     ),
-    h('button', {
-      onClick: onGoBilling,
-      className: 'text-[12px] px-2.5 py-1 frame frame-hover text-red-200 hover:text-red-100 whitespace-nowrap',
-    }, 'Add credits'),
+    // Members can't buy (server 403s POST /checkout; CreditsPanel shows the
+    // same wall) — don't dead-end them on a CTA they can't complete.
+    canManage
+      ? h('button', {
+          onClick: onGoBilling,
+          className: 'text-[12px] px-2.5 py-1 frame frame-hover text-red-200 hover:text-red-100 whitespace-nowrap',
+        }, 'Add credits')
+      : h('span', { className: 'text-[11px] text-red-400/80 whitespace-nowrap' },
+          'Ask an org owner or admin to add credits'),
   );
 }
 
@@ -4887,7 +4892,8 @@ function App() {
           TAB_META[tab]?.[0] ?? tab),
       ),
       h('div', { className: 'px-8 lg:px-10 py-6' },
-        h(LowCreditBanner, { api, authedAt, onGoBilling: () => setTab('billing') }),
+        h(LowCreditBanner, { api, authedAt, onGoBilling: () => setTab('billing'),
+          canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' }),
         !INLINE_DESC_TABS.has(tab) && TAB_META[tab]?.[1] &&
           h('div', { className: 'text-[13px] text-zinc-500 mb-5' }, TAB_META[tab][1]),
         body,
