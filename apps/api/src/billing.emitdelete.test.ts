@@ -42,7 +42,8 @@ mock.module('./db/client', () => {
 mock.module('./config', () => ({
   cfgNumber: (_k: string) => 10,   // CPU_PRICE and RAM_PRICE default
   cfgBool:   (_k: string) => false, // BILLING_ENFORCED, BILL_STORAGE
-  K: { CPU_PRICE: 'cpu', RAM_PRICE: 'ram', STORAGE_PRICE: 'stor', BILLING_ENFORCED: 'bill', BILL_STORAGE: 'store' },
+  cfgJson:   (_k: string) => null,  // ENFORCE_ORG_ALLOWLIST (via billingGate import chain)
+  K: { CPU_PRICE: 'cpu', RAM_PRICE: 'ram', STORAGE_PRICE: 'stor', BILLING_ENFORCED: 'bill', BILL_STORAGE: 'store', ENFORCE_ORG_ALLOWLIST: 'allow' },
 }));
 
 // Now import (after mocks so schema import + billing.ts wire to the stubs).

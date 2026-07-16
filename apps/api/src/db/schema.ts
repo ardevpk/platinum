@@ -652,6 +652,11 @@ export const creditAccounts = pgTable('credit_accounts', {
   // the single soft usage-alert email.
   alertedMask:              integer('alerted_mask').notNull().default(0),
   alertNotified:            boolean('alert_notified').notNull().default(false),
+  // When the balance last crossed below zero (NULL while >= 0). Maintained by
+  // bumpBalance on every balance write; the reconciler's negative-balance
+  // reaper stops an org's running sandboxes once this is older than
+  // billing.negative_grace_minutes. Cleared the moment the balance recovers.
+  negativeSince:            timestamp('negative_since', { withTimezone: true }),
   updatedAt:                timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 

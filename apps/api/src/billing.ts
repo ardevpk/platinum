@@ -19,6 +19,7 @@ import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, K } from './config';
 import { useCredits } from './credits';
+import { billingEnforcedFor } from './billingGate';
 import { evaluateSpendLimits } from './spendLimits';
 import { evaluateUserSpendLimits } from './userSpendLimits';
 
@@ -156,11 +157,26 @@ async function emitUptimeRow(orgId: string, sandboxId: string, userId: string | 
   await debitCredits(orgId, cpuQty * cpuPrice + ramQty * ramPrice, sandboxId);
 }
 
-// Shared credit-debit for a computed µ$ amount. No-op unless billing is enforced.
+// Shared credit-debit for a computed µ$ amount. No-op unless billing is
+// enforced FOR THIS ORG — the same allowlist + internal-org scoping the spend
+// gate and the reaper honor (billingEnforcedFor). Without the org-level check,
+// a pilot rollout (allowlist=[org_x]) would silently drain the purchased
+// balances of every OUT-of-scope org each sampler cycle, while their dashboard
+// shows enforced=false and no banner. Scope lookups are cached for 60s so this
+// stays one query per org per minute, not one per sandbox per cycle.
+const scopeCache = new Map<string, { v: boolean; exp: number }>();
+async function orgEnforced(orgId: string): Promise<boolean> {
+  const hit = scopeCache.get(orgId);
+  if (hit && hit.exp > Date.now()) return hit.v;
+  const v = await billingEnforcedFor(orgId);
+  scopeCache.set(orgId, { v, exp: Date.now() + 60_000 });
+  return v;
+}
 async function debitCredits(orgId: string, micros: number, sandboxId: string): Promise<void> {
-  if (!cfgBool(K.BILLING_ENFORCED)) return;
+  if (!cfgBool(K.BILLING_ENFORCED)) return;   // fast path, no query
   if (!(micros > 0)) return;
   try {
+    if (!(await orgEnforced(orgId))) return;
     await useCredits({ orgId, amountMicros: Math.round(micros), description: 'sandbox usage', metadata: { sandboxId } });
   } catch (e: any) {
     console.warn(`[billing] credit debit err: ${e.message}`);
