@@ -1,0 +1,197 @@
+name: Nightly
+
+# Informational nightly regression sweep — nothing gates on it (no branch
+# protection, no deploy `needs:` it), but every job is real work: a red nightly
+# is the signal that something rotted on main overnight. It catches the classes
+# of failure the per-PR blocking suite (tests.yml) deliberately does NOT:
+#   tests       — re-run the full blocking suite on a schedule, so a flake or an
+#                 environment drift that only shows up cold is caught daily.
+#   race-stress — the PT_RACE_TEST-gated TOCTOU stress demonstrator for the
+#                 virtio-fs share path-containment boundary. Self-skips on every
+#                 PR run; here we turn it on and hammer it under -race.
+#   cp-boot-perf— proves the control plane COLD-BOOTS on a fresh, freshly
+#                 migrated Postgres and answers /health — a regression unit
+#                 tests can't see (they never boot the server) — then takes an
+#                 advisory p50/p95/p99 latency reading against a committed
+#                 baseline. Boot failure is a HARD fail; perf is advisory.
+#   sdk-e2e     — opt-in live end-to-end SDK run against a real deployment.
+#                 Skips gracefully until PT_E2E_TOKEN + PT_E2E_API_URL secrets
+#                 are provisioned.
+
+on:
+  schedule:
+    - cron: '0 3 * * *' # ~03:00 UTC daily
+  workflow_dispatch: {}
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Re-run the entire blocking correctness suite on a schedule. Reuses the exact
+  # same definition PRs and deploys gate on — no drift between "nightly" and
+  # "real" tests.
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  # Turn on the TOCTOU stress demonstrator that self-skips everywhere else.
+  # `-run TestShare` targets the whole adversarial share suite in
+  # cmd/host-agent/vsockrpc_share_test.go:
+  #   TestShare_DotDotTraversalContained, TestShare_SymlinkReadEscapeBlocked,
+  #   TestShare_SymlinkWriteEscapeBlocked, TestShare_PutHasNoSizeCap_DEMONSTRATES_DoS,
+  #   TestShare_DeleteEmptyPathWipesEntireShare, and — only with PT_RACE_TEST=1 —
+  #   TestShare_SymlinkTOCTOU_StressDemonstrator.
+  # All of these are pure httptest + tempdir + symlink exercises; they need NO
+  # host facilities (no KVM, no virtiofsd), so they run on a plain runner. The
+  # TOCTOU case is timing-dependent: green means "no escape observed this run",
+  # a fail means an escape was actually proven — exactly the nightly signal we
+  # want. Output is uploaded so a rare escape is inspectable after the fact.
+  race-stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: hosts/host-agent/go.mod
+          cache: true
+          cache-dependency-path: hosts/host-agent/go.sum
+      - name: PT_RACE_TEST share TOCTOU + containment stress (-race)
+        working-directory: hosts/host-agent
+        run: |
+          set -o pipefail
+          PT_RACE_TEST=1 go test -race -count=1 -run TestShare -v ./cmd/host-agent/... \
+            2>&1 | tee "$RUNNER_TEMP/race-stress.log"
+      - name: Upload race-stress output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: race-stress-log
+          path: ${{ runner.temp }}/race-stress.log
+          retention-days: 14
+
+  # Cold-boot the CP against a fresh migrated Postgres, prove /health answers,
+  # then take an advisory latency reading. Boot failure => job fails (the point).
+  cp-boot-perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30 # a hanging CP would otherwise ride each request's 10s abort for ~17min, then the 6h job default
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: platinum
+          POSTGRES_PASSWORD: platinum
+          POSTGRES_DB: platinum_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: bun install
+        working-directory: apps/api
+        run: bun install
+      - name: apply migrations (db:migrate — never db:push)
+        working-directory: apps/api
+        run: bun run db:migrate
+      - name: cold-boot CP and wait for /health (60s timeout)
+        working-directory: apps/api
+        run: |
+          set -euo pipefail
+          PORT=3111 bun src/server.ts > "$RUNNER_TEMP/cp-boot.log" 2>&1 &
+          CP_PID=$!
+          echo "CP_PID=$CP_PID" >> "$GITHUB_ENV"
+          echo "booted CP pid=$CP_PID, waiting for /health..."
+          ok=""
+          for i in $(seq 1 60); do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:3111/health || true)" = "200" ]; then
+              echo "READY after ${i}s"; ok=1; break
+            fi
+            # if the process already died, stop waiting and fail fast
+            if ! kill -0 "$CP_PID" 2>/dev/null; then
+              echo "CP process exited before becoming ready"; break
+            fi
+            sleep 1
+          done
+          if [ -z "$ok" ]; then
+            echo "::error::CP failed to cold-boot on a fresh DB within 60s"
+            echo "----- cp-boot.log -----"; cat "$RUNNER_TEMP/cp-boot.log" || true
+            exit 1
+          fi
+      - name: perf probe (advisory) vs committed baseline
+        working-directory: apps/api
+        # perf comparison is advisory, but LIVENESS is not: perf-probe exits 1
+        # if any endpoint had zero successful requests, so a CP that answered
+        # /health once and then died/broke still fails this job.
+        run: |
+          PERF_URL=http://localhost:3111 PERF_N=2000 PERF_CONCURRENCY=20 \
+          PERF_OUT="$RUNNER_TEMP/perf-results.json" \
+          bun scripts/perf-probe.ts --compare
+      - name: CP survived the probe
+        run: |
+          if ! kill -0 "$CP_PID" 2>/dev/null; then
+            echo "::error::CP process died during the perf probe"
+            echo "----- cp-boot.log tail -----"; tail -50 "$RUNNER_TEMP/cp-boot.log" || true
+            exit 1
+          fi
+          echo "✓ CP still alive after $((2000 * 2)) probe requests"
+      - name: stop CP
+        if: always()
+        run: kill "$CP_PID" 2>/dev/null || true
+      - name: Upload perf results + boot log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cp-boot-perf
+          path: |
+            ${{ runner.temp }}/perf-results.json
+            ${{ runner.temp }}/cp-boot.log
+          retention-days: 14
+
+  # Live end-to-end SDK run against a real deployment. Opt-in: the whole job is a
+  # no-op until both secrets exist. A first gate step exports a `run` flag; every
+  # subsequent step keys off it, so with no secrets the job goes green with a
+  # notice instead of failing on missing config.
+  sdk-e2e:
+    runs-on: ubuntu-latest
+    env:
+      PT_E2E_TOKEN: ${{ secrets.PT_E2E_TOKEN }}
+      PT_E2E_API_URL: ${{ secrets.PT_E2E_API_URL }}
+    steps:
+      - name: check for e2e secrets
+        id: gate
+        run: |
+          if [ -n "$PT_E2E_TOKEN" ] && [ -n "$PT_E2E_API_URL" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::PT_E2E_TOKEN / PT_E2E_API_URL not set — skipping live SDK e2e."
+          fi
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.run == 'true'
+      - uses: oven-sh/setup-bun@v2
+        if: steps.gate.outputs.run == 'true'
+        with: { bun-version: 1.3.14 }
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.run == 'true'
+        with: { python-version: '3.12' }
+      - name: sdk-ts live e2e
+        if: steps.gate.outputs.run == 'true'
+        working-directory: packages/sdk-ts
+        run: |
+          bun install
+          PT_E2E=1 PT_API_URL="$PT_E2E_API_URL" PT_TOKEN="$PT_E2E_TOKEN" \
+            bun test test/sdk.test.ts
+      - name: sdk-py live e2e
+        if: steps.gate.outputs.run == 'true'
+        working-directory: packages/sdk-py
+        run: |
+          pip install -e '.[test]'
+          PT_E2E=1 PT_API_URL="$PT_E2E_API_URL" PT_TOKEN="$PT_E2E_TOKEN" \
+            pytest test_e2e.py
