@@ -1759,7 +1759,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
             h(SortTh, { sort, onSort, k: 'type',        label: 'type' }),
             h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
             h(SortTh, { sort, onSort, k: 'region',      label: 'region' }),
-            h(SortTh, { sort, onSort, k: (s) => s.ramMb ?? s.ram_mb, label: 'ram', align: 'right' }),
+            h(SortTh, { sort, onSort, k: (s) => s.lastActivityAt || s.last_activity_at || '', label: 'last active' }),
             h(SortTh, { sort, onSort, k: (s) => s.createdAt || s.created_at, label: 'age' }),
             h('th',   { className: 'text-right' }, 'actions'),
           ),
@@ -1812,7 +1812,10 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                       s.templateName || s.template_name || s.template || '—'),
                   ),
                   h('td', { className: 'text-zinc-500 text-[12px] tabular-nums' }, s.region || '—'),
-                  h('td', { className: 'text-right text-zinc-400 text-[13px] tabular-nums' }, (s.ram_mb ?? s.ramMb ?? '—'), ' MiB'),
+                  h('td', { className: 'text-zinc-400 text-[13px] whitespace-nowrap' },
+                    (s.lastActivityAt || s.last_activity_at)
+                      ? fmtDate(s.lastActivityAt || s.last_activity_at)
+                      : h('span', { className: 'text-zinc-600' }, '—')),
                   h('td', { className: 'text-zinc-500 text-[13px] whitespace-nowrap' }, fmtDate(s.createdAt || s.created_at)),
                   // Actions — essentials only (start/stop + terminal); the rest are in
                   // the ⋯ menu. stopPropagation so clicks don't also open the drawer.
