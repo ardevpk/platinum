@@ -97,6 +97,11 @@ th {
 }
 tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
 
+/* Tailwind v4's reset no longer sets cursor:pointer on buttons — do it globally
+ * so every button (right-pane tabs, copy icons, icon buttons) shows a pointer.
+ * The explicit .btn-*:disabled { cursor:not-allowed } rules still win. */
+button:not(:disabled), [role="checkbox"], [role="button"]:not([aria-disabled="true"]) { cursor: pointer; }
+
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 0; }
 ::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
