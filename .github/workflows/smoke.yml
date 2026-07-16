@@ -1,0 +1,269 @@
+name: Smoke
+
+# Post-deploy smoke verification of a LIVE control plane — the critical checks
+# from OUTSIDE the deploy machinery (deploy-cp's per-node verify reads the
+# private health port; this proves the fleet as clients actually see it):
+#
+#   production — checked over the public edge (https://api.platinum.dev):
+#     /health → 200 status:ok (retry loop — the LB may take seconds to settle;
+#     plain https curl with verification ON, so an invalid cert fails the
+#     check), / → the API manifest JSON, and an UNAUTHENTICATED GET
+#     /v1/sandboxes → 401/403 with the {error, code} envelope (auth gate is
+#     alive; 200 = gate dead, 5xx = API broken — both fail).
+#   staging — has NO public URL (port 3000 is not internet-reachable), so the
+#     SAME checks run through SSH against http://127.0.0.1:3000 on each node,
+#     reusing deploy-cp.yml's SSH setup pattern (same key/vars).
+#   version — the deployed git:<sha12> stamp is only reported by each node's
+#     PRIVATE per-instance health port (the public / is a static manifest, no
+#     sha — see apps/api/src/server.ts), so when want_version is set it is
+#     verified over SSH for BOTH environments, same read as deploy-cp's
+#     verify step.
+#   authed — if secret PT_SMOKE_TOKEN is provisioned (a pt_live_… API key),
+#     an authed GET /v1/sandboxes must return 200. Skipped with a notice
+#     until the secret exists. The token never enters argv or logs: curl -K -
+#     reads the Authorization header from stdin (also through ssh, so it
+#     never appears in remote ps either).
+#
+# Called by deploy-cp.yml after each deploy (secrets: inherit) and runnable
+# manually via workflow_dispatch. Read-only — GETs only, nothing is mutated.
+#
+# Required repo config: same as deploy-cp.yml — secret CP_DEPLOY_SSH_KEY plus
+# STAGING_CP_HOSTS / STAGING_CP_KNOWN_HOSTS (or the CP_SSH_* legacy fallback)
+# and PROD_CP_HOSTS / PROD_CP_KNOWN_HOSTS. Optional: secret PT_SMOKE_TOKEN.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'Target environment: staging | production'
+        type: string
+        required: true
+      want_version:
+        description: >-
+          Expected source version — a full 40-char git sha (normalized to the
+          deploy stamp git:<sha12>) or an exact version string. Empty = skip.
+        type: string
+        required: false
+        default: ''
+    secrets:
+      CP_DEPLOY_SSH_KEY:
+        # Needed for every staging check and for the version check in either
+        # environment; a public-only production run works without it.
+        required: false
+      PT_SMOKE_TOKEN:
+        required: false
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        type: choice
+        options: [staging, production]
+        required: true
+      want_version:
+        description: 'Expected version (full git sha or exact string); empty skips'
+        type: string
+        required: false
+        default: ''
+
+env:
+  PROD_PUBLIC_URL: https://api.platinum.dev
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Select target environment
+        id: target
+        run: |
+          case "${{ inputs.environment }}" in
+            staging|production) ;;
+            *) echo "::error::invalid environment '${{ inputs.environment }}' (want staging|production)"; exit 1 ;;
+          esac
+          if [ "${{ inputs.environment }}" = production ]; then
+            hosts="${{ vars.PROD_CP_HOSTS }}"
+            { echo 'known<<KH'; printf '%s\n' "${{ vars.PROD_CP_KNOWN_HOSTS }}"; echo KH; } >> "$GITHUB_OUTPUT"
+          else
+            hosts="${{ vars.STAGING_CP_HOSTS }}"
+            # Same fallback rule as deploy-cp.yml: staging-cp, NEVER pt-cp.
+            [ -n "$hosts" ] || hosts="staging-cp=${{ vars.CP_SSH_HOST }}"
+            kh="${{ vars.STAGING_CP_KNOWN_HOSTS }}"
+            [ -n "$kh" ] || kh="${{ vars.CP_SSH_KNOWN_HOSTS }}"
+            { echo 'known<<KH'; printf '%s\n' "$kh"; echo KH; } >> "$GITHUB_OUTPUT"
+          fi
+          # An empty host list would make every per-node loop below iterate
+          # zero times and exit 0 — a vacuous green. Fail the misconfig loudly.
+          if [ -z "$(echo $hosts | tr -d ' ')" ]; then
+            echo "::error::no hosts configured for ${{ inputs.environment }} — smoke would verify zero nodes"; exit 1
+          fi
+          echo "hosts=$hosts" >> "$GITHUB_OUTPUT"
+          echo "::notice::smoke verifies the LIVE service after a completed deploy — a failure here means the running fleet failed a check, not that the deploy was rolled back"
+
+      - name: Configure SSH to the control plane node(s)
+        # Same pattern as deploy-cp.yml. Needed for every staging check and
+        # for the version check (private health port) in either environment.
+        if: inputs.environment == 'staging' || inputs.want_version != ''
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.CP_DEPLOY_SSH_KEY }}" > ~/.ssh/cp_deploy
+          chmod 600 ~/.ssh/cp_deploy
+          printf '%s\n' "${{ steps.target.outputs.known }}" >> ~/.ssh/known_hosts
+          : > ~/.ssh/config
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"; addr="${pair#*=}"
+            # addr may be "ip" (defaults to ubuntu) or "user@ip".
+            usr="ubuntu"; case "$addr" in *@*) usr="${addr%%@*}"; addr="${addr#*@}";; esac
+            # ConnectTimeout+BatchMode: a dropping firewall must fail fast and
+            # loud, not hang each retry ~2min until the job timeout eats the
+            # diagnostic. BatchMode kills any interactive-auth stall too.
+            printf 'Host %s\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/cp_deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  ConnectTimeout 10\n  BatchMode yes\n' "$alias" "$addr" "$usr" >> ~/.ssh/config
+          done
+          chmod 600 ~/.ssh/config
+
+      - name: 'Public smoke: /health, / manifest, auth gate'
+        if: inputs.environment == 'production'
+        run: |
+          base="$PROD_PUBLIC_URL"
+
+          # 1. /health → 200 status:ok. Plain https (verification ON — no -k,
+          #    ever): reaching the body at all IS the TLS-validity check.
+          code=000
+          for i in $(seq 1 10); do
+            code=$(curl -sS -m 10 -o /tmp/health.json -w '%{http_code}' "$base/health") || code=000
+            [ "$code" = 200 ] && break
+            sleep 3
+          done
+          if [ "$code" != 200 ]; then
+            echo "::error::$base/health did not return 200 after 10 tries (last=$code) — API unhealthy, unreachable, or TLS invalid"
+            exit 1
+          fi
+          if ! grep -q '"status":"ok"' /tmp/health.json; then
+            echo "::error::$base/health returned 200 but body is not status:ok: $(head -c 300 /tmp/health.json)"
+            exit 1
+          fi
+          echo "✓ /health 200 status:ok (TLS verified)"
+
+          # 2. / → the API manifest JSON. (Static manifest — carries NO git
+          #    sha; the version is checked on the private port, below.)
+          code=$(curl -sS -m 10 -o /tmp/root.json -w '%{http_code}' "$base/") || code=000
+          if [ "$code" != 200 ] || ! grep -q '"name":"Platinum"' /tmp/root.json; then
+            echo "::error::$base/ did not return the API manifest (status=$code): $(head -c 300 /tmp/root.json)"
+            exit 1
+          fi
+          echo "✓ / manifest OK"
+
+          # 3. Auth gate: unauthenticated /v1/sandboxes MUST be 401/403 with
+          #    the {error, code} envelope (src/apiError.ts contract).
+          code=$(curl -sS -m 10 -o /tmp/unauth.json -w '%{http_code}' "$base/v1/sandboxes") || code=000
+          case "$code" in
+            401|403) ;;
+            *) echo "::error::auth gate broken: unauthenticated GET $base/v1/sandboxes returned $code (want 401/403): $(head -c 300 /tmp/unauth.json)"; exit 1 ;;
+          esac
+          if ! grep -q '"code":' /tmp/unauth.json; then
+            echo "::error::unauth error body is missing the machine \"code\" field (apiError contract): $(head -c 300 /tmp/unauth.json)"
+            exit 1
+          fi
+          echo "✓ auth gate alive ($code, coded error envelope)"
+
+      - name: 'SSH smoke: /health, / manifest, auth gate on each node'
+        if: inputs.environment == 'staging'
+        run: |
+          rc=0
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"
+
+            # 1. /health → 200 status:ok (retried — the color just swapped).
+            code=000
+            for i in $(seq 1 10); do
+              code=$(ssh "$alias" 'curl -s -m 5 -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/health' 2>/dev/null || echo 000)
+              [ "$code" = 200 ] && break
+              sleep 3
+            done
+            if [ "$code" = 200 ]; then
+              body=$(ssh "$alias" 'curl -s -m 5 http://127.0.0.1:3000/health' 2>/dev/null || true)
+              case "$body" in
+                *'"status":"ok"'*) echo "✓ $alias /health 200 status:ok" ;;
+                *) echo "::error::$alias /health is 200 but body is not status:ok: $(printf %s "$body" | head -c 300)"; rc=1 ;;
+              esac
+            else
+              echo "::error::$alias /health did not return 200 after 10 tries (last=$code)"; rc=1
+            fi
+
+            # 2. / → the API manifest JSON.
+            root=$(ssh "$alias" 'curl -s -m 5 http://127.0.0.1:3000/' 2>/dev/null || true)
+            case "$root" in
+              *'"name":"Platinum"'*) echo "✓ $alias / manifest OK" ;;
+              *) echo "::error::$alias / did not return the API manifest: $(printf %s "$root" | head -c 300)"; rc=1 ;;
+            esac
+
+            # 3. Auth gate: unauthenticated /v1/sandboxes MUST be 401/403
+            #    with the {error, code} envelope.
+            code=$(ssh "$alias" 'curl -s -m 5 -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/v1/sandboxes' 2>/dev/null || echo 000)
+            case "$code" in
+              401|403)
+                body=$(ssh "$alias" 'curl -s -m 5 http://127.0.0.1:3000/v1/sandboxes' 2>/dev/null || true)
+                case "$body" in
+                  *'"code":'*) echo "✓ $alias auth gate alive ($code, coded error envelope)" ;;
+                  *) echo "::error::$alias unauth error body is missing the machine \"code\" field: $(printf %s "$body" | head -c 300)"; rc=1 ;;
+                esac ;;
+              *) echo "::error::$alias auth gate broken: unauthenticated /v1/sandboxes returned $code (want 401/403)"; rc=1 ;;
+            esac
+          done
+          exit $rc
+
+      - name: Verify deployed version on every node (private health port)
+        # The only authoritative version surface — the public / is a static
+        # manifest. Same active-color read as deploy-cp's verify step.
+        if: inputs.want_version != ''
+        run: |
+          want="${{ inputs.want_version }}"
+          # A full git sha normalizes to the deploy stamp shape git:<sha12>;
+          # anything else (git:…, v0.2.0) is compared verbatim.
+          if printf %s "$want" | grep -qE '^[0-9a-f]{40}$'; then
+            want="git:$(printf %s "$want" | cut -c1-12)"
+          fi
+          rc=0
+          for pair in ${{ steps.target.outputs.hosts }}; do
+            alias="${pair%%=*}"; seen=""; healthy=0
+            for i in $(seq 1 10); do
+              body=$(ssh "$alias" 'c=$(cat /etc/platinum/cp-active 2>/dev/null); [ "$c" = blue ] && hp=3001 || hp=3002; curl -s -m3 "http://127.0.0.1:$hp/"' 2>/dev/null || true)
+              seen=$(printf %s "$body" | grep -oE '"version":"[^"]*"' | head -1 | cut -d'"' -f4)
+              # The private port reports the version even in its 503
+              # db_unreachable body — require status:ok in the SAME read so a
+              # DB-dead node can't pass the version check.
+              case "$body" in *'"status":"ok"'*) healthy=1 ;; *) healthy=0 ;; esac
+              [ "$seen" = "$want" ] && [ "$healthy" = 1 ] && break
+              sleep 3
+            done
+            if [ "$seen" = "$want" ] && [ "$healthy" = 1 ]; then
+              echo "✓ $alias serving $want (status:ok)"
+            else
+              echo "::error::$alias failed the version check (want=$want last=$seen healthy=$healthy)"; rc=1
+            fi
+          done
+          exit $rc
+
+      - name: Authed list smoke (optional — requires secret PT_SMOKE_TOKEN)
+        env:
+          PT_SMOKE_TOKEN: ${{ secrets.PT_SMOKE_TOKEN }}
+        run: |
+          if [ -z "$PT_SMOKE_TOKEN" ]; then
+            echo "::notice::PT_SMOKE_TOKEN secret not provisioned — skipping the authed GET /v1/sandboxes smoke"
+            exit 0
+          fi
+          # curl -K -: the Authorization header travels on stdin, never argv —
+          # it can't leak into logs or (on the SSH path) remote ps.
+          mkcfg() { printf 'header = "Authorization: Bearer %s"\n' "$PT_SMOKE_TOKEN"; }
+          if [ "${{ inputs.environment }}" = production ]; then
+            target="$PROD_PUBLIC_URL"
+            code=$(mkcfg | curl -sS -K - -m 10 -o /dev/null -w '%{http_code}' "$target/v1/sandboxes" || echo 000)
+          else
+            target=""
+            for pair in ${{ steps.target.outputs.hosts }}; do target="${pair%%=*}"; break; done
+            code=$(mkcfg | ssh "$target" 'curl -sS -K - -m 10 -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/v1/sandboxes' 2>/dev/null || echo 000)
+          fi
+          if [ "$code" != 200 ]; then
+            echo "::error::authed GET /v1/sandboxes on $target returned $code (want 200) — API-key auth or the sandboxes list is broken"
+            exit 1
+          fi
+          echo "✓ authed list 200 on $target"

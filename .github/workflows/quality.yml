@@ -1,10 +1,10 @@
 name: Quality
 
-# Engineering-quality gates — typecheck, lint, vet, fmt. Everything runs on
-# every PR, but every job is continue-on-error (warning-only) until its known
-# debt is burned down — apps/api alone has ~57 pre-existing tsc errors. To
-# flip a gate blocking, delete its continue-on-error line. Correctness tests
-# live in tests.yml and are the blocking suite.
+# Engineering-quality gates — typecheck, lint, vet, fmt, coverage. Everything
+# runs on every PR, but every job is continue-on-error (warning-only) until
+# its known debt is burned down — apps/api alone has ~57 pre-existing tsc
+# errors. To flip a gate blocking, delete its continue-on-error line.
+# Correctness tests live in tests.yml and are the blocking suite.
 
 on:
   pull_request:
@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: latest }
+        with: { bun-version: 1.3.14 }
       - name: tsc --noEmit (apps/api)
         working-directory: apps/api
         run: bun install && bunx tsc --noEmit
@@ -33,7 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: latest }
+        with: { bun-version: 1.3.14 }
       - name: tsc --noEmit (apps/edge)
         working-directory: apps/edge
         run: bun install && bunx tsc --noEmit
@@ -44,13 +44,158 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-        with: { bun-version: latest }
+        with: { bun-version: 1.3.14 }
       - name: lint + typecheck (apps/web)
         working-directory: apps/web
         run: |
           bun install
           bun run lint
           bun run typecheck
+
+  api-coverage:
+    runs-on: ubuntu-latest
+    continue-on-error: true # informational; ratchet via MIN_COVERAGE below
+    permissions:
+      contents: read
+      pull-requests: write # sticky coverage comment
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: platinum
+          POSTGRES_PASSWORD: platinum
+          POSTGRES_DB: platinum_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
+      MIN_COVERAGE: '0' # raise to ratchet total line coverage %
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: apps/api per-file coverage
+        working-directory: apps/api
+        # Same one-bun-process-per-file isolation as tests.yml (mock.module is
+        # process-global and leaks across files). One lcov.info per test file;
+        # test failures don't abort the sweep — tests.yml is the correctness gate.
+        run: |
+          bun install
+          mkdir -p "$RUNNER_TEMP/cov"
+          n=0
+          while IFS= read -r f; do
+            n=$((n+1))
+            bun test --coverage --coverage-reporter=lcov --coverage-dir="$RUNNER_TEMP/cov/$n" "$f" \
+              || echo "::warning::tests failed in $f (coverage still recorded)"
+          done < <(find src scripts -name '*.test.ts' | sort)
+      - name: merge lcov + check MIN_COVERAGE
+        # Runs from apps/api so --all-sources src matches the cwd-relative
+        # SF: paths bun wrote during the sweep above.
+        working-directory: apps/api
+        run: |
+          bun ../../scripts/merge-lcov.ts \
+            --out "$RUNNER_TEMP/cov/merged.info" \
+            --summary "$RUNNER_TEMP/cov/summary.md" \
+            --all-sources src \
+            "$RUNNER_TEMP"/cov/*/lcov.info
+          cat "$RUNNER_TEMP/cov/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: upload merged lcov
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-coverage-lcov
+          path: |
+            ${{ runner.temp }}/cov/merged.info
+            ${{ runner.temp }}/cov/summary.md
+          retention-days: 14
+      - name: sticky PR coverage comment
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          SUMMARY_PATH: ${{ runner.temp }}/cov/summary.md
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- pt-ci-coverage -->';
+            let body;
+            try { body = fs.readFileSync(process.env.SUMMARY_PATH, 'utf8'); }
+            catch { core.warning('no coverage summary produced; skipping comment'); return; }
+            try {
+              // paginate: a >100-comment PR must still find the marker, not duplicate
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: context.issue.number, per_page: 100,
+              });
+              const existing = comments.find((c) => c.body && c.body.includes(marker));
+              if (existing) {
+                await github.rest.issues.updateComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  comment_id: existing.id, body,
+                });
+              } else {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: context.issue.number, body,
+                });
+              }
+            } catch (e) {
+              // Fork PRs get a read-only GITHUB_TOKEN — the comment API 403s.
+              core.warning(`coverage comment skipped: ${e.message}`);
+            }
+
+  route-coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true # report-only; ratchet via MIN_ROUTE_COVERAGE below
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: platinum
+          POSTGRES_PASSWORD: platinum
+          POSTGRES_DB: platinum_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: emit the full route spec (boot the CP — openapi.json is a boot artifact, gitignored)
+        working-directory: apps/api
+        run: |
+          set -euo pipefail
+          bun install
+          bun run db:migrate
+          PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
+          CP_PID=$!
+          for i in $(seq 1 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' localhost:3112/health || true)" = 200 ] && break
+            kill -0 "$CP_PID" 2>/dev/null || { echo "CP exited before ready"; cat "$RUNNER_TEMP/route-cov-boot.log"; exit 1; }
+            sleep 1
+          done
+          curl -sf localhost:3112/openapi.json -o openapi.json
+          kill "$CP_PID" 2>/dev/null || true
+      - name: route coverage (apps/api)
+        working-directory: apps/api
+        run: bun scripts/route-coverage.ts --out route-coverage.json
+        env:
+          MIN_ROUTE_COVERAGE: "0" # raise to make the gate blocking
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: route-coverage
+          path: apps/api/route-coverage.json
+          retention-days: 14
 
   go-quality:
     runs-on: ubuntu-latest

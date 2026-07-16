@@ -23,6 +23,8 @@ name: Deploy Control Plane
 # Gate: the full correctness suite (tests.yml via workflow_call) must pass
 # before any deploy — including direct pushes that bypassed a PR and manual
 # workflow_dispatch runs. Red tests = no staging deploy, no prod deploy.
+# After the deploy, smoke.yml re-verifies from the outside (public edge for
+# prod, SSH-localhost for staging): health, TLS, auth gate, deployed version.
 #
 # Required repo config:
 #   secret CP_DEPLOY_SSH_KEY        — deploy key; matching pubkey in each CP node's authorized_keys
@@ -128,3 +130,14 @@ jobs:
             if [ "$seen" = "$want" ]; then echo "✓ $alias serving $want"; else echo "::error::$alias did not report $want (last=$seen)"; rc=1; fi
           done
           exit $rc
+
+  smoke:
+    # Post-deploy smoke from OUTSIDE the deploy machinery (the verify step
+    # above stays the per-node internal gate): public edge for prod,
+    # SSH-localhost for staging, plus the auth gate and version stamp.
+    needs: deploy
+    uses: ./.github/workflows/smoke.yml
+    with:
+      environment: ${{ github.ref == 'refs/heads/prod' && 'production' || 'staging' }}
+      want_version: ${{ github.sha }}
+    secrets: inherit
