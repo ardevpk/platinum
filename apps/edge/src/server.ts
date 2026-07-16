@@ -168,6 +168,15 @@ async function wakeIfNeeded(shortId: string, route: Route): Promise<Route | null
         headers: { 'Authorization': 'Bearer ' + CP_TOKEN, 'Content-Type': 'application/json' },
       });
       console.log(`[auto-resume] ${route.fullId} state=${route.state} resume → ${r.status}`);
+      // Definitive refusal — don't burn the 30s poll loop (~60 CP GETs) on a
+      // resume the CP just refused. 402 = org out of credits (billing gate):
+      // the box will NOT come up until they top up, so fail fast; every
+      // repeat hit fails fast again until /resume starts succeeding. Same
+      // short-circuit for 409 in-progress races' terminal cousins 403/404.
+      if ([402, 403, 404].includes(r.status)) {
+        console.log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll`);
+        return null;
+      }
     } catch (e: any) {
       console.log(`[auto-resume] ${route.fullId} resume POST failed: ${e?.message ?? e}`);
     }
