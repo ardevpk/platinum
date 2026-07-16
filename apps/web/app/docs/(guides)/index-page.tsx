@@ -32,7 +32,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
       { href: '/docs/exec-files', title: 'Exec & Files', desc: 'Run commands, code interpreter, full file API, watch.' },
       { href: '/docs/networking', title: 'Networking', desc: 'Preview URLs, exposed ports, egress control.' },
       { href: '/docs/persistence', title: 'Persistence', desc: 'Pause/resume, snapshots, what survives what.' },
-      { href: '/docs/virtio-fs', title: 'virtio-fs Share', desc: 'Bulk file transfer that bypasses the RPC path.' },
     ],
   },
   {

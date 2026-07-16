@@ -84,6 +84,16 @@ th {
   letter-spacing: 0.05em;
   text-transform: uppercase;
   font-size: 10px;
+  /* Grayscale header bar — one subtle step off near-black so the head reads as
+   * distinct chrome from the rows, without any colour. Present, not loud. */
+  color: #8a8a93;
+  background: #161619;
+  border-bottom: 1px solid #26262b;
+}
+.pt-light th {
+  color: #71717a;              /* zinc-500 */
+  background: #f4f4f5;         /* zinc-100 */
+  border-bottom-color: #e4e4e7; /* zinc-200 */
 }
 tbody tr:hover { background: rgba(255, 255, 255, 0.025); }
 

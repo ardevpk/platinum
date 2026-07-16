@@ -124,12 +124,6 @@ A spawn is warm only when **all** of these hold:
 
 Warm forks serve HTTP in ~2.3 s vs 14–18 s cold boot on the same template.
 
-> **Warning: warm forks have no `/mnt/pt-share`.** Builder VMs boot without
-> the virtio-fs share device (the hypervisor cannot replay its handshake
-> across snapshot/restore), so every warm fork lacks the mount too. Need the
-> share? Create with `skipWarmPool: true` — raw HTTP, or the TS SDK which
-> passes unknown spec keys through; the Python SDK cannot send it.
-
 ### Set per-sandbox env after the fork
 
 Processes frozen in the snapshot keep their capture-time environment. At fork
