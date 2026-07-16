@@ -99,6 +99,7 @@ export default function Home() {
             Stronger isolation than containers. A third of E2B and Daytona's price. Drop-in for their SDKs.
           </p>
 
+          <div className="pt-label mb-3" style={{ maxWidth: 760 }}>Get started</div>
           <div className="pt-frame" style={{ maxWidth: 760 }}>
             <InstallCode />
           </div>
