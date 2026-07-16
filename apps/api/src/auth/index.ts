@@ -17,6 +17,7 @@ import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { auditRaw } from '../audit';
+import { grantTrialCredits } from '../credits';
 import { clientIpFromHeaders } from '../rateLimit';
 import * as schema from './schema';
 
@@ -209,6 +210,9 @@ export const auth = betterAuth({
             await db.update(schema.bauthSession)
               .set({ activeOrganizationId: orgId })
               .where(eq(schema.bauthSession.userId, user.id));
+            // One-time trial credit so the first spawn isn't 402'd when
+            // billing enforcement is on. Idempotent per org; never throws.
+            await grantTrialCredits(orgId);
             // This databaseHook is the ONLY real signup path (email/password
             // AND OAuth first-sign-in both land here) — audit account + org
             // creation from it, not from route-path switching.

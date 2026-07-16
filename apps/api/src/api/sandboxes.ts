@@ -30,6 +30,7 @@ import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion,
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { creditGateBlocked } from '../billingGate';
 import { err } from '../apiError';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, waitForCommand } from './_helpers';
@@ -835,36 +836,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         `) as any;
         if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
 
-        // ── Prepaid-credit gate — TEMPORARILY DISABLED (2026-06) ─────────────
-        // Billing (Stripe + credits + metering) stays in the codebase, but the
-        // create-time refuse is paused: sandboxes MUST be creatable regardless
-        // of wallet balance for now. Everything else still works:
-        //   - usage metering into billing_events (the 60s sampler)
-        //   - the credit ledger, balance, and Stripe Checkout / webhooks
-        //   - the per-cycle debit (only when flags.billing_enforced is on)
-        //
-        // Flipping flags.billing_enforced=true today is UNSAFE — billingGuard.ts
-        // refuses to boot in that state, precisely to prevent silent damage.
-        //
-        // TO RE-ENABLE (dedicated PR, do NOT half-do this):
-        //   1. Uncomment the block below AND replicate it in /start /clone /fork
-        //      (all currently bypass any balance check — verified 2026-07).
-        //   2. Add internal-org bypass (bauth_organization.metadata.internal=true)
-        //      alongside the admin bypass at the top of this handler.
-        //   3. Grant a trial credit on org signup so new signups don't 402 on
-        //      first spawn (no such hook exists yet).
-        //   4. Consider a rollout-mode flag ('off'|'warn'|'enforce') or an
-        //      allowlist for pilot orgs — a global bool cluster-wide flip is
-        //      too coarse for real-money enforcement.
-        //   5. Remove the guard in billingGuard.ts (or keep it and check for
-        //      the wiring instead of the flag alone).
-        //
-        // if (cfgBool(K.BILLING_ENFORCED)) {
-        //   const [{ balance }] = await tx.execute(sqlExpr`
-        //     SELECT COALESCE((SELECT balance_micros FROM credit_accounts WHERE org_id = ${auth.orgId}), 0) AS balance
-        //   `) as any;
-        //   if (Number(balance) <= 0) { outcome = { kind: 'insufficient_credits' }; return; }
-        // }
+        // Prepaid-credit gate. Strict at <= 0 for NEW spend; already-running
+        // boxes get the negative-grace window in the reconciler instead. Admin
+        // is already exempt (this whole block runs under auth.role !== 'admin');
+        // internal orgs + allowlist scoping live inside creditGateBlocked.
+        if (await creditGateBlocked(auth.orgId, tx)) {
+          outcome = { kind: 'insufficient_credits' };
+          return;
+        }
       }
 
       // Cold-boot path: resolve volumes (host-pin), schedule, INSERT.
@@ -1910,6 +1889,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'stopped' && sbx.state !== 'archived' && !retryableFailedStart) {
       return c.json({ error: 'sandbox not stopped/archived', state: sbx.state }, 409);
     }
+    // Prepaid-credit gate — /start begins new compute exactly like create does;
+    // an org at $0 could otherwise restart existing boxes forever. Gate on the
+    // SANDBOX's org (the payer), with NO caller-role exemption: the edge proxy
+    // auto-resumes via ADMIN_TOKEN, so an admin bypass here would let any HTTP
+    // hit on an exposed port undo the negative-balance reaper's stop. Internal
+    // orgs / allowlist scoping still exempt inside creditGateBlocked.
+    if (await creditGateBlocked(sbx.orgId)) {
+      return c.json({ error: 'insufficient credits — add credits to start sandboxes', code: 'insufficient_credits' }, 402);
+    }
     // Serialize concurrent starts: atomically claim the transition so only one
     // caller proceeds. Without this, N concurrent /start each reserve capacity
     // AND enqueue a start command (verified: 4 concurrent → +8 cpu reserved on a
@@ -2300,6 +2288,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({ snapshot_id: z.string().optional() }).parse(await c.req.json().catch(() => ({})));
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
+    // Prepaid-credit gate — a clone is a brand-new billed VM.
+    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+      return c.json({ error: 'insufficient credits — add credits to clone sandboxes', code: 'insufficient_credits' }, 402);
+    }
 
     let snapId = body.snapshot_id;
     if (!snapId) {
@@ -2356,6 +2348,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
+    // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
+    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+      return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
+    }
 
     // 1. snapshot
     const snapId = `snap_${ulid()}`;
@@ -2520,6 +2516,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'stopped' && sbx.state !== 'archived') {
       return c.json({ error: 'sandbox not paused/archived', state: sbx.state }, 409);
+    }
+    // Prepaid-credit gate — /resume starts compute exactly like /start. Gated
+    // on the SANDBOX's org with no caller-role exemption: the edge proxy's
+    // auto-resume authenticates with ADMIN_TOKEN, and an admin bypass would
+    // let any inbound preview-URL request restart what the negative-balance
+    // reaper stopped (verified: apps/edge/src/server.ts wakeIfNeeded → this
+    // route). The 402 leaves the box stopped; the edge logs and gives up.
+    if (await creditGateBlocked(sbx.orgId)) {
+      return c.json({ error: 'insufficient credits — add credits to resume sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
