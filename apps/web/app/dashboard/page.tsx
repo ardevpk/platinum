@@ -1515,6 +1515,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // the shared module so the two panels can't drift.
   const [spawnOpen, setSpawnOpen] = useState(false);
   const [tpls,     setTpls]       = useState([]);
+  const [tplsLoaded, setTplsLoaded] = useState(false);   // false while /v1/templates is in flight → modal shows "loading" vs "no templates"
   const [regions,  setRegions]    = useState([]);
   const [vols,     setVols]       = useState([]);
   const gpuEnabled = !!me?.features?.gpuEnabled;
@@ -1529,7 +1530,8 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   // Load templates + regions + volumes once + on org switch. Three independent
   // GETs run in parallel — none blocks the others.
   useEffect(() => {
-    api.get('/v1/templates').then(rows => setTpls((rows || []).filter(t => t.state === 'ready'))).catch(() => {});
+    setTplsLoaded(false);
+    api.get('/v1/templates').then(rows => setTpls((rows || []).filter(t => t.state === 'ready'))).catch(() => {}).finally(() => setTplsLoaded(true));
     api.get('/v1/regions').then(rows => setRegions(rows || [])).catch(() => {});
     // Only when volumes is enabled — otherwise /v1/volumes 404s and the api
     // wrapper pops a "no such route" toast even on the sandboxes page.
@@ -1693,6 +1695,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     onCreated: onSpawnCreated,
     apiPost: (path, body) => api.post(path, body),
     templates: tpls,
+    templatesLoaded: tplsLoaded,
     regions,
     volumes: vols,
     gpuEnabled,
