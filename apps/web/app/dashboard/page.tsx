@@ -2016,10 +2016,15 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
         h('span', { className: 'truncate' }, s.id), copyBtn(s.id)),
     ),
-    // Status + Start/Stop. Delete now lives in the Settings tab's Danger zone.
-    h('div', { className: 'flex items-center gap-2 mt-3' },
-      h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
-      stopped && h('button', { className: 'btn-primary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
+    // Status as a dot + label (info, not a button) with the single Start/Stop
+    // action pushed to the right — so the status no longer looks like a button
+    // competing with Stop. Delete lives in the Settings tab's Danger zone.
+    h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
+      h('span', { className: 'flex items-center gap-2 text-[13px]' },
+        h('span', { className: 'w-2 h-2 rounded-full ' + ({ running: 'bg-emerald-500', stopped: 'bg-zinc-500', starting: 'bg-amber-500', stopping: 'bg-amber-500', restoring: 'bg-amber-500', archived: 'bg-zinc-600', error: 'bg-red-500', failed_start: 'bg-red-500' }[s.state] || 'bg-zinc-500') }),
+        h('span', { className: 'text-zinc-200 capitalize' }, (s.state || 'unknown').replace(/_/g, ' ')),
+      ),
+      stopped && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
       running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
     ),
     // Placement
@@ -2093,13 +2098,16 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
         h('button', { className: 'btn-ghost text-[12px] text-red-400 shrink-0', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete')),
     ),
   );
-  const terminal = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-[#0a0a0c]' },
+  // bg-zinc-950 (not a raw hex) so it flips to near-white under .pt-light; the
+  // terminal surface itself stays dark (TerminalPane keeps its own dark bg).
+  const terminal = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' },
     h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
       TABS.map(t => h('button', {
         key: t.id, onClick: () => setTab(t.id),
         className: 'px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] transition-colors ' +
           (tab === t.id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
-        style: tab === t.id ? { boxShadow: 'inset 0 -1px 0 #e8e8ec' } : undefined,
+        // currentColor underline → follows the (theme-adapted) active text colour.
+        style: tab === t.id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
       }, t.label)),
     ),
     tab === 'settings'
