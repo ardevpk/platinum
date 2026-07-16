@@ -1,0 +1,115 @@
+name: DB Drift Sentinel
+
+# Nightly alarm for MANUAL schema drift. Builds the schema FRESH from the
+# committed migrations on a throwaway shadow DB, then structurally diffs it
+# against the LIVE database. A non-empty diff means someone changed a real DB by
+# hand (a stray `psql ... ALTER TABLE`) without a migration — the exact failure
+# db-migrations.yml exists to prevent, but at PR time; this catches it after the
+# fact in the running environment.
+#
+# REQUIRES a read-only connection string in repo secrets, reachable from the
+# GitHub runner (public host, or a bastion-forwarded address):
+#   DEV_DATABASE_URL   (add PROD_DATABASE_URL to the matrix after the prod cutover)
+# The job SELF-SKIPS when the secret for an environment is absent, so it is safe
+# to merge before the secret is configured — it simply no-ops until then.
+#
+# First real run may surface benign diffs (extensions, collations) — tighten the
+# `normalize` filter below when you wire the secret, don't loosen the gate.
+
+on:
+  schedule:
+    - cron: '0 7 * * *' # 07:00 UTC daily
+  workflow_dispatch:
+
+concurrency:
+  group: db-drift-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  drift:
+    name: schema drift (${{ matrix.env }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        env: [dev] # add `prod` after the prod cutover
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: platinum
+          POSTGRES_PASSWORD: platinum
+          POSTGRES_DB: pt_shadow
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+          --tmpfs /var/lib/postgresql/data
+    env:
+      SHADOW_URL: postgres://platinum:platinum@localhost:5432/pt_shadow
+      LIVE_DB_URL: ${{ matrix.env == 'prod' && secrets.PROD_DATABASE_URL || secrets.DEV_DATABASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: is this environment configured?
+        id: gate
+        run: |
+          if [ -n "${LIVE_DB_URL:-}" ]; then
+            echo "run=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::${{ matrix.env }}: no DB URL secret set — skipping drift check (no-op)."
+          fi
+
+      - uses: oven-sh/setup-bun@v2
+        if: steps.gate.outputs.run == '1'
+        with: { bun-version: 1.3.14 }
+
+      - name: build schema fresh from committed migrations
+        if: steps.gate.outputs.run == '1'
+        working-directory: apps/api
+        env: { DATABASE_URL: '${{ env.SHADOW_URL }}' }
+        run: |
+          set -euo pipefail
+          bun install
+          bun run db:migrate
+          for f in migrations/*.sql; do
+            [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: diff fresh schema vs live ${{ matrix.env }}
+        if: steps.gate.outputs.run == '1'
+        run: |
+          set -euo pipefail
+          # Use the postgres:16 client for BOTH dumps so client/server versions
+          # match and can't add spurious diff noise. --network host lets the
+          # container reach the localhost shadow service.
+          dump() { docker run --rm --network host postgres:16 \
+            pg_dump -s --no-owner --no-privileges --no-comments "$1"; }
+          # Strip volatile/environmental lines that aren't real schema:
+          # comments, SET/set_config, blank lines, and pg_dump's \restrict /
+          # \unrestrict psql meta-commands (they carry a random per-run token).
+          normalize() { grep -vE '^(--|SET |SELECT pg_catalog\.set_config|\\(un)?restrict |\s*$)' | sed 's/[[:space:]]\+$//'; }
+          dump "$SHADOW_URL"  | normalize > /tmp/fresh.sql
+          dump "$LIVE_DB_URL" | normalize > /tmp/live.sql
+          if diff -u /tmp/fresh.sql /tmp/live.sql > /tmp/drift.diff; then
+            echo "no drift: live ${{ matrix.env }} matches the committed migrations"
+          else
+            echo "::error::schema drift on ${{ matrix.env }} — the live DB differs from the committed migrations (someone changed it by hand?). See the diff below and the uploaded artifact."
+            cat /tmp/drift.diff
+            exit 1
+          fi
+
+      - name: upload drift diff
+        if: failure() && steps.gate.outputs.run == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-drift-${{ matrix.env }}
+          path: /tmp/drift.diff
+          retention-days: 14
