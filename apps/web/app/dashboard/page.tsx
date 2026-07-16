@@ -4640,6 +4640,11 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
   };
 
   const user = me?.user;
+  const oauthProviders = (me?.providers || []).filter(p => p && p !== 'credential');
+  // Only offer password change when a credential account exists. If the API
+  // doesn't report it yet (older control plane), default to showing it — no regression.
+  const hasPassword = me?.hasPassword !== false;
+  const provLabel = (p) => ({ google: 'Google', github: 'GitHub' }[p] || (p ? p[0].toUpperCase() + p.slice(1) : p));
 
   return h(React.Fragment, null,
     user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
@@ -4671,6 +4676,8 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
           h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-0.5' }, 'signed in as'),
           h('div', { className: 'text-[14px] text-zinc-100 truncate' }, user.name || user.email),
           h('div', { className: 'text-[12px] text-zinc-500 truncate' }, user.email),
+          oauthProviders.length ? h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
+            'Connected with ' + oauthProviders.map(provLabel).join(' + ')) : null,
         ),
       ),
       // Hidden file input driven by the pencil → "Upload photo" item.
@@ -4680,8 +4687,9 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
       }),
     ),
 
-    // Change password
-    user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
+    // Change password — only for accounts that actually have one. OAuth-only
+    // users (e.g. Google) have no password; they see "Connected with …" above.
+    user && hasPassword && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'change password'),
       h('div', { className: 'flex flex-col gap-2 max-w-md' },
         h('input', { type: 'password', value: pwCur, onChange: e => setPwCur(e.target.value), placeholder: 'current password', className: 'frame bg-black px-3 py-1 text-[13px]' }),
