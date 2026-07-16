@@ -157,9 +157,11 @@ function Card({ label, right, children }: {
 }
 
 // One quota cell — "used / cap" with a thin usage bar (red near the ceiling).
-// Segmented tick meter: used ticks filled (violet, red near the ceiling), the
-// rest a dim track. For small caps (≤ MAX) each tick is one unit; for larger
-// caps the ticks scale proportionally so the bar never gets too dense.
+// Segmented tick meter: used ticks filled (grayscale platinum; turns red only as
+// a functional over-limit warning near the ceiling), the rest a dim track. Sharp
+// corners + no decorative colour, per the design system. For small caps (≤ MAX)
+// each tick is one unit; for larger caps the ticks scale proportionally so the
+// bar never gets too dense.
 function SegmentBar({ used, cap }: { used: number; cap: number }) {
   const MAX = 30;
   const segs = cap > 0 ? Math.min(cap, MAX) : MAX;
@@ -171,7 +173,7 @@ function SegmentBar({ used, cap }: { used: number; cap: number }) {
       {Array.from({ length: segs }).map((_, i) => (
         <span
           key={i}
-          className={'h-3.5 flex-1 rounded-[2px] ' + (i < filled ? (hot ? 'bg-red-500' : 'bg-violet-500') : 'bg-zinc-800')}
+          className={'h-3.5 flex-1 ' + (i < filled ? (hot ? 'bg-red-400' : 'bg-zinc-300') : 'bg-zinc-800')}
         />
       ))}
     </div>
