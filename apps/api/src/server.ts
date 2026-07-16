@@ -712,6 +712,9 @@ const PUBLIC_AUTH_PATHS = new Set([
   '/v1/auth/signup', '/v1/auth/login',
   '/v1/auth/password-reset/request', '/v1/auth/password-reset/confirm',
   '/v1/auth/config',
+  // Dev-only invite-email HTML preview (auth.ts self-guards on PT_PRODUCTION,
+  // returning 404 in prod so the template markup can't be scraped).
+  '/v1/auth/invite-email-preview',
 ]);
 // Public GETs that vary by :id. Kept public so the login screen can render an
 // invite banner ("You were invited to <org> — sign in as <email>") BEFORE the

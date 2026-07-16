@@ -12,7 +12,15 @@ export type InviteEmailProps = {
   role: 'admin' | 'member';
   acceptUrl: string;
   recipientEmail: string;
+  expiresAt: Date;
 };
+
+// "Jul 22" — short, unambiguous across most locales, no time-of-day noise (a
+// 7-day TTL is a coarse enough signal). en-US locale is stable & readable in
+// the email footer regardless of the recipient's browser locale.
+function fmtExpiry(d: Date): string {
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
 
 function esc(s: string): string {
   return String(s)
@@ -48,6 +56,7 @@ export function renderInviteEmail(p: InviteEmailProps): { subject: string; html:
   const to = esc(p.recipientEmail);
   const url = esc(p.acceptUrl);
   const blurb = esc(ROLE_BLURB[role]);
+  const expiry = esc(fmtExpiry(p.expiresAt));
 
   const subject = `${p.inviterName} invited you to join ${p.orgName} on Platinum`;
 
@@ -92,7 +101,7 @@ export function renderInviteEmail(p: InviteEmailProps): { subject: string; html:
       <!-- footer -->
       <tr><td style="padding:24px 28px;border-top:1px solid ${C.hair};">
         <p style="font-family:${MONO};font-size:11px;line-height:1.6;color:${C.faint};margin:0;">
-          This invite was sent to ${to} and expires in 7 days. If you weren't expecting it, you can safely ignore this email — no account is created until you accept.
+          Sent to <span style="color:${C.dim};">${to}</span> &middot; Expires ${expiry}.
         </p>
       </td></tr>
     </table>
@@ -109,8 +118,7 @@ export function renderInviteEmail(p: InviteEmailProps): { subject: string; html:
     `Accept the invitation:`,
     p.acceptUrl,
     ``,
-    `This invite was sent to ${p.recipientEmail} and expires in 7 days.`,
-    `If you weren't expecting it, you can safely ignore this email.`,
+    `Sent to ${p.recipientEmail} · Expires ${fmtExpiry(p.expiresAt)}.`,
   ].join('\n');
 
   return { subject, html, text };
