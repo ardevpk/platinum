@@ -235,6 +235,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await db.insert(bauthMember).values({
       id: `mem_${ulid()}`, organizationId: id, userId: auth.userId, role: 'owner',
     });
+    // NO trial credit here, deliberately. The trial is granted once per
+    // SIGNUP (the personal org, auth/index.ts user.create.after) — granting
+    // on every created org would let one account farm $10 × N by looping
+    // POST /orgs. A real team org gets funded by its owner buying credits;
+    // an admin can hand-grant exceptions.
     // Attribute to the NEW org, not the caller's active org (which is what
     // audit(c,…) would stamp via auth.orgId) — so the org's own trail starts
     // with its creation. (c).set('audited') keeps the safety net from

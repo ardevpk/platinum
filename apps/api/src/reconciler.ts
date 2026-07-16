@@ -34,6 +34,8 @@ import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
+import { cfgBool, cfgNumber, cfgJson, K } from './config';
+import { auditRaw } from './audit';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -867,6 +869,16 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] auto-delete: ${row.id}`);
   }
 
+  // 3.52) Negative-balance reaper (billing enforcement). Orgs whose prepaid
+  // balance has been below zero longer than the grace window get their running
+  // sandboxes STOPPED — never deleted: disk is kept, and /start works again
+  // the moment the balance recovers (the spend gate 402s until then). Grace
+  // exists because debits land on the 60s sampler cadence — a box legitimately
+  // runs a little past $0 before its debit posts. Internal orgs, pool VMs, and
+  // the builder org are exempt; the allowlist scopes pilot rollouts. Same
+  // stop mechanics as auto-stop above (UPDATE → 'stopping' + sandbox.stop).
+  await reapNegativeBalances();
+
   // 3.55) In-VM disk pressure. host-agent polls each running sandbox's
   // statfs("/") every ~30 s and ships it in heartbeat as sandboxDiskStats[].
   // We persist that onto sandboxes.metadata.vmDisk (see hosts.ts heartbeat
@@ -1187,6 +1199,53 @@ async function cycle(): Promise<void> {
 // limited so a drain doesn't stampede one target with concurrent cold migrations
 // (each is an S3 CAS transfer). The host empties over a few cycles.
 const DRAIN_MIGRATIONS_PER_CYCLE = 3;
+
+// Negative-balance reaper — see the call site in cycle() step 3.52. Split out
+// so a throw here can't skip the rest of the cycle (callers still get the
+// try/catch around cycle(), but this also keeps the SQL testable).
+export async function reapNegativeBalances(): Promise<void> {
+  if (!cfgBool(K.BILLING_ENFORCED)) return;
+  const graceMin = Math.max(0, cfgNumber(K.NEGATIVE_GRACE_MINUTES));
+  const allow = cfgJson<string[]>(K.ENFORCE_ORG_ALLOWLIST);
+  const scoped = Array.isArray(allow) && allow.length > 0;
+  // One statement: find running boxes of enforced orgs negative past grace,
+  // atomically claim them → 'stopping' (same claim the /stop route uses, so a
+  // concurrent user /stop or auto-stop loses cleanly), then enqueue the stop.
+  const rows = await db.execute(sql`
+    UPDATE ${sandboxes} SET state = 'stopping'
+     WHERE state = 'running'
+       AND deleted_at IS NULL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+       AND org_id <> ${BUILDER_ORG_ID}
+       AND org_id IN (
+         SELECT ca.org_id
+           FROM credit_accounts ca
+           JOIN bauth_organization o ON o.id = ca.org_id
+          WHERE ca.balance_micros < 0
+            AND ca.negative_since IS NOT NULL
+            AND ca.negative_since < NOW() - (${graceMin} || ' minutes')::INTERVAL
+            AND COALESCE(o.metadata->>'internal', '') <> 'true'
+            ${scoped ? sql`AND ca.org_id = ANY(${allow})` : sql``}
+       )
+     RETURNING id, host_id, org_id
+  `);
+  for (const row of (rows as any[])) {
+    if (row.host_id) {
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
+        payload: { sandboxId: row.id },
+      });
+    }
+    console.log(`[reconciler] credits-exhausted stop: ${row.id} org=${row.org_id}`);
+    // Fire-and-forget audit — the org's trail should show WHY the box stopped.
+    void auditRaw({
+      orgId: row.org_id, action: 'billing.credits_exhausted_stop',
+      resourceType: 'sandbox', resourceId: row.id,
+      actorType: 'system', status: 'ok',
+      metadata: { grace_minutes: graceMin },
+    });
+  }
+}
 
 // Seamless host drain — the whole "update/reboot a host with no user-visible
 // downtime" mechanism. A STOPPED sandbox has NO connected user, so cold-

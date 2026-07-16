@@ -14,6 +14,7 @@ import { db } from './db/client';
 import { creditAccounts, creditLedger } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
+import { cfgNumber, K } from './config';
 
 export type LedgerType = 'purchase' | 'usage' | 'grant' | 'refund' | 'topup';
 
@@ -127,6 +128,29 @@ export async function getLedger(orgId: string, limit = 50): Promise<any[]> {
   }));
 }
 
+// One-time trial credit for a freshly created org. Idempotent per org: the
+// grant rides the ledger's UNIQUE idempotency column with a synthetic
+// `trial:<orgId>` key, so a hook retry / double call can never grant twice.
+// Never throws — org creation must not fail because the grant hiccuped (the
+// caller logs; a missed grant is recoverable by re-calling, thanks to the key).
+export async function grantTrialCredits(orgId: string): Promise<void> {
+  try {
+    const usd = cfgNumber(K.TRIAL_CREDIT_USD);
+    if (!(usd > 0)) return;
+    const res = await addCredits({
+      orgId,
+      amountMicros: Math.round(usd * 1_000_000),
+      type: 'grant',
+      description: 'Trial credits',
+      stripeEventId: `trial:${orgId}`, // idempotency key (column is the generic dedup key, not Stripe-only)
+      metadata: { trial: true },
+    });
+    if (res.applied) console.log(`[credits] trial grant org=${orgId} $${usd}`);
+  } catch (e: any) {
+    console.warn(`[credits] trial grant failed org=${orgId}: ${e?.message ?? e}`);
+  }
+}
+
 // Persist auto-topup settings (the off-session recharge itself is phase 2).
 export async function setAutoTopup(orgId: string, enabled: boolean, thresholdMicros: number | null, amountMicros: number | null): Promise<void> {
   await db.execute(sql`
@@ -143,13 +167,19 @@ export async function setAutoTopup(orgId: string, enabled: boolean, thresholdMic
 // ── internals ─────────────────────────────────────────────────────────────
 
 // UPSERT-then-return the org's balance after applying delta (signed), holding a
-// row lock for the duration of the enclosing transaction.
+// row lock for the duration of the enclosing transaction. Also maintains
+// negative_since — the reaper's grace clock: stamped when the balance crosses
+// below zero, kept while it stays there, cleared the moment it recovers.
 async function bumpBalance(tx: any, orgId: string, deltaMicros: number): Promise<number> {
   const rows = await tx.execute(sql`
-    INSERT INTO credit_accounts (org_id, balance_micros, updated_at)
-    VALUES (${orgId}, ${deltaMicros}, now())
+    INSERT INTO credit_accounts (org_id, balance_micros, negative_since, updated_at)
+    VALUES (${orgId}, ${deltaMicros}, CASE WHEN ${deltaMicros} < 0 THEN now() END, now())
     ON CONFLICT (org_id) DO UPDATE SET
       balance_micros = credit_accounts.balance_micros + ${deltaMicros},
+      negative_since = CASE
+        WHEN credit_accounts.balance_micros + ${deltaMicros} >= 0 THEN NULL
+        ELSE COALESCE(credit_accounts.negative_since, now())
+      END,
       updated_at = now()
     RETURNING balance_micros
   `) as any[];

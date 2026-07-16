@@ -17,8 +17,9 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
-import { cfgJson } from '../config';
+import { cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
+import { billingEnforcedFor } from '../billingGate';
 import { getStripe } from '../stripe';
 import { getAccount, getLedger, setAutoTopup } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
@@ -89,6 +90,10 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const acct = await getAccount(auth.orgId);
     const [cust] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${auth.orgId}`).limit(1);
+    // enforced + low_balance_warn_usd drive the dashboard's low-credit banner.
+    // enforced is PER-ORG truth (flag + allowlist scope + internal bypass) so
+    // the banner never threatens consequences that don't apply to this org.
+    const enforced = await billingEnforcedFor(auth.orgId);
     return c.json({
       balance_micros: acct.balanceMicros,
       balance_usd: acct.balanceMicros / 1_000_000,
@@ -98,6 +103,8 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         amount_usd: acct.autoTopupAmountMicros == null ? null : acct.autoTopupAmountMicros / 1_000_000,
       },
       has_customer: !!cust,
+      enforced,
+      low_balance_warn_usd: cfgNumber(K.LOW_BALANCE_WARN_USD),
     });
   })
 
