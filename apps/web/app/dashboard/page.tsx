@@ -2888,7 +2888,7 @@ function Templates({ api, me, authedAt }) {
 
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.templates[1]),
+      h('div', { className: 'flex-1 min-w-0' }),   // spacer (description strip removed)
       h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search templates…' })),
       h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ New template'),
     ),
@@ -3797,9 +3797,7 @@ function Webhooks({ api, authedAt }) {
   };
   const { sorted, sort, onSort } = useSorted(rows || []);
   return h(React.Fragment, null,
-    h('div', { className: 'flex items-center justify-between gap-4 mb-4' },
-      h('div', { className: 'text-[12px] text-zinc-500' }, 'Deliveries are signed with an ',
-        h('code', { className: 'text-zinc-300' }, 'x-pt-signature'), ' header so you can verify they came from Platinum.'),
+    h('div', { className: 'flex items-center justify-end gap-4 mb-4' },
       h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, '+ New webhook'),
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
@@ -3951,7 +3949,7 @@ function Volumes({ api, me, authedAt }) {
   };
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.volumes[1]),
+      h('div', { className: 'flex-1 min-w-0' }),   // spacer (description strip removed)
       h('button', {
         onClick: () => { loadSbxs(); setCreateOpen(true); },
         className: 'btn-primary text-[12px]',
@@ -4710,7 +4708,10 @@ function KeyRow({ k, onRevoke }) {
 }
 
 function ApiKeys({ api, me, authedAt }) {
-  const [keys, setKeys] = useState([]);
+  // null = not yet fetched. Starting at [] made the first render flash the
+  // animated key empty-state (and 0-count tabs) for users who DO have keys,
+  // until the fetch landed — the reported "page glitches for a sec" bug.
+  const [keys, setKeys] = useState(null);
   const [keysErr, setKeysErr] = useState('');
   const [orgs, setOrgs] = useState([]);
   const [resources, setResources] = useState(DEFAULT_SCOPE_RESOURCES);
@@ -4735,8 +4736,8 @@ function ApiKeys({ api, me, authedAt }) {
   };
 
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
-  const active = keys.filter(k => !k.revokedAt);
-  const revoked = keys.filter(k => k.revokedAt);
+  const active = (keys || []).filter(k => !k.revokedAt);
+  const revoked = (keys || []).filter(k => k.revokedAt);
   const shown = tab === 'active' ? active : revoked;
 
   return h(React.Fragment, null,
@@ -4759,7 +4760,11 @@ function ApiKeys({ api, me, authedAt }) {
         }),
         h('a', { href: '/docs/auth', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
       ),
-      shown.length === 0
+      keys === null
+        // Still fetching — quiet placeholder, never the empty-state animation
+        // (that's a statement about having no keys, which we don't know yet).
+        ? h('div', { className: 'py-6 text-[12px] text-zinc-500' }, 'loading…')
+        : shown.length === 0
         ? h('div', { className: 'py-6' }, h(EmptyState, {
             art: EaArt.key(), delay: -1.2,
             title: tab === 'active' ? 'No active API keys.' : 'No revoked keys.',
@@ -5017,7 +5022,6 @@ const TAB_META = {
   account:      ['Account',      'Your profile and sign-in settings.'],
 };
 // Tabs whose toolbar row shows the description inline.
-const INLINE_DESC_TABS = new Set(['templates', 'volumes']);
 
 // ── pending-purchase watcher (post-Stripe-checkout processing UX) ──
 // Stripe redirects back with ?billing=pending&cs={CHECKOUT_SESSION_ID}. The
@@ -5038,7 +5042,11 @@ const PENDING_LS = 'pt.pending_checkouts';
 const lsRead = () => { try { return JSON.parse(localStorage.getItem(PENDING_LS) || '{}') || {}; } catch { return {}; } };
 const lsWrite = (m) => { try { localStorage.setItem(PENDING_LS, JSON.stringify(m)); } catch {} };
 
-function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
+// `visible` gates ONLY the strip rendering (true on the Billing tab). The
+// watcher itself stays mounted at the App root on every tab so polling,
+// localStorage upkeep, and the one-shot success toast keep working wherever
+// the user is — but the strip UI doesn't follow them around the dashboard.
+function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
   const [recs, setRecs] = useState({});          // cs → {orgId, startedAt, state, amountUsd, failedPolls, dismissed}
   const orgId = me?.orgId;
 
@@ -5088,6 +5096,11 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
       if (typeof document !== 'undefined' && document.hidden) { timer = setTimeout(tick, 15_000); return; }
       let changed = false;
       for (const [cs, r] of mine) {
+        // Terminal record awaiting its sweep — do NOT re-poll it. Re-polling a
+        // granted session re-fired the toast and pushed clearAt another 6s out
+        // on every tick/reload, so the green strip never expired (live bug:
+        // "$5 added keeps staying in the header").
+        if (r.clearAt) continue;
         const age = Date.now() - (r.startedAt || 0);
         if (age > 78 * 3600_000) {   // 72h Stripe retry ladder + margin
           r.state = 'lost'; r.dismissed = false; changed = true;
@@ -5099,9 +5112,14 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
           if (j.state && j.state !== 'unknown') { r.state = j.state; r.resumeUrl = j.resume_url || null; changed = true; }
           if (j.state === 'granted') {
             r.amountUsd = j.amount_usd; changed = true;
-            toast.success(`$${Number(j.amount_usd).toFixed(2)} in credits added.`);
-            onGranted?.();
-            r.clearAt = Date.now() + 6000;   // show the green strip briefly
+            // Toast + refetch exactly ONCE per purchase — `granted` persists in
+            // localStorage, so a reload can't replay the celebration.
+            if (!r.granted) {
+              r.granted = true;
+              toast.success(`$${Number(j.amount_usd).toFixed(2)} in credits added.`);
+              onGranted?.();
+            }
+            r.clearAt = Date.now() + 4000;   // green strip lives ~4s (6s read as lingering)
           }
           if (j.state === 'expired') { delete stored[cs]; changed = true; }
         } catch (e) {
@@ -5115,11 +5133,21 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
       }
       lsWrite(stored);
       if (changed && !dead) setRecs({ ...stored });
-      // Cadence from the OLDEST unresolved record: 2s <30s, 10s <5min, 60s after.
-      const live = Object.values(lsRead()).filter((r) => r.orgId === orgId && !r.clearAt);
-      if (!live.length) return;
-      const oldest = Math.min(...live.map((r) => Date.now() - (r.startedAt || 0)));
-      const delay = oldest < 30_000 ? 2000 : oldest < 300_000 ? 10_000 : 60_000;
+      // Reschedule while ANY record of this org remains. Records still being
+      // polled set the cadence (2s <30s, 10s <5min, 60s after, from the oldest);
+      // records that only await their clearAt sweep schedule a tick just past
+      // it — the old code excluded them entirely, so when the LAST record went
+      // green the loop stopped and the sweep never ran (the stuck-strip bug).
+      const remaining = Object.values(lsRead()).filter((r) => r.orgId === orgId);
+      if (!remaining.length) return;
+      const live = remaining.filter((r) => !r.clearAt);
+      let delay;
+      if (live.length) {
+        const oldest = Math.min(...live.map((r) => Date.now() - (r.startedAt || 0)));
+        delay = oldest < 30_000 ? 2000 : oldest < 300_000 ? 10_000 : 60_000;
+      } else {
+        delay = Math.max(300, Math.min(...remaining.map((r) => r.clearAt)) - Date.now() + 100);
+      }
       timer = setTimeout(tick, delay);
     };
     tick();
@@ -5130,7 +5158,7 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
   }, [api, orgId]);
 
   const mine = Object.entries(recs).filter(([, r]) => r.orgId === orgId && !r.dismissedByUser);
-  if (!mine.length) return null;
+  if (!visible || !mine.length) return null;   // strip renders on Billing only; hooks above always run
 
   const dismiss = (cs) => { const s = lsRead(); delete s[cs]; lsWrite(s); setRecs({ ...s }); };
   const strip = (cls, body) => h('div', { className: 'frame px-3 py-2 mb-5 flex items-center justify-between gap-3 ' + cls }, body);
@@ -5428,13 +5456,14 @@ function App() {
       // column so content isn't stranded across a full-width area with dead
       // whitespace. Table pages (sandboxes/templates/keys/…) stay full-width.
       h('div', { className: 'px-8 lg:px-10 py-6' + (['account', 'organization', 'billing', 'apikeys', 'webhooks', 'audit'].includes(tab) ? ' max-w-5xl' : '') },
-        h(PendingPurchaseWatcher, { api, me,
+        h(PendingPurchaseWatcher, { api, me, visible: tab === 'billing',
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),
         h(LowCreditBanner, { api, authedAt, onGoBilling: () => setTab('billing'),
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' }),
-        !INLINE_DESC_TABS.has(tab) && TAB_META[tab]?.[1] &&
-          h('div', { className: 'text-[13px] text-zinc-500 mb-5' }, TAB_META[tab][1]),
+        // Page-top description strips removed (user feedback: the one-liner
+        // under every heading read as clutter and mis-aligned pages like Audit
+        // log). TAB_META keeps titles; descriptions stay for tooltips later.
         body,
       ),
     ),
