@@ -138,7 +138,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // org's balance hits zero. OFF == today's behavior exactly: usage events are
   // still written, but no balance is touched and creation is never gated. Flip
   // on deliberately once orgs have funded balances. Admins are exempt.
-  'flags.billing_enforced': { type: 'boolean', default: false, category: 'flags', description: 'Charge prepaid credits for usage and refuse POST /v1/sandboxes (402) when an org has no credits. OFF = metering only, no debit, no gate (legacy). Admins exempt. UNSAFE TO FLIP TODAY — the create-gate at sandboxes.ts:831-851 is dead code, /start /clone /fork have no gate, no trial-credit-on-signup exists, and useCredits permits negative balances. billingGuard.ts refuses to boot with this true until those land.' },
+  'flags.billing_enforced': { type: 'boolean', default: false, category: 'flags', description: 'Prepaid-credit enforcement. ON = the 60s sampler debits balances, create/start/resume/restore/clone/fork 402 at balance <= 0 (billingGate.ts), and the reconciler stops running sandboxes once a balance has been negative longer than billing.negative_grace_minutes. OFF = metering only (legacy). Admins and internal orgs (bauth_organization.metadata.internal=true) are exempt; billing.enforce_org_allowlist scopes a pilot rollout. Fund trial credits (billing.trial_credit_usd) BEFORE flipping so new signups are not blocked at $0. ROLLBACK NOTE: builds older than the enforcement commit refuse to boot while this flag is true — flip it off before rolling back, or set PT_BILLING_ENFORCEMENT_OVERRIDE=i-know-what-im-doing in the old build\'s env.' },
   // Purchasable credit packs shown in the dashboard. usd is the price charged
   // via Stripe Checkout; the org receives usd × (1 + bonus_pct/100) of credit
   // (bonus_pct is a volume discount, optional). Edited live via the admin config.
@@ -151,6 +151,26 @@ export const REGISTRY: Record<string, CfgDef> = {
   // hides it; min/max bound what a buyer may enter (no bonus on custom amounts).
   'billing.custom_amount':  { type: 'json',   default: { enabled: true, min_usd: 5, max_usd: 1000 },
     category: 'billing', description: 'Custom credit top-up: {"enabled":bool,"min_usd":N,"max_usd":M}. Lets buyers enter any amount in [min,max]; credited 1:1 (no bonus).' },
+  // One-time signup grant so a fresh org can evaluate before paying. Granted
+  // ONLY by the signup personal-org hook (auth/index.ts user.create.after) —
+  // deliberately NEVER on POST /v1/auth/orgs, which would let one account farm
+  // the grant by looping org creation. Idempotent per org via the ledger's
+  // UNIQUE idempotency key. 0 disables the grant.
+  'billing.trial_credit_usd': { type: 'number', default: 10, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
+  // Dashboard warning threshold. The banner is only shown when enforcement is
+  // on — with it off a "low credits" warning would threaten consequences that
+  // don't exist.
+  'billing.low_balance_warn_usd': { type: 'number', default: 5, category: 'billing', description: 'Dashboard shows the low-credit warning banner when an org balance falls below this (USD). Only shown while flags.billing_enforced is on. 0 = warn only once the balance is exhausted.' },
+  // How long a balance may sit below zero before the reconciler stops the
+  // org's running sandboxes (stop, never delete — disk is kept and the boxes
+  // restart after a top-up). The grace exists because debits land on a 60s
+  // sampling cadence: a box legitimately runs a little past $0.
+  'billing.negative_grace_minutes': { type: 'number', default: 60, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
+  // Pilot-rollout scope for enforcement. Non-empty = ONLY these org ids are
+  // enforced (gated + debited + reaped); everyone else stays metering-only.
+  // Empty [] = enforcement applies to all orgs. Lets real-money enforcement
+  // roll out org-by-org instead of a cluster-wide flip.
+  'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Org ids to scope billing enforcement to: ["org_..."]. Empty = all orgs. Ignored while flags.billing_enforced is off.' },
   // ── placement / regions ──────────────────────────────────────────────────
   // The public↔datacenter map used both for scheduling and for the region a user
   // picks. Users only ever see/select the PUBLIC region; a host self-reports a raw
@@ -195,6 +215,10 @@ export const K = {
   BILLING_ENFORCED: 'flags.billing_enforced',
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
+  TRIAL_CREDIT_USD: 'billing.trial_credit_usd',
+  LOW_BALANCE_WARN_USD: 'billing.low_balance_warn_usd',
+  NEGATIVE_GRACE_MINUTES: 'billing.negative_grace_minutes',
+  ENFORCE_ORG_ALLOWLIST: 'billing.enforce_org_allowlist',
   REGIONS:          'placement.regions',
 } as const;
 

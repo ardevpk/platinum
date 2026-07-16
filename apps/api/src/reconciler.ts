@@ -34,6 +34,8 @@ import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
 import { releaseCapacity } from './scheduler';
 import { enqueueHostCommand } from './hostCommandPolicy';
+import { cfgBool, cfgNumber, cfgJson, K } from './config';
+import { auditRaw } from './audit';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -867,6 +869,20 @@ async function cycle(): Promise<void> {
     console.log(`[reconciler] auto-delete: ${row.id}`);
   }
 
+  // 3.52) Negative-balance reaper (billing enforcement). Orgs whose prepaid
+  // balance has been below zero longer than the grace window get their running
+  // sandboxes STOPPED — never deleted: disk is kept, and /start works again
+  // the moment the balance recovers (the spend gate 402s until then). Grace
+  // exists because debits land on the 60s sampler cadence — a box legitimately
+  // runs a little past $0 before its debit posts. Internal orgs, pool VMs, and
+  // the builder org are exempt; the allowlist scopes pilot rollouts. Same
+  // stop mechanics as auto-stop above (UPDATE → 'stopping' + sandbox.stop).
+  // try/catch so a reaper failure (bad allowlist value, missing column on a
+  // drifted env) can never starve the later cycle steps — 3.55 disk-pressure
+  // and step 4 capacity self-heal run every cycle no matter what.
+  try { await reapNegativeBalances(); }
+  catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e.message}`); }
+
   // 3.55) In-VM disk pressure. host-agent polls each running sandbox's
   // statfs("/") every ~30 s and ships it in heartbeat as sandboxDiskStats[].
   // We persist that onto sandboxes.metadata.vmDisk (see hosts.ts heartbeat
@@ -1187,6 +1203,99 @@ async function cycle(): Promise<void> {
 // limited so a drain doesn't stampede one target with concurrent cold migrations
 // (each is an S3 CAS transfer). The host empties over a few cycles.
 const DRAIN_MIGRATIONS_PER_CYCLE = 3;
+
+// Negative-balance reaper — see the call site in cycle() step 3.52. Split out
+// so a throw here can't skip the rest of the cycle (callers still get the
+// try/catch around cycle(), but this also keeps the SQL testable).
+// Flags are DI-able for tests (same seam as billingGate). enfSince anchors the
+// grace clock — see below.
+export type ReapFlags = { enforced: boolean; allowlist: string[] | null; graceMin: number; enfSince?: Date };
+function liveReapFlags(): ReapFlags {
+  const allow = cfgJson<string[]>(K.ENFORCE_ORG_ALLOWLIST);
+  return {
+    enforced: cfgBool(K.BILLING_ENFORCED),
+    allowlist: Array.isArray(allow) ? allow : null,
+    graceMin: Math.max(0, cfgNumber(K.NEGATIVE_GRACE_MINUTES)),
+  };
+}
+
+export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): Promise<void> {
+  if (!flags.enforced) return;
+  const graceMin = flags.graceMin;
+  // Allowlist entries are org ids from admin config — sanitize to the id
+  // charset before building the array literal (a malformed entry must degrade
+  // to "matches nothing", never to SQL the whole reaper chokes on every 10s).
+  const allow = (flags.allowlist ?? []).filter((x) => typeof x === 'string' && /^[A-Za-z0-9_-]+$/.test(x));
+  const scoped = (flags.allowlist ?? []).length > 0;
+
+  // Grace anchor: negative_since alone is NOT enough. The stamp survives
+  // enforcement being off (flag off / org out of scope → no debits, balance
+  // frozen negative, clock retained), so on re-entry into scope a weeks-old
+  // stamp would collapse the grace to zero and mass-stop within one 10s cycle.
+  // Anchor on GREATEST(negative_since, <last scope change>): app_config rows
+  // for the flag + allowlist carry updated_at, so any scope transition restarts
+  // the grace window for already-negative orgs. Conservative (a scope edit
+  // gives every negative org a fresh grace) and cheap (one indexed read).
+  let enfSince = flags.enfSince;
+  if (!enfSince) {
+    const [cfgTs] = await db.execute(sql`
+      SELECT COALESCE(MAX(updated_at), 'epoch'::timestamptz) AS ts
+        FROM app_config
+       WHERE key IN (${K.BILLING_ENFORCED}, ${K.ENFORCE_ORG_ALLOWLIST})
+    `) as any[];
+    enfSince = cfgTs?.ts ?? new Date(0);
+  }
+  // Bind as ISO text — a raw Date through db.execute's param path throws
+  // ERR_INVALID_ARG_TYPE in the driver's prepared-statement encoder.
+  const enfSinceIso = (enfSince instanceof Date ? enfSince : new Date(enfSince as any)).toISOString();
+
+  // One statement: find running boxes of enforced orgs negative past grace,
+  // atomically claim them → 'stopping' (same claim the /stop route uses, so a
+  // concurrent user /stop or auto-stop loses cleanly), then enqueue the stop.
+  // ANY() takes an explicit text[] literal — binding a bare JS array throws
+  // with this driver (same idiom as hosts.ts / scheduler.ts).
+  const rows = await db.execute(sql`
+    UPDATE ${sandboxes} SET state = 'stopping'
+     WHERE state = 'running'
+       AND deleted_at IS NULL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+       AND org_id <> ${BUILDER_ORG_ID}
+       AND org_id IN (
+         SELECT ca.org_id
+           FROM credit_accounts ca
+           JOIN bauth_organization o ON o.id = ca.org_id
+          WHERE ca.balance_micros < 0
+            AND ca.negative_since IS NOT NULL
+            AND GREATEST(ca.negative_since, ${enfSinceIso}::timestamptz) < NOW() - (${graceMin} || ' minutes')::INTERVAL
+            AND COALESCE(o.metadata->>'internal', '') <> 'true'
+            ${scoped ? sql`AND ca.org_id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}
+       )
+     RETURNING id, host_id, org_id
+  `);
+  for (const row of (rows as any[])) {
+    // Per-row isolation: one dead/foreign host row must not abort the
+    // remaining stops (the state is already claimed either way; the host-agent
+    // reconciles a stopping row with no live command on its next sweep).
+    try {
+      if (row.host_id) {
+        await enqueueHostCommand({
+          hostId: row.host_id, sandboxId: row.id, op: 'sandbox.stop',
+          payload: { sandboxId: row.id },
+        });
+      }
+    } catch (e: any) {
+      console.warn(`[reconciler] credits-exhausted stop enqueue failed for ${row.id}: ${e.message}`);
+    }
+    console.log(`[reconciler] credits-exhausted stop: ${row.id} org=${row.org_id}`);
+    // Fire-and-forget audit — the org's trail should show WHY the box stopped.
+    void auditRaw({
+      orgId: row.org_id, action: 'billing.credits_exhausted_stop',
+      resourceType: 'sandbox', resourceId: row.id,
+      actorType: 'system', status: 'ok',
+      metadata: { grace_minutes: graceMin },
+    });
+  }
+}
 
 // Seamless host drain — the whole "update/reboot a host with no user-visible
 // downtime" mechanism. A STOPPED sandbox has NO connected user, so cold-

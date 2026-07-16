@@ -4766,6 +4766,57 @@ const TAB_META = {
 // Tabs whose toolbar row shows the description inline.
 const INLINE_DESC_TABS = new Set(['templates', 'volumes']);
 
+// ── low-credit banner ──────────────────────────────────────────────
+// Global red strip (same frame idiom as the failed-start banner, in red) shown
+// on EVERY tab when billing enforcement applies to this org and the balance
+// is under the warn threshold. Copy escalates at <= $0 — the spend gate is
+// refusing new sandboxes then, and running ones stop after the grace window.
+// Server-driven honesty: `enforced` in /v1/billing/account is per-org truth
+// (flag + allowlist + internal bypass), so the banner never threatens
+// consequences that don't apply. Quiet fetch — a billing hiccup must not
+// toast on every tab.
+function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
+  const [acct, setAcct] = useState(null);
+  useEffect(() => {
+    let dead = false;
+    const load = () => api.get('/v1/billing/account', { quiet: true })
+      .then((j) => { if (!dead) setAcct(j); })
+      .catch(() => {});
+    load();
+    const iv = setInterval(load, 60_000);   // re-check as usage drains / top-ups land
+    return () => { dead = true; clearInterval(iv); };
+  }, [api, authedAt]);
+
+  if (!acct || !acct.enforced) return null;
+  const bal = Number(acct.balance_usd ?? 0);
+  const warn = Number(acct.low_balance_warn_usd ?? 0);
+  const out = bal <= 0;
+  if (!out && !(warn > 0 && bal < warn)) return null;
+
+  return h('div', { className: 'frame border-red-900/60 bg-red-950/15 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
+    h('span', { className: 'text-[12px] text-red-300' },
+      out
+        ? h(React.Fragment, null,
+            h('strong', { className: 'font-medium' }, 'Out of credits.'),
+            h('span', { className: 'text-red-400 ml-2' },
+              'New sandboxes are blocked and running ones will be stopped soon. Add credits to keep things running.'))
+        : h(React.Fragment, null,
+            h('strong', { className: 'font-medium' }, `Low credits — $${bal.toFixed(2)} left.`),
+            h('span', { className: 'text-red-400 ml-2' },
+              'Your sandboxes stop once the balance runs out. Top up to avoid interruption.')),
+    ),
+    // Members can't buy (server 403s POST /checkout; CreditsPanel shows the
+    // same wall) — don't dead-end them on a CTA they can't complete.
+    canManage
+      ? h('button', {
+          onClick: onGoBilling,
+          className: 'text-[12px] px-2.5 py-1 frame frame-hover text-red-200 hover:text-red-100 whitespace-nowrap',
+        }, 'Add credits')
+      : h('span', { className: 'text-[11px] text-red-400/80 whitespace-nowrap' },
+          'Ask an org owner or admin to add credits'),
+  );
+}
+
 function App() {
   const [sessionAuthed, setSessionAuthed] = useState(null);     // null=probing, true=authed, false=needs login
   const [tab, setTab] = useState(() => {
@@ -4956,6 +5007,8 @@ function App() {
           TAB_META[tab]?.[0] ?? tab),
       ),
       h('div', { className: 'px-8 lg:px-10 py-6' },
+        h(LowCreditBanner, { api, authedAt, onGoBilling: () => setTab('billing'),
+          canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' }),
         !INLINE_DESC_TABS.has(tab) && TAB_META[tab]?.[1] &&
           h('div', { className: 'text-[13px] text-zinc-500 mb-5' }, TAB_META[tab][1]),
         body,
