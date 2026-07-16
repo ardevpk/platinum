@@ -1385,12 +1385,10 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, theme, onSetTheme }) {
     ]],
     ['Team', [
       ['organization', 'Organization', 'building'],
-      ['members',      'Members',      'users'],
       ['audit',        'Audit log',    'scroll'],
     ]],
     ['Billing', [
       ['billing', 'Billing', 'card'],
-      ['limits',  'Limits',  'gauge'],
     ]],
     ['Account', [
       ['account', 'Account', 'user'],
@@ -3322,8 +3320,8 @@ function CreditsPanel({ api, authedAt, canManage }) {
   const balanceUsd = account ? Number(account.balance_usd || 0) : null;
   const low = balanceUsd != null && balanceUsd <= 0;
   const tile = (selected) =>
-    'frame px-3 py-3 text-left transition-colors ' +
-    (selected ? 'border-brand-500 bg-brand-500/10' : 'frame-hover bg-black hover:bg-zinc-950');
+    'frame px-3 py-3.5 text-left transition-colors ' +
+    (selected ? 'border-zinc-100 bg-zinc-100/[0.04]' : 'frame-hover');
 
   return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     // ── balance ──
@@ -3346,12 +3344,12 @@ function CreditsPanel({ api, authedAt, canManage }) {
     h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
       (packs || []).map(p =>
         h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
-          h('div', { className: 'text-lg tabular-nums text-brand-500 leading-none' }, '$' + p.usd),
+          h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + p.usd),
           h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
         ),
       ),
       custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
-        h('div', { className: 'text-lg text-brand-500 leading-none' }, 'Custom'),
+        h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom'),
         h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, `$${custom.min_usd}–$${custom.max_usd}`),
       ),
     ),
@@ -3368,13 +3366,9 @@ function CreditsPanel({ api, authedAt, canManage }) {
       ),
     ),
 
-    h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-platinum' },
-      h('span', { className: 'btn-cta-label' },
-        busy ? 'redirecting…' : (picked ? `Add $${picked.usd} in credits` : 'Select an amount'),
-        !busy && picked && h('span', { className: 'btn-cta-arrow' }, '→'),
-      ),
-    ),
-    h('div', { className: 'text-[11px] text-zinc-600 mt-2.5' },
+    h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-primary w-full' },
+      busy ? 'redirecting…' : (picked ? `Add $${picked.usd}` : 'Select an amount')),
+    h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
       'Secure checkout by Stripe. Credits are drawn down as your sandboxes run.'),
     ),
 
@@ -3513,7 +3507,8 @@ function LimitsPanel({ api, authedAt, canManage }) {
   );
 }
 
-function Billing({ api, authedAt, canManage }) {
+function Billing({ api, authedAt, canManage, initialSub }) {
+  const [sub, setSub] = useState(initialSub || 'overview');
   const [usage, setUsage] = useState(null);
   const [bySandbox, setBySandbox] = useState(null);
   const [err, setErr] = useState('');
@@ -3525,8 +3520,21 @@ function Billing({ api, authedAt, canManage }) {
     // grouped by sandbox_id server-side — one indexed aggregate, no overhead.
     api.get('/v1/billing/usage?group=sandbox&limit=200').then(setBySandbox).catch(() => {});
   }, [api, authedAt]);
-  if (err) return h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err);
-  if (!usage) return h('div', { className: 'text-zinc-500 text-[13px]' }, 'loading…');
+
+  // Sub-tabs — same look as the sandbox detail panel's right-pane tabs. Only one
+  // section shows at a time so Billing isn't an overwhelming stack.
+  const tabBar = h('div', { className: 'flex items-stretch border-b border-zinc-900 mb-5' },
+    [['overview', 'Overview'], ['usage', 'Usage'], ['limits', 'Limits']].map(([id, label]) =>
+      h('button', {
+        key: id, onClick: () => setSub(id),
+        className: 'px-3 py-2 text-[10.5px] uppercase tracking-[0.16em] transition-colors ' + (sub === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
+        style: sub === id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
+      }, label)));
+
+  // Limits is self-contained (its own fetch) — don't gate it on billing usage.
+  if (sub === 'limits') return h(React.Fragment, null, tabBar, h(LimitsPanel, { api, authedAt, canManage }));
+  if (err) return h(React.Fragment, null, tabBar, h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err));
+  if (!usage) return h(React.Fragment, null, tabBar, h('div', { className: 'text-zinc-500 text-[13px]' }, 'loading…'));
 
   // /v1/billing/usage shape:
   //   { since, by_event: { "<event>/<size_class>": { units, micros, rows } }, total_micros, total_usd }
@@ -3551,21 +3559,10 @@ function Billing({ api, authedAt, canManage }) {
     ['RAM · GiB-seconds',   ramGibSec.toLocaleString(undefined, { maximumFractionDigits: 0 })],
   ];
 
-  return h(React.Fragment, null,
-    h(CreditsPanel, { api, authedAt, canManage }),
-    // Limits (LimitsPanel) moved to its own "Limits" tab — see routing below.
-
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
-      h('div', null,
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
-        h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(totalUsd).toFixed(4)),
-      ),
-      since && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
-        'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
-    ),
-
+  // Usage sub-tab — the history chart + stat grid + per-sandbox / per-event tables.
+  if (sub === 'usage') return h(React.Fragment, null,
+    tabBar,
     h(UsageHistoryChart, { api, authedAt }),
-
     h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-4' },
       cards.map(([label, v]) =>
         h('div', { key: label, className: 'bg-black px-4 py-3.5' },
@@ -3574,12 +3571,24 @@ function Billing({ api, authedAt, canManage }) {
         ),
       ),
     ),
-
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-2' }, 'by sandbox'),
     h(BillingBySandboxTable, { rows: (bySandbox && bySandbox.by_sandbox) || null }),
-
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-6' }, 'by event class'),
     h(BillingByEventTable, { byEvent }),
+  );
+
+  // Overview sub-tab (default) — balance + add credits + the running total.
+  return h(React.Fragment, null,
+    tabBar,
+    h(CreditsPanel, { api, authedAt, canManage }),
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
+      h('div', null,
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
+        h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(totalUsd).toFixed(4)),
+      ),
+      since && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
+        'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
+    ),
   );
 }
 
@@ -5352,7 +5361,7 @@ function App() {
     body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Cluster management moved to ', h('a', { href: '/_admin/', className: 'underline' }, '/_admin/'), '.');
   }
   else if (tab === 'billing')   body = h(Billing,   { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
-  else if (tab === 'limits')    body = h(LimitsPanel, { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
+  else if (tab === 'limits')    body = h(Billing,   { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin', initialSub: 'limits' });   // Limits folded into Billing's sub-tabs; deep-link lands on it
   else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });
@@ -5374,7 +5383,7 @@ function App() {
       // Settings/form pages (account, org, billing, limits) read in a constrained
       // column so content isn't stranded across a full-width area with dead
       // whitespace. Table pages (sandboxes/templates/keys/…) stay full-width.
-      h('div', { className: 'px-8 lg:px-10 py-6' + (['account', 'organization', 'members', 'billing', 'limits'].includes(tab) ? ' max-w-5xl' : '') },
+      h('div', { className: 'px-8 lg:px-10 py-6' + (['account', 'organization', 'billing', 'apikeys', 'webhooks', 'audit'].includes(tab) ? ' max-w-5xl' : '') },
         h(PendingPurchaseWatcher, { api, me,
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),

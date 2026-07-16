@@ -407,8 +407,12 @@ function ReceivedInvitesModal({ invites, busyId, onJoin, onDecline, onClose }: {
 }
 
 export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtBump, onRefreshMe, view = 'organization' }: OrganizationTabProps) {
-  const showMembers = view === 'members';
-  const showOrg = view === 'organization';
+  // Organization is now one consolidated page: org header + usage, members
+  // roster + invites, and create/join — all shown together. The `view` prop is
+  // vestigial (Members lost its own nav item); deep-links to #members render
+  // the same combined page.
+  const showMembers = true;
+  const showOrg = true;
   // Reconcile the identity snapshot every time this tab is opened. `me.orgs` is a
   // one-shot fetch that only otherwise refreshes on login / own org-switch, so an
   // org you were removed from by someone else lingers in "Your organizations"
