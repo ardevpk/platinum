@@ -448,9 +448,6 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     return () => { cancelled = true; };
   }, [api, authedAt]);
 
-  const [newOrgName, setNewOrgName] = useState('');
-  const [joinCode, setJoinCode] = useState('');
-  const [joinMsg, setJoinMsg] = useState('');
 
   const [members, setMembers] = useState<OrgMember[]>([]);
   const [invites, setInvites] = useState<OrgInvite[]>([]);
@@ -622,35 +619,8 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
     return r as InviteResult;
   }, [api, refreshInvites]);
 
-  const createOrg = useCallback(async () => {
-    const name = newOrgName.trim();
-    if (!name) return;
-    try {
-      const r = await api.post('/v1/auth/orgs', { name });
-      setNewOrgName('');
-      if (r?.id) {
-        try { await api.post('/v1/auth/orgs/switch', { orgId: r.id }); } catch { /* stays on current org */ }
-        toast.success(`Switched to ${r.name}`);
-        onAuthedAtBump?.();
-      }
-    } catch { /* useApi already toasted */ }
-  }, [api, newOrgName, toast, onAuthedAtBump]);
-
-  const joinOrg = useCallback(async () => {
-    // Accept a raw code or a pasted share link (?invite=inv_…).
-    const m = joinCode.match(/[?&]invite=([^&\s]+)/) || joinCode.match(/\b(inv_[A-Za-z0-9]+)\b/);
-    const code = (m ? m[1] : joinCode).trim();
-    if (!code) return;
-    setJoinMsg('');
-    try {
-      const r = await api.post('/v1/auth/orgs/invites/accept', { code });
-      setJoinMsg(`Joined ${r.orgName ?? r.orgId} as ${r.role}.`);
-      setJoinCode('');
-      onAuthedAtBump?.();
-    } catch (e: any) {
-      setJoinMsg('Failed: ' + String(e?.message || e));
-    }
-  }, [api, joinCode, onAuthedAtBump]);
+  // Create org now lives in the sidebar org-switcher; joining is via a shared
+  // invite link handled on load — so the old createOrg/joinOrg handlers are gone.
 
   return (
     <>
@@ -855,47 +825,8 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
         </Card>
       )}
 
-      {/* Create + join orgs. Switching between orgs is handled by the org menu
-          in the sidebar, so the per-org switch list that used to live here is
-          dropped — this card now just creates or joins. */}
-      {showOrg && (
-      <Card label="Your organizations">
-        <div className="text-[12px] text-zinc-600 mb-4">
-          You belong to {orgs.length} organization{orgs.length === 1 ? '' : 's'}. Switch between them from the org menu in the sidebar.
-        </div>
-        {/* Create */}
-        <div className="text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5">Create organization</div>
-        <div className="flex gap-2">
-          <input
-            value={newOrgName}
-            onChange={(e) => setNewOrgName(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') createOrg(); }}
-            placeholder="New organization name"
-            className="flex-1 input"
-          />
-          <button onClick={createOrg} disabled={!newOrgName.trim()} className="btn-secondary">create</button>
-        </div>
-        {/* Join */}
-        <div className="border-t border-zinc-900 pt-3 mt-3">
-          <div className="text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5">Join organization</div>
-          <div className="flex gap-2">
-            <input
-              value={joinCode}
-              onChange={(e) => setJoinCode(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') joinOrg(); }}
-              placeholder="Paste an invite link or code"
-              className="flex-1 input"
-            />
-            <button onClick={joinOrg} disabled={!joinCode.trim()} className="btn-secondary">join</button>
-          </div>
-          {joinMsg && (
-            <div className={'text-[12px] mt-2 ' + (joinMsg.startsWith('Failed') ? 'text-red-400' : 'text-zinc-400')}>
-              {joinMsg}
-            </div>
-          )}
-        </div>
-      </Card>
-      )}
+      {/* Create org moved to the sidebar org-switcher ("+ Create organization").
+          Joining is via a shared invite link (?invite= on load) — no join UI here. */}
 
       {inviteOpen && (
         <InviteModal
