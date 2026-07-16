@@ -3758,8 +3758,10 @@ function Webhooks({ api, authedAt }) {
   const { sorted, sort, onSort } = useSorted(rows || []);
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center justify-between gap-4 mb-4' },
-      h('div', { className: 'text-[12px] text-zinc-500' }, 'Deliveries are signed with an ',
-        h('code', { className: 'text-zinc-300' }, 'x-pt-signature'), ' header so you can verify they came from Platinum.'),
+      // The x-pt-signature explainer moved to where it's actionable: the
+      // secret-reveal drawer (shown with the HMAC key) and the docs page.
+      // Toolbar keeps a quiet docs link, same idiom as the API Keys page.
+      h('a', { href: '/docs/webhooks', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'Webhook docs · signature verification ↗'),
       h('button', { className: 'btn-primary shrink-0', onClick: () => setDrawerOpen(true) }, '+ New webhook'),
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2 mb-4' }, err),
