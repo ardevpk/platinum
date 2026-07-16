@@ -4998,7 +4998,11 @@ const PENDING_LS = 'pt.pending_checkouts';
 const lsRead = () => { try { return JSON.parse(localStorage.getItem(PENDING_LS) || '{}') || {}; } catch { return {}; } };
 const lsWrite = (m) => { try { localStorage.setItem(PENDING_LS, JSON.stringify(m)); } catch {} };
 
-function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
+// `visible` gates ONLY the strip rendering (true on the Billing tab). The
+// watcher itself stays mounted at the App root on every tab so polling,
+// localStorage upkeep, and the one-shot success toast keep working wherever
+// the user is — but the strip UI doesn't follow them around the dashboard.
+function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
   const [recs, setRecs] = useState({});          // cs → {orgId, startedAt, state, amountUsd, failedPolls, dismissed}
   const orgId = me?.orgId;
 
@@ -5048,6 +5052,11 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
       if (typeof document !== 'undefined' && document.hidden) { timer = setTimeout(tick, 15_000); return; }
       let changed = false;
       for (const [cs, r] of mine) {
+        // Terminal record awaiting its sweep — do NOT re-poll it. Re-polling a
+        // granted session re-fired the toast and pushed clearAt another 6s out
+        // on every tick/reload, so the green strip never expired (live bug:
+        // "$5 added keeps staying in the header").
+        if (r.clearAt) continue;
         const age = Date.now() - (r.startedAt || 0);
         if (age > 78 * 3600_000) {   // 72h Stripe retry ladder + margin
           r.state = 'lost'; r.dismissed = false; changed = true;
@@ -5059,9 +5068,14 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
           if (j.state && j.state !== 'unknown') { r.state = j.state; r.resumeUrl = j.resume_url || null; changed = true; }
           if (j.state === 'granted') {
             r.amountUsd = j.amount_usd; changed = true;
-            toast.success(`$${Number(j.amount_usd).toFixed(2)} in credits added.`);
-            onGranted?.();
-            r.clearAt = Date.now() + 6000;   // show the green strip briefly
+            // Toast + refetch exactly ONCE per purchase — `granted` persists in
+            // localStorage, so a reload can't replay the celebration.
+            if (!r.granted) {
+              r.granted = true;
+              toast.success(`$${Number(j.amount_usd).toFixed(2)} in credits added.`);
+              onGranted?.();
+            }
+            r.clearAt = Date.now() + 4000;   // green strip lives ~4s (6s read as lingering)
           }
           if (j.state === 'expired') { delete stored[cs]; changed = true; }
         } catch (e) {
@@ -5075,11 +5089,21 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
       }
       lsWrite(stored);
       if (changed && !dead) setRecs({ ...stored });
-      // Cadence from the OLDEST unresolved record: 2s <30s, 10s <5min, 60s after.
-      const live = Object.values(lsRead()).filter((r) => r.orgId === orgId && !r.clearAt);
-      if (!live.length) return;
-      const oldest = Math.min(...live.map((r) => Date.now() - (r.startedAt || 0)));
-      const delay = oldest < 30_000 ? 2000 : oldest < 300_000 ? 10_000 : 60_000;
+      // Reschedule while ANY record of this org remains. Records still being
+      // polled set the cadence (2s <30s, 10s <5min, 60s after, from the oldest);
+      // records that only await their clearAt sweep schedule a tick just past
+      // it — the old code excluded them entirely, so when the LAST record went
+      // green the loop stopped and the sweep never ran (the stuck-strip bug).
+      const remaining = Object.values(lsRead()).filter((r) => r.orgId === orgId);
+      if (!remaining.length) return;
+      const live = remaining.filter((r) => !r.clearAt);
+      let delay;
+      if (live.length) {
+        const oldest = Math.min(...live.map((r) => Date.now() - (r.startedAt || 0)));
+        delay = oldest < 30_000 ? 2000 : oldest < 300_000 ? 10_000 : 60_000;
+      } else {
+        delay = Math.max(300, Math.min(...remaining.map((r) => r.clearAt)) - Date.now() + 100);
+      }
       timer = setTimeout(tick, delay);
     };
     tick();
@@ -5090,7 +5114,7 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted }) {
   }, [api, orgId]);
 
   const mine = Object.entries(recs).filter(([, r]) => r.orgId === orgId && !r.dismissedByUser);
-  if (!mine.length) return null;
+  if (!visible || !mine.length) return null;   // strip renders on Billing only; hooks above always run
 
   const dismiss = (cs) => { const s = lsRead(); delete s[cs]; lsWrite(s); setRecs({ ...s }); };
   const strip = (cls, body) => h('div', { className: 'frame px-3 py-2 mb-5 flex items-center justify-between gap-3 ' + cls }, body);
@@ -5375,7 +5399,7 @@ function App() {
       // column so content isn't stranded across a full-width area with dead
       // whitespace. Table pages (sandboxes/templates/keys/…) stay full-width.
       h('div', { className: 'px-8 lg:px-10 py-6' + (['account', 'organization', 'members', 'billing', 'limits'].includes(tab) ? ' max-w-5xl' : '') },
-        h(PendingPurchaseWatcher, { api, me,
+        h(PendingPurchaseWatcher, { api, me, visible: tab === 'billing',
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),
         h(LowCreditBanner, { api, authedAt, onGoBilling: () => setTab('billing'),
