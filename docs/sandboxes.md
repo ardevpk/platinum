@@ -57,7 +57,7 @@ The full create body:
 }
 ```
 
-If `cpu` / `ram_mb` / `disk_gb` are omitted, the template's warm-pool spec applies first, then the template's own defaults, then `1 / 512 / 2`. Also accepted: `templateID`, camelCase `ramMb` / `diskGb`, and `envVars` — the native field behind the `env` alias; if both appear they merge and `envVars` wins. Instead of `template` you can pass an inline `image` build spec — mutually exclusive with `template` (`400`), failed build `502`; see [templates](templates.md). Raw HTTP also takes `skipWarmPool: true` to force a cold boot, required for [virtio-fs shares](virtio-fs.md). `POST /v1/sandboxes/:id/ssh-keys` replaces `authorized_keys` wholesale later.
+If `cpu` / `ram_mb` / `disk_gb` are omitted, the template's warm-pool spec applies first, then the template's own defaults, then `1 / 512 / 2`. Also accepted: `templateID`, camelCase `ramMb` / `diskGb`, and `envVars` — the native field behind the `env` alias; if both appear they merge and `envVars` wins. Instead of `template` you can pass an inline `image` build spec — mutually exclusive with `template` (`400`), failed build `502`; see [templates](templates.md). `POST /v1/sandboxes/:id/ssh-keys` replaces `authorized_keys` wholesale later.
 
 > **Warning:** Not accepted: `timeoutMs`, `timeout`, `autoPause`. Validation strips unknown fields silently — a create that relies on `timeoutMs` for auto-shutdown gets a sandbox that never auto-stops and keeps billing. Use `auto_stop_minutes` or `type: "ephemeral"`.
 

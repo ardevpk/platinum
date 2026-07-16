@@ -99,6 +99,7 @@ export default function Home() {
             Stronger isolation than containers. A third of E2B and Daytona's price. Drop-in for their SDKs.
           </p>
 
+          <div className="pt-label mb-3" style={{ maxWidth: 760 }}>Get started</div>
           <div className="pt-frame" style={{ maxWidth: 760 }}>
             <InstallCode />
           </div>
@@ -124,7 +125,7 @@ export default function Home() {
               { n: '04', t: 'Pause here, resume anywhere.', b: 'Stop in one region, resume in another. Memory and disk intact. 4 ms pause.' },
               { n: '05', t: 'Drop-in for E2B & Daytona.', b: 'Same calls, same templateID, /pause, /resume, /files/watch. Repoint the base URL.' },
               { n: '06', t: 'Agent-native.',             b: 'MCP server, llms.txt, OpenAPI 3.1, agent skill. One line into Claude Code, Cursor, Windsurf.' },
-              { n: '07', t: 'Move data, not JSON.',      b: 'A shared mount in every sandbox. Gigabytes at disk speed, not base64 over HTTP.' },
+              { n: '07', t: 'Files and exec over the API.', b: 'Read, write, and watch the filesystem. Run any command, stream the output.' },
               { n: '08', t: 'Fork live VMs.',            b: 'Warm once, fork running copies in seconds. Built for RL rollouts and agent fleets.' },
               { n: '09', t: 'Add hosts in 5 seconds.',   b: 'One curl on fresh Ubuntu, self-registers. No Ansible. Scale out or self-host.' },
             ].map(c => (
