@@ -1848,6 +1848,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       // Re-derive from the live list (4 s poll) so the open panel reflects
       // state changes — e.g. Start flips stopped→running and the terminal mounts.
       s: (data.rows || []).find(x => x.id === detailFor.id) || detailFor,
+      api,
       onClose: () => setDetailFor(null),
       onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
       onFork: (x) => act(x.id, 'fork'), onRename: rename, onDelete: del, act,
@@ -1883,7 +1884,8 @@ function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onDe
 
 // Row-click detail drawer — the full record + every action, so the table itself
 // stays lean (no cpu·live / ip / ports columns cluttering every row).
-function SandboxDetail({ s, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
+function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
+  const [tab, setTab] = useState('terminal');   // right-pane view: 'terminal' | 'files'
   const running = s.state === 'running';
   const stopped = s.state === 'stopped';
   const res = s.metadata && s.metadata.res;
@@ -1962,9 +1964,8 @@ function SandboxDetail({ s, onClose, onFiles, onSnaps, onPorts, onFork, onRename
       kv('Created', fmtDate(s.createdAt || s.created_at)),
       kv('Last active', (s.lastActivityAt || s.last_activity_at) ? fmtDate(s.lastActivityAt || s.last_activity_at) : '—'),
     )),
-    // Secondary actions (running)
+    // Management actions (running). Files lives in the right-pane tabs now.
     running ? section(null, h('div', { className: 'flex flex-wrap gap-2' },
-      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFiles(s) }, 'Files'),
       h('button', { className: 'btn-ghost text-[12px]', onClick: () => onSnaps(s) }, 'Snapshots'),
       h('button', { className: 'btn-ghost text-[12px]', onClick: () => onPorts(s) }, 'Ports'),
       h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFork(s) }, 'Fork'),
@@ -1972,23 +1973,33 @@ function SandboxDetail({ s, onClose, onFiles, onSnaps, onPorts, onFork, onRename
     )) : null,
   );
 
-  // Right column — live terminal. Always present (consistent chrome); when the
-  // sandbox isn't running it shows a not-running state instead of connecting.
-  // key=s.id so switching sandboxes tears down + reconnects the pane cleanly.
+  // Right column — a workspace with landing-nav-style tabs (Terminal / Files)
+  // above the content. Minified uppercase tabs, active gets a hairline underline.
+  // Both views need a running box; when stopped the content is a not-running
+  // state (tabs stay for consistent chrome). key on tab+id so panes remount.
+  const TABS = [{ id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' }];
+  const notRunning = h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
+    h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
+      h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        h('path', { d: 'M4 17l6-6-6-6' }), h('path', { d: 'M12 19h8' }))),
+    h('div', { className: 'text-zinc-300 text-[13px]' }, 'Sandbox is not running'),
+    h('div', { className: 'text-zinc-600 text-[12px]' }, 'Start it to open a terminal or browse files.'),
+    stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
+  );
   const terminal = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-[#0a0a0c]' },
-    running
-      ? h(TerminalPane, { sandbox: s, key: s.id })
-      : h(React.Fragment, null,
-          h('div', { className: 'h-9 flex items-center gap-2 px-3 border-b border-zinc-900 text-[11px] shrink-0 text-zinc-500' }, 'Terminal'),
-          h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
-            h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
-              h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-                h('path', { d: 'M4 17l6-6-6-6' }), h('path', { d: 'M12 19h8' }))),
-            h('div', { className: 'text-zinc-300 text-[13px]' }, 'Sandbox is not running'),
-            h('div', { className: 'text-zinc-600 text-[12px]' }, 'Start the sandbox to open a terminal.'),
-            stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
-          ),
-        ),
+    h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
+      TABS.map(t => h('button', {
+        key: t.id, onClick: () => setTab(t.id),
+        className: 'px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] transition-colors ' +
+          (tab === t.id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
+        style: tab === t.id ? { boxShadow: 'inset 0 -1px 0 #e8e8ec' } : undefined,
+      }, t.label)),
+    ),
+    !running
+      ? notRunning
+      : tab === 'files'
+        ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(ShareFilesModal, { api, sandbox: s, embedded: true }))
+        : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
   );
 
   return h(Drawer, { title: 'Sandbox details', onClose, width: 'min(1180px, 94vw)', flush: true },
@@ -2009,7 +2020,7 @@ function SandboxDetail({ s, onClose, onFiles, onSnaps, onPorts, onFork, onRename
 //                        readable/writable from outside the running guest)
 // People hitting the "files" button want to see what's in the VM — they
 // expect 'guest'. The share is an explicit exchange surface that starts empty.
-function ShareFilesModal({ api, sandbox, onClose }) {
+function ShareFilesModal({ api, sandbox, onClose, embedded }) {
   const [mode, setMode] = useState('guest'); // 'guest' | 'share'
   const [cwd, setCwd]   = useState(mode === 'guest' ? '/workspace' : '');
   const [rows, setRows] = useState(null);
@@ -2169,28 +2180,17 @@ function ShareFilesModal({ api, sandbox, onClose }) {
     className: 'px-3 py-1 text-[12px] frame ' + (mode === id ? 'border-brand-500 bg-brand-500/10 text-brand-300' : 'frame-hover text-zinc-400'),
   }, label);
 
-  return h(Drawer, {
-    title: `Files · ${sandbox.id}`,
-    subtitle: mode === 'guest'
-      ? 'Browse and manage files inside the sandbox.'
-      : 'Shared folder at /mnt/pt-share — drop files to upload.',
-    onClose, width: '720px',
-    footer: h(React.Fragment, null,
-      h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
-        onChange: e => { upload(e.target.files); e.target.value = ''; } }),
-      h('button', { className: 'btn-ghost', onClick: mkdir, disabled: busy }, '+ folder'),
-      h('button', { className: 'btn-ghost', onClick: () => fileInputRef.current?.click(), disabled: busy }, busy ? 'working…' : '↑ upload'),
-      h('button', { className: 'btn-ghost', onClick: refresh, disabled: busy }, '↻ refresh'),
-      h('button', { className: 'btn-primary', onClick: onClose }, 'Close'),
-    ),
-  },
-    h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2', style: { minHeight: 360 } },
-      h('div', { className: 'flex items-center gap-2 mb-1' },
-        tabBtn('guest', 'Filesystem'),
-        // 'Shared folder' tab removed 2026-07-15 — the virtio-fs share is disabled
-        // (see docs/virtio-fs.md); its /share/* routes are unregistered. The
-        // share-mode code below is kept but unreachable. Re-add to restore.
-      ),
+  // Toolbar actions (folder/upload/refresh) shared by the Drawer footer and the
+  // embedded (tab-pane) header. The hidden file input lives here so it renders in
+  // whichever mode is active.
+  const toolbar = h(React.Fragment, null,
+    h('input', { type: 'file', multiple: true, ref: fileInputRef, style: { display: 'none' },
+      onChange: e => { upload(e.target.files); e.target.value = ''; } }),
+    h('button', { className: 'btn-ghost text-[12px]', onClick: mkdir, disabled: busy }, '+ folder'),
+    h('button', { className: 'btn-ghost text-[12px]', onClick: () => fileInputRef.current?.click(), disabled: busy }, busy ? 'working…' : '↑ upload'),
+    h('button', { className: 'btn-ghost text-[12px]', onClick: refresh, disabled: busy }, '↻ refresh'),
+  );
+  const body = h('div', { onDrop, onDragOver, className: 'flex flex-col gap-2', style: embedded ? undefined : { minHeight: 360 } },
       // Clickable breadcrumb. Each segment jumps to that level — no .. button.
       // Guest mode: absolute paths starting at `/`; share mode: relative under share root.
       h('nav', { className: 'flex items-center gap-1 text-[12px] font-mono flex-wrap', 'aria-label': 'path' },
@@ -2248,8 +2248,19 @@ function ShareFilesModal({ api, sandbox, onClose }) {
                   )),
                 )),
       ),
-    ),
+    );
+  // Embedded (sandbox-detail "Files" tab): render the browser + a compact
+  // toolbar, no Drawer chrome. Otherwise the standalone Drawer modal.
+  if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-3 gap-2 overflow-y-auto' },
+    h('div', { className: 'flex items-center gap-2 shrink-0' }, toolbar),
+    body,
   );
+  return h(Drawer, {
+    title: `Files · ${sandbox.id}`,
+    subtitle: 'Browse and manage files inside the sandbox.',
+    onClose, width: '720px',
+    footer: h(React.Fragment, null, toolbar, h('button', { className: 'btn-primary', onClick: onClose }, 'Close')),
+  }, body);
 }
 
 function SnapshotsModal({ api, sandbox, onClose }) {
@@ -2483,7 +2494,7 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
 // ── terminal pane (xterm via WebSocket → in-VM PTY) ──────────────
 // Embeddable: renders a thin status bar + the xterm surface, fills its parent.
 // Used both standalone (TerminalModal) and inside the sandbox detail panel.
-function TerminalPane({ sandbox }) {
+function TerminalPane({ sandbox, bare }) {
   const containerRef = React.useRef(null);
   const cleanupRef = React.useRef(null);
   const resizeCleanupRef = React.useRef(null);
@@ -2593,7 +2604,9 @@ function TerminalPane({ sandbox }) {
   }, [sandbox.id]);
 
   return h('div', { className: 'flex flex-col h-full min-h-0 bg-[#0a0a0c]' },
-    h('div', { className: 'h-9 flex items-center gap-2 px-3 border-b border-zinc-900 text-[11px] shrink-0' },
+    // `bare` (inside the detail-panel tab bar) drops this status header so there's
+    // no double bar above the terminal — the xterm prints its own connected line.
+    bare ? null : h('div', { className: 'h-9 flex items-center gap-2 px-3 border-b border-zinc-900 text-[11px] shrink-0' },
       h('span', { className: 'w-2 h-2 rounded-full ' + (status === 'connected' ? 'bg-emerald-500' : status === 'connecting' ? 'bg-amber-500' : 'bg-red-500') }),
       h('span', { className: 'text-zinc-300' }, 'Terminal'),
       h('span', { className: 'ml-auto text-zinc-600 tracking-wide' }, status),
