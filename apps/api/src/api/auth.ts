@@ -74,9 +74,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let user: any = null;
     let activeOrg: any = null;
     let orgs: any[] = [];
+    let providers: string[] = [];   // linked auth providers: 'google' / 'github' / 'credential'
+    let hasPassword = false;         // true iff a credential (password) account exists
     if (auth.userId) {
       const [u] = await db.select().from(bauthUser).where(eq(bauthUser.id, auth.userId)).limit(1);
       if (u) user = { id: u.id, email: u.email, name: u.name, image: u.image, role: u.role, emailVerified: u.emailVerified };
+      // Linked accounts → let the account page show "Connected with Google" and
+      // only offer "change password" when the user actually has a password.
+      const accts = await db.execute<any>(sql`
+        SELECT provider_id, (password IS NOT NULL) AS has_pw
+          FROM bauth_account WHERE user_id = ${auth.userId}`);
+      providers = [...new Set((accts as any[]).map(r => r.provider_id).filter(Boolean))];
+      hasPassword = (accts as any[]).some(r => r.provider_id === 'credential' && r.has_pw);
       // Every org the caller is a member of — one round-trip so the sidebar
       // dropdown populates without N+1.
       const rows = await db.execute<any>(sql`
@@ -112,6 +121,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgRole:      auth.orgRole,
       apiKeyId:     auth.apiKeyId,
       user,
+      providers,
+      hasPassword,
       activeOrg,
       orgs,
       features,

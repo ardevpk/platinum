@@ -1922,15 +1922,11 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
         h('span', { className: 'truncate' }, s.id), copyBtn(s.id)),
     ),
-    // Status + primary actions. Delete is pushed to the far right and de-emphasized
-    // (dim until hover) so it never sits flush against Start — no fat-finger deletes.
-    h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
-      h('div', { className: 'flex items-center gap-2' },
-        h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
-        stopped && h('button', { className: 'btn-primary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
-        running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
-      ),
-      h('button', { className: 'btn-ghost text-[11px] text-zinc-600 hover:text-red-400', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete'),
+    // Status + Start/Stop. Delete now lives in the Settings tab's Danger zone.
+    h('div', { className: 'flex items-center gap-2 mt-3' },
+      h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
+      stopped && h('button', { className: 'btn-primary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
+      running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
     ),
     // Placement
     section(null, h('div', null,
@@ -1964,20 +1960,17 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       kv('Created', fmtDate(s.createdAt || s.created_at)),
       kv('Last active', (s.lastActivityAt || s.last_activity_at) ? fmtDate(s.lastActivityAt || s.last_activity_at) : '—'),
     )),
-    // Management actions (running). Files lives in the right-pane tabs now.
-    running ? section(null, h('div', { className: 'flex flex-wrap gap-2' },
-      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onSnaps(s) }, 'Snapshots'),
-      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onPorts(s) }, 'Ports'),
-      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFork(s) }, 'Fork'),
-      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onRename(s) }, 'Rename'),
-    )) : null,
   );
 
-  // Right column — a workspace with landing-nav-style tabs (Terminal / Files)
-  // above the content. Minified uppercase tabs, active gets a hairline underline.
-  // Both views need a running box; when stopped the content is a not-running
-  // state (tabs stay for consistent chrome). key on tab+id so panes remount.
-  const TABS = [{ id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' }];
+  // Right column — a workspace with landing-nav-style tabs above the content.
+  // Minified uppercase tabs, active gets a hairline underline. Terminal/Files/
+  // Ports/Snapshots need a running box; Settings always renders (Rename/Delete
+  // work on a stopped box). key on tab+id so panes remount.
+  const TABS = [
+    { id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' },
+    { id: 'ports', label: 'Ports' }, { id: 'snapshots', label: 'Snapshots' },
+    { id: 'settings', label: 'Settings' },
+  ];
   const notRunning = h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
     h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
       h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
@@ -1985,6 +1978,26 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     h('div', { className: 'text-zinc-300 text-[13px]' }, 'Sandbox is not running'),
     h('div', { className: 'text-zinc-600 text-[12px]' }, 'Start it to open a terminal or browse files.'),
     stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
+  );
+  // Settings tab — management + danger zone. Renders regardless of run state.
+  const settingsRow = (title, desc, btn) => h('div', { className: 'flex items-center justify-between gap-4 py-3 border-t border-zinc-900' },
+    h('div', { className: 'min-w-0' },
+      h('div', { className: 'text-zinc-200 text-[13px]' }, title),
+      h('div', { className: 'text-zinc-600 text-[11px]' }, desc),
+    ),
+    btn,
+  );
+  const settingsPanel = h('div', { className: 'flex-1 min-h-0 overflow-y-auto p-5' },
+    h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1' }, 'Management'),
+    settingsRow('Rename', "Change this sandbox's display name.",
+      h('button', { className: 'btn-secondary text-[12px] shrink-0', onClick: () => onRename(s) }, 'Rename')),
+    settingsRow('Fork', running ? 'Create a running copy from its current state.' : 'Start the sandbox to fork it.',
+      h('button', { className: 'btn-secondary text-[12px] shrink-0', onClick: () => onFork(s), disabled: !running }, 'Fork')),
+    h('div', { className: 'mt-6' },
+      h('div', { className: 'text-[10px] uppercase tracking-wider text-red-400 mb-1' }, 'Danger zone'),
+      settingsRow('Delete sandbox', 'Permanently remove this sandbox and its data.',
+        h('button', { className: 'btn-ghost text-[12px] text-red-400 shrink-0', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete')),
+    ),
   );
   const terminal = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-[#0a0a0c]' },
     h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
@@ -1995,11 +2008,17 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
         style: tab === t.id ? { boxShadow: 'inset 0 -1px 0 #e8e8ec' } : undefined,
       }, t.label)),
     ),
-    !running
-      ? notRunning
-      : tab === 'files'
-        ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(ShareFilesModal, { api, sandbox: s, embedded: true }))
-        : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
+    tab === 'settings'
+      ? settingsPanel
+      : !running
+        ? notRunning
+        : tab === 'files'
+          ? h('div', { className: 'flex-1 min-h-0', key: 'files-' + s.id }, h(ShareFilesModal, { api, sandbox: s, embedded: true }))
+          : tab === 'ports'
+            ? h('div', { className: 'flex-1 min-h-0', key: 'ports-' + s.id }, h(PortsModal, { api, sandbox: s, embedded: true, onChange: () => {} }))
+            : tab === 'snapshots'
+              ? h('div', { className: 'flex-1 min-h-0', key: 'snaps-' + s.id }, h(SnapshotsModal, { api, sandbox: s, embedded: true }))
+              : h(TerminalPane, { sandbox: s, bare: true, key: 'term-' + s.id }),
   );
 
   return h(Drawer, { title: 'Sandbox details', onClose, width: 'min(1180px, 94vw)', flush: true },
@@ -2263,7 +2282,7 @@ function ShareFilesModal({ api, sandbox, onClose, embedded }) {
   }, body);
 }
 
-function SnapshotsModal({ api, sandbox, onClose }) {
+function SnapshotsModal({ api, sandbox, onClose, embedded }) {
   const [rows, setRows] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr]   = useState('');
@@ -2296,7 +2315,7 @@ function SnapshotsModal({ api, sandbox, onClose }) {
     try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); onClose(); }
     catch { /* toasted */ }
   };
-  return h(Drawer, { title: `Snapshots · ${sandbox.id}`, onClose, width: '680px' },
+  const body = h(React.Fragment, null,
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex justify-between items-center mb-3' },
       h('div', { className: 'text-[12px] text-zinc-500' }, 'A snapshot captures the full state of the sandbox — restore it at any time.'),
@@ -2320,6 +2339,8 @@ function SnapshotsModal({ api, sandbox, onClose }) {
           )),
         ),
   );
+  if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
+  return h(Drawer, { title: `Snapshots · ${sandbox.id}`, onClose, width: '680px' }, body);
 }
 
 // ── ports / network expose modal ──────────────────────────────────
@@ -2327,7 +2348,7 @@ function SnapshotsModal({ api, sandbox, onClose }) {
 // with their public URL + copy button. Form to add a new port (number,
 // public toggle, optional TTL when private). Reads sandbox metadata
 // for current state, posts/deletes through /v1/sandboxes/:id/expose.
-function PortsModal({ api, sandbox, onClose, onChange }) {
+function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
   const [sbx, setSbx]     = useState(sandbox);
   const [port, setPort]   = useState('');
   const [pub,  setPub]    = useState(true);
@@ -2401,13 +2422,7 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
     finally { setBusy(false); }
   };
 
-  return h(Drawer, {
-    title: 'Exposed ports',
-    subtitle: h('span', null, sandbox.id, ' · ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
-    onClose,
-    width: '560px',
-    footer: h('button', { onClick: onClose, className: 'btn-secondary' }, 'close'),
-  },
+  const body = h(React.Fragment, null,
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-4' }, err),
 
     // ─ list of currently exposed ports ─
@@ -2489,6 +2504,14 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
         'Private — token shown once. Re-expose to mint a new one.'),
     ),
   );
+  if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
+  return h(Drawer, {
+    title: 'Exposed ports',
+    subtitle: h('span', null, sandbox.id, ' · ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
+    onClose,
+    width: '560px',
+    footer: h('button', { onClick: onClose, className: 'btn-secondary' }, 'close'),
+  }, body);
 }
 
 // ── terminal pane (xterm via WebSocket → in-VM PTY) ──────────────
@@ -4640,6 +4663,11 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
   };
 
   const user = me?.user;
+  const oauthProviders = (me?.providers || []).filter(p => p && p !== 'credential');
+  // Only offer password change when a credential account exists. If the API
+  // doesn't report it yet (older control plane), default to showing it — no regression.
+  const hasPassword = me?.hasPassword !== false;
+  const provLabel = (p) => ({ google: 'Google', github: 'GitHub' }[p] || (p ? p[0].toUpperCase() + p.slice(1) : p));
 
   return h(React.Fragment, null,
     user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
@@ -4671,6 +4699,8 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
           h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-0.5' }, 'signed in as'),
           h('div', { className: 'text-[14px] text-zinc-100 truncate' }, user.name || user.email),
           h('div', { className: 'text-[12px] text-zinc-500 truncate' }, user.email),
+          oauthProviders.length ? h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
+            'Connected with ' + oauthProviders.map(provLabel).join(' + ')) : null,
         ),
       ),
       // Hidden file input driven by the pencil → "Upload photo" item.
@@ -4680,8 +4710,9 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
       }),
     ),
 
-    // Change password
-    user && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
+    // Change password — only for accounts that actually have one. OAuth-only
+    // users (e.g. Google) have no password; they see "Connected with …" above.
+    user && hasPassword && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'change password'),
       h('div', { className: 'flex flex-col gap-2 max-w-md' },
         h('input', { type: 'password', value: pwCur, onChange: e => setPwCur(e.target.value), placeholder: 'current password', className: 'frame bg-black px-3 py-1 text-[13px]' }),
@@ -5206,7 +5237,10 @@ function App() {
         h('h1', { className: 'text-[15px] font-medium text-zinc-100' },
           TAB_META[tab]?.[0] ?? tab),
       ),
-      h('div', { className: 'px-8 lg:px-10 py-6' },
+      // Settings/form pages (account, org, billing, limits) read in a constrained
+      // column so content isn't stranded across a full-width area with dead
+      // whitespace. Table pages (sandboxes/templates/keys/…) stay full-width.
+      h('div', { className: 'px-8 lg:px-10 py-6' + (['account', 'organization', 'members', 'billing', 'limits'].includes(tab) ? ' max-w-3xl' : '') },
         h(PendingPurchaseWatcher, { api, me,
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),
