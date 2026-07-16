@@ -232,7 +232,7 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
 // its own enter (next-frame) + exit (slide out, THEN unmount) so the parent just
 // mounts/unmounts <Drawer> on an `open` flag; `onClose` fires after the slide-out
 // finishes. Esc + backdrop-click close; body scroll is locked while open.
-function Drawer({ title, subtitle, onClose, children, footer, width }) {
+function Drawer({ title, subtitle, onClose, children, footer, width, flush }) {
   const [shown, setShown] = useState(false);
   const closing = useRef(false);
   useEffect(() => {
@@ -266,7 +266,7 @@ function Drawer({ title, subtitle, onClose, children, footer, width }) {
         ),
         h('button', { onClick: close, className: 'btn-ghost text-[18px]', 'aria-label': 'close' }, '×'),
       ),
-      h('div', { className: 'drawer-body' }, children),
+      h('div', { className: flush ? 'drawer-body-flush' : 'drawer-body' }, children),
       footer && h('div', { className: 'drawer-foot' }, footer),
     ),
   );
@@ -1842,8 +1842,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     snapsFor && h(SnapshotsModal, { api, sandbox: snapsFor, onClose: () => setSnapsFor(null) }),
     filesFor && h(ShareFilesModal, { api, sandbox: filesFor, onClose: () => setFilesFor(null) }),
     detailFor && h(SandboxDetail, {
-      s: detailFor, onClose: () => setDetailFor(null),
-      onTerminal, onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
+      // Re-derive from the live list (4 s poll) so the open panel reflects
+      // state changes — e.g. Start flips stopped→running and the terminal mounts.
+      s: (data.rows || []).find(x => x.id === detailFor.id) || detailFor,
+      onClose: () => setDetailFor(null),
+      onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
       onFork: (x) => act(x.id, 'fork'), onRename: rename, onDelete: del, act,
     }),
   );
@@ -1877,7 +1880,7 @@ function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onDe
 
 // Row-click detail drawer — the full record + every action, so the table itself
 // stays lean (no cpu·live / ip / ports columns cluttering every row).
-function SandboxDetail({ s, onClose, onTerminal, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
+function SandboxDetail({ s, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
   const running = s.state === 'running';
   const stopped = s.state === 'stopped';
   const res = s.metadata && s.metadata.res;
@@ -1906,66 +1909,86 @@ function SandboxDetail({ s, onClose, onTerminal, onFiles, onSnaps, onPorts, onFo
     title ? h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5' }, title) : null, body);
   const chip = (text) => h('span', { className: 'inline-flex items-center border border-zinc-800 bg-zinc-950 px-2.5 py-1 text-[12px] text-zinc-300 tabular-nums' }, text);
 
-  return h(Drawer, { title: 'Sandbox details', onClose, width: '440px' },
-    h('div', { className: 'flex flex-col' },
-      // Identity
-      h('div', { className: 'min-w-0' },
-        h('div', { className: 'text-zinc-100 text-[15px] font-medium truncate' }, s.name || s.id),
-        h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
-          h('span', { className: 'truncate' }, s.id), copyBtn(s.id)),
-      ),
-      // Status + primary actions
-      h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
-        h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
-        h('div', { className: 'flex items-center gap-2' },
-          stopped && h('button', { className: 'btn-primary text-[12px]', onClick: () => { act(s.id, 'resume'); onClose(); } }, 'Start'),
-          running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => onTerminal(s) }, 'Terminal'),
-          running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => { act(s.id, 'pause'); onClose(); } }, 'Stop'),
-          h('button', { className: 'btn-ghost text-[12px] text-red-400', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete'),
-        ),
-      ),
-      // Placement
-      section(null, h('div', null,
-        kv('Region', s.region || '—'),
-        kv('Template', s.templateName || s.template_name || s.template || '—', { copy: s.templateName || s.template_name || s.template }),
-        kv('Type', s.type === 'ephemeral' ? 'ephemeral' : 'persistent'),
-        kv('IP', s.internalIp || '—', { mono: true, copy: s.internalIp }),
-        ports.length ? kv('Ports', ports.map(p => (p.port ?? p)).join(', ')) : null,
-        s.forkedFromId ? kv('Forked from', s.forkedFromId, { mono: true, copy: s.forkedFromId }) : null,
-      )),
-      // Resources
-      section('Resources', h('div', { className: 'flex flex-wrap gap-2' },
-        chip((s.cpu ?? '—') + ' vCPU'),
-        chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
-        chip((s.diskGb ?? s.disk_gb ?? '—') + ' GiB disk'),
-        (s.gpus > 0) ? chip(s.gpus + ' GPU') : null,
-      )),
-      // Lifecycle
-      section('Lifecycle', h('div', null,
-        kv('Auto-stop', fmtStop(s.autoStopMinutes ?? s.auto_stop_minutes)),
-        kv('Auto-archive', fmtDays(s.autoArchiveDays ?? s.auto_archive_days)),
-        kv('Auto-delete', fmtDays(s.autoDeleteDays ?? s.auto_delete_days)),
-      )),
-      // Live (running only)
-      (running && fresh && res && res.cpuPct != null) ? section('Live', h('div', null,
-        kv('CPU', Number(res.cpuPct).toFixed(0) + '%'),
-        res.memCurrentBytes != null ? kv('Memory', (res.memCurrentBytes / (1024 ** 3)).toFixed(1) + ' GiB') : null,
-      )) : null,
-      // Activity
-      section('Activity', h('div', null,
-        kv('Created', fmtDate(s.createdAt || s.created_at)),
-        kv('Last active', (s.lastActivityAt || s.last_activity_at) ? fmtDate(s.lastActivityAt || s.last_activity_at) : '—'),
-      )),
-      // Secondary actions (running)
-      running ? section(null, h('div', { className: 'flex flex-wrap gap-2' },
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFiles(s) }, 'Files'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onSnaps(s) }, 'Snapshots'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onPorts(s) }, 'Ports'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFork(s) }, 'Fork'),
-        h('button', { className: 'btn-ghost text-[12px]', onClick: () => onRename(s) }, 'Rename'),
-      )) : null,
+  // Left column — everything about the sandbox (scrolls independently).
+  const details = h('div', { className: 'w-full md:w-[380px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5' },
+    // Identity
+    h('div', { className: 'min-w-0' },
+      h('div', { className: 'text-zinc-100 text-[15px] font-medium truncate' }, s.name || s.id),
+      h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
+        h('span', { className: 'truncate' }, s.id), copyBtn(s.id)),
     ),
+    // Status + primary actions
+    h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
+      h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
+      h('div', { className: 'flex items-center gap-2' },
+        stopped && h('button', { className: 'btn-primary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
+        running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
+        h('button', { className: 'btn-ghost text-[12px] text-red-400', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete'),
+      ),
+    ),
+    // Placement
+    section(null, h('div', null,
+      kv('Region', s.region || '—'),
+      kv('Template', s.templateName || s.template_name || s.template || '—', { copy: s.templateName || s.template_name || s.template }),
+      kv('Type', s.type === 'ephemeral' ? 'ephemeral' : 'persistent'),
+      kv('IP', s.internalIp || '—', { mono: true, copy: s.internalIp }),
+      ports.length ? kv('Ports', ports.map(p => (p.port ?? p)).join(', ')) : null,
+      s.forkedFromId ? kv('Forked from', s.forkedFromId, { mono: true, copy: s.forkedFromId }) : null,
+    )),
+    // Resources
+    section('Resources', h('div', { className: 'flex flex-wrap gap-2' },
+      chip((s.cpu ?? '—') + ' vCPU'),
+      chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
+      chip((s.diskGb ?? s.disk_gb ?? '—') + ' GiB disk'),
+      (s.gpus > 0) ? chip(s.gpus + ' GPU') : null,
+    )),
+    // Lifecycle
+    section('Lifecycle', h('div', null,
+      kv('Auto-stop', fmtStop(s.autoStopMinutes ?? s.auto_stop_minutes)),
+      kv('Auto-archive', fmtDays(s.autoArchiveDays ?? s.auto_archive_days)),
+      kv('Auto-delete', fmtDays(s.autoDeleteDays ?? s.auto_delete_days)),
+    )),
+    // Live (running only)
+    (running && fresh && res && res.cpuPct != null) ? section('Live', h('div', null,
+      kv('CPU', Number(res.cpuPct).toFixed(0) + '%'),
+      res.memCurrentBytes != null ? kv('Memory', (res.memCurrentBytes / (1024 ** 3)).toFixed(1) + ' GiB') : null,
+    )) : null,
+    // Activity
+    section('Activity', h('div', null,
+      kv('Created', fmtDate(s.createdAt || s.created_at)),
+      kv('Last active', (s.lastActivityAt || s.last_activity_at) ? fmtDate(s.lastActivityAt || s.last_activity_at) : '—'),
+    )),
+    // Secondary actions (running)
+    running ? section(null, h('div', { className: 'flex flex-wrap gap-2' },
+      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFiles(s) }, 'Files'),
+      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onSnaps(s) }, 'Snapshots'),
+      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onPorts(s) }, 'Ports'),
+      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onFork(s) }, 'Fork'),
+      h('button', { className: 'btn-ghost text-[12px]', onClick: () => onRename(s) }, 'Rename'),
+    )) : null,
   );
+
+  // Right column — live terminal. Always present (consistent chrome); when the
+  // sandbox isn't running it shows a not-running state instead of connecting.
+  // key=s.id so switching sandboxes tears down + reconnects the pane cleanly.
+  const terminal = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-[#0a0a0c]' },
+    running
+      ? h(TerminalPane, { sandbox: s, key: s.id })
+      : h(React.Fragment, null,
+          h('div', { className: 'h-9 flex items-center gap-2 px-3 border-b border-zinc-900 text-[11px] shrink-0 text-zinc-500' }, 'Terminal'),
+          h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
+            h('div', { className: 'w-11 h-11 border border-zinc-800 flex items-center justify-center mb-1 text-zinc-600' },
+              h('svg', { width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+                h('path', { d: 'M4 17l6-6-6-6' }), h('path', { d: 'M12 19h8' }))),
+            h('div', { className: 'text-zinc-300 text-[13px]' }, 'Sandbox is not running'),
+            h('div', { className: 'text-zinc-600 text-[12px]' }, 'Start the sandbox to open a terminal.'),
+            stopped ? h('button', { className: 'btn-primary text-[12px] mt-3', onClick: () => act(s.id, 'resume') }, 'Start sandbox') : null,
+          ),
+        ),
+  );
+
+  return h(Drawer, { title: 'Sandbox details', onClose, width: 'min(1180px, 94vw)', flush: true },
+    details, terminal);
 }
 
 // Snapshots modal — list snapshots for a sandbox + take new + delete + restore.
@@ -2453,17 +2476,13 @@ function PortsModal({ api, sandbox, onClose, onChange }) {
   );
 }
 
-// ── terminal modal (xterm via WebSocket → in-VM PTY) ─────────────
-function TerminalModal({ sandbox, onClose }) {
+// ── terminal pane (xterm via WebSocket → in-VM PTY) ──────────────
+// Embeddable: renders a thin status bar + the xterm surface, fills its parent.
+// Used both standalone (TerminalModal) and inside the sandbox detail panel.
+function TerminalPane({ sandbox }) {
   const containerRef = React.useRef(null);
   const cleanupRef = React.useRef(null);
   const resizeCleanupRef = React.useRef(null);
-  // Esc-to-close
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
   const [status, setStatus] = useState('connecting');
 
   useEffect(() => {
@@ -2564,22 +2583,38 @@ function TerminalModal({ sandbox, onClose }) {
       cleanupRef.current = null;
       resizeCleanupRef.current = null;
     };
-  }, [sandbox]);
+    // Keyed on id, NOT the object: the detail panel re-derives `sandbox` from
+    // the 4 s list poll, so a new reference arrives every tick — depending on the
+    // object would reconnect (and wipe) the terminal every 4 s.
+  }, [sandbox.id]);
 
+  return h('div', { className: 'flex flex-col h-full min-h-0 bg-[#0a0a0c]' },
+    h('div', { className: 'h-9 flex items-center gap-2 px-3 border-b border-zinc-900 text-[11px] shrink-0' },
+      h('span', { className: 'w-2 h-2 rounded-full ' + (status === 'connected' ? 'bg-emerald-500' : status === 'connecting' ? 'bg-amber-500' : 'bg-red-500') }),
+      h('span', { className: 'text-zinc-300' }, 'Terminal'),
+      h('span', { className: 'ml-auto text-zinc-600 tracking-wide' }, status),
+    ),
+    h('div', { ref: containerRef, className: 'flex-1 p-2 overflow-hidden min-h-0' }),
+  );
+}
+
+// ── terminal modal — quick full-view terminal (row shortcut) ─────
+function TerminalModal({ sandbox, onClose }) {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose]);
   return h('div', {
     className: 'fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-6',
     onClick: e => { if (e.target === e.currentTarget) onClose(); },
   },
-    h('div', { className: 'w-full max-w-5xl h-[78vh] frame bg-zinc-950 flex flex-col' },
-      h('div', { className: 'h-10 flex items-center justify-between px-4 border-b border-zinc-900 text-[12px]' },
-        h('div', { className: 'flex items-center gap-2' },
-          h('span', { className: 'w-2 h-2 rounded-full ' + (status === 'connected' ? 'bg-emerald-500' : status === 'connecting' ? 'bg-amber-500' : 'bg-red-500') }),
-          h('span', { className: 'text-zinc-300 font-mono' }, sandbox.id),
-          h('span', { className: 'text-zinc-600' }, '· ', sandbox.internalIp || sandbox.state),
-        ),
+    h('div', { className: 'w-full max-w-5xl h-[78vh] frame bg-zinc-950 flex flex-col overflow-hidden' },
+      h('div', { className: 'h-10 flex items-center justify-between px-4 border-b border-zinc-900 text-[12px] shrink-0' },
+        h('span', { className: 'text-zinc-300 font-mono truncate' }, sandbox.name || sandbox.id),
         h('button', { onClick: onClose, className: 'text-zinc-500 hover:text-zinc-100 px-2' }, '✕ close'),
       ),
-      h('div', { ref: containerRef, className: 'flex-1 p-2 overflow-hidden' }),
+      h('div', { className: 'flex-1 min-h-0' }, h(TerminalPane, { sandbox })),
     ),
   );
 }
