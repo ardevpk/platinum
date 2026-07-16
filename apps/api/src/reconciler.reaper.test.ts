@@ -27,6 +27,7 @@ const SUF = `${process.pid}${Date.now() % 100000}`;
 const ORG = `org_reaptest_${SUF}`;
 const HOST = `host_reaptest_${SUF}`;
 const SBX = `sbx_reaptest_${SUF}`;
+const TPL = `tpl_reaptest_${SUF}`;
 const EPOCH = new Date(0);
 const FLAGS = (over: Partial<ReapFlags> = {}): ReapFlags =>
   ({ enforced: true, allowlist: null, graceMin: 60, enfSince: EPOCH, ...over });
@@ -47,14 +48,21 @@ beforeAll(async () => {
   await pg`INSERT INTO credit_accounts (org_id, balance_micros, updated_at) VALUES (${ORG}, -500000, now())`;
   await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
            VALUES (${HOST}, 'test-dc', 'tz', '203.0.113.97', 'draining', 0, 0, 0, now(), now())`;
+  // A fresh test DB has no templates and the sandbox FKs to one; provision a
+  // throwaway template so the box actually inserts. (Was `SELECT id FROM
+  // templates LIMIT 1`, which silently inserted nothing on an empty DB → the
+  // sandbox row never existed and state() read undefined.)
+  await pg`INSERT INTO templates (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state)
+           VALUES (${TPL}, 'reap test', '1', '/k', '/r', 1, 512, 2, 'ready')`;
   await pg`INSERT INTO sandboxes (id, org_id, template_id, host_id, state, cpu, ram_mb, disk_gb, created_at)
-           SELECT ${SBX}, ${ORG}, id, ${HOST}, 'running', 1, 512, 2, now() FROM templates LIMIT 1`;
+           VALUES (${SBX}, ${ORG}, ${TPL}, ${HOST}, 'running', 1, 512, 2, now())`;
 });
 
 afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_commands WHERE sandbox_id = ${SBX}`;
   await pg`DELETE FROM sandboxes WHERE id = ${SBX}`;
+  await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await pg`DELETE FROM hosts WHERE id = ${HOST}`;
   await pg`DELETE FROM audit_events WHERE org_id = ${ORG}`;
   await pg`DELETE FROM bauth_organization WHERE id = ${ORG}`;
