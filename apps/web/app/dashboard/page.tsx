@@ -3220,7 +3220,7 @@ function UsageHistoryChart({ api, authedAt }) {
   const hasData = data.some(d => d.value > 0);
   const widerHint = rangeIdx < USAGE_RANGES.length - 1; // suggest a wider window unless already at max
 
-  return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
+  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     h('div', { className: 'flex flex-wrap items-center gap-x-3 gap-y-2 mb-5' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mr-auto' }, 'usage history'),
       h(Segmented, {
@@ -3316,7 +3316,7 @@ function CreditsPanel({ api, authedAt, canManage }) {
     'frame px-3 py-3 text-left transition-colors ' +
     (selected ? 'border-brand-500 bg-brand-500/10' : 'frame-hover bg-black hover:bg-zinc-950');
 
-  return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
+  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     // ── balance ──
     h('div', { className: 'flex items-end justify-between gap-4 mb-5' },
       h('div', null,
@@ -3457,7 +3457,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       }, busy === which ? 'saving…' : 'Set'),
     );
 
-  return h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6' },
+  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     h('div', { className: 'flex items-baseline justify-between mb-1' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'spend limits'),
       data && h('div', { className: 'text-[11px] text-zinc-600 tabular-nums' },
@@ -3486,7 +3486,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
       : h(React.Fragment, null,
           // Usage Limit (hard)
           h('div', { className: 'mt-4' },
-            h('div', { className: 'label mb-1' }, 'usage limit'),
+            h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'usage limit'),
             field('limit', limitInput, setLimitInput, 'no limit'),
             h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
               'Spend-increasing API requests are blocked after reaching this limit.'),
@@ -3495,7 +3495,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
           ),
           // Usage Alert (soft)
           h('div', { className: 'mt-5' },
-            h('div', { className: 'label mb-1' }, 'usage alert'),
+            h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'usage alert'),
             field('alert', alertInput, setAlertInput, 'no alert'),
             h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
               'An informational email is sent to your team when this threshold is reached. Nothing is blocked.'),
@@ -3546,7 +3546,7 @@ function Billing({ api, authedAt, canManage }) {
     h(CreditsPanel, { api, authedAt, canManage }),
     // Limits (LimitsPanel) moved to its own "Limits" tab — see routing below.
 
-    h('div', { className: 'frame bg-zinc-950/40 p-5 mb-6 flex items-baseline gap-4' },
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
       h('div', null,
         h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
         h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(totalUsd).toFixed(4)),
@@ -3557,7 +3557,7 @@ function Billing({ api, authedAt, canManage }) {
 
     h(UsageHistoryChart, { api, authedAt }),
 
-    h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-6' },
+    h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-4' },
       cards.map(([label, v]) =>
         h('div', { key: label, className: 'bg-black px-4 py-3.5' },
           h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, label),
@@ -4840,8 +4840,8 @@ function Account({ api, me, onLogout, authedAt, onAuthedAtBump, onRefreshMe }) {
     user && hasPassword && h('div', { className: 'frame p-4 mb-4 bg-zinc-950/40' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'change password'),
       h('div', { className: 'flex flex-col gap-2 max-w-md' },
-        h('input', { type: 'password', value: pwCur, onChange: e => setPwCur(e.target.value), placeholder: 'current password', className: 'frame bg-black px-3 py-1 text-[13px]' }),
-        h('input', { type: 'password', value: pwNew, onChange: e => setPwNew(e.target.value), placeholder: 'new password (≥ 8)', className: 'frame bg-black px-3 py-1 text-[13px]' }),
+        h('input', { type: 'password', value: pwCur, onChange: e => setPwCur(e.target.value), placeholder: 'current password', className: 'input text-[13px]' }),
+        h('input', { type: 'password', value: pwNew, onChange: e => setPwNew(e.target.value), placeholder: 'new password (≥ 8)', className: 'input text-[13px]' }),
         h('div', null,
           h('button', { onClick: changePassword, disabled: !pwCur || !pwNew, className: 'btn-primary' }, 'update password'),
           pwMsg && h('span', { className: 'ml-3 text-[12px] ' + (pwMsg.startsWith('Failed') ? 'text-red-400' : 'text-zinc-400') }, pwMsg),
@@ -5365,7 +5365,7 @@ function App() {
       // Settings/form pages (account, org, billing, limits) read in a constrained
       // column so content isn't stranded across a full-width area with dead
       // whitespace. Table pages (sandboxes/templates/keys/…) stay full-width.
-      h('div', { className: 'px-8 lg:px-10 py-6' + (['account', 'organization', 'members', 'billing', 'limits'].includes(tab) ? ' max-w-3xl' : '') },
+      h('div', { className: 'px-8 lg:px-10 py-6' + (['account', 'organization', 'members', 'billing', 'limits'].includes(tab) ? ' max-w-5xl' : '') },
         h(PendingPurchaseWatcher, { api, me,
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),
