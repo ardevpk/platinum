@@ -1820,9 +1820,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                   // Actions — essentials only (start/stop + terminal); the rest are in
                   // the ⋯ menu. stopPropagation so clicks don't also open the drawer.
                   h('td', { className: 'text-right whitespace-nowrap', onClick: (e) => e.stopPropagation() },
-                    running && h(IconBtn, { icon: 'pause',  label: 'stop',     onClick: () => act(s.id, 'pause') }),
-                    stopped && h(IconBtn, { icon: 'resume', label: 'start',    onClick: () => act(s.id, 'resume') }),
-                    running && h(IconBtn, { icon: 'shell',  label: 'terminal', onClick: () => onTerminal(s) }),
+                    // Start/stop toggle + terminal on EVERY row so the action column
+                    // never shifts; terminal is disabled until the box is running.
+                    running
+                      ? h(IconBtn, { icon: 'pause',  label: 'stop',  onClick: () => act(s.id, 'pause') })
+                      : h(IconBtn, { icon: 'resume', label: 'start', onClick: () => act(s.id, 'resume') }),
+                    h(IconBtn, { icon: 'shell', label: running ? 'terminal' : 'start the sandbox to open a terminal', onClick: () => onTerminal(s), disabled: !running }),
                     h(RowMenu, {
                       s, running,
                       onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
@@ -1917,14 +1920,15 @@ function SandboxDetail({ s, onClose, onFiles, onSnaps, onPorts, onFork, onRename
       h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
         h('span', { className: 'truncate' }, s.id), copyBtn(s.id)),
     ),
-    // Status + primary actions
+    // Status + primary actions. Delete is pushed to the far right and de-emphasized
+    // (dim until hover) so it never sits flush against Start — no fat-finger deletes.
     h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
-      h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
       h('div', { className: 'flex items-center gap-2' },
+        h('span', { className: 'badge ' + stateColour(s.state) }, s.state || '?'),
         stopped && h('button', { className: 'btn-primary text-[12px]', onClick: () => act(s.id, 'resume') }, 'Start'),
         running && h('button', { className: 'btn-secondary text-[12px]', onClick: () => act(s.id, 'pause') }, 'Stop'),
-        h('button', { className: 'btn-ghost text-[12px] text-red-400', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete'),
       ),
+      h('button', { className: 'btn-ghost text-[11px] text-zinc-600 hover:text-red-400', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete'),
     ),
     // Placement
     section(null, h('div', null,
