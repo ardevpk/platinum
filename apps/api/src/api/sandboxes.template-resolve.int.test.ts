@@ -18,32 +18,19 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import postgres from 'postgres';
-import { url } from '../db/client';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from '../test/integration';
 
-const TABLE = `_pt_tplresolve_test_${process.pid}`;
+const TABLE = `_pt_tplresolve_test_${process.pid}`; // throwaway table mirroring the resolver's by-name query shape
 let pg: ReturnType<typeof postgres> | null = null;
-
-const DB_OK = await (async () => {
-  try {
-    const probe = postgres(url, { max: 1, connect_timeout: 3, idle_timeout: 1 });
-    await probe`SELECT 1`;
-    await probe.end();
-    return true;
-  } catch {
-    return false;
-  }
-})();
-
-if (!DB_OK) console.warn('[template-resolve.test] no DB reachable — skipping (run on the CP to exercise)');
 
 const ORG_A = 'org_AAAAAAAAAAAAAAAAAAAAAAAAAA'; // caller (e.g. kortix-dev)
 const ORG_B = 'org_BBBBBBBBBBBBBBBBBBBBBBBBBB'; // other org (e.g. kortix), owns a newer dup
 const NAME = 'kortix-default-ccb374fbbeb3';
 
 beforeAll(async () => {
-  if (!DB_OK) return;
-  pg = postgres(url, { max: 4, connect_timeout: 5 });
+  if (!DB_READY) return; // local/opt-out skip — dbTest() skips too; don't connect
+  pg = intPg();
   await pg.unsafe(`CREATE TABLE IF NOT EXISTS ${TABLE} (
     id text PRIMARY KEY, org_id text, name text NOT NULL, state text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
@@ -86,38 +73,38 @@ async function resolveByName(key: string, org: string, crossOrg = false): Promis
   return rows[0] ?? null;
 }
 
-test.skipIf(!DB_OK)('by-name resolves the CALLER org row, not another org\'s newer same-named dup (the #88 404)', async () => {
+dbTest('by-name resolves the CALLER org row, not another org\'s newer same-named dup (the #88 404)', async () => {
   const row = await resolveByName(NAME, ORG_A);
   expect(row).toBeTruthy();
   expect(row.id).toBe('tpl_a_owned');
   expect(row.org_id).toBe(ORG_A);
 });
 
-test.skipIf(!DB_OK)('each org resolves its OWN same-named template', async () => {
+dbTest('each org resolves its OWN same-named template', async () => {
   const a = await resolveByName(NAME, ORG_A);
   const b = await resolveByName(NAME, ORG_B);
   expect(a.id).toBe('tpl_a_owned');
   expect(b.id).toBe('tpl_b_owned');
 });
 
-test.skipIf(!DB_OK)('an org with no own-name row does NOT see another org\'s template (404, not cross-tenant)', async () => {
+dbTest('an org with no own-name row does NOT see another org\'s template (404, not cross-tenant)', async () => {
   const ORG_C = 'org_CCCCCCCCCCCCCCCCCCCCCCCCCC';
   const row = await resolveByName(NAME, ORG_C);
   expect(row).toBeNull();
 });
 
-test.skipIf(!DB_OK)('own-org override ranks ahead of a global (org_id NULL) row of the same name', async () => {
+dbTest('own-org override ranks ahead of a global (org_id NULL) row of the same name', async () => {
   const row = await resolveByName('pt-base', ORG_A);
   expect(row.id).toBe('tpl_a_override');
 });
 
-test.skipIf(!DB_OK)('a global template is resolvable by an org that has no override', async () => {
+dbTest('a global template is resolvable by an org that has no override', async () => {
   const ORG_C = 'org_CCCCCCCCCCCCCCCCCCCCCCCCCC';
   const row = await resolveByName('pt-base', ORG_C);
   expect(row.id).toBe('tpl_global');
 });
 
-test.skipIf(!DB_OK)('bare-admin cross-org resolution still sees every org (no isolation)', async () => {
+dbTest('bare-admin cross-org resolution still sees every org (no isolation)', async () => {
   // crossOrg picks the newest same-named row regardless of org (created_at DESC).
   const row = await resolveByName(NAME, ORG_A, /* crossOrg */ true);
   expect(row.id).toBe('tpl_b_owned');

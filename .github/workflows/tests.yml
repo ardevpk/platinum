@@ -1,30 +1,32 @@
 name: Tests
 
 # The blocking correctness gate — every suite that validates application
-# behavior, on every PR and every push to main:
-#   api  — apps/api unit suite + the 4 Postgres integration tests (claim
-#          concurrency, scheduler placement/region, template resolve) against
-#          a real postgres service. Each integration test creates and drops
-#          its own throwaway table, so no migrations are needed — just a
-#          reachable DATABASE_URL.
+# behavior. Runs on every PR, and once per main push as the workflow_call gate
+# inside deploy-cp.yml (never standalone on push — see the `on:` note below):
+#   api-unit — apps/api pure/mocked tests (*.test.ts, NOT *.int.test.ts). No DB.
+#   api-int  — apps/api integration tests (*.int.test.ts) against a real,
+#              MIGRATED postgres service (the migrate step applies both migration
+#              systems first; the harness warns-and-skips if the DB is down, and
+#              the migrate step reds the job if it can't reach the DB).
 #   edge — apps/edge preview-token suite.
 #   sdk  — sdk-ts + sdk-py offline unit tests (the live e2e files self-skip
 #          without PT_E2E).
-#   go   — host-agent / invm-agent / pt-ka build + tests with -race. Host-only
-#          integration tests self-skip without their env gates
-#          (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, PT_RACE_TEST, PT_TEST_S3_*).
+#   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
+#          shipped) + tests with -race. Host-only integration tests self-skip
+#          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
 #   test-guards — fast repo grep: fails on committed focused tests
 #          ((test|it|describe).only in *.test.ts). Go t.Skip is fine.
 # Each test job tees its output to a log and uploads it as an artifact on
 # failure (14-day retention) so red runs are debuggable without a re-run.
-# Red here should block merges (branch protection) and deploys (deploy-cp
-# calls this workflow and `needs:` it before deploying). Typecheck/lint/vet
-# live in quality.yml, warning-only.
+# Red here blocks deploys (deploy-cp calls this workflow and `needs:` it before
+# deploying). Typecheck/lint/vet live in quality.yml, warning-only.
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  # No standalone `push: [main]`: on a push to main this suite runs exactly once,
+  # as the workflow_call gate inside deploy-cp.yml (which needs: tests before it
+  # deploys). Running it here too would double every main-push run. PRs cover
+  # pre-merge; nightly.yml re-runs the full suite to catch merge-skew.
   workflow_call: {}
 
 concurrency:
@@ -57,7 +59,44 @@ jobs:
           fi
           echo "test-guards: clean"
 
-  api:
+  # Two apps/api lanes, split by dependency (see src/test/integration.ts):
+  #   api-unit — pure/mocked tests (*.test.ts, NOT *.int.test.ts). No database;
+  #              runs fast, can't be held up by Postgres.
+  #   api-int  — integration tests (*.int.test.ts) against a migrated Postgres.
+  #              The migrate step below runs BEFORE the tests, so an unreachable
+  #              or misconfigured DB reds this job there — the harness itself just
+  #              warns-and-skips (see src/test/integration.ts).
+  api-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
+      - name: apps/api unit tests (no DB)
+        working-directory: apps/api
+        # One bun process PER FILE: bun's mock.module is process-global and
+        # leaks across test files in a single run (a partial mock of ./config
+        # or ./db/client in one file breaks real imports in the next). The
+        # files are written hermetic; give each the isolation it assumes.
+        # pipefail keeps xargs' exit code failing the step through tee.
+        run: |
+          set -o pipefail
+          bun install
+          # Guard: a glob/rename slip that matches ZERO files must red this
+          # BLOCKING lane, not pass vacuously (xargs -r would exit 0 on empty).
+          n=$(find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | wc -l)
+          [ "$n" -gt 0 ] || { echo "::error::api-unit matched no test files — a glob or rename slipped"; exit 1; }
+          find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-unit-logs
+          path: ${{ runner.temp }}/api-unit.log
+          retention-days: 14
+
+  api-int:
     runs-on: ubuntu-latest
     timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
     services:
@@ -73,40 +112,47 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+          --tmpfs /var/lib/postgresql/data
+      # Throwaway test DB → data dir on tmpfs (RAM): migrate + integration
+      # inserts don't pay for real disk fsync. Nothing here is persisted.
     env:
       DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with: { bun-version: 1.3.14 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
-      - name: provision test DB schema
-        # The Postgres service starts EMPTY and the job never migrated it, so the
-        # DB-integration tests (billingGate, credits.negative, billing.storage,
-        # reconciler.*, claim.concurrency) that INSERT into real tables crashed on
-        # "relation ... does not exist" instead of running. Apply the drizzle
-        # migrations first — migrate.ts runs 0000 in full on a fresh DB.
+      - name: install
         working-directory: apps/api
+        run: bun install
+      - name: migrate the test DB
+        working-directory: apps/api
+        # Integration tests run against the REAL schema (INSERT INTO
+        # bauth_organization, addCredits→credit_ledger, reaper→sandboxes), so
+        # the service DB must be migrated first. Apply both migration systems,
+        # exactly as db-migrations.yml and the deploy do.
         run: |
-          bun install
+          set -euo pipefail
           bun run db:migrate
-      - name: apps/api unit + Postgres integration tests
+          for f in migrations/*.sql; do
+            [ "$f" = "migrations/bauth_cutover.sql" ] && continue # one-shot legacy cutover, not re-runnable
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+          done
+      - name: apps/api integration tests (*.int.test.ts)
         working-directory: apps/api
-        # One bun process PER FILE: bun's mock.module is process-global and
-        # leaks across test files in a single run (a partial mock of ./config
-        # or ./db/client in one file breaks real imports in the next). The
-        # files are written hermetic; give each the isolation it assumes.
-        # xargs exits non-zero if any file fails but still runs them all.
-        # pipefail keeps that exit code failing the step through tee.
         run: |
           set -o pipefail
-          bun install
-          find src scripts -name '*.test.ts' | sort | xargs -r -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-tests.log"
+          # Same roots as api-unit (src scripts) so an int test placed under
+          # scripts/ can't fall through the gap between the two lanes. Guard an
+          # empty match so this BLOCKING lane can't pass vacuously.
+          n=$(find src scripts -name '*.int.test.ts' | wc -l)
+          [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
+          find src scripts -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-int.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: api-test-logs
-          path: ${{ runner.temp }}/api-tests.log
+          name: api-int-logs
+          path: ${{ runner.temp }}/api-int.log
           retention-days: 14
 
   edge:
@@ -179,7 +225,11 @@ jobs:
         run: |
           set -o pipefail
           echo "MODULE_SLUG=$(basename '${{ matrix.module }}')" >> "$GITHUB_ENV"
-          go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
+          # Shipped host binaries are static (CGO_ENABLED=0 GOOS=linux GOARCH=amd64,
+          # see infra/build-host-binaries.sh) — build the same way so a dep that
+          # drags in cgo fails HERE, not at the health-gated host roll. The race
+          # detector needs cgo, so only the build is static; the test run isn't.
+          CGO_ENABLED=0 go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
           go test -race ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()

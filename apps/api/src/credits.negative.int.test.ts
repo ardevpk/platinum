@@ -6,25 +6,14 @@
 //     would let a slow bleed dodge the reaper forever), clears it on recovery.
 //   - grantTrialCredits is exactly-once per org via the ledger UNIQUE key.
 
-import { test, expect, beforeAll, afterAll } from 'bun:test';
-import postgres from 'postgres';
-import { url } from './db/client';
+import { expect, beforeAll, afterAll } from 'bun:test';
+import type postgres from 'postgres';
+import { dbTest, intPg, DB_READY } from './test/integration';
+import { makeOrg } from './test/factories';
 import { addCredits, useCredits, grantTrialCredits, getAccount } from './credits';
 
-const DB_OK = await (async () => {
-  try {
-    const probe = postgres(url, { max: 1, connect_timeout: 3, idle_timeout: 1 });
-    await probe`SELECT 1`;
-    await probe.end();
-    return true;
-  } catch { return false; }
-})();
-if (!DB_OK) console.warn('[credits.negative.test] no DB reachable — skipping');
-
-const t = (name: string, fn: () => Promise<void>) => test.skipIf(!DB_OK)(name, fn);
-
-const ORG = `org_negtest_${process.pid}_${Date.now()}`;
 let pg: ReturnType<typeof postgres> | null = null;
+let ORG = '';
 
 const negSince = async (): Promise<Date | null> => {
   const [row] = await pg!`SELECT negative_since FROM credit_accounts WHERE org_id = ${ORG}`;
@@ -32,10 +21,9 @@ const negSince = async (): Promise<Date | null> => {
 };
 
 beforeAll(async () => {
-  if (!DB_OK) return;
-  pg = postgres(url, { max: 2 });
-  await pg`INSERT INTO bauth_organization (id, name, slug, created_at)
-           VALUES (${ORG}, ${'neg test'}, ${ORG}, now())`;
+  if (!DB_READY) return; // local/opt-out skip — dbTest() skips too; don't connect
+  pg = intPg();
+  ORG = await makeOrg(pg); // credits.* create the credit_accounts row on first write
 });
 
 afterAll(async () => {
@@ -44,7 +32,7 @@ afterAll(async () => {
   await pg.end();
 });
 
-t('grant → debit past zero → negative_since stamps; further debit keeps the ORIGINAL stamp', async () => {
+dbTest('grant → debit past zero → negative_since stamps; further debit keeps the ORIGINAL stamp', async () => {
   await addCredits({ orgId: ORG, amountMicros: 1_000_000, type: 'grant', description: 'seed' });
   expect(await negSince()).toBeNull();                     // positive: no stamp
 
@@ -57,7 +45,7 @@ t('grant → debit past zero → negative_since stamps; further debit keeps the 
   expect(second?.getTime()).toBe(first!.getTime());        // clock NOT reset by further bleed
 });
 
-t('top-up back above zero clears negative_since; exact zero also clears', async () => {
+dbTest('top-up back above zero clears negative_since; exact zero also clears', async () => {
   await addCredits({ orgId: ORG, amountMicros: 5_000_000, type: 'purchase', description: 'topup' }); // → +4.30
   expect(await negSince()).toBeNull();
 
@@ -68,7 +56,7 @@ t('top-up back above zero clears negative_since; exact zero also clears', async 
   expect(await negSince()).toBeNull();
 });
 
-t('trial grant is exactly-once per org (second call is a no-op)', async () => {
+dbTest('trial grant is exactly-once per org (second call is a no-op)', async () => {
   const before = (await getAccount(ORG)).balanceMicros;
   await grantTrialCredits(ORG);
   const afterFirst = (await getAccount(ORG)).balanceMicros;
