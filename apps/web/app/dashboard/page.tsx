@@ -2864,7 +2864,7 @@ function Templates({ api, me, authedAt }) {
 
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.templates[1]),
+      h('div', { className: 'flex-1 min-w-0' }),   // spacer (description strip removed)
       h('div', { style: { width: 280 } }, h(SearchInput, { value: query, onChange: setQuery, placeholder: 'search templates…' })),
       h('button', { onClick: () => setShowNew(true), className: 'btn-primary whitespace-nowrap' }, '+ New template'),
     ),
@@ -3911,7 +3911,7 @@ function Volumes({ api, me, authedAt }) {
   };
   return h(React.Fragment, null,
     h('div', { className: 'flex items-center gap-2 mb-4' },
-      h('div', { className: 'text-[13px] text-zinc-500 flex-1 min-w-0 truncate' }, TAB_META.volumes[1]),
+      h('div', { className: 'flex-1 min-w-0' }),   // spacer (description strip removed)
       h('button', {
         onClick: () => { loadSbxs(); setCreateOpen(true); },
         className: 'btn-primary text-[12px]',
@@ -4670,7 +4670,10 @@ function KeyRow({ k, onRevoke }) {
 }
 
 function ApiKeys({ api, me, authedAt }) {
-  const [keys, setKeys] = useState([]);
+  // null = not yet fetched. Starting at [] made the first render flash the
+  // animated key empty-state (and 0-count tabs) for users who DO have keys,
+  // until the fetch landed — the reported "page glitches for a sec" bug.
+  const [keys, setKeys] = useState(null);
   const [keysErr, setKeysErr] = useState('');
   const [orgs, setOrgs] = useState([]);
   const [resources, setResources] = useState(DEFAULT_SCOPE_RESOURCES);
@@ -4695,8 +4698,8 @@ function ApiKeys({ api, me, authedAt }) {
   };
 
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
-  const active = keys.filter(k => !k.revokedAt);
-  const revoked = keys.filter(k => k.revokedAt);
+  const active = (keys || []).filter(k => !k.revokedAt);
+  const revoked = (keys || []).filter(k => k.revokedAt);
   const shown = tab === 'active' ? active : revoked;
 
   return h(React.Fragment, null,
@@ -4719,7 +4722,11 @@ function ApiKeys({ api, me, authedAt }) {
         }),
         h('a', { href: '/docs/auth', target: '_blank', rel: 'noopener', className: 'text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors' }, 'API key docs ↗'),
       ),
-      shown.length === 0
+      keys === null
+        // Still fetching — quiet placeholder, never the empty-state animation
+        // (that's a statement about having no keys, which we don't know yet).
+        ? h('div', { className: 'py-6 text-[12px] text-zinc-500' }, 'loading…')
+        : shown.length === 0
         ? h('div', { className: 'py-6' }, h(EmptyState, {
             art: EaArt.key(), delay: -1.2,
             title: tab === 'active' ? 'No active API keys.' : 'No revoked keys.',
@@ -4977,7 +4984,6 @@ const TAB_META = {
   account:      ['Account',      'Your profile and sign-in settings.'],
 };
 // Tabs whose toolbar row shows the description inline.
-const INLINE_DESC_TABS = new Set(['templates', 'volumes']);
 
 // ── pending-purchase watcher (post-Stripe-checkout processing UX) ──
 // Stripe redirects back with ?billing=pending&cs={CHECKOUT_SESSION_ID}. The
@@ -5404,8 +5410,9 @@ function App() {
           onGranted: () => setAuthedAt(Date.now()) }),
         h(LowCreditBanner, { api, authedAt, onGoBilling: () => setTab('billing'),
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' }),
-        !INLINE_DESC_TABS.has(tab) && TAB_META[tab]?.[1] &&
-          h('div', { className: 'text-[13px] text-zinc-500 mb-5' }, TAB_META[tab][1]),
+        // Page-top description strips removed (user feedback: the one-liner
+        // under every heading read as clutter and mis-aligned pages like Audit
+        // log). TAB_META keeps titles; descriptions stay for tooltips later.
         body,
       ),
     ),
