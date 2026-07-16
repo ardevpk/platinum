@@ -132,6 +132,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   // above the platform ceiling. Persistent create defaults auto_archive_days to
   // this; the create handler then min()'s it with the ceiling.
   'limits.max_retention_days': { type: 'number', default: 7, min: 1, max: 30, category: 'limits', description: 'Default days a STOPPED sandbox stays on local disk before auto-archiving to S3 (offload, resumable, never deleted). Per-org lower via limits.org_overrides[orgId].maxRetentionDays or its tier. Hard platform ceiling is 30 days regardless.' },
+  // Audit-log retention per org — the reconciler trims each org to its most-recent
+  // auditMaxRows AND drops rows older than auditMaxAgeDays (org-scoped rows only;
+  // platform-forensics rows with no org_id are exempt and kept indefinitely).
+  'limits.audit_max_rows':     { type: 'number', default: 10000, min: 100, max: 10_000_000, category: 'limits', description: 'Max audit-log rows kept per org — the reconciler trims each org to its most-recent N. Per-org override via limits.org_overrides[orgId].auditMaxRows or its tier. Platform-forensics rows (no org_id) are exempt.' },
+  'limits.audit_max_age_days': { type: 'number', default: parseInt(process.env.PT_AUDIT_RETENTION_DAYS ?? '90'), min: 1, max: 3650, category: 'limits', description: 'Max age (days) of an org’s audit-log rows before the reconciler purges them. Per-org override via limits.org_overrides[orgId].auditMaxAgeDays or its tier.' },
   // ── prepaid credits / Stripe billing ───────────────────────────────────
   // OFF by default: when on, the 60s usage sampler DEBITS each org's credit
   // balance (billing.ts) AND POST /v1/sandboxes is refused with 402 once an
@@ -212,6 +217,8 @@ export const K = {
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
   MAX_RETENTION_DAYS: 'limits.max_retention_days',
+  AUDIT_MAX_ROWS:     'limits.audit_max_rows',
+  AUDIT_MAX_AGE_DAYS: 'limits.audit_max_age_days',
   BILLING_ENFORCED: 'flags.billing_enforced',
   CREDIT_PACKS:     'billing.credit_packs',
   CUSTOM_AMOUNT:    'billing.custom_amount',
@@ -281,21 +288,24 @@ export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 // before it's offloaded to S3. Hardcoded (not an env knob) on purpose.
 export const RETENTION_CEILING_DAYS = 30;
 
-export function orgLimits(orgId: string): { sandboxes: number; inflight: number; templates: number; maxRetentionDays: number } {
+export function orgLimits(orgId: string): { sandboxes: number; inflight: number; templates: number; maxRetentionDays: number; auditMaxRows: number; auditMaxAgeDays: number } {
   const clampRet = (n: number) => Math.min(Math.max(1, n), RETENTION_CEILING_DAYS);
   const def = {
     sandboxes: cfgNumber(K.ORG_MAX_SANDBOXES),
     inflight: cfgNumber(K.ORG_MAX_INFLIGHT),
     templates: cfgNumber(K.ORG_MAX_TEMPLATES),
     maxRetentionDays: clampRet(cfgNumber(K.MAX_RETENTION_DAYS)),
+    auditMaxRows: cfgNumber(K.AUDIT_MAX_ROWS),
+    auditMaxAgeDays: cfgNumber(K.AUDIT_MAX_AGE_DAYS),
   };
   try {
-    const map = cfgJson<Record<string, { tier?: string; sandboxes?: number; inflight?: number; templates?: number; maxRetentionDays?: number }>>(K.ORG_OVERRIDES) || {};
+    type OvEntry = { tier?: string; sandboxes?: number; inflight?: number; templates?: number; maxRetentionDays?: number; auditMaxRows?: number; auditMaxAgeDays?: number };
+    const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
     const o = map?.[orgId];
     if (!o) return def;
-    const tiers = cfgJson<Record<string, { sandboxes?: number; inflight?: number; templates?: number; maxRetentionDays?: number }>>(K.TIERS) || {};
+    const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
-    const pick = (k: 'sandboxes' | 'inflight' | 'templates' | 'maxRetentionDays'): number => {
+    const pick = (k: 'sandboxes' | 'inflight' | 'templates' | 'maxRetentionDays' | 'auditMaxRows' | 'auditMaxAgeDays'): number => {
       const explicit = Number(o[k]);   if (Number.isFinite(explicit) && explicit > 0) return explicit;
       const fromTier = Number(base[k]); if (Number.isFinite(fromTier) && fromTier > 0) return fromTier;
       return def[k];
@@ -307,6 +317,8 @@ export function orgLimits(orgId: string): { sandboxes: number; inflight: number;
       inflight: pick('inflight'),
       templates: pick('templates'),
       maxRetentionDays: clampRet(pick('maxRetentionDays')),
+      auditMaxRows: pick('auditMaxRows'),
+      auditMaxAgeDays: pick('auditMaxAgeDays'),
     };
   } catch { return def; }
 }
