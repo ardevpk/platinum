@@ -750,7 +750,7 @@ const HostStoragePanel = ({ host }) => {
         <div class="flex justify-between"><span class="text-zinc-500">bytes</span><span class="text-zinc-300 tabular-nums">${fmtBytes(seg.bytes)}</span></div>
         ${seg.count ? html`<div class="flex justify-between"><span class="text-zinc-500">files</span><span class="text-zinc-300 tabular-nums">${seg.count.toLocaleString()}</span></div>` : null}
         ${name === 'other'   ? html`<div class="text-zinc-600">space used by the OS + non-platinum data (Linux, /opt/platinum, /var/log, swap, …)</div>` : null}
-        ${name === 'vms'        ? html`<div class="text-zinc-600">per-compute-unit disk + virtiofsd share. XFS reflinks: most of these bytes are shared with templates/${"<"}id${">"}/rootfs.ext4.</div>` : null}
+        ${name === 'vms'        ? html`<div class="text-zinc-600">per-compute-unit disk. XFS reflinks: most of these bytes are shared with templates/${"<"}id${">"}/rootfs.ext4.</div>` : null}
         ${name === 'snapshots'  ? html`<div class="text-zinc-600">cloud-hypervisor memory snapshots + manifest files per snapshotted compute unit.</div>` : null}
         ${name === 'volumes'    ? html`<div class="text-zinc-600">long-lived attached volumes (per-org persistent disks).</div>` : null}
         ${name === 'builds'     ? html`<div class="text-zinc-600">template build scratch + the invm-agent binary shipped by install.sh.</div>` : null}
