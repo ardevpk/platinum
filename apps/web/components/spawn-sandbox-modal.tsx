@@ -50,6 +50,7 @@ export interface SpawnSandboxModalProps {
   regions?: Region[];
   volumes?: Volume[];
   gpuEnabled?: boolean;
+  templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
 }
 
 // Right-side drawer (standardised with the dashboard's <Drawer>) — the create
@@ -106,6 +107,7 @@ export function SpawnSandboxModal({
   regions = [],
   volumes = [],
   gpuEnabled = false,
+  templatesLoaded = true,
 }: SpawnSandboxModalProps) {
   const ready = (templates || []).filter(t => t.state === 'ready');
   const initialTpl = (
@@ -309,36 +311,21 @@ export function SpawnSandboxModal({
           className: inputCls,
         },
           ready.length === 0
-            ? h('option', { value: '' }, 'loading templates…')
+            ? h('option', { value: '' }, templatesLoaded ? 'no templates in this organization' : 'loading templates…')
             : ready.map(t => h('option', { key: t.id, value: t.name },
                 t.name +
                 (t.orgId ? ' (org)' : ' (global)') +
                 (t.region ? ' · ' + t.region : ''),
               )),
         ),
+        (templatesLoaded && ready.length === 0) && h('span', { className: hintCls + ' text-amber-500/80' },
+          'None available here — build one in the Templates tab, or switch organization.'),
       ),
 
       // ── 2. Lifecycle ─────────────────────────────────────────────────────
       h('div', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Lifecycle'),
-        h('div', { className: 'border border-zinc-800 px-3 py-2 flex flex-col gap-2' },
-          h('label', {
-            className: 'flex items-start gap-2 text-[12px] cursor-pointer -mx-2 px-2 py-1 hover:bg-zinc-950',
-          },
-            h('input', {
-              type: 'checkbox',
-              checked: ephemeral,
-              onChange: (e: any) => {
-                if (e.target.checked) { setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30); }
-                else                  { setAutoStopMin(0);  setAutoArchiveDay(7); setAutoDeleteDay(0); }
-              },
-              className: 'mt-0.5 accent-amber-500',
-            }),
-            h('span', { className: 'flex-1' },
-              h('span', { className: 'text-zinc-200' }, 'ephemeral preset'),
-              h('span', { className: 'text-zinc-500' }, ' · stop 15min · archive 7d · delete 30d'),
-            ),
-          ),
+        h('div', { className: 'border border-zinc-800 px-3 py-2.5 flex flex-col gap-2.5' },
           h('div', { className: 'grid grid-cols-3 gap-2' },
             h('label', { className: 'flex flex-col gap-0.5' },
               h('span', { className: 'text-[10px] uppercase tracking-wider text-zinc-600' }, 'stop · idle min'),
@@ -372,6 +359,25 @@ export function SpawnSandboxModal({
             'archived → ',
             autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
             'deleted',
+          ),
+          // Ephemeral is a one-click preset, not the subject of the card — keep it a
+          // clearly-secondary shortcut at the bottom, separated by a hairline.
+          h('label', {
+            className: 'flex items-center gap-2 text-[12px] cursor-pointer border-t border-zinc-900 -mx-3 px-3 pt-2 mt-0.5 hover:bg-zinc-950/60',
+          },
+            h('input', {
+              type: 'checkbox',
+              checked: ephemeral,
+              onChange: (e: any) => {
+                if (e.target.checked) { setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30); }
+                else                  { setAutoStopMin(0);  setAutoArchiveDay(7); setAutoDeleteDay(0); }
+              },
+              className: 'accent-amber-500',
+            }),
+            h('span', { className: 'flex-1' },
+              h('span', { className: 'text-zinc-300' }, 'ephemeral preset'),
+              h('span', { className: 'text-zinc-600' }, ' — auto-stop 15m, auto-delete 30d'),
+            ),
           ),
         ),
       ),

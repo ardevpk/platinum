@@ -1,0 +1,180 @@
+name: Tests
+
+# The blocking correctness gate — every suite that validates application
+# behavior, on every PR and every push to main:
+#   api  — apps/api unit suite + the 4 Postgres integration tests (claim
+#          concurrency, scheduler placement/region, template resolve) against
+#          a real postgres service. Each integration test creates and drops
+#          its own throwaway table, so no migrations are needed — just a
+#          reachable DATABASE_URL.
+#   edge — apps/edge preview-token suite.
+#   sdk  — sdk-ts + sdk-py offline unit tests (the live e2e files self-skip
+#          without PT_E2E).
+#   go   — host-agent / invm-agent / pt-ka build + tests with -race. Host-only
+#          integration tests self-skip without their env gates
+#          (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, PT_RACE_TEST, PT_TEST_S3_*).
+#   test-guards — fast repo grep: fails on committed focused tests
+#          ((test|it|describe).only in *.test.ts). Go t.Skip is fine.
+# Each test job tees its output to a log and uploads it as an artifact on
+# failure (14-day retention) so red runs are debuggable without a re-run.
+# Red here should block merges (branch protection) and deploys (deploy-cp
+# calls this workflow and `needs:` it before deploying). Typecheck/lint/vet
+# live in quality.yml, warning-only.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call: {}
+
+concurrency:
+  # github.workflow is the CALLER's name on workflow_call runs, so a
+  # standalone push run and a deploy-gating run never share a group.
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-guards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: no committed focused tests (.only)
+        # grep exits 1 on no match (= clean for us), 0 on match, >=2 on error.
+        run: |
+          set +e
+          matches=$(grep -rnE --include='*.test.ts' --include='*.spec.ts' --exclude-dir=node_modules --exclude-dir=.claude \
+            '\b(test|it|describe)\.only(\.each)?\s*\(' apps packages hosts verify)
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "Committed focused tests — the rest of the suite silently stops running."
+            echo "Remove .only from:"
+            echo "$matches"
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            exit "$rc" # real grep error
+          fi
+          echo "test-guards: clean"
+
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15 # a hung DB test must not hold the required check for the 6h default
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: platinum
+          POSTGRES_PASSWORD: platinum
+          POSTGRES_DB: platinum_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 } # pinned: 'latest' would let a bun point-release turn the BLOCKING suite red with no repo change
+      - name: apps/api unit + Postgres integration tests
+        working-directory: apps/api
+        # One bun process PER FILE: bun's mock.module is process-global and
+        # leaks across test files in a single run (a partial mock of ./config
+        # or ./db/client in one file breaks real imports in the next). The
+        # files are written hermetic; give each the isolation it assumes.
+        # xargs exits non-zero if any file fails but still runs them all.
+        # pipefail keeps that exit code failing the step through tee.
+        run: |
+          set -o pipefail
+          bun install
+          find src scripts -name '*.test.ts' | sort | xargs -r -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-tests.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-test-logs
+          path: ${{ runner.temp }}/api-tests.log
+          retention-days: 14
+
+  edge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: apps/edge tests
+        working-directory: apps/edge
+        run: |
+          set -o pipefail
+          bun install
+          bun test 2>&1 | tee "$RUNNER_TEMP/edge-tests.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: edge-test-logs
+          path: ${{ runner.temp }}/edge-tests.log
+          retention-days: 14
+
+  sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: sdk-ts unit tests
+        working-directory: packages/sdk-ts
+        run: |
+          set -o pipefail
+          bun install
+          bun test 2>&1 | tee "$RUNNER_TEMP/sdk-tests.log"
+      - name: sdk-py unit tests
+        working-directory: packages/sdk-py
+        run: |
+          set -o pipefail
+          pip install -e '.[test]' 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+          pytest 2>&1 | tee -a "$RUNNER_TEMP/sdk-tests.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-test-logs
+          path: ${{ runner.temp }}/sdk-tests.log
+          retention-days: 14
+
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache: ${{ matrix.module != 'hosts/pt-ka' }} # pt-ka has no go.sum
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: build + test (${{ matrix.module }})
+        working-directory: ${{ matrix.module }}
+        # MODULE_SLUG: artifact names can't contain '/'.
+        run: |
+          set -o pipefail
+          echo "MODULE_SLUG=$(basename '${{ matrix.module }}')" >> "$GITHUB_ENV"
+          go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
+          go test -race ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
+      - name: upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-test-logs-${{ env.MODULE_SLUG }}
+          path: ${{ runner.temp }}/go-tests.log
+          retention-days: 14
