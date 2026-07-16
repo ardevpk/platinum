@@ -3564,6 +3564,29 @@ function Billing({ api, authedAt, canManage, initialSub }) {
 
   // Limits is self-contained (its own fetch) — don't gate it on billing usage.
   if (sub === 'limits') return h(React.Fragment, null, tabBar, h(LimitsPanel, { api, authedAt, canManage }));
+  // Overview (default) — render CreditsPanel IMMEDIATELY so the balance + add-credits
+  // panel (its own parallel fetch) loads without waiting behind the usage roll-up.
+  // The estimated-cost card fills in when usage arrives. This is what made billing
+  // feel slow: the whole page used to block on the usage query first.
+  if (sub === 'overview') {
+    const oTotal = usage ? (usage.total_usd ?? usage.totalUsd ?? 0) : null;
+    const oSince = usage?.since ? new Date(usage.since) : null;
+    return h(React.Fragment, null,
+      tabBar,
+      h(CreditsPanel, { api, authedAt, canManage }),
+      h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
+        h('div', null,
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
+          oTotal == null
+            ? h('div', { className: 'text-zinc-600 text-[15px] py-1' }, err ? '—' : 'loading…')
+            : h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(oTotal).toFixed(4)),
+        ),
+        oSince && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
+          'since ', oSince.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
+      ),
+    );
+  }
+  // Usage sub-tab needs the full usage roll-up.
   if (err) return h(React.Fragment, null, tabBar, h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err));
   if (!usage) return h(React.Fragment, null, tabBar, h('div', { className: 'text-zinc-500 text-[13px]' }, 'loading…'));
 
@@ -3608,19 +3631,9 @@ function Billing({ api, authedAt, canManage, initialSub }) {
     h(BillingByEventTable, { byEvent }),
   );
 
-  // Overview sub-tab (default) — balance + add credits + the running total.
-  return h(React.Fragment, null,
-    tabBar,
-    h(CreditsPanel, { api, authedAt, canManage }),
-    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
-      h('div', null,
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
-        h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(totalUsd).toFixed(4)),
-      ),
-      since && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
-        'since ', since.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
-    ),
-  );
+  // Overview is handled above (before the usage gate) so its credits panel loads
+  // in parallel; nothing else falls through here.
+  return h(React.Fragment, null, tabBar);
 }
 
 // Per-sandbox cost table — sortable, default cost desc. Driven by
@@ -5452,10 +5465,9 @@ function App() {
         h('h1', { className: 'text-[15px] font-medium text-zinc-100' },
           TAB_META[tab]?.[0] ?? tab),
       ),
-      // Settings/form pages (account, org, billing, limits) read in a constrained
-      // column so content isn't stranded across a full-width area with dead
-      // whitespace. Table pages (sandboxes/templates/keys/…) stay full-width.
-      h('div', { className: 'px-8 lg:px-10 py-6' + (['account', 'organization', 'billing', 'apikeys', 'webhooks', 'audit'].includes(tab) ? ' max-w-5xl' : '') },
+      // Only Account (pure profile/password form) keeps a readable column; every
+      // other settings page carries tables/wide content and goes full-width.
+      h('div', { className: 'px-8 lg:px-10 py-6' + (tab === 'account' ? ' max-w-5xl' : '') },
         h(PendingPurchaseWatcher, { api, me, visible: tab === 'billing',
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),
