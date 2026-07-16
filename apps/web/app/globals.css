@@ -340,6 +340,9 @@ select.input {
   display: flex; align-items: center; justify-content: space-between; gap: 1rem;
 }
 .drawer-body { padding: 1.35rem; overflow-y: auto; flex: 1; }
+/* Flush variant: no padding, fills the panel as a flex row so children (e.g. a
+ * details column + an embedded terminal) manage their own layout + scroll. */
+.drawer-body-flush { flex: 1; min-height: 0; overflow: hidden; display: flex; }
 .drawer-foot {
   padding: 1rem 1.35rem; border-top: 1px solid #18181b;
   display: flex; align-items: center; justify-content: flex-end; gap: .65rem;
