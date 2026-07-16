@@ -140,19 +140,7 @@ Guest-filesystem access on `sbx.files` (Python names identical):
 | Search & replace | `files.replace(path, find, replace)` | `POST …/files/replace` |
 | Watch for changes (SSE iterator: `ready`\|`change`\|`heartbeat`) | `files.watch(path)` | `GET …/files/watch` |
 
-### Share
-
-Bulk transfer over virtio-fs on `sbx.share` — works while the sandbox is paused. I/O calls default to a 5-minute timeout.
-
-| Operation | TypeScript | HTTP |
-|---|---|---|
-| Mount info (includes `max_put_bytes`) | `share.info()` | `GET …/share/info` |
-| List / stat | `share.list(path)` / `share.stat(path)` | `GET …/share/list`, `…/share/stat` |
-| Download / upload | `share.get(path)` / `share.put(path, body)` | `GET …/share/get`, `POST …/share/put` |
-| Make directory | `share.mkdir(path)` | `POST …/share/mkdir` |
-| Delete | `share.delete(path, { recursive })` | `DELETE …/share/delete` |
-
-Size limits, path rules, and failure modes for both surfaces live in [exec-files.md](exec-files.md).
+Size limits, path rules, and failure modes for the files surface live in [exec-files.md](exec-files.md).
 
 ### Networking & metrics
 
@@ -228,7 +216,7 @@ Feature-gated: every route 404s when volumes are disabled on the deployment.
 
 ## Use async Python
 
-`AsyncPlatinum` mirrors the sync client method-for-method, including files, share, and the builder:
+`AsyncPlatinum` mirrors the sync client method-for-method, including files and the builder:
 
 ```python
 import asyncio
@@ -359,7 +347,7 @@ openapi-generator-cli generate -i https://api.platinum.dev/openapi.json -g <lang
 ## See also
 
 - **[Quickstart](quickstart.md)** — end-to-end first sandbox
-- **[Exec & files](exec-files.md)** — exec/files/share limits and failure modes
+- **[Exec & files](exec-files.md)** — exec/files limits and failure modes
 - **[Templates](templates.md)** — full declarative builder surface
 - **[Agents](agents.md)** — the MCP server for LLM agents
 - **[Webhooks](webhooks.md)** — event delivery and signature verification

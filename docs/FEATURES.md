@@ -53,7 +53,6 @@ with `failed-start` / `lost` / `migrating` / `resuming` branches. (`apps/api/src
 | **migrate** | `POST /:id/migrate` | Cross-host move; fast path (S3 CAS) or rsync fallback. See §6. |
 | **delete** | `DELETE /:id` | Soft-delete tombstone + capacity release + final billing fragment. |
 | **files** | `GET/PUT/DELETE /:id/files`, `/files/{list,stat,mkdir,find,grep,replace,watch}` | small file ops (`?path=`). watch = SSE; find/grep server-side. |
-| **share (virtio-fs)** | `/:id/share/{get,put,list,stat,mkdir,delete,info}` | Bulk transfer; works while paused. |
 | **expose / unexpose / revoke** | `POST /:id/expose`, `DELETE /:id/expose/:port`, `POST /:id/expose/revoke` | Mints HMAC URL; revoke bumps a per-port generation counter. Returns `{url,port,sandbox_id,token,public}`. |
 | **ssh-keys / egress-policy** | `POST /:id/ssh-keys`, `/:id/egress-policy` | Inject keys; per-sandbox nft egress rules. |
 | **terminal** | `GET /:id/terminal` (WS) | PTY over the guest RPC PTY upgrade. |
@@ -139,11 +138,11 @@ State: `running → migrating → starting → running` (migration.ts).
 ## 8. Host agent — VM runtime, networking, isolation
 
 - **Command loop**: long-poll `commands/poll?max=4` → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected VM death.
-- **VM launch** (`launchCH`): `--seccomp true`, shared-memory + THP (memory-dedup/snapshot), network interface, guest transport, virtio-fs share (skipped for warm-pool snapshots), `--device …iommu=on` per GPU.
+- **VM launch** (`launchCH`): `--seccomp true`, shared-memory + THP (memory-dedup/snapshot), network interface, guest transport, `--device …iommu=on` per GPU.
 - **Per-VM cgroup** (`cgroup.go`, via `systemd-run --scope` in `pt-vms.slice`): `CPUWeight=cpu×100`, `CPUQuota=cpu×100%`, `MemoryMax=ramMb×2+256`, `MemoryHigh=−64`, `TasksMax=1024`; unique unit name avoids systemd deactivation-lag collisions; falls back to bare exec if the slice isn't loaded.
 - **Networking**: `pt-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent network-interface setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).
-- **Guest RPC proxy** (`:18048`): TLS + optional mTLS + Bearer + sandbox-id allowlist; single-RPC, streamed read_file (≤256 MB), PTY upgrade, and a direct `/share` virtio-fs path. Lets the CP run on a separate box.
-- **Startup flow**: CID collision check → template preflight → rootfs clone → inject env into overlay (avoids the ~1 KB kernel-cmdline limit) → network interface → volumes → file share → GPU claim → VM start → fix up the guest socket.
+- **Guest RPC proxy** (`:18048`): TLS + optional mTLS + Bearer + sandbox-id allowlist; single-RPC, streamed read_file (≤256 MB), and PTY upgrade. Lets the CP run on a separate box.
+- **Startup flow**: CID collision check → template preflight → rootfs clone → inject env into overlay (avoids the ~1 KB kernel-cmdline limit) → network interface → volumes → GPU claim → VM start → fix up the guest socket.
 - **Self-heal**: `sweepOrphanCH` (60 s), `sweepOrphanTaps` (5 min), `sweepUnusedTemplateRootfs` (1 h, `PT_TEMPLATE_EVICT_AFTER_HOURS` 72), `recoverRunningVMs` on boot (survives host-agent restart; `KillMode=process`). Memory-dedup tuned aggressively (`ksm.go`).
 
 ---
@@ -181,7 +180,7 @@ State: `running → migrating → starting → running` (migration.ts).
 
 ## 12. SDKs / CLI / MCP
 
-- **sdk-ts**: typed `Platinum` client; `Sandbox` methods (exec/sh/runCode/files/share/expose/fork/snapshot/pause/resume/archive/backup/delete); declarative `Template`/Image builder; `PlatinumError`.
+- **sdk-ts**: typed `Platinum` client; `Sandbox` methods (exec/sh/runCode/files/expose/fork/snapshot/pause/resume/archive/backup/delete); declarative `Template`/Image builder; `PlatinumError`.
 - **sdk-py**: httpx client, `Sandbox`, `ExecResult.check()`.
 - **cli** (`pt …`): health, sandbox create/get/exec/sh/expose/delete, template list.
 - **mcp**: JSON-RPC stdio server, ~32 tools (create/list/exec/run_code/fork/pause/resume/files/find/grep/metrics/template_*). Fails loudly if `PT_TOKEN` unset. **⚠ 3 tools call endpoints that don't exist** — see gaps.
