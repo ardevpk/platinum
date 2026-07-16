@@ -694,7 +694,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
         {/* Quota — current usage vs this org's tier caps */}
         <div className="mt-4 pt-4 border-t border-zinc-900">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-[11px] uppercase tracking-wider text-zinc-500">Usage &amp; limits</span>
+            <span className="text-[11px] uppercase tracking-wider text-zinc-500">Usage</span>
             {quota?.tier
               ? <Chip>{quota.tier} tier</Chip>
               : quotaErr
@@ -856,10 +856,12 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           dropped — this card now just creates or joins. */}
       {showOrg && (
       <Card label="Your organizations">
-        <div className="text-[12px] text-zinc-600 mb-3">
+        <div className="text-[12px] text-zinc-600 mb-4">
           You belong to {orgs.length} organization{orgs.length === 1 ? '' : 's'}. Switch between them from the org menu in the sidebar.
         </div>
-        <div className="flex gap-2 mb-2">
+        {/* Create */}
+        <div className="text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5">Create organization</div>
+        <div className="flex gap-2">
           <input
             value={newOrgName}
             onChange={(e) => setNewOrgName(e.target.value)}
@@ -869,21 +871,25 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
           />
           <button onClick={createOrg} disabled={!newOrgName.trim()} className="btn-secondary">create</button>
         </div>
-        <div className="flex gap-2 pt-2 border-t border-zinc-900 mt-2">
-          <input
-            value={joinCode}
-            onChange={(e) => setJoinCode(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') joinOrg(); }}
-            placeholder="Paste an invite link or code to join an org"
-            className="flex-1 input"
-          />
-          <button onClick={joinOrg} disabled={!joinCode.trim()} className="btn-secondary">join</button>
-        </div>
-        {joinMsg && (
-          <div className={'text-[12px] mt-1 ' + (joinMsg.startsWith('Failed') ? 'text-red-400' : 'text-zinc-400')}>
-            {joinMsg}
+        {/* Join */}
+        <div className="border-t border-zinc-900 pt-3 mt-3">
+          <div className="text-[10px] uppercase tracking-wider text-zinc-600 mb-1.5">Join organization</div>
+          <div className="flex gap-2">
+            <input
+              value={joinCode}
+              onChange={(e) => setJoinCode(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') joinOrg(); }}
+              placeholder="Paste an invite link or code"
+              className="flex-1 input"
+            />
+            <button onClick={joinOrg} disabled={!joinCode.trim()} className="btn-secondary">join</button>
           </div>
-        )}
+          {joinMsg && (
+            <div className={'text-[12px] mt-2 ' + (joinMsg.startsWith('Failed') ? 'text-red-400' : 'text-zinc-400')}>
+              {joinMsg}
+            </div>
+          )}
+        </div>
       </Card>
       )}
 
