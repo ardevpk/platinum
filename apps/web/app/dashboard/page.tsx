@@ -1980,6 +1980,23 @@ function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onDe
 
 // Row-click detail drawer — the full record + every action, so the table itself
 // stays lean (no cpu·live / ip / ports columns cluttering every row).
+// Copy-to-clipboard icon button with a brief "copied ✓" confirmation so it's
+// clear it worked. cursor:pointer comes from the global button rule.
+function CopyBtn({ value }) {
+  const [done, setDone] = useState(false);
+  return h('button', {
+    onClick: (e) => { e.stopPropagation(); try { navigator.clipboard.writeText(String(value)); setDone(true); setTimeout(() => setDone(false), 1200); } catch (_) {} },
+    title: done ? 'copied' : 'copy', 'aria-label': 'copy',
+    className: 'shrink-0 ml-2 ' + (done ? 'text-emerald-500' : 'text-zinc-600 hover:text-zinc-200'),
+  },
+    done
+      ? h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.5, strokeLinecap: 'round', strokeLinejoin: 'round' }, h('path', { d: 'M20 6L9 17l-5-5' }))
+      : h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2 },
+          h('rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }),
+          h('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' })),
+  );
+}
+
 function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onRename, onDelete, act }) {
   const [tab, setTab] = useState('terminal');   // right-pane view: 'terminal' | 'files'
   const running = s.state === 'running';
@@ -1991,15 +2008,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   const fmtStop = (m) => (!m || m <= 0) ? 'disabled' : (m < 60 ? m + 'm' : (m % 60 === 0 ? (m / 60) + 'h' : (m / 60).toFixed(1) + 'h'));
   const fmtDays = (d) => (!d || d <= 0) ? 'disabled' : d + 'd';
 
-  const copyBtn = (val) => val ? h('button', {
-    onClick: (e) => { e.stopPropagation(); try { navigator.clipboard.writeText(String(val)); } catch (_) {} },
-    title: 'copy', 'aria-label': 'copy', className: 'shrink-0 text-zinc-600 hover:text-zinc-200 ml-2',
-  },
-    h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2 },
-      h('rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }),
-      h('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }),
-    ),
-  ) : null;
+  const copyBtn = (val) => val ? h(CopyBtn, { value: val }) : null;
 
   const kv = (label, val, opts) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
     h('span', { className: 'text-zinc-500 shrink-0' }, label),
@@ -2097,7 +2106,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     h('div', { className: 'mt-6' },
       h('div', { className: 'text-[10px] uppercase tracking-wider text-red-400 mb-1' }, 'Danger zone'),
       settingsRow('Delete sandbox', 'Permanently remove this sandbox and its data.',
-        h('button', { className: 'btn-ghost text-[12px] text-red-400 shrink-0', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete')),
+        h('button', { className: 'btn-danger text-[12px] shrink-0', onClick: () => { onDelete(s.id); onClose(); } }, 'Delete')),
     ),
   );
   // bg-zinc-950 (not a raw hex) so it flips to near-white under .pt-light; the
