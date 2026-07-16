@@ -1,0 +1,109 @@
+name: Tests
+
+# The blocking correctness gate — every suite that validates application
+# behavior, on every PR and every push to main:
+#   api  — apps/api unit suite + the 4 Postgres integration tests (claim
+#          concurrency, scheduler placement/region, template resolve) against
+#          a real postgres service. Each integration test creates and drops
+#          its own throwaway table, so no migrations are needed — just a
+#          reachable DATABASE_URL.
+#   edge — apps/edge preview-token suite.
+#   sdk  — sdk-ts + sdk-py offline unit tests (the live e2e files self-skip
+#          without PT_E2E).
+#   go   — host-agent / invm-agent / pt-ka build + tests with -race. Host-only
+#          integration tests self-skip without their env gates
+#          (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, PT_RACE_TEST, PT_TEST_S3_*).
+# Red here should block merges (branch protection) and deploys (deploy-cp
+# calls this workflow and `needs:` it before deploying). Typecheck/lint/vet
+# live in quality.yml, warning-only.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call: {}
+
+concurrency:
+  # github.workflow is the CALLER's name on workflow_call runs, so a
+  # standalone push run and a deploy-gating run never share a group.
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: platinum
+          POSTGRES_PASSWORD: platinum
+          POSTGRES_DB: platinum_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://platinum:platinum@localhost:5432/platinum_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - name: apps/api unit + Postgres integration tests
+        working-directory: apps/api
+        # One bun process PER FILE: bun's mock.module is process-global and
+        # leaks across test files in a single run (a partial mock of ./config
+        # or ./db/client in one file breaks real imports in the next). The
+        # files are written hermetic; give each the isolation it assumes.
+        # xargs exits non-zero if any file fails but still runs them all.
+        run: |
+          bun install
+          find src scripts -name '*.test.ts' | sort | xargs -n1 bun test
+
+  edge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - name: apps/edge tests
+        working-directory: apps/edge
+        run: bun install && bun test
+
+  sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: sdk-ts unit tests
+        working-directory: packages/sdk-ts
+        run: bun install && bun test
+      - name: sdk-py unit tests
+        working-directory: packages/sdk-py
+        run: |
+          pip install -e '.[test]'
+          pytest
+
+  go:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache: ${{ matrix.module != 'hosts/pt-ka' }} # pt-ka has no go.sum
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: build + test (${{ matrix.module }})
+        working-directory: ${{ matrix.module }}
+        run: |
+          go build ./...
+          go test -race ./...
