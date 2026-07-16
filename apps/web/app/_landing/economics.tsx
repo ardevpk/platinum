@@ -1,26 +1,26 @@
 'use client';
 
-// Interactive economics — Platinum vs the field, plus Platinum's own rate card.
-// Two sliders (concurrent sandboxes × hours/month) drive a live monthly-cost
-// comparison. All $/hr are for a 2 vCPU · 4 GB unit, on-demand, published list
-// pricing (Jul 2026), normalized to a running hour.
+// Interactive economics — Platinum vs the sandbox field, plus Platinum's own
+// rate card. Two sliders (concurrent sandboxes × hours/month) drive a live
+// monthly-cost comparison. All $/hr are for a 2 vCPU · 4 GB unit, on-demand,
+// published list pricing (Jul 2026), normalized to a running hour. Verified
+// against each vendor's live pricing page.
 //
-//   Platinum   $0.0168/vCPU·hr + $0.0054/GiB·hr          → 0.0552  (⅓ of Daytona — live billed rate)
-//   Fly.io     performance-2x preset · 4 GB              → 0.0894
-//   AWS Fargate$0.04048/vCPU·hr + $0.004445/GB·hr        → 0.0987
-//   Modal      $0.0000131/core·s + $0.00000222/GiB·s     → 0.1263
-//   E2B        $0.000028/s (2 vCPU) + $0.0000045/GiB·s   → 0.1656
-//   Daytona    $0.0504/vCPU·hr + $0.0162/GiB·hr          → 0.1656
+//   Platinum  $0.0168/vCPU·hr + $0.0054/GiB·hr                       → 0.0552  (exactly ⅓ of Daytona — live billed)
+//   E2B       $0.000014/vCPU·s + $0.0000045/GiB·s                    → 0.1656
+//   Daytona   $0.0504/vCPU·hr + $0.0162/GiB·hr                       → 0.1656
+//   Modal     sandbox tier $0.00003942/core·s (1 core = 2 vCPU)
+//             + $0.00000667/GiB·s                                    → 0.2380  (excl. ≥1.25× region multiplier)
 
 import { useState } from 'react';
 
+// Ordered cheapest → priciest. Direct sandbox competitors only (Fly/Fargate are
+// generic container hosts, not sandbox SDKs — dropped).
 const PROVIDERS: { name: string; rate: number; hero?: boolean }[] = [
   { name: 'Platinum', rate: 0.0552, hero: true },
-  { name: 'Fly.io', rate: 0.0894 },
-  { name: 'AWS Fargate', rate: 0.0987 },
-  { name: 'Modal', rate: 0.1263 },
   { name: 'E2B', rate: 0.1656 },
   { name: 'Daytona', rate: 0.1656 },
+  { name: 'Modal', rate: 0.2380 },
 ];
 
 // Platinum's own rates — billed per second, shown per hour (disk per month).
