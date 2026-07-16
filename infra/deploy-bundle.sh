@@ -152,19 +152,6 @@ if [ -z "\$PT_DBURL" ]; then
 fi
 if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrate" >&2; exit 1; fi
 ( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" /root/.bun/bin/bun src/db/migrate.ts )
-# The hand-written migrations (apps/api/migrations/*.sql) are OUTSIDE the drizzle
-# migrator's tracking (repo rule 5) — apply them here too, or a build that needs
-# one 500s the instant the swap promotes it (the 'sandboxes.name' class of
-# outage). They are idempotent by contract (ADD COLUMN IF NOT EXISTS / DO-guards;
-# db-migrations.yml enforces a clean re-apply), so re-running every deploy is
-# safe and a no-op once applied. bauth_cutover.sql is the one-shot legacy cutover
-# and is never re-applied. Under \`set -e\` a failure here ABORTS before the swap.
-for f in /opt/platinum/apps/api/migrations/*.sql; do
-  [ -e "\$f" ] || continue  # nullglob-safe: skip if the glob matched nothing
-  case "\$f" in */bauth_cutover.sql) continue;; esac
-  echo "  hand migration \$(basename "\$f")"
-  psql "\$PT_DBURL" -v ON_ERROR_STOP=1 -f "\$f"
-done
 
 bash /opt/platinum/infra/cp-swap.sh
 EOF
