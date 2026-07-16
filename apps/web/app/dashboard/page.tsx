@@ -5214,7 +5214,10 @@ function App() {
         h('h1', { className: 'text-[15px] font-medium text-zinc-100' },
           TAB_META[tab]?.[0] ?? tab),
       ),
-      h('div', { className: 'px-8 lg:px-10 py-6' },
+      // Settings/form pages (account, org, billing, limits) read in a constrained
+      // column so content isn't stranded across a full-width area with dead
+      // whitespace. Table pages (sandboxes/templates/keys/…) stay full-width.
+      h('div', { className: 'px-8 lg:px-10 py-6' + (['account', 'organization', 'members', 'billing', 'limits'].includes(tab) ? ' max-w-3xl' : '') },
         h(PendingPurchaseWatcher, { api, me,
           canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin',
           onGranted: () => setAuthedAt(Date.now()) }),
