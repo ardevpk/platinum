@@ -1,30 +1,32 @@
 name: Tests
 
 # The blocking correctness gate — every suite that validates application
-# behavior, on every PR and every push to main:
-#   api  — apps/api unit suite + the 4 Postgres integration tests (claim
-#          concurrency, scheduler placement/region, template resolve) against
-#          a real postgres service. Each integration test creates and drops
-#          its own throwaway table, so no migrations are needed — just a
-#          reachable DATABASE_URL.
+# behavior. Runs on every PR, and once per main push as the workflow_call gate
+# inside deploy-cp.yml (never standalone on push — see the `on:` note below):
+#   api-unit — apps/api pure/mocked tests (*.test.ts, NOT *.int.test.ts). No DB.
+#   api-int  — apps/api integration tests (*.int.test.ts) against a real,
+#              MIGRATED postgres service (the migrate step applies both migration
+#              systems first; the harness warns-and-skips if the DB is down, and
+#              the migrate step reds the job if it can't reach the DB).
 #   edge — apps/edge preview-token suite.
 #   sdk  — sdk-ts + sdk-py offline unit tests (the live e2e files self-skip
 #          without PT_E2E).
-#   go   — host-agent / invm-agent / pt-ka build + tests with -race. Host-only
-#          integration tests self-skip without their env gates
-#          (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, PT_RACE_TEST, PT_TEST_S3_*).
+#   go   — host-agent / invm-agent / pt-ka static build (CGO_ENABLED=0, as
+#          shipped) + tests with -race. Host-only integration tests self-skip
+#          without their env gates (PT_HOST_INTEGRATION, PT_LIVE_SENTRY, …).
 #   test-guards — fast repo grep: fails on committed focused tests
 #          ((test|it|describe).only in *.test.ts). Go t.Skip is fine.
 # Each test job tees its output to a log and uploads it as an artifact on
 # failure (14-day retention) so red runs are debuggable without a re-run.
-# Red here should block merges (branch protection) and deploys (deploy-cp
-# calls this workflow and `needs:` it before deploying). Typecheck/lint/vet
-# live in quality.yml, warning-only.
+# Red here blocks deploys (deploy-cp calls this workflow and `needs:` it before
+# deploying). Typecheck/lint/vet live in quality.yml, warning-only.
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  # No standalone `push: [main]`: on a push to main this suite runs exactly once,
+  # as the workflow_call gate inside deploy-cp.yml (which needs: tests before it
+  # deploys). Running it here too would double every main-push run. PRs cover
+  # pre-merge; nightly.yml re-runs the full suite to catch merge-skew.
   workflow_call: {}
 
 concurrency:
@@ -81,7 +83,11 @@ jobs:
         run: |
           set -o pipefail
           bun install
-          find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -r -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
+          # Guard: a glob/rename slip that matches ZERO files must red this
+          # BLOCKING lane, not pass vacuously (xargs -r would exit 0 on empty).
+          n=$(find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | wc -l)
+          [ "$n" -gt 0 ] || { echo "::error::api-unit matched no test files — a glob or rename slipped"; exit 1; }
+          find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-unit.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -135,7 +141,12 @@ jobs:
         working-directory: apps/api
         run: |
           set -o pipefail
-          find src -name '*.int.test.ts' | sort | xargs -r -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-int.log"
+          # Same roots as api-unit (src scripts) so an int test placed under
+          # scripts/ can't fall through the gap between the two lanes. Guard an
+          # empty match so this BLOCKING lane can't pass vacuously.
+          n=$(find src scripts -name '*.int.test.ts' | wc -l)
+          [ "$n" -gt 0 ] || { echo "::error::api-int matched no *.int.test.ts files — a glob or rename slipped"; exit 1; }
+          find src scripts -name '*.int.test.ts' | sort | xargs -n1 bun test 2>&1 | tee "$RUNNER_TEMP/api-int.log"
       - name: upload test log
         if: failure()
         uses: actions/upload-artifact@v4
@@ -214,7 +225,11 @@ jobs:
         run: |
           set -o pipefail
           echo "MODULE_SLUG=$(basename '${{ matrix.module }}')" >> "$GITHUB_ENV"
-          go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
+          # Shipped host binaries are static (CGO_ENABLED=0 GOOS=linux GOARCH=amd64,
+          # see infra/build-host-binaries.sh) — build the same way so a dep that
+          # drags in cgo fails HERE, not at the health-gated host roll. The race
+          # detector needs cgo, so only the build is static; the test run isn't.
+          CGO_ENABLED=0 go build ./... 2>&1 | tee "$RUNNER_TEMP/go-tests.log"
           go test -race ./... 2>&1 | tee -a "$RUNNER_TEMP/go-tests.log"
       - name: upload test log
         if: failure()
