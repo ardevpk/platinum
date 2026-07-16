@@ -8,7 +8,7 @@
 import { Hono } from 'hono';
 import { db } from '../db/client';
 import { hosts } from '../db/schema';
-import { bauthInvitation, bauthOrganization } from '../auth/schema';
+import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw } from '../audit';
 import { sql, eq } from 'drizzle-orm';
 import { ulid } from 'ulid';
@@ -903,13 +903,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const slug = `${rawSlug.slice(0, 40)}-${ulid().slice(-6).toLowerCase()}`;
       orgId = `org_${ulid()}`;
       await db.insert(bauthOrganization).values({ id: orgId, name: body.orgName!, slug });
+      // Seed the creator as owner. Without this the newly-minted org sits with
+      // zero members until the invitee accepts — and if the invitee accepts as
+      // `member` the org ends up with no owner/admin at all (dead org: no one
+      // can invite others, rename, or delete it). Owner also puts the org in
+      // the creator's sidebar org-switcher so they can navigate to it and
+      // manage it from day one, even before the invitee accepts.
+      await db.insert(bauthMember).values({
+        id: `mem_${ulid()}`, organizationId: orgId,
+        userId: inviterUserId, role: 'owner',
+      });
       orgCreated = true;
       // Audit the org create separately so the timeline shows both events.
       await auditRaw({
         orgId, apiKeyId: auth.apiKeyId, actorUserId: inviterUserId,
         actorType: 'admin_token', action: 'admin.org_created',
         resourceType: 'org', resourceId: orgId, status: 'ok',
-        metadata: { name: body.orgName, slug, reason: 'invite-create' },
+        metadata: { name: body.orgName, slug, reason: 'invite-create', seededOwner: inviterUserId },
       }, { sync: true });
     } else {
       // Verify the target org exists — surface a clean 404 instead of hitting
@@ -1013,7 +1023,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { emailed, emailSkipped } = await sendInviteEmail({
       inviteId: inv.id, orgId: inv.organizationId, email: inv.email,
       role: (inv.role as 'admin' | 'member' | null) ?? 'member',
-      inviterUserId, acceptUrl,
+      inviterUserId, acceptUrl, expiresAt: inv.expiresAt,
     });
     (c as any).set('audited', true);
     await auditRaw({

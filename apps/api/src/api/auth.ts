@@ -17,6 +17,7 @@ import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
 import { emailEnabled } from '../email/client';
+import { renderInviteEmail } from '../email/templates/invite';
 import { createInvite } from '../invites';
 import { orgLimits, cfgJson, K, appsEnabled, volumesEnabled } from '../config';
 
@@ -40,6 +41,27 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       emailEnabled: emailEnabled(),
       oauthProviders,
     });
+  })
+
+  // DEV-ONLY invite-email preview. Renders the invite email HTML with fake
+  // (or query-supplied) data so the operator can iterate on the copy without
+  // actually sending a mail. 404s under PT_PRODUCTION=1 so a prod deploy can
+  // never surface the template layout / brand assets unauthenticated.
+  //
+  // Query params (all optional): ?org=Acme&inviter=Jane&email=you@x.com
+  //                              &role=admin|member&daysLeft=3
+  .get('/invite-email-preview', async (c) => {
+    if (process.env.PT_PRODUCTION === '1') return c.notFound();
+    const daysLeft = Math.max(0, Math.min(30, parseInt(c.req.query('daysLeft') ?? '7', 10)));
+    const { html } = renderInviteEmail({
+      orgName: c.req.query('org') ?? 'Kortix',
+      inviterName: c.req.query('inviter') ?? 'Allen',
+      role: (c.req.query('role') === 'admin' ? 'admin' : 'member'),
+      acceptUrl: (process.env.PT_PUBLIC_APP_ORIGIN ?? 'http://localhost:3011') + '/dashboard?invite=inv_PREVIEW',
+      recipientEmail: c.req.query('email') ?? 'friend@gmail.com',
+      expiresAt: new Date(Date.now() + daysLeft * 24 * 60 * 60 * 1000),
+    });
+    return c.html(html);
   })
 
   // Identity probe — what is the current caller? Used by every dashboard tab
