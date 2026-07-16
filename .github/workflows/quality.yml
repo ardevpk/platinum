@@ -1,0 +1,76 @@
+name: Quality
+
+# Engineering-quality gates — typecheck, lint, vet, fmt. Everything runs on
+# every PR, but every job is continue-on-error (warning-only) until its known
+# debt is burned down — apps/api alone has ~57 pre-existing tsc errors. To
+# flip a gate blocking, delete its continue-on-error line. Correctness tests
+# live in tests.yml and are the blocking suite.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api-typecheck:
+    runs-on: ubuntu-latest
+    continue-on-error: true # ~57 known errors — fix, then remove this line
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - name: tsc --noEmit (apps/api)
+        working-directory: apps/api
+        run: bun install && bunx tsc --noEmit
+
+  edge-typecheck:
+    runs-on: ubuntu-latest
+    continue-on-error: true # 3 known errors (bun-types drift) — fix, then remove this line
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - name: tsc --noEmit (apps/edge)
+        working-directory: apps/edge
+        run: bun install && bunx tsc --noEmit
+
+  web:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: latest }
+      - name: lint + typecheck (apps/web)
+        working-directory: apps/web
+        run: |
+          bun install
+          bun run lint
+          bun run typecheck
+
+  go-quality:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [hosts/host-agent, hosts/invm-agent, hosts/pt-ka]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache: ${{ matrix.module != 'hosts/pt-ka' }} # pt-ka has no go.sum
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: vet + gofmt (${{ matrix.module }})
+        working-directory: ${{ matrix.module }}
+        run: |
+          go vet ./...
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed on:"; echo "$unformatted"; exit 1
+          fi

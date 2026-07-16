@@ -20,6 +20,10 @@ name: Deploy Control Plane
 # Hosts are NOT touched here — they run live VMs and roll via the separate,
 # manual deploy-hosts workflow.
 #
+# Gate: the full correctness suite (tests.yml via workflow_call) must pass
+# before any deploy — including direct pushes that bypassed a PR and manual
+# workflow_dispatch runs. Red tests = no staging deploy, no prod deploy.
+#
 # Required repo config:
 #   secret CP_DEPLOY_SSH_KEY        — deploy key; matching pubkey in each CP node's authorized_keys
 #   STAGING (push to main):
@@ -50,7 +54,11 @@ concurrency:
   cancel-in-progress: false # never interrupt an in-flight blue-green swap
 
 jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
   deploy:
+    needs: tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
