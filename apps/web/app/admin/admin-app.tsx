@@ -2689,7 +2689,7 @@ const OrgPicker = ({ token, mode, setMode, orgId, setOrgId, orgName, setOrgName 
       ` : html`
         <${Input} value=${orgName} onChange=${(e) => setOrgName(e.target.value)}
           placeholder="new org name (e.g. Acme Inc)" autoFocus />
-        <div class="text-[10px] text-zinc-500">a fresh org is created; the invitee becomes its first member on accept.</div>
+        <div class="text-[10px] text-zinc-500">a fresh org is created with you as its owner; the invitee joins with the role above on accept.</div>
       `}
     </div>`;
 };
