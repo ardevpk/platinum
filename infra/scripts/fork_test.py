@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-import concurrent.futures, json, ssl, sys, time, urllib.request
+import concurrent.futures, json, os, ssl, sys, time, urllib.request
 ctx = ssl._create_unverified_context()
-TOKEN='d20b335bfd6764557b1c010e3ba72e1aca5cf4ce6cba2eafc1e4e588bf31f3e3'
+TOKEN=os.environ.get('PT_TOKEN') or sys.exit('set PT_TOKEN (never hardcode a live API token here)')
 HDR={'Authorization':f'Bearer {TOKEN}','Content-Type':'application/json'}
 API='https://api.platinum.dev'
 def req(method, path, body=None, timeout=90):
