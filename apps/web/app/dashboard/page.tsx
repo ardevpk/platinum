@@ -1502,6 +1502,53 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, theme, onSetTheme }) {
 }
 
 // ── sandboxes tab ─────────────────────────────────────────────────
+// ── reusable table multi-select ─────────────────────────────────────
+// Generic, id-keyed row-selection shared by any data-table: a sharp grayscale
+// Checkbox (with indeterminate), a floating SelectionBar for bulk actions, the
+// selection hook, and a bounded-concurrency runner for the bulk ops. Drop the
+// Checkbox into a leading header + row cell, render SelectionBar below the table.
+async function runPool(items, limit, fn) {
+  const q = items.slice();
+  await Promise.all(Array.from({ length: Math.min(limit, q.length) || 0 }, async () => {
+    while (q.length) await fn(q.shift());
+  }));
+}
+
+function useRowSelection() {
+  const [sel, setSel] = useState(() => new Set());
+  const toggle = useCallback((id) => setSel(p => { const n = new Set(p); n.has(id) ? n.delete(id) : n.add(id); return n; }), []);
+  const setAll = useCallback((ids, on) => setSel(p => { const n = new Set(p); ids.forEach(id => on ? n.add(id) : n.delete(id)); return n; }), []);
+  const clear  = useCallback(() => setSel(new Set()), []);
+  return { isSel: (id) => sel.has(id), toggle, setAll, clear, size: sel.size };
+}
+
+function Checkbox({ checked, indeterminate, onChange, label }) {
+  return h('button', {
+    type: 'button', role: 'checkbox',
+    'aria-checked': indeterminate ? 'mixed' : !!checked, 'aria-label': label || 'select',
+    onClick: (e) => { e.stopPropagation(); onChange(); },
+    className: 'w-4 h-4 shrink-0 border flex items-center justify-center transition-colors ' +
+      ((checked || indeterminate) ? 'bg-zinc-100 border-zinc-100 text-black' : 'border-zinc-700 hover:border-zinc-400'),
+  },
+    indeterminate
+      ? h('span', { className: 'w-2 h-0.5 bg-black' })
+      : checked
+        ? h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 3.5, strokeLinecap: 'round', strokeLinejoin: 'round' }, h('path', { d: 'M20 6L9 17l-5-5' }))
+        : null,
+  );
+}
+
+// Floating bulk-action bar — appears while count>0. Bulk actions are children.
+function SelectionBar({ count, onClear, children }) {
+  if (!count) return null;
+  return h('div', { className: 'fixed bottom-6 left-1/2 -translate-x-1/2 z-40 frame bg-zinc-950 flex items-center gap-1 pl-4 pr-2 py-2 text-[13px]' },
+    h('span', { className: 'text-zinc-200 tabular-nums whitespace-nowrap' }, count, ' selected'),
+    h('button', { onClick: onClear, className: 'text-zinc-500 hover:text-zinc-200 px-2 text-[12px]', 'aria-label': 'clear selection' }, '✕'),
+    h('div', { className: 'w-px self-stretch bg-zinc-800 mx-1' }),
+    children,
+  );
+}
+
 function Sandboxes({ api, me, onTerminal, authedAt }) {
   // Pagination + filter state lives here. Refetched whenever any of these
   // change (debounced for the search box so each keystroke doesn't fire).
@@ -1611,6 +1658,30 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       await refresh();
     } catch { /* toasted */ }
   };
+
+  // Multi-select — page-scoped (cleared on page change). Bulk ops run bounded
+  // (≤6) with one summary toast; delete asks once for the whole selection.
+  const sel = useRowSelection();
+  useEffect(() => { sel.clear(); }, [offset]);
+  const bulkAct = async (op) => {
+    const ids = sorted.filter(s => sel.isSel(s.id) && (op === 'resume' ? s.state === 'stopped' : op === 'pause' ? s.state === 'running' : true)).map(s => s.id);
+    if (!ids.length) { sel.clear(); return; }
+    const verb = { resume: 'started', pause: 'stopped' }[op] ?? op;
+    let ok = 0, fail = 0;
+    await runPool(ids, 6, async (id) => { try { await api.post(`/v1/sandboxes/${id}/${op}`, {}); ok++; } catch { fail++; } });
+    toast.success(`${verb} ${ok} sandbox${ok === 1 ? '' : 'es'}${fail ? ` · ${fail} failed` : ''}`);
+    sel.clear(); await refresh();
+  };
+  const bulkDelete = async () => {
+    const ids = sorted.filter(s => sel.isSel(s.id)).map(s => s.id);
+    if (!ids.length) return;
+    if (!await confirm({ title: `Delete ${ids.length} sandbox${ids.length === 1 ? '' : 'es'}?`, body: 'The selected sandboxes and their disks are permanently deleted.', confirmWord: 'delete', confirmLabel: `Delete ${ids.length}`, danger: true })) return;
+    let ok = 0, fail = 0;
+    await runPool(ids, 6, async (id) => { try { await api.del(`/v1/sandboxes/${id}`); ok++; } catch { fail++; } });
+    toast.success(`deleted ${ok} sandbox${ok === 1 ? '' : 'es'}${fail ? ` · ${fail} failed` : ''}`);
+    sel.clear(); await refresh();
+  };
+
   // Optional display label. Mirrors the API's validation (apps/api CreateBody /
   // RenameBody) so the user gets instant feedback before the round-trip. Blank
   // is valid → clears the name (the id is shown again).
@@ -1753,6 +1824,14 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
       h('table', { className: 'w-full data-table' },
         h('thead', { className: 'bg-zinc-950 text-zinc-500' },
           h('tr', null,
+            // Select-all for THIS page; indeterminate when a partial subset is selected.
+            h('th', { className: 'w-9 pl-3', onClick: (e) => e.stopPropagation() },
+              h(Checkbox, {
+                checked: sorted.length > 0 && sorted.every(s => sel.isSel(s.id)),
+                indeterminate: sorted.some(s => sel.isSel(s.id)) && !sorted.every(s => sel.isSel(s.id)),
+                onChange: () => { const all = sorted.length > 0 && sorted.every(s => sel.isSel(s.id)); sel.setAll(sorted.map(s => s.id), !all); },
+                label: 'select all',
+              })),
             // Merged identity col — sorts by name; nameless units last (￿) so named group.
             h(SortTh, { sort, onSort, k: (s) => (s.name ? s.name.toLowerCase() : '￿' + s.id), label: 'sandbox' }),
             h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
@@ -1766,9 +1845,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? h('tr', null, h('td', { colSpan: 9, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
+              ? h('tr', null, h('td', { colSpan: 9, className: 'py-10 text-center' },
                   data.total === 0
                     ? h(EmptyState, {
                         art: EaArt.cube(),
@@ -1783,8 +1862,11 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                 return h('tr', {
                   key: s.id,
                   onClick: () => setDetailFor(s),
-                  className: 'cursor-pointer hover:bg-zinc-900/40',
+                  className: 'cursor-pointer ' + (sel.isSel(s.id) ? 'bg-zinc-900/70' : 'hover:bg-zinc-900/40'),
                 },
+                  // Per-row select — stopPropagation so it doesn't open the drawer.
+                  h('td', { className: 'w-9 pl-3', onClick: (e) => e.stopPropagation() },
+                    h(Checkbox, { checked: sel.isSel(s.id), onChange: () => sel.toggle(s.id), label: 'select ' + s.id })),
                   // Identity — name, or id when unnamed. Full name + id on hover;
                   // clicking the row opens the detail drawer.
                   h('td', { className: 'text-[13px] max-w-[300px]' },
@@ -1840,6 +1922,18 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
     // Hide pagination when there's nothing to page through. Otherwise the
     // empty-state CTA gets a "no rows" line stacked under it.
     data.total > 0 && h(Pager, { total: data.total, offset, limit, has_more: data.has_more, onOffset: setOffset, onLimit: setLimit }),
+
+    // Floating bulk-action bar — counts only rows selected on this page.
+    (() => {
+      const selCount = sorted.filter(s => sel.isSel(s.id)).length;
+      const anyStopped = sorted.some(s => sel.isSel(s.id) && s.state === 'stopped');
+      const anyRunning = sorted.some(s => sel.isSel(s.id) && s.state === 'running');
+      return h(SelectionBar, { count: selCount, onClear: sel.clear },
+        anyStopped && h('button', { className: 'btn-ghost text-[12px]', onClick: () => bulkAct('resume') }, 'Start'),
+        anyRunning && h('button', { className: 'btn-ghost text-[12px]', onClick: () => bulkAct('pause') }, 'Stop'),
+        h('button', { className: 'btn-ghost text-[12px] text-red-400', onClick: bulkDelete }, 'Delete'),
+      );
+    })(),
 
     portsFor && h(PortsModal, { api, sandbox: portsFor, onClose: () => setPortsFor(null), onChange: refresh }),
     snapsFor && h(SnapshotsModal, { api, sandbox: snapsFor, onClose: () => setSnapsFor(null) }),
