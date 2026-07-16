@@ -1358,7 +1358,7 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 }
 
 // ── sidebar ────────────────────────────────────────────────────────
-function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, theme, onSetTheme }) {
+function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, onSetTheme }) {
   // Nav is grouped so the (now longer) list doesn't read as one crowded column.
   // Each group is [HEADER, [[hashKey, label], …]]. Compute / Developers / Team /
   // Billing / Account mirror how the sections relate conceptually.
@@ -1397,6 +1397,14 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, theme, onSetTheme }) {
   const orgs = me?.orgs ?? [];
   const activeOrg = orgs.find(o => o.id === me?.activeOrgId);
   const [orgMenuOpen, setOrgMenuOpen] = useState(false);
+  const [creatingOrg, setCreatingOrg] = useState(false);   // inline "+ Create organization" input in the dropdown
+  const [newOrgName, setNewOrgName] = useState('');
+  const submitCreateOrg = async () => {
+    const n = newOrgName.trim();
+    if (!n) return;
+    setCreatingOrg(false); setNewOrgName(''); setOrgMenuOpen(false);
+    await onCreateOrg?.(n);
+  };
   // Click-outside to close — without this, the popover stays open until you
   // click the toggle again, which is jarring after a switch.
   const orgMenuRef = React.useRef(null);
@@ -1453,8 +1461,28 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, theme, onSetTheme }) {
               ? h('span', { className: 'text-brand-500 ml-2' }, '●')
               : h('span', { className: 'text-zinc-600 text-[10px] uppercase ml-2' }, o.role),
           )),
-          // Pure org switcher — account/sign-out live in the sidebar footer + the
-          // Account nav item, not in here.
+          // + Create organization — the ONLY way to make a new org (the settings
+          // page has no create/join; joining is via a shared invite link).
+          h('div', { className: 'border-t border-zinc-900 mt-1 pt-1' },
+            creatingOrg
+              ? h('div', { className: 'px-2 py-1 flex gap-1.5 items-center' },
+                  h('input', {
+                    autoFocus: true, value: newOrgName,
+                    onChange: (e) => setNewOrgName(e.target.value),
+                    onKeyDown: (e) => { if (e.key === 'Enter') submitCreateOrg(); if (e.key === 'Escape') { setCreatingOrg(false); setNewOrgName(''); } },
+                    placeholder: 'Organization name', className: 'input flex-1',
+                    style: { height: '1.85rem', fontSize: '12px' },
+                  }),
+                  h('button', { onClick: submitCreateOrg, disabled: !newOrgName.trim(), className: 'btn-secondary', style: { height: '1.85rem', fontSize: '11px', padding: '0 .6rem' } }, 'create'),
+                )
+              : h('button', {
+                  onClick: (e) => { e.stopPropagation(); setCreatingOrg(true); },
+                  className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100',
+                },
+                  h('span', { className: 'w-3 text-center text-[14px] leading-none' }, '+'),
+                  h('span', null, 'Create organization'),
+                ),
+          ),
         ),
       ),
     ),
@@ -5290,6 +5318,19 @@ function App() {
       }
     }
   }, [api, refreshMe]);
+  // Create org from the sidebar org-switcher (the only create entry point now).
+  const createOrg = useCallback(async (name) => {
+    const n = (name || '').trim();
+    if (!n) return;
+    try {
+      const r = await api.post('/v1/auth/orgs', { name: n });
+      if (r?.id) {
+        try { await api.post('/v1/auth/orgs/switch', { orgId: r.id }, { quiet: true }); } catch { /* stays on current org */ }
+        toast.success(`Switched to ${r.name || n}`);
+        setAuthedAt(Date.now());
+      }
+    } catch (e) { /* useApi already toasts */ }
+  }, [api]);
 
   // Auto-accept a share link (`?invite=inv_…`). Fires once we're authed; if the
   // visitor isn't signed in yet the Login gate shows first and this runs right
@@ -5372,7 +5413,7 @@ function App() {
 
   return h(ChartThemeCtx.Provider, { value: resolvedTheme },
     h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
-    h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg, theme, onSetTheme: setTheme }),
+    h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, theme, onSetTheme: setTheme }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
         className: 'px-8 lg:px-10 h-14 flex items-center gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',
