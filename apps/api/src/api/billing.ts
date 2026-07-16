@@ -26,6 +26,8 @@ import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing
 import { getUsageLimits, setUsageLimits } from '../spendLimits';
 import { getUserLimit, setUserLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { err } from '../apiError';
+import { rateAllow } from '../rateLimit';
+import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
@@ -84,6 +86,22 @@ function canManageBilling(auth: AuthCtx): boolean {
   return auth.role === 'admin' || auth.orgRole === 'owner' || auth.orgRole === 'admin';
 }
 
+// ── checkout-session status helpers ────────────────────────────────────────
+// 5s per-session cache for the Stripe retrieve: N tabs / members polling one
+// session collapse to ≤1 upstream call per TTL (poll cadence never needs
+// fresher). Values are role-agnostic; resume_url is redacted per caller below.
+const ckCache = new Map<string, { body: any; exp: number }>();
+
+// resume_url is a live Stripe Checkout capability (bearer link) — members can
+// see honest status but only owners/admins get the resume handle.
+function redactForRole(body: any, auth: AuthCtx): any {
+  if (body?.resume_url && !canManageBilling(auth)) {
+    const { resume_url, ...rest } = body;
+    return rest;
+  }
+  return body;
+}
+
 export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .get('/account', async (c) => {
@@ -126,6 +144,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/checkout', async (c) => {
     const auth = c.get('auth');
     if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only — members cannot add credits');
+    // Session creation is two Stripe API calls; unthrottled, one org could
+    // burn the account-wide Stripe rate budget (429s would then starve the
+    // webhook + other orgs' checkouts). ~1 create/12s sustained, burst 5 —
+    // far above any human buying flow.
+    if (!rateAllow(`ckout:${auth.orgId}`, 1 / 12, 5)) {
+      return err(c, 429, 'rate_limited', 'too many checkout attempts — try again shortly');
+    }
     const body = z.object({
       pack_id: z.string().optional(),
       amount_usd: z.number().positive().optional(),
@@ -187,13 +212,17 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           metadata: { org_id: auth.orgId, pack_id: metaPackId },
         },
         // Land the user back on the Billing tab specifically — the dashboard
-        // reads location.hash to select the tab, so #billing pre-selects it;
-        // the ?billing= query param drives the toast + refresh inside
-        // CreditsPanel (dashboard/page.tsx). Without the hash, buyers were
-        // dropped on the default 'sandboxes' tab and had to click to Billing
-        // to see their new balance.
-        success_url: `${origin}/dashboard?billing=success#billing`,
-        cancel_url: `${origin}/dashboard?billing=cancel#billing`,
+        // reads location.hash to select the tab, so #billing pre-selects it.
+        // {CHECKOUT_SESSION_ID} is a LITERAL Stripe substitutes server-side:
+        // the returning browser carries its own cs_… id, which the dashboard's
+        // pending-purchase watcher polls against GET /checkout-session/:id
+        // until the webhook's grant is OBSERVED in the ledger — the redirect
+        // itself asserts nothing (it used to fire a premature "credits added"
+        // toast off the untrusted query param). cancel_url carries it too so
+        // the cancel toast only fires for a checkout this browser really
+        // started (forged/stale ?billing=cancel is ignored).
+        success_url: `${origin}/dashboard?billing=pending&cs={CHECKOUT_SESSION_ID}#billing`,
+        cancel_url: `${origin}/dashboard?billing=cancel&cs={CHECKOUT_SESSION_ID}#billing`,
       });
       url = session.url;
     } catch (e: any) {
@@ -207,6 +236,110 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const limit = c.req.query('limit') ? parseInt(c.req.query('limit')!) : undefined;
     return c.json({ ledger: await getLedger(auth.orgId, limit) });
+  })
+
+  // ── checkout-session status ────────────────────────────────────────────
+  // Read-only truth for the post-checkout "processing" UI. The dashboard's
+  // pending-purchase watcher polls this after Stripe redirects back with
+  // ?cs={CHECKOUT_SESSION_ID}. STRICTLY read-only: the webhook remains the
+  // ONLY code path that grants credits — a grant-if-missing "self-heal" here
+  // cannot share the webhook's idempotency domain (it keys on event.id, which
+  // a poller can never know) and double-grants during blue-green overlap.
+  //
+  // States:
+  //   granted       — ledger row exists (webhook landed). Terminal, honest.
+  //   processing    — Stripe says paid, ledger row not yet visible (webhook
+  //                   in flight / retrying). Keep polling.
+  //   pending_async — session complete but unpaid via a slow rail. Poll slow.
+  //   open          — buyer never finished; session still resumable (24h).
+  //                   resume_url only for owner/admin (it's a live checkout
+  //                   capability — don't hand it to plain members).
+  //   expired       — abandoned; no charge.
+  //   unknown       — Stripe unreachable; client keeps polling, asserts nothing.
+  //
+  // Member-readable like /ledger (the shared-tab return case); org-scoped by
+  // the ledger WHERE and by refusing to expose foreign sessions: a cs id from
+  // another org falls through the ledger miss into the Stripe lookup, whose
+  // metadata.org_id is then required to match. Per-caller rate-limited and
+  // the Stripe retrieve is cached ~5s per session so N tabs collapse to ≤1
+  // upstream call per TTL.
+  .get('/checkout-session/:id', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    // Real ids look like cs_test_a1B2… / cs_live_a1B2… — the underscore AFTER
+    // the mode prefix is load-bearing (an audit of an earlier draft caught a
+    // no-underscore regex that rejected 100% of genuine sessions).
+    if (!/^cs_[A-Za-z0-9_]{8,250}$/.test(id)) {
+      return err(c, 404, 'not_found', 'unknown checkout session');
+    }
+    if (!rateAllow(`ckstat:${auth.orgId}`, 5, 20)) {
+      return err(c, 429, 'rate_limited', 'too many status checks — slow down');
+    }
+
+    // 1) Ledger first — no Stripe call once granted. Time-bounded so the scan
+    // rides the org/created_at index (a pending checkout is never older than
+    // Stripe's 24h session + 72h retry ladder; 7d is generous).
+    const [row] = await db.execute(sql`
+      SELECT amount_micros, created_at FROM credit_ledger
+       WHERE org_id = ${auth.orgId} AND type = 'purchase'
+         AND metadata->>'checkout_session' = ${id}
+         AND created_at > now() - interval '7 days'
+       ORDER BY created_at DESC LIMIT 1
+    `) as any[];
+    if (row) {
+      return c.json({
+        state: 'granted',
+        amount_usd: Number(row.amount_micros) / 1_000_000,
+        granted_at: row.created_at,
+      });
+    }
+
+    // 2) Stripe truth, cached. Short timeout + no SDK retries: during a Stripe
+    // brownout (exactly when webhooks are also late) polls must fail FAST to
+    // 'unknown', not pile up 80s-deep on the CP.
+    const cached = ckCache.get(id);
+    if (cached && cached.exp > Date.now()) return c.json(redactForRole(cached.body, auth));
+    let s: any;
+    try {
+      s = await getStripe().checkout.sessions.retrieve(id, {}, { timeout: 5000, maxNetworkRetries: 0 });
+    } catch (e: any) {
+      if (e?.code === 'resource_missing') return err(c, 404, 'not_found', 'unknown checkout session');
+      console.warn(`[billing] checkout-session retrieve failed for ${id}: ${e?.message ?? e}`);
+      return c.json({ state: 'unknown' });   // client keeps polling, asserts nothing
+    }
+    // Cross-org probe guard: sessions carry org_id in server-authored metadata.
+    if (s?.metadata?.org_id && s.metadata.org_id !== auth.orgId) {
+      return err(c, 404, 'not_found', 'unknown checkout session');
+    }
+    let body: any;
+    if (s.status === 'complete' && s.payment_status === 'paid') {
+      body = { state: 'processing' };
+      // Ops backstop: paid >10 min with no grant means the webhook is losing —
+      // rotated signing secret, broken endpoint. Audit it (deduped hourly per
+      // session by the WHERE NOT EXISTS) so an operator sees it before the
+      // customer does.
+      const paidAgeS = Math.floor(Date.now() / 1000) - Number(s.created ?? 0);
+      if (paidAgeS > 600) {
+        await db.execute(sql`
+          INSERT INTO audit_events (id, org_id, action, resource_type, resource_id, metadata, actor_type, status, created_at)
+          SELECT ${'ae_' + ulid()}, ${auth.orgId}, 'billing.grant_delayed', 'checkout_session', ${id},
+                 ${JSON.stringify({ paid_age_s: paidAgeS })}::jsonb, 'system', 'error', now()
+          WHERE NOT EXISTS (
+            SELECT 1 FROM audit_events
+             WHERE action = 'billing.grant_delayed' AND resource_id = ${id}
+               AND created_at > now() - interval '1 hour')
+        `).catch(() => {});
+      }
+    } else if (s.status === 'complete') {
+      body = { state: 'pending_async' };
+    } else if (s.status === 'open') {
+      body = { state: 'open', resume_url: s.url ?? null };
+    } else {
+      body = { state: 'expired' };
+    }
+    ckCache.set(id, { body, exp: Date.now() + 5_000 });
+    if (ckCache.size > 5_000) ckCache.clear();   // crude bound; refill is one retrieve each
+    return c.json(redactForRole(body, auth));
   })
 
   .post('/auto-topup', async (c) => {
