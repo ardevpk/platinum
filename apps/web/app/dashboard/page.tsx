@@ -3540,14 +3540,19 @@ function Billing({ api, authedAt, canManage, initialSub }) {
   const [usage, setUsage] = useState(null);
   const [bySandbox, setBySandbox] = useState(null);
   const [err, setErr] = useState('');
+  // The usage roll-up is light and needed by BOTH Overview (estimated cost) and
+  // Usage (stat grid) — fetch on open. The per-sandbox breakdown (up to 200 rows)
+  // is only shown on the Usage sub-tab, so fetch it LAZILY the first time that tab
+  // is opened rather than on every Billing open — that's what made billing slow.
   useEffect(() => {
     setUsage(null);
     setBySandbox(null);
     api.get('/v1/billing/usage').then(setUsage).catch(e => setErr(String(e?.message || e)));
-    // Per-sandbox breakdown ("which of my sandboxes cost what"). Same events,
-    // grouped by sandbox_id server-side — one indexed aggregate, no overhead.
-    api.get('/v1/billing/usage?group=sandbox&limit=200').then(setBySandbox).catch(() => {});
   }, [api, authedAt]);
+  useEffect(() => {
+    if (sub !== 'usage' || bySandbox) return;
+    api.get('/v1/billing/usage?group=sandbox&limit=200').then(setBySandbox).catch(() => {});
+  }, [api, authedAt, sub, bySandbox]);
 
   // Sub-tabs — same look as the sandbox detail panel's right-pane tabs. Only one
   // section shows at a time so Billing isn't an overwhelming stack.
