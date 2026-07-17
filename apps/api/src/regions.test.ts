@@ -9,9 +9,10 @@ import {
 } from './regions';
 import { DEFAULT_REGIONS } from './regionsDefault';
 
-// The datacenters live in prod TODAY (hosts.region). If a new DC is added it
-// MUST be mapped into a public region here, or public-region placement skips it.
-const LIVE_DATACENTERS = ['fr-par', 'waw-3', 'nl-ams'];
+// The datacenters live hosts report TODAY (hosts.region): fr-par = the EU dev
+// box, nl-ams = the prod cluster. If a new DC is added it MUST be mapped into a
+// public region here, or public-region placement skips it.
+const LIVE_DATACENTERS = ['fr-par', 'nl-ams'];
 
 test('every public region maps to ≥1 datacenter', () => {
   for (const { key, datacenters } of listRegions()) {
@@ -39,12 +40,21 @@ test('a public region pools >1 DC so capacity falls back (the QA #6 fix)', () =>
   // places on the sibling instead of 503ing.
   const dcs = resolveRegionToDatacenters('eu-west')!;
   expect(dcs).toContain('fr-par');
-  expect(dcs).toContain('waw-3');
+  expect(dcs).toContain('nl-ams');
   expect(dcs.length).toBeGreaterThan(1);
 });
 
 test('normalizeToPublicRegion lifts a legacy DC pin to its public region (enables fallback)', () => {
-  expect(normalizeToPublicRegion('waw-3')).toBe('eu-west'); // template pinned to a DC → whole region
+  expect(normalizeToPublicRegion('nl-ams')).toBe('eu-west'); // template pinned to a DC → whole region
   expect(normalizeToPublicRegion('eu-west')).toBe('eu-west');
   expect(normalizeToPublicRegion('nope')).toBeNull();
+});
+
+test('us-east is a ready-to-arm preset: known region, resolves to itself, self-tag matches', () => {
+  expect(isPublicRegion('us-east')).toBe(true);              // valid create param
+  expect(resolveRegionToDatacenters('us-east')).toEqual(['us-east']);
+  // A host that registers with the region preset directly (installer default)
+  // must place: the preset key is in its own datacenter list.
+  expect(resolveRegionToDatacenters('eu-west')).toContain('eu-west');
+  expect(publicRegionForDatacenter('eu-west')).toBe('eu-west');
 });

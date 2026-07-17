@@ -44,7 +44,7 @@ The full create body:
   "ram_mb":            256,              // 128-32768
   "disk_gb":           2,                // 1-100; grow-only after create
   "gpus":              0,                // 0-8; needs the org gpu_enabled flag (403 otherwise)
-  "region":            "fr-par",         // GET /v1/regions lists valid values
+  "region":            "eu-west",       // GET /v1/regions lists valid values
   "env":               { "OPENAI_API_KEY": "sk-…" },
   "language":          "python",         // run-code default: python | bash | sh | node
   "auto_stop_minutes": 30,
