@@ -42,6 +42,9 @@
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
 import { sql } from './db/client';
+import { PT_REGION } from './cpRegion';
+
+export { PT_REGION };
 
 const TTL_MS = 30_000;
 const RENEW_MS = 10_000;
@@ -155,11 +158,6 @@ export function createLeader(scope: string): Leader {
 // Unset ⇒ single-region legacy: regionLeader === globalLeader, so ALL singletons
 // run on one elected CP exactly as before. Also accept a legacy
 // PT_LEADER_SCOPE='region:<x>' as the region source for backwards-compat.
-export const PT_REGION =
-  (process.env.PT_REGION
-    ?? (process.env.PT_LEADER_SCOPE?.startsWith('region:') ? process.env.PT_LEADER_SCOPE.slice('region:'.length) : ''))
-    .trim();
-
 export const globalLeader: Leader = createLeader('global');
 export const regionLeader: Leader = PT_REGION ? createLeader(`region:${PT_REGION}`) : globalLeader;
 
