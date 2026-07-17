@@ -3,6 +3,7 @@
 // public region (an orphaned DC's hosts can't be reached via the public region
 // API — exactly the leak/fallback gap this replaced). Run: `bun test src/regions.test.ts`.
 import { test, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import {
   resolveRegionToDatacenters, listRegions,
   normalizeToPublicRegion, publicRegionForDatacenter, isPublicRegion, isKnownDatacenter,
@@ -57,4 +58,49 @@ test('us-east is a ready-to-arm preset: known region, resolves to itself, self-t
   // must place: the preset key is in its own datacenter list.
   expect(resolveRegionToDatacenters('eu-west')).toContain('eu-west');
   expect(publicRegionForDatacenter('eu-west')).toBe('eu-west');
+});
+
+test('every preset self-references its own key (a host can register AS the region)', () => {
+  // The installer tags new hosts with the PUBLIC region (e.g. eu-west), so the
+  // scheduler's `region = ANY(datacenters)` filter only matches if each region
+  // pools its own key. This is the invariant that makes preset-registration
+  // work — a region added WITHOUT it would silently place nothing.
+  for (const { key, datacenters } of listRegions()) {
+    expect(datacenters, `region ${key} must self-reference so preset-tagged hosts place`).toContain(key);
+  }
+});
+
+test('the removed fictional datacenters are gone and stay gone', () => {
+  // waw-3 / pl-waw / per-DC zone codes never had a host — guard against a
+  // silent reintroduction of slop into the placement map.
+  for (const ghost of ['waw-3', 'pl-waw', 'pl-waw-1', 'fr-par-1', 'fr-par-3', 'nl-ams-1']) {
+    expect(isKnownDatacenter(ghost), `${ghost} is fiction — must not be a known datacenter`).toBe(false);
+    expect(resolveRegionToDatacenters(ghost), `${ghost} must not resolve to a placement set`).toBeNull();
+  }
+});
+
+test('the two launch presets exist with stable keys + labels', () => {
+  const byKey = Object.fromEntries(listRegions().map((r) => [r.key, r.label]));
+  expect(byKey['eu-west']).toBe('EU West');
+  expect(byKey['us-east']).toBe('US East');   // the ready-to-arm EU→US expansion preset
+});
+
+test('every real host datacenter + preset key maps back to its public region', () => {
+  expect(publicRegionForDatacenter('fr-par')).toBe('eu-west');   // dev box
+  expect(publicRegionForDatacenter('nl-ams')).toBe('eu-west');   // prod cluster
+  expect(publicRegionForDatacenter('eu-west')).toBe('eu-west');  // preset-tagged host
+  expect(publicRegionForDatacenter('us-east')).toBe('us-east');
+});
+
+test('installer /install.sh defaults new hosts to a real public-region preset', () => {
+  // Reads the install script embedded in server.ts and asserts every PT_REGION
+  // default it hardcodes is a VALID public region — the exact class of bug this
+  // change fixed (hosts silently defaulting to the fictional fr-par DC). Pure
+  // text read of the sibling module; no app boot.
+  const src = readFileSync(`${import.meta.dir}/server.ts`, 'utf8');
+  const defaults = [...src.matchAll(/PT_REGION:-([a-z0-9-]+)/g)].map((m) => m[1]);
+  expect(defaults.length, 'expected the install script to hardcode a PT_REGION default').toBeGreaterThan(0);
+  for (const d of defaults) {
+    expect(isPublicRegion(d), `installer default region '${d}' is not a public-region preset`).toBe(true);
+  }
 });
