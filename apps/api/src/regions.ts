@@ -15,8 +15,19 @@
 // and stays SYNCHRONOUS — the scheduler hot path is unchanged.
 import { DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
 import { cfgJson, K } from './config';
+import { PT_REGION } from './leader';
 
 export type { RegionDef };
+
+// The datacenters THIS control plane's region owns, resolved from PT_REGION, or
+// null = manage ALL hosts (single-region / legacy CP). Region-scoped singletons
+// (reconciler, host-reachability probe) filter their host/sandbox queries through
+// this so a US CP never probes/reaps/reschedules EU hosts and vice-versa. On a
+// single-region deploy PT_REGION is unset → null → no filter → identical to today.
+export function myDatacenters(): string[] | null {
+  if (!PT_REGION) return null;
+  return resolveRegionToDatacenters(PT_REGION);
+}
 
 // The current map: the live app_config value, or the code default if unset/empty.
 // The empty-object guard means an admin can't accidentally break ALL placement by
