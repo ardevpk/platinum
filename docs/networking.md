@@ -4,7 +4,7 @@ title: Networking
 description: Expose ports with signed preview URLs, revoke access, and control egress per sandbox.
 ---
 
-Every sandbox has its own IP behind NAT. You expose guest ports through signed preview URLs and restrict outbound traffic with a per-sandbox egress policy.
+Every sandbox has its own IP behind NAT.
 
 Self-hosting note: sandboxes sit on the host bridge `pt-br0` (`10.42.0.0/16`, NAT'd via nftables masquerade). Keep that range off your LAN and write host firewall rules against it if you need to fence bridge traffic.
 
@@ -44,7 +44,7 @@ Response:
 - `ttl_seconds` is 1..31536000, default 86400 (1 day). `0` is not "no expiry" — it is rejected with `400 {"error":"invalid request body","code":"bad_request"}` (`too_small` in `issues[]`).
 - `public: true` drops the token: anyone with the URL can reach the port.
 - Re-calling `/expose` on the same port mints a fresh token with a new expiry.
-- Ports exposed at create time via the `expose` field ([Quickstart](quickstart.md)) are readable with `sbx.exposedUrl(port)` (Python: `sbx.exposed_url(port)`).
+- Ports exposed at create time via the `expose` field ([Quickstart](/docs/quickstart)) are readable with `sbx.exposedUrl(port)` (Python: `sbx.exposed_url(port)`).
 
 ## Preview URLs and tokens
 
@@ -133,5 +133,5 @@ From inside a sandbox you can reach the internet (NAT'd, subject to your egress 
 
 ## See also
 
-- **[Templates](templates.md)** — bake services into the rootfs that start on boot
-- **[Persistence](persistence.md)** — exposed ports survive pause/resume; auto-resume wakes a stopped sandbox
+- **[Templates](/docs/templates)** — bake services into the rootfs that start on boot
+- **[Persistence](/docs/persistence)** — exposed ports survive pause/resume; auto-resume wakes a stopped sandbox

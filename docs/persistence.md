@@ -4,9 +4,7 @@ title: Persistence
 description: Stop/start, snapshot, clone/fork, archive, backup — what survives what.
 ---
 
-Persistence is every way a sandbox outlives the current request: stop/start,
-disk snapshots with restore/clone/fork, S3 archive, and automatic backup. The
-[summary table](#what-survives-what) shows what each one preserves.
+The [summary table](#what-survives-what) shows what each mechanism preserves.
 
 ## Stop and start
 
@@ -249,6 +247,6 @@ keys get `403 forbidden — migration is an operator (admin) action`.
 
 ## See also
 
-- **[Sandboxes](sandboxes.md)** — `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`
-- **[Exec & files](exec-files.md)** — running commands and moving files in and out
-- **[Networking](networking.md)** — exposed-port URLs survive pause/resume and trigger auto-resume
+- **[Sandboxes](/docs/sandboxes)** — `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`
+- **[Exec & files](/docs/exec-files)** — running commands and moving files in and out
+- **[Networking](/docs/networking)** — exposed-port URLs survive pause/resume and trigger auto-resume

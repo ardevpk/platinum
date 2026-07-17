@@ -154,6 +154,6 @@ for `stateful-<templateId>`.
 
 ## See also
 
-- **[Templates](templates.md)** — the build routes capture rides on
-- **[Persistence](persistence.md)** — why warm-origin sandboxes stop disk-only
-- **[Exec & files](exec-files.md)** — verify warmth or inspect `/etc/pt-env` in-guest
+- **[Templates](/docs/templates)** — the build routes capture rides on
+- **[Persistence](/docs/persistence)** — why warm-origin sandboxes stop disk-only
+- **[Exec & files](/docs/exec-files)** — verify warmth or inspect `/etc/pt-env` in-guest

@@ -27,7 +27,7 @@ curl -X POST $PT_API_URL/v1/sandboxes \
 Validation is fail-closed. An unknown runtime returns `400` with the registered keys:
 
 ```json
-{ "error": "unknown runtime 'bogus'", "known": ["microvm", "wasm"], "code": "bad_request" }
+{ "error": "unknown runtime 'bogus'", "known": ["microvm", "wasm"] }
 ```
 
 A registered-but-`planned` runtime returns `501` — it is never silently booted as a microVM:
@@ -36,7 +36,7 @@ A registered-but-`planned` runtime returns `501` — it is never silently booted
 { "error": "runtime 'wasm' is registered but not yet supported", "code": "runtime_not_implemented" }
 ```
 
-Branch on `code`, not the error string.
+The `501` carries a stable `code` (`runtime_not_implemented`) — branch on that. The `400` returns only `error` and `known`.
 
 ## List runtimes
 
@@ -97,15 +97,7 @@ sandbox (identity)  →  runtime (kind)  →  backend (executor)  →  runner-on
 - **Backend** — the executor contract (`SandboxBackend` in `src/backends.ts`): provision/start/stop/destroy plus a `GuestChannel` with `exec`, `ping`, `readFile`, `writeFile`. The `BACKENDS` registry is deliberately empty — microVM execution still goes through the existing host-command protocol, not a backend implementation.
 - **Runner / host** — a host advertises the runner kinds it can execute via `hosts.metadata.runnerKinds` (absent → `['microvm']`).
 
-Three seams are declared but not yet wired:
-
-- `hostSupportsRuntime` is **not** consulted by `schedule()` — placement is not runtime-aware.
-- `/snapshot` and `/resize` do not gate on declared capabilities.
-- Flipping a runtime to `available` without hosts advertising its runner kind would strand every create — wire the scheduler filter first.
-
-Adding a runtime needs no schema change: `sandboxes.runtime` already carries the kind (default `microvm`). The steps are: fill the `RUNTIMES` entry and flip `status`, implement and register a `SandboxBackend`, have capable hosts advertise the runner kind, filter placement through `hostSupportsRuntime`, and gate capability-specific routes on `runtimeCapabilities`. Until the status flips, create returns `501`.
-
 ## See also
 
-- **[Sandboxes](sandboxes.md)** — `POST /v1/sandboxes` and lifecycle
-- **[Exec and files](exec-files.md)** — the guest-facing API a backend fulfils
+- **[Sandboxes](/docs/sandboxes)** — `POST /v1/sandboxes` and lifecycle
+- **[Exec and files](/docs/exec-files)** — the guest-facing API a backend fulfils

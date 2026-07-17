@@ -14,7 +14,7 @@ Five ways to build one:
 - **from a git repository** — `POST /v1/templates/from-git`
 - **inline** on `POST /v1/sandboxes` — build + boot in one call
 
-The always-available `pt-base` template ships busybox only — no Python, no package manager. For anything beyond busybox, build from an image like `python:3.13-slim`.
+The always-available `pt-base` template ships `python3`, `curl`, `bash`, and coreutils on Alpine — but not `node`. For a different stack, build from an image like `python:3.13-slim`.
 
 Every build endpoint returns `202` with a `tpl_<ULID>` and builds asynchronously: `building → ready | failed`. Rebuilding a name your org already owns is idempotent: the API adopts the existing row and returns `200` (ready) or `202` (building) with `{ "id", "name", "state", "existing": true }`. The collision check also matches global templates, so you cannot claim a name like `pt-base`. `failed` and `deprecated` rows never block a rebuild.
 
@@ -35,7 +35,7 @@ curl -X POST $PT_API_URL/v1/templates/from-image \
   }'
 ```
 
-Accepted fields: `name`, `image`, `entrypoint?`, `version?`, `default_cpu?`, `default_ram_mb?`, `default_disk_gb?`, `size_mb?`, `region?`, plus the `capture*` fields for [stateful templates](stateful-templates.md).
+Accepted fields: `name`, `image`, `entrypoint?`, `version?`, `default_cpu?`, `default_ram_mb?`, `default_disk_gb?`, `size_mb?`, `region?`, plus the `capture*` fields for [stateful templates](/docs/stateful-templates).
 
 > **Warning: there is no `env` field.** Unknown keys are silently stripped — an `"env": {…}` in the body is discarded with no error. To bake environment variables, use the SDK builder's `.env()` step, or pass `env_vars` at sandbox create.
 
@@ -117,7 +117,7 @@ Base-image factories: `fromImage(ref)`, `fromPythonImage`, `fromNodeImage`, `fro
 
 `build()` queues the build, then polls every 3 s (default wait 5 minutes; `wait_ms: 0` fires and returns `state: "building"`). A failed build returns `state: "failed"` with `build_logs`. A build that outlives the wait **throws `PlatinumTimeoutError`** — the build keeps running server-side; poll `templates.get(id)` to pick it up.
 
-> **Warning: `ready_cmd` is not a boot gate.** It is stored on the template, but nothing in the boot path runs it — a sandbox transitions to `running` as soon as the in-VM agent answers a ping (polled every 250 ms, 30 s budget). To wait until your app is serving, poll its health endpoint via [exec](exec-files.md), or use a stateful template's `captureCondition` — see [stateful-templates](stateful-templates.md).
+> **Warning: `ready_cmd` is not a boot gate.** It is stored on the template, but nothing in the boot path runs it — a sandbox transitions to `running` as soon as the in-VM agent answers a ping (polled every 250 ms, 30 s budget). To wait until your app is serving, poll its health endpoint via [exec](/docs/exec-files), or use a stateful template's `captureCondition` — see [stateful-templates](/docs/stateful-templates).
 
 ## Build inline at sandbox create
 
@@ -224,7 +224,7 @@ POST /v1/templates/:id/derive
 
 Also accepts `default_cpu?`, `default_ram_mb?`, `default_disk_gb?` overrides. Returns `201 { id, name, parent_id, state: "ready" }`. **`capture_env` is inherited by every fork** — scope secrets to what the seed serves.
 
-Derive rules differ from the build endpoints: the name allows mixed case and up to 128 chars; derived templates skip the build quota (own cap: 200/org); and the collision check is global, not org-scoped — an existing `ready` row with the name returns `200 { existing: true }`, any other state returns `409` with the same shape. See [stateful-templates](stateful-templates.md).
+Derive rules differ from the build endpoints: the name allows mixed case and up to 128 chars; derived templates skip the build quota (own cap: 200/org); and the collision check is global, not org-scoped — an existing `ready` row with the name returns `200 { existing: true }`, any other state returns `409` with the same shape. See [stateful-templates](/docs/stateful-templates).
 
 ## List and get templates
 
@@ -289,6 +289,6 @@ Floating tags — `latest`, `lts`, `stable`, `main`, `master`, `edge`, `rolling`
 
 ## See also
 
-- **[Sandboxes](sandboxes.md)** — create with `"template": "<name>"`
-- **[Stateful templates](stateful-templates.md)** — warm snapshots, capture conditions, derive
-- **[Files](exec-files.md#files--read--write--delete)** — push code into a sandbox after create instead of baking it
+- **[Sandboxes](/docs/sandboxes)** — create with `"template": "<name>"`
+- **[Stateful templates](/docs/stateful-templates)** — warm snapshots, capture conditions, derive
+- **[Files](/docs/exec-files#files--read--write--delete)** — push code into a sandbox after create instead of baking it
