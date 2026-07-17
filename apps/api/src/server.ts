@@ -1197,10 +1197,33 @@ const serveCover = async (c: any) => {
 app.get('/pt-cover.png',  serveCover);
 app.get('/aec-cover.png', serveCover);  // legacy alias — kept for cached OG cards
 
-// /docs/<slug>.md → raw markdown from the repo's docs/ dir (the docs SPA on
-// platinum.dev fetches these). Single source of truth.
+// /docs/<slug>.md → raw markdown from the repo's docs/ dir. ONLY the guides
+// published in docs/meta.json are served — internal planning/ops notes
+// (FEATURES.md, POSITIONING.md, prod-*-runbook.md, …) live in the same dir but
+// must never be reachable raw, so we allowlist from meta.json (the same set the
+// docs site publishes) rather than serving whatever exists on disk.
+let _publicDocs: Set<string> | null = null;
+async function publicDocSlugs(): Promise<Set<string>> {
+  if (_publicDocs) return _publicDocs;
+  for (const base of ['../../docs/', './docs/']) {
+    const f = Bun.file(`${base}meta.json`);
+    if (await f.exists()) {
+      try {
+        const meta = await f.json();
+        const pages: string[] = (meta.pages ?? []).filter(
+          (p: unknown): p is string => typeof p === 'string' && !p.startsWith('---') && p !== 'api',
+        );
+        _publicDocs = new Set(pages.map((p) => `${p}.md`));
+        return _publicDocs;
+      } catch { /* fall through to empty (deny-all) on malformed meta */ }
+    }
+  }
+  return new Set();
+}
 app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
   const slug = c.req.param('slug');
+  const allowed = await publicDocSlugs();
+  if (!allowed.has(slug)) return c.notFound();   // internal docs are never served raw
   for (const base of ['../../docs/', './docs/']) {
     const file = Bun.file(`${base}${slug}`);
     if (await file.exists()) {
