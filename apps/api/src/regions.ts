@@ -15,7 +15,7 @@
 // and stays SYNCHRONOUS — the scheduler hot path is unchanged.
 import { DEFAULT_REGIONS, type RegionDef } from './regionsDefault';
 import { cfgJson, K } from './config';
-import { PT_REGION } from './leader';
+import { PT_REGION } from './cpRegion';
 
 export type { RegionDef };
 
