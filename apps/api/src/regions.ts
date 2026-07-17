@@ -1,5 +1,5 @@
 // Public regions → internal datacenters. The top of the placement hierarchy:
-//   public region (eu-west)  →  datacenters (fr-par, waw-3, nl-ams)  →  families
+//   public region (eu-west)  →  datacenters (eu-west, fr-par, nl-ams)  →  families
 //   (per-DC CPU-compat groups)  →  hosts.
 //
 // Users pick a STANDARDIZED public region and NEVER see raw datacenter codes; a

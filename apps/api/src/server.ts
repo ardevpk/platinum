@@ -349,11 +349,12 @@ set -euo pipefail
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
 # Region/zone via positional args — sudo strips env vars by default, so
-# \`PT_REGION=foo sudo bash ...\` silently lands the host as fr-par. Passing
+# \`PT_REGION=foo sudo bash ...\` silently lands the host as eu-west. Passing
 # them after API_URL is sudo-safe. Env vars still work if set INSIDE the
-# remote shell (e.g. sudo with env_keep configured).
-PT_REGION="\${3:-\${PT_REGION:-fr-par}}"
-PT_ZONE="\${4:-\${PT_ZONE:-fr-par-2}}"
+# remote shell (e.g. sudo with env_keep configured). Default is the eu-west
+# PRESET (see DEFAULT_REGIONS); pass \`… <API_URL> us-east us-east-1\` for a US box.
+PT_REGION="\${3:-\${PT_REGION:-eu-west}}"
+PT_ZONE="\${4:-\${PT_ZONE:-\${PT_REGION}-1}}"
 INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 
 echo "[install] Platinum host installer"
@@ -422,8 +423,8 @@ announce() {
   "id":"\$HOST_ID",
   "phase":"installing",
   "installStage":"\$stage",
-  "region":"\${PT_REGION:-fr-par}",
-  "zone":"\${PT_ZONE:-fr-par-2}",
+  "region":"\${PT_REGION:-eu-west}",
+  "zone":"\${PT_ZONE:-eu-west-1}",
   "publicIp":"\$(detect_public_ip)",
   "cpuTotal":\$(detect_cpu_total),
   "ramTotalMb":\$(detect_ram_total_mb),
