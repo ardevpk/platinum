@@ -207,4 +207,4 @@ The guard also blocks `0.0.0.0`, IPv6 loopback, link-local, and ULA ranges, and 
 
 ## See also
 
-- **[Sandboxes](sandboxes.md)** — the lifecycle states behind `sandbox.state_updated`
+- **[Sandboxes](/docs/sandboxes)** — the lifecycle states behind `sandbox.state_updated`

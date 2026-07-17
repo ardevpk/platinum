@@ -4,18 +4,18 @@ title: Authentication
 description: API keys, scopes, session cookies, and org membership for every /v1 call.
 ---
 
-Every `/v1/*` call is authenticated and **org-scoped** — a credential sees only its own org's resources. Keys can be scoped to specific resources and set to expire.
+Every `/v1/*` call is org-scoped — a credential sees only its own org's resources.
 
 ## Authenticate requests
 
 Two credentials work:
 
 1. **Bearer token** — `Authorization: Bearer pt_live_…` for SDKs, CI, and scripts.
-2. **Session cookie** — `pt.session_token`, set when you sign in to the dashboard. The legacy `pt_session` cookie is still accepted.
+2. **Session cookie** — `pt.session_token`, set when you sign in to the dashboard.
 
-If both are present, the Bearer token wins. Only five `/v1/auth/*` paths are public: signup, login, `password-reset/request`, `password-reset/confirm`, and `config`. Everything else returns 401 without a credential.
+If both are present, the Bearer token wins. Only a few `/v1/auth/*` paths are public: signup, login, `password-reset/request`, `password-reset/confirm`, and `config`. Everything else returns 401 without a credential.
 
-`?token=` in the query string is rejected on `/v1/*` — query strings leak via reverse-proxy logs. The single exception is the `/terminal` WebSocket upgrade, where the browser can't set headers. The SSE endpoint `GET /v1/sandboxes/:id/files/watch` still needs the `Authorization` header or a cookie.
+`?token=` in the query string is not accepted on `/v1/*` — query strings leak via reverse-proxy logs. The single exception is the `/terminal` WebSocket upgrade, where the browser can't set headers. The SSE endpoint `GET /v1/sandboxes/:id/files/watch` still needs the `Authorization` header or a cookie.
 
 Check which identity a credential resolves to:
 
@@ -118,9 +118,4 @@ Legacy paths: `/v1/api-keys` and `/v1/orgs` respond with a `308` redirect to the
 
 The bare `ADMIN_TOKEN` bearer is the operator's god-mode credential: it bypasses org scoping on `/v1/*`, is the only caller allowed on `/internal/*`, and can pass cross-org `?org_id=` on billing usage. A leak exposes every org. A super-admin signed in via session cookie does not get this — they stay scoped to their active org.
 
-In production the control plane fails closed: with `PT_PRODUCTION=1` it refuses to start on dev-default secrets (`ADMIN_TOKEN`, `EDGE_HMAC_SECRET`, dev `DATABASE_URL`) — see [DEPLOY.md → Production checklist](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md#production-checklist).
-
-## See also
-
-- **[SECURITY.md](https://github.com/kortix-ai/platinum/blob/main/SECURITY.md)** — threat model + defence-in-depth
-- **[DEPLOY.md](https://github.com/kortix-ai/platinum/blob/main/DEPLOY.md)** — production checklist and fail-closed env vars
+In production the control plane fails closed: with `PT_PRODUCTION=1` it refuses to start on dev-default secrets (`ADMIN_TOKEN`, `EDGE_HMAC_SECRET`, dev `DATABASE_URL`).

@@ -4,8 +4,6 @@ title: Quickstart
 description: From API token to a sandbox running code and serving a port.
 ---
 
-Every Platinum sandbox is its own micro-VM. This quickstart takes you from an API token to a sandbox that runs commands, runs code, and serves HTTP.
-
 ## 1. Get an API token
 
 Copy a token from **[platinum.dev/dashboard](https://platinum.dev/dashboard)** → **Account**. Tokens are org-scoped; every call sends `Authorization: Bearer <token>`.
@@ -28,7 +26,7 @@ pip install platinum-sdk         # Python — imports as `platinum`
 
 Create from a template, wait for `running`, then exec a command.
 
-> **What's in the default guest?** `pt-base` is a minimal Alpine/busybox image — no `python3`, `node`, or `bash`. `sh` and coreutils work; python/node examples need a template that ships them (see [templates.md](templates.md)).
+> **What's in the default guest?** `pt-base` ships `python3`, `curl`, `bash`, and coreutils on Alpine — but not `node`. Node examples need a template that installs it (see [Templates](/docs/templates)).
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -85,11 +83,11 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/run-code \
   -d '{"code":"import math; print(math.pi)","lang":"python"}'
 ```
 
-Supported `lang`: `python` (default), `node`, `bash`, `sh`. Both `bash` and `sh` execute via `bash -c`, so even `lang: "sh"` needs bash in the guest. On `pt-base`, a missing interpreter makes `run-code` exit `127` with **empty stdout and stderr** — no error message.
+Supported `lang`: `python` (default), `node`, `bash`, `sh`. Both `bash` and `sh` execute via `bash -c`. On `pt-base` only `node` is missing, so `lang: "node"` exits `127` with **empty stdout and stderr** — no error message; `python`, `bash`, and `sh` all work.
 
 ## 5. Expose a port
 
-Start a server, then publish its port through the edge proxy. This example needs a template with `python3`.
+Start a server, then publish its port through the edge proxy (`python3` ships in `pt-base`).
 
 > **Warning:** Background processes do not survive `exec`. The in-VM agent kills the exec's process group when the main command exits, so a plain `&` leaves nothing running. Detach with `setsid` and redirect all stdio.
 
@@ -120,7 +118,7 @@ Delete the sandbox when you're done: `await sbx.delete()` (TS), `sbx.delete()` (
 
 ## Next
 
-- **[Sandboxes](sandboxes.md)** — full lifecycle (auto-stop, archive, delete)
-- **[Exec & files](exec-files.md)** — exec details, file ops, code interpreter
-- **[Templates](templates.md)** — build custom images from a Dockerfile-style spec
-- **[Agents](agents.md)** — drop into your coding agent via MCP in one line
+- **[Sandboxes](/docs/sandboxes)** — full lifecycle (auto-stop, archive, delete)
+- **[Exec & files](/docs/exec-files)** — exec details, file ops, code interpreter
+- **[Templates](/docs/templates)** — build custom images from a Dockerfile-style spec
+- **[Agents](/docs/agents)** — drop into your coding agent via MCP in one line

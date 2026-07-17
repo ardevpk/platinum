@@ -47,7 +47,7 @@ session_create   session_exec   git_clone
 template_list    template_from_image          metrics
 ```
 
-Each tool's JSON schema appears in the MCP `tools/list` response. Only the four lifecycle tools carry a `sandbox_` prefix. Exec and file semantics (limits, encodings, error shapes) are documented in [Exec & Files](exec-files.md).
+Each tool's JSON schema appears in the MCP `tools/list` response. Only `sandbox_create`, `sandbox_list`, `sandbox_get`, and `sandbox_delete` carry the `sandbox_` prefix. Exec and file semantics (limits, encodings, error shapes) are documented in [Exec & Files](/docs/exec-files).
 
 `session_create` and `session_exec` keep a working directory across calls; `git_clone` wraps `exec` with `git`. Two caveats: sessions live in the MCP server's memory and do not survive a server restart, and background processes do not persist between calls.
 
@@ -90,7 +90,7 @@ GET https://api.platinum.dev/openapi.json
 
 Full schema — every path, request/response bodies, auth scheme. Feed it to any OpenAPI client generator to mint a client in your language.
 
-Agents written against the SDKs don't need generated clients: the TypeScript SDK is `@platinum-dev/sdk`, and Python agents get full parity — including an `AsyncPlatinum` async client — from `pip install platinum-sdk` (`from platinum import Platinum, AsyncPlatinum`). See [SDKs & CLI](sdks.md).
+Agents written against the SDKs don't need generated clients: the TypeScript SDK is `@platinum-dev/sdk`, and Python agents get full parity — including an `AsyncPlatinum` async client — from `pip install platinum-sdk` (`from platinum import Platinum, AsyncPlatinum`). See [SDKs & CLI](/docs/sdks).
 
 ## Create-body compatibility aliases
 
@@ -129,7 +129,7 @@ const sbx = await dn.sandboxes.create({
 
 ## See also
 
-- **[Webhooks](webhooks.md)** — listen for `sandbox.created` / `sandbox.state_updated` / `sandbox.deleted` events to drive your agent's state machine (a stop shows up as `sandbox.state_updated`; there is no `sandbox.stopped` event)
-- **[Exec & Files](exec-files.md)** — ground truth for exec and file-transfer behavior
-- **[SDKs & CLI](sdks.md)** — TypeScript and Python clients, `pt` CLI
-- **[Persistence](persistence.md)** — fork is the killer agent primitive
+- **[Webhooks](/docs/webhooks)** — listen for `sandbox.created` / `sandbox.state_updated` / `sandbox.deleted` events to drive your agent's state machine (a stop shows up as `sandbox.state_updated`; there is no `sandbox.stopped` event)
+- **[Exec & Files](/docs/exec-files)** — ground truth for exec and file-transfer behavior
+- **[SDKs & CLI](/docs/sdks)** — TypeScript and Python clients, `pt` CLI
+- **[Persistence](/docs/persistence)** — fork is the killer agent primitive

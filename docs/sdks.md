@@ -140,7 +140,7 @@ Guest-filesystem access on `sbx.files` (Python names identical):
 | Search & replace | `files.replace(path, find, replace)` | `POST …/files/replace` |
 | Watch for changes (SSE iterator: `ready`\|`change`\|`heartbeat`) | `files.watch(path)` | `GET …/files/watch` |
 
-Size limits, path rules, and failure modes for the files surface live in [exec-files.md](exec-files.md).
+Size limits, path rules, and failure modes for the files surface live in [exec-files.md](/docs/exec-files).
 
 ### Networking & metrics
 
@@ -184,7 +184,7 @@ tpl = Template.from_python_image("3.13-slim") \
 sbx = dn.sandboxes.create(template=tpl["id"])
 ```
 
-`copy()` inlines files up to 256 KiB. You can also skip the named build entirely: pass the builder as `image:` on `create` and the hashed spec dedupes across callers — identical steps are a cache hit. Full builder surface in [templates.md](templates.md).
+`copy()` inlines files up to 256 KiB. You can also skip the named build entirely: pass the builder as `image:` on `create` and the hashed spec dedupes across callers — identical steps are a cache hit. Full builder surface in [templates.md](/docs/templates).
 
 ### Webhooks
 
@@ -232,7 +232,7 @@ async def main():
 asyncio.run(main())
 ```
 
-The one shape difference: async template builds go through the client — `tpl = await dn.templates.build(template, "my-agent")`.
+The one shape difference: in async Python, template builds go through the client — `await dn.templates.build(template, "my-agent")`. (TypeScript has no `dn.templates.build`; there you always build with `tpl.build(dn, …)`.)
 
 ## Handle errors
 
@@ -346,8 +346,8 @@ openapi-generator-cli generate -i https://api.platinum.dev/openapi.json -g <lang
 
 ## See also
 
-- **[Quickstart](quickstart.md)** — end-to-end first sandbox
-- **[Exec & files](exec-files.md)** — exec/files limits and failure modes
-- **[Templates](templates.md)** — full declarative builder surface
-- **[Agents](agents.md)** — the MCP server for LLM agents
-- **[Webhooks](webhooks.md)** — event delivery and signature verification
+- **[Quickstart](/docs/quickstart)** — end-to-end first sandbox
+- **[Exec & files](/docs/exec-files)** — exec/files limits and failure modes
+- **[Templates](/docs/templates)** — full declarative builder surface
+- **[Agents](/docs/agents)** — the MCP server for LLM agents
+- **[Webhooks](/docs/webhooks)** — event delivery and signature verification

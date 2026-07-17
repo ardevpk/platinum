@@ -57,7 +57,7 @@ The full create body:
 }
 ```
 
-If `cpu` / `ram_mb` / `disk_gb` are omitted, the template's warm-pool spec applies first, then the template's own defaults, then `1 / 512 / 2`. Also accepted: `templateID`, camelCase `ramMb` / `diskGb`, and `envVars` — the native field behind the `env` alias; if both appear they merge and `envVars` wins. Instead of `template` you can pass an inline `image` build spec — mutually exclusive with `template` (`400`), failed build `502`; see [templates](templates.md). `POST /v1/sandboxes/:id/ssh-keys` replaces `authorized_keys` wholesale later.
+If `cpu` / `ram_mb` / `disk_gb` are omitted, the template's warm-pool spec applies first, then the template's own defaults, then `1 / 512 / 2`. Also accepted: `templateID`, camelCase `ramMb` / `diskGb`, and `envVars` — the native field behind the `env` alias; if both appear they merge and `envVars` wins. Instead of `template` you can pass an inline `image` build spec — mutually exclusive with `template` (`400`), failed build `502`; see [templates](/docs/templates). `POST /v1/sandboxes/:id/ssh-keys` replaces `authorized_keys` wholesale later.
 
 > **Warning:** Not accepted: `timeoutMs`, `timeout`, `autoPause`. Validation strips unknown fields silently — a create that relies on `timeoutMs` for auto-shutdown gets a sandbox that never auto-stops and keeps billing. Use `auto_stop_minutes` or `type: "ephemeral"`.
 
@@ -79,7 +79,7 @@ HTTP/1.1 201
 }
 ```
 
-Cold boot takes ~1–3 s. The warm-restore path is on by default and fires when the requested shape exactly matches a warm-pool spec, the placement host holds the snapshot, and no volumes are attached; the response then reports `via: "restore"`.
+Cold boot takes ~1–3 s. Warm restore is **off by default** (operator flag); when enabled, it fires only when the requested shape exactly matches a warm-pool spec, the placement host holds the snapshot, and no volumes are attached — the response then reports `via: "restore"`.
 
 ### Create errors
 
@@ -151,7 +151,7 @@ The row carries the spec and state plus `region`, `internalIp`, `exposedPorts`, 
 | `provisioning` | cold spawn in progress |
 | `starting` · `resuming` · `unarchiving` | transient — coming up |
 | `running` | reachable, exec works |
-| `stopping` · `stopped` | frozen to disk (cold-boot origin: memory + disk; warm-fork origin: disk only — see [persistence](persistence.md)) |
+| `stopping` · `stopped` | frozen to disk (cold-boot origin: memory + disk; warm-fork origin: disk only — see [persistence](/docs/persistence)) |
 | `archiving` · `archived` | tar+zstd in S3, local copy freed |
 | `restoring` | re-spawn from S3 backup in progress |
 | `migrating` | mid cross-host move |
@@ -309,7 +309,7 @@ Use this when a host disappears or the VM dies under it. The sandbox re-spawns o
 
 ## See also
 
-- **[Exec & files](exec-files.md)** — work with a running sandbox
-- **[Networking](networking.md)** — expose ports, egress policies
-- **[Persistence](persistence.md)** — snapshot, restore, clone, fork, backup
-- **[Templates](templates.md)** — build custom rootfs, inline image specs
+- **[Exec & files](/docs/exec-files)** — work with a running sandbox
+- **[Networking](/docs/networking)** — expose ports, egress policies
+- **[Persistence](/docs/persistence)** — snapshot, restore, clone, fork, backup
+- **[Templates](/docs/templates)** — build custom rootfs, inline image specs

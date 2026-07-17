@@ -4,7 +4,7 @@ title: Exec & Files
 description: Run commands, run code, and use the file API inside a sandbox.
 ---
 
-Everything that talks to a running sandbox goes through an in-VM agent on a host-private channel. The agent is not on the network bridge, so a compromised neighbour can't reach it. The default rootfs is a minimal busybox image — see the guest note in the [quickstart](quickstart.md) for which interpreters ship.
+Everything that talks to a running sandbox goes through an in-VM agent on a host-private channel. The agent is not on the network bridge, so a compromised neighbour can't reach it. The default rootfs is a minimal busybox image — see the guest note in the [quickstart](/docs/quickstart) for which interpreters ship.
 
 ## Run a command
 
@@ -214,4 +214,4 @@ The API accepts writes up to 128 MiB (413 above), but the host-side proxy trunca
 
 ## See also
 
-- **[Networking](networking.md)** — preview URLs, egress, port revocation
+- **[Networking](/docs/networking)** — preview URLs, egress, port revocation
