@@ -28,7 +28,7 @@ import { isOverLimit } from './spendLimits';
 import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
-import { runAsLeader, releaseLeadership } from './leader';
+import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { guardBillingEnforcement } from './billingGuard';
 import { ensureErrorCode } from './apiError';
@@ -1265,15 +1265,21 @@ startConfigRefresh();
 if (import.meta.main) guardBillingEnforcement();
 // Singleton background workers — run on the elected leader only, so a second CP
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
-// Fail-open: if leadership can't be determined, they start anyway (see leader.ts).
-runAsLeader(() => {
-  startSeedBaker();
-  startReconciler();
+// Split across two lease scopes (see leader.ts):
+//   GLOBAL — exactly-once fleet-wide (double-run = double-delete chunks / double-bill).
+//   REGION — per-region; reach hosts over the region-LOCAL network.
+// In a single-region deploy regionLeader === globalLeader, so all seven run on the
+// one elected CP exactly as before.
+globalLeader.runAsLeader(() => {
   startBillingSampler();
   startStatusSampler();
   startWebhookRetryLoop();
-  startHostReachabilityProbe();
   startCasChunkGc();
+});
+regionLeader.runAsLeader(() => {
+  startSeedBaker();
+  startReconciler();
+  startHostReachabilityProbe();
 });
 
 const server = Bun.serve({
