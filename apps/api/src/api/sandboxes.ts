@@ -4,6 +4,7 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
+import { egressCidrList } from './egressCidr';
 import { db } from '../db/client';
 import { sandboxes, templates, hosts, snapshots, volumes } from '../db/schema';
 import { audit as writeAudit } from '../audit';
@@ -2727,10 +2728,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/egress-policy', async (c) => {
     const auth = c.get('auth');
     const id = c.req.param('id');
+    // CIDRs are strictly validated + canonicalized (see ./egressCidr) BEFORE they
+    // reach the host-agent, which feeds each to `nft ... ip daddr <cidr>` as root:
+    // this blocks nft-arg injection, rejects malformed entries (which would flush
+    // then half-rebuild the chain and silently re-open a locked-down sandbox), and
+    // refuses entries that target the sandbox /16 (neighbors are isolated).
     const body = z.object({
       mode: z.enum(['allow', 'deny']),
-      cidrs: z.array(z.string()).default([]),
+      cidrs: egressCidrList,
     }).parse(await c.req.json());
+    const cidrs = Array.from(new Set(body.cidrs)); // dedupe canonicalized entries
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return c.json({ error: 'not found' }, 404);
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
@@ -2738,7 +2745,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const cmdId = await enqueueHostCommand({
       hostId: sbx.hostId!, sandboxId: id,
       op: 'sandbox.egress_policy',
-      payload: { sandboxId: id, mode: body.mode, cidrs: body.cidrs },
+      payload: { sandboxId: id, mode: body.mode, cidrs },
     });
     // Wait briefly for host-agent to apply — nftables ops are fast (<50 ms).
     const cmd = await waitForCommand(cmdId, 5_000, 25);
@@ -2746,10 +2753,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (cmd.status === 'failed') return c.json({ error: 'apply failed', detail: cmd.errorMessage }, 500);
     // Persist on the sandbox row so callers can read it back.
     const meta = (sbx.metadata ?? {}) as any;
-    meta.egress = { mode: body.mode, cidrs: body.cidrs, applied_at: new Date().toISOString() };
+    meta.egress = { mode: body.mode, cidrs, applied_at: new Date().toISOString() };
     await db.update(sandboxes).set({ metadata: meta }).where(eq(sandboxes.id, id));
     await audit(auth, 'sandbox.egress_policy', id, c);
-    return c.json({ ok: true, mode: body.mode, cidrs: body.cidrs });
+    return c.json({ ok: true, mode: body.mode, cidrs });
   })
 
   .post('/:id/expose', async (c) => {
