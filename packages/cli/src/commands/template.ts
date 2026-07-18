@@ -43,7 +43,7 @@ const build = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Template name (lowercase, . _ -)' },
     image: { type: 'string', description: 'Container image (from-image build)' },
-    repo: { type: 'string', description: 'https git URL (from-git build)' },
+    repo: { type: 'string', description: 'http(s) git URL (from-git build)' },
     ref: { type: 'string', description: 'git ref (branch/tag/sha)' },
     subdir: { type: 'string', description: 'Build context subdir in the repo' },
     dockerfile: { type: 'string', description: 'Dockerfile path (relative to context)' },
@@ -54,6 +54,7 @@ const build = defineCommand({
     disk: { type: 'string', description: 'default disk in GB' },
     'size-mb': { type: 'string', description: 'Max rootfs size in MB' },
     region: { type: 'string', description: 'Pin the build + template to a region' },
+    global: { type: 'boolean', description: 'Create a platform-global template (admin only)' },
     wait: { type: 'boolean', description: 'Wait until the template is ready' },
     timeout: { type: 'string', description: 'Wait timeout seconds (default 1800)' },
   },
@@ -66,6 +67,7 @@ const build = defineCommand({
     if (args.disk) body.default_disk_gb = Number(args.disk);
     if (args['size-mb']) body.size_mb = Number(args['size-mb']);
     if (args.region) body.region = args.region;
+    if (args.global) body.global = true;
 
     let path: string;
     if (args.image) {

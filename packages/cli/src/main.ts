@@ -21,6 +21,7 @@ import { whoamiCommand } from './commands/whoami';
 import { sandboxCommand } from './commands/sandbox';
 import { templateCommand } from './commands/template';
 import { volumeCommand } from './commands/volume';
+import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
 import { webhookCommand } from './commands/webhook';
@@ -42,6 +43,7 @@ const main = defineCommand({
     sandbox: sandboxCommand,
     template: templateCommand,
     volume: volumeCommand,
+    regions: regionsCommand,
     app: appCommand,
     key: keyCommand,
     webhook: webhookCommand,
@@ -93,7 +95,8 @@ const EXAMPLES: Record<string, [string, string][]> = {
     ['pt template list', 'see what you can `pt sandbox create -t`'],
   ],
   'pt volume': [
-    ['pt volume create --name data --size 10', 'create a persistent volume'],
+    ['pt volume create --size 10 --sandbox <id>', 'create a 10 GB volume + hot-attach to a running sandbox'],
+    ['pt volume attach <vol> --sandbox <id>', 'attach an existing volume'],
     ['pt volume list', 'list volumes'],
   ],
   'pt app': [
