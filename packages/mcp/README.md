@@ -1,67 +1,74 @@
 # @platinum-dev/mcp
 
-Exposes Platinum's sandbox API as Model Context Protocol tools over stdio
-(built on the official `@modelcontextprotocol/sdk`).
-Drop into Claude Desktop / Cursor / Windsurf / any MCP-capable agent.
+The Platinum MCP server — 11 task-shaped tools that let any MCP-capable agent
+(Claude Code, Cursor, Windsurf, Claude Desktop) drive Platinum sandbox microVMs.
+Built on the official `@modelcontextprotocol/sdk` (pinned) over
+`@platinum-dev/sdk` — every call goes through the typed SDK client.
 
-## Tools shipped (20)
+## Quick start (the first-party path: the `pt` CLI)
 
-`sandbox_create`, `sandbox_list`, `sandbox_get`, `sandbox_delete`,
-`exec`, `run_code`, `fork`, `pause`, `resume`,
-`file_read`, `file_write`, `file_list`, `file_find`, `file_grep`,
-`session_create`, `session_exec`,
-`git_clone`,
-`template_list`, `template_from_image`,
-`metrics`.
+```sh
+pt login                    # once — key goes into the OS keychain
+pt mcp init claude          # or: cursor | windsurf
+# restart the agent, then ask it to list Platinum tools
+```
 
-Honest notes on scope:
+- `pt mcp init <agent>` merges `{"command":"pt","args":["mcp","start"]}` into the
+  agent's MCP config — **no token is ever written to the file**; `pt mcp start`
+  reads the keychain at launch.
+- `pt mcp config [agent]` prints the same snippet for manual setup.
+- `pt mcp start` runs this server on stdio.
 
-- **Sessions** are lightweight client-side shims: the working directory persists
-  across `session_exec` calls (tracked by the server process and re-entered on
-  every call), which covers the common `cd repo && ...` agent pattern. Env vars,
-  shell functions, and background processes do **not** persist between calls,
-  and sessions do not survive an MCP server restart.
-- **`git_clone`** runs `git clone` via `exec` inside the guest — the sandbox
-  image must have git installed. The default busybox rootfs does not; use a
-  template built from an image that ships git.
+### Scoping flags on `pt mcp start`
 
-## Install
+| Flag | Effect |
+|---|---|
+| `--readonly` | Register only read tools (list/read/search) — the model never sees exec/write/manage tools |
+| `--permissions read,exec` | Register selected groups: `read`, `exec`, `write`, `manage` (env: `PT_MCP_PERMISSIONS`) |
+| `--sandbox <id>` | Pin all default-sandbox tools to one box; never auto-creates (env: `PT_MCP_SANDBOX`) |
+
+## Tools (11)
+
+**Sandbox** — `sandbox_create`, `sandbox_list`, `sandbox_delete` (batch, 404 = already gone),
+`sandbox_expose` (returns the full preview URL), `template_list`
+**Filesystem** — `fs_read` (offset/limit paging), `fs_write` (5 MB cap), `fs_list`, `fs_search`
+(`mode: name` glob / `mode: content` regex)
+**Exec** — `run_command`, `run_code` (`python | node | bash | sh`)
+
+Behavior agents get for free:
+
+- `sandbox_id` is **optional** on exec/fs tools. Exec tools reuse-or-create a small
+  **ephemeral default sandbox** (tagged `metadata.mcp_default`, rediscovered via the
+  API on every call — survives server restarts and agent context compaction; fs
+  tools reuse it but never create it). Every result echoes the sandbox it ran on.
+- Stopped default box → **auto-resume + one retry**; resume failure and 404s come
+  back as prescriptive errors, never retry loops.
+- **Timeouts return partial output**, clearly marked. All output is capped (50 KB,
+  agent-lowerable via `max_bytes`) with signposted truncation — never a silent cut.
+- 429/402 errors explicitly say **do not retry** and point at
+  `sandbox_list` + `sandbox_delete` to free capacity.
+- Background processes are reaped when a command returns — daemonize with `setsid`.
+- The default `pt-base` template is busybox-based; pick a python/node template via
+  `template_list` for `run_code`.
+
+## Env-configured use (npx / raw bun)
+
+```sh
+PT_API_URL=https://api.platinum.dev PT_TOKEN=pt_live_… bun packages/mcp/index.ts
+```
+
+The stdio entry (`index.ts`) fails loudly without `PT_TOKEN`. Prefer `pt mcp start`.
+
+## Development
 
 ```sh
 cd packages/mcp && bun install
-cp .mcp.config.example.json ~/.cursor/mcp.json    # or wherever your agent reads MCP config
-# edit PT_TOKEN, PT_API_URL, and the absolute path inside
+bun test test/output.test.ts        # run per-file (repo CI convention)
+for f in test/*.test.ts; do bun test "$f"; done
 ```
 
-## Run manually for testing
-
-```sh
-PT_API_URL=https://api.platinum.dev PT_TOKEN=pt_live_... \
-  bun packages/mcp/index.ts
-```
-
-Then pipe JSON-RPC lines on stdin:
-
-```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}
-{"jsonrpc":"2.0","method":"notifications/initialized"}
-{"jsonrpc":"2.0","id":2,"method":"tools/list"}
-{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sandbox_create","arguments":{"language":"bash"}}}
-```
-
-## Config snippet for Claude Desktop / Cursor
-
-```json
-{
-  "mcpServers": {
-    "platinum": {
-      "command": "bun",
-      "args": ["/path/to/platinum/packages/mcp/index.ts"],
-      "env": {
-        "PT_API_URL": "https://api.platinum.dev",
-        "PT_TOKEN":   "your-token-here"
-      }
-    }
-  }
-}
-```
+`src/server.ts` exports `buildServer(client, opts)` — one `McpServer` per
+transport (the SDK allows a single connect per instance). The stdio entry and the
+`pt` CLI both build from this factory; a future Streamable-HTTP mount does too.
+The anti-drift fragment test (`test/fragment.openapi.test.ts`) asserts the tool
+schemas' API-mirroring fragments (enums, ranges) match `apps/api/openapi.codegen.json`.
