@@ -18,6 +18,38 @@ import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGri
 
 const h = React.createElement as any;
 
+// ── skeleton loading blocks — dimension-matched placeholders so screens SETTLE
+// instead of "load and jump". CSS primitives live in globals.css (.skeleton /
+// .skel-line / .skel-badge / .skel-btn / .skel-value / .skel-chart / .fade-in).
+// Golden rule: keep the real <thead>/search/pager rendered; only the <tbody>
+// swaps loading→skeleton→data, so the header never shifts.
+const SkelLine = (w, style) => h('span', {
+  className: 'skeleton skel-line',
+  style: { width: typeof w === 'number' ? w + 'px' : w, ...(style || {}) },
+});
+const SkelBadge = (w = 34) => h('span', { className: 'skeleton skel-badge', style: { width: w + 'px' } });
+const SkelBtns = (n = 2) => h('span', { className: 'inline-flex' },
+  ...Array.from({ length: n }, (_, i) => h('span', { key: i, className: 'skeleton skel-btn' })));
+// SkelRows(cols, n): n skeleton <tr> mirroring a .data-table row. cols is an
+// array of { w?, type?: 'line'|'badge'|'btns', n?, num?, cls? } — one per column.
+// Row height == a loaded row because the <td> keeps its .data-table padding and
+// a .skel-line is text-height. colSpan is implicit in cols.length.
+const SkelRows = (cols, n = 8) =>
+  Array.from({ length: n }, (_, r) =>
+    h('tr', { key: 'sk' + r, className: 'fade-in' },
+      ...cols.map((c, i) => h('td', { key: i, className: (c.cls || '') + (c.num ? ' text-right' : '') },
+        c.type === 'badge' ? SkelBadge(c.w || 34)
+        : c.type === 'btns' ? SkelBtns(c.n || 2)
+        : h('span', { className: 'inline-flex', style: c.num ? { width: '100%', justifyContent: 'flex-end' } : null }, SkelLine(c.w || 100)),
+      ))));
+const SkelStat = (labelW = 90, valueW = 130) => h('div', { className: 'fade-in' },
+  SkelLine(labelW, { height: '0.6rem', marginBottom: '0.5rem', opacity: 0.7 }),
+  h('span', { className: 'skeleton skel-value block', style: { width: valueW + 'px' } }));
+const SkelCard = () => h('div', { className: 'frame p-3 flex items-center justify-between fade-in' },
+  h('div', { className: 'space-y-2' }, SkelLine(160), SkelLine(220, { opacity: 0.7 })),
+  SkelBtns(2));
+const SkelChart = (height = 240) => h('div', { className: 'skeleton skel-chart fade-in', style: { height: height + 'px', width: '100%' } });
+
 // Chart palette flips with the resolved theme. recharts takes color *props*,
 // not utility classes, so the .pt-light CSS ramp can't reach it — App provides
 // the resolved theme via context and each chart reads it, so a theme toggle
@@ -1487,27 +1519,23 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
       ),
     ),
     h('nav', { className: 'flex-1 min-h-0 overflow-y-auto py-2' },
-      groups.map(([header, items]) =>
-        h('div', { key: header, className: 'mb-2' },
-          h('div', { className: 'px-4 pt-2 pb-1 text-[11px] uppercase tracking-wider text-zinc-600' }, header),
-          items.map(([k, label, icon]) =>
-            h('button', {
-              key: k,
-              onClick: () => onTab(k),
-              // Active accent is an INSET box-shadow, not a border — box-shadow is
-              // painted, not laid out, so the row + icon column never shift a
-              // pixel between states. px-4 is identical for active/inactive.
-              style: tab === k ? { boxShadow: 'inset 2px 0 0 var(--color-brand-500)' } : undefined,
-              className:
-                'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 ' +
-                (tab === k
-                  ? 'bg-brand-500/10 text-brand-400'
-                  : 'text-zinc-400 hover:text-zinc-100'),
-            },
-              h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
-              h('span', { className: 'truncate' }, label),
-            ),
-          ),
+      // Flat item list — no section headers. groups still carries the
+      // feature-flag conditionals (volumes/apps); we just render every item.
+      groups.flatMap(([, items]) => items).map(([k, label, icon]) =>
+        h('button', {
+          key: k,
+          onClick: () => onTab(k),
+          // Active accent is an INSET box-shadow, not a border — painted, not
+          // laid out, so the row never shifts a pixel between states.
+          style: tab === k ? { boxShadow: 'inset 2px 0 0 var(--color-brand-500)' } : undefined,
+          className:
+            'w-full text-left py-1.5 px-4 text-[14px] flex items-center gap-2.5 ' +
+            (tab === k
+              ? 'bg-brand-500/10 text-brand-400'
+              : 'text-zinc-400 hover:text-zinc-100'),
+        },
+          h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico[icon]?.()),
+          h('span', { className: 'truncate' }, label),
         ),
       ),
     ),
@@ -1873,7 +1901,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 9, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { type: 'badge', w: 20 }, { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], 8)
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 9, className: 'py-10 text-center' },
                   data.total === 0
@@ -2378,7 +2406,11 @@ function ShareFilesModal({ api, sandbox, onClose, embedded }) {
       err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2' }, err),
       h('div', { className: 'frame' },
         rows === null
-          ? h('div', { className: 'p-6 text-center text-zinc-500 text-[12px]' }, 'loading…')
+          ? h('table', { className: 'w-full data-table' },
+              h('thead', { className: 'bg-zinc-950 text-zinc-500' }, h('tr', null,
+                h('th', null, 'name'), h('th', null, 'size'), h('th', null, 'modified'), h('th', { className: 'text-right' }, 'actions'))),
+              h('tbody', { className: 'divide-y divide-zinc-900' },
+                SkelRows([{ w: 200 }, { w: 60, num: true }, { w: 90, num: true }, { type: 'btns', n: 2, cls: 'text-right' }], 6)))
           : rows.length === 0
             ? h('div', { className: 'p-8 text-center text-zinc-500 text-[12px]' },
                 mode === 'guest'
@@ -2460,7 +2492,10 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
       h('div', { className: 'text-[12px] text-zinc-500' }, 'A snapshot captures the full state of the sandbox — restore it at any time.'),
       h('button', { onClick: take, disabled: busy, className: 'btn-primary text-[12px]' }, busy ? 'snapshotting…' : '+ snapshot now'),
     ),
-    rows == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading…')
+    rows == null ? h('table', { className: 'w-full data-table text-[12px]' },
+        h('thead', { className: 'text-zinc-500' }, h('tr', null,
+          h('th', null, 'id'), h('th', null, 'size'), h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'))),
+        h('tbody', null, SkelRows([{ w: 140 }, { w: 60, num: true }, { w: 100 }, { type: 'btns', n: 2, cls: 'text-right' }], 6)))
       : rows.length === 0 ? h('div', { className: 'text-zinc-500 text-[12px] text-center py-6' }, 'no snapshots yet')
       : h('table', { className: 'w-full data-table text-[12px]' },
           h('thead', { className: 'text-zinc-500' },
@@ -2929,7 +2964,7 @@ function Templates({ api, me, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? h('tr', null, h('td', { colSpan: 9, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { w: 120 }, { w: 60 }, { w: 100 }, { w: 80 }, { w: 80 }, { type: 'btns', n: 2, cls: 'text-right' }], 8)
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 9, className: 'py-10 text-center text-zinc-500' },
                   data.total === 0
@@ -3078,7 +3113,8 @@ function TemplateDetail({ api, template: t, onClose, onEdit, onDelete, canMutate
   const buildPane = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' },
     h('div', { className: 'h-9 border-b border-zinc-900 px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] text-zinc-500 shrink-0' }, 'Build log'),
     logs === undefined
-      ? h('div', { className: 'flex-1 flex items-center justify-center text-zinc-600 text-[13px]' }, 'loading build log…')
+      ? h('div', { className: 'flex-1 p-3 fade-in' },
+          ...[75, 88, 80, 92, 70, 85, 60, 90, 78, 66].map((w, i) => h('span', { key: i, className: 'skeleton skel-line', style: { width: w + '%', height: '0.72rem' } })))
       : logs
         ? h('pre', { className: 'flex-1 overflow-auto p-3 text-[12px] font-mono whitespace-pre-wrap break-words text-zinc-300' }, logs)
         : h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
@@ -3131,7 +3167,8 @@ function BuildErrorModal({ api, template, onClose }) {
     footer: h('button', { type: 'button', onClick: onClose, className: 'btn-secondary' }, 'close'),
   },
     loading
-      ? h('div', { className: 'text-zinc-500 text-[13px] py-6 text-center' }, 'loading build log…')
+      ? h('div', { className: 'p-3 fade-in' },
+          ...[75, 88, 80, 92, 70, 85, 60, 90, 78, 66].map((w, i) => h('span', { key: i, className: 'skeleton skel-line', style: { width: w + '%', height: '0.72rem' } })))
       : err
         ? h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err)
         : logs
@@ -3397,7 +3434,7 @@ function UsageHistoryChart({ api, authedAt }) {
     ),
     h('div', { style: { width: '100%', height: 240 } },
       err ? h('div', { className: 'text-red-400 text-[12px] h-full flex items-center justify-center' }, err)
-      : !series ? h('div', { className: 'text-zinc-600 text-[12px] h-full flex items-center justify-center' }, 'loading…')
+      : !series ? h('div', { className: 'skeleton skel-chart fade-in', style: { width: '100%', height: '100%' } })
       : !hasData ? h('div', { className: 'h-full flex flex-col items-center justify-center gap-1 text-center' },
           h('div', { className: 'text-zinc-400 text-[13px]' }, `No ${m.label.toLowerCase()} usage in the last ${range.key}`),
           h('div', { className: 'text-zinc-600 text-[12px]' },
@@ -3496,13 +3533,19 @@ function CreditsPanel({ api, authedAt, canManage }) {
     canManage && h(React.Fragment, null,
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'add credits'),
     h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
-      (packs || []).map(p =>
-        h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
-          h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + p.usd),
-          h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
-        ),
-      ),
-      custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
+      // Loading: 4 skeleton tiles at the exact pack-tile height (frame px-3 py-3.5
+      // + text-lg leading-none value + text-[10px] mt-1.5 sub) so the grid — and
+      // everything below it — doesn't grow when the real packs arrive.
+      packs === null
+        ? [0, 1, 2, 3].map(i => h('div', { key: 'skpack' + i, className: 'frame px-3 py-3.5' },
+            h('span', { className: 'skeleton', style: { display: 'block', width: '52px', height: '1.125rem' } }),
+            h('span', { className: 'skeleton', style: { display: 'block', width: '38px', height: '0.625rem', marginTop: '0.375rem' } })))
+        : (packs || []).map(p =>
+            h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
+              h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + p.usd),
+              h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
+            )),
+      packs !== null && custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
         h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom'),
         h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, `$${custom.min_usd}–$${custom.max_usd}`),
       ),
@@ -3639,7 +3682,12 @@ function LimitsPanel({ api, authedAt, canManage }) {
     canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
       'Per-member spend caps are managed in the Organization tab.'),
     !data
-      ? h('div', { className: 'text-zinc-500 text-[13px] mt-3' }, 'loading…')
+      ? h('div', { className: 'fade-in' },
+          // matches the loaded form: two label + input-height (36px) field rows
+          h('div', { className: 'mt-4' }, SkelLine(80, { height: '0.6rem', marginBottom: '0.5rem' }),
+            h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '260px', height: 'var(--ctl-h)' } })),
+          h('div', { className: 'mt-4' }, SkelLine(96, { height: '0.6rem', marginBottom: '0.5rem' }),
+            h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '260px', height: 'var(--ctl-h)' } })))
       : h(React.Fragment, null,
           // Usage Limit (hard)
           h('div', { className: 'mt-4' },
@@ -3706,7 +3754,8 @@ function Billing({ api, authedAt, canManage, initialSub }) {
         h('div', null,
           h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
           oTotal == null
-            ? h('div', { className: 'text-zinc-600 text-[15px] py-1' }, err ? '—' : 'loading…')
+            ? (err ? h('div', { className: 'text-zinc-600 text-[15px] py-1' }, '—')
+                   : h('div', { className: 'text-4xl' }, h('span', { className: 'skeleton', style: { display: 'inline-block', width: '150px', height: '1em', verticalAlign: 'middle' } })))
             : h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(oTotal).toFixed(4)),
         ),
         oSince && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
@@ -3716,7 +3765,23 @@ function Billing({ api, authedAt, canManage, initialSub }) {
   }
   // Usage sub-tab needs the full usage roll-up.
   if (err) return h(React.Fragment, null, tabBar, h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err));
-  if (!usage) return h(React.Fragment, null, tabBar, h('div', { className: 'text-zinc-500 text-[13px]' }, 'loading…'));
+  if (!usage) return h(React.Fragment, null, tabBar,
+    h('div', { className: 'fade-in' },
+      // mirror the loaded usage layout: chart controls + 240px chart, the
+      // exact 3-up stat grid, then the by-sandbox + by-event tables — so the
+      // page settles to its final height instead of the tables slamming in.
+      h('div', { className: 'flex items-center gap-2 mb-2' }, SkelLine(90), SkelBadge(56), SkelBadge(56), SkelBadge(56)),
+      h('div', { className: 'skeleton skel-chart', style: { width: '100%', height: '240px' } }),
+      h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-4 mt-4' },
+        [0, 1, 2].map(i => h('div', { key: i, className: 'bg-black px-4 py-3.5' },
+          h('span', { className: 'skeleton skel-line', style: { display: 'block', width: '110px', height: '0.6rem' } }),
+          h('span', { className: 'skeleton', style: { display: 'block', width: '80px', height: '1.6rem', marginTop: '0.4rem' } })))),
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-2' }, 'by sandbox'),
+      h('table', { className: 'w-full data-table text-[12px] mb-2' }, h('tbody', { className: 'divide-y divide-zinc-900' },
+        SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 8))),
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-6' }, 'by event class'),
+      h('table', { className: 'w-full data-table text-[12px]' }, h('tbody', { className: 'divide-y divide-zinc-900' },
+        SkelRows([{ w: 200 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 6)))));
 
   // /v1/billing/usage shape:
   //   { since, by_event: { "<event>/<size_class>": { units, micros, rows } }, total_micros, total_usd }
@@ -3777,7 +3842,9 @@ function BillingBySandboxTable({ rows }) {
   })), [rows]);
   const { sorted, sort, onSort } = useSorted(list, 'cost_usd', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
-  if (rows == null) return h('div', { className: 'text-zinc-600 text-[12px] mb-2' }, 'loading…');
+  if (rows == null) return h('table', { className: 'w-full data-table text-[12px] mb-2 fade-in' },
+    h('tbody', { className: 'divide-y divide-zinc-900' },
+      SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 10)));
   if (!list.length) return h('div', { className: 'frame py-8 mb-2' },
     h(EmptyState, {
       art: EaArt.card(), delay: -3,
@@ -3955,7 +4022,7 @@ function Webhooks({ api, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           rows == null
-            ? h('tr', null, h('td', { colSpan: 5, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? SkelRows([{ w: 250, cls: 'font-mono' }, { w: 150 }, { type: 'badge' }, { w: 100 }, { type: 'btns', n: 4, cls: 'text-right' }], 6)
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 5, className: 'py-10 text-center' },
                   h(EmptyState, {
@@ -4023,7 +4090,9 @@ function DeliveriesModal({ api, webhook, onClose }) {
           className: 'btn-ghost text-[11px] ' + (filter === s ? 'border-brand-700 text-brand-400' : ''),
         }, s || 'all')),
     ),
-    rows == null ? h('div', { className: 'text-zinc-500 text-[12px]' }, 'loading…')
+    rows == null ? h('table', { className: 'w-full data-table text-[12px] fade-in' },
+        h('tbody', { className: 'divide-y divide-zinc-900' },
+          SkelRows([{ w: 100 }, { w: 90 }, { type: 'badge' }, { w: 40, num: true }, { w: 40, num: true }, { w: 200 }], 8)))
       : rows.length === 0 ? h('div', { className: 'text-zinc-500 text-[12px] text-center py-6' }, 'no deliveries')
       : h('table', { className: 'w-full data-table text-[12px]' },
           h('thead', { className: 'text-zinc-500' },
@@ -4106,7 +4175,7 @@ function Volumes({ api, me, authedAt }) {
             h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'),
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          rows == null ? h('tr', null, h('td', { colSpan: 8, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+          rows == null ? SkelRows([{ w: 180, cls: 'font-mono' }, { type: 'badge' }, { w: 60, num: true }, { w: 140 }, { w: 120 }, { w: 140 }, { w: 80 }, { type: 'btns', n: 3, cls: 'text-right' }], 6)
           : rows.length === 0 ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
               h(EmptyState, {
                 art: EaArt.db(), delay: -0.6,
@@ -4375,7 +4444,7 @@ function Cluster({ api, me, authedAt }) {
             h('th', { className: 'text-right' }, 'actions'),
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          hosts == null ? h('tr', null, h('td', { colSpan: 11, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+          hosts == null ? SkelRows([{ w: 180, cls: 'font-mono' }, { type: 'badge' }, { w: 100 }, { w: 140 }, { w: 130, num: true }, { w: 130, num: true }, { w: 100, num: true }, { w: 50, num: true }, { w: 80, num: true }, { w: 80 }, { type: 'btns', n: 2, cls: 'text-right' }], 8)
           : hosts.length === 0 ? h('tr', null, h('td', { colSpan: 11, className: 'py-12 text-center text-zinc-500' },
               h('div', { className: 'mb-2 text-zinc-400' }, 'No hosts in this cluster yet.'),
               h('div', { className: 'text-[12px]' }, 'Click + add host to mint a bootstrap token + installer.')))
@@ -4479,7 +4548,7 @@ function Cluster({ api, me, authedAt }) {
             h('th', { className: 'text-right' }, 'actions'),
           )),
         h('tbody', { className: 'divide-y divide-zinc-900' },
-          tokens == null ? h('tr', null, h('td', { colSpan: 6, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+          tokens == null ? SkelRows([{ w: 200, cls: 'font-mono' }, { w: 100 }, { w: 80 }, { w: 80 }, { type: 'badge' }, { type: 'btns', n: 1, cls: 'text-right' }], 5)
           : tokens.length === 0 ? h('tr', null, h('td', { colSpan: 6, className: 'py-6 text-center text-zinc-500 text-[12px]' }, 'no active tokens'))
           : tokens.map(t => {
               const expired = new Date(t.expiresAt) < new Date();
@@ -4534,7 +4603,7 @@ function AddHostModal({ api, onClose, onMinted }) {
       h('div', { className: 'label' }, 'label (optional, for the dashboard)'),
       h('input', { value: label, onChange: e => setLabel(e.target.value), placeholder: 'e.g. us-east-1 expansion', className: 'input mb-3' }),
       h('div', { className: 'label' }, 'region hint (optional)'),
-      h('input', { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. fr-par', className: 'input mb-3' }),
+      h('input', { value: region, onChange: e => setRegion(e.target.value), placeholder: 'e.g. eu-west', className: 'input mb-3' }),
       h('div', { className: 'label' }, 'token lifetime (seconds, max 24 h)'),
       h('input', { type: 'number', min: 60, max: 86400, value: ttl, onChange: e => setTtl(e.target.value), className: 'input mb-4' }),
       h('div', { className: 'flex justify-end gap-2' },
@@ -4787,7 +4856,7 @@ function AuditLog({ api, me, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && data.rows.length === 0
-            ? h('tr', null, h('td', { colSpan: 7, className: 'py-8 text-center text-zinc-500' }, 'loading…'))
+            ? SkelRows([{ w: 100 }, { w: 150, cls: 'font-mono' }, { w: 120 }, { w: 80 }, { type: 'badge' }, { w: 160 }, { w: 120 }], 8)
             : data.rows.length === 0
               ? h('tr', null, h('td', { colSpan: 7, className: 'py-12 text-center text-zinc-500' },
                   data.total === 0 && !query && status === 'all' ? 'No audit events yet.' : 'no matches'))
@@ -5013,7 +5082,7 @@ function ApiKeys({ api, me, authedAt }) {
       keys === null
         // Still fetching — quiet placeholder, never the empty-state animation
         // (that's a statement about having no keys, which we don't know yet).
-        ? h('div', { className: 'py-6 text-[12px] text-zinc-500' }, 'loading…')
+        ? h('div', { className: 'space-y-2 fade-in' }, SkelCard(), SkelCard(), SkelCard(), SkelCard())
         : shown.length === 0
         ? h('div', { className: 'py-6' }, h(EmptyState, {
             art: EaArt.key(), delay: -1.2,
@@ -5531,6 +5600,14 @@ function App() {
     try { localStorage.setItem('pt-theme', mode); } catch {}
   };
   const resolvedTheme = theme === 'light' ? 'light' : 'dark';
+  // Keep the pre-paint boot class (set by the layout script) in sync with the
+  // live theme so the body background never flashes — and the runtime toggle
+  // still governs it. Removed on unmount so navigating to the dark landing/docs
+  // doesn't inherit a white body.
+  useEffect(() => {
+    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light'); } catch {}
+    return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
+  }, [resolvedTheme]);
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {

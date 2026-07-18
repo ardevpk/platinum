@@ -131,6 +131,52 @@ const Spinner = () => html`<svg class="animate-spin h-3.5 w-3.5 text-zinc-400 in
   <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"/>
   <path d="M4 12a8 8 0 018-8" stroke="currentColor" stroke-width="3" class="opacity-75"/></svg>`;
 
+// ── skeleton loading blocks — dimension-matched placeholders so admin screens
+// SETTLE instead of "load and jump". CSS primitives live in globals.css
+// (.skeleton / .skel-line / .skel-badge / .skel-btn / .skel-value / .skel-chart
+// / .fade-in). Golden rule: keep the real <thead>/search/pager rendered; only
+// the <tbody> swaps loading→skeleton→data so the header never shifts. For full
+// -page spinner views use SkelTable/SkelStatRow so the shell renders unconditionally.
+const SkelLine = ({ w = 100, cls = '' }) =>
+  html`<span class=${`skeleton skel-line ${cls}`} style=${{ width: typeof w === 'number' ? w + 'px' : w }}></span>`;
+const SkelBadge = ({ w = 34 }) => html`<span class="skeleton skel-badge" style=${{ width: w + 'px' }}></span>`;
+const SkelBtns = ({ n = 3 }) => html`<span class="inline-flex">
+  ${Array.from({ length: n }, (_, i) => html`<span key=${i} class="skeleton skel-btn"></span>`)}
+</span>`;
+// SkelRows: n skeleton <tr> mirroring a .data-table row. cols = array of
+// { w?, type?: 'line'|'badge'|'btns', n?, num?, cls? }. Goes INSIDE a real <tbody>.
+const SkelRows = ({ cols, n = 12 }) => html`${Array.from({ length: n }, (_, r) => html`
+  <tr key=${'sk' + r} class="fade-in">
+    ${cols.map((c, i) => html`<td key=${i} class=${(c.cls || '') + (c.num ? ' text-right' : '')}>
+      ${c.type === 'badge' ? html`<${SkelBadge} w=${c.w || 34} />`
+        : c.type === 'btns' ? html`<${SkelBtns} n=${c.n || 3} />`
+        : html`<span class="inline-flex" style=${c.num ? { width: '100%', justifyContent: 'flex-end' } : null}>
+            <${SkelLine} w=${c.w || 100} /></span>`}
+    </td>`)}
+  </tr>`)}`;
+// SkelTable: full shell incl. its own <thead> from a labels array — for full-page
+// spinner sites so the whole `<Spinner/> loading…` div becomes a non-jumping table.
+const SkelTable = ({ heads, cols, n = 10 }) => html`
+  <div class="overflow-x-auto"><table class="w-full text-xs data-table">
+    <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+      ${heads.map((hd, i) => html`<th key=${i}>${hd}</th>`)}
+    </tr></thead>
+    <tbody class="divide-y divide-zinc-900"><${SkelRows} cols=${cols} n=${n} /></tbody>
+  </table></div>`;
+const SkelStat = () => html`<div class="frame p-3 fade-in">
+  <${SkelLine} w=${80} cls="!h-2 mb-2 opacity-70" />
+  <span class="skeleton skel-value block" style=${{ width: '90px' }}></span>
+  <div class="mt-2"><${SkelLine} w=${60} cls="opacity-60" /></div>
+</div>`;
+// grid columns via inline style (a runtime `grid-cols-${n}` string would be
+// dropped by Tailwind's JIT since it can't see it at build time).
+const SkelStatRow = ({ n = 6, cols = 6 }) => html`
+  <div class="grid gap-2" style=${{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
+    ${Array.from({ length: n }, (_, i) => html`<${SkelStat} key=${i} />`)}
+  </div>`;
+const SkelChart = ({ height = 240 }) =>
+  html`<div class="skeleton skel-chart fade-in" style=${{ height: height + 'px', width: '100%' }}></div>`;
+
 // ── design-system dialogs ──────────────────────────────────────────────────
 // On-brand replacements for native window.confirm / prompt / alert — the bare
 // browser popups looked off-brand and couldn't carry the design system. A
@@ -1172,7 +1218,7 @@ const NewHostModal = ({ token, onClose, onMinted }) => {
           <${Input} value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="us-east-1 expansion" />
         <//>
         <${Field} label="region hint (optional)" hint="just a label here; the new host registers with its own region from infra/01-bootstrap.sh">
-          <${Input} value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="fr-par" />
+          <${Input} value=${region} onInput=${(e) => setRegion(e.target.value)} placeholder="eu-west" />
         <//>
         <${Field} label="token lifetime (seconds, 60–86400)">
           <${Input} type="number" min="60" max="86400" value=${ttl} onChange=${(e) => setTtl(+e.target.value)} />
@@ -1313,7 +1359,7 @@ const CommandsTab = ({ token }) => {
         </button>
       </div>
       ${e ? html`<div class="p-4 text-red-400 text-xs">${e}</div>` :
-        busy ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        busy ? html`<${SkelTable} heads=${['time', 'op', 'compute', 'host', 'status', 'error']} cols=${[{ w: 80, num: true }, { w: 120, cls: 'font-mono' }, { w: 160, cls: 'font-mono' }, { w: 90, cls: 'font-mono' }, { type: 'badge' }, { w: 200 }]} n=${16} />` :
         rows.length === 0 ? html`<div class=${`p-6 text-center text-xs ${stuckOnly ? 'text-emerald-400/70' : 'text-zinc-500'}`}>${stuckOnly ? 'no stuck commands · every dispatch resolved' : 'no commands match.'}</div>` : html`
         <div class="overflow-x-auto">
         <table class="w-full text-xs data-table">
@@ -1383,7 +1429,7 @@ const AuditView = ({ token }) => {
         </div>
       </div>
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
-        loading && data.rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        loading && data.rows.length === 0 ? html`<${SkelTable} heads=${['time', 'action', 'resource', 'org', 'ip']} cols=${[{ w: 60, cls: 'font-mono' }, { w: 140 }, { w: 140, cls: 'font-mono' }, { w: 100, cls: 'font-mono' }, { w: 120, cls: 'font-mono' }]} n=${20} />` :
         data.rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no audit events match.</div>` : html`
         <div class="overflow-x-auto">
         <table class="w-full text-xs data-table">
@@ -1449,7 +1495,7 @@ const EventsView = ({ token }) => {
         <span class="text-zinc-600">${rows.length} event${rows.length === 1 ? '' : 's'}</span>
       </div>
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
-        loading && rows.length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        loading && rows.length === 0 ? html`<${SkelTable} heads=${['time', 'sev', 'kind', 'host', 'compute', 'message']} cols=${[{ w: 60, cls: 'font-mono' }, { type: 'badge', w: 40 }, { w: 100 }, { w: 150, cls: 'font-mono' }, { w: 150, cls: 'font-mono' }, { w: 300 }]} n=${16} />` :
         rows.length === 0 ? html`<div class="p-6 text-center text-xs text-zinc-500">no events match.</div>` : html`
         <div class="overflow-x-auto">
         <table class="w-full text-xs data-table">
@@ -1472,7 +1518,7 @@ const EventsView = ({ token }) => {
 
 const BillingView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/billing.json?hours=24', token, 30000);
-  if (loading && !data) return html`<div class="p-6 text-center"><${Spinner} /></div>`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'cpu·s', 'ram·mb·s', 'usd']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 80, num: true }, { w: 100, num: true }, { w: 60, num: true }]} n=${12} />`;
   if (err) return html`<div class="p-4 text-red-400 text-xs">${err}</div>`;
   const rows = data || [];
   return html`
@@ -1683,7 +1729,11 @@ const HostBars = ({ hosts }) => {
 
 const CapacityView = ({ token, overview }) => {
   const { data, err, loading } = useFetch('/internal/admin/capacity.json', token, 5000);
-  if (loading && !data) return html`<div class="p-10 text-center text-zinc-500 text-xs"><${Spinner} /> loading capacity…</div>`;
+  if (loading && !data) return html`<div class="fade-in space-y-3">
+    <${SkelStatRow} n=${6} cols=${6} />
+    <div class="grid gap-2" style=${{ gridTemplateColumns: '1fr 1fr' }}><${SkelChart} height=${200} /><${SkelChart} height=${200} /></div>
+    <${SkelTable} heads=${['when', 'org', 'shape', 'region', 'reason']} cols=${[{ w: 90 }, { w: 140, cls: 'font-mono' }, { w: 100 }, { w: 80 }, { w: 200 }]} n=${6} />
+  </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data) return null;
   const { cluster: cc, hosts, recent_no_capacity: nc, hourly_created, recommendation } = data;
@@ -1744,7 +1794,7 @@ const CapacityView = ({ token, overview }) => {
 // ── TOP ORGS — who's driving load right now ──────────────────────────────
 const TopOrgsView = ({ token }) => {
   const { data, err, loading } = useFetch('/internal/admin/top-orgs.json', token, 10000);
-  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'running', 'created·1h', 'created·24h', 'live RAM']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 60, num: true }, { w: 70, num: true }, { w: 70, num: true }, { w: 100, num: true }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs with activity yet</div>`;
   return html`
@@ -1784,7 +1834,7 @@ const OrgsView = ({ token }) => {
       setBusyOrgId(null);
     }
   };
-  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'revenue']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { w: 80, num: true }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
   return html`
@@ -1859,7 +1909,10 @@ const OrgTiersView = ({ token }) => {
   }, [cfgData]);
 
   if ((loading && !cfgData) || tiers === null || ovr === null)
-    return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+    return html`<div class="fade-in space-y-4">
+      <${SkelTable} heads=${['tier', 'sandboxes', 'inflight', 'templates']} cols=${[{ w: 100 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }]} n=${3} />
+      <${SkelTable} heads=${['org', 'tier', 'sandboxes', 'inflight', 'templates']} cols=${[{ w: 140, cls: 'font-mono' }, { w: 100 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }]} n=${4} />
+    </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
 
   const tierNames = Object.keys(tiers);
@@ -2170,7 +2223,10 @@ const TopologyView = ({ token, onCreate, navigate }) => {
     const t = setTimeout(() => setToast(null), 4000);
     return () => clearTimeout(t);
   }, [toast]);
-  if (loading && !data) return html`<div class="p-10 text-center text-zinc-500 text-xs"><${Spinner} /> loading topology…</div>`;
+  if (loading && !data) return html`<div class="fade-in space-y-3">
+    <${SkelStatRow} n=${6} cols=${6} />
+    <${SkelTable} heads=${['', 'name', 'kind', 'hosts', 'live', 'total', 'size', 'used/age']} cols=${[{ w: 20 }, { w: 150 }, { type: 'badge', w: 60 }, { w: 200 }, { w: 50, num: true }, { w: 50, num: true }, { w: 80 }, { w: 100 }]} n=${12} />
+  </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data) return null;
   const { hosts, templates, activity, s3 } = data;
@@ -2336,7 +2392,12 @@ const ConfigView = ({ token }) => {
     finally { setBusy(null); }
   };
 
-  if (loading && !data) return html`<div class="p-6 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (loading && !data) return html`<div class="fade-in space-y-5">
+    ${Array.from({ length: 3 }, (_, i) => html`<div key=${i}>
+      <${SkelLine} w=${120} cls="mb-3" />
+      <${SkelTable} heads=${['key', 'description', 'value', 'default', '']} cols=${[{ w: 180, cls: 'font-mono' }, { w: 220 }, { w: 100 }, { w: 150, cls: 'font-mono' }, { type: 'btns', n: 2, cls: 'text-right' }]} n=${5} />
+    </div>`)}
+  </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   const cats = [...new Set(cfg.map(c => c.category))];
 
@@ -2422,7 +2483,11 @@ const ProfitabilityView = ({ token }) => {
   const usd = (n, d = 2) => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
   const num = (n, d = 0) => (Number(n) || 0).toLocaleString('en-US', { maximumFractionDigits: d });
   const mColor = (m) => (m >= 50 ? 'text-emerald-400' : m >= 0 ? 'text-amber-400' : 'text-red-400');
-  if (loading && !data) return html`<div class="p-16 text-center text-zinc-500"><${Spinner} /></div>`;
+  if (loading && !data) return html`<div class="fade-in space-y-3">
+    <${SkelChart} height=${240} />
+    <${SkelStatRow} n=${4} cols=${4} />
+    <${SkelTable} heads=${['host', 'sku', 'cpu', 'ram', '$/hr', 'margin']} cols=${[{ w: 160, cls: 'font-mono' }, { w: 120 }, { w: 50, num: true }, { w: 70, num: true }, { w: 70, num: true }, { w: 60, num: true }]} n=${4} />
+  </div>`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data) return null;
   const p = data.pricing, cost = data.cost, pnl = data.pnl;
@@ -2842,7 +2907,7 @@ const InvitesTab = ({ token }) => {
         </div>
       </div>
       ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
-        loading && (data.rows || []).length === 0 ? html`<div class="p-6 text-center"><${Spinner} /></div>` :
+        loading && (data.rows || []).length === 0 ? html`<${SkelTable} heads=${['email', 'org', 'role', 'status', 'expires', 'invited by', 'actions']} cols=${[{ w: 180 }, { w: 120, cls: 'font-mono' }, { w: 60 }, { type: 'badge' }, { w: 90 }, { w: 140 }, { type: 'btns', n: 2, cls: 'text-right' }]} n=${12} />` :
         filteredRows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no invites match.</div>` : html`
         <div class="overflow-x-auto">
         <table class="w-full text-xs data-table">
@@ -3090,6 +3155,12 @@ const App = () => {
     try { localStorage.setItem('pt-theme', mode); } catch {}
   };
   const resolvedTheme = theme === 'light' ? 'light' : theme === 'dark' ? 'dark' : (systemDark ? 'dark' : 'light');
+  // Keep the pre-paint boot class (set by the layout script) in sync with the
+  // live theme so the body never flashes dark on refresh; removed on unmount.
+  useEffect(() => {
+    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light'); } catch {}
+    return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
+  }, [resolvedTheme]);
   useEffect(() => {
     (async () => {
       const r = await apiFetch('/internal/admin/overview.json', '').catch(() => null);

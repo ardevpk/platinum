@@ -15,6 +15,11 @@ import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { daytonaCompatRoute } from './compat/daytona/router';
+import { daytonaToolboxRoute } from './compat/daytona/toolbox';
+import { e2bControlPlane } from './compat/e2b/controlPlane';
+import { handleEnvdRequest } from './compat/e2b/envd';
+import { e2bDomainConfigured, matchE2bApiHost, matchEnvdHost } from './compat/e2b/host';
 import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { billingRoute } from './api/billing';
@@ -28,7 +33,7 @@ import { isOverLimit } from './spendLimits';
 import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
-import { runAsLeader, releaseLeadership } from './leader';
+import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
 import { guardBillingEnforcement } from './billingGuard';
 import { ensureErrorCode } from './apiError';
@@ -119,6 +124,17 @@ app.onError((err: any, c: any) => {
   }
   const isAuth = m === 'auth';
   if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
+  // Transient DB pooler drop — PlanetScale/PSBouncer reaps a pooled connection
+  // the client still believed was live, so an in-flight query rejects with
+  // `write CONNECTION_ENDED|CLOSED <host>:6432`. NOT a server bug: the next query
+  // opens a fresh connection. Return a retryable 503 (host pollers + SDKs retry)
+  // and log quietly, instead of a 500 "unhandled" that pages Sentry on every
+  // idle-conn reap (was the top prod-error source on /internal/hosts/…/commands/poll).
+  if (['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED'].includes(err?.code)
+      || /\b(CONNECTION_ENDED|CONNECTION_CLOSED|CONNECTION_DESTROYED)\b/.test(m)) {
+    console.warn(`[server] ${c.req.method} ${path} transient DB connection drop (${err?.code ?? m.slice(0, 48)}) → 503`);
+    return c.json({ error: 'database connection reset, retry', code: 'unavailable' }, 503);
+  }
   console.error(`[server] ${c.req.method} ${path} unhandled:`, err?.stack || err);
   // Genuine 500 — the 4xx/auth/zod branches above already returned, so anything
   // reaching here is an actual server bug worth an alert.
@@ -349,11 +365,12 @@ set -euo pipefail
 TOKEN="\${1:?bootstrap token required — mint one from /v1/admin/hosts/bootstrap-tokens}"
 API_URL="\${2:-${apiUrl}}"
 # Region/zone via positional args — sudo strips env vars by default, so
-# \`PT_REGION=foo sudo bash ...\` silently lands the host as fr-par. Passing
+# \`PT_REGION=foo sudo bash ...\` silently lands the host as eu-west. Passing
 # them after API_URL is sudo-safe. Env vars still work if set INSIDE the
-# remote shell (e.g. sudo with env_keep configured).
-PT_REGION="\${3:-\${PT_REGION:-fr-par}}"
-PT_ZONE="\${4:-\${PT_ZONE:-fr-par-2}}"
+# remote shell (e.g. sudo with env_keep configured). Default is the eu-west
+# PRESET (see DEFAULT_REGIONS); pass \`… <API_URL> us-east us-east-1\` for a US box.
+PT_REGION="\${3:-\${PT_REGION:-eu-west}}"
+PT_ZONE="\${4:-\${PT_ZONE:-\${PT_REGION}-1}}"
 INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 
 echo "[install] Platinum host installer"
@@ -422,8 +439,8 @@ announce() {
   "id":"\$HOST_ID",
   "phase":"installing",
   "installStage":"\$stage",
-  "region":"\${PT_REGION:-fr-par}",
-  "zone":"\${PT_ZONE:-fr-par-2}",
+  "region":"\${PT_REGION:-eu-west}",
+  "zone":"\${PT_ZONE:-eu-west-1}",
   "publicIp":"\$(detect_public_ip)",
   "cpuTotal":\$(detect_cpu_total),
   "ramTotalMb":\$(detect_ram_total_mb),
@@ -879,6 +896,31 @@ app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + 
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 
+// SDK compatibility endpoints carry their own header-aware authentication and
+// deliberately sit outside /v1/* middleware. Their internal dispatcher still
+// applies scopes, spend limits, and audit safeguards before native operations.
+app.use('/api/e2b',   (c: any, next: any) => cfgBool(K.COMPAT_E2B_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/api/e2b/*', (c: any, next: any) => cfgBool(K.COMPAT_E2B_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.all('/api/e2b/envd/:id/*', (c: any) => {
+  const shortId = c.req.param('id');
+  return handleEnvdRequest(c.req.raw, shortId, `/api/e2b/envd/${shortId}`);
+});
+app.route('/api/e2b', e2bControlPlane);
+
+app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/api/daytona/sandbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/api/daytona/toolbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/api/daytona/sandbox', daytonaCompatRoute);
+app.route('/api/daytona/toolbox', daytonaToolboxRoute);
+
+// Root aliases preserve the exact paths used when an SDK is configured with
+// the control-plane origin rather than the explicit /api/daytona base path.
+app.use('/sandbox',    (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/sandbox/*',  (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/toolbox/*',  (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.route('/sandbox', daytonaCompatRoute);
+app.route('/toolbox', daytonaToolboxRoute);
+
 // Identity probe — UI uses this to know what the current token is allowed
 // to do (admin vs org), pick which buttons to render, etc.
 app.get('/v1/me', (c) => {
@@ -1197,10 +1239,33 @@ const serveCover = async (c: any) => {
 app.get('/pt-cover.png',  serveCover);
 app.get('/aec-cover.png', serveCover);  // legacy alias — kept for cached OG cards
 
-// /docs/<slug>.md → raw markdown from the repo's docs/ dir (the docs SPA on
-// platinum.dev fetches these). Single source of truth.
+// /docs/<slug>.md → raw markdown from the repo's docs/ dir. ONLY the guides
+// published in docs/meta.json are served — internal planning/ops notes
+// (FEATURES.md, POSITIONING.md, prod-*-runbook.md, …) live in the same dir but
+// must never be reachable raw, so we allowlist from meta.json (the same set the
+// docs site publishes) rather than serving whatever exists on disk.
+let _publicDocs: Set<string> | null = null;
+async function publicDocSlugs(): Promise<Set<string>> {
+  if (_publicDocs) return _publicDocs;
+  for (const base of ['../../docs/', './docs/']) {
+    const f = Bun.file(`${base}meta.json`);
+    if (await f.exists()) {
+      try {
+        const meta = await f.json();
+        const pages: string[] = (meta.pages ?? []).filter(
+          (p: unknown): p is string => typeof p === 'string' && !p.startsWith('---') && p !== 'api',
+        );
+        _publicDocs = new Set(pages.map((p) => `${p}.md`));
+        return _publicDocs;
+      } catch { /* fall through to empty (deny-all) on malformed meta */ }
+    }
+  }
+  return new Set();
+}
 app.get('/docs/:slug{[a-zA-Z0-9_-]+\\.md}', async (c) => {
   const slug = c.req.param('slug');
+  const allowed = await publicDocSlugs();
+  if (!allowed.has(slug)) return c.notFound();   // internal docs are never served raw
   for (const base of ['../../docs/', './docs/']) {
     const file = Bun.file(`${base}${slug}`);
     if (await file.exists()) {
@@ -1242,15 +1307,21 @@ startConfigRefresh();
 if (import.meta.main) guardBillingEnforcement();
 // Singleton background workers — run on the elected leader only, so a second CP
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
-// Fail-open: if leadership can't be determined, they start anyway (see leader.ts).
-runAsLeader(() => {
-  startSeedBaker();
-  startReconciler();
+// Split across two lease scopes (see leader.ts):
+//   GLOBAL — exactly-once fleet-wide (double-run = double-delete chunks / double-bill).
+//   REGION — per-region; reach hosts over the region-LOCAL network.
+// In a single-region deploy regionLeader === globalLeader, so all seven run on the
+// one elected CP exactly as before.
+globalLeader.runAsLeader(() => {
   startBillingSampler();
   startStatusSampler();
   startWebhookRetryLoop();
-  startHostReachabilityProbe();
   startCasChunkGc();
+});
+regionLeader.runAsLeader(() => {
+  startSeedBaker();
+  startReconciler();
+  startHostReachabilityProbe();
 });
 
 const server = Bun.serve({
@@ -1269,7 +1340,18 @@ const server = Bun.serve({
   // Content-Length header to return a clean 413 (see limits.ts / shareDispatch).
   maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
   async fetch(req, srv) {
-    const url = new URL(req.url);
+    let url: URL;
+    try {
+      url = new URL(req.url);
+    } catch {
+      // Malformed request-target — internet scanners and HTTP CONNECT proxy
+      // probes hit the public :443 with an authority-form target (e.g.
+      // "1.1.1.1:443") or a bare "/", which new URL() can't parse and would
+      // THROW here, spamming Sentry with ERR_INVALID_URL ("… cannot be parsed
+      // as a URL"). No legitimate client reaches this — Bun hands real requests
+      // an absolute URL — so reject junk cleanly instead of erroring.
+      return new Response('bad request', { status: 400 });
+    }
     // Stamp the *real* TCP peer IP on the request and strip any client-supplied
     // value of the same header. clientIp() trusts this header inside handlers.
     const peerIP = srv.requestIP(req)?.address ?? '';
@@ -1277,6 +1359,19 @@ const server = Bun.serve({
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
+
+    // e2b-compatibility host routing (flags.compat_e2b_enabled + PT_E2B_DOMAIN).
+    // Runs BEFORE the sandbox-preview gateway because the envd control host
+    // `<49983>-<id>.<domain>` must NOT fall into proxySandboxRequest — it is
+    // translated to vsock RPC at the CP, not proxied into the VM. A user's own
+    // service port (`3000-<id>.<domain>`) returns null from matchEnvdHost and
+    // continues to the normal preview/proxy path below.
+    if (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED)) {
+      const incomingHost = req.headers.get('host') ?? '';
+      const envd = matchEnvdHost(incomingHost);
+      if (envd) return handleEnvdRequest(reqWithPeer, envd.shortId);
+      if (matchE2bApiHost(incomingHost)) return e2bControlPlane.fetch(reqWithPeer, srv);
+    }
 
     // Sandbox preview-URL gateway. When PT_SBX_DOMAIN is set and the Host
     // header matches `<port>-<shortid>.<PT_SBX_DOMAIN>`, fan out to the

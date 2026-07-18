@@ -196,7 +196,7 @@ function QuotaCell({ label, field }: { label: string; field?: OrgQuotaField }) {
             <span className="text-[12px] text-zinc-600 tabular-nums">/ {cap}</span>
           </>
         ) : (
-          <span className="text-[20px] text-zinc-600 tabular-nums">—</span>
+          <span className="skeleton skel-value fade-in" style={{ width: '56px' }} />
         )}
       </div>
       <div className="mt-2">
@@ -625,7 +625,7 @@ export function OrganizationTab({ api, me, toast, confirm, authedAt, onAuthedAtB
               ? <Chip>{quota.tier} tier</Chip>
               : quotaErr
                 ? <span className="text-[11px] text-red-400/80">couldn’t load usage</span>
-                : !quota && <span className="text-[11px] text-zinc-600">loading…</span>}
+                : !quota && <span className="skeleton skel-line" style={{ width: '64px', height: '1.1rem', display: 'inline-block', verticalAlign: 'middle' }} />}
           </div>
           <div className="grid grid-cols-2 gap-2">
             <QuotaCell label="Sandboxes" field={quota?.sandboxes} />
