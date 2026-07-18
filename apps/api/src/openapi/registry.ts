@@ -235,6 +235,45 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'POST /v1/sandboxes/{id}/exec': { '200': ref('ExecResponse') },
   'POST /v1/sandboxes/{id}/run-code': { '200': ref('ExecResult') },
   'POST /v1/sandboxes/{id}/expose': { '200': ref('ExposedPort') },
+  'DELETE /v1/sandboxes/{id}': {
+    '200': {
+      type: 'object',
+      properties: { id: { type: 'string' }, state: { type: 'string' } },
+      required: ['id', 'state'],
+    },
+  },
+  'POST /v1/sandboxes/{id}/resume': {
+    '200': {
+      type: 'object',
+      properties: {
+        id: { type: 'string' }, state: { type: 'string' },
+        host_id: { type: ['string', 'null'] },
+      },
+      required: ['id', 'state'],
+    },
+  },
+  'GET /v1/sandboxes/{id}/files/find': {
+    '200': {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        matches: { type: 'array', items: { type: 'string' } },
+        error: { type: 'string' },
+      },
+      required: ['ok', 'matches'],
+    },
+  },
+  'GET /v1/sandboxes/{id}/files/grep': {
+    '200': {
+      type: 'object',
+      properties: {
+        ok: { type: 'boolean' },
+        lines: { type: 'array', items: { type: 'string' } },
+        error: { type: 'string' },
+      },
+      required: ['ok', 'lines'],
+    },
+  },
   'GET /v1/sandboxes/{id}/files/list': {
     '200': {
       type: 'object',
