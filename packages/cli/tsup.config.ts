@@ -14,5 +14,12 @@ export default defineConfig({
   minify: false,
   splitting: false,
   external: ['@napi-rs/keyring'],
+  // tsup externalizes package.json `dependencies` by default (they're resolved
+  // from node_modules at runtime). The MCP server is inlined instead: its
+  // `exports` points at raw .ts source (with .js-extension imports only a
+  // bundler resolves), and it isn't published to npm — so plain `node
+  // dist/pt.js mcp start` can only work if it's bundled in. The SDK rides along
+  // so the single file (and the bun --compile bin) is self-contained.
+  noExternal: ['@platinum-dev/mcp', '@platinum-dev/sdk'],
   loader: { '.json': 'json' },
 });
