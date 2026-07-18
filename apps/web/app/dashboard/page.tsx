@@ -49,6 +49,13 @@ const SkelCard = () => h('div', { className: 'frame p-3 flex items-center justif
   h('div', { className: 'space-y-2' }, SkelLine(160), SkelLine(220, { opacity: 0.7 })),
   SkelBtns(2));
 const SkelChart = (height = 240) => h('div', { className: 'skeleton skel-chart fade-in', style: { height: height + 'px', width: '100%' } });
+// Remember each table's last row count (localStorage) so its loading skeleton
+// shows ~the number of rows the data will fill — the loading→loaded swap then
+// doesn't settle by a row or two, with no empty-space reservation. rowMemo reads
+// the remembered count (clamped 1..24, default on first load); remRows(key, n, x)
+// records n during the loaded render and returns x so it can wrap the .map().
+const rowMemo = (key, def = 6) => { try { const n = parseInt(localStorage.getItem('pt-r-' + key)); return n > 0 ? Math.min(24, n) : def; } catch { return def; } };
+const remRows = (key, n, ret) => { try { if (n >= 0) localStorage.setItem('pt-r-' + key, String(Math.max(1, Math.min(24, n)))); } catch {} return ret; };
 
 // Chart palette flips with the resolved theme. recharts takes color *props*,
 // not utility classes, so the .pt-light CSS ramp can't reach it — App provides
@@ -1629,6 +1636,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
   const [limit, setLimit]     = useState(50);
   const [offset, setOffset]   = useState(0);
   const { sorted, sort, onSort } = useSorted(data.rows);
+  if (!loading) remRows('sbx', sorted.length);   // so next load's skeleton matches this row count
 
   // Load templates + regions + volumes once + on org switch. Three independent
   // GETs run in parallel — none blocks the others.
@@ -1901,7 +1909,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { type: 'badge', w: 20 }, { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], 8)
+            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { type: 'badge', w: 20 }, { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], rowMemo('sbx'))
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 9, className: 'py-10 text-center' },
                   data.total === 0
@@ -2859,6 +2867,7 @@ function Templates({ api, me, authedAt }) {
   const [tick, setTick]   = useState(0);                 // bump to force refresh
   const [showNew, setShowNew] = useState(false);
   const { sorted, sort, onSort } = useSorted(data.rows);
+  if (!loading) remRows('tpl', sorted.length);   // so next load's skeleton matches this row count
 
   useEffect(() => { setOffset(0); }, [debounced, limit]);
 
@@ -2964,7 +2973,7 @@ function Templates({ api, me, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { w: 120 }, { w: 60 }, { w: 100 }, { w: 80 }, { w: 80 }, { type: 'btns', n: 2, cls: 'text-right' }], 8)
+            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { w: 120 }, { w: 60 }, { w: 100 }, { w: 80 }, { w: 80 }, { type: 'btns', n: 2, cls: 'text-right' }], rowMemo('tpl'))
             : sorted.length === 0
               ? h('tr', null, h('td', { colSpan: 9, className: 'py-10 text-center text-zinc-500' },
                   data.total === 0
