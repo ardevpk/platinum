@@ -353,12 +353,32 @@ const rm = defineCommand({
   }),
 });
 
+// POST /:id/egress-policy — lock down a running sandbox's outbound network.
+// mode=allow → the CIDRs are the ONLY reachable destinations (allowlist);
+// mode=deny  → the CIDRs are blocked, everything else allowed (denylist).
+// Kill all egress: --mode allow --cidrs '' (empty allowlist).
+const egress = defineCommand({
+  meta: { name: 'egress', description: "Set a running sandbox's outbound network policy (allow/deny CIDRs)." },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    mode: { type: 'string', required: true, description: "'allow' (allowlist) or 'deny' (denylist)" },
+    cidrs: { type: 'string', description: "Comma-separated CIDRs, e.g. 10.0.0.0/8,1.1.1.1/32 (empty = none)" },
+  },
+  run: handler(async (ctx, args) => {
+    const mode = String(args.mode);
+    if (mode !== 'allow' && mode !== 'deny') throw new CliError(`invalid mode '${mode}'`, 'use --mode allow or --mode deny');
+    const cidrs = args.cidrs ? String(args.cidrs).split(',').map((s) => s.trim()).filter(Boolean) : [];
+    render(await ctx.client.post(`/v1/sandboxes/${args.id}/egress-policy`, { mode, cidrs }), ctx.output);
+  }),
+});
+
 export const sandboxCommand = defineCommand({
   meta: { name: 'sandbox', description: 'Create and manage sandboxes.' },
   subCommands: {
     list, ls: list, get, create, exec, wait: waitCmd, expose, open,
     cp, fs: fsCmd,
-    snapshot, snapshots, fork, clone, resize, metrics,
+    snapshot, snapshots, fork, clone, resize, metrics, egress,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
     rm, delete: rm,
