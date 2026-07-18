@@ -3676,8 +3676,12 @@ function LimitsPanel({ api, authedAt, canManage }) {
     canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
       'Per-member spend caps are managed in the Organization tab.'),
     !data
-      ? h('div', { className: 'mt-3 fade-in' }, SkelStat(90, 160),
-          h('div', { className: 'grid grid-cols-4 gap-2 mt-4' }, SkelBadge(80), SkelBadge(80), SkelBadge(80), SkelBadge(80)))
+      ? h('div', { className: 'fade-in' },
+          // matches the loaded form: two label + input-height (36px) field rows
+          h('div', { className: 'mt-4' }, SkelLine(80, { height: '0.6rem', marginBottom: '0.5rem' }),
+            h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '260px', height: 'var(--ctl-h)' } })),
+          h('div', { className: 'mt-4' }, SkelLine(96, { height: '0.6rem', marginBottom: '0.5rem' }),
+            h('div', { className: 'skeleton', style: { width: '100%', maxWidth: '260px', height: 'var(--ctl-h)' } })))
       : h(React.Fragment, null,
           // Usage Limit (hard)
           h('div', { className: 'mt-4' },
@@ -3745,7 +3749,7 @@ function Billing({ api, authedAt, canManage, initialSub }) {
           h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
           oTotal == null
             ? (err ? h('div', { className: 'text-zinc-600 text-[15px] py-1' }, '—')
-                   : h('span', { className: 'skeleton skel-value block', style: { width: '150px', marginTop: '0.35rem' } }))
+                   : h('div', { className: 'text-4xl' }, h('span', { className: 'skeleton', style: { display: 'inline-block', width: '150px', height: '1em', verticalAlign: 'middle' } })))
             : h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(oTotal).toFixed(4)),
         ),
         oSince && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
@@ -3756,9 +3760,22 @@ function Billing({ api, authedAt, canManage, initialSub }) {
   // Usage sub-tab needs the full usage roll-up.
   if (err) return h(React.Fragment, null, tabBar, h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[13px] px-3 py-2' }, err));
   if (!usage) return h(React.Fragment, null, tabBar,
-    h('div', { className: 'fade-in space-y-4' },
-      SkelChart(240),
-      h('div', { className: 'grid grid-cols-3 gap-2' }, SkelStat(), SkelStat(), SkelStat())));
+    h('div', { className: 'fade-in' },
+      // mirror the loaded usage layout: chart controls + 240px chart, the
+      // exact 3-up stat grid, then the by-sandbox + by-event tables — so the
+      // page settles to its final height instead of the tables slamming in.
+      h('div', { className: 'flex items-center gap-2 mb-2' }, SkelLine(90), SkelBadge(56), SkelBadge(56), SkelBadge(56)),
+      h('div', { className: 'skeleton skel-chart', style: { width: '100%', height: '240px' } }),
+      h('div', { className: 'grid grid-cols-3 gap-px bg-zinc-900 frame mb-4 mt-4' },
+        [0, 1, 2].map(i => h('div', { key: i, className: 'bg-black px-4 py-3.5' },
+          h('span', { className: 'skeleton skel-line', style: { display: 'block', width: '110px', height: '0.6rem' } }),
+          h('span', { className: 'skeleton', style: { display: 'block', width: '80px', height: '1.6rem', marginTop: '0.4rem' } })))),
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-2' }, 'by sandbox'),
+      h('table', { className: 'w-full data-table text-[12px] mb-2' }, h('tbody', { className: 'divide-y divide-zinc-900' },
+        SkelRows([{ w: 140 }, { w: 140 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 8))),
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2 mt-6' }, 'by event class'),
+      h('table', { className: 'w-full data-table text-[12px]' }, h('tbody', { className: 'divide-y divide-zinc-900' },
+        SkelRows([{ w: 200 }, { w: 80, num: true }, { w: 80, num: true }, { w: 80, num: true }], 6)))));
 
   // /v1/billing/usage shape:
   //   { since, by_event: { "<event>/<size_class>": { units, micros, rows } }, total_micros, total_usd }
