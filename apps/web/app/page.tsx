@@ -91,33 +91,13 @@ export default function Home() {
             maxWidth: 720,
             marginBottom: 14,
           }}>
-            The sandbox cloud for AI agents. Every sandbox is a{' '}
-            <strong style={{ fontWeight: 600, color: 'var(--pt-50)' }}>real VM</strong> —{' '}
-            <strong style={{ fontWeight: 600, color: 'var(--pt-50)' }}>a third of the price</strong>, just as fast.
+            The sandbox cloud for AI agents. Every one isolated in a{' '}
+            <strong style={{ fontWeight: 600, color: 'var(--pt-50)' }}>real VM</strong>, billed by the second.
           </p>
 
           <p className="text-[13.5px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 660 }}>
-            One KVM microVM per sandbox, billed by the second. Drop-in for the E2B and Daytona
-            SDKs — repoint the base URL, nothing to rewrite.
+            Stronger isolation than containers. A third of E2B and Daytona's price. Drop-in for their SDKs.
           </p>
-
-          {/* proof strip — the three core claims as numbers */}
-          <div
-            className="pt-frame grid grid-cols-2 sm:grid-cols-4 mb-9"
-            style={{ maxWidth: 760, gap: 1, background: 'var(--pt-800)' }}
-          >
-            {[
-              { v: '98 ms', u: 'cold spawn' },
-              { v: '22 ms', u: 'first exec, warm' },
-              { v: '⅓', u: 'of E2B & Daytona’s price' },
-              { v: '1 VM', u: 'per sandbox, own kernel' },
-            ].map((s) => (
-              <div key={s.u} className="px-5 py-4" style={{ background: 'var(--pt-950)' }}>
-                <div className="pt-metal text-[19px] tabular-nums" style={{ fontWeight: 600 }}>{s.v}</div>
-                <div className="text-[10.5px] mt-1 leading-snug" style={{ color: 'var(--pt-500)' }}>{s.u}</div>
-              </div>
-            ))}
-          </div>
 
           <div className="pt-label mb-3" style={{ maxWidth: 760 }}>Get started</div>
           <div className="pt-frame" style={{ maxWidth: 760 }}>
@@ -125,43 +105,7 @@ export default function Home() {
           </div>
         </section>
 
-        {/* ── ISOLATION ────────────────────────────────────────────────── */}
-        <section id="isolation" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-3">Isolation</div>
-          <h2 className="text-[22px] sm:text-[27px] leading-tight mb-2.5" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
-            The boundary is the <span className="pt-metal">hypervisor</span>, not a container runtime.
-          </h2>
-          <p className="text-[13px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 560 }}>
-            Containers share the host kernel — one kernel bug and the walls are gone. Every
-            Platinum sandbox boots its own kernel inside a Cloud Hypervisor microVM on stock
-            KVM. The same isolation class the big clouds use to keep strangers apart.
-          </p>
-
-          <div
-            className="pt-frame grid pt-feature-grid"
-            style={{
-              gridTemplateColumns: 'repeat(3, 1fr)',
-              borderColor: 'var(--pt-800)',
-              gap: 1,
-              background: 'var(--pt-800)',
-              maxWidth: 940,
-            }}
-          >
-            {[
-              { n: '01', t: 'Real isolation.',      b: 'One KVM microVM per sandbox, own kernel. A kernel exploit ends at the VM wall.' },
-              { n: '02', t: 'No lateral movement.', b: 'No shared network. Nothing to port-scan, no path between tenants.' },
-              { n: '03', t: 'Stock kernel.',        b: 'No custom modules, no out-of-tree drivers. Secure Boot stays on.' },
-            ].map(c => (
-              <div key={c.n} className="pt-cell">
-                <div className="pt-cell-num">{c.n}</div>
-                <div className="pt-cell-title">{c.t}</div>
-                <div className="pt-cell-body">{c.b}</div>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* ── FEATURES (3×2) ───────────────────────────────────────────── */}
+        {/* ── FEATURES (3×3) ───────────────────────────────────────────── */}
         <section id="features" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-label mb-8">Features</div>
 
@@ -175,12 +119,15 @@ export default function Home() {
             }}
           >
             {[
-              { n: '01', t: 'Pause here, resume anywhere.', b: 'Stop in one region, resume in another. Memory and disk intact. 4 ms pause.' },
-              { n: '02', t: 'Drop-in for E2B & Daytona.', b: 'Same calls, same templateID, /pause, /resume, /files/watch. Repoint the base URL.' },
-              { n: '03', t: 'Agent-native.',             b: 'MCP server, llms.txt, OpenAPI 3.1, agent skill. One line into Claude Code, Cursor, Windsurf.' },
-              { n: '04', t: 'Files and exec over the API.', b: 'Read, write, and watch the filesystem. Run any command, stream the output.' },
-              { n: '05', t: 'Fork live VMs.',            b: 'Warm once, fork running copies in seconds. Built for RL rollouts and agent fleets.' },
-              { n: '06', t: 'Add hosts in 5 seconds.',   b: 'One curl on fresh Ubuntu, self-registers. No Ansible. Scale out or self-host.' },
+              { n: '01', t: 'Real isolation.',           b: 'One KVM microVM per sandbox, own kernel. A kernel exploit ends at the VM wall.' },
+              { n: '02', t: 'No lateral movement.',      b: 'No shared network. Nothing to port-scan, no path between tenants.' },
+              { n: '03', t: 'Stock kernel.',             b: 'No custom modules, no out-of-tree drivers. Secure Boot stays on.' },
+              { n: '04', t: 'Pause here, resume anywhere.', b: 'Stop in one region, resume in another. Memory and disk intact. 4 ms pause.' },
+              { n: '05', t: 'Drop-in for E2B & Daytona.', b: 'Same calls, same templateID, /pause, /resume, /files/watch. Repoint the base URL.' },
+              { n: '06', t: 'Agent-native.',             b: 'MCP server, llms.txt, OpenAPI 3.1, agent skill. One line into Claude Code, Cursor, Windsurf.' },
+              { n: '07', t: 'Files and exec over the API.', b: 'Read, write, and watch the filesystem. Run any command, stream the output.' },
+              { n: '08', t: 'Fork live VMs.',            b: 'Warm once, fork running copies in seconds. Built for RL rollouts and agent fleets.' },
+              { n: '09', t: 'Add hosts in 5 seconds.',   b: 'One curl on fresh Ubuntu, self-registers. No Ansible. Scale out or self-host.' },
             ].map(c => (
               <div key={c.n} className="pt-cell">
                 <div className="pt-cell-num">{c.n}</div>
@@ -195,61 +142,12 @@ export default function Home() {
         <section id="pricing" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-label mb-3">Economics</div>
           <h2 className="text-[22px] sm:text-[27px] leading-tight mb-2.5" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
-            You&rsquo;re paying <span className="pt-metal">3×</span> too much for the same sandbox.
+            <span className="pt-metal">One-third</span> the cost. Same SDK.
           </h2>
           <p className="text-[13px] leading-relaxed mb-9" style={{ color: 'var(--pt-500)', maxWidth: 540 }}>
-            Same per-second billing, same SDK calls — one real VM per sandbox at a third of
-            E2B and Daytona&rsquo;s published rates. Move the sliders.
+            One microVM per sandbox, billed by the second. A drop-in for the E2B and Daytona SDKs at a third of their price. Move the sliders.
           </p>
           <Economics />
-        </section>
-
-        {/* ── FAQ (objection handling) ─────────────────────────────────── */}
-        <section id="faq" className="px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-label mb-3">FAQ</div>
-          <h2 className="text-[22px] sm:text-[27px] leading-tight mb-9" style={{ color: 'var(--pt-200)', letterSpacing: '-0.01em' }}>
-            Still on the fence?
-          </h2>
-
-          <div className="pt-frame" style={{ maxWidth: 760 }}>
-            {[
-              {
-                q: 'Is it really a third of the price?',
-                a: 'Published list rates, Jul 2026: a 2 vCPU · 4 GB sandbox runs $0.055/hr on Platinum vs $0.166 on E2B and Daytona, $0.238 on Modal. Billed by the second, same as them. The math is on the sliders above.',
-              },
-              {
-                q: 'Is it really as fast?',
-                a: 'Cold spawn in 98 ms, first exec on a warm sandbox in 22 ms, /exec roundtrip in 4 ms. Measured server-side on production hardware — reproducible with the verify scripts in the repo.',
-              },
-              {
-                q: 'How is a VM more secure than a container?',
-                a: 'Containers share the host kernel — one kernel bug and the walls are gone. Each Platinum sandbox boots its own kernel in a Cloud Hypervisor microVM on stock KVM. A kernel exploit ends at the VM wall, and there is no network path between tenants.',
-              },
-              {
-                q: 'Do I have to rewrite my code?',
-                a: 'No. Platinum is a drop-in for the E2B and Daytona SDKs — same calls, same templateID, /pause, /resume, /files/watch. Repoint the base URL and you’re done.',
-              },
-              {
-                q: 'Can I self-host it?',
-                a: 'Yes. The whole product is ~22k lines and four binaries. One curl on fresh Ubuntu adds a host in five seconds — run it on your own metal, or scale out on ours.',
-              },
-            ].map((f, i) => (
-              <div key={f.q} className={'px-6 py-5 ' + (i > 0 ? 'pt-frame-t' : '')} style={{ background: 'var(--pt-950)' }}>
-                <div className="text-[13.5px] mb-1.5" style={{ color: 'var(--pt-100)' }}>{f.q}</div>
-                <div className="text-[12.5px] leading-relaxed" style={{ color: 'var(--pt-500)' }}>{f.a}</div>
-              </div>
-            ))}
-          </div>
-
-          {/* built by Kortix — trust strip */}
-          <div className="pt-frame flex flex-wrap items-baseline gap-x-2 gap-y-1 px-6 py-5" style={{ maxWidth: 760, marginTop: -1, background: 'var(--pt-950)' }}>
-            <span className="text-[12.5px]" style={{ color: 'var(--pt-100)' }}>Built by Kortix.</span>
-            <span className="text-[12.5px] leading-relaxed" style={{ color: 'var(--pt-500)' }}>
-              We ran 3+ million sandboxes on incumbent providers and hit the cost ceiling.
-              Platinum is the infrastructure we rebuilt for ourselves.{' '}
-              <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="hover:text-white" style={{ color: 'var(--pt-300)' }}>kortix.com →</a>
-            </span>
-          </div>
         </section>
 
         {/* ── GET STARTED ──────────────────────────────────────────────── */}
