@@ -3155,6 +3155,12 @@ const App = () => {
     try { localStorage.setItem('pt-theme', mode); } catch {}
   };
   const resolvedTheme = theme === 'light' ? 'light' : theme === 'dark' ? 'dark' : (systemDark ? 'dark' : 'light');
+  // Keep the pre-paint boot class (set by the layout script) in sync with the
+  // live theme so the body never flashes dark on refresh; removed on unmount.
+  useEffect(() => {
+    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light'); } catch {}
+    return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
+  }, [resolvedTheme]);
   useEffect(() => {
     (async () => {
       const r = await apiFetch('/internal/admin/overview.json', '').catch(() => null);
