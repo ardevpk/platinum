@@ -48,23 +48,45 @@ describe('run_command', () => {
     await close();
   });
 
-  it('(b) 409 sandbox_not_running → auto-resumes ONCE and retries', async () => {
+  it('(b) 409 sandbox_not_running + STOPPED → start() once and retry', async () => {
     const m = routeMock([
       { method: 'POST', path: EXEC, respond: ({ hit }) =>
         hit === 0
           ? { status: 409, json: { error: 'sandbox not running', code: 'sandbox_not_running' } }
           : { json: { result: { stdout: 'ok', stderr: '', exit_code: 0 } } } },
       { method: 'POST', path: START, respond: () => ({ json: { id: 'sbx1', state: 'running' } }) },
-      { method: 'GET', path: GET_ONE, respond: () => ({ json: { state: 'running' } }) },
+      // refresh() sees a genuinely-down box → the code calls start().
+      { method: 'GET', path: GET_ONE, respond: () => ({ json: { state: 'stopped' } }) },
     ]);
     const { client, close } = await connectServer(pt(m.fetch));
     const res = await callTool(client, 'run_command', { sandbox_id: 'sbx1', command: 'x' });
 
     expect(res.isError).toBeFalsy();
     expect(res.structuredContent!.exit_code).toBe(0);
-    expect(res.text).toContain('auto-resumed');
+    expect(res.text).toContain('brought it up');
     expect(m.countPath('POST', '/exec')).toBe(2); // failed then succeeded
-    expect(m.countPath('POST', '/start')).toBe(1); // resumed exactly once
+    expect(m.countPath('POST', '/start')).toBe(1); // started exactly once
+    await close();
+  });
+
+  it('(b2) 409 + TRANSITIONAL (starting) → waits, never calls start()', async () => {
+    let gets = 0;
+    const m = routeMock([
+      { method: 'POST', path: EXEC, respond: ({ hit }) =>
+        hit === 0
+          ? { status: 409, json: { error: 'sandbox not running', code: 'sandbox_not_running' } }
+          : { json: { result: { stdout: 'ok', stderr: '', exit_code: 0 } } } },
+      { method: 'POST', path: START, respond: () => ({ json: { id: 'sbx1', state: 'running' } }) },
+      // a slow boot: 'starting' on the first refresh, 'running' once waitRunning polls.
+      { method: 'GET', path: GET_ONE, respond: () => ({ json: { state: gets++ === 0 ? 'starting' : 'running' } }) },
+    ]);
+    const { client, close } = await connectServer(pt(m.fetch));
+    const res = await callTool(client, 'run_command', { sandbox_id: 'sbx1', command: 'x' });
+
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent!.exit_code).toBe(0);
+    expect(m.countPath('POST', '/exec')).toBe(2);
+    expect(m.countPath('POST', '/start')).toBe(0); // starting box is waited on, not start()ed
     await close();
   });
 
