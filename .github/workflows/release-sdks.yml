@@ -122,6 +122,15 @@ jobs:
         working-directory: ${{ needs.resolve.outputs.dir }}
         run: |
           bun install
+          # The CLI bundles @platinum-dev/sdk + @platinum-dev/mcp FROM SOURCE
+          # (tsup noExternal), so their entry + transitive deps (zod) must
+          # resolve. There is no root workspace to hoist them, so install +
+          # build the sibling packages first. Scoped to the CLI; the sdk/mcp/py
+          # releases build straight from their own dir.
+          if [ "${{ needs.resolve.outputs.dir }}" = "packages/cli" ]; then
+            (cd ../sdk-ts && bun install && bun run build)
+            (cd ../mcp && bun install && bun run build)
+          fi
           bun run build
 
       - name: Guard — manifest version matches the tag
