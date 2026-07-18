@@ -3533,13 +3533,19 @@ function CreditsPanel({ api, authedAt, canManage }) {
     canManage && h(React.Fragment, null,
     h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'add credits'),
     h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
-      (packs || []).map(p =>
-        h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
-          h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + p.usd),
-          h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
-        ),
-      ),
-      custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
+      // Loading: 4 skeleton tiles at the exact pack-tile height (frame px-3 py-3.5
+      // + text-lg leading-none value + text-[10px] mt-1.5 sub) so the grid — and
+      // everything below it — doesn't grow when the real packs arrive.
+      packs === null
+        ? [0, 1, 2, 3].map(i => h('div', { key: 'skpack' + i, className: 'frame px-3 py-3.5' },
+            h('span', { className: 'skeleton', style: { display: 'block', width: '52px', height: '1.125rem' } }),
+            h('span', { className: 'skeleton', style: { display: 'block', width: '38px', height: '0.625rem', marginTop: '0.375rem' } })))
+        : (packs || []).map(p =>
+            h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
+              h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + p.usd),
+              h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
+            )),
+      packs !== null && custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
         h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom'),
         h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, `$${custom.min_usd}–$${custom.max_usd}`),
       ),
@@ -5594,6 +5600,14 @@ function App() {
     try { localStorage.setItem('pt-theme', mode); } catch {}
   };
   const resolvedTheme = theme === 'light' ? 'light' : 'dark';
+  // Keep the pre-paint boot class (set by the layout script) in sync with the
+  // live theme so the body background never flashes — and the runtime toggle
+  // still governs it. Removed on unmount so navigating to the dark landing/docs
+  // doesn't inherit a white body.
+  useEffect(() => {
+    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light'); } catch {}
+    return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
+  }, [resolvedTheme]);
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {

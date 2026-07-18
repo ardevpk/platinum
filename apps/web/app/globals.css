@@ -695,6 +695,17 @@ button.invite-banner { cursor: pointer; }
 .fade-in { animation: contentIn 0.18s ease-out; }
 @media (prefers-reduced-motion: reduce) { .fade-in { animation: none; } }
 
+/* ── theme boot (no black flash) ─────────────────────────────────────────────
+ * A blocking inline script in the root layout adds .pt-boot-light to <html>
+ * BEFORE first paint for a light-theme dashboard/admin refresh, so the initial
+ * paint is white instead of the default dark body (the SPA only applies its
+ * inner .pt-light wrapper AFTER React mounts, which is what flashed). The SPA
+ * then keeps this class in sync with the resolved theme (and removes it on
+ * unmount) so the runtime light/dark toggle still governs the body. Body bg is
+ * set here because body:has(.pt-light) can't match an ancestor <html> class. */
+html.pt-boot-light { background: #ffffff; color-scheme: light; }
+html.pt-boot-light body { background: #ffffff; }
+
 /* scaffolds the skeleton helpers lean on so a placeholder cell is EXACTLY the
  * loaded cell's footprint (no header/row shift). */
 .skel-btn   { display: inline-block; width: 28px; height: 28px; vertical-align: middle; }
