@@ -47,7 +47,20 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	if out, err := exec.Command("nft", "flush", "chain", "inet", "platinum_filter", chain).CombinedOutput(); err != nil {
 		return fmt.Errorf("flush chain: %w: %s", err, out)
 	}
-	// 3. Per-CIDR rules.
+	// 2. Cross-tenant isolation — ALWAYS the first rule in the per-sandbox chain.
+	// Drop anything destined to the sandbox /16 (i.e. another sandbox) BEFORE the
+	// tenant's per-CIDR rules can green-light it. nft `accept` is terminal, so a
+	// tenant policy like {mode:"allow",cidrs:[]} or {mode:"deny",cidrs:["10.42.0.0/16"]}
+	// would otherwise short-circuit the bridge↔bridge drop in 03-network.sh and
+	// reach a neighbor. This rule makes that impossible regardless of policy.
+	// The gateway (10.42.0.1) is host-local → INPUT hook, never this FORWARD
+	// chain, so it needs no carve-out here. (This governs the routed IPv4 path;
+	// spoofed-source and L2 paths still rely on the base 03-network.sh drop.)
+	if out, err := exec.Command("nft", "add", "rule", "inet", "platinum_filter", chain,
+		"ip", "daddr", bridgeSubnet, "drop").CombinedOutput(); err != nil {
+		return fmt.Errorf("isolation drop: %w: %s", err, out)
+	}
+	// 3. Per-CIDR rules (external egress only — neighbor traffic already dropped).
 	for _, cidr := range cidrs {
 		var verdict string
 		if mode == "allow" { verdict = "drop" } else { verdict = "accept" }

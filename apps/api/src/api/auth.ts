@@ -639,6 +639,16 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (isNaN(expiresAt.getTime())) return c.json({ error: 'expires_at is not a valid date', code: 'bad_request' }, 400);
       if (expiresAt.getTime() <= Date.now()) return c.json({ error: 'expires_at must be in the future', code: 'bad_request' }, 400);
     }
+    // Validate + canonicalize the resource scopes FIRST, THEN gate on the
+    // canonical result. The order is load-bearing: normalizeScopes() lowercases
+    // and trims, so gating on the RAW body (e.g. "HOST:*", " host:*", "Host")
+    // let a case/whitespace variant slip past the case-sensitive privileged
+    // check and then get stored as the canonical "host:*" — a self-service
+    // escalation to cluster super-admin (authenticate() promotes host:* →
+    // role='admin'). Always gate on `scopes`, never on `body.scopes`.
+    let scopes: string[];
+    try { scopes = normalizeScopes(body.scopes); }
+    catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'bad_scope' }, 400); }
     // Privileged scopes ('host', 'host:*') are promoted to role='admin' in
     // authenticate() — they grant cross-tenant reach (orgScope→true) AND pass
     // the /internal/* role gate. Legit host keys are minted ONLY by the host
@@ -647,17 +657,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // super-admin. Allow only the bare ADMIN_TOKEN super-admin (no session,
     // no api-key) to mint them here; a session-admin or api-key caller cannot.
     const PRIVILEGED_SCOPES = new Set(['host', 'host:*']);
-    const wantsPrivileged = body.scopes.some((s) => PRIVILEGED_SCOPES.has(s));
+    const wantsPrivileged = scopes.some((s) => PRIVILEGED_SCOPES.has(s));
     const isBareSuperAdmin = auth.role === 'admin' && !auth.sessionId && !auth.apiKeyId;
     if (wantsPrivileged && !isBareSuperAdmin) {
       return c.json({ error: 'privileged scopes (host:*) cannot be minted via this endpoint', code: 'scope_forbidden' }, 403);
     }
-    // Validate + canonicalize the resource scopes (unknown resource / bad action
-    // → typed 400 the UI can surface). Host scopes (already gated above) pass
-    // through untouched.
-    let scopes: string[];
-    try { scopes = normalizeScopes(body.scopes); }
-    catch (e: any) { return c.json({ error: String(e?.message ?? e), code: 'bad_scope' }, 400); }
     // Token shape: pt_live_<8-char-prefix>_<32-char-secret>
     const id = `key_${ulid()}`;
     const pub = b32(8).toLowerCase();
