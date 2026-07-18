@@ -25,6 +25,7 @@ import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
 import { webhookCommand } from './commands/webhook';
 import { apiCommand } from './commands/api';
+import { mcpCommand } from './commands/mcp';
 import { openCommand } from './commands/open';
 import { completionCommand } from './commands/completion';
 import { updateCommand } from './commands/update';
@@ -45,6 +46,7 @@ const main = defineCommand({
     key: keyCommand,
     webhook: webhookCommand,
     api: apiCommand,
+    mcp: mcpCommand,
     open: openCommand,
     completion: completionCommand,
     update: updateCommand,
@@ -106,6 +108,11 @@ const EXAMPLES: Record<string, [string, string][]> = {
   'pt webhook': [
     ['pt webhook create --url https://example.com/hook', 'add an endpoint (secret shown once)'],
     ['pt webhook test <id>', 'send a test event'],
+  ],
+  'pt mcp': [
+    ['pt mcp init claude', 'wire the Platinum MCP server into Claude Code (project .mcp.json)'],
+    ['pt mcp init cursor', 'add it to Cursor (~/.cursor/mcp.json; --project for this repo)'],
+    ['pt mcp config', 'print the server snippet to paste into any agent'],
   ],
   'pt config': [
     ['pt config get', 'show the resolved settings for the current profile'],

@@ -92,7 +92,8 @@ class ExecResponse(BaseModel):
 
 class Region(BaseModel):
     region: str
-    hosts: int
+    label: str | None = None
+    gpuAvailable: bool | None = None
 
 
 class TemplateInfo(BaseModel):
