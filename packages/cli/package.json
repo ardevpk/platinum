@@ -38,6 +38,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
     "@platinum-dev/mcp": "file:../mcp",
     "@platinum-dev/sdk": "file:../sdk-ts",
     "citty": "^0.1.6",

@@ -8,7 +8,9 @@ import { describe, expect, test } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
 import { routeMock, connectServer, type Mock } from './helpers.js';
 
-const TOKEN = 'pt_live_hygiene_secret_123';
+// A fake sentinel used only to assert it never leaks into a tool result.
+// Deliberately not a realistic key shape (keeps secret scanners quiet).
+const TOKEN = 'FAKE-not-a-real-key-abc'; // gitleaks:allow
 
 function platinum(mock: Mock): Platinum {
   return new Platinum({ token: TOKEN, apiUrl: 'http://mock', fetch: mock.fetch });
