@@ -22,12 +22,13 @@ import (
 )
 
 const (
-	bridgeName  = "pt-br0"
-	hostGwIP    = "10.42.0.1"
-	netmask     = "255.255.0.0" // /16
-	netmaskBits = 16
-	ipMaxNum    = (255 << 8) | 254
-	ipMinNum    = (1 << 8) | 1
+	bridgeName   = "pt-br0"
+	hostGwIP     = "10.42.0.1"
+	bridgeSubnet = "10.42.0.0/16" // the /16 allocIP() hands out; egress isolation drops traffic to it
+	netmask      = "255.255.0.0"  // /16
+	netmaskBits  = 16
+	ipMaxNum     = (255 << 8) | 254
+	ipMinNum     = (1 << 8) | 1
 )
 
 var (

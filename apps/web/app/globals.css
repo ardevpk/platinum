@@ -650,3 +650,77 @@ button.invite-banner { cursor: pointer; }
   --ea-vox-l: #e4e4e7;     --ea-vox-r: #d4d4d8;     --ea-vox-t: #f4f4f5;
   --ea-vox-l-p: #dcdce0;   --ea-vox-r-p: #cccccf;   --ea-vox-t-p: #ececee;
 }
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * SKELETON LOADING — dimension-matched placeholders so screens SETTLE instead
+ * of "load and jump". A skeleton is a sharp rectangle (border-radius:0 — the
+ * whole UI is sharp-edged), one step off the base surface, with a GPU-cheap
+ * sheen sweeping across (transform-free background-position, one shared 1.3s
+ * loop so blocks shimmer in unison = intentional, not noisy). Pure grayscale —
+ * no colour, matching the platinum language. Content that replaces a skeleton
+ * fades up (.fade-in) so the swap reads as a settle, never a pop. Honors
+ * prefers-reduced-motion (sheen off → a gentle static block). Light via .pt-light.
+ * Usage: <div class="skeleton" style="height:12px;width:140px"></div>, or
+ * .skel-line for a text-height bar (caller sets width).
+ * ════════════════════════════════════════════════════════════════════════ */
+@keyframes skel-sheen {
+  0%   { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.skeleton {
+  --skel-base: #17171b;
+  --skel-hi:   #232329;
+  display: block;
+  background-color: var(--skel-base);
+  background-image: linear-gradient(90deg, transparent 0%, var(--skel-hi) 50%, transparent 100%);
+  background-size: 200% 100%;
+  background-repeat: no-repeat;
+  animation: skel-sheen 1.3s ease-in-out infinite;
+  border-radius: 0;
+}
+/* a text-line block: matches a 13px table/label line; caller sets width */
+.skel-line { height: 0.72rem; }
+.skel-line + .skel-line { margin-top: 0.5rem; }
+/* a badge-shaped block: same footprint as .badge so state/type cells don't shift */
+.skel-badge { display: inline-block; height: 1.1rem; width: 3rem; vertical-align: middle; }
+.pt-light .skeleton { --skel-base: #ececef; --skel-hi: #f8f8fa; }
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none; background-image: none; }
+}
+
+/* content settle — real data fades in over the skeleton's exact footprint, so
+ * there is no positional pop, only a soft reveal. Snappy (.18s), reduced-motion
+ * off. Put .fade-in on the container that swaps in when loading flips false. */
+@keyframes contentIn { from { opacity: 0; } to { opacity: 1; } }
+.fade-in { animation: contentIn 0.18s ease-out; }
+@media (prefers-reduced-motion: reduce) { .fade-in { animation: none; } }
+
+/* ── theme boot (no black flash) ─────────────────────────────────────────────
+ * A blocking inline script in the root layout adds .pt-boot-light to <html>
+ * BEFORE first paint for a light-theme dashboard/admin refresh, so the initial
+ * paint is white instead of the default dark body (the SPA only applies its
+ * inner .pt-light wrapper AFTER React mounts, which is what flashed). The SPA
+ * then keeps this class in sync with the resolved theme (and removes it on
+ * unmount) so the runtime light/dark toggle still governs the body. Body bg is
+ * set here because body:has(.pt-light) can't match an ancestor <html> class. */
+html.pt-boot-light { background: #ffffff; color-scheme: light; }
+html.pt-boot-light body { background: #ffffff; }
+
+/* scaffolds the skeleton helpers lean on so a placeholder cell is EXACTLY the
+ * loaded cell's footprint (no header/row shift). */
+.skel-btn   { display: inline-block; width: 28px; height: 28px; vertical-align: middle; }
+.skel-btn + .skel-btn { margin-left: 4px; }
+.skel-value { height: 1.6rem; }               /* matches a large stat/card value */
+/* chart-area fill — the sheen still sweeps; a faint gridline overlay so it reads
+ * as a chart, not a bar. Caller sets height inline (e.g. 240px). */
+.skel-chart {
+  background-image:
+    linear-gradient(90deg, transparent 0%, var(--skel-hi) 50%, transparent 100%),
+    repeating-linear-gradient(0deg, transparent, transparent 39px, rgba(255,255,255,.03) 39px, rgba(255,255,255,.03) 40px);
+  background-size: 200% 100%, 100% 100%;
+}
+.pt-light .skel-chart {
+  background-image:
+    linear-gradient(90deg, transparent 0%, var(--skel-hi) 50%, transparent 100%),
+    repeating-linear-gradient(0deg, transparent, transparent 39px, rgba(0,0,0,.04) 39px, rgba(0,0,0,.04) 40px);
+}
