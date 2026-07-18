@@ -48,13 +48,15 @@ export interface BuildServerOpts {
 }
 
 /** Wrap fetch so every control-plane call is attributable to the MCP surface
- *  in the audit log (user-agent: pt-mcp/<version>). */
+ *  in the audit log (user-agent: pt-mcp/<version>). Uses the Headers API so it
+ *  preserves whatever the SDK passes — a plain object OR a Headers instance
+ *  (a bare object-spread would silently drop a Headers object, including auth). */
 export function mcpFetch(base: typeof fetch = fetch): typeof fetch {
-  return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
-    base(input, {
-      ...init,
-      headers: { ...(init?.headers as Record<string, string> | undefined), 'user-agent': `pt-mcp/${VERSION}` },
-    })) as typeof fetch;
+  return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const headers = new Headers(init?.headers);
+    headers.set('user-agent', `pt-mcp/${VERSION}`);
+    return base(input, { ...init, headers });
+  }) as typeof fetch;
 }
 
 type TextContent = { type: 'text'; text: string };
@@ -72,6 +74,27 @@ function errResult(e: unknown, ctx?: { sandboxId?: string }): ToolResult {
 
 /** Shape shared by exec/run-code results after normalization. */
 interface ExecLike { stdout: string; stderr: string; exit_code: number | null; error?: string }
+
+/** Normalize an exec/run-code call to ExecLike, recovering PARTIAL output when
+ *  the guest failed/timed out. Both exec (which throws exec_failed with the
+ *  partial in the error body) and run-code (which returns the error inline)
+ *  flow through here so the two tools never diverge on timeout handling. */
+async function toExecLike(
+  p: Promise<{ stdout: string; stderr: string; exit_code: number; error?: string }>,
+): Promise<ExecLike> {
+  try {
+    const r = await p;
+    return { stdout: r.stdout, stderr: r.stderr, exit_code: r.exit_code, error: r.error };
+  } catch (e) {
+    if (e instanceof PlatinumError && e.code === 'exec_failed') {
+      const partial = (e.body as { result?: { stdout?: string; stderr?: string; exit_code?: number } } | undefined)?.result;
+      if (partial) {
+        return { stdout: partial.stdout ?? '', stderr: partial.stderr ?? '', exit_code: partial.exit_code ?? null, error: e.message };
+      }
+    }
+    throw e;
+  }
+}
 
 export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpServer {
   const server = new McpServer({ name: 'platinum-mcp', version: VERSION });
@@ -132,13 +155,22 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     } catch (e) {
       if (e instanceof ConflictError && e.code === 'sandbox_not_running') {
         try {
-          await new Sandbox(client, id).start({ waitForRunning: true, waitTimeoutMs: 60_000 });
+          const sbx = new Sandbox(client, id);
+          const st = await sbx.refresh();
+          if (st.state === 'stopped' || st.state === 'archived') {
+            // Genuinely down — start it (unarchives if needed).
+            await sbx.start({ waitForRunning: true, waitTimeoutMs: 60_000 });
+          } else if (st.state !== 'running') {
+            // Transitional (starting/resuming/…): a slow boot, not a stopped box.
+            // start() would 409 here; just wait for it to come up.
+            await sbx.waitRunning({ timeoutMs: 60_000 });
+          }
         } catch (resumeErr) {
-          throw new Error(`Sandbox ${id} is stopped and resume FAILED `
-            + `(${toolErrorMessage(resumeErr, { sandboxId: id })}). Do not retry resume in a loop — `
+          throw new Error(`Sandbox ${id} was not running and could not be brought up `
+            + `(${toolErrorMessage(resumeErr, { sandboxId: id })}). Do not retry in a loop — `
             + `create a fresh sandbox with sandbox_create and continue there.`);
         }
-        notes.push(`sandbox ${id} was stopped — auto-resumed`);
+        notes.push(`sandbox ${id} was not running — brought it up`);
         return { id, value: await attempt(id) };
       }
       // Only a SANDBOX 404 (not a missing file/dir) means the default box is
@@ -231,27 +263,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const notes: string[] = [];
     try {
       const id = await resolveExecTarget(sandbox_id, notes);
-      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), notes, async (sbx) => {
-        try {
-          const r = await sbx.sh(command, { timeoutMs: timeout_ms });
-          return { stdout: r.stdout, stderr: r.stderr, exit_code: r.exit_code, error: r.error } as ExecLike;
-        } catch (e) {
-          // Guest-side failure (incl. guest timeout) surfaces as exec_failed
-          // with the partial result still in the body — recover it instead of
-          // discarding partial output.
-          if (e instanceof PlatinumError && e.code === 'exec_failed') {
-            const body = e.body as { result?: { stdout?: string; stderr?: string; exit_code?: number } } | undefined;
-            const partial = body?.result;
-            if (partial) {
-              return {
-                stdout: partial.stdout ?? '', stderr: partial.stderr ?? '',
-                exit_code: partial.exit_code ?? null, error: e.message,
-              } as ExecLike;
-            }
-          }
-          throw e;
-        }
-      });
+      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), notes,
+        (sbx) => toExecLike(sbx.sh(command, { timeoutMs: timeout_ms })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
     } catch (e) {
@@ -282,10 +295,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const notes: string[] = [];
     try {
       const id = await resolveExecTarget(sandbox_id, notes);
-      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), notes, async (sbx) => {
-        const r = await sbx.runCode(code, { lang, timeoutMs: timeout_ms });
-        return { stdout: r.stdout, stderr: r.stderr, exit_code: r.exit_code, error: r.error } as ExecLike;
-      });
+      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), notes,
+        (sbx) => toExecLike(sbx.runCode(code, { lang, timeoutMs: timeout_ms })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
     } catch (e) {
@@ -320,21 +331,27 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       const { id: ranOn, value: bytes } = await withRecovery(id, isExplicit(sandbox_id), notes,
         (sbx) => sbx.files.read(path));
       const total = bytes.length;
-      const end = Math.min(offset + limit, total);
-      const slice = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(offset, end));
-      const truncated = end < total || offset > 0;
-      const nextOffset = end < total ? end : null;
-      const head = notes.map((n) => `[${n}]`).concat(
-        truncated
-          ? [`[showing bytes ${offset}–${end} of ${total}${nextOffset !== null ? `; re-call with offset=${nextOffset} for more` : ''}]`]
-          : [],
-      );
+      // Clamp offset into [0, total] so a read past EOF yields an empty slice
+      // with non-negative counts (not a negative shown_bytes).
+      const start = Math.min(offset, total);
+      const end = Math.min(start + limit, total);
+      const slice = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(start, end));
+      const shown = end - start;
+      const more = end < total;
+      const nextOffset = more ? end : null;
+      const pastEof = offset > total;
+      const marker = pastEof
+        ? `[offset ${offset} is past end of file (${total} bytes)]`
+        : (start > 0 || more)
+          ? `[showing bytes ${start}–${end} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`
+          : null;
+      const head = notes.map((n) => `[${n}]`).concat(marker ? [marker] : []);
       return {
         content: [text([...head, slice].join('\n'))],
         structuredContent: {
           sandbox_id: ranOn, path, content: slice,
-          offset, shown_bytes: end - offset, total_bytes: total,
-          truncated: end < total, next_offset: nextOffset,
+          offset, shown_bytes: shown, total_bytes: total,
+          truncated: more, next_offset: nextOffset,
         },
       };
     } catch (e) {
