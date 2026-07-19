@@ -496,12 +496,18 @@ class AsyncSandbox:
     # ── networking ──
     async def expose(self, port: int, public: Optional[bool] = None,
                      ttl_seconds: Optional[int] = None) -> dict[str, Any]:
-        return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{self.id}/expose",
+        res = cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{self.id}/expose",
                                      json=_compact({"port": port, "public": public,
                                                     "ttl_seconds": ttl_seconds})))
+        # keep the local cache (and exposed_url()) in sync with this post-create expose
+        entry: dict[str, Any] = {"port": port, "url": res.get("url"),
+                                 "token": res.get("token"), "public": res.get("token") is None}
+        self.exposed = [e for e in self.exposed if e.get("port") != port] + [entry]
+        return res
 
     async def unexpose(self, port: int) -> None:
         await self._c.request("DELETE", f"/v1/sandboxes/{self.id}/expose/{port}")
+        self.exposed = [e for e in self.exposed if e.get("port") != port]
 
     async def revoke_expose_token(self, token: str, reason: Optional[str] = None) -> dict[str, Any]:
         return cast("dict[str, Any]", await self._c.request("POST", f"/v1/sandboxes/{self.id}/expose/revoke",
