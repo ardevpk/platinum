@@ -183,7 +183,7 @@ State: `running → migrating → starting → running` (migration.ts).
 - **sdk-ts**: typed `Platinum` client; `Sandbox` methods (exec/sh/runCode/files/expose/fork/snapshot/pause/resume/archive/backup/delete); declarative `Template`/Image builder; `PlatinumError`.
 - **sdk-py**: httpx client, `Sandbox`, `ExecResult.check()`.
 - **cli** (`pt …`): health, sandbox create/get/exec/sh/expose/delete, template list.
-- **mcp**: JSON-RPC stdio server, ~32 tools (create/list/exec/run_code/fork/pause/resume/files/find/grep/metrics/template_*). Fails loudly if `PT_TOKEN` unset. **⚠ 3 tools call endpoints that don't exist** — see gaps.
+- **mcp** (`pt mcp start`): stdio MCP server, 11 task-shaped tools in `read`/`exec`/`write`/`manage` groups (sandbox create/list/delete/expose, fs read/write/list/search, run_command/run_code, template_list). Reads the key from the OS keychain; scope with `--readonly` / `--permissions`. Wire into agents with `pt mcp init <claude|cursor|windsurf>`.
 
 ---
 
@@ -213,7 +213,7 @@ State: `running → migrating → starting → running` (migration.ts).
 
 These are **suspect**, surfaced by the audit — each needs a human decision.
 
-1. **MCP dead tools** (`packages/mcp/index.ts`): `git_clone` → `/:id/git/clone`, `session_create` → `/:id/sessions`, `session_exec` → `/:id/sessions/:sid/exec`. **No such routes exist** (sessions tables were removed, schema.ts:194; git was never implemented). An agent calling these gets a 404. Decide: remove the tools, or implement the endpoints.
+1. **MCP dead tools** — RESOLVED. The `git_clone` and `session_*` tools (whose routes never existed) were dropped; `packages/mcp` was rebuilt over the SDK as 11 task-shaped tools with no dead paths.
 2. **`git.md`** documents a full `/git/*` HTTP API that doesn't exist (banner already added; run git via `exec`).
 3. **Webhook signature** is body-only HMAC with no timestamp ⇒ no replay protection (docs match code per prior decision; hardening is a separate call).
 4. **Webhook retry off-by-one**: code comment says "initial + 4 retries" but the loop delivers 6 attempts.

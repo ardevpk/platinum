@@ -23,6 +23,7 @@
     "---Clients---",
     "sdk",
     "cli",
+    "agents",
     "compat/e2b",
     "compat/daytona",
     "compat/matrix",
