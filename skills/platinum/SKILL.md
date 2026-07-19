@@ -78,24 +78,21 @@ console.log(built.state);   // "ready" or "failed"
 
 ## MCP integration
 
-Platinum ships a Model Context Protocol server (`@platinum-dev/mcp` on npm): drop into Claude Desktop / Cursor / Windsurf:
+Wire Platinum into Claude Code / Cursor / Windsurf with the CLI: `pt mcp init <claude|cursor|windsurf>`. It writes a token-less config — the server reads your key from the OS keychain (`pt login`):
 
 ```json
 {
   "mcpServers": {
     "platinum": {
-      "command": "npx",
-      "args": ["@platinum-dev/mcp"],
-      "env": {
-        "PT_API_URL": "https://api.platinum.dev",
-        "PT_TOKEN":   "your-token-here"
-      }
+      "type": "stdio",
+      "command": "pt",
+      "args": ["mcp", "start"]
     }
   }
 }
 ```
 
-Then the agent has the full toolset: `sandbox_{create,get,list,delete}`, `exec`, `run_code`, `fork`, `pause`, `resume`, `file_{read,write,list,find,grep}`, `session_create`/`session_exec`, `git_clone`, `template_list`/`template_from_image`, `metrics`.
+The agent gets 11 task-shaped tools: `sandbox_{create,list,delete,expose}`, `run_command`, `run_code`, `fs_{read,write,list,search}`, `template_list`. Omit a `sandbox_id` and calls target one auto-managed default sandbox. Scope with `pt mcp start --readonly` or `--permissions read,exec,write,manage`.
 
 ## Live API reference
 
@@ -112,8 +109,7 @@ console.log(rc.stdout);
 ```
 
 **Persistent working directory:** each `exec` starts fresh — chain `cd` into the
-command (`sbx.sh("cd src && ls")`), or use the MCP server's `session_create` /
-`session_exec` tools, which track a cwd per session and re-enter it on every call.
+command (`sbx.sh("cd src && ls")`) or use absolute paths.
 
 **Parallel exploration via fork:**
 ```ts
