@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Fixed
+- `expose()` now keeps the local exposed-port cache in sync, so `exposedUrl(port)`
+  returns the URL for a port exposed **after** create (and `unexpose()` clears it).
+  Previously `exposedUrl()` only saw ports from the inline `expose:` at create, so a
+  `expose()` → `exposedUrl()` sequence returned `null`.
 - `files.read` / `files.watch` no longer hang on a stalled response body. Both now
   own an `AbortController` + timer that spans the fetch **and** the body read
   (`arrayBuffer()` / the reader loop) — previously the request timer was cleared the

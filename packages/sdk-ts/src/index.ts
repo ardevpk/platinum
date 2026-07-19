@@ -537,19 +537,20 @@ export class Sandbox {
   name: string | null;
   /** Host that runs this sandbox — may change on cross-host resume. */
   hostId: string | null;
-  /** Ports that came pre-exposed in the create response (inline `expose:`).
-   *  Populated only when spec.expose was set AND state reached `running`. */
-  readonly exposed: ReadonlyArray<{ port: number; url: string; token?: string; public: boolean }>;
+  /** Ports currently exposed on this handle. Seeded from the create response's
+   *  inline `expose:` and kept in sync as you call `.expose()` / `.unexpose()`. */
+  private _exposed: Array<{ port: number; url: string; token?: string; public: boolean }>;
+  get exposed(): ReadonlyArray<{ port: number; url: string; token?: string; public: boolean }> { return this._exposed; }
 
   constructor(public readonly client: Platinum, public readonly id: string, init: SandboxInit = {}) {
     this.warm = !!init.warm;
     this.name = init.name ?? null;
     this.hostId = init.hostId ?? null;
-    this.exposed = init.exposed ?? [];
+    this._exposed = init.exposed ? [...init.exposed] : [];
   }
 
-  /** Convenience: URL of a port from the inline expose, or null if it
-   *  wasn't pre-exposed. For ports added after create, call .expose(). */
+  /** Convenience: URL of an exposed port — whether from the inline `expose:` at
+   *  create or a later `.expose()` call — or null if that port isn't exposed. */
   exposedUrl(port: number): string | null {
     return this.exposed.find((e) => e.port === port)?.url ?? null;
   }
@@ -716,10 +717,16 @@ export class Sandbox {
     const body: Record<string, unknown> = { port };
     if (opts?.public !== undefined) body.public = opts.public;
     if (opts?.ttlSeconds !== undefined) body.ttl_seconds = opts.ttlSeconds;
-    return this.client.request<ExposeResult>('POST', `/v1/sandboxes/${this.id}/expose`, body);
+    const res = await this.client.request<ExposeResult>('POST', `/v1/sandboxes/${this.id}/expose`, body);
+    // keep the local cache (and exposedUrl()) in sync with this post-create expose
+    const entry = { port, url: res.url, token: res.token, public: res.token === undefined };
+    const i = this._exposed.findIndex((e) => e.port === port);
+    if (i >= 0) this._exposed[i] = entry; else this._exposed.push(entry);
+    return res;
   }
   async unexpose(port: number): Promise<void> {
     await this.client.request('DELETE', `/v1/sandboxes/${this.id}/expose/${port}`);
+    this._exposed = this._exposed.filter((e) => e.port !== port);
   }
   /** POST /:id/expose/revoke — kill ONE leaked preview token without tearing
    *  down the port (other clients' tokens keep working). */
