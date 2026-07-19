@@ -3,7 +3,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "version": "0.2.3",
+  "version": "0.3.1",
   "description": "pt \u2014 the command-line client for the Platinum sandbox platform.",
   "license": "MIT",
   "type": "module",
@@ -39,8 +39,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.29.0",
-    "@platinum-dev/mcp": "file:../mcp",
-    "@platinum-dev/sdk": "file:../sdk-ts",
     "citty": "^0.1.6",
     "picocolors": "^1.1.1",
     "smol-toml": "^1.3.1"
@@ -49,6 +47,8 @@
     "@napi-rs/keyring": "^1.1.7"
   },
   "devDependencies": {
+    "@platinum-dev/mcp": "file:../mcp",
+    "@platinum-dev/sdk": "file:../sdk-ts",
     "@types/node": "^22.0.0",
     "tsup": "^8.3.0",
     "typescript": "^5.6.0"
