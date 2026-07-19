@@ -1,6 +1,12 @@
 # platinum-sdk changelog
 
-## Unreleased
+## 0.3.0
+
+### Fixed
+- `expose()` now keeps the local exposed-port cache in sync, so `exposed_url(port)`
+  returns the URL for a port exposed **after** create (and `unexpose()` clears it).
+  Sync and async. Previously `exposed_url()` only saw ports from the inline expose at
+  create.
 
 ### Removed
 - **`sandbox.share` (virtio-fs) dropped from the async client**, matching the sync
