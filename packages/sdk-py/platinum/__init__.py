@@ -509,8 +509,8 @@ class Sandbox:
         # self.share = _SandboxShare(self)
 
     def exposed_url(self, port: int) -> Optional[str]:
-        """URL of a port pre-exposed at create-time, or None. For ports added
-        later, call .expose()."""
+        """URL of an exposed port — from the inline expose at create or a later
+        .expose() call — or None if that port isn't exposed."""
         for e in self.exposed:
             if e.get("port") == port:
                 return cast("Optional[str]", e.get("url"))
@@ -680,12 +680,18 @@ class Sandbox:
         """POST /:id/expose — publish a port through the edge proxy. Default is
         a private HMAC-token URL; ``public=True`` skips the token.
         ``ttl_seconds`` bounds how long the signed URL stays valid."""
-        return cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/expose",
+        res = cast("dict[str, Any]", self._c.request("POST", f"/v1/sandboxes/{self.id}/expose",
                                json=_compact({"port": port, "public": public,
                                               "ttl_seconds": ttl_seconds})))
+        # keep the local cache (and exposed_url()) in sync with this post-create expose
+        entry: dict[str, Any] = {"port": port, "url": res.get("url"),
+                                 "token": res.get("token"), "public": res.get("token") is None}
+        self.exposed = [e for e in self.exposed if e.get("port") != port] + [entry]
+        return res
 
     def unexpose(self, port: int) -> None:
         self._c.request("DELETE", f"/v1/sandboxes/{self.id}/expose/{port}")
+        self.exposed = [e for e in self.exposed if e.get("port") != port]
 
     def revoke_expose_token(self, token: str, reason: Optional[str] = None) -> dict[str, Any]:
         """POST /:id/expose/revoke — kill ONE leaked preview token without

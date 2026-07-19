@@ -32,8 +32,16 @@ function fail(c: any, e: unknown) {
 export const daytonaCompatRoute = new Hono<{ Variables: Vars }>();
 
 function toolboxBase(c: any): string {
-  const origin = new URL(c.req.url).origin;
-  return origin + (c.req.path.startsWith('/api/daytona/') ? '/api/daytona/toolbox' : '/toolbox');
+  const u = new URL(c.req.url);
+  // This URL is handed to the vendor SDK, which fetches it from OUTSIDE — so it
+  // must be the public, client-reachable URL. Behind a TLS-terminating proxy
+  // (Cloudflare) the origin receives plain http, so `u.protocol` is `http:` even
+  // though the public scheme is https; handing the SDK an http:// toolbox URL
+  // makes every process/fs call fail (origin refuses the http origin-pull).
+  // Trust x-forwarded-proto for the scheme; the host is already the public host.
+  const proto = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim() || u.protocol.replace(/:$/, '');
+  const path = c.req.path.startsWith('/api/daytona/') ? '/api/daytona/toolbox' : '/toolbox';
+  return `${proto}://${u.host}${path}`;
 }
 
 function mapped(c: any, sbx: any) {
