@@ -10,6 +10,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars, react-hooks/exhaustive-deps, react/no-unescaped-entities, @next/next/no-html-link-for-pages */
 
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
@@ -2017,25 +2018,78 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 // Per-row overflow menu (the "⋯"): secondary actions that don't earn an
 // always-visible icon (Daytona-style). Owns its open state; a fixed backdrop
 // closes it on outside click. stopPropagation so it never triggers row-click.
+//
+// The menu renders in a portal on <body> with fixed positioning anchored to the
+// trigger. The table lives in a `frame overflow-x-auto` wrapper, and CSS forces
+// overflow-y to `auto` whenever overflow-x isn't `visible` — so an in-flow
+// `absolute` menu got clipped by that wrapper on the bottom rows (Rename/Delete
+// lost). Portalling escapes the wrapper; it also flips above the trigger when
+// there isn't room below the viewport.
 function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onDelete }) {
   const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState(null);   // fixed-viewport {top,left}; null until measured
+  const btnRef = useRef(null);
+  const menuRef = useRef(null);
+
+  // Anchor to the trigger in viewport coords; flip up when the menu would spill
+  // past the viewport bottom, and clamp left so it never runs off-screen.
+  const place = useCallback(() => {
+    const btn = btnRef.current;
+    if (!btn) return;
+    const b = btn.getBoundingClientRect();
+    const menu = menuRef.current;
+    const mh = menu ? menu.offsetHeight : 0;
+    const mw = menu ? menu.offsetWidth : 150;
+    const gap = 4;
+    const flipUp = mh > 0 && b.bottom + gap + mh > window.innerHeight && b.top - gap - mh >= 8;
+    const top = flipUp ? Math.max(8, b.top - gap - mh) : b.bottom + gap;
+    const left = Math.max(8, Math.min(b.right - mw, window.innerWidth - mw - 8));
+    setPos({ top, left });
+  }, []);
+
+  // Measure once the menu mounts, and keep it anchored on scroll/resize while
+  // open. Escape also closes. Clearing pos on close re-hides until re-measured.
+  useEffect(() => {
+    if (!open) { setPos(null); return; }
+    place();
+    const onMove = () => place();
+    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+    window.addEventListener('scroll', onMove, true);
+    window.addEventListener('resize', onMove);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('scroll', onMove, true);
+      window.removeEventListener('resize', onMove);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [open, place]);
+
   const item = (label, fn, danger) => h('button', {
     onClick: (e) => { e.stopPropagation(); setOpen(false); fn(); },
     className: 'block w-full text-left px-3 py-1.5 text-[12px] hover:bg-zinc-800/60 ' + (danger ? 'text-red-400' : 'text-zinc-300'),
   }, label);
+
   return h('span', { className: 'relative inline-block align-middle', onClick: (e) => e.stopPropagation() },
-    h('button', { onClick: () => setOpen(o => !o), 'aria-label': 'more actions', title: 'more', className: 'icon-btn' }, '⋯'),
-    open && h(React.Fragment, null,
-      h('div', { className: 'fixed inset-0 z-30', onClick: () => setOpen(false) }),
-      h('div', { className: 'absolute right-0 mt-1 z-40 min-w-[150px] border border-zinc-800 bg-zinc-950 py-1 shadow-2xl' },
-        running && item('Files',     () => onFiles(s)),
-        running && item('Snapshots', () => onSnaps(s)),
-        running && item('Ports',     () => onPorts(s)),
-        running && item('Fork',      () => onFork(s)),
-        item('Rename', () => onRename(s)),
-        h('div', { className: 'my-1 border-t border-zinc-900' }),
-        item('Delete', () => onDelete(s.id), true),
+    h('button', { ref: btnRef, onClick: () => setOpen(o => !o), 'aria-label': 'more actions', title: 'more', className: 'icon-btn' }, '⋯'),
+    open && typeof document !== 'undefined' && createPortal(
+      h(React.Fragment, null,
+        h('div', { className: 'fixed inset-0 z-30', onClick: () => setOpen(false) }),
+        h('div', {
+          ref: menuRef,
+          className: 'fixed z-40 min-w-[150px] border border-zinc-800 bg-zinc-950 py-1 shadow-2xl',
+          // hidden until measured so the first (unpositioned) paint doesn't flash
+          style: pos ? { top: pos.top, left: pos.left } : { top: 0, left: 0, visibility: 'hidden' },
+        },
+          running && item('Files',     () => onFiles(s)),
+          running && item('Snapshots', () => onSnaps(s)),
+          running && item('Ports',     () => onPorts(s)),
+          running && item('Fork',      () => onFork(s)),
+          item('Rename', () => onRename(s)),
+          h('div', { className: 'my-1 border-t border-zinc-900' }),
+          item('Delete', () => onDelete(s.id), true),
+        ),
       ),
+      document.body,
     ),
   );
 }
@@ -5613,10 +5667,17 @@ function App() {
   // live theme so the body background never flashes — and the runtime toggle
   // still governs it. Removed on unmount so navigating to the dark landing/docs
   // doesn't inherit a white body.
+  //
+  // Gate on sessionAuthed !== false: the light theme is scoped to the authed app
+  // (and its light-styled loading gate). The sign-in screen is dark-ONLY — its card
+  // is bg-zinc-950/60 over a dark body. Without this gate a light-theme user who
+  // signed out kept .pt-boot-light on <html> → white body under the dark sign-in
+  // card → unreadable grey-on-grey. false ⇒ the Login gate is showing ⇒ dark body.
   useEffect(() => {
-    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light'); } catch {}
+    const bootLight = resolvedTheme === 'light' && sessionAuthed !== false;
+    try { document.documentElement.classList.toggle('pt-boot-light', bootLight); } catch {}
     return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
-  }, [resolvedTheme]);
+  }, [resolvedTheme, sessionAuthed]);
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {

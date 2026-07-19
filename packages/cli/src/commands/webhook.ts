@@ -1,6 +1,7 @@
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { render, paint, type Column } from '../output';
+import { CliError } from '../context';
 
 const COLS: Column[] = [
   { key: 'id' },
@@ -31,6 +32,26 @@ const test = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => { await ctx.client.post(`/v1/webhooks/${args.id}/test`, {}); note(ctx, paint.green('✓') + ' test event sent'); }),
 });
+const update = defineCommand({
+  meta: { name: 'update', description: 'Pause/resume a webhook or change its url/events.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    enable: { type: 'boolean', description: 'Resume delivery' },
+    disable: { type: 'boolean', description: 'Pause delivery (stops fan-out + retries)' },
+    url: { type: 'string', description: 'New endpoint URL' },
+    events: { type: 'string', description: 'New comma-separated events' },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    if (args.enable) body.enabled = true;
+    if (args.disable) body.enabled = false;
+    if (args.url) body.url = args.url;
+    if (args.events) body.events = String(args.events).split(',').map((s) => s.trim());
+    if (Object.keys(body).length === 0) throw new CliError('nothing to update', 'pass --enable/--disable, --url, or --events');
+    render(await ctx.client.patch(`/v1/webhooks/${args.id}`, body), ctx.output);
+  }),
+});
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a webhook.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -39,5 +60,5 @@ const rm = defineCommand({
 
 export const webhookCommand = defineCommand({
   meta: { name: 'webhook', description: 'Manage webhooks.' },
-  subCommands: { list, ls: list, create, test, rm, delete: rm },
+  subCommands: { list, ls: list, create, update, test, rm, delete: rm },
 });

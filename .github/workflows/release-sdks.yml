@@ -121,6 +121,17 @@ jobs:
       - name: Build
         working-directory: ${{ needs.resolve.outputs.dir }}
         run: |
+          # The CLI bundles @platinum-dev/sdk + @platinum-dev/mcp FROM SOURCE
+          # (tsup noExternal), so their built dist + transitive deps (zod) must
+          # resolve. There is no root workspace to hoist them, and bun COPIES a
+          # file: dep into node_modules at install time — so the siblings must be
+          # built BEFORE the CLI's own `bun install` copies them in (else the copy
+          # has no dist/index.js). Scoped to the CLI; sdk/mcp/py build from their
+          # own dir unaffected.
+          if [ "${{ needs.resolve.outputs.dir }}" = "packages/cli" ]; then
+            (cd ../sdk-ts && bun install && bun run build)
+            (cd ../mcp && bun install && bun run build)
+          fi
           bun install
           bun run build
 
