@@ -1,6 +1,6 @@
 # @platinum-dev/sdk changelog
 
-## Unreleased
+## 0.4.0
 
 ### Fixed
 - `expose()` now keeps the local exposed-port cache in sync, so `exposedUrl(port)`
