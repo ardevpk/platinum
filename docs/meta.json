@@ -23,6 +23,7 @@
     "---Clients---",
     "sdk",
     "cli",
+    "agents",
     "compat/daytona",
     "---API Reference---",
     "api"

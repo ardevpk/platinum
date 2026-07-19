@@ -4,51 +4,52 @@ title: AI agents
 description: MCP server, agent skill, llms.txt, OpenAPI — wire Platinum into any agent.
 ---
 
-Platinum plugs into any agent through an MCP server, an agent skill, llms.txt, and an OpenAPI spec. Each sandbox is an isolated microVM — a safe place to run agent-generated code. Start with the [Quickstart](quickstart.md), then the [TypeScript](sdk/typescript.md) or [Python](sdk/python.md) SDK.
+Each sandbox is an isolated microVM — a safe place to run agent-generated code. Point a tool-calling agent at the MCP server below, or drive Platinum directly from the [SDK](sdk/typescript.md).
 
 ## Run the MCP server
 
-The MCP server exposes 20 sandbox tools to any MCP client. Run it from a repo checkout after `bun install` in `packages/mcp`.
+`pt mcp` runs a stdio MCP server that hands any MCP client — Claude Code, Cursor, Windsurf — task-shaped tools to create sandboxes and run code inside them. It needs the [`pt` CLI](cli.md) and a logged-in account: the server reads your key from the OS keychain at launch, so no token is ever written into an agent config.
 
-One config works for Claude Code (`.mcp.json` at the project root, or `claude mcp add --scope user`), Cursor (`.cursor/mcp.json`), and Windsurf (`~/.codeium/windsurf/mcp_config.json`):
+Wire it into Claude Code (project `.mcp.json`), Cursor, or Windsurf, then restart the agent:
+
+```bash
+pt mcp init claude     # or: cursor · windsurf
+```
+
+For a client `init` doesn't cover, print the snippet with `pt mcp config` and paste it in:
 
 ```json
 {
   "mcpServers": {
     "platinum": {
-      "command": "bun",
-      "args":    ["<repo>/packages/mcp/index.ts"],
-      "env":     {
-        "PT_API_URL": "https://api.platinum.dev",
-        "PT_TOKEN":   "pt_live_…"
-      }
+      "type": "stdio",
+      "command": "pt",
+      "args": ["mcp", "start"]
     }
   }
 }
 ```
 
-Mint `PT_TOKEN` under [API keys](api-keys.md); the server won't start without it. On startup it prints a ready line:
-
-```
-[platinum-mcp] ready · API=https://api.platinum.dev · v0.1.0
-```
-
 ### Pick a tool
 
-| Group | Tools |
-|---|---|
-| Lifecycle | `sandbox_create` `sandbox_list` `sandbox_get` `sandbox_delete` `fork` `pause` `resume` |
-| Exec | `exec` `run_code` |
-| Files | `file_read` `file_write` `file_list` `file_find` `file_grep` |
-| Sessions | `session_create` `session_exec` |
-| Git | `git_clone` |
-| Templates / metrics | `template_list` `template_from_image` `metrics` |
+Eleven tools in four groups. Scope them with `pt mcp start --readonly` (the `read` group only) or `--permissions read,exec` (any subset; also `PT_MCP_PERMISSIONS`) — ungranted tools are never exposed to the model.
 
-`git_clone` wraps `exec`. For exec and file behavior, see [Exec](exec.md) and [Filesystem](filesystem.md).
+| Group | Tools | Does |
+|---|---|---|
+| `read` | `fs_read` `fs_list` `fs_search` `sandbox_list` `template_list` | Inspect files, sandboxes, and templates |
+| `exec` | `run_command` `run_code` | Run a shell command or a code snippet |
+| `write` | `fs_write` | Write a file |
+| `manage` | `sandbox_create` `sandbox_delete` `sandbox_expose` | Create or delete a sandbox, or expose a port as a public URL |
 
-Sessions keep a working directory across `session_exec` calls. They don't survive a server restart, and env vars and background processes don't persist between calls.
+Omit `sandbox_id` and a tool reuses or creates one default sandbox, rediscovered each call by its `mcp_default` tag; pin every tool to one box with `pt mcp start --sandbox <id>` (never auto-creates). `sandbox_create` uses the busybox-only `pt-base` template — build a runtime [template](templates.md) for `run_code`. See [Exec](exec.md) and [Filesystem](filesystem.md).
 
-`sandbox_create` defaults to the `pt-base` template, which is busybox only — no Python, Node, or git. For `run_code` and `git_clone`, build a runtime template first with `template_from_image` (e.g. `python:3.13-slim`).
+### Try it
+
+Ask the agent in plain English:
+
+- "Create a sandbox and run `uname -a` in it."
+- "Write a Python script that prints the date, then run it."
+- "Expose port 8000 on my sandbox and give me the public URL."
 
 ## Install the agent skill
 
