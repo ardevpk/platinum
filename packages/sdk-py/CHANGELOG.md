@@ -1,5 +1,19 @@
 # platinum-sdk changelog
 
+## Unreleased
+
+### Removed
+- **`sandbox.share` (virtio-fs) dropped from the async client**, matching the sync
+  client (share was already disabled there). The platform no longer attaches the
+  virtio-fs mount and the API doesn't register `/share/*`, so `.share` is gone from
+  both clients. Move bulk data over `files.*` (≤ 16 MiB) or fetch it via `exec`.
+
+### Changed
+- **`mypy --strict` clean** across the public modules (`platinum`, `platinum.aio`):
+  full parameter/return annotations, no `Any` leaking through typed returns. A
+  scoped `[tool.mypy]` strict block enforces it (the unshipped `_generated` scratch
+  area is excluded). Annotations and `cast()`s only — no behavior change.
+
 ## 0.2.0
 
 ### Fixed
