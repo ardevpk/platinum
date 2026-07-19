@@ -5667,10 +5667,17 @@ function App() {
   // live theme so the body background never flashes — and the runtime toggle
   // still governs it. Removed on unmount so navigating to the dark landing/docs
   // doesn't inherit a white body.
+  //
+  // Gate on sessionAuthed !== false: the light theme is scoped to the authed app
+  // (and its light-styled loading gate). The sign-in screen is dark-ONLY — its card
+  // is bg-zinc-950/60 over a dark body. Without this gate a light-theme user who
+  // signed out kept .pt-boot-light on <html> → white body under the dark sign-in
+  // card → unreadable grey-on-grey. false ⇒ the Login gate is showing ⇒ dark body.
   useEffect(() => {
-    try { document.documentElement.classList.toggle('pt-boot-light', resolvedTheme === 'light'); } catch {}
+    const bootLight = resolvedTheme === 'light' && sessionAuthed !== false;
+    try { document.documentElement.classList.toggle('pt-boot-light', bootLight); } catch {}
     return () => { try { document.documentElement.classList.remove('pt-boot-light'); } catch {} };
-  }, [resolvedTheme]);
+  }, [resolvedTheme, sessionAuthed]);
 
   // Probe cookie auth on mount + every authedAt bump (post-login / post-org-switch).
   useEffect(() => {
