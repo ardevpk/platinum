@@ -1552,25 +1552,25 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         ),
       ),
     ),
-    // Account footer — docs + sign out + the light/dark toggle. This is
-    // logout's single home now (removed from the org dropdown); Account
-    // settings live in the Account nav item above.
+    // Docs — a nav-item-styled external link pinned below the scrollable
+    // list (it's a page link, not a tab, so it lives outside `groups`)
+    h('a', {
+      href: '/docs', target: '_blank', rel: 'noopener',
+      className: 'w-full text-left py-1.5 px-4 mb-2 text-[14px] flex items-center gap-2.5 text-zinc-400 hover:text-zinc-100 flex-shrink-0',
+    },
+      h('span', { className: 'shrink-0 text-current opacity-90', 'aria-hidden': 'true' }, Ico.book?.()),
+      h('span', { className: 'truncate' }, 'Docs'),
+    ),
+    // Account footer — sign out + the light/dark toggle. This is logout's single
+    // home now (removed from the org dropdown); Account settings live in the
+    // Account nav item above.
     h('div', { className: 'p-3 border-t border-zinc-900 flex items-center justify-between gap-2 flex-shrink-0' },
-      h('div', { className: 'flex items-center gap-4 min-w-0' },
-        h('a', {
-          href: '/docs', target: '_blank', rel: 'noopener',
-          className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors',
-        },
-          h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.book?.()),
-          'Docs',
-        ),
-        h('button', {
-          onClick: onLogout,
-          className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-red-400 transition-colors',
-        },
-          h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.logout?.()),
-          'Sign out',
-        ),
+      h('button', {
+        onClick: onLogout,
+        className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-red-400 transition-colors',
+      },
+        h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.logout?.()),
+        'Sign out',
       ),
       h(ThemeToggle, { theme, onSet: onSetTheme }),
     ),
