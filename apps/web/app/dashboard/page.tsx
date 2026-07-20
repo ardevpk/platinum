@@ -243,7 +243,12 @@ function Modal({ title, subtitle, onClose, children, footer, wide = false }) {
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
   return h('div', {
-    className: 'fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6',
+    // z-[70] sits ABOVE the drawer (.drawer-backdrop z-60 / .drawer-panel z-61 in
+    // globals.css). A confirm() opened from INSIDE the drawer (Snapshots delete/
+    // restore, Ports revoke, Settings delete) goes through this Modal. At the old
+    // z-50 it rendered behind the drawer: invisible, unclickable, so clicking the
+    // action silently did nothing ("delete isn't working"). Keep it above the drawer.
+    className: 'fixed inset-0 z-[70] bg-black/80 flex items-center justify-center p-6',
     // Close ONLY when the backdrop itself is clicked — not when a click bubbles
     // up from inside. stopPropagation on the shell isn't enough: a footer button
     // that unmounts itself (e.g. the wizard's "continue →" calling setStep) drops
