@@ -150,6 +150,16 @@
   border-bottom-color: var(--pt-100);
 }
 
+/* ── copy button (install snippet tab bar, right edge) ───────────────── */
+.landing-root .pt-copy-btn {
+  color: var(--pt-600);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease;
+}
+.landing-root .pt-copy-btn:hover { color: var(--pt-200); }
+.landing-root .pt-copy-btn[data-copied='true'] { color: var(--pt-200); }
+
 /* ── section label (uppercase mono caption) ──────────────────────────── */
 .landing-root .pt-label {
   font-size: 10px; letter-spacing: 0.22em; text-transform: uppercase;

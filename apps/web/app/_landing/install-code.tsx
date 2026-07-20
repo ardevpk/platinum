@@ -1,14 +1,18 @@
 'use client';
 
-// Tabbed install snippet — CLI / TypeScript / Python / MCP / Skill. Pure local state.
+// Tabbed install snippet — CLI / TypeScript / Python / MCP / Skill. Pure local
+// state. Each tab carries a curated plain-text `copy` payload — the
+// paste-runnable version of the snippet (clean spacing, no JSX), copied by
+// the button that sits where a dead "shell" language label used to be.
+// CLI commands stay verbatim from docs/cli.md.
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 type Tab = 'cli' | 'ts' | 'py' | 'mcp' | 'skill';
 
 const STR = { color: 'var(--pt-400)' };
 
-const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
+const SNIPPETS: Record<Tab, { code: React.ReactNode; copy: string }> = {
   cli: {
     // the essentials — every command verbatim from docs/cli.md
     code: (
@@ -18,7 +22,7 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
         <span className="pt-kw">pt</span> sandbox create -t pt-base
       </>
     ),
-    lang: 'shell',
+    copy: 'npm install -g @platinum-dev/cli\npt init\npt sandbox create -t pt-base',
   },
   ts: {
     code: (
@@ -29,7 +33,12 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
         <span className="pt-kw">const</span> sbx = <span className="pt-kw">await</span> dn.sandboxes.create({'{'} template: <span style={STR}>{'"pt-base"'}</span> {'}'});
       </>
     ),
-    lang: 'typescript',
+    copy: [
+      '// npm i @platinum-dev/sdk',
+      'import { Platinum } from "@platinum-dev/sdk";',
+      'const dn = new Platinum({ token: process.env.PT_TOKEN });',
+      'const sbx = await dn.sandboxes.create({ template: "pt-base" });',
+    ].join('\n'),
   },
   py: {
     code: (
@@ -40,7 +49,12 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
         sbx = dn.sandboxes.create(template=<span style={STR}>{'"pt-base"'}</span>, wait_for_running=<span className="pt-kw">True</span>)
       </>
     ),
-    lang: 'python',
+    copy: [
+      '# pip install platinum-sdk',
+      'from platinum import Platinum',
+      'dn = Platinum()  # PT_TOKEN / PT_API_URL from env',
+      'sbx = dn.sandboxes.create(template="pt-base", wait_for_running=True)',
+    ].join('\n'),
   },
   mcp: {
     code: (
@@ -55,7 +69,7 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
         {'}'}
       </>
     ),
-    lang: 'json',
+    copy: JSON.stringify({ mcpServers: { platinum: { command: 'npx', args: ['@platinum-dev/mcp'] } } }, null, 2),
   },
   skill: {
     code: (
@@ -64,7 +78,7 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
         <span className="pt-kw">cp</span> skills/platinum/SKILL.md .claude/skills/platinum/
       </>
     ),
-    lang: 'shell',
+    copy: 'mkdir -p .claude/skills/platinum\ncp skills/platinum/SKILL.md .claude/skills/platinum/',
   },
 };
 
@@ -78,6 +92,18 @@ const tabs: { id: Tab; label: string }[] = [
 
 export default function InstallCode() {
   const [active, setActive] = useState<Tab>('cli');
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+
+  const copy = () => {
+    navigator.clipboard?.writeText(SNIPPETS[active].copy).then(() => {
+      setCopied(true);
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(() => setCopied(false), 1600);
+    });
+  };
+
   const snippet = SNIPPETS[active];
 
   return (
@@ -86,7 +112,7 @@ export default function InstallCode() {
         {tabs.map(t => (
           <button
             key={t.id}
-            onClick={() => setActive(t.id)}
+            onClick={() => { setActive(t.id); setCopied(false); }}
             className="px-4 py-2.5 text-[11px] tracking-[0.16em] uppercase transition-colors"
             style={{
               color: active === t.id ? 'var(--pt-100)' : 'var(--pt-500)',
@@ -100,12 +126,14 @@ export default function InstallCode() {
           </button>
         ))}
         <div className="flex-1" />
-        <div
-          className="px-4 py-2.5 text-[10px] uppercase tracking-[0.16em]"
-          style={{ color: 'var(--pt-700)', flexShrink: 0 }}
+        <button
+          onClick={copy}
+          data-copied={copied}
+          className="pt-copy-btn px-4 py-2.5 text-[10px] uppercase tracking-[0.16em]"
+          aria-label="Copy to clipboard"
         >
-          {snippet.lang}
-        </div>
+          {copied ? '✓ copied' : 'copy'}
+        </button>
       </div>
       {/* code sits directly in the frame — one box, one hairline, no stage.
           Lines wrap like a real terminal instead of scrolling. */}
