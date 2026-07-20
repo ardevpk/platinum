@@ -114,7 +114,7 @@ export default function Home() {
         <section id="access" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t">
           <div className="pt-band"><span className="pt-label">Access</span></div>
           <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            A sandbox in 0.4 seconds.
+            A sandbox in 400ms.
           </h2>
           <ConsolePreview />
         </section>
