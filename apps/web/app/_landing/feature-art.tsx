@@ -232,18 +232,21 @@ const UC_SCENES: Record<UseCaseArtKind, UCScene> = {
       </>
     ),
   },
-  // one lit snapshot above, three identical runs in a clean row below —
-  // symmetric fan, real air between the replicas
+  // one lit snapshot above, three identical runs in a clean row below.
+  // Connectors are orthogonal schematic traces — stem → bus → three drops —
+  // not diagonal spokes pinned to cube corners.
   evals: {
     cells: [
-      { x: 1.75, y: -2.75, l: 0.6, p: true },
+      { x: 1.75, y: -2.75, l: 1.4, p: true },
       { x: 2, y: 0, l: 0 }, { x: 3.25, y: -1.25, l: 0 }, { x: 4.5, y: -2.5, l: 0 },
     ],
     under: (
-      <g stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.75}>
-        <line x1={58.5} y1={-15.4} x2={26} y2={15} />
-        <line x1={58.5} y1={-15.4} x2={58.5} y2={15} />
-        <line x1={58.5} y1={-15.4} x2={91} y2={15} />
+      <g stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.8}>
+        <line x1={58.5} y1={-13.7} x2={58.5} y2={-8} />
+        <line x1={26} y1={-8} x2={91} y2={-8} />
+        <line x1={26} y1={-8} x2={26} y2={-0.5} />
+        <line x1={58.5} y1={-8} x2={58.5} y2={-0.5} />
+        <line x1={91} y1={-8} x2={91} y2={-0.5} />
       </g>
     ),
   },
