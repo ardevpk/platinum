@@ -1508,26 +1508,37 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
           )),
           // + Create organization — the ONLY way to make a new org (the settings
           // page has no create/join; joining is via a shared invite link).
+          // Opens the standard Modal — never an inline input crammed into the
+          // popover (user-rejected).
           h('div', { className: 'border-t border-zinc-900 mt-1 pt-1' },
-            creatingOrg
-              ? h('div', { className: 'px-2 py-1 flex gap-1.5 items-center' },
-                  h('input', {
-                    autoFocus: true, value: newOrgName,
-                    onChange: (e) => setNewOrgName(e.target.value),
-                    onKeyDown: (e) => { if (e.key === 'Enter') submitCreateOrg(); if (e.key === 'Escape') { setCreatingOrg(false); setNewOrgName(''); } },
-                    placeholder: 'Organization name', className: 'input flex-1',
-                    style: { height: '1.85rem', fontSize: '12px' },
-                  }),
-                  h('button', { onClick: submitCreateOrg, disabled: !newOrgName.trim(), className: 'btn-secondary', style: { height: '1.85rem', fontSize: '11px', padding: '0 .6rem' } }, 'create'),
-                )
-              : h('button', {
-                  onClick: (e) => { e.stopPropagation(); setCreatingOrg(true); },
-                  className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100',
-                },
-                  h('span', { className: 'w-3 text-center text-[14px] leading-none' }, '+'),
-                  h('span', null, 'Create organization'),
-                ),
+            h('button', {
+              onClick: (e) => { e.stopPropagation(); setOrgMenuOpen(false); setCreatingOrg(true); },
+              className: 'w-full text-left px-3 py-1.5 flex items-center gap-2 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100',
+            },
+              h('span', { className: 'w-3 text-center text-[14px] leading-none' }, '+'),
+              h('span', null, 'Create organization'),
+            ),
           ),
+        ),
+        // modal lives OUTSIDE the orgMenuOpen conditional — closing the
+        // popover must not unmount it
+        creatingOrg && h(Modal, {
+          title: 'Create organization',
+          subtitle: 'Sandboxes, templates, and billing are scoped per organization.',
+          onClose: () => { setCreatingOrg(false); setNewOrgName(''); },
+          footer: h(React.Fragment, null,
+            h('button', { className: 'btn-ghost', onClick: () => { setCreatingOrg(false); setNewOrgName(''); } }, 'Cancel'),
+            h('button', { className: 'btn-primary', disabled: !newOrgName.trim(), onClick: submitCreateOrg }, 'Create'),
+          ),
+        },
+          h('label', { className: 'text-[11px] uppercase tracking-wide text-zinc-500 block mb-1.5' }, 'Name'),
+          h('input', {
+            autoFocus: true, value: newOrgName,
+            onChange: (e) => setNewOrgName(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') submitCreateOrg(); },
+            placeholder: 'Acme Inc.',
+            className: 'input w-full',
+          }),
         ),
       ),
     ),
