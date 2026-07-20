@@ -233,7 +233,8 @@ export interface RegionInfo {
 // Typed error hierarchy lives in ./errors — PlatinumError remains the base
 // class of everything the SDK throws.
 import {
-  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError, errorFromResponse,
+  PlatinumError, PlatinumTimeoutError, PlatinumConnectionError,
+  errorFromResponse,
 } from './errors.js';
 export {
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
@@ -380,7 +381,7 @@ export class Platinum {
      */
     create: async (
       spec: SandboxSpec,
-      opts?: { waitForRunning?: boolean; waitTimeoutMs?: number },
+      opts?: { waitForRunning?: boolean; waitTimeoutMs?: number; signal?: AbortSignal },
     ): Promise<Sandbox> => {
       const body: Record<string, unknown> = { ...spec };
       // Convert a Template builder into the wire shape Platinum expects.
@@ -399,7 +400,7 @@ export class Platinum {
         id: string; name?: string | null; state: string; host_id: string; warm?: boolean;
         exposed?: Array<{ port: number; url: string; token?: string; public: boolean }>;
       }>(
-        'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs },
+        'POST', '/v1/sandboxes', body, { query, timeoutMs: rpcMs, signal: opts?.signal },
       );
       return new Sandbox(this, created.id, {
         state: created.state, name: created.name ?? null, hostId: created.host_id, warm: created.warm,
@@ -679,32 +680,33 @@ export class Sandbox {
   // ── exec / run-code ──
   /** Run a command. Pass argv (`['ls','-la']`, direct execve) or a plain
    *  string (`'echo hi && ls'`, wrapped in sh -c by the API). */
-  async exec(cmd: string | string[], opts?: { timeoutMs?: number }): Promise<ExecResult> {
+  async exec(cmd: string | string[], opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     const r = await this.client.request<{ result?: { stdout?: string; stderr?: string; exit_code?: number; error?: string }; error?: string }>(
       'POST', `/v1/sandboxes/${this.id}/exec`,
       { cmd, timeout_ms: timeoutMs },
       // Client deadline sits comfortably above the server's own guest timeout
-      // + queued-path hold so the server always answers first.
-      { timeoutMs: timeoutMs + 10_000 },
+      // + queued-path hold so the server always answers first. `signal` (if the
+      // caller passed one) can cancel the wait independently of the timer.
+      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
     );
     if (r.error) throw new PlatinumError(0, r, r.error, 'exec_failed');
     const rr = r.result ?? {};
     return new ExecResult(rr.stdout ?? '', rr.stderr ?? '', rr.exit_code ?? 0, rr.error);
   }
   /** Wrap a shell script — sugar for exec(['sh','-c', script]). */
-  async sh(script: string, opts?: { timeoutMs?: number }): Promise<ExecResult> {
+  async sh(script: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     return this.exec(['sh', '-c', script], opts);
   }
   /** POST /v1/sandboxes/:id/run-code — run a snippet. When `lang` is omitted
    *  the sandbox's create-time `language` applies (server default: python). */
-  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number }): Promise<ExecResult> {
+  async runCode(code: string, opts?: { lang?: ExecLang; timeoutMs?: number; signal?: AbortSignal }): Promise<ExecResult> {
     const timeoutMs = opts?.timeoutMs ?? 30_000;
     // `lang: undefined` is dropped by JSON.stringify → server-side fallback applies.
     const r = await this.client.request<{ stdout?: string; stderr?: string; exit_code?: number; error?: string; duration_ms?: number; lang?: string }>(
       'POST', `/v1/sandboxes/${this.id}/run-code`,
       { code, lang: opts?.lang, timeout_ms: timeoutMs },
-      { timeoutMs: timeoutMs + 10_000 },
+      { timeoutMs: timeoutMs + 10_000, signal: opts?.signal },
     );
     return new ExecResult(r.stdout ?? '', r.stderr ?? '', r.exit_code ?? 0, r.error, r.duration_ms, r.lang);
   }
@@ -790,9 +792,27 @@ export class Sandbox {
         if (sig) sig.removeEventListener('abort', onAbort);
       }
     },
-    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number }): Promise<void> => {
+    /** GET /:id/files (ranged) — read only the byte window [offset, offset+length)
+     *  instead of the whole file. Returns the bytes, the file's total size, and
+     *  whether the window reached EOF. `read()` (whole file) is unchanged; use this
+     *  to page through large files without transferring them in full. */
+    readRange: async (path: string, opts: { offset: number; length: number; timeoutMs?: number; signal?: AbortSignal }): Promise<{ data: Uint8Array; totalBytes: number; eof: boolean }> => {
+      const res = await this.client.request<Response>('GET', `/v1/sandboxes/${this.id}/files`, undefined,
+        { query: { path, offset: opts.offset, limit: opts.length }, rawResponse: true, timeoutMs: opts.timeoutMs, signal: opts.signal });
+      if (!res.ok) {
+        const text = await res.text();
+        throw errorFromResponse('GET', `/v1/sandboxes/${this.id}/files?path=${path}`, res.status, safeParse(text) ?? text);
+      }
+      const data = new Uint8Array(await res.arrayBuffer());
+      const totalHdr = res.headers?.get?.('x-total-bytes');
+      const totalBytes = totalHdr != null && /^\d+$/.test(totalHdr) ? parseInt(totalHdr, 10) : opts.offset + data.byteLength;
+      const eofHdr = res.headers?.get?.('x-pt-eof');
+      const eof = eofHdr != null ? eofHdr === 'true' : opts.offset + data.byteLength >= totalBytes;
+      return { data, totalBytes, eof };
+    },
+    write: async (path: string, body: Uint8Array | string | ArrayBuffer | Blob, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<void> => {
       await this.client.request('PUT', `/v1/sandboxes/${this.id}/files`, undefined,
-        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs });
+        { query: { path }, rawBody: body, timeoutMs: opts?.timeoutMs, signal: opts?.signal });
     },
     delete: async (path: string, opts?: { recurse?: boolean }): Promise<void> => {
       await this.client.request('DELETE', `/v1/sandboxes/${this.id}/files`, undefined,

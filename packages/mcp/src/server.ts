@@ -20,10 +20,10 @@ import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError,
 } from '@platinum-dev/sdk';
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
-import { capBytes, capList, capStrings, truncationNote, MAX_TEXT_BYTES } from './output.js';
+import { capBytes, capList, capStrings, truncationNote, utf8Window, MAX_TEXT_BYTES } from './output.js';
 import { DefaultSandboxManager, DEFAULT_TAG } from './defaultSandbox.js';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 
 /** Tool groups for permission-scoped registration. A tool outside the granted
  *  set is never REGISTERED — the model never sees it (prompt-injection
@@ -31,6 +31,22 @@ export const VERSION = '0.2.0';
  *  control plane's scope gate remains the real enforcement). */
 export type Permission = 'read' | 'exec' | 'write' | 'manage';
 export const ALL_PERMISSIONS: Permission[] = ['read', 'exec', 'write', 'manage'];
+/** Fresh-install default: everything EXCEPT manage. `manage` (sandbox
+ *  create/delete/expose and, later, egress) is opt-in — a bare `pt mcp start`
+ *  can read, run, and write files but cannot create, delete, or publish
+ *  infrastructure until the operator grants it (--permissions read,exec,write,manage). */
+export const DEFAULT_PERMISSIONS: Permission[] = ['read', 'exec', 'write'];
+
+/** Every registered tool that resolves + acts on a specific sandbox id (via
+ *  resolveSandbox). Confinement enforcement lives in resolveSandbox, so any NEW
+ *  id-taking tool MUST both call resolveSandbox and be listed here — the
+ *  confinement test asserts this list equals the set of registered tools that
+ *  accept a sandbox_id, catching a future tool that silently skips the gate. */
+export const SANDBOX_BOUND_TOOLS: string[] = [
+  'run_command', 'run_code', 'fs_read', 'fs_write', 'fs_list', 'fs_search', 'fs_stat',
+  'fs_mkdir', 'fs_delete', 'sandbox_expose', 'sandbox_unexpose', 'sandbox_revoke_exposure',
+  'sandbox_set_egress',
+];
 
 export interface BuildServerOpts {
   /** Template for the auto-created default sandbox. Unset → resolve a usable
@@ -42,10 +58,19 @@ export interface BuildServerOpts {
    *  the tagged default box use this instead, and NEVER auto-create. A pinned
    *  box that disappears is a prescriptive error, not a silent replacement. */
   pinnedSandboxId?: string;
-  /** Which tool groups to register (default: all). read = list/read/search;
-   *  exec = run_command/run_code (may auto-create the default sandbox);
-   *  write = fs_write; manage = sandbox_create/delete/expose. */
+  /** Which tool groups to register (default: DEFAULT_PERMISSIONS = read,exec,
+   *  write — NOT manage). read = list/read/search; exec = run_command/run_code
+   *  (may auto-create the default sandbox); write = fs_write; manage =
+   *  sandbox_create/delete/expose (opt-in). */
   permissions?: Permission[];
+  /** HARD scope: every sandbox-bound tool is locked to this id. Implies pin.
+   *  An explicit foreign sandbox_id is rejected BEFORE any SDK call;
+   *  sandbox_create / sandbox_delete are not registered; a missing box is a
+   *  terminal error, never auto-created. */
+  confinedSandboxId?: string;
+  /** Allow sandbox_expose with public:true (default false → private tokenized
+   *  URLs only). */
+  allowPublicExpose?: boolean;
 }
 
 /** Wrap fetch so every control-plane call is attributable to the MCP surface
@@ -71,6 +96,84 @@ const text = (t: string): TextContent => ({ type: 'text', text: t });
 
 function errResult(e: unknown, ctx?: { sandboxId?: string }): ToolResult {
   return { content: [text(`Error: ${toolErrorMessage(e, ctx)}`)], isError: true };
+}
+
+/** A plain (non-exception) validation/guard error result. */
+const errText = (msg: string): ToolResult => ({ content: [text(`Error: ${msg}`)], isError: true });
+
+/** An error result with an appended hint (used to enrich a create failure with
+ *  the list of available regions). */
+function errResultWithHint(e: unknown, hint: string): ToolResult {
+  return { content: [text(`Error: ${toolErrorMessage(e)} — ${hint}`)], isError: true };
+}
+
+/** The "path does not exist" fs_stat result (a missing path is NOT an error). */
+function statMissing(sandboxId: string, path: string, notes: string[]): ToolResult {
+  const head = notes.map((n) => `[${n}]`);
+  return {
+    content: [text([...head, `${path}: does not exist`].join('\n'))],
+    structuredContent: {
+      sandbox_id: sandboxId, path, exists: false,
+      size: null, mode_octal: null, mtime_ms: null, is_dir: null,
+    },
+  };
+}
+
+// ── egress policy: task-shaped actions, inverted-mode translation ────────────
+// A CIDR is validated by shape (regex) AND range (refine) so a malformed or
+// injected value is rejected at the schema layer, before any host firewall call.
+const CIDR_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/;
+const cidr = z.string().max(18).regex(CIDR_RE, 'IPv4 CIDR like 10.0.0.0/8')
+  .refine((s) => {
+    const m = CIDR_RE.exec(s)!;
+    return +m[1] <= 255 && +m[2] <= 255 && +m[3] <= 255 && +m[4] <= 255 && +m[5] <= 32;
+  }, 'octets 0-255, prefix 0-32');
+
+/** The four agent-visible egress actions. The host firewall's own vocabulary
+ *  (an inverted list role) never appears here — it lives ONLY in toSdkPolicy. */
+type EgressPolicy =
+  | { action: 'block_all' }
+  | { action: 'allow_only'; cidrs: string[] }
+  | { action: 'block'; cidrs: string[] }
+  | { action: 'allow_all' };
+
+/** Translate an agent action into the raw host-firewall policy. The host's
+ *  list-role flag is INVERTED relative to intuition — 'allow' names a BLOCK
+ *  list (listed CIDRs blocked, all else allowed); 'deny' names an ALLOW list
+ *  (listed CIDRs allowed, all else blocked). This function is the ONE place
+ *  that flag is named or produced; do NOT "fix" the inversion here without
+ *  changing the host nftables semantics, and never surface it to the agent.
+ *
+ *    block_all  → { deny,  [] }        allow-list of nothing → everything blocked
+ *    allow_only → { deny,  cidrs }     allow-list → only cidrs reachable
+ *    block      → { allow, cidrs }     block-list → cidrs blocked, all else reachable
+ *    allow_all  → { allow, [] }        empty block-list → the default (nothing blocked) */
+function toSdkPolicy(p: EgressPolicy): { mode: 'allow' | 'deny'; cidrs: string[] } {
+  switch (p.action) {
+    case 'block_all':  return { mode: 'deny',  cidrs: [] };
+    case 'allow_only': return { mode: 'deny',  cidrs: p.cidrs };
+    case 'block':      return { mode: 'allow', cidrs: p.cidrs };
+    case 'allow_all':  return { mode: 'allow', cidrs: [] };
+  }
+}
+
+/** Human summary of an egress action. Deliberately avoids the words the host
+ *  firewall uses ('mode'/'allow'/'deny') so an inverted-flag leak can never
+ *  reach the agent through the result text (uses "reachable"/"permitted"/
+ *  "restricted"/"blocked" instead). */
+function egressHuman(p: EgressPolicy): string {
+  switch (p.action) {
+    case 'block_all':
+      return 'egress: all outbound blocked';
+    case 'allow_only':
+      return `egress: outbound restricted to ${p.cidrs.join(', ')} `
+        + `(${p.cidrs.length} CIDR${p.cidrs.length === 1 ? '' : 's'}); everything else blocked`;
+    case 'block':
+      return `egress: blocked ${p.cidrs.length} CIDR${p.cidrs.length === 1 ? '' : 's'}; `
+        + 'other destinations remain reachable';
+    case 'allow_all':
+      return 'egress: policy cleared — all outbound permitted (the default)';
+  }
 }
 
 /** Run `fn` over `items` with at most `limit` in flight — a bounded pool so a
@@ -120,39 +223,76 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     template: opts.defaultTemplate,
     autoStopMinutes: opts.autoStopMinutes,
   });
-  const perms = new Set<Permission>(opts.permissions ?? ALL_PERMISSIONS);
+  const perms = new Set<Permission>(opts.permissions ?? DEFAULT_PERMISSIONS);
   const enabled = (p: Permission) => perms.has(p);
-  const pinned = opts.pinnedSandboxId;
+  // Hard confinement (--confine-sandbox) implies the soft pin at the same id.
+  const confined = opts.confinedSandboxId;
+  const pinned = confined ?? opts.pinnedSandboxId;
+  /** manage tools register only when granted AND (for create/delete) when NOT
+   *  confined: creation escapes the scope, and deleting the confined box bricks
+   *  the session — both belong to the operator, not the agent. */
+  const canRegister = (p: Permission, tool: string) =>
+    enabled(p) && !(confined && (tool === 'sandbox_create' || tool === 'sandbox_delete'));
 
   // ── target resolution ────────────────────────────────────────────────────
-  // Exec tools may CREATE the default box; fs tools only REUSE it — a read
-  // should never silently spawn a billable VM. A pinned id (pt mcp start
-  // --sandbox) replaces both paths and never auto-creates.
-  async function resolveExecTarget(explicit: string | undefined, notes: string[]): Promise<string> {
-    if (explicit) return explicit;
-    if (pinned) { notes.push(`sandbox ${pinned} (pinned)`); return pinned; }
-    const r = await defaults.resolve();
-    if (r.created) {
-      notes.push(`sandbox ${r.id} (auto-created: ephemeral default, auto-stops after ~${opts.autoStopMinutes ?? 15}m idle, then archives and self-deletes)`);
-    } else {
-      notes.push(`sandbox ${r.id} (reused default)`);
+  // ONE centralized resolver every sandbox-bound tool calls as its FIRST await.
+  // Confinement is enforced HERE, before any SDK call: an explicit foreign id
+  // throws without revealing whether it exists. Exec tools may CREATE the
+  // default box; fs tools only REUSE it (a read never silently spawns a billable
+  // VM). A pinned id (pt mcp start --sandbox) replaces both paths and never
+  // auto-creates. `wasExplicit` (true for explicit / pinned / confined ids)
+  // feeds withRecovery so only an AUTO-resolved default gets the 404 re-resolve.
+  type Access = 'exec' | 'fs-read' | 'fs-write' | 'net';
+  async function resolveSandbox(
+    explicit: string | undefined,
+    access: Access,
+    notes: string[],
+  ): Promise<{ id: string; wasExplicit: boolean }> {
+    if (confined) {
+      if (explicit !== undefined && explicit !== confined) {
+        // Reject BEFORE any SDK call. Do not reveal whether `explicit` exists.
+        throw new Error(
+          `This MCP server is confined to sandbox ${confined} and cannot touch ${explicit}. `
+          + `Use the confined sandbox (omit sandbox_id), or ask the operator to restart `
+          + `pt mcp start without --confine-sandbox.`);
+      }
+      notes.push(`sandbox ${confined} (confined)`);
+      return { id: confined, wasExplicit: true };
     }
-    return r.id;
-  }
-  async function resolveFsTarget(explicit: string | undefined, notes: string[]): Promise<string> {
-    if (explicit) return explicit;
-    if (pinned) { notes.push(`sandbox ${pinned} (pinned)`); return pinned; }
-    const found = await defaults.find();
+    if (explicit) return { id: explicit, wasExplicit: true };
+    if (pinned) { notes.push(`sandbox ${pinned} (pinned)`); return { id: pinned, wasExplicit: true }; }
+    if (access === 'net') throw new Error('internal: net tools require sandbox_id');
+    if (access === 'exec') {
+      const r = await defaults.resolve();
+      notes.push(r.created
+        ? `sandbox ${r.id} (auto-created: ephemeral default, auto-stops after ~${opts.autoStopMinutes ?? 15}m idle, then archives and self-deletes)`
+        : `sandbox ${r.id} (reused default)`);
+      return { id: r.id, wasExplicit: false };
+    }
+    const found = await defaults.find();   // fs-read / fs-write: reuse-only
     if (!found) {
       throw new Error('No sandbox_id given and no default sandbox exists yet. '
         + 'Pass sandbox_id, or run run_command first (it auto-creates the default sandbox).');
     }
     notes.push(`sandbox ${found.id} (default)`);
-    return found.id;
+    return { id: found.id, wasExplicit: false };
   }
-  /** A pinned box counts as explicit for recovery: 404 → prescriptive error,
-   *  never a silent replacement. */
-  const isExplicit = (explicit: string | undefined) => !!explicit || !!pinned;
+
+  /** Confinement-aware error result: a sandbox_not_found under confinement means
+   *  the locked box was deleted out from under the session — say exactly that
+   *  (restart with a valid --confine-sandbox) instead of the generic
+   *  "create a fresh one", which the agent cannot do while confined. */
+  function toolError(e: unknown, sandboxId?: string): ToolResult {
+    if (confined && isSandboxNotFound(e)) {
+      return {
+        content: [text(`Error: confined sandbox ${confined} no longer exists — restart `
+          + `pt mcp start with a valid --confine-sandbox id. `
+          + toolErrorMessage(e, { sandboxId: sandboxId ?? confined }))],
+        isError: true,
+      };
+    }
+    return errResult(e, { sandboxId });
+  }
 
   // ── recovery wrapper ─────────────────────────────────────────────────────
   // 409 sandbox_not_running:
@@ -282,28 +422,31 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'auto-created (auto-stops after ~15 min idle, later self-deletes; auto-resumed on the next command). '
       + 'Every result names the sandbox it ran on. Background processes are killed when the command '
       + 'returns — daemonize with setsid if something must keep running. On timeout you get PARTIAL '
-      + 'output back. stdout/stderr are capped at 50 KB each with the cut clearly marked. '
+      + 'output back. stdout and stderr share one ~50 KB output budget, with the cut clearly marked. '
       + 'The default pt-base template is busybox-based (sh, nc, wget — no python/git); '
       + 'use template_list + sandbox_create for richer images.',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
-      command: z.string().min(1).describe('Shell command line, run via sh -c.'),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
+      command: z.string().min(1).max(262_144).describe('Shell command line, run via sh -c (max 256 KiB — for a bigger script, write it with fs_write and run `sh /path`).'),
       timeout_ms: z.number().int().min(100).max(300_000).default(30_000),
       max_bytes: z.number().int().min(1_000).max(MAX_TEXT_BYTES).optional()
         .describe(`Optional LOWER cap on returned stdout/stderr bytes (default and ceiling: ${MAX_TEXT_BYTES}). Use to save context on chatty commands.`),
     },
     outputSchema: execOutputShape,
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ sandbox_id, command, timeout_ms, max_bytes }) => {
+  }, async ({ sandbox_id, command, timeout_ms, max_bytes }, extra) => {
     const notes: string[] = [];
     try {
-      const id = await resolveExecTarget(sandbox_id, notes);
-      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), true, notes,
-        (sbx) => toExecLike(sbx.sh(command, { timeoutMs: timeout_ms })));
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'exec', notes);
+      // extra.signal fires when the MCP client cancels this request; threading it
+      // into the SDK call stops the client from WAITING on a run it no longer
+      // wants (it does NOT itself kill the guest process — that needs the CP).
+      const { id: ranOn, value } = await withRecovery(id, wasExplicit, true, notes,
+        (sbx) => toExecLike(sbx.sh(command, { timeoutMs: timeout_ms, signal: extra.signal })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
@@ -316,7 +459,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'in the guest image — the default pt-base template is busybox-based (sh only); pick a '
       + 'python/node template via template_list + sandbox_create for those languages.',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       code: z.string().min(1).max(1_048_576).describe('Source code, up to 1 MiB.'),
       lang: z.enum(['python', 'bash', 'node', 'sh']).optional()
         .describe("Language. Omitted → the sandbox's create-time language (server default: python)."),
@@ -326,16 +469,18 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     },
     outputSchema: execOutputShape,
     annotations: { destructiveHint: true, openWorldHint: true },
-  }, async ({ sandbox_id, code, lang, timeout_ms, max_bytes }) => {
+  }, async ({ sandbox_id, code, lang, timeout_ms, max_bytes }, extra) => {
     const notes: string[] = [];
     try {
-      const id = await resolveExecTarget(sandbox_id, notes);
-      const { id: ranOn, value } = await withRecovery(id, isExplicit(sandbox_id), true, notes,
-        (sbx) => toExecLike(sbx.runCode(code, { lang, timeoutMs: timeout_ms })));
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'exec', notes);
+      // extra.signal: MCP request cancellation stops the client-side wait (see
+      // run_command). It does not itself terminate the running code in the guest.
+      const { id: ranOn, value } = await withRecovery(id, wasExplicit, true, notes,
+        (sbx) => toExecLike(sbx.runCode(code, { lang, timeoutMs: timeout_ms, signal: extra.signal })));
       const timedOut = !!value.error && timedOutRe.test(value.error);
       return execResult(ranOn, value, notes, timedOut, timeout_ms, max_bytes);
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
@@ -344,95 +489,174 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (enabled('read')) server.registerTool('fs_read', {
     title: 'Read file',
     description:
-      'Read a file from a sandbox as UTF-8 text. Responses are capped at 50 KB — a truncated read '
-      + 'says exactly how many bytes remain and which offset to pass next. sandbox_id optional '
-      + '(uses the default sandbox if one exists; reading never creates one).',
+      'Read a file from a sandbox. encoding="utf8" (default) returns UTF-8 text, capped at 50 KB, '
+      + 'boundary-safe (a paged read never splits a multibyte character). encoding="base64" returns '
+      + 'the raw bytes base64-encoded — use it for binary files or to guarantee a byte-exact round '
+      + 'trip; the base64 string is capped so it stays under the 50 KB budget (about 37 KB of source '
+      + 'bytes per page). A truncated read says how many bytes remain and which offset to pass next. '
+      + 'sandbox_id optional (uses the default sandbox if one exists; reading never creates one).',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
-      path: z.string().min(1),
-      offset: z.number().int().min(0).default(0).describe('Byte offset to start from (for paging large files).'),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096),
+      offset: z.number().int().min(0).max(1_073_741_824).default(0).describe('Byte offset to start from (for paging large files).'),
       limit: z.number().int().min(1).max(MAX_TEXT_BYTES).default(MAX_TEXT_BYTES).describe('Max bytes to return.'),
+      encoding: z.enum(['utf8', 'base64']).default('utf8').describe("'utf8' (default) = decoded text, UTF-8 boundary-safe; 'base64' = raw bytes base64-encoded (binary-safe, byte-exact round trip)."),
     },
     outputSchema: {
-      sandbox_id: z.string(), path: z.string(), content: z.string(),
+      sandbox_id: z.string(), path: z.string(), content: z.string(), encoding: z.string(),
       offset: z.number().int(), shown_bytes: z.number().int(), total_bytes: z.number().int(),
       truncated: z.boolean(), next_offset: z.number().int().nullable(),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ sandbox_id, path, offset, limit }) => {
+  }, async ({ sandbox_id, path, offset, limit, encoding }) => {
     const notes: string[] = [];
     try {
-      const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn, value: bytes } = await withRecovery(id, isExplicit(sandbox_id), false, notes,
-        (sbx) => sbx.files.read(path));
-      const total = bytes.length;
-      // Clamp offset into [0, total] so a read past EOF yields an empty slice
-      // with non-negative counts (not a negative shown_bytes).
-      const start = Math.min(offset, total);
-      const end = Math.min(start + limit, total);
-      const slice = new TextDecoder('utf-8', { fatal: false }).decode(bytes.subarray(start, end));
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-read', notes);
+      if (encoding === 'base64') {
+        // Raw byte window — NO UTF-8 snapping (base64 is byte-oriented). Cap the
+        // source span so the encoded string (4 chars per 3 bytes) stays under the
+        // 50 KB budget: 37 500 bytes → 50 000 base64 chars. A RANGED read pulls only
+        // this window off the guest (never the whole file); next_offset is the raw
+        // end, so paging by it reproduces the file byte-for-byte.
+        const limB = Math.min(limit, 37_500);
+        const { id: ranOn, value } = await withRecovery(id, wasExplicit, false, notes,
+          (sbx) => sbx.files.readRange(path, { offset, length: limB }));
+        const { data, totalBytes: total } = value;
+        const content = Buffer.from(data).toString('base64');
+        const shown = data.length;
+        const end = offset + shown;
+        const more = end < total;
+        const nextOffset = more ? end : null;
+        const markers: string[] = [];
+        if (offset > total) {
+          markers.push(`[offset ${offset} is past end of file (${total} bytes)]`);
+        } else if (offset > 0 || more) {
+          markers.push(`[base64 of bytes ${offset}–${end} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`);
+        }
+        const head = notes.map((n) => `[${n}]`).concat(markers);
+        return {
+          content: [text([...head, content].join('\n'))],
+          structuredContent: {
+            sandbox_id: ranOn, path, content, encoding: 'base64',
+            offset, shown_bytes: shown, total_bytes: total,
+            truncated: more, next_offset: nextOffset,
+          },
+        };
+      }
+      // utf8: RANGED read of [offset, offset+limit) PLUS 3 bytes of lookahead. The
+      // lookahead lets utf8Window tell a limit-split (a multibyte char straddling
+      // `limit`, with more file after it) from true EOF (the file itself ends
+      // mid-sequence): a real split leaves bytes past `limit` in the window so `end`
+      // snaps back, while at EOF the window is short and is left unsnapped. Snapping
+      // to sequence boundaries means a paged read never splits a character (no
+      // U+FFFD) and paging by next_offset stays byte-exact; the ONLY place a
+      // replacement char survives is a file that itself ends mid-sequence.
+      const { id: ranOn, value } = await withRecovery(id, wasExplicit, false, notes,
+        (sbx) => sbx.files.readRange(path, { offset, length: limit + 3 }));
+      const { data, totalBytes: total } = value;
+      // utf8Window operates on the LOCAL window (data starts at file byte `offset`);
+      // map its [start, end) back to FILE coordinates for the markers/next_offset.
+      const { start, end, startAdjusted } = utf8Window(data, 0, limit);
+      const slice = new TextDecoder('utf-8', { fatal: false }).decode(data.subarray(start, end));
+      const fileStart = offset + start;
+      const fileEnd = offset + end;
       const shown = end - start;
-      const more = end < total;
-      const nextOffset = more ? end : null;
+      const more = fileEnd < total;
+      const nextOffset = more ? fileEnd : null;
       const pastEof = offset > total;
-      const marker = pastEof
-        ? `[offset ${offset} is past end of file (${total} bytes)]`
-        : (start > 0 || more)
-          ? `[showing bytes ${start}–${end} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`
-          : null;
-      const head = notes.map((n) => `[${n}]`).concat(marker ? [marker] : []);
+      const markers: string[] = [];
+      if (pastEof) {
+        markers.push(`[offset ${offset} is past end of file (${total} bytes)]`);
+      } else {
+        if (startAdjusted) markers.push(`[offset ${offset} was mid-character; started at byte ${fileStart}]`);
+        if (fileStart > 0 || more) {
+          markers.push(`[showing bytes ${fileStart}–${fileEnd} of ${total}${more ? `; re-call with offset=${nextOffset} for more` : ''}]`);
+        }
+      }
+      const head = notes.map((n) => `[${n}]`).concat(markers);
       return {
         content: [text([...head, slice].join('\n'))],
         structuredContent: {
-          sandbox_id: ranOn, path, content: slice,
+          sandbox_id: ranOn, path, content: slice, encoding: 'utf8',
           offset, shown_bytes: shown, total_bytes: total,
           truncated: more, next_offset: nextOffset,
         },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
   const FS_WRITE_MAX = 5 * 1024 * 1024;
+  // Longest base64 string that can decode to ≤ FS_WRITE_MAX bytes (4 chars per 3
+  // bytes): ceil(5MB / 3) * 4 = 6_990_508. A longer string is rejected pre-decode.
+  const B64_MAX_CHARS = Math.ceil(FS_WRITE_MAX / 3) * 4;
 
   if (enabled('write')) server.registerTool('fs_write', {
     title: 'Write file',
     description:
-      'Write UTF-8 text to a file in a sandbox (creates or overwrites). Content is capped at 5 MB — '
-      + 'for bigger payloads, generate the data inside the sandbox with run_command instead. '
-      + 'Parent directories must exist (mkdir -p via run_command first). sandbox_id optional '
+      'Write to a file in a sandbox (creates or overwrites). encoding="utf8" (default) writes the '
+      + 'string as UTF-8 text; encoding="base64" decodes the string and writes the raw bytes (for '
+      + 'binary files). Content is capped at 5 MB of DECODED bytes — for bigger payloads, generate '
+      + 'the data inside the sandbox with run_command instead. Parent directories must exist '
+      + '(fs_mkdir first). To move or rename, use run_command with mv. sandbox_id optional '
       + '(uses the default sandbox if one exists).',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
-      path: z.string().min(1),
-      content: z.string(),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096),
+      // Pre-parse CHARACTER bound (Zod, before the handler runs). The
+      // authoritative 5 MB BYTE cap is enforced in-handler below — for utf8 a
+      // char is up to 4 UTF-8 bytes, and for base64 four chars encode three
+      // bytes, so this ceiling sits above 5 MB either way and only rejects the
+      // pathologically huge before we bother encoding/decoding it.
+      content: z.string().max(7_100_000),
+      encoding: z.enum(['utf8', 'base64']).default('utf8').describe("'utf8' (default) = write the string as text; 'base64' = decode the string and write the raw bytes (binary-safe)."),
     },
     outputSchema: {
       sandbox_id: z.string(), path: z.string(), bytes_written: z.number().int(),
     },
     annotations: { destructiveHint: true, idempotentHint: true },
-  }, async ({ sandbox_id, path, content }) => {
+  }, async ({ sandbox_id, path, content, encoding }) => {
     const notes: string[] = [];
     try {
-      const size = new TextEncoder().encode(content).length;
-      if (size > FS_WRITE_MAX) {
-        return {
-          content: [text(`Error: content is ${size} bytes — fs_write caps at ${FS_WRITE_MAX} (5 MB). `
-            + `Write large data from INSIDE the sandbox instead (run_command with wget/curl or a generator script).`)],
-          isError: true,
-        };
+      let payload: Uint8Array | string;
+      let size: number;
+      if (encoding === 'base64') {
+        // Reject before decoding: a base64 string longer than ceil(5MB/3)*4 chars
+        // must decode to more than 5 MB, so refuse it without allocating.
+        if (content.length > B64_MAX_CHARS) {
+          return errText(`base64 input decodes to more than ${FS_WRITE_MAX} bytes (5 MB). `
+            + `Write large data from INSIDE the sandbox instead (run_command with wget/curl or a generator script).`);
+        }
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(content) || content.length % 4 !== 0) {
+          return errText('content is not valid base64 (expected standard base64: A–Z a–z 0–9 + / '
+            + 'with optional = padding, total length a multiple of 4).');
+        }
+        const decoded = new Uint8Array(Buffer.from(content, 'base64'));
+        size = decoded.length;
+        if (size > FS_WRITE_MAX) {
+          return errText(`decoded content is ${size} bytes — fs_write caps at ${FS_WRITE_MAX} (5 MB). `
+            + `Write large data from INSIDE the sandbox instead (run_command with wget/curl or a generator script).`);
+        }
+        payload = decoded;
+      } else {
+        size = new TextEncoder().encode(content).length;
+        if (size > FS_WRITE_MAX) {
+          return errText(`content is ${size} bytes — fs_write caps at ${FS_WRITE_MAX} (5 MB). `
+            + `Write large data from INSIDE the sandbox instead (run_command with wget/curl or a generator script).`);
+        }
+        payload = content;
       }
-      const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn } = await withRecovery(id, isExplicit(sandbox_id), true, notes,
-        (sbx) => sbx.files.write(path, content));
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-write', notes);
+      const { id: ranOn } = await withRecovery(id, wasExplicit, true, notes,
+        (sbx) => sbx.files.write(path, payload));
       const head = notes.map((n) => `[${n}]`);
       return {
         content: [text([...head, `wrote ${size} bytes to ${path}`].join('\n'))],
         structuredContent: { sandbox_id: ranOn, path, bytes_written: size },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
@@ -442,8 +666,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       'List a directory in a sandbox. Returns name/size/is_dir per entry, capped at 500 entries '
       + 'with the overflow reported. sandbox_id optional (uses the default sandbox if one exists).',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
-      path: z.string().min(1).default('/root'),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096).default('/root'),
     },
     outputSchema: {
       sandbox_id: z.string(), path: z.string(),
@@ -454,8 +678,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ sandbox_id, path }) => {
     const notes: string[] = [];
     try {
-      const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn, value: entries } = await withRecovery(id, isExplicit(sandbox_id), false, notes,
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-read', notes);
+      const { id: ranOn, value: entries } = await withRecovery(id, wasExplicit, false, notes,
         (sbx) => sbx.files.list(path));
       const capped = capList(entries, 500);
       const lines = capped.items.map((e) => `${e.is_dir ? 'd' : '-'} ${String(e.size).padStart(10)} ${e.name}`);
@@ -470,7 +694,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
     }
   });
 
@@ -482,9 +706,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + "glob) returning file:line:content. Results are capped — the cap is reported, so narrow "
       + 'the path or pattern rather than paging blindly. sandbox_id optional (uses the default sandbox).',
     inputSchema: {
-      sandbox_id: z.string().optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
-      path: z.string().min(1).default('/root').describe('Directory to search under.'),
-      pattern: z.string().min(1),
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096).default('/root').describe('Directory to search under.'),
+      pattern: z.string().min(1).max(512),
       mode: z.enum(['name', 'content']).describe("'name' = glob on filenames; 'content' = regex grep in files."),
       max: z.number().int().min(1).max(500).default(100),
     },
@@ -496,8 +720,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ sandbox_id, path, pattern, mode, max }) => {
     const notes: string[] = [];
     try {
-      const id = await resolveFsTarget(sandbox_id, notes);
-      const { id: ranOn, value: matches } = await withRecovery(id, isExplicit(sandbox_id), false, notes, (sbx) =>
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-read', notes);
+      const { id: ranOn, value: matches } = await withRecovery(id, wasExplicit, false, notes, (sbx) =>
         mode === 'name' ? sbx.files.find(path, pattern, { max }) : sbx.files.grep(path, pattern, { max }));
       // The API caps at `max` server-side; hitting the cap exactly means "maybe more".
       const atCap = matches.length >= max;
@@ -521,13 +745,159 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
+    }
+  });
+
+  if (enabled('read')) server.registerTool('fs_stat', {
+    title: 'Stat path',
+    description:
+      'Stat a path in a sandbox: whether it exists, its size, permission bits, mtime, and whether '
+      + "it's a directory. A missing path is NOT an error — exists:false is returned so you can probe "
+      + 'safely. sandbox_id optional (uses the default sandbox if one exists; never creates one).',
+    inputSchema: {
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096),
+    },
+    outputSchema: {
+      sandbox_id: z.string(), path: z.string(), exists: z.boolean(),
+      size: z.number().int().nullable(), mode_octal: z.string().nullable(),
+      mtime_ms: z.number().int().nullable(), is_dir: z.boolean().nullable(),
+    },
+    annotations: { readOnlyHint: true, idempotentHint: true },
+  }, async ({ sandbox_id, path }) => {
+    const notes: string[] = [];
+    try {
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-read', notes);
+      try {
+        const { id: ranOn, value: st } = await withRecovery(id, wasExplicit, false, notes,
+          (sbx) => sbx.files.stat(path));
+        // Guest-fallback shape: a stat that failed in-guest answers { ok:false }
+        // rather than throwing — treat it as "does not exist".
+        if ((st as { ok?: boolean }).ok === false) return statMissing(ranOn, path, notes);
+        const mode = st.mode ?? 0;
+        const modeOctal = '0' + (mode & 0o7777).toString(8);
+        const mtimeMs = typeof st.mtime === 'number' ? st.mtime : null;
+        const isDir = typeof st.is_dir === 'boolean' ? st.is_dir : null;
+        const head = notes.map((n) => `[${n}]`);
+        return {
+          content: [text([...head, `${path}: exists — ${st.size ?? 0} bytes, mode ${modeOctal}${isDir ? ', directory' : ''}`].join('\n'))],
+          structuredContent: {
+            sandbox_id: ranOn, path, exists: true,
+            size: st.size ?? null, mode_octal: modeOctal, mtime_ms: mtimeMs, is_dir: isDir,
+          },
+        };
+      } catch (e) {
+        // A file-level 404 (the path is gone, the sandbox is fine) is not an
+        // error — report exists:false. A sandbox-level 404 propagates.
+        if (e instanceof NotFoundError && !isSandboxNotFound(e)) return statMissing(id, path, notes);
+        throw e;
+      }
+    } catch (e) {
+      return toolError(e, sandbox_id);
+    }
+  });
+
+  if (enabled('write')) server.registerTool('fs_mkdir', {
+    title: 'Make directory',
+    description:
+      'Create a directory in a sandbox. Uses mkdir -p semantics: parent directories are created as '
+      + 'needed, and creating a directory that already exists succeeds (not an error). sandbox_id '
+      + 'optional (uses the default sandbox if one exists).',
+    inputSchema: {
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096),
+    },
+    outputSchema: { sandbox_id: z.string(), path: z.string(), created: z.boolean() },
+    annotations: { destructiveHint: false, idempotentHint: true },
+  }, async ({ sandbox_id, path }) => {
+    const notes: string[] = [];
+    try {
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-write', notes);
+      try {
+        const { id: ranOn } = await withRecovery(id, wasExplicit, true, notes,
+          (sbx) => sbx.files.mkdir(path));
+        const head = notes.map((n) => `[${n}]`);
+        return {
+          content: [text([...head, `created directory ${path}`].join('\n'))],
+          structuredContent: { sandbox_id: ranOn, path, created: true },
+        };
+      } catch (e) {
+        // Defensive: a CP that reports an already-existing directory as a
+        // conflict (the busybox/Go guest uses mkdir -p and does not) still
+        // counts as idempotent success. sandbox_not_running is handled by
+        // withRecovery and never reaches here.
+        if (e instanceof ConflictError && e.code !== 'sandbox_not_running') {
+          const head = notes.concat('already existed').map((n) => `[${n}]`);
+          return {
+            content: [text([...head, `directory ${path} already existed`].join('\n'))],
+            structuredContent: { sandbox_id: id, path, created: false },
+          };
+        }
+        throw e;
+      }
+    } catch (e) {
+      return toolError(e, sandbox_id);
+    }
+  });
+
+  // Exact rootfs paths whose removal kernel-panics the sandbox on its next cold
+  // boot. This is a FOOTGUN guard, NOT a security boundary — it is exact-match
+  // (so /bin/ls is fine) and rejects pre-SDK.
+  const CRITICAL_PATHS = new Set(['/', '/bin', '/sbin', '/lib', '/lib64', '/usr', '/etc', '/init', '/root']);
+
+  if (enabled('write')) server.registerTool('fs_delete', {
+    title: 'Delete path',
+    description:
+      'Delete a file or directory in a sandbox. Pass recurse:true to delete a non-empty directory. '
+      + 'Idempotent: deleting a path that is already gone still succeeds. Refuses to delete core '
+      + 'rootfs directories (deleting them bricks the sandbox on its next boot). To move or rename, '
+      + 'use run_command with mv. sandbox_id optional (uses the default sandbox if one exists).',
+    inputSchema: {
+      sandbox_id: z.string().min(1).max(128).optional().describe('Sandbox id from sandbox_create/sandbox_list or a run_command result. Omit to use the existing default sandbox (never creates one).'),
+      path: z.string().min(1).max(4096),
+      recurse: z.boolean().default(false).describe('Required to delete a non-empty directory.'),
+    },
+    outputSchema: { sandbox_id: z.string(), path: z.string(), deleted: z.boolean() },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, async ({ sandbox_id, path, recurse }) => {
+    const notes: string[] = [];
+    // Footgun guard FIRST (pre-SDK): normalize trailing slashes, exact-match only.
+    const norm = path.replace(/\/+$/, '') || '/';
+    if (CRITICAL_PATHS.has(norm)) {
+      return errText(`refusing to delete ${norm}: removing core rootfs paths kernel-panics the sandbox `
+        + `on its next cold boot. Delete specific files under it instead, or use run_command if you truly mean it.`);
+    }
+    try {
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'fs-write', notes);
+      try {
+        const { id: ranOn } = await withRecovery(id, wasExplicit, true, notes,
+          (sbx) => sbx.files.delete(path, { recurse }));
+        const head = notes.map((n) => `[${n}]`);
+        return {
+          content: [text([...head, `deleted ${path}`].join('\n'))],
+          structuredContent: { sandbox_id: ranOn, path, deleted: true },
+        };
+      } catch (e) {
+        // A file-level 404 (already absent) is idempotent success; a
+        // sandbox-level 404 propagates.
+        if (e instanceof NotFoundError && !isSandboxNotFound(e)) {
+          const head = notes.concat('already absent').map((n) => `[${n}]`);
+          return {
+            content: [text([...head, `deleted ${path}`].join('\n'))],
+            structuredContent: { sandbox_id: id, path, deleted: true },
+          };
+        }
+        throw e;
+      }
+    } catch (e) {
+      return toolError(e, sandbox_id);
     }
   });
 
   // ═══ Sandbox management ══════════════════════════════════════════════════
 
-  if (enabled('manage')) server.registerTool('sandbox_create', {
+  if (canRegister('manage', 'sandbox_create')) server.registerTool('sandbox_create', {
     title: 'Create sandbox',
     description:
       'Create a Platinum sandbox microVM explicitly (for a specific template/size — for quick '
@@ -537,43 +907,61 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'creation is not retried and a duplicate costs real money; if the result is unclear, '
       + 'check sandbox_list first. Boot typically takes a few seconds.',
     inputSchema: {
-      template: z.string().default('pt-base').describe('Template name or id — see template_list.'),
-      name: z.string().optional().describe('Display label, unique within the org.'),
+      template: z.string().max(128).default('pt-base').describe('Template name or id — see template_list.'),
+      name: z.string().max(128).optional().describe('Display label, unique within the org.'),
+      region: z.string().min(1).max(64).optional().describe("Region to schedule in (e.g. 'fr-par'). Omit for the default region. An unknown region errors and lists what is available."),
       type: z.enum(['persistent', 'ephemeral']).default('ephemeral'),
       cpu: z.number().int().min(1).max(16).default(1),
       // Default 512: the pt-base template rejects less (template minimum).
       ram_mb: z.number().int().min(128).max(32_768).default(512),
       disk_gb: z.number().int().min(1).max(100).default(2),
-      env: z.record(z.string()).optional().describe('Env vars set in the guest.'),
+      env: z.record(z.string().max(128), z.string().max(4096))
+        .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars')
+        .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
     },
     outputSchema: {
       sandbox_id: z.string(), name: z.string().nullable(), state: z.string(), type: z.string(),
-      template: z.string(), auto_stop_minutes: z.number().int(),
+      template: z.string(), auto_stop_minutes: z.number().int(), region: z.string().nullable(),
     },
     // Not destructive (creates, doesn't mutate/destroy) but spends money and
     // provisions real infra reachable beyond this process.
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async (a) => {
+  }, async (a, extra) => {
     try {
+      // extra.signal: an MCP request cancellation stops the SDK from WAITING on
+      // the create's running-wait. It does NOT undo a create already in flight
+      // server-side (that needs platform support) — so a cancelled create may
+      // still leave a running sandbox; sandbox_list will surface it.
       const sbx = await client.sandboxes.create({
-        template: a.template, name: a.name, type: a.type,
+        template: a.template, name: a.name, type: a.type, region: a.region,
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
-      }, { waitForRunning: true, waitTimeoutMs: 60_000 });
+      }, { waitForRunning: true, waitTimeoutMs: 60_000, signal: extra.signal });
       const st = await client.sandboxes.get(sbx.id);
       const lifecycle = a.type === 'ephemeral'
         ? `ephemeral: auto-stops after ${a.auto_stop_minutes}m idle, archives after ~7d, self-deletes after ~30d`
         : `persistent: auto-stops after ${a.auto_stop_minutes}m idle${a.auto_stop_minutes === 0 ? ' (disabled)' : ''}, never auto-deletes — delete it when done`;
+      const region = st.region ?? a.region ?? null;
       return {
-        content: [text(`created sandbox ${sbx.id} (${st.state}) from template ${a.template}\n[${lifecycle}]`)],
+        content: [text(`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}\n[${lifecycle}]`)],
         structuredContent: {
           sandbox_id: sbx.id, name: st.name ?? null, state: st.state, type: a.type,
-          template: a.template, auto_stop_minutes: a.auto_stop_minutes,
+          template: a.template, auto_stop_minutes: a.auto_stop_minutes, region,
         },
       };
     } catch (e) {
+      // A region-scoped failure that isn't a server error is most likely an
+      // unknown/unavailable region — enrich the message with the live list so
+      // the agent can pick a valid one. If listing regions itself fails, fall
+      // back to the plain error.
+      if (a.region && e instanceof PlatinumError && e.status < 500) {
+        try {
+          const regions = await client.regions.list();
+          return errResultWithHint(e, `available regions: ${regions.map((r) => r.region).join(', ') || '(none)'}`);
+        } catch { /* fall through to the plain error */ }
+      }
       return errResult(e);
     }
   });
@@ -585,7 +973,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'sandbox id, to check state before acting, and to find leftovers: DELETE sandboxes you '
       + 'created once a task is done (sandbox_delete) — running sandboxes consume capacity and credits.',
     inputSchema: {
-      state: z.string().optional().describe("Filter by state, e.g. 'running', 'stopped'."),
+      state: z.string().max(32).optional().describe("Filter by state, e.g. 'running', 'stopped'."),
       limit: z.number().int().min(1).max(200).default(25),
     },
     outputSchema: {
@@ -599,6 +987,38 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     annotations: { readOnlyHint: true, idempotentHint: true },
   }, async ({ state, limit }) => {
     try {
+      if (confined) {
+        // Confined: never page the org — surface only the confined box (one GET),
+        // mapped to the same row shape. state/limit are accepted but can only
+        // filter that single row.
+        let s;
+        try {
+          s = await client.sandboxes.get(confined);
+        } catch (e) {
+          if (isSandboxNotFound(e)) {
+            return {
+              content: [text(`[confined sandbox ${confined} no longer exists]`)],
+              structuredContent: { sandboxes: [], shown: 0, total: 0 },
+            };
+          }
+          throw e;
+        }
+        const row = {
+          id: s.id, name: s.name ?? null, state: s.state,
+          type: s.type ?? null, cpu: s.cpu, ram_mb: s.ramMb,
+          template: s.templateName ?? s.templateId ?? null,
+          created_at: s.createdAt,
+          is_default: (s.metadata as Record<string, unknown> | undefined)?.[DEFAULT_TAG] === true,
+        };
+        const rows = state && s.state !== state ? [] : [row];
+        const lines = rows.map((r) =>
+          `${r.id}  ${r.state.padEnd(9)} ${(r.name ?? '-').padEnd(20)} ${r.cpu}cpu/${r.ram_mb}mb  ${r.template ?? ''}${r.is_default ? '  [mcp default]' : ''}`);
+        return {
+          content: [text([`[confined to sandbox ${confined} — listing that sandbox only]`,
+            ...(lines.length ? lines : ['(state filter excluded the confined sandbox)'])].join('\n'))],
+          structuredContent: { sandboxes: rows, shown: rows.length, total: rows.length },
+        };
+      }
       const page = await client.sandboxes.list({ state, limit });
       const rows = page.rows.map((r) => ({
         id: r.id, name: r.name ?? null, state: r.state,
@@ -620,14 +1040,14 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     }
   });
 
-  if (enabled('manage')) server.registerTool('sandbox_delete', {
+  if (canRegister('manage', 'sandbox_delete')) server.registerTool('sandbox_delete', {
     title: 'Delete sandboxes',
     description:
       'Delete one or more sandboxes by id. Safe to repeat: an already-deleted id counts as success. '
       + 'Delete sandboxes you created when a task finishes — they otherwise bill until their '
       + 'lifecycle reaps them (ephemeral) or forever (persistent).',
     inputSchema: {
-      ids: z.array(z.string().min(1)).min(1).max(100).describe('Sandbox ids to delete (max 100 per call) — from sandbox_list, or as echoed by sandbox_create / run_command results.'),
+      ids: z.array(z.string().min(1).max(128)).min(1).max(100).describe('Sandbox ids to delete (max 100 per call) — from sandbox_list, or as echoed by sandbox_create / run_command results.'),
     },
     outputSchema: {
       results: z.array(z.object({
@@ -669,10 +1089,10 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'The service must be listening on that port inside the sandbox first (and remember: '
       + 'processes started by run_command die when the command returns — use setsid).',
     inputSchema: {
-      sandbox_id: z.string().describe('Sandbox running the service — from sandbox_create, sandbox_list, or the sandbox_id echoed by run_command.'),
+      sandbox_id: z.string().min(1).max(128).describe('Sandbox running the service — from sandbox_create, sandbox_list, or the sandbox_id echoed by run_command.'),
       port: z.number().int().min(1).max(65_535),
       public: z.boolean().default(false),
-      ttl_seconds: z.number().int().min(1).optional(),
+      ttl_seconds: z.number().int().min(1).max(2_592_000).optional(),
     },
     outputSchema: {
       sandbox_id: z.string(), url: z.string(), port: z.number().int(), public: z.boolean(),
@@ -682,15 +1102,145 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   }, async ({ sandbox_id, port, public: isPublic, ttl_seconds }) => {
     const notes: string[] = [];
     try {
-      const { value: r } = await withRecovery(sandbox_id, true, true, notes, (sbx) =>
+      // Confinement gate FIRST (rejects a foreign id before any SDK call and
+      // before the public gate, so a confined-server error names the scope).
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'net', notes);
+      if (isPublic && !opts.allowPublicExpose) {
+        return {
+          content: [text('Error: public exposure is disabled on this MCP server. Use the default '
+            + 'private tokenized URL (omit public), or have the operator restart pt mcp start '
+            + 'with --allow-public-expose.')],
+          isError: true,
+        };
+      }
+      const { value: r } = await withRecovery(id, wasExplicit, true, notes, (sbx) =>
         sbx.expose(port, { public: isPublic, ttlSeconds: ttl_seconds }));
       const head = notes.map((n) => `[${n}]`);
       return {
         content: [text([...head, `port ${port} exposed${isPublic ? ' (PUBLIC)' : ' (private, tokenized URL)'}: ${r.url}`].join('\n'))],
-        structuredContent: { sandbox_id, url: r.url, port: r.port, public: r.public },
+        structuredContent: { sandbox_id: id, url: r.url, port: r.port, public: r.public },
       };
     } catch (e) {
-      return errResult(e, { sandboxId: sandbox_id });
+      return toolError(e, sandbox_id);
+    }
+  });
+
+  if (enabled('manage')) server.registerTool('sandbox_unexpose', {
+    title: 'Unexpose port',
+    description:
+      'Remove a port exposure from a sandbox: tears down the edge-proxy route and invalidates the '
+      + 'preview URLs for that port. Idempotent — unexposing a port that was never exposed still '
+      + 'succeeds. Does NOT start a stopped sandbox.',
+    inputSchema: {
+      sandbox_id: z.string().min(1).max(128).describe('Sandbox the port belongs to — from sandbox_create, sandbox_list, or a run_command result.'),
+      port: z.number().int().min(1).max(65_535),
+    },
+    outputSchema: { sandbox_id: z.string(), port: z.number().int(), unexposed: z.boolean() },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, async ({ sandbox_id, port }) => {
+    const notes: string[] = [];
+    try {
+      // Confinement gate first; allowStart FALSE — never boot a stopped box to
+      // unexpose (the exposure is already inert while it's down).
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'net', notes);
+      try {
+        const { id: ranOn } = await withRecovery(id, wasExplicit, false, notes,
+          (sbx) => sbx.unexpose(port));
+        const head = notes.map((n) => `[${n}]`);
+        return {
+          content: [text([...head, `port ${port} unexposed`].join('\n'))],
+          structuredContent: { sandbox_id: ranOn, port, unexposed: true },
+        };
+      } catch (e) {
+        // A 404 on the /expose/:port route with no sandbox_not_found code means
+        // the PORT was not exposed (the sandbox is fine) → idempotent success.
+        // isSandboxNotFound() keys off the /files path shape and would misread an
+        // /expose 404, so gate on the precise sandbox_not_found code here instead.
+        const sandboxGone = e instanceof PlatinumError && e.code === 'sandbox_not_found';
+        if (e instanceof NotFoundError && !sandboxGone) {
+          const head = notes.concat(`port ${port} was not exposed — nothing to do`).map((n) => `[${n}]`);
+          return {
+            content: [text([...head, `port ${port} unexposed`].join('\n'))],
+            structuredContent: { sandbox_id: id, port, unexposed: true },
+          };
+        }
+        throw e;
+      }
+    } catch (e) {
+      return toolError(e, sandbox_id);
+    }
+  });
+
+  if (enabled('manage')) server.registerTool('sandbox_revoke_exposure', {
+    title: 'Revoke exposure token',
+    description:
+      'Revoke ONE preview-URL token for a sandbox without tearing down the port: the leaked link '
+      + 'stops working while other clients keep theirs. Use this to kill a token that got shared by '
+      + 'mistake. Does NOT start a stopped sandbox.',
+    inputSchema: {
+      sandbox_id: z.string().min(1).max(128).describe('Sandbox the exposure belongs to.'),
+      token: z.string().min(1).max(512).describe('The preview-URL token to kill.'),
+      reason: z.string().max(256).optional().describe('Optional audit note for why the token was revoked.'),
+    },
+    outputSchema: { sandbox_id: z.string(), revoked: z.boolean() },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, async ({ sandbox_id, token, reason }) => {
+    const notes: string[] = [];
+    try {
+      // Confinement gate; allowStart FALSE, no retry — a token belonging to a
+      // different sandbox is rejected by the CP and passed straight through.
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'net', notes);
+      const { id: ranOn } = await withRecovery(id, wasExplicit, false, notes,
+        (sbx) => sbx.revokeExposeToken(token, reason));
+      const head = notes.map((n) => `[${n}]`);
+      return {
+        content: [text([...head, 'exposure token revoked'].join('\n'))],
+        structuredContent: { sandbox_id: ranOn, revoked: true },
+      };
+    } catch (e) {
+      return toolError(e, sandbox_id);
+    }
+  });
+
+  if (enabled('manage')) server.registerTool('sandbox_set_egress', {
+    title: 'Set egress policy',
+    description:
+      "Set a sandbox's outbound network policy (enforced by the host firewall). Pick an action: "
+      + 'block_all cuts ALL outbound; allow_only permits outbound ONLY to the listed CIDRs and blocks '
+      + 'everything else; block blocks the listed CIDRs while leaving everything else reachable; '
+      + 'allow_all clears the policy (all outbound permitted — the default). CIDRs are IPv4, e.g. '
+      + '10.0.0.0/8.',
+    inputSchema: {
+      sandbox_id: z.string().min(1).max(128).describe('Sandbox to apply the policy to.'),
+      policy: z.discriminatedUnion('action', [
+        z.object({ action: z.literal('block_all') })
+          .describe('Cut ALL outbound network from the sandbox.'),
+        z.object({ action: z.literal('allow_only'), cidrs: z.array(cidr).min(1).max(64) })
+          .describe('Allow outbound ONLY to these CIDRs; everything else is blocked.'),
+        z.object({ action: z.literal('block'), cidrs: z.array(cidr).min(1).max(64) })
+          .describe('Block outbound to these CIDRs; everything else stays reachable.'),
+        z.object({ action: z.literal('allow_all') })
+          .describe('Clear the policy: all outbound permitted (the default).'),
+      ]),
+    },
+    outputSchema: {
+      sandbox_id: z.string(), action: z.string(), cidrs: z.array(z.string()), ok: z.boolean(),
+    },
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, async ({ sandbox_id, policy }) => {
+    const notes: string[] = [];
+    try {
+      const { id, wasExplicit } = await resolveSandbox(sandbox_id, 'net', notes);
+      const { id: ranOn } = await withRecovery(id, wasExplicit, true, notes,
+        (sbx) => sbx.setEgressPolicy(toSdkPolicy(policy)));
+      const cidrs = 'cidrs' in policy ? policy.cidrs : [];
+      const head = notes.map((n) => `[${n}]`);
+      return {
+        content: [text([...head, egressHuman(policy)].join('\n'))],
+        structuredContent: { sandbox_id: ranOn, action: policy.action, cidrs, ok: true },
+      };
+    } catch (e) {
+      return toolError(e, sandbox_id);
     }
   });
 
