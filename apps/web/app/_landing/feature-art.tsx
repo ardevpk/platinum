@@ -180,6 +180,116 @@ const SCENES: Record<FeatureArtKind, Scene> = {
   },
 };
 
+// ── use-case art ─────────────────────────────────────────────────────────
+// Same voxel system, four new compositions for the USE CASES section. The
+// top-face engraving trick (one plane matrix, like the ingot) carries the
+// meaning: code lines on the box for agents, a prompt glyph for execution.
+export type UseCaseArtKind = 'agent' | 'exec' | 'evals' | 'preview';
+
+// top-face plane of block(0,0) (S=2, top at l=2): text-right ascends +x,
+// text-down runs the other face diagonal — identical basis to the ingot
+const TOP_O = proj(0, 2, 2);
+const TOP_M = `matrix(${W} ${-H2} ${W} ${H2} ${TOP_O[0]} ${TOP_O[1]})`;
+
+interface UCScene {
+  cells: Cell[];
+  under?: React.ReactNode;
+  over?: React.ReactNode;
+  // widen the auto bounds so screen-space chrome isn't clipped
+  extend?: { minX?: number; maxX?: number; minY?: number; maxY?: number };
+}
+
+const UC_SCENES: Record<UseCaseArtKind, UCScene> = {
+  // a small bright agent feeds code into the machine — the code sits
+  // engraved on the sandbox's top face
+  agent: {
+    cells: [...block(0, 0), { x: -1.9, y: -0.7, l: 1.0, p: true }],
+    under: (
+      <line x1={-15.6} y1={-33} x2={0} y2={0} stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.8} />
+    ),
+    over: (
+      <g transform={TOP_M} fill="var(--vox-edge-p)" opacity={0.85}>
+        <rect x={0.3} y={0.42} width={1.4} height={0.17} />
+        <rect x={0.3} y={0.88} width={0.9} height={0.17} />
+        <rect x={0.3} y={1.34} width={1.2} height={0.17} />
+      </g>
+    ),
+  },
+  // a prompt engraved on the box, output streaming off its right face
+  exec: {
+    cells: block(0, 0),
+    over: (
+      <>
+        <g transform={TOP_M} stroke="var(--vox-edge-p)" strokeWidth={0.14} fill="none" opacity={0.9}>
+          <polyline points="0.45,0.55 0.8,0.8 0.45,1.05" />
+          <line x1={1.0} y1={1.05} x2={1.4} y2={1.05} />
+        </g>
+        <g stroke="var(--vox-edge-p)" strokeWidth={1.4} strokeLinecap="round">
+          <line x1={30} y1={-4} x2={58} y2={-4} strokeOpacity={0.85} />
+          <line x1={30} y1={3} x2={50} y2={3} strokeOpacity={0.55} />
+          <line x1={30} y1={10} x2={42} y2={10} strokeOpacity={0.3} />
+        </g>
+      </>
+    ),
+  },
+  // one lit snapshot forked into a row of identical runs
+  evals: {
+    cells: [
+      { x: 0, y: 0, l: 0, p: true },
+      { x: 3, y: -1, l: 0 }, { x: 5, y: -1, l: 0 }, { x: 7, y: -1, l: 0 },
+    ],
+    under: (
+      <g stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.75}>
+        <line x1={0} y1={7} x2={52} y2={15} />
+        <line x1={0} y1={7} x2={78} y2={29} />
+        <line x1={0} y1={7} x2={104} y2={43} />
+      </g>
+    ),
+  },
+  // the box, published: a browser chip hangs off its top-right corner
+  preview: {
+    cells: block(0, 0),
+    extend: { minY: -50, maxX: 74 },
+    over: (
+      <>
+        <line x1={26} y1={-15.6} x2={32} y2={-27} stroke="var(--vox-edge)" strokeWidth={1} strokeOpacity={0.8} />
+        <g stroke="var(--vox-edge-p)" fill="none" strokeWidth={1}>
+          <rect x={26} y={-45} width={46} height={18} strokeOpacity={0.9} />
+          <circle cx={31.5} cy={-36} r={1.2} fill="var(--vox-edge-p)" stroke="none" />
+          <circle cx={36} cy={-36} r={1.2} fill="var(--vox-edge-p)" stroke="none" opacity={0.6} />
+          <circle cx={40.5} cy={-36} r={1.2} fill="var(--vox-edge-p)" stroke="none" opacity={0.35} />
+          <line x1={46} y1={-36} x2={66} y2={-36} strokeOpacity={0.5} />
+        </g>
+      </>
+    ),
+  },
+};
+
+export function UseCaseArt({ kind }: { kind: UseCaseArtKind }) {
+  const scene = UC_SCENES[kind];
+  const b = bounds(scene.cells);
+  const minX = Math.min(b.minX, scene.extend?.minX ?? b.minX);
+  const maxX = Math.max(b.maxX, scene.extend?.maxX ?? b.maxX);
+  const minY = Math.min(b.minY, scene.extend?.minY ?? b.minY);
+  const maxY = Math.max(b.maxY, scene.extend?.maxY ?? b.maxY);
+  const s = Math.min(1.9, 124 / (maxX - minX), 84 / (maxY - minY));
+  const tx = 80 - ((minX + maxX) / 2) * s;
+  const ty = 52 - ((minY + maxY) / 2) * s;
+  const shadowX = tx + ((b.minX + b.maxX) / 2) * s;
+  const shadowY = ty + b.maxY * s;
+  const shadowW = Math.max(18, Math.min(38, (b.maxX - b.minX) * s * 0.42));
+  return (
+    <svg viewBox="0 0 160 112" fill="none" aria-hidden>
+      <ellipse cx={shadowX} cy={shadowY + 4} rx={shadowW} ry={4} fill="var(--vox-shadow)" />
+      <g transform={`translate(${tx.toFixed(1)} ${ty.toFixed(1)}) scale(${s.toFixed(3)})`}>
+        {scene.under}
+        <VoxelGroup cells={scene.cells} />
+        {scene.over}
+      </g>
+    </svg>
+  );
+}
+
 // hallmark — the periodic tile with actual form: a machined platinum slab in
 // the same projection, element engraved on its top face. Same two-pass
 // rendering (filled underlay → solid faces) and the same ground shadow, so

@@ -513,6 +513,60 @@
 }
 .landing-root .pt-fcard:hover .pt-fcard-desc { color: var(--pt-500); }
 
+/* ── use-case grid — horizontal specimen cards (art left, words right),
+ * a different silhouette from the square FEATURES grid. Shares the voxel
+ * tone system: the art rides .pt-fcard-art vars, hover steps it brighter. */
+.landing-root .pt-ugrid {
+  max-width: 940px;
+  border-top: var(--pt-hair);
+  border-left: var(--pt-hair);
+}
+.landing-root .pt-ucard {
+  display: flex; align-items: center; gap: 18px;
+  padding: 22px 22px 22px 12px;
+  background: var(--pt-950);
+}
+/* the art shares .pt-fcard-art for the tone vars, but must NOT inherit the
+ * absolute-svg positioning the square feature cells use */
+.landing-root .pt-ucard-art { flex: 0 0 172px; min-height: unset; }
+.landing-root .pt-ucard-art svg { position: static; display: block; width: 100%; height: auto; }
+.landing-root .pt-ucard-body { min-width: 0; }
+.landing-root .pt-ucard-title {
+  font-size: 16px; font-weight: 500; letter-spacing: -0.01em;
+  color: var(--pt-300);
+  transition: color 0.22s ease;
+}
+.landing-root .pt-ucard:hover .pt-ucard-title {
+  background: linear-gradient(180deg,
+    #fafafb 0%, #e4e4e8 28%, #b8b8bc 58%, #d8d8de 78%, #f4f4f7 100%);
+  -webkit-background-clip: text;
+          background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+.landing-root .pt-ucard-desc {
+  margin-top: 6px;
+  font-size: 11.5px; line-height: 1.55;
+  color: var(--pt-600);
+  transition: color 0.22s ease;
+}
+.landing-root .pt-ucard:hover .pt-ucard-desc { color: var(--pt-500); }
+/* the ucard hover must brighten the shared voxel vars too */
+.landing-root .pt-ucard:hover .pt-fcard-art {
+  --vox-edge: #8a8a95;
+  --vox-l: #232329; --vox-r: #303038; --vox-t: #45454e;
+  --vox-edge-p: #a8a8b4;
+  --vox-l-p: #34343c; --vox-r-p: #44444e; --vox-t-p: #5b5b66;
+}
+.landing-root .pt-ucard .pt-fcard-art rect,
+.landing-root .pt-ucard .pt-fcard-art circle {
+  transition: fill 0.25s ease, stroke 0.25s ease;
+}
+@media (max-width: 639px) {
+  .landing-root .pt-ucard { flex-direction: column; align-items: flex-start; gap: 8px; padding: 16px; }
+  .landing-root .pt-ucard-art { flex: none; width: 172px; }
+}
+
 /* the sixth cell — periodic-table hallmark stamped on an iso ingot
  * (HallmarkArt): same voxel tones + hover step as the five primitives */
 .landing-root .pt-fcard-hallmark { justify-content: center; }
