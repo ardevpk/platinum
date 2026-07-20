@@ -14,13 +14,13 @@ import { useEffect, useRef, useState } from 'react';
 const NAV = ['Sandboxes', 'Templates', 'Volumes', 'Apps', 'Webhooks', 'API keys'];
 
 const ROWS = [
-  { id: 'sbx_7f2a', tpl: 'pt-base',  region: 'fra', state: 'running', cpu: 2, ram: 4,  age: '3m'  },
-  { id: 'sbx_3e8b', tpl: 'py312',    region: 'fra', state: 'running', cpu: 4, ram: 8,  age: '12m' },
-  { id: 'sbx_9c1d', tpl: 'agent-v3', region: 'ams', state: 'paused',  cpu: 2, ram: 4,  age: '1h'  },
-  { id: 'sbx_5af7', tpl: 'py312',    region: 'ams', state: 'running', cpu: 8, ram: 16, age: '26m' },
+  { id: 'sbx_7f2a', tpl: 'pt-base',  region: 'eu-west', state: 'running', cpu: 2, ram: 4,  age: '3m'  },
+  { id: 'sbx_3e8b', tpl: 'py312',    region: 'eu-west', state: 'running', cpu: 4, ram: 8,  age: '12m' },
+  { id: 'sbx_9c1d', tpl: 'agent-v3', region: 'eu-west', state: 'paused',  cpu: 2, ram: 4,  age: '1h'  },
+  { id: 'sbx_5af7', tpl: 'py312',    region: 'eu-west', state: 'running', cpu: 8, ram: 16, age: '26m' },
 ];
 
-const DYN = { id: 'sbx_9d4e', tpl: 'pt-base', region: 'fra', cpu: 2, ram: 4 };
+const DYN = { id: 'sbx_9d4e', tpl: 'pt-base', region: 'eu-west', cpu: 2, ram: 4 };
 
 // timeline (ms) — cursor travel is ~0.8 s, clicks land after arrival
 const K = {
@@ -198,7 +198,7 @@ export default function ConsolePreview() {
           ))}
 
           <div className="pt-console-foot">
-            <span>{shown} sandboxes · 2 regions</span>
+            <span>{shown} sandboxes · eu-west</span>
             <span>{cpu} vCPU · {ram} GB</span>
           </div>
         </div>
@@ -217,7 +217,7 @@ export default function ConsolePreview() {
             </div>
             <div className="pt-modal-row">
               <span className="pt-modal-label">Region</span>
-              <span className="pt-modal-val">fra<span className="chev">▾</span></span>
+              <span className="pt-modal-val">eu-west<span className="chev">▾</span></span>
             </div>
             <div className="pt-modal-row">
               <span className="pt-modal-label">Resources</span>
