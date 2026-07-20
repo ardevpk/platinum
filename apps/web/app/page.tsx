@@ -10,6 +10,7 @@ import ScaleHud from './_landing/scale-hud';
 import RightPane from './_landing/right-pane';
 import InstallCode from './_landing/install-code';
 import FeatureWords from './_landing/feature-words';
+import UseCases from './_landing/use-cases';
 import ConsolePreview from './_landing/console-preview';
 import Economics from './_landing/economics';
 import WheelForwarder from './_landing/wheel-forwarder';
@@ -98,6 +99,15 @@ export default function Home() {
         <section id="features" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">Features</span></div>
           <FeatureWords />
+        </section>
+
+        {/* ── USE CASES (what people actually run on Platinum) ─────────── */}
+        <section id="usecases" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Use cases</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            What runs on Platinum.
+          </h2>
+          <UseCases />
         </section>
 
         {/* ── ACCESS (the product, miniaturised — one fleet, every surface) ── */}
