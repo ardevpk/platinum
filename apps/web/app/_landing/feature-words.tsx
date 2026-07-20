@@ -10,7 +10,7 @@ const CARDS: { w: string; d: string; a: FeatureArtKind }[] = [
   { w: 'Pause',   a: 'pause',   d: 'Suspend to disk mid-process. Resume in under a second.' },
   { w: 'Fork',    a: 'fork',    d: 'Snapshot a running box. Fork copies on demand.' },
   { w: 'Migrate', a: 'migrate', d: 'Move a live sandbox between hosts. State intact.' },
-  { w: 'Scale',   a: 'scale',   d: 'Hundreds of concurrent sandboxes. Capacity-aware placement.' },
+  { w: 'Scale',   a: 'scale',   d: 'Millions of concurrent sandboxes. Capacity-aware placement.' },
 ];
 
 export default function FeatureWords() {
