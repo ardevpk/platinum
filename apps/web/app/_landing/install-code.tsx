@@ -10,7 +10,14 @@ const STR = { color: 'var(--pt-400)' };
 
 const SNIPPETS: Record<Tab, { code: React.ReactNode; lang: string }> = {
   cli: {
-    code: (<><span className="pt-kw">npx</span> @platinum-dev/cli init</>),
+    // the essentials — every command verbatim from docs/cli.md
+    code: (
+      <>
+        <span className="pt-kw">npm</span> install -g @platinum-dev/cli{'\n'}
+        <span className="pt-kw">pt</span> init{'\n'}
+        <span className="pt-kw">pt</span> sandbox create -t pt-base
+      </>
+    ),
     lang: 'shell',
   },
   ts: {
@@ -75,17 +82,18 @@ export default function InstallCode() {
 
   return (
     <div>
-      <div className="flex" style={{ borderBottom: '1px solid var(--pt-800)' }}>
+      <div className="flex" style={{ borderBottom: '1px solid var(--pt-800)', overflowX: 'auto', scrollbarWidth: 'none' }}>
         {tabs.map(t => (
           <button
             key={t.id}
             onClick={() => setActive(t.id)}
-            className="px-4 py-2 text-[11px] tracking-[0.16em] uppercase transition-colors"
+            className="px-4 py-2.5 text-[11px] tracking-[0.16em] uppercase transition-colors"
             style={{
               color: active === t.id ? 'var(--pt-100)' : 'var(--pt-500)',
               borderBottom: active === t.id ? '1px solid var(--pt-100)' : '1px solid transparent',
               marginBottom: '-1px',
               cursor: 'pointer',
+              flexShrink: 0,
             }}
           >
             {t.label}
@@ -93,13 +101,15 @@ export default function InstallCode() {
         ))}
         <div className="flex-1" />
         <div
-          className="px-4 py-2 text-[10px] uppercase tracking-[0.16em]"
-          style={{ color: 'var(--pt-700)' }}
+          className="px-4 py-2.5 text-[10px] uppercase tracking-[0.16em]"
+          style={{ color: 'var(--pt-700)', flexShrink: 0 }}
         >
           {snippet.lang}
         </div>
       </div>
-      <pre className="pt-code" style={{ borderTop: 0 }}>
+      {/* code sits directly in the frame — one box, one hairline, no stage.
+          Lines wrap like a real terminal instead of scrolling. */}
+      <pre className="pt-code">
         <code>{snippet.code}</code>
       </pre>
     </div>
