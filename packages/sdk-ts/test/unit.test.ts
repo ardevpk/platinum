@@ -124,6 +124,89 @@ describe('error mapping', () => {
   });
 });
 
+describe('cancellation (external AbortSignal)', () => {
+  // A fetch that never resolves on its own: it settles ONLY when the signal it
+  // was handed aborts (whether that abort came from the SDK's timeout timer or
+  // the caller's own signal, unioned via AbortSignal.any). Also handles a
+  // signal that was ALREADY aborted before the call — so a pre-aborted signal
+  // rejects at once instead of hanging.
+  const hangUntilAbort = ((_url: any, init: any) => new Promise((_res, reject) => {
+    const fail = () => reject(new DOMException('aborted', 'AbortError'));
+    if (init.signal.aborted) return fail();
+    init.signal.addEventListener('abort', fail);
+  })) as typeof fetch;
+
+  const canceler = (timeoutMs = 60_000) =>
+    new Platinum({ token: 't', apiUrl: 'http://t', timeoutMs, fetch: hangUntilAbort });
+
+  test('an external signal aborting mid-flight → PlatinumConnectionError (NOT a timeout)', async () => {
+    const ac = new AbortController();
+    const dn = canceler();                                  // timer would take 60s — never fires
+    const p = dn.request('GET', '/v1/me', undefined, { signal: ac.signal });
+    setTimeout(() => ac.abort(), 5);                        // abort while the request is in flight
+    let err: unknown;
+    try { await p; } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumConnectionError);
+    expect(err).toBeInstanceOf(PlatinumError);              // still in the typed family
+    expect(err).not.toBeInstanceOf(PlatinumTimeoutError);   // the key distinction
+    expect((err as Error).message).toContain('aborted by caller');
+  });
+
+  test('a pre-aborted signal rejects immediately with PlatinumConnectionError (no hang)', async () => {
+    const ac = new AbortController();
+    ac.abort();
+    const dn = canceler();
+    await expect(dn.request('GET', '/v1/me', undefined, { signal: ac.signal }))
+      .rejects.toBeInstanceOf(PlatinumConnectionError);
+  });
+
+  test('the timer still wins when the signal never aborts → PlatinumTimeoutError', async () => {
+    const ac = new AbortController();                       // handed in but never aborted
+    const dn = canceler(15);                                // short timeout → timer fires
+    let err: unknown;
+    try { await dn.request('GET', '/v1/me', undefined, { signal: ac.signal }); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumTimeoutError);
+    expect(err).not.toBeInstanceOf(PlatinumConnectionError);
+  });
+
+  test('no signal → behavior is unchanged (a normal request resolves)', async () => {
+    const { dn } = client(() => json(200, { orgId: 'o', role: 'org' }));
+    expect((await dn.me()).orgId).toBe('o');
+  });
+
+  test('signal threads through sh / runCode / sandboxes.create → each cancels', async () => {
+    const dn = canceler();
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const calls: Array<(s: AbortSignal) => Promise<unknown>> = [
+      (s) => sbx.sh('sleep 100', { signal: s }),
+      (s) => sbx.runCode('while True: pass', { signal: s }),
+      (s) => dn.sandboxes.create({ template: 't' }, { waitForRunning: true, signal: s }),
+    ];
+    for (const call of calls) {
+      const ac = new AbortController();
+      const p = call(ac.signal);
+      setTimeout(() => ac.abort(), 5);
+      await expect(p).rejects.toBeInstanceOf(PlatinumConnectionError);
+    }
+  });
+
+  test('cancellation is not turned into a retry (fetch is called exactly once)', async () => {
+    let hits = 0;
+    const ac = new AbortController();
+    const dn = new Platinum({
+      token: 't', apiUrl: 'http://t', timeoutMs: 60_000,
+      fetch: ((_url: any, init: any) => new Promise((_res, reject) => {
+        hits++;
+        init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+      })) as typeof fetch,
+    });
+    const p = dn.request('GET', '/v1/me', undefined, { signal: ac.signal });
+    setTimeout(() => ac.abort(), 5);
+    await expect(p).rejects.toBeInstanceOf(PlatinumConnectionError);
+    expect(hits).toBe(1);
+  });
+});
+
 describe('exec / runCode', () => {
   test('normalizes missing stdout/stderr and exposes check()', async () => {
     const { dn } = client(() => json(200, { result: { ok: true, exit_code: 0 } }));
@@ -231,6 +314,41 @@ describe('files / networking params', () => {
     expect(calls[0].url.searchParams.get('recurse')).toBe('true');
     await sbx.files.delete('/tmp/f');
     expect(calls[1].url.searchParams.has('recurse')).toBe(false);
+  });
+
+  test('files.readRange sends offset/limit query + parses X-Total-Bytes and eof header', async () => {
+    const { dn, calls } = client(() => new Response(new Uint8Array([1, 2, 3, 4]), {
+      status: 206,
+      headers: { 'x-total-bytes': '1000', 'x-pt-eof': 'false' },
+    }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const r = await sbx.files.readRange('/big.bin', { offset: 512, length: 4 });
+    expect(calls[0].url.searchParams.get('path')).toBe('/big.bin');
+    expect(calls[0].url.searchParams.get('offset')).toBe('512');
+    expect(calls[0].url.searchParams.get('limit')).toBe('4');
+    expect(Array.from(r.data)).toEqual([1, 2, 3, 4]);
+    expect(r.totalBytes).toBe(1000);
+    expect(r.eof).toBe(false);
+  });
+
+  test('files.readRange sends offset=0 and derives eof when x-pt-eof header absent', async () => {
+    const { dn, calls } = client(() => new Response(new Uint8Array([9, 9]), {
+      status: 206,
+      headers: { 'x-total-bytes': '2' },
+    }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const r = await sbx.files.readRange('/f', { offset: 0, length: 100 });
+    expect(calls[0].url.searchParams.get('offset')).toBe('0');   // offset 0 must still be sent
+    expect(r.totalBytes).toBe(2);
+    expect(r.eof).toBe(true);                                     // 0 + 2 >= 2
+  });
+
+  test('files.read (whole file) still sends no offset/limit — ranged path is additive', async () => {
+    const { dn, calls } = client(() => new Response(new Uint8Array([7]), { status: 200 }));
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await sbx.files.read('/x');
+    expect(calls[0].url.searchParams.has('offset')).toBe(false);
+    expect(calls[0].url.searchParams.has('limit')).toBe(false);
   });
 
   test('files.exists maps 404 → false and real errors rethrow', async () => {

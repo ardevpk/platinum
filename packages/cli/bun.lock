@@ -117,7 +117,7 @@
 
     "@napi-rs/keyring-win32-x64-msvc": ["@napi-rs/keyring-win32-x64-msvc@1.3.0", "", { "os": "win32", "cpu": "x64" }, "sha512-4DnCWXwDc0HRKwyRlG5y0VhKZW2tNRQfKKfyj6IX/KWfDNyq9hn4n+GL1auyDcOO/v8PwnhmYo2+rOOqCkvvOg=="],
 
-    "@platinum-dev/mcp": ["@platinum-dev/mcp@file:../mcp", { "dependencies": { "@modelcontextprotocol/sdk": "1.29.0", "@platinum-dev/sdk": "file:../sdk-ts", "zod": "^3.23.8" }, "devDependencies": { "@types/bun": "latest" }, "bin": { "platinum-mcp": "./dist/index.js" } }],
+    "@platinum-dev/mcp": ["@platinum-dev/mcp@file:../mcp", { "devDependencies": { "@modelcontextprotocol/sdk": "1.29.0", "@platinum-dev/sdk": "file:../sdk-ts", "@types/bun": "latest", "zod": "^3.23.8" }, "bin": { "platinum-mcp": "./dist/index.js" } }],
 
     "@platinum-dev/sdk": ["@platinum-dev/sdk@file:../sdk-ts", { "devDependencies": { "@types/bun": "latest", "@types/node": "^22", "openapi-typescript": "7.13.0", "typescript": "^5.7.2" } }],
 

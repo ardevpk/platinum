@@ -7,6 +7,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
 import { routeMock, connectServer, type Mock } from './helpers.js';
+import { ALL_PERMISSIONS } from '../src/server.js';
 
 // A fake sentinel used only to assert it never leaks into a tool result.
 // Deliberately not a realistic key shape (keeps secret scanners quiet).
@@ -24,7 +25,7 @@ describe('permission-scoped registration', () => {
     const { client, close } = await connectServer(platinum(mock), { permissions: ['read'] });
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    expect(names).toEqual(['fs_list', 'fs_read', 'fs_search', 'sandbox_list', 'template_list']);
+    expect(names).toEqual(['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'template_list']);
     await close();
   });
 
@@ -41,11 +42,11 @@ describe('permission-scoped registration', () => {
     await close();
   });
 
-  test('default: all 11 tools', async () => {
+  test('ALL_PERMISSIONS: all 17 tools register', async () => {
     const mock = routeMock([]);
-    const { client, close } = await connectServer(platinum(mock));
+    const { client, close } = await connectServer(platinum(mock), { permissions: ALL_PERMISSIONS });
     const { tools } = await client.listTools();
-    expect(tools.length).toBe(11);
+    expect(tools.length).toBe(17);
     await close();
   });
 });
@@ -116,7 +117,7 @@ describe('secret hygiene', () => {
       // 401 path — the error text must say "pt login", not echo the credential.
       { method: 'POST', path: /\/v1\/sandboxes$/, respond: () => ({ status: 401, json: { error: 'invalid api key' } }) },
     ]);
-    const { client, close } = await connectServer(platinum(mock));
+    const { client, close } = await connectServer(platinum(mock), { permissions: ALL_PERMISSIONS });
     const results = await Promise.all([
       client.callTool({ name: 'sandbox_list', arguments: {} }),
       client.callTool({ name: 'template_list', arguments: {} }),
