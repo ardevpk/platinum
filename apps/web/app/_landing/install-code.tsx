@@ -1,10 +1,10 @@
 'use client';
 
 // Tabbed install snippet — CLI / TypeScript / Python / MCP / Skill. Pure local
-// state. Each tab carries a curated plain-text `copy` payload — the
-// paste-runnable version of the snippet (clean spacing, no JSX), copied by
-// the button that sits where a dead "shell" language label used to be.
-// CLI commands stay verbatim from docs/cli.md.
+// state. The copy button (where a dead "shell" language label used to be)
+// copies each tab's BOOTSTRAP payload, not the on-screen showcase text:
+// cli/ts/py → their one install command, mcp → the raw JSON config, skill →
+// its two commands. Display code stays verbatim from docs/cli.md.
 
 import { useEffect, useRef, useState } from 'react';
 
@@ -22,7 +22,9 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; copy: string }> = {
         <span className="pt-kw">pt</span> sandbox create -t pt-base
       </>
     ),
-    copy: 'npm install -g @platinum-dev/cli\npt init\npt sandbox create -t pt-base',
+    // install only — pt init is interactive, so pasting the whole block
+    // would feed the next line into its prompt
+    copy: 'npm install -g @platinum-dev/cli',
   },
   ts: {
     code: (
@@ -33,12 +35,7 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; copy: string }> = {
         <span className="pt-kw">const</span> sbx = <span className="pt-kw">await</span> dn.sandboxes.create({'{'} template: <span style={STR}>{'"pt-base"'}</span> {'}'});
       </>
     ),
-    copy: [
-      '// npm i @platinum-dev/sdk',
-      'import { Platinum } from "@platinum-dev/sdk";',
-      'const dn = new Platinum({ token: process.env.PT_TOKEN });',
-      'const sbx = await dn.sandboxes.create({ template: "pt-base" });',
-    ].join('\n'),
+    copy: 'npm i @platinum-dev/sdk',
   },
   py: {
     code: (
@@ -49,12 +46,7 @@ const SNIPPETS: Record<Tab, { code: React.ReactNode; copy: string }> = {
         sbx = dn.sandboxes.create(template=<span style={STR}>{'"pt-base"'}</span>, wait_for_running=<span className="pt-kw">True</span>)
       </>
     ),
-    copy: [
-      '# pip install platinum-sdk',
-      'from platinum import Platinum',
-      'dn = Platinum()  # PT_TOKEN / PT_API_URL from env',
-      'sbx = dn.sandboxes.create(template="pt-base", wait_for_running=True)',
-    ].join('\n'),
+    copy: 'pip install platinum-sdk',
   },
   mcp: {
     code: (
