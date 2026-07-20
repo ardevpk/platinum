@@ -692,6 +692,11 @@ const Ico = {
     h('polyline', { points: '16 17 21 12 16 7' }),
     h('line',     { x1: 21, x2: 9, y1: 12, y2: 12 }),
   ]),
+  // book-open (Lucide "BookOpen") — Docs link
+  book: () => _icoSvg([
+    h('path', { d: 'M12 7v14' }),
+    h('path', { d: 'M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z' }),
+  ]),
   // settings cog (Lucide "Settings")
   cog: () => _icoSvg([
     h('path',   { d: 'M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z' }),
@@ -1547,16 +1552,25 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         ),
       ),
     ),
-    // Account footer — sign out + the light/dark toggle. This is logout's single
-    // home now (removed from the org dropdown); Account settings live in the
-    // Account nav item above.
+    // Account footer — docs + sign out + the light/dark toggle. This is
+    // logout's single home now (removed from the org dropdown); Account
+    // settings live in the Account nav item above.
     h('div', { className: 'p-3 border-t border-zinc-900 flex items-center justify-between gap-2 flex-shrink-0' },
-      h('button', {
-        onClick: onLogout,
-        className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-red-400 transition-colors',
-      },
-        h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.logout?.()),
-        'Sign out',
+      h('div', { className: 'flex items-center gap-4 min-w-0' },
+        h('a', {
+          href: '/docs', target: '_blank', rel: 'noopener',
+          className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-zinc-100 transition-colors',
+        },
+          h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.book?.()),
+          'Docs',
+        ),
+        h('button', {
+          onClick: onLogout,
+          className: 'flex items-center gap-2 text-[13px] text-zinc-400 hover:text-red-400 transition-colors',
+        },
+          h('span', { className: 'shrink-0', 'aria-hidden': 'true' }, Ico.logout?.()),
+          'Sign out',
+        ),
       ),
       h(ThemeToggle, { theme, onSet: onSetTheme }),
     ),
