@@ -724,3 +724,13 @@ html.pt-boot-light body { background: #ffffff; }
     linear-gradient(90deg, transparent 0%, var(--skel-hi) 50%, transparent 100%),
     repeating-linear-gradient(0deg, transparent, transparent 39px, rgba(0,0,0,.04) 39px, rgba(0,0,0,.04) 40px);
 }
+
+/* ── template build-log stream indicators ──────────────────────────── */
+/* pulsing dot = "building, live"; blinking block = the log's live tail. */
+.pt-dot-pulse {
+  display: inline-block; width: 6px; height: 6px; border-radius: 9999px;
+  background: #34d399; animation: pt-dot-pulse 1.1s ease-in-out infinite;
+}
+@keyframes pt-dot-pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.72); } }
+.pt-cursor-blink { animation: pt-cursor-blink 1.05s step-end infinite; }
+@keyframes pt-cursor-blink { 50% { opacity: 0; } }
