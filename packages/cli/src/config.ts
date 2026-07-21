@@ -1,6 +1,6 @@
 // Config + named profiles. Non-secret settings live in an XDG TOML file
-// (~/.config/platinum/config.toml); the API key lives in the OS keychain (see
-// auth.ts). Resolution precedence everywhere is: explicit flag > env var >
+// (~/.config/platinum/config.toml); the API key lives in a sibling 0600
+// credentials file (see auth.ts). Resolution precedence everywhere is: explicit flag > env var >
 // profile > built-in default — the universal CLI rule (AWS, clig.dev).
 import { homedir } from 'node:os';
 import { join } from 'node:path';
