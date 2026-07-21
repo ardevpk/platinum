@@ -179,6 +179,28 @@ describe('auditSafetyNet', () => {
     expect(rows[0].status).toBe('error');
   });
 
+  test('skips idempotent lifecycle/expose no-ops but still nets a real unaudited mutation', async () => {
+    const app = makeApp(org({ apiKeyId: 'key_1' }));
+    // High-frequency idempotent verbs — real changes audit themselves; the net
+    // must NOT emit unaudited_mutation for their no-op re-calls.
+    app.post('/v1/sandboxes/sbx_1/expose', (c) => c.json({ ok: true }));
+    app.post('/v1/sandboxes/sbx_1/start',  (c) => c.json({ ok: true }));
+    app.post('/v1/sandboxes/sbx_1/stop',   (c) => c.json({ ok: true }));
+    app.post('/v1/sandboxes/sbx_1/pause',  (c) => c.json({ ok: true }));
+    app.post('/v1/sandboxes/sbx_1/resume', (c) => c.json({ ok: true }));
+    app.delete('/v1/sandboxes/sbx_1/expose/8080', (c) => c.json({ ok: true }));
+    // A genuinely unaudited endpoint still gets caught.
+    app.post('/v1/sandboxes/sbx_1/resize', (c) => c.json({ ok: true }));
+    for (const p of ['expose', 'start', 'stop', 'pause', 'resume']) {
+      await app.request(`/v1/sandboxes/sbx_1/${p}`, { method: 'POST' });
+    }
+    await app.request('/v1/sandboxes/sbx_1/expose/8080', { method: 'DELETE' });
+    await app.request('/v1/sandboxes/sbx_1/resize', { method: 'POST' });
+    const rows = _test.drain();
+    expect(rows.length).toBe(1);
+    expect(rows[0].resourceId).toBe('POST /v1/sandboxes/sbx_1/resize');
+  });
+
   test('stamps impersonated_by on safety-net rows', async () => {
     const app = makeApp(org({ userId: 'u1', sessionId: 's1', impersonatedBy: 'admin_9' }));
     app.post('/v1/thing', (c) => c.json({ ok: true }));

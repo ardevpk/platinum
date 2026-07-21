@@ -261,7 +261,16 @@ const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 // does thousands of file ops), so the safety net must not emit one
 // unaudited_mutation row per call and bury the real events. exec/run_code DO
 // audit themselves and never reach the net.
-const NET_SKIP = /^\/v1\/sandboxes\/[^/]+\/(files|share|watch|fs)\b/;
+//
+// expose/start/stop/pause/resume are added for the same reason: they audit a
+// clean event (sandbox.expose / .start / .stop / .pause) on a REAL state change,
+// but agents re-call them idempotently thousands of times (a no-op re-expose of
+// an already-exposed port, a re-start of an already-running box) and those
+// no-ops return early BEFORE the audit(), so each one was landing as an
+// unaudited_mutation. At kortix's rate that was ~88% of the audit log and
+// crushed real retention to ~90 min. Skipping the net here keeps every genuine
+// lifecycle/expose event (handler-audited) and drops only the duplicate no-ops.
+const NET_SKIP = /^\/v1\/sandboxes\/[^/]+\/(files|share|watch|fs|expose|start|stop|pause|resume)\b/;
 
 /**
  * Safety net: any mutating /v1/* request that completes without an audit()
