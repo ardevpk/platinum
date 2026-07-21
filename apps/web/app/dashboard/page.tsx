@@ -1474,15 +1474,18 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
   // Mobile: the rail becomes an overlay drawer behind a hamburger (the
   // desktop layout is untouched — md+ renders exactly the old static aside).
   return h(React.Fragment, null,
-    mobileOpen && h('div', {
-      className: 'fixed inset-0 z-40 bg-black/60 md:hidden',
+    h('div', {
+      className: 'fixed inset-0 z-40 bg-black/60 md:hidden transition-opacity duration-200 ' +
+        (mobileOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'),
       onClick: onMobileClose,
     }),
     h('aside', {
+      // always mounted; on mobile it slides — snappy 200ms ease-out both ways
       className:
-        'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-hidden flex-col bg-zinc-950 ' +
-        (mobileOpen ? 'flex fixed inset-y-0 left-0 z-50 ' : 'hidden ') +
-        'md:flex md:static md:z-auto',
+        'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-hidden flex flex-col bg-zinc-950 ' +
+        'fixed inset-y-0 left-0 z-50 transition-transform duration-200 ease-out will-change-transform ' +
+        (mobileOpen ? 'translate-x-0 ' : '-translate-x-full ') +
+        'md:static md:z-auto md:translate-x-0 md:transition-none',
     },
     h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 gap-2 flex-shrink-0' },
       h('span', { className: 'logo-mark', style: { width: 14, height: 14 } }),
