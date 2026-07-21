@@ -1946,7 +1946,6 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
             // Merged identity col — sorts by name; nameless units last (￿) so named group.
             h(SortTh, { sort, onSort, k: (s) => (s.name ? s.name.toLowerCase() : '￿' + s.id), label: 'sandbox' }),
             h(SortTh, { sort, onSort, k: 'state',       label: 'state' }),
-            h(SortTh, { sort, onSort, k: 'type',        label: 'type' }),
             h(SortTh, { sort, onSort, k: (s) => s.templateName || s.template_name || s.template, label: 'template' }),
             h(SortTh, { sort, onSort, k: 'region',      label: 'region' }),
             h(SortTh, { sort, onSort, k: (s) => s.lastActivityAt || s.last_activity_at || '', label: 'last active' }),
@@ -1956,9 +1955,9 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
         ),
         h('tbody', { className: 'divide-y divide-zinc-900' },
           loading && sorted.length === 0
-            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { type: 'badge', w: 20 }, { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], rowMemo('sbx'))
+            ? SkelRows([{ w: 14 }, { w: 200 }, { type: 'badge' }, { w: 130 }, { w: 70 }, { w: 80 }, { w: 50 }, { type: 'btns', n: 3, cls: 'text-right' }], rowMemo('sbx'))
             : sorted.length === 0
-              ? h('tr', null, h('td', { colSpan: 9, className: 'py-10 text-center' },
+              ? h('tr', null, h('td', { colSpan: 8, className: 'py-10 text-center' },
                   data.total === 0
                     ? h(EmptyState, {
                         art: EaArt.cube(),
@@ -1992,12 +1991,6 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                       className: 'badge border-sky-700 text-sky-400 ml-1',
                       title: 'restarts for host maintenance ' + relRestart(Number(s.metadata.maintenance.restartAfter)) + ' — resumes automatically',
                     }, '↻') : null,
-                  ),
-                  // Type — one letter (E / P); full meaning on hover.
-                  h('td', null,
-                    s.type === 'ephemeral'
-                      ? h('span', { className: 'badge border-amber-700 text-amber-400', title: `ephemeral — auto-stop ${s.autoStopMinutes ?? s.auto_stop_minutes ?? 0}m · archive ${s.autoArchiveDays ?? s.auto_archive_days ?? 0}d · delete ${s.autoDeleteDays ?? s.auto_delete_days ?? 0}d` }, 'E')
-                      : h('span', { className: 'badge border-zinc-700 text-zinc-400', title: 'persistent — kept until you delete it' }, 'P'),
                   ),
                   // Template — truncated; full on hover.
                   h('td', { className: 'text-zinc-400 text-[13px] max-w-[190px]' },
@@ -2248,7 +2241,6 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
     section(null, h('div', null,
       kv('Region', s.region || '—'),
       kv('Template', s.templateName || s.template_name || s.template || '—', { copy: s.templateName || s.template_name || s.template }),
-      kv('Type', s.type === 'ephemeral' ? 'ephemeral' : 'persistent'),
       kv('IP', s.internalIp || '—', { mono: true, copy: s.internalIp }),
       ports.length ? kv('Ports', ports.map(p => (p.port ?? p)).join(', ')) : null,
       kv('Egress', (() => {
