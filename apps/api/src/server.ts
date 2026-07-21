@@ -876,6 +876,11 @@ app.all('/v1/orgs/*', (c: any) => c.redirect(c.req.path.replace('/v1/orgs', '/v1
 app.all('/v1/api-keys', (c: any) => c.redirect('/v1/auth/api-keys', 308));
 app.all('/v1/api-keys/*', (c: any) => c.redirect(c.req.path.replace('/v1/api-keys', '/v1/auth/api-keys'), 308));
 app.route('/v1/sandboxes', sandboxesRoute);
+// Git-repo template builds are the apps build primitive (from-git powers apps'
+// git source; nothing else uses it). Gate that single route on flags.apps_enabled
+// — same global switch as the /v1/apps namespace — so it 404s (invisible) when
+// apps is off. The rest of /v1/templates stays open. MUST precede the route.
+app.use('/v1/templates/from-git', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.route('/v1/templates', templatesRoute);
 // Persistent volumes (flags.volumes_enabled). When the master flag is OFF the
 // whole namespace 404s — invisible, not fingerprintable, no volumes code runs.
@@ -1211,7 +1216,9 @@ const OPENAPI_PATH = import.meta.dir + '/../openapi.json';
 // their flag is off — a disabled feature is invisible, not merely 404.
 const hiddenApiPrefixes = (): string[] => [
   ...(cfgBool(K.VOLUMES_ENABLED) ? [] : ['/v1/volumes']),
-  ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps']),
+  // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
+  // above) — hide the single op from the spec + generated SDKs when apps is off.
+  ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
 ];
 app.get('/openapi.json', async (c) => {
   const f = Bun.file(OPENAPI_PATH);

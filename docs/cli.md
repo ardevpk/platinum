@@ -116,7 +116,7 @@ See [Templates](templates.md).
 | Command | What it does |
 |---|---|
 | `pt template build <name> --image <ref> [--entrypoint cmd]` | Build from a container image. |
-| `pt template build <name> --repo <url> [--ref r] [--subdir d] [--dockerfile f] [--token t]` | Build from a git repo (Dockerfile). |
+| `pt template build <name> --repo <url> [--ref r] [--subdir d] [--dockerfile f] [--token t]` | Build from a git repo's Dockerfile. Requires the **apps** feature enabled for your org. |
 | `pt template list` / `get <id>` | List / show templates. |
 | `pt template rm <id>` | Delete. |
 
