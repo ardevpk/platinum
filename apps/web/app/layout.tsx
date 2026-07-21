@@ -24,7 +24,7 @@ export const metadata: Metadata = {
   metadataBase: new URL(process.env.NEXT_PUBLIC_SITE_URL ?? "https://platinum.dev"),
   title: "Platinum: the sandbox cloud for AI agents",
   description:
-    "A secure computer for every AI agent. Starts in 400ms, a third of the price.",
+    "A secure computer for every AI agent, ready in 400ms.",
   icons: {
     icon:
       "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='5' y='5' width='14' height='14' fill='%23fafafb'/%3E%3C/svg%3E",
@@ -34,7 +34,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Platinum: the sandbox cloud for AI agents",
     description:
-      "A secure computer for every AI agent. Starts in 400ms, a third of the price.",
+      "A secure computer for every AI agent, ready in 400ms.",
     type: "website",
     url: "https://platinum.dev/",
     images: ["/aec-cover.png"],
@@ -42,7 +42,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary_large_image",
     title: "Platinum: the sandbox cloud for AI agents",
-    description: "A secure computer for every AI agent. Starts in 400ms, a third of the price.",
+    description: "A secure computer for every AI agent, ready in 400ms.",
     images: ["/aec-cover.png"],
   },
 };
