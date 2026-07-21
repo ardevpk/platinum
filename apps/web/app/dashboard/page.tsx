@@ -3556,8 +3556,15 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
 
 // ── new-template modal ────────────────────────────────────────────
 function NewTemplateModal({ api, onClose, onCreated }) {
+  const [source,  setSource]  = useState('image');      // 'image' | 'git'
   const [name,    setName]    = useState('');
   const [image,   setImage]   = useState('');
+  // git-source fields (POST /v1/templates/from-git)
+  const [repo,       setRepo]       = useState('');
+  const [gitRef,     setGitRef]     = useState('');
+  const [subdir,     setSubdir]     = useState('');
+  const [dockerfile, setDockerfile] = useState('');
+  const [gitToken,   setGitToken]   = useState('');
   const [cpu,     setCpu]     = useState(2);
   const [ram,     setRam]     = useState(2048);
   const [disk,    setDisk]    = useState(4);
@@ -3583,24 +3590,38 @@ function NewTemplateModal({ api, onClose, onCreated }) {
     e?.preventDefault?.();
     setBusy(true); setErr(''); setFieldErr({});
     try {
-      // Build declarative steps from the env grid + setup commands. Env first
-      // (so setup commands can use them), then each non-empty setup line as a run.
-      const steps = [];
-      for (const { k, v } of envRows) if (k.trim()) steps.push({ op: 'env', key: k.trim(), value: v });
-      for (const line of setup.split('\n').map(s => s.trim()).filter(Boolean)) steps.push({ op: 'run', cmd: line });
-      const ep = entrypoint.trim(), rc = readyCmd.trim();
-
-      // from-spec is the superset (steps/entrypoint/ready_cmd); fall back to the
-      // lean from-image path when there's nothing but a base image + resources.
-      const advanced = steps.length || ep || rc;
       const common = {
         name: name.trim(),
         default_cpu: Number(cpu), default_ram_mb: Number(ram),
         default_disk_gb: Number(disk), size_mb: Number(size),
       };
-      const r = advanced
-        ? await api.post('/v1/templates/from-spec', { ...common, base_image: image.trim(), steps, entrypoint: ep || undefined, ready_cmd: rc || undefined })
-        : await api.post('/v1/templates/from-image', { ...common, image: image.trim(), entrypoint: ep || undefined });
+      let r;
+      if (source === 'git') {
+        // Build from a git repo's Dockerfile (or nixpacks auto-detect). Optional
+        // ref/subdir/dockerfile/token; the token is for private repos and isn't
+        // persisted on the template.
+        r = await api.post('/v1/templates/from-git', {
+          ...common,
+          repo: repo.trim(),
+          ...(gitRef.trim()     ? { ref: gitRef.trim() }         : {}),
+          ...(subdir.trim()     ? { subdir: subdir.trim() }      : {}),
+          ...(dockerfile.trim() ? { dockerfile: dockerfile.trim() } : {}),
+          ...(gitToken.trim()   ? { token: gitToken.trim() }     : {}),
+        });
+      } else {
+        // Build declarative steps from the env grid + setup commands. Env first
+        // (so setup commands can use them), then each non-empty setup line as a run.
+        const steps = [];
+        for (const { k, v } of envRows) if (k.trim()) steps.push({ op: 'env', key: k.trim(), value: v });
+        for (const line of setup.split('\n').map(s => s.trim()).filter(Boolean)) steps.push({ op: 'run', cmd: line });
+        const ep = entrypoint.trim(), rc = readyCmd.trim();
+        // from-spec is the superset (steps/entrypoint/ready_cmd); fall back to the
+        // lean from-image path when there's nothing but a base image + resources.
+        const advanced = steps.length || ep || rc;
+        r = advanced
+          ? await api.post('/v1/templates/from-spec', { ...common, base_image: image.trim(), steps, entrypoint: ep || undefined, ready_cmd: rc || undefined })
+          : await api.post('/v1/templates/from-image', { ...common, image: image.trim(), entrypoint: ep || undefined });
+      }
       if (r?.id) onCreated?.({ ...r, name: name.trim(), state: r.state || 'building' });
     } catch (e) {
       const fe = fieldErrorsFrom(e?.body);
@@ -3614,30 +3635,67 @@ function NewTemplateModal({ api, onClose, onCreated }) {
     h('input', { type: 'number', ...opts, value: val, onChange: e => { set(e.target.value); clearField(k); }, className: eClass(k) }),
     eHint(k));
 
+  const gitMode = source === 'git';
   return h(Drawer, {
     title: 'New template',
-    subtitle: 'Built from any Docker image. Bake in env + setup, then it streams the build.',
+    subtitle: gitMode
+      ? 'Built from a git repo (Dockerfile or auto-detected), then it streams the build.'
+      : 'Built from any Docker image. Bake in env + setup, then it streams the build.',
     onClose, width: 'min(760px, 92vw)',
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || !image, className: 'btn-primary' }, busy ? 'queueing…' : 'Build template'),
+      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), className: 'btn-primary' }, busy ? 'queueing…' : 'Build template'),
     ),
   },
     h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'space-y-5' },
+      // ── source ── docker image vs git repo (two distinct build primitives)
+      h('div', null,
+        h('div', { className: 'label mb-2' }, 'build from'),
+        h('div', { className: 'flex' },
+          [['image', 'Docker image'], ['git', 'Git repo']].map(([m, lbl], i) => h('button', {
+            key: m, type: 'button', onClick: () => { setSource(m); setErr(''); setFieldErr({}); },
+            'aria-pressed': source === m,
+            className: 'flex-1 h-9 text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
+              (i ? 'border-l-0 ' : '') +
+              (source === m ? 'bg-zinc-100 text-zinc-950 font-medium' : 'bg-black text-zinc-500 hover:text-zinc-300'),
+          }, lbl)),
+        ),
+      ),
+
       // ── identity ──
       h('div', { className: 'grid sm:grid-cols-2 gap-3' },
         h('div', null, h('div', { className: 'label' }, 'name'),
           h('input', { value: name, onChange: e => { setName(e.target.value); clearField('name'); }, placeholder: 'my-python', required: true,
             pattern: '[a-z0-9][a-z0-9._\\-]*', className: eClass('name') }),
           eHint('name')),
-        h('div', null, h('div', { className: 'label' }, 'docker image · pinned, no :latest'),
+        !gitMode && h('div', null, h('div', { className: 'label' }, 'docker image · pinned, no :latest'),
           h('input', { value: image, onChange: e => { setImage(e.target.value); clearField('image'); }, placeholder: 'python:3.13-slim', required: true,
             className: eClass('image', 'font-mono') }),
           eHint('image', 'base_image')),
+        gitMode && h('div', null, h('div', { className: 'label' }, 'repository · http(s) git URL'),
+          h('input', { value: repo, onChange: e => { setRepo(e.target.value); clearField('repo'); }, placeholder: 'https://github.com/acme/app', required: true,
+            className: eClass('repo', 'font-mono') }),
+          eHint('repo')),
       ),
 
-      // ── environment variables ──
-      h('div', null,
+      // ── git build options ──
+      gitMode && h('div', null,
+        h('div', { className: 'grid sm:grid-cols-3 gap-3' },
+          h('div', null, h('div', { className: 'label' }, 'ref · branch/tag'),
+            h('input', { value: gitRef, onChange: e => setGitRef(e.target.value), placeholder: 'main', className: 'input font-mono' })),
+          h('div', null, h('div', { className: 'label' }, 'subdir'),
+            h('input', { value: subdir, onChange: e => setSubdir(e.target.value), placeholder: 'services/api', className: 'input font-mono' })),
+          h('div', null, h('div', { className: 'label' }, 'dockerfile'),
+            h('input', { value: dockerfile, onChange: e => setDockerfile(e.target.value), placeholder: 'Dockerfile', className: 'input font-mono' })),
+        ),
+        h('div', { className: 'mt-3' }, h('div', { className: 'label' }, 'access token · private repos only'),
+          h('input', { type: 'password', value: gitToken, onChange: e => setGitToken(e.target.value), placeholder: 'ghp_…', autoComplete: 'off',
+            className: 'input font-mono' }),
+          h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'Used once to clone — never stored on the template or in build logs.')),
+      ),
+
+      // ── environment variables (docker-image builds only) ──
+      !gitMode && h('div', null,
         h('div', { className: 'label mb-2' }, 'environment variables'),
         h('div', { className: 'space-y-2' },
           ...envRows.map((row, i) => h('div', { key: i, className: 'flex items-center gap-2' },
@@ -3650,8 +3708,8 @@ function NewTemplateModal({ api, onClose, onCreated }) {
         h('button', { type: 'button', onClick: addEnv, className: 'btn-ghost text-[12px] text-zinc-400 mt-2' }, '+ add variable'),
       ),
 
-      // ── setup commands ──
-      h('div', null,
+      // ── setup commands (docker-image builds only) ──
+      !gitMode && h('div', null,
         h('div', { className: 'label mb-2' }, 'setup commands'),
         h('textarea', {
           value: setup, onChange: e => setSetup(e.target.value), rows: 3, spellCheck: false,
@@ -3672,8 +3730,9 @@ function NewTemplateModal({ api, onClose, onCreated }) {
         ),
       ),
 
-      // ── advanced (entrypoint / ready cmd) ──
-      h('div', { className: 'border-t border-zinc-900 pt-3' },
+      // ── advanced (entrypoint / ready cmd) — docker-image builds only; from-git
+      //    takes neither (the repo's Dockerfile/nixpacks defines them).
+      !gitMode && h('div', { className: 'border-t border-zinc-900 pt-3' },
         h('button', { type: 'button', onClick: () => setAdvOpen(o => !o), className: 'text-[12px] text-zinc-500 hover:text-zinc-300 flex items-center gap-1.5' },
           h('span', { className: 'inline-block transition-transform ' + (advOpen ? 'rotate-90' : '') }, '▸'), 'Advanced'),
         advOpen && h('div', { className: 'grid sm:grid-cols-2 gap-3 mt-3' },
