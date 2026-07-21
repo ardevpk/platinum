@@ -315,18 +315,10 @@ export const sandboxes = pgTable('sandboxes', {
   // moves require an explicit /restore-from-backup (which re-schedules).
   // Lets the dashboard + scheduler reason about region without joining hosts.
   region: text('region'),
-  // Lifecycle type — shorthand.
-  //   'persistent' (default): user explicitly wants this kept around,
-  //                            all auto* = 0 unless they override.
-  //   'ephemeral': ephemeral defaults — autoStopMinutes=15,
-  //                autoArchiveDays=7, autoDeleteDays=30, unless overridden.
-  // The actual lifecycle is enforced by the auto* columns + the reconciler;
-  // this column is the semantic intent so the dashboard can render a clear
-  // badge + the spawn form can pick the right defaults.
-  type: text('type').notNull().default('persistent'),
+  // (The persistent/ephemeral `type` shorthand was removed — migration 0019.
+  // A sandbox's lifecycle is fully described by the auto_* columns below.)
   // Execution backend (base layer for future kinds — see src/runtimes.ts).
-  // 'microvm' = Cloud Hypervisor (the only implemented one today). Orthogonal
-  // to `type` (which is the persistent/ephemeral lifecycle axis). Default keeps
+  // 'microvm' = Cloud Hypervisor (the only implemented one today). Default keeps
   // every existing + future row a microVM until other runtimes are built.
   runtime: text('runtime').notNull().default('microvm'),
   state: text('state').notNull(),
@@ -424,7 +416,6 @@ export const sandboxes = pgTable('sandboxes', {
   // the live working set, not the soft-deleted tail.
   createdIdx:     index('sandboxes_created_idx').on(t.createdAt.desc().nullsFirst()).where(sql`${t.deletedAt} is null`),
   regionIdx:      index('sandboxes_region_idx').on(t.region).where(sql`${t.region} is not null`),
-  typeIdx:        index('sandboxes_type_idx').on(t.type).where(sql`${t.deletedAt} is null`),
   // One live VM per (host, vsock_cid): the cid-collision guard.
   hostVsockCidUniq: uniqueIndex('sandboxes_host_vsock_cid_uniq').on(t.hostId, t.vsockCid).where(sql`${t.deletedAt} is null and ${t.vsockCid} is not null`),
   // One live name per org. Partial (deleted_at is null) so a name frees up when
