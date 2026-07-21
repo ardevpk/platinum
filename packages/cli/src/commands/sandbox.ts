@@ -373,10 +373,93 @@ const egress = defineCommand({
   }),
 });
 
+// `pt sandbox ssh <id>` — an interactive shell in the box, over the same
+// WebSocket PTY the dashboard terminal uses (GET /:id/terminal). Not the SSH
+// protocol: no port 22, no keys, no networking exposure — it rides the CLI's
+// existing auth token straight to the guest's PTY. Raw byte passthrough both
+// ways (matches the dashboard client exactly), so Ctrl-C / arrows / tab reach
+// the REMOTE shell; Ctrl-D or `exit` leaves. Piped stdin works for scripting.
+const ssh = defineCommand({
+  meta: { name: 'ssh', description: 'Open an interactive shell in a running sandbox (PTY, no keys needed).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Sandbox id' } },
+  run: handler(async (ctx, args) => {
+    const id = String(args.id);
+
+    // Preflight: a clean, actionable error beats a raw WS 409.
+    let sb: any;
+    try { sb = await ctx.client.get(`/v1/sandboxes/${id}`); }
+    catch (e: any) { throw new CliError(e?.message || `sandbox ${id} not found`); }
+    if (sb.state !== 'running') {
+      throw new CliError(
+        `sandbox ${id} is ${sb.state}, not running`,
+        sb.state === 'stopped' || sb.state === 'paused'
+          ? `start it first:  pt sandbox ${sb.state === 'paused' ? 'resume' : 'start'} ${id}`
+          : 'wait for it to reach "running", then retry',
+      );
+    }
+
+    const { default: WebSocket } = await import('ws');
+    const wsUrl = ctx.apiUrl.replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
+    const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
+
+    const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
+    const isTTY = !!stdin.isTTY;
+    let done = false;
+
+    return await new Promise<void>((resolve) => {
+      // Idempotent teardown — MUST run on every exit path or the user's
+      // terminal is left in raw mode (invisible input, broken echo).
+      const cleanup = (code: number, msg?: string) => {
+        if (done) return; done = true;
+        clearTimeout(idle);
+        try { if (isTTY && stdin.setRawMode) stdin.setRawMode(false); } catch {}
+        stdin.pause();
+        stdin.removeListener('data', onStdin);
+        stdin.removeListener('end', onEnd);
+        try { ws.close(); } catch {}
+        try { ws.terminate(); } catch {}
+        if (isTTY) process.stdout.write('\x1b[0m');     // reset any lingering SGR
+        if (msg) process.stderr.write(msg);
+        process.off('exit', onProcExit);
+        // exit directly: raw-mode stdin keeps the loop alive otherwise
+        process.exit(code);
+      };
+      const onProcExit = () => { try { if (isTTY && stdin.setRawMode) stdin.setRawMode(false); } catch {} };
+      process.on('exit', onProcExit);
+
+      const onStdin = (d: Buffer) => { if (ws.readyState === WebSocket.OPEN) ws.send(d); };
+      // Non-TTY (piped/scripted): when input ends, tell the shell to exit
+      // (Ctrl-D). The host doesn't always propagate the shell's exit back as a
+      // WS close, so arm an idle timer — once output goes quiet after the last
+      // input, tear down deterministically. Interactive TTY sessions never end
+      // stdin, so this path is scripting-only.
+      let idle: ReturnType<typeof setTimeout> | undefined;
+      const armIdle = () => { if (isTTY) return; clearTimeout(idle); idle = setTimeout(() => cleanup(0), 2500); };
+      const onEnd = () => { try { if (ws.readyState === WebSocket.OPEN) ws.send(Buffer.from([0x04])); } catch {} armIdle(); };
+
+      ws.on('open', () => {
+        process.stderr.write(paint.dim(`✓ connected — ${id}   ${isTTY ? "(Ctrl-D or 'exit' to leave)" : ''}\n`));
+        if (isTTY && stdin.setRawMode) stdin.setRawMode(true);
+        stdin.resume();
+        stdin.on('data', onStdin);
+        stdin.on('end', onEnd);
+      });
+      ws.on('message', (data: Buffer, isBinary: boolean) => {
+        process.stdout.write(isBinary ? data : data.toString('utf8'));
+        if (idle) armIdle();  // fresh output resets the quiet-timer
+      });
+      ws.on('close', () => cleanup(0, paint.dim(`✗ ${id} — connection closed\n`)));
+      ws.on('error', (e: Error) => cleanup(1, paint.red(`connection error: ${e.message}\n`)));
+
+      void resolve; // handler awaits; cleanup exits the process
+    });
+  }),
+});
+
 export const sandboxCommand = defineCommand({
   meta: { name: 'sandbox', description: 'Create and manage sandboxes.' },
   subCommands: {
-    list, ls: list, get, create, exec, wait: waitCmd, expose, open,
+    list, ls: list, get, create, exec, ssh, shell: ssh, wait: waitCmd, expose, open,
     cp, fs: fsCmd,
     snapshot, snapshots, fork, clone, resize, metrics, egress,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
