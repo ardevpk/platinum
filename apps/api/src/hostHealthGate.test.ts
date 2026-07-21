@@ -9,7 +9,7 @@ import { test, expect } from 'bun:test';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { hostHealthGate } from './scheduler';
+import { hostHealthGate, diskOverProvisionGate } from './scheduler';
 
 const render = (frag: any) => new PgDialect().sqlToQuery(frag).sql;
 
@@ -26,6 +26,49 @@ test('scheduler hostHealthGate refuses on disk + load + cordon (not just cpu%)',
   // Fail-OPEN on the new signals: a missing metric COALESCEs to a passing value,
   // so a metadata gap can never refuse the whole fleet (0 <= 90, 0 <= load cap).
   expect(s).toContain('COALESCE');
+});
+
+// Fence for the OVER-PROVISION guard added after the 2026-07-21 prod host .121
+// ENOSPC scare: 35 running boxes, each a thin-provisioned rootfs.ext4 able to
+// grow to ~42.9 GB, summed far past the disk — pure thin-provision overcommit.
+// hostHealthGate only refuses on disk ALREADY used > 90%; it CANNOT see the
+// unwritten commitment, and disk_allocated_gb sums the tiny REQUESTED disk_gb,
+// not the ext4 grow-to-fit ceiling. diskOverProvisionGate closes that gap.
+test('scheduler diskOverProvisionGate caps committed rootfs vs real disk (fail-open)', () => {
+  const s = render(diskOverProvisionGate());
+  // Uses the host's REAL disk (fsTotalBytes), NOT the under-counting
+  // disk_allocated_gb / disk_total_gb columns.
+  expect(s).toContain('fsTotalBytes');
+  expect(s).toContain('diskUsage');
+  // Count-based worst-case projection: live sandboxes on the host + 1 (the box
+  // we're about to place), each × the worst-case per-sandbox rootfs footprint.
+  expect(s).toContain('count(*)');
+  expect(s).toContain('s.host_id = "hosts".id');   // correlated to the candidate host
+  expect(s).toContain('+ 1');                        // reserves room for the new box
+  // The 40 GiB worst-case cap (binds as a param) and 0.85 safe fraction.
+  expect(render(diskOverProvisionGate()).length).toBeGreaterThan(0);
+  const params = new PgDialect().sqlToQuery(diskOverProvisionGate()).params;
+  expect(params).toContain(40 * 1024 * 1024 * 1024);  // WORST_CASE_ROOTFS_BYTES
+  expect(params).toContain(0.85);                     // DISK_OVERCOMMIT_SAFE_FRAC
+  // Only counts sandboxes whose rootfs actually occupies host disk — mirrors
+  // reconcileHostCapacity's live set (stopped/archived reclaim their ext4).
+  expect(s).toContain("s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')");
+  // FAIL-OPEN: a host that hasn't shipped fsTotalBytes (NULLIF → NULL RHS) must
+  // pass, so a metadata gap can never refuse the whole fleet — COALESCE(..., true).
+  expect(s).toContain('NULLIF');
+  expect(s).toContain('COALESCE');
+  expect(/COALESCE\([\s\S]*,\s*true\)/.test(s)).toBe(true);
+});
+
+test('scheduler wires the over-provision guard into NEW placement only, not resume', () => {
+  const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
+  // Embedded in the candidate WHERE of the anywhere-placement query …
+  const cand = SRC.slice(SRC.indexOf('async function tryAllocateOnAnyHost'), SRC.indexOf('export async function schedule('));
+  expect(cand.includes('${diskOverProvisionGate()}')).toBe(true);
+  // … but NOT in the pinned-host paths — resuming a sandbox that already lives on
+  // a host must never be blocked by a fleet-level over-commit refuse.
+  const onHost = SRC.slice(SRC.indexOf('export async function scheduleOnHost'), SRC.indexOf('export async function releaseCapacity'));
+  expect(onHost.includes('diskOverProvisionGate')).toBe(false);   // scheduleOnHost + reserveCapacity
 });
 
 test('reconciler cordon: symptom-based, metadata-flag (not drain), self-healing', () => {

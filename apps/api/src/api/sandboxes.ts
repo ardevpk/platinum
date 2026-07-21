@@ -80,8 +80,44 @@ export function deriveAgentReady(sbx: any): boolean | null {
   return (Number(a.misses) || 0) >= 2 ? false : true;
 }
 
-const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null } =>
-  ({ ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null, agent_ready: deriveAgentReady(s as any) });
+// deriveRuntimeReadiness surfaces the in-VM RUNTIME's own readiness, which is
+// DISTINCT from deriveAgentReady above (that's the agent HTTP surface / vsock
+// ping liveness). A runtime can have failed to initialize and be permanently
+// unable to become ready while its agent stays up and answers probes — the
+// Kortix incident where the CP showed agent_ready:true while /kortix/health
+// reported {"reason":"initial_opencode_session_failed"} and every wake timed out
+// with runtime_not_ready_timeout, with nothing in the CP explaining why.
+//
+// Returns:
+//   runtime_ready: true   — runtime reports itself ready
+//                  false  — runtime is up but reports NOT ready (see reason)
+//                  null   — UNKNOWN: not running, no fresh sample, or the image
+//                           has no runtime health endpoint (a plain non-Kortix
+//                           template). null must read as "no opinion", NOT dead.
+//   runtime_reason: the machine-readable reason (e.g.
+//                  "initial_opencode_session_failed") when runtime_ready===false,
+//                  else null. Lets an operator diagnose a wedged runtime without
+//                  exec'ing into the VM.
+// Advisory only — does not gate state, mirroring deriveAgentReady.
+export function deriveRuntimeReadiness(sbx: any): { runtime_ready: boolean | null; runtime_reason: string | null } {
+  const none = { runtime_ready: null, runtime_reason: null };
+  if (sbx?.state !== 'running') return none;
+  const a = (sbx?.metadata as any)?.agent ?? null;
+  // Stamped alongside the verdict; use it (falling back to the liveness sample
+  // timestamp) so an aged-out runtime verdict reads as UNKNOWN, not stale-true.
+  const at = a?.runtimeReadyAt ?? a?.at;
+  if (!at) return none;
+  if (Date.now() - new Date(at).getTime() >= LIVE_STALE_MS) return none;
+  const rr = a?.runtimeReady;
+  if (rr === true) return { runtime_ready: true, runtime_reason: null };
+  if (rr === false) return { runtime_ready: false, runtime_reason: a?.runtimeReason ?? null };
+  return none; // absent → UNKNOWN (image without a runtime health surface)
+}
+
+const withPublicRegion = <T extends { region?: string | null }>(s: T): T & { datacenter: string | null; agent_ready: boolean | null; runtime_ready: boolean | null; runtime_reason: string | null } => {
+  const rr = deriveRuntimeReadiness(s as any);
+  return { ...s, region: publicRegionForDatacenter(s.region ?? null) as any, datacenter: (s.region ?? null) as string | null, agent_ready: deriveAgentReady(s as any), runtime_ready: rr.runtime_ready, runtime_reason: rr.runtime_reason };
+};
 
 // Optional human-friendly sandbox label. Letters,
 // numbers, spaces, dots, underscores and hyphens; must start alphanumeric.

@@ -1,0 +1,162 @@
+package main
+
+import (
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+)
+
+// snapshotOrphanSweep reclaims leaked per-sandbox snapshot dirs under
+// dataRoot/snapshots/<sbx_id>/. These hold explicit user/template snapshots
+// (rootfs.ext4 reflink copies) AND, for large stateful boxes, multi-GB blobs.
+// The delete-time path (sandbox.delete → RemoveAll(snapshots/<id>)) is the
+// primary defence; this sweep is the safety net for anything that path ever
+// missed — a lost sandbox.delete command, a pre-fix leaked dir, or a host that
+// was offline when the CP tried to enqueue the delete. On prod host .121 seven
+// such dirs (~41 GB each, ~226 GB total) had accumulated for sandboxes whose DB
+// state was already `deleted`.
+//
+// SAFETY — this can never delete a live sandbox's snapshot:
+//   1. Authority lives on the CP, not here. We ask the CP "which of these ids
+//      are safe to reap?" via the SAME heartbeat contract the jaildir reaper
+//      already trusts in prod: we send the candidate ids under `diskJailDirs`
+//      and delete ONLY the ids the CP echoes back under `reapDisk`. The CP's
+//      keep-query (hosts.ts) returns an id in reapDisk ONLY when its sandbox row
+//      is absent OR is deleted/failed-start with deleted_at older than 30 min;
+//      it KEEPS anything running/stopped/archived/migrating/replica/warming.
+//      A snapshots/<id> dir shares the sandbox id with vms/<id>, so the exact
+//      same keep-set applies — no CP change needed.
+//   2. Fail-CLOSED on every ambiguity. A network error, a non-200, or a missing
+//      reapDisk field yields an empty reap-set → we delete NOTHING this cycle.
+//      A transient CP outage or an old CP therefore leaves every dir untouched.
+//   3. Grace window. Dirs whose newest mtime is within snapshotOrphanGrace are
+//      skipped so we never race an in-progress stop/snapshot that is mid-write
+//      into snapshots/<id>/<snapshotId>/ before its sandbox row is queryable.
+//
+// Wired from the hourly maintenance goroutine in main.go. 1 h cadence is ample:
+// leaked dirs are a slow accumulation, and the delete-time path already handles
+// the common case immediately.
+
+// snapshotOrphanGrace: never reap a snapshot dir touched more recently than
+// this — long enough to clear a slow (8 GiB) stateful snapshot write that
+// straddles the sweep tick, short enough that a genuinely-orphaned dir is
+// reclaimed on the next hourly run. Hardcoded (project rule: no env knobs).
+const snapshotOrphanGrace = time.Hour
+
+// Mirror the CP-side reapDisk id filter (hosts.ts): only sbx_[A-Z0-9]+ dirs are
+// ever sent to / accepted from the CP. Anything else on disk is ignored.
+var sbxDirRe = regexp.MustCompile(`^sbx_[A-Z0-9]+$`)
+
+func snapshotOrphanSweep() {
+	base := filepath.Join(dataRoot, "snapshots")
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return // no snapshots dir yet, or unreadable — nothing to sweep
+	}
+	cutoff := time.Now().Add(-snapshotOrphanGrace)
+	candidates := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !sbxDirRe.MatchString(name) {
+			continue
+		}
+		// Grace guard: skip anything written within the window so we can't race
+		// an in-progress stop/snapshot mid-write (the sandbox row may not be
+		// queryable yet). Newest mtime across the dir + its immediate snapshot
+		// children — a reflink lands rootfs.ext4 inside snapshots/<id>/<snapId>/.
+		if snapshotDirNewestMtime(filepath.Join(base, name)).After(cutoff) {
+			continue
+		}
+		candidates = append(candidates, name)
+		if len(candidates) >= 5000 { // same cap the jaildir reaper uses
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+
+	// Ask the CP which of these are authoritatively gone. Reuse the heartbeat
+	// endpoint's diskJailDirs→reapDisk contract; no new CP route.
+	//
+	// CRITICAL: send ONLY diskJailDirs — never ownedSandboxes. The CP's phantom
+	// reaper fires whenever ownedSandboxes is PRESENT (even empty []) and marks
+	// every running VM on this host NOT in that set failed-start; the stale
+	// reaper is similar. Omitting the field leaves body.ownedSandboxes undefined
+	// so BOTH reapers are skipped, while reapDisk (which reads only diskJailDirs)
+	// still runs. This makes the probe genuinely read-only w.r.t. live VMs. The
+	// real 5 s heartbeat loop keeps last_heartbeat fresh; this extra call just
+	// re-stamps it, which is harmless.
+	var resp struct {
+		ReapDisk []string `json:"reapDisk"`
+	}
+	body := map[string]any{
+		"diskJailDirs": candidates,
+	}
+	if err := postJSON("/internal/hosts/"+hostID+"/heartbeat", body, &resp); err != nil {
+		// Fail-closed: on ANY CP error we delete nothing this cycle.
+		log.Printf("[snapshot-orphan-sweep] CP probe failed (%d candidates, reaping none): %v", len(candidates), err)
+		return
+	}
+	if len(resp.ReapDisk) == 0 {
+		return // CP kept everything (or returned no verdict) → nothing to do
+	}
+	// Only the ids the CP AUTHORITATIVELY marked reapable. Intersect with our
+	// candidate set defensively so a malformed response can't make us delete an
+	// arbitrary path, and re-validate the id shape before touching disk.
+	cand := make(map[string]struct{}, len(candidates))
+	for _, c := range candidates {
+		cand[c] = struct{}{}
+	}
+	reaped := 0
+	var freedNote string
+	for _, id := range resp.ReapDisk {
+		if !sbxDirRe.MatchString(id) {
+			continue
+		}
+		if _, ok := cand[id]; !ok {
+			continue // CP echoed an id we didn't ask about — ignore
+		}
+		dir := filepath.Join(base, id)
+		if err := os.RemoveAll(dir); err != nil {
+			log.Printf("[snapshot-orphan-sweep] %s: remove failed: %v", id, err)
+			continue
+		}
+		reaped++
+		freedNote = id
+	}
+	if reaped > 0 {
+		log.Printf("[snapshot-orphan-sweep] reclaimed %d orphaned snapshot dir(s) (CP-confirmed deleted; e.g. %s)", reaped, freedNote)
+	}
+}
+
+// snapshotDirNewestMtime returns the newest mtime among a snapshots/<id> dir
+// and its immediate children (the per-snapshot <snapshotId> subdirs). Zero time
+// on a stat failure so the caller treats it as "just written" and keeps the dir
+// (fail-safe: an unreadable dir is never a reap candidate).
+func snapshotDirNewestMtime(dir string) time.Time {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return time.Now() // can't tell → treat as fresh → keep
+	}
+	newest := fi.ModTime()
+	children, err := os.ReadDir(dir)
+	if err != nil {
+		return time.Now()
+	}
+	for _, ch := range children {
+		info, err := ch.Info()
+		if err != nil {
+			return time.Now()
+		}
+		if info.ModTime().After(newest) {
+			newest = info.ModTime()
+		}
+	}
+	return newest
+}

@@ -295,6 +295,10 @@ export interface components {
             region?: string | null;
             datacenter?: string | null;
             agent_ready?: boolean | null;
+            /** @description In-VM runtime's OWN readiness, distinct from agent_ready (the agent HTTP surface being up). true=runtime ready, false=running but runtime NOT ready (see runtime_reason), null=unknown (not running, stale, or image has no runtime health endpoint). */
+            runtime_ready?: boolean | null;
+            /** @description Machine-readable reason the runtime is not ready (e.g. "initial_opencode_session_failed"). Set only when runtime_ready is false. */
+            runtime_reason?: string | null;
             cpu: number;
             ramMb: number;
             diskGb: number;

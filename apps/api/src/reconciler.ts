@@ -896,9 +896,21 @@ async function cycle(): Promise<void> {
      WHERE state = 'archived'
        AND auto_delete_days > 0
        AND COALESCE(stopped_at, created_at) < NOW() - (auto_delete_days || ' days')::INTERVAL
-     RETURNING id
+     RETURNING id, host_id
   `);
   for (const row of (delRows as any[])) {
+    // Always tell the host to purge this sandbox's on-disk homes (vms/<id> +
+    // snapshots/<id>). Before this, auto-delete only stamped the DB row — the
+    // host never got a sandbox.delete, so a large stateful stop-snap or any
+    // explicit snapshot blob leaked on host disk forever (root cause of the
+    // ~226 GB orphan-snapshot pileup on prod .121). Idempotent + host-side
+    // RemoveAll is ID-scoped, so re-enqueue on a redelivered cycle is safe.
+    if (row.host_id) {
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
+        payload: { sandboxId: row.id },
+      }).catch(() => {});
+    }
     console.log(`[reconciler] auto-delete: ${row.id}`);
   }
 
