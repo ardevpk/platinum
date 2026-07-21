@@ -33,13 +33,15 @@ type guestReq struct {
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
 }
 type guestResp struct {
-	OK         bool            `json:"ok"`
-	Stdout     string          `json:"stdout,omitempty"`
-	Stderr     string          `json:"stderr,omitempty"`
-	ExitCode   int             `json:"exit_code"`
-	Error      string          `json:"error,omitempty"`
-	Disk       *guestDiskStats `json:"disk,omitempty"`
-	FreedBytes int64           `json:"freed_bytes,omitempty"`
+	OK            bool            `json:"ok"`
+	Stdout        string          `json:"stdout,omitempty"`
+	Stderr        string          `json:"stderr,omitempty"`
+	ExitCode      int             `json:"exit_code"`
+	Error         string          `json:"error,omitempty"`
+	Disk          *guestDiskStats `json:"disk,omitempty"`
+	FreedBytes    int64           `json:"freed_bytes,omitempty"`
+	RuntimeReady  *bool           `json:"runtime_ready,omitempty"`
+	RuntimeReason string          `json:"runtime_reason,omitempty"`
 }
 
 // guestDiskStats mirrors the diskStats type in invm-agent. Reported by the
@@ -59,20 +61,25 @@ type guestDiskStats struct {
 // with "unknown op" and would be misreported as agent_ready=false even though
 // they exec fine. disk_stats stays best-effort: a nil disk just means "no
 // fresh disk sample", not "agent dead".
-func guestProbe(sandboxID string) (alive bool, disk *guestDiskStats) {
+func guestProbe(sandboxID string) (alive bool, disk *guestDiskStats, runtimeReady *bool, runtimeReason string) {
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 2*time.Second)
 	if err != nil {
-		return false, nil
+		return false, nil, nil, ""
 	}
 	defer conn.Close()
 	if writeJSON(conn, guestReq{Op: "ping"}) != nil {
-		return false, nil
+		return false, nil, nil, ""
 	}
 	var pr guestResp
 	if readJSON(conn, &pr, 2*time.Second) != nil || !pr.OK {
-		return false, nil
+		return false, nil, nil, ""
 	}
 	alive = true
+	// Runtime-readiness (agent-declared) rides on the ping reply. Older baked
+	// agents omit it → nil, which the CP treats as "unknown", never regressing
+	// an already-ready sandbox. Additive/backward-compatible.
+	runtimeReady = pr.RuntimeReady
+	runtimeReason = pr.RuntimeReason
 	// Best-effort disk sample on the same conn — failure/absence is non-fatal.
 	if writeJSON(conn, guestReq{Op: "disk_stats"}) == nil {
 		var dr guestResp
@@ -80,7 +87,7 @@ func guestProbe(sandboxID string) (alive bool, disk *guestDiskStats) {
 			disk = dr.Disk
 		}
 	}
-	return alive, disk
+	return alive, disk, runtimeReady, runtimeReason
 }
 
 // guestFreeTempSpace asks the in-VM agent to run its safe-cleanup sweep.
