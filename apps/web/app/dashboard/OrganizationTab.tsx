@@ -235,11 +235,24 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
   const [err, setErr] = useState('');
   const [result, setResult] = useState<InviteResult | null>(null);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+  // Right-side drawer (standardised with New-sandbox / New-template) — slides in
+  // on mount, out on close. Matches the .drawer-* transition timing (480ms).
+  const [shown, setShown] = useState(false);
+  const closingRef = React.useRef(false);
+  useEffect(() => { const id = requestAnimationFrame(() => setShown(true)); return () => cancelAnimationFrame(id); }, []);
+  const close = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    setShown(false);
+    setTimeout(() => onClose(), 480);
   }, [onClose]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') close(); };
+    document.addEventListener('keydown', onKey);
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
+  }, [close]);
 
   // For the in-browser copy link, prefer the current origin so a teammate gets a
   // link to the host the admin is actually on (the server's acceptUrl is built
@@ -255,7 +268,7 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
     setBusy(true); setErr('');
     try {
       const r = await onSubmit(addr, role);
-      if (r.emailed) { toast.success(`Invitation emailed to ${addr}`); onClose(); return; }
+      if (r.emailed) { toast.success(`Invitation emailed to ${addr}`); close(); return; }
       setResult(r); // email disabled / not sent → show the copy-link fallback
     } catch (ex: any) {
       setErr(String(ex?.message || ex));
@@ -263,16 +276,23 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6 dlg-fade" onClick={onClose}>
-      <div className="modal-shell dlg-pop" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-head">
+    <>
+      <div className={`drawer-backdrop ${shown ? 'drawer-in' : ''}`} onClick={close} />
+      <div
+        className={`drawer-panel ${shown ? 'drawer-in' : ''}`}
+        style={{ maxWidth: '440px' }}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Invite a member"
+      >
+        <div className="drawer-head">
           <div>
-            <div className="text-zinc-100 text-[15px]">Invite a member</div>
+            <div className="text-zinc-100 text-[16px] font-medium">Invite a member</div>
             <div className="text-zinc-500 text-[12px] mt-0.5">to {orgName}</div>
           </div>
-          <button onClick={onClose} className="btn-ghost text-[18px]" aria-label="close">×</button>
+          <button onClick={close} className="btn-ghost text-[18px]" aria-label="close">×</button>
         </div>
-        <div className="modal-body">
+        <div className="drawer-body">
           {result ? (
             <div className="flex flex-col gap-2">
               <div className="text-[12px] text-zinc-400">
@@ -281,7 +301,7 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
               <code className="frame bg-black text-zinc-100 text-[12px] px-2 py-1 break-all">{acceptUrl}</code>
               <div className="flex gap-2">
                 <button className="btn-secondary" onClick={() => { navigator.clipboard?.writeText(acceptUrl); toast.success('Invite link copied'); }}>copy link</button>
-                <button className="btn-ghost" onClick={onClose}>done</button>
+                <button className="btn-ghost" onClick={close}>done</button>
               </div>
             </div>
           ) : (
@@ -325,13 +345,13 @@ function InviteModal({ orgName, emailEnabled, onSubmit, onClose, toast }: {
           )}
         </div>
         {!result && (
-          <div className="modal-foot">
-            <button className="btn-ghost" onClick={onClose} disabled={busy}>Cancel</button>
+          <div className="drawer-foot">
+            <button className="btn-ghost" onClick={close} disabled={busy}>Cancel</button>
             <button className="btn-primary" onClick={submit} disabled={!email.trim() || busy}>{busy ? '…' : 'Send invite'}</button>
           </div>
         )}
       </div>
-    </div>
+    </>
   );
 }
 
