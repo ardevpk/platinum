@@ -167,9 +167,25 @@ const HeartbeatBody = z.object({
   // API can expose agent_ready and a guest with a wedged/dead agent stops
   // showing as a plain green 'running'. Advisory only — fail-open, never flips
   // state (the reconciler still owns the sustained-dead → failed-start call).
+  //
+  // ready (agent liveness) is DISTINCT from runtimeReady (the in-VM runtime's
+  // own readiness). The agent's HTTP surface can stay up and answer probes while
+  // the Kortix opencode runtime inside the VM has failed to initialize and can
+  // never become ready — the exact blind spot that let a dead runtime masquerade
+  // as agent_ready:true (Kortix incident: /kortix/health answered
+  // {"reason":"initial_opencode_session_failed"} while the CP showed a healthy
+  // running box). The in-VM agent now attaches the runtime's true readiness to
+  // its ping reply; the host forwards it here so the CP can surface "running but
+  // runtime NOT ready" WITH the reason. Tri-state on runtimeReady: absent =
+  // UNKNOWN (no runtime health endpoint on this image — a plain non-Kortix
+  // template; do NOT treat as not-ready), true/false = the runtime's verdict.
+  // runtimeReason (e.g. "initial_opencode_session_failed") is only meaningful
+  // when runtimeReady === false. All advisory — never flips state.
   sandboxAgentReady: z.array(z.object({
-    sandboxId: z.string(),
-    ready:     z.boolean(),
+    sandboxId:     z.string(),
+    ready:         z.boolean(),
+    runtimeReady:  z.boolean().optional(),
+    runtimeReason: z.string().max(200).optional(),
   })).optional(),
   // True when the host-agent has BOTH s3Client and casMat initialized
   // (PT_S3_* env vars populated at startup). Stamped into hosts.metadata
@@ -566,16 +582,24 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // is derived inline by delta vs the stored sample; the `>= prev` guard
     // nulls it on a counter reset (VM restart → new scope → usage_usec drops).
     const statsAt = new Date().toISOString();
-    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; agent?: boolean }>();
+    const merged = new Map<string, { disk?: any; cpu?: number; mem?: number; agent?: boolean; runtimeReady?: boolean | null; runtimeReason?: string | null }>();
     for (const s of body.sandboxDiskStats ?? [])
       merged.set(s.sandboxId, { ...merged.get(s.sandboxId), disk: { totalBytes: s.totalBytes, availBytes: s.availBytes, usedPct: s.usedPct, at: statsAt } });
     for (const s of body.sandboxResStats ?? [])
       merged.set(s.sandboxId, { ...merged.get(s.sandboxId), cpu: s.cpuUsageUsec, mem: s.memCurrentBytes });
     for (const s of body.sandboxAgentReady ?? [])
-      merged.set(s.sandboxId, { ...merged.get(s.sandboxId), agent: s.ready });
+      merged.set(s.sandboxId, {
+        ...merged.get(s.sandboxId),
+        agent: s.ready,
+        // UNKNOWN (host/agent didn't report it) → null so the SQL below leaves
+        // the prior runtimeReady value untouched rather than overwriting a real
+        // verdict with a guess. false carries the reason; true clears it.
+        runtimeReady:  s.runtimeReady === undefined ? null : s.runtimeReady,
+        runtimeReason: s.runtimeReady === false ? (s.runtimeReason ?? null) : null,
+      });
     if (merged.size) {
       const valuesSql = [...merged].map(([sid, st]) =>
-        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.agent ?? null}::boolean)`);
+        sql`(${sid}, ${st.disk ? JSON.stringify(st.disk) : null}::jsonb, ${st.cpu ?? null}::bigint, ${st.mem ?? null}::bigint, ${st.agent ?? null}::boolean, ${st.runtimeReady ?? null}::boolean, ${st.runtimeReason ?? null}::text)`);
       await db.execute(sql`
         UPDATE ${sandboxes} s
            SET metadata = COALESCE(s.metadata, '{}'::jsonb)
@@ -586,7 +610,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                    -- +1 on a miss. deriveAgentReady() only surfaces agent_ready
                    -- =false after >=2 misses (~60s) so one transient vsock miss
                    -- on an otherwise-healthy guest can't raise a false alarm.
-                   'misses', CASE WHEN v.agent THEN 0 ELSE COALESCE((s.metadata->'agent'->>'misses')::int, 0) + 1 END
+                   'misses', CASE WHEN v.agent THEN 0 ELSE COALESCE((s.metadata->'agent'->>'misses')::int, 0) + 1 END,
+                   -- runtimeReady is the in-VM runtime's OWN readiness, distinct
+                   -- from agent liveness above. NULL from the host = UNKNOWN this
+                   -- beat → carry the prior verdict forward (COALESCE) rather than
+                   -- clobber a real true/false with a guess. On a real verdict we
+                   -- also stamp runtimeReadyAt so a stale runtime state can be
+                   -- aged out downstream. runtimeReason is kept only while
+                   -- runtimeReady is false; a true/absent verdict drops it.
+                   'runtimeReady', COALESCE(v.runtime_ready, (s.metadata->'agent'->>'runtimeReady')::boolean),
+                   'runtimeReadyAt', CASE WHEN v.runtime_ready IS NOT NULL THEN ${statsAt}::text ELSE s.metadata->'agent'->>'runtimeReadyAt' END,
+                   'runtimeReason', CASE
+                     WHEN v.runtime_ready = false THEN v.runtime_reason
+                     WHEN v.runtime_ready IS NULL THEN CASE WHEN COALESCE((s.metadata->'agent'->>'runtimeReady')::boolean, true) = false THEN s.metadata->'agent'->>'runtimeReason' ELSE NULL END
+                     ELSE NULL END
                  )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
@@ -599,7 +636,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                        / (EXTRACT(EPOCH FROM (${statsAt}::timestamptz - (s.metadata->'res'->>'at')::timestamptz)) * s.cpu * 1000000) * 100, 1)))
                      ELSE NULL END
                  )) ELSE '{}'::jsonb END)
-          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, agent)
+          FROM (VALUES ${sql.join(valuesSql, sql`, `)}) AS v(id, disk, cpu_usage, mem, agent, runtime_ready, runtime_reason)
          WHERE s.id = v.id AND s.host_id = ${id} AND s.deleted_at IS NULL
       `).catch((e: any) => console.warn(`[heartbeat] sandbox-stats write failed: ${e?.message ?? e}`));
     }
