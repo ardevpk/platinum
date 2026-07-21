@@ -1,10 +1,10 @@
 ---
 icon: Braces
 title: TypeScript SDK
-description: Install, client reference, and typed errors for @platinum-dev/sdk.
+description: TypeScript client for Platinum. Create sandboxes, run commands, manage files, and build templates.
 ---
 
-`@platinum-dev/sdk` is the TypeScript client for the Platinum API. Start with the [quickstart](../quickstart.md) — this page is the reference.
+`@platinum-dev/sdk` is the TypeScript client for the Platinum API. New here? Start with the [quickstart](../quickstart.md). This page is the full client reference.
 
 ## Install
 
@@ -12,7 +12,7 @@ description: Install, client reference, and typed errors for @platinum-dev/sdk.
 npm install @platinum-dev/sdk
 ```
 
-Node ≥ 18 or Bun. Server-side only — never ship an API key to a browser. ESM-first, with CommonJS `require()` supported.
+Node 18+ or Bun. Use it server-side, never ship an API key to the browser.
 
 ## Create a client
 
@@ -25,18 +25,11 @@ const client = new Platinum({
 });
 ```
 
-| Option | Env fallback | Default | Meaning |
-|---|---|---|---|
-| `token` | `PT_TOKEN` | — (required) | API key (`pt_live_…`). Missing → `PlatinumError` code `missing_token` |
-| `url` / `apiUrl` | `PT_API_URL` | `http://127.0.0.1:3000` | API base URL |
-| `timeoutMs` | — | `60000` | Per-request timeout; long calls (create-wait, `files.watch`) override per call |
-| `fetch` | — | global fetch | Transport override (tests) |
-
-The SDK never auto-retries — a 429 or a failed create surfaces immediately. With no `url` and no `PT_API_URL`, the client targets `http://127.0.0.1:3000`, so set the URL explicitly outside local dev.
+`token` (a `pt_live_…` key) is required, from the option or `PT_TOKEN`. `url` falls back to `PT_API_URL`, then to `http://127.0.0.1:3000`, so set it explicitly outside local dev. `timeoutMs` (default 60 000) bounds each request; streaming and waited calls manage their own deadlines.
 
 ## Create a sandbox and run a command
 
-`waitForRunning: true` holds the POST server-side until `state=running` — no client polling:
+`waitForRunning: true` holds the create call server-side until the sandbox is `running`, so there is no client polling:
 
 ```ts
 const sbx = await client.sandboxes.create(
@@ -52,13 +45,58 @@ await sbx.runCode("print(2+2)", { lang: "python" });
 await sbx.delete();
 ```
 
+### Create options
+
+```ts
+const sbx = await client.sandboxes.create(
+  {
+    template: "pt-base",              // or image: <Template> for an inline build
+    type: "ephemeral",               // persistent (default) | ephemeral
+    region: "fr-par",
+    cpu: 2,
+    ram_mb: 2048,
+    disk_gb: 10,
+    env: { OPENAI_API_KEY: "…" },
+    expose: [{ port: 8080, public: true }],
+  },
+  { waitForRunning: true },
+);
+```
+
+Pass `template` (a name or `tpl_…`) or `image` (an inline build via the [declarative builder](../declarative-builder.md)), never both. Other fields: `name` (a unique label for your org), `language` (default for `runCode`), `auto_stop_minutes` / `auto_archive_days` / `auto_delete_days` (0 disables), `ssh_keys`, `volume_ids`, `gpus`, and `metadata`. `envVars` is an alias of `env` and both merge. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
+
+`waitForRunning` (or setting `waitTimeoutMs`) holds the POST until `running`, up to `waitTimeoutMs` (default 60 s). Raise it for first-time inline builds, which pay the build cost once and cache-hit after.
+
+| `client.sandboxes` | |
+|---|---|
+| `create(spec, opts?)` | Create, returns a `Sandbox` handle |
+| `get(id)` | Full sandbox state |
+| `connect(id)` | Hydrated handle for an existing sandbox |
+| `list({ limit?, offset?, state? })` | `{ rows, total, has_more }` |
+| `iterate({ state?, pageSize? })` | Async generator over every page |
+| `rename(id, name)` | Set or clear the label (`null` clears) |
+| `delete(id)` | Destroy the sandbox |
+
+## Run commands
+
+```ts
+const r = await sbx.exec(["uname", "-a"]);   // argv (execve) or a string (sh -c)
+r.check();                                    // throws on non-zero exit
+console.log(r.exit_code, r.stdout, r.stderr);
+
+await sbx.sh("echo hi && ls /");
+await sbx.runCode("print(2+2)", { lang: "python" });   // python | bash | node | sh
+```
+
+`exec` and `runCode` default to a 30 s timeout (raise it with `{ timeoutMs }`). When `lang` is omitted, `runCode` uses the sandbox's create-time `language`. Results are `ExecResult`: string `stdout` / `stderr`, numeric `exit_code`, and `.check()` which throws on a non-zero exit. Output is buffered. See [exec](../exec.md).
+
 ## Work with files
 
 Read and write anywhere in the sandbox, and watch for changes:
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));
-const buf = await sbx.files.read("/app/config.json");
+const buf = await sbx.files.read("/app/config.json");   // Uint8Array
 console.log(new TextDecoder().decode(buf));
 
 for await (const ev of sbx.files.watch("/app", { maxSeconds: 60 })) {
@@ -66,230 +104,130 @@ for await (const ev of sbx.files.watch("/app", { maxSeconds: 60 })) {
 }
 ```
 
+| `sbx.files` | |
+|---|---|
+| `read(path)` / `write(path, body)` | Read to `Uint8Array`; write a string, bytes, or `Blob` |
+| `delete(path, { recurse? })` | Remove a file or tree |
+| `exists(path)` | Boolean, no throw on a missing path |
+| `list(path)` / `stat(path)` / `mkdir(path)` | Entries / metadata / create a directory |
+| `find(path, pattern, { max? })` | Filename glob search |
+| `grep(path, pattern, { max? })` | Recursive content search, `file:line:content` strings |
+| `replace(path, find, replace, { glob? })` | In-place regex find and replace |
+| `watch(path, { intervalMs?, maxSeconds? })` | Async iterator of `ready` / `change` / `heartbeat` events (ends after `maxSeconds`, default 300) |
+
+Keep `write` bodies under 16 MiB. For bulk data, attach a [volume](../volumes.md) or fetch it inside the guest with `exec`. See [filesystem](../filesystem.md).
+
 ## Expose a port
 
 Inline at create (URL in the same round-trip) or later:
 
 ```ts
-const sbx = await client.sandboxes.create(
-  { template: "pt-base", expose: [{ port: 8080, public: true }] },
-  { waitForRunning: true },
-);
+const { url, token } = await sbx.expose(3000, { ttlSeconds: 3600 });  // private preview URL
+await sbx.expose(8080, { public: true });                            // public, no token
 console.log(sbx.exposedUrl(8080));
-
-const { url, token } = await sbx.expose(3000, { ttlSeconds: 3600 });
 await sbx.unexpose(3000);
 ```
 
-## Client reference
-
-### `client.sandboxes`
-
-| Method | Description |
+| `sbx` networking | |
 |---|---|
-| `create(spec, { waitForRunning?, waitTimeoutMs? })` | Create → `Sandbox` handle; spec fields and wait rules below |
-| `get(id)` | Full `SandboxState` row |
-| `connect(id)` | Hydrated `Sandbox` handle for an existing sandbox (404 → `NotFoundError`) |
-| `list({ limit?, offset?, state? })` | Paginated `{ rows, total, has_more }` (server caps `limit` at 200) |
-| `iterate({ state?, pageSize? })` | Async generator over all pages: `for await (const s of client.sandboxes.iterate())` |
-| `rename(id, name)` | Set/clear display label (`null` clears); name clash → `ConflictError` |
-| `delete(id)` | Destroy the sandbox |
-
-#### sandboxes.create
-
-Pass `spec.template` (a name or `tpl_…`) or `spec.image` (an inline [builder](../declarative-builder.md)) — never both. `waitForRunning: true` holds the POST until `state=running`, up to `waitTimeoutMs` (default 60 s). First-time inline builds take longer — raise the wait; the server holds up to 300 s.
-
-Source and identity:
-
-| Field | Type | Default | Notes |
-|---|---|---|---|
-| `template` | string | `pt-base` | Template name or `tpl_…`; mutually exclusive with `image` (both → `400`) |
-| `image` | `Template` \| image spec | — | Inline build instead of `template` — [declarative builder](../declarative-builder.md) |
-| `name` | string | — | ≤ 63 chars, `^[A-Za-z0-9][A-Za-z0-9 ._-]*$`, unique per org among active sandboxes |
-| `type` | `persistent` \| `ephemeral` | `persistent` | Picks the auto-lifecycle defaults |
-
-Resources:
-
-| Field | Type | Default | Notes |
-|---|---|---|---|
-| `cpu` | int 1–16 | template default, else 1 | Template minimum enforced (`400`) |
-| `ram_mb` | int 128–32768 | template default, else 512 | camelCase `ramMb` also accepted |
-| `disk_gb` | int 1–100 | template default, else 2 | Grow-only after create; `diskGb` alias |
-| `gpus` | int 0–8 | 0 | Needs the org GPU flag (`403 gpu_not_enabled`) |
-| `region` | string | template's, else any | Unknown → `400` with `valid_regions` — [regions](../regions.md) |
-
-Boot environment and lifecycle:
-
-| Field | Type | Default | Notes |
-|---|---|---|---|
-| `env` | `Record<string, string>` | `{}` | Set in the sandbox at boot; `envVars` is an alias (both merge, `envVars` wins) |
-| `language` | `python` \| `bash` \| `node` \| `sh` | `python` | Default for `runCode` — [exec](../exec.md) |
-| `auto_stop_minutes` | int 0–43200 | by `type` | 0 = never |
-| `auto_archive_days` | int 0–365 | 7 | Clamped to the org retention max (≤ 30) |
-| `auto_delete_days` | int 0–365 | by `type` | 0 = never |
-
-Access and storage:
-
-| Field | Type | Default | Notes |
-|---|---|---|---|
-| `ssh_keys` | string[] | `[]` | OpenSSH public keys → `/root/.ssh/authorized_keys` |
-| `volume_ids` | string[] | `[]` | Must be `available` and on one host — [volumes](../volumes.md) |
-| `metadata` | object | `{}` | ≤ 16 KiB serialized; reserved keys `pool`, `maintenance`, `vmDisk` stripped |
-| `expose` | `[{ port, public?, ttl_seconds? }]` | — | Max 8; applied on a waited create that reaches `running` — [networking](../networking.md) |
-
-### `client.templates` and the `Template` builder
-
-| Method | Description |
-|---|---|
-| `templates.list()` | All templates visible to your org |
-| `templates.get(id)` | One template incl. state/build fields |
-| `templates.delete(id)` | Refuses (409) while building or in use by a live sandbox |
-| `Template.fromImage(ref)` | Builder from any image ref; shortcuts: `fromPythonImage` / `fromNodeImage` / `fromBunImage` / `fromUbuntuImage` / `fromDebianImage` / `fromAlpineImage` |
-| `.env() .workdir() .user() .runCmd() .pipInstall() .npmInstall() .aptInstall() .copy() .entrypoint() .readyCmd()` | Chainable build steps (`copy` inlines local files < 256 KiB) |
-| `.build(client, { name, version?, wait_ms?, … })` | `POST /v1/templates/from-spec`, polls until ready; `wait_ms: 0` = fire-and-forget; expired wait throws `PlatinumTimeoutError` (build continues server-side) |
-| `.toImageSpec()` | Inline-image shape for `sandboxes.create({ image })` — identical specs dedupe to one cached template |
-
-Full builder guide: [declarative builder](../declarative-builder.md).
-
-### `client.volumes`
-
-Feature-gated server-side — routes 404 when the deployment has volumes disabled. Host-local, single-attach. See [volumes](../volumes.md).
-
-| Method | Description |
-|---|---|
-| `create({ size_gb?, mount_path?, sandbox_id? })` | Allocate; pass `sandbox_id` to place the volume with that sandbox and auto-attach |
-| `list({ includeDeleted? })` / `get(id)` / `delete(id)` | Manage volumes |
-| `attach(id, sandboxId, { mountPath? })` | Hot-attach to a running sandbox on the same host |
-| `detach(id)` | Detach |
-
-### `client.webhooks`
-
-Lifecycle events POSTed to your endpoint, HMAC-signed (`x-pt-signature`). See [webhooks](../webhooks.md).
-
-| Method | Description |
-|---|---|
-| `create({ url, secret?, events? })` | Subscribe; `events` defaults to `['*']`; generated secret returned **once** |
-| `list()` / `update(id, patch)` / `delete(id)` | `update` toggles `enabled`, changes `url`/`events` |
-| `test(id)` | Synthetic `ping` through the real delivery path |
-| `deliveries(id, { status?, limit?, offset? })` | Delivery log `{ rows, total, has_more }` |
-| `retryDelivery(id, deliveryId)` | Retry a failed/dead-lettered delivery with a fresh attempt budget |
-
-### Misc
-
-| Method | Description |
-|---|---|
-| `client.regions.list()` | Regions that can place a sandbox right now — see [regions](../regions.md) |
-| `client.me()` | Identity + role of the current bearer |
-| `client.health.check()` | `{ status, ts }` |
-| `client.request(method, path, body?, opts?)` | Low-level escape hatch for any [API endpoint](/docs/api) — typed errors and timeouts apply |
-
-## Sandbox handle reference
-
-### Lifecycle
-
-| Method | Description |
-|---|---|
-| `refresh()` | Re-fetch `SandboxState`; refreshes the handle's cached fields |
-| `waitRunning({ timeoutMs?, intervalMs? })` | Poll until `running` (default 30 s / 250 ms) |
-| `waitState(target, opts?)` | Poll until `target`; terminal state (`failed-*`, `deleted`) throws |
-| `stop({ waitForStopped?, waitTimeoutMs? })` | Stop the sandbox, keep its identity and disk; optional server-side wait |
-| `start({ waitForRunning?, waitTimeoutMs? })` | Start a stopped/archived sandbox; same wait semantics |
-| `pause()` / `resume()` | Pause and resume the sandbox |
-| `resize({ cpu?, ram_mb?, disk_gb? })` | Resize a **stopped** sandbox, cold-boot at the new size; `disk_gb` only grows |
-| `rename(name)` | Set/clear label (`null` clears); clash → 409 |
-| `archive()` | Archive to free resources |
-| `delete()` / `kill()` | Destroy (`kill` is an alias) |
-
-### Snapshots and persistence
-
-See [snapshots](../snapshots.md).
-
-| Method | Description |
-|---|---|
-| `snapshot({ scrub_env?, clear_tmp?, clear_ssh_keys? })` | Point-in-time disk snapshot; scrub flags wipe secrets first; slow path returns `state:'in_progress'` |
-| `listSnapshots()` / `deleteSnapshot(id)` | Manage this sandbox's snapshots |
-| `restore({ snapshotId? })` | Roll **this** sandbox back (latest when omitted) |
-| `clone({ snapshotId? })` | Boot a **new** sandbox from a snapshot; source keeps running |
-| `fork()` | Snapshot + boot a running twin in one call |
-| `backup()` / `restoreFromBackup()` | Durable backup; restore 409s when no backup exists |
-
-### Execution
-
-See [exec](../exec.md). Results are `ExecResult` — `stdout` / `stderr` (always strings), `exit_code`; `.check()` throws on non-zero exit. Output is buffered, not streamed.
-
-| Method | Description |
-|---|---|
-| `exec(cmd, { timeoutMs? })` | Argv array (direct execve) or string (wrapped in `sh -c`); default timeout 30 s |
-| `sh(script, opts?)` | Sugar for `exec(['sh','-c', script])` |
-| `runCode(code, { lang?, timeoutMs? })` | `python` \| `bash` \| `node` \| `sh`; defaults to the sandbox's create-time `language` |
-
-### Files
-
-See [filesystem](../filesystem.md).
-
-| Method | Description |
-|---|---|
-| `files.read(path)` / `files.write(path, body)` | Read → `Uint8Array`; write string/bytes/Blob |
-| `files.delete(path, { recurse? })` | Delete file or tree |
-| `files.exists(path)` | `false` instead of throwing on 404 |
-| `files.list(path)` / `files.stat(path)` / `files.mkdir(path)` | Directory entries / metadata / create dir |
-| `files.find(path, pattern, { max? })` | Filename glob search → matched paths |
-| `files.grep(path, pattern, { max? })` | Recursive content search → `file:line:content` strings |
-| `files.replace(path, find, replace, { glob? })` | In-place regex find/replace across files |
-| `files.watch(path, { intervalMs?, maxSeconds? })` | Async iterator of `ready` / `change` / `heartbeat` events; ends after `maxSeconds` (default 300) |
-
-Keep `files.write` bodies under 16 MiB — larger writes fail. For bulk data, attach a [volume](../volumes.md) or fetch inside the guest with `exec`.
-
-### Networking
+| `expose(port, { public?, ttlSeconds? })` | Preview URL, private HMAC-token by default; `public: true` drops the token |
+| `unexpose(port)` | Tear down an exposure |
+| `exposedUrl(port)` | URL of an already-exposed port, or `null` |
+| `revokeExposeToken(token, reason?)` | Revoke one leaked token; the port stays up |
+| `setEgressPolicy({ mode, cidrs })` | Outbound policy. `allow` blocks the listed CIDRs (deny-list); `deny` allows only them (allow-list) |
+| `addSshKeys(keys)` | Replace `/root/.ssh/authorized_keys` |
 
 See [networking](../networking.md).
 
-| Method | Description |
-|---|---|
-| `expose(port, { public?, ttlSeconds? })` | Publish to a preview URL; private HMAC-token URL by default, `public: true` skips the token |
-| `unexpose(port)` | Tear down the exposure |
-| `exposedUrl(port)` | URL from the create-time inline `expose`, or `null` |
-| `revokeExposeToken(token, reason?)` | Kill one leaked preview token; the port stays up |
-| `setEgressPolicy({ mode, cidrs })` | Outbound policy: `'allow'` blocks the listed CIDRs (deny-list), `'deny'` allows only the listed CIDRs (allow-list) |
-| `addSshKeys(keys)` | Replace `/root/.ssh/authorized_keys` |
+## Lifecycle and persistence
 
-### Observability
+```ts
+await sbx.stop({ waitForStopped: true });   // keeps disk and identity
+await sbx.start({ waitForRunning: true });
 
-| Method | Description |
+const twin = await sbx.fork();              // snapshot + boot a running copy
+await sbx.snapshot();
+await sbx.restore();                        // roll back to the latest snapshot
+```
+
+| Lifecycle | |
 |---|---|
-| `metrics()` | Allocated resources + live cpu/mem/disk (live values `null` until the first sample) |
-| `usage({ sinceMs? })` | Cumulative billed usage + live utilisation |
+| `refresh()` | Re-fetch sandbox state |
+| `waitRunning(opts?)` / `waitState(target, opts?)` | Poll until `running`, or a target state (a failed/terminal state throws) |
+| `stop(opts?)` / `start(opts?)` | Stop keeps disk and identity; start boots it again |
+| `pause()` / `resume()` | Pause and resume |
+| `resize({ cpu?, ram_mb?, disk_gb? })` | Resize a stopped sandbox and cold-boot it (`disk_gb` grows only) |
+| `rename(name)` / `archive()` | Relabel, or archive to free resources |
+| `delete()` / `kill()` | Destroy (`kill` is an alias) |
+| `metrics()` / `usage({ sinceMs? })` | Live cpu/mem/disk, and billed usage |
+
+| Snapshots | |
+|---|---|
+| `snapshot({ scrub_env?, clear_tmp?, clear_ssh_keys? })` | Point-in-time disk snapshot (scrub flags wipe secrets first) |
+| `listSnapshots()` / `deleteSnapshot(id)` | Manage this sandbox's snapshots |
+| `restore({ snapshotId? })` | Roll this sandbox back (latest when omitted) |
+| `clone({ snapshotId? })` | Boot a new sandbox from a snapshot; the source keeps running |
+| `fork()` | Snapshot and boot a running copy in one call |
+| `backup()` / `restoreFromBackup()` | Durable off-host backup and restore |
+
+See [snapshots](../snapshots.md).
+
+## Templates
+
+Build a template once and reuse it by name, or pass the builder inline to `create`:
+
+```ts
+import { Template } from "@platinum-dev/sdk";
+
+const image = Template.fromPythonImage("3.12-slim")
+  .pipInstall(["fastapi", "uvicorn"])
+  .workdir("/app");
+
+await image.build(client, { name: "my-api" });
+
+// Or boot inline (identical specs cache-hit to one template):
+const sbx = await client.sandboxes.create(
+  { image, env: { PORT: "8080" } },
+  { waitForRunning: true, waitTimeoutMs: 600_000 },
+);
+```
+
+Start from `fromImage(ref)` or a shortcut (`fromPythonImage`, `fromNodeImage`, `fromBunImage`, `fromUbuntuImage`, `fromDebianImage`, `fromAlpineImage`). Chain `env`, `workdir`, `user`, `runCmd`, `pipInstall`, `npmInstall`, `aptInstall`, `copy`, `entrypoint`, `readyCmd`, then finish with `.build(client, { name, wait_ms? })` (`wait_ms: 0` fire-and-forget). `copy` inlines local files under 256 KiB. Full guide: [declarative builder](../declarative-builder.md).
+
+`client.templates.list()`, `.get(id)`, and `.delete(id)` manage built templates.
+
+## Other client methods
+
+| Method | |
+|---|---|
+| `client.volumes` | `create` / `list` / `get` / `delete` / `attach` / `detach` (feature-gated, see [volumes](../volumes.md)) |
+| `client.webhooks` | `create` / `list` / `update` / `delete` / `test` / `deliveries` / `retryDelivery` (see [webhooks](../webhooks.md)) |
+| `client.regions.list()` | Regions that can place a sandbox now |
+| `client.me()` | Identity and role of the current bearer |
+| `client.health.check()` | `{ status, ts }` |
+| `client.request(method, path, body?, opts?)` | Low-level escape hatch for any endpoint, with typed errors and timeouts |
 
 ## Handle errors
 
-Everything the SDK throws extends `PlatinumError` (`.status`, `.body`, `.code` — the API's machine-readable code, also folded into the message).
-
-| Class | Status | Thrown when |
-|---|---|---|
-| `ValidationError` | 400 / 422 | Request body/params failed validation; `.body` carries structured detail |
-| `AuthenticationError` | 401 | Missing/invalid/revoked API key |
-| `ForbiddenError` | 403 | Authenticated but not allowed (scope or role) |
-| `NotFoundError` | 404 | Resource does not exist or was deleted |
-| `ConflictError` | 409 | Valid request, wrong state — branch on `.code` (e.g. `sandbox_not_running`, name taken) |
-| `RateLimitError` | 429 | Rate limited; `.retryAfterSeconds` when the server sent it — back off yourself, the SDK never retries |
-| `ServerError` | 5xx | Server-side failure; the request may or may not have taken effect |
-| `PlatinumTimeoutError` | 0 | Client-side timer or a wait helper (`waitRunning`, `Template.build`) hit its deadline |
-| `PlatinumConnectionError` | 0 | DNS/refused/TLS/socket failure; `.cause` carries the runtime error |
+Everything the SDK throws extends `PlatinumError`, which carries `.status`, `.code` (the API's machine-readable code), and `.body`. Branch on the subclass:
 
 ```ts
 import { NotFoundError, ConflictError, RateLimitError } from "@platinum-dev/sdk";
 
-try { await sbx.exec("true"); }
-catch (e) {
+try {
+  await sbx.exec("true");
+} catch (e) {
   if (e instanceof NotFoundError)  { /* sandbox gone */ }
-  if (e instanceof ConflictError)  { /* e.code === 'sandbox_not_running' */ }
+  if (e instanceof ConflictError)  { /* inspect e.code, e.g. sandbox_not_running */ }
   if (e instanceof RateLimitError) { /* back off e.retryAfterSeconds */ }
 }
 ```
 
+The subclasses are `ValidationError`, `AuthenticationError`, `ForbiddenError`, `NotFoundError`, `ConflictError`, `RateLimitError` (with `.retryAfterSeconds`), `ServerError`, `PlatinumTimeoutError` (a client-side deadline or a wait helper), and `PlatinumConnectionError` (with `.cause`). The SDK does not retry, so handle `RateLimitError` yourself.
+
 ## Use the generated types
 
-Exact request/response shapes off the OpenAPI spec, for anything `client.request()` touches:
+Exact request and response shapes, generated from the OpenAPI spec, useful with `client.request()`:
 
 ```ts
 import type { Schemas, ApiPaths, ApiOperations } from "@platinum-dev/sdk";
@@ -297,4 +235,4 @@ import type { Schemas, ApiPaths, ApiOperations } from "@platinum-dev/sdk";
 type State = Schemas["schemas"]["SandboxState"];
 ```
 
-Not wrapped by the SDK: the interactive [terminal](../terminal.md) WebSocket, [API-key management](../api-keys.md), [audit-log](../audit.md) queries, and [billing](../billing.md) — use `client.request()` or the REST [API reference](/docs/api). Python equivalent of every method: [Python SDK](python.md).
+For endpoints without a typed method (the interactive [terminal](../terminal.md) WebSocket, [API-key management](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md)), use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).

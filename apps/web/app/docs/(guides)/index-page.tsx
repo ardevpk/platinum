@@ -69,10 +69,10 @@ export function DocsIndex() {
     <main className="pt-index">
       <header className="pt-index-hero">
         <div className="pt-index-eyebrow">Documentation</div>
-        <h1 className="pt-index-title">Hardware-isolated sandboxes for AI agents</h1>
+        <h1 className="pt-index-title">The sandbox cloud for AI agents.</h1>
         <p className="pt-index-lede">
-          Run untrusted and AI-generated code in isolated microVM sandboxes. Exec commands,
-          run code, expose ports, and persist state — over the SDK, REST API, or CLI.
+          Give an agent its own microVM: own kernel, own disk, hardware-isolated. Boot one in
+          milliseconds, run any code, and keep the state between calls. From the SDK, API, or CLI.
         </p>
       </header>
 
