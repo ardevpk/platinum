@@ -3835,6 +3835,10 @@ function CreditsPanel({ api, authedAt, canManage }) {
   const [sel, setSel] = useState(null);         // selected pack id, or 'custom'
   const [customUsd, setCustomUsd] = useState('');
   const [busy, setBusy] = useState(false);
+  // Auto top-up: charge the saved card automatically when the balance falls
+  // below a threshold. Mirrors POST /v1/billing/auto-topup {enabled, threshold, amount}.
+  const [at, setAt] = useState({ enabled: false, threshold: '', amount: '' });
+  const [atBusy, setAtBusy] = useState(false);
 
   const refresh = () => {
     api.get('/v1/billing/account').then(setAccount).catch(() => {});
@@ -3842,6 +3846,38 @@ function CreditsPanel({ api, authedAt, canManage }) {
     api.get('/v1/billing/ledger?limit=8').then(r => setLedger(r.ledger || [])).catch(() => {});
   };
   useEffect(refresh, [api, authedAt]);
+
+  // Seed the auto-topup inputs from the account whenever it (re)loads.
+  useEffect(() => {
+    if (!account) return;
+    const a = account.auto_topup || {};
+    setAt({
+      enabled: !!a.enabled,
+      threshold: a.threshold_usd == null ? '' : String(a.threshold_usd),
+      amount: a.amount_usd == null ? '' : String(a.amount_usd),
+    });
+  }, [account]);
+
+  // Persist auto-topup. `nextEnabled` lets the master toggle flip-and-save in one
+  // click; when enabling, both thresholds are required (the server would reject
+  // an enabled config with null amounts).
+  const saveAutoTopup = async (nextEnabled) => {
+    const enabled = nextEnabled == null ? at.enabled : nextEnabled;
+    const threshold = String(at.threshold).trim() === '' ? null : Number(at.threshold);
+    const amount = String(at.amount).trim() === '' ? null : Number(at.amount);
+    if (enabled) {
+      if (!(threshold >= 0)) { toast.error('Set the balance threshold to top up below'); return; }
+      if (!(amount > 0)) { toast.error('Set an amount to add'); return; }
+    }
+    setAtBusy(true);
+    try {
+      await api.post('/v1/billing/auto-topup', { enabled, threshold_usd: threshold, amount_usd: amount });
+      setAt(s => ({ ...s, enabled }));
+      toast.success(enabled ? 'Auto top-up on' : 'Auto top-up off');
+      refresh();
+    } catch { /* useApi toasted */ }
+    finally { setAtBusy(false); }
+  };
 
   // Stripe-return handling moved to PendingPurchaseWatcher (App root): the old
   // one-shot here toasted "credits added" straight off the untrusted ?billing=
@@ -3931,6 +3967,42 @@ function CreditsPanel({ api, authedAt, canManage }) {
       busy ? 'redirecting…' : (picked ? `Add $${picked.usd}` : 'Select an amount')),
     h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
       'Secure checkout by Stripe. Credits are drawn down as your sandboxes run.'),
+
+    // ── auto top-up ── charge the saved card when the balance runs low.
+    h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
+      h('label', { className: 'flex items-center gap-2.5 cursor-pointer select-none' },
+        h(Checkbox, {
+          checked: at.enabled, label: 'auto top-up',
+          onChange: () => { at.enabled ? saveAutoTopup(false) : setAt(s => ({ ...s, enabled: true })); },
+        }),
+        h('span', { className: 'text-[13px] text-zinc-200' }, 'Auto top-up'),
+        atBusy && h('span', { className: 'text-[11px] text-zinc-500' }, 'saving…'),
+      ),
+      h('div', { className: 'text-[12px] text-zinc-500 mt-1.5 ml-[26px]' },
+        'Automatically add credits when your balance falls below a threshold.'),
+      at.enabled && h(React.Fragment, null,
+        h('div', { className: 'mt-3 ml-[26px] flex flex-wrap items-end gap-3' },
+          h('label', { className: 'block' },
+            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'when balance below'),
+            h('div', { className: 'relative w-[130px]' },
+              h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+              h('input', { type: 'number', min: '0', step: '1', value: at.threshold,
+                onChange: e => setAt(s => ({ ...s, threshold: e.target.value })),
+                placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+          h('label', { className: 'block' },
+            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'add'),
+            h('div', { className: 'relative w-[130px]' },
+              h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+              h('input', { type: 'number', min: '1', step: '1', value: at.amount,
+                onChange: e => setAt(s => ({ ...s, amount: e.target.value })),
+                placeholder: '25', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+          h('button', { type: 'button', onClick: () => saveAutoTopup(), disabled: atBusy, className: 'btn-primary' },
+            atBusy ? 'saving…' : 'Save'),
+        ),
+        !account?.has_customer && h('div', { className: 'text-[12px] text-amber-400/80 mt-2 ml-[26px]' },
+          'Add credits once so your card is saved — auto top-up charges that card.'),
+      ),
+    ),
     ),
 
     // ── recent activity ──
@@ -4044,7 +4116,7 @@ function LimitsPanel({ api, authedAt, canManage }) {
         : h('span', { className: 'text-zinc-600' }, ' · no personal cap'),
     ),
     canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
-      'Per-member spend caps are managed in the Organization tab.'),
+      'Allocate this limit across your team with per-member caps below.'),
     !data
       ? h('div', { className: 'fade-in' },
           // matches the loaded form: two label + input-height (36px) field rows
@@ -4070,6 +4142,89 @@ function LimitsPanel({ api, authedAt, canManage }) {
               'An informational email is sent to your team when this threshold is reached. Nothing is blocked.'),
           ),
         ),
+  );
+}
+
+// Per-member spend caps (owner/admin only). Each member gets a hard monthly
+// cap; over it their spend-increasing calls 402. Caps are allocated against the
+// org usage limit — the server enforces Σ(caps) ≤ org limit and refuses to cap
+// owners. Mirrors GET /v1/billing/user-limits + PUT /v1/billing/user-limits/:id.
+function MemberCapsPanel({ api, authedAt }) {
+  const [data, setData] = useState(null);
+  const [inputs, setInputs] = useState({});   // user_id -> string
+  const [busy, setBusy] = useState('');        // user_id being saved
+
+  const refresh = () => {
+    api.get('/v1/billing/user-limits').then(d => {
+      setData(d);
+      const seed = {};
+      (d.members || []).forEach(m => { seed[m.user_id] = m.limit_usd == null ? '' : String(m.limit_usd); });
+      setInputs(seed);
+    }).catch(() => {});
+  };
+  useEffect(() => { setData(null); refresh(); }, [api, authedAt]);
+
+  const save = async (m) => {
+    const raw = String(inputs[m.user_id] ?? '').trim();
+    const value = raw === '' ? null : Number(raw);
+    if (value != null && !(value > 0)) { toast.error('Enter a positive dollar cap, or clear it'); return; }
+    setBusy(m.user_id);
+    try {
+      await api.put('/v1/billing/user-limits/' + m.user_id, JSON.stringify({ limit_usd: value }));
+      toast.success(value == null ? 'Cap cleared' : 'Cap set');
+      refresh();
+    } catch { /* useApi toasted the server message (e.g. exceeds org cap) */ }
+    finally { setBusy(''); }
+  };
+
+  const orgLimit = data && data.org_limit_usd != null ? Number(data.org_limit_usd) : null;
+  const allocated = data ? Number(data.total_allocated_usd || 0) : 0;
+  const remaining = orgLimit != null ? Math.max(0, orgLimit - allocated) : null;
+
+  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+    h('div', { className: 'flex items-baseline justify-between gap-3 mb-1' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'per-member spend caps'),
+      data && orgLimit != null && h('div', { className: 'text-[11px] text-zinc-600 tabular-nums' },
+        '$' + allocated.toFixed(2) + ' of $' + orgLimit.toFixed(2) + ' allocated · $' + remaining.toFixed(2) + ' free'),
+    ),
+    h('div', { className: 'text-[12px] text-zinc-500 mt-1 mb-3' },
+      orgLimit != null
+        ? 'A hard monthly cap per member — their spend-increasing requests are blocked past it. The sum of caps can’t exceed the org usage limit.'
+        : 'A hard monthly cap per member. Set an org usage limit above to allocate caps against it.'),
+    !data
+      ? h('div', { className: 'frame divide-y divide-zinc-900 fade-in' },
+          [0, 1, 2].map(i => h('div', { key: 'skcap' + i, className: 'flex items-center justify-between px-3 py-2.5' },
+            SkelLine(140, { height: '0.85rem' }),
+            h('div', { className: 'skeleton', style: { width: '110px', height: 'var(--ctl-h)' } }))))
+      : (data.members || []).length === 0
+        ? h('div', { className: 'text-[12px] text-zinc-500' }, 'No members yet.')
+        : h('div', { className: 'frame divide-y divide-zinc-900' },
+            data.members.map(m => {
+              const isOwner = m.role === 'owner';
+              return h('div', { key: m.user_id, className: 'flex items-center gap-3 px-3 py-2.5' },
+                h('div', { className: 'min-w-0 flex-1' },
+                  h('div', { className: 'text-[13px] text-zinc-200 truncate' }, m.name || m.email || m.user_id),
+                  h('div', { className: 'text-[11px] text-zinc-500 truncate' },
+                    (m.name && m.email ? m.email + ' · ' : '') + m.role +
+                    ' · $' + Number(m.period_spend_usd || 0).toFixed(2) + ' this period'),
+                ),
+                isOwner
+                  ? h('div', { className: 'text-[12px] text-zinc-600 shrink-0' }, 'uncapped')
+                  : h('div', { className: 'flex items-center gap-2 shrink-0' },
+                      h('div', { className: 'relative w-[112px]' },
+                        h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
+                        h('input', {
+                          type: 'number', min: '0', step: '1',
+                          value: inputs[m.user_id] ?? '',
+                          onChange: e => setInputs(s => ({ ...s, [m.user_id]: e.target.value })),
+                          placeholder: 'no cap', className: 'input', style: { paddingLeft: '1.5rem' },
+                        })),
+                      h('button', {
+                        type: 'button', onClick: () => save(m), disabled: busy === m.user_id, className: 'btn-primary',
+                      }, busy === m.user_id ? 'saving…' : 'Set'),
+                    ),
+              );
+            })),
   );
 }
 
@@ -4103,7 +4258,10 @@ function Billing({ api, authedAt, canManage, initialSub }) {
       }, label)));
 
   // Limits is self-contained (its own fetch) — don't gate it on billing usage.
-  if (sub === 'limits') return h(React.Fragment, null, tabBar, h(LimitsPanel, { api, authedAt, canManage }));
+  if (sub === 'limits') return h(React.Fragment, null, tabBar,
+    h(LimitsPanel, { api, authedAt, canManage }),
+    // Per-member caps are an owner/admin allocation tool — the GET 403s for members.
+    canManage && h(MemberCapsPanel, { api, authedAt }));
   // Overview (default) — render CreditsPanel IMMEDIATELY so the balance + add-credits
   // panel (its own parallel fetch) loads without waiting behind the usage roll-up.
   // The estimated-cost card fills in when usage arrives. This is what made billing
