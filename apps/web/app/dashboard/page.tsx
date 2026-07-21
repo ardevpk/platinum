@@ -4234,11 +4234,32 @@ function BillingByEventTable({ byEvent }) {
 // Add-webhook flow — a right Drawer with the endpoint URL, then a one-time
 // signing-secret reveal. Standardised on the same Drawer pattern as the API-key
 // create (button → side panel, never an inline input + add-button).
-function WebhookDrawer({ api, onClose, onCreated }) {
-  const [url, setUrl] = useState('');
+// Canonical webhook event catalog — mirrors WEBHOOK_EVENTS in
+// apps/api/src/webhookEmitter.ts (keep in sync). Grouped for the picker.
+const WEBHOOK_EVENT_GROUPS = [
+  { group: 'Sandbox', events: ['sandbox.created', 'sandbox.state_updated', 'sandbox.deleted'] },
+  { group: 'Snapshot', events: ['snapshot.created', 'snapshot.removed'] },
+  { group: 'Template', events: ['template.state_updated'] },
+  { group: 'Org', events: ['org.usage_alert', 'org.usage_limit_reached'] },
+];
+const ALL_WEBHOOK_EVENTS = WEBHOOK_EVENT_GROUPS.flatMap(g => g.events);
+
+// Create OR edit (pass `webhook` to edit). Full parity with the API: URL, an
+// event picker (all vs a specific subset), and an optional custom signing
+// secret on create.
+function WebhookDrawer({ api, webhook, onClose, onCreated, onSaved }) {
+  const editing = !!webhook;
+  const initEvents = webhook?.events || ['*'];
+  const [url, setUrl] = useState(webhook?.url || '');
+  const [allEvents, setAllEvents] = useState(!editing || initEvents.includes('*'));
+  const [picked, setPicked] = useState(() => new Set(initEvents.includes('*') ? ALL_WEBHOOK_EVENTS : initEvents));
+  const [secret, setSecret] = useState('');
+  const [showSecret, setShowSecret] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
   const [created, setCreated] = useState(null);
+
+  const toggleEvent = (ev) => setPicked(p => { const n = new Set(p); n.has(ev) ? n.delete(ev) : n.add(ev); return n; });
   const validateUrl = (raw) => {
     const v = raw.trim();
     if (!v) return 'URL is required';
@@ -4252,16 +4273,26 @@ function WebhookDrawer({ api, onClose, onCreated }) {
     if (parsed.protocol === 'http:' && location.protocol === 'https:') return 'Refusing http:// from a https:// dashboard. Use https://.';
     return null;
   };
+  const eventsPayload = () => allEvents ? ['*'] : Array.from(picked);
   const submit = async () => {
     const issue = validateUrl(url); if (issue) { setErr(issue); return; }
+    const events = eventsPayload();
+    if (!events.length) { setErr('Pick at least one event, or choose “All events”.'); return; }
     setBusy(true); setErr('');
     try {
-      const r = await api.post('/v1/webhooks', { url: url.trim(), events: ['*'] });
-      const secret = r?.secret_returned_once ?? r?.secret ?? null;
-      setCreated({ url: r.url ?? url.trim(), secret });
-      onCreated?.();
+      if (editing) {
+        await api.patch(`/v1/webhooks/${webhook.id}`, { url: url.trim(), events });
+        onSaved?.(); onClose();
+      } else {
+        const body = { url: url.trim(), events };
+        if (secret.trim()) body.secret = secret.trim();
+        const r = await api.post('/v1/webhooks', body);
+        setCreated({ url: r.url ?? url.trim(), secret: r?.secret_returned_once ?? r?.secret ?? null });
+        onCreated?.();
+      }
     } catch (e) { setErr(String(e?.message || e)); } finally { setBusy(false); }
   };
+
   if (created) return h(Drawer, {
     title: 'Webhook added', onClose,
     footer: h('button', { className: 'btn-primary', onClick: onClose }, 'Done'),
@@ -4276,16 +4307,46 @@ function WebhookDrawer({ api, onClose, onCreated }) {
               h(CopyButton, { value: created.secret, label: 'copy' }))))
       : h('div', { className: 'text-[13px] text-zinc-400' }, 'Endpoint ', h('code', { className: 'text-zinc-200' }, created.url), ' added.'),
   );
+
+  const eventCheck = (ev) => h('label', { key: ev, className: 'flex items-center gap-2 text-[12.5px] cursor-pointer text-zinc-300 py-0.5' + (allEvents ? ' opacity-40 pointer-events-none' : '') },
+    h('input', { type: 'checkbox', className: 'accent-brand-500', checked: allEvents || picked.has(ev), onChange: () => toggleEvent(ev) }),
+    h('span', { className: 'font-mono' }, ev));
+
   return h(Drawer, {
-    title: 'New webhook', onClose,
+    title: editing ? 'Edit webhook' : 'New webhook', onClose,
     footer: h(React.Fragment, null,
       h('button', { className: 'btn-secondary', onClick: onClose, disabled: busy }, 'Cancel'),
-      h('button', { className: 'btn-primary', onClick: submit, disabled: !url.trim() || busy }, busy ? 'Adding…' : 'Add webhook')),
+      h('button', { className: 'btn-primary', onClick: submit, disabled: !url.trim() || busy }, busy ? (editing ? 'Saving…' : 'Adding…') : (editing ? 'Save' : 'Add webhook'))),
   },
     h(Field, { label: 'Endpoint URL', hint: 'We POST signed events here. Must be publicly reachable over https.' },
       h('input', { className: 'input w-full', value: url, autoFocus: true, placeholder: 'https://your.app/webhooks/platinum',
-        onChange: e => setUrl(e.target.value), onKeyDown: e => { if (e.key === 'Enter') submit(); } })),
-    err && h('div', { className: 'text-[12px] text-red-400 mt-3' }, err),
+        onChange: e => setUrl(e.target.value) })),
+
+    // ── event selection ──
+    h('div', { className: 'mt-5' },
+      h('div', { className: 'label mb-2' }, 'events'),
+      h('label', { className: 'flex items-center gap-2 text-[13px] cursor-pointer text-zinc-200 mb-2' },
+        h('input', { type: 'checkbox', className: 'accent-brand-500', checked: allEvents, onChange: e => setAllEvents(e.target.checked) }),
+        h('span', null, 'All events'), h('span', { className: 'text-zinc-600 font-mono text-[11px]' }, '*')),
+      h('div', { className: 'frame p-3 grid sm:grid-cols-2 gap-x-6 gap-y-1' },
+        ...WEBHOOK_EVENT_GROUPS.map(g => h('div', { key: g.group },
+          h('div', { className: 'text-[10px] uppercase tracking-wider text-zinc-600 mb-1' }, g.group),
+          ...g.events.map(eventCheck))),
+      ),
+    ),
+
+    // ── optional custom secret (create only) ──
+    !editing && h('div', { className: 'mt-5' },
+      h('button', { type: 'button', onClick: () => setShowSecret(s => !s), className: 'text-[12px] text-zinc-500 hover:text-zinc-300 flex items-center gap-1.5' },
+        h('span', { className: 'inline-block transition-transform ' + (showSecret ? 'rotate-90' : '') }, '▸'),
+        'Custom signing secret'),
+      showSecret && h(React.Fragment, null,
+        h('input', { className: 'input w-full mt-2 font-mono text-[12px]', value: secret, placeholder: 'leave blank to auto-generate (≥16 chars)',
+          onChange: e => setSecret(e.target.value) }),
+        h('div', { className: 'text-[11px] text-zinc-600 mt-1' }, 'The HMAC key for the x-pt-signature header. Blank → we generate a strong one, shown once.')),
+    ),
+
+    err && h('div', { className: 'text-[12px] text-red-400 mt-4' }, err),
   );
 }
 
@@ -4294,6 +4355,7 @@ function Webhooks({ api, authedAt }) {
   const [err, setErr] = useState('');
   const [deliveriesFor, setDeliveriesFor] = useState(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [editFor, setEditFor] = useState(null);
   const refresh = () => api.get('/v1/webhooks').then(setRows).catch(e => setErr(String(e?.message || e)));
   useEffect(() => { setRows(null); refresh(); }, [api, authedAt]);
   const del = async (id) => {
@@ -4355,6 +4417,7 @@ function Webhooks({ api, authedAt }) {
                   h('td', { className: 'text-right whitespace-nowrap' },
                     h('button', { onClick: () => sendTest(w), className: 'btn-ghost text-[12px] mr-1' }, 'send test'),
                     h('button', { onClick: () => setDeliveriesFor(w), className: 'btn-ghost text-[12px] mr-1' }, 'deliveries'),
+                    h('button', { onClick: () => setEditFor(w), className: 'btn-ghost text-[12px] mr-1' }, 'edit'),
                     h('button', { onClick: () => toggle(w), className: 'btn-ghost text-[12px] mr-1' }, w.enabled === false ? 'resume' : 'pause'),
                     h('button', { onClick: () => del(w.id), className: 'btn-ghost danger' }, 'delete'),
                   ),
@@ -4365,6 +4428,7 @@ function Webhooks({ api, authedAt }) {
     ),
     deliveriesFor && h(DeliveriesModal, { api, webhook: deliveriesFor, onClose: () => setDeliveriesFor(null) }),
     drawerOpen && h(WebhookDrawer, { api, onClose: () => setDrawerOpen(false), onCreated: refresh }),
+    editFor && h(WebhookDrawer, { api, webhook: editFor, onClose: () => setEditFor(null), onSaved: refresh }),
   );
 }
 
