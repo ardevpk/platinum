@@ -94,6 +94,7 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 | Command | What it does |
 |---|---|
 | `pt sandbox exec <id> '<cmd>'` | Run a command and wait (default timeout 30 s); prints output and exits with the command's exit code. To keep a process running after exec returns, start it with `setsid`. |
+| `pt sandbox ssh <id>` | Open an interactive shell in the box (`shell` works too). A PTY over the API's auth channel — no port 22, no SSH keys, no network exposure. Ctrl-D or `exit` to leave. Pipe stdin to script it: `echo 'ls -la' \| pt sandbox ssh <id>`. |
 | `pt sandbox cp ./local <id>:/path` | Copy a file in — or out with `pt sandbox cp <id>:/path ./local`. |
 | `pt sandbox fs ls\|read\|write\|rm\|mkdir\|stat <id> <path>` | Filesystem ops. `write` reads stdin (or `--from <file>`); `rm -r` recurses. |
 | `pt sandbox expose <id> <port>` | Expose a port; prints its preview URL (signed unless exposed publicly). |
