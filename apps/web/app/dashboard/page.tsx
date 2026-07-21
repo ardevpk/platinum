@@ -4039,7 +4039,11 @@ function CreditsPanel({ api, authedAt, canManage }) {
         : (packs || []).map(p =>
             h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
               h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + p.usd),
-              h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
+              // Surface the bonus: a pack with bonus_pct grants MORE credit than
+              // its price, so show the credited total (else the user never sees it).
+              p.bonus_pct > 0
+                ? h('div', { className: 'text-[10px] mt-1.5 text-brand-400 tabular-nums' }, '+' + p.bonus_pct + '% · $' + Number(p.credit_usd ?? p.usd).toFixed(0) + ' credit')
+                : h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
             )),
       packs !== null && custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
         h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom'),

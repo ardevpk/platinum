@@ -272,6 +272,8 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   const [cpu, setCpu]         = useState(2);
   const [ram, setRam]         = useState(2048);
   const [disk, setDisk]       = useState(4);
+  const [region, setRegion]   = useState('');       // '' = any / default region
+  const [regions, setRegions] = useState([]);
   const [buildRows, setBuildRows]   = useState([]);
   const [runtimeRows, setRuntimeRows] = useState([]);
   const [showToken, setShowToken] = useState(false);
@@ -297,6 +299,8 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
   // Load connections ONCE on mount. Empty deps so an unstable `api` ref can
   // never turn this into a re-render loop.
   useEffect(() => { loadConns(); }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+  // Regions the app can be pinned to (GET /v1/regions). Loaded once on mount.
+  useEffect(() => { api.get('/v1/regions').then((r) => setRegions(r || [])).catch(() => {}); }, []);   // eslint-disable-line react-hooks/exhaustive-deps
   // Load repos when the picked connection changes. Deps = [connId] ONLY —
   // NOT [connId, api]: `api` can be a fresh object each render, which made the
   // `setRepos([])` branch fire every render → "Maximum update depth exceeded"
@@ -367,6 +371,7 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
         port: Number(port), health_path: healthPath.trim() || '/',
         build_env: rowsToEnv(buildRows), runtime_env: rowsToEnv(runtimeRows),
         cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk),
+        ...(region ? { region } : {}),
       };
       const r = await api.post('/v1/apps', body);
       if (r?.id) onCreated?.(r);
@@ -514,6 +519,11 @@ function NewAppModal({ api, ui, onClose, onCreated }) {
           h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
             h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: (e) => setDisk(e.target.value), className: 'input' }))),
         h('div', { className: 'text-[11px] text-zinc-600 -mt-1.5' }, 'port = where your app listens ($PORT is injected) · cpu / ram / disk = the VM size'),
+
+        h('div', null, h('div', { className: 'label' }, 'region'),
+          h('select', { value: region, onChange: (e) => setRegion(e.target.value), className: 'input' },
+            h('option', { value: '' }, 'Any region'),
+            regions.map((r) => h('option', { key: r.region, value: r.region }, r.label || r.region)))),
 
         h('div', null, h('div', { className: 'label' }, 'name (optional)'),
           h('input', { value: name, onChange: (e) => setName(e.target.value), placeholder: effectiveSlug, className: 'input' })),
