@@ -99,8 +99,8 @@ type resp struct {
 	// this image, e.g. a generic non-Kortix template — do NOT false-flag it),
 	// true = runtime reports itself ready, false = runtime reports not-ready
 	// (RuntimeReason carries why, e.g. "initial_opencode_session_failed").
-	RuntimeReady   *bool  `json:"runtime_ready,omitempty"`
-	RuntimeReason  string `json:"runtime_reason,omitempty"`
+	RuntimeReady  *bool  `json:"runtime_ready,omitempty"`
+	RuntimeReason string `json:"runtime_reason,omitempty"`
 }
 type fileEntry struct {
 	Name  string `json:"name"`
