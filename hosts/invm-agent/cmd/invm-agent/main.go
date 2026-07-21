@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,6 +85,22 @@ type resp struct {
 	Disk *diskStats `json:"disk,omitempty"`
 	// free_temp_space — bytes freed by the safe-cleanup sweep.
 	FreedBytes int64 `json:"freed_bytes,omitempty"`
+	// ping — TRUE readiness of the in-VM runtime (the Kortix opencode daemon),
+	// distinct from "this agent's HTTP surface is up". A `ping` proving the
+	// agent is alive used to be flattened by the host into agent_ready=true even
+	// while the runtime inside the VM had failed to initialize and could never
+	// become ready (Kortix incident: /kortix/health answered
+	// {"reason":"initial_opencode_session_failed"} yet the CP showed a plain
+	// healthy running box). We now probe the runtime's own readiness endpoint on
+	// loopback and report it here so the host/CP can surface "running but runtime
+	// NOT ready" with the reason instead of a bare agent_ready:true.
+	//
+	// RuntimeReady is a tri-state pointer: nil = UNKNOWN (no runtime endpoint on
+	// this image, e.g. a generic non-Kortix template — do NOT false-flag it),
+	// true = runtime reports itself ready, false = runtime reports not-ready
+	// (RuntimeReason carries why, e.g. "initial_opencode_session_failed").
+	RuntimeReady   *bool  `json:"runtime_ready,omitempty"`
+	RuntimeReason  string `json:"runtime_reason,omitempty"`
 }
 type fileEntry struct {
 	Name  string `json:"name"`
@@ -245,7 +262,15 @@ func handle(c net.Conn) {
 		var out resp
 		switch r.Op {
 		case "ping":
+			// OK:true just proves THIS agent answered. The host reuses the
+			// ping as its per-sandbox liveness probe, but liveness of the agent
+			// is NOT the same as the in-VM runtime being ready — so we also
+			// attach the runtime's own readiness (best-effort, loopback HTTP).
 			out = resp{OK: true}
+			if ready, reason := probeRuntimeReady(); ready != nil {
+				out.RuntimeReady = ready
+				out.RuntimeReason = reason
+			}
 		case "exec":
 			out = doExec(r.Cmd, r.TimeoutMs)
 		case "reconfigure_net":
@@ -798,6 +823,83 @@ func doDiskStats() resp {
 		pct = int((used * 100) / total)
 	}
 	return resp{OK: true, Disk: &diskStats{TotalBytes: total, AvailBytes: avail, UsedPct: pct}}
+}
+
+// runtimeHealthURL is the in-VM runtime's own readiness endpoint, reached over
+// loopback from inside the guest. This is the surface a wake/claim ultimately
+// depends on: the Kortix opencode daemon exposes /kortix/health here and answers
+// 200 only once its initial opencode session has come up. The same port+path is
+// what seedBaker's readyHttp gates a warm-pool snapshot on. Hardcoded (project
+// rule: no env knobs) — a missing/other-image runtime simply yields UNKNOWN.
+const runtimeHealthURL = "http://127.0.0.1:8000/kortix/health"
+
+// runtimeProbeClient is a dedicated short-timeout client so a wedged runtime
+// (accepts the TCP connection but never responds) can't stall the ping reply —
+// the host's guestProbe waits at most ~2s on the whole vsock exchange.
+var runtimeProbeClient = &http.Client{Timeout: 1200 * time.Millisecond}
+
+// probeRuntimeReady reports the TRUE readiness of the in-VM runtime, distinct
+// from "this agent is alive". Tri-state:
+//
+//	nil                       — UNKNOWN: no runtime endpoint on this image
+//	                            (connection refused / no listener / unparseable),
+//	                            e.g. a generic non-Kortix template. The caller
+//	                            MUST treat this as "no opinion", never as dead —
+//	                            otherwise every plain sandbox false-flags.
+//	(&true, "")               — runtime answered ready (HTTP 2xx).
+//	(&false, "<reason>")      — runtime answered but reports NOT ready. reason is
+//	                            the body's "reason" field when present (e.g.
+//	                            "initial_opencode_session_failed"), else a short
+//	                            synthetic reason derived from the status code.
+//
+// This is the crux of the fix: a runtime that has failed to initialize and can
+// never become ready keeps its agent HTTP surface up and answers readiness
+// probes with {"error":"sandbox runtime not ready","reason":...}. By surfacing
+// that reason here — instead of the host flattening a live agent to
+// agent_ready:true — an operator can diagnose runtime_not_ready_timeout wakes
+// without exec'ing into the VM.
+func probeRuntimeReady() (ready *bool, reason string) {
+	resp, err := runtimeProbeClient.Get(runtimeHealthURL)
+	if err != nil {
+		// Connection refused / no listener / timeout dialing → this image has
+		// no known runtime health surface, or it isn't up yet. UNKNOWN, not dead.
+		return nil, ""
+	}
+	defer resp.Body.Close()
+	// Cap the read so a misbehaving endpoint can't stream unbounded data into
+	// the agent (which forwards this reason all the way to the CP row).
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		t := true
+		return &t, ""
+	}
+	// Non-2xx: the runtime is up enough to answer but declares itself not ready.
+	// Prefer the machine-readable "reason" from the JSON body; fall back to a
+	// compact status-derived reason so the field is never empty on a false.
+	f := false
+	var parsed struct {
+		Reason string `json:"reason"`
+		Error  string `json:"error"`
+	}
+	if json.Unmarshal(body, &parsed) == nil {
+		if parsed.Reason != "" {
+			return &f, truncReason(parsed.Reason)
+		}
+		if parsed.Error != "" {
+			return &f, truncReason(parsed.Error)
+		}
+	}
+	return &f, fmt.Sprintf("runtime_http_%d", resp.StatusCode)
+}
+
+// truncReason bounds the reason string so a hostile/buggy runtime can't bloat
+// the metadata row the CP persists per heartbeat.
+func truncReason(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 200 {
+		return s[:200]
+	}
+	return s
 }
 
 // doFreeTempSpace runs a conservative, image-agnostic cleanup of paths
