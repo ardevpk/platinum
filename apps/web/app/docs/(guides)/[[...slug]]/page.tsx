@@ -7,6 +7,7 @@ import { Step, Steps } from 'fumadocs-ui/components/steps';
 import { OpenAPIPage } from '@/components/api-page';
 import { PageActions } from '@/components/page-actions';
 import { Mermaid } from '@/components/mermaid';
+import { ExpandableTable } from '@/components/expandable-table';
 import { DocsIndex } from '../index-page';
 import { ApiIndex } from '../api-index';
 import { getPageImage } from '@/lib/og';
@@ -49,6 +50,7 @@ export default async function Page(props: { params: Promise<{ slug?: string[] }>
             Tabs,
             Callout,
             Mermaid,
+            ExpandableTable,
             Step,
             Steps,
             a: createRelativeLink(source, page),

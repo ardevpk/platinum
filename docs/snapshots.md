@@ -40,7 +40,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore" -H "Authorization: Bearer $
 ```
 
 - After a restore, files created after the snapshot are gone; files deleted after it come back.
-- Scrub flags `{ scrub_env: [...], clear_tmp: true, clear_ssh_keys: true }` (Python: bare kwargs) wipe secrets before the copy — use them before sharing.
+- Scrub flags (`scrub_env`, `clear_tmp`, `clear_ssh_keys`) wipe secrets before a snapshot is copied into a clone or fork.
 - Each snapshot is a full disk copy, kept until you delete it.
 
 ## Clone or fork a sandbox
@@ -68,7 +68,7 @@ The parent keeps running untouched. Each fork reserves the parent's full cpu, ra
 
 ## Back up and restore from backup
 
-`backup` copies a **running** sandbox's disk off-host without disrupting it.
+`backup` copies a **running** sandbox's root filesystem off-host. It briefly pauses the VM to make the copy, then resumes while the tar and upload run in the background.
 
 ```ts
 const b = await sbx.backup();
@@ -83,38 +83,21 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/backup" -H "Authorization: Bearer $P
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/restore-from-backup" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-- Available only on deployments with backup storage enabled. The sandbox stays `running` throughout.
-- Backups also run automatically every 60 min per sandbox. Call `backup` yourself for a tighter cadence.
+- Backups run automatically every 60 minutes; call `backup` yourself for a tighter cadence.
 - `restore-from-backup` **cold-boots** the latest backup: files as of the backup survive, process state does not.
-
-If a host goes down, its running sandboxes restore from their latest backup automatically. A backup too stale to restore safely marks the sandbox `failed-start` rather than losing data silently.
 
 ## Compare what survives what
 
-| Operation | Captures | You get | Use when |
-|---|---|---|---|
-| [`stop` / `start`](sandboxes.md) | disk; memory too for cold-boot-origin sandboxes | same sandbox back — memory resume (~1.2 s, processes intact) or cold boot (~2–3 s, processes restart) | pausing work, saving compute |
-| [`archive`](sandboxes.md#archive) | the stopped VM's whole directory (disk + stop snapshot) to cold storage | same sandbox, auto-unarchived on `start`/`resume`/inbound HTTP | stopped for days, keep it cheap |
-| `backup` → `restore-from-backup` | disk of a **running** sandbox, copied off-host | same sandbox cold-booted on a fresh host | host loss, disaster recovery |
-| `snapshot` → `restore` | disk at a point in time (no memory) | same sandbox rolled back | checkpoints, undo |
-| `clone` | an existing snapshot | **new** sandbox from that snapshot | duplicate a prepared box |
-| `fork` | snapshot + clone in one call | **new** sandbox beside the still-running parent | branch a live workspace |
+| Operation | You get | Use when |
+|---|---|---|
+| [`stop` / `start`](sandboxes.md) | the same sandbox back, memory and processes intact where possible | pause work, save compute |
+| [`archive`](sandboxes.md#archive) | the same sandbox, restored on next `start` | stopped for days, keep it cheap |
+| `backup` → `restore-from-backup` | the same sandbox on a fresh host | host loss, disaster recovery |
+| `snapshot` → `restore` | the sandbox rolled back to a point in time | checkpoints, undo |
+| `clone` | a **new** sandbox from a snapshot | duplicate a prepared box |
+| `fork` | a **new** sandbox beside the running parent | branch a live workspace |
 
-Snapshots capture disk only. Restores, clones, and forks cold-boot — daemons, open sockets, and `/tmp` do not survive. Memory survives only the stop path, archives, and stateful template captures.
-
-## Spawn warm sandboxes from a template
-
-For sandboxes that come up warm — processes already running, memory included — build a [template](templates.md) with stateful capture. The builder captures the live sandbox once your readiness check passes, and new sandboxes fork that image.
-
-## Handle limits and errors
-
-| Operation | Limits & errors |
-|---|---|
-| `snapshot` | small rootfs ~0.2 s, 8 GiB 80–90 s. Past 180 s: `202 { state: "in_progress" }` — poll the list. Rate limit: burst of 5 per sandbox, then 1/s, then `429` |
-| `clone` / `fork` | fork reaches a running child in ~3.5 s. Full host: `503` with `code: "capacity"`. A fork that `503`s has taken its snapshot — `clone` from the `snapshot_id` in the error body once capacity frees |
-| `backup` | concurrent call: `409` |
-| `restore-from-backup` | never backed up: `409`. No host with capacity: `503` |
-| Backup progress | `GET /v1/sandboxes/:id` — `backupState` (`none \| pending \| completed \| error`), `backupSizeBytes`, `lastBackupAt` |
+Only `stop`/`start` and `archive` keep memory and running processes; the rest start from the disk alone, so processes restart and `/tmp` doesn't survive.
 
 ## See also
 

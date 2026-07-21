@@ -6,58 +6,13 @@ description: Who did what in your organization, and when.
 
 The audit log records what happens in your organization — who did it, what it touched, and when. Read it in the dashboard's [Audit tab](https://platinum.dev/dashboard#audit) or with `GET /v1/audit`.
 
-Only org owners and admins can read the log; everyone else gets `403`. An API key works only if an owner or admin created it and it has full `*` scope — resource-scoped keys are denied. See [API keys](api-keys.md).
+Only org owners and admins can read the log; everyone else gets `403`.
 
 ## Query the log
-
-No SDK or CLI method wraps the audit log — use the raw-request escape hatch.
-
-```ts
-import { Platinum } from "@platinum-dev/sdk";
-
-const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
-
-const page = await client.request("GET", "/v1/audit", undefined, {
-  query: { action: "sandbox.", status: "denied", limit: 100, offset: 0 },
-});
-```
-
-```python
-import os
-from platinum import Platinum
-
-client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
-
-page = client.request("GET", "/v1/audit",
-                  query={"action": "sandbox.", "status": "denied", "limit": 100})
-```
 
 ```bash
 curl -s "$PT_API_URL/v1/audit?action=sandbox.&status=denied&limit=100" \
   -H "Authorization: Bearer $PT_TOKEN"
-```
-
-The response is a page of rows plus an offset envelope:
-
-```jsonc
-// 200
-{
-  "rows": [
-    {
-      "id": "aud_01K…",
-      "action": "sandbox.create",
-      "resourceType": "sandbox",
-      "resourceId": "sbx_01K…",
-      "actorEmail": "dev@acme.com",
-      "actorType": "user",
-      "status": "ok",
-      "ip": "203.0.113.7",
-      "metadata": {},
-      "createdAt": "2026-07-07T09:30:00.000Z"
-    }
-  ],
-  "total": 1234, "offset": 0, "limit": 100, "has_more": true
-}
 ```
 
 ### Event fields
@@ -87,8 +42,6 @@ Some system rows have `null` `actorType` / `status` / `source`; the `status=ok` 
 | `status` | `ok` \| `denied` \| `error` |
 | `since` / `until` | Timestamp bounds (ISO-8601) |
 | `limit` / `offset` | Pagination — `limit` 1–200, default 50 |
-
-There is no export endpoint; page through with `limit` / `offset`. Full schema: [API reference](/docs/api).
 
 ## What's recorded
 

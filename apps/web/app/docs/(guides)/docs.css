@@ -595,3 +595,62 @@
   max-width: 100%;
   height: auto;
 }
+
+/* Expandable long tables (lib/remark-expandable-tables + ExpandableTable).
+   Collapsed by default: clip to a peek height so the last row fades + blurs
+   out, with a centered down-chevron to expand. Themed via the fd tokens for
+   both the night and showroom finishes. */
+.pt-xtable {
+  position: relative;
+}
+.pt-xtable-clip {
+  position: relative;
+}
+.pt-xtable.is-collapsed .pt-xtable-clip {
+  max-height: 20rem;
+  overflow: hidden;
+}
+/* Fade + slight blur over the last visible row while collapsed. */
+.pt-xtable.is-collapsed .pt-xtable-clip::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 5rem;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--color-fd-background) 92%);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 65%);
+  mask-image: linear-gradient(to bottom, transparent, #000 65%);
+}
+/* Centered chevron toggle. */
+.pt-xtable-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 2rem;
+  margin-top: 0.15rem;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+.pt-xtable-toggle:hover {
+  color: var(--color-fd-foreground);
+}
+.pt-xtable-chev {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-0.15em) rotate(45deg); /* points down */
+  transition: transform 0.2s ease;
+}
+.pt-xtable.is-open .pt-xtable-chev {
+  transform: translateY(0.1em) rotate(-135deg); /* points up */
+}

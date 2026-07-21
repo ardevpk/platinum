@@ -6,6 +6,8 @@ description: "Create, list, rename, stop/start, resize, archive, and delete sand
 
 A sandbox is one isolated microVM, created from a [template](templates.md). Manage sandboxes in the [dashboard](https://platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
 
+Sandboxes are persistent by default: stopping one keeps its disk and spec, and `start` brings it back. A sandbox is removed only when you delete it, or automatically for `ephemeral` ones. See [Lifecycle](#lifecycle).
+
 ## Create
 
 ```ts
@@ -33,7 +35,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -d '{"template":"pt-base","cpu":2,"ram_mb":1024,"type":"ephemeral"}'
 ```
 
-The example uses the fields you reach for most:
+Common create fields:
 
 | Field | Default | What it does |
 |---|---|---|
@@ -45,51 +47,40 @@ The example uses the fields you reach for most:
 | `region` | template's, else any | Where to place the sandbox — [regions](regions.md) |
 | `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB) echoed back on reads |
 
-Every option — type, default, validation rule — lives in the reference for the surface you call:
+Full options, with types and validation rules, are in the reference for whichever you use:
 
 - TypeScript: [`sandboxes.create` options](sdk/typescript.md#sandboxescreate)
 - Python: [`sandboxes.create` kwargs](sdk/python.md#sandboxescreate)
 - Raw HTTP: [`POST /v1/sandboxes`](/docs/api)
 
-The create errors worth handling in code — the [API reference](/docs/api) has the full set per endpoint:
-
-| Status | When |
-|---|---|
-| 402 | `insufficient_credits` — org prepaid balance at zero ([billing](billing.md)) |
-| 404 | template not found (includes another org's private template) |
-| 409 | template not `ready` · `name_taken` · volume not `available` |
-| 429 | org sandbox cap · too many creates in flight · per-IP spawn rate limit |
-
 ## Lifecycle
 
-| State | Meaning |
+| State | What it means |
 |---|---|
-| `provisioning` | first boot in progress |
-| `starting` · `resuming` · `unarchiving` · `restoring` | coming up |
-| `running` | reachable, exec works |
-| `stopping` · `stopped` | frozen to disk |
-| `archiving` · `archived` | in cold storage, local disk freed |
-| `failed-start` | didn't come up; `start` retries if it ran before |
-| `deleted` | gone — 404 on GET, hidden from every list |
+| `pending` | The create request has been accepted and the sandbox is queued; its first boot has not started. This is the earliest lifecycle state, before `provisioning`. |
+| `provisioning` | The sandbox is booting for the first time and is not reachable yet. It becomes `running` on success, or `failed-start` if it cannot come up. |
+| `starting` | A stopped sandbox is coming back up. It becomes `running` once it is reachable. |
+| `resuming` | The sandbox is coming up from a point-in-time snapshot, as part of a `restore`, `clone`, or `fork`. Snapshots capture disk only, so this is a cold boot and running processes do not carry over. |
+| `unarchiving` | An archived sandbox is being pulled back from cold storage before it starts. |
+| `restoring` | The sandbox is being restored from a filesystem backup, cold-booting the backed-up disk. This also runs automatically to recover a sandbox after its host is lost. |
+| `running` | The sandbox is live and accepting commands, code execution, and file operations. Snapshots are taken from this state. |
+| `stopping` | The sandbox is shutting down and writing its state to disk. It becomes `stopped`. |
+| `stopped` | The sandbox is frozen to disk. Its filesystem is preserved, and `start` brings it back. |
+| `archiving` | A stopped sandbox's disk is being moved to cold storage. It becomes `archived`. |
+| `archived` | The sandbox's disk is held in cold storage and its local disk is freed. `start` restores it. |
+| `failed-start` | The sandbox did not come up. If it had run before, `start` retries it. |
+| `deleted` | The sandbox and its disk have been torn down. This is a final state; the record is retained only for [audit](audit.md). |
 
 Only `running` bills compute. `stopped` bills local storage; `archived` bills nothing. See [billing](billing.md).
 
-### Auto-lifecycle
+### Retention
 
-`type` picks the defaults. Explicit `auto_*` values in the create body always win, including `0`:
+`type` sets when a sandbox auto-stops, auto-archives, and auto-deletes. These are only the defaults: pass `auto_stop_minutes`, `auto_archive_days`, or `auto_delete_days` at create to override any of them (`0` disables one). The `ephemeral` row below is just a preset of those fields.
 
-| `type` | `auto_stop_minutes` | `auto_archive_days` | `auto_delete_days` |
+| `type` | idle → stop | stopped → archive | stopped → delete |
 |---|---|---|---|
-| `persistent` (default) | 0 (never) | 7 | 0 (never) |
-| `ephemeral` | 15 | 7 | 30 |
-
-- `auto_stop_minutes` — stop a `running` sandbox after it sits idle this long.
-- `auto_archive_days` — archive it after this many days `stopped`.
-- `auto_delete_days` — delete it this many days after it was stopped.
-
-The delete clock runs from the stop, not the archive: with `auto_archive_days: 7, auto_delete_days: 30`, deletion happens 30 days after the stop. Every start resets the idle window.
-
-Activity is any request that reaches the sandbox: exec, run-code, every file operation, `GET /:id/metrics`, the terminal, and HTTP through an exposed port. A dashboard polling metrics keeps a sandbox alive indefinitely. Plain `GET /:id` does not count.
+| `persistent` | never | 7 days | never |
+| `ephemeral` | 15 min | 7 days | 30 days |
 
 ## List
 
@@ -108,7 +99,7 @@ for s in client.sandboxes.iter(state="running"):
 curl "$PT_API_URL/v1/sandboxes?state=running&limit=100" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Query params: `state` (filter), `limit` (default 50, max 200), `offset`, and `paginated=true` for a `{ rows, total, offset, limit, has_more }` wrapper — the SDKs always use it. Results are org-scoped. Deleted sandboxes never appear.
+Query params: `state`, `limit` (default 50, max 200), `offset`, and `paginated=true`. Results are org-scoped.
 
 ## Get
 
@@ -126,11 +117,9 @@ sbx = client.sandboxes.connect("sbx_01K…")
 curl "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The row carries the spec and state, plus `region`, `internalIp`, `exposedPorts`, `metadata`, `backupState` / `lastBackupAt`, `errorMessage`, and timestamps. `agent_ready` reports whether the sandbox is reachable: `true`, `false`, or `null` (unknown). Live gauges and billing counters live at `GET /:id/metrics` and `GET /:id/usage` (`sbx.metrics()`, `sbx.usage()`; `pt sandbox metrics $SBX`).
+Live metrics and usage are separate endpoints: `GET /:id/metrics` and `GET /:id/usage`.
 
 ## Rename
-
-`PATCH /v1/sandboxes/:id` updates `name`:
 
 ```ts
 await sbx.rename("ci-runner-2");
@@ -144,8 +133,6 @@ sbx.rename("ci-runner-2")
 curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name":"ci-runner-2"}'
 ```
-
-`null` or `""` clears the name. Collisions return `409 name_taken`.
 
 ## Stop and start
 
@@ -164,7 +151,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Aut
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`stop` writes a memory snapshot where possible, and `start` resumes it with processes intact. `start` on an `archived` sandbox unarchives it first. It retries a `failed-start` sandbox that has run before, and returns `402 insufficient_credits` on an empty org balance. `/pause` and `/resume` are near-aliases of stop/start — but point retry logic at `/start`, since `/resume` rejects `failed-start` with `409`.
+`stop` saves memory where it can, so `start` resumes with processes intact. `start` also unarchives an `archived` sandbox first.
 
 ## Resize
 
@@ -181,7 +168,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" -H "Authorization: Bearer $P
   -H "Content-Type: application/json" -d '{"cpu":4,"ram_mb":8192,"disk_gb":8}'
 ```
 
-Only `stopped` and `failed-start` sandboxes resize — anything else returns `409 sandbox_not_resizable`. Ranges match create, and template minimums are re-enforced. A same-size request on a stopped box returns `400 no_change`. `disk_gb` can only grow (`400 disk_shrink_unsupported`). Resize discards the stop snapshot and cold-boots at the new size: the disk survives, in-memory state does not.
+Resize a `stopped` sandbox. `disk_gb` can only grow, and the resize cold-boots at the new size: the disk survives, in-memory state does not.
 
 ## Delete
 
@@ -197,11 +184,11 @@ sbx.delete()
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Delete is asynchronous: the call returns immediately, and the sandbox and its disk are torn down in the background. The row is soft-deleted, so [audit](audit.md) history is preserved. `POST /v1/sandboxes/sweep-failed` bulk-deletes all `failed-start` sandboxes in your org.
+Delete is asynchronous: it returns right away and tears down the sandbox and its disk in the background.
 
 ## Archive
 
-`POST /:id/archive` moves a `stopped` sandbox to cold storage; `start` restores it:
+Move a `stopped` sandbox to cold storage:
 
 ```ts
 await sbx.archive();
@@ -218,9 +205,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bearer $
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Archiving frees the local disk. Any state other than `stopped` returns `409`. `auto_archive_days` runs the same path automatically. While `archived`, nothing bills — no compute, no storage ([billing](billing.md)).
-
-There is no separate unarchive endpoint: `start` (or `resume`) is the restore. How long it takes depends on the archive size.
+Archiving frees the local disk, and an `archived` sandbox bills nothing. `start` restores it; there's no separate unarchive endpoint.
 
 ## Snapshot and fork
 

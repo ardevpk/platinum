@@ -113,9 +113,9 @@ curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=10
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`ready` fires once when watching starts — only later changes are reported. A `heartbeat` follows each poll. The stream ends after `max_seconds`; reconnect to keep watching.
+`ready` fires once, when the baseline is armed; only changes after that are reported. The stream ends after `max_seconds`, so reconnect to keep watching.
 
-Deletions aren't detected, and a change can be missed if it lands in the same second as a poll — treat the stream as best-effort. Consume it server-side: a browser `EventSource` can't send the auth header, and `/files/watch` takes no token.
+It's best-effort: deletions aren't reported, and a change in the same second as a poll can slip by. Consume it server-side, since a browser `EventSource` can't send the auth header.
 
 ## Limits
 
@@ -125,9 +125,9 @@ Deletions aren't detected, and a change can be missed if it lands in the same se
 | Download (`GET /files`) | 256 MiB per request |
 | RPC replies (stat, list, find, grep) | 16 MiB per call |
 
-Uploads over 16 MiB fail partway through, even though the request is accepted. Writes over 128 MiB are rejected up front (`413 payload_too_large`). Every write replaces the whole file — there's no append, so you can't upload one path in chunks. For bigger files, download them inside the sandbox with `wget`/`curl` via [exec](exec.md), or stage them on a [volume](volumes.md).
+Every write replaces the whole file, with no append, so a single path can't be uploaded in chunks. For files past the upload limit, fetch them from inside the sandbox with `wget`/`curl` via [exec](exec.md), or stage them on a [volume](volumes.md).
 
-Every file call resets the auto-stop idle timer — steady file traffic keeps an ephemeral sandbox alive.
+File calls reset the auto-stop idle timer, so steady traffic keeps an ephemeral sandbox alive.
 
 ## Reference
 

@@ -4,9 +4,9 @@ title: Volumes
 description: Persistent disks — create once, attach to sandboxes, keep data across sandbox lifecycles.
 ---
 
-A volume is a persistent disk that outlives any sandbox. Create it once, attach it to a sandbox, and the data stays when the sandbox is gone. A volume attaches to one sandbox at a time.
+A volume is a persistent disk that outlives any sandbox. A sandbox reads and writes a mounted volume like any local directory, and the contents persist independently of the sandbox lifecycle. Use volumes to keep datasets, model weights, build caches, or application state across sandboxes: create a volume once, attach it, and reuse it instead of re-uploading. Manage volumes in the [dashboard](https://platinum.dev/dashboard#volumes) or via the API.
 
-A volume lives on one host. It attaches only to sandboxes on that host, and [snapshots and backups](snapshots.md) never capture volume data. If the host is lost, so is the volume.
+A volume attaches to one sandbox at a time and lives on a single host, so it attaches only to sandboxes on that host. [Snapshots and backups](snapshots.md) never capture volume data, and a volume isn't replicated: if its host is lost, so is the volume.
 
 ## Create a volume
 
@@ -59,7 +59,7 @@ sbx = client.sandboxes.create(template="pt-base", volume_ids=[vol["id"]],
 
 ## Hot-attach to a running sandbox
 
-Attach returns once the volume is mounted, about a second later.
+Attach returns once the volume is mounted.
 
 ```ts
 await client.volumes.attach("vol_…", "sbx_01K…", { mountPath: "/mnt/cache" });
@@ -102,26 +102,3 @@ curl -sS -X POST "$PT_API_URL/v1/volumes/vol_…/detach" -H "Authorization: Bear
 ```
 
 Delete refuses while a volume is attached — detach first. Delete removes the data for good. The record is kept for `include_deleted` listings, but the data is not recoverable.
-
-## Manage volumes in the dashboard
-
-The [Volumes tab](https://platinum.dev/dashboard#volumes) lists volumes with live state and covers create, detach, and delete. The sandbox create form offers available volumes to attach. The tab appears only when volumes are enabled for your org.
-
-## Limits and scopes
-
-| | |
-|---|---|
-| State flow | `pending` → `available` ⇄ `attached` → `deleted` |
-| Size | 1–500 GB, fixed at create |
-| Attach model | One sandbox at a time, same host only |
-| Isolation | Every endpoint is org-scoped — volumes outside your org are invisible |
-| Feature gate | Volumes can be disabled per deployment; then every `/v1/volumes` route returns `404` |
-| API key scopes | `volumes:read` / `volumes:write` — see [API keys](api-keys.md) |
-
-| Status | When |
-|---|---|
-| `404` | Volume or sandbox not in your org — or volumes disabled for the deployment |
-| `409` | Volume not `available`, sandbox not `running`, the two are on different hosts, or the volume is already attached |
-| `207` | Create succeeded but auto-attach failed — the volume is `available`, and `auto_attach` says why. Call `/attach` when ready |
-| `503` | No capacity to place the volume |
-| `504` | The volume operation didn't finish in time |
