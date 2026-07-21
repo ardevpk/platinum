@@ -1,14 +1,14 @@
 ---
 icon: KeyRound
 title: API keys & auth
-description: Bearer API keys — minting, scopes, expiry, and revocation for every /v1 call.
+description: "Bearer API keys: minting, scopes, expiry, and revocation."
 ---
 
-API keys authenticate every `/v1` call. Each key is scoped to your org and sees only that org's resources.
+API keys authenticate every API call. Each key is scoped to your org and sees only that org's resources.
 
 ## Authenticate
 
-Send your key as a bearer token on every request.
+Send your key as a bearer token in the `Authorization` header on every request, never a `?token=` query param. The one exception is the [`/terminal` WebSocket](terminal.md), where browsers can't set headers.
 
 | Credential | Form | Used by |
 |---|---|---|
@@ -39,7 +39,7 @@ curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/me
 
 ## Create a key
 
-Mint from the dashboard → [API keys](https://platinum.dev/dashboard#apikeys), the CLI, or `POST /v1/auth/api-keys`. The SDKs don't manage keys.
+Mint from the dashboard → [API keys](https://platinum.dev/dashboard#apikeys), the CLI, or `POST /v1/auth/api-keys`.
 
 ```bash
 pt key create --name ci-bot --scope "sandboxes:*" --expires-in 90
@@ -85,7 +85,7 @@ Scopes limit what a key can touch. Only user-minted keys carry them — dashboar
 
 List the full scope model with `pt key scopes`.
 
-## List, revoke, rotate
+## List and revoke
 
 | Operation | Endpoint | CLI |
 |---|---|---|
@@ -94,25 +94,8 @@ List the full scope model with `pt key scopes`.
 
 List rows carry `id`, `prefix`, `name`, `scopes`, `createdAt`, `lastUsedAt`, `expiresAt`, and `revokedAt` — never the token. The `prefix` is the leading part of the key, shown so you can tell keys apart.
 
-There is no rotate endpoint: mint a new key, move traffic over, then revoke the old one. Revocation is immediate — the next request with a revoked key fails.
+To rotate a key, mint a new one, move traffic over, then revoke the old one. Revocation is immediate: the next request with a revoked key fails.
 
 Keys belong to the org, so any member can list, mint, and revoke them. Every mint and revocation lands in the [audit log](audit.md) as `apikey.created` / `apikey.revoked`.
-
-## Errors
-
-A request outside a key's scopes fails:
-
-```json
-403 { "code": "insufficient_scope", "required": "sandboxes:write" }
-```
-
-| Status | When |
-|---|---|
-| `400` | `bad_scope` — unknown resource or malformed scope at mint |
-| `401` | `unauthorized` — revoked or expired key |
-| `403` | a scoped key on `GET /v1/me` (the SDKs' `me()` included) |
-| `308` | `/v1/api-keys` redirects to `/v1/auth/api-keys` — use the canonical path |
-
-Auth goes in the `Authorization` header, never a `?token=` query param. The sole exception is the [`/terminal` WebSocket](terminal.md), where browsers can't set headers.
 
 Full request/response shapes: [API reference](/docs/api).

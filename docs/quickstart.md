@@ -8,22 +8,24 @@ Platinum runs untrusted and AI-generated code in hardware-isolated sandboxes. Ea
 
 Three ways in: [TypeScript](sdk/typescript.md) and [Python](sdk/python.md) SDKs, the [REST API](/docs/api), and the [`pt` CLI](cli.md).
 
-## Get an API token
+## Generate an API token
 
-Mint a token in **[the dashboard](https://platinum.dev/dashboard#apikeys)** → **API Keys**, or run `pt login` (mints via browser into your OS keychain).
+Grab one from **[the dashboard](https://platinum.dev/dashboard#apikeys)** → **API Keys**, or run `pt login`.
 
 ```bash
 export PT_API_URL=https://api.platinum.dev
 export PT_TOKEN=pt_live_…
 ```
 
-Tokens are org-scoped; every call sends `Authorization: Bearer <token>`. Scopes and expiry: [API keys](api-keys.md).
-
 ## Install an SDK
 
-```bash
+```ts
 npm install @platinum-dev/sdk
+```
+```python
 pip install platinum-sdk
+```
+```bash
 npm install -g @platinum-dev/cli
 ```
 
@@ -64,8 +66,6 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/exec \
   -d '{"cmd":["uname","-a"]}' | jq -r .result.stdout
 ```
 
-Slow boots return `state: "provisioning"` — poll `GET /v1/sandboxes/:id`. Timeouts and errors: [below](#details).
-
 ## Run code
 
 `run-code` is a one-call interpreter: pass code, get stdout, stderr, and exit code back.
@@ -85,31 +85,6 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/run-code \
   -d '{"code":"import math; print(math.pi)","lang":"python"}'
 ```
 
-Supported `lang`: `python` (default), `node`, `bash`, `sh` — caveats [below](#details). Details: [exec](exec.md).
-
-## Expose a port
-
-Start a server, then publish its port to a public URL (this example needs a template with `python3`).
-
-```ts
-await sbx.exec(["sh", "-c",
-  "cd /tmp && echo hi > index.html && setsid python3 -m http.server 8000 >/tmp/srv.log 2>&1 </dev/null &"]);
-const { url, token } = await sbx.expose(8000);
-console.log(url);
-```
-
-```python
-sbx.exec(["sh", "-c",
-  "cd /tmp && echo hi > index.html && setsid python3 -m http.server 8000 >/tmp/srv.log 2>&1 </dev/null &"])
-print(sbx.expose(8000)["url"])
-```
-
-```bash
-curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/expose \
-  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"port":8000}'
-```
-
 ## Clean up
 
 Delete the sandbox when you're done.
@@ -126,20 +101,6 @@ sbx.delete()
 curl -sS -X DELETE $PT_API_URL/v1/sandboxes/$SBX \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
-
-## Details
-
-| Topic | Behavior |
-|---|---|
-| Disk | Files persist across stop and start. For longer-lived state, see [snapshots](snapshots.md). |
-| Create wait | The API holds the create request up to 30 s (`wait_timeout_ms`, max 60 s). The SDK `waitForRunning` / `wait_for_running` waits 60 s. |
-| Create errors | **404** template not found · **409** template not ready or `name_taken` · **503** no capacity — retry with backoff. |
-| `bash` / `sh` | Both run through `bash` — even `lang: "sh"` needs bash in the template. |
-| Missing interpreter | On `pt-base`, `run-code` exits `127` with empty stdout and stderr — no error message. |
-| Preview URL | Format: `https://<port>-<id>.sbx.platinum.dev/`. |
-| URL token | Private URLs carry a token as `?t=…` (also returned as `token`). Public exposures don't. |
-| Expose at create | `expose: [{ port: 8000, public: true }]`, max 8; read via `sbx.exposedUrl(8000)` / `sbx.exposed_url(8000)`. |
-| Port readiness | `waitForRunning` waits for `state=running`, not for a port to start listening. |
 
 ## Next
 

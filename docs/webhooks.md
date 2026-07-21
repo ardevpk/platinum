@@ -4,7 +4,7 @@ title: Webhooks
 description: HMAC-signed lifecycle events pushed to your endpoints.
 ---
 
-Webhooks push org events to your endpoint as signed HTTP `POST`s — [sandbox](sandboxes.md) lifecycle, [template](templates.md) builds, and [billing](billing.md) alerts. Manage them in the [dashboard](https://platinum.dev/dashboard#webhooks) or with the API below.
+Webhooks push org events to your endpoint as signed HTTP `POST`s, so your app reacts to [sandbox](sandboxes.md) lifecycle, [template](templates.md) builds, and [billing](billing.md) alerts instead of polling for them. Manage them in the [dashboard](https://platinum.dev/dashboard#webhooks) or with the API below.
 
 ## Create a webhook
 
@@ -50,7 +50,7 @@ x-pt-signature:           sha256=<hex>
 }
 ```
 
-The body is always `{ event, org_id, ts, data }`. There is no timestamp header. For replay protection, compare the `ts` field against your clock.
+Every delivery has this shape; `data` holds the event-specific fields.
 
 ## Verify the signature
 
@@ -99,7 +99,7 @@ client.webhooks.deliveries(wh["id"], status="failed")
 client.webhooks.retry_delivery(wh["id"], "whd_01K…")
 ```
 
-`GET /v1/webhooks/:id/deliveries` returns `{ rows, total, offset, limit, has_more }`. Each row includes `event`, `payload`, `status`, `attempt`, `response_code`, `response_body_sample` (first 500 chars), `error_message`, `next_retry_at`, `finished_at`. Manual retry resets the attempt counter and revives `dead_letter` rows. Only `failed`/`dead_letter` deliveries are retryable.
+`deliveries` lists each attempt with its `status`, `response_code`, and error. Manual retry resets the attempt counter and revives `dead_letter` rows; only `failed`/`dead_letter` deliveries are retryable.
 
 ## List, update, test, delete
 
@@ -123,9 +123,9 @@ pt webhook test wh_01K…
 pt webhook rm wh_01K…
 ```
 
-`PATCH /v1/webhooks/:id` takes any of `enabled`, `url`, `events`. `enabled: false` pauses delivery without losing the subscription. There is no `GET /v1/webhooks/:id` — use the list.
+`enabled: false` pauses delivery without losing the subscription.
 
-`POST /v1/webhooks/:id/test` returns `202 { "delivery_id": "whd_…" }`. It delivers `x-pt-event: ping` with payload `{ "test": true, "webhook_id": "wh_…", "message": "Platinum webhook test event" }` — same HMAC, same retries. Poll deliveries for the result.
+`test` fires a synthetic `ping` event through the real delivery path (same signing and retries), so you can verify your endpoint end-to-end without waiting for a real event. Check its deliveries for the result.
 
 Full request/response shapes: [API reference](/docs/api).
 
@@ -152,7 +152,7 @@ Patterns like `"sandbox.*"` are rejected with 400. `ping` is sent only by the te
 | `events` | Optional. Defaults to `["*"]`. |
 | `secret` | Optional. Bring your own, ≥16 chars; generated if omitted. |
 
-Cap: **20 webhooks per org** — the 21st create returns 409.
+Cap: **20 webhooks per org**; the 21st create is rejected.
 
 ## Use a public URL
 
