@@ -28,7 +28,7 @@ Validated against the compatibility endpoint's control-plane and toolbox handler
 | Capability | Status | Notes |
 |---|---|---|
 | Create, get, list, delete | Supported | List returns `{ items, nextCursor, total }` |
-| Start / stop / pause / resume | Supported | |
+| Start / stop / pause | Supported | |
 | Resize (CPU / memory / disk) | Supported | |
 | Auto-stop timer | Supported | Minute granularity |
 | Auto-archive / auto-delete timers | Supported | Rounded up to Platinum's day granularity |
@@ -38,9 +38,8 @@ Validated against the compatibility endpoint's control-plane and toolbox handler
 | Preview URL | Supported | Returns `url` + `token` |
 | Foreground command execution | Supported | Output buffered (returned on completion), not streamed live |
 | Code execution | Supported | Text output only — chart artifacts are empty; `argv` and env overrides are rejected |
-| Files: list, read, write, stat, mkdir, delete, find | Supported | Bulk upload/download included (≤ 64 paths, ≤ 128 MiB per batch) |
+| Files: list, read, write, stat, mkdir, delete, find | Supported | Bulk upload and download included; a bulk download takes up to 64 paths and 128 MiB |
 | Rename / move files | Unsupported | |
 | Background / reconnectable sessions, PTY | Unsupported | |
 | Git, LSP, GUI (computer-use) automation | Unsupported | |
 | Snapshot management, volumes, image builds | Unsupported | Rejected at create |
-| Object storage | Unsupported | |

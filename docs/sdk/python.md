@@ -12,7 +12,7 @@ description: The typed Python client for Platinum sandboxes, sync and async.
 pip install platinum-sdk
 ```
 
-Python 3.9+, fully typed (PEP 561), one dependency (`httpx`). Use it server-side; never ship an API key into browser or app code.
+Python 3.9+, fully typed (PEP 561), one dependency (`httpx`). Use it server-side.
 
 ## Quickstart
 
@@ -34,26 +34,9 @@ sbx.sh("echo $HOME && ls /")
 sbx.delete()
 ```
 
-`Platinum` is also a context manager (`with Platinum() as client: ...`) that closes the HTTP client on exit.
-
 ## Client
 
-| Argument | Env fallback | Default |
-|---|---|---|
-| `token` | `PT_TOKEN` | required (raises `ValueError` when absent) |
-| `api_url` | `PT_API_URL` | `http://127.0.0.1:3000` |
-| `timeout` | | `60.0` seconds per request |
-| `transport` | | inject an `httpx` transport (e.g. `httpx.MockTransport` in tests) |
-
-Set `api_url` explicitly outside local dev; the default targets `127.0.0.1:3000`. The client makes one attempt per call and does not retry, so a 429 or a failed create is raised, not swallowed. Back off with `RateLimitError.retry_after_seconds`.
-
-| Method | Returns |
-|---|---|
-| `client.me()` | identity and role of the token |
-| `client.regions.list()` | regions that can place a sandbox now ([regions](../regions.md)) |
-| `client.health.check()` | API health |
-| `client.request(method, path, *, json=, query=, content=, raw=, timeout=)` | escape hatch for unwrapped endpoints; parsed JSON, or `bytes` with `raw=True` |
-| `client.close()` | close the HTTP client |
+`timeout` bounds each request, 60 seconds by default.
 
 ## Async
 
@@ -87,11 +70,9 @@ sbx = client.sandboxes.create(
 )
 ```
 
-Keyword arguments: `template` or `image`, `type`, `region`, `name`, `cpu`, `ram_mb`, `disk_gb`, `gpus`, `env`, `env_vars`, `volume_ids`, `ssh_keys`, `language`, `auto_stop_minutes`, `auto_archive_days`, `auto_delete_days`, `metadata`, `expose`, `wait_for_running`, `wait_timeout_ms`. Defaults match the [TypeScript reference](typescript.md#create-options).
+Lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `metadata` are accepted too. A first inline build can outlast the default wait, so raise `wait_timeout_ms` for it. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
 
-`wait_for_running=True` holds the request open until the sandbox is running (no client polling). Passing `wait_timeout_ms` implies the wait; raise it for first-time inline image builds, which take longer.
-
-Each `expose` entry is `{"port": int, "public": bool, "ttl_seconds": int?}` (up to 8). The URLs fold into the create response, reachable via `sbx.exposed_url(port)`.
+Each `expose` entry is `{"port": int, "public": bool}`, and the URLs come back on the create response via `sbx.exposed_url(port)`.
 
 **Find and list:**
 
@@ -136,8 +117,6 @@ sbx.run_code("print(sum(range(10)))")  # lang defaults to the sandbox language
 | `exec(cmd, timeout_ms=30_000)` | argv list or string, returns `ExecResult` |
 | `sh(script, timeout_ms=30_000)` | sugar for `exec(["sh", "-c", script])` |
 | `run_code(code, lang=None, timeout_ms=30_000)` | `lang`: `python`, `bash`, `node`, or `sh`; defaults to the create-time `language` |
-
-`ExecResult` has `stdout` and `stderr` (always `str`), `exit_code`, and `error`; `run_code` also fills `duration_ms` and `lang`. `.check()` raises when `exit_code` is nonzero.
 
 ### Files
 
@@ -216,19 +195,39 @@ sbx = client.sandboxes.create(image=image, wait_for_running=True, wait_timeout_m
 result = image.build(client, name="my-agent")
 ```
 
-Base factories: `from_image(ref)`, `from_python_image`, `from_node_image`, `from_bun_image`, `from_ubuntu_image`, `from_debian_image`, `from_alpine_image`. Chain steps: `env(key, value)`, `workdir(path)`, `user(user)`, `run_cmd(cmd)`, `pip_install(pkgs)`, `npm_install(pkgs)`, `apt_install(pkgs)`, `copy(src, dst, mode=None)` (inline, up to 256 KiB), `entrypoint(cmd)`, `ready_cmd(cmd)`.
+Start from `from_image()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, and Alpine. From there, chain steps to set environment variables, the working directory, and the user, install packages with pip, npm, or apt, copy in local files, and set the entrypoint. Full guide: [declarative builder](../declarative-builder.md).
 
-`build(client, name, version="1.0.0", wait_ms=300_000)` polls until the build finishes. `wait_ms=0` returns immediately; an expired wait raises `PlatinumTimeoutError` while the build continues server-side. Manage built templates with `client.templates.list()`, `get(id)`, and `delete(id)`.
+`build()` waits until the build finishes. Pass `wait_ms=0` to skip the wait and check on it later.
 
-## Webhooks and volumes
+## Other client methods
 
-**Webhooks** ([webhooks](../webhooks.md)): `client.webhooks.create(url, secret=None, events=None)`, `list`, `update(id, enabled=, url=, events=)`, `delete`, `test(id)`, `deliveries(id, status=, limit=, offset=)`, `retry_delivery(id, delivery_id)`.
-
-**Volumes** ([volumes](../volumes.md)): `client.volumes.create(size_gb=, mount_path=, sandbox_id=)`, `list(include_deleted=False)`, `get`, `delete`, `attach(id, sandbox_id, mount_path=)`, `detach(id)`.
+| Method | |
+|---|---|
+| `client.volumes` | `create` / `list` / `get` / `delete` / `attach` / `detach` (see [volumes](../volumes.md)) |
+| `client.webhooks` | `create` / `list` / `update` / `delete` / `test` / `deliveries` / `retry_delivery` (see [webhooks](../webhooks.md)) |
+| `client.regions.list()` | Regions that can place a sandbox now |
+| `client.me()` | Identity and role of the current token |
+| `client.health.check()` | API health |
+| `client.request(method, path, ...)` | Low-level escape hatch for any endpoint, with typed errors and timeouts |
+| `client.close()` | Close the HTTP client |
 
 ## Errors
 
-Every SDK exception subclasses `PlatinumError`, which carries `.status`, `.body`, and `.code` (the API's machine-readable code, also folded into `str(err)`). Catch the subclasses you care about: `ValidationError`, `AuthenticationError`, `ForbiddenError`, `NotFoundError`, `ConflictError`, `RateLimitError`, `ServerError`, `PlatinumTimeoutError`, `PlatinumConnectionError`.
+Every SDK exception subclasses `PlatinumError`, which carries `.status`, `.body`, and `.code` (the API's machine-readable code, also folded into `str(err)`).
+
+| Error | Raised when |
+|---|---|
+| `ValidationError` | The request was rejected as invalid |
+| `AuthenticationError` | The key is missing, invalid, or revoked |
+| `ForbiddenError` | The key lacks the scope for that call |
+| `NotFoundError` | The sandbox, template, or volume does not exist |
+| `ConflictError` | The resource is in the wrong state for the call |
+| `RateLimitError` | Too many requests, back off with `.retry_after_seconds` |
+| `ServerError` | The API failed |
+| `PlatinumTimeoutError` | A client deadline or a wait helper expired |
+| `PlatinumConnectionError` | The connection failed, with the original error on `__cause__` |
+
+The SDK does not retry, so handle `RateLimitError` yourself.
 
 ```python
 import time
