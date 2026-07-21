@@ -2022,7 +2022,12 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
                     h(RowMenu, {
                       s, running,
                       onFiles: setFilesFor, onSnaps: setSnapsFor, onPorts: setPortsFor,
-                      onFork: (x) => act(x.id, 'fork'), onRename: rename, onDelete: del,
+                      onFork: (x) => act(x.id, 'fork'), onRename: rename,
+                      onArchive: async (x) => {
+                        if (await confirm({ title: `Archive ${x.name || x.id}?`, body: 'Frees its host footprint (offloaded to storage). Data is kept and it can be unarchived.', confirmLabel: 'Archive' }))
+                          act(x.id, 'archive');
+                      },
+                      onDelete: del,
                     }),
                   ),
                 );
@@ -2071,7 +2076,7 @@ function Sandboxes({ api, me, onTerminal, authedAt }) {
 // `absolute` menu got clipped by that wrapper on the bottom rows (Rename/Delete
 // lost). Portalling escapes the wrapper; it also flips above the trigger when
 // there isn't room below the viewport.
-function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onDelete }) {
+function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onArchive, onDelete }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState(null);   // fixed-viewport {top,left}; null until measured
   const btnRef = useRef(null);
@@ -2131,6 +2136,10 @@ function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onDe
           running && item('Network',   () => onPorts(s)),
           running && item('Fork',      () => onFork(s)),
           item('Rename', () => onRename(s)),
+          // Archive frees the box's host footprint (offloaded to S3), keeping
+          // its data recoverable. The API requires a STOPPED box, so only offer
+          // it there (else it just 409s).
+          s.state === 'stopped' && item('Archive', () => onArchive(s)),
           h('div', { className: 'my-1 border-t border-zinc-900' }),
           item('Delete', () => onDelete(s.id), true),
         ),
@@ -2156,6 +2165,41 @@ function CopyBtn({ value }) {
       : h('svg', { width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2 },
           h('rect', { x: 9, y: 9, width: 13, height: 13, rx: 2 }),
           h('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' })),
+  );
+}
+
+// Inline resize control (POST /:id/resize) — only a stopped box can change its
+// cpu / ram / disk. Self-contained so SandboxDetail stays lean.
+function ResizeRow({ api, s, running }) {
+  const [cpu, setCpu]   = useState(s.cpu ?? 2);
+  const [ram, setRam]   = useState(s.ramMb ?? s.ram_mb ?? 2048);
+  const [disk, setDisk] = useState(s.diskGb ?? s.disk_gb ?? 10);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg]   = useState('');
+  const apply = async () => {
+    setBusy(true); setMsg('');
+    try {
+      await api.post(`/v1/sandboxes/${s.id}/resize`, { cpu: Number(cpu), ram_mb: Number(ram), disk_gb: Number(disk) });
+      setMsg('resized ✓');
+    } catch (e) { setMsg(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  return h('div', { className: 'py-3 border-t border-zinc-900' },
+    h('div', { className: 'flex items-center justify-between gap-4 mb-2' },
+      h('div', null,
+        h('div', { className: 'text-zinc-200 text-[13px]' }, 'Resize'),
+        h('div', { className: 'text-zinc-600 text-[11px]' }, running ? 'Stop the sandbox to change its resources.' : 'Change vCPU / RAM / disk. Disk can only grow.')),
+      h('button', { className: 'btn-secondary text-[12px] shrink-0', disabled: running || busy, onClick: apply }, busy ? 'resizing…' : 'Apply'),
+    ),
+    h('div', { className: 'grid grid-cols-3 gap-2', style: running ? { opacity: 0.5, pointerEvents: 'none' } : undefined },
+      h('div', null, h('div', { className: 'label' }, 'vCPU'),
+        h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => setCpu(e.target.value), className: 'input' })),
+      h('div', null, h('div', { className: 'label' }, 'RAM (MiB)'),
+        h('input', { type: 'number', min: 128, max: 32768, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
+      h('div', null, h('div', { className: 'label' }, 'Disk (GiB)'),
+        h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
+    ),
+    msg && h('div', { className: 'text-[11px] mt-1.5 ' + (msg.includes('✓') ? 'text-emerald-400' : 'text-red-400') }, msg),
   );
 }
 
@@ -2272,6 +2316,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       h('button', { className: 'btn-secondary text-[12px] shrink-0', onClick: () => onRename(s) }, 'Rename')),
     settingsRow('Fork', running ? 'Create a running copy from its current state.' : 'Start the sandbox to fork it.',
       h('button', { className: 'btn-secondary text-[12px] shrink-0', onClick: () => onFork(s), disabled: !running }, 'Fork')),
+    h(ResizeRow, { api, s, running }),
     h('div', { className: 'mt-6' },
       h('div', { className: 'text-[10px] uppercase tracking-wider text-red-400 mb-1' }, 'Danger zone'),
       settingsRow('Delete sandbox', 'Permanently remove this sandbox and its data.',
@@ -3449,6 +3494,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
   const [ram,     setRam]     = useState(t.defaultRamMb ?? t.default_ram_mb ?? 2048);
   const [disk,    setDisk]    = useState(t.defaultDiskGb ?? t.default_disk_gb ?? 4);
   const [readyCmd,setReadyCmd]= useState(t.readyCmd ?? t.ready_cmd ?? '');
+  const [entrypoint, setEntrypoint] = useState(t.entrypoint ?? '');
   const [busy, setBusy] = useState(false);
   const [err,  setErr]  = useState('');
 
@@ -3462,6 +3508,7 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
         default_ram_mb: Number(ram),
         default_disk_gb:Number(disk),
         ready_cmd:      readyCmd.trim() || null,
+        entrypoint:     entrypoint.trim() || null,
       });
       onSaved?.();
     } catch (e) { setErr(String(e?.message || e)); }
@@ -3493,6 +3540,10 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
           h('input', { type: 'number', min: 128, max: 16384, step: 128, value: ram, onChange: e => setRam(e.target.value), className: 'input' })),
         h('div', null, h('div', { className: 'label' }, 'default disk (GiB)'),
           h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => setDisk(e.target.value), className: 'input' })),
+      ),
+      h('div', null,
+        h('div', { className: 'label' }, 'entrypoint (optional)'),
+        h('input', { value: entrypoint, onChange: e => setEntrypoint(e.target.value), placeholder: '/usr/local/bin/start', className: 'input font-mono' }),
       ),
       h('div', null,
         h('div', { className: 'label' }, 'ready command (optional — must exit 0 before the sandbox is marked ready)'),
