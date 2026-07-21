@@ -12,7 +12,7 @@ description: TypeScript client for Platinum. Create sandboxes, run commands, man
 npm install @platinum-dev/sdk
 ```
 
-Node 18+ or Bun. Use it server-side, never ship an API key to the browser.
+Node 18+ or Bun. Use it server-side.
 
 ## Create a client
 
@@ -25,7 +25,7 @@ const client = new Platinum({
 });
 ```
 
-`token` (a `pt_live_…` key) is required, from the option or `PT_TOKEN`. `url` falls back to `PT_API_URL`, then to `http://127.0.0.1:3000`, so set it explicitly outside local dev. `timeoutMs` (default 60 000) bounds each request; streaming and waited calls manage their own deadlines.
+`timeoutMs` bounds each request, 60 seconds by default.
 
 ## Create a sandbox and run a command
 
@@ -63,9 +63,7 @@ const sbx = await client.sandboxes.create(
 );
 ```
 
-Pass `template` (a name or `tpl_…`) or `image` (an inline build via the [declarative builder](../declarative-builder.md)), never both. Other fields: `name` (a unique label for your org), `language` (default for `runCode`), `auto_stop_minutes` / `auto_archive_days` / `auto_delete_days` (0 disables), `ssh_keys`, `volume_ids`, `gpus`, and `metadata`. `envVars` is an alias of `env` and both merge. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
-
-`waitForRunning` (or setting `waitTimeoutMs`) holds the POST until `running`, up to `waitTimeoutMs` (default 60 s). Raise it for first-time inline builds, which pay the build cost once and cache-hit after.
+Pass `template` or `image` ([declarative builder](../declarative-builder.md)), never both. Lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `metadata` are accepted too. A first inline build can outlast the default 60 second wait, so raise `waitTimeoutMs` for it. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
 
 | `client.sandboxes` | |
 |---|---|
@@ -88,7 +86,7 @@ await sbx.sh("echo hi && ls /");
 await sbx.runCode("print(2+2)", { lang: "python" });   // python | bash | node | sh
 ```
 
-`exec` and `runCode` default to a 30 s timeout (raise it with `{ timeoutMs }`). When `lang` is omitted, `runCode` uses the sandbox's create-time `language`. Results are `ExecResult`: string `stdout` / `stderr`, numeric `exit_code`, and `.check()` which throws on a non-zero exit. Output is buffered. See [exec](../exec.md).
+`exec` and `runCode` default to a 30 second timeout, raised with `{ timeoutMs }`. When `lang` is omitted, `runCode` uses the sandbox's create-time `language`. Output is buffered. See [exec](../exec.md).
 
 ## Work with files
 
@@ -192,9 +190,7 @@ const sbx = await client.sandboxes.create(
 );
 ```
 
-Start from `fromImage(ref)` or a shortcut (`fromPythonImage`, `fromNodeImage`, `fromBunImage`, `fromUbuntuImage`, `fromDebianImage`, `fromAlpineImage`). Chain `env`, `workdir`, `user`, `runCmd`, `pipInstall`, `npmInstall`, `aptInstall`, `copy`, `entrypoint`, `readyCmd`, then finish with `.build(client, { name, wait_ms? })` (`wait_ms: 0` fire-and-forget). `copy` inlines local files under 256 KiB. Full guide: [declarative builder](../declarative-builder.md).
-
-`client.templates.list()`, `.get(id)`, and `.delete(id)` manage built templates.
+Start from `fromImage()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, and Alpine. From there, chain steps to set environment variables, the working directory, and the user, install packages with pip, npm, or apt, copy in local files, and set the entrypoint. Finish with `build()`. Full guide: [declarative builder](../declarative-builder.md).
 
 ## Other client methods
 
@@ -223,7 +219,19 @@ try {
 }
 ```
 
-The subclasses are `ValidationError`, `AuthenticationError`, `ForbiddenError`, `NotFoundError`, `ConflictError`, `RateLimitError` (with `.retryAfterSeconds`), `ServerError`, `PlatinumTimeoutError` (a client-side deadline or a wait helper), and `PlatinumConnectionError` (with `.cause`). The SDK does not retry, so handle `RateLimitError` yourself.
+| Error | Raised when |
+|---|---|
+| `ValidationError` | The request was rejected as invalid |
+| `AuthenticationError` | The key is missing, invalid, or revoked |
+| `ForbiddenError` | The key lacks the scope for that call |
+| `NotFoundError` | The sandbox, template, or volume does not exist |
+| `ConflictError` | The resource is in the wrong state for the call |
+| `RateLimitError` | Too many requests, back off with `.retryAfterSeconds` |
+| `ServerError` | The API failed |
+| `PlatinumTimeoutError` | A client deadline or a wait helper expired |
+| `PlatinumConnectionError` | The connection failed, with the original error on `.cause` |
+
+The SDK does not retry, so handle `RateLimitError` yourself.
 
 ## Use the generated types
 
