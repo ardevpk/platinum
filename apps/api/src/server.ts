@@ -24,6 +24,7 @@ import { webhooksRoute } from './api/webhooks';
 import { clusterRoute } from './api/cluster';
 import { billingRoute } from './api/billing';
 import { auditRoute } from './api/audit';
+import { contactRoute } from './api/contact';
 import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
@@ -900,6 +901,7 @@ app.route('/v1/webhooks', webhooksRoute);
 app.route('/v1/billing', billingRoute);  // prepaid credits + Stripe checkout + usage roll-up
 app.route('/v1/admin', clusterRoute);   // super-admin only — host fleet management
 app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
+app.route('/v1/contact', contactRoute); // public marketing inquiry form (IP rate-limited, no auth)
 
 // SDK compatibility endpoints carry their own header-aware authentication and
 // deliberately sit outside /v1/* middleware. Their internal dispatcher still

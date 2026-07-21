@@ -14,6 +14,7 @@
 
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
+import PtLogo from '@/components/pt-logo';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
 import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
@@ -573,9 +574,8 @@ const Login = ({ hint }) => {
   return html`
     <div class="min-h-screen grid-bg flex items-center justify-center px-4">
       <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
-        <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
-          <span class="logo-mark" style=${{ width: 13, height: 13 }}></span>
-          <span class="text-sm font-medium">platinum</span>
+        <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2 text-zinc-100">
+          <${PtLogo} />
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
         </div>
         <div class="p-5">
@@ -3054,9 +3054,8 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     <div class="h-screen flex overflow-hidden">
       <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
       <aside class="w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto">
-        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0">
-          <span class="logo-mark" style=${{ width: 13, height: 13 }}></span>
-          <span class="text-sm font-medium">platinum</span>
+        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0 text-zinc-100">
+          <${PtLogo} />
           <span class="text-zinc-600">·</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
         </div>

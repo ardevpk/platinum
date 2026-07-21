@@ -68,7 +68,7 @@ export default function RootLayout({
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "(function(){try{var p=location.pathname;if(p.indexOf('/dashboard')!==0&&p.indexOf('/admin')!==0&&p.indexOf('/_admin')!==0)return;var s=localStorage.getItem('pt-theme');var admin=p.indexOf('/admin')===0||p.indexOf('/_admin')===0;var light=s==='light'?true:s==='dark'?false:(admin&&window.matchMedia&&!window.matchMedia('(prefers-color-scheme: dark)').matches);if(light)document.documentElement.classList.add('pt-boot-light');}catch(e){}})();",
+              "(function(){try{var s=localStorage.getItem('pt-theme');if(s==='light')document.documentElement.setAttribute('data-pt-theme','light');var p=location.pathname;if(p.indexOf('/dashboard')!==0&&p.indexOf('/admin')!==0&&p.indexOf('/_admin')!==0)return;var admin=p.indexOf('/admin')===0||p.indexOf('/_admin')===0;var light=s==='light'?true:s==='dark'?false:(admin&&window.matchMedia&&!window.matchMedia('(prefers-color-scheme: dark)').matches);if(light)document.documentElement.classList.add('pt-boot-light');}catch(e){}})();",
           }}
         />
         {children}

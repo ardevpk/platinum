@@ -99,7 +99,7 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
       /* near-opaque solid instead of backdrop-filter — the blur forced a
          repaint of everything under the sticky bar on every scroll frame,
          and at 0.97 over dark mono content the difference is invisible */
-      style={{ background: 'rgba(10,10,12,0.97)' }}
+      style={{ background: 'var(--pt-bar)' }}
     >
       {tabs.map(t => (
         <button

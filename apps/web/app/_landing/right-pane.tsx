@@ -16,12 +16,13 @@ import { setProgress, setLenis } from './journey-store';
 
 const TABS: Tab[] = [
   { id: 'readme',       label: 'README'       },
+  { id: 'usecases',     label: 'Use cases'    },
   { id: 'features',     label: 'Features'     },
-  { id: 'pricing',      label: 'Economics'    },
-  { id: 'start',        label: 'Get started'  },
+  { id: 'pricing',      label: 'Pricing'      },
+  { id: 'docs',         label: 'Docs', href: '/docs' },
 ];
 
-const CTA = { label: 'Get Started', href: '/dashboard#login' };
+const CTA = { label: 'Sign in', href: '/dashboard#login' };
 
 export default function RightPane({ children }: { children: React.ReactNode }) {
   const scrollRef = useRef<HTMLElement | null>(null);

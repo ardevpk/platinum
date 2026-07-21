@@ -734,3 +734,10 @@ html.pt-boot-light body { background: #ffffff; }
 @keyframes pt-dot-pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .35; transform: scale(.72); } }
 .pt-cursor-blink { animation: pt-cursor-blink 1.05s step-end infinite; }
 @keyframes pt-cursor-blink { 50% { opacity: 0; } }
+
+/* logo-mark theme flips for the non-dashboard surfaces: docs (next-themes
+ * .light class) and the landing/legal (data-pt-theme). The landing's LEFT
+ * journey pane stays dark in light mode, so its mark stays white. */
+.light .logo-mark,
+[data-pt-theme='light'] .logo-mark { background: #18181b; }
+[data-pt-theme='light'] .pt-left .logo-mark { background: #ffffff; }

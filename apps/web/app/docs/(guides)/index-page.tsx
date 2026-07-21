@@ -32,6 +32,7 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
       { href: '/docs/templates', title: 'Templates', desc: 'Build custom rootfs images with packages and files baked in.' },
       { href: '/docs/declarative-builder', title: 'Declarative builder', desc: 'Define an image as code and build it from the SDK.' },
       { href: '/docs/snapshots', title: 'Snapshots', desc: 'Snapshot, restore, clone, fork, and back up state.' },
+      { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent disks that outlive sandboxes.' },
       { href: '/docs/regions', title: 'Regions', desc: 'List regions and pick one at create time.' },
       { href: '/docs/networking', title: 'Networking', desc: 'Expose ports with signed preview URLs; control egress.' },
     ],
@@ -47,7 +48,6 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
   {
     label: 'Platform',
     items: [
-      { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent disks that outlive sandboxes.' },
       { href: '/docs/webhooks', title: 'Webhooks', desc: 'Signed lifecycle events pushed to your endpoint.' },
       { href: '/docs/billing', title: 'Billing', desc: 'Credits, metering, and spend limits.' },
       { href: '/docs/audit', title: 'Audit log', desc: 'Who did what in your organization, and when.' },

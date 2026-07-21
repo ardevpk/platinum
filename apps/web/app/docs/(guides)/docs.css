@@ -98,34 +98,6 @@
 }
 
 /* ── brand ── */
-.pt-docs-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.55em;
-  font-family: var(--font-jetbrains, ui-monospace), monospace;
-  font-weight: 600;
-  letter-spacing: 0.2em;
-  font-size: 0.8125rem;
-  background: linear-gradient(180deg, var(--pt-metal-a) 0%, var(--pt-metal-b) 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-.pt-docs-brand-el {
-  display: inline-grid;
-  place-items: center;
-  width: 1.9em;
-  height: 1.9em;
-  border: 1px solid var(--color-fd-border);
-  font-size: 0.85em;
-  letter-spacing: 0;
-  background:
-    linear-gradient(160deg, var(--color-fd-secondary), var(--color-fd-background));
-  color: var(--color-fd-foreground);
-  -webkit-background-clip: border-box;
-  background-clip: border-box;
-  -webkit-text-fill-color: var(--color-fd-foreground);
-}
 
 /* ── metallic display text ── */
 .pt-metal-text {
