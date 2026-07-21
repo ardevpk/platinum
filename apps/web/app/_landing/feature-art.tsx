@@ -184,7 +184,7 @@ const SCENES: Record<FeatureArtKind, Scene> = {
 // Same voxel system, four new compositions for the USE CASES section. The
 // top-face engraving trick (one plane matrix, like the ingot) carries the
 // meaning: code lines on the box for agents, a prompt glyph for execution.
-export type UseCaseArtKind = 'agent' | 'exec' | 'evals' | 'preview';
+export type UseCaseArtKind = 'agent' | 'exec' | 'evals' | 'preview' | 'research' | 'data';
 
 // top-face plane of block(0,0) (S=2, top at l=2): text-right ascends +x,
 // text-down runs the other face diagonal — identical basis to the ingot
@@ -250,6 +250,35 @@ const UC_SCENES: Record<UseCaseArtKind, UCScene> = {
       </g>
     ),
   },
+  // sources stream IN from the left (mirror of exec's output), a magnifier
+  // engraved on the top face — the box reads what it's fed and digs
+  research: {
+    cells: block(0, 0),
+    over: (
+      <>
+        <g transform={TOP_M} stroke="var(--vox-edge-p)" strokeWidth={0.14} fill="none" opacity={0.9}>
+          <circle cx={0.82} cy={0.78} r={0.36} />
+          <line x1={1.09} y1={1.05} x2={1.5} y2={1.46} />
+        </g>
+        <g stroke="var(--vox-edge-p)" strokeWidth={1.4} strokeLinecap="round">
+          <line x1={-58} y1={-4} x2={-30} y2={-4} strokeOpacity={0.85} />
+          <line x1={-50} y1={3} x2={-30} y2={3} strokeOpacity={0.55} />
+          <line x1={-42} y1={10} x2={-30} y2={10} strokeOpacity={0.3} />
+        </g>
+      </>
+    ),
+  },
+  // ascending bars engraved on the top face — the box turns data into a chart
+  data: {
+    cells: block(0, 0),
+    over: (
+      <g transform={TOP_M} fill="var(--vox-edge-p)" opacity={0.85}>
+        <rect x={0.35} y={1.15} width={0.28} height={0.45} />
+        <rect x={0.83} y={0.8} width={0.28} height={0.8} />
+        <rect x={1.31} y={0.45} width={0.28} height={1.15} />
+      </g>
+    ),
+  },
   // the box, published: a browser chip hangs off its top-right corner
   preview: {
     cells: block(0, 0),
@@ -269,6 +298,19 @@ const UC_SCENES: Record<UseCaseArtKind, UCScene> = {
   },
 };
 
+// One shared scale across ALL use-case scenes so the base cube is the same
+// size on every card — per-scene fitting rendered single-block scenes bigger
+// than wide ones (evals), and the mismatch read as sloppy.
+const ucFit = (scene: UCScene): number => {
+  const b = bounds(scene.cells);
+  const minX = Math.min(b.minX, scene.extend?.minX ?? b.minX);
+  const maxX = Math.max(b.maxX, scene.extend?.maxX ?? b.maxX);
+  const minY = Math.min(b.minY, scene.extend?.minY ?? b.minY);
+  const maxY = Math.max(b.maxY, scene.extend?.maxY ?? b.maxY);
+  return Math.min(1.9, 124 / (maxX - minX), 84 / (maxY - minY));
+};
+const UC_SCALE = Math.min(...Object.values(UC_SCENES).map(ucFit));
+
 export function UseCaseArt({ kind }: { kind: UseCaseArtKind }) {
   const scene = UC_SCENES[kind];
   const b = bounds(scene.cells);
@@ -276,7 +318,7 @@ export function UseCaseArt({ kind }: { kind: UseCaseArtKind }) {
   const maxX = Math.max(b.maxX, scene.extend?.maxX ?? b.maxX);
   const minY = Math.min(b.minY, scene.extend?.minY ?? b.minY);
   const maxY = Math.max(b.maxY, scene.extend?.maxY ?? b.maxY);
-  const s = Math.min(1.9, 124 / (maxX - minX), 84 / (maxY - minY));
+  const s = UC_SCALE;
   const tx = 80 - ((minX + maxX) / 2) * s;
   const ty = 52 - ((minY + maxY) / 2) * s;
   const shadowX = tx + ((b.minX + b.maxX) / 2) * s;
@@ -323,9 +365,10 @@ export function HallmarkArt() {
     <svg viewBox="0 0 160 112" fill="none" aria-hidden>
       <defs>
         <linearGradient id="pt-ingot-sym" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stopColor="#fafafb" />
-          <stop offset="0.55" stopColor="#c2c2c8" />
-          <stop offset="1" stopColor="#ececf0" />
+          {/* stop colors ride --ingot-* so the engraving flips with the theme */}
+          <stop offset="0" style={{ stopColor: 'var(--ingot-a, #fafafb)' }} />
+          <stop offset="0.55" style={{ stopColor: 'var(--ingot-b, #c2c2c8)' }} />
+          <stop offset="1" style={{ stopColor: 'var(--ingot-c, #ececf0)' }} />
         </linearGradient>
       </defs>
       <ellipse cx={tx} cy={ty + maxY * s + 4} rx={38} ry={4} fill="var(--vox-shadow)" />

@@ -14,13 +14,31 @@ import UseCases from './_landing/use-cases';
 import ConsolePreview from './_landing/console-preview';
 import Economics from './_landing/economics';
 import WheelForwarder from './_landing/wheel-forwarder';
+import ThemeToggle from './_landing/theme-toggle';
+import DockerNative from './_landing/docker-native';
+import PtLogo from '@/components/pt-logo';
+import { highlight } from './_landing/highlight';
+import { SNIPPETS, type Tab } from './_landing/snippets';
 
-export default function Home() {
+export default async function Home() {
+  // Shiki runs server-side; the client gets pre-rendered token HTML only.
+  const codeHtml = Object.fromEntries(
+    await Promise.all(
+      (Object.keys(SNIPPETS) as Tab[]).map(async (t) => [t, await highlight(SNIPPETS[t].code, SNIPPETS[t].lang)]),
+    ),
+  ) as Record<Tab, string>;
+
+  // RUNTIME section snippet — commands verbatim from docs/cli.md
+  const dockerHtml = await highlight(
+    'pt template build py312 --image python:3.12-slim --wait\npt sandbox create -t py312',
+    'bash',
+  );
   return (
     <div
       className="landing-root"
       style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}
     >
+      {/* pre-paint theme restore lives in layout.tsx — one script, all routes */}
       {/* ─────────────────────────── LEFT (fixed) ─────────────────────────── */}
       <aside
         className="pt-left pt-frame-r"
@@ -49,11 +67,8 @@ export default function Home() {
           className="flex items-center px-8"
           style={{ height: 60, flexShrink: 0, position: 'relative', zIndex: 3 }}
         >
-          <a href="/" className="flex items-center gap-3">
-            <span className="logo-mark" style={{ width: 12, height: 12 }} />
-            <span style={{ color: 'var(--pt-100)', letterSpacing: '0.22em', fontSize: 12 }}>
-              PLATINUM
-            </span>
+          <a href="/" style={{ color: 'var(--pt-100)' }}>
+            <PtLogo />
           </a>
         </header>
 
@@ -73,7 +88,10 @@ export default function Home() {
                 classList toggle has something to grab without changing layout. */}
             <a id="hero-signup" href="/dashboard#signup" className="hidden" />
           </div>
-          <JourneyQuote />
+          <div className="flex items-end gap-5" style={{ minWidth: 0 }}>
+            <JourneyQuote />
+            <ThemeToggle />
+          </div>
         </div>
 
         <LandingCtaProbe />
@@ -90,9 +108,24 @@ export default function Home() {
             <span style={{ color: 'var(--pt-100)' }}>The sandbox cloud for AI agents.</span>
           </p>
 
+          <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
+            Small, powerful computers for AI agents. They <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>boot in 400 ms</strong>,
+            stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second —
+            at <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>−66% on your bill</strong> vs the other sandbox clouds.
+          </p>
+
           <div className="pt-frame" style={{ maxWidth: 760 }}>
-            <InstallCode />
+            <InstallCode html={codeHtml} />
           </div>
+        </section>
+
+        {/* ── USE CASES (what people actually run on Platinum) — leads ──── */}
+        <section id="usecases" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Use cases</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            What runs on Platinum.
+          </h2>
+          <UseCases />
         </section>
 
         {/* ── FEATURES (word list — giant words, gloss on the active row) ── */}
@@ -101,13 +134,13 @@ export default function Home() {
           <FeatureWords />
         </section>
 
-        {/* ── USE CASES (what people actually run on Platinum) ─────────── */}
-        <section id="usecases" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Use cases</span></div>
+        {/* ── RUNTIME (Docker-native — any image boots as a sandbox) ─────── */}
+        <section id="runtime" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Runtime</span></div>
           <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            What runs on Platinum.
+            Any Docker image is a sandbox.
           </h2>
-          <UseCases />
+          <DockerNative html={dockerHtml} />
         </section>
 
         {/* ── ACCESS (the product, miniaturised — one fleet, every surface) ── */}
@@ -117,15 +150,84 @@ export default function Home() {
             A sandbox in 400ms.
           </h2>
           <ConsolePreview />
+          {/* every surface, better-auth infrastructure-columns style */}
+          <div className="grid sm:grid-cols-3 mt-10" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
+            {[
+              { k: 'Dashboard', items: ['Create, pause, fork from the browser', 'Live usage and spend', 'Team orgs and member limits'] },
+              { k: 'CLI & SDKs', items: ['pt — full control from the shell', 'TypeScript and Python SDKs', 'Templates built from code'] },
+              { k: 'API', items: ['Every feature is a REST endpoint', 'Signed webhooks for lifecycle events', 'Audit log on everything'] },
+            ].map((c) => (
+              <div key={c.k} className="p-6 pt-frame-r pt-frame-b">
+                <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
+                <ul className="space-y-2">
+                  {c.items.map((it) => (
+                    <li key={it} className="text-[13.5px] leading-relaxed flex gap-2" style={{ color: 'var(--pt-300)' }}>
+                      <span aria-hidden style={{ color: 'var(--pt-500)' }}>+</span>{it}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
         </section>
 
-        {/* ── ECONOMICS (interactive pricing vs the competition) ─────────── */}
+        {/* ── PRICING (interactive pricing vs the competition) ───────────── */}
         <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Economics</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            Billed by the second.
+          <div className="pt-band"><span className="pt-label">Pricing</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-4" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            Same sandboxes. <span className="pt-metal">−66% on your bill.</span>
           </h2>
+          <p className="text-[15px] leading-relaxed mb-10" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
+            The exact same isolation, snapshots, and forks as the clouds charging 3× more.
+            A <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>$100,000</strong> sandbox bill elsewhere
+            is <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>$33,000</strong> here.
+          </p>
           <Economics />
+        </section>
+
+        {/* ── ABOUT (the better-auth "contributors" slot — Built by Kortix) ── */}
+        <section id="about" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">About</span></div>
+          {/* full-width photo, no frame — it fades in at the top and out at
+              the bottom so it sits IN the page instead of on a card */}
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src="/team.png"
+            alt="The Kortix team"
+            style={{
+              width: '100%',
+              height: 'auto',
+              display: 'block',
+              filter: 'grayscale(1) contrast(1.05)',
+              maskImage: 'linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%)',
+              WebkitMaskImage: 'linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%)',
+            }}
+          />
+          <div className="mt-10">
+            <h2 className="text-[26px] sm:text-[32px] leading-[1.1] mb-5" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+              Built by Kortix.
+            </h2>
+            <p className="text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
+              We ran <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>3+ million sandboxes</strong> on
+              incumbent providers while building{' '}
+              <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 4 }}>Kortix</a>.
+              We hit the cost ceiling. So we rebuilt the infrastructure we needed.
+            </p>
+            <div className="mt-7 flex flex-wrap gap-2">
+              <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+                  <path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6M15 3h6v6M10 14L21 3" />
+                </svg>
+                kortix.com
+              </a>
+              <a href="https://github.com/kortix-ai/suna" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+                  <path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12" />
+                </svg>
+                20k+ stars
+              </a>
+            </div>
+          </div>
         </section>
 
         {/* ── GET STARTED ──────────────────────────────────────────────── */}
@@ -138,7 +240,7 @@ export default function Home() {
             {[
               { k: 'Cloud', t: 'Open the dashboard', href: '/dashboard#login', cta: 'Dashboard' },
               { k: 'Migrate', t: 'Switch in an afternoon', href: '/docs', cta: 'Read the docs' },
-              { k: 'Enterprise', t: 'Talk to us', href: 'mailto:hello@platinum.dev', cta: 'Get in touch' },
+              { k: 'Enterprise', t: 'Talk to us', href: '/contact', cta: 'Get in touch' },
             ].map((c) => (
               <a key={c.k} href={c.href} className="group block p-6 pt-frame-r pt-frame-b" style={{ background: 'var(--pt-950)' }}>
                 <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
@@ -146,18 +248,6 @@ export default function Home() {
                 <div className="text-[12px] flex items-center gap-1.5" style={{ color: 'var(--pt-300)' }}>{c.cta}<span className="transition-transform group-hover:translate-x-1">→</span></div>
               </a>
             ))}
-          </div>
-        </section>
-
-        {/* ── final CTA strip (links only, no headline) ────────────────── */}
-        <section className="px-6 sm:px-10 lg:px-14 py-10 pt-frame-t flex flex-wrap items-center justify-between gap-3" style={{ fontSize: 12, color: 'var(--pt-500)' }}>
-          <a href="/dashboard#login" className="pt-btn-primary">Open dashboard →</a>
-          <div className="flex gap-5">
-            <a className="hover:text-white" href="/docs">Docs</a>
-            <a className="hover:text-white" href="/openapi.json">OpenAPI</a>
-            <a className="hover:text-white" href="https://github.com/kubet/platinum/blob/main/DEPLOY.md">Deploy</a>
-            <a className="hover:text-white" href="/dashboard">Dashboard</a>
-            <a className="hover:text-white" href="/status">Status</a>
           </div>
         </section>
       </RightPane>

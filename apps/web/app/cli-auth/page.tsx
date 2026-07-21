@@ -6,6 +6,7 @@
 // back to the CLI's local server. Security: we ONLY ever post a token to a
 // loopback callback — never an arbitrary URL — and echo the state nonce back.
 import { useEffect, useState } from 'react';
+import PtLogo from '@/components/pt-logo';
 
 type Phase = 'loading' | 'need-login' | 'ready' | 'authorizing' | 'done' | 'error';
 
@@ -71,8 +72,7 @@ export default function CliAuth() {
     <main className="min-h-screen flex items-center justify-center p-6" style={{ background: '#0a0a0b' }}>
       <div className="frame w-full max-w-[400px]" style={{ background: '#0c0c0e' }}>
         <div className="flex items-center gap-2.5 px-6 py-5" style={{ borderBottom: '1px solid #1b1b1e' }}>
-          <span className="logo-mark" style={{ width: 14, height: 14 }} />
-          <span className="text-[13.5px] tracking-tight" style={{ color: '#e8e8ec' }}>Platinum CLI</span>
+          <span style={{ color: '#e8e8ec' }}><PtLogo suffix="CLI" /></span>
         </div>
 
         <div className="px-6 py-6">

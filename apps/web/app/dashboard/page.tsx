@@ -12,6 +12,7 @@
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { SpawnSandboxModal } from '@/components/spawn-sandbox-modal';
+import PtLogo from '@/components/pt-logo';
 import { OrganizationTab } from './OrganizationTab';
 import { AppsTab } from './AppsTab';   // EXPERIMENTAL apps — gated on me.features.appsEnabled (removable with the feature)
 import { Avatar } from './Avatar';
@@ -1214,9 +1215,8 @@ function Login({ onAuthed }) {
 
   return h('div', { className: 'min-h-screen flex items-center justify-center px-5' },
     h('div', { className: 'w-full max-w-md frame bg-zinc-950/60 p-6' },
-      h('div', { className: 'flex items-center gap-2 mb-1 text-brand-500' },
-        h('span', { className: 'logo-mark', style: { width: 13, height: 13 } }),
-        h('span', { className: 'text-zinc-100 font-medium' }, 'Platinum'),
+      h('div', { className: 'flex items-center mb-1 text-zinc-100' },
+        h(PtLogo),
       ),
       h('div', { className: 'text-[13px] text-zinc-500 mb-5' },
         invitePreview
@@ -1487,9 +1487,8 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         (mobileOpen ? 'translate-x-0 ' : '-translate-x-full ') +
         'md:static md:z-auto md:translate-x-0 md:transition-none',
     },
-    h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 gap-2 flex-shrink-0' },
-      h('span', { className: 'logo-mark', style: { width: 14, height: 14 } }),
-      h('span', { className: 'text-zinc-100 font-medium text-[15px]' }, 'Platinum'),
+    h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 flex-shrink-0 text-zinc-100' },
+      h(PtLogo),
     ),
     h('div', { className: 'p-4 border-b border-zinc-900 flex-shrink-0' },
       me?.user && h('div', { className: 'flex items-center gap-2 mb-2' },

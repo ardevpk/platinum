@@ -29,6 +29,17 @@
   --pt-machined: #36363c;  /* border on hover */
   --pt-accent:   #a78bfa;  /* very rare — currently only the hex rim light */
 
+  /* sticky tab bar backdrop (near-opaque solid, no backdrop-filter) */
+  --pt-bar: rgba(10, 10, 12, 0.97);
+
+  /* code token colors — highlight.ts rewrites Shiki's inline hex to these
+   * vars so the snippets follow the light/dark theme */
+  --sh-fg:  #e8e8ec;
+  --sh-kw:  #f4f4f7;
+  --sh-str: #a78bfa;
+  --sh-dim: #86868d;
+  --sh-arg: #c8c8ce;
+
   /* hairlines */
   --pt-hair: 1px solid var(--pt-800);
   --pt-hair-hover: 1px solid var(--pt-machined);
@@ -132,7 +143,7 @@
   background: #fff; border: none; cursor: pointer;
 }
 .landing-root .pt-range::-moz-range-track { height: 2px; background: transparent; }
-.landing-root .pt-range:focus-visible::-webkit-slider-thumb { outline: 1px solid var(--pt-purple); }
+.landing-root .pt-range:focus-visible::-webkit-slider-thumb { outline: 1px solid var(--pt-accent); }
 
 /* ── tab bar (right column header) ───────────────────────────────────── */
 .landing-root .pt-tab {
@@ -206,6 +217,9 @@
 }
 .landing-root .pt-code .pt-kw { color: var(--pt-100); font-weight: 500; }
 .landing-root .pt-code .pt-mute { color: var(--pt-500); }
+.landing-root .pt-code .pt-str { color: var(--pt-accent); }
+.landing-root .pt-code .pt-flag { color: var(--pt-500); }
+.landing-root .pt-code .pt-prop { color: var(--pt-300); }
 
 /* ── section header band — label left, tiny meta right, hairline under.
  * Gives every section a full-width header row (Linear/Mastra-style form). ─ */
@@ -760,3 +774,171 @@
    * the WebGL rAF actually pauses instead of rendering behind opaque content */
   .landing-root .pt-left.pt-journey-covered { display: none; }
 }
+
+/* ── LIGHT THEME ──────────────────────────────────────────────────────────
+ * html[data-pt-theme='light'] (set pre-paint by the inline script in
+ * page.tsx, toggled by theme-toggle.tsx, persisted in localStorage).
+ * The tonal scale INVERTS so every existing var() usage keeps its semantic
+ * role: pt-200 stays "primary text", pt-950 stays "deep bg", the CTA chip
+ * (bg pt-100 / text pt-950) becomes a black button on paper — better-auth
+ * style. The LEFT journey pane deliberately stays dark: it is the brand
+ * artifact, and the split-screen contrast is intentional.
+ * ─────────────────────────────────────────────────────────────────────── */
+[data-pt-theme='light'] .landing-root {
+  --pt-50:  #09090b;
+  --pt-100: #131316;
+  --pt-200: #1f1f24;
+  --pt-300: #3a3a41;
+  --pt-400: #55555d;
+  --pt-500: #71717a;
+  --pt-600: #9a9aa2;
+  --pt-700: #c4c4ca;
+  --pt-800: #e3e3e7;
+  --pt-850: #ededf0;
+  --pt-900: #f4f4f6;
+  --pt-950: #fafafb;
+
+  --pt-machined: #b4b4bc;
+  --pt-accent:   #6d4fd6;   /* deeper violet — AA on paper */
+
+  --pt-bar: rgba(250, 250, 251, 0.97);
+
+  --sh-fg:  #1f1f24;
+  --sh-kw:  #09090b;
+  --sh-str: #6d4fd6;
+  --sh-dim: #71717a;
+  --sh-arg: #3a3a41;
+}
+
+/* metallic text flips to gunmetal so headlines stay engraved, not glowing */
+[data-pt-theme='light'] .landing-root .pt-metal {
+  background: linear-gradient(180deg,
+    #3a3a42 0%,
+    #131317 30%,
+    #4e4e58 58%,
+    #222228 78%,
+    #0e0e11 100%);
+  -webkit-background-clip: text;
+          background-clip: text;
+}
+
+/* voxel art re-tuned for paper — light faces, darker edges, soft shadow */
+[data-pt-theme='light'] .landing-root .pt-fcard-art {
+  --vox-edge: #9a9aa2;
+  --vox-l: #e8e8ec; --vox-r: #dedee3; --vox-t: #f2f2f5;
+  --vox-edge-p: #6d6d76;
+  --vox-l-p: #d4d4da; --vox-r-p: #c8c8cf; --vox-t-p: #e2e2e7;
+  --vox-shadow: rgba(0, 0, 0, 0.12);
+}
+[data-pt-theme='light'] .landing-root .pt-fcard:hover .pt-fcard-art,
+[data-pt-theme='light'] .landing-root .pt-ucard:hover .pt-fcard-art {
+  --vox-edge: #7c7c85;
+  --vox-l: #dedee3; --vox-r: #d2d2d8; --vox-t: #ececf0;
+  --vox-edge-p: #52525b;
+  --vox-l-p: #c8c8cf; --vox-r-p: #bcbcc4; --vox-t-p: #d8d8de;
+}
+
+/* ── theme toggle (bottom row of the left pane, better-auth position) ── */
+.landing-root .pt-theme-toggle {
+  width: 30px;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--pt-700);
+  color: var(--pt-300);
+  background: transparent;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  transition: color 0.16s ease, border-color 0.16s ease;
+  flex-shrink: 0;
+}
+.landing-root .pt-theme-toggle:hover {
+  color: var(--pt-100);
+  border-color: var(--pt-500);
+}
+
+/* LEFT journey pane under the light theme: the WebGL/noise canvases are
+ * luminance-inverted (invert + hue-rotate ≈ flip lightness, keep hue) so the
+ * scene renders as engraving-on-paper instead of glow-on-black; the DOM
+ * overlays (wordmark, HUD, CTA, quote, toggle) are NOT filtered — they just
+ * inherit the light tokens like the rest of the page. */
+[data-pt-theme='light'] .landing-root .pt-left canvas,
+[data-pt-theme='light'] .landing-root .pt-left .pt-vignette {
+  filter: invert(1) hue-rotate(180deg);
+}
+
+/* The aside never had its own background (the dark root showed through the
+ * semi-transparent journey canvas). Under light mode that becomes white bleed
+ * washing out the whole scene — paint it with its (re-pinned, always dark)
+ * deep-bg token explicitly. */
+.landing-root .pt-left { background: var(--pt-950); }
+
+/* hallmark ingot engraving — bright metal on dark, gunmetal on paper */
+.landing-root { --ingot-a: #fafafb; --ingot-b: #c2c2c8; --ingot-c: #ececf0; }
+[data-pt-theme='light'] .landing-root { --ingot-a: #2e2e35; --ingot-b: #5c5c65; --ingot-c: #3a3a41; }
+
+/* hover-metallic word/title gradients (fcard + ucard) — gunmetal on paper */
+[data-pt-theme='light'] .landing-root .pt-fcard:hover .pt-fcard-word,
+[data-pt-theme='light'] .landing-root .pt-ucard:hover .pt-ucard-title {
+  background: linear-gradient(180deg,
+    #3a3a42 0%, #131317 30%, #4e4e58 58%, #222228 78%, #0e0e11 100%);
+  -webkit-background-clip: text;
+          background-clip: text;
+}
+
+/* ── READABILITY PASS ─────────────────────────────────────────────────────
+ * Base font flips to Inter for prose comprehension; JetBrains Mono stays on
+ * the machined surfaces — headlines, labels, tabs, buttons, numbers, code,
+ * HUD, console — so the brand look survives while body text becomes text. */
+.landing-root {
+  font-family: var(--font-inter), Inter, system-ui, -apple-system, sans-serif;
+  letter-spacing: 0;
+}
+.landing-root h1, .landing-root h2, .landing-root h3,
+.landing-root .pt-hero-h1, .landing-root .pt-metal,
+.landing-root .pt-label, .landing-root .pt-band,
+.landing-root .pt-tab, .landing-root .pt-tabbar-cta,
+.landing-root .pt-btn-primary, .landing-root .pt-btn-secondary, .landing-root .pt-cta-quiet,
+.landing-root .pt-code, .landing-root pre, .landing-root code,
+.landing-root .pt-hud, .landing-root .pt-quote,
+.landing-root .pt-copy-btn,
+.landing-root .pt-fcard-word, .landing-root .pt-ucard-title,
+.landing-root .pt-console, .landing-root .pt-console *,
+.landing-root .pt-left header,
+.landing-root .tabular-nums {
+  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, Menlo, monospace;
+  letter-spacing: -0.005em;
+}
+
+/* text-contrast lift: the two most-used body tones step up one notch in both
+ * themes (hairlines/borders unaffected — they use 700/800). */
+.landing-root { --pt-400: #b6b6bd; --pt-500: #9a9aa1; }
+[data-pt-theme='light'] .landing-root { --pt-400: #46464e; --pt-500: #5a5a63; }
+
+/* scene-quote halo flips with the theme (was a dark glow for light-on-dark;
+ * on paper the dark text needs a paper halo, not a smudge) */
+[data-pt-theme='light'] .landing-root .pt-quote {
+  text-shadow: 0 1px 6px rgba(250, 250, 251, 0.9), 0 0 2px rgba(250, 250, 251, 0.95);
+}
+
+/* ── CONTRAST/SIZE PASS 2 — text is never murky gray ──────────────────────
+ * Body tones land near-primary in both themes; card descriptions get a size
+ * and line-height step. Hierarchy survives via weight + the 100/200 split,
+ * not via dimness. */
+.landing-root { --pt-300: #d6d6db; --pt-400: #c2c2c9; --pt-500: #a4a4ac; }
+[data-pt-theme='light'] .landing-root { --pt-300: #26262c; --pt-400: #34343c; --pt-500: #4a4a53; }
+.landing-root .pt-fcard-desc,
+.landing-root .pt-ucard-desc {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--pt-300);
+}
+
+/* competitor names in the pricing table link to the vendor's own pricing
+ * page — quiet by default, underline + ↗ reveal on hover */
+.landing-root .pt-econ-link { color: inherit; text-decoration: none; }
+.landing-root .pt-econ-link:hover { text-decoration: underline; text-underline-offset: 3px; color: var(--pt-100); }
+.landing-root .pt-econ-ext { opacity: 0; font-size: 10px; margin-left: 4px; color: var(--pt-500); transition: opacity 0.12s ease; }
+.landing-root .pt-econ-link:hover .pt-econ-ext { opacity: 1; }

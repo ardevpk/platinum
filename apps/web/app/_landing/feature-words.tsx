@@ -9,8 +9,8 @@ const CARDS: { w: string; d: string; a: FeatureArtKind }[] = [
   { w: 'Isolate', a: 'isolate', d: 'Every sandbox is a microVM. Own kernel, own disk, own network.' },
   { w: 'Pause',   a: 'pause',   d: 'Suspend to disk mid-process. Resume in under a second.' },
   { w: 'Fork',    a: 'fork',    d: 'Snapshot a running box. Fork copies on demand.' },
-  { w: 'Migrate', a: 'migrate', d: 'Drop-in replacement. Point your existing flow at Platinum.' },
-  { w: 'Scale',   a: 'scale',   d: 'Millions of concurrent sandboxes. Capacity-aware placement.' },
+  { w: 'Boot',    a: 'migrate', d: '400 ms cold starts. From create call to running code.' },
+  { w: 'Scale',   a: 'scale',   d: 'Thousands of concurrent sandboxes. Capacity-aware placement.' },
 ];
 
 export default function FeatureWords() {
