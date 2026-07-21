@@ -3224,7 +3224,10 @@ function Templates({ api, me, authedAt }) {
     showNew && h(NewTemplateModal, {
       api,
       onClose: () => setShowNew(false),
-      onCreated: () => { setShowNew(false); setTick(x => x + 1); },
+      // Seamless: close the form and drop straight into the new template's
+      // detail on the live build-log stream. Also bump the list so the row
+      // appears behind it.
+      onCreated: (tpl) => { setShowNew(false); setDetailFor(tpl); setTick(x => x + 1); },
     }),
     editFor && h(EditTemplateModal, {
       api,
@@ -3251,16 +3254,45 @@ function Templates({ api, me, authedAt }) {
 // Row-click detail panel for a template — wide two-pane drawer (info left, build
 // log right), mirroring the sandbox detail panel. Build logs are stripped from
 // the list payload, so fetch the full row for the right pane.
-function TemplateDetail({ api, template: t, onClose, onEdit, onDelete, canMutate, scopeOf }) {
-  const [logs, setLogs] = useState(undefined);   // undefined = loading, '' = none, string = log
+function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, canMutate, scopeOf }) {
+  const [t, setT]       = useState(initial);         // live row — refreshed while building
+  const [logs, setLogs] = useState(undefined);       // undefined = loading, '' = none, string
+  const preRef  = React.useRef(null);
+  const stick   = React.useRef(true);                // auto-scroll while pinned to bottom
+  const building = t.state === 'building';
+
+  const cleanLog = (r) => (r?.buildLogs ?? r?.build_logs ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/\r/g, '');
+
+  // Live build stream: poll the full row while building, then once more after
+  // it settles. Growing buildLogs column (no WS) — 1.2s cadence reads smooth.
   useEffect(() => {
-    let cancelled = false;
-    setLogs(undefined);
-    api.get(`/v1/templates/${t.id}`)
-      .then(r => { if (!cancelled) setLogs((r?.buildLogs ?? r?.build_logs ?? '').replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim()); })
-      .catch(() => { if (!cancelled) setLogs((t.buildLogs ?? t.build_logs ?? '')); });
-    return () => { cancelled = true; };
-  }, [api, t.id]);
+    let cancelled = false, timer;
+    const poll = async () => {
+      try {
+        const r = await api.get(`/v1/templates/${initial.id}`);
+        if (cancelled) return;
+        setT(prev => ({ ...prev, ...r }));
+        setLogs(cleanLog(r).trimEnd());
+        if (r.state === 'building') timer = setTimeout(poll, 1200);
+      } catch {
+        if (!cancelled && logs === undefined) setLogs(cleanLog(initial).trimEnd());
+        if (!cancelled) timer = setTimeout(poll, 2500);   // transient — retry
+      }
+    };
+    poll();
+    return () => { cancelled = true; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, initial.id]);
+
+  // Keep the log pinned to the newest line while the user hasn't scrolled up.
+  useEffect(() => {
+    const el = preRef.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [logs]);
+  const onLogScroll = () => {
+    const el = preRef.current; if (!el) return;
+    stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+  };
 
   const copyBtn = (val) => val ? h(CopyBtn, { value: val }) : null;
   const kv = (label, val, opts) => h('div', { key: label, className: 'flex items-center justify-between gap-4 py-1.5 text-[12.5px]' },
@@ -3275,63 +3307,85 @@ function TemplateDetail({ api, template: t, onClose, onEdit, onDelete, canMutate
   const cpu = t.defaultCpu ?? t.default_cpu;
   const ram = t.defaultRamMb ?? t.default_ram_mb;
   const disk = t.defaultDiskGb ?? t.default_disk_gb;
+  const entrypoint = t.entrypoint;
   const readyCmd = t.readyCmd ?? t.ready_cmd;
+  // Env + steps ride buildSpec on the full GET (declarative from-spec builds).
+  const spec = t.buildSpec ?? t.build_spec;
+  const envSteps = (spec?.steps || []).filter(s => s.op === 'env');
+  const runSteps = (spec?.steps || []).filter(s => s.op === 'run' || s.op === 'pip' || s.op === 'npm' || s.op === 'apt');
   const sc = scopeOf(t);
   const mutable = canMutate(t);
   const editable = mutable && t.state !== 'deprecated' && t.state !== 'building';
   const deletable = mutable && t.state !== 'deprecated';
 
   const details = h('div', { className: 'w-full md:w-[400px] md:shrink-0 overflow-y-auto md:border-r border-zinc-900 p-5' },
-    // Identity
     h('div', { className: 'min-w-0' },
       h('div', { className: 'text-zinc-100 text-[15px] font-medium break-all' }, t.name),
       h('div', { className: 'flex items-center text-zinc-600 text-[11px] font-mono mt-0.5' },
         h('span', { className: 'truncate' }, t.id), copyBtn(t.id)),
     ),
-    // Status + actions. Delete de-emphasized (dim → red on hover) so it never
-    // sits flush against Edit.
     h('div', { className: 'flex items-center justify-between gap-2 mt-3' },
-      h('span', { className: 'badge ' + stateColour(t.state) }, t.state || 'ready'),
+      h('span', { className: 'badge ' + stateColour(t.state) },
+        building ? h('span', { className: 'inline-flex items-center gap-1.5' }, h('span', { className: 'pt-dot-pulse' }), 'building') : (t.state || 'ready')),
       h('div', { className: 'flex items-center gap-3' },
         editable && h('button', { className: 'btn-secondary text-[12px]', onClick: () => onEdit(t) }, 'Edit'),
         deletable && h('button', { className: 'btn-ghost text-[11px] text-zinc-600 hover:text-red-400', onClick: () => onDelete(t) }, 'Delete'),
       ),
     ),
-    // Placement
     section(null, h('div', null,
       kv('Scope', sc.label),
       kv('Base image', img || '—', { mono: true, copy: img }),
       kv('Version', t.version || '—'),
+      entrypoint ? kv('Entrypoint', entrypoint, { mono: true, copy: entrypoint }) : null,
       readyCmd ? kv('Ready cmd', readyCmd, { mono: true, copy: readyCmd }) : null,
     )),
-    // Default resources
     section('Default resources', h('div', { className: 'flex flex-wrap gap-2' },
       chip((cpu ?? '—') + ' vCPU'),
       chip((ram != null ? (ram / 1024).toFixed(ram % 1024 === 0 ? 0 : 1) : '—') + ' GiB RAM'),
       chip((disk ?? '—') + ' GiB disk'),
     )),
-    // Activity
+    envSteps.length ? section('Environment', h('div', { className: 'space-y-1' },
+      ...envSteps.map((s, i) => h('div', { key: i, className: 'flex items-baseline gap-2 text-[12px] font-mono min-w-0' },
+        h('span', { className: 'text-zinc-400 shrink-0' }, s.key),
+        h('span', { className: 'text-zinc-600' }, '='),
+        h('span', { className: 'text-zinc-300 truncate' }, String(s.value)))),
+    )) : null,
+    runSteps.length ? section(`Setup · ${runSteps.length} step${runSteps.length === 1 ? '' : 's'}`, h('div', { className: 'space-y-1' },
+      ...runSteps.map((s, i) => h('div', { key: i, className: 'text-[12px] font-mono text-zinc-400 truncate' },
+        h('span', { className: 'text-zinc-600 mr-1.5' }, '$'), s.cmd || (s.packages ? `${s.op} ${s.packages.join(' ')}` : s.op))),
+    )) : null,
     section('Activity', h('div', null,
       kv('Created', fmtDate(t.createdAt || t.created_at)),
     )),
   );
 
-  const buildPane = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' },
-    h('div', { className: 'h-9 border-b border-zinc-900 px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] text-zinc-500 shrink-0' }, 'Build log'),
-    logs === undefined
-      ? h('div', { className: 'flex-1 p-3 fade-in' },
-          ...[75, 88, 80, 92, 70, 85, 60, 90, 78, 66].map((w, i) => h('span', { key: i, className: 'skeleton skel-line', style: { width: w + '%', height: '0.72rem' } })))
-      : logs
-        ? h('pre', { className: 'flex-1 overflow-auto p-3 text-[12px] font-mono whitespace-pre-wrap break-words text-zinc-300' }, logs)
+  // Build-log pane — live header (building spinner / ready ✓ / failed ✗ + salient
+  // line) over an auto-scrolling stream.
+  const lineCount = logs ? logs.split('\n').length : 0;
+  const header = h('div', { className: 'h-9 border-b border-zinc-900 px-3 flex items-center justify-between gap-3 shrink-0' },
+    h('div', { className: 'flex items-center gap-2 text-[10.5px] uppercase tracking-[0.16em]' },
+      building ? h('span', { className: 'pt-dot-pulse' })
+        : t.state === 'failed' ? h('span', { className: 'text-red-400' }, '✗')
+        : h('span', { className: 'text-emerald-500' }, '✓'),
+      h('span', { className: 'text-zinc-500' }, building ? 'building — live' : 'build log'),
+    ),
+    lineCount ? h('span', { className: 'text-[10.5px] text-zinc-700 tabular-nums' }, lineCount + ' lines') : null,
+  );
+  const stream = logs === undefined
+    ? h('div', { className: 'flex-1 p-3 fade-in' },
+        ...[75, 88, 80, 92, 70, 85, 60, 90, 78, 66].map((w, i) => h('span', { key: i, className: 'skeleton skel-line', style: { width: w + '%', height: '0.72rem' } })))
+    : logs
+      ? h('pre', { ref: preRef, onScroll: onLogScroll, className: 'flex-1 overflow-auto p-3 text-[12px] font-mono whitespace-pre-wrap break-words text-zinc-300' },
+          logs, building ? h('span', { className: 'pt-cursor-blink text-zinc-500' }, '▋') : null)
+      : building
+        ? h('div', { className: 'flex-1 flex flex-col items-center justify-center gap-2 text-center px-6' },
+            h('span', { className: 'pt-dot-pulse' }), h('div', { className: 'text-zinc-500 text-[12.5px]' }, 'Build queued — waiting for the first output…'))
         : h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
             h('div', { className: 'text-zinc-400 text-[13px]' }, t.state === 'failed' ? 'No build log was captured for this failure.' : 'No build log for this template.'),
-            t.state === 'failed'
-              ? h('div', { className: 'text-zinc-600 text-[12px]' }, 'The build failed before producing output.')
-              : h('div', { className: 'text-zinc-600 text-[12px]' }, 'It built successfully with no captured output.'),
-          ),
-  );
+            h('div', { className: 'text-zinc-600 text-[12px]' }, t.state === 'failed' ? 'The build failed before producing output.' : 'It built successfully with no captured output.'));
+  const buildPane = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' }, header, stream);
 
-  return h(Drawer, { title: 'Template details', onClose, width: 'min(1080px, 94vw)', flush: true },
+  return h(Drawer, { title: 'Template', onClose, width: 'min(1080px, 94vw)', flush: true },
     details, buildPane);
 }
 
@@ -3457,73 +3511,126 @@ function NewTemplateModal({ api, onClose, onCreated }) {
   const [ram,     setRam]     = useState(2048);
   const [disk,    setDisk]    = useState(4);
   const [size,    setSize]    = useState(2048);          // MiB ext4
+  const [envRows, setEnvRows] = useState([{ k: '', v: '' }]);  // baked-in env vars
+  const [setup,   setSetup]   = useState('');            // shell setup commands, one per line
+  const [entrypoint, setEntrypoint] = useState('');
+  const [readyCmd,   setReadyCmd]   = useState('');
+  const [advOpen, setAdvOpen] = useState(false);         // entrypoint / ready-cmd disclosure
   const [busy,    setBusy]    = useState(false);
   const [err,     setErr]     = useState('');
   const [fieldErr, setFieldErr] = useState({});       // { fieldKey: message } from zod issues
 
-  // Drop a field's red highlight as soon as the user edits it.
   const clearField = (k) => setFieldErr(fe => (fe[k] ? { ...fe, [k]: undefined } : fe));
-  // input className + inline hint for a server-validated field.
   const eClass = (k, extra) => 'input' + (extra ? ' ' + extra : '') + (fieldErr[k] ? ' input-error' : '');
   const eHint  = (k) => fieldErr[k] ? h('div', { className: 'text-[11px] text-red-400 mt-1' }, fieldErr[k]) : null;
+
+  const setEnv = (i, patch) => setEnvRows(rs => rs.map((r, j) => j === i ? { ...r, ...patch } : r));
+  const addEnv = () => setEnvRows(rs => [...rs, { k: '', v: '' }]);
+  const rmEnv  = (i) => setEnvRows(rs => rs.length === 1 ? [{ k: '', v: '' }] : rs.filter((_, j) => j !== i));
 
   const submit = async (e) => {
     e?.preventDefault?.();
     setBusy(true); setErr(''); setFieldErr({});
     try {
-      const body = {
-        name:           name.trim(),
-        image:          image.trim(),
-        default_cpu:    Number(cpu),
-        default_ram_mb: Number(ram),
-        default_disk_gb:Number(disk),
-        size_mb:        Number(size),
+      // Build declarative steps from the env grid + setup commands. Env first
+      // (so setup commands can use them), then each non-empty setup line as a run.
+      const steps = [];
+      for (const { k, v } of envRows) if (k.trim()) steps.push({ op: 'env', key: k.trim(), value: v });
+      for (const line of setup.split('\n').map(s => s.trim()).filter(Boolean)) steps.push({ op: 'run', cmd: line });
+      const ep = entrypoint.trim(), rc = readyCmd.trim();
+
+      // from-spec is the superset (steps/entrypoint/ready_cmd); fall back to the
+      // lean from-image path when there's nothing but a base image + resources.
+      const advanced = steps.length || ep || rc;
+      const common = {
+        name: name.trim(),
+        default_cpu: Number(cpu), default_ram_mb: Number(ram),
+        default_disk_gb: Number(disk), size_mb: Number(size),
       };
-      const r = await api.post('/v1/templates/from-image', body);
-      if (r?.id) onCreated?.(r);
+      const r = advanced
+        ? await api.post('/v1/templates/from-spec', { ...common, base_image: image.trim(), steps, entrypoint: ep || undefined, ready_cmd: rc || undefined })
+        : await api.post('/v1/templates/from-image', { ...common, image: image.trim(), entrypoint: ep || undefined });
+      if (r?.id) onCreated?.({ ...r, name: name.trim(), state: r.state || 'building' });
     } catch (e) {
-      // Pin per-field zod issues under their inputs; keep the banner only for
-      // errors that aren't tied to a specific field.
       const fe = fieldErrorsFrom(e?.body);
       setFieldErr(fe);
       setErr(Object.keys(fe).length ? '' : (apiErrorSummary(e?.body) || e?.message || String(e)));
     } finally { setBusy(false); }
   };
 
+  const numField = (lbl, k, val, set, opts) => h('div', null,
+    h('div', { className: 'label' }, lbl),
+    h('input', { type: 'number', ...opts, value: val, onChange: e => { set(e.target.value); clearField(k); }, className: eClass(k) }),
+    eHint(k));
+
   return h(Drawer, {
     title: 'New template',
-    subtitle: 'Build a reusable base image with default resources.',
-    subtitle: 'Built from any Docker image. Builds usually take a few minutes.',
+    subtitle: 'Built from any Docker image. Bake in env + setup, then it streams the build.',
     onClose, width: 'min(760px, 92vw)',
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
-      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || !image, className: 'btn-primary' }, busy ? 'queueing…' : 'build template'),
+      h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || !image, className: 'btn-primary' }, busy ? 'queueing…' : 'Build template'),
     ),
   },
-    h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'space-y-4' },
-      h('div', null, h('div', { className: 'label' }, 'name'),
-        h('input', { value: name, onChange: e => { setName(e.target.value); clearField('name'); }, placeholder: 'my-python', required: true,
-          pattern: '[a-z0-9][a-z0-9._\\-]*', className: eClass('name') }),
-        eHint('name')),
-      h('div', null, h('div', { className: 'label' }, 'docker image (must be pinned — no :latest)'),
-        h('input', { value: image, onChange: e => { setImage(e.target.value); clearField('image'); }, placeholder: 'docker.io/library/python:3.13-slim', required: true,
-          className: eClass('image', 'font-mono') }),
-        eHint('image')),
+    h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'space-y-5' },
+      // ── identity ──
+      h('div', { className: 'grid sm:grid-cols-2 gap-3' },
+        h('div', null, h('div', { className: 'label' }, 'name'),
+          h('input', { value: name, onChange: e => { setName(e.target.value); clearField('name'); }, placeholder: 'my-python', required: true,
+            pattern: '[a-z0-9][a-z0-9._\\-]*', className: eClass('name') }),
+          eHint('name')),
+        h('div', null, h('div', { className: 'label' }, 'docker image · pinned, no :latest'),
+          h('input', { value: image, onChange: e => { setImage(e.target.value); clearField('image'); }, placeholder: 'python:3.13-slim', required: true,
+            className: eClass('image', 'font-mono') }),
+          eHint('image', 'base_image')),
+      ),
 
-      h('div', { className: 'label pt-1' }, 'defaults'),
-      h('div', { className: 'grid grid-cols-4 gap-3' },
-        h('div', null, h('div', { className: 'label' }, 'default cpu'),
-          h('input', { type: 'number', min: 1, max: 16, value: cpu, onChange: e => { setCpu(e.target.value); clearField('default_cpu'); }, className: eClass('default_cpu') }),
-          eHint('default_cpu')),
-        h('div', null, h('div', { className: 'label' }, 'ram (MiB)'),
-          h('input', { type: 'number', min: 128, max: 16384, step: 128, value: ram, onChange: e => { setRam(e.target.value); clearField('default_ram_mb'); }, className: eClass('default_ram_mb') }),
-          eHint('default_ram_mb')),
-        h('div', null, h('div', { className: 'label' }, 'disk (GiB)'),
-          h('input', { type: 'number', min: 1, max: 100, value: disk, onChange: e => { setDisk(e.target.value); clearField('default_disk_gb'); }, className: eClass('default_disk_gb') }),
-          eHint('default_disk_gb')),
-        h('div', null, h('div', { className: 'label' }, 'image size (MiB)'),
-          h('input', { type: 'number', min: 256, max: 8192, step: 256, value: size, onChange: e => { setSize(e.target.value); clearField('size_mb'); }, className: eClass('size_mb') }),
-          eHint('size_mb')),
+      // ── environment variables ──
+      h('div', null,
+        h('div', { className: 'label mb-2' }, 'environment variables'),
+        h('div', { className: 'space-y-2' },
+          ...envRows.map((row, i) => h('div', { key: i, className: 'flex items-center gap-2' },
+            h('input', { value: row.k, onChange: e => setEnv(i, { k: e.target.value }), placeholder: 'KEY', className: 'input font-mono', style: { width: 200 } }),
+            h('span', { className: 'text-zinc-600' }, '='),
+            h('input', { value: row.v, onChange: e => setEnv(i, { v: e.target.value }), placeholder: 'value', className: 'input font-mono flex-1' }),
+            h('button', { type: 'button', onClick: () => rmEnv(i), className: 'btn-ghost text-zinc-600 hover:text-red-400 px-2', title: 'remove' }, '✕'),
+          )),
+        ),
+        h('button', { type: 'button', onClick: addEnv, className: 'btn-ghost text-[12px] text-zinc-400 mt-2' }, '+ add variable'),
+      ),
+
+      // ── setup commands ──
+      h('div', null,
+        h('div', { className: 'label mb-2' }, 'setup commands'),
+        h('textarea', {
+          value: setup, onChange: e => setSetup(e.target.value), rows: 3, spellCheck: false,
+          placeholder: 'pip install -r requirements.txt\napt-get update && apt-get install -y ffmpeg',
+          className: 'input w-full font-mono text-[12px] leading-relaxed', style: { height: 'auto' },
+        }),
+        h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'One shell command per line — each runs during the build (RUN).'),
+      ),
+
+      // ── resources ──
+      h('div', null,
+        h('div', { className: 'label mb-2' }, 'default resources'),
+        h('div', { className: 'grid grid-cols-4 gap-3' },
+          numField('vCPU', 'default_cpu', cpu, setCpu, { min: 1, max: 16 }),
+          numField('RAM (MiB)', 'default_ram_mb', ram, setRam, { min: 128, max: 16384, step: 128 }),
+          numField('Disk (GiB)', 'default_disk_gb', disk, setDisk, { min: 1, max: 100 }),
+          numField('Image (MiB)', 'size_mb', size, setSize, { min: 256, max: 8192, step: 256 }),
+        ),
+      ),
+
+      // ── advanced (entrypoint / ready cmd) ──
+      h('div', { className: 'border-t border-zinc-900 pt-3' },
+        h('button', { type: 'button', onClick: () => setAdvOpen(o => !o), className: 'text-[12px] text-zinc-500 hover:text-zinc-300 flex items-center gap-1.5' },
+          h('span', { className: 'inline-block transition-transform ' + (advOpen ? 'rotate-90' : '') }, '▸'), 'Advanced'),
+        advOpen && h('div', { className: 'grid sm:grid-cols-2 gap-3 mt-3' },
+          h('div', null, h('div', { className: 'label' }, 'entrypoint'),
+            h('input', { value: entrypoint, onChange: e => setEntrypoint(e.target.value), placeholder: '/usr/local/bin/start', className: 'input font-mono' })),
+          h('div', null, h('div', { className: 'label' }, 'ready command'),
+            h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -sf localhost:8000/health', className: 'input font-mono' })),
+        ),
       ),
 
       err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
