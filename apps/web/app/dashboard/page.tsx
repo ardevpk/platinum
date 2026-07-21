@@ -2128,7 +2128,7 @@ function RowMenu({ s, running, onFiles, onSnaps, onPorts, onFork, onRename, onDe
         },
           running && item('Files',     () => onFiles(s)),
           running && item('Snapshots', () => onSnaps(s)),
-          running && item('Ports',     () => onPorts(s)),
+          running && item('Network',   () => onPorts(s)),
           running && item('Fork',      () => onFork(s)),
           item('Rename', () => onRename(s)),
           h('div', { className: 'my-1 border-t border-zinc-900' }),
@@ -2207,6 +2207,13 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
       kv('Type', s.type === 'ephemeral' ? 'ephemeral' : 'persistent'),
       kv('IP', s.internalIp || '—', { mono: true, copy: s.internalIp }),
       ports.length ? kv('Ports', ports.map(p => (p.port ?? p)).join(', ')) : null,
+      kv('Egress', (() => {
+        const eg = s.metadata?.egress;
+        if (!eg) return 'open';
+        const n = (eg.cidrs || []).length;
+        if (eg.mode === 'deny') return n ? `allow-list (${n})` : 'blocked';
+        return (eg.cidrs || []).includes('0.0.0.0/0') ? 'blocked' : (n ? `block-list (${n})` : 'open');
+      })()),
       s.forkedFromId ? kv('Forked from', s.forkedFromId, { mono: true, copy: s.forkedFromId }) : null,
     )),
     // Resources
@@ -2240,7 +2247,7 @@ function SandboxDetail({ s, api, onClose, onFiles, onSnaps, onPorts, onFork, onR
   // work on a stopped box). key on tab+id so panes remount.
   const TABS = [
     { id: 'terminal', label: 'Terminal' }, { id: 'files', label: 'Files' },
-    { id: 'ports', label: 'Ports' }, { id: 'snapshots', label: 'Snapshots' },
+    { id: 'ports', label: 'Network' }, { id: 'snapshots', label: 'Snapshots' },
     { id: 'settings', label: 'Settings' },
   ];
   const notRunning = h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
@@ -2625,6 +2632,88 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
   return h(Drawer, { title: `Snapshots · ${sandbox.id}`, onClose, width: '680px' }, body);
 }
 
+// ── egress policy editor ──────────────────────────────────────────
+// POST /:id/egress-policy. The mode names the LIST's role, not the default
+// verdict: allow = default-open with a blocklist, deny = default-closed with
+// an allowlist. Kill-all = deny + empty list; "open" = allow + empty list.
+// Reads current policy back from sandbox metadata.egress.
+function EgressSection({ api, sandboxId, current, onApplied }) {
+  const cur = current || null;
+  const [mode, setMode]   = useState(cur?.mode || 'allow');
+  const [cidrs, setCidrs] = useState((cur?.cidrs || []).join('\n'));
+  const [busy, setBusy]   = useState(false);
+  const [err, setErr]     = useState('');
+  const [ok, setOk]       = useState(false);
+
+  const apply = async (m, list) => {
+    setBusy(true); setErr(''); setOk(false);
+    try {
+      await api.post(`/v1/sandboxes/${sandboxId}/egress-policy`, { mode: m, cidrs: list });
+      setMode(m); setCidrs(list.join('\n'));
+      setOk(true); setTimeout(() => setOk(false), 1800);
+      onApplied?.();
+    } catch (e) { setErr(String(e?.message || e)); }
+    finally { setBusy(false); }
+  };
+  const parse = () => cidrs.split(/[\s,]+/).map(x => x.trim()).filter(Boolean);
+
+  const blockedAll = cur && ((cur.mode === 'deny' && (cur.cidrs || []).length === 0) ||
+    (cur.mode === 'allow' && (cur.cidrs || []).includes('0.0.0.0/0')));
+  const summary = !cur
+    ? 'open — no policy applied'
+    : blockedAll ? 'ALL egress blocked'
+    : cur.mode === 'deny'
+      ? `default-deny · ${cur.cidrs.length} CIDR${cur.cidrs.length === 1 ? '' : 's'} allowed`
+      : (cur.cidrs.length === 0 ? 'open — empty blocklist'
+        : `default-allow · ${cur.cidrs.length} CIDR${cur.cidrs.length === 1 ? '' : 's'} blocked`);
+
+  return h('div', { className: 'frame bg-zinc-950/30 p-4 mt-4' },
+    h('div', { className: 'flex items-center justify-between gap-3 mb-3' },
+      h('div', { className: 'label' }, 'egress policy'),
+      h('span', { className: 'text-[11px] ' + (blockedAll ? 'text-red-400' : (cur ? 'text-zinc-300' : 'text-zinc-500')) }, summary),
+    ),
+    err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
+    h('div', { className: 'flex flex-wrap items-center gap-2.5' },
+      h(Segmented, {
+        options: [
+          { key: 'allow', label: 'Block listed' },
+          { key: 'deny',  label: 'Allow listed only' },
+        ],
+        value: mode, onChange: setMode, ariaLabel: 'egress mode', tall: true,
+      }),
+      h('div', { className: 'ml-auto flex gap-1.5' },
+        h('button', {
+          type: 'button', disabled: busy,
+          className: 'frame frame-hover px-2 py-1 text-[11px] text-zinc-400 hover:text-red-300',
+          onClick: async () => {
+            if (await confirm({ title: 'Block ALL egress?', body: 'The sandbox loses every outbound route until you change the policy.', confirmLabel: 'Block all', danger: true }))
+              apply('deny', []);
+          },
+        }, 'block all'),
+        h('button', {
+          type: 'button', disabled: busy,
+          className: 'frame frame-hover px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-100',
+          onClick: () => apply('allow', []),
+        }, 'open'),
+      ),
+    ),
+    h('textarea', {
+      value: cidrs, onChange: e => setCidrs(e.target.value), rows: 3, spellCheck: false,
+      placeholder: '169.254.169.254/32\n10.0.0.0/8',
+      className: 'input w-full mt-2.5 font-mono text-[12px] leading-relaxed', style: { height: 'auto' },
+    }),
+    h('div', { className: 'flex items-center gap-3 mt-2.5' },
+      h('button', { type: 'button', onClick: () => apply(mode, parse()), disabled: busy, className: 'btn-primary' },
+        busy ? 'applying…' : (ok ? 'applied ✓' : 'Apply policy')),
+      h('div', { className: 'text-[11px] text-zinc-600 leading-relaxed' },
+        h('b', { className: 'text-zinc-500' }, 'Block listed'), ' drops these CIDRs, allows the rest. ',
+        h('b', { className: 'text-zinc-500' }, 'Allow listed only'), ' permits only these, drops the rest.'),
+    ),
+    h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
+      'IPv4 CIDRs, one per line or comma-separated. Applies to running sandboxes; not a hard security boundary.'),
+  );
+}
+
 // ── ports / network expose modal ──────────────────────────────────
 // "Preview URLs" UX. Lists currently-exposed ports
 // with their public URL + copy button. Form to add a new port (number,
@@ -2778,10 +2867,13 @@ function PortsModal({ api, sandbox, onClose, onChange, embedded }) {
       !last.public && last.token && h('div', { className: 'text-[11px] text-zinc-500 mt-2' },
         'Private — token shown once. Re-expose to mint a new one.'),
     ),
+
+    // ─ per-sandbox outbound network policy ─
+    h(EgressSection, { api, sandboxId: sandbox.id, current: sbx.metadata?.egress, onApplied: refresh }),
   );
   if (embedded) return h('div', { className: 'flex flex-col h-full min-h-0 p-4 overflow-y-auto' }, body);
   return h(Drawer, {
-    title: 'Exposed ports',
+    title: 'Network',
     subtitle: h('span', null, sandbox.id, ' · ', h('code', { className: 'text-zinc-300' }, sbx.internalIp || '?')),
     onClose,
     width: '560px',
