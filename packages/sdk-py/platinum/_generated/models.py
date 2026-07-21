@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ExposedPort(BaseModel):
@@ -61,6 +61,8 @@ class SandboxState(BaseModel):
     region: str | None = None
     datacenter: str | None = None
     agent_ready: bool | None = None
+    runtime_ready: bool | None = Field(None, description="In-VM runtime's OWN readiness, distinct from agent_ready (the agent HTTP surface being up). true=runtime ready, false=running but runtime NOT ready (see runtime_reason), null=unknown (not running, stale, or image has no runtime health endpoint).")
+    runtime_reason: str | None = Field(None, description='Machine-readable reason the runtime is not ready (e.g. "initial_opencode_session_failed"). Set only when runtime_ready is false.')
     cpu: int
     ramMb: int
     diskGb: int

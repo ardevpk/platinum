@@ -750,7 +750,8 @@ fi
 # Instead parse KEY=VALUE line-by-line with NO shell evaluation: split on the
 # FIRST '=' and export the value verbatim. read -r keeps backslashes literal; the
 # value is only ever assigned, never expanded, so no metacharacter can execute.
-if [ -f /etc/environment ]; then
+_pt_export_env_file() {   # $1 = KEY=VALUE file; export each, no shell eval
+  [ -f "$1" ] || return 0
   while IFS= read -r _line || [ -n "$_line" ]; do
     case "$_line" in
       ''|'#'*) continue ;;   # skip blanks / comments
@@ -772,8 +773,15 @@ if [ -f /etc/environment ]; then
         export "$_k=$_v"
         ;;
     esac
-  done < /etc/environment
-fi
+  done < "$1"
+}
+# Docker env precedence: the image's own Config.Env (baked to /etc/pt-image-env
+# at build time) is the BASE, then the create-time /etc/pt-env vars (landed in
+# /etc/environment above) override on key collision — because a later export of
+# the same key wins. This is why the entrypoint sees the image's declared PATH
+# (e.g. /home/kortix/.local/share/pnpm/bin) unless a create-time -e PATH was set.
+_pt_export_env_file /etc/pt-image-env
+_pt_export_env_file /etc/environment
 
 # --- Standard-Linux boot floor -------------------------------------------
 # A bare microVM lacks baseline guarantees a normal Linux boot provides.
@@ -923,6 +931,78 @@ else
   echo "WARN: $PT_KA missing — template will rely on in-guest python3 for the RX keepalive"
 fi
 
+# --- Bake the image's OCI Config.Env / Config.User / Config.WorkingDir -------
+# Standard OCI images declare ENV (e.g. `ENV PATH=/home/kortix/.local/share/
+# pnpm/bin:$PATH`), USER (`USER kortix`) and WORKDIR. Previously we discarded
+# ALL of these and launched the entrypoint as root with only the host-provided
+# create-time env (/etc/pt-env) — so an opencode binary on the image PATH under
+# a non-root home was unreachable (no PATH → daemon never started → runtime
+# never became ready). Verified Kortix incident. Fix: capture them here and
+# bake them so pt-init/pt-app honour standard OCI semantics.
+#
+#   • /etc/pt-image-env — the image's Config.Env, KEY=VALUE per line. pt-init
+#     exports these as the BASE environment, THEN lets /etc/pt-env (create-time
+#     `-e` vars) override on key collision — exactly Docker precedence.
+#   • /etc/pt-app-user  — the image's Config.User. pt-app drops privilege to it
+#     before exec'ing the entrypoint (empty ⇒ stay root, current behaviour).
+#
+# We inspect once here (independent of --entrypoint mode, since the image ENV/
+# PATH matters even when a user just execs a shell in). Everything is best-
+# effort: a missing/malformed field falls back to the pre-fix behaviour and can
+# never brick the boot. Only run when we actually have the image (not --none).
+IMG_USER=""
+IMG_WORKDIR=""
+if [ "$ENTRYPOINT_MODE" != "none" ]; then
+  log "Inspecting image OCI config (Env / User / WorkingDir)"
+  # One inspect, reused by the entrypoint case below via $INSPECT_JSON.
+  INSPECT_JSON=$(podman image inspect "$IMAGE" 2>/dev/null || echo '[]')
+  # Config.Env is a JSON array of "KEY=VALUE" strings — emit them verbatim, one
+  # per line, into a KEY=VALUE file identical in format to /etc/pt-env. NO shell
+  # evaluation ever touches these values (pt-init parses line-by-line, split on
+  # first '='), so a value full of spaces / $() / backticks is safe. Skip lines
+  # with no '=' or a non-identifier key so junk can't poison the export loop.
+  echo "$INSPECT_JSON" | python3 -c '
+import json,sys,re
+try:
+    d=json.load(sys.stdin)[0]
+except Exception:
+    sys.exit(0)
+env=(d.get("Config",{}) or {}).get("Env") or []
+ident=re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+for e in env:
+    if "=" not in e: continue
+    k=e.split("=",1)[0]
+    if not ident.match(k): continue
+    # /etc/pt-env is one physical line per KEY=VALUE; an image ENV whose value
+    # contains a newline would corrupt the format, so drop those rare cases
+    # rather than split a value across lines.
+    if "\n" in e or "\r" in e: continue
+    sys.stdout.write(e+"\n")
+' > "$WORK/rfs/etc/pt-image-env" 2>/dev/null || : > "$WORK/rfs/etc/pt-image-env"
+  # Config.User: "kortix", "1000", "kortix:kortix", "1000:1000". Emit verbatim;
+  # pt-app resolves it via setpriv/runuser/su at boot. Empty ⇒ root (unchanged).
+  IMG_USER=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)[0]
+except Exception: sys.exit(0)
+u=(d.get("Config",{}) or {}).get("User","") or ""
+print(u.strip())' 2>/dev/null || echo "")
+  IMG_WORKDIR=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)[0]
+except Exception: sys.exit(0)
+print(((d.get("Config",{}) or {}).get("WorkingDir","") or "").strip())' 2>/dev/null || echo "")
+  if [ -s "$WORK/rfs/etc/pt-image-env" ]; then
+    log "  image ENV: $(wc -l < "$WORK/rfs/etc/pt-image-env" | tr -d ' ') var(s) baked (create-time -e vars override)"
+  else
+    rm -f "$WORK/rfs/etc/pt-image-env"   # nothing to layer; keep pt-init's read a clean no-op
+  fi
+  [ -n "$IMG_USER" ]    && log "  image USER: $IMG_USER (entrypoint drops privilege to it)"
+  [ -n "$IMG_WORKDIR" ] && log "  image WORKDIR: $IMG_WORKDIR"
+  # Bake the runtime user for pt-app to drop to. Absent file ⇒ run as root.
+  if [ -n "$IMG_USER" ]; then
+    printf '%s\n' "$IMG_USER" > "$WORK/rfs/etc/pt-app-user"
+  fi
+fi
+
 # Resolve the image's intended ENTRYPOINT + CMD (Docker-style), then bake a
 # /sbin/pt-app script that re-runs it. pt-init launches this as a supervised
 # CHILD at boot (NOT as PID 1) so the image's daemon (postgres, redis, python
@@ -933,16 +1013,21 @@ case "$ENTRYPOINT_MODE" in
     log "Entrypoint: NONE (pure code-runner mode)"
     ;;
   auto)
-    log "Inspecting image ENTRYPOINT + CMD"
-    INSPECT_JSON=$(podman image inspect "$IMAGE")
+    log "Resolving image ENTRYPOINT + CMD"
+    # $INSPECT_JSON was captured once in the OCI-config block above.
     # Shell-quote EACH argv element (shlex.quote) so multi-word args survive —
     # e.g. nginx's CMD ["nginx","-g","daemon off;"] must stay 3 args, not split
     # "daemon off;" into two. A bare space-join + `exec $EP` word-splits it and
     # nginx dies with `invalid option: "off;"`. The quoted string is written
     # LITERALLY into pt-app's exec line below, so the shell honours the quotes at
     # runtime (quotes coming from a variable expansion would NOT be honoured).
-    EP=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys,shlex; d=json.load(sys.stdin)[0]; c=d.get("Config",{}) or {}; ep=c.get("Entrypoint") or []; cmd=c.get("Cmd") or []; a=ep+cmd; print(" ".join(shlex.quote(x) for x in a) if a else "")')
-    WORKDIR=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print((d.get("Config",{}) or {}).get("WorkingDir","") or "/")')
+    EP=$(echo "$INSPECT_JSON" | python3 -c 'import json,sys,shlex
+try: d=json.load(sys.stdin)[0]
+except Exception: sys.exit(0)
+c=d.get("Config",{}) or {}; ep=c.get("Entrypoint") or []; cmd=c.get("Cmd") or []; a=ep+cmd
+print(" ".join(shlex.quote(x) for x in a) if a else "")')
+    # WORKDIR from Config.WorkingDir (captured above); default "/".
+    WORKDIR="${IMG_WORKDIR:-/}"; [ -n "$WORKDIR" ] || WORKDIR="/"
     if [ -n "$EP" ]; then
       log "Entrypoint: $EP   (workdir: $WORKDIR)"
       cat > "$WORK/rfs/sbin/pt-app" << EOF
@@ -951,13 +1036,47 @@ case "$ENTRYPOINT_MODE" in
 # supervised child (not PID 1). exec here so signals reach the real app and so
 # a long-running daemon keeps this script's PID; if the app is short-lived it
 # simply exits and pt-init (PID 1) keeps the VM + agent alive.
+#
+# We inherit pt-init's environment: the image's Config.Env (base) with the
+# create-time /etc/pt-env vars layered on top (Docker precedence) — so PATH,
+# and everything else the image declared, is present here.
 cd "$WORKDIR" 2>/dev/null || true
+
+# --- drop privilege to the image's Config.User (OCI USER) -------------------
+# pt-init (PID 1) stays root; only THIS entrypoint child drops, matching Docker
+# semantics. If /etc/pt-app-user is absent/empty or no drop tool works, we stay
+# root — the pre-fix behaviour — so a malformed field can never brick the boot.
+# setpriv is preferred (no PAM, keeps our env verbatim); runuser/su are glibc
+# fallbacks. \`--\` guards against a username that looks like a flag.
+_pt_run() {   # exec "\$@" as _APP_USER if set+resolvable, else as root
+  if [ -z "\${_APP_USER:-}" ]; then exec "\$@"; fi
+  if id "\$_APP_USER" >/dev/null 2>&1; then
+    if command -v setpriv >/dev/null 2>&1; then
+      exec setpriv --reuid "\$_APP_USER" --regid "\$_APP_USER" --init-groups -- "\$@" \\
+        || exec setpriv --reuid "\$_APP_USER" --clear-groups -- "\$@" || exec "\$@"
+    elif command -v runuser >/dev/null 2>&1; then
+      exec runuser -u "\$_APP_USER" -- "\$@" || exec "\$@"
+    elif command -v su >/dev/null 2>&1; then
+      # su -c needs a single string; re-quote each arg so it survives the shell.
+      _q=""; for _a in "\$@"; do _q="\$_q '\$(printf '%s' "\$_a" | sed "s/'/'\\\\\\\\''/g")'"; done
+      exec su "\$_APP_USER" -c "exec \$_q" || exec "\$@"
+    fi
+  fi
+  # unknown user or no tool → stay root (current behaviour), don't fail the boot
+  exec "\$@"
+}
+_APP_USER=""
+[ -f /etc/pt-app-user ] && _APP_USER="\$(head -n1 /etc/pt-app-user 2>/dev/null | tr -d ' \\t\\r\\n')"
+# A "user:group" spec: setpriv/runuser take just the user for --reuid; strip the
+# group half (best-effort — the primary group comes from --init-groups anyway).
+case "\$_APP_USER" in *:*) _APP_USER="\${_APP_USER%%:*}" ;; esac
+
 # PT_APP_CMD (from /etc/pt-env) overrides the baked default; eval re-parses its
 # quoting. The default below is the image's argv, each element already quoted.
 if [ -n "\${PT_APP_CMD:-}" ]; then
-  eval "exec \$PT_APP_CMD"
+  _pt_run /bin/sh -c "exec \$PT_APP_CMD"
 else
-  exec $EP
+  _pt_run $EP
 fi
 EOF
       chmod +x "$WORK/rfs/sbin/pt-app"

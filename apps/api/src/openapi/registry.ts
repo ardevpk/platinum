@@ -78,6 +78,8 @@ export const COMPONENTS: Record<string, JSON> = {
       region: { type: ['string', 'null'] },
       datacenter: { type: ['string', 'null'] },
       agent_ready: { type: ['boolean', 'null'] },
+      runtime_ready: { type: ['boolean', 'null'], description: "In-VM runtime's OWN readiness, distinct from agent_ready (the agent HTTP surface being up). true=runtime ready, false=running but runtime NOT ready (see runtime_reason), null=unknown (not running, stale, or image has no runtime health endpoint)." },
+      runtime_reason: { type: ['string', 'null'], description: 'Machine-readable reason the runtime is not ready (e.g. "initial_opencode_session_failed"). Set only when runtime_ready is false.' },
       cpu: { type: 'integer' },
       ramMb: { type: 'integer' },
       diskGb: { type: 'integer' },

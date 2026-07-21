@@ -762,6 +762,12 @@ func main() {
 					log.Printf("[cas-gc] periodic run failed (retries next cycle): %v", err)
 				}
 			}
+			// Orphan-snapshot sweep: reclaim leaked snapshots/<id> dirs whose
+			// sandbox the CP authoritatively confirms is gone (safety net for
+			// any sandbox.delete that never landed — a lost host_command or a
+			// dir that predates the delete-time RemoveAll fix). Fail-closed on
+			// any CP error; see snapshot_orphan_sweep.go for the safety proof.
+			snapshotOrphanSweep()
 		}
 	}()
 	// Fallback chmod for vsock.sock — the primary path is the per-spawn
@@ -1180,8 +1186,10 @@ func heartbeatLoop(ctx context.Context) {
 				// spot: the CP exposes agent_ready so a wedged guest is visible. Fail-open
 				// — NEVER used to flip state (a transient 2s vsock miss must not kill a VM).
 				type sbxAgentEntry struct {
-					SandboxID string `json:"sandboxId"`
-					Ready     bool   `json:"ready"`
+					SandboxID     string `json:"sandboxId"`
+					Ready         bool   `json:"ready"`
+					RuntimeReady  *bool  `json:"runtimeReady,omitempty"`
+					RuntimeReason string `json:"runtimeReason,omitempty"`
 				}
 				type sbxProbe struct {
 					disk  *sbxDiskEntry
@@ -1199,11 +1207,11 @@ func heartbeatLoop(ctx context.Context) {
 						defer func() { <-sem }()
 						// Liveness via ping (universal across agent versions); disk via
 						// disk_stats (best-effort — older baked agents lack the op).
-						alive, d := guestProbe(id)
+						alive, d, runtimeReady, runtimeReason := guestProbe(id)
 						if alive {
 							markBootReady(id) // a live box is permanently watchdog-exempt
 						}
-						pr := sbxProbe{agent: sbxAgentEntry{SandboxID: id, Ready: alive}}
+						pr := sbxProbe{agent: sbxAgentEntry{SandboxID: id, Ready: alive, RuntimeReady: runtimeReady, RuntimeReason: runtimeReason}}
 						if d != nil {
 							pr.disk = &sbxDiskEntry{SandboxID: id, TotalBytes: d.TotalBytes, AvailBytes: d.AvailBytes, UsedPct: d.UsedPct}
 						}
@@ -1694,6 +1702,27 @@ func handle(ctx context.Context, c hostCommand) {
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		stopVM(p.SandboxID)
+		// stopVM → teardownVM(keepDisk=false) removes vms/<id> ONLY when the VM
+		// is still in the in-memory `vms` map. A STOPPED sandbox isn't in the map
+		// (its VCPU is gone; only disk remains), so teardownVM early-returns and
+		// leaves vms/<id>/stop-snap/ — the multi-GB stateful memory+rootfs dump —
+		// on disk forever. Deleting a large stateful stop-snap was the source of
+		// the ~226 GB leak on prod host .121. Force-remove BOTH on-disk homes of a
+		// sandbox unconditionally after the (best-effort) VM teardown:
+		//   - vms/<id>          : jaildir incl. rootfs.ext4 + stop-snap/ (memory dump)
+		//   - snapshots/<id>    : every explicit user/template snapshot for this sbx
+		// Idempotent (RemoveAll on a missing path is a no-op) so at-least-once
+		// redelivery is safe, and both paths are ID-scoped so a live sandbox's
+		// dirs are never touched — the CP only enqueues sandbox.delete for a row
+		// it has already stamped deleted_at.
+		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
+			if err := os.RemoveAll(filepath.Join(dataRoot, "vms", p.SandboxID)); err != nil {
+				log.Printf("[host-agent] sandbox.delete %s: remove jaildir failed: %v", p.SandboxID, err)
+			}
+			if err := os.RemoveAll(filepath.Join(dataRoot, "snapshots", p.SandboxID)); err != nil {
+				log.Printf("[host-agent] sandbox.delete %s: remove snapshots dir failed: %v", p.SandboxID, err)
+			}
+		}
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
 	case "sandbox.snapshot":
@@ -3696,7 +3725,7 @@ func bootWatchdog(sandboxID string, epoch uint64) {
 
 		alive := false
 		if tracked && !everReady {
-			if alive, _ = guestProbe(sandboxID); alive {
+			if alive, _, _, _ = guestProbe(sandboxID); alive {
 				markBootReady(sandboxID)
 			}
 		}
