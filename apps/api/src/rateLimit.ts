@@ -66,13 +66,26 @@ export function rateAllow(key: string, ratePerS: number, burst: number, now: num
  * Falls back to "unknown" so the bucket key stays consistent — better to
  * share-limit unknown callers than to silently disable.
  */
+// A loopback peer means the request arrived through our OWN same-host reverse
+// proxy (Caddy → 127.0.0.1:3000), so x-pt-peer-ip is the proxy, NOT the client —
+// this is why audit rows all showed ::ffff:127.0.0.1. In that case the real
+// client lives in the proxy-set headers (Caddy overwrites X-Real-IP with the
+// immediate peer + preserves the X-Forwarded-For chain, so they're trustworthy).
+const isLoopbackPeer = (ip: string): boolean =>
+  ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' ||
+  ip.startsWith('127.') || ip.startsWith('::ffff:127.');
+
 export function clientIpFromHeaders(headers: Headers): string {
-  return (
-    headers.get('x-pt-peer-ip') ??
+  const peer = headers.get('x-pt-peer-ip');
+  // Direct-to-Bun (dev, or any non-proxied path): the TCP peer IS the client and
+  // can't be spoofed — trust it. Behind our proxy the peer is loopback, so fall
+  // through to the proxy-forwarded client IP.
+  if (peer && !isLoopbackPeer(peer)) return peer;
+  const forwarded =
     headers.get('cf-connecting-ip') ??
     headers.get('x-real-ip') ??
-    // .trim() yields '' (not nullish) when x-forwarded-for is absent, so the
-    // final fallback must coalesce on emptiness, not nullishness.
-    ((headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || 'unknown')
-  );
+    // .trim() yields '' (not nullish) when x-forwarded-for is absent, so coalesce
+    // on emptiness, not nullishness. Leftmost = original client.
+    ((headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || '');
+  return forwarded || peer || 'unknown';
 }
