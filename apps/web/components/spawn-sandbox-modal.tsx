@@ -111,13 +111,6 @@ const hintCls    = 'text-[10px] text-zinc-600 leading-snug';
 // "after N idle/stopped/archived" semantics live in the flow line below.
 const subLabelCls = 'text-[10px] uppercase tracking-wider text-zinc-600 whitespace-nowrap';
 
-// Human duration options for the lifecycle dropdowns (value → label). The presets
-// (0/7/0 persistent, 15/7/30 ephemeral) are all present; an off-list value is
-// prepended at render so a customized threshold still shows.
-const STOP_OPTS: [number, string][]    = [[0, 'Never'], [15, '15 min'], [30, '30 min'], [60, '1 hour'], [120, '2 hours'], [360, '6 hours']];
-const ARCHIVE_OPTS: [number, string][] = [[0, 'Never'], [1, '1 day'], [3, '3 days'], [7, '7 days'], [14, '14 days'], [30, '30 days']];
-const DELETE_OPTS: [number, string][]  = [[0, 'Never'], [7, '7 days'], [30, '30 days'], [90, '90 days'], [180, '180 days']];
-
 export function SpawnSandboxModal({
   open,
   onClose,
@@ -152,26 +145,17 @@ export function SpawnSandboxModal({
   const [envPairs, setEnvPairs] = useState<{ key: string; value: string }[]>([{ key: '', value: '' }]);
   const [envMode,  setEnvMode]  = useState<'table' | 'raw'>('table');
 
-  // Lifecycle — a Persistent/Ephemeral toggle sitting above the three always-
-  // visible thresholds. The toggle is a TWO-WAY mirror of the inputs: clicking a
-  // segment applies that preset, AND editing the inputs flips the segment. The
-  // defining property is auto-delete — a box that deletes itself (delete > 0) is
-  // Ephemeral; otherwise Persistent. Stages mirror the cost tiers:
+  // Lifecycle — three independent thresholds that fully describe how the box
+  // moves through its stages (no separate "type" axis; that was just a preset).
+  // 0 = never make that transition (stays until you act). Stages + billing tiers:
   //   running  → compute + disk        (auto_stop_minutes after idle)
   //   stopped  → disk only             (auto_archive_days after stop)
   //   archived → S3 storage bytes only (auto_delete_days after archive)
-  // 0 = manual transition. Presets: Persistent 0/7/0, Ephemeral 15/7/30. 30d is
-  // the platform ceiling; the API clamps higher.
+  // Bounds match what the server enforces: auto-stop ≤ 43200 min, auto-archive is
+  // hard-capped at the 30d platform ceiling, auto-delete ≤ 365 d.
   const [autoStopMin,    setAutoStopMin]    = useState(0);
   const [autoArchiveDay, setAutoArchiveDay] = useState(7);
   const [autoDeleteDay,  setAutoDeleteDay]  = useState(0);
-  const [showAdvanced,   setShowAdvanced]   = useState(false);
-  const ephemeral = autoDeleteDay > 0;
-  const mode = ephemeral ? 'ephemeral' : 'persistent';
-  const applyMode = (m: string) => {
-    if (m === 'ephemeral') { setAutoStopMin(15); setAutoArchiveDay(7); setAutoDeleteDay(30); }
-    else                   { setAutoStopMin(0);  setAutoArchiveDay(7); setAutoDeleteDay(0);  }
-  };
 
   const [busy, setBusy] = useState(false);
   const [err,  setErr]  = useState('');
@@ -258,9 +242,6 @@ export function SpawnSandboxModal({
         cpu:    Number(cpu),
         ram_mb: Number(ram),
         disk_gb: Number(disk),
-        // Badge reflects intent: the ephemeral preset makes an ephemeral box.
-        // (Behaviour is driven entirely by the auto_* fields below, not by type.)
-        type: ephemeral ? 'ephemeral' : 'persistent',
         auto_stop_minutes: Number(autoStopMin)    || 0,
         auto_archive_days: Number(autoArchiveDay) || 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
@@ -279,19 +260,18 @@ export function SpawnSandboxModal({
     }
   };
 
-  // One labelled duration dropdown (label left, human <select> right). An
-  // off-list current value is prepended so a customized threshold still shows.
-  const durationRow = (label: string, value: number, setValue: (n: number) => void, opts: [number, string][], unit: string) => {
-    const list = opts.some(([v]) => v === value) ? opts : [[value, `${value} ${unit}`] as [number, string], ...opts];
-    return h('label', { className: 'flex items-center justify-between gap-3' },
-      h('span', { className: 'text-[12px] text-zinc-400' }, label),
-      h('select', {
-        value: String(value),
-        onChange: (e: any) => setValue(parseInt(e.target.value) || 0),
-        className: fieldCls + ' w-36',
-      }, list.map(([v, l]) => h('option', { key: v, value: v }, l))),
+  // One labelled numeric lifecycle field (label above, number input below) — same
+  // shape as the CPU/RAM/Disk controls. `unit` is shown in the sub-label; `max`
+  // is the server-enforced ceiling.
+  const lifeField = (label: string, value: number, setValue: (n: number) => void, max: number) =>
+    h('label', { className: 'flex flex-col gap-1' },
+      h('span', { className: subLabelCls }, label),
+      h('input', {
+        type: 'number', min: 0, max, value,
+        onChange: (e: any) => setValue(Math.max(0, Math.min(max, parseInt(e.target.value) || 0))),
+        className: numericCls,
+      }),
     );
-  };
 
   return h(Modal, {
     title: 'New sandbox',
@@ -361,49 +341,25 @@ export function SpawnSandboxModal({
           'None available here — build one in the Templates tab, or switch organization.'),
       ),
 
-      // ── 2. Lifecycle — preset-first. A Persistent/Ephemeral choice with a
-      //     plain-English summary is the whole default view; exact timing (human
-      //     duration dropdowns, not raw minutes/days) lives behind "Customize".
+      // ── 2. Lifecycle — three numeric thresholds (minutes / days / days), same
+      //     control shape as Resources. 0 = never. The flow line reads back the
+      //     live values so the behaviour is always spelled out in plain English.
       h('div', { className: 'flex flex-col gap-2' },
         h('span', { className: labelCls }, 'Lifecycle'),
-        // Mode toggle — reflects the live values (ephemeral === auto-deletes), so
-        // it never lies about state; clicking a segment applies its preset.
-        h('div', { className: 'flex' },
-          [['persistent', 'Persistent'], ['ephemeral', 'Ephemeral']].map(([m, lbl]: any, i: number) => h('button', {
-            key: m, type: 'button', onClick: () => applyMode(m),
-            'aria-pressed': mode === m,
-            className: 'flex-1 h-9 text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
-              (i ? 'border-l-0 ' : '') +
-              (mode === m ? 'bg-zinc-100 text-zinc-950 font-medium' : 'bg-black text-zinc-500 hover:text-zinc-300'),
-          }, lbl)),
+        h('div', { className: 'grid grid-cols-3 gap-2' },
+          lifeField('Auto-stop · min',    autoStopMin,    setAutoStopMin,    43200),
+          lifeField('Auto-archive · days', autoArchiveDay, setAutoArchiveDay, 30),
+          lifeField('Auto-delete · days',  autoDeleteDay,  setAutoDeleteDay,  365),
         ),
-        // Plain-English summary derived from the live values (always accurate,
-        // even after Customize). Hidden while Customize is open — the flow line
-        // there is then the source of truth.
-        !showAdvanced && h('span', { className: hintCls },
-          ephemeral
-            ? (autoStopMin > 0 ? `Auto-stops after ${autoStopMin}m idle, then ` : 'Runs until stopped, then ')
-              + `auto-deletes ${autoDeleteDay}d after archiving. Best for one-off tasks and CI.`
-            : 'Runs until you stop it.'
-              + (autoArchiveDay > 0 ? ` Archives ${autoArchiveDay}d after stopping — resumable, frees disk.` : '')
-              + ' Never auto-deleted.'),
-        h('button', {
-          type: 'button', onClick: () => setShowAdvanced(v => !v),
-          className: 'self-start text-[10px] uppercase tracking-wider text-zinc-600 hover:text-zinc-300',
-        }, (showAdvanced ? '– ' : '+ ') + 'Customize timing'),
-        showAdvanced && h('div', { className: 'flex flex-col gap-2.5 border border-zinc-800 px-3 py-3' },
-          durationRow('Auto-stop',    autoStopMin,    setAutoStopMin,    STOP_OPTS,    'min'),
-          durationRow('Auto-archive', autoArchiveDay, setAutoArchiveDay, ARCHIVE_OPTS, 'days'),
-          durationRow('Auto-delete',  autoDeleteDay,  setAutoDeleteDay,  DELETE_OPTS,  'days'),
-          h('div', { className: hintCls + ' pt-2.5 border-t border-zinc-900' },
-            'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
-            'stopped → ',
-            autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
-            'archived → ',
-            autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
-            'deleted',
-          ),
+        h('span', { className: hintCls },
+          'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
+          'stopped → ',
+          autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
+          'archived → ',
+          autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
+          'deleted',
         ),
+        h('span', { className: hintCls }, '0 = never. Auto-archive offloads to storage (resumable, frees disk); capped at 30 days.'),
       ),
 
       // ── 3. Resources ─────────────────────────────────────────────────────

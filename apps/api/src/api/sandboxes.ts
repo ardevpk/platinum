@@ -143,9 +143,9 @@ const CreateBody = z.object({
   env: z.record(z.string()).optional(),   // E2B-style key
   volume_ids: z.array(z.string()).default([]),
   ssh_keys: z.array(z.string()).default([]), // OpenSSH public keys, one per line
-  // Auto-lifecycle. 0 = disabled. If the caller doesn't set these AND picks
-  // type='ephemeral', the transform below fills in the ephemeral defaults
-  // (15 / 7 / 30). Explicit caller values always win.
+  // Auto-lifecycle — the sole description of a sandbox's lifecycle. 0 = disabled
+  // (never make that transition). Omitted fields fall back to the defaults in the
+  // transform below; explicit caller values (including 0) always win.
   auto_stop_minutes:  z.number().int().min(0).max(43200).optional(),
   auto_archive_days:  z.number().int().min(0).max(365).optional(),
   auto_delete_days:   z.number().int().min(0).max(365).optional(),
@@ -156,12 +156,6 @@ const CreateBody = z.object({
   // the datacenters in that region and places on any with capacity (fallback),
   // so callers never pin a single datacenter. Legacy raw DC codes still accepted.
   region:             z.string().min(1).max(64).optional(),
-  // Lifecycle type (shorthand). Default 'persistent' so omitting
-  // the field preserves the back-compat "stays running forever" behaviour
-  // existing SDK callers depend on.
-  //   persistent → auto* default to 0 (never auto-stop)
-  //   ephemeral  → auto* default to (15min, 7d, 30d) unless caller overrides
-  type:               z.enum(['persistent', 'ephemeral']).default('persistent'),
   // Execution backend (base layer — see src/runtimes.ts). Default 'microvm'.
   // Validated against the runtime registry in the handler; a registered-but-
   // unimplemented runtime (e.g. 'wasm') is refused 501 until its logic lands.
@@ -187,16 +181,12 @@ const CreateBody = z.object({
     ttl_seconds: z.number().int().positive().max(31536000).optional(),
   })).max(8).optional(),
 }).transform((b) => {
-  // Resolve effective auto* based on type, but ALWAYS prefer an explicit
-  // caller value (zero counts as explicit since the schema is optional).
-  // Persistent boxes now auto-ARCHIVE after 7d stopped (offload to S3, local
-  // disk freed, resumable on start) instead of piling on local disk forever —
-  // auto-DELETE stays 0 (never; we never delete user data, only offload). The
-  // create handler further clamps auto_archive_days to the org's retention max
-  // and the hard 30d platform ceiling once orgId is known.
-  const ephemeralDefaults = { stop: 15, archive: 7, del: 30 };
-  const persistentDefaults = { stop: 0, archive: 7, del: 0 };
-  const d = b.type === 'ephemeral' ? ephemeralDefaults : persistentDefaults;
+  // Default lifecycle when a field is omitted: never auto-stop, auto-ARCHIVE 7d
+  // after stop (offload to S3, local disk freed, resumable on start — never a
+  // data loss), never auto-DELETE. An explicit caller value (including 0) always
+  // wins. The create handler further clamps auto_archive_days to the org's
+  // retention max / hard 30d ceiling once orgId is known.
+  const d = { stop: 0, archive: 7, del: 0 };
   let stop    = b.auto_stop_minutes ?? d.stop;
   const archive = b.auto_archive_days ?? d.archive;
   const del     = b.auto_delete_days  ?? d.del;
@@ -946,7 +936,6 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         templateId: tpl.id,
         hostId: placement.hostId,
         region: sbxRegion,
-        type: body.type,
         runtime,
         state: 'provisioning',
         cpu: body.cpu,
