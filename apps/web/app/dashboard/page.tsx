@@ -3272,6 +3272,10 @@ function Templates({ api, me, authedAt }) {
 
     showNew && h(NewTemplateModal, {
       api,
+      // Git-repo builds are the apps build primitive — only offer that source
+      // when the apps feature is enabled for this org. Otherwise template create
+      // is image-only.
+      appsEnabled: !!me?.features?.appsEnabled,
       onClose: () => setShowNew(false),
       // Seamless: close the form and drop straight into the new template's
       // detail on the live build-log stream. Also bump the list so the row
@@ -3559,8 +3563,8 @@ function EditTemplateModal({ api, template, onClose, onSaved }) {
 }
 
 // ── new-template modal ────────────────────────────────────────────
-function NewTemplateModal({ api, onClose, onCreated }) {
-  const [source,  setSource]  = useState('image');      // 'image' | 'git'
+function NewTemplateModal({ api, onClose, onCreated, appsEnabled }) {
+  const [source,  setSource]  = useState('image');      // 'image' | 'git' (git = apps-only)
   const [name,    setName]    = useState('');
   const [image,   setImage]   = useState('');
   // git-source fields (POST /v1/templates/from-git)
@@ -3639,7 +3643,7 @@ function NewTemplateModal({ api, onClose, onCreated }) {
     h('input', { type: 'number', ...opts, value: val, onChange: e => { set(e.target.value); clearField(k); }, className: eClass(k) }),
     eHint(k));
 
-  const gitMode = source === 'git';
+  const gitMode = appsEnabled && source === 'git';
   // Right-pane tabs mirror the New-sandbox modal. Image builds get env / setup /
   // advanced; git builds have none of those (the repo's Dockerfile defines them),
   // so the right pane shows repository access instead.
@@ -3661,8 +3665,10 @@ function NewTemplateModal({ api, onClose, onCreated }) {
       h('div', { className: 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900 overflow-y-auto p-5 space-y-5' },
         err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
 
-        // source — docker image vs git repo (two distinct build primitives)
-        h('div', null,
+        // source — docker image vs git repo. Git builds are the apps build
+        // primitive, so the toggle only appears when the apps feature is enabled;
+        // otherwise template create is image-only.
+        appsEnabled && h('div', null,
           h('div', { className: 'label mb-2' }, 'build from'),
           h('div', { className: 'flex' },
             [['image', 'Docker image'], ['git', 'Git repo']].map(([m, lbl], i) => h('button', {

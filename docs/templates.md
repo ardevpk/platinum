@@ -55,7 +55,7 @@ The image is pinned and pulled at build time, and the rootfs grows to fit it. Om
 
 Once it's `ready`, create sandboxes with `"template": "py3-data"`.
 
-You can also build straight from a git repo with `POST /v1/templates/from-git`: it uses the repo's Dockerfile, or auto-detects the framework. Every build route and its request body: [API reference](/docs/api).
+When the **apps** feature is enabled for your org you can also build straight from a git repo with `POST /v1/templates/from-git` (the same build primitive that powers apps): it uses the repo's Dockerfile. Every build route and its request body: [API reference](/docs/api).
 
 ## List templates
 
