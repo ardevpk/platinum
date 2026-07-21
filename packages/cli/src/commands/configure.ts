@@ -31,9 +31,9 @@ export const configureCommand = defineCommand({
     const me = await makeClient({ apiUrl: s.apiUrl, token }).get('/v1/auth/me')
       .catch(() => { throw new CliError('that key was rejected', 'check it was copied whole, and not revoked/expired'); });
 
-    const where = setToken(profile, token);
+    const credPath = setToken(profile, token);
     setProfileSettings(profile, { api_url: args['api-url'] as string | undefined, region: args.region as string | undefined });
-    note(ctx, paint.green('✓') + ` saved profile "${profile}" (key in ${where === 'keychain' ? 'OS keychain' : 'credentials file'})`);
+    note(ctx, paint.green('✓') + ` saved profile "${profile}" (key in ${credPath})`);
     note(ctx, paint.dim(`  ${me?.user?.email ?? me?.userId ?? ''} @ ${me?.activeOrg?.name ?? me?.orgId ?? ''}`));
   }, { auth: false }),
 });

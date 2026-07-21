@@ -10,7 +10,7 @@ pt sandbox create -t pt-base  # create a sandbox, wait until it's running
 
 ## Auth
 
-`pt login` opens the dashboard so you can create an API key, then stores it in your **OS keychain** (with a `~/.config/platinum/credentials` `0600` fallback where no keychain is available). For CI, set the key in the environment — it always wins and never touches disk:
+`pt login` opens the dashboard so you can create an API key, then stores it in a `0600` credentials file at `~/.config/platinum/credentials` (the aws-cli / gh model). For CI, set the key in the environment — it always wins and never touches disk:
 
 ```sh
 export PLATINUM_API_KEY=pt_live_...

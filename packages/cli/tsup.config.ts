@@ -1,8 +1,8 @@
 import { defineConfig } from 'tsup';
 
 // Bundle the whole CLI into one ESM file for fast startup (no node_modules
-// resolution at boot). The native keychain is kept external + optional so the
-// package installs even where prebuilt binaries aren't available (file fallback).
+// resolution at boot). Credentials live in a 0600 file (see auth.ts) — there is
+// no native dependency, so the single bundle runs anywhere node 18+ does.
 // The shebang on src/main.ts is preserved by tsup, which also chmod +x's output.
 export default defineConfig({
   entry: { pt: 'src/main.ts' },
@@ -13,7 +13,6 @@ export default defineConfig({
   clean: true,
   minify: false,
   splitting: false,
-  external: ['@napi-rs/keyring'],
   // tsup externalizes package.json `dependencies` by default (they're resolved
   // from node_modules at runtime). The MCP server is inlined instead: its
   // `exports` points at raw .ts source (with .js-extension imports only a

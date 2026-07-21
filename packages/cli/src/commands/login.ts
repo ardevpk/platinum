@@ -83,10 +83,10 @@ export async function performLogin(ctx: Ctx, args: any) {
 
   const me = await makeClient({ apiUrl: s.apiUrl, token }).get('/v1/auth/me')
     .catch(() => { throw new CliError('that key was rejected', 'copy it whole; check it is not revoked or expired'); });
-  const where = setToken(profile, token);
+  const credPath = setToken(profile, token);
   setProfileSettings(profile, { api_url: args['api-url'] as string | undefined });
   note(ctx, paint.green('✓') + ` logged in as ${me?.user?.email ?? me?.userId} @ ${me?.activeOrg?.name ?? me?.orgId}`
-    + paint.dim(`  (key in ${where === 'keychain' ? 'OS keychain' : 'credentials file'})`));
+    + paint.dim(`  (key in ${credPath})`));
   return me;
 }
 

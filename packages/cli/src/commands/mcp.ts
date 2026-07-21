@@ -5,8 +5,8 @@
 //   • stdout is the JSON-RPC channel for `pt mcp start` — NOTHING but protocol
 //     frames may touch it. Every log/banner/status goes to stderr.
 //   • No token is EVER written into an agent config by default. `pt mcp start`
-//     reads credentials from the OS keychain at launch (the same store `pt
-//     login` writes). Only the explicit `pt mcp config --with-token` escape
+//     reads credentials from the pt credentials file at launch (the same store
+//     `pt login` writes). Only the explicit `pt mcp config --with-token` escape
 //     hatch emits a plaintext key, and it warns loudly when it does.
 import { defineCommand } from 'citty';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync } from 'node:fs';
@@ -21,8 +21,8 @@ import { CliError } from '../context';
 import { paint } from '../output';
 
 // The stdio server entry every agent points at. Auth is intentionally absent —
-// `pt mcp start` picks the key up from the keychain, so the config file carries
-// no secret and is safe to commit / sync.
+// `pt mcp start` picks the key up from the credentials file, so the config file
+// carries no secret and is safe to commit / sync.
 type ServerEntry = { type: 'stdio'; command: 'pt'; args: string[]; env?: Record<string, string> };
 function serverEntry(withToken?: { token: string; apiUrl: string }): ServerEntry {
   // Emit the least-privilege grant EXPLICITLY (read,exec,write — no manage) so a
@@ -136,7 +136,7 @@ const config = defineCommand({
         throw new CliError('not authenticated — nothing to embed', 'run `pt login`, or set PLATINUM_API_KEY');
       }
       // Loud, on stderr so it never lands in the piped JSON.
-      process.stderr.write(paint.yellow('! ') + paint.dim('--with-token embeds a PLAINTEXT API key in the config — prefer the default (keychain) snippet where you can\n'));
+      process.stderr.write(paint.yellow('! ') + paint.dim('--with-token embeds a PLAINTEXT API key in the config — prefer the default (token-less) snippet where you can\n'));
       entry = serverEntry({ token: ctx.token, apiUrl: ctx.apiUrl });
     } else {
       entry = serverEntry();
