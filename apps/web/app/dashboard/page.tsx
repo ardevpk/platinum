@@ -1408,7 +1408,7 @@ function ForgotPassword({ email: initialEmail, onBack }) {
 }
 
 // ── sidebar ────────────────────────────────────────────────────────
-function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, onSetTheme }) {
+function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, onSetTheme, mobileOpen, onMobileClose }) {
   // Nav is grouped so the (now longer) list doesn't read as one crowded column.
   // Each group is [HEADER, [[hashKey, label], …]]. Compute / Developers / Team /
   // Billing / Account mirror how the sections relate conceptually.
@@ -1471,7 +1471,19 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
       document.removeEventListener('keydown', onKey);
     };
   }, [orgMenuOpen]);
-  return h('aside', { className: 'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-hidden flex flex-col' },
+  // Mobile: the rail becomes an overlay drawer behind a hamburger (the
+  // desktop layout is untouched — md+ renders exactly the old static aside).
+  return h(React.Fragment, null,
+    mobileOpen && h('div', {
+      className: 'fixed inset-0 z-40 bg-black/60 md:hidden',
+      onClick: onMobileClose,
+    }),
+    h('aside', {
+      className:
+        'w-64 shrink-0 border-r border-zinc-900 h-screen overflow-hidden flex-col bg-zinc-950 ' +
+        (mobileOpen ? 'flex fixed inset-y-0 left-0 z-50 ' : 'hidden ') +
+        'md:flex md:static md:z-auto',
+    },
     h('div', { className: 'px-4 h-14 flex items-center border-b border-zinc-900 gap-2 flex-shrink-0' },
       h('span', { className: 'logo-mark', style: { width: 14, height: 14 } }),
       h('span', { className: 'text-zinc-100 font-medium text-[15px]' }, 'Platinum'),
@@ -1589,6 +1601,7 @@ function Sidebar({ tab, onTab, onLogout, me, onSwitchOrg, onCreateOrg, theme, on
         'Sign out',
       ),
       h(ThemeToggle, { theme, onSet: onSetTheme }),
+    ),
     ),
   );
 }
@@ -5674,6 +5687,7 @@ function App() {
     return ['login', 'signup', 'forgot'].includes(h) ? 'sandboxes' : (h || 'sandboxes');
   });
   const [authedAt, setAuthedAt] = useState(0);
+  const [navOpen, setNavOpen] = useState(false);  // mobile sidebar drawer
   const [terminalFor, setTerminalFor] = useState(null);
   const [inviteHandled, setInviteHandled] = useState(false);
   // Theme: 'light' | 'dark'. Dark-first — SSR-stable default 'dark' so the
@@ -5871,11 +5885,22 @@ function App() {
 
   return h(ChartThemeCtx.Provider, { value: resolvedTheme },
     h('div', { className: (resolvedTheme === 'light' ? 'pt-light ' : '') + 'flex h-screen overflow-hidden' },
-    h(Sidebar, { tab, onTab: setTab, onLogout: logout, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, theme, onSetTheme: setTheme }),
+    h(Sidebar, { tab, onTab: (k) => { setTab(k); setNavOpen(false); }, onLogout: logout, me, onSwitchOrg: switchOrg, onCreateOrg: createOrg, theme, onSetTheme: setTheme, mobileOpen: navOpen, onMobileClose: () => setNavOpen(false) }),
     h('main', { className: 'flex-1 min-w-0 h-screen overflow-y-auto' },
       h('div', {
-        className: 'px-8 lg:px-10 h-14 flex items-center gap-4 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',
+        className: 'px-4 md:px-8 lg:px-10 h-14 flex items-center gap-3 border-b border-zinc-900 sticky top-0 z-10 bg-zinc-950/95 backdrop-blur-sm',
       },
+        // mobile-only hamburger — opens the sidebar drawer
+        h('button', {
+          className: 'md:hidden p-2 -ml-2 text-zinc-400 hover:text-zinc-100',
+          onClick: () => setNavOpen(true), 'aria-label': 'Open navigation',
+        },
+          h('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2 },
+            h('line', { x1: 3, x2: 21, y1: 6, y2: 6 }),
+            h('line', { x1: 3, x2: 21, y1: 12, y2: 12 }),
+            h('line', { x1: 3, x2: 21, y1: 18, y2: 18 }),
+          ),
+        ),
         h('h1', { className: 'text-[15px] font-medium text-zinc-100' },
           TAB_META[tab]?.[0] ?? tab),
       ),
