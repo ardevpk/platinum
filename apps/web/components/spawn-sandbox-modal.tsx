@@ -342,8 +342,7 @@ export function SpawnSandboxModal({
       ),
 
       // ── 2. Lifecycle — three numeric thresholds (minutes / days / days), same
-      //     control shape as Resources. 0 = never. The flow line reads back the
-      //     live values so the behaviour is always spelled out in plain English.
+      //     control shape as Resources. 0 = never.
       h('div', { className: 'flex flex-col gap-2' },
         h('span', { className: labelCls }, 'Lifecycle'),
         h('div', { className: 'grid grid-cols-3 gap-2' },
@@ -351,15 +350,7 @@ export function SpawnSandboxModal({
           lifeField('Auto-archive · days', autoArchiveDay, setAutoArchiveDay, 30),
           lifeField('Auto-delete · days',  autoDeleteDay,  setAutoDeleteDay,  365),
         ),
-        h('span', { className: hintCls },
-          'running → ', autoStopMin > 0 ? `idle ${autoStopMin}m → ` : 'manual stop → ',
-          'stopped → ',
-          autoArchiveDay > 0 ? `${autoArchiveDay}d → ` : 'manual archive → ',
-          'archived → ',
-          autoDeleteDay > 0 ? `${autoDeleteDay}d → ` : 'manual delete → ',
-          'deleted',
-        ),
-        h('span', { className: hintCls }, '0 = never. Auto-archive offloads to storage (resumable, frees disk); capped at 30 days.'),
+        h('span', { className: hintCls }, '0 = never'),
       ),
 
       // ── 3. Resources ─────────────────────────────────────────────────────
