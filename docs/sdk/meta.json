@@ -2,5 +2,5 @@
   "title": "SDKs",
   "icon": "Package",
   "defaultOpen": false,
-  "pages": ["typescript", "python"]
+  "pages": ["typescript", "python", "daytona"]
 }
