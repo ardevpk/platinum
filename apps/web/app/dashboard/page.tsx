@@ -2646,6 +2646,17 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
     try { await api.post(`/v1/sandboxes/${sandbox.id}/restore`, { snapshot_id: sid }); toast.success('restoring'); onClose(); }
     catch { /* toasted */ }
   };
+  // Clone = a brand-new, separately-billed sandbox from this snapshot; the
+  // original is untouched (vs restore, which replaces this box in place).
+  const clone = async (sid) => {
+    if (!await confirm({
+      title: 'Clone into a new sandbox?',
+      body: `A new sandbox is created from snapshot ${sid} — same resources as ${sandbox.id}, billed separately. The original is untouched.`,
+      confirmLabel: 'Clone',
+    })) return;
+    try { const r = await api.post(`/v1/sandboxes/${sandbox.id}/clone`, { snapshot_id: sid }); toast.success(`cloned → ${r.id || 'new sandbox'}`); }
+    catch { /* toasted */ }
+  };
   const body = h(React.Fragment, null,
     err && h('div', { className: 'text-red-400 text-[12px] mb-2' }, err),
     h('div', { className: 'flex justify-between items-center mb-3' },
@@ -2655,7 +2666,7 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
     rows == null ? h('table', { className: 'w-full data-table text-[12px]' },
         h('thead', { className: 'text-zinc-500' }, h('tr', null,
           h('th', null, 'id'), h('th', null, 'size'), h('th', null, 'created'), h('th', { className: 'text-right' }, 'actions'))),
-        h('tbody', null, SkelRows([{ w: 140 }, { w: 60, num: true }, { w: 100 }, { type: 'btns', n: 2, cls: 'text-right' }], 6)))
+        h('tbody', null, SkelRows([{ w: 140 }, { w: 60, num: true }, { w: 100 }, { type: 'btns', n: 3, cls: 'text-right' }], 6)))
       : rows.length === 0 ? h('div', { className: 'text-zinc-500 text-[12px] text-center py-6' }, 'no snapshots yet')
       : h('table', { className: 'w-full data-table text-[12px]' },
           h('thead', { className: 'text-zinc-500' },
@@ -2666,6 +2677,7 @@ function SnapshotsModal({ api, sandbox, onClose, embedded }) {
               h('td', { className: 'tabular-nums text-zinc-400' }, ((s.sizeBytes ?? s.size_bytes ?? 0) / 1024 / 1024).toFixed(0), ' MiB'),
               h('td', { className: 'text-zinc-500' }, fmtDate(s.createdAt || s.created_at)),
               h('td', { className: 'text-right whitespace-nowrap' },
+                h('button', { onClick: () => clone(s.id),   className: 'btn-ghost text-[11px] mr-1' }, 'clone'),
                 h('button', { onClick: () => restore(s.id), className: 'btn-ghost text-[11px] mr-1' }, 'restore'),
                 h('button', { onClick: () => del(s.id),    className: 'btn-ghost text-[11px] text-red-400' }, 'delete'),
               ),
@@ -3573,7 +3585,7 @@ function NewTemplateModal({ api, onClose, onCreated }) {
   const [setup,   setSetup]   = useState('');            // shell setup commands, one per line
   const [entrypoint, setEntrypoint] = useState('');
   const [readyCmd,   setReadyCmd]   = useState('');
-  const [advOpen, setAdvOpen] = useState(false);         // entrypoint / ready-cmd disclosure
+  const [rtab,    setRtab]    = useState('env');         // right-pane tab: env | setup | advanced
   const [busy,    setBusy]    = useState(false);
   const [err,     setErr]     = useState('');
   const [fieldErr, setFieldErr] = useState({});       // { fieldKey: message } from zod issues
@@ -3636,38 +3648,48 @@ function NewTemplateModal({ api, onClose, onCreated }) {
     eHint(k));
 
   const gitMode = source === 'git';
+  // Right-pane tabs mirror the New-sandbox modal. Image builds get env / setup /
+  // advanced; git builds have none of those (the repo's Dockerfile defines them),
+  // so the right pane shows repository access instead.
+  const imageTabs = [['env', 'Env variables'], ['setup', 'Setup commands'], ['advanced', 'Advanced']];
+
   return h(Drawer, {
     title: 'New template',
     subtitle: gitMode
-      ? 'Built from a git repo (Dockerfile or auto-detected), then it streams the build.'
+      ? 'Built from a git repo — Dockerfile or auto-detected. Then it streams the build.'
       : 'Built from any Docker image. Bake in env + setup, then it streams the build.',
-    onClose, width: 'min(760px, 92vw)',
+    onClose, width: 'min(1000px, 94vw)', flush: true,
     footer: h(React.Fragment, null,
       h('button', { type: 'button', onClick: onClose, disabled: busy, className: 'btn-secondary' }, 'cancel'),
       h('button', { type: 'submit', form: 'new-tpl-form', disabled: busy || !name || (gitMode ? !repo : !image), className: 'btn-primary' }, busy ? 'queueing…' : 'Build template'),
     ),
   },
-    h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'space-y-5' },
-      // ── source ── docker image vs git repo (two distinct build primitives)
-      h('div', null,
-        h('div', { className: 'label mb-2' }, 'build from'),
-        h('div', { className: 'flex' },
-          [['image', 'Docker image'], ['git', 'Git repo']].map(([m, lbl], i) => h('button', {
-            key: m, type: 'button', onClick: () => { setSource(m); setErr(''); setFieldErr({}); },
-            'aria-pressed': source === m,
-            className: 'flex-1 h-9 text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
-              (i ? 'border-l-0 ' : '') +
-              (source === m ? 'bg-zinc-100 text-zinc-950 font-medium' : 'bg-black text-zinc-500 hover:text-zinc-300'),
-          }, lbl)),
-        ),
-      ),
+    h('form', { id: 'new-tpl-form', onSubmit: submit, className: 'flex flex-col md:flex-row w-full min-h-0 md:h-full' },
+      // ── LEFT pane: core config (source · name · image/repo · resources) ──
+      h('div', { className: 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900 overflow-y-auto p-5 space-y-5' },
+        err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
 
-      // ── identity ──
-      h('div', { className: 'grid sm:grid-cols-2 gap-3' },
+        // source — docker image vs git repo (two distinct build primitives)
+        h('div', null,
+          h('div', { className: 'label mb-2' }, 'build from'),
+          h('div', { className: 'flex' },
+            [['image', 'Docker image'], ['git', 'Git repo']].map(([m, lbl], i) => h('button', {
+              key: m, type: 'button', onClick: () => { setSource(m); setErr(''); setFieldErr({}); if (m === 'git') setRtab('env'); },
+              'aria-pressed': source === m,
+              className: 'flex-1 h-9 text-[11px] uppercase tracking-wider transition-colors border border-zinc-800 ' +
+                (i ? 'border-l-0 ' : '') +
+                (source === m ? 'bg-zinc-100 text-zinc-950 font-medium' : 'bg-black text-zinc-500 hover:text-zinc-300'),
+            }, lbl)),
+          ),
+        ),
+
+        // name
         h('div', null, h('div', { className: 'label' }, 'name'),
           h('input', { value: name, onChange: e => { setName(e.target.value); clearField('name'); }, placeholder: 'my-python', required: true,
             pattern: '[a-z0-9][a-z0-9._\\-]*', className: eClass('name') }),
           eHint('name')),
+
+        // docker image OR repo url
         !gitMode && h('div', null, h('div', { className: 'label' }, 'docker image · pinned, no :latest'),
           h('input', { value: image, onChange: e => { setImage(e.target.value); clearField('image'); }, placeholder: 'python:3.13-slim', required: true,
             className: eClass('image', 'font-mono') }),
@@ -3676,74 +3698,89 @@ function NewTemplateModal({ api, onClose, onCreated }) {
           h('input', { value: repo, onChange: e => { setRepo(e.target.value); clearField('repo'); }, placeholder: 'https://github.com/acme/app', required: true,
             className: eClass('repo', 'font-mono') }),
           eHint('repo')),
-      ),
 
-      // ── git build options ──
-      gitMode && h('div', null,
-        h('div', { className: 'grid sm:grid-cols-3 gap-3' },
-          h('div', null, h('div', { className: 'label' }, 'ref · branch/tag'),
+        // git ref / subdir / dockerfile
+        gitMode && h('div', { className: 'grid grid-cols-3 gap-3' },
+          h('div', null, h('div', { className: 'label' }, 'ref'),
             h('input', { value: gitRef, onChange: e => setGitRef(e.target.value), placeholder: 'main', className: 'input font-mono' })),
           h('div', null, h('div', { className: 'label' }, 'subdir'),
-            h('input', { value: subdir, onChange: e => setSubdir(e.target.value), placeholder: 'services/api', className: 'input font-mono' })),
+            h('input', { value: subdir, onChange: e => setSubdir(e.target.value), placeholder: 'apps/api', className: 'input font-mono' })),
           h('div', null, h('div', { className: 'label' }, 'dockerfile'),
             h('input', { value: dockerfile, onChange: e => setDockerfile(e.target.value), placeholder: 'Dockerfile', className: 'input font-mono' })),
         ),
-        h('div', { className: 'mt-3' }, h('div', { className: 'label' }, 'access token · private repos only'),
-          h('input', { type: 'password', value: gitToken, onChange: e => setGitToken(e.target.value), placeholder: 'ghp_…', autoComplete: 'off',
-            className: 'input font-mono' }),
-          h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'Used once to clone — never stored on the template or in build logs.')),
-      ),
 
-      // ── environment variables (docker-image builds only) ──
-      !gitMode && h('div', null,
-        h('div', { className: 'label mb-2' }, 'environment variables'),
-        h('div', { className: 'space-y-2' },
-          ...envRows.map((row, i) => h('div', { key: i, className: 'flex items-center gap-2' },
-            h('input', { value: row.k, onChange: e => setEnv(i, { k: e.target.value }), placeholder: 'KEY', className: 'input font-mono', style: { width: 200 } }),
-            h('span', { className: 'text-zinc-600' }, '='),
-            h('input', { value: row.v, onChange: e => setEnv(i, { v: e.target.value }), placeholder: 'value', className: 'input font-mono flex-1' }),
-            h('button', { type: 'button', onClick: () => rmEnv(i), className: 'btn-ghost text-zinc-600 hover:text-red-400 px-2', title: 'remove' }, '✕'),
-          )),
-        ),
-        h('button', { type: 'button', onClick: addEnv, className: 'btn-ghost text-[12px] text-zinc-400 mt-2' }, '+ add variable'),
-      ),
-
-      // ── setup commands (docker-image builds only) ──
-      !gitMode && h('div', null,
-        h('div', { className: 'label mb-2' }, 'setup commands'),
-        h('textarea', {
-          value: setup, onChange: e => setSetup(e.target.value), rows: 3, spellCheck: false,
-          placeholder: 'pip install -r requirements.txt\napt-get update && apt-get install -y ffmpeg',
-          className: 'input w-full font-mono text-[12px] leading-relaxed', style: { height: 'auto' },
-        }),
-        h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'One shell command per line — each runs during the build (RUN).'),
-      ),
-
-      // ── resources ──
-      h('div', null,
-        h('div', { className: 'label mb-2' }, 'default resources'),
-        h('div', { className: 'grid grid-cols-4 gap-3' },
-          numField('vCPU', 'default_cpu', cpu, setCpu, { min: 1, max: 16 }),
-          numField('RAM (MiB)', 'default_ram_mb', ram, setRam, { min: 128, max: 16384, step: 128 }),
-          numField('Disk (GiB)', 'default_disk_gb', disk, setDisk, { min: 1, max: 100 }),
-          numField('Image (MiB)', 'size_mb', size, setSize, { min: 256, max: 8192, step: 256 }),
+        // resources
+        h('div', null,
+          h('div', { className: 'label mb-2' }, 'default resources'),
+          h('div', { className: 'grid grid-cols-2 gap-3' },
+            numField('vCPU', 'default_cpu', cpu, setCpu, { min: 1, max: 16 }),
+            numField('RAM · MiB', 'default_ram_mb', ram, setRam, { min: 128, max: 16384, step: 128 }),
+            numField('Disk · GiB', 'default_disk_gb', disk, setDisk, { min: 1, max: 100 }),
+            numField('Image · MiB', 'size_mb', size, setSize, { min: 256, max: 8192, step: 256 }),
+          ),
         ),
       ),
 
-      // ── advanced (entrypoint / ready cmd) — docker-image builds only; from-git
-      //    takes neither (the repo's Dockerfile/nixpacks defines them).
-      !gitMode && h('div', { className: 'border-t border-zinc-900 pt-3' },
-        h('button', { type: 'button', onClick: () => setAdvOpen(o => !o), className: 'text-[12px] text-zinc-500 hover:text-zinc-300 flex items-center gap-1.5' },
-          h('span', { className: 'inline-block transition-transform ' + (advOpen ? 'rotate-90' : '') }, '▸'), 'Advanced'),
-        advOpen && h('div', { className: 'grid sm:grid-cols-2 gap-3 mt-3' },
-          h('div', null, h('div', { className: 'label' }, 'entrypoint'),
-            h('input', { value: entrypoint, onChange: e => setEntrypoint(e.target.value), placeholder: '/usr/local/bin/start', className: 'input font-mono' })),
-          h('div', null, h('div', { className: 'label' }, 'ready command'),
-            h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -sf localhost:8000/health', className: 'input font-mono' })),
+      // ── RIGHT pane: tabbed (image) or repository access (git). Hidden < md. ──
+      h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col' },
+        // tab bar — image mode only (git has no env/setup/advanced)
+        !gitMode && h('div', { className: 'h-9 flex items-stretch border-b border-zinc-900 shrink-0 px-1' },
+          imageTabs.map(([id, label]) => h('button', {
+            key: id, type: 'button', onClick: () => setRtab(id),
+            className: 'px-3 flex items-center text-[10.5px] uppercase tracking-[0.16em] transition-colors ' +
+              (rtab === id ? 'text-zinc-100' : 'text-zinc-500 hover:text-zinc-300'),
+            style: rtab === id ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined,
+          }, label)),
+        ),
+        gitMode && h('div', { className: 'h-9 flex items-center border-b border-zinc-900 shrink-0 px-4 text-[10.5px] uppercase tracking-[0.16em] text-zinc-100' }, 'Repository access'),
+
+        // body
+        h('div', { className: 'flex-1 overflow-y-auto p-5' },
+          gitMode
+            ? h('div', { className: 'space-y-4 max-w-[440px]' },
+                h('div', null, h('div', { className: 'label' }, 'access token · private repos only'),
+                  h('input', { type: 'password', value: gitToken, onChange: e => setGitToken(e.target.value), placeholder: 'ghp_…', autoComplete: 'off',
+                    className: 'input font-mono' }),
+                  h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'Used once to clone — never stored on the template or in build logs. Leave blank for public repos.')),
+                h('div', { className: 'text-[12px] text-zinc-500 leading-relaxed frame bg-zinc-950/40 p-3' },
+                  'The repo is cloned on a build host and built from its ',
+                  h('code', { className: 'text-zinc-300' }, 'Dockerfile'),
+                  ' (or the path above). No Dockerfile? A framework is auto-detected and packed. Env vars, setup commands, and the entrypoint come from the repo — not this form.'),
+              )
+            : rtab === 'env'
+              ? h('div', null,
+                  h('div', { className: 'label mb-2' }, 'environment variables'),
+                  h('div', { className: 'space-y-2' },
+                    ...envRows.map((row, i) => h('div', { key: i, className: 'flex items-center gap-2' },
+                      h('input', { value: row.k, onChange: e => setEnv(i, { k: e.target.value }), placeholder: 'KEY', className: 'input font-mono flex-1' }),
+                      h('span', { className: 'text-zinc-600' }, '='),
+                      h('input', { value: row.v, onChange: e => setEnv(i, { v: e.target.value }), placeholder: 'value', className: 'input font-mono flex-1' }),
+                      h('button', { type: 'button', onClick: () => rmEnv(i), className: 'btn-ghost text-zinc-600 hover:text-red-400 px-2', title: 'remove' }, '✕'),
+                    )),
+                  ),
+                  h('button', { type: 'button', onClick: addEnv, className: 'btn-ghost text-[12px] text-zinc-400 mt-2' }, '+ add variable'),
+                  h('div', { className: 'text-[11px] text-zinc-600 mt-3' }, 'Baked into the image at build time (ENV) — available to setup commands and every sandbox from this template.'),
+                )
+              : rtab === 'setup'
+                ? h('div', null,
+                    h('div', { className: 'label mb-2' }, 'setup commands'),
+                    h('textarea', {
+                      value: setup, onChange: e => setSetup(e.target.value), rows: 12, spellCheck: false,
+                      placeholder: 'pip install -r requirements.txt\napt-get update && apt-get install -y ffmpeg',
+                      className: 'input w-full font-mono text-[12px] leading-relaxed', style: { height: 'auto' },
+                    }),
+                    h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'One shell command per line — each runs during the build (RUN), in order.'),
+                  )
+                : h('div', { className: 'space-y-4 max-w-[440px]' },
+                    h('div', null, h('div', { className: 'label' }, 'entrypoint'),
+                      h('input', { value: entrypoint, onChange: e => setEntrypoint(e.target.value), placeholder: '/usr/local/bin/start', className: 'input font-mono' }),
+                      h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'Overrides the image entrypoint. Optional.')),
+                    h('div', null, h('div', { className: 'label' }, 'ready command'),
+                      h('input', { value: readyCmd, onChange: e => setReadyCmd(e.target.value), placeholder: 'curl -sf localhost:8000/health', className: 'input font-mono' }),
+                      h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' }, 'Run to decide when a sandbox is ready. Optional.')),
+                  ),
         ),
       ),
-
-      err && h('div', { className: 'text-[12px] text-red-400 frame border-red-900/60 bg-red-950/20 px-3 py-2' }, err),
     ),
   );
 }
