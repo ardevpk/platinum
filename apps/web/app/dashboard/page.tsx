@@ -2667,13 +2667,18 @@ function EgressSection({ api, sandboxId, current, onApplied }) {
       : (cur.cidrs.length === 0 ? 'open — empty blocklist'
         : `default-allow · ${cur.cidrs.length} CIDR${cur.cidrs.length === 1 ? '' : 's'} blocked`);
 
+  // one context line — only the sentence for the active mode, not both
+  const modeHint = mode === 'allow'
+    ? 'Drops the listed CIDRs, allows everything else.'
+    : 'Allows only the listed CIDRs, drops everything else.';
+
   return h('div', { className: 'frame bg-zinc-950/30 p-4 mt-4' },
     h('div', { className: 'flex items-center justify-between gap-3 mb-3' },
       h('div', { className: 'label' }, 'egress policy'),
       h('span', { className: 'text-[11px] ' + (blockedAll ? 'text-red-400' : (cur ? 'text-zinc-300' : 'text-zinc-500')) }, summary),
     ),
     err && h('div', { className: 'frame border-red-900/60 bg-red-950/20 text-red-300 text-[12px] px-3 py-2 mb-3' }, err),
-    h('div', { className: 'flex flex-wrap items-center gap-2.5' },
+    h('div', { className: 'flex items-center gap-2.5' },
       h(Segmented, {
         options: [
           { key: 'allow', label: 'Block listed' },
@@ -2684,7 +2689,7 @@ function EgressSection({ api, sandboxId, current, onApplied }) {
       h('div', { className: 'ml-auto flex gap-1.5' },
         h('button', {
           type: 'button', disabled: busy,
-          className: 'frame frame-hover px-2 py-1 text-[11px] text-zinc-400 hover:text-red-300',
+          className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-red-300',
           onClick: async () => {
             if (await confirm({ title: 'Block ALL egress?', body: 'The sandbox loses every outbound route until you change the policy.', confirmLabel: 'Block all', danger: true }))
               apply('deny', []);
@@ -2692,25 +2697,25 @@ function EgressSection({ api, sandboxId, current, onApplied }) {
         }, 'block all'),
         h('button', {
           type: 'button', disabled: busy,
-          className: 'frame frame-hover px-2 py-1 text-[11px] text-zinc-400 hover:text-zinc-100',
+          className: 'frame frame-hover px-2.5 py-1.5 text-[11px] text-zinc-400 hover:text-zinc-100',
           onClick: () => apply('allow', []),
         }, 'open'),
       ),
     ),
+    // the active-mode explanation, quiet, right under the toggle it describes
+    h('div', { className: 'text-[11px] text-zinc-600 mt-2' }, modeHint),
     h('textarea', {
       value: cidrs, onChange: e => setCidrs(e.target.value), rows: 3, spellCheck: false,
       placeholder: '169.254.169.254/32\n10.0.0.0/8',
       className: 'input w-full mt-2.5 font-mono text-[12px] leading-relaxed', style: { height: 'auto' },
     }),
     h('div', { className: 'flex items-center gap-3 mt-2.5' },
-      h('button', { type: 'button', onClick: () => apply(mode, parse()), disabled: busy, className: 'btn-primary' },
-        busy ? 'applying…' : (ok ? 'applied ✓' : 'Apply policy')),
-      h('div', { className: 'text-[11px] text-zinc-600 leading-relaxed' },
-        h('b', { className: 'text-zinc-500' }, 'Block listed'), ' drops these CIDRs, allows the rest. ',
-        h('b', { className: 'text-zinc-500' }, 'Allow listed only'), ' permits only these, drops the rest.'),
+      h('button', {
+        type: 'button', onClick: () => apply(mode, parse()), disabled: busy,
+        className: 'btn-primary whitespace-nowrap',
+      }, busy ? 'applying…' : (ok ? 'applied ✓' : 'Apply')),
+      h('div', { className: 'text-[11px] text-zinc-600' }, 'IPv4 CIDRs · one per line or comma-separated'),
     ),
-    h('div', { className: 'text-[11px] text-zinc-600 mt-2 leading-relaxed' },
-      'IPv4 CIDRs, one per line or comma-separated. Applies to running sandboxes; not a hard security boundary.'),
   );
 }
 
