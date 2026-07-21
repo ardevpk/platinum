@@ -94,6 +94,61 @@ export const hostHealthGate = () => sql`
                     / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) <= 90
     AND COALESCE((metadata->>'loadAvg1')::float, 0) <= cpu_total * 1.5
     AND COALESCE(metadata->>'cordoned', '') <> 'true'`;
+
+// Per-sandbox WORST-CASE rootfs footprint, in bytes. A sandbox's rootfs.ext4 is
+// thin-provisioned: the sandboxes.disk_gb the caller requests (Zod max 100, but
+// in practice ~2) is NOT the ext4 ceiling — the image is built to grow-to-fit up
+// to the TEMPLATE's ext4 size, and the workload can sparsely fill it to that cap.
+// Observed on prod host .121 (2026-07-21): 35 boxes each able to reach ~42.9 GB,
+// summing far past what disk_allocated_gb (which sums the tiny requested disk_gb)
+// ever reflected — pure thin-provision overcommit that walked the host to ENOSPC.
+// 40 GiB is the deliberately-pessimistic worst case (a hair over the 42.9 GB
+// observed at 10^9 vs 2^30 conversion) — a sandbox's rootfs CANNOT grow past its
+// built ext4 size, so this is a real ceiling, not a guess.
+const WORST_CASE_ROOTFS_BYTES = 40 * 1024 * 1024 * 1024;
+// Safe fraction of a host's REAL disk we let committed rootfs claim. 15% headroom
+// covers the non-per-sandbox consumers on the same filesystem (CAS chunks,
+// warm/stop snapshots, template rootfs, build scratch, logs, virtiofs shares).
+// Deliberately below the live-disk 90% refuse in hostHealthGate: this guard is
+// PREDICTIVE (stop committing future fill), the live gate is REACTIVE (stop
+// placing once already full). Both must pass.
+const DISK_OVERCOMMIT_SAFE_FRAC = 0.85;
+
+// Placement OVER-PROVISION guard — refuses NEW placement on a host whose
+// PROJECTED committed rootfs footprint would exceed a safe fraction of its REAL
+// disk. This is the missing piece the live-disk gate (hostHealthGate) can't
+// cover: hostHealthGate refuses on disk ALREADY used > 90%, but a host at 20%
+// used can still be catastrophically OVER-COMMITTED — 35 sparse 40-GiB rootfs on
+// a 6.8 TB disk is only ~20% used TODAY yet 1.4 TB of unwritten commitment that
+// walks straight to ENOSPC as the boxes fill. disk_allocated_gb can't catch this
+// because it sums the tiny REQUESTED disk_gb, not the ext4 grow-to-fit ceiling.
+//
+// Formula (worst-case, count-based — a sound approximation, cheap 1 correlated
+// COUNT per candidate host, no per-sandbox cap summing):
+//   (live_sandboxes_on_host + 1) × WORST_CASE_ROOTFS_BYTES
+//        ≤ DISK_OVERCOMMIT_SAFE_FRAC × fsTotalBytes
+// The +1 reserves room for the sandbox we're about to place. `live` mirrors
+// reconcileHostCapacity's disk-occupying set (excludes stopped/archived/failed —
+// their rootfs.ext4 is gone/offloaded and reclaims host disk).
+//
+// FAIL-OPEN on a missing metric, exactly like hostHealthGate: if the host hasn't
+// shipped diskUsage.fsTotalBytes yet (older agent / stale heartbeat), NULLIF→NULL
+// makes the RHS NULL and `count*bytes <= NULL` is NULL → the AND treats it as not
+// TRUE, which would REFUSE — so we COALESCE the whole comparison to TRUE. A
+// metadata gap thus never refuses the whole fleet; only a host that ships a real
+// fsTotalBytes AND is genuinely over-committed is excluded.
+export const diskOverProvisionGate = () => sql`
+    COALESCE(
+      (
+        (SELECT count(*) FROM ${sandboxes} s
+          WHERE s.host_id = ${hosts}.id
+            AND s.deleted_at IS NULL
+            AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+        ) + 1
+      ) * ${WORST_CASE_ROOTFS_BYTES}::float
+        <= ${DISK_OVERCOMMIT_SAFE_FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
+      true)`;
+
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
@@ -142,6 +197,12 @@ async function tryAllocateOnAnyHost(
         -- 30 s heartbeat-age check above already requires a fresh heartbeat,
         -- so this only excludes hosts whose agent literally omits the field.
         AND ${hostHealthGate()}
+        -- Over-provision guard (NEW placement only — resume/scheduleOnHost/
+        -- reserveCapacity are pinned to an existing host and MUST NOT be
+        -- blocked here). Refuses committing another thin-provisioned rootfs
+        -- onto a host whose projected worst-case footprint would exceed a safe
+        -- fraction of its REAL disk — the ENOSPC-from-overcommit fix.
+        AND ${diskOverProvisionGate()}
       -- Template-locality ORDER BY (primary), then weighted-random lottery
       -- (secondary). When preferTemplateDir is set, every host whose
       -- heartbeat'd templatePresence includes that dir with hasRootfs=true

@@ -34,6 +34,7 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
     [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
     [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
+    [/AND \$\{diskOverProvisionGate\(\)\}/, 'thin-provision over-provision guard (ENOSPC fix)'],
   ];
   for (const [re, why] of need) expect(re.test(SRC), `scheduler.ts must keep: ${why}`).toBe(true);
 });
@@ -138,4 +139,59 @@ dbTest('template-locality outranks an equally-idle host (deterministic boost bea
       expect(top[0]?.id, 'host carrying the rootfs must always win the locality boost').toBe('local');
     }
   });
+});
+
+// ── OVER-PROVISION GUARD (thin-provision ENOSPC fix) ─────────────────────────
+// Behavioral proof of the diskOverProvisionGate projection against real Postgres.
+// The production gate correlates a count(*) over `sandboxes` to the candidate
+// host; here we bind that count to a synthetic `live` column on the throwaway
+// table so we exercise the SAME arithmetic + fail-open semantics without a real
+// sandboxes table. Formula: (live + 1) × 40 GiB ≤ 0.85 × fsTotalBytes, COALESCE
+// to TRUE when fsTotalBytes is absent (NULLIF → NULL RHS).
+const WORST = 40 * 1024 * 1024 * 1024;   // WORST_CASE_ROOTFS_BYTES (mirror scheduler.ts)
+const FRAC = 0.85;                        // DISK_OVERCOMMIT_SAFE_FRAC (mirror scheduler.ts)
+const GIB = 1024 * 1024 * 1024;
+
+// (1) SOURCE: the constants in scheduler.ts must match what this replica asserts,
+// else the behavioral test silently drifts from production.
+test('over-provision guard constants match the scheduler source', () => {
+  expect(SRC.includes('WORST_CASE_ROOTFS_BYTES = 40 * 1024 * 1024 * 1024')).toBe(true);
+  expect(SRC.includes('DISK_OVERCOMMIT_SAFE_FRAC = 0.85')).toBe(true);
+});
+
+dbTest('over-provision guard refuses a committed host, passes one with room, fails open on missing disk metric', async () => {
+  const pg = intPg(2);
+  const db = drizzle(pg);
+  const T = `_pt_sched_ovp_${process.pid}_${Math.floor(performance.now())}`;
+  const id = sql.identifier(T);
+  // fsTotal 6.8 TB (the prod host .121 disk). At 40 GiB worst-case per box and
+  // 0.85 headroom, the ceiling is floor(0.85 * 6800 / 40) ~= 144 committed boxes.
+  const fsTotal = Math.round(6800 * GIB);
+  // Replica of diskOverProvisionGate: (live + 1) worst-case rootfs vs safe disk.
+  const guard = sql`
+    COALESCE(
+      ((live + 1) * ${WORST}::float) <= ${FRAC} * NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0),
+      true)`;
+  try {
+    await pg.unsafe(`CREATE TABLE ${T} (id text, live int, metadata jsonb)`);
+    const withDisk = JSON.stringify({ diskUsage: { fsTotalBytes: fsTotal } });
+    await db.execute(sql`INSERT INTO ${id} (id, live, metadata) VALUES
+      ('room',        10,  ${withDisk}::jsonb),
+      ('at_ceiling',  143, ${withDisk}::jsonb),
+      ('overcommit',  200, ${withDisk}::jsonb),
+      ('no_metric',   500, '{}'::jsonb)`);
+    // room:       11*40 GiB = 440 GiB  << 5780 GiB safe -> PASS
+    // at_ceiling: 144*40 GiB = 5760 GiB < 5780 GiB       -> PASS (just under)
+    // overcommit: 201*40 GiB = 8040 GiB > 5780 GiB       -> REFUSE
+    // no_metric:  huge count but NO fsTotalBytes         -> FAIL-OPEN (pass)
+    const got = (await db.execute(sql`SELECT id FROM ${id} WHERE ${guard} ORDER BY id`)) as any[];
+    const pass = got.map((x) => x.id).sort();
+    // The over-committed host is the ONLY one refused; the metadata-gap host is
+    // NOT refused (a missing metric must never exclude a host from the fleet).
+    expect(pass).toEqual(['at_ceiling', 'no_metric', 'room']);
+    expect(pass).not.toContain('overcommit');
+  } finally {
+    await pg.unsafe(`DROP TABLE IF EXISTS ${T}`).catch(() => {});
+    await pg.end();
+  }
 });
