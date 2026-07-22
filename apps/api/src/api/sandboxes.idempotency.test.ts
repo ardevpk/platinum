@@ -167,7 +167,11 @@ async function create(opts: { key?: string; body?: any; query?: string; role?: '
   return { res, json: (await res.json().catch(() => null)) as any };
 }
 
-const KEY = 'idem-key-0123456789';
+// Deliberately low-entropy and repetitive. The obvious fixture ('idem-key-'
+// plus an ascending digit run) trips gitleaks' generic-api-key rule at 4.03
+// entropy, and a secret-scanner exception is a worse outcome than a duller
+// fixture. Must still satisfy the 8-255 char rule the handler enforces.
+const KEY = 'test-test-test-test';
 
 // The request fingerprint is computed over the PARSED body (post-zod defaults +
 // transform), so the only honest way to know it in a test is to let the handler
