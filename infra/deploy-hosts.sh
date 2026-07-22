@@ -153,6 +153,20 @@ for H in "${HOSTS[@]}"; do
     # BEFORE the restart so the agent's next probe finds them loaded. Idempotent
     # (install overwrites; slices are inert until a systemd-run --slice references them).
     sudo install -m 0644 /opt/platinum/infra/systemd/pt-vms.slice /opt/platinum/infra/systemd/pt-builds.slice /etc/systemd/system/
+    # Re-install the edge-proxy systemd UNIT files too. host-install.sh drops these
+    # once at bring-up, but a roll only rsync'd source + swapped binaries — so unit
+    # changes (StartLimit tripwire, OnFailure alert wiring) shipped in the repo but
+    # NEVER reached /etc/systemd/system on existing hosts. That let the edge-proxy
+    # crash-loop tripwire + alert (#26) sit in git while every rolled host kept the
+    # old unit with systemd's 10s/5 default StartLimit and no OnFailure. Install +
+    # daemon-reload here so a roll applies them; the edge restart below picks them up.
+    # Idempotent (install overwrites). The alert unit is referenced by OnFailure= and
+    # must exist or the alert silently no-ops. Scoped to edge-proxy on purpose — the
+    # host-agent unit (which bears live VMs) is left untouched by a roll.
+    sudo install -m 0644 \
+      /opt/platinum/infra/systemd/platinum-edge-proxy.service \
+      /opt/platinum/infra/systemd/platinum-edge-proxy-alert.service \
+      /etc/systemd/system/
     sudo systemctl daemon-reload
 
     # The same rsync above updates apps/edge source. Keep its lockfile-pinned
