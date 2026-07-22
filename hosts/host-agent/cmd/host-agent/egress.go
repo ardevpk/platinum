@@ -4,9 +4,12 @@ package main
 //
 // Each sandbox gets its own nft chain (named after its TAP) hooked into the
 // inet platinum_filter forward chain. Rules apply to traffic LEAVING the
-// sandbox (iifname == tap). Cross-tenant isolation is already enforced by the
-// bridge↔bridge drop in 03-network.sh; this adds per-sandbox outbound CIDR
-// allow/deny — same coverage as CubeVS's eBPF egress firewall, but in nft.
+// sandbox (iifname == tap). Cross-tenant isolation is NOT this file's job and
+// is not the 03-network.sh drop either: it is enforced by table bridge
+// pt_l2_v1 (the switched path, which no ip-layer rule ever sees) plus chain
+// inet platinum_filter pt_xtenant (the routed-via-gateway path), both installed
+// and re-verified by the host-agent. See l2iso.go. What this file adds is
+// per-sandbox outbound CIDR allow/deny.
 //
 //   mode="allow", cidrs=["10.0.0.0/8"]   deny those cidrs, allow everything else
 //   mode="deny",  cidrs=["0.0.0.0/0"]    deny everything (kill all egress)
@@ -203,10 +206,9 @@ func equalStrings(a, b []string) bool {
 //
 // We use a dedicated chain per sandbox (named after its TAP), hooked into the
 // inet platinum_filter forward chain. Rules apply to traffic coming OUT of the
-// sandbox (iifname == tap). This is the same threat-model coverage as CubeVS's
-// eBPF egress firewall — cross-tenant isolation is already enforced by the
-// bridge↔bridge drop in 03-network.sh; this adds per-sandbox outbound CIDR
-// allow/deny.
+// sandbox (iifname == tap). Cross-tenant isolation is enforced elsewhere (table
+// bridge pt_l2_v1 and chain pt_xtenant, both host-agent owned, see l2iso.go);
+// this adds per-sandbox outbound CIDR allow/deny.
 //
 //	mode="allow", cidrs=["10.0.0.0/8"]      → deny those cidrs, allow everything else
 //	mode="deny",  cidrs=["0.0.0.0/0"]       → deny everything (kill all egress)
@@ -242,11 +244,15 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	// Drop anything destined to the sandbox /16 (i.e. another sandbox) BEFORE the
 	// tenant's per-CIDR rules can green-light it. nft `accept` is terminal, so a
 	// tenant policy like {mode:"allow",cidrs:[]} or {mode:"deny",cidrs:["10.42.0.0/16"]}
-	// would otherwise short-circuit the bridge↔bridge drop in 03-network.sh and
-	// reach a neighbor. This rule makes that impossible regardless of policy.
-	// The gateway (10.42.0.1) is host-local → INPUT hook, never this FORWARD
-	// chain, so it needs no carve-out here. (This governs the routed IPv4 path;
-	// spoofed-source and L2 paths still rely on the base 03-network.sh drop.)
+	// would otherwise green-light a neighbour from inside this chain. The
+	// gateway (10.42.0.1) is host-local → INPUT hook, never this FORWARD chain,
+	// so it needs no carve-out here.
+	//
+	// DEFENCE IN DEPTH ONLY. The authoritative cross-tenant drops are the
+	// host-agent's: table bridge pt_l2_v1 for the switched path (which this
+	// chain, and every other ip-layer rule, never sees) and chain pt_xtenant at
+	// forward priority -20 for the routed path, ahead of every jump inserted
+	// here.
 	if out, err := exec.Command("nft", "add", "rule", "inet", "platinum_filter", chain,
 		"ip", "daddr", bridgeSubnet, "drop").CombinedOutput(); err != nil {
 		return fmt.Errorf("isolation drop: %w: %s", err, out)
@@ -286,11 +292,17 @@ func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
 	// iifname=pt-br0 carried all traffic. IP-saddr match is bridge-mode
 	// independent and matches the per-VM IP that allocIP() owns.
 	//
-	// Anti-spoof note: a malicious guest could craft packets with a fake src
-	// IP and bypass its own egress policy. The bridge doesn't filter — to
-	// harden, add an ebtables/bridge rule that drops packets from a TAP whose
-	// src IP doesn't match its allocated address. Tracked separately; for
-	// non-malicious tenants the current match is sufficient.
+	// Anti-spoof note: this match is only as trustworthy as the source address.
+	// That is what the tap_ip / tap_mac sets in table bridge pt_l2_v1 are for —
+	// they drop, at the bridge's prerouting hook, any frame whose source does
+	// not match the address its TAP was allocated (see l2iso.go).
+	//
+	// Those rules are NOT always live. They are disarmed while any pt-* bridge
+	// port has no binding (a VM recovery could not reach), and they are
+	// counter-only under PT_L2_ISOLATION=audit. Both states are logged loudly
+	// every cycle. While disarmed, a malicious guest can still forge a source
+	// address and dodge its own egress policy; the cross-tenant drops are
+	// unaffected either way.
 	cleanExistingJumps(v.tapName, v.ip)
 	if out, err := exec.Command("nft", "insert", "rule", "inet", "platinum_filter", "forward",
 		"ip", "saddr", v.ip, "jump", chain).CombinedOutput(); err != nil {

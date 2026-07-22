@@ -647,7 +647,7 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	// Recreate TAP with the same name+MAC so the snapshot's net config matches.
 	teardownTAP(meta.Tap) // best-effort cleanup of any zombie
-	if err := setupTAP(meta.Tap, meta.Mac); err != nil {
+	if err := setupTAP(meta.Tap, meta.Mac, meta.IP); err != nil {
 		if ipIdx >= 0 {
 			releaseIP(ipIdx)
 		}

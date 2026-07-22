@@ -61,14 +61,59 @@ Trust levels (highest to lowest):
 
 **Threat**: org A's sandbox sends packets to org B's sandbox over the pt-br0 bridge.
 
+Every sandbox on a host shares one flat `10.42.0.0/16` on `pt-br0`, so guest-to-guest
+traffic is switched by the bridge and never reaches the IP forward hook. `br_netfilter`
+is not loaded on any host, so no `inet`-family rule sees a bridged frame at all. An
+`inet` forward drop alone is therefore not isolation. Two layers, both installed and
+re-verified by the host agent (not by an installer script, so they exist on every host
+regardless of how it was built):
+
 **Posture**:
-- nftables filter rule **drops bridge↔bridge forward** (sandbox-to-sandbox traffic blocked at L3 by the host).
-- Outbound NAT only via the host's `eth0` so each sandbox is masquerade'd to the host's public IP.
-- Each sandbox gets its own /16 IP — no L2 spoofing path because the bridge MAC table fixes MAC↔TAP binding.
+- `table bridge pt_l2_v1`, a **forward-hook drop for pt-\* → pt-\* frames**. This is the
+  layer that actually kills the switched path; it fires without `br_netfilter`.
+- `chain inet platinum_filter pt_xtenant` at forward priority `-20`, which drops the
+  **routed** path a guest can still reach with `ip route add <neighbour>/32 via 10.42.0.1`.
+  That frame carries the gateway MAC, is routed by the host and re-emitted, so no bridge
+  hook ever sees it. Priority `-20` runs ahead of every other chain in that table.
+- **Per-TAP anti-spoof**: `tap_ip` / `tap_mac` sets bind each TAP to the IP and MAC the
+  allocator gave it, dropping forged source addresses, forged ARP and forged MACs at the
+  bridge's prerouting hook. This is what makes the `ip saddr` match the per-sandbox egress
+  chains rely on trustworthy.
+- Both cross-tenant drops **gate schedulability**: a host that cannot install them
+  refuses to go ready. Anti-spoof deliberately does not, so a restart can never blackhole
+  a running guest.
+- Per-sandbox egress policy (nftables chain per TAP) plus an always-on metadata /
+  link-local guard chain. Outbound NAT only via the host's `eth0`.
 
 **Gaps**:
-- No per-sandbox egress firewall (could SSH out to attack a third party). Would need to add nftables rules per tenant or eBPF policy à la Cube's CubeVS.
+- **A guest can still reach a co-resident sandbox through the edge proxy.** The host's
+  input chain accepts `:80` from the bridge and the edge proxy resolves preview routes
+  from Postgres, so a guest that presents another tenant's signed preview `Host` header
+  reaches that sandbox's exposed port. The traffic is host-originated, so no bridge or
+  forward hook sees it. Preview URLs are internet-public, so this grants no privilege a
+  remote attacker lacks — but "neighbours are unreachable" is not literally true, and
+  guest→host on `:22` and `:3000` from that same input chain deserves its own look.
+- Anti-spoof is **IPv4 only**. Guest-to-guest IPv6 is covered (the bridge drop is
+  ethertype-agnostic), but a guest can still forge an IPv6 link-local source toward the
+  host.
+- Anti-spoof **self-disables** whenever a `pt-*` bridge port has no binding (a VM the
+  agent could not re-adopt after a restart). That is deliberate: availability over
+  hardening, loudly logged, and it re-arms on its own. While it is off, a guest can forge
+  a source address to dodge its own egress policy.
+- Anti-spoof binds the MAC, so a guest that rewrites its own `eth0` MAC or bridges nested
+  containers straight onto `eth0` (macvlan) loses connectivity. Such a setup could not
+  work anyway: the masquerade only matches `ip saddr 10.42.0.0/16`.
 - No rate limiting on outbound bandwidth per sandbox.
+
+**Operating it**: `PT_L2_ISOLATION=audit` in `/etc/platinum/host.env` plus an agent
+restart downgrades the anti-spoof rules to counters. It does **not** turn the
+cross-tenant drops off, and it does not bypass the schedulability gate. Read the named
+counters (`c_xtenant`, `c_xtenant_routed`, `c_spoof_ip`, `c_spoof_arp`, `c_spoof_mac`)
+before enforcing. Rolling the agent binary back leaves the nftables state behind with
+nothing maintaining the sets, which would blackhole every sandbox spawned afterwards, so
+a rollback must also run `nft delete table bridge pt_l2_v1` and
+`nft delete chain inet platinum_filter pt_xtenant`. Verify a host with
+`infra/scripts/verify-l2-isolation.sh`.
 
 ### 3. Public exposure leakage
 

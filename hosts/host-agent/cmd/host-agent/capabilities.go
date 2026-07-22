@@ -132,8 +132,12 @@ var coreCharNodes = []struct {
 // verifyRuntimeCapabilities is the single authority. It self-heals then verifies
 // every boot-critical host prerequisite. Returns nil only when the host can
 // actually launch a sandbox right now; a descriptive error otherwise. Safe to
-// call repeatedly (startup + ticker): fully idempotent, leaves no lasting state
-// on the success path (the probe TAP it creates is deleted before returning).
+// call repeatedly (startup + ticker): fully idempotent.
+//
+// It DOES leave lasting state: ensureL2Isolation installs the cross-tenant
+// isolation tables and re-asserts them on every cycle. The probe TAP is still
+// deleted before returning. Nothing here ever arms anti-spoof — that is phase B
+// (ensureAntispoof), which runs only after VM recovery has populated the sets.
 //
 // Fail-CLOSED: any check that errors returns an error → caller refuses ready /
 // self-quarantines. We never swallow a failure into a pass.
@@ -149,6 +153,19 @@ func verifyRuntimeCapabilities() error {
 	//    and deleting an actual TAP. A present-but-broken node fails here.
 	if err := ensureTAPCapability(); err != nil {
 		return fmt.Errorf("TAP capability: %w", err)
+	}
+
+	// 2a. Cross-tenant isolation. CRITICAL and fail-closed: without it every
+	//     sandbox on this host can reach every co-resident sandbox's bound
+	//     ports, so a host that cannot install it must not be scheduled on.
+	//     Safe to gate on because it only installs the two DROPS (plus empty
+	//     sets and an empty anti-spoof chain) — no rule here depends on set
+	//     contents, so it can stop guest-to-guest traffic but can never
+	//     blackhole a running guest. See l2iso.go.
+	if err := ensureL2Isolation(); err != nil {
+		return fmt.Errorf("cross-tenant isolation: %w — nft could not install the guest-to-guest drops; "+
+			"check `nft list ruleset` and that the kernel has nf_tables_bridge. Note PT_L2_ISOLATION=audit "+
+			"does NOT bypass this gate: it only downgrades the anti-spoof rules to counters", err)
 	}
 
 	// 2b. Core /dev char nodes (null/zero/random/urandom). Heal-and-warn only —
