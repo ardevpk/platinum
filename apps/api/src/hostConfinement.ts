@@ -1,0 +1,94 @@
+// Host-credential confinement — the positive allowlist of everything a
+// data-plane machine credential may reach.
+//
+// Two credentials carry role 'host' (see auth.ts): a `host:*`-scoped
+// `pt_live_` key (lives at /var/lib/platinum/host-api-key on every sandbox
+// host) and a single-use `htok_` bootstrap token. Both are machine
+// credentials sitting on hardware that runs untrusted guest code, so both
+// must be treated as one guest→host escape away from an attacker.
+//
+// Why an allowlist on top of the 'host' role, when role 'host' already fails
+// every `role === 'admin'` gate: several gates in this codebase are written
+// to bypass on a FALSY/absent value rather than on a positive grant —
+// `terminalScopeAllowed` (scopes.ts) and the compat dispatcher both treat a
+// non-array `scopes` as "unscoped ⇒ full access". A future gate written in
+// that shape would silently re-admit host keys. This list is the invariant
+// that does not depend on any other gate being written correctly: anything
+// not named here is refused, so a new route is closed to hosts on the day it
+// is merged, not on the day someone remembers to gate it.
+//
+// The list is exhaustive against the host-agent as of this commit: every
+// host→CP call is a POST under /internal/ (hosts/host-agent/cmd/host-agent,
+// via postJSON/postJSONTimeout, plus one raw request for the vsock cert).
+// There are no GETs and no /v1/* calls. If you add a host→CP call, add it
+// here in the same PR or the agent will 403 in production.
+
+// A pattern segment starting with ':' matches exactly one non-empty path
+// segment. Everything else must match literally.
+type Route = { method: string; segments: string[] };
+
+const ALLOWED: Route[] = [
+  // Registration + one-time trust bootstrap.
+  'POST /internal/hosts/register',
+  'POST /internal/hosts/:hostId/vsock-cert',
+  // Steady-state agent loop.
+  'POST /internal/hosts/:hostId/state',
+  'POST /internal/hosts/:hostId/heartbeat',
+  'POST /internal/hosts/:hostId/commands/poll',
+  'POST /internal/hosts/:hostId/commands/ack',
+  'POST /internal/hosts/:hostId/commands/complete',
+  // Template build log streaming.
+  'POST /internal/hosts/:hostId/build-logs',
+  // Snapshot/CAS bookkeeping for sandboxes this host holds.
+  'POST /internal/hosts/:hostId/sandboxes/:sandboxId/snap-refs',
+  'POST /internal/hosts/:hostId/sandboxes/:sandboxId/replica-arrived',
+  // CAS garbage collection: the fleet-wide live chunk-manifest set.
+  'POST /internal/gc/chunk-manifests',
+].map((spec) => {
+  const [method, path] = spec.split(' ');
+  return { method, segments: path.split('/').filter(Boolean) };
+});
+
+// Normalize a request path for matching. Deliberately conservative: we do NOT
+// attempt to decode or resolve the path. If it carries percent-encoding or a
+// dot segment we refuse outright rather than risk this matcher and the router
+// disagreeing about what the path means (matcher sees a safe path, router
+// resolves it to a different route). No legitimate host-agent URL contains
+// either — host ids are `host_<ulid>` and sandbox ids are `sbx_<ulid>`.
+function suspicious(path: string): boolean {
+  return path.includes('%') || path.split('/').some((s) => s === '.' || s === '..');
+}
+
+/**
+ * Is this METHOD+PATH one of the host-agent's own endpoints?
+ *
+ * Pure and exported so the tests can assert the full matrix without standing
+ * up an HTTP server.
+ */
+export function isHostRouteAllowed(method: string, path: string): boolean {
+  if (suspicious(path)) return false;
+  const segs = path.split('/').filter(Boolean);
+  const m = method.toUpperCase();
+  return ALLOWED.some((r) => {
+    if (r.method !== m) return false;
+    if (r.segments.length !== segs.length) return false;
+    return r.segments.every((want, i) => (want.startsWith(':') ? segs[i].length > 0 : want === segs[i]));
+  });
+}
+
+/**
+ * Confinement decision for an authenticated request.
+ *
+ * Returns null when the request may proceed, or a short reason string when a
+ * host credential reached outside its allowlist (the caller turns it into a
+ * 403). Credentials that are not host credentials are never affected.
+ */
+export function hostConfinementDenial(
+  auth: { role?: string | null; hostId?: string | null } | undefined,
+  method: string,
+  path: string,
+): string | null {
+  if (auth?.role !== 'host') return null;
+  if (isHostRouteAllowed(method, path)) return null;
+  return `host credential ${auth.hostId ?? '(unbound)'} is confined to the host-agent endpoints and may not reach ${method} ${path}`;
+}

@@ -34,5 +34,10 @@ export function extractCompatToken(req: Request, vendor: CompatVendor): string |
 export async function authenticateCompat(req: Request, vendor: CompatVendor): Promise<AuthCtx | null> {
   const token = extractCompatToken(req, vendor);
   if (!token) return null;
-  return authenticate(token);
+  const auth = await authenticate(token);
+  // Host credentials are confined to the host-agent's own endpoints and never
+  // legitimately appear on this surface. Denied here, at the resolver every
+  // compat entry point shares, rather than in each router.
+  if (auth?.role === 'host') return null;
+  return auth;
 }

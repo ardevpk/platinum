@@ -282,6 +282,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
 
+    // /register was the one host route with no self-guard: it upserts a row
+    // keyed by a CLIENT-SUPPLIED id, so an already-registered host could
+    // re-register a DIFFERENT host's id and repoint its public_ip — moving
+    // that host's preview/app traffic to an attacker-controlled address, or
+    // poisoning its capacity. A bootstrap token is still allowed to name a
+    // fresh id (that is what it is for) and so is a real operator; a host key
+    // may only ever (re-)register itself.
+    if (!bs && auth?.role === 'host' && auth.hostId !== id) {
+      console.warn(`[host-auth] ${auth.hostId ?? 'unbound'} tried to register host id ${id} — 403`);
+      return c.json({ error: 'host credential not authorized for this host id' }, 403);
+    }
+
     // ── Early-install ping ──────────────────────────────────────────────
     // install.sh fires phase='installing' BEFORE doing the heavy bootstrap
     // work, so the operator sees the host appear in the dashboard the
@@ -484,7 +496,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Set host state (drain, quarantine, ready). Scheduler skips non-ready hosts.
   .post('/:id/state', async (c) => {
     const auth = c.get('auth');
-    if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    // 'host' too: this is a host-agent call (self-test -> ready, capability
+    // probe -> quarantined). hostSelfGuard below pins it to its own id.
+    if (auth.role !== 'admin' && auth.role !== 'host') return c.json({ error: 'admin only' }, 403);
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const body = (await c.req.json()) as { state: string };
@@ -1482,12 +1496,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Append + heartbeat in one guarded UPDATE. Tail-cap at 32 KiB (matches the
     // host-side cap on the final buildLogs) so streaming can't grow the row without
     // bound on a 46-min chatty build. Only touch a row that's still 'building'.
+    //
+    // templateId is caller-supplied, so it must also be proven to belong to THIS
+    // host — hostSelfGuard above only proves the :id in the path is the caller's
+    // own. Without the ownership term, any host could append to (and set the
+    // build_phase of) a template building on any other host.
+    //
+    // Two-armed on purpose: the from-spec build paths pin templates.host_id to
+    // the build host, but build_from_image inserts the row with a NULL host_id,
+    // so a strict host_id equality would silently stop log streaming for those
+    // builds. The EXISTS arm covers them via the build command we dispatched.
     await db.execute(sql`
       UPDATE ${templates}
          SET build_logs = RIGHT(COALESCE(build_logs, '') || ${body.chunk}, 32768),
              build_last_output_at = NOW(),
              build_phase = COALESCE(${body.phase ?? null}, build_phase)
        WHERE id = ${body.templateId} AND state = 'building'
+         AND (
+           host_id = ${hostId}
+           OR EXISTS (
+             SELECT 1 FROM host_commands hc
+              WHERE hc.host_id = ${hostId}
+                AND hc.payload->>'templateId' = ${body.templateId}
+           )
+         )
     `);
     return c.json({ ok: true });
   })
@@ -1507,7 +1539,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // sandboxes hosted elsewhere.
   .post('/:id/sandboxes/:sbxId/snap-refs', async (c) => {
     const auth = c.get('auth');
-    if (auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    // 'host' too — this is a host-agent call; hostSelfGuard pins it to its own id.
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
     const hostId = c.req.param('id');
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');
@@ -1671,7 +1704,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // check is enforced at read time too — defence in depth.
   .post('/:id/sandboxes/:sbxId/replica-arrived', async (c) => {
     const auth = c.get('auth');
-    if (auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    // 'host' too — this is a host-agent call; hostSelfGuard pins it to its own id.
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
     const hostId = c.req.param('id');
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');
