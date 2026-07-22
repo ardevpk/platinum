@@ -6,7 +6,8 @@ import { z } from 'zod';
 import { ulid } from 'ulid';
 import { egressCidrList } from './egressCidr';
 import { db } from '../db/client';
-import { sandboxes, templates, hosts, snapshots, volumes } from '../db/schema';
+import { sandboxes, templates, hosts, snapshots, volumes, sandboxIdempotencyKeys } from '../db/schema';
+import { canonicalJson, sha256hex, idemKeyInvalid, IDEM_KEY_MIN, IDEM_KEY_MAX } from '../idempotency';
 import { audit as writeAudit } from '../audit';
 import { desc, inArray } from 'drizzle-orm';
 import { mintHmacToken } from '../hmac';
@@ -643,9 +644,25 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // When off, refuse new customer creation fleet-wide — admins still pass,
     // so warm-pool refills / recovery / testing keep working. Lets an operator
     // stop the bleeding during an incident without a deploy. Default on → no-op.
-    if (!cfgBool(K.SANDBOX_CREATE) && auth.role !== 'admin') {
+    //
+    // Opt-in idempotency (`Idempotency-Key`). When the header is present the
+    // kill-switch is deferred: a REPLAY must still be able to hand back a
+    // sandbox that already exists during an incident, while a genuine create
+    // is refused at the replay-miss below. Header absent → identical to before.
+    const idemKey = c.req.header('idempotency-key')?.trim() || null;
+    const createDisabled = !cfgBool(K.SANDBOX_CREATE) && auth.role !== 'admin';
+    if (createDisabled && !idemKey) {
       return c.json({ error: 'sandbox creation is temporarily disabled', code: 'creation_disabled' }, 503);
     }
+    if (idemKey && idemKeyInvalid(idemKey)) {
+      return c.json({
+        error: `Idempotency-Key must be ${IDEM_KEY_MIN}-${IDEM_KEY_MAX} characters`,
+        code: 'idempotency_key_invalid',
+      }, 400);
+    }
+    // apiKeyId ?? userId ?? 'org': keys are per-ACTOR, never org-wide. See the
+    // sandboxIdempotencyKeys comment in db/schema.ts.
+    const actorKey = auth.apiKeyId ?? auth.userId ?? 'org';
     // Spawn bodies are small JSON (the CreateBody schema caps metadata at
     // 16 KiB and the realistic upper bound for the entire body is well
     // under 64 KiB). Reject anything claiming more before we parse — keeps
@@ -680,6 +697,67 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
     const raw = CreateBody.parse(await c.req.json());
+
+    // ── idempotency replay lookup (opt-in, gated on the header) ──────────────
+    // Deliberately placed HERE: after the body parse (we hash the parsed body,
+    // so the 256 KiB cap, the spawn limiter and the malformed-JSON error shape
+    // are all untouched) but BEFORE the runtime checks, the inline-image build
+    // (which can block for minutes), lookupTemplate and the credit gate.
+    // Anywhere later and a retry gets 402/404/502 instead of its sandbox.
+    //
+    // Query params are part of the fingerprint: wait_for_state /
+    // wait_timeout_ms change create semantics but live outside the body.
+    const requestHash = idemKey
+      ? sha256hex(canonicalJson({
+          b: raw,
+          q: { s: c.req.query('wait_for_state') ?? null, t: c.req.query('wait_timeout_ms') ?? null },
+        }))
+      : '';
+    // Returns the replay Response, or null when the key points at a corpse (a
+    // purged / deleted / failed-start sandbox). Never return a corpse: a retry
+    // loop would be wedged on a dead box until the 24 h TTL.
+    const resolveReplay = async (sandboxId: string, stored: Record<string, unknown> | null) => {
+      const [row] = await db.select({
+        id: sandboxes.id, name: sandboxes.name, state: sandboxes.state,
+        hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt,
+      }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+      if (!row || row.deletedAt || TERMINAL_FAIL_STATES.has(row.state)) return null;
+      const state = await maybeWait(c, row.id, row.state, raw.wait);
+      // MANDATORY: /v1/sandboxes is not in the audit safety net's skip list, so
+      // a mutation that returns without audit() lands an unaudited_mutation row.
+      await audit(auth, 'sandbox.create.replayed', row.id, c);
+      return c.json({
+        ...(stored ?? { id: row.id, name: row.name ?? null, state, host_id: row.hostId }),
+        id: row.id, state, replayed: true,
+      }, 200);
+    };
+    if (idemKey) {
+      // Optimisation for the sequential-retry case only (it avoids taking the
+      // advisory lock at all). Racy by construction: correctness lives in the
+      // in-tx lookup + the unique index below.
+      const [hit] = await db.select().from(sandboxIdempotencyKeys).where(and(
+        eq(sandboxIdempotencyKeys.orgId, auth.orgId),
+        eq(sandboxIdempotencyKeys.actorKey, actorKey),
+        eq(sandboxIdempotencyKeys.key, idemKey),
+      )).limit(1);
+      if (hit) {
+        if (hit.requestHash !== requestHash) {
+          return c.json({
+            error: 'this Idempotency-Key was already used with a different request body',
+            code: 'idempotency_key_reused',
+          }, 422);
+        }
+        const replay = await resolveReplay(hit.sandboxId, (hit.response as any) ?? null);
+        if (replay) return replay;
+        // Corpse. Do NOT delete the key here (pre-tx is racy) — the in-tx path
+        // under the advisory lock deletes it and proceeds to a genuine create.
+      }
+    }
+    // Replay missed (or pointed at a corpse) → this is a genuine create, so the
+    // operator kill-switch applies after all.
+    if (createDisabled) {
+      return c.json({ error: 'sandbox creation is temporarily disabled', code: 'creation_disabled' }, 503);
+    }
 
     // Runtime/base-layer contract. Validate against the registry; refuse a
     // registered-but-unimplemented runtime (fail-closed — never boot it as a
@@ -847,6 +925,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       | { kind: 'volume_multihost' }
       | { kind: 'no_capacity'; pinnedHostId: string | null }
       | { kind: 'name_taken';        name: string }
+      // Idempotency-Key hit resolved INSIDE the tx (concurrent duplicate). The
+      // replay body is built post-tx: it runs maybeWait, which must never poll
+      // while holding the per-org advisory lock.
+      | { kind: 'replay'; sandboxId: string; stored: Record<string, unknown> | null }
+      | { kind: 'idem_mismatch' }
       | { kind: 'cold';   sbxId: string; placement: { hostId: string; vsockCid: number }; useRestore: boolean; vols: { id: string; backingPath: string; mountPath: string }[] };
 
     let outcome!: SpawnOutcome;
@@ -858,6 +941,40 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // collisions cost one extra tx of wait — harmless.
       if (auth.role !== 'admin') {
         await tx.execute(sqlExpr`select pg_advisory_xact_lock(hashtext(${'sbx-spawn:' + auth.orgId}))`);
+
+        // Concurrent-duplicate resolution. The advisory lock serializes us
+        // AFTER the winner committed, so the winner's key row is visible here.
+        // This check must precede the cap / inflight checks: without it a
+        // concurrent duplicate returns 429 (cap or inflight) or 503 (no
+        // capacity) before ever reaching the key INSERT below.
+        if (idemKey) {
+          const [k] = await tx.select({
+            sandboxId: sandboxIdempotencyKeys.sandboxId,
+            requestHash: sandboxIdempotencyKeys.requestHash,
+            response: sandboxIdempotencyKeys.response,
+          }).from(sandboxIdempotencyKeys).where(and(
+            eq(sandboxIdempotencyKeys.orgId, auth.orgId),
+            eq(sandboxIdempotencyKeys.actorKey, actorKey),
+            eq(sandboxIdempotencyKeys.key, idemKey),
+          )).limit(1);
+          if (k) {
+            if (k.requestHash !== requestHash) { outcome = { kind: 'idem_mismatch' }; return; }
+            const [prev] = await tx.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt })
+              .from(sandboxes).where(eq(sandboxes.id, k.sandboxId)).limit(1);
+            if (!prev || prev.deletedAt || TERMINAL_FAIL_STATES.has(prev.state)) {
+              // Corpse — drop the key under the lock and create a fresh box.
+              // The key INSERT further down then succeeds cleanly.
+              await tx.delete(sandboxIdempotencyKeys).where(and(
+                eq(sandboxIdempotencyKeys.orgId, auth.orgId),
+                eq(sandboxIdempotencyKeys.actorKey, actorKey),
+                eq(sandboxIdempotencyKeys.key, idemKey),
+              ));
+            } else {
+              outcome = { kind: 'replay', sandboxId: k.sandboxId, stored: (k.response as any) ?? null };
+              return;
+            }
+          }
+        }
 
         // Per-org tier caps (limits.org_overrides), default tier otherwise.
         const { sandboxes: cap, inflight: inflightCap } = orgLimits(auth.orgId);
@@ -989,6 +1106,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         metadata: body.ssh_keys.length ? { ...body.metadata, ssh_keys: body.ssh_keys } : body.metadata,
       });
 
+      // Idempotency record, in the SAME transaction as the sandbox row and in
+      // the success arm ONLY. Every soft-failure outcome above returns before
+      // this point, so a failed create never poisons the key and a retry
+      // legitimately re-attempts. withRetry re-runs roll this back with the
+      // sandbox INSERT, so re-inserting on a retry is safe.
+      if (idemKey) {
+        await tx.insert(sandboxIdempotencyKeys).values({
+          orgId: auth.orgId, actorKey, key: idemKey, sandboxId: sbxId, requestHash,
+        });
+      }
+
       if (body.volume_ids.length > 0) {
         await tx.update(volumes).set({ attachedTo: sbxId, state: 'attached' })
           .where(inArray(volumes.id, body.volume_ids));
@@ -1108,6 +1236,31 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       outcome = { kind: 'cold', sbxId, placement, useRestore, vols };
     }), { alsoRetry: isVsockCidCollision });
     } catch (e: any) {
+      // Idempotency-Key race backstop. In practice this is the ADMIN path:
+      // admins skip the per-org advisory lock, so two concurrent admin spawns
+      // with the same key can both pass the lookups and collide on
+      // sbx_idem_org_actor_key_uniq. Matched on the exact constraint name — it
+      // shares no substring with 'org_name' or 'host_vsock_cid', so it can
+      // neither shadow nor be shadowed by the branches below.
+      // Note: the losing racer blocks on the winner's uncommitted unique tuple
+      // while already holding host-row locks from schedule()/scheduleOnHost.
+      // That is a new cross-transaction wait edge in a tx with a 40P01 history,
+      // which is why the key INSERT sits adjacent to the sandbox INSERT (the
+      // window stays minimal) and why it degrades to a retry, not a 500:
+      // withRetry retries 40P01, and a 23505 on this index surfaces here.
+      if (idemKey && e?.code === '23505' && String(e?.constraint_name ?? e?.constraint ?? '') === 'sbx_idem_org_actor_key_uniq') {
+        const [k] = await db.select().from(sandboxIdempotencyKeys).where(and(
+          eq(sandboxIdempotencyKeys.orgId, auth.orgId),
+          eq(sandboxIdempotencyKeys.actorKey, actorKey),
+          eq(sandboxIdempotencyKeys.key, idemKey),
+        )).limit(1).catch(() => [] as any[]);
+        const replay = k ? await resolveReplay(k.sandboxId, (k.response as any) ?? null) : null;
+        if (replay) return replay;
+        return c.json({
+          error: 'this Idempotency-Key refers to a sandbox that no longer exists — retry with a new key',
+          code: 'idempotency_key_stale',
+        }, 409);
+      }
       // Backstop for the name uniqueness race the pre-check can't cover: the
       // admin path skips the per-org advisory lock, so two concurrent admin
       // spawns with the same name can both pass the pre-check and collide on
@@ -1124,6 +1277,24 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
 
     // ── post-tx: surface errors as HTTP, run side effects on success ──
+    // Replay resolved under the advisory lock. maybeWait runs out here, never
+    // inside the transaction.
+    if (outcome.kind === 'replay') {
+      const replay = await resolveReplay(outcome.sandboxId, outcome.stored);
+      if (replay) return replay;
+      // The box died between the in-tx check and now. Rare; tell the caller
+      // rather than looping.
+      return c.json({
+        error: 'this Idempotency-Key refers to a sandbox that no longer exists — retry with a new key',
+        code: 'idempotency_key_stale',
+      }, 409);
+    }
+    if (outcome.kind === 'idem_mismatch') {
+      return c.json({
+        error: 'this Idempotency-Key was already used with a different request body',
+        code: 'idempotency_key_reused',
+      }, 422);
+    }
     if (outcome.kind === 'name_taken') {
       return c.json({ error: `name '${outcome.name}' is already in use by another active sandbox in this org`, code: 'name_taken', name: outcome.name }, 409);
     }
@@ -1212,7 +1383,19 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1);
       exposed = await exposePorts(sbxId, latest?.metadata, latest?.exposedPorts ?? null, body.expose);
     }
-    return c.json({ id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot', ...(exposed ? { exposed } : {}) }, 201);
+    const created = { id: sbxId, name: body.name ?? null, state: finalState, host_id: placement.hostId, via: useRestore ? 'restore' : 'cold-boot' };
+    // Response fidelity for a later replay. Stored WITHOUT the `exposed` array:
+    // preview tokens are not persisted a second time, so a replay never returns
+    // URLs (re-call POST /:id/expose, which is idempotent). Fire-and-forget —
+    // if it never lands, the replay reconstructs the minimal body instead.
+    if (idemKey) {
+      fireForget('idem.response', db.update(sandboxIdempotencyKeys).set({ response: created }).where(and(
+        eq(sandboxIdempotencyKeys.orgId, auth.orgId),
+        eq(sandboxIdempotencyKeys.actorKey, actorKey),
+        eq(sandboxIdempotencyKeys.key, idemKey),
+      )).then(() => undefined));
+    }
+    return c.json({ ...created, ...(exposed ? { exposed } : {}) }, 201);
   })
 
   // GET /v1/sandboxes — list, scoped by org (admins see all if ?org_id= passed; otherwise own).
