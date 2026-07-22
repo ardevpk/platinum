@@ -708,71 +708,61 @@
  * animation plays across that runway; once it's done, the opaque content
  * slides up and covers the journey. Result: scroll → watch the journey →
  * keep scrolling → read the content. */
-@media (max-width: 1023px) {
-  /* keep the viewport locked; the right pane owns the scroll (dvh tracks the
-   * mobile URL-bar show/hide so nothing gets clipped under the chrome) */
-  .landing-root { height: 100dvh; }
+@media (max-width: 1279px) {
+  /* MOBILE + TABLET = one normal top-to-bottom page. Content first; the
+   * journey pane is demoted to a closing full-height section at the BOTTOM.
+   * No pinned backdrop, no 320vh runway intro — the window owns the scroll.
+   * (User call 2026-07-22: break to mobile EARLIER and put the left side at
+   * the end of the page.) */
+  .landing-root {
+    /* !important: the root carries inline height:100vh + overflow:hidden for
+     * the desktop split-screen — the window must own the scroll here. */
+    display: flex !important;
+    flex-direction: column !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
 
-  /* tab bar: no sideways-scrolling row trailing into black space. The bar CTA
-   * goes (hero CTA + Get-started section + footer button already cover it)
-   * and the four tabs stretch to exactly fill the width. */
-  .landing-root .pt-tabbar-cta { display: none !important; }
+  /* content flows first in the document */
+  .landing-root .pt-right {
+    order: 1;
+    position: static !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .landing-root .pt-mobile-runway { display: none; }
+  .landing-root .pt-mobile-content { display: block; background: var(--pt-950); }
+
+  /* the journey closes the page */
+  .landing-root .pt-left {
+    order: 2;
+    position: relative !important;
+    width: 100% !important;
+    height: 90dvh !important;
+    border-right: none !important;
+    border-top: var(--pt-hair);
+  }
+  /* legacy covered-class must never hide the bottom section */
+  .landing-root .pt-left.pt-journey-covered { display: flex; }
+
+  /* tab bar: compact 5 tabs AND the Sign-in CTA stays — phone login. */
   .landing-root .pt-tabbar { overflow-x: hidden; }
   .landing-root .pt-tabbar .pt-tab {
     flex: 1 1 0 !important;
-    padding: 0 4px !important;
+    padding: 0 2px !important;
     height: 52px;
-    font-size: 10px;
-    letter-spacing: 0.08em;
+    font-size: 9.5px;
+    letter-spacing: 0.04em;
   }
   .landing-root .pt-tabbar .pt-tab:last-of-type { border-right: none; }
+  .landing-root .pt-tabbar-cta {
+    height: 52px !important;
+    padding: 0 12px !important;
+    font-size: 9.5px !important;
+    letter-spacing: 0.08em !important;
+  }
 
-  /* backdrop bottom bar: quote shrinks so CTA + quote share one line */
   .landing-root .pt-quote { font-size: 13px; }
-
-  /* journey → fixed full-screen backdrop, behind the scroller */
-  .landing-root .pt-left {
-    position: fixed !important;
-    inset: 0 !important;
-    width: 100% !important;
-    height: 100dvh !important;
-    border-right: none !important;   /* the pt-frame-r divider is desktop-only */
-    z-index: 0 !important;
-  }
-
-  /* the scroller sits above the backdrop, transparent so the runway reveals
-   * the journey through it and touch events land here (not on the backdrop) */
-  .landing-root .pt-right {
-    position: relative !important;
-    z-index: 1 !important;
-    width: 100% !important;
-    height: 100dvh !important;
-    overflow-y: auto !important;
-    overflow-x: hidden !important;
-    background: transparent !important;
-  }
-
-  /* the runway: a transparent stretch of scroll during which the journey
-   * plays. Plain vh (not dvh) so its length is stable while the URL bar
-   * animates — otherwise progress would jump on the first scroll. */
-  .landing-root .pt-mobile-runway {
-    display: block;
-    height: 320vh;
-  }
-
-  /* the real content scrolls up over the journey on an opaque backdrop */
-  .landing-root .pt-mobile-content {
-    display: block;
-    position: relative;
-    background: var(--pt-950);
-    border-top: var(--pt-hair);
-  }
-
-  /* once the content has fully covered the journey, remove the backdrop so
-   * later sections read as pure black. display:none (NOT visibility:hidden)
-   * is load-bearing: it zeroes the canvas's IntersectionObserver geometry so
-   * the WebGL rAF actually pauses instead of rendering behind opaque content */
-  .landing-root .pt-left.pt-journey-covered { display: none; }
 }
 
 /* ── LIGHT THEME ──────────────────────────────────────────────────────────

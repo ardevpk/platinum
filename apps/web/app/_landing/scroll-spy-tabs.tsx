@@ -45,6 +45,10 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
     if (!root) return;
     const ids = tabs.filter((t) => !t.href).map((t) => t.id);
 
+    // On mobile/tablet the window owns the scroll (root has no overflow) —
+    // detect that per pick so a resize can't strand the tracker.
+    const rootScrolls = () => root.scrollHeight - root.clientHeight > 4;
+
     const pick = () => {
       if (performance.now() < lockUntil.current) return;
       const sections = ids
@@ -53,11 +57,16 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
       if (sections.length === 0) return;
       // scroll floor → the last section is current even if it's too short
       // to ever cross under the bar
-      if (root.scrollTop + root.clientHeight >= root.scrollHeight - 2) {
+      const atFloor = rootScrolls()
+        ? root.scrollTop + root.clientHeight >= root.scrollHeight - 2
+        : window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2;
+      if (atFloor) {
         setActive(sections[sections.length - 1].id);
         return;
       }
-      const rootTop = root.getBoundingClientRect().top;
+      // window-scroll mode: the bar is stuck to the viewport top, so measure
+      // sections against the viewport, not the (non-scrolling) root.
+      const rootTop = rootScrolls() ? root.getBoundingClientRect().top : 0;
       let cur = sections[0].id;
       for (const s of sections) {
         if (s.getBoundingClientRect().top - rootTop <= BAR + 2) cur = s.id;
@@ -70,9 +79,11 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
       if (!raf) raf = requestAnimationFrame(() => { raf = 0; pick(); });
     };
     root.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('scroll', onScroll, { passive: true });
     pick();
     return () => {
       root.removeEventListener('scroll', onScroll);
+      window.removeEventListener('scroll', onScroll);
       cancelAnimationFrame(raf);
     };
   }, [tabs, scrollRoot]);
@@ -84,6 +95,12 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
     if (!root || !target) return;
     setActive(t.id); // instant feedback; the tracker converges here anyway
     lockUntil.current = performance.now() + 1300;
+    // window-scroll mode (mobile/tablet): the root doesn't scroll — jump the window.
+    if (root.scrollHeight - root.clientHeight <= 4) {
+      const top = window.scrollY + target.getBoundingClientRect().top - BAR;
+      window.scrollTo({ top, behavior: 'smooth' });
+      return;
+    }
     const top = target.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop - BAR;
     const lenis = getLenis();
     if (lenis) {
