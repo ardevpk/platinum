@@ -36,6 +36,10 @@ package main
 //                         node) + warned, but NOT quarantine-gating: they
 //                         self-heal each cycle, so demoting on them would flap
 //                         the host. See coreCharNodes for the per-node reasoning.
+//   /dev is devtmpfs    — /dev must be a real devtmpfs mount, not shadowed by a
+//                         leaked builder bind or replaced fs (the /dev-corruption
+//                         class). Warn + captureErr only, never quarantine — a
+//                         shadowed /dev isn't safely auto-repairable mid-flight.
 //   data root writable  — rootfs reflinks + per-VM jail dirs land here.
 //   cloud-hypervisor    — the VMM binary; a broken install fails every spawn.
 //   virtiofsd           — per-sandbox /mnt/pt-share; CH's --fs hot-plug needs it.
@@ -153,6 +157,21 @@ func verifyRuntimeCapabilities() error {
 	//     quarantine (quarantining would flap the host on a self-repairing
 	//     condition). Only kvm/tun (spawn-gating) hard-fail this function.
 	ensureCoreCharNodes()
+
+	// 2c. /dev must actually BE a devtmpfs mount — not shadowed by a leaked bind
+	//     or replaced by another filesystem. The template builder (template-from-
+	//     docker.sh) `mount --bind /dev "$rfs/dev"` inside the host root mount
+	//     namespace; before the rslave fix a SIGKILLed build could leave a live
+	//     bind of the host /dev under /tmp, and a bind/unmount that propagated
+	//     back to the shared peer group corrupted the real /dev (the /dev-
+	//     corruption incident). If /dev is ever NOT devtmpfs we've either lost
+	//     the devtmpfs mount or something shadowed it — the core-node heal above
+	//     papers over missing nodes but can't detect a wholesale shadow. Warn +
+	//     surface to Better Stack (like the core nodes: non-quarantining, since a
+	//     bad heal here isn't something we can safely auto-repair mid-flight and
+	//     quarantine-flapping helps no one), so the anomaly is VISIBLE instead of
+	//     silently rotting the host.
+	assertDevIsDevtmpfs()
 
 	// 3. Data root writable — rootfs reflinks + per-VM jail dirs land here.
 	if err := os.MkdirAll(dataRoot, 0755); err != nil {
@@ -356,6 +375,33 @@ func ensureCoreCharNodes() {
 				n.path, n.major, n.minor, err)
 			captureErr(err, "dev-heal", map[string]string{"host": hostID, "node": n.path})
 		}
+	}
+}
+
+// devtmpfsMagic is DEVTMPFS_MAGIC from <linux/magic.h> (0x1373). A statfs on a
+// path returns f_type == this magic iff the path sits on a devtmpfs mount.
+const devtmpfsMagic = 0x1373
+
+// assertDevIsDevtmpfs verifies /dev is a real devtmpfs mount and not shadowed by
+// a leaked bind (e.g. a builder's `mount --bind /dev "$rfs/dev"` that propagated
+// back / never got torn down) or replaced by another filesystem. Non-quarantining
+// heal-and-warn, same policy as the core char nodes: it captures to Better Stack
+// so the anomaly is visible, but never fails readiness — a shadowed host /dev is
+// not something we can safely auto-repair from inside the running agent, and
+// flapping the host in/out of scheduling on it would help no one. This is the
+// runtime backstop for the /dev-corruption class: even if the builder rslave fix
+// regresses, a /dev that stops being devtmpfs surfaces loudly here within ~30s.
+func assertDevIsDevtmpfs() {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs("/dev", &st); err != nil {
+		log.Printf("[host-agent] dev-fs-guard: WARNING statfs /dev failed: %v", err)
+		captureErr(err, "dev-fs-guard", map[string]string{"host": hostID, "check": "statfs"})
+		return
+	}
+	if uint64(st.Type) != devtmpfsMagic {
+		err := fmt.Errorf("/dev is not devtmpfs (statfs f_type=%#x, want %#x=DEVTMPFS_MAGIC) — /dev may be shadowed by a leaked bind or replaced filesystem; the host's device nodes may be wrong", uint64(st.Type), devtmpfsMagic)
+		log.Printf("[host-agent] dev-fs-guard: WARNING %v — host stays schedulable, surfacing to Better Stack", err)
+		captureErr(err, "dev-fs-guard", map[string]string{"host": hostID, "ftype": fmt.Sprintf("%#x", uint64(st.Type))})
 	}
 }
 
