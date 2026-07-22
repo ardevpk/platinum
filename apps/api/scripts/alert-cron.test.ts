@@ -1,5 +1,8 @@
 import { test, expect, describe } from 'bun:test';
-import { readConfig, evaluate, formatPayload, type Metrics, type Config } from './alert-cron';
+import {
+  readConfig, evaluate, formatPayload, gather, probeDb, probeDbWithRetry, dbUnreachableAlert, run,
+  type Metrics, type Config,
+} from './alert-cron';
 
 const cfg: Config = {
   stuckProvisioningMin: 3, hostSilentMin: 3, queueBacklogMin: 2,
@@ -73,6 +76,141 @@ describe('formatPayload', () => {
   test('warning-only stays warning', () => {
     const p = formatPayload(evaluate({ ...zero, queueBacklog: 3 }, cfg), 'cp', 'now');
     expect(p.severity).toBe('warning');
+  });
+});
+
+// ── DB-unreachable blindness (DATA-C2) ───────────────────────────────────────
+// A hand-rolled tagged-template stand-in for postgres.Sql. postgres.Sql is not
+// structurally satisfiable, so it goes through `as any`. Each call consumes the
+// next scripted outcome: 'ok' → [{n:0}], 'fail' → reject, 'empty' → [], or an
+// explicit row array.
+type Outcome = 'ok' | 'fail' | 'empty' | { rows: any[] };
+function makeSql(script: Outcome[], fallback: Outcome = 'ok') {
+  const calls: string[] = [];
+  const fn: any = (strings: TemplateStringsArray, ..._v: any[]) => {
+    calls.push(strings.join('?').replace(/\s+/g, ' ').trim());
+    const o = calls.length <= script.length ? script[calls.length - 1] : fallback;
+    if (o === 'fail') return Promise.reject(new Error('ECONNREFUSED'));
+    if (o === 'empty') return Promise.resolve([]);
+    if (o === 'ok') return Promise.resolve([{ n: 0 }]);
+    return Promise.resolve(o.rows);
+  };
+  fn.calls = calls;
+  return fn;
+}
+const noSleep = async () => {};
+
+describe('probeDb / probeDbWithRetry', () => {
+  test('true on first success', async () => {
+    const sql = makeSql(['ok']);
+    expect(await probeDb(sql)).toBe(true);
+    expect(sql.calls).toHaveLength(1);
+  });
+
+  test('false when the query rejects', async () => {
+    expect(await probeDb(makeSql(['fail']))).toBe(false);
+  });
+
+  test('retries and succeeds on the second attempt', async () => {
+    const sql = makeSql(['fail', 'ok']);
+    let slept = 0;
+    expect(await probeDbWithRetry(sql, 3, 2000, async () => { slept++; })).toBe(true);
+    expect(sql.calls).toHaveLength(2);
+    expect(slept).toBe(1);
+  });
+
+  test('false after 3 failures, sleeping exactly twice', async () => {
+    const sql = makeSql(['fail', 'fail', 'fail']);
+    let slept = 0;
+    expect(await probeDbWithRetry(sql, 3, 2000, async () => { slept++; })).toBe(false);
+    expect(sql.calls).toHaveLength(3);
+    expect(slept).toBe(2);
+  });
+});
+
+describe('gather', () => {
+  test('reports which checks failed without killing the run', async () => {
+    const sql = makeSql(['fail', 'ok', 'ok', 'ok', 'ok', 'ok', { rows: [{ n: 4 }] }]);
+    const g = await gather(sql, cfg);
+    expect(g.total).toBe(7);
+    expect(g.failed).toEqual(['stuckProvisioning']);
+    expect(g.metrics.stuckProvisioning).toBe(0);
+    expect(g.metrics.cordonedOrDiskCrit).toBe(4);
+  });
+
+  test('a fulfilled-but-empty rowset marks the key failed instead of throwing', async () => {
+    const sql = makeSql(['empty']);
+    const g = await gather(sql, cfg);
+    expect(g.failed).toEqual(['stuckProvisioning']);
+    expect(g.metrics.stuckProvisioning).toBe(0);
+  });
+});
+
+describe('run', () => {
+  const webhookCfg: Config = { ...cfg, webhookUrl: 'https://hook' };
+  const deps = () => {
+    const posts: { url: string; payload: any }[] = [];
+    return { posts, deps: { post: async (url: string, payload: any) => { posts.push({ url, payload }); },
+                            now: () => new Date('2026-07-22T00:00:00Z'), host: () => 'cp-1',
+                            sleep: noSleep } };
+  };
+
+  test('DB unreachable forces exactly one critical db_unreachable post', async () => {
+    const sql = makeSql(['fail', 'fail', 'fail'], 'fail');
+    const { posts, deps: d } = deps();
+    const alerts = await run(sql, webhookCfg, d);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].key).toBe('db_unreachable');
+    expect(posts).toHaveLength(1);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(posts[0].payload.alerts[0].key).toBe('db_unreachable');
+    // The probe must run BEFORE the checks: gather's queries never issued.
+    expect(sql.calls).toHaveLength(3);
+    expect(sql.calls.every((q: string) => q === 'select 1')).toBe(true);
+  });
+
+  test('all-clear stays silent', async () => {
+    const sql = makeSql([], 'ok');
+    const { posts, deps: d } = deps();
+    expect(await run(sql, webhookCfg, d)).toHaveLength(0);
+    expect(posts).toHaveLength(0);
+  });
+
+  test('a mid-run DB death classifies as critical, not degraded', async () => {
+    // probe ok, 3 checks fulfil, the tail rejects, then the re-probe fails.
+    const sql = makeSql(['ok', 'ok', 'ok', 'ok', 'fail', 'fail', 'fail', 'fail'], 'fail');
+    const { posts, deps: d } = deps();
+    const alerts = await run(sql, webhookCfg, d);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].key).toBe('db_unreachable');
+    expect(alerts[0].severity).toBe('critical');
+    expect(posts).toHaveLength(1);
+  });
+
+  test('a partial check failure with a live DB still reports the real breaches', async () => {
+    // probe ok, first check fails, silentHosts returns 2, rest ok, re-probe ok.
+    const sql = makeSql(['ok', 'fail', { rows: [{ n: 2 }] }], 'ok');
+    const { posts, deps: d } = deps();
+    const alerts = await run(sql, webhookCfg, d);
+    expect(alerts.map(a => a.key)).toEqual(['host_silent']);
+    expect(posts).toHaveLength(1);
+  });
+
+  test('an empty webhook URL still dry-runs instead of posting', async () => {
+    const sql = makeSql([], 'fail');
+    const { posts, deps: d } = deps();
+    const alerts = await run(sql, { ...cfg, webhookUrl: '' }, d);
+    expect(alerts[0].key).toBe('db_unreachable');
+    expect(posts).toHaveLength(0);
+  });
+});
+
+describe('dbUnreachableAlert', () => {
+  test('formats as a critical payload identifying the key', () => {
+    const p = formatPayload([dbUnreachableAlert('x')], 'cp-1', 'now');
+    expect(p.severity).toBe('critical');
+    expect(p.alerts[0].key).toBe('db_unreachable');
+    expect(p.text).toContain('cannot reach Postgres');
   });
 });
 

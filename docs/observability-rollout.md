@@ -9,8 +9,9 @@ Everything ships **dark**: no env set → no-op, so this is opt-in per surface.
 | Layer | Catches | Runs on | Sends to |
 |---|---|---|---|
 | **Error tracking** | panics + hand-picked error paths, tagged by service/host/region | CP, edge, every host-agent | Sentry-compatible DSN (Better Stack) |
-| **Domain alert-cron** | stuck spawns, silent hosts, queue backlog, failed-command bursts, disk-full | CP (systemd timer, every 2 min) | `PT_ALERT_WEBHOOK_URL` (Slack / Better Stack) |
+| **Domain alert-cron** | stuck spawns, silent hosts, queue backlog, failed-command bursts, disk-full, and Postgres being unreachable (`db_unreachable`, critical) | CP (systemd timer, every 2 min) | `PT_ALERT_WEBHOOK_URL` (Slack / Better Stack) |
 | **Crash-loop alert** | host-agent unit entering `failed` (crash-looped past the restart limit) | every host (systemd `OnFailure=`) | `PT_ONFAILURE_URL` (Slack / webhook) |
+| **Alert-cron failure alert** | the alert-cron run itself entering `failed` (bad `DATABASE_URL`, missing bun, timeout) | CP (systemd `OnFailure=`) | `PT_ONFAILURE_URL` (Slack / webhook) |
 | **Uptime canary** *(optional)* | "polls are flowing" — coarse fleet-liveness ping | every host-agent, throttled | `PT_HEARTBEAT_URL` (Better Stack heartbeat) |
 
 Per-host *down* detection does **not** need a per-host monitor — the alert-cron
@@ -47,6 +48,22 @@ Alert-cron (CP `/etc/platinum/alert.env`, `0600`):
 | `PT_ALERT_QUEUE_BACKLOG_MIN` | `2` | pending command unpicked this long → warning |
 | `PT_ALERT_FAILED_WINDOW_MIN` / `PT_ALERT_FAILED_COUNT` | `5` / `5` | ≥N failed commands in the window → warning |
 | `PT_ALERT_DISK_FULL_PCT` | `90` | `ready` host at ≥N% disk allocation → warning |
+| `PT_ONFAILURE_URL` | *(unset → off)* | Slack/webhook for the alert-cron unit entering `failed` |
+
+### "Nothing is wrong" vs "nothing was measured"
+
+Every alert-cron check is a Postgres query, so a DB outage used to produce
+all-zero metrics, zero breaches and no webhook: identical to a healthy fleet.
+The cron now probes the DB with `select 1` first (3 attempts, 2s apart, so a
+routine restart or failover does not page), re-probes when any check rejects,
+and forces a critical `db_unreachable` POST when the DB is not answering.
+
+That covers "box up, DB down". It cannot cover "box down" or "the timer is
+masked/stopped", because then the cron never runs at all. For that, point an
+external monitor (Better Stack) at `https://api.<domain>/health` on a short
+interval and page on non-200 or timeout. The two are complementary, not
+redundant. Do not point the monitor at `PT_HEALTH_PORT`: that endpoint binds
+`127.0.0.1` and is externally unreachable by design.
 
 ## Multi-host: it auto-provisions
 
