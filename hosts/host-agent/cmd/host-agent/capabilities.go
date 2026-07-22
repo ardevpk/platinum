@@ -378,10 +378,6 @@ func ensureCoreCharNodes() {
 	}
 }
 
-// devtmpfsMagic is DEVTMPFS_MAGIC from <linux/magic.h> (0x1373). A statfs on a
-// path returns f_type == this magic iff the path sits on a devtmpfs mount.
-const devtmpfsMagic = 0x1373
-
 // assertDevIsDevtmpfs verifies /dev is a real devtmpfs mount and not shadowed by
 // a leaked bind (e.g. a builder's `mount --bind /dev "$rfs/dev"` that propagated
 // back / never got torn down) or replaced by another filesystem. Non-quarantining
@@ -391,18 +387,66 @@ const devtmpfsMagic = 0x1373
 // flapping the host in/out of scheduling on it would help no one. This is the
 // runtime backstop for the /dev-corruption class: even if the builder rslave fix
 // regresses, a /dev that stops being devtmpfs surfaces loudly here within ~30s.
+//
+// It reads the fstype from /proc/self/mountinfo, NOT statfs. devtmpfs is built on
+// the shmem/tmpfs superblock, so statfs("/dev") returns TMPFS_MAGIC (0x1021994) —
+// there is no distinct DEVTMPFS statfs magic — which would false-alarm on every
+// healthy host. mountinfo is the authority findmnt itself uses.
 func assertDevIsDevtmpfs() {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs("/dev", &st); err != nil {
-		log.Printf("[host-agent] dev-fs-guard: WARNING statfs /dev failed: %v", err)
-		captureErr(err, "dev-fs-guard", map[string]string{"host": hostID, "check": "statfs"})
+	fstype, err := mountFstype("/dev")
+	if err != nil {
+		log.Printf("[host-agent] dev-fs-guard: WARNING could not read /dev mount fstype: %v", err)
+		captureErr(err, "dev-fs-guard", map[string]string{"host": hostID, "check": "mountinfo"})
 		return
 	}
-	if uint64(st.Type) != devtmpfsMagic {
-		err := fmt.Errorf("/dev is not devtmpfs (statfs f_type=%#x, want %#x=DEVTMPFS_MAGIC) — /dev may be shadowed by a leaked bind or replaced filesystem; the host's device nodes may be wrong", uint64(st.Type), devtmpfsMagic)
-		log.Printf("[host-agent] dev-fs-guard: WARNING %v — host stays schedulable, surfacing to Better Stack", err)
-		captureErr(err, "dev-fs-guard", map[string]string{"host": hostID, "ftype": fmt.Sprintf("%#x", uint64(st.Type))})
+	if fstype != "devtmpfs" {
+		e := fmt.Errorf("/dev is %q, not devtmpfs — /dev may be shadowed by a leaked bind or replaced filesystem; the host's device nodes may be wrong", fstype)
+		log.Printf("[host-agent] dev-fs-guard: WARNING %v — host stays schedulable, surfacing to Better Stack", e)
+		captureErr(e, "dev-fs-guard", map[string]string{"host": hostID, "fstype": fstype})
 	}
+}
+
+// mountFstype returns the filesystem type of the mount at exactly `target`, read
+// from /proc/self/mountinfo (the same source findmnt uses).
+func mountFstype(target string) (string, error) {
+	return mountFstypeFrom("/proc/self/mountinfo", target)
+}
+
+// mountFstypeFrom parses a mountinfo-format file and returns the fstype of the
+// mount at exactly `target`. If `target` is a mount point more than once (a stack
+// of mounts), the LAST matching line wins — that's the mount actually visible at
+// the path, i.e. a tmpfs/bind stacked over /dev is reported, which is exactly the
+// shadow we want to catch. mountinfo field layout (man 5 proc): fields[4]=mount
+// point; after the " - " separator, the next field is the fstype. Split out from
+// mountFstype so the parser is unit-testable against a synthetic file.
+func mountFstypeFrom(path, target string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	fstype := ""
+	for _, line := range strings.Split(string(b), "\n") {
+		if line == "" {
+			continue
+		}
+		// Split on the mandatory " - " separator: pre[4]=mount point; post[0]=fstype.
+		sep := strings.Index(line, " - ")
+		if sep < 0 {
+			continue
+		}
+		pre := strings.Fields(line[:sep])
+		post := strings.Fields(line[sep+3:])
+		if len(pre) < 5 || len(post) < 1 {
+			continue
+		}
+		if pre[4] == target {
+			fstype = post[0] // keep scanning; last match wins (topmost stacked mount)
+		}
+	}
+	if fstype == "" {
+		return "", fmt.Errorf("no mount found at %s in %s", target, path)
+	}
+	return fstype, nil
 }
 
 // mkDev packs (major, minor) into the dev_t layout syscall.Mknod expects on
