@@ -35,19 +35,42 @@ export async function makeCreditAccount(
            VALUES (${orgId}, ${balanceMicros}, ${opts.negativeSince ?? null}, now())`;
 }
 
-export async function makeTemplate(pg: PG, opts: { id?: string; state?: string } = {}): Promise<string> {
+export async function makeTemplate(
+  pg: PG,
+  opts: { id?: string; state?: string; hostId?: string | null; region?: string | null } = {},
+): Promise<string> {
   const id = opts.id ?? uniq('tpl_test');
   await pg`INSERT INTO templates
-           (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, created_at)
-           VALUES (${id}, ${id}, 'v1', '/x/vmlinux', '/x/rootfs.ext4', 1, 512, 2, ${opts.state ?? 'ready'}, now())`;
+           (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state, host_id, region, created_at)
+           VALUES (${id}, ${id}, 'v1', '/x/vmlinux', '/x/rootfs.ext4', 1, 512, 2, ${opts.state ?? 'ready'}, ${opts.hostId ?? null}, ${opts.region ?? null}, now())`;
   return id;
 }
 
-export async function makeHost(pg: PG, opts: { id?: string; state?: string } = {}): Promise<string> {
+export async function makeHost(
+  pg: PG,
+  opts: { id?: string; state?: string; region?: string; lastHeartbeat?: Date } = {},
+): Promise<string> {
   const id = opts.id ?? uniq('host_test');
   await pg`INSERT INTO hosts
            (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at)
-           VALUES (${id}, 'test-dc', 'tz', '203.0.113.97', ${opts.state ?? 'draining'}, 0, 0, 0, now(), now())`;
+           VALUES (${id}, ${opts.region ?? 'test-dc'}, 'tz', '203.0.113.97', ${opts.state ?? 'draining'}, 0, 0, 0, ${opts.lastHeartbeat ?? new Date()}, now())`;
+  return id;
+}
+
+// A host_commands row. Defaults to a template-build op targeting rel.templateId
+// (the shape reconcileWedgedTemplateBuilds / the wedge-guard care about) — pass
+// op/sandboxId to make a sandbox-scoped lifecycle command instead.
+export async function makeHostCommand(
+  pg: PG,
+  rel: { hostId: string; templateId?: string | null; sandboxId?: string | null },
+  opts: { id?: string; op?: string; status?: string; createdAt?: Date; maxAttempts?: number } = {},
+): Promise<string> {
+  const id = opts.id ?? uniq('cmd_test');
+  const payload = rel.templateId ? { templateId: rel.templateId } : {};
+  await pg`INSERT INTO host_commands
+           (id, host_id, sandbox_id, op, payload, status, created_at, max_attempts)
+           VALUES (${id}, ${rel.hostId}, ${rel.sandboxId ?? null}, ${opts.op ?? 'template.build_from_image'},
+                   ${pg.json(payload)}, ${opts.status ?? 'pending'}, ${opts.createdAt ?? new Date()}, ${opts.maxAttempts ?? 1})`;
   return id;
 }
 
