@@ -100,14 +100,24 @@ const (
 	ModeAudit   Mode = "audit"
 )
 
-// ParseMode maps PT_L2_ISOLATION onto a Mode. Anything unrecognised (including
-// empty) is ModeEnforce, and ok is false so the caller can log it once. There is
-// deliberately no "off": the break-glass is audit, which keeps tenants isolated.
+// ParseMode maps PT_L2_ISOLATION onto a Mode.
+//
+// UNSET maps to ModeAudit, not ModeEnforce. No installer or systemd unit seeds
+// this variable, so an enforce default meant every upgraded host armed anti-spoof
+// the moment the binary rolled, silently defeating the staged rollout this was
+// supposed to have. Audit is the safe landing spot for a host nobody has made a
+// decision about yet; enabling anti-spoof enforcement is now an explicit act.
+//
+// Note this only gates ANTI-SPOOF. The two cross-tenant drops are unconditional
+// in both modes by design, so audit is not an "isolation off" switch and there is
+// deliberately no such switch. An unrecognised value still means enforce with
+// ok=false so the caller warns: a typo should not silently weaken a host an
+// operator explicitly configured.
 func ParseMode(s string) (Mode, bool) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case string(ModeAudit):
+	case "", string(ModeAudit):
 		return ModeAudit, true
-	case "", string(ModeEnforce):
+	case string(ModeEnforce):
 		return ModeEnforce, true
 	default:
 		return ModeEnforce, false

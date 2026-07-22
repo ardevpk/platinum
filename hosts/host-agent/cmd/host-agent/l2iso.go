@@ -231,15 +231,25 @@ func reconcileL2Sets() (covered bool, err error) {
 	doc := listTable("bridge", l2iso.BridgeTable)
 	plan := l2iso.Reconcile(desiredBindings(), doc.Elements(l2iso.SetTapIP), doc.Elements(l2iso.SetTapMAC), ports)
 
+	// Coverage is computed from the PLAN, i.e. from what we INTEND to bind. If an
+	// element apply fails we therefore cannot claim the TAP is covered: arming
+	// anti-spoof over a TAP with no binding blackholes that VM outright (its own
+	// frames fail `!= @tap_ip` and are dropped). Track any failure and refuse to
+	// report coverage, which routes the caller into the existing disarm branch.
+	// Over-disarming is safe by construction: a disarmed chain only forgoes
+	// anti-spoof, while the cross-tenant drops stay up.
+	applyFailed := false
 	apply := func(set string, add, del []l2iso.Elem) {
 		// Deletes first: a stale (tap, wrong-ip) pair is the dangerous one.
 		for _, e := range del {
 			if out, derr := runNft(l2iso.DelElementArgs(set, e)...); derr != nil {
+				applyFailed = true
 				log.Printf("[host-agent] WARN l2iso: unbind %s %s . %s: %v: %s", set, e.Tap, e.Val, derr, bytes.TrimSpace(out))
 			}
 		}
 		for _, e := range add {
 			if out, aerr := runNft(l2iso.AddElementArgs(set, e)...); aerr != nil {
+				applyFailed = true
 				log.Printf("[host-agent] WARN l2iso: bind %s %s . %s: %v: %s", set, e.Tap, e.Val, aerr, bytes.TrimSpace(out))
 			}
 		}
@@ -249,6 +259,11 @@ func reconcileL2Sets() (covered bool, err error) {
 	if !plan.Empty() {
 		log.Printf("[host-agent] l2iso: sets reconciled (+%d/-%d ip, +%d/-%d mac)",
 			len(plan.AddIP), len(plan.DelIP), len(plan.AddMAC), len(plan.DelMAC))
+	}
+	if applyFailed {
+		log.Printf("[host-agent] l2iso: set reconcile had failures — reporting UNCOVERED so anti-spoof disarms " +
+			"rather than arming over a TAP with no binding (retried next cycle)")
+		return false, nil
 	}
 	return plan.Covered(), nil
 }

@@ -63,6 +63,27 @@ test('db/client.ts sends only PgBouncer-tracked startup parameters', () => {
   }
 });
 
+// Every other file that constructs its own postgres() client. The guard used to
+// cover db/client.ts and db/migrate.ts only, and alert-cron.ts promptly drifted
+// in with a raw statement_timeout that prod's pooler rejects. Enumerated rather
+// than globbed so adding a client is a deliberate act that shows up in review.
+const OTHER_CLIENTS: Array<[string, string]> = [
+  ['scripts/alert-cron.ts', readFileSync(join(import.meta.dir, '../scripts/alert-cron.ts'), 'utf8')],
+];
+
+test('every other postgres() client sends only PgBouncer-tracked startup parameters', () => {
+  for (const [name, src] of OTHER_CLIENTS) {
+    for (const k of connectionKeys(src)) {
+      expect(
+        POOLER_SAFE.has(k),
+        `${name} connection.${k} is NOT a PgBouncer-tracked startup parameter. The prod transaction ` +
+          `pooler rejects it ("unsupported startup parameter: ${k}") and this client will never connect. ` +
+          `Use options: '-c ${k}=...' (tracked) or SET LOCAL inside a transaction instead.`,
+      ).toBe(true);
+    }
+  }
+});
+
 test('db/migrate.ts sends only PgBouncer-tracked startup parameters', () => {
   const keys = connectionKeys(MIGRATE_SRC);
   expect(keys.length, 'no keys parsed from db/migrate.ts connection{}').toBeGreaterThan(0);

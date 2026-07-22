@@ -296,8 +296,14 @@ async function main() {
     // statement_timeout makes a pathologically slow (but reachable) DB degrade
     // deterministically into the failed[] path instead of hanging past the next
     // timer tick.
+    // statement_timeout is NOT a PgBouncer-tracked startup parameter, so passing
+    // it under connection{} makes prod's transaction pooler reject the handshake
+    // ("unsupported startup parameter"). Every probe would then fail and this
+    // cron would page a false db_unreachable CRITICAL every tick while the seven
+    // real checks stayed blind. Invisible on dev/CI, which talk to Postgres
+    // directly. It goes through `options` instead, which IS tracked.
     sql = postgres(dbUrl, { max: 1, prepare: false, connect_timeout: 5, idle_timeout: 5,
-                            connection: { statement_timeout: 10_000 } });
+                            connection: { options: '-c statement_timeout=10000' } as any });
   } catch (e: any) {
     // postgres() was OUTSIDE the try before: a malformed DATABASE_URL threw
     // straight past every alerting path to the fatal handler below.

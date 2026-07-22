@@ -148,7 +148,9 @@ func TestParseMode(t *testing.T) {
 		mode Mode
 		ok   bool
 	}{
-		"":         {ModeEnforce, true},
+		// unset must land on audit: nothing seeds PT_L2_ISOLATION, so an enforce
+		// default armed anti-spoof on every host the moment the binary rolled.
+		"":         {ModeAudit, true},
 		"enforce":  {ModeEnforce, true},
 		" AUDIT ":  {ModeAudit, true},
 		"off":      {ModeEnforce, false},
