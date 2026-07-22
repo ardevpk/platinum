@@ -31,6 +31,11 @@ export function extractCompatToken(req: Request, vendor: CompatVendor): string |
 
 // Resolve a vendor request to a Platinum AuthCtx, or null (=> 401). Reuses the
 // full pt_live_ verification (hash, revocation, expiry, org-role) unchanged.
+//
+// Overload is NOT swallowed here: authenticate() throws AuthOverloadedError when
+// the auth concurrency lane is saturated, and that must propagate so the vendor
+// router answers 503 (retryable) instead of 401 (which would make an SDK discard
+// a perfectly good key mid-incident).
 export async function authenticateCompat(req: Request, vendor: CompatVendor): Promise<AuthCtx | null> {
   const token = extractCompatToken(req, vendor);
   if (!token) return null;

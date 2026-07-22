@@ -10,6 +10,8 @@
 // Multi-CP HA caveat: each CP keeps its own buckets, so the effective
 // global rate is N × the configured rate. Document if/when HA lands.
 
+import { isDashboardOrigin } from './dashboardOrigins';
+
 interface Bucket {
   tokens: number;
   lastRefillMs: number;
@@ -17,13 +19,51 @@ interface Bucket {
 
 const buckets = new Map<string, Bucket>();
 
+// Hard ceiling on the map. The periodic sweep below is not enough on its own:
+// a caller that rotates its bucket key every request (trivial behind a proxy,
+// where the forwarded chain is client-supplied) inserts a fresh entry per
+// request and can outrun a 5-minute sweep by millions of entries.
+const maxBuckets = (): number => envInt('PT_RATE_MAX_BUCKETS', 200_000);
+const EVICT_SAMPLE = 16;
+
+// Sampled-LRU eviction. Deliberately NOT `buckets.keys().next().value`: rateCheck
+// mutates entries in place and never re-inserts, so Map order is INSERTION order.
+// Evicting the head therefore drops the longest-lived legitimate limiter while a
+// key-rotation flood's freshly inserted keys survive — exactly backwards. Sample
+// a handful of entries and drop the least recently used one instead. Same shape
+// as the adminTokenAuditTouch cap in auth.ts.
+function evictOneBucket(): void {
+  let victim: string | undefined;
+  let oldest = Infinity;
+  let seen = 0;
+  for (const [k, b] of buckets) {
+    if (b.lastRefillMs < oldest) { oldest = b.lastRefillMs; victim = k; }
+    if (++seen >= EVICT_SAMPLE) break;
+  }
+  if (victim !== undefined) buckets.delete(victim);
+}
+
 // Periodic eviction so stale IPs don't accumulate. 10 min idle → drop.
 // At ~80B/bucket × 10k IPs = 800 KB, no urgency, but keeps the map clean.
+// .unref() so it never holds the process open during a graceful shutdown.
 setInterval(() => {
   const cutoff = Date.now() - 10 * 60 * 1000;
   for (const [k, b] of buckets) if (b.lastRefillMs < cutoff) buckets.delete(k);
   for (const [k, t] of lastAuditMs) if (t < cutoff) lastAuditMs.delete(k);
-}, 5 * 60 * 1000);
+}, 5 * 60 * 1000).unref();
+
+/** Test-only: drop all bucket state so a suite can assert on map size. */
+export function __resetBucketsForTest(): void {
+  buckets.clear();
+}
+/** Test-only: is this key still resident (proves the eviction picked someone else)? */
+export function __hasBucketForTest(key: string): boolean {
+  return buckets.has(key);
+}
+/** Test-only: current bucket count, for the memory-bound test. */
+export function __bucketCountForTest(): number {
+  return buckets.size;
+}
 
 /**
  * Token-bucket rate check. Returns true if the request is allowed (and
@@ -50,6 +90,7 @@ export function rateCheck(
 ): { ok: boolean; retryAfterS: number } {
   let b = buckets.get(key);
   if (!b) {
+    if (buckets.size >= maxBuckets()) evictOneBucket();
     buckets.set(key, { tokens: burst - 1, lastRefillMs: now });
     return { ok: true, retryAfterS: 0 };
   }
@@ -133,6 +174,18 @@ const isLoopbackPeer = (ip: string): boolean =>
   ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' ||
   ip.startsWith('127.') || ip.startsWith('::ffff:127.');
 
+/**
+ * Env knobs are read PER CALL, never cached at module load. Every number here is
+ * an incident dial: an operator who has to restart the CP to loosen a limiter
+ * that is mis-tuned during a flood has no escape hatch at all.
+ */
+function envInt(name: string, dflt: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return dflt;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : dflt;
+}
+
 export function clientIpFromHeaders(headers: Headers): string {
   const peer = headers.get('x-pt-peer-ip');
   // Direct-to-Bun (dev, or any non-proxied path): the TCP peer IS the client and
@@ -146,4 +199,176 @@ export function clientIpFromHeaders(headers: Headers): string {
     // on emptiness, not nullishness. Leftmost = original client.
     ((headers.get('x-forwarded-for') ?? '').split(',')[0].trim() || '');
   return forwarded || peer || 'unknown';
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Pre-auth admission gate
+//
+// Runs at the Bun.serve entry point, before Hono and before every pre-Hono
+// short-circuit (e2b hosts, sandbox preview, terminal upgrade). That placement
+// is the whole point: no Hono middleware can cover those branches.
+//
+// READ THIS BEFORE TREATING IT AS A SECURITY CONTROL. It is not one. Behind our
+// own reverse proxy the TCP peer is loopback and the forwarded chain is
+// client-supplied, so an attacker can rotate the bucket key at will. This is a
+// courtesy limiter against accidents, runaway scripts and unsophisticated
+// floods. The load-bearing defences are the reserved control-loop DB pool
+// (db/client.ts) and the auth concurrency caps (authSemaphore.ts).
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type PreAuthMode = 'off' | 'log' | 'enforce';
+
+/**
+ * Denial counters by reason, exported for /metrics. In 'log' mode these still
+ * increment — that is the whole point of log mode. Seeded at zero so the series
+ * exists before the first denial and an alert can be written against it.
+ */
+const denials: Record<string, number> = { preauth_default: 0, preauth_login: 0, internal: 0 };
+
+export function noteRateDenial(reason: string): void {
+  denials[reason] = (denials[reason] ?? 0) + 1;
+}
+
+/** Snapshot of the denial counters (monotonic per process). */
+export function rateLimitCounters(): Record<string, number> {
+  return { ...denials };
+}
+
+export function preAuthMode(): PreAuthMode {
+  const m = process.env.PT_PREAUTH_MODE;
+  return m === 'off' || m === 'enforce' ? m : 'log';
+}
+
+/**
+ * Client IP for RATE LIMITING only.
+ *
+ * Deliberately separate from clientIpFromHeaders: that one feeds audit rows and
+ * the /internal/admin allowlist and must keep its current semantics.
+ *
+ * Order:
+ *  1. x-pt-peer-ip when it is NOT loopback — the real TCP peer, stamped by
+ *     Bun.serve and stripped of any client-supplied value, so unspoofable.
+ *  2. Loopback peer means we are behind our OWN reverse proxy. Take the
+ *     LEFTMOST x-forwarded-for entry: the proxy appends and never replaces the
+ *     chain, and the upstream CDN sets XFF[0] to the real client. x-real-ip is
+ *     the immediate hop (the CDN egress), which is why it must NOT win here —
+ *     preferring it collapses every dashboard user in the world into one bucket.
+ *  3. x-real-ip, then cf-connecting-ip but ONLY with PT_TRUST_CF=1. Nothing
+ *     proves the origin is only reachable through Cloudflare, and an untrusted
+ *     cf-connecting-ip is fully client-controlled.
+ */
+export function rateLimitIp(headers: Headers): string {
+  const peer = headers.get('x-pt-peer-ip');
+  if (peer && !isLoopbackPeer(peer)) return peer;
+  const xff = (headers.get('x-forwarded-for') ?? '').split(',')[0].trim();
+  if (xff) return xff;
+  const real = headers.get('x-real-ip')?.trim();
+  if (real) return real;
+  if (process.env.PT_TRUST_CF === '1') {
+    const cf = headers.get('cf-connecting-ip')?.trim();
+    if (cf) return cf;
+  }
+  return peer || 'unknown';
+}
+
+// /internal/hosts/<id>/… → <id>. Host agents behind one NAT egress must not
+// share a bucket, so the internal tier keys on the host id from the path, not
+// on the IP. This is a runaway-agent guard, not a security control: /internal/*
+// is already ADMIN_TOKEN / host-key gated with host confinement on top.
+function internalBucketKey(pathname: string, headers: Headers): string {
+  const m = /^\/internal\/hosts\/([^/]+)/.exec(pathname);
+  return m ? `int-host:${m[1]}` : `int-ip:${rateLimitIp(headers)}`;
+}
+
+const EXEMPT_PATHS = new Set(['/health', '/status', '/status.json']);
+
+let warnSample = 0;
+function sampledWarn(reason: string, ip: string, pathname: string, host: string): void {
+  if (warnSample++ % 100 !== 0) return;
+  console.warn(`[preauth] ${preAuthMode()} deny reason=${reason} ip=${ip} host=${host} path=${pathname}`);
+}
+
+function deniedResponse(req: Request): Response {
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    'retry-after': '1',
+  };
+  // Mirror the dashboard CORS headers. ensureErrorCode / the Hono CORS
+  // middleware never run for this response, so without this a browser sees an
+  // opaque network error instead of a 429 it can surface.
+  const origin = req.headers.get('origin') ?? '';
+  if (origin && isDashboardOrigin(origin)) {
+    headers['access-control-allow-origin'] = origin;
+    headers['vary'] = 'Origin';
+    headers['access-control-allow-credentials'] = 'true';
+  }
+  return new Response(JSON.stringify({ error: 'rate limited', code: 'rate_limited' }), { status: 429, headers });
+}
+
+/**
+ * Pre-auth admission decision.
+ *
+ * Pure and synchronous by construction — no awaits, no DB, no throws we don't
+ * control. It runs on 100% of ingress ahead of Hono's onError, so the caller
+ * ALSO wraps it in try/catch: a bug here would 429 or 500 everything, including
+ * host-agent traffic, which is the exact outage it exists to prevent. That is
+ * why it defaults to 'log' mode.
+ *
+ * @param isPreviewHost caller-computed: true when the Host header belongs to a
+ *        sandbox preview / e2b service / envd host. Passed in rather than
+ *        re-derived so this module stays a leaf (no import cycle through the
+ *        proxy) and cannot disagree with the routing the fetch handler does.
+ * @returns a 429 Response to short-circuit with, or null to continue.
+ */
+export function preAuthGate(
+  req: Request, method: string, url: URL, isPreviewHost: boolean, now: number = Date.now(),
+): Response | null {
+  const mode = preAuthMode();
+  if (mode === 'off') return null;
+
+  // CORS preflights are never counted and never denied. server.ts deliberately
+  // passes preflights through for sandbox hosts, and counting them halves a
+  // browser's effective budget for no security gain (a preflight does no work).
+  if (method === 'OPTIONS') return null;
+
+  // Tenant application traffic. One SPA page load is 100+ subresources and it
+  // never touches auth.ts, so API rates are the wrong shape entirely.
+  if (isPreviewHost) return null;
+
+  const pathname = url.pathname;
+  // What you need DURING an incident. Exempt rather than tiered; their cost is
+  // bounded at the handler instead (/health memoizes its `select 1`, /status is
+  // 15s-cached).
+  if (EXEMPT_PATHS.has(pathname)) return null;
+
+  const headers = req.headers;
+  let reason: string;
+  let ok: boolean;
+  if (pathname.startsWith('/internal/')) {
+    reason = 'internal';
+    ok = rateAllow(
+      internalBucketKey(pathname, headers),
+      envInt('PT_INTERNAL_RATE_PER_S', 200), envInt('PT_INTERNAL_BURST', 600), now,
+    );
+  } else if (method === 'POST' && pathname.startsWith('/api/auth/')) {
+    reason = 'preauth_login';
+    ok = rateAllow(
+      `pre-login:${rateLimitIp(headers)}`,
+      envInt('PT_PREAUTH_LOGIN_RATE_PER_S', 5), envInt('PT_PREAUTH_LOGIN_BURST', 30), now,
+    );
+  } else {
+    reason = 'preauth_default';
+    ok = rateAllow(
+      `pre:${rateLimitIp(headers)}`,
+      envInt('PT_PREAUTH_RATE_PER_S', 50), envInt('PT_PREAUTH_BURST', 200), now,
+    );
+  }
+  if (ok) return null;
+
+  noteRateDenial(reason);
+  sampledWarn(reason, rateLimitIp(headers), pathname, headers.get('host') ?? '');
+  // 'log' mode counts the denial and lets the request through. This is how the
+  // defaults get validated against real traffic before anything is enforced.
+  if (mode !== 'enforce') return null;
+  return deniedResponse(req);
 }

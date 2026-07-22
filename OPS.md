@@ -110,8 +110,9 @@ Known gaps to prod-ready (none blocking trial):
 | `DATABASE_URL` | refuses with dev placeholder if `PT_PRODUCTION=1` | Postgres |
 | `ADMIN_TOKEN` | required in prod | bypasses org auth |
 | `PT_ADMIN_ORG_ID` | unset | pins the platform admin org (owner of `host:*` keys, ADMIN_TOKEN-created resources and the admin-token audit trail) to one `bauth_organization` id. Unset, the CP resolves it by the `metadata.system='admin'` tag, then by the oldest org named `admin`. Set it after applying `apps/api/migrations/2026-07-23-admin-org-system-tag.sql` and you are done guessing. **An id matching no row throws at the first admin/host-bootstrap request** — deliberately loud. Do NOT export it in a shell running `bun test`: it changes resolver precedence in every per-file run. Cached per process, so changing it needs a CP restart. |
-| `PT_DB_POOL_MAX` | 64 | postgres-js pool max conns |
-| `PT_DB_POOL_MONITOR` | 1 | enables saturation alarm logs |
+| `PT_DB_POOL_MAX` | 64 | postgres-js pool max conns (request handlers) |
+| `PT_DB_POOL_CONTROL_MAX` | 8 | **separate** pool reserved for the timer-driven control loops (reconciler, leader lease, host reachability probe). Request load can never queue ahead of them, so a flood can no longer delay heartbeat processing until hosts flip to `lost`. Shows in `pg_stat_activity` as `platinum-cp-ctl-<pid>`. |
+| `PT_DB_POOL_MONITOR` | 1 | enables saturation alarm logs (`[pool:req]` and `[pool:ctl]`) |
 | `PT_DRAIN_TIMEOUT_MS` | 30000 | SIGTERM-drain ceiling |
 | `PT_ORG_MAX_TEMPLATES` | 10 | per-org template quota (non-admin) |
 | `PT_ORG_MAX_TEMPLATE_MB` | 8192 | per-org template size cap |
@@ -123,6 +124,59 @@ Known gaps to prod-ready (none blocking trial):
 | `EDGE_HMAC_SECRET` | required for exposed ports | HMAC for preview-URL tokens |
 | `EDGE_HINT_SECRET` | optional | signs CP→edge route hint (skip-DB fast path) |
 | `PT_HOST_CPU_REFUSE_PCT` | 85 | scheduler refuses new placements on hosts whose host-agent-reported `cpu_used_pct` exceeds this. Hard failsafe distinct from the 20× ticket ceiling — protects users when sold-tickets math allows what the actual CPU can't. Fail-open: hosts without a recent `cpu_used_pct` (old agents, stale heartbeats) are NOT refused. |
+
+### Admission control (rate limits + concurrency caps)
+
+Every knob is read **per request**, so an incident dial can be turned with
+`systemctl set-environment` + restart of nothing else, or simply by editing the
+unit env and restarting the CP. No DB migration, no schema.
+
+| Env | Default | What |
+|---|---|---|
+| `PT_PREAUTH_MODE` | `log` | `off` / `log` / `enforce`. `log` counts what WOULD be denied and lets everything through. Deploy in `log`, read `/metrics`, then flip to `enforce`. |
+| `PT_PREAUTH_RATE_PER_S` | 50 | default tier, sustained req/s per client IP |
+| `PT_PREAUTH_BURST` | 200 | default tier burst |
+| `PT_PREAUTH_LOGIN_RATE_PER_S` | 5 | `POST /api/auth/*` sustained req/s per client IP |
+| `PT_PREAUTH_LOGIN_BURST` | 30 | login tier burst |
+| `PT_INTERNAL_RATE_PER_S` | 200 | `/internal/*`, keyed on the **host id in the path**, not the IP (hosts behind one NAT egress must not share a bucket). Idle host-agent cadence is ~40 req/s, so this is 5x headroom. |
+| `PT_INTERNAL_BURST` | 600 | internal tier burst |
+| `PT_RATE_MAX_BUCKETS` | 200000 | hard cap on the token-bucket map; at capacity a sampled-LRU eviction runs |
+| `PT_TRUST_CF` | unset | `1` = trust `cf-connecting-ip` for the rate-limit IP. Off by default: nothing proves the origin is only reachable through Cloudflare, and the header is otherwise fully client-controlled. |
+| `PT_ORG_MUT_RATE` | 20 | per-org write (POST/PUT/PATCH/DELETE) req/s on `/v1/*`; `0` disables. Admins exempt. |
+| `PT_ORG_MUT_BURST` | 60 | per-org write burst |
+| `PT_AUTH_MAX_CONC` | 24 | max concurrent auth verifications in the `user` lane; `0` = unlimited (kill switch) |
+| `PT_AUTH_MAX_CONC_INTERNAL` | 8 | reserved lane for `/internal/*` + host bootstrap tokens, so a `/v1` flood cannot stop the fleet authenticating |
+| `PT_AUTH_MAX_CONC_SESSION` | 12 | lane for the better-auth session path (`/api/auth/*` and cookie auth) |
+
+Exempt from the pre-auth gate entirely: CORS preflights, sandbox preview /
+compat service hosts (tenant application traffic), `/health`, `/status`,
+`/status.json`. `/health`'s `select 1` is memoized for 500ms so being exempt
+does not make it a free way to drain the connection pool.
+
+**What this is and is not.** The per-IP buckets are a courtesy limiter against
+accidents and unsophisticated floods: behind our own reverse proxy the TCP peer
+is loopback and the forwarded chain is client-suppliable, so a determined
+attacker can rotate the bucket key at will. The load-bearing defences are the
+reserved control-loop DB pool (`PT_DB_POOL_CONTROL_MAX`) and the auth
+concurrency lanes, which shed as `503` + `Retry-After: 1` instead of queueing on
+the pool. Clients do NOT retry `429`, so a mis-tuned limit surfaces as hard
+errors: that is why `log` mode exists.
+
+**Rollout procedure.**
+
+1. Deploy with `PT_PREAUTH_MODE=log` (the default). Nothing is denied.
+2. Leave it at least 24h, then
+   `curl -H "Authorization: Bearer $ADMIN_TOKEN" https://api.platinum.dev/metrics | grep ratelimit_denied`.
+   Any non-zero `reason="internal"`, or a large `reason="preauth_default"`, means
+   the defaults are too tight: raise them before enforcing.
+3. Grep the CP log for the sampled `[preauth] ... deny` lines and check the
+   derived IPs are distinct clients, not a handful of proxy addresses. A handful
+   means the forwarded chain is still collapsing and the login tier must not be
+   enforced.
+4. Flip `PT_PREAUTH_MODE=enforce`. Watch `journalctl -u platinum-host-agent -f`
+   on a data-plane box for ~15 min for poll errors, and confirm no host flaps to
+   `lost`. Blue-green `SO_REUSEPORT` overlap means a quiet window right after the
+   deploy is not proof: verify after the old PID is gone.
 
 ### Per-sandbox knobs (passed in `POST /v1/sandboxes` body OR template defaults)
 
