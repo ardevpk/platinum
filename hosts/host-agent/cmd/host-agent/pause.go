@@ -268,6 +268,19 @@ func pauseAndSave(sandboxID string) error {
 		// VM was fine 8 min later — Running, ch-remote working). A one-shot probe is
 		// too brittle to base an unstoppable-box decision on. Retry a few times with
 		// short backoff first — this alone fixes the transient-under-load case.
+		// A VM the recovery path is deliberately HOLDING (live CH found, probe not
+		// yet answering) must not be judged by this short 3-attempt loop. The
+		// pending registry exists precisely because a transient probe failure is
+		// not proof of death, and the background loop re-probes it with a longer
+		// timeout for ~10 minutes. Force-killing here on ~2s of failures would
+		// undo that, and the loss is worse than memory state: with no stop-meta
+		// written, the next sandbox.start hard-fails on "read stop-meta".
+		if isPendingRecovery(sandboxID) {
+			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it; "+
+				"refusing the wedged verdict and letting adoption finish", sandboxID)
+			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
+		}
+
 		var recovered *vmEntry
 		var err error
 		for attempt := 1; attempt <= 3; attempt++ {
