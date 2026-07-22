@@ -17,6 +17,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const SRC = readFileSync(join(import.meta.dir, 'db/client.ts'), 'utf8');
+const MIGRATE_SRC = readFileSync(join(import.meta.dir, 'db/migrate.ts'), 'utf8');
 
 // PgBouncer's hardcoded tracked startup parameters — the only ones safe to send
 // in the startup packet through a transaction pooler. `options` is included
@@ -32,16 +33,19 @@ const POOLER_SAFE = new Set([
   'options',
 ]);
 
-test('db/client.ts sends only PgBouncer-tracked startup parameters', () => {
-  // Pull the `connection: { ... }` object literal passed to postgres().
-  const m = SRC.match(/connection:\s*\{([\s\S]*?)\}\s*as any/);
-  expect(m, 'db/client.ts must pass a connection:{} block to postgres()').toBeTruthy();
-  const body = m![1];
-  // keys = identifiers that appear as `<key>:` (skip comment lines).
-  const keys = body
+// Pull the keys of the `connection: { ... } as any` object literal passed to
+// postgres(). Comment lines are skipped so prose can't masquerade as a key.
+function connectionKeys(src: string): string[] {
+  const m = src.match(/connection:\s*\{([\s\S]*?)\}\s*as any/);
+  expect(m, 'file must pass a connection:{} block to postgres()').toBeTruthy();
+  return m![1]
     .split('\n')
     .filter((l) => !l.trim().startsWith('//'))
     .flatMap((l) => [...l.matchAll(/(?:^|,|\{)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g)].map((x) => x[1]));
+}
+
+test('db/client.ts sends only PgBouncer-tracked startup parameters', () => {
+  const keys = connectionKeys(SRC);
   expect(keys.length, 'no keys parsed from connection{} — check the regex/format').toBeGreaterThan(0);
   for (const k of keys) {
     expect(
@@ -52,6 +56,29 @@ test('db/client.ts sends only PgBouncer-tracked startup parameters', () => {
         `via ALTER ROLE/DATABASE … SET ${k} instead of passing it as a connection parameter.`,
     ).toBe(true);
   }
+});
+
+test('db/migrate.ts sends only PgBouncer-tracked startup parameters', () => {
+  const keys = connectionKeys(MIGRATE_SRC);
+  expect(keys.length, 'no keys parsed from db/migrate.ts connection{}').toBeGreaterThan(0);
+  for (const k of keys) {
+    expect(
+      POOLER_SAFE.has(k),
+      `db/migrate.ts connection.${k} is NOT a PgBouncer-tracked startup parameter. The prod transaction ` +
+        `pooler rejects it ("unsupported startup parameter: ${k}") and every migrate run fails. In ` +
+        `particular lock_timeout must stay a SET LOCAL inside the migration transaction, never a startup ` +
+        `parameter: that is the 2026-06-18 incident shape.`,
+    ).toBe(true);
+  }
+});
+
+test('db/migrate.ts keeps the migration transaction lock-bounded', () => {
+  expect(
+    /set local lock_timeout/i.test(MIGRATE_SRC),
+    'db/migrate.ts must issue `set local lock_timeout` as the first statement of the migration ' +
+      'transaction. Without it a DDL statement waits forever for its lock and every conflicting query ' +
+      'queues behind the migrator mid-deploy.',
+  ).toBe(true);
 });
 
 test('db/client.ts keeps prepare:false (the pooler cannot reuse prepared statements)', () => {
