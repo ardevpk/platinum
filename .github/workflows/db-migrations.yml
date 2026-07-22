@@ -69,6 +69,14 @@ jobs:
           done
           [ "$rc" -eq 0 ] && echo "migration lint: clean"
           exit "$rc"
+      # An index build inside the transactional migrator holds a lock that blocks
+      # writers for its whole duration, and CONCURRENTLY is illegal in there. This
+      # routes hot-table indexes to apps/api/migrations/ instead. No DB needed:
+      # the linter reads the .sql files and opens no connection.
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - name: hot-table index builds are routed correctly
+        run: bun apps/api/src/db/lint-migrations.ts
 
   # Already-merged migrations are append-only — editing/deleting one rewrites
   # history the checksum-tracked migrator has already applied in prod. New files
