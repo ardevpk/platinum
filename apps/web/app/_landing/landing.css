@@ -127,6 +127,37 @@
 [data-pt-theme='light'] .landing-root .pt-range::-webkit-slider-thumb { background: #0a0a0a; }
 [data-pt-theme='light'] .landing-root .pt-range::-moz-range-thumb { background: #0a0a0a; }
 
+/* ── segmented spec picker (economics vCPU / RAM / disk) ─────────────────
+ * One machined control per dimension: segments share collapsed hairlines
+ * (−1px), every cell the same width so the row reads as a single instrument.
+ * Active = a subtly raised plate with a 2px top accent; idle stays flat. */
+.landing-root .pt-seg {
+  min-width: 50px;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1;
+  border: 1px solid var(--pt-800);
+  background: transparent;
+  color: var(--pt-500);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 2px;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+.landing-root .pt-seg:not(:first-child) { margin-left: -1px; }
+.landing-root .pt-seg:hover { color: var(--pt-300); }
+.landing-root .pt-seg[data-on='true'] {
+  position: relative;
+  z-index: 1;
+  color: var(--pt-100);
+  background: var(--pt-900);
+  box-shadow: inset 0 2px 0 var(--pt-200);
+}
+.landing-root .pt-seg-unit { font-size: 9px; color: var(--pt-600); }
+.landing-root .pt-seg[data-on='true'] .pt-seg-unit { color: var(--pt-400); }
+
 /* ── tab bar (right column header) ───────────────────────────────────── */
 .landing-root .pt-tab {
   display: inline-flex; align-items: center; justify-content: center;
