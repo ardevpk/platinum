@@ -314,13 +314,15 @@ const UC_SCALE = Math.min(...Object.values(UC_SCENES).map(ucFit));
 export function UseCaseArt({ kind }: { kind: UseCaseArtKind }) {
   const scene = UC_SCENES[kind];
   const b = bounds(scene.cells);
-  const minX = Math.min(b.minX, scene.extend?.minX ?? b.minX);
-  const maxX = Math.max(b.maxX, scene.extend?.maxX ?? b.maxX);
-  const minY = Math.min(b.minY, scene.extend?.minY ?? b.minY);
-  const maxY = Math.max(b.maxY, scene.extend?.maxY ?? b.maxY);
   const s = UC_SCALE;
-  const tx = 80 - ((minX + maxX) / 2) * s;
-  const ty = 52 - ((minY + maxY) / 2) * s;
+  // Center every scene on its base CUBE (cells bounds), never the extended
+  // chrome bounds. `preview`'s browser chip reaches up and to the right;
+  // folding that into the centering dragged its cube off the shared center
+  // (low and left vs the other cards). `extend` only feeds the shared-scale
+  // fit (ucFit) now — the chip hangs into the top-right margin, exactly like
+  // exec/research let their streams run past the cube.
+  const tx = 80 - ((b.minX + b.maxX) / 2) * s;
+  const ty = 52 - ((b.minY + b.maxY) / 2) * s;
   const shadowX = tx + ((b.minX + b.maxX) / 2) * s;
   const shadowY = ty + b.maxY * s;
   const shadowW = Math.max(18, Math.min(38, (b.maxX - b.minX) * s * 0.42));
