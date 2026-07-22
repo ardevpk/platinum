@@ -229,3 +229,25 @@ jobs:
           if [ -n "$unformatted" ]; then
             echo "gofmt needed on:"; echo "$unformatted"; exit 1
           fi
+
+  # nftables ruleset syntax gate. The host-agent's guard chain and the
+  # /etc/nftables.conf template are only ever exercised on a Linux host with
+  # root; this proves nft PARSES them (--check is a dry run, nothing is
+  # committed) so a base-chain-spec typo is caught in CI instead of on a live
+  # box. Informational for its first release: promote to blocking (drop
+  # continue-on-error) once it has been observed green.
+  nft-syntax:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: install nftables
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nftables
+      - name: check the agent-generated guard ruleset
+        run: sudo nft --check -f hosts/host-agent/internal/netguard/testdata/guard.nft
+      - name: check the /etc/nftables.conf template from 01-bootstrap.sh
+        run: |
+          awk "/^cat > \/etc\/nftables.conf << 'EOF'\$/{flag=1;next} /^EOF\$/{flag=0} flag" \
+            infra/01-bootstrap.sh > /tmp/nftables.conf
+          test -s /tmp/nftables.conf
+          sudo nft --check -f /tmp/nftables.conf
