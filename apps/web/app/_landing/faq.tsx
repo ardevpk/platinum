@@ -43,14 +43,14 @@ export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: s
 
 export default function Faq() {
   return (
-    <div style={{ maxWidth: 760 }}>
+    <div>
       {FAQ_ITEMS.map((f) => (
         <details key={f.q} className="pt-faq pt-frame-b">
           <summary className="pt-faq-q">
             <span>{f.q}</span>
             <span className="pt-faq-mark" aria-hidden>+</span>
           </summary>
-          <div className="pt-faq-a">
+          <div className="pt-faq-a" style={{ maxWidth: 760 }}>
             {f.a}
             {f.links?.map((l) => (
               <a key={l.href} href={l.href} className="mr-4" style={{ display: 'inline-block', marginTop: 8, color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 3 }}>
