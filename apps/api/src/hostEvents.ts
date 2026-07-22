@@ -46,6 +46,7 @@ export type HostEventKind =
   | 'disk_pressure_cordon'    // host auto-cordoned: disk usedPct crossed the hard-floor (default 90%) → refuse new placement
   | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
+  | 'template_build_stalled'  // reconciler terminalized a template stuck in state='building' on a LIVE host whose build_last_output_at went stale past PT_BUILD_STALL_TIMEOUT_MS → state='failed'
   | 'idle_hard_cap_stop';     // reconciler force-stopped a running box idle past the hard cap (7d) REGARDLESS of auto_stop_minutes — the never-pile-up backstop for auto_stop=0/NULL boxes
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';
@@ -76,10 +77,22 @@ async function insertEvent(e: HostEventInput): Promise<string | undefined> {
       // suppresses the duplicate; the row is committed atomically with the
       // existence check so two concurrent callers can't both win.
       const mins = Math.floor(e.dedupeWithinMinutes);
+      // BUG FIX (found while hard-testing the I2 stall-detector, 2026-07-23):
+      // drizzle's raw `sql` template has no column-type awareness, so binding a
+      // plain JS object straight to a `::jsonb` cast throws inside the pg driver
+      // ('The "string" argument must be of type string ... Received an instance
+      // of Object') — silently swallowed by this function's catch-all, so EVERY
+      // dedupe'd host_event with a context object (template_build_wedged and
+      // every other dedupeWithinMinutes call site in reconciler.ts) was silently
+      // failing to insert. The non-dedupe branch below is unaffected — it goes
+      // through drizzle's schema-aware `.insert().values()`, which knows the
+      // column is jsonb and encodes the object correctly. Pre-stringifying here
+      // makes the raw-SQL path do the same thing explicitly.
+      const contextJson = e.context ? JSON.stringify(e.context) : null;
       await db.execute(sql`
         INSERT INTO host_events (id, host_id, sandbox_id, kind, severity, message, context, ts)
         SELECT ${id}, ${e.hostId}, ${e.sandboxId ?? null}, ${e.kind}, ${e.severity},
-               ${e.message.slice(0, 1024)}, ${e.context ?? null}::jsonb, NOW()
+               ${e.message.slice(0, 1024)}, ${contextJson}::jsonb, NOW()
          WHERE NOT EXISTS (
            SELECT 1 FROM host_events
             WHERE host_id = ${e.hostId} AND kind = ${e.kind}
