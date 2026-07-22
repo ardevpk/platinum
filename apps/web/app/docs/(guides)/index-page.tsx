@@ -29,12 +29,17 @@ const SECTIONS: { label: string; items: { href: string; title: string; desc: str
     label: 'Sandboxes',
     items: [
       { href: '/docs/sandboxes', title: 'Sandboxes', desc: 'Create, list, resize, archive, and delete.' },
-      { href: '/docs/templates', title: 'Templates', desc: 'Build custom rootfs images with packages and files baked in.' },
-      { href: '/docs/declarative-builder', title: 'Declarative builder', desc: 'Define an image as code and build it from the SDK.' },
-      { href: '/docs/snapshots', title: 'Snapshots', desc: 'Snapshot, restore, clone, fork, and back up state.' },
       { href: '/docs/volumes', title: 'Volumes', desc: 'Persistent disks that outlive sandboxes.' },
       { href: '/docs/regions', title: 'Regions', desc: 'List regions and pick one at create time.' },
       { href: '/docs/networking', title: 'Networking', desc: 'Expose ports with signed preview URLs; control egress.' },
+    ],
+  },
+  {
+    label: 'Templates & state',
+    items: [
+      { href: '/docs/templates', title: 'Templates', desc: 'Every sandbox boots from a template. Build one from any Docker image.' },
+      { href: '/docs/declarative-builder', title: 'Declarative builder', desc: 'Define an image as code and build it from the SDK.' },
+      { href: '/docs/snapshots', title: 'Snapshots', desc: 'Snapshot, restore, clone, fork, and back up state.' },
     ],
   },
   {

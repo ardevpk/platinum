@@ -1,10 +1,10 @@
 ---
 icon: SquareTerminal
 title: CLI
-description: pt — sandboxes, templates, volumes, apps, and webhooks from your terminal.
+description: The pt command. Manage sandboxes, templates, volumes, apps, and webhooks from your terminal.
 ---
 
-The Platinum CLI drives everything from your terminal with the `pt` command — create sandboxes, build templates, and manage volumes, apps, and webhooks.
+The Platinum CLI is the `pt` command. It creates sandboxes, builds templates, and manages volumes, apps, and webhooks. Use it for interactive work, scripts, and CI.
 
 ```bash
 npm install -g @platinum-dev/cli
@@ -14,27 +14,27 @@ pt sandbox create -t pt-base
 
 ## Authenticate
 
-`pt login` mints a key in your browser and hands it to the CLI — no copy-paste. Keys are stored in your OS keychain, or in a local credentials file (`~/.config/platinum/credentials`) where no keychain is available.
+`pt login` mints an API key in your browser and passes it to the CLI. The CLI stores the API key in your OS keychain. Without a keychain, it uses `~/.config/platinum/credentials`.
 
 | Command | What it does |
 |---|---|
-| `pt init` | First-run setup: logs in if needed, prints next steps. Idempotent. |
-| `pt login` | Browser flow: approve in the dashboard and the key returns to the CLI. `--no-browser` to paste a key instead; `--token pt_live_…` to skip the browser entirely. |
+| `pt init` | First-run setup. Logs in if needed and prints next steps. Idempotent. |
+| `pt login` | Browser flow: approve in the dashboard, and the key returns to the CLI. `--no-browser` pastes a key instead. `--token pt_live_…` skips the browser. |
 | `pt logout` | Remove stored credentials for the current profile. |
-| `pt configure --token pt_live_… [--region r]` | Set a key + defaults non-interactively (verifies the key before saving). |
-| `pt whoami` | Show user, org, role, key source, and enabled features for the current credentials. |
+| `pt configure --token pt_live_… [--region r]` | Set an API key and defaults without prompts. Verifies the key before it saves. |
+| `pt whoami` | Show user, org, role, key source, and enabled features. |
 
-For CI, set the key in the environment — it always wins over stored credentials and never touches disk:
+In CI, set the API key in the environment. The environment wins over stored credentials and never touches disk.
 
 ```bash
 export PLATINUM_API_KEY=pt_live_…
 ```
 
-Mint least-privilege keys for automation: `pt key create --name ci --scope sandboxes:read --expires-in 30` (see [API keys](api-keys.md)).
+Mint scoped API keys for automation: `pt key create --name ci --scope sandboxes:read --expires-in 30`. See [API keys](api-keys.md).
 
-## Set global flags and env vars
+## Global flags and environment variables
 
-Every command accepts these, before or after the subcommand.
+Every command accepts these flags, before or after the subcommand.
 
 | Flag | Meaning |
 |---|---|
@@ -47,18 +47,18 @@ Every command accepts these, before or after the subcommand.
 
 | Env var | Meaning |
 |---|---|
-| `PLATINUM_API_KEY` | API key; beats stored credentials (`PT_TOKEN` also honored). |
+| `PLATINUM_API_KEY` | API key. Wins over stored credentials (`PT_TOKEN` also honored). |
 | `PLATINUM_PROFILE` | Profile to use. |
 | `PLATINUM_API_URL` | API base URL (`PT_API_URL` also honored). |
 | `PLATINUM_OUTPUT` | Default output format. |
 | `PLATINUM_REGION` | Default region. |
-| `PLATINUM_WEB_URL` | Dashboard origin `pt login` and `pt open` use. |
+| `PLATINUM_WEB_URL` | Dashboard origin for `pt login` and `pt open`. |
 
 Precedence everywhere: **flag > env > profile > default**. Tables honor `NO_COLOR`.
 
 ### Switch profiles
 
-Non-secret settings live in `~/.config/platinum/config.toml` as named profiles. Each profile carries its own org-scoped key, so use one profile per org to switch accounts.
+Non-secret settings live in `~/.config/platinum/config.toml` as named profiles. Each profile carries its own org-scoped API key. Use one profile per org to switch accounts.
 
 | Command | What it does |
 |---|---|
@@ -74,7 +74,7 @@ pt config use staging
 
 ## Manage sandboxes
 
-See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Snapshots](snapshots.md), [Networking](networking.md).
+See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Snapshots](snapshots.md), and [Networking](networking.md).
 
 ### Create, inspect, and control
 
@@ -93,11 +93,11 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 
 | Command | What it does |
 |---|---|
-| `pt sandbox exec <id> '<cmd>'` | Run a command and wait (default timeout 30 s); prints output and exits with the command's exit code. To keep a process running after exec returns, start it with `setsid`. |
-| `pt sandbox ssh <id>` | Open an interactive shell in the box (`shell` works too). A PTY over the API's auth channel — no port 22, no SSH keys, no network exposure. Ctrl-D or `exit` to leave. Pipe stdin to script it: `echo 'ls -la' \| pt sandbox ssh <id>`. |
-| `pt sandbox cp ./local <id>:/path` | Copy a file in — or out with `pt sandbox cp <id>:/path ./local`. |
-| `pt sandbox fs ls\|read\|write\|rm\|mkdir\|stat <id> <path>` | Filesystem ops. `write` reads stdin (or `--from <file>`); `rm -r` recurses. |
-| `pt sandbox expose <id> <port>` | Expose a port; prints its preview URL (signed unless exposed publicly). |
+| `pt sandbox exec <id> '<cmd>'` | Run a command and wait (default timeout 30 s). Prints output and exits with the command's exit code. To keep a process alive after `exec` returns, start it with `setsid`. |
+| `pt sandbox ssh <id>` | Open an interactive shell in the sandbox (`shell` works too). A PTY over the API's auth channel — no port 22, no SSH keys, no network exposure. Ctrl-D or `exit` to leave. Pipe stdin to script it: `echo 'ls -la' \| pt sandbox ssh <id>`. |
+| `pt sandbox cp ./local <id>:/path` | Copy a file in. Copy out with `pt sandbox cp <id>:/path ./local`. |
+| `pt sandbox fs ls\|read\|write\|rm\|mkdir\|stat <id> <path>` | Filesystem operations. `write` reads stdin (or `--from <file>`). `rm -r` recurses. |
+| `pt sandbox expose <id> <port>` | Expose a port and print its preview URL (signed unless exposed publicly). |
 | `pt sandbox open <id> [port]` | Open a port URL in the browser (exposes it first when a port is given). |
 
 ### Snapshot and clone
@@ -115,29 +115,29 @@ See [Templates](templates.md).
 
 | Command | What it does |
 |---|---|
-| `pt template build <name> --image <ref> [--entrypoint cmd]` | Build from a container image. |
-| `pt template build <name> --repo <url> [--ref r] [--subdir d] [--dockerfile f] [--token t]` | Build from a git repo's Dockerfile. Requires the **apps** feature enabled for your org. |
+| `pt template build <name> --image <ref> [--entrypoint cmd]` | Build from an image. |
+| `pt template build <name> --repo <url> [--ref r] [--subdir d] [--dockerfile f] [--token t]` | Build from a git repo's Dockerfile. Requires the **apps** feature for your org. |
 | `pt template list` / `get <id>` | List / show templates. |
 | `pt template rm <id>` | Delete. |
 
-Build flags: `--cpu/--ram/--disk` set the template's sandbox defaults, `--size-mb` caps the rootfs, `--region` pins the build, and `--wait` blocks until ready (`--timeout`, default 1800 s).
+Build flags: `--cpu`, `--ram`, and `--disk` set the template's sandbox defaults. `--size-mb` caps the rootfs. `--region` pins the build. `--wait` blocks until ready (`--timeout`, default 1800 s).
 
 ## Manage volumes
 
-See [Volumes](volumes.md).
+`pt volume` is feature-gated per org. If the API reports the feature is not enabled, it is not available for your org yet. See [Volumes](volumes.md).
 
 | Command | What it does |
 |---|---|
-| `pt volume create --size <GB>` | Create a persistent volume. |
+| `pt volume create --size <GB>` | Create a volume. |
 | `pt volume list` / `get <id>` / `rm <id>` | List / show / delete. |
 
 ## Deploy apps
 
-Deploy a container image behind a public URL — on-demand, with releases and rollback.
+`pt app` is feature-gated per org. Apps deploy an image behind a public URL — on-demand, with releases and rollback.
 
 | Command | What it does |
 |---|---|
-| `pt app create <slug> --image <ref> --port <n> [--health-path /] [--env K=V,…] [--cpu N] [--ram MB] [--region r]` | Create an app from a container image. Git-source apps: `pt api POST /v1/apps`. |
+| `pt app create <slug> --image <ref> --port <n> [--health-path /] [--env K=V,…] [--cpu N] [--ram MB] [--region r]` | Create an app from an image. Git-source apps: `pt api POST /v1/apps`. |
 | `pt app deploy <id>` | Trigger a new deployment. |
 | `pt app deployments <id>` | Release history. |
 | `pt app rollback <id> [--release n]` | Roll back (default: the previous release). |
@@ -146,15 +146,13 @@ Deploy a container image behind a public URL — on-demand, with releases and ro
 | `pt app start\|stop\|restart <id>` | Lifecycle. |
 | `pt app list` / `get <id>` / `rm <id>` | List / show / delete. |
 
-`pt volume` and `pt app` are gated per organization — if the API reports the feature isn't enabled, it isn't available for your org yet.
-
 ## Manage keys and webhooks
 
 See [API keys](api-keys.md) and [Webhooks](webhooks.md).
 
 | Command | What it does |
 |---|---|
-| `pt key create --name <n> [--scope a,b] [--expires-in days]` | Mint a key — the secret prints **once**. Default scope `*`. |
+| `pt key create --name <n> [--scope a,b] [--expires-in days]` | Mint an API key — the secret prints **once**. Default scope `*`. |
 | `pt key scopes` | Available scopes + presets. |
 | `pt key list` / `rm <id>` | List / revoke. |
 | `pt webhook create --url https://… [--events a,b]` | Add an endpoint — the signing secret prints **once**. Default events `*`. |
@@ -163,17 +161,17 @@ See [API keys](api-keys.md) and [Webhooks](webhooks.md).
 
 ## Wire up an AI agent
 
-`pt mcp` runs a stdio MCP server and drops it into your coding agent's config. See [AI agents](agents.md) for the tool list and scoping.
+`pt mcp` runs a stdio MCP server and adds it to your coding agent's config. See [AI agents](agents.md) for the tool list and scoping.
 
 | Command | What it does |
 |---|---|
 | `pt mcp init <claude\|cursor\|windsurf>` | Merge the server into the agent's MCP config (backs up to `.bak`; writes no token). |
-| `pt mcp config [--with-token]` | Print the config snippet. `--with-token` embeds a plaintext key for clients that can't read the keychain. |
-| `pt mcp start [--readonly] [--permissions <groups>] [--sandbox <id>]` | Run the server on stdio — agents launch this; you rarely run it by hand. |
+| `pt mcp config [--with-token]` | Print the config snippet. `--with-token` embeds a plaintext key for clients that cannot read the keychain. |
+| `pt mcp start [--readonly] [--permissions <groups>] [--sandbox <id>]` | Run the server on stdio. Agents launch this; you rarely run it by hand. |
 
 ## Call any endpoint
 
-`pt api` reaches the entire [REST API](/docs/api) — anything without a dedicated command is one request away:
+`pt api` reaches the entire [REST API](/docs/api). Anything without a dedicated command is one request away.
 
 ```bash
 pt api /v1/sandboxes
@@ -210,7 +208,7 @@ SBX=$(pt sandbox create -t py312 -q)
 pt sandbox exec $SBX 'python3 -V'
 ```
 
-**Scripting / CI.** Scoped key via env, JSON output into `jq`.
+**Scripting / CI.** Scoped API key via env, JSON output into `jq`.
 
 ```bash
 export PLATINUM_API_KEY=pt_live_…

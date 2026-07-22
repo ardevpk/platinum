@@ -1,27 +1,33 @@
 ---
 icon: Terminal
 title: Terminal & SSH
-description: Interactive shell access — the dashboard terminal, the raw WebSocket, and SSH key injection.
+description: Open an interactive shell in a sandbox — dashboard, CLI, or raw WebSocket — and inject SSH keys.
 ---
 
-Open an interactive shell inside a sandbox — from the dashboard or any WebSocket client. For programmatic commands, use [exec](exec.md).
+The terminal gives you an interactive shell inside a sandbox. Use it from the dashboard, the `pt` CLI, or any WebSocket client. For programmatic commands, use [exec](exec.md).
 
 ## Open the web terminal
 
-Dashboard → [sandbox](https://platinum.dev/dashboard#sandboxes) → **Terminal** tab. An in-browser shell on any `running` sandbox, no setup. It runs over the WebSocket below.
+Open the dashboard → [sandbox](https://platinum.dev/dashboard#sandboxes) → **Terminal** tab. This gives an in-browser shell on any `running` sandbox. It runs over the WebSocket endpoint below.
 
-## Connect over WebSocket
+## Open an interactive shell
 
-A raw byte pipe to a shell in the sandbox:
+The endpoint is a raw byte pipe to a shell in the sandbox:
 
 ```
 GET wss://api.platinum.dev/v1/sandboxes/:id/terminal
 Upgrade: websocket
 ```
 
-Connect any WebSocket client directly — there is no SDK wrapper. The sandbox must be `running`. Authenticate with `Authorization: Bearer $PT_TOKEN`. Browsers that can't set headers on a WebSocket upgrade can pass `?token=$PT_TOKEN` instead — it works only on this endpoint. The dashboard uses your session cookie.
+Before you connect, note:
+
+- The sandbox must be `running`.
+- The terminal opens at 80×24. It cannot resize.
+- The SDKs have no terminal wrapper. Connect any WebSocket client.
+- Authenticate with `Authorization: Bearer $PT_TOKEN`. Browsers cannot set headers on a WebSocket upgrade. Pass `?token=$PT_TOKEN` instead — only this endpoint accepts it. The dashboard uses your session cookie.
 
 ```ts
+// no SDK wrapper — connect any WebSocket client, for example "ws"
 import WebSocket from "ws";
 
 const ws = new WebSocket(
@@ -37,6 +43,7 @@ ws.on("close", () => process.exit(0));
 ```
 
 ```python
+# no SDK wrapper — connect any WebSocket client, for example "websockets"
 import asyncio, os, sys, websockets
 
 async def shell(sandbox_id: str):
@@ -53,15 +60,36 @@ asyncio.run(shell("sbx_..."))
 ```
 
 ```bash
-wscat -c "wss://api.platinum.dev/v1/sandboxes/$ID/terminal" \
-  -H "Authorization: Bearer $PT_TOKEN"
+pt sandbox ssh sbx_123           # alias: pt sandbox shell
+echo "uptime" | pt sandbox ssh sbx_123   # pipe stdin to run a script
 ```
 
-Output is the raw shell stream — feed it straight to an xterm. The terminal opens at 80×24 and can't be resized. Closing the socket kills the shell; the shell exiting closes the socket. Keystrokes and output both count as [auto-stop](sandboxes.md) activity, but an idle terminal does not keep the sandbox alive on its own.
+```curl
+# curl cannot upgrade to WebSocket — use a WS client: wscat -c "wss://api.platinum.dev/v1/sandboxes/$ID/terminal" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+Output is the raw shell stream. Feed it straight to an xterm. When the socket closes, the shell dies. When the shell exits, the socket closes.
+
+Keystrokes and output count as [auto-stop](sandboxes.md) activity. An idle terminal does not keep the sandbox alive.
+
+## Close codes
+
+| Code | Meaning |
+|---|---|
+| `1000` | shell exited |
+| `1008` | sandbox belongs to another org |
+| `1011` | unknown sandbox, not running, or upstream error — the reason string says which |
+| `1012` | the API is restarting — reconnect immediately |
 
 ## Inject SSH keys
 
-Pass OpenSSH public keys at create, or replace the set later:
+Pass OpenSSH public keys at create, or replace the set later. Keys land in `/root/.ssh/authorized_keys`.
+
+Before you call:
+
+- Each call **replaces** the whole set. Send the complete list every time. To rotate a key out, call again without it.
+- The sandbox must be `running`.
+- Before you publish a [template](templates.md) from a sandbox with injected keys, snapshot with `clear_ssh_keys: true` — see [snapshots](snapshots.md).
 
 ```ts
 const sbx = await client.sandboxes.create(
@@ -81,25 +109,17 @@ sbx.add_ssh_keys(["ssh-ed25519 AAAA… you@laptop", "ssh-ed25519 AAAA… ci"])
 ```
 
 ```bash
+pt api POST /v1/sandboxes/$ID/ssh-keys \
+  -d '{"keys": ["ssh-ed25519 AAAA… you@laptop"]}'
+```
+
+```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$ID/ssh-keys" \
   -H "Authorization: Bearer $PT_TOKEN" \
   -d '{"keys": ["ssh-ed25519 AAAA… you@laptop"]}'
 ```
 
-Keys land in `/root/.ssh/authorized_keys`. Each call **replaces** the whole set, so send the complete list every time — to rotate a key out, call again without it. The sandbox must be `running`.
-
-The default template doesn't run an SSH server. To use these keys, your [template](templates.md) must install and start `openssh-server`. There's no public SSH gateway and [preview URLs](networking.md) carry HTTP only, so connect the terminal WebSocket above rather than a plain `ssh` client.
-
-Publishing a template from a sandbox that had keys injected? Snapshot with `clear_ssh_keys: true` to wipe them first — see [snapshots](snapshots.md).
-
-## Close codes
-
-| Code | Meaning |
-|---|---|
-| `1000` | shell exited |
-| `1008` | sandbox belongs to another org |
-| `1011` | unknown sandbox, not running, or upstream error — the reason string says which |
-| `1012` | the API is restarting — reconnect immediately |
+The default template does not run an SSH server. To use these keys, your [template](templates.md) must install and start `openssh-server`. There is no public SSH gateway, and [preview URLs](networking.md) carry HTTP only. To get a shell, connect the terminal WebSocket above, not a plain `ssh` client.
 
 ## See also
 

@@ -1,23 +1,37 @@
 ---
 icon: Rocket
 title: Quickstart
-description: From API token to a sandbox running code and serving a port.
+description: Get an API key, create a sandbox, run code, stop and resume, delete.
 ---
 
-Platinum runs untrusted and AI-generated code in hardware-isolated sandboxes. Each sandbox is its own micro-VM. You get command exec, a code interpreter, a filesystem API, exposed ports, custom [templates](templates.md), and attachable [volumes](volumes.md). Built for AI agents.
+Platinum runs untrusted and AI-generated code in isolated sandboxes. This page takes you from an API key to a running sandbox. Use it for your first ten minutes with Platinum.
 
-Three ways in: [TypeScript](sdk/typescript.md) and [Python](sdk/python.md) SDKs, the [REST API](/docs/api), and the [`pt` CLI](cli.md).
+## How Platinum works
 
-## Generate an API token
+| Term | Meaning |
+|---|---|
+| image | Any Docker image. |
+| template | A frozen image plus default CPU, RAM, and disk. |
+| sandbox | A running microVM, created from a template. |
+| snapshot | A capture of a sandbox's state. |
+| fork | A new sandbox created from a snapshot. |
 
-Grab one from **[the dashboard](https://platinum.dev/dashboard#apikeys)** → **API Keys**, or run `pt login`.
+```
+image → template → sandbox → snapshot → fork
+```
+
+If you name no template, Platinum uses the built-in `pt-base`. See [Templates](templates.md) and [Snapshots](snapshots.md).
+
+## Get an API key
+
+Create an API key in **[the dashboard](https://platinum.dev/dashboard#apikeys)** → **API Keys**, or run `pt login`.
 
 ```bash
 export PT_API_URL=https://api.platinum.dev
 export PT_TOKEN=pt_live_…
 ```
 
-## Install an SDK
+## Install
 
 ```ts
 npm install @platinum-dev/sdk
@@ -31,7 +45,7 @@ npm install -g @platinum-dev/cli
 
 ## Create a sandbox and run a command
 
-Create from a template, wait for `running`, then exec a command.
+Create a sandbox, wait for the `running` state, then exec a command.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
@@ -39,7 +53,7 @@ import { Platinum } from "@platinum-dev/sdk";
 const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 
 const sbx = await client.sandboxes.create(
-  { template: "pt-base", ram_mb: 512, auto_stop_minutes: 30 },
+  { template: "pt-base", ram_mb: 512 },
   { waitForRunning: true },
 );
 console.log((await sbx.exec(["uname", "-a"])).stdout);
@@ -51,15 +65,19 @@ from platinum import Platinum
 
 client = Platinum(api_url=os.environ["PT_API_URL"], token=os.environ["PT_TOKEN"])
 
-sbx = client.sandboxes.create(template="pt-base", ram_mb=512,
-                              auto_stop_minutes=30, wait_for_running=True)
+sbx = client.sandboxes.create(template="pt-base", ram_mb=512, wait_for_running=True)
 print(sbx.exec(["uname", "-a"]).stdout)
 ```
 
 ```bash
+SBX=$(pt sandbox create -t pt-base --ram 512 -q)
+pt sandbox exec $SBX 'uname -a'
+```
+
+```curl
 SBX=$(curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"template":"pt-base","ram_mb":512,"auto_stop_minutes":30}' | jq -r .id)
+  -d '{"template":"pt-base","ram_mb":512}' | jq -r .id)
 
 curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/exec \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
@@ -68,10 +86,11 @@ curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/exec \
 
 ## Run code
 
-`run-code` is a one-call interpreter: pass code, get stdout, stderr, and exit code back.
+`run-code` is a one-call interpreter. Pass code, get stdout, stderr, and exit code. See [Exec](exec.md).
 
 ```ts
 const r = await sbx.runCode("import math; print(math.pi)", { lang: "python" });
+console.log(r.stdout);
 ```
 
 ```python
@@ -80,14 +99,46 @@ print(r.stdout)
 ```
 
 ```bash
+# no CLI command — use pt api:
+pt api POST /v1/sandboxes/$SBX/run-code \
+  -d '{"code":"import math; print(math.pi)","lang":"python"}'
+```
+
+```curl
 curl -sS -X POST $PT_API_URL/v1/sandboxes/$SBX/run-code \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
   -d '{"code":"import math; print(math.pi)","lang":"python"}'
 ```
 
+## Stop and resume
+
+Stop keeps memory and processes. Start restores them where they left off. See [Sandboxes](sandboxes.md) for the full lifecycle.
+
+```ts
+await sbx.stop({ waitForStopped: true });
+await sbx.start({ waitForRunning: true });
+```
+
+```python
+sbx.stop(wait_for_stopped=True)
+sbx.start(wait_for_running=True)
+```
+
+```bash
+pt sandbox stop $SBX
+pt sandbox start $SBX
+```
+
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" \
+  -H "Authorization: Bearer $PT_TOKEN"
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN"
+```
+
 ## Clean up
 
-Delete the sandbox when you're done.
+Delete removes the sandbox and its disk. This is permanent.
 
 ```ts
 await sbx.delete();
@@ -98,14 +149,19 @@ sbx.delete()
 ```
 
 ```bash
+pt sandbox rm $SBX
+```
+
+```curl
 curl -sS -X DELETE $PT_API_URL/v1/sandboxes/$SBX \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
 ## Next
 
-- **[Sandboxes](sandboxes.md)** — full lifecycle (auto-stop, archive, delete)
-- **[Exec](exec.md)** & **[Filesystem](filesystem.md)** — exec details, code interpreter, file ops
-- **[Templates](templates.md)** — build custom images, or define one inline with the [declarative builder](declarative-builder.md)
-- **[Snapshots](snapshots.md)** — point-in-time capture, fork, restore
-- **[CLI](cli.md)** — `pt sandbox create`, `pt sandbox exec …`
+- [Sandboxes](sandboxes.md) — lifecycle: pause, archive, resize, delete
+- [Exec](exec.md) and [Filesystem](filesystem.md) — commands, interpreter, file operations
+- [Templates](templates.md) — build custom templates, or use the [declarative builder](declarative-builder.md)
+- [Snapshots](snapshots.md) — capture, restore, clone, fork
+- [Networking](networking.md) — expose ports, preview URLs
+- [CLI](cli.md) — the full `pt` command set

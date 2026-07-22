@@ -1,14 +1,14 @@
 ---
 icon: CreditCard
 title: Billing
-description: Prepaid credits, per-second metering, and org/member spend limits.
+description: Prepaid credits, per-second metering, and spend limits for orgs and members.
 ---
 
-Platinum is prepaid: buy credits, and metered usage draws them down. Manage everything in the [dashboard](https://platinum.dev/dashboard#billing) or the [`/v1/billing/*` endpoints](/docs/api).
+Platinum billing is prepaid. You buy credits, and metered usage draws down the org balance. Manage billing in the [dashboard](https://platinum.dev/dashboard#billing) or with the [`/v1/billing/*` endpoints](/docs/api).
 
-## See what's billed
+## What is billed
 
-Usage is sampled every 60 s and priced per **vCPU-second**, **GiB-second of RAM**, and **GiB-hour of disk**. Volumes, snapshots, and GPU attachments are free.
+Platinum samples usage every 60 seconds. It prices **vCPU-seconds**, **GiB-seconds of RAM**, and **GiB-hours of disk**. Volumes, snapshots, and GPU attachments are free.
 
 | Sandbox state | CPU | RAM | Disk |
 |---|---|---|---|
@@ -17,31 +17,38 @@ Usage is sampled every 60 s and priced per **vCPU-second**, **GiB-second of RAM*
 | `archived` | — | — | — |
 | `deleted` | — | — | — |
 
-- Compute stops accruing the moment a sandbox stops. A long-stopped sandbox that you delete bills nothing for the idle time.
-- `auto_stop_minutes` ([Sandboxes](sandboxes.md)) is your main cost lever — a stopped box costs at most its disk.
+Compute charges stop when a sandbox stops. A stopped sandbox costs at most its disk. Set `auto_stop_minutes` ([Sandboxes](sandboxes.md)) to control idle cost.
 
-## Run out of credits
+## Zero balance
 
-Usage debits the org's balance. When it hits zero:
+Usage debits the org balance. At **balance ≤ 0**:
 
-| At **balance ≤ 0** | What happens |
+| Surface | What happens |
 |---|---|
 | New compute — create, start, resume, restore, restore-from-backup, clone, fork | `402 insufficient_credits` |
-| Running sandboxes | 60-minute grace; if still negative, auto-**stopped** (never deleted) |
-| Stopped sandboxes | disk is kept; `/start` or `/resume` work once the balance is positive — adding credits alone won't restart them |
-| Preview URLs | traffic to an exposed port won't restart a stopped sandbox |
+| Running sandboxes | 60-minute grace period; then auto-**stopped** (never deleted) |
+| Stopped sandboxes | Platinum keeps the disk. After the balance is positive, call `/start` or `/resume`. Credits alone do not restart them. |
+| Preview URLs | Traffic to an exposed port does not restart a stopped sandbox |
 
 ## Add credits
 
-New signups get a one-time **$10 trial credit** on the personal org created at signup; later orgs start at $0.
+New signups get a one-time **$10 trial credit** on the personal org. Later orgs start at $0.
 
-To add credits: [dashboard → Billing](https://platinum.dev/dashboard#billing) → pick a credit pack or enter a custom amount → Stripe-hosted checkout. The balance is credited once the payment clears, usually seconds after you return from checkout. Buying credits is **owner/admin only**; any member can read the balance, ledger, limits, and usage.
+Only owners and admins can buy credits. Any member can read the balance, ledger, limits, and usage.
+
+To add credits:
+
+1. Open [dashboard → Billing](https://platinum.dev/dashboard#billing).
+2. Pick a credit pack, or enter a custom amount.
+3. Complete the Stripe-hosted checkout.
+
+The balance updates when the payment clears, usually seconds after checkout. There is no API or CLI route to buy credits.
 
 ## Set spend limits
 
-Owners and admins set these. They reset on the 1st of each calendar month (UTC) and are independent of the wallet — a limit blocks spend even with credits to spare.
+Only owners and admins can set limits. Limits reset on the first day of each calendar month (UTC). A limit is independent of the balance: it blocks spend even when credits remain.
 
-An **alert** only warns. A **limit** blocks: once you hit it, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads and deletes stay open so you can watch usage and shed cost. `/v1/billing/*` stays open too, so you can raise the limit or buy credits.
+An **alert** only warns. A **limit** blocks. After you hit a limit, spend-increasing calls (`POST`/`PUT`/`PATCH`) return `402`. Reads, deletes, and `/v1/billing/*` stay open, so you can watch usage, shed cost, or raise the limit.
 
 | Setting | Applies to | Notifies at | Blocks at |
 |---|---|---|---|
@@ -51,37 +58,97 @@ An **alert** only warns. A **limit** blocks: once you hit it, spend-increasing c
 
 Webhook payloads: [Webhooks](webhooks.md).
 
+The SDKs have no typed billing helpers. Use `client.request()`.
+
 ### Read current limits
 
+Any member can read `/v1/billing/limits`. It returns the org caps plus the caller's own cap and spend. `/v1/billing/user-limits` is owner/admin only. It lists each member's cap and spend.
+
+```ts
+const limits = await client.request("GET", "/v1/billing/limits");
+const userLimits = await client.request("GET", "/v1/billing/user-limits");
+```
+
+```python
+limits = client.request("GET", "/v1/billing/limits")
+user_limits = client.request("GET", "/v1/billing/user-limits")
+```
+
 ```bash
+pt api /v1/billing/limits
+pt api /v1/billing/user-limits
+```
+
+```curl
 curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/billing/limits"
 curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/billing/user-limits"
 ```
 
-Any member can read `/v1/billing/limits`: the org caps plus their own cap and spend. `/v1/billing/user-limits` is owner/admin only and lists every member's cap and spend.
-
 ### Set the org cap
 
+The org limit cannot drop below the total already allocated to members.
+
+```ts
+await client.request("PUT", "/v1/billing/limits", {
+  usage_limit_usd: 200,
+  usage_alert_usd: 150,
+});
+```
+
+```python
+client.request("PUT", "/v1/billing/limits", {"usage_limit_usd": 200, "usage_alert_usd": 150})
+```
+
 ```bash
+pt api PUT /v1/billing/limits -d '{"usage_limit_usd":200,"usage_alert_usd":150}'
+```
+
+```curl
 curl -X PUT "$PT_API_URL/v1/billing/limits" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"usage_limit_usd":200,"usage_alert_usd":150}'
 ```
 
 ### Cap a member
 
+You cannot cap an owner. Member caps cannot sum past the org limit; over-allocation returns `400`. `limit_usd: null` clears a cap. The API rejects the value `0`.
+
+```ts
+await client.request("PUT", `/v1/billing/user-limits/${userId}`, { limit_usd: 50 });
+```
+
+```python
+client.request("PUT", f"/v1/billing/user-limits/{user_id}", {"limit_usd": 50})
+```
+
 ```bash
+pt api PUT /v1/billing/user-limits/$USER_ID -d '{"limit_usd":50}'
+```
+
+```curl
 curl -X PUT "$PT_API_URL/v1/billing/user-limits/$USER_ID" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"limit_usd":50}'
 ```
 
-- Owners cannot be capped. `limit_usd: null` clears a cap; `0` is rejected.
-- Member caps can't sum past the org limit — over-allocation returns `400`, and the org limit can't drop below what's already allocated.
-
 ## Query usage
 
-`GET /v1/billing/usage` rolls up the org's metered usage (default window: last 30 days):
+`GET /v1/billing/usage` rolls up the org's metered usage. The default window is the last 30 days. For one sandbox, use `GET /v1/sandboxes/:id/usage` (SDK: `sbx.usage()`).
+
+```ts
+const usage = await client.request("GET", "/v1/billing/usage?group=sandbox");
+const one = await sbx.usage(); // one sandbox
+```
+
+```python
+usage = client.request("GET", "/v1/billing/usage?group=sandbox")
+one = sbx.usage()  # one sandbox
+```
 
 ```bash
+pt api /v1/billing/usage --query "group=sandbox"
+pt api /v1/sandboxes/$SBX/usage
+```
+
+```curl
 curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/billing/usage?group=sandbox"
 curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/usage"
 ```
@@ -90,4 +157,4 @@ curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/usage"
 |---|---|
 | `since_ms` | window start (epoch ms) |
 | `group=sandbox` | per-sandbox breakdown, spend-ordered |
-| `series` | `hour` or `day` — time-bucketed points for charting; hourly defaults to the last 24 h |
+| `series` | `hour` or `day` — time-bucketed points; `hour` defaults to the last 24 h |

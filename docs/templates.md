@@ -1,63 +1,61 @@
 ---
 icon: Layers
 title: Templates
-description: Reusable images with your packages, files, and default resources baked in.
+description: Reusable images with packages, files, and default resources baked in.
 ---
 
-A template is a reusable image — your packages, files, and default CPU/RAM/disk baked in. Creating a sandbox boots a fresh copy; the template itself never changes. Builds run in the background (`building` → `ready` or `failed`).
+A template is a reusable image with your packages, files, and default CPU/RAM/disk baked in. Every sandbox boots from a template; the create call defaults to **`pt-base`**, a minimal template. Sandboxes boot fresh copies — the template itself never changes.
 
-With no `template` or `image`, create uses **`pt-base`**, a minimal base image. Build your own with the SDK builder (below) for a richer environment, or manage templates in the [dashboard](https://platinum.dev/dashboard#templates).
+Builds run in the background: `building` → `ready` or `failed`. You can also manage templates in the [dashboard](https://platinum.dev/dashboard#templates).
 
-## Build with the SDK builder
+## Build from an image
 
-The usual way to build a template: a Dockerfile-as-code chain in the SDK, no separate files to manage. Full step reference: [declarative builder](declarative-builder.md).
+This turns an existing Docker image into a named template.
 
 ```ts
 import { Platinum, Template } from "@platinum-dev/sdk";
 
 const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
-const tpl = await Template.fromPythonImage("3.13-slim")
-  .pipInstall(["pandas", "fastapi", "uvicorn"])
-  .aptInstall(["curl"])
-  .entrypoint("uvicorn app:app --host 0.0.0.0 --port 8000")
-  .build(client, { name: "my-agent", default_ram_mb: 1024 });
+const tpl = await Template.fromImage("python:3.13-slim")
+  .build(client, { name: "py3-data", default_ram_mb: 1024 });
 ```
 
 ```python
 import os
 from platinum import Platinum, Template
 
-client = Platinum(api_url=os.environ["PT_API_URL"], token=os.environ["PT_TOKEN"])
-tpl = (Template.from_python_image("3.13-slim")
-       .pip_install(["pandas", "fastapi", "uvicorn"])
-       .apt_install(["curl"])
-       .entrypoint("uvicorn app:app --host 0.0.0.0 --port 8000")
-       .build(client, "my-agent", default_ram_mb=1024))
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+tpl = Template.from_image("python:3.13-slim").build(client, "py3-data", default_ram_mb=1024)
 ```
 
-`build()` waits until the template is `ready` (up to 5 min) and returns it. Pass `wait_ms: 0` to skip the wait and poll `templates.get(id)` yourself.
-
-## Build from an image
-
-To turn an existing Docker image straight into a named template:
-
 ```bash
-# via the API
-curl -X POST "$PT_API_URL/v1/templates/from-image" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"name":"py3-data","image":"python:3.13-slim","default_cpu":2,"default_ram_mb":1024}'
-
-# or the CLI
 pt template build py3-data --image python:3.13-slim --cpu 2 --ram 1024 --wait
 ```
 
-The image is pinned and pulled at build time, and the rootfs grows to fit it. Omit `entrypoint` and the image's own `CMD`/`ENTRYPOINT` runs, supervised at boot; set `"none"` for a pure code-runner that launches nothing. Bake environment variables with the builder's `.env()` step, or pass `env` when you create the sandbox.
+```curl
+curl -X POST "$PT_API_URL/v1/templates/from-image" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"py3-data","image":"python:3.13-slim","default_cpu":2,"default_ram_mb":1024}'
+```
 
-Once it's `ready`, create sandboxes with `"template": "py3-data"`.
+The build pins and pulls the image. The rootfs grows to fit it. `build()` waits until the template is `ready` (up to 5 min). Pass `wait_ms: 0` to skip the wait and poll `templates.get(id)` yourself.
 
-When the **apps** feature is enabled for your org you can also build straight from a git repo with `POST /v1/templates/from-git` (the same build primitive that powers apps): it uses the repo's Dockerfile. Every build route and its request body: [API reference](/docs/api).
+If you omit `entrypoint`, the image's own `CMD`/`ENTRYPOINT` runs at boot, supervised. Set `"none"` for a pure code-runner that launches nothing. Bake environment variables with the builder's `.env()` step, or pass `env` at sandbox create.
 
-## List templates
+When the template is `ready`, create sandboxes with `"template": "py3-data"`. See [Sandboxes](sandboxes.md).
+
+## Build with code
+
+`Template` also defines an image as a chain of steps in code — `pipInstall`, `aptInstall`, `copy`, `workdir`, and more. The [declarative builder](declarative-builder.md) page owns the full step reference and examples, including inline builds at sandbox create.
+
+## Build from git
+
+When the **apps** feature is enabled for your org, `POST /v1/templates/from-git` builds a template from a repo's Dockerfile. The CLI form is `pt template build <name> --repo <url>`. Request bodies: [API reference](/docs/api).
+
+## List and get
+
+`get` returns the template's current `state` and, after a build finishes, its `buildLogs`.
 
 ```ts
 const all = await client.templates.list();
@@ -70,21 +68,39 @@ tpl = client.templates.get("tpl_01K…")
 ```
 
 ```bash
-curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/templates?name=py3-data"
+pt template list
+pt template get tpl_01K…
 ```
 
-`get` returns the template's current `state`, and once a build finishes, its `buildLogs`.
+```curl
+curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/templates?name=py3-data"
+# template detail routes: see /docs/api
+```
 
 ## Update a template
 
+The image and rootfs are baked in. To change them, rebuild. `PATCH` updates the version, default CPU/RAM/disk, and entrypoint.
+
+```ts
+// no typed method — use client.request("PATCH", "/v1/templates/tpl_01K…", { version: "1.1.0", default_ram_mb: 2048 })
+```
+
+```python
+# no typed method — use client.request("PATCH", "/v1/templates/tpl_01K…", ...)
+```
+
 ```bash
+# no CLI command — use pt api PATCH /v1/templates/tpl_01K… -d '{"version":"1.1.0"}'
+```
+
+```curl
 curl -X PATCH -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/templates/tpl_01K…" \
   -d '{ "version": "1.1.0", "default_ram_mb": 2048 }'
 ```
 
-`PATCH /v1/templates/:id` updates the version, default CPU/RAM/disk, and entrypoint. The image and rootfs are baked in; to change those, rebuild.
-
 ## Delete a template
+
+Sandboxes already running from the template keep running. New sandboxes cannot use it. The name is free again at once.
 
 ```ts
 await client.templates.delete("tpl_01K…");
@@ -98,7 +114,9 @@ client.templates.delete("tpl_01K…")
 pt template rm tpl_01K…
 ```
 
-Deleting a template frees its name right away. Sandboxes already running from it keep running; new ones can't be created from it.
+```curl
+# template delete route: see /docs/api
+```
 
 ## See also
 

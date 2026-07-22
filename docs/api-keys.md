@@ -1,19 +1,21 @@
 ---
 icon: KeyRound
 title: API keys & auth
-description: "Bearer API keys: minting, scopes, expiry, and revocation."
+description: "Mint, scope, list, and revoke the bearer API keys that authenticate every call."
 ---
 
-API keys authenticate every API call. Each key is scoped to your org and sees only that org's resources.
+API keys authenticate every API call. Each key belongs to one org and sees only that org's resources. Use a key from the SDKs, the CLI, CI, or raw REST.
 
 ## Authenticate
 
-Send your key as a bearer token in the `Authorization` header on every request, never a `?token=` query param. The one exception is the [`/terminal` WebSocket](terminal.md), where browsers can't set headers.
+Do not put the key in a `?token=` query parameter. The one exception is the [`/terminal` WebSocket](terminal.md), where browsers cannot set headers. Send the key as a bearer token in the `Authorization` header on every request.
 
 | Credential | Form | Used by |
 |---|---|---|
 | API key | `Authorization: Bearer pt_live_…` | SDKs, CLI, CI, curl |
 | Session cookie | `client.session_token`, set at dashboard sign-in | the dashboard |
+
+The SDKs have no typed wrapper for key management. Use `client.request()` for those calls, as shown below.
 
 Check what a credential resolves to:
 
@@ -32,6 +34,10 @@ me = client.me()
 ```
 
 ```bash
+pt whoami
+```
+
+```curl
 curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/me
 ```
 
@@ -39,15 +45,31 @@ curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/me
 
 ## Create a key
 
-Mint from the dashboard → [API keys](https://platinum.dev/dashboard#apikeys), the CLI, or `POST /v1/auth/api-keys`.
+You can also mint from the dashboard → [API keys](https://platinum.dev/dashboard#apikeys).
+
+**The token appears once, at mint.** It never appears again — not in the dashboard, not in the key list. Store it immediately.
+
+```ts
+const key = await client.request("POST", "/v1/auth/api-keys", {
+  name: "ci-bot",
+  scopes: ["sandboxes:*"],
+  expires_at: "2026-10-15T00:00:00Z",
+});
+```
+
+```python
+key = client.request("POST", "/v1/auth/api-keys", {
+    "name": "ci-bot",
+    "scopes": ["sandboxes:*"],
+    "expires_at": "2026-10-15T00:00:00Z",
+})
+```
 
 ```bash
 pt key create --name ci-bot --scope "sandboxes:*" --expires-in 90
 ```
 
-The same mint over raw HTTP:
-
-```bash
+```curl
 curl -X POST $PT_API_URL/v1/auth/api-keys \
   -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" \
@@ -60,18 +82,16 @@ curl -X POST $PT_API_URL/v1/auth/api-keys \
 | `scopes` | optional `string[]`, defaults to `["*"]` |
 | `expires_at` | optional ISO 8601, must be in the future; omit for a key that never expires |
 
-**The token is shown once, at mint.** It never appears again — not in the dashboard, not in the key list. Store it immediately.
-
 For local dev, `pt login` mints a key and stores it in your OS keychain. In CI, set `PLATINUM_API_KEY` to override it.
 
 ## Scope a key
 
-Scopes limit what a key can touch. Only user-minted keys carry them — dashboard sessions are unscoped. Four resources are scopeable, each matching its `/v1/<resource>` route group:
+Scopes limit what a key can touch. Only user-minted keys carry scopes. Dashboard sessions are unscoped. Four resources are scopeable, each matching its `/v1/<resource>` route group:
 
 | Resource | Covers |
 |---|---|
-| `sandboxes` | Spin up and drive sandboxes — [sandboxes](sandboxes.md) |
-| `templates` | Build and version images — [templates](templates.md) |
+| `sandboxes` | Create and drive sandboxes — [sandboxes](sandboxes.md) |
+| `templates` | Build and version templates — [templates](templates.md) |
 | `volumes` | Persistent disks to mount — [volumes](volumes.md) |
 | `apps` | Long-running deployments |
 
@@ -81,21 +101,50 @@ Scopes limit what a key can touch. Only user-minted keys carry them — dashboar
 | `<resource>:read` | Read-only (`GET`/`HEAD`) |
 | `<resource>:write` | Full access, implies read |
 
-`<resource>` and `<resource>:*` are aliases for `:write`. Account-level routes — auth, billing, org, audit, key management — require `*` (the one exception is `GET /v1/auth/me`).
+`<resource>` and `<resource>:*` are aliases for `:write`. Account-level routes — auth, billing, org, audit, key management — require `*`. The one exception is `GET /v1/auth/me`.
 
 List the full scope model with `pt key scopes`.
 
-## List and revoke
+## List keys
 
-| Operation | Endpoint | CLI |
-|---|---|---|
-| List | `GET /v1/auth/api-keys` | `pt key list` |
-| Revoke | `DELETE /v1/auth/api-keys/:id` | `pt key rm <id>` |
+List rows carry `id`, `prefix`, `name`, `scopes`, `createdAt`, `lastUsedAt`, `expiresAt`, and `revokedAt` — never the token. The `prefix` is the leading part of the key. Use it to tell keys apart.
 
-List rows carry `id`, `prefix`, `name`, `scopes`, `createdAt`, `lastUsedAt`, `expiresAt`, and `revokedAt` — never the token. The `prefix` is the leading part of the key, shown so you can tell keys apart.
+```ts
+const keys = await client.request("GET", "/v1/auth/api-keys");
+```
 
-To rotate a key, mint a new one, move traffic over, then revoke the old one. Revocation is immediate: the next request with a revoked key fails.
+```python
+keys = client.request("GET", "/v1/auth/api-keys")
+```
 
-Keys belong to the org, so any member can list, mint, and revoke them. Every mint and revocation lands in the [audit log](audit.md) as `apikey.created` / `apikey.revoked`.
+```bash
+pt key list
+```
+
+```curl
+curl -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/auth/api-keys
+```
+
+## Revoke a key
+
+Revocation is immediate. The next request with a revoked key fails. To rotate a key: mint a new key, move traffic over, then revoke the old key.
+
+```ts
+await client.request("DELETE", "/v1/auth/api-keys/key_123");
+```
+
+```python
+client.request("DELETE", "/v1/auth/api-keys/key_123")
+```
+
+```bash
+pt key rm key_123
+```
+
+```curl
+curl -X DELETE -H "Authorization: Bearer $PT_TOKEN" $PT_API_URL/v1/auth/api-keys/key_123
+```
+
+Keys belong to the org. Any member can list, mint, and revoke them. Every mint and revocation lands in the [audit log](audit.md) as `apikey.created` / `apikey.revoked`.
 
 Full request/response shapes: [API reference](/docs/api).

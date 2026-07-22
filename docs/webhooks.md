@@ -1,12 +1,26 @@
 ---
 icon: Webhook
 title: Webhooks
-description: HMAC-signed lifecycle events pushed to your endpoints.
+description: Signed HTTP events for sandbox, template, and billing changes.
 ---
 
-Webhooks push org events to your endpoint as signed HTTP `POST`s, so your app reacts to [sandbox](sandboxes.md) lifecycle, [template](templates.md) builds, and [billing](billing.md) alerts instead of polling for them. Manage them in the [dashboard](https://platinum.dev/dashboard#webhooks) or with the API below.
+Webhooks push org events to your endpoint as signed HTTP `POST` requests. Use them to react to [sandbox](sandboxes.md) lifecycle, [template](templates.md) builds, and [billing](billing.md) alerts without polling. Manage webhooks in the [dashboard](https://platinum.dev/dashboard#webhooks) or with the API.
+
+## Configure a webhook
+
+| Field | Rules |
+|---|---|
+| `url` | Required. `http(s)`. Must resolve to a public address. |
+| `events` | Optional. Defaults to `["*"]` (all events). |
+| `secret` | Optional. Your own secret, minimum 16 characters. Generated if omitted. |
+
+An org can have a maximum of 20 webhooks. The API rejects the 21st create.
+
+The API rejects URLs that resolve to loopback, link-local, or private addresses with 400. To test a local server, expose it through a public tunnel URL.
 
 ## Create a webhook
+
+The create response is the only place the signing secret appears. Save `secret_returned_once` now. No later call returns it.
 
 ```ts
 const wh = await client.webhooks.create({
@@ -29,11 +43,28 @@ pt webhook create --url https://your.app/hooks/platinum \
   --events sandbox.created,sandbox.deleted
 ```
 
-This is the only place the signing secret ever appears. Save it now — no later endpoint returns it.
+```curl
+# REST route: see the API reference (/docs/api)
+```
+
+## Choose events
+
+Subscribe with exact event names or `["*"]`. The API rejects patterns like `"sandbox.*"` with 400.
+
+| Event | Fires when | `data` fields |
+|---|---|---|
+| `sandbox.created` | `POST /v1/sandboxes` succeeds | `sandbox_id, host_id, template, cpu, ram_mb, disk_gb, via` (`"restore"` \| `"cold-boot"`) |
+| `sandbox.state_updated` | A sandbox changes lifecycle state | `sandbox_id, state, internal_ip` |
+| `sandbox.deleted` | A sandbox is deleted | `sandbox_id, host_id` |
+| `template.state_updated` | An async template build finishes | `template_id, state` (`ready` \| `failed`), `image` |
+| `org.usage_alert` | Org spend crosses a configured alert threshold | `spend_micros, alert_micros` |
+| `org.usage_limit_reached` | Org spend crosses 50 / 80 / 90 / 100 % of its hard limit, once per threshold per period | `pct, spend_micros, limit_micros, blocked` (`true` only at ≥100 %) |
+
+The `ping` event comes only from the test endpoint.
 
 ## Receive a delivery
 
-Deliveries are signed `POST`s:
+Each delivery is a signed `POST`:
 
 ```http
 POST /hooks/platinum HTTP/1.1
@@ -50,9 +81,11 @@ x-pt-signature:           sha256=<hex>
 }
 ```
 
-Every delivery has this shape; `data` holds the event-specific fields.
+Every delivery has this shape. `data` holds the event-specific fields.
 
 ## Verify the signature
+
+Compute the HMAC over the raw request bytes, not re-serialized JSON. Re-encoding changes whitespace and breaks the signature.
 
 `x-pt-signature` is `sha256=` + hex `HMAC-SHA-256(secret, raw_body)`:
 
@@ -75,19 +108,19 @@ def verify(sig: str, raw_body: bytes, secret: str) -> bool:
     return hmac.compare_digest(sig, expect)
 ```
 
-Sign the raw request bytes, not re-serialized JSON. Re-encoding changes whitespace and breaks the signature.
-
 ## Handle retries
 
-Respond **2xx within 5 seconds**. Anything else — non-2xx, timeout, connection error — is a failure. Redirects are never followed — a 3xx counts as failed.
+Respond with a 2xx status within 5 seconds. Any other result counts as a failure: non-2xx, timeout, or connection error. Platinum does not follow redirects. A 3xx counts as failed.
 
 | Attempt | 1 | 2 | 3 | 4 | 5 | 6 |
 |---|---|---|---|---|---|---|
 | Delay | immediate | 30 s | 2 min | 10 min | 1 h | 6 h |
 
-After the 6th failure the delivery is marked `dead_letter`. Deliveries for a deleted or paused webhook dead-letter at their next retry.
+After the sixth failure, Platinum marks the delivery `dead_letter`. Deliveries for a deleted or paused webhook dead-letter at their next retry.
 
 ### Inspect and retry deliveries
+
+Only `failed` and `dead_letter` deliveries are retryable. A manual retry resets the attempt counter and revives `dead_letter` rows.
 
 ```ts
 await client.webhooks.deliveries(wh.id, { status: "failed" });
@@ -99,9 +132,19 @@ client.webhooks.deliveries(wh["id"], status="failed")
 client.webhooks.retry_delivery(wh["id"], "whd_01K…")
 ```
 
-`deliveries` lists each attempt with its `status`, `response_code`, and error. Manual retry resets the attempt counter and revives `dead_letter` rows; only `failed`/`dead_letter` deliveries are retryable.
+```bash
+# no CLI command — use `pt api`
+```
+
+```curl
+# REST routes: see the API reference (/docs/api)
+```
+
+`deliveries` lists each attempt with its `status`, `response_code`, and error.
 
 ## List, update, test, delete
+
+`update` with `enabled: false` pauses delivery and keeps the subscription. `test` sends a synthetic `ping` event through the real delivery path, with the same signing and retries. Check the webhook deliveries for the result.
 
 ```ts
 await client.webhooks.list();
@@ -119,41 +162,13 @@ client.webhooks.delete(wh["id"])
 
 ```bash
 pt webhook list
+# no CLI command for update — use `pt api`
 pt webhook test wh_01K…
 pt webhook rm wh_01K…
 ```
 
-`enabled: false` pauses delivery without losing the subscription.
+```curl
+# REST routes: see the API reference (/docs/api)
+```
 
-`test` fires a synthetic `ping` event through the real delivery path (same signing and retries), so you can verify your endpoint end-to-end without waiting for a real event. Check its deliveries for the result.
-
-Full request/response shapes: [API reference](/docs/api).
-
-## Choose events
-
-Subscribe with exact names or `["*"]` (default — everything).
-
-| Event | Fires when | `data` fields |
-|---|---|---|
-| `sandbox.created` | `POST /v1/sandboxes` succeeds | `sandbox_id, host_id, template, cpu, ram_mb, disk_gb, via` (`"restore"` \| `"cold-boot"`) |
-| `sandbox.state_updated` | sandbox changes lifecycle state | `sandbox_id, state, internal_ip` |
-| `sandbox.deleted` | sandbox deleted | `sandbox_id, host_id` |
-| `template.state_updated` | async template build finishes | `template_id, state` (`ready` \| `failed`), `image` |
-| `org.usage_alert` | org spend crosses a configured alert threshold | `spend_micros, alert_micros` |
-| `org.usage_limit_reached` | org spend crosses 50 / 80 / 90 / 100% of its hard limit (once per threshold per period; `blocked` is `true` only at ≥100%) | `pct, spend_micros, limit_micros, blocked` |
-
-Patterns like `"sandbox.*"` are rejected with 400. `ping` is sent only by the test endpoint.
-
-## Configure a webhook
-
-| Field | Rules |
-|---|---|
-| `url` | Required. `http(s)`; must resolve to a public address (see below). |
-| `events` | Optional. Defaults to `["*"]`. |
-| `secret` | Optional. Bring your own, ≥16 chars; generated if omitted. |
-
-Cap: **20 webhooks per org**; the 21st create is rejected.
-
-## Use a public URL
-
-Your endpoint must be publicly reachable. URLs that resolve to loopback, link-local, or private network addresses are rejected with 400. To test against a local server, expose it through a public tunnel URL.
+Full request and response shapes: [API reference](/docs/api).
