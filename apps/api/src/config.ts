@@ -56,8 +56,20 @@ export const REGISTRY: Record<string, CfgDef> = {
   // 1.0 = strict 1:1 (legacy). Sandboxes are mostly idle (waiting on the agent/
   // user), so packing more is safe — the measured-cpu guard above is the
   // real-load backstop that stops placement the moment a host actually runs hot.
-  // RAM/disk stay strict (overcommitting them risks OOM / ENOSPC).
+  // RAM and disk are never OVER-committed. They are in fact slightly UNDER-
+  // committed for NEW placement (ram_alloc_ratio below, DISK_OVERCOMMIT_SAFE_FRAC
+  // in scheduler.ts) to leave headroom; existing-host paths (start/resume/resize/
+  // clone/fork) keep the strict raw ceiling.
   'overcommit.cpu_alloc_ratio': { type: 'number', default: 1.0, min: 1, max: 16, category: 'overcommit', description: 'CPU allocation overcommit ratio — host allocatable vCPUs = cpu_total × this. 1.0 = strict 1:1. The measured cpu_used_pct guard is the safety backstop.' },
+  // RAM allocation RESERVE ratio (the mirror image of cpu_alloc_ratio: that one
+  // scales capacity UP, this one scales it DOWN). Hosts advertise raw
+  // /proc/meminfo MemTotal (host-agent hostCapacity), which sets aside nothing
+  // for the kernel, host-agent, virtiofsd, Cloud Hypervisor RSS or guest page
+  // tables, all of which pt-vms.slice charges but ram_allocated_mb never counts.
+  // Applied to NEW placement only; do NOT add a second host-side discount, two
+  // discounts multiply silently (0.8 × 0.8 = 0.64) with no single place showing
+  // the effective number.
+  'overcommit.ram_alloc_ratio': { type: 'number', default: 0.8, min: 0.5, max: 1.0, category: 'overcommit', description: 'RAM allocation reserve ratio: a host is only offered NEW sandboxes while ram_allocated_mb ≤ ram_total_mb × this. Reserves headroom for the kernel, host-agent, virtiofsd, CH RSS and page tables that pt-vms.slice charges but ram_allocated_mb does not count. 1.0 = no reserve (pre-fix behaviour).' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
@@ -208,6 +220,7 @@ export const K = {
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
+  RAM_ALLOC_RATIO:  'overcommit.ram_alloc_ratio',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',

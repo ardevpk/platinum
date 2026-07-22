@@ -19,6 +19,7 @@ import type postgres from 'postgres';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { dbTest, intPg } from './test/integration';
+import { cfgNumber, effectiveConfig, K } from './config';
 
 const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
 
@@ -28,7 +29,7 @@ const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
 test('scheduler candidate gate keeps every load-bearing exclusion', () => {
   const need: [RegExp, string][] = [
     [/state = 'ready'/, 'only place on ready hosts'],
-    [/\(ram_total_mb - ram_allocated_mb\)\s*>=/, 'strict free-RAM ceiling (no RAM overcommit)'],
+    [/\(ram_total_mb \* \$\{ramAllocRatio\(\)\}(::float8)? - ram_allocated_mb\)\s*>=/, 'RAM reserve via ram_alloc_ratio (new placement only)'],
     [/\(disk_total_gb - disk_allocated_gb\)\s*>=/, 'strict free-disk gate'],
     [/extract\(epoch from now\(\) - last_heartbeat\) < 30/, 'fresh-heartbeat (30s) gate'],
     [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
@@ -43,6 +44,9 @@ test('scheduler candidate gate keeps every load-bearing exclusion', () => {
 // strict), overcommit.host_cpu_refuse_pct=85. Mirror as literals so the replica
 // matches production placement exactly.
 const RATIO = 1.0, REFUSE = 85;
+// Mirrors the overcommit.ram_alloc_ratio default in config.ts: the RAM reserve
+// applied to NEW placement only.
+const RAM_RATIO = 0.8;
 const REQ = { cpu: 2, ramMb: 6144, diskGb: 10 };   // a typical kortix box
 
 const COLS = 'id,state,region,family,cpu_total,cpu_allocated,ram_total_mb,ram_allocated_mb,disk_total_gb,disk_allocated_gb,gpu_total,gpu_allocated,last_heartbeat,proxy_reachable,metadata';
@@ -72,7 +76,7 @@ function placeable(id: ReturnType<typeof sql.identifier>, dcs: string[]) {
     SELECT id FROM ${id}
     WHERE state = 'ready'
       AND (cpu_total * ${RATIO} - cpu_allocated) >= ${REQ.cpu}
-      AND (ram_total_mb - ram_allocated_mb) >= ${REQ.ramMb}
+      AND (ram_total_mb * ${RAM_RATIO}::float8 - ram_allocated_mb) >= ${REQ.ramMb}
       AND (disk_total_gb - disk_allocated_gb) >= ${REQ.diskGb}
       AND (gpu_total - gpu_allocated) >= 0
       AND region = ANY(ARRAY[${sql.join(dcs.map((d) => sql`${d}`), sql`, `)}]::text[])
@@ -91,7 +95,10 @@ dbTest('only a ready+capable+fresh+unsaturated+reachable in-region host is place
     // for EXACTLY one gate, so the expected survivor is unambiguous).
     const rows = [
       { ...base, id: 'ok' },
-      { ...base, id: 'ram_full', ram_allocated_mb: 386303 - 4096 },     // free 4 GB < 6 GB req  → strict RAM ceiling
+      { ...base, id: 'ram_full', ram_allocated_mb: 386303 - 4096 },     // free 4 GB < 6 GB req  → RAM ceiling
+      // 20 GB RAW free, but allocatable is 386303*0.8 = 309042 and allocated is
+      // 366303 → over the reserve line, so no NEW placement lands here.
+      { ...base, id: 'ram_reserve', ram_allocated_mb: 386303 - 20000 },
       { ...base, id: 'disk_full', disk_allocated_gb: 5935 - 5 },        // free 5 GB < 10 GB req → strict disk
       { ...base, id: 'cpu_over', cpu_allocated: 239 },                  // 240*1 - 239 = 1 < 2   → CPU (ratio=1)
       { ...base, id: 'cpu_sat', meta: '{"cpu_used_pct":90}' },          // 90 >= 85              → saturation
@@ -194,4 +201,14 @@ dbTest('over-provision guard refuses a committed host, passes one with room, fai
     await pg.unsafe(`DROP TABLE IF EXISTS ${T}`).catch(() => {});
     await pg.end();
   }
+});
+
+// The reserve is only as good as its config plumbing: no DB row must yield the
+// code default, and the registry bounds must keep an operator from setting a
+// value that would either disable the reserve silently or starve the fleet.
+test('overcommit.ram_alloc_ratio defaults to the replica literal and stays bounded', () => {
+  expect(cfgNumber(K.RAM_ALLOC_RATIO)).toBe(RAM_RATIO);   // defs-map fallback, no DB row
+  const def = effectiveConfig().find((d) => d.key === K.RAM_ALLOC_RATIO)!;
+  expect(def.source).toBe('default');
+  expect([def.min, def.max]).toEqual([0.5, 1.0]);         // 2.0 / 0 are rejected by isValid
 });
