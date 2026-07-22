@@ -14,7 +14,7 @@ description = "RFC 6455 example Sec-WebSocket-Key (base64 of 'the sample nonce')
 regexes = ['''^dGhlIHNhbXBsZSBub25jZQ==$''']
 
 [[allowlists]]
-description = "Deliberately fake tokens/creds hardcoded in verify/ e2e scripts to exercise 401 paths and zod credential validation"
+description = "Deliberately fake tokens/creds hardcoded in verify/ e2e scripts and unit tests to exercise 401 paths and zod credential validation"
 regexes = [
   '''^bogus_token_xyz$''',
   '''^pt_live_FAKEFAKE_FAKE_FAKE_X$''',

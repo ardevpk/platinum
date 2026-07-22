@@ -92,10 +92,23 @@ export type AuthCtx = {
   apiKeyId: string | null;
   userId?: string;
   sessionId?: string;
-  role: 'admin' | 'org';
+  // Coarse platform role.
+  //   'admin' — real operator: ADMIN_TOKEN, or a better-auth user with
+  //             user.role='admin'. Unlocks every admin gate.
+  //   'host'  — a machine credential belonging to ONE data-plane host (a
+  //             `host:*`-scoped key, or a single-use `htok_` bootstrap token).
+  //             It is NOT an operator: it is confined to the host-agent's own
+  //             endpoints by requireHostConfinement (hostConfinement.ts) and
+  //             fails every `role === 'admin'` gate in the codebase.
+  //   'org'   — everyone else.
+  // 'host' exists precisely so the ~68 `role === 'admin'` checks fail CLOSED
+  // for a stolen host key without each one needing to remember `&& !hostId`.
+  role: 'admin' | 'host' | 'org';
   orgRole?: 'owner' | 'admin' | 'member';
-  // API-key permission scopes (see scopes.ts). Set ONLY for user-minted
-  // pt_live_ keys; undefined for sessions / ADMIN_TOKEN / host keys, which are
+  // API-key permission scopes (see scopes.ts). Set for user-minted pt_live_
+  // keys AND for host keys (which carry their literal ['host:*'], matching no
+  // /v1 resource, so the scope gate denies them rather than short-circuiting
+  // on `undefined`). Undefined only for sessions / ADMIN_TOKEN, which are
   // unscoped (full access). '*' also means full access. The scope gate in
   // server.ts enforces these on the resource route groups.
   scopes?: string[];
@@ -104,6 +117,10 @@ export type AuthCtx = {
   // host's key can't act as another host. Undefined for ADMIN_TOKEN / non-host
   // keys (they bypass the check). Parsed fail-OPEN: if the name doesn't match
   // the `host:<id>` shape we leave it undefined rather than risk a false 403.
+  //
+  // NOTE: hostId is NOT the flag to test for "is this a host credential" —
+  // it is absent for bootstrap tokens and for a host key whose name failed to
+  // parse. Test `role === 'host'`, which is derived fail-CLOSED from scopes.
   hostId?: string;
   // Set when a platform admin is impersonating this session's user (better-auth
   // admin plugin stamps bauth_session.impersonated_by). Audit rows written
@@ -121,7 +138,11 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
     const tokenHash = await sha256Hex(token);
     const [row] = await db.select().from(hostBootstrapTokens).where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
     if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
-    return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'admin' };
+    // role 'host', NOT 'admin': a bootstrap token only ever needs /register and
+    // /vsock-cert. It used to be a full super-admin for its TTL, so a token
+    // captured off the install command line (it rides in a curl|bash URL) was
+    // an operator credential. Confined by requireHostConfinement like any host.
+    return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'host' };
   }
   if (ctEq(token, ADMIN_TOKEN)) {
     return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
@@ -153,10 +174,12 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
       orgRole = m?.role as AuthCtx['orgRole'];
     }
     // Host-bound keys (minted by /register when authed by a bootstrap token,
-    // scoped to ['host:*']) carry admin role — they hit the same internal
-    // /commands/poll, /heartbeat, /complete handlers the CP-local host-agent
-    // does. Without admin role those endpoints return 403 and the host
-    // can't drain its command queue.
+    // scoped to ['host:*']) carry the dedicated 'host' role — enough to pass
+    // the /internal/* gate so the agent can drain its command queue, and
+    // nothing more. They previously carried role 'admin', which made a key
+    // read off a data-plane box (0600, but one guest→host escape away)
+    // operationally equivalent to ADMIN_TOKEN: cross-tenant orgScope, exec
+    // into any org's sandbox, drain/delete the fleet, mint bootstrap tokens.
     const scopes = (key.scopes ?? []) as string[];
     const isHostKey = scopes.includes('host:*') || scopes.includes('host');
     // Host keys are minted with name `host:<id>` (hosts.ts /register). Derive
@@ -167,12 +190,15 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
       orgId: key.orgId,
       apiKeyId: key.id,
       userId: key.userId ?? undefined,
-      role: isHostKey ? 'admin' : 'org',
+      role: isHostKey ? 'host' : 'org',
       orgRole,
       hostId,
-      // Only non-host org keys carry an enforceable scope set. Host keys are
-      // admin (bypass the gate); default missing scopes to '*' for safety.
-      scopes: isHostKey ? undefined : (scopes.length ? scopes : ['*']),
+      // Host keys keep their literal ['host:*'] rather than `undefined`. The
+      // scope gate (server.ts) and terminalScopeAllowed/compat dispatch both
+      // treat a non-array `scopes` as "unscoped ⇒ full access", so handing a
+      // host key `undefined` would re-open the very surfaces the 'host' role
+      // closes. 'host:*' matches no /v1 resource, so those gates deny.
+      scopes: isHostKey ? (scopes.length ? scopes : ['host:*']) : (scopes.length ? scopes : ['*']),
     };
   }
   return null;

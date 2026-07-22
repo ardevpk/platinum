@@ -5,6 +5,7 @@ import { db, sql, preflightDB } from './db/client';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
+import { hostConfinementDenial } from './hostConfinement';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
@@ -786,6 +787,16 @@ const authMiddleware = async (c: any, next: any) => {
   if (PUBLIC_AUTH_PATTERNS.some((re) => re.test(path))) return next();
   const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
   if (!auth) return c.json({ error: 'unauthorized' }, 401);
+  // Host-credential confinement. A `host:*` key / `htok_` bootstrap token is a
+  // machine credential on hardware that runs untrusted guests; it may reach
+  // ONLY the host-agent's own endpoints. Enforced here, at the single point
+  // where an AuthCtx enters the Hono chain, so it covers /v1/* and /internal/*
+  // alike and cannot be forgotten by a new route.
+  const denial = hostConfinementDenial(auth, c.req.method, path);
+  if (denial) {
+    console.warn(`[host-confinement] ${denial}`);
+    return c.json({ error: 'forbidden', code: 'host_credential_confined' }, 403);
+  }
   c.set('auth', auth);
   await next();
 };
@@ -892,7 +903,12 @@ app.use('/internal/*', authMiddleware);
 // only ever be an operator. Forgery → cluster takeover.
 app.use('/internal/*', async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx;
-  if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+  // 'host' is admitted here so the agent can drain its command queue, but it
+  // reaches only the handful of paths hostConfinement allows (checked in
+  // authMiddleware, above) and each of those re-pins it to its own host id via
+  // hostSelfGuard. Real admin surfaces under /internal/admin/* stay 'admin'-only
+  // because confinement never lets a host credential get this far for them.
+  if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'admin only' }, 403);
   await next();
 });
 
@@ -1511,6 +1527,15 @@ const server = Bun.serve({
         req,
       ) ?? (url.searchParams.get('token') ? await authenticate(url.searchParams.get('token')!) : null);
       if (!auth) return new Response('unauthorized', { status: 401 });
+      // Host confinement. This branch short-circuits BEFORE app.fetch(), so the
+      // authMiddleware check never runs here — enforce it explicitly. A host
+      // credential has no business opening an interactive PTY: /terminal is not
+      // on its allowlist, and without this a stolen host key would get a root
+      // shell in a sandbox (terminalScopeAllowed's "unscoped ⇒ allow" branch is
+      // only closed because host keys now carry a literal ['host:*']).
+      if (hostConfinementDenial(auth, 'GET', url.pathname)) {
+        return new Response('forbidden: host credentials cannot open a terminal', { status: 403 });
+      }
       // Scope guard — this branch short-circuits BEFORE app.fetch(), so Hono's
       // /v1/* scope middleware never runs for the terminal route. Enforce it
       // here: an interactive PTY is a write-class capability. Unscoped creds

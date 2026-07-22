@@ -34,7 +34,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { creditGateBlocked } from '../billingGate';
 import { err } from '../apiError';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
-import { orgScope, waitForCommand } from './_helpers';
+import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
 import type { AuthCtx } from '../auth';
 
 // CreateBody accepts BOTH Platinum-native fields AND the E2B SDK shape so the e2b-code-interpreter
@@ -445,7 +445,7 @@ async function lookupTemplate(key: string, auth: AuthCtx) {
   // Bare ADMIN_TOKEN super-admin (no session) resolves cross-org; everyone else
   // (org users AND cookie-session admins) is scoped to their active org. Keep the
   // cache bucket in lockstep with the query scope below.
-  const crossOrg = auth.role === 'admin' && !auth.sessionId;
+  const crossOrg = isCrossOrgActor(auth);
   const scopeKey = crossOrg ? '*' : auth.orgId;
   const cacheKey = `${scopeKey}:${k.toLowerCase()}`;
   const hit = tplCache.get(cacheKey);
@@ -509,7 +509,7 @@ async function loadSbxCached(c: any) {
   // SESSION super-admin is org-scoped by the query below, so sharing the '*'
   // bucket would serve one org's sandbox row (and its internal_ip → execInvm)
   // to a super-admin of a different org — cross-tenant command execution.
-  const key = `${auth.role === 'admin' && !auth.sessionId ? '*' : auth.orgId}:${id}`;
+  const key = `${isCrossOrgActor(auth) ? '*' : auth.orgId}:${id}`;
   const hit = sbxCache.get(key);
   if (hit && hit.expires > Date.now()) return { sbx: hit.row, auth, id };
   const [sbx] = await db.select().from(sandboxes).where(and(
@@ -1241,7 +1241,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // who's logged in via the dashboard sees their active org by default;
     // running ops queries that span every org is a deliberate ADMIN_TOKEN job.
     const orgQ = c.req.query('org_id');
-    const isBareAdmin = auth.role === 'admin' && !auth.sessionId;
+    const isBareAdmin = isCrossOrgActor(auth);
     const adminCrossOrg = isBareAdmin && orgQ === '*';
     const adminPickedOrg = isBareAdmin && orgQ && orgQ !== '*';
     const orgId = adminPickedOrg ? orgQ! : auth.orgId;
