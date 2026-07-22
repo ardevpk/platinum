@@ -157,7 +157,7 @@ export default function Economics() {
                   transition: 'width .12s ease-out',
                 }} />
                 <div className="absolute inset-y-0 right-2 flex items-center text-[10px] tabular-nums" style={{ color: r.hero ? 'var(--pt-300)' : 'var(--pt-500)' }}>
-                  {`${(r.cost / pt).toFixed(1).replace(/\.0$/, '')}×`}
+                  {`${(r.cost / pt).toFixed(1)}×`}
                 </div>
               </div>
               <div className="pt-econ-cost shrink-0 text-right text-[14px] tabular-nums" style={{ minWidth: 96, color: r.hero ? 'var(--pt-100)' : 'var(--pt-200)', fontWeight: r.hero ? 600 : 400, whiteSpace: 'nowrap' }}>
