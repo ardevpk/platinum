@@ -2,6 +2,10 @@
 Description=Platinum custom domain alerts (stuck sandboxes, silent hosts, queue backlog)
 After=network-online.target
 Wants=network-online.target
+# The in-process fix covers "box up, DB down". This covers the other half: the
+# run itself dying (exit 1, malformed DATABASE_URL, bun missing), which was
+# completely invisible before. Same pattern as platinum-host-agent.service.
+OnFailure=platinum-alert-cron-alert.service
 
 [Service]
 Type=oneshot
@@ -12,5 +16,9 @@ EnvironmentFile=-/etc/platinum.env
 EnvironmentFile=-/etc/platinum/alert.env
 WorkingDirectory=/opt/platinum/apps/api
 ExecStart=/root/.bun/bin/bun scripts/alert-cron.ts
+# Worst case is ~40s (two 3x2s DB probes plus connect timeouts), well under this.
+# A run that hangs past it is killed and reported through OnFailure= rather than
+# overlapping the next 2-minute tick.
+TimeoutStartSec=60
 # Cron-style: a single failed run must not disable the timer.
 SuccessExitStatus=0

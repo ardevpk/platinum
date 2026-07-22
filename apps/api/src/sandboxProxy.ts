@@ -440,7 +440,7 @@ export function closeSandboxProxyUpstream(ws: import('bun').ServerWebSocket<Sand
   }
 }
 
-export async function proxySandboxRequest(req: Request): Promise<Response> {
+export async function proxySandboxRequest(req: Request, signal?: AbortSignal): Promise<Response> {
   const url = new URL(req.url);
   const incomingHost = req.headers.get('host') ?? '';
   const appHost = matchAppHost(incomingHost);
@@ -450,6 +450,11 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
   const route = appHost ? await lookupAppRoute(appHost.slug) : await lookupRoute(parsed!.shortId);
   if (!route)             return notFound(appHost ? 'no-such-app' : 'no-such-sandbox');
   if (!route.publicIp)    return notFound('sandbox-not-placed-on-a-host-yet', 503);
+  // The route lookups above hit Postgres before we dial. A client that gave
+  // up during that window has an ALREADY-aborted signal, and addEventListener
+  // never fires for one of those, so bail here rather than opening a fresh
+  // upstream socket for a caller that is gone.
+  if (signal?.aborted)    return notFound('client-aborted', 499);
   // State filtering (deleted, archived, etc.) is the edge-proxy's job — it
   // also handles auto-resume on inbound HTTP. We just route.
 
@@ -497,10 +502,18 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
   // way we don't need a content-length/chunked decoder, we just stream until
   // close.
   fwdHeaders.set('connection', 'close');
-  const reqBodyBytes: Uint8Array | null =
-    ['GET', 'HEAD'].includes(req.method) || !req.body
-      ? null
-      : new Uint8Array(await req.arrayBuffer());
+  // This path FULLY BUFFERS the request body before dialling (capped by
+  // MAX_REQUEST_BODY_BYTES, limits.ts). Uploads are not streamed, so there is
+  // no upstream socket in existence during the upload window and nothing to
+  // leak there. A client that disconnects mid-upload rejects arrayBuffer();
+  // catching it keeps that out of the handler's promise (Bun.serve is started
+  // without an `error:` handler, so an escaping rejection is a bare 500 plus
+  // log noise).
+  let reqBodyBytes: Uint8Array | null = null;
+  if (!['GET', 'HEAD'].includes(req.method) && req.body) {
+    try { reqBodyBytes = new Uint8Array(await req.arrayBuffer()); }
+    catch { return notFound('client-aborted-during-upload', 499); }
+  }
   if (reqBodyBytes) fwdHeaders.set('content-length', String(reqBodyBytes.length));
 
   let reqText = `${req.method} ${url.pathname}${url.search} HTTP/1.1\r\n`;
@@ -508,11 +521,49 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
   reqText += '\r\n';
   const reqBytes = new TextEncoder().encode(reqText);
 
+  return forwardOverTcp({
+    hostname: route.publicIp!,
+    port: EDGE_PORT,
+    reqBytes,
+    reqBodyBytes,
+    signal,
+  });
+}
+
+/**
+ * Forward one already-serialized HTTP/1.1 request over a raw TCP socket to the
+ * host edge and stream the response back.
+ *
+ * What bounds the wait here (there are deliberately NO app-level timers):
+ *   1. the client AbortSignal, which fires on client disconnect AND at
+ *      Bun.serve's idleTimeout + 1s (60s here, see server.ts) even for a
+ *      patient client that never gives up. Measured on Bun 1.3.14.
+ *   2. the response body's cancel() (below), which fires on a mid-stream
+ *      client hangup.
+ *   3. the kernel TCP retransmit budget (~75s) for a black-holed SYN.
+ * See 7396f54: a 5s dial timer on this path produced false-negative 5xx under
+ * host CPU load: the timer itself was the slop. Do not re-add one.
+ */
+export function forwardOverTcp(opts: {
+  hostname: string;
+  port: number;
+  reqBytes: Uint8Array;
+  reqBodyBytes: Uint8Array | null;
+  signal?: AbortSignal;
+}): Promise<Response> {
+  const { hostname, port, reqBytes, reqBodyBytes, signal } = opts;
+  // Already-aborted signals never fire an `abort` event, so check before we
+  // dial rather than opening a socket nobody will ever close.
+  if (signal?.aborted) return Promise.resolve(notFound('client-aborted', 499));
   return new Promise<Response>((resolve) => {
     let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
     let headerBuf = new Uint8Array(0);
     let headersDone = false;
     let resolved = false;
+    // Torn down: the client aborted, or the socket closed/errored. Once set we
+    // never touch the body controller again and any socket that still shows up
+    // gets ended.
+    let dead = false;
     // Body framing — set after we parse the headers. Three paths:
     //   chunked:        Transfer-Encoding: chunked
     //   content-length: identity body of known length (close after N bytes)
@@ -649,14 +700,22 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
     // a sync Socket or an async Promise in any given build.
     let sock: any;
     const connectPromise = Promise.resolve(bunConnect({
-      hostname: route.publicIp!,
-      port: EDGE_PORT,
+      hostname,
+      port,
       socket: {
         open(s) {
+          sock = s;
+          // Aborted while the SYN was still outstanding: Bun.connect can't be
+          // cancelled, so the socket arrives after we are already dead.
+          if (dead) { try { s.end(); } catch {} return; }
           s.write(reqBytes);
           if (reqBodyBytes) s.write(reqBodyBytes);
         },
         data(_s, chunk) {
+          // Post-teardown packet. Enqueuing into a dead controller would throw
+          // and surface at error() as the "Controller is already closed" noise
+          // suppressed below.
+          if (dead) return;
           if (headersDone) {
             feedBody(new Uint8Array(chunk));
             return;
@@ -675,10 +734,14 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
           finishHeaders(headerBuf);
         },
         close() {
+          cleanup();
+          dead = true;
           if (bodyController) try { bodyController.close(); } catch {}
           else if (!resolved) { resolved = true; resolve(notFound('upstream-closed-before-headers', 502)); }
         },
         error(_s, e) {
+          cleanup();
+          dead = true;
           // Suppress the "Controller is already closed" race-log: it fires
           // when the response consumer (Caddy/client) hung up before the
           // upstream's last packet — bodyController.enqueue in feedBody then
@@ -688,19 +751,44 @@ export async function proxySandboxRequest(req: Request): Promise<Response> {
           // useful upstream-failure cases (refused, reset, DNS) keep logging.
           const msg = e?.message ?? String(e);
           if (!/Controller is already closed|Invalid state/.test(msg)) {
-            console.error(`[sbx-proxy] upstream error ${route.publicIp}:${EDGE_PORT} ${msg}`);
+            console.error(`[sbx-proxy] upstream error ${hostname}:${port} ${msg}`);
           }
           if (bodyController) try { bodyController.error(e); } catch {}
           else if (!resolved) { resolved = true; resolve(notFound('upstream-error', 502)); }
         },
       },
     }));
-    connectPromise.then(s => { sock = s; }).catch(e => {
+    connectPromise.then(s => {
+      sock = s;
+      if (dead) { try { s.end(); } catch {} }
+    }).catch(e => {
       const msg = e?.message ?? String(e);
       const code = e?.code ? ` (${e.code})` : '';
-      console.error(`[sbx-proxy] connect failed ${route.publicIp}:${EDGE_PORT} ${msg}${code}`);
+      console.error(`[sbx-proxy] connect failed ${hostname}:${port} ${msg}${code}`);
+      cleanup();
       if (!resolved) { resolved = true; resolve(notFound('upstream-connect-failed', 502)); }
     });
+
+    // The client went away (disconnect, or Bun.serve reaping an idle
+    // connection). End the upstream socket so it isn't left in ESTABLISHED
+    // against a wedged host, and settle so the promise isn't pinned forever.
+    // The 499 body is cosmetic (the client is already gone and Bun discards
+    // it) but it keeps the settle path honest.
+    const onAbort = () => {
+      dead = true;
+      // Settle BEFORE ending the socket: Bun delivers the resulting `close`
+      // synchronously from end(), and close() would otherwise win the race and
+      // report 'upstream-closed-before-headers' (502) for our own teardown.
+      if (bodyController) { try { bodyController.error(new Error('client aborted')); } catch {} }
+      else if (!resolved) { resolved = true; resolve(notFound('client-aborted', 499)); }
+      try { sock?.end?.(); } catch {}
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    // Every teardown path here goes through sock.end(), and end() always
+    // produces a `close` event, so removing the listener from close()/error()
+    // covers all exits. Deliberately NOT called from finishHeaders: a
+    // post-header abort must still be able to end the socket.
+    const cleanup = () => { try { signal?.removeEventListener('abort', onAbort); } catch {} };
   });
 }
 

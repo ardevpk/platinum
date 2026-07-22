@@ -60,9 +60,9 @@ func TestVirtiofsdBareExitOnDisconnect(t *testing.T) {
 	}
 	// Force the dev fallback path in launchVirtiofsd (bare exec, no systemd-run)
 	// so the test doesn't depend on pt-vms.slice being loaded.
-	saved := useSystemdRun
-	useSystemdRun = false
-	defer func() { useSystemdRun = saved }()
+	saved := useSystemdRunV.Load()
+	useSystemdRunV.Store(false)
+	defer func() { useSystemdRunV.Store(saved) }()
 
 	jail := t.TempDir()
 	share := filepath.Join(jail, "share")
@@ -108,9 +108,9 @@ func TestVirtiofsdSupervisorRespawns(t *testing.T) {
 	if bin == "" {
 		t.Skip("virtiofsd binary not present")
 	}
-	saved := useSystemdRun
-	useSystemdRun = false
-	defer func() { useSystemdRun = saved }()
+	saved := useSystemdRunV.Load()
+	useSystemdRunV.Store(false)
+	defer func() { useSystemdRunV.Store(saved) }()
 
 	sandboxID := "test-sup"
 	jail := t.TempDir()
@@ -214,9 +214,9 @@ func TestVirtiofsdSupervisorStopsOnDeliberateTeardown(t *testing.T) {
 	if bin == "" {
 		t.Skip("virtiofsd binary not present")
 	}
-	saved := useSystemdRun
-	useSystemdRun = false
-	defer func() { useSystemdRun = saved }()
+	saved := useSystemdRunV.Load()
+	useSystemdRunV.Store(false)
+	defer func() { useSystemdRunV.Store(saved) }()
 
 	sandboxID := "test-teardown"
 	jail := t.TempDir()

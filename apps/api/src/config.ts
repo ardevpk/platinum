@@ -56,8 +56,20 @@ export const REGISTRY: Record<string, CfgDef> = {
   // 1.0 = strict 1:1 (legacy). Sandboxes are mostly idle (waiting on the agent/
   // user), so packing more is safe — the measured-cpu guard above is the
   // real-load backstop that stops placement the moment a host actually runs hot.
-  // RAM/disk stay strict (overcommitting them risks OOM / ENOSPC).
+  // RAM and disk are never OVER-committed. They are in fact slightly UNDER-
+  // committed for NEW placement (ram_alloc_ratio below, DISK_OVERCOMMIT_SAFE_FRAC
+  // in scheduler.ts) to leave headroom; existing-host paths (start/resume/resize/
+  // clone/fork) keep the strict raw ceiling.
   'overcommit.cpu_alloc_ratio': { type: 'number', default: 1.0, min: 1, max: 16, category: 'overcommit', description: 'CPU allocation overcommit ratio — host allocatable vCPUs = cpu_total × this. 1.0 = strict 1:1. The measured cpu_used_pct guard is the safety backstop.' },
+  // RAM allocation RESERVE ratio (the mirror image of cpu_alloc_ratio: that one
+  // scales capacity UP, this one scales it DOWN). Hosts advertise raw
+  // /proc/meminfo MemTotal (host-agent hostCapacity), which sets aside nothing
+  // for the kernel, host-agent, virtiofsd, Cloud Hypervisor RSS or guest page
+  // tables, all of which pt-vms.slice charges but ram_allocated_mb never counts.
+  // Applied to NEW placement only; do NOT add a second host-side discount, two
+  // discounts multiply silently (0.8 × 0.8 = 0.64) with no single place showing
+  // the effective number.
+  'overcommit.ram_alloc_ratio': { type: 'number', default: 0.8, min: 0.5, max: 1.0, category: 'overcommit', description: 'RAM allocation reserve ratio: a host is only offered NEW sandboxes while ram_allocated_mb ≤ ram_total_mb × this. Reserves headroom for the kernel, host-agent, virtiofsd, CH RSS and page tables that pt-vms.slice charges but ram_allocated_mb does not count. 1.0 = no reserve (pre-fix behaviour).' },
   // Warm-pool spare multiplier. effective target spares = floor(cfg.size × this).
   // 0 = keep NO idle running spares (the snapshot template is still built on every
   // host, so spawns restore-clone on-demand from it in ~0.1-1s — "snapshot AS
@@ -112,6 +124,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_sandboxes': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_SANDBOXES ?? '25'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max concurrent (non-archived) sandboxes per org. Per-org overrides via limits.org_overrides.' },
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org.' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
+  // Per-ORG spawn rate bucket, checked alongside the per-IP one (PT_SPAWN_RATE_PER_S).
+  // The IP bucket is trivially defeated by rotating source IPs with one valid
+  // token; an org identity cannot be rotated. Both are live-reloadable here.
+  'limits.spawn_org_rate_per_s': { type: 'number', default: 20, min: 0, max: 1000, category: 'limits', description: 'Per-ORG sandbox-spawn request rate (req/s sustained), across every IP and user in the org. Deliberately looser than the per-IP bucket: it is an anti-flood ceiling, not a fair-share quota. 0 disables the org bucket. Independent of PT_SPAWN_RATE_PER_S (the per-IP bucket). Note: in-memory per CP process, so on a multi-CP or blue-green-overlap deploy the effective rate is N x this value.' },
+  'limits.spawn_org_burst':      { type: 'number', default: 100, min: 1, max: 10000, category: 'limits', description: 'Burst size for the per-org spawn bucket. Must comfortably exceed a legitimate fan-out (an org may hold 25-500 sandboxes by tier and creates them in bursts), so only abuse trips it.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
   'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
   // EXPERIMENTAL apps — GitHub App creds for the zero-friction "connect GitHub"
@@ -203,6 +220,7 @@ export const K = {
   INFRA_COST_HOST_HR: 'pricing.infra_cost_per_host_hour_usd',
   CPU_REFUSE_PCT:   'overcommit.host_cpu_refuse_pct',
   CPU_ALLOC_RATIO:  'overcommit.cpu_alloc_ratio',
+  RAM_ALLOC_RATIO:  'overcommit.ram_alloc_ratio',
   WARMPOOL_SPARE_MULT: 'warmpool.spare_multiplier',
   ONDEMAND_RESTORE: 'flags.ondemand_restore',
   STATEFUL_TEMPLATES: 'flags.stateful_templates',
@@ -222,6 +240,8 @@ export const K = {
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_MAX_APPS:     'limits.org_max_apps',
+  SPAWN_ORG_RATE_PER_S: 'limits.spawn_org_rate_per_s',
+  SPAWN_ORG_BURST:      'limits.spawn_org_burst',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
   MAX_RETENTION_DAYS: 'limits.max_retention_days',

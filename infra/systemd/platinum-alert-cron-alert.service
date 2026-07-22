@@ -1,0 +1,18 @@
+[Unit]
+Description=Platinum alert-cron failure alert
+# Triggered by platinum-alert-cron.service's OnFailure= when a run enters the
+# failed state. The alert-cron can page about the fleet, but it cannot page
+# about itself dying, so this unit is the only signal for "the alerting run is
+# broken" (bad DATABASE_URL, missing bun, an unhandled throw).
+
+[Service]
+Type=oneshot
+# alert.env is the control-plane file (PT_ONFAILURE_URL is settable there);
+# host.env only exists on a data-plane host. Both optional-loaded so a missing
+# file never fails the unit.
+EnvironmentFile=-/etc/platinum/alert.env
+EnvironmentFile=-/etc/platinum/host.env
+# POST via a helper script, not an inline ExecStart: systemd C-unescapes
+# ExecStart (\" -> ") before /bin/sh sees it, which mangles JSON quotes into an
+# invalid body. The script no-ops when PT_ONFAILURE_URL is unset.
+ExecStart=/bin/sh /opt/platinum/infra/scripts/onfailure-alert.sh platinum-alert-cron

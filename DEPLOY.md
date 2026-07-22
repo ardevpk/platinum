@@ -478,6 +478,7 @@ No Scaleway-specific code path in the CP — once the GPU is vfio-bound and
 - [ ] Override `DATABASE_URL` so it doesn't include the `devpass_change_me` placeholder.
 - [ ] Front the edge proxy with Caddy / nginx + Let's Encrypt for TLS.
 - [ ] Enable per-org quotas (see GAPS.md N6).
+- [ ] Confirm every sandbox host reports `metadata.cgroupIsolation.vmSlice = true`, then set `PT_REQUIRE_CGROUP_ISOLATION=1` on the CP. A host without `systemd-run` or `pt-vms.slice` runs Cloud Hypervisor with no `MemoryMax`/`CPUQuota`, inside the host-agent's own cgroup, so a guest OOM can kill the agent. With the flag on, such a host is cordoned (no new placement; existing pinned sandboxes still start and resume) and uncordoned automatically on the next healthy heartbeat. Absent from metadata means UNKNOWN (older agent), not degraded.
 - [ ] Set up Postgres backup (pg_basebackup nightly + WAL archiving).
 - [ ] Set up log shipping for systemd journal (vector → Loki/S3).
 - [ ] Add Prometheus scrape (see GAPS.md N7).

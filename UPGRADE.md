@@ -81,6 +81,76 @@ expand:
 Rule of thumb: **a column is never added and removed in the same release.** A
 rename is `add new → backfill → dual-write → cut reads → (next release) drop old`.
 
+### Indexes on hot tables, and what a lock_timeout abort means
+
+Everything in `apps/api/drizzle/migrations/` is applied by `src/db/migrate.ts`
+inside **one transaction** for the whole pending batch. Two consequences:
+
+- A plain `CREATE INDEX` on a big, constantly-written table holds its lock for
+  the full build and blocks every writer meanwhile.
+- `CREATE INDEX CONCURRENTLY` is illegal inside a transaction block (25001), so
+  it cannot be the fix *in that dir*.
+
+So an index on a hot table (`billing_events`, `status_samples`, `host_events`,
+`host_commands`, `audit_events`, `sandboxes`, `webhook_deliveries`,
+`credit_ledger`, `bauth_session`) goes in the hand-applied dir,
+`apps/api/migrations/<YYYY-MM-DD>-<name>.sql`, as
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS`. CI enforces this
+(`apps/api/src/db/lint-migrations.ts`, run by the db-migrations lint job). An
+index on a table CREATEd in the same file is exempt: it has no rows and no other
+session can see it.
+
+`drizzle-kit generate` will emit the `CREATE INDEX` into the drizzle dir anyway.
+Delete that one statement from the generated file **before the PR merges** (the
+immutability job binds merged files only) and re-home it in the hand dir. Leave
+the index declared in `schema.ts` and keep the regenerated meta snapshot as-is,
+so the drift job stays quiet: only the emitted SQL statement moves.
+
+**Order when a new column and its index split across the two dirs.** You cannot
+index a column that does not exist:
+
+1. `bun run db:migrate`: the drizzle migration adds the column.
+2. `psql -f apps/api/migrations/<file>.sql`: builds the index.
+3. Deploy. Its own migrate step is then a no-op.
+
+The CI shadow-db job applies the two dirs in that same order. Skipping step 2
+ships an unindexed column: slow queries rather than an outage, but nothing will
+remind you.
+
+Run `CREATE INDEX CONCURRENTLY` against the **direct (non-pooled)** endpoint.
+Prod's `DATABASE_URL` is the pooled one and a long build pins one pooler server
+connection for its whole duration. If a concurrent build is interrupted it leaves
+an **INVALID** index behind, which `IF NOT EXISTS` then skips forever: the remedy
+is `DROP INDEX CONCURRENTLY <name>;` and a rebuild, never a new drizzle migration.
+
+**lock_timeout.** The migrator sets `SET LOCAL lock_timeout` (default `10s`,
+override with `PT_MIGRATE_LOCK_TIMEOUT`, forwarded by `infra/deploy-bundle.sh`)
+as the first statement of the migration transaction. It bounds how long a
+statement **waits** for a lock, never how long it **holds** one: it does not make
+migrations un-stallable, it only stops the migrator from parking a waiter behind
+someone else's long transaction while every conflicting query queues behind us.
+The lint above is the part that prevents the stall.
+
+On abort you get SQLSTATE `55P03` and an `[migrate] ABORTED` message with a
+`pg_stat_activity` query to find the blocker. Nothing was applied: the batch
+rolled back and the ledger is unchanged, so a re-run is a clean retry, and the
+deploy stops **before** the blue-green swap. Caveat with more than one CP node:
+`deploy-bundle.sh` loops over `CP_HOSTS`, so an abort mid-loop leaves nodes
+before it already swapped: a heterogeneous fleet, not "all old". Unlikely (the
+second node's migrate is a no-op) but not a guarantee. Retry with
+`PT_MIGRATE_LOCK_TIMEOUT=60s` once the blocker is gone. Usual suspects are a psql
+session left idle in transaction and autovacuum-to-prevent-wraparound.
+
+Note `statement_timeout` is deliberately left unset on the migrate connection:
+the two knobs face opposite ways, and a legitimately long index build must not be
+killed mid-flight.
+
+For a database that has never run `0010_per_user_spend_limits.sql`, pre-create
+its index out of band first:
+`CREATE INDEX CONCURRENTLY IF NOT EXISTS bill_user_ts_idx ON billing_events (user_id, ts);`
+after which the migration's `IF NOT EXISTS` is a no-op. Irrelevant on a fresh
+empty DB.
+
 ## CP rollout (blue-green)
 
 Preconditions: migration for this release is **expand-only** and already applied;
