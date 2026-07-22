@@ -22,17 +22,29 @@ package main
 // See research/noisy-neighbors-and-overcommit.md for the full rationale.
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
-var useSystemdRun bool
+// launchMode is the result of probing this host for per-VM cgroup isolation.
+// Reason is "" when healthy.
+type launchMode struct {
+	SystemdRun bool
+	VMSlice    bool
+	BuildSlice bool
+	Reason     string
+}
 
-// useBuildSlice gates the pt-builds.slice CPU cap on build subprocess trees
-// (lowPrioBuildCommand). Kept SEPARATE from useSystemdRun because the two slices
+// useSystemdRunV gates the per-VM pt-vms.slice scope wrapper.
+//
+// useBuildSliceV gates the pt-builds.slice CPU cap on build subprocess trees
+// (lowPrioBuildCommand). Kept SEPARATE from useSystemdRunV because the two slices
 // are provisioned independently: an older host may have pt-vms.slice but not the
 // newer pt-builds.slice. If we wrapped builds in --slice=pt-builds.slice when the
 // slice unit isn't installed, systemd-run would silently synthesise an EMPTY slice
@@ -40,36 +52,169 @@ var useSystemdRun bool
 // the starvation we are fixing, but now hidden behind a scope that LOOKS protected.
 // So we only wrap when the slice is actually loaded; otherwise builds keep their
 // pre-fix nice/ionice-only path.
-var useBuildSlice bool
+//
+// Both are atomics because the 30s capability watcher re-probes and writes them
+// while launchCH / launchVirtiofsd / the build path read them concurrently.
+var (
+	useSystemdRunV atomic.Bool
+	useBuildSliceV atomic.Bool
+)
+
+// useSystemdRun reports whether CH/virtiofsd are wrapped in pt-vms.slice scopes.
+func useSystemdRun() bool { return useSystemdRunV.Load() }
+
+// useBuildSlice reports whether build subprocess trees are wrapped in pt-builds.slice.
+func useBuildSlice() bool { return useBuildSliceV.Load() }
+
+// launchModeState carries the reported view of isolation health.
+//
+// everDegraded and uncappedVMs are STICKY on purpose: cgroup scopes are assigned
+// at spawn and never re-parented, so a VM launched during a degraded window stays
+// uncapped for its whole life even after the slice is installed. Reporting only
+// the current flag would let a dashboard claim "healthy" while uncapped VMs are
+// still running.
+var launchModeState = struct {
+	mu           sync.Mutex
+	cur          launchMode
+	everDegraded bool
+	uncappedVMs  int
+}{}
+
+// setLaunchMode publishes a probe result to the atomics and the reported state.
+func setLaunchMode(m launchMode) {
+	useSystemdRunV.Store(m.VMSlice)
+	useBuildSliceV.Store(m.BuildSlice)
+	launchModeState.mu.Lock()
+	launchModeState.cur = m
+	if !m.VMSlice {
+		launchModeState.everDegraded = true
+	}
+	launchModeState.mu.Unlock()
+}
+
+// currentLaunchMode returns the last published probe result plus the sticky
+// degraded accounting (see launchModeState).
+func currentLaunchMode() (m launchMode, everDegraded bool, uncappedVMs int) {
+	launchModeState.mu.Lock()
+	defer launchModeState.mu.Unlock()
+	return launchModeState.cur, launchModeState.everDegraded, launchModeState.uncappedVMs
+}
+
+func noteUncappedVM() {
+	launchModeState.mu.Lock()
+	launchModeState.uncappedVMs++
+	launchModeState.everDegraded = true
+	launchModeState.mu.Unlock()
+}
+
+// probeLaunchMode decides the launch mode from two injected callbacks, so it is
+// testable on macOS, which has no systemd at all. Semantics are identical to the
+// original startup probe, except that a systemctl ERROR and an unloaded unit now
+// produce distinct reasons.
+func probeLaunchMode(lookPath func(string) (string, error), loadState func(string) (string, error)) launchMode {
+	if _, err := lookPath("systemd-run"); err != nil {
+		return launchMode{Reason: "systemd-run not on PATH"}
+	}
+	m := launchMode{SystemdRun: true}
+	out, err := loadState("pt-vms.slice")
+	if err != nil {
+		m.Reason = "systemctl failed: " + err.Error()
+		return m
+	}
+	if !strings.Contains(out, "LoadState=loaded") {
+		m.Reason = "pt-vms.slice not loaded"
+		return m
+	}
+	m.VMSlice = true
+	// pt-builds.slice is probed ONLY once pt-vms.slice is confirmed, and kept as a
+	// separate flag (see useBuildSliceV above for the synthesised-empty-slice trap).
+	bout, berr := loadState("pt-builds.slice")
+	if berr == nil && strings.Contains(bout, "LoadState=loaded") {
+		m.BuildSlice = true
+	}
+	return m
+}
+
+// systemctlLoadState is the real loadState callback: `systemctl show <unit>
+// --property=LoadState` with a 5s timeout and 3 attempts over ~15s. The original
+// code called .Output() with no timeout at all; now that the control plane can
+// gate on the answer, a wedged systemctl during early boot must not silently cost
+// a host its caps.
+func systemctlLoadState(unit string) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(2 * time.Second)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(ctx, "systemctl", "show", unit, "--property=LoadState").Output()
+		cancel()
+		if err == nil {
+			return string(out), nil
+		}
+		lastErr = err
+		// A definitive answer (systemctl ran and said something) is not an error;
+		// only transport/timeout failures are retried.
+		if len(out) > 0 && strings.Contains(string(out), "LoadState=") {
+			return string(out), nil
+		}
+	}
+	return "", lastErr
+}
 
 func initLaunchMode() {
-	if _, err := exec.LookPath("systemd-run"); err != nil {
+	m := probeLaunchMode(exec.LookPath, systemctlLoadState)
+	setLaunchMode(m)
+	logLaunchMode(m)
+}
+
+// logLaunchMode keeps the original ENABLED/DISABLED lines verbatim and adds one
+// unmistakable DEGRADED line (plus a Sentry event) when isolation is off.
+func logLaunchMode(m launchMode) {
+	if !m.SystemdRun {
 		log.Printf("[host-agent] systemd-run not in PATH; per-VM cgroup isolation DISABLED")
-		return
-	}
-	out, err := exec.Command("systemctl", "show", "pt-vms.slice", "--property=LoadState").Output()
-	if err != nil || !strings.Contains(string(out), "LoadState=loaded") {
+	} else if !m.VMSlice {
 		log.Printf("[host-agent] pt-vms.slice not loaded; per-VM cgroup isolation DISABLED " +
 			"(install infra/systemd/pt-vms.slice and `systemctl daemon-reload` to enable)")
+	} else {
+		log.Printf("[host-agent] per-VM cgroup isolation ENABLED (pt-vms.slice loaded — CH + virtiofsd sheltered)")
+		if m.BuildSlice {
+			log.Printf("[host-agent] build CPU cap ENABLED (pt-builds.slice loaded)")
+		} else {
+			log.Printf("[host-agent] pt-builds.slice not loaded; build CPU cap DISABLED " +
+				"(install infra/systemd/pt-builds.slice and `systemctl daemon-reload` to enable) — builds keep nice/ionice only")
+		}
+	}
+	if m.VMSlice {
 		return
 	}
-	useSystemdRun = true
-	log.Printf("[host-agent] per-VM cgroup isolation ENABLED (pt-vms.slice loaded — CH + virtiofsd sheltered)")
+	log.Printf("[host-agent] DEGRADED: per-VM cgroup isolation OFF (%s) - VMs run with NO MemoryMax/CPUQuota "+
+		"and CH inherits system.slice/platinum-host-agent.service, so an OOM can kill the host-agent itself", m.Reason)
+	captureErr(fmt.Errorf("cgroup isolation degraded: %s", m.Reason), "launch-mode", map[string]string{"host": hostID})
+}
 
-	// pt-builds.slice is the CPU cap for template-build subprocess trees. Probed
-	// independently so a host with only the older pt-vms.slice doesn't get an
-	// unprotected (silently-empty) build slice.
-	bout, berr := exec.Command("systemctl", "show", "pt-builds.slice", "--property=LoadState").Output()
-	if berr == nil && strings.Contains(string(bout), "LoadState=loaded") {
-		useBuildSlice = true
-		log.Printf("[host-agent] build CPU cap ENABLED (pt-builds.slice loaded)")
-	} else {
-		log.Printf("[host-agent] pt-builds.slice not loaded; build CPU cap DISABLED " +
-			"(install infra/systemd/pt-builds.slice and `systemctl daemon-reload` to enable) — builds keep nice/ionice only")
+// refreshLaunchMode re-probes and republishes the mode, logging any transition.
+// Called from the existing 30s capability ticker so a slice installed by a deploy
+// is picked up without restarting an agent that is carrying live VMs.
+//
+// Deliberately does NOT self-quarantine on a slice loss (unlike a genuine runtime
+// capability failure): quarantining a host that already has live uncapped VMs
+// strands them without fixing anything. The control plane owns that policy.
+func refreshLaunchMode() {
+	m := probeLaunchMode(exec.LookPath, systemctlLoadState)
+	prev, _, _ := currentLaunchMode()
+	if m == prev {
+		return
+	}
+	setLaunchMode(m)
+	log.Printf("[host-agent] cgroup launch mode changed: vmSlice %v→%v buildSlice %v→%v reason=%q",
+		prev.VMSlice, m.VMSlice, prev.BuildSlice, m.BuildSlice, m.Reason)
+	if !m.VMSlice {
+		logLaunchMode(m)
 	}
 }
 
-// launchCH spawns Cloud Hypervisor for a sandbox. When useSystemdRun is true,
+// launchCH spawns Cloud Hypervisor for a sandbox. When useSystemdRun() is true,
 // CH is placed in a per-VM transient .scope inside pt-vms.slice with
 // MemoryMax = ram_mb * 2 + 256 MiB (hard cap), CPUWeight = max(cpu*100, 100)
 // (proportional fair share), CPUQuota = cpu*100% (noisy-neighbor cap),
@@ -78,7 +223,10 @@ func initLaunchMode() {
 // cpu / ramMb may be 0 — paths that don't carry the spec (recovery, older
 // snapshots) get the slice-level controls only.
 func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
-	if !useSystemdRun {
+	if !useSystemdRun() {
+		// This VM is launched with no cgroup caps and will NEVER be re-parented,
+		// so count it: the heartbeat reports how many uncapped VMs this host bears.
+		noteUncappedVM()
 		return exec.Command(chBinary, chArgs...)
 	}
 	weight := cpu * 100
@@ -144,6 +292,15 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 		wrap = append(wrap,
 			fmt.Sprintf("--property=MemoryHigh=%dM", ramMb*2+slack-64),
 			fmt.Sprintf("--property=MemoryMax=%dM", ramMb*2+slack),
+			// Kill the WHOLE scope on a memcg OOM, not just its largest task.
+			// Without this the kernel picks one victim, which for CH is a single
+			// vCPU thread: the process survives with a dead vCPU and the guest
+			// wedges, a half-dead VM the agent's dead-process detection never
+			// notices. With oom.group the scope dies cleanly and the VM is
+			// reported as a failed start, which is a state we already handle.
+			// Safe for virtiofsd: launchVirtiofsd puts it in its OWN scope
+			// (pt-vfsd-*), so this can never collaterally kill the daemon.
+			"--property=MemoryOOMGroup=yes",
 		)
 	}
 	args := append([]string{}, wrap...)
@@ -184,7 +341,7 @@ func launchVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string
 		"--xattr",
 		"--posix-acl",
 	}
-	if !useSystemdRun {
+	if !useSystemdRun() {
 		return exec.Command("/usr/local/bin/virtiofsd", vfsdArgs...)
 	}
 	// Per-launch unique unit name (same nanosecond-suffix rationale as launchCH:

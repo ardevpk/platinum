@@ -47,6 +47,7 @@ export type HostEventKind =
   | 'host_uncordoned'         // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
   | 'template_build_stalled'  // reconciler terminalized a template stuck in state='building' on a LIVE host whose build_last_output_at went stale past PT_BUILD_STALL_TIMEOUT_MS → state='failed'
+  | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
   | 'idle_hard_cap_stop';     // reconciler force-stopped a running box idle past the hard cap (7d) REGARDLESS of auto_stop_minutes — the never-pile-up backstop for auto_stop=0/NULL boxes
 
 export type HostEventSeverity = 'info' | 'warn' | 'error';

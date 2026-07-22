@@ -42,6 +42,11 @@ mock.module('../db/client', () => {
 
 const { sandboxesRoute } = await import('./sandboxes');
 
+// Heads-up for future edits: creates are now admitted through a per-ORG spawn
+// bucket as well as the per-IP one (limits.spawn_org_*, default burst 100).
+// A test that loops many creates against this single stubbed org will start
+// getting 429s once it passes that burst.
+
 // Mount under a parent that injects auth + mirrors server.ts's ZodError→400.
 let currentAuth: any;
 const app = new Hono<{ Variables: { auth: any } }>();

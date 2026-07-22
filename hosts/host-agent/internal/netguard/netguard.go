@@ -1,0 +1,231 @@
+// Package netguard builds the always-on metadata / link-local guard rule set
+// for the sandbox forward path.
+//
+// It is deliberately PURE: no exec, no nftables, no root, no OS-specific
+// syscalls. Everything that decides WHAT gets programmed lives here so it can
+// be unit-tested natively on any platform; the code that actually shells out to
+// nft lives in the host-agent (cmd/host-agent/egress.go) and is Linux-only.
+//
+// Why the guard exists: the per-sandbox egress chains are opt-in AND match on
+// `ip saddr`, so a guest that spoofs its source address evades its own policy.
+// The guard is a second base chain on the forward hook at priority -10, so it
+// runs before the priority-0 forward chain regardless of insert order, and
+// every rule matches on DESTINATION only, which a guest cannot spoof.
+package netguard
+
+import (
+	"net"
+	"regexp"
+	"strings"
+)
+
+// ChainName is the nft chain the guard rules live in (table inet
+// platinum_filter).
+const ChainName = "guard"
+
+// Priority is the base-chain priority. Lower than the 0 used by the forward
+// chain, so the guard is always evaluated first.
+const Priority = -10
+
+// ModeCounter observes without blocking: rules carry a counter and no verdict,
+// so traffic falls through to the chain's accept policy. ModeDrop enforces.
+const (
+	ModeCounter = "counter"
+	ModeDrop    = "drop"
+)
+
+// AlwaysOn is the fixed destination set, in emission order. Every entry is a
+// well-known cloud metadata / link-local destination that a sandbox has no
+// legitimate reason to reach.
+var AlwaysOn = [][2]string{
+	{"ip", "169.254.0.0/16"},  // IPv4 link-local: 169.254.169.254 (AWS/GCP/Azure/DO), 169.254.42.42 (Scaleway)
+	{"ip6", "fe80::/10"},      // IPv6 link-local
+	{"ip6", "64:ff9b::/96"},   // NAT64 embedding of 169.254.169.254
+	{"ip6", "2002:a9fe::/32"}, // 6to4 embedding of 169.254.0.0/16
+	{"ip6", "fd00:ec2::/64"},  // AWS IMDSv6
+	{"ip", "192.0.0.192/32"},  // Oracle metadata (IETF special-use, safe to blackhole)
+	{"ip", "127.0.0.0/8"},     // loopback, must never be forwarded
+}
+
+var (
+	v4CidrRe  = regexp.MustCompile(`^[0-9./]+$`)
+	v6CidrRe  = regexp.MustCompile(`^[0-9a-fA-F:/]+$`)
+	counterRe = regexp.MustCompile(`counter packets [0-9]+ bytes [0-9]+`)
+)
+
+// NormalizeMode maps an operator-supplied mode string onto ModeCounter or
+// ModeDrop. Anything unrecognised (including empty) is ModeCounter, and ok is
+// false so the caller can log it once.
+func NormalizeMode(s string) (mode string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case ModeDrop:
+		return ModeDrop, true
+	case "", ModeCounter:
+		return ModeCounter, true
+	default:
+		return ModeCounter, false
+	}
+}
+
+// ParseCIDRList splits a comma-separated operator list. Blank entries are
+// dropped; nothing is validated here (see Rules).
+func ParseCIDRList(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// Rules builds the guard chain's rule set. Each returned slice is the argv
+// TAIL, i.e. everything after `nft add rule inet platinum_filter guard`.
+// Entries of extra that do not validate are returned in skipped and left out of
+// rules: one bad operator entry must never take the whole guard down.
+//
+// sandboxSubnet is the IPv4 CIDR operator extras are source-qualified with, so
+// a broad entry cannot black-hole host-transited traffic.
+//
+// Order matters:
+//  1. the always-on destination rules;
+//  2. ct state established,related accept, placed AFTER the always-on rules (so
+//     an already-established metadata flow is still killed) and BEFORE the
+//     operator extras (so a future DNAT'd inbound reply into an operator-blocked
+//     CIDR is not black-holed at priority -10 before the established-accept in
+//     the priority-0 forward chain can save it);
+//  3. the operator extras.
+func Rules(mode, sandboxSubnet string, extra []string) (rules [][]string, skipped []string) {
+	verdict := ""
+	if mode == ModeDrop {
+		verdict = "drop"
+	}
+	// A counter on EVERY rule is mandatory: it is the only way to tell whether
+	// the guard has ever fired, and it is how the counter-first rollout stage
+	// is read.
+	emit := func(head ...string) []string {
+		r := make([]string, 0, len(head)+2)
+		r = append(r, head...)
+		r = append(r, "counter")
+		if verdict != "" {
+			r = append(r, verdict)
+		}
+		return r
+	}
+
+	rules = make([][]string, 0, len(AlwaysOn)+1+len(extra))
+	for _, d := range AlwaysOn {
+		rules = append(rules, emit(d[0], "daddr", d[1]))
+	}
+	rules = append(rules, []string{"ct", "state", "established,related", "accept"})
+
+	for _, cidr := range extra {
+		fam, ok := ValidCIDR(cidr)
+		if !ok {
+			skipped = append(skipped, cidr)
+			continue
+		}
+		if fam == "ip" {
+			rules = append(rules, emit("ip", "saddr", sandboxSubnet, "ip", "daddr", cidr))
+		} else {
+			// Guests have no IPv6 route today (the masquerade is v4-only) and
+			// there is no IPv6 sandbox subnet to source-qualify against, so an
+			// IPv6 extra is destination-only. Forward hook only, so it still
+			// cannot affect host-originated traffic.
+			rules = append(rules, emit("ip6", "daddr", cidr))
+		}
+	}
+	return rules, skipped
+}
+
+// ValidCIDR reports the address family ("ip"/"ip6") of an operator-supplied
+// CIDR and whether it is safe to splice into an nft command line.
+//
+// nft joins its argv into one buffer and re-parses it, so a value carrying a
+// space or a `;` executes additional statements AS ROOT. Same three-axis
+// reasoning as apps/api/src/api/egressCidr.ts: parse it, character-class it,
+// and require it canonical (no host bits, which nft would silently rewrite).
+func ValidCIDR(cidr string) (string, bool) {
+	if cidr == "" || strings.ContainsAny(cidr, " \t\r\n;{}\"'\\`$&|<>()*?!#") {
+		return "", false
+	}
+	ip, ipnet, err := net.ParseCIDR(cidr)
+	if err != nil || ipnet == nil {
+		return "", false
+	}
+	if !ip.Equal(ipnet.IP) {
+		return "", false
+	}
+	if ip.To4() != nil {
+		if !v4CidrRe.MatchString(cidr) {
+			return "", false
+		}
+		return "ip", true
+	}
+	if !v6CidrRe.MatchString(cidr) {
+		return "", false
+	}
+	return "ip6", true
+}
+
+// NormalizeRule makes a rule nft printed back comparable to a rule we built.
+// nft rewrites what it echoes: counters gain live packet/byte values, /32 and
+// /128 prefixes are dropped, set braces and whitespace are re-flowed. Both
+// sides go through this so steady state compares equal and the periodic
+// re-apply is a no-op instead of a flush-and-rebuild every 60s (which would
+// leave a real window, every minute, with no guard installed).
+func NormalizeRule(s string) string {
+	if i := strings.Index(s, "# handle "); i >= 0 {
+		s = s[:i]
+	}
+	s = counterRe.ReplaceAllString(s, "counter")
+	s = strings.NewReplacer("{", "", "}", "").Replace(s)
+	// nft prints anonymous sets as "{ established, related }"; we build them as
+	// "established,related". Collapse the padding around commas so both spell
+	// the same thing.
+	for _, pad := range []string{" ,", ", "} {
+		for strings.Contains(s, pad) {
+			s = strings.ReplaceAll(s, pad, ",")
+		}
+	}
+	fields := strings.Fields(s)
+	for i, f := range fields {
+		f = strings.TrimSuffix(f, ",")
+		f = strings.TrimSuffix(f, "/32")
+		f = strings.TrimSuffix(f, "/128")
+		fields[i] = f
+	}
+	return strings.Join(fields, " ")
+}
+
+// NormalizeRules is NormalizeRule over a built rule set.
+func NormalizeRules(rules [][]string) []string {
+	out := make([]string, len(rules))
+	for i, r := range rules {
+		out[i] = NormalizeRule(strings.Join(r, " "))
+	}
+	return out
+}
+
+// Document renders the guard chain as a standalone nft document, the same rule
+// set Rules() produces. It exists so CI can feed the exact ruleset to
+// `nft --check -f -` on a Linux runner: that is the only thing that proves nft
+// accepts a second forward base chain at this priority in the same table.
+// The host-agent itself programs rules one at a time (see egress.go) so it can
+// do list-compare-repair instead of a flush-rebuild.
+func Document(mode, sandboxSubnet string, extra []string) string {
+	rules, _ := Rules(mode, sandboxSubnet, extra)
+	var b strings.Builder
+	b.WriteString("table inet platinum_filter {\n")
+	b.WriteString("\tchain " + ChainName + " {\n")
+	b.WriteString("\t\ttype filter hook forward priority -10; policy accept;\n")
+	for _, r := range rules {
+		b.WriteString("\t\t" + strings.Join(r, " ") + "\n")
+	}
+	b.WriteString("\t}\n}\n")
+	return b.String()
+}

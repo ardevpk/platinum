@@ -129,6 +129,8 @@ The policy filters outbound traffic by CIDR. There is no port granularity. The s
 
 Caveat: the egress policy is not a hard security boundary. A malicious process in the sandbox can spoof its source IP to evade the rules.
 
+`169.254.0.0/16` (and its IPv6 equivalents) is handled host-wide on the forward path, before any per-sandbox policy is evaluated. Unlike the per-sandbox rules, that guard matches on destination only, so it cannot be evaded by spoofing the source address. Keeping `169.254.169.254/32` in your own policy is harmless and still recommended as defense in depth. Operators can extend the host-wide list with `PT_EGRESS_BLOCK_CIDRS` in `/etc/platinum/host.env` (comma-separated CIDRs): worth adding `168.63.129.16/32` on Azure and `100.100.100.200/32` on Alibaba, since those are ordinary routable addresses the link-local range does not cover.
+
 ```ts
 await sbx.setEgressPolicy({ mode: "allow", cidrs: ["10.0.0.0/8", "169.254.169.254/32"] });
 ```

@@ -8,7 +8,8 @@
 // healing: when the path recovers, the next probe flips it back and the host
 // returns to the pool — no manual cordon/uncordon.
 
-import { db } from './db/client';
+// Timer-driven loop: uses the reserved control pool, not the request pool.
+import { dbControl as db } from './db/client';
 import { hosts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { probeHostProxy, lastHostProbeError } from './invmAgent';

@@ -41,6 +41,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clearSSHKeys bool) (any, error) {
@@ -269,9 +271,16 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		tapName = fmt.Sprintf("pt-fork-%d", ipOct)
 		mac = newMac
 		ip = newIP
-		if err := setupTAP(tapName, mac); err != nil {
+		if err := setupTAP(tapName, mac, ip); err != nil {
 			releaseIP(ipOct)
 			return "", fmt.Errorf("clone setupTAP: %w", err)
+		}
+		// The fork comes up holding the SNAPSHOT's baked address and only moves
+		// to its own after the reconfigure_net below, so bind the baked pair too
+		// or every frame it sends in that window is dropped as spoofed. The
+		// reconcile pass drops the baked entry once truth says otherwise.
+		if bakedIP, _, ok := l2iso.MACToIP(oldMac); ok {
+			addTapBindings(tapName, l2iso.Binding{IP: bakedIP, MAC: oldMac})
 		}
 		// 1) reflink the parent rootfs (CoW — instant on XFS reflink=1)
 		cloneRootfs := filepath.Join(jailDir, "rootfs.ext4")
@@ -332,22 +341,30 @@ func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, source
 		}
 		if len(cfg.Net) > 0 {
 			tapName, mac = cfg.Net[0].Tap, cfg.Net[0].Mac
+			// Derive the IP from the MAC BEFORE the TAP exists: setupTAP binds
+			// the pair into the anti-spoof sets, so it needs the address. A MAC
+			// that does not decode (not one allocIP minted) leaves ip empty; the
+			// TAP is then created unbound and the coverage check in
+			// reconcileL2Sets keeps anti-spoof disarmed rather than blackholing
+			// it.
+			var decoded bool
+			ip, ipOct, decoded = l2iso.MACToIP(mac)
+			if !decoded {
+				log.Printf("[host-agent] WARN restore %s: MAC %q does not decode to a pool IP; TAP left unbound", sandboxID, mac)
+			}
 			teardownTAP(tapName)
-			if err := setupTAP(tapName, mac); err != nil {
+			if err := setupTAP(tapName, mac, ip); err != nil {
 				return "", fmt.Errorf("setupTAP %s: %w", tapName, err)
 			}
-			var hi, lo int
-			fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi)
-			fmt.Sscanf(mac[len(mac)-2:], "%x", &lo)
-			ip = fmt.Sprintf("10.42.%d.%d", hi, lo)
-			ipOct = (hi << 8) | lo
-			ipMu.Lock()
-			collided := usedIPs[ipOct]
-			usedIPs[ipOct] = true
-			ipMu.Unlock()
-			if collided {
-				teardownTAP(tapName)
-				return "", fmt.Errorf("ip collision: %s already in use on this host (bridge would conflict)", ip)
+			if decoded {
+				ipMu.Lock()
+				collided := usedIPs[ipOct]
+				usedIPs[ipOct] = true
+				ipMu.Unlock()
+				if collided {
+					teardownTAP(tapName)
+					return "", fmt.Errorf("ip collision: %s already in use on this host (bridge would conflict)", ip)
+				}
 			}
 		}
 		// Release the TAP + IP reserved just above on any error return below. The
@@ -886,7 +903,15 @@ func restoreClone(sandboxID, templateName string, cpu, ramMb int, envVars map[st
 	// unique IP — no baked-IP collision window ever exists on the bridge.
 	// verifyGuestOnIP below forces ARP resolution of newIP (the guest's gratuitous
 	// ARP from reconfigure_net fired while detached, so the host re-resolves here).
-	if err := attachTAPBridge(tapName); err != nil {
+	// Bind the new pair AND the snapshot's baked pair: reconfigure_net has
+	// replied but the guest flushes and re-adds its address asynchronously, so
+	// the frames verifyGuestOnIP is about to provoke may still carry the baked
+	// source. See attachTAPBridge.
+	binds := []l2iso.Binding{{IP: newIP, MAC: newMac}}
+	if bakedIP, _, ok := l2iso.MACToIP(meta.GuestMac); ok {
+		binds = append(binds, l2iso.Binding{IP: bakedIP, MAC: meta.GuestMac})
+	}
+	if err := attachTAPBridge(tapName, binds...); err != nil {
 		stopVM(sandboxID)
 		return "", fmt.Errorf("attach tap to bridge: %w", err)
 	}
