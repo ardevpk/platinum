@@ -232,6 +232,36 @@ func TestCoreCharNodePolicy(t *testing.T) {
 	}
 }
 
+// TestDevIsDevtmpfsGuard fences the /dev-corruption backstop: /dev must be
+// asserted to be a real devtmpfs mount (the DEVTMPFS_MAGIC constant), wired into
+// the guard, and heal-and-WARN only (captured to Better Stack, never quarantine —
+// a shadowed /dev, e.g. a leaked builder bind, is not safely auto-repairable
+// mid-flight and quarantine-flapping helps no one). Any regression that drops the
+// check, mis-sets the magic, or turns it into a readiness gate tips this red.
+func TestDevIsDevtmpfsGuard(t *testing.T) {
+	src := capabilitiesSrc(t)
+	if !strings.Contains(src, "assertDevIsDevtmpfs()") {
+		t.Fatal("verifyRuntimeCapabilities must call assertDevIsDevtmpfs() — a /dev shadowed by a leaked bind would go undetected otherwise (the /dev-corruption class)")
+	}
+	// The kernel-fixed devtmpfs magic. A wrong value makes a healthy /dev look
+	// wrong (false alarm) or a shadowed one look fine (missed detection).
+	if devtmpfsMagic != 0x1373 {
+		t.Fatalf("devtmpfsMagic = %#x; want 0x1373 (DEVTMPFS_MAGIC from <linux/magic.h>)", devtmpfsMagic)
+	}
+	if !strings.Contains(src, `syscall.Statfs("/dev"`) {
+		t.Fatal("assertDevIsDevtmpfs must statfs /dev to read its f_type — a Stat alone can't tell devtmpfs from a bind-shadow")
+	}
+	// Must surface to Better Stack (captureErr with the dev-fs-guard tag).
+	if !strings.Contains(src, `captureErr(err, "dev-fs-guard"`) {
+		t.Fatal("a non-devtmpfs /dev must surface to Better Stack (captureErr with dev-fs-guard tag)")
+	}
+	// Must NOT gate readiness: assertDevIsDevtmpfs returns nothing and is called
+	// as a bare statement, never `if err := … ; err != nil { return }`.
+	if strings.Contains(src, "if err := assertDevIsDevtmpfs()") {
+		t.Fatal("assertDevIsDevtmpfs must NOT gate readiness — a shadowed /dev warns, never quarantines (not safely auto-repairable mid-flight)")
+	}
+}
+
 // TestEnsureDevNodeHealLive actually exercises the mknod-heal on a temp path (NOT
 // a real /dev node — safe, isolated). Root-gated: mknod needs CAP_MKNOD. Proves
 // the three heal transitions the guard depends on:
