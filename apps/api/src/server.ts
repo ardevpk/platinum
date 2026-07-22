@@ -1405,6 +1405,11 @@ const server = Bun.serve({
   // Default is 10 s — that was killing the panel's audit / billing requests while
   // they waited on a Postgres connection during reconciler churn. 60 s gives the
   // pool room to recover under a hot panel.
+  // Second consumer, added later: this value is also the sandbox preview
+  // proxy's effective upstream deadline. Bun aborts req.signal at
+  // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
+  // that abort instead of running its own timer. Retuning this number for API
+  // reasons moves that bound too.
   idleTimeout: 60,
   // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
   // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
@@ -1480,7 +1485,9 @@ const server = Bun.serve({
           const ok = srv.upgrade(req, { data: r.data as any });
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
-        return proxySandboxRequest(mappedReq);
+        // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
+        // (see the notes above), and the signal is what bounds the upstream forward.
+        return proxySandboxRequest(mappedReq, req.signal);
       }
     }
 
@@ -1510,7 +1517,9 @@ const server = Bun.serve({
           const ok = srv.upgrade(req, { data: r.data as any });
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
-        return proxySandboxRequest(reqWithPeer);
+        // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
+        // (see the notes above), and the signal is what bounds the upstream forward.
+        return proxySandboxRequest(reqWithPeer, req.signal);
       }
     }
 
