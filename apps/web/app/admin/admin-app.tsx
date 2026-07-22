@@ -767,21 +767,38 @@ const HostStoragePanel = ({ host }) => {
   if (!du || !du.fsTotalBytes) {
     return html`<div class="text-[10px] text-zinc-600 mt-2">storage breakdown not reported yet (host-agent < 30 s post-restart, or older version)</div>`;
   }
-  // "Used by Platinum" = sum of category bytes. System overhead = whatever
-  // else fills the FS (Linux OS, /opt/platinum, /var/log, etc.) Calculated
-  // as (totalUsed - sumOfCategories), floored at 0.
+  // AUTHORITATIVE total = real statvfs used (fsTotal - fsAvail). This is the
+  // ONLY honest disk figure and is always ≤ capacity by definition.
+  //
+  // Per-category `bytes` are host-agent `du`-per-dir sizes = LOGICAL/apparent
+  // bytes. Every per-sandbox rootfs.ext4 is `cp --reflink`'d from the shared
+  // cas-chunks store, so the same physical blocks are counted 2–3× across the
+  // vms/cas-chunks/templates categories. Their sum (catSum) therefore routinely
+  // EXCEEDS the real disk (observed 6.5T vms + 2.8T cas + 1.7T tpl on a 6.8T
+  // disk). We must NOT present that sum as if it composed the disk.
+  //
+  // Honest presentation: headline = real statvfs used/total (below). The
+  // per-category bars are explicitly labelled "logical (reflink-shared)" and
+  // scaled against the CATEGORY SUM (not disk capacity) so the bar shows the
+  // relative composition of the logical footprint without ever implying the
+  // categories fit inside the disk. No fabricated "other" residual — it was
+  // meaningless once categories are logical (catSum can already exceed used).
   const totalUsed = du.fsTotalBytes - du.fsAvailBytes;
   const cats = du.categories ?? [];
   const catSum = cats.reduce((s, c) => s + (c.bytes || 0), 0);
-  const other = Math.max(0, totalUsed - catSum);
-  const total = du.fsTotalBytes || 1;  // avoid divide-by-zero on a freshly-mounted host
+  const logicalExceedsDisk = catSum > totalUsed;
+  // Bar denominator: the logical category sum (so segments sum to 100% of the
+  // logical footprint, never overflowing). Guard divide-by-zero on a fresh host.
+  const barTotal = catSum || 1;
 
-  // Build the segments for the stacked bar in display order.
+  // Build the segments for the stacked bar in display order. No synthetic
+  // "other" — the honest system-overhead figure lives in the headline gap
+  // (real used − catSum can be negative under reflink, so it's not a segment).
   const segments = cats.map((c, i) => ({
     name: c.name, bytes: c.bytes || 0, count: c.count || 0,
     cls: STORAGE_COLORS[i % STORAGE_COLORS.length],
     txt: STORAGE_TEXT[i % STORAGE_TEXT.length],
-  })).concat([{ name: 'other', bytes: other, count: 0, cls: 'bg-zinc-600', txt: 'text-zinc-400' }]);
+  }));
 
   const renderDetail = (name) => {
     if (name === 'templates')  return html`<${StorageTemplatesDetail} host=${host} />`;
@@ -793,10 +810,10 @@ const HostStoragePanel = ({ host }) => {
     if (!seg) return null;
     return html`
       <div class="px-3 py-1.5 space-y-0.5 text-[10px]">
-        <div class="flex justify-between"><span class="text-zinc-500">bytes</span><span class="text-zinc-300 tabular-nums">${fmtBytes(seg.bytes)}</span></div>
+        <div class="flex justify-between"><span class="text-zinc-500">logical bytes</span><span class="text-zinc-300 tabular-nums">${fmtBytes(seg.bytes)}</span></div>
         ${seg.count ? html`<div class="flex justify-between"><span class="text-zinc-500">files</span><span class="text-zinc-300 tabular-nums">${seg.count.toLocaleString()}</span></div>` : null}
-        ${name === 'other'   ? html`<div class="text-zinc-600">space used by the OS + non-platinum data (Linux, /opt/platinum, /var/log, swap, …)</div>` : null}
-        ${name === 'vms'        ? html`<div class="text-zinc-600">per-compute-unit disk. XFS reflinks: most of these bytes are shared with templates/${"<"}id${">"}/rootfs.ext4.</div>` : null}
+        <div class="text-zinc-600">apparent (du) size — reflink-shared blocks are counted here AND in their source category, so this over-states the disk it actually occupies.</div>
+        ${name === 'vms'        ? html`<div class="text-zinc-600">per-compute-unit disk. XFS reflinks: most of these bytes are shared with templates/${"<"}id${">"}/rootfs.ext4 — physically near-zero unique.</div>` : null}
         ${name === 'snapshots'  ? html`<div class="text-zinc-600">cloud-hypervisor memory snapshots + manifest files per snapshotted compute unit.</div>` : null}
         ${name === 'volumes'    ? html`<div class="text-zinc-600">long-lived attached volumes (per-org persistent disks).</div>` : null}
         ${name === 'builds'     ? html`<div class="text-zinc-600">template build scratch + the invm-agent binary shipped by install.sh.</div>` : null}
@@ -806,19 +823,27 @@ const HostStoragePanel = ({ host }) => {
 
   return html`
     <div class="mt-3 border-t border-zinc-900 pt-3 space-y-2">
-      <!-- Header: "Macintosh HD ... GB of ... GB used" -->
+      <!-- Header: AUTHORITATIVE real-disk figure (statvfs). Always ≤ capacity. -->
       <div class="flex items-center justify-between text-[10px]">
         <span class="text-zinc-500">storage <span class="text-zinc-600">(${du.dataRoot})</span></span>
-        <span class="text-zinc-300 tabular-nums">${fmtBytes(totalUsed)} of ${fmtBytes(du.fsTotalBytes)} used</span>
+        <span class="text-zinc-300 tabular-nums">${fmtBytes(totalUsed)} of ${fmtBytes(du.fsTotalBytes)} used <span class="text-zinc-600">(df)</span></span>
       </div>
 
-      <!-- Stacked bar -->
+      <!-- Logical-breakdown sub-label: the per-category bars below are du-apparent
+           (reflink-shared) bytes, NOT physical — they can sum past the disk. -->
+      <div class="flex items-center justify-between text-[9px] text-zinc-600">
+        <span>by category — logical, reflink-shared</span>
+        <span class="tabular-nums">${fmtBytes(catSum)} apparent${logicalExceedsDisk ? html` · <span class="text-amber-600/80">${(catSum / (totalUsed || 1)).toFixed(1)}× disk (shared blocks counted 2–3×)</span>` : null}</span>
+      </div>
+
+      <!-- Stacked bar — scaled to the CATEGORY SUM (logical), so it never overflows
+           and shows composition of the logical footprint, not fit-inside-disk. -->
       <div class="flex h-2 w-full overflow-hidden bg-zinc-900">
         ${segments.filter(s => s.bytes > 0).map(s => html`
           <div key=${s.name}
                class=${`${s.cls} hover:brightness-125 cursor-pointer transition`}
-               style=${{ width: `${Math.max(0.5, (s.bytes / total) * 100)}%` }}
-               title=${`${s.name}: ${fmtBytes(s.bytes)} (${((s.bytes / total) * 100).toFixed(1)}%)`}
+               style=${{ width: `${Math.max(0.5, (s.bytes / barTotal) * 100)}%` }}
+               title=${`${s.name}: ${fmtBytes(s.bytes)} logical (${((s.bytes / barTotal) * 100).toFixed(1)}% of category sum)`}
                onClick=${() => setExpanded(expanded === s.name ? null : s.name)} />`)}
       </div>
 
