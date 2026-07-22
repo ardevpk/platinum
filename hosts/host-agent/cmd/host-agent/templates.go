@@ -68,6 +68,62 @@ func redactSecrets(s string) string {
 	return s
 }
 
+// derivePhase maps a slab of recent build output to a coarse, human phase label
+// so the UI can show "Installing pip packages" instead of just a wall of logs.
+// Keyword match on the LATEST chunk — order matters (later, more-specific phases
+// win over earlier ones when a chunk spans a transition). Returns "" when nothing
+// recognisable is in the chunk, so the CP keeps the previous phase (COALESCE).
+func derivePhase(chunk string) string {
+	s := strings.ToLower(chunk)
+	switch {
+	case strings.Contains(s, "boot-test") || strings.Contains(s, "boot test") || strings.Contains(s, "waitguestready"):
+		return "Boot-testing the image"
+	case strings.Contains(s, "mkfs.ext4") || strings.Contains(s, "baking") || strings.Contains(s, "template-from-docker") || strings.Contains(s, "installing rootfs"):
+		return "Baking rootfs"
+	case strings.Contains(s, "pip install") || strings.Contains(s, "collecting ") || strings.Contains(s, "downloading ") && strings.Contains(s, ".whl"):
+		return "Installing pip packages"
+	case strings.Contains(s, "pnpm") || strings.Contains(s, "npm install") || strings.Contains(s, "yarn install") || strings.Contains(s, "added ") && strings.Contains(s, "packages"):
+		return "Installing node packages"
+	case strings.Contains(s, "get:") || strings.Contains(s, "apt-get") || strings.Contains(s, "unpacking ") || strings.Contains(s, "setting up "):
+		return "Installing apt packages"
+	case strings.Contains(s, "opencode") || strings.Contains(s, "warming"):
+		return "Warming OpenCode"
+	case strings.Contains(s, "git clone") || strings.Contains(s, "cloning into") || strings.Contains(s, "nixpacks"):
+		return "Fetching source"
+	case strings.Contains(s, "pulling ") || strings.Contains(s, "copying blob") || strings.Contains(s, "copying config") || strings.Contains(s, "trying to pull"):
+		return "Pulling base image"
+	case strings.Contains(s, "step ") && strings.Contains(s, "/") || strings.Contains(s, "run "):
+		return "Building image"
+	}
+	return ""
+}
+
+// buildLogSink returns a func that streams redacted build output to the CP's
+// incremental /build-logs endpoint as it's produced, tagging each chunk with the
+// derived phase. Rate/coalesce is handled upstream (runLowPrioBuildTemplate's
+// 1.5s ticker); this just redacts, derives phase, and POSTs. Best-effort — any
+// error is swallowed so a flaky CP link can NEVER affect the build itself; the
+// authoritative buildLogs still lands at /commands/complete. Returns nil (no
+// streaming) when templateID is empty.
+func buildLogSink(templateID string) func([]byte) {
+	if templateID == "" {
+		return nil
+	}
+	return func(chunk []byte) {
+		if len(chunk) == 0 {
+			return
+		}
+		red := redactSecrets(string(chunk))
+		body := map[string]any{"templateId": templateID, "chunk": red}
+		if ph := derivePhase(red); ph != "" {
+			body["phase"] = ph
+		}
+		// Short timeout: a stuck POST must not pile up behind the ticker. Errors
+		// are non-fatal (final logs come via /commands/complete).
+		_ = postJSONTimeout(fmt.Sprintf("/internal/hosts/%s/build-logs", hostID), body, nil, 5*time.Second)
+	}
+}
+
 // maybeChunkUpload pushes the freshly-built rootfs into chunked content-
 // addressed storage on S3 so other hosts can spawn from this template
 // without it being pinned here. Best-effort: if S3 isn't configured, or
@@ -196,7 +252,8 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...). Forward
 	// the env var so the script picks up a custom location if set.
 	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	out, err := runLowPrioBuild(cmd)
+	// Stream output live + register the pgroup under templateID so it can be cancelled.
+	out, err := runLowPrioBuildTemplate(templateID, buildLogSink(templateID), cmd)
 	logs := redactSecrets(string(out))
 	// Trim to last ~32 KiB so the row insertion in Postgres doesn't fight a giant JSON payload.
 	if len(logs) > 32*1024 {
@@ -303,8 +360,9 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// Idle-class I/O (see lowPrioBuildCommand): podman's layer extraction + overlay
 	// writes must not starve a co-resident guest boot's disk I/O.
 	args := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "--no-cache=false", work)...))
+	sink := buildLogSink(templateID)
 	bcmd := lowPrioBuildCommand(args...)
-	bout, berr := runLowPrioBuild(bcmd)
+	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
 	logs := redactSecrets(dockerfile + "\n\n---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -340,7 +398,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	sargs = maybeSudo(sargs)
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	sout, serr := runLowPrioBuild(scmd)
+	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
@@ -394,9 +452,10 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if err := os.MkdirAll(ctxDir, 0755); err != nil {
 		return "", err
 	}
+	sink := buildLogSink(templateID)
 	// Idle-class I/O: extracting a large build context (baked binaries) is heavy
 	// disk write that must not starve a co-resident guest boot (lowPrioBuildCommand).
-	if out, err := runLowPrioBuild(lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir)); err != nil {
+	if out, err := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir)); err != nil {
 		return string(out), fmt.Errorf("extract build context: %w: %s", err, out)
 	}
 
@@ -412,7 +471,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
 	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir)...))
 	bcmd := lowPrioBuildCommand(bargs...)
-	bout, berr := runLowPrioBuild(bcmd)
+	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
 	logs := redactSecrets("---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -448,7 +507,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	sargs = maybeSudo(sargs)
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	sout, serr := runLowPrioBuild(scmd)
+	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
@@ -506,10 +565,11 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		cloneArgs = append(cloneArgs, "--branch", ref)
 	}
 	cloneArgs = append(cloneArgs, cloneURL, repoDir)
+	sink := buildLogSink(templateID)
 	// GIT_TERMINAL_PROMPT=0: never hang waiting for credentials on a private repo.
 	ccmd := lowPrioBuildCommand(cloneArgs...)
 	ccmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	cout, cerr := runLowPrioBuild(ccmd)
+	cout, cerr := runLowPrioBuildTemplate(templateID, sink, ccmd)
 	logs := redact("---- git clone (" + repo + ") ----\n" + string(cout))
 	if cerr != nil {
 		return logs, fmt.Errorf("git clone failed (private repo without/with a bad token, or ref missing): %w", cerr)
@@ -552,7 +612,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		}
 		// --out writes .nixpacks/Dockerfile + assets without building (podman does
 		// the actual build below, so no docker/podman conflict).
-		nout, nxerr := runLowPrioBuild(lowPrioBuildCommand(nixpacks, "build", appDir, "--out", appDir))
+		nout, nxerr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(nixpacks, "build", appDir, "--out", appDir))
 		logs += "\n---- nixpacks (framework detect) ----\n" + redactSecrets(string(nout))
 		if nxerr != nil {
 			return logs, fmt.Errorf("nixpacks generate: %w", nxerr)
@@ -568,7 +628,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	localTag := "aec-build/" + name + ":" + ulidShort()
 	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
 	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, buildCtx)...))
-	bout, berr := runLowPrioBuild(lowPrioBuildCommand(bargs...))
+	bout, berr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(bargs...))
 	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
@@ -599,7 +659,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...))
 	scmd := lowPrioBuildCommand(sargs...)
 	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
-	sout, serr := runLowPrioBuild(scmd)
+	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
 		logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
