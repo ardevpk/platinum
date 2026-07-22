@@ -59,8 +59,8 @@ function Picker({
   label: string; unit: string; opts: number[]; value: number; onChange: (v: number) => void;
 }) {
   return (
-    <div className="flex items-center gap-5">
-      <div className="text-[10px] uppercase tracking-[0.18em] w-[46px] shrink-0" style={{ color: 'var(--pt-400)' }}>{label}</div>
+    <div>
+      <div className="text-[10px] uppercase tracking-[0.18em] mb-2.5" style={{ color: 'var(--pt-400)' }}>{label}</div>
       <div className="flex">
         {opts.map((o) => (
           <button
@@ -125,7 +125,7 @@ export default function Economics() {
     <div style={{ maxWidth: 880 }}>
       <div className="pt-frame">
         {/* spec — one sandbox */}
-        <div className="flex flex-col gap-3.5 px-6 py-6 pt-frame-b">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-x-7 gap-y-6 px-6 py-6 pt-frame-b">
           <Picker label="vCPU" unit="" opts={CPU_OPTS} value={cpu} onChange={setCpu} />
           <Picker label="RAM" unit="GB" opts={RAM_OPTS} value={ram} onChange={setRam} />
           <Picker label="Disk" unit="GB" opts={DISK_OPTS} value={disk} onChange={setDisk} />
