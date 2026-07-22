@@ -882,10 +882,6 @@ func main() {
 		}
 	}()
 	initGPUPool()
-	// Re-reserve the GPUs live and paused VMs still hold. Must follow
-	// initGPUPool and must precede pollLoop, or a spawn could be handed a
-	// device another sandbox is using.
-	recoverGPUReservations()
 
 	// 2. Vsock-RPC HTTPS proxy. Lets a control plane on a different machine
 	//    reach the per-sandbox vsock socket (which is a unix path on THIS
@@ -1529,7 +1525,6 @@ func reapStaleVM(sandboxID string) {
 	if hadGpus {
 		releaseGPUs(bdfs)
 	}
-	clearGPUMarker(sandboxID)
 	_ = os.RemoveAll(v.jailDir)
 }
 
@@ -3264,7 +3259,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// VFIO GPU passthrough: pass `gpus` PCI devices from the host's vfio-pci
 	// bound pool (detectGPUs() at register time). CH gets `--device path=/sys/bus/...`.
 	if gpus > 0 {
-		assigned := claimGPUs(sandboxID, gpus)
+		assigned := claimGPUs(gpus)
 		if len(assigned) < gpus {
 			releaseGPUs(assigned)
 			teardownTAP(tapName)
@@ -3278,9 +3273,6 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 		vmGpuAssignmentsMu.Lock()
 		vmGpuAssignments[sandboxID] = assigned
 		vmGpuAssignmentsMu.Unlock()
-		// Durable copy, written before CH starts: a crash in the window
-		// between here and tracking still leaves a recoverable record.
-		writeGPUMarker(sandboxID, assigned)
 	}
 	cmd := launchCH(sandboxID, cpu, ramMb, args)
 	chLog := openLogShared(jailDir, "ch.log")
@@ -3297,9 +3289,6 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 			delete(vmGpuAssignments, sandboxID)
 		}
 		vmGpuAssignmentsMu.Unlock()
-		// The jailDir is NOT removed on this path, so the marker has to go
-		// explicitly or it would be re-adopted after a restart.
-		clearGPUMarker(sandboxID)
 		teardownTAP(tapName)
 		releaseIP(ipOct)
 		return "", fmt.Errorf("ch start: %w", err)
@@ -3450,7 +3439,6 @@ func releaseDeadVM(sandboxID, who string) {
 			delete(vmGpuAssignments, sandboxID)
 		}
 		vmGpuAssignmentsMu.Unlock()
-		clearGPUMarker(sandboxID)
 	}
 
 	// If a cold-boot retry is mid-flight for this sandbox, DON'T publish
@@ -3743,8 +3731,6 @@ func teardownVM(sandboxID string, keepDisk bool) {
 		delete(vmGpuAssignments, sandboxID)
 	}
 	vmGpuAssignmentsMu.Unlock()
-	// Explicit, so the marker is gone independent of the RemoveAll below.
-	clearGPUMarker(sandboxID)
 	_ = os.RemoveAll(v.jailDir)
 	log.Printf("[host-agent] sandbox %s stopped (released ip=%s tap=%s)", sandboxID, v.ip, v.tapName)
 }
