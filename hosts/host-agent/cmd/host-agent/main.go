@@ -35,6 +35,7 @@ import (
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/bootwatch"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/family"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
@@ -706,6 +707,13 @@ func main() {
 			sweepOrphanCH()
 		}
 	}()
+	// 1.62. Re-probe VMs that recoverRunningVMs could not reach but which are
+	// provably alive. All retrying happens here, off the startup path, so the
+	// boot-time recovery keeps its 2 s-per-VM budget.
+	go func() {
+		defer guard("pendingRecovery")
+		pendingRetryLoop(ctx)
+	}()
 	// 1.65. Ensure the virtio-net RX-stall keepalive runs in EVERY local guest
 	// (see startGuestNetKeepalive). restoreClone/restoreVM launch it for VMs we
 	// boot, but this also covers spares restored before it shipped and re-launches
@@ -1111,6 +1119,19 @@ func heartbeatLoop(ctx context.Context) {
 				inMap[id] = struct{}{}
 			}
 			vmsMu.Unlock()
+			// VMs held for re-adoption are alive and this host owns them, so
+			// they must be advertised too. Without this the control plane
+			// flips them to failed-start, releases their capacity, and then
+			// hands them back as stale, which reaps the very VMs recovery
+			// just spared. Deletion authority is unaffected: a genuinely
+			// deleted sandbox is still returned as stale and still reaped.
+			for _, id := range pendingIDs() {
+				if _, dup := inMap[id]; dup {
+					continue
+				}
+				owned = append(owned, id)
+				inMap[id] = struct{}{}
+			}
 			body := map[string]any{"ownedSandboxes": owned}
 			// Stamp the snapshot-compatibility family on every heartbeat. The
 			// register-time field is the canonical source on bootstrap; this
@@ -1397,6 +1418,18 @@ func reapStaleVM(sandboxID string) {
 	}
 	vmsMu.Unlock()
 	if !ok {
+		// Held for re-adoption and the control plane says it is gone (the row
+		// was deleted while this agent was down). The CP is the authority on
+		// deletion, so take it down now instead of waiting out the retry
+		// budget. forceKillWedgedCHFromDisk kills every CH on the jail, tears
+		// down the TAP and releases the IP.
+		if p := dropPending(sandboxID); p != nil {
+			log.Printf("[host-agent] reapStaleVM: %s was held for recovery retry; force-killing", sandboxID)
+			forceKillWedgedCHFromDisk(sandboxID)
+			if p.ipOct != 0 {
+				releaseIP(p.ipOct)
+			}
+		}
 		return
 	}
 	// Kill the CH process associated with this api.sock
@@ -3311,26 +3344,13 @@ func watchCHByPid(sandboxID string, pid int) {
 // findCHPidForSock returns the cloud-hypervisor PID serving the given api.sock,
 // or 0. Used to attach a death-watcher to a recovered VM (entryFromDisk rebuilds
 // the entry from ch-remote, not from a child Cmd, so there's no PID otherwise).
+//
+// The scan itself lives in scanCHProcs (recovery_pending.go), which also tells
+// callers apart "no such process" from "could not read /proc". Callers that
+// must not mistake the second for the first use chPidForSock directly.
 func findCHPidForSock(apiSock string) int {
-	ents, err := os.ReadDir("/proc")
-	if err != nil {
-		return 0
-	}
-	for _, e := range ents {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
-		if err != nil {
-			continue
-		}
-		s := string(b) // NUL-separated argv
-		if strings.Contains(s, "cloud-hypervisor") && strings.Contains(s, apiSock) {
-			return pid
-		}
-	}
-	return 0
+	pid, _ := chPidForSock(apiSock)
+	return pid
 }
 
 // releaseDeadVM — shared cleanup when a CH dies unexpectedly (child OR recovered).
@@ -3443,6 +3463,13 @@ func ulidShort() string {
 // cmd is left nil — we can't recover the os/exec.Cmd handle across restarts,
 // but normal ops (stop, exec, file bridge) don't need it.
 func entryFromDisk(sandboxID string) (*vmEntry, error) {
+	return entryFromDiskT(sandboxID, 2*time.Second)
+}
+
+// entryFromDiskT is entryFromDisk with an explicit probe budget. The startup
+// path keeps the 2 s default (see the incident note below); only the
+// background re-adoption loop, which blocks nothing, uses a longer one.
+func entryFromDiskT(sandboxID string, timeout time.Duration) (*vmEntry, error) {
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	apiSock := filepath.Join(jailDir, "api.sock")
 	if _, err := os.Stat(apiSock); err != nil {
@@ -3453,10 +3480,17 @@ func entryFromDisk(sandboxID string) (*vmEntry, error) {
 	// timeout the call hangs forever; recoverRunningVMs (which iterates) then
 	// hangs the entire main() before heartbeatLoop ever starts. Observed in
 	// vivo on h2: 3 956 jaildirs, one stuck CH, host-agent silent for 13 min.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "ch-remote", "--api-socket", apiSock, "info").Output()
 	if err != nil {
+		// The timeout note is for the LOG only. Nothing branches on the error
+		// class: the caller decides on proof of life, not on why the probe
+		// failed (the failure seen in prod on a healthy VM was a plain exit 1,
+		// not a timeout).
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("ch-remote info (VMM unresponsive after %s): %w", timeout, err)
+		}
 		return nil, fmt.Errorf("ch-remote info: %w", err)
 	}
 	var info struct {
@@ -3478,12 +3512,13 @@ func entryFromDisk(sandboxID string) (*vmEntry, error) {
 	}
 	tap := info.Config.Net[0].Tap
 	mac := info.Config.Net[0].Mac
-	var hi, lo int
-	if n, _ := fmt.Sscanf(mac[len(mac)-5:len(mac)-3], "%x", &hi); n == 0 {
-		return nil, fmt.Errorf("mac parse hi")
-	}
-	if n, _ := fmt.Sscanf(mac[len(mac)-2:], "%x", &lo); n == 0 {
-		return nil, fmt.Errorf("mac parse lo")
+	// Bounds: mac comes straight out of the hypervisor's JSON. A short or
+	// malformed value used to be sliced unchecked, and the panic landed in a
+	// recovery goroutine that has no defer guard(), taking the whole agent
+	// down. MACToOctets validates instead.
+	hi, lo, err := recovery.MACToOctets(mac)
+	if err != nil {
+		return nil, err
 	}
 	// Restore-provenance survives agent restarts via the on-disk marker
 	// (written by loadAndResume) — without this, a restarted agent would
@@ -3559,10 +3594,16 @@ func recoverRunningVMs() {
 	}
 	wg.Wait()
 	close(resCh)
-	recovered := 0
+	// One /proc walk for the whole batch. A failed probe is NOT proof that the
+	// VM is dead: only the absence of a hypervisor bound to its api.sock is.
+	sockIdx, procScanOK := scanCHProcs()
+	if !procScanOK {
+		log.Printf("[host-agent] recovery: /proc scan failed: holding every unprobed VM rather than assuming it is dead")
+	}
+	recovered, held := 0, 0
 	for r := range resCh {
 		if r.err != nil {
-			_ = os.Remove(filepath.Join(dataRoot, "vms", r.name, "api.sock"))
+			held += handleRecoveryFailure(r.name, r.err, sockIdx, procScanOK)
 			continue
 		}
 		trackVM(r.name, r.v)
@@ -3573,7 +3614,14 @@ func recoverRunningVMs() {
 		}
 		recovered++
 	}
+	// Keep this line first and unchanged: the deploy gate greps for it.
 	log.Printf("[host-agent] recovered %d in-flight VMs from disk", recovered)
+	if held > 0 {
+		log.Printf("[host-agent] %d VM(s) held for recovery retry (live CH, probe failed)", held)
+		if recovered == 0 {
+			log.Printf("[host-agent] WARNING: every recovery probe failed; suspect a ch-remote/CH-info incompatibility, not dead VMs")
+		}
+	}
 }
 
 func recoverOneFromDisk(sandboxID string) (*vmEntry, error) {

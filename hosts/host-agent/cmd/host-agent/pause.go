@@ -37,6 +37,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 )
 
 // errAlreadyStopped: pauseAndSave sentinel for "this sandbox isn't running on
@@ -519,18 +521,7 @@ func forceKillWedgedCHFromDisk(sandboxID string) {
 	var tap, ip string
 	if pid := findCHPidForSock(apiSock); pid > 0 {
 		if b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
-			for _, tok := range strings.Split(string(b), "\x00") {
-				if strings.HasPrefix(tok, "tap=") {
-					// tap=pt-tap-123,mac=… → take up to the first comma
-					tap = strings.SplitN(strings.TrimPrefix(tok, "tap="), ",", 2)[0]
-				}
-				// pt_ip lives inside the space-joined --cmdline token
-				for _, field := range strings.Fields(tok) {
-					if strings.HasPrefix(field, "pt_ip=") {
-						ip = strings.TrimPrefix(field, "pt_ip=")
-					}
-				}
-			}
+			tap, ip = recovery.ParseCHArgvTapIP(string(b))
 		}
 	}
 
