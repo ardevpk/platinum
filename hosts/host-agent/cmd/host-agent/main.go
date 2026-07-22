@@ -687,6 +687,21 @@ func main() {
 	// 1.5. Recover in-memory vms map for any CH process still alive on disk.
 	// Lets stop/exec/file ops keep working across host-agent restarts.
 	recoverRunningVMs()
+	// 1.52. PHASE B of cross-tenant isolation: seed the per-TAP anti-spoof sets
+	// from the VMs we just recovered, then arm the anti-spoof rules. This can
+	// only run HERE, never in the capability check: the check runs before
+	// recovery, so arming there would evaluate every already-running guest
+	// against an empty set and take the whole host off the network. It also
+	// self-disables whenever a bridge port is unaccounted for, so it can never
+	// blackhole a VM recovery could not reach. See l2iso.go.
+	ensureAntispoof()
+	go func() {
+		defer guard("ensureAntispoof")
+		t := time.NewTicker(60 * time.Second)
+		for range t.C {
+			ensureAntispoof()
+		}
+	}()
 	// 1.55. Reconcile orphaned in-flight commands. A restart (deploy host-roll)
 	// SIGKILLs any template build / archive / backup this agent was running — the
 	// subprocess dies (its agent-owned stdout pipe breaks → SIGPIPE) but nothing
@@ -3119,7 +3134,7 @@ func startVM(sandboxID string, cpu, ramMb, gpus, diskGb int, kernelPath, rootfsP
 	// change: loadAndResume reads the STORED meta.Tap and entryFromDisk reads the
 	// live CH config's tap, so already-running boxes keep their old masked names.
 	tapName := fmt.Sprintf("pt-tap-%d", vsockCid)
-	if err := setupTAP(tapName, mac); err != nil {
+	if err := setupTAP(tapName, mac, ip); err != nil {
 		releaseIP(ipOct)
 		return "", fmt.Errorf("setupTAP: %w", err)
 	}
