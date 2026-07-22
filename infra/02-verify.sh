@@ -100,5 +100,29 @@ fi
 # 11. nftables
 nft list table inet platinum_filter >/dev/null 2>&1 && ok "nftables platinum_filter loaded" || warn "nftables filter missing"
 
+# 12. Per-VM cgroup isolation. Without systemd-run + pt-vms.slice the host-agent
+# falls back to a bare exec: every Cloud Hypervisor process runs with no
+# MemoryMax/CPUQuota/TasksMax and lands in the agent's OWN cgroup
+# (system.slice/platinum-host-agent.service), so a guest OOM can kill the agent,
+# and per-VM cpu/mem telemetry (which globs pt-vms.slice/pt-vm-*.scope) vanishes.
+# Skipped for role=cp: a control-plane-only box has no slices and must not fail.
+# NOTE: the generated installer runs this LENIENT and at a stage BEFORE
+# host-install.sh installs the slice units, so it warns there by design.
+# platinum-host-agent.service has no ExecStartPre calling this script, so a
+# failing verify can never block the agent.
+if [ "$ROLE" != "cp" ]; then
+  command -v systemd-run >/dev/null 2>&1 \
+    && ok "systemd-run present" \
+    || err "systemd-run missing: host-agent runs VMs with NO cgroup caps"
+  systemctl show pt-vms.slice --property=LoadState 2>/dev/null | grep -q 'LoadState=loaded' \
+    && ok "pt-vms.slice loaded" \
+    || err "pt-vms.slice NOT loaded: VMs run uncapped (install infra/systemd/pt-vms.slice + systemctl daemon-reload)"
+  systemctl show pt-builds.slice --property=LoadState 2>/dev/null | grep -q 'LoadState=loaded' \
+    && ok "pt-builds.slice loaded" \
+    || warn "pt-builds.slice not loaded: builds keep nice/ionice only"
+else
+  ok "cgroup slice checks skipped (PT_VERIFY_ROLE=cp)"
+fi
+
 echo ""
 [ "$FAIL" -eq 0 ] && echo "✅ all critical checks passed" || { echo "❌ FAIL — fix above before continuing"; exit 1; }
