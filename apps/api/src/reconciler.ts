@@ -27,7 +27,9 @@
 //
 // Each pass is idempotent and logs what it changed.
 
-import { db } from './db/client';
+// Reserved control-loop pool: the reconciler is the loop whose delay turns a
+// request flood into 'hosts lost'. It must never queue behind request traffic.
+import { dbControl as db } from './db/client';
 import { sandboxes, hostCommands, volumes, hosts, auditEvents } from './db/schema';
 import { sql, eq, and } from 'drizzle-orm';
 import { regionScope } from './regionSql';
