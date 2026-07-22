@@ -5,10 +5,10 @@
 // Every answer is doc-grounded (billing.md, sandboxes.md, config REGISTRY,
 // DEPLOY.md) — no claims we don't ship.
 
-export const FAQ_ITEMS: { q: string; a: string; link?: { href: string; label: string } }[] = [
+export const FAQ_ITEMS: { q: string; a: string; links?: { href: string; label: string }[] }[] = [
   {
     q: 'What exactly is a Platinum sandbox?',
-    a: 'A real, hardware-isolated microVM — its own kernel, disk, and network, not a container. It boots in about 400 ms, and you drive it from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
+    a: 'A full microVM — its own kernel, disk, and network, hardware-isolated. That makes it a complete, ready-to-use VM, not a locked-down runtime: install packages, run daemons and long-lived processes, SSH in, expose ports, keep files — anything you can do with a VM, you can do here. It boots in about 400 ms, driven from the TypeScript or Python SDK, the pt CLI, the REST API, or the dashboard.',
   },
   {
     q: 'How does billing work?',
@@ -16,25 +16,28 @@ export const FAQ_ITEMS: { q: string; a: string; link?: { href: string; label: st
   },
   {
     q: 'How can it cost a third of the other sandbox clouds?',
-    a: 'Platinum is Kortix Web Services: this is the infrastructure that runs Kortix in production today, on our own capacity-packed bare metal. We pay for it anyway — productizing it means you get the same economics instead of a hyperscaler markup.',
+    a: 'Platinum is Kortix Web Services — the same play Amazon ran when AWS productized the infrastructure behind Amazon.com. This is the infrastructure that runs Kortix in production today, on our own capacity-packed bare metal. We pay for it anyway, so productizing it hands you our economics instead of a hyperscaler markup.',
   },
   {
     q: 'Can I migrate from my current provider?',
-    a: 'Yes — any Docker image becomes a bootable template, and the SDK shapes will feel familiar. We subsidize all migration costs and take over your existing contract when you move.',
-    link: { href: '/contact', label: 'Talk to us about migrating →' },
+    a: 'Yes. Coming from Daytona, the SDK is a drop-in: point it at Platinum with a Platinum API key — no code changes. From E2B, Modal, or anywhere else, any Docker image becomes a bootable template and the SDK shapes will feel familiar. We subsidize all migration costs and take over your existing contract when you move.',
+    links: [
+      { href: '/docs/sdk/daytona', label: 'Daytona drop-in docs →' },
+      { href: '/contact', label: 'Talk to us about migrating →' },
+    ],
   },
   {
     q: 'How big can a sandbox be — and how many can I run?',
-    a: 'Up to 16 vCPU, 32 GB RAM, and 100 GB disk per sandbox. Hundreds of concurrent sandboxes per org out of the box, and more by arrangement — the fleet is capacity-aware, not artificially capped.',
+    a: 'Up to 16 vCPU, 32 GB RAM, and 100 GB disk per sandbox by default — larger shapes are available on request. Hundreds of concurrent sandboxes per org out of the box, and more by arrangement — the fleet is capacity-aware, not artificially capped.',
   },
   {
     q: 'Do sandboxes keep their state?',
     a: 'Yes. Stop a sandbox and resume it later exactly where it was; snapshot a running box and fork identical copies on demand. Long-stopped sandboxes are archived to durable storage and resume from there — state is never silently deleted.',
   },
   {
-    q: 'Can I self-host Platinum?',
-    a: 'The platform is source-available on GitHub with a documented self-host path — control plane, host agent, and bootstrap scripts included. Run it on your own metal, or let us run it for you.',
-    link: { href: 'https://github.com/kortix-ai/platinum', label: 'github.com/kortix-ai/platinum →' },
+    q: 'Can I run Platinum on-prem?',
+    a: 'Yes — Platinum is available as a licensed on-prem deployment: the full platform on your hardware, set up and supported by us. It is not self-serve; talk to us and we will scope it together.',
+    links: [{ href: '/contact', label: 'Ask about on-prem →' }],
   },
 ];
 
@@ -49,14 +52,11 @@ export default function Faq() {
           </summary>
           <div className="pt-faq-a">
             {f.a}
-            {f.link && (
-              <>
-                {' '}
-                <a href={f.link.href} style={{ color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 3 }}>
-                  {f.link.label}
-                </a>
-              </>
-            )}
+            {f.links?.map((l) => (
+              <a key={l.href} href={l.href} className="mr-4" style={{ display: 'inline-block', marginTop: 8, color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 3 }}>
+                {l.label}
+              </a>
+            ))}
           </div>
         </details>
       ))}
