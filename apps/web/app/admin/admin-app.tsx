@@ -14,6 +14,7 @@
 
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import htm from 'htm';
+import PtLogo from '@/components/pt-logo';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, CartesianGrid, ReferenceLine } from 'recharts';
 import {
   Play, Pause, Camera, GitFork, Archive, Trash2, Terminal as TerminalIcon, X,
@@ -573,9 +574,8 @@ const Login = ({ hint }) => {
   return html`
     <div class="min-h-screen grid-bg flex items-center justify-center px-4">
       <div class="w-full max-w-sm border border-zinc-800 bg-[#0a0a0a]">
-        <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2">
-          <span class="logo-mark" style=${{ width: 13, height: 13 }}></span>
-          <span class="text-sm font-medium">platinum</span>
+        <div class="px-4 py-3 border-b border-zinc-800 flex items-center gap-2 text-zinc-100">
+          <${PtLogo} />
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider ml-auto">admin</span>
         </div>
         <div class="p-5">
@@ -1834,7 +1834,66 @@ const OrgsView = ({ token }) => {
       setBusyOrgId(null);
     }
   };
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'revenue']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { w: 80, num: true }]} n=${8} />`;
+
+  // Purge an org's storage: DRY-RUN first (shows the plan), then confirm →
+  // real run. Frees disk on the hosts (template.evict + sandbox.delete + cas.gc),
+  // not just the slow deprecate→hourly-reaper path. includeRunning is off — only
+  // stopped/archived sandboxes are touched by default.
+  const purge = async (org) => {
+    setBusyOrgId(org.id + ':purge');
+    try {
+      // 1) dry run
+      const plan = await apiJSON('/internal/admin/orgs/' + org.id + '/purge-storage', token, {
+        method: 'POST', body: JSON.stringify({ dryRun: true }),
+      });
+      // The only-ready-template guard returns 409 with a code (apiJSON throws on
+      // non-2xx). Surface it as a hint to name a keeper.
+      const t = plan?.templates?.purge_count ?? 0;
+      const s = plan?.sandboxes?.purge_count ?? 0;
+      const bytes = plan?.estimated_bytes?.total ?? 0;
+      const hosts = Object.keys(plan?.per_host || {}).length;
+      if (t === 0 && s === 0) {
+        await uiAlert({ title: 'Nothing to purge', subtitle: org.name || org.id, body: 'No non-running sandboxes or purgeable templates for this org.', tone: 'neutral' });
+        return;
+      }
+      const kept = plan?.templates?.kept_for_live_refs || [];
+      const ok = await uiConfirm({
+        title: 'Purge org storage?',
+        subtitle: org.name || org.id,
+        body:
+          `This will DEPRECATE ${t} template(s) and DELETE ${s} non-running sandbox(es), then free the disk on ${hosts} host(s) ` +
+          `(template.evict + sandbox.delete + cas.gc). Estimated reclaim: ~${fmtBytes(bytes)}.` +
+          (kept.length ? `\n\n${kept.length} template(s) kept (still referenced by live sandboxes).` : '') +
+          `\n\nRunning sandboxes are NOT touched. This cannot be undone.`,
+        tone: 'danger',
+        confirmLabel: 'Purge storage',
+      });
+      if (!ok) return;
+      // 2) real run
+      const res = await apiJSON('/internal/admin/orgs/' + org.id + '/purge-storage', token, {
+        method: 'POST', body: JSON.stringify({ dryRun: false }),
+      });
+      const ex = res?.executed || {};
+      await uiAlert({
+        title: 'Purge queued',
+        subtitle: org.name || org.id,
+        body: `${ex.templates_deprecated ?? 0} template(s) deprecated, ${ex.sandboxes_deleted ?? 0} sandbox(es) deleted, ` +
+              `${ex.host_commands_enqueued ?? 0} host command(s) enqueued. Disk frees as hosts drain their queue — watch the Commands tab.`,
+        tone: 'success',
+      });
+      reload?.();
+    } catch (e) {
+      const msg = String(e?.message || e);
+      // The 409 keeper guard body comes through the thrown error text.
+      const hint = msg.includes('only') && msg.includes('ready')
+        ? '\n\nTip: this org would be left with no bootable template. Purge individual templates first, or this needs keepTemplateIds (not yet wired in the UI).'
+        : '';
+      await uiAlert({ title: 'Purge failed', subtitle: org.id, body: msg + hint, tone: 'danger' });
+    } finally {
+      setBusyOrgId(null);
+    }
+  };
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'revenue', 'storage']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
   return html`
@@ -1842,7 +1901,7 @@ const OrgsView = ({ token }) => {
     <table class="w-full text-xs data-table">
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>name</th><th>kind</th>
-        <th>active</th><th>gpus in use</th><th>gpu access</th><th>revenue</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th><th>revenue</th><th>storage</th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.id}>
@@ -1867,6 +1926,15 @@ const OrgsView = ({ token }) => {
               onClick=${() => toggle(o, 'internal', !o.internal)}
               title="internal orgs are excluded from finance revenue and shown as internal spend"
             >${busyOrgId === o.id + ':internal' ? '…' : (o.internal ? 'internal · make billable' : 'billable · make internal')}</button>
+          </td>
+          <td>
+            <button
+              class="badge b-err"
+              style=${{ cursor: 'pointer', opacity: busyOrgId === o.id + ':purge' ? 0.5 : 1 }}
+              disabled=${busyOrgId === o.id + ':purge'}
+              onClick=${() => purge(o)}
+              title="dry-run first, then confirm: deprecate this org's templates + delete non-running sandboxes AND free the disk on the hosts (template.evict + sandbox.delete + cas.gc)"
+            >${busyOrgId === o.id + ':purge' ? '…' : 'purge storage'}</button>
           </td>
         </tr>`)}
       </tbody>
@@ -3054,9 +3122,8 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
     <div class="h-screen flex overflow-hidden">
       <!-- sidebar — sticks at full viewport height with its own scroll if it overflows -->
       <aside class="w-52 border-r border-zinc-800 bg-zinc-950 flex flex-col flex-shrink-0 h-screen overflow-y-auto">
-        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0">
-          <span class="logo-mark" style=${{ width: 13, height: 13 }}></span>
-          <span class="text-sm font-medium">platinum</span>
+        <div class="px-4 h-11 flex items-center border-b border-zinc-800 gap-2 flex-shrink-0 text-zinc-100">
+          <${PtLogo} />
           <span class="text-zinc-600">·</span>
           <span class="text-[10px] text-zinc-600 uppercase tracking-wider">admin · par2</span>
         </div>
