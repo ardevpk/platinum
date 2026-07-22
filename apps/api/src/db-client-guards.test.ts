@@ -33,15 +33,20 @@ const POOLER_SAFE = new Set([
   'options',
 ]);
 
-// Pull the keys of the `connection: { ... } as any` object literal passed to
-// postgres(). Comment lines are skipped so prose can't masquerade as a key.
+// Pull the keys of EVERY `connection: { ... } as any` object literal passed to
+// postgres(). There is more than one client now (the request pool and the
+// reserved control-loop pool), and a guard that only checked the first would
+// let the second drift back into the incident. Comment lines are skipped so
+// prose cannot masquerade as a key.
 function connectionKeys(src: string): string[] {
-  const m = src.match(/connection:\s*\{([\s\S]*?)\}\s*as any/);
-  expect(m, 'file must pass a connection:{} block to postgres()').toBeTruthy();
-  return m![1]
-    .split('\n')
-    .filter((l) => !l.trim().startsWith('//'))
-    .flatMap((l) => [...l.matchAll(/(?:^|,|\{)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g)].map((x) => x[1]));
+  const blocks = [...src.matchAll(/connection:\s*\{([\s\S]*?)\}\s*as any/g)];
+  expect(blocks.length, 'file must pass a connection:{} block to postgres()').toBeGreaterThan(0);
+  return blocks.flatMap((m) =>
+    m[1]
+      .split('\n')
+      .filter((l) => !l.trim().startsWith('//'))
+      .flatMap((l) => [...l.matchAll(/(?:^|,|\{)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g)].map((x) => x[1])),
+  );
 }
 
 test('db/client.ts sends only PgBouncer-tracked startup parameters', () => {
@@ -78,6 +83,19 @@ test('db/migrate.ts keeps the migration transaction lock-bounded', () => {
     'db/migrate.ts must issue `set local lock_timeout` as the first statement of the migration ' +
       'transaction. Without it a DDL statement waits forever for its lock and every conflicting query ' +
       'queues behind the migrator mid-deploy.',
+  ).toBe(true);
+});
+
+test('db/client.ts keeps a reserved control-loop pool the request path cannot starve', () => {
+  expect(
+    /export const sqlControl = postgres\(/.test(SRC) && /export const dbControl = drizzle\(sqlControl/.test(SRC),
+    'db/client.ts must export sqlControl/dbControl — the timer-driven control loops (reconciler, ' +
+      'leader lease, host probe) need connections that a request flood cannot queue behind, or a ' +
+      'flood delays heartbeat processing until hosts are marked lost.',
+  ).toBe(true);
+  expect(
+    /application_name: `platinum-cp-ctl-\$\{process\.pid\}`/.test(SRC),
+    'the control pool must carry its own application_name so pg_stat_activity shows the split.',
   ).toBe(true);
 });
 

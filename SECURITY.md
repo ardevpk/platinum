@@ -129,12 +129,13 @@ Trust levels (highest to lowest):
 
 **Posture**:
 - Scheduler tracks `cpu_allocated`, `ram_allocated_mb`, `disk_allocated_gb` per host. Returns 503 `no capacity` when exhausted.
+- Admission control at the API edge (see OPS.md → Admission control): a pre-auth token bucket ahead of every route, per-org write buckets, a per-org/per-IP spawn bucket, and concurrency lanes on the auth path that shed as `503` rather than queueing on the DB pool. The control loops (reconciler, leader lease, host probe) hold a reserved connection pool, so request volume cannot delay heartbeat processing into marking hosts `lost`.
 - KSM dedupes pages, so memory is somewhat fungible across templates.
 - Reconciler frees zombie sandboxes within 5 minutes.
 
 **Gaps**:
 - **No per-org quota** (see GAPS.md N6). Today an org can in principle eat the whole host.
-- No request rate limit on the API.
+- The per-IP request buckets are a courtesy limiter, not a DoS control: behind our own reverse proxy the forwarded chain is client-suppliable, so an attacker can rotate the bucket key. The auth concurrency lanes and the reserved control-loop DB pool are what actually hold. Limits are also per-process, so a multi-CP deployment is N times looser.
 - No bandwidth/disk-IO quota inside the sandbox.
 
 ### 7. Image supply chain

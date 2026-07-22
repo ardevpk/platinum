@@ -26,6 +26,11 @@ WorkingDirectory=/opt/platinum/apps/api
 #   ENABLE_ADMIN_PANEL=true
 #   ADMIN_PANEL_ALLOW=127.0.0.1,<your-VPN-CIDR>
 #   PT_PRODUCTION=1
+#   # Optional. Pins the platform admin org (host keys, ADMIN_TOKEN-created
+#   # resources, the admin-token audit trail) to one bauth_organization id, so
+#   # the resolver in apps/api/src/auth.ts never falls back to a heuristic.
+#   # An id that names no row crashes admin auth loudly on purpose.
+#   #PT_ADMIN_ORG_ID=org_...
 #   EOF
 #   sudo chmod 0600 /etc/platinum/control-plane.env
 # `-` prefix = optional — unit still starts if the file is missing so a fresh
