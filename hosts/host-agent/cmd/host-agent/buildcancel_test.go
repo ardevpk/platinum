@@ -2,10 +2,12 @@ package main
 
 import (
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // TestStreamerLineBoundaries proves the log streamer flushes on LINE boundaries
@@ -112,6 +114,58 @@ func TestBuildTemplatePGIndex(t *testing.T) {
 	unregisterBuildPG(pgid, "") // cleanup buildPGs
 	if emptyIndexed {
 		t.Fatal("registerBuildPG indexed an empty templateId")
+	}
+}
+
+// TestDescendantPIDsCrossesProcessGroup is the regression for the prod cancel bug:
+// a build's RUN step runs in its OWN process group (podman build → buildah-oci-runtime
+// → `sh -c …`), so a pgroup SIGKILL misses it — the container kept compiling after
+// "cancel". cancelTemplateBuild now kills the descendant TREE by PPID, which crosses
+// group boundaries. This proves descendantPIDs finds a grandchild that put itself in
+// a different process group (setsid), exactly the buildah-RUN-step shape.
+func TestDescendantPIDsCrossesProcessGroup(t *testing.T) {
+	// A shell that spawns a child in a NEW session+group (setsid), then waits. The
+	// grandchild (sleep) is a descendant by PPID but NOT in our process group.
+	parent := exec.Command("sh", "-c", "setsid sleep 30 & echo $! ; wait")
+	parent.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdout, _ := parent.StdoutPipe()
+	if err := parent.Start(); err != nil {
+		t.Skipf("cannot start helper (sandbox?): %v", err)
+	}
+	defer func() {
+		for _, p := range descendantPIDs(parent.Process.Pid) {
+			_ = syscall.Kill(p, syscall.SIGKILL)
+		}
+		_ = syscall.Kill(parent.Process.Pid, syscall.SIGKILL)
+		_, _ = parent.Process.Wait()
+	}()
+
+	buf := make([]byte, 64)
+	n, _ := stdout.Read(buf)
+	childPid, err := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	if err != nil {
+		t.Skipf("could not read child pid (%q): %v", string(buf[:n]), err)
+	}
+	time.Sleep(200 * time.Millisecond) // let the grandchild appear in /proc
+
+	got := descendantPIDs(parent.Process.Pid)
+	haveParent, haveChild := false, false
+	for _, p := range got {
+		if p == parent.Process.Pid {
+			haveParent = true
+		}
+		if p == childPid {
+			haveChild = true
+		}
+	}
+	if !haveParent {
+		t.Errorf("descendantPIDs missing the root pid %d: %v", parent.Process.Pid, got)
+	}
+	if !haveChild {
+		t.Errorf("descendantPIDs missed the setsid grandchild %d (the escaped-group RUN-step shape): %v", childPid, got)
+	}
+	if pp := readPPID(childPid); pp <= 0 {
+		t.Errorf("readPPID(%d) = %d, want a real parent pid", childPid, pp)
 	}
 }
 
