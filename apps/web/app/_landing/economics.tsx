@@ -181,12 +181,12 @@ export default function Economics() {
             </div>
           ))}
           <div className="pt-3 text-[11.5px]" style={{ color: 'var(--pt-400)' }}>
-            Platinum rates: <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0168</span> vCPU·hr
-            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0054</span> GB RAM·hr
-            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.026</span> GB disk·mo, billed by the second.
+            Platinum rates: <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0168</span> / vCPU·hr
+            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0054</span> / GB RAM·hr
+            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.026</span> / GB disk·mo
           </div>
           <div className="pt-2 text-[10.5px]" style={{ color: 'var(--pt-500)' }}>
-            Published list rates · on-demand · Jul 2026. AWS = Lambda microVMs, Vercel = Sandbox, Fly = Sprites.
+            Published list prices · Jul 2026
           </div>
         </div>
       </div>
