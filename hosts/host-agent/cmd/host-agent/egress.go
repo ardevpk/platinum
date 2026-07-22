@@ -13,11 +13,191 @@ package main
 //   mode="deny",  cidrs=["1.1.1.1/32"]   only allow 1.1.1.1, deny everything else
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
+	"sync"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/netguard"
 )
+
+// ---------------------------------------------------------------------------
+// Always-on metadata / link-local guard.
+//
+// The per-sandbox chains below are opt-in AND match on `ip saddr`, so a guest
+// that spoofs its source address evades its own policy (see the anti-spoof note
+// at the bottom of applyEgressPolicy). The guard chain closes that: it is a
+// SECOND base chain on the forward hook at priority -10, so it is evaluated
+// before the priority-0 forward chain no matter what order the per-sandbox
+// jumps were inserted in, and every rule matches on DESTINATION only, which a
+// guest cannot spoof.
+//
+// Host-originated traffic traverses the OUTPUT hook, never FORWARD, so an
+// unqualified forward-hook drop cannot break the host's own metadata access.
+// The rules are deliberately not qualified by iifname either: at the IP forward
+// hook the iif is the bridge (pt-br0), never the TAP.
+//
+// Ships in counter-only mode by default. PT_EGRESS_GUARD_MODE=drop enforces;
+// PT_EGRESS_GUARD=off is the kill switch.
+// ---------------------------------------------------------------------------
+
+const guardChain = netguard.ChainName
+
+var (
+	egressGuardMu   sync.Mutex
+	guardLastSpec   string
+	guardOffLogged  bool
+	guardBadModeLog bool
+)
+
+// guardMode reads the enforcement mode from the environment.
+func guardMode() string {
+	raw := os.Getenv("PT_EGRESS_GUARD_MODE")
+	mode, ok := netguard.NormalizeMode(raw)
+	if !ok && !guardBadModeLog {
+		guardBadModeLog = true
+		log.Printf("[host-agent] WARN PT_EGRESS_GUARD_MODE=%q not understood, using counter", raw)
+	}
+	return mode
+}
+
+// guardListRules returns the guard chain's current rules, normalised so they
+// compare equal to what netguard.Rules builds.
+func guardListRules() ([]string, error) {
+	out, err := exec.Command("nft", "list", "chain", "inet", "platinum_filter", guardChain).Output()
+	if err != nil {
+		return nil, err
+	}
+	var rules []string
+	for _, line := range strings.Split(string(out), "\n") {
+		l := strings.TrimSpace(line)
+		if l == "" || l == "}" || strings.HasPrefix(l, "table ") ||
+			strings.HasPrefix(l, "chain ") || strings.HasPrefix(l, "type ") {
+			continue
+		}
+		rules = append(rules, netguard.NormalizeRule(l))
+	}
+	return rules, nil
+}
+
+// guardChainSpecOK reports whether the guard chain exists and, if so, whether
+// its base-chain spec is the one we want. `nft add chain` does NOT update an
+// existing chain that has a different hook/priority, so without this check any
+// future priority change would silently never land on an upgraded host.
+func guardChainSpecOK() (exists bool, specOK bool) {
+	out, err := exec.Command("nft", "-j", "list", "chain", "inet", "platinum_filter", guardChain).Output()
+	if err != nil {
+		return false, false
+	}
+	var doc struct {
+		Nftables []struct {
+			Chain *struct {
+				Type string `json:"type"`
+				Hook string `json:"hook"`
+				Prio *int   `json:"prio"`
+			} `json:"chain"`
+		} `json:"nftables"`
+	}
+	if json.Unmarshal(out, &doc) != nil {
+		return false, false
+	}
+	for _, e := range doc.Nftables {
+		if e.Chain == nil {
+			continue
+		}
+		if e.Chain.Prio == nil {
+			// Regular (non-base) chain squatting on the name.
+			return true, false
+		}
+		return true, e.Chain.Type == "filter" && e.Chain.Hook == "forward" && *e.Chain.Prio == netguard.Priority
+	}
+	return false, false
+}
+
+// ensureEgressGuard installs (and self-heals) the guard chain. Idempotent and
+// safe to call from both the 60s ticker and the CP command path.
+func ensureEgressGuard() error {
+	egressGuardMu.Lock()
+	defer egressGuardMu.Unlock()
+
+	// Kill switch, read on EVERY call so host.env plus a restart is a 30-second
+	// mitigation. Without it, backing out a bad rule would need a fleet-wide
+	// binary rollback, because the 60s loop re-applies it.
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("PT_EGRESS_GUARD")), "off") {
+		if !guardOffLogged {
+			guardOffLogged = true
+			log.Printf("[host-agent] egress guard DISABLED (PT_EGRESS_GUARD=off)")
+		}
+		return nil
+	}
+
+	// The table is created by 01-bootstrap.sh's /etc/nftables.conf, not by us.
+	// After an operator's `nft flush ruleset` it is gone and every `add chain`
+	// would fail forever, so re-create it first. Idempotent.
+	exec.Command("nft", "add", "table", "inet", "platinum_filter").Run()
+
+	exists, specOK := guardChainSpecOK()
+	if exists && !specOK {
+		if out, err := exec.Command("nft", "delete", "chain", "inet", "platinum_filter", guardChain).CombinedOutput(); err != nil {
+			return fmt.Errorf("delete stale guard chain: %w: %s", err, bytes.TrimSpace(out))
+		}
+		exists = false
+	}
+	if !exists {
+		spec := fmt.Sprintf("{ type filter hook forward priority %d ; policy accept ; }", netguard.Priority)
+		if out, err := exec.Command("nft", "add", "chain", "inet", "platinum_filter", guardChain, spec).CombinedOutput(); err != nil {
+			return fmt.Errorf("add guard chain: %w: %s", err, bytes.TrimSpace(out))
+		}
+	}
+
+	mode := guardMode()
+	want, skipped := netguard.Rules(mode, bridgeSubnet, netguard.ParseCIDRList(os.Getenv("PT_EGRESS_BLOCK_CIDRS")))
+	for _, s := range skipped {
+		// Skip, never abort: one bad operator entry must not take the whole
+		// guard down.
+		log.Printf("[host-agent] WARN egress guard: ignoring invalid PT_EGRESS_BLOCK_CIDRS entry %q", s)
+	}
+	wantNorm := netguard.NormalizeRules(want)
+
+	// LIST-COMPARE-REPAIR, not flush-rebuild: an unconditional flush every 60s
+	// means a real window, every minute, forever, on every host, where the
+	// guard is absent.
+	if have, err := guardListRules(); err == nil && equalStrings(have, wantNorm) {
+		return nil
+	}
+
+	if out, err := exec.Command("nft", "flush", "chain", "inet", "platinum_filter", guardChain).CombinedOutput(); err != nil {
+		return fmt.Errorf("flush guard chain: %w: %s", err, bytes.TrimSpace(out))
+	}
+	for _, r := range want {
+		args := append([]string{"add", "rule", "inet", "platinum_filter", guardChain}, r...)
+		if out, err := exec.Command("nft", args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("guard rule %v: %w: %s", r, err, bytes.TrimSpace(out))
+		}
+	}
+	spec := mode + "|" + strings.Join(wantNorm, "|")
+	if spec != guardLastSpec {
+		guardLastSpec = spec
+		log.Printf("[host-agent] egress guard installed: mode=%s rules=%d", mode, len(want))
+	}
+	return nil
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
 
 // applyEgressPolicy programs nftables to enforce a per-sandbox egress policy.
 //
@@ -32,6 +212,11 @@ import (
 //	mode="deny",  cidrs=["0.0.0.0/0"]       → deny everything (kill all egress)
 //	mode="deny",  cidrs=["1.1.1.1/32"]      → only allow 1.1.1.1, deny everything else
 func applyEgressPolicy(sandboxID, mode string, cidrs []string) error {
+	// Best-effort: makes it structurally impossible for a per-sandbox chain to
+	// exist without the always-on guard. Never fail the policy apply over it.
+	if err := ensureEgressGuard(); err != nil {
+		log.Printf("[host-agent] WARN egress guard: %v", err)
+	}
 	vmsMu.Lock()
 	v, ok := vms[sandboxID]
 	vmsMu.Unlock()

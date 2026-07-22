@@ -726,6 +726,30 @@ func main() {
 			ensureNetKeepalives()
 		}
 	}()
+	// 1.655. Install and self-heal the always-on metadata/link-local guard chain
+	// (see egress.go). The agent is AUTHORITATIVE for this chain: the installer
+	// scripts only cover the window before the agent runs and after a reboot.
+	// Re-applied every 60s so it survives an operator's `nft flush ruleset`.
+	//
+	// FAIL-OPEN by default, deliberately: a host whose nft is broken keeps
+	// serving sandboxes (unprotected, loudly logged) rather than refusing every
+	// spawn fleet-wide. PT_EGRESS_GUARD_STRICT=1 inverts that and makes a
+	// startup failure fatal. Availability over security, chosen explicitly.
+	if err := ensureEgressGuard(); err != nil {
+		log.Printf("[host-agent] ERROR egress guard not installed: %v", err)
+		if os.Getenv("PT_EGRESS_GUARD_STRICT") == "1" {
+			log.Fatalf("[host-agent] PT_EGRESS_GUARD_STRICT=1 and the egress guard failed to install")
+		}
+	}
+	go func() {
+		defer guard("ensureEgressGuard")
+		t := time.NewTicker(60 * time.Second)
+		for range t.C {
+			if err := ensureEgressGuard(); err != nil {
+				log.Printf("[host-agent] ERROR egress guard re-apply failed: %v", err)
+			}
+		}
+	}()
 	// 1.66. Warm every snapshot-template's memory-ranges into page cache.
 	// UFFD ondemand restore faults guest RAM from that file on demand; when
 	// it's cold (host reboot, freshly built) the FIRST fork's working-set

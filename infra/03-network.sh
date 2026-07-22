@@ -18,7 +18,7 @@ echo "external interface: $EXT_IF"
 log() { printf "\033[36m▶\033[0m %s\n" "$*"; }
 ok() { printf "\033[32m✓\033[0m %s\n" "$*"; }
 
-log "1/4 ensure bridge $BRIDGE exists"
+log "1/5 ensure bridge $BRIDGE exists"
 if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
   ip link add name "$BRIDGE" type bridge
   ip link set "$BRIDGE" up
@@ -34,11 +34,11 @@ done
 ip addr show dev "$BRIDGE" | grep -q "$HOST_IP/16" || ip addr add "$HOST_IP/16" dev "$BRIDGE"
 ip link set "$BRIDGE" up
 
-log "2/4 enable IPv4 forwarding"
+log "2/5 enable IPv4 forwarding"
 sysctl -wq net.ipv4.ip_forward=1
 sysctl -wq net.ipv4.conf.all.forwarding=1
 
-log "3/4 nftables NAT rules (replace platinum_nat table idempotently)"
+log "3/5 nftables NAT rules (replace platinum_nat table idempotently)"
 nft list table inet platinum_nat >/dev/null 2>&1 && nft delete table inet platinum_nat
 nft add table inet platinum_nat
 nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'
@@ -47,9 +47,16 @@ nft add chain inet platinum_nat prerouting  '{ type nat hook prerouting priority
 nft add rule inet platinum_nat postrouting ip saddr "$SUBNET" oifname "$EXT_IF" masquerade
 ok "nftables NAT installed"
 
-log "4/4 forward+filter chain (allow established + sandbox→outbound; block sandbox→sandbox cross-talk later)"
-# Add forward chain into existing platinum_filter table (if missing)
-if ! nft list chain inet platinum_filter forward 2>/dev/null | grep -q '10.42.0.0/16'; then
+log "4/5 forward+filter chain (allow established + sandbox→outbound; block sandbox→sandbox cross-talk later)"
+# Populate the forward chain in the existing platinum_filter table, but ONLY on
+# a host that has never been set up. The flush below is destructive: the
+# host-agent inserts a per-sandbox `ip saddr <vm-ip> jump egress_<tap>` rule at
+# the head of this chain for every sandbox with an egress policy, and nothing
+# reconciles those back (applyEgressPolicy only runs on a CP command). So the
+# sentinel has to match a rule THIS block actually creates. It used to grep for
+# a literal `10.42.0.0/16`, which no forward rule ever contains, so the block
+# ran on every invocation and wiped every live per-sandbox jump.
+if ! nft list chain inet platinum_filter forward 2>/dev/null | grep -q "iifname \"$BRIDGE\" oifname \"$BRIDGE\" drop"; then
   nft 'flush chain inet platinum_filter forward' 2>/dev/null || true
   nft add rule inet platinum_filter forward ct state '{established, related}' accept
   nft add rule inet platinum_filter forward iifname "$BRIDGE" oifname "$EXT_IF" accept
@@ -57,8 +64,36 @@ if ! nft list chain inet platinum_filter forward 2>/dev/null | grep -q '10.42.0.
   # Block sandbox→sandbox by default — cross-VM L2 isolation on pt-br0.
   # (allow same TAP traffic by accepting iifname == oifname, drop other bridge↔bridge)
   nft add rule inet platinum_filter forward iifname "$BRIDGE" oifname "$BRIDGE" drop
+  ok "forward chain set"
+else
+  ok "forward chain already configured (left intact: flushing it would drop live per-sandbox egress jumps)"
 fi
-ok "forward chain set"
+
+log "5/5 always-on metadata/link-local guard chain"
+# The host-agent is AUTHORITATIVE for this chain at runtime: it re-applies it
+# every 60s (hosts/host-agent/cmd/host-agent/egress.go). This block only covers
+# the window before the agent runs and after a reboot.
+#
+# Deliberately OUTSIDE the re-run conditional above: anything inside it would
+# never land on an already-provisioned host. Own base chain at priority -10, so
+# it is evaluated before the priority-0 forward chain regardless of the order
+# per-sandbox jumps were inserted in, and every rule matches on DESTINATION
+# only, which a guest cannot spoof.
+GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}"
+if [ "$GUARD_MODE" = "drop" ]; then GUARD_VERDICT=drop; else GUARD_VERDICT=; fi
+nft add table inet platinum_filter 2>/dev/null || true
+nft list chain inet platinum_filter guard >/dev/null 2>&1 || \
+  nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'
+nft flush chain inet platinum_filter guard
+printf '%s\n' \
+  "ip 169.254.0.0/16" "ip6 fe80::/10" "ip6 64:ff9b::/96" "ip6 2002:a9fe::/32" \
+  "ip6 fd00:ec2::/64" "ip 192.0.0.192/32" "ip 127.0.0.0/8" |
+while read -r fam cidr; do
+  # shellcheck disable=SC2086  # GUARD_VERDICT is empty in counter mode, on purpose
+  nft add rule inet platinum_filter guard "$fam" daddr "$cidr" counter $GUARD_VERDICT
+done
+nft add rule inet platinum_filter guard ct state established,related accept
+ok "metadata guard chain installed (mode=$GUARD_MODE)"
 
 # Persist via systemd unit so it survives reboot
 cat > /etc/systemd/system/platinum-network.service << EOF
@@ -98,6 +133,21 @@ nft list table inet platinum_nat >/dev/null 2>&1 && nft delete table inet platin
 nft add table inet platinum_nat
 nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'
 nft add rule  inet platinum_nat postrouting ip saddr "\$SUBNET" oifname "\$EXT_IF" masquerade
+# Always-on metadata/link-local guard. The host-agent is AUTHORITATIVE for this
+# chain at runtime; this only covers the post-reboot window before it starts.
+GUARD_MODE=\${PT_EGRESS_GUARD_MODE:-counter}
+if [ "\$GUARD_MODE" = "drop" ]; then GUARD_VERDICT=drop; else GUARD_VERDICT=; fi
+nft add table inet platinum_filter 2>/dev/null || true
+nft list chain inet platinum_filter guard >/dev/null 2>&1 || \\
+  nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'
+nft flush chain inet platinum_filter guard
+printf '%s\\n' \\
+  "ip 169.254.0.0/16" "ip6 fe80::/10" "ip6 64:ff9b::/96" "ip6 2002:a9fe::/32" \\
+  "ip6 fd00:ec2::/64" "ip 192.0.0.192/32" "ip 127.0.0.0/8" |
+while read -r fam cidr; do
+  nft add rule inet platinum_filter guard "\$fam" daddr "\$cidr" counter \$GUARD_VERDICT
+done
+nft add rule inet platinum_filter guard ct state established,related accept
 EOF
 chmod +x /usr/local/bin/aec-network-up
 
