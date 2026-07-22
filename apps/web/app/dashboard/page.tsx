@@ -3309,6 +3309,8 @@ function Templates({ api, me, authedAt }) {
 function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, canMutate, scopeOf }) {
   const [t, setT]       = useState(initial);         // live row — refreshed while building
   const [logs, setLogs] = useState(undefined);       // undefined = loading, '' = none, string
+  const [now, setNow]   = useState(Date.now());      // ticks so "elapsed"/"last output" stay live
+  const [cancelling, setCancelling] = useState(false);
   const preRef  = React.useRef(null);
   const stick   = React.useRef(true);                // auto-scroll while pinned to bottom
   const building = t.state === 'building';
@@ -3335,6 +3337,47 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
     return () => { cancelled = true; clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api, initial.id]);
+
+  // 1s wall-clock tick — ONLY while building, so a settled panel isn't re-rendering
+  // forever. Drives the live "elapsed" + "last output Ns ago" readouts.
+  useEffect(() => {
+    if (!building) return;
+    const iv = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(iv);
+  }, [building]);
+
+  // Cancel the in-flight build. POSTs /cancel (kills the host build pgroup + flips
+  // the template to failed → deletable), then refreshes the row so the panel shows
+  // the terminal state immediately.
+  const onCancel = async () => {
+    setCancelling(true);
+    try {
+      await api.post(`/v1/templates/${initial.id}/cancel`, {});
+      const r = await api.get(`/v1/templates/${initial.id}`).catch(() => null);
+      if (r) { setT(prev => ({ ...prev, ...r })); setLogs(cleanLog(r).trimEnd()); }
+    } catch (e) {
+      toast.error('cancel failed: ' + (e?.message || e));
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  // Relative-time formatter for the build heartbeat readouts.
+  const rel = (ms) => {
+    if (ms < 0) ms = 0;
+    const s = Math.floor(ms / 1000);
+    if (s < 60) return s + 's';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + 'm ' + (s % 60) + 's';
+    return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+  };
+  const createdMs   = t.createdAt || t.created_at ? new Date(t.createdAt || t.created_at).getTime() : null;
+  const lastOutMs   = t.buildLastOutputAt || t.build_last_output_at ? new Date(t.buildLastOutputAt || t.build_last_output_at).getTime() : null;
+  const elapsed     = createdMs ? rel(now - createdMs) : null;
+  const sinceOutput = lastOutMs ? Math.max(0, now - lastOutMs) : null;
+  const phase       = t.buildPhase || t.build_phase || null;
+  // A build with no fresh output for >90s reads as "investigate" (amber), else alive.
+  const stale       = sinceOutput != null && sinceOutput > 90000;
 
   // Keep the log pinned to the newest line while the user hasn't scrolled up.
   useEffect(() => {
@@ -3380,6 +3423,12 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
       h('span', { className: 'badge ' + stateColour(t.state) },
         building ? h('span', { className: 'inline-flex items-center gap-1.5' }, h('span', { className: 'pt-dot-pulse' }), 'building') : (t.state || 'ready')),
       h('div', { className: 'flex items-center gap-3' },
+        // Cancel is the stop button for an in-flight build (kills the host build +
+        // makes the template deletable). Only shown while building + mutable.
+        building && mutable && h('button', {
+          className: 'btn-ghost text-[11px] text-zinc-500 hover:text-red-400 disabled:opacity-50',
+          disabled: cancelling, onClick: onCancel,
+        }, cancelling ? 'cancelling…' : 'Cancel build'),
         editable && h('button', { className: 'btn-secondary text-[12px]', onClick: () => onEdit(t) }, 'Edit'),
         deletable && h('button', { className: 'btn-ghost text-[11px] text-zinc-600 hover:text-red-400', onClick: () => onDelete(t) }, 'Delete'),
       ),
@@ -3412,16 +3461,28 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
   );
 
   // Build-log pane — live header (building spinner / ready ✓ / failed ✗ + salient
-  // line) over an auto-scrolling stream.
+  // line) over an auto-scrolling stream. While building the header also carries the
+  // progress heartbeat: phase · elapsed · "last output Ns ago" (the anxiety-killer
+  // that tells a slow-but-alive build apart from a wedged one).
   const lineCount = logs ? logs.split('\n').length : 0;
   const header = h('div', { className: 'h-9 border-b border-zinc-900 px-3 flex items-center justify-between gap-3 shrink-0' },
-    h('div', { className: 'flex items-center gap-2 text-[10.5px] uppercase tracking-[0.16em]' },
+    h('div', { className: 'flex items-center gap-2 text-[10.5px] uppercase tracking-[0.16em] min-w-0' },
       building ? h('span', { className: 'pt-dot-pulse' })
         : t.state === 'failed' ? h('span', { className: 'text-red-400' }, '✗')
         : h('span', { className: 'text-emerald-500' }, '✓'),
-      h('span', { className: 'text-zinc-500' }, building ? 'building — live' : 'build log'),
+      h('span', { className: 'text-zinc-500 shrink-0' }, building ? (phase || 'building — live') : 'build log'),
     ),
-    lineCount ? h('span', { className: 'text-[10.5px] text-zinc-700 tabular-nums' }, lineCount + ' lines') : null,
+    building
+      ? h('div', { className: 'flex items-center gap-3 text-[10.5px] tabular-nums shrink-0' },
+          elapsed ? h('span', { className: 'text-zinc-600', title: 'elapsed since build started' }, elapsed) : null,
+          sinceOutput != null
+            ? h('span', {
+                className: stale ? 'text-amber-400' : 'text-emerald-500',
+                title: stale ? 'no fresh build output recently — may be a slow step or stuck' : 'build is actively producing output',
+              }, (stale ? 'no output ' : 'last output ') + rel(sinceOutput) + (stale ? '' : ' ago'))
+            : null,
+        )
+      : (lineCount ? h('span', { className: 'text-[10.5px] text-zinc-700 tabular-nums' }, lineCount + ' lines') : null),
   );
   const stream = logs === undefined
     ? h('div', { className: 'flex-1 p-3 fade-in' },
@@ -3431,10 +3492,13 @@ function TemplateDetail({ api, template: initial, onClose, onEdit, onDelete, can
           logs, building ? h('span', { className: 'pt-cursor-blink text-zinc-500' }, '▋') : null)
       : building
         ? h('div', { className: 'flex-1 flex flex-col items-center justify-center gap-2 text-center px-6' },
-            h('span', { className: 'pt-dot-pulse' }), h('div', { className: 'text-zinc-500 text-[12.5px]' }, 'Build queued — waiting for the first output…'))
+            h('span', { className: 'pt-dot-pulse' }),
+            h('div', { className: 'text-zinc-400 text-[12.5px]' }, phase ? phase + '…' : 'Starting build…'),
+            h('div', { className: 'text-zinc-600 text-[11.5px]' }, elapsed ? 'Running for ' + elapsed + '.' : 'Preparing the build host.'),
+            h('div', { className: 'text-zinc-700 text-[11px] max-w-[280px]' }, 'Typical builds finish in ~6-9 min; heavy images can take up to ~30 min. Live output appears here as it runs.'))
         : h('div', { className: 'flex-1 flex flex-col items-center justify-center text-center gap-1.5 px-6' },
-            h('div', { className: 'text-zinc-400 text-[13px]' }, t.state === 'failed' ? 'No build log was captured for this failure.' : 'No build log for this template.'),
-            h('div', { className: 'text-zinc-600 text-[12px]' }, t.state === 'failed' ? 'The build failed before producing output.' : 'It built successfully with no captured output.'));
+            h('div', { className: 'text-zinc-400 text-[13px]' }, t.state === 'failed' ? (phase === 'cancelled' ? 'Build cancelled.' : 'No build log was captured for this failure.') : 'No build log for this template.'),
+            h('div', { className: 'text-zinc-600 text-[12px]' }, t.state === 'failed' ? (phase === 'cancelled' ? 'You stopped this build; the template is deletable.' : 'The build failed before producing output.') : 'It built successfully with no captured output.'));
   const buildPane = h('div', { className: 'hidden md:flex flex-1 min-w-0 flex-col bg-zinc-950' }, header, stream);
 
   return h(Drawer, { title: 'Template', onClose, width: 'min(1080px, 94vw)', flush: true },
