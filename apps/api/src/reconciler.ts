@@ -1356,6 +1356,11 @@ async function cycle(): Promise<void> {
           FROM hosts h
          WHERE h.state = 'ready'
            AND (h.metadata->>'cordoned') = 'true'
+           -- A cgroup-isolation cordon is NOT ours to clear: disk and boot
+           -- health say nothing about whether pt-vms.slice is loaded. It is
+           -- lifted only by the host reporting vmSlice=true on a heartbeat
+           -- (see cgroupIsolationCordon in api/hosts.ts).
+           AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
            AND ${regionScope(sql`h.region`)}
       )
       UPDATE hosts h
