@@ -88,6 +88,10 @@ export function requiredScope(method: string, path: string): { resource: Resourc
 // the '*' + write-implies-read logic (do not reimplement it). Kept pure so both
 // the WS upgrade guard (server.ts) and unit tests share one decision.
 export function terminalScopeAllowed(auth: { role?: string | null; scopes?: string[] | null }): boolean {
+  // Host credentials never get a shell, regardless of scopes. Checked FIRST
+  // because the "unscoped ⇒ full access" branch below is a falsy-bypass: it
+  // would hand a PTY to any credential whose scopes happen to be absent.
+  if (auth.role === 'host') return false;
   if (auth.role === 'admin') return true;
   if (!Array.isArray(auth.scopes)) return true;              // unscoped = full access
   return scopeAllows(auth.scopes, 'sandboxes', 'write');     // handles '*' and write⊇read

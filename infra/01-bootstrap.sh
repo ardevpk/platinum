@@ -245,7 +245,37 @@ fi
 log "9/10 nftables base (placeholder — CubeVS BPF takes over later)"
 cat > /etc/nftables.conf << 'EOF'
 #!/usr/sbin/nft -f
+# Declare the guard chain and flush it BEFORE the real definition below. This
+# file is applied with `nft -f` and has no `flush ruleset`, so a reload MERGES
+# into live state and the guard rules would otherwise accumulate a duplicate set
+# on every reload. Declaring a base chain that already exists with the same spec
+# is a no-op, so this is safe on a first load too. The flush is scoped to the
+# guard chain on purpose: a `delete table` here would take the host-agent's live
+# per-sandbox egress chains with it.
 table inet platinum_filter {
+    chain guard {
+        type filter hook forward priority -10; policy accept;
+    }
+}
+flush chain inet platinum_filter guard
+
+table inet platinum_filter {
+    # Always-on metadata / link-local guard, evaluated before the priority-0
+    # forward chain. Destination-only, so a guest cannot spoof its way past it.
+    # The host-agent is AUTHORITATIVE for this chain at runtime (it re-applies
+    # it every 60s and can switch it to drop); this declarative copy only covers
+    # boot, before the agent starts. Counter-only here by design.
+    chain guard {
+        type filter hook forward priority -10; policy accept;
+        ip daddr 169.254.0.0/16 counter
+        ip6 daddr fe80::/10 counter
+        ip6 daddr 64:ff9b::/96 counter
+        ip6 daddr 2002:a9fe::/32 counter
+        ip6 daddr fd00:ec2::/64 counter
+        ip daddr 192.0.0.192/32 counter
+        ip daddr 127.0.0.0/8 counter
+        ct state established,related accept
+    }
     chain input {
         type filter hook input priority 0;
         ct state {established, related} accept

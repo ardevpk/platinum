@@ -12,6 +12,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
+import { cgroupIsolationCordon } from './cgroupIsolation';
 import { getAdminOrgId } from '../auth';
 
 const RegisterBody = z.object({
@@ -193,6 +194,22 @@ const HeartbeatBody = z.object({
   // (S3 CAS pull on target) vs. fall back to sandbox.transfer (rsync from
   // source). False = legacy host or S3 unconfigured → rsync only.
   s3Configured: z.boolean().optional(),
+  // Per-VM cgroup isolation state, reported by the host-agent on the 30s
+  // branch of its heartbeat. TRI-STATE, same discipline as runtimeReady
+  // above: ABSENT = UNKNOWN (an older agent that predates this field), NOT
+  // degraded. Anything that renders falsy-as-degraded would light the whole
+  // fleet red during a roll.
+  //   vmSlice=false  → CH runs with no MemoryMax/CPUQuota and inherits
+  //                    system.slice/platinum-host-agent.service.
+  //   everDegraded / uncappedVMs are sticky: scopes are assigned at spawn and
+  //   never re-parented, so VMs launched in a degraded window stay uncapped.
+  cgroupIsolation: z.object({
+    vmSlice:      z.boolean(),
+    buildSlice:   z.boolean(),
+    reason:       z.string().max(200),
+    everDegraded: z.boolean().optional(),
+    uncappedVMs:  z.number().int().nonnegative().optional(),
+  }).optional(),
   // In-place upgrade path for `family` — host-agent stamps every
   // heartbeat so a host that registered before the column existed
   // populates hosts.family on its next tick without operator action.
@@ -281,6 +298,18 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
+
+    // /register was the one host route with no self-guard: it upserts a row
+    // keyed by a CLIENT-SUPPLIED id, so an already-registered host could
+    // re-register a DIFFERENT host's id and repoint its public_ip — moving
+    // that host's preview/app traffic to an attacker-controlled address, or
+    // poisoning its capacity. A bootstrap token is still allowed to name a
+    // fresh id (that is what it is for) and so is a real operator; a host key
+    // may only ever (re-)register itself.
+    if (!bs && auth?.role === 'host' && auth.hostId !== id) {
+      console.warn(`[host-auth] ${auth.hostId ?? 'unbound'} tried to register host id ${id} — 403`);
+      return c.json({ error: 'host credential not authorized for this host id' }, 403);
+    }
 
     // ── Early-install ping ──────────────────────────────────────────────
     // install.sh fires phase='installing' BEFORE doing the heavy bootstrap
@@ -484,7 +513,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Set host state (drain, quarantine, ready). Scheduler skips non-ready hosts.
   .post('/:id/state', async (c) => {
     const auth = c.get('auth');
-    if (auth.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    // 'host' too: this is a host-agent call (self-test -> ready, capability
+    // probe -> quarantined). hostSelfGuard below pins it to its own id.
+    if (auth.role !== 'admin' && auth.role !== 'host') return c.json({ error: 'admin only' }, 403);
     const id = c.req.param('id');
     const guard = hostSelfGuard(c, id); if (guard) return guard;
     const body = (await c.req.json()) as { state: string };
@@ -533,11 +564,44 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
       if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
+      // Per-VM cgroup isolation. Recorded always; enforced only when
+      // PT_REQUIRE_CGROUP_ISOLATION=1 (default off: report first, flip the CP
+      // env var after a day of fleet data — flipping back needs no host touch).
+      if (body.cgroupIsolation !== undefined) {
+        md.cgroupIsolation   = body.cgroupIsolation;
+        md.cgroupIsolationAt = new Date().toISOString();
+      }
+      const cgDecision = cgroupIsolationCordon(
+        md, body.cgroupIsolation, process.env.PT_REQUIRE_CGROUP_ISOLATION === '1',
+      );
+      for (const [k, v] of Object.entries(cgDecision.patch)) md[k] = v;
+      for (const k of cgDecision.strip) delete md[k];
+      if (cgDecision.event) {
+        const iso = body.cgroupIsolation!;
+        const { recordHostEvent } = await import('../hostEvents');
+        recordHostEvent(cgDecision.event === 'cordon'
+          ? {
+              hostId: id,
+              kind: 'cgroup_isolation_degraded',
+              severity: 'error',
+              message: `per-VM cgroup isolation unavailable (${iso.reason}): cordoned, no new placement`,
+              context: { reason: iso.reason, uncappedVMs: iso.uncappedVMs ?? null },
+              dedupeWithinMinutes: 60,
+            }
+          : {
+              hostId: id,
+              kind: 'host_uncordoned',
+              severity: 'info',
+              message: 'per-VM cgroup isolation restored: cordon cleared',
+              context: { reason: 'cgroup_isolation' },
+              dedupeWithinMinutes: 60,
+            });
+      }
       if (body.cpuUsedPct  !== undefined) md.cpu_used_pct  = Math.round(body.cpuUsedPct  * 10) / 10;
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
@@ -1482,12 +1546,30 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Append + heartbeat in one guarded UPDATE. Tail-cap at 32 KiB (matches the
     // host-side cap on the final buildLogs) so streaming can't grow the row without
     // bound on a 46-min chatty build. Only touch a row that's still 'building'.
+    //
+    // templateId is caller-supplied, so it must also be proven to belong to THIS
+    // host — hostSelfGuard above only proves the :id in the path is the caller's
+    // own. Without the ownership term, any host could append to (and set the
+    // build_phase of) a template building on any other host.
+    //
+    // Two-armed on purpose: the from-spec build paths pin templates.host_id to
+    // the build host, but build_from_image inserts the row with a NULL host_id,
+    // so a strict host_id equality would silently stop log streaming for those
+    // builds. The EXISTS arm covers them via the build command we dispatched.
     await db.execute(sql`
       UPDATE ${templates}
          SET build_logs = RIGHT(COALESCE(build_logs, '') || ${body.chunk}, 32768),
              build_last_output_at = NOW(),
              build_phase = COALESCE(${body.phase ?? null}, build_phase)
        WHERE id = ${body.templateId} AND state = 'building'
+         AND (
+           host_id = ${hostId}
+           OR EXISTS (
+             SELECT 1 FROM host_commands hc
+              WHERE hc.host_id = ${hostId}
+                AND hc.payload->>'templateId' = ${body.templateId}
+           )
+         )
     `);
     return c.json({ ok: true });
   })
@@ -1507,7 +1589,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // sandboxes hosted elsewhere.
   .post('/:id/sandboxes/:sbxId/snap-refs', async (c) => {
     const auth = c.get('auth');
-    if (auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    // 'host' too — this is a host-agent call; hostSelfGuard pins it to its own id.
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
     const hostId = c.req.param('id');
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');
@@ -1671,7 +1754,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // check is enforced at read time too — defence in depth.
   .post('/:id/sandboxes/:sbxId/replica-arrived', async (c) => {
     const auth = c.get('auth');
-    if (auth?.role !== 'admin') return c.json({ error: 'forbidden' }, 403);
+    // 'host' too — this is a host-agent call; hostSelfGuard pins it to its own id.
+    if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'forbidden' }, 403);
     const hostId = c.req.param('id');
     const guard = hostSelfGuard(c, hostId); if (guard) return guard;
     const sbxId = c.req.param('sbxId');

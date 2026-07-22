@@ -5,6 +5,10 @@ import { db, sql, preflightDB } from './db/client';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
 import { requiredScope, scopeAllows, terminalScopeAllowed } from './scopes';
+import { hostConfinementDenial } from './hostConfinement';
+import { preAuthGate, rateLimitCounters, rateAllow } from './rateLimit';
+import { AuthOverloadedError, authSemaphoreCounters, withAuthSlot } from './authSemaphore';
+import { isDashboardOrigin } from './dashboardOrigins';
 import { auth as betterAuth, reconcileAdminEmails } from './auth/index';
 import { authRoute } from './api/auth';
 import { sandboxesRoute } from './api/sandboxes';
@@ -122,6 +126,13 @@ app.onError((err: any, c: any) => {
   const m = String(err?.message || err);
   if (err?.name === 'SyntaxError' || m.startsWith('JSON Parse error') || m.startsWith('Unexpected token')) {
     return c.json({ error: 'invalid JSON body', detail: m.slice(0, 200), code: 'bad_request' }, 400);
+  }
+  // Auth concurrency shed. MUST be checked before the auth branch below: an
+  // overloaded CP is not an unauthorized caller, and answering 401 would log
+  // users out and make host agents discard credentials during a load spike.
+  if (err instanceof AuthOverloadedError || err?.name === 'AuthOverloadedError') {
+    c.header('Retry-After', '1');
+    return c.json({ error: 'overloaded, retry', code: 'overloaded' }, 503);
   }
   const isAuth = m === 'auth';
   if (isAuth) return c.json({ error: 'unauthorized', code: 'unauthorized' }, 401);
@@ -690,13 +701,24 @@ fi
   });
 });
 
+// /health is exempt from the pre-auth gate (it is what you need DURING an
+// incident), so its cost is bounded here instead: the `select 1` is memoized for
+// 500ms. Unmemoized it takes a pool connection per hit, which makes an exempt
+// endpoint a free way to drain the pool. 500ms keeps it a live liveness signal.
+let _healthProbe: { ts: number; ok: boolean; err: string } = { ts: 0, ok: false, err: '' };
+const HEALTH_TTL_MS = 500;
 app.get('/health', async (c) => {
-  try {
-    await sql`select 1`;
-    return c.json({ status: 'ok', ts: new Date().toISOString() });
-  } catch (e) {
-    return c.json({ status: 'error', error: String(e) }, 500);
+  const now = Date.now();
+  if (now - _healthProbe.ts >= HEALTH_TTL_MS) {
+    try {
+      await sql`select 1`;
+      _healthProbe = { ts: Date.now(), ok: true, err: '' };
+    } catch (e) {
+      _healthProbe = { ts: Date.now(), ok: false, err: String(e) };
+    }
   }
+  if (!_healthProbe.ok) return c.json({ status: 'error', error: _healthProbe.err }, 500);
+  return c.json({ status: 'ok', ts: new Date().toISOString() });
 });
 
 // Public status page — no auth. /status renders HTML (server-side, survives
@@ -734,12 +756,8 @@ app.get('/.well-known/aec-snapshot-key.json', (c) => {
 //
 // Origins listed here are matched verbatim (scheme + host + optional :port).
 // The sandbox-proxy (`/v1/sbx/*` host) is intentionally never in this list.
-const DASHBOARD_ORIGINS = (process.env.PT_DASHBOARD_ORIGINS ?? '')
-  .split(',').map(s => s.trim()).filter(Boolean);
-function isDashboardOrigin(origin: string): boolean {
-  if (!DASHBOARD_ORIGINS.length) return false;
-  return DASHBOARD_ORIGINS.includes(origin);
-}
+// The list itself lives in dashboardOrigins.ts so the pre-auth gate — which
+// answers before Hono ever runs — can put the same headers on its 429.
 app.use('*', async (c: any, next: any) => {
   const origin = c.req.header('origin');
   if (origin && isDashboardOrigin(origin)) {
@@ -786,6 +804,16 @@ const authMiddleware = async (c: any, next: any) => {
   if (PUBLIC_AUTH_PATTERNS.some((re) => re.test(path))) return next();
   const auth = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
   if (!auth) return c.json({ error: 'unauthorized' }, 401);
+  // Host-credential confinement. A `host:*` key / `htok_` bootstrap token is a
+  // machine credential on hardware that runs untrusted guests; it may reach
+  // ONLY the host-agent's own endpoints. Enforced here, at the single point
+  // where an AuthCtx enters the Hono chain, so it covers /v1/* and /internal/*
+  // alike and cannot be forgotten by a new route.
+  const denial = hostConfinementDenial(auth, c.req.method, path);
+  if (denial) {
+    console.warn(`[host-confinement] ${denial}`);
+    return c.json({ error: 'forbidden', code: 'host_credential_confined' }, 403);
+  }
   c.set('auth', auth);
   await next();
 };
@@ -796,7 +824,11 @@ const authMiddleware = async (c: any, next: any) => {
 // legacy authenticate(). The library reads/writes its own httpOnly cookie
 // `pt.session_token` (cookiePrefix='aec'); legacy `pt_session` cookie
 // stays valid for old tabs but the dashboard will cut over fully.
-app.all('/api/auth/*', async (c: any) => betterAuth.handler(c.req.raw));
+// Wrapped in the 'session' auth lane: the sign-in path runs scrypt and never
+// goes through authenticateRequest, so it would otherwise be the one auth-class
+// endpoint with no concurrency backstop at all. Overload throws and app.onError
+// turns it into 503.
+app.all('/api/auth/*', async (c: any) => withAuthSlot('session', () => betterAuth.handler(c.req.raw)));
 
 // Stripe webhook — PUBLIC, registered BEFORE the /v1/* authMiddleware so it
 // bypasses auth (Stripe authenticates via its signature, verified inside the
@@ -838,8 +870,23 @@ app.use('/v1/*', auditSafetyNet);
 const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
 app.use('/v1/*', async (c: any, next: any) => {
   const method = c.req.method;
-  if (method === 'GET' || method === 'HEAD' || method === 'DELETE') return next();
   const auth = c.get('auth') as AuthCtx | undefined;
+  // Per-org mutation ceiling. The only layer here that constrains an
+  // AUTHENTICATED flood (a leaked key, a runaway agent loop) — the org id is not
+  // rotatable the way a forwarded IP is. Admins exempt, matching the spawn
+  // bucket's precedent. DELETE is included: it mutates and it costs host work.
+  if (auth && auth.role !== 'admin' && (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE')) {
+    const rate = parseInt(process.env.PT_ORG_MUT_RATE ?? '20');
+    const burst = parseInt(process.env.PT_ORG_MUT_BURST ?? '60');
+    if (rate > 0 && !rateAllow(`orgmut:${auth.orgId}`, rate, burst)) {
+      c.header('Retry-After', '1');
+      return c.json({
+        error: `too many write requests for this org (${rate}/s sustained) — retry shortly`,
+        code: 'rate_limited',
+      }, 429);
+    }
+  }
+  if (method === 'GET' || method === 'HEAD' || method === 'DELETE') return next();
   if (!auth || auth.role === 'admin') return next();
   const path = new URL(c.req.url).pathname;
   if (SPEND_GATE_OPEN_PREFIXES.some((p) => path.startsWith(p))) return next();
@@ -892,7 +939,12 @@ app.use('/internal/*', authMiddleware);
 // only ever be an operator. Forgery → cluster takeover.
 app.use('/internal/*', async (c: any, next: any) => {
   const auth = c.get('auth') as AuthCtx;
-  if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+  // 'host' is admitted here so the agent can drain its command queue, but it
+  // reaches only the handful of paths hostConfinement allows (checked in
+  // authMiddleware, above) and each of those re-pins it to its own host id via
+  // hostSelfGuard. Real admin surfaces under /internal/admin/* stay 'admin'-only
+  // because confinement never lets a host credential get this far for them.
+  if (auth?.role !== 'admin' && auth?.role !== 'host') return c.json({ error: 'admin only' }, 403);
   await next();
 });
 
@@ -1188,6 +1240,13 @@ app.get('/metrics', async (c) => {
     `# HELP aec_billing_micros_last_hour Total billed micros across all orgs in the last hour`,
     `# TYPE aec_billing_micros_last_hour counter`,
     `aec_billing_micros_last_hour ${m.billing_micros_last_hour ?? 0}`,
+    // Admission-control counters. These are what an operator reads before
+    // flipping PT_PREAUTH_MODE from log to enforce: a non-zero reason="internal"
+    // or a large reason="preauth_default" means the defaults are wrong.
+    `# HELP platinum_ratelimit_denied_total Requests denied (or, in log mode, that WOULD be denied) by admission control, by reason`,
+    `# TYPE platinum_ratelimit_denied_total counter`,
+    ...Object.entries(rateLimitCounters()).map(([reason, n]) => `platinum_ratelimit_denied_total{reason="${reason}"} ${n}`),
+    ...Object.entries(authSemaphoreCounters()).map(([lane, n]) => `platinum_ratelimit_denied_total{reason="authsem_${lane}"} ${n}`),
     ...hostLines,
     ...allocLines,
     ...loadLines,
@@ -1389,6 +1448,11 @@ const server = Bun.serve({
   // Default is 10 s — that was killing the panel's audit / billing requests while
   // they waited on a Postgres connection during reconciler churn. 60 s gives the
   // pool room to recover under a hot panel.
+  // Second consumer, added later: this value is also the sandbox preview
+  // proxy's effective upstream deadline. Bun aborts req.signal at
+  // idleTimeout + 1s and sandboxProxy.ts tears the upstream socket down on
+  // that abort instead of running its own timer. Retuning this number for API
+  // reasons moves that bound too.
   idleTimeout: 60,
   // Hard cap on request body size. Bun's built-in default is 128 MiB; we set it
   // explicitly so it is documented and tunable (PT_MAX_REQUEST_BODY_BYTES). This
@@ -1415,6 +1479,30 @@ const server = Bun.serve({
     headers.delete('x-pt-peer-ip');
     if (peerIP) headers.set('x-pt-peer-ip', peerIP);
     const reqWithPeer = new Request(req, { headers });
+
+    // Admission control. This is the ONLY choke point that also covers the
+    // pre-Hono short-circuits below (e2b hosts, sandbox preview, terminal
+    // upgrade); no Hono middleware can see them.
+    //
+    // Wrapped in try/catch and never allowed to break ingress: it runs on 100%
+    // of traffic ahead of Hono's onError, so a bug here would 429 or 500
+    // everything, including host-agent traffic, which is the exact outage it
+    // exists to prevent. Defaults to log-only mode (PT_PREAUTH_MODE).
+    try {
+      const incomingHost = req.headers.get('host') ?? '';
+      // Preview / e2b service hosts carry TENANT APPLICATION traffic (a single
+      // SPA page load is 100+ subresources) and never reach auth.ts. Computed
+      // with the same matchers the routing below uses, so the gate and the
+      // router can never disagree about what a preview host is.
+      const isPreviewHost = Boolean(
+        (!!sandboxDomainConfigured() && matchProxyHost(incomingHost)) ||
+        (e2bDomainConfigured() && cfgBool(K.COMPAT_E2B_ENABLED) &&
+          (!!matchEnvdHost(incomingHost) || matchE2bApiHost(incomingHost) || !!matchE2bServiceHost(incomingHost))));
+      const limited = preAuthGate(reqWithPeer, req.method, url, isPreviewHost);
+      if (limited) return limited;
+    } catch (e: any) {
+      console.warn(`[preauth] gate error (fail-open): ${e?.message ?? e}`);
+    }
 
     // e2b-compatibility host routing (flags.compat_e2b_enabled + PT_E2B_DOMAIN).
     // Runs BEFORE the sandbox-preview gateway because the envd control host
@@ -1464,7 +1552,9 @@ const server = Bun.serve({
           const ok = srv.upgrade(req, { data: r.data as any });
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
-        return proxySandboxRequest(mappedReq);
+        // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
+        // (see the notes above), and the signal is what bounds the upstream forward.
+        return proxySandboxRequest(mappedReq, req.signal);
       }
     }
 
@@ -1494,7 +1584,9 @@ const server = Bun.serve({
           const ok = srv.upgrade(req, { data: r.data as any });
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
-        return proxySandboxRequest(reqWithPeer);
+        // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
+        // (see the notes above), and the signal is what bounds the upstream forward.
+        return proxySandboxRequest(reqWithPeer, req.signal);
       }
     }
 
@@ -1505,12 +1597,33 @@ const server = Bun.serve({
       // (SDK / programmatic), or ?token= query (legacy compat for clients that
       // can't set headers on a WS upgrade — kept for the in-dashboard xterm
       // which now sends the cookie via credentials:'include').
-      const auth = await authenticateRequest(
-        req.headers.get('authorization') ?? undefined,
-        req.headers.get('cookie') ?? undefined,
-        req,
-      ) ?? (url.searchParams.get('token') ? await authenticate(url.searchParams.get('token')!) : null);
+      // This branch short-circuits BEFORE app.fetch(), so app.onError never
+      // runs here: map an auth-concurrency shed to 503 explicitly. Without this
+      // an overload would surface as an unhandled rejection, not a retryable
+      // status, and the dashboard terminal would look permanently broken.
+      let auth: AuthCtx | null;
+      try {
+        auth = await authenticateRequest(
+          req.headers.get('authorization') ?? undefined,
+          req.headers.get('cookie') ?? undefined,
+          req,
+        ) ?? (url.searchParams.get('token') ? await authenticate(url.searchParams.get('token')!) : null);
+      } catch (e: any) {
+        if (e instanceof AuthOverloadedError || e?.name === 'AuthOverloadedError') {
+          return new Response('overloaded', { status: 503, headers: { 'retry-after': '1' } });
+        }
+        throw e;
+      }
       if (!auth) return new Response('unauthorized', { status: 401 });
+      // Host confinement. This branch short-circuits BEFORE app.fetch(), so the
+      // authMiddleware check never runs here — enforce it explicitly. A host
+      // credential has no business opening an interactive PTY: /terminal is not
+      // on its allowlist, and without this a stolen host key would get a root
+      // shell in a sandbox (terminalScopeAllowed's "unscoped ⇒ allow" branch is
+      // only closed because host keys now carry a literal ['host:*']).
+      if (hostConfinementDenial(auth, 'GET', url.pathname)) {
+        return new Response('forbidden: host credentials cannot open a terminal', { status: 403 });
+      }
       // Scope guard — this branch short-circuits BEFORE app.fetch(), so Hono's
       // /v1/* scope middleware never runs for the terminal route. Enforce it
       // here: an interactive PTY is a write-class capability. Unscoped creds

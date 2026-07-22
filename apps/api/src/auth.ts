@@ -18,10 +18,11 @@
 import { db } from './db/client';
 import { apiKeys, hostBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthSession } from './auth/schema';
-import { eq, and, isNull } from 'drizzle-orm';
+import { eq, and, isNull, asc, sql } from 'drizzle-orm';
 import { sha256Hex } from './crypto';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
+import { withAuthSlot, type AuthLane } from './authSemaphore';
 
 // Constant-time string compare — avoids leaking how many leading bytes matched
 // via response timing (relevant for the static ADMIN_TOKEN, which is compared
@@ -38,28 +39,105 @@ if (process.env.PT_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
   throw new Error('refusing to start: ADMIN_TOKEN is the dev default but PT_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
 }
 
-// admin org id is resolved from bauth_organization. We pick the row tagged
-// metadata.system='admin' if present, else first by created_at (legacy admin
-// org migrated from the old `orgs` table keeps its name='admin'). One cached
-// lookup per process boot.
+// The admin org owns the host-agent's api key (hosts.ts mints it there),
+// every ADMIN_TOKEN-created resource, and the admin-token audit trail — so
+// which bauth_organization row wins is a security decision, not a detail.
+//
+// Resolution order, highest priority first:
+//   1. PT_ADMIN_ORG_ID — explicit operator pin. A value naming no row throws
+//      loudly rather than silently falling through to a heuristic.
+//   2. metadata->>'system' = 'admin' — the authoritative tag, applied by
+//      apps/api/migrations/2026-07-23-admin-org-system-tag.sql (which also adds
+//      a partial unique index so a second tagged row cannot exist).
+//   3. name = 'admin', oldest row first — legacy fallback, READ ONLY. `name`
+//      is user-writable and has no unique constraint, so it is never trusted
+//      beyond a deterministic ordering, and this path never writes the tag.
+//   4. Nothing matched at all: create one, tagged at birth, serialized behind
+//      a transaction-scoped advisory lock.
+//
+// The answer is cached for the life of the process (and never cached on error),
+// so a change to the tag needs a CP restart to take effect.
 let cachedAdminOrgId: string | null = null;
+let warnedLegacyAdminOrg = false;
+
+type BauthOrgTable = (typeof import('./auth/schema'))['bauthOrganization'];
+// `runner` is either `db` or a transaction handle — both expose .select().
+type Runner = Pick<typeof db, 'select'>;
+
+async function selectTaggedAdminOrg(runner: Runner, t: BauthOrgTable): Promise<string | null> {
+  const [row] = await runner.select({ id: t.id }).from(t)
+    .where(sql`${t.metadata}->>'system' = 'admin'`)
+    // id ASC is load-bearing: created_at defaults to now() and can collide.
+    .orderBy(asc(t.createdAt), asc(t.id)).limit(1);
+  return row?.id ?? null;
+}
+
+async function selectLegacyAdminOrg(runner: Runner, t: BauthOrgTable): Promise<string | null> {
+  const [row] = await runner.select({ id: t.id }).from(t)
+    .where(eq(t.name, 'admin'))
+    .orderBy(asc(t.createdAt), asc(t.id)).limit(1);
+  return row?.id ?? null;
+}
+
 export async function getAdminOrgId(): Promise<string> {
   if (cachedAdminOrgId) return cachedAdminOrgId;
   const { bauthOrganization } = await import('./auth/schema');
-  const [org] = await db.select({ id: bauthOrganization.id }).from(bauthOrganization)
-    .where(eq(bauthOrganization.name, 'admin')).limit(1);
-  if (!org) {
-    // No admin org yet — every fresh deployment needs one. The host-agent
-    // registers using a bootstrap token but its actions go into the admin
-    // org's audit_events / billing_events rows. Create on demand.
-    const { ulid } = await import('ulid');
-    const id = `org_${ulid()}`;
-    await db.insert(bauthOrganization).values({ id, name: 'admin', slug: `admin-${ulid().slice(-6).toLowerCase()}` });
-    cachedAdminOrgId = id;
-    return id;
+
+  const pinned = process.env.PT_ADMIN_ORG_ID?.trim();
+  if (pinned) {
+    const [row] = await db.select({ id: bauthOrganization.id }).from(bauthOrganization)
+      .where(eq(bauthOrganization.id, pinned)).limit(1);
+    if (!row) {
+      throw new Error(`PT_ADMIN_ORG_ID=${pinned} is set but no bauth_organization row has that id — fix the env var in the CP unit or unset it`);
+    }
+    cachedAdminOrgId = row.id;
+    return row.id;
   }
-  cachedAdminOrgId = org.id;
-  return org.id;
+
+  const tagged = await selectTaggedAdminOrg(db, bauthOrganization);
+  if (tagged) { cachedAdminOrgId = tagged; return tagged; }
+
+  const legacy = await selectLegacyAdminOrg(db, bauthOrganization);
+  if (legacy) {
+    if (!warnedLegacyAdminOrg) {
+      warnedLegacyAdminOrg = true;
+      console.warn('[auth] admin org resolved by legacy name lookup — apply apps/api/migrations/2026-07-23-admin-org-system-tag.sql to make this deterministic');
+    }
+    cachedAdminOrgId = legacy;
+    return legacy;
+  }
+
+  // No candidate at all — every fresh deployment needs one. The host-agent
+  // registers with a bootstrap token but its actions land in the admin org's
+  // audit_events / billing_events rows. Create on demand, serialized so two
+  // CP processes racing the first host registration cannot both insert. The
+  // lock must be xact-scoped: a session lock leaks behind the transaction
+  // pooler, and a bare execute outside a transaction self-releases at once.
+  const created = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('pt:admin_org'))`);
+    const t = await selectTaggedAdminOrg(tx as unknown as Runner, bauthOrganization);
+    if (t) return t;
+    const l = await selectLegacyAdminOrg(tx as unknown as Runner, bauthOrganization);
+    if (l) return l;
+    const id = `org_${ulid()}`;
+    await tx.insert(bauthOrganization).values({
+      id,
+      name: 'admin',
+      slug: `admin-${ulid().slice(-6).toLowerCase()}`,
+      // drizzle's jsonb column stringifies once, so this persists as a real
+      // jsonb object that metadata->>'system' can read.
+      metadata: { system: 'admin' },
+    });
+    return id;
+  });
+  cachedAdminOrgId = created;
+  return created;
+}
+
+/** Test-only: drop the per-process memo so a suite can exercise the resolver more than once. */
+export function __resetAdminOrgCacheForTests(): void {
+  cachedAdminOrgId = null;
+  warnedLegacyAdminOrg = false;
 }
 
 // Throttle for the "touch a timestamp" UPDATEs that fire on every authed
@@ -92,10 +170,23 @@ export type AuthCtx = {
   apiKeyId: string | null;
   userId?: string;
   sessionId?: string;
-  role: 'admin' | 'org';
+  // Coarse platform role.
+  //   'admin' — real operator: ADMIN_TOKEN, or a better-auth user with
+  //             user.role='admin'. Unlocks every admin gate.
+  //   'host'  — a machine credential belonging to ONE data-plane host (a
+  //             `host:*`-scoped key, or a single-use `htok_` bootstrap token).
+  //             It is NOT an operator: it is confined to the host-agent's own
+  //             endpoints by requireHostConfinement (hostConfinement.ts) and
+  //             fails every `role === 'admin'` gate in the codebase.
+  //   'org'   — everyone else.
+  // 'host' exists precisely so the ~68 `role === 'admin'` checks fail CLOSED
+  // for a stolen host key without each one needing to remember `&& !hostId`.
+  role: 'admin' | 'host' | 'org';
   orgRole?: 'owner' | 'admin' | 'member';
-  // API-key permission scopes (see scopes.ts). Set ONLY for user-minted
-  // pt_live_ keys; undefined for sessions / ADMIN_TOKEN / host keys, which are
+  // API-key permission scopes (see scopes.ts). Set for user-minted pt_live_
+  // keys AND for host keys (which carry their literal ['host:*'], matching no
+  // /v1 resource, so the scope gate denies them rather than short-circuiting
+  // on `undefined`). Undefined only for sessions / ADMIN_TOKEN, which are
   // unscoped (full access). '*' also means full access. The scope gate in
   // server.ts enforces these on the resource route groups.
   scopes?: string[];
@@ -104,6 +195,10 @@ export type AuthCtx = {
   // host's key can't act as another host. Undefined for ADMIN_TOKEN / non-host
   // keys (they bypass the check). Parsed fail-OPEN: if the name doesn't match
   // the `host:<id>` shape we leave it undefined rather than risk a false 403.
+  //
+  // NOTE: hostId is NOT the flag to test for "is this a host credential" —
+  // it is absent for bootstrap tokens and for a host key whose name failed to
+  // parse. Test `role === 'host'`, which is derived fail-CLOSED from scopes.
   hostId?: string;
   // Set when a platform admin is impersonating this session's user (better-auth
   // admin plugin stamps bauth_session.impersonated_by). Audit rows written
@@ -112,8 +207,29 @@ export type AuthCtx = {
   impersonatedBy?: string;
 };
 
-export async function authenticate(token: string | undefined): Promise<AuthCtx | null> {
+/**
+ * Verify a raw credential.
+ *
+ * The DB work is wrapped in a concurrency lane (authSemaphore.ts). Every
+ * unauthenticated request costs at least one indexed lookup here, so without a
+ * cap a flood fills the connection pool with auth work and starves everything
+ * else. When the lane is saturated this THROWS AuthOverloadedError, which the
+ * boundaries map to 503; it never returns null, because "overloaded" and "no
+ * such credential" must not be the same answer.
+ *
+ * `laneHint` picks which lane pays. Bootstrap tokens are always host traffic.
+ * Otherwise the caller passes 'internal' for /internal/* so host-agent auth has
+ * capacity reserved away from a /v1 flood. Note the hint is derived from an
+ * attacker-selectable path, so the reservation bounds accidental starvation
+ * (a runaway SDK, a scanner) rather than a targeted attack.
+ */
+export async function authenticate(token: string | undefined, laneHint: AuthLane = 'user'): Promise<AuthCtx | null> {
   if (!token) return null;
+  const lane: AuthLane = token.startsWith('htok_') ? 'internal' : laneHint;
+  return withAuthSlot(lane, () => authenticateInner(token));
+}
+
+async function authenticateInner(token: string): Promise<AuthCtx | null> {
   // Host bootstrap tokens (`htok_…`). Single-use, short-lived, minted by an
   // admin so a new sandbox host can self-register without the operator
   // SSHing in to paste ADMIN_TOKEN into systemd.
@@ -121,7 +237,11 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
     const tokenHash = await sha256Hex(token);
     const [row] = await db.select().from(hostBootstrapTokens).where(eq(hostBootstrapTokens.tokenHash, tokenHash)).limit(1);
     if (!row || row.usedAt || row.expiresAt.getTime() < Date.now()) return null;
-    return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'admin' };
+    // role 'host', NOT 'admin': a bootstrap token only ever needs /register and
+    // /vsock-cert. It used to be a full super-admin for its TTL, so a token
+    // captured off the install command line (it rides in a curl|bash URL) was
+    // an operator credential. Confined by requireHostConfinement like any host.
+    return { orgId: await getAdminOrgId(), apiKeyId: `bootstrap:${row.id}`, role: 'host' };
   }
   if (ctEq(token, ADMIN_TOKEN)) {
     return { orgId: await getAdminOrgId(), apiKeyId: null, role: 'admin' };
@@ -153,10 +273,12 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
       orgRole = m?.role as AuthCtx['orgRole'];
     }
     // Host-bound keys (minted by /register when authed by a bootstrap token,
-    // scoped to ['host:*']) carry admin role — they hit the same internal
-    // /commands/poll, /heartbeat, /complete handlers the CP-local host-agent
-    // does. Without admin role those endpoints return 403 and the host
-    // can't drain its command queue.
+    // scoped to ['host:*']) carry the dedicated 'host' role — enough to pass
+    // the /internal/* gate so the agent can drain its command queue, and
+    // nothing more. They previously carried role 'admin', which made a key
+    // read off a data-plane box (0600, but one guest→host escape away)
+    // operationally equivalent to ADMIN_TOKEN: cross-tenant orgScope, exec
+    // into any org's sandbox, drain/delete the fleet, mint bootstrap tokens.
     const scopes = (key.scopes ?? []) as string[];
     const isHostKey = scopes.includes('host:*') || scopes.includes('host');
     // Host keys are minted with name `host:<id>` (hosts.ts /register). Derive
@@ -167,12 +289,15 @@ export async function authenticate(token: string | undefined): Promise<AuthCtx |
       orgId: key.orgId,
       apiKeyId: key.id,
       userId: key.userId ?? undefined,
-      role: isHostKey ? 'admin' : 'org',
+      role: isHostKey ? 'host' : 'org',
       orgRole,
       hostId,
-      // Only non-host org keys carry an enforceable scope set. Host keys are
-      // admin (bypass the gate); default missing scopes to '*' for safety.
-      scopes: isHostKey ? undefined : (scopes.length ? scopes : ['*']),
+      // Host keys keep their literal ['host:*'] rather than `undefined`. The
+      // scope gate (server.ts) and terminalScopeAllowed/compat dispatch both
+      // treat a non-array `scopes` as "unscoped ⇒ full access", so handing a
+      // host key `undefined` would re-open the very surfaces the 'host' role
+      // closes. 'host:*' matches no /v1 resource, so those gates deny.
+      scopes: isHostKey ? (scopes.length ? scopes : ['host:*']) : (scopes.length ? scopes : ['*']),
     };
   }
   return null;
@@ -251,11 +376,18 @@ function logAdminTokenUse(req: Request | undefined): void {
 // (in priority): Bearer token → Better Auth session (cookie or bearer) →
 // nothing. Returns null if no path resolves to a valid AuthCtx.
 export async function authenticateRequest(authHeader: string | undefined, _cookieHeader: string | undefined, rawReq?: Request): Promise<AuthCtx | null> {
+  // Host-agent traffic gets its own auth concurrency lane so a flood on /v1
+  // cannot stop the fleet from authenticating (a fleet that cannot authenticate
+  // stops heartbeating, and hosts then get marked lost).
+  let lane: AuthLane = 'user';
+  if (rawReq) {
+    try { if (new URL(rawReq.url).pathname.startsWith('/internal/')) lane = 'internal'; } catch { /* keep 'user' */ }
+  }
   // Bearer first — programmatic clients always set this even when a browser
   // cookie is also present.
   const bearer = authHeader?.startsWith('Bearer ') ? authHeader.substring(7).trim() : undefined;
   if (bearer) {
-    const a = await authenticate(bearer);
+    const a = await authenticate(bearer, lane);
     if (a) {
       // ADMIN_TOKEN bypasses orgScope and has cross-tenant reach; record
       // its use so an incident responder can answer "which IP did what
@@ -277,6 +409,15 @@ export async function authenticateRequest(authHeader: string | undefined, _cooki
 // — same call the library exposes to its own handlers. Maps the Better Auth
 // session shape to our AuthCtx so every existing route stays untouched.
 async function authBetterAuth(req: Request): Promise<AuthCtx | null> {
+  // Own lane: the better-auth session path is the heaviest of the three (a
+  // session read plus membership lookups) and must not be able to consume the
+  // whole cap on its own. The acquire happens OUTSIDE the try/catch below on
+  // purpose: that catch turns any error into null (= 401), so an overload
+  // raised inside it would be reported as a bad credential.
+  return withAuthSlot('session', () => authBetterAuthInner(req));
+}
+
+async function authBetterAuthInner(req: Request): Promise<AuthCtx | null> {
   try {
     const { auth } = await import('./auth/index');
     const sess = await auth.api.getSession({ headers: req.headers });
