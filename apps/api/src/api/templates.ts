@@ -1156,6 +1156,27 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        RETURNING id
     `) as any[];
     await dropSnapshots(children.map((r) => r.id));
+    // ACTION-BASED disk reclaim (NOT the ≤72h atime cron reaper): the delete
+    // itself enqueues the host to rm the now-dead template rootfs dir and cas-gc
+    // its orphaned chunks, so a delete PROPAGATES TO DISK right away. Runs in the
+    // BACKGROUND — this handler returns as soon as the commands are queued; the
+    // host reclaims async. Idempotent + fail-safe: template.evict no-ops where the
+    // dir is absent; only a deprecated, live-sandbox-free template reaches here
+    // (the `using>0` guard above), and derived children share this same rootfs
+    // dir, so one evict covers them. A still-running sandbox's rootfs is a
+    // SEPARATE reflinked inode in vms/<id> that survives the template-dir removal.
+    const evictRootfs = async () => {
+      const dir = tpl.rootfsPath?.match(/\/templates\/([^/]+)\/[^/]+$/)?.[1];
+      if (!dir || dir === '_kernel') return;
+      const { hosts } = await import('../db/schema');
+      const { enqueueHostCommand } = await import('../hostCommandPolicy');
+      const ready = await db.execute(sqlExpr`SELECT id FROM ${hosts} WHERE state = 'ready'`) as any[];
+      for (const h of ready) {
+        await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.evict', payload: { name: dir } });
+        await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'cas.gc', payload: {} });
+      }
+    };
+    await evictRootfs();
     return c.json({ id, state: 'deprecated', derived_deprecated: children.length });
   })
 

@@ -1132,20 +1132,29 @@ async function cycle(): Promise<void> {
     }
   }
 
-  // 3.8b) BOOT-HEALTH auto-drain (host-defect detector). The allow-list above
+  // 3.8b) BOOT-HEALTH auto-cordon (host-defect detector). The allow-list above
   // deliberately ignores failed_start because ONE bad image/template must not
-  // drain a whole host. But a HOST defect — a bad host kernel, a vsock/KVM
+  // cordon a whole host. But a HOST defect — a bad host kernel, a vsock/KVM
   // regression, dead virtiofsd — makes cold-boots fail across EVERY template.
   // The tell-apart signal is DIVERSITY: count failed_start events whose
   // context.templateId is DISTINCT. When cold-boots fail across
   // >= PT_HOST_BOOT_DRAIN_TEMPLATES (default 3) different templates in 10 min,
-  // that's the host, not a workload — drain it so the never-502 retry re-homes
-  // sessions onto a healthy host instead of the fleet grinding on the bad one.
+  // that's the host, not a workload — CORDON it (reversible metadata flag, NOT
+  // state='draining', which cold-migrates over host→host SSH and wedges the host
+  // forever when that SSH is broken) so the never-502 retry re-homes sessions
+  // onto a healthy host while this one is excluded and self-heals.
   // This is exactly the node-2/6.8.0-134 kernel-drift class: 45 failed_start
   // across many kortix-default/ppwarm gens while node-1 was healthy.
   const bootDrainTpls = parseInt(process.env.PT_HOST_BOOT_DRAIN_TEMPLATES ?? '3');
   if (bootDrainTpls > 0) {
-    const bootDrained = await db.execute(sql`
+    // CORDON (reversible metadata flag), NOT state='draining'. Draining triggers
+    // cold-migration (rsync-over-SSH host→host); when that SSH is broken it wedges
+    // the host in 'draining' FOREVER (2026-07-22: a transient boot burst drained a
+    // healthy .119 whose migration to .121 failed on publickey, so it could never
+    // recover — fleet dropped to one host). Cordon only stops NEW placement and
+    // self-heals via the uncordon step below once boots are healthy again — no
+    // migration, no SSH, no wedge. Same containment as the disk/slow-boot cordon.
+    const bootCordoned = await db.execute(sql`
       WITH bad AS (
         SELECT host_id,
                count(DISTINCT (context->>'templateId')) AS tpls,
@@ -1158,24 +1167,30 @@ async function cycle(): Promise<void> {
          GROUP BY host_id
         HAVING count(DISTINCT (context->>'templateId')) >= ${bootDrainTpls}
       )
-      UPDATE hosts h SET state = 'draining'
+      UPDATE hosts h
+         SET metadata = COALESCE(h.metadata, '{}'::jsonb) || jsonb_build_object(
+               'cordoned', 'true', 'cordonReason', 'boot_health', 'cordonedAt', now()::text)
         FROM bad
        WHERE h.id = bad.host_id
          AND h.state = 'ready'
+         AND (h.metadata->>'cordoned') IS DISTINCT FROM 'true'
          AND ${regionScope(sql`h.region`)}
       RETURNING h.id, bad.tpls, bad.n
     `);
-    if ((bootDrained as any[]).length) {
+    if ((bootCordoned as any[]).length) {
       const { recordHostEvent } = await import('./hostEvents');
-      for (const r of (bootDrained as any[])) {
-        console.warn(`[reconciler] BOOT-HEALTH drain: host ${r.id} — ${r.n} cold-boot failures across ${r.tpls} distinct templates in 10 min → draining (host defect, not one bad image)`);
+      const { captureException } = await import('./observability');
+      for (const r of (bootCordoned as any[])) {
+        const msg = `host cordoned: ${r.n} cold-boot failures across ${r.tpls} distinct templates in 10 min (host defect, not one bad image; threshold=${bootDrainTpls})`;
+        console.warn(`[reconciler] BOOT-HEALTH cordon: host ${r.id} — ${msg} → excluded from new placement (self-heals)`);
         recordHostEvent({
           hostId: r.id,
-          kind: 'boot_health_drain',
+          kind: 'boot_health_cordon',
           severity: 'error',
-          message: `auto-drained: ${r.n} cold-boot failures across ${r.tpls} distinct templates in 10 min (threshold=${bootDrainTpls} templates)`,
-          context: { autoDrain: true, distinctTemplates: Number(r.tpls), failedStarts: Number(r.n), threshold: bootDrainTpls },
+          message: msg,
+          context: { autoCordon: true, distinctTemplates: Number(r.tpls), failedStarts: Number(r.n), threshold: bootDrainTpls },
         });
+        captureException(new Error(msg), { hostId: r.id, kind: 'boot_health_cordon' } as any);
       }
     }
   }
@@ -1241,7 +1256,10 @@ async function cycle(): Promise<void> {
       WITH health AS (
         SELECT h.id, ${stuckBootsExpr} AS stuck_boots,
                COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
-                            / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct
+                            / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
+               (SELECT count(*) FROM host_events e
+                 WHERE e.host_id = h.id AND e.kind = 'failed_start' AND e.severity = 'error'
+                   AND e.ts > NOW() - INTERVAL '10 minutes')::int AS recent_fails
           FROM hosts h
          WHERE h.state = 'ready'
            AND (h.metadata->>'cordoned') = 'true'
@@ -1253,6 +1271,7 @@ async function cycle(): Promise<void> {
        WHERE h.id = health.id
          AND health.stuck_boots = 0
          AND health.disk_pct < 82
+         AND health.recent_fails = 0
       RETURNING h.id
     `);
     if ((uncordoned as any[]).length) {

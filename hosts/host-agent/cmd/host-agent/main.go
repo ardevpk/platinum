@@ -742,6 +742,10 @@ func main() {
 		var lastCasGC time.Time
 		for range t.C {
 			sweepUnusedTemplateRootfs()
+			// Delete-aware: also drop rootfs for templates the CP no longer
+			// advertises as live+ready (deprecated/deleted), bypassing the 72h
+			// idle window above — see disk_reclaim.go. Same S3-backed safety guard.
+			evictDeprecatedTemplateRootfs()
 			sweepUnusedSnapshotTemplates()
 			// Build-store GC: reap leaked build scratch + prune unused podman images
 			// (both accumulated unbounded and filled the OS root disk to 95%, ENOSPCing
@@ -768,6 +772,19 @@ func main() {
 			// dir that predates the delete-time RemoveAll fix). Fail-closed on
 			// any CP error; see snapshot_orphan_sweep.go for the safety proof.
 			snapshotOrphanSweep()
+		}
+	}()
+	// Disk self-heal safety valve. Every 90s, if the data disk is at/over the
+	// 85% high-water mark, run an AGGRESSIVE reclaim NOW (deleted-sandbox dirs →
+	// deprecated template rootfs → cas-gc, in that order) so bulk deletes free
+	// disk within a couple minutes instead of waiting up to 24h for the daily
+	// cas-gc — the 2026-07-21 ENOSPC never-again guarantee. No-op below the mark;
+	// idempotent + self-guarded. See reclaimUnderDiskPressure in disk_reclaim.go.
+	go func() {
+		defer guard("diskPressureReclaim")
+		t := time.NewTicker(90 * time.Second)
+		for range t.C {
+			reclaimUnderDiskPressure()
 		}
 	}()
 	// Fallback chmod for vsock.sock — the primary path is the per-spawn
@@ -2599,6 +2616,51 @@ func handle(ctx context.Context, c hostCommand) {
 				log.Printf("[host-agent] dropped snapshot-template %s (stale after rebuild)", p.Name)
 				result = map[string]any{"dropped": p.Name}
 			}
+		}
+
+	case "template.evict":
+		// Targeted rootfs eviction for the admin "purge org storage" op. Unlike
+		// the periodic sweepUnusedTemplateRootfs (atime/staleness-gated, ~1/run),
+		// this removes a SPECIFIC template dir by name NOW, so an operator can
+		// reclaim an org's storage promptly instead of over hours. The CP only
+		// enqueues this for a template it has already deprecated + confirmed has
+		// zero live sandbox refs, so it's authoritative — no S3-backing proof
+		// needed here (chunks stay in cas-chunks and re-materialize on any future
+		// spawn; the follow-up cas.gc op reclaims the now-orphaned ones). Removes
+		// the whole templates/<dir> (rootfs.ext4 + .manifest-etag sidecar), same
+		// as the heartbeat reapTemplates path. Idempotent: RemoveAll on a missing
+		// dir is a no-op, so at-least-once redelivery is safe.
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		if p.Name == "" || p.Name == "_kernel" || strings.ContainsAny(p.Name, "/\\") || strings.Contains(p.Name, "..") {
+			errMsg = "template.evict: invalid template dir name"
+		} else {
+			dir := filepath.Join(dataRoot, "templates", p.Name)
+			if err := os.RemoveAll(dir); err != nil {
+				errMsg = err.Error()
+			} else {
+				log.Printf("[host-agent] template.evict %s → rootfs dir removed (chunks kept; cas.gc reclaims orphans)", p.Name)
+				result = map[string]any{"evicted": p.Name}
+			}
+		}
+
+	case "cas.gc":
+		// On-demand CAS chunk GC. Same casGC the daily sweep runs (gc.go), but
+		// triggered NOW — the admin purge-storage op enqueues this AFTER the
+		// template.evict + sandbox.delete ops on a host drop their rootfs
+		// reflinks, so the chunks those rootfs files uniquely referenced are
+		// reclaimed within seconds instead of waiting up to 24 h for the next
+		// periodic run. Fail-closed + 24 h chunk safety window are enforced
+		// inside casGC, so a wrongly-swept chunk just re-fetches from S3 on the
+		// next materialize — never data loss.
+		if s3Client == nil {
+			errMsg = "cas.gc: S3 not configured on this host (PT_S3_* unset)"
+		} else if err := casGC(false); err != nil {
+			errMsg = fmt.Sprintf("cas.gc: %v", err)
+		} else {
+			result = map[string]any{"casGc": "ran"}
 		}
 
 	case "template.chunkify":
