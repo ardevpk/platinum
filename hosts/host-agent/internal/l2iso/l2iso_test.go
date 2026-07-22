@@ -1,0 +1,449 @@
+package l2iso
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+var updateFixture = flag.Bool("update", false, "rewrite testdata/l2iso.nft")
+
+// Golden fixture. CI feeds testdata/l2iso.nft to `nft --check -f` on a Linux
+// runner, which is the only automated proof that nft accepts these rules:
+// concatenated set types, `arp saddr ip` in the bridge family and named counter
+// references cannot be parsed anywhere else in this repo's test surface.
+// Regenerate with `go test ./internal/l2iso/ -run TestDocument -update`.
+func TestDocumentMatchesFixture(t *testing.T) {
+	got := Document(ModeEnforce)
+	path := filepath.Join("testdata", "l2iso.nft")
+	if *updateFixture {
+		if err := os.MkdirAll("testdata", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != string(want) {
+		t.Fatalf("testdata/l2iso.nft is stale; regenerate with -update\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	}
+}
+
+func TestL2RulesetHasCrossTenantDrop(t *testing.T) {
+	rs := L2Ruleset()
+	want := fmt.Sprintf(`add rule bridge pt_l2_v1 %s iifname "pt-*" oifname "pt-*" counter name c_xtenant drop`, FwdChain)
+	if !strings.Contains(rs, want) {
+		t.Fatalf("L2Ruleset missing the cross-tenant drop:\n%s", rs)
+	}
+	if !strings.Contains(rs, fmt.Sprintf("add chain bridge pt_l2_v1 %s { type filter hook forward priority -200 ;", FwdChain)) {
+		t.Fatalf("cross-tenant chain is not a forward base chain at -200:\n%s", rs)
+	}
+	if !strings.Contains(rs, "add chain bridge pt_l2_v1 antispoof { type filter hook prerouting priority -300 ;") {
+		t.Fatalf("antispoof chain is not a prerouting base chain at -300:\n%s", rs)
+	}
+}
+
+// The single most dangerous regression: anything that clears set elements or a
+// named counter turns a routine 30s re-apply into a fleet-wide blackhole (every
+// running guest loses its binding while anti-spoof is armed) and resets the
+// audit measurement. Assert on the literal absence.
+func TestL2RulesetNeverFlushesState(t *testing.T) {
+	rs := L2Ruleset()
+	for _, forbidden := range []string{"flush set", "delete set", "delete table", "delete counter", "flush table", "flush ruleset"} {
+		if strings.Contains(rs, forbidden) {
+			t.Fatalf("L2Ruleset contains %q, which would clear live state:\n%s", forbidden, rs)
+		}
+	}
+	// The only permitted flush is the fwd chain, and it must be in the same
+	// transaction as the re-add of the drop (i.e. the same script).
+	if strings.Count(rs, "flush chain") != 1 || !strings.Contains(rs, fmt.Sprintf("flush chain bridge pt_l2_v1 %s", FwdChain)) {
+		t.Fatalf("expected exactly one flush, of the cross-tenant chain:\n%s", rs)
+	}
+	for _, obj := range []string{"add table", "add set", "add counter", "add chain"} {
+		if !strings.Contains(rs, obj) {
+			t.Fatalf("L2Ruleset should use idempotent %q:\n%s", obj, rs)
+		}
+	}
+}
+
+// Phase A must never arm anti-spoof: the capability check runs before VM
+// recovery, so an armed rule against empty sets would take every running guest
+// off the network.
+func TestL2RulesetCreatesAntispoofChainEmpty(t *testing.T) {
+	for _, line := range strings.Split(L2Ruleset(), "\n") {
+		if strings.HasPrefix(line, "add rule") && strings.Contains(line, AntispoofChain) {
+			t.Fatalf("L2Ruleset installs an anti-spoof rule: %q", line)
+		}
+	}
+}
+
+func TestL3Ruleset(t *testing.T) {
+	rs := L3Ruleset()
+	if !strings.Contains(rs, "add table inet platinum_filter") {
+		t.Fatalf("L3Ruleset must create the table idempotently:\n%s", rs)
+	}
+	for _, forbidden := range []string{"delete table", "flush table", "delete chain inet"} {
+		if strings.Contains(rs, forbidden) {
+			t.Fatalf("L3Ruleset contains %q; it must never disturb platinum_filter:\n%s", forbidden, rs)
+		}
+	}
+	if !strings.Contains(rs, "add chain inet platinum_filter pt_xtenant { type filter hook forward priority -20 ;") {
+		t.Fatalf("pt_xtenant must hook forward at -20 (ahead of the -10 metadata guard):\n%s", rs)
+	}
+	if !strings.Contains(rs, `add rule inet platinum_filter pt_xtenant iifname "pt-br0" oifname "pt-br0" counter name c_xtenant_routed drop`) {
+		t.Fatalf("L3Ruleset missing the routed drop:\n%s", rs)
+	}
+}
+
+// pt_xtenant must run strictly BEFORE the metadata guard, which sits at -10 in
+// the same table and contains a terminal `ct state established,related accept`.
+func TestXtenantPriorityBeatsMetadataGuard(t *testing.T) {
+	const netguardPriority = -10 // internal/netguard.Priority
+	if XtenantPriority >= netguardPriority {
+		t.Fatalf("XtenantPriority = %d must be < %d", XtenantPriority, netguardPriority)
+	}
+}
+
+func TestAntispoofRulesVerdictByMode(t *testing.T) {
+	enforce := AntispoofRules(ModeEnforce)
+	if len(enforce) != 3 {
+		t.Fatalf("expected 3 enforce rules, got %d", len(enforce))
+	}
+	for _, r := range enforce {
+		if !strings.HasSuffix(r, " drop") {
+			t.Fatalf("enforce rule does not drop: %q", r)
+		}
+	}
+	audit := AntispoofRules(ModeAudit)
+	if len(audit) != 3 {
+		t.Fatalf("expected 3 audit rules, got %d", len(audit))
+	}
+	for _, r := range audit {
+		if strings.Contains(r, "drop") {
+			t.Fatalf("audit rule must count only: %q", r)
+		}
+		if !strings.Contains(r, "counter name") {
+			t.Fatalf("audit rule must carry a named counter: %q", r)
+		}
+	}
+	script := AntispoofScript(ModeEnforce)
+	if !strings.HasPrefix(script, "flush chain bridge pt_l2_v1 antispoof\n") {
+		t.Fatalf("anti-spoof apply must flush first, in the same transaction:\n%s", script)
+	}
+	if strings.Count(script, "add rule") != 3 {
+		t.Fatalf("expected 3 rules in the anti-spoof transaction:\n%s", script)
+	}
+}
+
+func TestParseMode(t *testing.T) {
+	cases := map[string]struct {
+		mode Mode
+		ok   bool
+	}{
+		"":         {ModeEnforce, true},
+		"enforce":  {ModeEnforce, true},
+		" AUDIT ":  {ModeAudit, true},
+		"off":      {ModeEnforce, false},
+		"disabled": {ModeEnforce, false},
+	}
+	for in, want := range cases {
+		got, ok := ParseMode(in)
+		if got != want.mode || ok != want.ok {
+			t.Fatalf("ParseMode(%q) = %q,%v want %q,%v", in, got, ok, want.mode, want.ok)
+		}
+	}
+}
+
+func TestMACToIPRoundTrip(t *testing.T) {
+	// Mirrors allocIP (network.go): mac = 02:42:00:00:HI:LO for 10.42.HI.LO,
+	// with .0 and .255 host octets never handed out.
+	for n := (1 << 8) | 1; n <= (255<<8)|254; n += 331 {
+		hi, lo := (n>>8)&0xff, n&0xff
+		if lo == 0 || lo == 255 {
+			continue
+		}
+		mac := fmt.Sprintf("02:42:00:00:%02x:%02x", hi, lo)
+		wantIP := fmt.Sprintf("10.42.%d.%d", hi, lo)
+		gotIP, gotNum, ok := MACToIP(mac)
+		if !ok || gotIP != wantIP || gotNum != n {
+			t.Fatalf("MACToIP(%q) = %q,%d,%v want %q,%d,true", mac, gotIP, gotNum, ok, wantIP, n)
+		}
+	}
+	for _, bad := range []string{"", "02:42:00:00:01", "zz:zz:zz:zz:zz:zz", "02:42:00:00:01:00", "02:42:00:00:01:ff"} {
+		if _, _, ok := MACToIP(bad); ok {
+			t.Fatalf("MACToIP(%q) should not decode", bad)
+		}
+	}
+}
+
+func TestElementArgs(t *testing.T) {
+	add := AddElementArgs(SetTapIP, Elem{Tap: "pt-tap-101", Val: "10.42.0.5"})
+	want := []string{"add", "element", "bridge", "pt_l2_v1", "tap_ip", `{ "pt-tap-101" . 10.42.0.5 }`}
+	if strings.Join(add, "|") != strings.Join(want, "|") {
+		t.Fatalf("AddElementArgs = %v want %v", add, want)
+	}
+	del := DelElementArgs(SetTapMAC, Elem{Tap: "pt-tap-101", Val: "02:42:00:00:00:05"})
+	if del[0] != "delete" || del[4] != "tap_mac" {
+		t.Fatalf("DelElementArgs = %v", del)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// readback parsing / verification
+// ---------------------------------------------------------------------------
+
+const goodBridgeJSON = `{"nftables":[
+ {"metainfo":{"version":"1.0.9"}},
+ {"table":{"family":"bridge","name":"pt_l2_v1","handle":1}},
+ {"set":{"family":"bridge","name":"tap_ip","table":"pt_l2_v1","type":["ifname","ipv4_addr"],
+   "elem":[{"concat":["pt-tap-101","10.42.0.5"]},{"elem":{"val":{"concat":["pt-clo-260","10.42.1.4"]}}}]}},
+ {"set":{"family":"bridge","name":"tap_mac","table":"pt_l2_v1","type":["ifname","ether_addr"],
+   "elem":[{"concat":["pt-tap-101","02:42:00:00:00:05"]}]}},
+ {"chain":{"family":"bridge","name":"antispoof","table":"pt_l2_v1","type":"filter","hook":"prerouting","prio":-300,"policy":"accept"}},
+ {"chain":{"family":"bridge","name":"xtenant","table":"pt_l2_v1","type":"filter","hook":"forward","prio":-200,"policy":"accept"}},
+ {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant","expr":[
+   {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-*"}},
+   {"counter":"c_xtenant"},{"drop":null}]}}
+]}`
+
+func mustParse(t *testing.T, s string) *Doc {
+	t.Helper()
+	d, err := Parse([]byte(s))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	return d
+}
+
+func TestVerifyL2Good(t *testing.T) {
+	if err := VerifyL2(mustParse(t, goodBridgeJSON)); err != nil {
+		t.Fatalf("VerifyL2 on a healthy table: %v", err)
+	}
+	if NeedsRebuild(mustParse(t, goodBridgeJSON)) {
+		t.Fatal("healthy table should not need a rebuild")
+	}
+}
+
+// The apply exit code is never trusted: a table that came back without the drop
+// must fail verification, which is what makes the fail-closed gate real.
+func TestVerifyL2MissingDrop(t *testing.T) {
+	noDrop := strings.Replace(goodBridgeJSON, `{"counter":"c_xtenant"},{"drop":null}`, `{"counter":"c_xtenant"}`, 1)
+	err := VerifyL2(mustParse(t, noDrop))
+	if err == nil || !strings.Contains(err.Error(), "cross-tenant drop") {
+		t.Fatalf("expected a missing-drop error, got %v", err)
+	}
+	if err := VerifyL2(mustParse(t, `{"nftables":[]}`)); err == nil {
+		t.Fatal("an empty table must not verify")
+	}
+}
+
+func TestNeedsRebuildOnSchemaDrift(t *testing.T) {
+	wrongType := strings.Replace(goodBridgeJSON, `"type":["ifname","ipv4_addr"]`, `"type":["ifname","ipv6_addr"]`, 1)
+	if !NeedsRebuild(mustParse(t, wrongType)) {
+		t.Fatal("a set with the wrong key type must force a rebuild (add set would ERROR)")
+	}
+	wrongPrio := strings.Replace(goodBridgeJSON, `"hook":"forward","prio":-200`, `"hook":"forward","prio":0`, 1)
+	if !NeedsRebuild(mustParse(t, wrongPrio)) {
+		t.Fatal("a base chain at the wrong priority must force a rebuild")
+	}
+	regularChain := strings.Replace(goodBridgeJSON,
+		`"type":"filter","hook":"forward","prio":-200,"policy":"accept"`, `"handle":9`, 1)
+	if !NeedsRebuild(mustParse(t, regularChain)) {
+		t.Fatal("a non-base chain squatting on the name must force a rebuild")
+	}
+}
+
+const goodFilterJSON = `{"nftables":[
+ {"table":{"family":"inet","name":"platinum_filter"}},
+ {"chain":{"family":"inet","name":"forward","table":"platinum_filter","type":"filter","hook":"forward","prio":0,"policy":"accept"}},
+ {"chain":{"family":"inet","name":"guard","table":"platinum_filter","type":"filter","hook":"forward","prio":-10,"policy":"accept"}},
+ {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20,"policy":"accept"}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"counter":"c_xtenant_routed"},{"drop":null}]}}
+]}`
+
+func TestVerifyL3(t *testing.T) {
+	if err := VerifyL3(mustParse(t, goodFilterJSON)); err != nil {
+		t.Fatalf("VerifyL3 on a healthy table: %v", err)
+	}
+	if XtenantChainNeedsRebuild(mustParse(t, goodFilterJSON)) {
+		t.Fatal("healthy pt_xtenant should not need a rebuild")
+	}
+	missing := strings.Replace(goodFilterJSON, `"name":"pt_xtenant"`, `"name":"other"`, 1)
+	if err := VerifyL3(mustParse(t, missing)); err == nil {
+		t.Fatal("a missing pt_xtenant chain must not verify")
+	}
+	drifted := strings.Replace(goodFilterJSON,
+		`"name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20`,
+		`"name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":5`, 1)
+	if !XtenantChainNeedsRebuild(mustParse(t, drifted)) {
+		t.Fatal("a pt_xtenant at the wrong priority must be recreated")
+	}
+}
+
+func TestElementsParsesBothShapes(t *testing.T) {
+	d := mustParse(t, goodBridgeJSON)
+	got := d.Elements(SetTapIP)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 tap_ip elements, got %v", got)
+	}
+	if got[0] != (Elem{Tap: "pt-clo-260", Val: "10.42.1.4"}) || got[1] != (Elem{Tap: "pt-tap-101", Val: "10.42.0.5"}) {
+		t.Fatalf("unexpected elements: %v", got)
+	}
+	if n := d.RuleCount(FwdChain); n != 1 {
+		t.Fatalf("RuleCount(%s) = %d want 1", FwdChain, n)
+	}
+	if n := d.RuleCount(AntispoofChain); n != 0 {
+		t.Fatalf("RuleCount(antispoof) = %d want 0", n)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// reconciliation
+// ---------------------------------------------------------------------------
+
+func TestReconcileAddsMissing(t *testing.T) {
+	p := Reconcile(
+		[]Binding{{Tap: "pt-tap-1", IP: "10.42.0.5", MAC: "02:42:00:00:00:05"}},
+		nil, nil, []string{"pt-tap-1"},
+	)
+	if len(p.AddIP) != 1 || p.AddIP[0] != (Elem{Tap: "pt-tap-1", Val: "10.42.0.5"}) {
+		t.Fatalf("AddIP = %v", p.AddIP)
+	}
+	if len(p.AddMAC) != 1 || len(p.DelIP) != 0 || len(p.DelMAC) != 0 {
+		t.Fatalf("unexpected plan %+v", p)
+	}
+	if !p.Covered() {
+		t.Fatalf("port covered by the plan must count as covered: %v", p.Uncovered)
+	}
+}
+
+// The tap-name-reuse spoof hole: TAP names come from a control-plane supplied
+// vsock cid and are recreated verbatim on resume, while IPs come from an
+// independent recycling allocator. A stale pair must be DELETED, not merely
+// left alongside the new one.
+func TestReconcileDeletesStaleValueForLiveTap(t *testing.T) {
+	p := Reconcile(
+		[]Binding{{Tap: "pt-tap-1", IP: "10.42.0.9", MAC: "02:42:00:00:00:09"}},
+		[]Elem{{Tap: "pt-tap-1", Val: "10.42.0.5"}},
+		[]Elem{{Tap: "pt-tap-1", Val: "02:42:00:00:00:05"}},
+		[]string{"pt-tap-1"},
+	)
+	if len(p.DelIP) != 1 || p.DelIP[0].Val != "10.42.0.5" {
+		t.Fatalf("stale ip not deleted: %+v", p)
+	}
+	if len(p.AddIP) != 1 || p.AddIP[0].Val != "10.42.0.9" {
+		t.Fatalf("new ip not added: %+v", p)
+	}
+	if len(p.DelMAC) != 1 || len(p.AddMAC) != 1 {
+		t.Fatalf("mac not reconciled: %+v", p)
+	}
+}
+
+// A TAP created mid-spawn is on the bridge before it is in the vms map. Never
+// strip it: that would blackhole a booting guest.
+func TestReconcileKeepsUnknownTapStillOnBridge(t *testing.T) {
+	p := Reconcile(nil, []Elem{{Tap: "pt-tap-2", Val: "10.42.0.7"}}, nil, []string{"pt-tap-2"})
+	if len(p.DelIP) != 0 {
+		t.Fatalf("element for a live bridge port must be kept: %+v", p)
+	}
+	if !p.Covered() {
+		t.Fatalf("a port with an existing element is covered: %v", p.Uncovered)
+	}
+}
+
+func TestReconcileDeletesTapGoneFromBothTruthAndBridge(t *testing.T) {
+	p := Reconcile(nil, []Elem{{Tap: "pt-tap-3", Val: "10.42.0.8"}}, nil, []string{})
+	if len(p.DelIP) != 1 || p.DelIP[0].Tap != "pt-tap-3" {
+		t.Fatalf("dead element must be reaped: %+v", p)
+	}
+}
+
+// Coverage false is the guard for the VM recoverRunningVMs silently skipped: it
+// is alive, on the bridge, and in no map. Arming anti-spoof would kill it.
+func TestReconcileCoverage(t *testing.T) {
+	p := Reconcile(
+		[]Binding{{Tap: "pt-tap-1", IP: "10.42.0.5", MAC: "02:42:00:00:00:05"}},
+		nil, nil,
+		[]string{"pt-tap-1", "pt-clo-77"},
+	)
+	if p.Covered() {
+		t.Fatal("pt-clo-77 has no binding; coverage must be false")
+	}
+	if len(p.Uncovered) != 1 || p.Uncovered[0] != "pt-clo-77" {
+		t.Fatalf("Uncovered = %v", p.Uncovered)
+	}
+	// A non pt-* port (an operator-attached uplink) is out of the rules' scope
+	// and must not hold anti-spoof down forever.
+	p2 := Reconcile(
+		[]Binding{{Tap: "pt-tap-1", IP: "10.42.0.5", MAC: "02:42:00:00:00:05"}},
+		nil, nil, []string{"pt-tap-1", "eth9"},
+	)
+	if !p2.Covered() {
+		t.Fatalf("non pt-* port must not count as uncovered: %v", p2.Uncovered)
+	}
+}
+
+func TestReconcileSteadyStateIsEmpty(t *testing.T) {
+	p := Reconcile(
+		[]Binding{{Tap: "pt-tap-1", IP: "10.42.0.5", MAC: "02:42:00:00:00:05"}},
+		[]Elem{{Tap: "pt-tap-1", Val: "10.42.0.5"}},
+		[]Elem{{Tap: "pt-tap-1", Val: "02:42:00:00:00:05"}},
+		[]string{"pt-tap-1"},
+	)
+	if !p.Empty() || !p.Covered() {
+		t.Fatalf("steady state must produce no work: %+v", p)
+	}
+}
+
+// nft echoes ether addresses lower-cased; a case difference must not churn a
+// delete/add pair every 60s.
+func TestReconcileMACCaseInsensitive(t *testing.T) {
+	p := Reconcile(
+		[]Binding{{Tap: "pt-tap-1", IP: "10.42.0.5", MAC: "02:42:00:00:00:AB"}},
+		[]Elem{{Tap: "pt-tap-1", Val: "10.42.0.5"}},
+		[]Elem{{Tap: "pt-tap-1", Val: "02:42:00:00:00:ab"}},
+		[]string{"pt-tap-1"},
+	)
+	if !p.Empty() {
+		t.Fatalf("case-only MAC difference must be a no-op: %+v", p)
+	}
+}
+
+// The golden-fixture test compares generated text against a checked-in string,
+// which proves the renderer is stable but says NOTHING about whether nftables
+// will accept the result. That gap shipped a real defect: the forward chain was
+// named "fwd", a reserved word in the nft parser, so the kernel rejected the
+// whole document and cross-tenant isolation silently did not exist while every
+// unit test stayed green. Feed the real thing to the real parser.
+//
+// --check parses and validates without committing anything to the kernel, so
+// this is safe to run anywhere. Skips where nft is unavailable (darwin dev
+// boxes); the Linux CI job is where it actually gates.
+func TestRulesetIsAcceptedByNft(t *testing.T) {
+	nft, err := exec.LookPath("nft")
+	if err != nil {
+		t.Skip("nft not installed; this guard runs on Linux CI")
+	}
+	for _, mode := range []Mode{ModeAudit, ModeEnforce} {
+		doc := Document(mode)
+		cmd := exec.Command(nft, "--check", "-f", "-")
+		cmd.Stdin = strings.NewReader(doc)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			if strings.Contains(string(out), "Operation not permitted") ||
+				strings.Contains(string(out), "Permission denied") {
+				t.Skip("nft --check needs privileges here; CI runs as root")
+			}
+			t.Fatalf("nft rejected the generated ruleset for mode %v:\n%s\n--- document ---\n%s",
+				mode, out, doc)
+		}
+	}
+}

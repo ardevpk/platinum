@@ -199,6 +199,7 @@ State: `running → migrating → starting → running` (migration.ts).
 | `PT_FAILED_START_TTL_HOURS` / `PT_HOST_EVENTS_RETENTION_DAYS` | 24 / 7 | purges |
 | `PT_AUDIT_RETENTION_DAYS` | 90 | org audit rows purge (0 = keep forever; org-less platform rows always kept) |
 | `PT_HOST_HEALTH_AUTO_DRAIN_ERRORS` | 10 | auto-drain |
+| `PT_REQUIRE_CGROUP_ISOLATION` | off | CP cordons a host whose heartbeat reports `cgroupIsolation.vmSlice=false` (no `systemd-run` / `pt-vms.slice`). Blocks new placement only; existing pinned sandboxes still start and resume. Clears on the next healthy heartbeat |
 | `PT_CAS_COMPRESS` / `PT_CAS_PARALLELISM` | off / 64 | CAS |
 | `PT_STOP_SNAP_S3` | on (if S3) | cross-host resume |
 | `PT_WARMER_CPU_LIMIT_PCT` / `PT_TEMPLATE_EVICT_AFTER_HOURS` | 70 / 72 | host-agent |
