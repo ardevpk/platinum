@@ -105,23 +105,32 @@
 }
 .landing-root .pt-btn-secondary:hover { border-color: var(--pt-machined); color: var(--pt-100); }
 
-/* ── range slider — sharp, thin track, machined thumb (economics calc) ─── */
+/* ── range slider — sharp, thin track, machined thumb (economics calc) ───
+ * The input is 14px tall (a real hit target). WebKit: the runnable track
+ * fills that height and is transparent, so the visible 2px line is the input's
+ * own centered background-image (set inline); the 13px thumb centers in the
+ * 14px track. Firefox: a native 2px track + progress fill, thumb auto-centers.
+ * Both put the thumb dead-center on the line. */
 .landing-root .pt-range {
   -webkit-appearance: none; appearance: none;
-  width: 100%; height: 2px; cursor: pointer; outline: none;
-  /* track fill supplied inline (gradient at the current %) */
+  width: 100%; height: 14px; cursor: pointer; outline: none;
+  background-color: transparent;
+}
+.landing-root .pt-range::-webkit-slider-runnable-track {
+  height: 14px; background: transparent; border: none;
 }
 .landing-root .pt-range::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none;
   width: 13px; height: 13px; border-radius: 0;
   background: #fff; border: none;
-  margin-top: -5.5px;
+  margin-top: 0.5px; /* (14 − 13) / 2 → centered in the runnable track */
 }
+.landing-root .pt-range::-moz-range-track { height: 2px; background: var(--pt-800); border: none; }
+.landing-root .pt-range::-moz-range-progress { height: 2px; background: var(--pt-300); border: none; }
 .landing-root .pt-range::-moz-range-thumb {
   width: 13px; height: 13px; border-radius: 0;
   background: #fff; border: none; cursor: pointer;
 }
-.landing-root .pt-range::-moz-range-track { height: 2px; background: transparent; }
 .landing-root .pt-range:focus-visible::-webkit-slider-thumb { outline: 1px solid var(--pt-accent); }
 /* light theme: the white thumb vanishes on paper — make it black */
 [data-pt-theme='light'] .landing-root .pt-range::-webkit-slider-thumb { background: #0a0a0a; }
@@ -129,34 +138,35 @@
 
 /* ── segmented spec picker (economics vCPU / RAM / disk) ─────────────────
  * One machined control per dimension: segments share collapsed hairlines
- * (−1px), every cell the same width so the row reads as a single instrument.
- * Active = a subtly raised plate with a 2px top accent; idle stays flat. */
+ * (−1px) and are all the same width, so each row reads as one instrument.
+ * The selected value is a solid platinum chip (inverted, like pt-btn-primary)
+ * — an unambiguous mark, not a faint accent. Idle segments are flat outlines. */
 .landing-root .pt-seg {
-  min-width: 50px;
-  padding: 6px 10px;
+  min-width: 48px;
+  padding: 7px 12px;
   font-size: 12px;
   line-height: 1;
   border: 1px solid var(--pt-800);
   background: transparent;
-  color: var(--pt-500);
+  color: var(--pt-400);
   cursor: pointer;
   display: inline-flex;
   align-items: baseline;
   justify-content: center;
-  gap: 2px;
-  transition: color 0.14s ease, background 0.14s ease;
+  gap: 3px;
+  transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
 }
 .landing-root .pt-seg:not(:first-child) { margin-left: -1px; }
-.landing-root .pt-seg:hover { color: var(--pt-300); }
+.landing-root .pt-seg:hover { color: var(--pt-100); border-color: var(--pt-machined); position: relative; z-index: 1; }
 .landing-root .pt-seg[data-on='true'] {
   position: relative;
-  z-index: 1;
-  color: var(--pt-100);
-  background: var(--pt-900);
-  box-shadow: inset 0 2px 0 var(--pt-200);
+  z-index: 2;
+  color: var(--pt-950);
+  background: var(--pt-100);
+  border-color: var(--pt-100);
 }
 .landing-root .pt-seg-unit { font-size: 9px; color: var(--pt-600); }
-.landing-root .pt-seg[data-on='true'] .pt-seg-unit { color: var(--pt-400); }
+.landing-root .pt-seg[data-on='true'] .pt-seg-unit { color: var(--pt-700); }
 
 /* ── tab bar (right column header) ───────────────────────────────────── */
 .landing-root .pt-tab {

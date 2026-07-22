@@ -59,9 +59,9 @@ function Picker({
   label: string; unit: string; opts: number[]; value: number; onChange: (v: number) => void;
 }) {
   return (
-    <div>
-      <div className="text-[10px] uppercase tracking-[0.18em] mb-2.5" style={{ color: 'var(--pt-400)' }}>{label}</div>
-      <div className="pt-seg-group flex">
+    <div className="flex items-center gap-5">
+      <div className="text-[10px] uppercase tracking-[0.18em] w-[46px] shrink-0" style={{ color: 'var(--pt-400)' }}>{label}</div>
+      <div className="flex">
         {opts.map((o) => (
           <button
             key={o}
@@ -95,7 +95,12 @@ function Slider({
         type="range" min={min} max={max} value={value}
         onChange={(e) => onChange(Number(e.target.value))}
         className="pt-range"
-        style={{ background: `linear-gradient(90deg, var(--pt-300) ${pct}%, var(--pt-800) ${pct}%)` }}
+        style={{
+          backgroundImage: `linear-gradient(90deg, var(--pt-300) ${pct}%, var(--pt-800) ${pct}%)`,
+          backgroundRepeat: 'no-repeat',
+          backgroundSize: '100% 2px',
+          backgroundPosition: 'center',
+        }}
         aria-label={label}
       />
     </div>
@@ -115,14 +120,12 @@ export default function Economics() {
   const rows = [priced[0], ...priced.slice(1).sort((a, b) => a.cost - b.cost)];
   const max = Math.max(...rows.map((r) => r.cost)) || 1;
   const pt = rows[0].cost;
-  const cheapestAlt = Math.min(...rows.slice(1).map((r) => r.cost));
-  const savePct = Math.round((1 - pt / cheapestAlt) * 100);
 
   return (
     <div style={{ maxWidth: 880 }}>
       <div className="pt-frame">
         {/* spec — one sandbox */}
-        <div className="flex flex-wrap gap-x-10 gap-y-5 px-6 py-6 pt-frame-b">
+        <div className="flex flex-col gap-3.5 px-6 py-6 pt-frame-b">
           <Picker label="vCPU" unit="" opts={CPU_OPTS} value={cpu} onChange={setCpu} />
           <Picker label="RAM" unit="GB" opts={RAM_OPTS} value={ram} onChange={setRam} />
           <Picker label="Disk" unit="GB" opts={DISK_OPTS} value={disk} onChange={setDisk} />
@@ -154,7 +157,7 @@ export default function Economics() {
                   transition: 'width .12s ease-out',
                 }} />
                 <div className="absolute inset-y-0 right-2 flex items-center text-[10px] tabular-nums" style={{ color: r.hero ? 'var(--pt-300)' : 'var(--pt-500)' }}>
-                  {r.hero ? `−${savePct}% vs the cheapest alternative` : `${(r.cost / pt).toFixed(1).replace(/\.0$/, '')}×`}
+                  {`${(r.cost / pt).toFixed(1).replace(/\.0$/, '')}×`}
                 </div>
               </div>
               <div className="pt-econ-cost shrink-0 text-right text-[14px] tabular-nums" style={{ minWidth: 96, color: r.hero ? 'var(--pt-100)' : 'var(--pt-200)', fontWeight: r.hero ? 600 : 400, whiteSpace: 'nowrap' }}>
