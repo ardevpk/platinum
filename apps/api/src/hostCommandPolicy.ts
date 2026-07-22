@@ -74,6 +74,14 @@ const POLICIES: Record<string, OpPolicy> = {
   'sandbox.expose':               { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.unexpose':             { visibilityTimeoutS: 60,  maxAttempts: 1 },
   'sandbox.ssh-keys':             { visibilityTimeoutS: 60,  maxAttempts: 2 },
+
+  // ── admin storage-purge ─────────────────────────────────────────
+  // template.evict is a fast RemoveAll (targeted rootfs dir); retry a couple
+  // times since it's idempotent and disk-reclaim is the whole point. cas.gc
+  // walks the full cas-chunks store + fetches every live manifest from S3 —
+  // multi-minute on a big host; one attempt (the daily sweep is the backstop).
+  'template.evict':               { visibilityTimeoutS: 120,  maxAttempts: 2 },
+  'cas.gc':                       { visibilityTimeoutS: 1800, maxAttempts: 1 },
 };
 
 export function policyFor(op: string): OpPolicy {
