@@ -11,11 +11,9 @@ import RightPane from './_landing/right-pane';
 import InstallCode from './_landing/install-code';
 import FeatureWords from './_landing/feature-words';
 import UseCases from './_landing/use-cases';
-import ConsolePreview from './_landing/console-preview';
 import Economics from './_landing/economics';
 import WheelForwarder from './_landing/wheel-forwarder';
 import ThemeToggle from './_landing/theme-toggle';
-import DockerNative from './_landing/docker-native';
 import PtLogo from '@/components/pt-logo';
 import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
@@ -28,11 +26,6 @@ export default async function Home() {
     ),
   ) as Record<Tab, string>;
 
-  // RUNTIME section snippet — commands verbatim from docs/cli.md
-  const dockerHtml = await highlight(
-    'pt template build py312 --image python:3.12-slim --wait\npt sandbox create -t py312',
-    'bash',
-  );
   return (
     <div
       className="landing-root"
@@ -134,42 +127,11 @@ export default async function Home() {
           <FeatureWords />
         </section>
 
-        {/* ── RUNTIME (Docker-native — any image boots as a sandbox) ─────── */}
-        <section id="runtime" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Runtime</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            Any Docker image is a sandbox.
-          </h2>
-          <DockerNative html={dockerHtml} />
-        </section>
-
-        {/* ── ACCESS (the product, miniaturised — one fleet, every surface) ── */}
-        <section id="access" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t">
-          <div className="pt-band"><span className="pt-label">Access</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            A sandbox in 400ms.
-          </h2>
-          <ConsolePreview />
-          {/* every surface, better-auth infrastructure-columns style */}
-          <div className="grid sm:grid-cols-3 mt-10" style={{ maxWidth: 940, borderTop: '1px solid var(--pt-800)', borderLeft: '1px solid var(--pt-800)' }}>
-            {[
-              { k: 'Dashboard', items: ['Create, pause, fork from the browser', 'Live usage and spend', 'Team orgs and member limits'] },
-              { k: 'CLI & SDKs', items: ['pt — full control from the shell', 'TypeScript and Python SDKs', 'Templates built from code'] },
-              { k: 'API', items: ['Every feature is a REST endpoint', 'Signed webhooks for lifecycle events', 'Audit log on everything'] },
-            ].map((c) => (
-              <div key={c.k} className="p-6 pt-frame-r pt-frame-b">
-                <div className="pt-label mb-4" style={{ fontSize: 9.5 }}>{c.k}</div>
-                <ul className="space-y-2">
-                  {c.items.map((it) => (
-                    <li key={it} className="text-[13.5px] leading-relaxed flex gap-2" style={{ color: 'var(--pt-300)' }}>
-                      <span aria-hidden style={{ color: 'var(--pt-500)' }}>+</span>{it}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))}
-          </div>
-        </section>
+        {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
+            the 400ms claim lives in the hero/Boot card, Docker-as-template in
+            the install snippets. Components (docker-native.tsx, console-
+            preview.tsx) stay in the repo; restore from git history of this
+            file if revived. */}
 
         {/* ── PRICING (interactive pricing vs the competition) ───────────── */}
         <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
