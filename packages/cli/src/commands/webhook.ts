@@ -52,6 +52,25 @@ const update = defineCommand({
     render(await ctx.client.patch(`/v1/webhooks/${args.id}`, body), ctx.output);
   }),
 });
+const deliveries = defineCommand({
+  meta: { name: 'deliveries', description: 'List a webhook\'s delivery attempts (--status to filter).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, status: { type: 'string', description: 'Filter by status (failed, dead_letter, delivered, …)' } },
+  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/webhooks/${args.id}/deliveries`, args.status ? { status: args.status } : undefined), ctx.output, [
+    { key: 'id' },
+    { key: 'event', get: (r) => r.event || r.eventType || '-' },
+    { key: 'status', get: (r) => (/fail|dead/.test(String(r.status)) ? paint.red(String(r.status)) : paint.green(String(r.status ?? '-'))) },
+    { key: 'code', header: 'response', get: (r) => r.response_code ?? r.responseCode ?? '-' },
+    { key: 'attempts', get: (r) => r.attempts ?? r.attempt ?? '-' },
+  ])),
+});
+const retry = defineCommand({
+  meta: { name: 'retry', description: 'Retry one failed or dead-letter delivery.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, delivery: { type: 'positional', required: true, description: 'Delivery id (whd_…)' } },
+  run: handler(async (ctx, args) => {
+    await ctx.client.post(`/v1/webhooks/${args.id}/deliveries/${args.delivery}/retry`, {});
+    note(ctx, paint.green('✓') + ` retry queued for ${args.delivery}`);
+  }),
+});
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a webhook.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -60,5 +79,5 @@ const rm = defineCommand({
 
 export const webhookCommand = defineCommand({
   meta: { name: 'webhook', description: 'Manage webhooks.' },
-  subCommands: { list, ls: list, create, update, test, rm, delete: rm },
+  subCommands: { list, ls: list, create, update, test, deliveries, retry, rm, delete: rm },
 });

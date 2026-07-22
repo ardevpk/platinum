@@ -85,7 +85,7 @@ await client.volumes.attach("vol_…", "sbx_01K…", { mountPath: "/mnt/cache" }
 client.volumes.attach("vol_…", "sbx_01K…", mount_path="/mnt/cache")
 ```
 ```bash
-# no CLI command — use: pt api POST /v1/volumes/vol_…/attach -d '{"sandbox_id":"sbx_01K…","mount_path":"/mnt/cache"}'
+pt volume attach vol_… --sandbox sbx_01K… --mount-path /mnt/cache
 ```
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/volumes/vol_…/attach" \
@@ -128,7 +128,7 @@ await client.volumes.detach("vol_…");
 client.volumes.detach("vol_…")
 ```
 ```bash
-# no CLI command — use: pt api POST /v1/volumes/vol_…/detach -d '{}'
+pt volume detach vol_…
 ```
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/volumes/vol_…/detach" \

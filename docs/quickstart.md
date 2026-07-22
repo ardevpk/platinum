@@ -99,9 +99,7 @@ print(r.stdout)
 ```
 
 ```bash
-# no CLI command — use pt api:
-pt api POST /v1/sandboxes/$SBX/run-code \
-  -d '{"code":"import math; print(math.pi)","lang":"python"}'
+pt sandbox run-code $SBX 'import math; print(math.pi)' --lang python
 ```
 
 ```curl

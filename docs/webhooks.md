@@ -133,7 +133,8 @@ client.webhooks.retry_delivery(wh["id"], "whd_01K…")
 ```
 
 ```bash
-# no CLI command — use `pt api`
+pt webhook deliveries wh_01K… --status failed
+pt webhook retry wh_01K… whd_01K…
 ```
 
 ```curl
@@ -162,7 +163,7 @@ client.webhooks.delete(wh["id"])
 
 ```bash
 pt webhook list
-# no CLI command for update — use `pt api`
+pt webhook update wh_01K… --disable
 pt webhook test wh_01K…
 pt webhook rm wh_01K…
 ```

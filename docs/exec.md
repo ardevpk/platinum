@@ -66,7 +66,7 @@ r = sbx.run_code("print(2+2)", lang="python")
 ```
 
 ```bash
-# no CLI command — use: pt api POST /v1/sandboxes/$ID/run-code -d '{"code":"print(2+2)","lang":"python"}'
+pt sandbox run-code $ID 'print(2+2)' --lang python
 ```
 
 ```curl
