@@ -7,12 +7,12 @@
 import { UseCaseArt, type UseCaseArtKind } from './feature-art';
 
 const CASES: { t: string; d: string; a: UseCaseArtKind }[] = [
-  { t: 'Coding agents',        a: 'agent',    d: 'Build your agent cloud around any harness — Codex, Claude Code, OpenCode, Pi — ready to scale.' },
+  { t: 'Coding agents',        a: 'agent',    d: 'Build your agent cloud around any harness: Codex, Claude Code, OpenCode, Pi. Ready to scale.' },
   { t: 'Code interpreter',     a: 'exec',     d: 'Run untrusted, AI-generated code. Stream the output. Throw the box away.' },
   { t: 'AI evaluations',       a: 'evals',    d: 'Fork one snapshot into hundreds of identical parallel runs, each with reproducible state.' },
-  { t: 'Data analysis',        a: 'data',     d: 'Point an agent at your data. Explore, compute, chart — in isolation.' },
+  { t: 'Data analysis',        a: 'data',     d: 'Point an agent at your data. Explore, compute, and chart in isolation.' },
   { t: 'Deep research agents', a: 'research', d: 'Long-running research over big inputs. Pause it, resume it, keep digging.' },
-  { t: 'Vibe coding',          a: 'preview',  d: 'The runtime for AI-generated apps. Any language, any framework — expose a port, share the URL.' },
+  { t: 'Vibe coding',          a: 'preview',  d: 'The runtime for AI-generated apps. Any language, any framework. Expose a port, share the URL.' },
 ];
 
 export default function UseCases() {

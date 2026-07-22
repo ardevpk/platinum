@@ -55,7 +55,7 @@ export default async function Home() {
                 applicationCategory: 'DeveloperApplication',
                 operatingSystem: 'Cloud',
                 description:
-                  'MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume, snapshot & fork, billed by the second — at a third of the price of other sandbox clouds.',
+                  'MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume, snapshot & fork, billed by the second, at a third of the price of other sandbox clouds.',
                 offers: {
                   '@type': 'Offer',
                   price: '0.0168',
@@ -126,7 +126,7 @@ export default async function Home() {
                 classList toggle has something to grab without changing layout. */}
             <a id="hero-signup" href="/dashboard#signup" className="hidden" />
           </div>
-          <div className="flex items-end gap-5" style={{ minWidth: 0 }}>
+          <div className="flex items-center gap-4" style={{ minWidth: 0 }}>
             <JourneyQuote />
             <ThemeToggle />
           </div>
@@ -148,8 +148,7 @@ export default async function Home() {
 
           <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
             Small, powerful computers for AI agents. They <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>boot in 400 ms</strong>,
-            stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second —
-            at <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>−66% on your bill</strong> vs the other sandbox clouds.
+            stop and resume <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>at any time</strong>, and bill by the second.
           </p>
 
           <div className="pt-frame" style={{ maxWidth: 760 }}>
@@ -166,11 +165,41 @@ export default async function Home() {
           <UseCases />
         </section>
 
-        {/* ── ABOUT (the better-auth "contributors" slot — Built by Kortix) ── */}
+        {/* ── FEATURES (word list — giant words, gloss on the active row) ── */}
+        <section id="features" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Features</span></div>
+          <FeatureWords />
+        </section>
+
+        {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
+            the 400ms claim lives in the hero/Boot card, Docker-as-template in
+            the install snippets. Components (docker-native.tsx, console-
+            preview.tsx) stay in the repo; restore from git history of this
+            file if revived. */}
+
+        {/* ── PRICING (interactive pricing vs the competition) ───────────── */}
+        <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Pricing</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            Same sandboxes. <span className="pt-metal">Lower bill.</span>
+          </h2>
+          <Economics />
+        </section>
+
+        {/* ── FAQ (post-pricing objections, mirrored into FAQPage JSON-LD) ── */}
+        <section id="faq" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">FAQ</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            Common questions.
+          </h2>
+          <Faq />
+        </section>
+
+        {/* ── ABOUT (Built by the Kortix team) — sits just above Get started ── */}
         <section id="about" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">About</span></div>
-          {/* full-width photo, no frame — it fades in at the top and out at
-              the bottom so it sits IN the page instead of on a card */}
+          {/* full-width team photo (transparent cut-out PNG) — no backdrop, just a
+              smooth vertical vignette so it dissolves into the page. */}
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img
             src="/team.png"
@@ -180,24 +209,30 @@ export default async function Home() {
               height: 'auto',
               display: 'block',
               filter: 'grayscale(1) contrast(1.05)',
-              maskImage: 'linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%)',
-              WebkitMaskImage: 'linear-gradient(to bottom, transparent 0%, #000 14%, #000 86%, transparent 100%)',
+              // Normal vignette: a soft top fade + a long, smooth bottom fade so the
+              // photo transitions cleanly into the page (no ellipse, no sharp edge).
+              maskImage:
+                'linear-gradient(to bottom, transparent 0%, #000 9%, #000 70%, transparent 100%)',
+              WebkitMaskImage:
+                'linear-gradient(to bottom, transparent 0%, #000 9%, #000 70%, transparent 100%)',
+              maskRepeat: 'no-repeat',
+              WebkitMaskRepeat: 'no-repeat',
             }}
           />
           <div className="mt-10">
             <h2 className="text-[26px] sm:text-[32px] leading-[1.1] mb-5" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-              Built by Kortix.
+              Built by the Kortix team.
             </h2>
             <p className="text-[15px] leading-relaxed" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
               We ran <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>3+ million sandboxes</strong> on
               incumbent providers while building{' '}
               <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 4 }}>Kortix</a>.
-              We hit the cost ceiling. So we rebuilt the infrastructure we needed — and it{' '}
+              We hit the cost ceiling, so we rebuilt the infrastructure we needed, and it{' '}
               <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>runs Kortix in production today</strong>.
             </p>
             <p className="text-[15px] leading-relaxed mt-4" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
-              It&apos;s also how the price works: Platinum is{' '}
-              <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>Kortix Web Services</strong> — we run this
+              It&apos;s also how the price works. Platinum is{' '}
+              <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>Kortix Web Services</strong>. We run this
               infrastructure for ourselves anyway, and productizing it is what lets us charge a third of what the
               others do.
             </p>
@@ -216,42 +251,6 @@ export default async function Home() {
               </a>
             </div>
           </div>
-        </section>
-
-
-        {/* ── FEATURES (word list — giant words, gloss on the active row) ── */}
-        <section id="features" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Features</span></div>
-          <FeatureWords />
-        </section>
-
-        {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
-            the 400ms claim lives in the hero/Boot card, Docker-as-template in
-            the install snippets. Components (docker-native.tsx, console-
-            preview.tsx) stay in the repo; restore from git history of this
-            file if revived. */}
-
-        {/* ── PRICING (interactive pricing vs the competition) ───────────── */}
-        <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Pricing</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-4" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            Same sandboxes. <span className="pt-metal">−66% on your bill.</span>
-          </h2>
-          <p className="text-[15px] leading-relaxed mb-10" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
-            The exact same isolation, snapshots, and forks as the clouds charging 3× more.
-            A <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>$100,000</strong> sandbox bill elsewhere
-            is <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>$33,000</strong> here.
-          </p>
-          <Economics />
-        </section>
-
-        {/* ── FAQ (post-pricing objections, mirrored into FAQPage JSON-LD) ── */}
-        <section id="faq" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">FAQ</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            Common questions.
-          </h2>
-          <Faq />
         </section>
 
         {/* ── GET STARTED ──────────────────────────────────────────────── */}

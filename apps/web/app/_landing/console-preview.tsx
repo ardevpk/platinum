@@ -137,7 +137,7 @@ export default function ConsolePreview() {
     <div className="pt-frame pt-console" ref={consoleRef}>
       {/* window bar — the url pill is a real link (ease of access) */}
       <div className="pt-console-bar">
-        <span className="pt-console-title">PLATINUM — DASHBOARD</span>
+        <span className="pt-console-title">PLATINUM · DASHBOARD</span>
         <a className="pt-console-url" href="/dashboard">pt.dev/dashboard</a>
       </div>
 
