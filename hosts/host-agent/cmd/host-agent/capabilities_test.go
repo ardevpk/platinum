@@ -233,32 +233,75 @@ func TestCoreCharNodePolicy(t *testing.T) {
 }
 
 // TestDevIsDevtmpfsGuard fences the /dev-corruption backstop: /dev must be
-// asserted to be a real devtmpfs mount (the DEVTMPFS_MAGIC constant), wired into
-// the guard, and heal-and-WARN only (captured to Better Stack, never quarantine —
-// a shadowed /dev, e.g. a leaked builder bind, is not safely auto-repairable
-// mid-flight and quarantine-flapping helps no one). Any regression that drops the
-// check, mis-sets the magic, or turns it into a readiness gate tips this red.
+// asserted to be a real devtmpfs mount (via /proc/self/mountinfo fstype), wired
+// into the guard, and heal-and-WARN only (captured to Better Stack, never
+// quarantine — a shadowed /dev, e.g. a leaked builder bind, is not safely
+// auto-repairable mid-flight and quarantine-flapping helps no one). Any regression
+// that drops the check, reverts to statfs magic, or turns it into a readiness gate
+// tips this red.
 func TestDevIsDevtmpfsGuard(t *testing.T) {
 	src := capabilitiesSrc(t)
 	if !strings.Contains(src, "assertDevIsDevtmpfs()") {
 		t.Fatal("verifyRuntimeCapabilities must call assertDevIsDevtmpfs() — a /dev shadowed by a leaked bind would go undetected otherwise (the /dev-corruption class)")
 	}
-	// The kernel-fixed devtmpfs magic. A wrong value makes a healthy /dev look
-	// wrong (false alarm) or a shadowed one look fine (missed detection).
-	if devtmpfsMagic != 0x1373 {
-		t.Fatalf("devtmpfsMagic = %#x; want 0x1373 (DEVTMPFS_MAGIC from <linux/magic.h>)", devtmpfsMagic)
+	// Must read fstype from mountinfo, NOT statfs magic: devtmpfs sits on the
+	// tmpfs/shmem superblock so statfs("/dev") returns TMPFS_MAGIC (0x1021994) —
+	// no distinct DEVTMPFS magic exists — which would false-alarm on every healthy
+	// host. (Caught live on prod node-1: the statfs approach flagged a devtmpfs
+	// /dev as "not devtmpfs" every 30s.)
+	if strings.Contains(src, `syscall.Statfs("/dev"`) || strings.Contains(src, "devtmpfsMagic") {
+		t.Fatal("assertDevIsDevtmpfs must NOT use statfs magic — devtmpfs statfs returns TMPFS_MAGIC; read the fstype from /proc/self/mountinfo instead")
 	}
-	if !strings.Contains(src, `syscall.Statfs("/dev"`) {
-		t.Fatal("assertDevIsDevtmpfs must statfs /dev to read its f_type — a Stat alone can't tell devtmpfs from a bind-shadow")
+	if !strings.Contains(src, `mountFstype("/dev")`) {
+		t.Fatal("assertDevIsDevtmpfs must read /dev's fstype via mountFstype (parses /proc/self/mountinfo, the source findmnt uses)")
+	}
+	if !strings.Contains(src, `/proc/self/mountinfo`) {
+		t.Fatal("mountFstype must read /proc/self/mountinfo — the authoritative per-mount fstype source")
+	}
+	// Must compare against the literal fstype "devtmpfs".
+	if !strings.Contains(src, `!= "devtmpfs"`) {
+		t.Fatal("assertDevIsDevtmpfs must require the /dev mount fstype to be exactly devtmpfs")
 	}
 	// Must surface to Better Stack (captureErr with the dev-fs-guard tag).
-	if !strings.Contains(src, `captureErr(err, "dev-fs-guard"`) {
+	if !strings.Contains(src, `"dev-fs-guard"`) {
 		t.Fatal("a non-devtmpfs /dev must surface to Better Stack (captureErr with dev-fs-guard tag)")
 	}
 	// Must NOT gate readiness: assertDevIsDevtmpfs returns nothing and is called
 	// as a bare statement, never `if err := … ; err != nil { return }`.
 	if strings.Contains(src, "if err := assertDevIsDevtmpfs()") {
 		t.Fatal("assertDevIsDevtmpfs must NOT gate readiness — a shadowed /dev warns, never quarantines (not safely auto-repairable mid-flight)")
+	}
+}
+
+// TestMountFstypeParsing exercises mountFstype's mountinfo parsing directly with a
+// synthetic file: the fstype comes from after the " - " separator, and when a path
+// is mounted more than once (a stack) the LAST (topmost, visible) mount wins — the
+// exact shadow the guard must catch.
+func TestMountFstypeParsing(t *testing.T) {
+	dir := t.TempDir()
+	mi := dir + "/mountinfo"
+	// Two /dev lines: a real devtmpfs, then a tmpfs stacked on top (the shadow).
+	// Plus an unrelated mount to prove exact-path matching.
+	content := "" +
+		"22 1 0:5 / /dev rw,nosuid - devtmpfs udev rw,size=100k\n" +
+		"999 22 0:99 / /devextra rw - ext4 /dev/sda1 rw\n" +
+		"40 22 0:88 / /dev rw,nosuid - tmpfs shadow rw,size=1k\n"
+	if err := os.WriteFile(mi, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := mountFstypeFrom(mi, "/dev")
+	if err != nil {
+		t.Fatalf("mountFstypeFrom: %v", err)
+	}
+	if got != "tmpfs" {
+		t.Fatalf("stacked /dev fstype = %q; want tmpfs (last/topmost mount wins — the shadow the guard catches)", got)
+	}
+	// Exact-path match: /devextra must not be confused with /dev.
+	if got, _ := mountFstypeFrom(mi, "/devextra"); got != "ext4" {
+		t.Fatalf("/devextra fstype = %q; want ext4 (exact-path match, no prefix confusion)", got)
+	}
+	if _, err := mountFstypeFrom(mi, "/nonexistent"); err == nil {
+		t.Fatal("mountFstypeFrom must error for a path with no mount")
 	}
 }
 
