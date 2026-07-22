@@ -141,6 +141,13 @@
       "when": 1784199427807,
       "tag": "0019_drop_sandbox_type",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1784199428807,
+      "tag": "0020_build_progress",
+      "breakpoints": true
     }
   ]
 }

@@ -97,6 +97,11 @@ const POLICIES: Record<string, OpPolicy> = {
   'template.build_from_context':  { visibilityTimeoutS: 6000, maxAttempts: 1 },
   'template.build_from_git':      { visibilityTimeoutS: 6000, maxAttempts: 1 },
   'template.patch':               { visibilityTimeoutS: 1800, maxAttempts: 1 },
+  // Build cancel: SIGKILL the tracked build pgroup for a templateId. Fast +
+  // idempotent (no live pgroup → 0 killed → still success), so a short timeout and
+  // a couple of retries — a lost cancel must still reach the host to actually stop
+  // the runaway build (the whole point).
+  'template.build_cancel':        { visibilityTimeoutS: 60,   maxAttempts: 3 },
 
   // ── admin storage-purge ─────────────────────────────────────────
   // template.evict is a fast RemoveAll (targeted rootfs dir); retry a couple
