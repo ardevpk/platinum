@@ -15,6 +15,7 @@ import Economics from './_landing/economics';
 import WheelForwarder from './_landing/wheel-forwarder';
 import ThemeToggle from './_landing/theme-toggle';
 import PtLogo from '@/components/pt-logo';
+import Faq, { FAQ_ITEMS } from './_landing/faq';
 import { highlight } from './_landing/highlight';
 import { SNIPPETS, type Tab } from './_landing/snippets';
 
@@ -32,6 +33,50 @@ export default async function Home() {
       style={{ display: 'flex', height: '100vh', overflow: 'hidden' }}
     >
       {/* pre-paint theme restore lives in layout.tsx — one script, all routes */}
+      {/* structured data: Organization + SoftwareApplication + FAQ (mirrors FAQ_ITEMS) */}
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify({
+            '@context': 'https://schema.org',
+            '@graph': [
+              {
+                '@type': 'Organization',
+                '@id': 'https://platinum.dev/#org',
+                name: 'Platinum',
+                url: 'https://platinum.dev',
+                parentOrganization: { '@type': 'Organization', name: 'Kortix', url: 'https://kortix.com' },
+                sameAs: ['https://github.com/kortix-ai/platinum'],
+              },
+              {
+                '@type': 'SoftwareApplication',
+                '@id': 'https://platinum.dev/#app',
+                name: 'Platinum',
+                applicationCategory: 'DeveloperApplication',
+                operatingSystem: 'Cloud',
+                description:
+                  'MicroVM sandboxes for AI agents: 400 ms cold starts, stop/resume, snapshot & fork, billed by the second — at a third of the price of other sandbox clouds.',
+                offers: {
+                  '@type': 'Offer',
+                  price: '0.0168',
+                  priceCurrency: 'USD',
+                  description: '$0.0168 per vCPU-hour + $0.0054 per GB RAM-hour, billed per second. $10 free credit at signup.',
+                },
+                provider: { '@id': 'https://platinum.dev/#org' },
+              },
+              {
+                '@type': 'FAQPage',
+                '@id': 'https://platinum.dev/#faq',
+                mainEntity: FAQ_ITEMS.map((f) => ({
+                  '@type': 'Question',
+                  name: f.q,
+                  acceptedAnswer: { '@type': 'Answer', text: f.a },
+                })),
+              },
+            ],
+          }),
+        }}
+      />
       {/* ─────────────────────────── LEFT (fixed) ─────────────────────────── */}
       <aside
         className="pt-left pt-frame-r"
@@ -97,9 +142,9 @@ export default async function Home() {
         <section id="readme" className="px-6 sm:px-10 lg:px-14 py-16" style={{ scrollMarginTop: 60 }}>
           <div className="pt-band"><span className="pt-label">README</span></div>
 
-          <p className="pt-hero-h1">
+          <h1 className="pt-hero-h1">
             <span style={{ color: 'var(--pt-100)' }}>The sandbox cloud for AI agents.</span>
-          </p>
+          </h1>
 
           <p className="text-[15px] leading-relaxed mb-9" style={{ color: 'var(--pt-300)', maxWidth: 660, marginTop: -24 }}>
             Small, powerful computers for AI agents. They <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>boot in 400 ms</strong>,
@@ -119,32 +164,6 @@ export default async function Home() {
             What runs on Platinum.
           </h2>
           <UseCases />
-        </section>
-
-        {/* ── FEATURES (word list — giant words, gloss on the active row) ── */}
-        <section id="features" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Features</span></div>
-          <FeatureWords />
-        </section>
-
-        {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
-            the 400ms claim lives in the hero/Boot card, Docker-as-template in
-            the install snippets. Components (docker-native.tsx, console-
-            preview.tsx) stay in the repo; restore from git history of this
-            file if revived. */}
-
-        {/* ── PRICING (interactive pricing vs the competition) ───────────── */}
-        <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
-          <div className="pt-band"><span className="pt-label">Pricing</span></div>
-          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-4" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-            Same sandboxes. <span className="pt-metal">−66% on your bill.</span>
-          </h2>
-          <p className="text-[15px] leading-relaxed mb-10" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
-            The exact same isolation, snapshots, and forks as the clouds charging 3× more.
-            A <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>$100,000</strong> sandbox bill elsewhere
-            is <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>$33,000</strong> here.
-          </p>
-          <Economics />
         </section>
 
         {/* ── ABOUT (the better-auth "contributors" slot — Built by Kortix) ── */}
@@ -197,6 +216,42 @@ export default async function Home() {
               </a>
             </div>
           </div>
+        </section>
+
+
+        {/* ── FEATURES (word list — giant words, gloss on the active row) ── */}
+        <section id="features" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Features</span></div>
+          <FeatureWords />
+        </section>
+
+        {/* RUNTIME and ACCESS sections PARKED (user, 2026-07-22): duplicative —
+            the 400ms claim lives in the hero/Boot card, Docker-as-template in
+            the install snippets. Components (docker-native.tsx, console-
+            preview.tsx) stay in the repo; restore from git history of this
+            file if revived. */}
+
+        {/* ── PRICING (interactive pricing vs the competition) ───────────── */}
+        <section id="pricing" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">Pricing</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-4" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            Same sandboxes. <span className="pt-metal">−66% on your bill.</span>
+          </h2>
+          <p className="text-[15px] leading-relaxed mb-10" style={{ color: 'var(--pt-300)', maxWidth: 660 }}>
+            The exact same isolation, snapshots, and forks as the clouds charging 3× more.
+            A <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>$100,000</strong> sandbox bill elsewhere
+            is <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>$33,000</strong> here.
+          </p>
+          <Economics />
+        </section>
+
+        {/* ── FAQ (post-pricing objections, mirrored into FAQPage JSON-LD) ── */}
+        <section id="faq" className="px-6 sm:px-10 lg:px-14 py-16 pt-frame-t" style={{ scrollMarginTop: 60 }}>
+          <div className="pt-band"><span className="pt-label">FAQ</span></div>
+          <h2 className="text-[26px] sm:text-[34px] leading-[1.12] mb-10" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
+            Common questions.
+          </h2>
+          <Faq />
         </section>
 
         {/* ── GET STARTED ──────────────────────────────────────────────── */}
