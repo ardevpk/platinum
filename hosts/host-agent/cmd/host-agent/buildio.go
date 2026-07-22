@@ -44,6 +44,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -143,30 +145,116 @@ func unregisterBuildPG(pgid int, templateID string) {
 	buildPGMu.Unlock()
 }
 
-// cancelTemplateBuild SIGKILLs every live build process group for a templateId,
-// killing the whole tree (podman → buildah → tar/mkfs, incl. scopes that escaped
-// into system.slice — signals follow process ancestry). Returns how many pgroups
-// it signalled; 0 means no build is currently running for that template (already
-// finished, never started here, or a stale/duplicate cancel) — which is a SUCCESS
-// for an idempotent cancel, not an error. SIGCONT first so a boot-frozen tree can
-// actually die. The killed runLowPrioBuild returns an error → the build command
-// completes 'failed', but the CP has already terminalized the template, so the
-// completion is a no-op ratify against a non-'building' row.
+// cancelTemplateBuild SIGKILLs every live build for a templateId. Returns how many
+// build roots it targeted; 0 means no build is currently running for that template
+// (already finished, never started here, or a stale/duplicate cancel) — a SUCCESS
+// for an idempotent cancel, not an error. The killed runLowPrioBuild returns an
+// error → the build command completes 'failed', but the CP has already terminalized
+// the template, so the completion is a no-op ratify against a non-'building' row.
+//
+// TWO kill mechanisms, because a process-group SIGKILL alone is NOT enough (verified
+// live on prod 2026-07-22): `podman build`'s RUN step spawns buildah-oci-runtime,
+// which launches the RUN command (`sh -c pip install …`) in its OWN new process
+// group. So `kill(-pgid)` reaches the podman-build CLI but NOT the RUN-step tree —
+// the container kept compiling after "cancel" reported success. The descendant
+// escapes by process GROUP but is still reachable by PPID ANCESTRY. So we:
+//  1. recursively SIGKILL the whole descendant tree of the build root PID (walk
+//     /proc PPIDs) — this reaches the buildah runtime + the RUN-step processes
+//     regardless of what group/cgroup they escaped to;
+//  2. also SIGKILL the build root's process group — belt-and-braces for anything in
+//     the leader's own group.
+//
+// SIGCONT first (both) so a boot-frozen tree can actually die.
 func cancelTemplateBuild(templateID string) int {
 	if templateID == "" {
 		return 0
 	}
 	buildPGMu.Lock()
-	pgids := make([]int, 0, len(buildTplPGs[templateID]))
+	roots := make([]int, 0, len(buildTplPGs[templateID]))
 	for pgid := range buildTplPGs[templateID] {
-		pgids = append(pgids, pgid)
+		roots = append(roots, pgid) // pgid == the build root pid (group leader)
 	}
 	buildPGMu.Unlock()
-	for _, pgid := range pgids {
-		_ = syscall.Kill(-pgid, syscall.SIGCONT)
-		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	for _, root := range roots {
+		// Thaw first so a SIGSTOPped (paused-for-boot) tree can receive the kill.
+		_ = syscall.Kill(-root, syscall.SIGCONT)
+		_ = syscall.Kill(root, syscall.SIGCONT)
+		// (1) whole descendant tree by PPID — reaches escaped-group RUN-step procs.
+		for _, pid := range descendantPIDs(root) {
+			_ = syscall.Kill(pid, syscall.SIGCONT)
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		// (2) the root's process group — belt-and-braces.
+		_ = syscall.Kill(-root, syscall.SIGKILL)
+		_ = syscall.Kill(root, syscall.SIGKILL)
 	}
-	return len(pgids)
+	return len(roots)
+}
+
+// descendantPIDs returns root plus every transitive child PID, discovered by
+// scanning /proc for each process's PPID. Returned deepest-last isn't guaranteed,
+// but the caller SIGKILLs every pid so order doesn't matter (a killed parent can't
+// reap-and-hide a child before we signal it — we already have the full snapshot).
+// Best-effort: /proc entries that vanish mid-scan are skipped. Linux-only shape;
+// on a dev box without a build running this simply returns [root].
+func descendantPIDs(root int) []int {
+	// Build child map: ppid → []pid from /proc/<pid>/stat field 4 (PPID).
+	children := map[int][]int{}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return []int{root}
+	}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue // non-pid /proc entry
+		}
+		ppid := readPPID(pid)
+		if ppid > 0 {
+			children[ppid] = append(children[ppid], pid)
+		}
+	}
+	// BFS from root.
+	out := []int{root}
+	queue := []int{root}
+	seen := map[int]bool{root: true}
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		for _, c := range children[p] {
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+				queue = append(queue, c)
+			}
+		}
+	}
+	return out
+}
+
+// readPPID parses the parent PID from /proc/<pid>/stat. The stat format is
+// "<pid> (<comm>) <state> <ppid> …" but comm can contain spaces AND parens, so we
+// index off the LAST ')' — everything after it is space-delimited fixed fields,
+// and PPID is the 2nd of those. Returns 0 on any parse failure or vanished proc.
+func readPPID(pid int) int {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+	s := string(b)
+	rp := strings.LastIndexByte(s, ')')
+	if rp < 0 || rp+2 >= len(s) {
+		return 0
+	}
+	fields := strings.Fields(s[rp+2:]) // [state, ppid, pgrp, …]
+	if len(fields) < 2 {
+		return 0
+	}
+	ppid, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0
+	}
+	return ppid
 }
 
 // pausedSoFar returns a build pgroup's cumulative paused duration, INCLUDING the
