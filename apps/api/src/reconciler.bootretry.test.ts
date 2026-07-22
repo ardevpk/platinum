@@ -63,27 +63,39 @@ test('boot-retry only touches plain cold-boot creates', () => {
     'the re-enqueued command must be a fresh cold-boot create').toBe(true);
 });
 
-// ── Guard 2: boot-health auto-drain on template diversity ──────────────────
-const BOOTDRAIN = (() => {
-  const anchor = SRC.indexOf('BOOT-HEALTH auto-drain');
-  expect(anchor, 'boot-health drain block must exist').toBeGreaterThan(-1);
+// ── Guard 2: boot-health auto-cordon on template diversity ─────────────────
+const BOOTCORDON = (() => {
+  const anchor = SRC.indexOf('BOOT-HEALTH auto-cordon');
+  expect(anchor, 'boot-health cordon block must exist').toBeGreaterThan(-1);
   const start = SRC.indexOf('WITH bad AS', anchor);
   const end = SRC.indexOf('RETURNING', start);
   return SRC.slice(start, end);
 })();
 
-test('boot-health drain fires on DISTINCT-template diversity, not raw count', () => {
+test('boot-health cordon fires on DISTINCT-template diversity, not raw count', () => {
   // The whole point: distinguish a host defect (fails many templates) from one
   // bad image (fails one template) — must count DISTINCT templateId.
-  expect(/count\(DISTINCT \(context->>'templateId'\)\)/.test(BOOTDRAIN),
-    'drain must key on the number of DISTINCT failing templates').toBe(true);
-  expect(BOOTDRAIN.includes("kind = 'failed_start'"),
-    'the diversity drain reads failed_start events').toBe(true);
-  expect(/HAVING count\(DISTINCT \(context->>'templateId'\)\) >=/.test(BOOTDRAIN),
+  expect(/count\(DISTINCT \(context->>'templateId'\)\)/.test(BOOTCORDON),
+    'cordon must key on the number of DISTINCT failing templates').toBe(true);
+  expect(BOOTCORDON.includes("kind = 'failed_start'"),
+    'the diversity cordon reads failed_start events').toBe(true);
+  expect(/HAVING count\(DISTINCT \(context->>'templateId'\)\) >=/.test(BOOTCORDON),
     'the HAVING must threshold on distinct templates').toBe(true);
 });
 
-test('boot-health drain is tunable and defaults conservative', () => {
+test('boot-health CORDONS (reversible), never drains — draining cold-migrates over broken SSH and wedges', () => {
+  // 2026-07-22: state='draining' cold-migrated a healthy host over host→host SSH
+  // that was broken (publickey) → wedged forever. Must set the reversible cordon
+  // flag, never state='draining'.
+  expect(BOOTCORDON.includes("'cordoned', 'true'"),
+    'boot-health must set the reversible cordon flag').toBe(true);
+  expect(BOOTCORDON.includes("'cordonReason', 'boot_health'"),
+    'the cordon must be tagged boot_health').toBe(true);
+  expect(/SET state\s*=\s*'draining'/.test(BOOTCORDON),
+    'boot-health must NEVER drain (drain cold-migrates → SSH wedge)').toBe(false);
+});
+
+test('boot-health cordon is tunable and defaults conservative', () => {
   expect(SRC.includes('PT_HOST_BOOT_DRAIN_TEMPLATES'),
     'the distinct-template threshold must be configurable').toBe(true);
   expect(SRC.includes("PT_HOST_BOOT_DRAIN_TEMPLATES ?? '3'"),

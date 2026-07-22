@@ -40,7 +40,8 @@ export type HostEventKind =
   | 'proxy_reachable'         // CP->host:18048 reachable again → host returns to scheduling
   | 'boot_retry'              // cold-boot failed-start (in-VM agent never came up) → retrying on a different host
   | 'boot_failed_terminal'    // exhausted PT_BOOT_MAX_ATTEMPTS cold-boot retries → terminal failed-start
-  | 'boot_health_drain'       // host auto-drained: cold-boot failures spanned N distinct templates (host defect, not one bad image)
+  | 'boot_health_drain'       // (legacy) host auto-drained on cold-boot failures — replaced by boot_health_cordon (drain cold-migrates → SSH wedge)
+  | 'boot_health_cordon'      // host auto-CORDONED: cold-boot failures spanned N distinct templates (reversible, self-heals, no migration)
   | 'slow_boot_cordon'        // host auto-cordoned: ≥2 sandboxes stuck starting/provisioning (no internal_ip) past the deadline → can't boot guests
   | 'disk_pressure_cordon'    // host auto-cordoned: disk usedPct crossed the hard-floor (default 90%) → refuse new placement
   | 'host_uncordoned';        // cordoned host recovered (no stuck boots + disk back under the low-water mark) → returns to scheduling
