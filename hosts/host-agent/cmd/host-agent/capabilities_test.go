@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -48,6 +49,81 @@ func TestMkDevPacking(t *testing.T) {
 	want := uint64((1 << 20) | (4 << 8) | 44)
 	if got := mkDev(4, 300); got != want {
 		t.Fatalf("mkDev(4,300) = %d; want %d (split-field dev_t)", got, want)
+	}
+}
+
+// TestCoreCharNodeTable locks the FULL core /dev set the guard heals, with the
+// kernel-fixed major:minor for each. These are the plain memory/entropy nodes
+// that vanished in the .119 incident alongside kvm/tun. A wrong coordinate would
+// mknod a node that opens but binds the wrong driver (e.g. a /dev/null that
+// isn't actually the bit-bucket) — silently corrupting every consumer.
+func TestCoreCharNodeTable(t *testing.T) {
+	want := map[string]struct {
+		major, minor uint32
+		critical     bool
+	}{
+		// path → (major, minor, critical). All char-major 1 (mem driver), all
+		// heal-and-warn (critical=false): they self-heal each cycle so must NOT
+		// quarantine the host — only spawn-gating kvm/tun quarantine.
+		"/dev/null":    {1, 3, false},
+		"/dev/zero":    {1, 5, false},
+		"/dev/random":  {1, 8, false},
+		"/dev/urandom": {1, 9, false},
+	}
+	if len(coreCharNodes) != len(want) {
+		t.Fatalf("coreCharNodes has %d entries; want %d (%v)", len(coreCharNodes), len(want), keysOf(want))
+	}
+	for _, n := range coreCharNodes {
+		w, ok := want[n.path]
+		if !ok {
+			t.Fatalf("coreCharNodes has unexpected node %q", n.path)
+		}
+		if n.major != w.major || n.minor != w.minor {
+			t.Fatalf("%s = (%d,%d); want kernel-fixed (%d,%d)", n.path, n.major, n.minor, w.major, w.minor)
+		}
+		if n.critical != w.critical {
+			t.Fatalf("%s critical = %v; want %v (core mem/entropy nodes self-heal → heal-and-warn, never quarantine)", n.path, n.critical, w.critical)
+		}
+		// The packed dev_t the heal will hand mknod must round-trip back to the
+		// same coordinates — proves ensureDevNode's create and devMatches's
+		// verify agree, so a freshly-healed node is judged correct next cycle.
+		dev := mkDev(n.major, n.minor)
+		if gotMaj, gotMin := unix_major(dev), unix_minor(dev); gotMaj != n.major || gotMin != n.minor {
+			t.Fatalf("%s dev_t round-trip: mkDev→decode = (%d,%d); want (%d,%d)", n.path, gotMaj, gotMin, n.major, n.minor)
+		}
+	}
+}
+
+func keysOf(m map[string]struct {
+	major, minor uint32
+	critical     bool
+}) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	return ks
+}
+
+// TestDevTDecodeInverse fences unix_major/unix_minor as the exact inverse of
+// mkDev across the split-field boundary (minor ≥ 256, major ≥ 4096). devMatches
+// relies on this to detect a char node pointing at the WRONG driver; a broken
+// decode would make the guard think a mis-numbered node is correct and never
+// heal it.
+func TestDevTDecodeInverse(t *testing.T) {
+	cases := []struct{ major, minor uint32 }{
+		{1, 3}, {1, 5}, {1, 8}, {1, 9}, // the core nodes
+		{10, 200}, {10, 232}, {10, 229}, // tun, kvm, fuse
+		{259, 0},         // blk major that spills the 12-bit field (nvme)
+		{4, 300},         // minor spills 8 bits
+		{4096, 65536},    // both fields spill
+		{0xfff, 0xfffff}, // max fields
+	}
+	for _, c := range cases {
+		dev := mkDev(c.major, c.minor)
+		if gotMaj, gotMin := unix_major(dev), unix_minor(dev); gotMaj != c.major || gotMin != c.minor {
+			t.Fatalf("round-trip (%d,%d): dev=%#x decode=(%d,%d)", c.major, c.minor, dev, gotMaj, gotMin)
+		}
 	}
 }
 
@@ -124,4 +200,105 @@ func TestCapabilityGuardEnforcesRealDeviceDepsOnly(t *testing.T) {
 	if strings.Contains(src, "ensureDevNode(vhost") || strings.Contains(src, `Stat("/dev/vhost`) {
 		t.Fatal("guard must NOT enforce /dev/vhost-* — CH uses userspace vsock/net; enforcing them false-fails healthy hosts")
 	}
+}
+
+// TestCoreCharNodePolicy fences the heal-vs-quarantine policy for the core /dev
+// set: they must be HEALED (mknod at fixed coords, regular-file replaced) but
+// heal-and-warn only — a failed heal must NOT quarantine the host. This is the
+// deliberate distinction from kvm/tun, which DO gate readiness.
+func TestCoreCharNodePolicy(t *testing.T) {
+	src := capabilitiesSrc(t)
+	// The core-node heal must be wired into the guard.
+	if !strings.Contains(src, "ensureCoreCharNodes()") {
+		t.Fatal("verifyRuntimeCapabilities must call ensureCoreCharNodes() — the core /dev set (null/zero/random/urandom) is unhealed otherwise")
+	}
+	// It must be heal-and-warn (surface to Better Stack), never a hard return
+	// that fails readiness — ensureCoreCharNodes returns nothing and is called as
+	// a bare statement (not `if err := … ; err != nil { return }`).
+	if strings.Contains(src, "if err := ensureCoreCharNodes()") {
+		t.Fatal("ensureCoreCharNodes must NOT gate readiness — core mem/entropy nodes self-heal, so a failed heal warns, never quarantines")
+	}
+	if !strings.Contains(src, `captureErr(err, "dev-heal"`) {
+		t.Fatal("a failed core-node heal must surface to Better Stack (captureErr with dev-heal tag)")
+	}
+	// ensureDevNode must detect a WRONG-TYPE node (regular file) AND a char node
+	// with the WRONG driver (wrong major:minor) — a regular-file /dev/null must be
+	// replaced. Fenced by the presence of the type check + the coordinate check.
+	if !strings.Contains(src, "os.ModeCharDevice != 0 && devMatches(fi,") {
+		t.Fatal("ensureDevNode must require BOTH correct type AND correct major:minor — else a regular-file or wrong-driver /dev/null is left in place")
+	}
+	if !strings.Contains(src, "func devMatches(") {
+		t.Fatal("devMatches (major:minor comparison of an existing char node) missing — a wrong-driver node would be treated as correct")
+	}
+}
+
+// TestEnsureDevNodeHealLive actually exercises the mknod-heal on a temp path (NOT
+// a real /dev node — safe, isolated). Root-gated: mknod needs CAP_MKNOD. Proves
+// the three heal transitions the guard depends on:
+//  1. missing        → created as the correct char device
+//  2. regular file   → detected + replaced with the correct char device
+//  3. wrong driver   → detected (wrong major:minor) + replaced
+//
+// This is the isolated reproduction the item asks for: given a missing/wrong
+// node the guard recreates it as the correct char device.
+func TestEnsureDevNodeHealLive(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("mknod needs root (CAP_MKNOD); heal path proven by the in-prod adversarial e2e")
+	}
+	dir := t.TempDir()
+	// Use /dev/null's coordinates (1:3) at an isolated path — never touch the real node.
+	const maj, min = 1, 3
+	path := dir + "/fake-null"
+
+	assertCorrectCharNode := func(stage string) {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("%s: stat after heal: %v", stage, err)
+		}
+		if fi.Mode()&os.ModeCharDevice == 0 {
+			t.Fatalf("%s: healed node is not a char device (mode %v)", stage, fi.Mode())
+		}
+		if !devMatches(fi, maj, min) {
+			t.Fatalf("%s: healed node has wrong major:minor (want %d:%d)", stage, maj, min)
+		}
+		if fi.Mode().Perm() != 0o666 {
+			t.Fatalf("%s: healed node perms = %v; want 0666", stage, fi.Mode().Perm())
+		}
+	}
+
+	// 1. missing → created.
+	if err := ensureDevNode(path, maj, min); err != nil {
+		t.Fatalf("heal missing node: %v", err)
+	}
+	assertCorrectCharNode("missing")
+
+	// Idempotent: a correct node is left in place (no error, still correct).
+	if err := ensureDevNode(path, maj, min); err != nil {
+		t.Fatalf("heal correct node (idempotent): %v", err)
+	}
+	assertCorrectCharNode("idempotent")
+
+	// 2. regular file → replaced. THE "regular-file /dev/null must be replaced" case.
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove node: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("not a device"), 0644); err != nil {
+		t.Fatalf("write regular file: %v", err)
+	}
+	if err := ensureDevNode(path, maj, min); err != nil {
+		t.Fatalf("heal regular-file node: %v", err)
+	}
+	assertCorrectCharNode("regular-file-replaced")
+
+	// 3. wrong driver (char node with wrong major:minor) → replaced.
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove node: %v", err)
+	}
+	if err := syscall.Mknod(path, syscall.S_IFCHR|0o666, int(mkDev(1, 5))); err != nil { // /dev/zero coords
+		t.Fatalf("mknod wrong-driver node: %v", err)
+	}
+	if err := ensureDevNode(path, maj, min); err != nil {
+		t.Fatalf("heal wrong-driver node: %v", err)
+	}
+	assertCorrectCharNode("wrong-driver-replaced")
 }

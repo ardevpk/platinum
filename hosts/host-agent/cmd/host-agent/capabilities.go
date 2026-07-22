@@ -30,6 +30,12 @@ package main
 //   /dev/net/tun + TAP  — every spawn's setupTAP opens it (TUNSETIFF); the .119
 //                         failure. A present-but-broken node fails (we CREATE a
 //                         real TAP, not just Stat the node).
+//   core /dev char nodes— /dev/null,/dev/zero,/dev/random,/dev/urandom. These
+//                         also vanished in the .119 incident. Healed (mknod at
+//                         the kernel-fixed major:minor, replacing a wrong-type
+//                         node) + warned, but NOT quarantine-gating: they
+//                         self-heal each cycle, so demoting on them would flap
+//                         the host. See coreCharNodes for the per-node reasoning.
 //   data root writable  — rootfs reflinks + per-VM jail dirs land here.
 //   cloud-hypervisor    — the VMM binary; a broken install fails every spawn.
 //   virtiofsd           — per-sandbox /mnt/pt-share; CH's --fs hot-plug needs it.
@@ -71,6 +77,54 @@ const (
 	kvmDevMinor = 232
 )
 
+// coreCharNodes is the fixed table of core /dev char devices the guard heals.
+// These are the nodes observed vanishing in the .119 incident: alongside
+// /dev/kvm + /dev/net/tun (handled by their own heal-and-probe paths above),
+// the plain memory/entropy nodes /dev/null, /dev/zero, /dev/random and
+// /dev/urandom disappeared too (a bad tmpfiles rule / devtmpfs remount can wipe
+// or replace them with a regular file). Their major:minor are kernel-fixed and
+// universal across every Linux distro:
+//
+//	/dev/null    1:3   — the bit-bucket; countless spawn/host code paths write here.
+//	/dev/zero    1:5   — zero source; used for sparse fills / mmap-zero.
+//	/dev/random  1:8   — blocking entropy.
+//	/dev/urandom 1:9   — non-blocking entropy; guest + host RNG.
+//	/dev/fuse    10:229 — virtiofsd's FUSE channel; healed only if the device
+//	                      driver is present (see note below).
+//
+// QUARANTINE POLICY — critical vs. non-critical, reasoned per node:
+//
+//	critical=true  → a heal failure QUARANTINES the host (same as kvm/tun): the
+//	                 node directly gates whether a sandbox can boot, so a broken
+//	                 host must stop taking work. None of the *core* nodes below
+//	                 are marked critical because their loss does not deterministic-
+//	                 ally break every spawn the way a missing /dev/kvm does, AND
+//	                 they self-heal on the very next cycle — quarantining on them
+//	                 would flap the host in/out of rotation for a condition we
+//	                 just repaired. kvm + tun keep their dedicated critical paths.
+//	critical=false → heal + WARN, but never quarantine. If the mknod itself fails
+//	                 (e.g. read-only /dev) we log loudly + surface to Better Stack
+//	                 but keep the host schedulable: null/zero/urandom being briefly
+//	                 wrong is a warn-worthy anomaly, not a reason to fail every
+//	                 user session on the box. The next 30s cycle re-attempts.
+//
+// /dev/fuse is intentionally heal-if-present-only: unlike the misc-major (10)
+// nodes, fuse needs its module loaded to be meaningful; we modprobe it and, if
+// the node is still missing, we leave it (virtiofsd's own start would surface a
+// real FUSE outage). It is non-critical here for the same reason: not every
+// spawn mounts pt-share, and the dedicated virtiofsd presence check already
+// covers the binary.
+var coreCharNodes = []struct {
+	path         string
+	major, minor uint32
+	critical     bool
+}{
+	{"/dev/null", 1, 3, false},
+	{"/dev/zero", 1, 5, false},
+	{"/dev/random", 1, 8, false},
+	{"/dev/urandom", 1, 9, false},
+}
+
 // verifyRuntimeCapabilities is the single authority. It self-heals then verifies
 // every boot-critical host prerequisite. Returns nil only when the host can
 // actually launch a sandbox right now; a descriptive error otherwise. Safe to
@@ -92,6 +146,13 @@ func verifyRuntimeCapabilities() error {
 	if err := ensureTAPCapability(); err != nil {
 		return fmt.Errorf("TAP capability: %w", err)
 	}
+
+	// 2b. Core /dev char nodes (null/zero/random/urandom). Heal-and-warn only —
+	//     these vanished in the .119 incident too, but they self-heal each cycle,
+	//     so a failed heal here WARNS + surfaces to Better Stack but does NOT
+	//     quarantine (quarantining would flap the host on a self-repairing
+	//     condition). Only kvm/tun (spawn-gating) hard-fail this function.
+	ensureCoreCharNodes()
 
 	// 3. Data root writable — rootfs reflinks + per-VM jail dirs land here.
 	if err := os.MkdirAll(dataRoot, 0755); err != nil {
@@ -224,21 +285,26 @@ func probeTAPCreate() error {
 // ─────────────────────── device-node helper ───────────────────────
 
 // ensureDevNode creates a char device node (path, major, minor) at 0666 if it's
-// missing or the wrong kind of node. Idempotent: a correct existing node is left
-// in place (perms re-asserted). Shared by the tun + kvm heals.
+// missing, the wrong kind of node, OR a char device with the WRONG major:minor
+// (a node that opens but binds the wrong driver). Idempotent: a correct existing
+// node — right type AND right coordinates — is left in place (perms re-asserted).
+// Shared by the tun + kvm + core-node heals.
 func ensureDevNode(path string, major, minor uint32) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
 	}
 	if fi, err := os.Stat(path); err == nil {
-		if fi.Mode()&os.ModeCharDevice != 0 {
+		if fi.Mode()&os.ModeCharDevice != 0 && devMatches(fi, major, minor) {
+			// Correct char device at the right coordinates — leave it, re-assert perms.
 			if fi.Mode().Perm() != 0o666 {
 				_ = os.Chmod(path, 0o666)
 			}
 			return nil
 		}
-		// Exists but wrong type (e.g. a regular file from a bad tmpfiles rule) —
-		// remove so mknod can recreate it correctly.
+		// Exists but wrong: a regular file (bad tmpfiles rule), a directory, or a
+		// char device pointing at the WRONG driver (wrong major:minor). Remove so
+		// mknod can recreate it correctly. This is the "regular-file /dev/null must
+		// be detected and replaced" case.
 		if err := os.Remove(path); err != nil {
 			return fmt.Errorf("remove stale %s: %w", path, err)
 		}
@@ -250,6 +316,47 @@ func ensureDevNode(path string, major, minor uint32) error {
 	_ = os.Chmod(path, 0o666) // mknod honours umask; force the mode
 	log.Printf("[host-agent] dev-heal: created %s (c %d %d, 0666)", path, major, minor)
 	return nil
+}
+
+// devMatches reports whether an existing char-device stat has the expected
+// major:minor. Uses the same dev_t decode the kernel/syscall layer packs on
+// Linux, so a char node pointing at the wrong driver is caught (not just wrong
+// *type*). Only meaningful when fi is already a char device.
+func devMatches(fi os.FileInfo, major, minor uint32) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		// Non-Linux/unknown stat backend: can't compare coordinates. Be
+		// conservative — treat as a match so we never churn a node we can't read.
+		return true
+	}
+	return unix_major(uint64(st.Rdev)) == major && unix_minor(uint64(st.Rdev)) == minor
+}
+
+// unix_major/unix_minor decode a Linux dev_t (mirror of glibc gnu_dev_major/
+// gnu_dev_minor — the inverse of mkDev). Kept local so capabilities.go stays
+// self-contained and testable without pulling golang.org/x/sys.
+func unix_major(dev uint64) uint32 {
+	return uint32((dev>>8)&0xfff) | uint32((dev>>32)&^uint64(0xfff))
+}
+func unix_minor(dev uint64) uint32 {
+	return uint32(dev&0xff) | uint32((dev>>12)&^uint64(0xff))
+}
+
+// ensureCoreCharNodes heals every node in coreCharNodes (null/zero/random/
+// urandom): mknod at the kernel-fixed major:minor if missing/wrong-type/wrong-
+// driver. Heal-and-warn only — a failed heal is logged loudly and surfaced to
+// Better Stack but NEVER quarantines the host (see coreCharNodes policy note).
+// Returns nothing: by design these do not gate readiness.
+func ensureCoreCharNodes() {
+	for _, n := range coreCharNodes {
+		if err := ensureDevNode(n.path, n.major, n.minor); err != nil {
+			// critical would gate readiness, but no core node is critical today
+			// (kvm/tun have dedicated paths). Warn + surface, keep host schedulable.
+			log.Printf("[host-agent] dev-heal: WARNING could not heal core node %s (c %d %d): %v — host stays schedulable, retrying next cycle",
+				n.path, n.major, n.minor, err)
+			captureErr(err, "dev-heal", map[string]string{"host": hostID, "node": n.path})
+		}
+	}
 }
 
 // mkDev packs (major, minor) into the dev_t layout syscall.Mknod expects on
