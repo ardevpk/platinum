@@ -34,9 +34,25 @@ import type { AuthCtx } from '../auth';
  *   )).limit(1);
  */
 export function orgScope(auth: AuthCtx, table: { orgId: any }): SQL {
-  return (auth.role === 'admin' && !auth.sessionId)
+  return isCrossOrgActor(auth)
     ? sqlExpr`true`
     : eq(table.orgId, auth.orgId);
+}
+
+/**
+ * The single definition of "this credential may see every org's rows".
+ *
+ * Bare ADMIN_TOKEN only. Host credentials are excluded twice over — by
+ * role ('host' is not 'admin') and by the explicit !hostId — because they are
+ * userless machine credentials living on hardware that runs untrusted guests,
+ * and a cross-org `true` here is what turned a stolen host key into a reader
+ * of (and, via the same predicate on write paths, an actor on) every tenant.
+ *
+ * Exported so the hand-rolled copies of this predicate stay in lockstep with
+ * it; do not re-inline `role === 'admin' && !sessionId` anywhere.
+ */
+export function isCrossOrgActor(auth: AuthCtx): boolean {
+  return auth.role === 'admin' && !auth.sessionId && !auth.hostId;
 }
 
 /**

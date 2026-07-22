@@ -9,6 +9,7 @@ import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { orgLimits } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { isCrossOrgActor } from './_helpers';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 
@@ -392,7 +393,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Org users see: their own templates + global templates (org_id IS NULL).
     // Cookie-session super-admins use the same view (so dashboard org switch
     // actually changes the list); only bare ADMIN_TOKEN can opt into cross-org.
-    const adminCrossOrg = auth.role === 'admin' && !auth.sessionId && c.req.query('org_id') === '*';
+    const adminCrossOrg = isCrossOrgActor(auth) && c.req.query('org_id') === '*';
     // Optional exact-name filter — clients that content-address template names
     // (e.g. per-project seeds) look one up without paginating the whole list.
     const nameFilter = c.req.query('name');

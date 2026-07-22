@@ -33,6 +33,19 @@ dispatcher.use('*', async (c, next) => {
   await next();
 });
 
+// 1b) Host-credential confinement. The vendor-compat surface is reached
+//     through its own hostname/prefix rather than the /v1 authMiddleware, so
+//     the confinement check there does not cover it. No host-agent call ever
+//     lands here, so a blanket deny is correct — and necessary, because the
+//     scope guard immediately below bypasses on a non-array `scopes`.
+dispatcher.use('*', async (c, next) => {
+  const auth = c.get('auth');
+  if (auth?.role === 'host') {
+    return c.json({ error: 'forbidden', code: 'host_credential_confined' }, 403);
+  }
+  await next();
+});
+
 // Keep API-key scopes identical to /v1/sandboxes. Compatibility routes are a
 // different wire surface, not a way around a read-only or resource-scoped key.
 dispatcher.use('*', async (c, next) => {
