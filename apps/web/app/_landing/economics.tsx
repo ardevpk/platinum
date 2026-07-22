@@ -60,29 +60,19 @@ function Picker({
 }) {
   return (
     <div>
-      <div className="text-[10px] uppercase tracking-[0.18em] mb-2" style={{ color: 'var(--pt-400)' }}>{label}</div>
-      <div className="flex">
-        {opts.map((o, i) => {
-          const on = o === value;
-          return (
-            <button
-              key={o}
-              type="button"
-              onClick={() => onChange(o)}
-              className="px-3 py-1.5 text-[12px] tabular-nums"
-              style={{
-                border: '1px solid var(--pt-800)',
-                marginLeft: i > 0 ? -1 : 0,
-                color: on ? 'var(--pt-100)' : 'var(--pt-500)',
-                background: on ? 'var(--pt-900)' : 'transparent',
-                borderBottomColor: on ? 'var(--pt-200)' : 'var(--pt-800)',
-                cursor: 'pointer',
-              }}
-            >
-              {o}<span style={{ fontSize: 9, color: on ? 'var(--pt-400)' : 'var(--pt-600)', marginLeft: 2 }}>{unit}</span>
-            </button>
-          );
-        })}
+      <div className="text-[10px] uppercase tracking-[0.18em] mb-2.5" style={{ color: 'var(--pt-400)' }}>{label}</div>
+      <div className="pt-seg-group flex">
+        {opts.map((o) => (
+          <button
+            key={o}
+            type="button"
+            onClick={() => onChange(o)}
+            data-on={o === value}
+            className="pt-seg tabular-nums"
+          >
+            {o}{unit && <span className="pt-seg-unit">{unit}</span>}
+          </button>
+        ))}
       </div>
     </div>
   );
@@ -164,15 +154,10 @@ export default function Economics() {
                   transition: 'width .12s ease-out',
                 }} />
                 <div className="absolute inset-y-0 right-2 flex items-center text-[10px] tabular-nums" style={{ color: r.hero ? 'var(--pt-300)' : 'var(--pt-500)' }}>
-                  {r.hero ? `−${savePct}% vs the cheapest alternative` : `${(r.cost / pt).toFixed(1).replace(/\.0$/, '')}× Platinum`}
+                  {r.hero ? `−${savePct}% vs the cheapest alternative` : `${(r.cost / pt).toFixed(1).replace(/\.0$/, '')}×`}
                 </div>
               </div>
               <div className="pt-econ-cost shrink-0 text-right text-[14px] tabular-nums" style={{ minWidth: 96, color: r.hero ? 'var(--pt-100)' : 'var(--pt-200)', fontWeight: r.hero ? 600 : 400, whiteSpace: 'nowrap' }}>
-                {r.hero && (
-                  <span className="mr-2 text-[12px]" style={{ color: 'var(--pt-500)', fontWeight: 400, textDecoration: 'line-through', textDecorationColor: 'var(--pt-400)' }}>
-                    {money(cheapestAlt)}
-                  </span>
-                )}
                 {money(r.cost)}<span style={{ color: 'var(--pt-500)', fontSize: 10 }}>/mo</span>
               </div>
             </div>
