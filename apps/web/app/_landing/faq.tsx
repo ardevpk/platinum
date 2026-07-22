@@ -48,7 +48,11 @@ export default function Faq() {
         <details key={f.q} className="pt-faq pt-frame-b">
           <summary className="pt-faq-q">
             <span>{f.q}</span>
-            <span className="pt-faq-mark" aria-hidden>+</span>
+            <span className="pt-faq-mark" aria-hidden>
+              <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+                <path d="M4.5 2.5 L8 6 L4.5 9.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </span>
           </summary>
           <div className="pt-faq-a" style={{ maxWidth: 760 }}>
             {f.a}

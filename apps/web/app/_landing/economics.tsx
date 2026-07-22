@@ -130,10 +130,7 @@ export default function Economics() {
 
   return (
     <div style={{ maxWidth: 880 }}>
-      <div className="pt-frame pt-corners">
-        <span className="pt-tick-bl" aria-hidden />
-        <span className="pt-tick-br" aria-hidden />
-
+      <div className="pt-frame">
         {/* spec — one sandbox */}
         <div className="flex flex-wrap gap-x-10 gap-y-5 px-6 py-6 pt-frame-b">
           <Picker label="vCPU" unit="" opts={CPU_OPTS} value={cpu} onChange={setCpu} />

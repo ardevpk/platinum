@@ -80,27 +80,6 @@
 /* opt-in only — plain .pt-frame cards must NOT light up their border on hover */
 .landing-root .pt-frame-hover:hover { border-color: var(--pt-machined); }
 
-/* ── machined corner ticks ───────────────────────────────────────────── */
-.landing-root .pt-corners {
-  position: relative;
-}
-.landing-root .pt-corners::before,
-.landing-root .pt-corners::after,
-.landing-root .pt-corners > .pt-tick-bl,
-.landing-root .pt-corners > .pt-tick-br {
-  content: '+';
-  position: absolute;
-  color: var(--pt-700);
-  font-size: 10px;
-  line-height: 1;
-  pointer-events: none;
-  font-weight: 400;
-}
-.landing-root .pt-corners::before { top: -5px; left:  -5px; }
-.landing-root .pt-corners::after  { top: -5px; right: -5px; }
-.landing-root .pt-corners > .pt-tick-bl { bottom: -5px; left:  -5px; }
-.landing-root .pt-corners > .pt-tick-br { bottom: -5px; right: -5px; }
-
 /* ── buttons — sharp, mono, no surprises ─────────────────────────────── */
 .landing-root .pt-btn-primary {
   display: inline-flex; align-items: center; justify-content: center;
@@ -946,12 +925,12 @@
 }
 .landing-root .pt-faq-q:hover { color: var(--pt-50); }
 .landing-root .pt-faq-mark {
-  font-family: var(--font-mono), 'JetBrains Mono', ui-monospace, monospace;
   color: var(--pt-500);
+  display: inline-flex;
   transition: transform 0.15s ease;
   flex-shrink: 0;
 }
-.landing-root .pt-faq[open] .pt-faq-mark { transform: rotate(45deg); }
+.landing-root .pt-faq[open] .pt-faq-mark { transform: rotate(90deg); }
 .landing-root .pt-faq-a {
   padding: 0 4px 20px;
   font-size: 14px;
