@@ -71,6 +71,20 @@ async function resolveSignOutActor(hdrs: Headers | undefined): Promise<{ userId:
   }
 }
 
+// `system` is reserved on organization metadata: metadata.system='admin' is how
+// the platform's own admin org is identified (getAdminOrgId in ../auth.ts).
+// better-auth 1.6.11 types metadata as record | string, hence the string branch:
+// an unparseable string carries no readable key, so it is left alone.
+function assertNoSystemTag(md: unknown): void {
+  let o: any = md;
+  if (typeof o === 'string') {
+    try { o = JSON.parse(o); } catch { return; }
+  }
+  if (o && typeof o === 'object' && 'system' in o) {
+    throw new APIError('BAD_REQUEST', { message: 'organization metadata key "system" is reserved' });
+  }
+}
+
 export const auth = betterAuth({
   baseURL: BASE_URL,
   secret: SECRET,
@@ -491,6 +505,22 @@ export const auth = betterAuth({
       // Cap a free user at one extra org until billing exists. Lift later
       // via per-plan limits.
       organizationLimit: 5,
+      // metadata.system='admin' identifies the platform's own admin org
+      // (see getAdminOrgId in ../auth.ts). Refuse the reserved key on any
+      // user-driven org create/update. Defence in depth: metadata coming
+      // through these routes is double-encoded before it reaches jsonb, so
+      // metadata->>'system' reads NULL for it anyway, and the partial unique
+      // index from migrations/2026-07-23-admin-org-system-tag.sql refuses a
+      // second tagged row. All three would have to fail for a squat to land.
+      organizationHooks: {
+        // The parameter is `organization` on BOTH hooks (better-auth 1.6.11,
+        // plugins/organization/routes/crud-org.mjs). A wrong destructure is
+        // undefined and fails OPEN. Never return { data } from here either:
+        // crud-org re-merges ctx.body over it, re-adding fields the route
+        // deliberately stripped. Throw.
+        beforeCreateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
+        beforeUpdateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
+      },
     }),
 
     // Super-admin role + ban/impersonate flows. Maps to our legacy
