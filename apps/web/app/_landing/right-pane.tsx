@@ -35,36 +35,24 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
     if (!wrapper || !content) return;
 
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const isMobile = () => window.matchMedia('(max-width: 1023px)').matches;
+    const isMobile = window.matchMedia('(max-width: 1279px)').matches;
 
-    // Master-progress mapping. On desktop the journey plays across the whole
-    // right-pane scroll (scroll / limit). On mobile the right pane is still
-    // the scroller, but the journey is a pinned backdrop that should finish
-    // over the transparent runway — before the content scrolls up to cover
-    // it — so we map progress across the runway's own length instead.
-    const progressFor = (scroll: number, limit: number) => {
-      if (isMobile() && runwayRef.current) {
-        const denom = Math.max(1, runwayRef.current.offsetHeight - wrapper.clientHeight);
-        return scroll / denom; // setProgress clamps to [0,1]
-      }
-      return limit > 0 ? scroll / limit : 0;
-    };
-
-    // On mobile the journey is a pinned backdrop; once the opaque content has
-    // fully scrolled over it (past the runway) we hide it, so later sections
-    // sit on pure black instead of showing the purple journey bleeding
-    // through any seam. Desktop always keeps the journey visible.
-    const aside = document.querySelector<HTMLElement>('.pt-left');
-    const syncBackdrop = (scroll: number) => {
-      if (!aside) return;
-      const runway = runwayRef.current;
-      const covered = isMobile() && !!runway && scroll >= runway.offsetHeight;
-      aside.classList.toggle('pt-journey-covered', covered);
-    };
+    // MOBILE/TABLET: one normal document — the window owns the scroll, the
+    // journey pane sits at the page bottom. Progress follows window scroll so
+    // the scene plays as the reader approaches it. No Lenis, no runway, no
+    // covered-class (the bottom section must stay visible).
+    if (isMobile) {
+      const onScroll = () => {
+        const limit = document.documentElement.scrollHeight - window.innerHeight;
+        setProgress(limit > 0 ? window.scrollY / limit : 0);
+      };
+      window.addEventListener('scroll', onScroll, { passive: true });
+      onScroll();
+      return () => window.removeEventListener('scroll', onScroll);
+    }
 
     const publish = (scroll: number, limit: number) => {
-      setProgress(progressFor(scroll, limit));
-      syncBackdrop(scroll);
+      setProgress(limit > 0 ? scroll / limit : 0);
     };
 
     if (reduced) {
@@ -75,7 +63,6 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
       onScroll();
       return () => {
         wrapper.removeEventListener('scroll', onScroll);
-        aside?.classList.remove('pt-journey-covered');
       };
     }
 
@@ -101,7 +88,6 @@ export default function RightPane({ children }: { children: React.ReactNode }) {
       cancelAnimationFrame(raf);
       setLenis(null);
       lenis.destroy();
-      aside?.classList.remove('pt-journey-covered');
     };
   }, []);
 
