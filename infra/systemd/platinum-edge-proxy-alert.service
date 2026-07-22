@@ -1,0 +1,19 @@
+[Unit]
+Description=Platinum edge-proxy failure alert
+# Triggered by platinum-edge-proxy.service's OnFailure= when that unit enters the
+# failed state — i.e. it crash-looped past StartLimitBurst=10 within
+# StartLimitIntervalSec=300 (Restart=always means a single crash just restarts;
+# only a sustained loop reaches "failed"). This is the fast-path signal for "the
+# edge-proxy can't stay up" — the exact silent-restart-storm the .121 incident hid
+# behind. Mirrors platinum-host-agent-alert.service.
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/platinum/host.env
+EnvironmentFile=-/etc/platinum/edge-proxy.env
+# POST to a Better Stack incident/alert webhook via a helper script (same one the
+# host-agent alert uses, parameterised by unit name). No-op when PT_ONFAILURE_URL
+# is unset. The POST is a script (not an inline command) on purpose: systemd
+# C-unescapes ExecStart (\" -> ") before /bin/sh sees it, which mangled the JSON's
+# quotes into an invalid body — a plain script file has no such layer.
+ExecStart=/bin/sh /opt/platinum/infra/scripts/onfailure-alert.sh platinum-edge-proxy

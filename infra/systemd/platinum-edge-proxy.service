@@ -2,6 +2,19 @@
 Description=Platinum edge proxy (Bun)
 After=network-online.target platinum-control-plane.service
 Wants=network-online.target
+# Fire a failure alert if the edge-proxy crash-loops into the failed state.
+# Restart=always alone just restarts forever silently (the 505/502 loop the .121
+# incident hid behind); pairing StartLimit below with this OnFailure means a real
+# loop TRIPS to 'failed' and pages instead of looping invisibly. The referenced
+# unit is a no-op unless PT_ONFAILURE_URL is set in the edge env.
+OnFailure=platinum-edge-proxy-alert.service
+# Crash-loop tripwire: >10 starts within 300s → unit enters 'failed' (which fires
+# OnFailure above) instead of restarting endlessly. A genuinely broken edge-proxy
+# (bad env, missing module, port conflict) now surfaces as a failed unit + alert
+# rather than an invisible restart storm. A healthy restart-on-deploy is well
+# under this budget.
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
