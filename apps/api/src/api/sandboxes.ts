@@ -20,7 +20,7 @@ import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
-import { cfgBool, orgLimits, K } from '../config';
+import { cfgBool, cfgNumber, orgLimits, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 
@@ -621,10 +621,14 @@ async function shareDispatch(
   return new Response(r.body, { status: r.status, headers });
 }
 
-// Spawn rate-limit knobs. Hit per (ip, route) — the typical attack is one
-// abusive script burning a stolen token. Defaults are operator-loose:
-// 5 spawns/s sustained, 20-burst. Operators can tighten with env knobs.
-// Disable entirely by setting PT_SPAWN_RATE_PER_S=0.
+// Per-IP spawn rate-limit knobs — the typical attack is one abusive script
+// burning a stolen token. Defaults are operator-loose: 5 spawns/s sustained,
+// 20-burst. Read at module load, so they need a restart to change.
+// PT_SPAWN_RATE_PER_S=0 disables ONLY this per-IP bucket; the per-org bucket
+// (limits.spawn_org_rate_per_s, live config) keeps working, and vice versa.
+// That is on purpose: behind a NAT where every client shares one source IP an
+// operator zeroes the IP bucket and the org bucket is the only one still doing
+// useful work.
 const SPAWN_RATE_PER_S = parseFloat(process.env.PT_SPAWN_RATE_PER_S ?? '5');
 const SPAWN_BURST      = parseInt(process.env.PT_SPAWN_BURST       ?? '20');
 
@@ -634,6 +638,50 @@ const SPAWN_BURST      = parseInt(process.env.PT_SPAWN_BURST       ?? '20');
 // Per-sandbox (not per-org) so fan-out isn't penalised; admin-exempt.
 export function execFlood(id: string, auth: AuthCtx): boolean {
   return auth.role !== 'admin' && !rateAllow(`exec:${id}`, 50, 100);
+}
+
+// Spawn admission for every endpoint that creates a brand-new billed VM.
+// Two axes: per-IP (PT_SPAWN_RATE_PER_S, module-load env, unchanged) and
+// per-ORG (limits.spawn_org_*, live config). The org axis exists because the
+// IP axis is trivially defeated by rotating source IPs with one valid token;
+// the org identity cannot be rotated. Neither replaces the transactional
+// in-flight cap below (orgLimits().inflight): that bounds concurrent VMs,
+// this bounds request rate.
+// role 'host' is excluded on purpose: auth.ts gives every host/bootstrap
+// credential the SHARED admin orgId, so an org bucket would couple the fleet.
+// Admins keep their existing full bypass.
+async function spawnThrottled(c: any, auth: AuthCtx): Promise<Response | null> {
+  if (auth.role !== 'org') return null;
+  const { spawnAdmit, shouldAuditThrottle, clientIpFromHeaders } = await import('../rateLimit');
+  const ip = clientIpFromHeaders(c.req.raw.headers);
+  const r = spawnAdmit(
+    auth.orgId, ip,
+    cfgNumber(K.SPAWN_ORG_RATE_PER_S), cfgNumber(K.SPAWN_ORG_BURST),
+    SPAWN_RATE_PER_S, SPAWN_BURST,
+  );
+  if (r.ok) return null;
+  const auditKey = r.bucket === 'org' ? `spawn-org:${auth.orgId}` : `spawn:${ip}`;
+  if (shouldAuditThrottle(auditKey)) {
+    // Audit-logged so the admin UI can build a leaderboard. Sampled to one row
+    // per bucket key per 10s, so treat it as an occurrence signal, not a count.
+    fireForget('audit.spawn_rate_limit', writeAudit(c, 'sandbox.create.rate_limited', {
+      resourceType: 'sandbox',
+      status: 'denied',
+      metadata: { bucket: r.bucket, limit_per_s: r.limitPerS, burst: r.burst },
+    }));
+  }
+  return c.json(
+    {
+      error: `${r.bucket === 'org' ? 'org' : 'per-IP'} spawn rate limit exceeded`,
+      code: 'rate_limited',
+      bucket: r.bucket,
+      limit_per_s: r.limitPerS,
+      burst: r.burst,
+      retry_after_seconds: r.retryAfterS,
+    },
+    429,
+    { 'retry-after': String(r.retryAfterS) },
+  );
 }
 
 export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -679,23 +727,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // since their automation drives e.g. chaos-tests + warm-pool refills
     // that are intentionally bursty. Per-org caps (PT_ORG_MAX_INFLIGHT)
     // still apply to admin spawns.
-    if (SPAWN_RATE_PER_S > 0 && auth.role !== 'admin') {
-      const { rateAllow, clientIpFromHeaders } = await import('../rateLimit');
-      const ip = clientIpFromHeaders(c.req.raw.headers);
-      if (!rateAllow(`spawn:${ip}`, SPAWN_RATE_PER_S, SPAWN_BURST)) {
-        // Audit-log the 429 so the admin UI can build a leaderboard. Same
-        // schema as the rest of the handler's audit inserts.
-        fireForget('audit.spawn_rate_limit', writeAudit(c, 'sandbox.create.rate_limited', {
-          resourceType: 'sandbox',
-          status: 'denied',
-          metadata: { limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
-        }));
-        return c.json(
-          { error: 'spawn rate limit exceeded', limit_per_s: SPAWN_RATE_PER_S, burst: SPAWN_BURST },
-          429,
-        );
-      }
-    }
+    const throttled = await spawnThrottled(c, auth);
+    if (throttled) return throttled;
     const raw = CreateBody.parse(await c.req.json());
 
     // ── idempotency replay lookup (opt-in, gated on the header) ──────────────
@@ -2606,6 +2639,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
       return c.json({ error: 'insufficient credits — add credits to clone sandboxes', code: 'insufficient_credits' }, 402);
     }
+    // Same spawn budget as POST / — a clone mints a new billed VM.
+    const throttledClone = await spawnThrottled(c, auth);
+    if (throttledClone) return throttledClone;
 
     let snapId = body.snapshot_id;
     if (!snapId) {
@@ -2666,6 +2702,11 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
       return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
     }
+    // Same spawn budget as POST /, and checked BEFORE the snapshot enqueue:
+    // this path blocks for up to 180s per call, so it is the most expensive
+    // request in the group and must not be reachable unthrottled.
+    const throttledFork = await spawnThrottled(c, auth);
+    if (throttledFork) return throttledFork;
 
     // 1. snapshot
     const snapId = `snap_${ulid()}`;

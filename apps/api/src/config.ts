@@ -112,6 +112,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   'limits.org_max_sandboxes': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_SANDBOXES ?? '25'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max concurrent (non-archived) sandboxes per org. Per-org overrides via limits.org_overrides.' },
   'limits.org_max_inflight':  { type: 'number', default: parseInt(process.env.PT_ORG_MAX_INFLIGHT ?? '10'),  min: 1, max: 1_000_000, category: 'limits', description: 'Default max in-flight (provisioning/starting) sandboxes per org.' },
   'limits.org_max_templates': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_TEMPLATES ?? '10'), min: 1, max: 1_000_000, category: 'limits', description: 'Default max base templates per org. Per-org overrides via limits.org_overrides.' },
+  // Per-ORG spawn rate bucket, checked alongside the per-IP one (PT_SPAWN_RATE_PER_S).
+  // The IP bucket is trivially defeated by rotating source IPs with one valid
+  // token; an org identity cannot be rotated. Both are live-reloadable here.
+  'limits.spawn_org_rate_per_s': { type: 'number', default: 20, min: 0, max: 1000, category: 'limits', description: 'Per-ORG sandbox-spawn request rate (req/s sustained), across every IP and user in the org. Deliberately looser than the per-IP bucket: it is an anti-flood ceiling, not a fair-share quota. 0 disables the org bucket. Independent of PT_SPAWN_RATE_PER_S (the per-IP bucket). Note: in-memory per CP process, so on a multi-CP or blue-green-overlap deploy the effective rate is N x this value.' },
+  'limits.spawn_org_burst':      { type: 'number', default: 100, min: 1, max: 10000, category: 'limits', description: 'Burst size for the per-org spawn bucket. Must comfortably exceed a legitimate fan-out (an org may hold 25-500 sandboxes by tier and creates them in bursts), so only abuse trips it.' },
   // EXPERIMENTAL apps quota (flags.apps_enabled). Default max live apps per org.
   'limits.org_max_apps': { type: 'number', default: parseInt(process.env.PT_ORG_MAX_APPS ?? '5'), min: 0, max: 1_000_000, category: 'limits', description: 'Default max live apps per org (EXPERIMENTAL /v1/apps). Per-org overrides via limits.org_overrides[orgId].apps.' },
   // EXPERIMENTAL apps — GitHub App creds for the zero-friction "connect GitHub"
@@ -222,6 +227,8 @@ export const K = {
   ORG_MAX_INFLIGHT: 'limits.org_max_inflight',
   ORG_MAX_TEMPLATES:'limits.org_max_templates',
   ORG_MAX_APPS:     'limits.org_max_apps',
+  SPAWN_ORG_RATE_PER_S: 'limits.spawn_org_rate_per_s',
+  SPAWN_ORG_BURST:      'limits.spawn_org_burst',
   ORG_OVERRIDES:    'limits.org_overrides',
   TIERS:            'limits.tiers',
   MAX_RETENTION_DAYS: 'limits.max_retention_days',
