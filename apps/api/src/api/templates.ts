@@ -1062,6 +1062,84 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(updated);
   })
 
+  // POST /v1/templates/:id/cancel  — CANCEL an in-flight build (2026-07-22).
+  //
+  // Before this, a heavy kortix build ran 30-46 min with no way to stop it: DELETE
+  // 409'd 'build_in_progress' the whole time, so a user who kicked off the wrong
+  // build (or a wedged one) could only wait out the deadline. Cancel gives them the
+  // stop button:
+  //   1. Terminalize the live build host_command (status='failed') so the CP's
+  //      stuck-in_progress reaper doesn't fight us and /commands/complete's late
+  //      arrival is a no-op duplicate.
+  //   2. Enqueue template.build_cancel to the BUILD HOST so it SIGKILLs the tracked
+  //      build process group (podman → buildah → tar/mkfs). Idempotent host-side:
+  //      no live pgroup → 0 killed → still success.
+  //   3. Flip the template to 'failed' with a cancel note — which makes it deletable
+  //      via the normal DELETE path (state != 'building').
+  // Owner/admin scoped, idempotent: cancelling an already-terminal template is a
+  // no-op 200 (so a double-click / retry is safe).
+  .post('/:id/cancel', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    const [tpl] = await db.select().from(templates).where(eq(templates.id, id)).limit(1);
+    if (!tpl) return c.json({ error: 'not found' }, 404);
+    if (auth.role !== 'admin' && tpl.orgId !== auth.orgId) {
+      return c.json({ error: 'not yours' }, 403);
+    }
+    // Idempotent: only a still-building template can be cancelled. A ready/failed/
+    // deprecated row is already terminal — report the current state, don't error.
+    if (tpl.state !== 'building') {
+      return c.json({ id, state: tpl.state, cancelled: false, message: 'template is not building — nothing to cancel' });
+    }
+    // Find the live build command (if any) so we can (a) terminalize it and (b)
+    // learn which host to send the kill to. A stuck row whose command already went
+    // terminal (host lost / visibility timeout) has no live command — we still flip
+    // the template to failed so it's deletable (parity with DELETE's escape hatch).
+    const live = await db.execute(sqlExpr`
+      SELECT id, host_id FROM host_commands
+       WHERE op LIKE 'template.build_%'
+         AND payload->>'templateId' = ${id}
+         AND status IN ('pending', 'in_progress')
+       ORDER BY created_at DESC
+       LIMIT 1`) as any[];
+    const cmd = live[0];
+    if (cmd) {
+      // Terminalize the command so the reconciler's reaper won't re-fire and a late
+      // /commands/complete lands as a finished-row duplicate. finished_at set so the
+      // idempotency guard in commands/complete short-circuits. RETURNING host_id
+      // re-reads the CURRENT owner: a 'pending' command can be claimed by a host (and
+      // its host_id set) in the window between the SELECT above and this UPDATE — the
+      // build then starts there. Reading host_id from the UPDATE (not the stale SELECT
+      // row) guarantees we send the SIGKILL to whoever actually holds the build, so a
+      // just-claimed build can't run on uncancelled.
+      const term = await db.execute(sqlExpr`
+        UPDATE host_commands
+           SET status = 'failed', finished_at = NOW(),
+               error_message = 'cancelled by user'
+         WHERE id = ${cmd.id} AND finished_at IS NULL
+         RETURNING host_id`) as any[];
+      // Signal the host to SIGKILL the running build pgroup for this template.
+      const hostId = term[0]?.host_id ?? cmd.host_id ?? tpl.hostId;
+      if (hostId) {
+        await enqueueHostCommand({
+          hostId, sandboxId: null,
+          op: 'template.build_cancel',
+          payload: { templateId: id },
+        });
+      }
+    }
+    // Flip the template to failed with a cancel note so it's now deletable. Guard
+    // on state='building' so we never clobber a build that raced to ready/failed in
+    // the meantime, and never resurrect a deprecated row.
+    const flipped = await db.update(templates).set({
+      state: 'failed',
+      buildLogs: sqlExpr`COALESCE(NULLIF(build_logs, ''), '') || E'\n[cancel] build cancelled by user — process killed on the host; template is now deletable.'` as any,
+      buildPhase: 'cancelled',
+    }).where(and(eq(templates.id, id), eq(templates.state, 'building')))
+      .returning({ id: templates.id });
+    return c.json({ id, state: 'failed', cancelled: flipped.length > 0, killedCommand: !!cmd });
+  })
+
   // DELETE /v1/templates/:id  — org users can delete their own templates to free
   // up quota; admins can delete anything. Refuses if any non-deleted sandbox is
   // still bound to this template (otherwise sandboxes orphan with broken refs).

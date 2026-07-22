@@ -1352,8 +1352,21 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // We don't bother with a sandboxStateUpdate-equivalent here — the cmd row's
     // status already reflects success/failure, and we look up the template via the
     // result payload's templateId.
+    //
+    // OP-SCOPED (2026-07-22): ratify ONLY for ops that actually produce/mutate a
+    // template rootfs — build_from_*, patch, chunkify, boot_test. Several OTHER
+    // template ops echo result.templateId without producing a rootfs; the worst is
+    // template.build_cancel (the kill op), whose own 'done' completion would
+    // otherwise fall into this block and flip the just-cancelled 'failed' row back
+    // to 'ready' (isDone=true; the ne('deprecated') guard doesn't catch 'failed') —
+    // wiping the cancel note + content hash, firing a spurious ready webhook, and
+    // advertising a rootfs that was SIGKILLed mid-build. Gate on the source op so a
+    // non-producing op can never ratify. (The killed build's OWN completion is
+    // already neutralized separately: /cancel terminalizes that command, so it hits
+    // the finishedAt duplicate short-circuit above before reaching here.)
     const r = (body.result ?? {}) as any;
-    if (r.templateId) {
+    const ratifiesTemplate = !!origCmd && /^template\.(build_from_|patch$|chunkify$|boot_test$)/.test(origCmd.op);
+    if (r.templateId && ratifiesTemplate) {
       const { templates } = await import('../db/schema');
       const isDone = body.status === 'done';
       // Best-effort SHA-256 of the produced rootfs so the template's content_hash
@@ -1432,6 +1445,39 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    return c.json({ ok: true });
+  })
+
+  // Incremental BUILD-LOG STREAM (2026-07-22). The host-agent POSTs build output
+  // in ~1.5s chunks WHILE a template is building, instead of only shipping the
+  // full log at /commands/complete. This is what makes the panel show live apt/pip
+  // lines within seconds of a build starting, and — via build_last_output_at — lets
+  // the UI tell a slow-but-alive build ("last output 3s ago") from a wedged one
+  // ("no output for 4m"). Best-effort + idempotent-ish: we APPEND the chunk to
+  // build_logs (tail-capped to 32 KiB so a runaway can't bloat the row), bump
+  // build_last_output_at=now(), and set a coarse build_phase the host derived. We
+  // only write to a row that is STILL building — a late chunk arriving after the
+  // build completed (ready/failed) or was deleted must never clobber the final
+  // state or resurrect a deprecated row. Host-bound bearer, same as complete.
+  .post('/:id/build-logs', async (c) => {
+    const hostId = c.req.param('id');
+    const guard = hostSelfGuard(c, hostId); if (guard) return guard;
+    const body = z.object({
+      templateId: z.string().min(1),
+      chunk:      z.string().default(''),   // newly-produced tail of build output
+      phase:      z.string().max(48).optional(),
+    }).parse(await c.req.json());
+    const { templates } = await import('../db/schema');
+    // Append + heartbeat in one guarded UPDATE. Tail-cap at 32 KiB (matches the
+    // host-side cap on the final buildLogs) so streaming can't grow the row without
+    // bound on a 46-min chatty build. Only touch a row that's still 'building'.
+    await db.execute(sql`
+      UPDATE ${templates}
+         SET build_logs = RIGHT(COALESCE(build_logs, '') || ${body.chunk}, 32768),
+             build_last_output_at = NOW(),
+             build_phase = COALESCE(${body.phase ?? null}, build_phase)
+       WHERE id = ${body.templateId} AND state = 'building'
+    `);
     return c.json({ ok: true });
   })
 

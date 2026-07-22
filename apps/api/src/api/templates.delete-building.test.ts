@@ -237,3 +237,28 @@ test('normal completion still fires the ready webhook (guard does not break the 
   expect(webhooks[0].event).toBe('template.state_updated');
   expect(webhooks[0].payload.state).toBe('ready');
 });
+
+// Guard 3 — a template.build_cancel completion must NOT ratify the template.
+// The kill op echoes result.templateId; before the op-scoped ratify guard, its
+// 'done' completion flipped the just-cancelled 'failed' row back to 'ready' (wiping
+// logs/content_hash, firing a spurious ready webhook, advertising a SIGKILLed
+// rootfs). Ratify must gate on the SOURCE op being a real template producer.
+test('template.build_cancel completion does NOT ratify the template (no resurrection of a cancelled build)', async () => {
+  resetState();
+  webhooks.length = 0;
+  // The cancel op's own command, completing 'done' with a templateId in its result.
+  state.cmdRow = { id: 'cmd_cancel1', hostId: 'host_test', op: 'template.build_cancel',
+    sandboxId: null, finishedAt: null, attempts: 0, maxAttempts: 3, payload: {} };
+  state.tplUpdateReturn = [{ id: 'tpl_building1' }];
+  state.tplRow = { id: 'tpl_building1', orgId: 'org_test', image: 'img', capture: 'none' };
+  currentAuth = { role: 'admin', hostId: 'host_test', apiKeyId: 'key_host' };
+  const res = await app.request('/hosts/host_test/commands/complete', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ commandId: 'cmd_cancel1', status: 'done',
+      result: { templateId: 'tpl_building1', killed: 1 } }),
+  });
+  expect(res.status).toBe(200);
+  // NO ratify UPDATE to 'ready' (the resurrection) — the op guard skipped the block.
+  expect(state.tplUpdates.find(u => u.set?.state === 'ready')).toBeUndefined();
+  expect(webhooks.length).toBe(0); // no template.state_updated(ready) for a kill op
+});
