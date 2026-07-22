@@ -12,7 +12,12 @@
 import { test, expect, mock, describe, beforeEach } from 'bun:test';
 import { sha256Hex } from './crypto';
 
-const TOKEN = 'pt_live_abcd1234_secretsecretsecretsecret';
+// The repo's standard fake credential (allowlisted by exact value in
+// .gitleaks.toml). Reused rather than invented so the secret scanner has
+// nothing new to pin. Still parses as pt_live_<pub>_<sec>, which is all
+// authenticate() needs; prefix works out to `pt_live_FAKEFAKE`.
+const TOKEN = 'pt_live_FAKEFAKE_FAKE_FAKE_X';
+const PREFIX = 'pt_live_FAKEFAKE';
 const TOKEN_HASH = await sha256Hex(TOKEN);
 
 // The api_keys row authenticate() will find. Mutated per-test.
@@ -38,7 +43,7 @@ const { authenticate } = await import('./auth');
 beforeEach(() => {
   keyRow = {
     id: 'key_host', orgId: 'org_admin', userId: null,
-    prefix: 'pt_live_abcd1234', hash: TOKEN_HASH,
+    prefix: PREFIX, hash: TOKEN_HASH,
     scopes: ['host:*'], name: 'host:host_1',
     revokedAt: null, expiresAt: null,
   };
@@ -106,6 +111,7 @@ describe('non-host keys are unchanged', () => {
   });
 
   test('a wrong secret with a valid prefix is rejected', async () => {
-    expect(await authenticate('pt_live_abcd1234_wrongwrongwrongwrong')).toBeNull();
+    // Same prefix, different secret — derived so no second literal exists.
+    expect(await authenticate(TOKEN + 'x')).toBeNull();
   });
 });
