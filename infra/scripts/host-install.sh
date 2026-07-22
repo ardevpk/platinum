@@ -246,6 +246,49 @@ HOSTENV
 fi
 chmod 0600 /etc/platinum/host.env
 
+# ── Host↔host migration SSH key (cold-migration / drain over rsync) ───────────
+# The host-agent runs as root and, when the CP drains a host, rsync-over-ssh's a
+# stopped sandbox's rootfs to the peer as `root@<peer>`. That needs (1) a private
+# identity for root to present outbound, and (2) the matching public key in EVERY
+# peer's root authorized_keys. Historically NOTHING provisioned this: root had no
+# id key and root authorized_keys held only the cloud image's "login as ubuntu"
+# stub, so every cold-migration died `Permission denied (publickey)` and a drained
+# host wedged in 'draining' forever (2026-07-22 — .119 drained, migration to .121
+# 255'd on publickey, fleet dropped to one host). ONE shared cluster keypair (the
+# private key passed as PT_MIGRATE_SSH_KEY, base64 to survive newlines) is the
+# whole-fleet migration identity; its public half goes in authorized_keys behind a
+# forced command that permits ONLY `rsync --server` (restrict blocks pty/forwarding),
+# so a leaked key can rsync sandbox bytes but never get a shell. No-op if unset
+# (single-box installs never migrate) — but a multi-host fleet MUST pass it or
+# cold-migration/drain silently can't work.
+if [ -n "${PT_MIGRATE_SSH_KEY_B64:-}${PT_MIGRATE_SSH_KEY:-}" ]; then
+  log "5b/7 host↔host migration SSH key (root rsync identity + rsync-only authorized_keys)"
+  install -d -m 0700 -o root -g root /root/.ssh
+  # Private identity for OUTBOUND rsync (root@peer). Prefer the base64 form.
+  MIG_KEY=""
+  [ -n "${PT_MIGRATE_SSH_KEY_B64:-}" ] && MIG_KEY=$(printf %s "$PT_MIGRATE_SSH_KEY_B64" | base64 -d 2>/dev/null)
+  [ -z "$MIG_KEY" ] && MIG_KEY="${PT_MIGRATE_SSH_KEY:-}"
+  if [ -n "$MIG_KEY" ]; then
+    umask 077
+    printf '%s\n' "$MIG_KEY" > /root/.ssh/id_ed25519
+    chmod 0600 /root/.ssh/id_ed25519; chown root:root /root/.ssh/id_ed25519
+    # Public half in authorized_keys (idempotent — drop any prior pt-host-migrate).
+    # Derive it from the private key so the caller only has to pass ONE secret.
+    MIG_PUB=$(ssh-keygen -y -f /root/.ssh/id_ed25519 2>/dev/null | awk '{print $1" "$2}')
+    if [ -n "$MIG_PUB" ]; then
+      touch /root/.ssh/authorized_keys
+      grep -vF 'pt-host-migrate' /root/.ssh/authorized_keys > /root/.ssh/ak.tmp || true
+      # Forced command: exec ONLY when the client's command is rsync; else refuse.
+      printf 'command="if [ \\"${SSH_ORIGINAL_COMMAND%%%% *}\\" = rsync ]; then exec $SSH_ORIGINAL_COMMAND; else echo pt-host-migrate: rsync only; exit 1; fi",restrict %s pt-host-migrate\n' "$MIG_PUB" >> /root/.ssh/ak.tmp
+      mv /root/.ssh/ak.tmp /root/.ssh/authorized_keys
+      chmod 0600 /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys
+      echo "  ✓ migration key installed (id_ed25519 + rsync-only authorized_keys entry)"
+    else
+      echo "  [!] could not derive public key from PT_MIGRATE_SSH_KEY — inbound migration rsync will fail"
+    fi
+  fi
+fi
+
 log "6/7 systemd unit + start"
 # cgroup slices FIRST, before the host-agent unit — the agent's initLaunchMode()
 # probes `systemctl show pt-vms.slice/pt-builds.slice LoadState=loaded` at startup
@@ -299,8 +342,17 @@ log "6b/7 edge-proxy (Bun) on :80 — REQUIRED for sandbox preview/agent traffic
 : "${PT_EDGE_HMAC_SECRET:?edge-proxy needs PT_EDGE_HMAC_SECRET (MUST equal the CP's EDGE_HMAC_SECRET, else every signed CP hint is rejected -> 502)}"
 : "${PT_DATABASE_URL:?edge-proxy needs PT_DATABASE_URL (Platinum DB — the edge's sandbox->internal_ip resolve)}"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
+# Pin Bun to the SAME version CI builds + tests against (bun-version: 1.3.14 in
+# every .github/workflows/*.yml). The old `curl bun.sh/install | bash` floated to
+# whatever "latest" was on install day, so two hosts provisioned weeks apart ran
+# different Bun runtimes under the edge-proxy — a moving-target class where a bad
+# Bun point-release (a regression, a native-addon ABI break) could crash-loop the
+# edge on ONE host and nowhere else, with nothing pointing at the version drift.
+# The official installer's first positional arg is a specific release tag; pass it
+# to install exactly this version instead of "latest".
 if ! [ -x /usr/local/bin/bun ]; then
-  curl -fsSL https://bun.sh/install | bash >/dev/null 2>&1 || { echo "[!] Bun install failed — edge-proxy cannot run"; exit 5; }
+  curl -fsSL https://bun.sh/install | bash -s "bun-v1.3.14" >/dev/null 2>&1 \
+    || { echo "[!] Bun install (v1.3.14) failed — edge-proxy cannot run"; exit 5; }
   install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
 fi
 ( cd "$REPO_DIR/apps/edge" && /usr/local/bin/bun install --production >/dev/null 2>&1 ) \
@@ -314,6 +366,10 @@ EDGE_PORT=80
 EDGEENV
 chmod 0600 /etc/platinum/edge-proxy.env
 install -m 0644 infra/systemd/platinum-edge-proxy.service /etc/systemd/system/
+# OnFailure alert unit for the edge-proxy (oneshot). Referenced by
+# platinum-edge-proxy.service's OnFailure=; must be present or the crash-loop
+# alert silently does nothing. No-op unless PT_ONFAILURE_URL is in host.env.
+install -m 0644 infra/systemd/platinum-edge-proxy-alert.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable platinum-edge-proxy
 systemctl restart platinum-edge-proxy

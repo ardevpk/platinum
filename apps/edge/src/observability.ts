@@ -13,9 +13,20 @@
 // Errors-only (no tracing) so there's zero cost on the hot proxy path, and a
 // no-op until PT_SENTRY_DSN is set. Shares the DSN with the control plane and
 // host-agent; the `service` tag distinguishes them.
+//
+// The @sentry/bun module is loaded via DYNAMIC import gated on PT_SENTRY_DSN, NOT
+// a top-level `import`. A top-level import runs at module-evaluation time on EVERY
+// startup — even with no DSN — so a missing, corrupt, or half-installed
+// @sentry/bun (a `bun install` race on a fresh host, a partial node_modules)
+// would throw during import and ABORT the whole edge-proxy before it ever binds
+// :80. That turned an optional observability dependency into a hard startup
+// dependency and fed the silent crash-loop the .121 incident hid behind. With the
+// dynamic import, a host without a DSN never touches @sentry/bun at all, and a
+// host WITH a DSN but a broken module logs + degrades to no-tracking instead of
+// failing to start.
 
-import * as Sentry from '@sentry/bun';
-
+// Loaded lazily in initObservability() so a broken @sentry/bun can't abort boot.
+let Sentry: typeof import('@sentry/bun') | null = null;
 let enabled = false;
 
 const NOISE = [
@@ -24,12 +35,21 @@ const NOISE = [
   'The operation was aborted', 'socket hang up',
 ];
 
-export function initObservability(): void {
+export async function initObservability(): Promise<void> {
   const dsn = process.env.PT_SENTRY_DSN;
   const env = process.env.PT_SENTRY_ENV || process.env.PT_ENV || process.env.NODE_ENV || 'dev';
   const release = process.env.PT_SOURCE_VERSION || 'dev';
   if (!dsn) {
     console.log('[observability] disabled (PT_SENTRY_DSN not set)');
+    return;
+  }
+  // Dynamic import — only reached when a DSN is set. A broken/missing @sentry/bun
+  // here logs + degrades to no-tracking; it must NEVER abort the edge-proxy (which
+  // is load-bearing for every sandbox's preview/agent traffic). See the header.
+  try {
+    Sentry = await import('@sentry/bun');
+  } catch (e) {
+    console.error('[observability] @sentry/bun failed to load — running WITHOUT error tracking:', e);
     return;
   }
   Sentry.init({
@@ -57,14 +77,15 @@ export function initObservability(): void {
 }
 
 export function captureException(error: unknown, context?: Record<string, unknown>): void {
-  if (!enabled) return;
-  Sentry.withScope((scope) => {
+  if (!enabled || !Sentry) return;
+  const S = Sentry;
+  S.withScope((scope) => {
     if (context) for (const [k, v] of Object.entries(context)) scope.setExtra(k, v);
-    Sentry.captureException(error);
+    S.captureException(error);
   });
 }
 
 export async function flushSentry(timeoutMs = 2000): Promise<void> {
-  if (!enabled) return;
+  if (!enabled || !Sentry) return;
   try { await Sentry.flush(timeoutMs); } catch { /* never block shutdown */ }
 }
