@@ -1722,12 +1722,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// dirs are never touched — the CP only enqueues sandbox.delete for a row
 		// it has already stamped deleted_at.
 		if p.SandboxID != "" && !strings.ContainsAny(p.SandboxID, "/\\") {
-			if err := os.RemoveAll(filepath.Join(dataRoot, "vms", p.SandboxID)); err != nil {
-				log.Printf("[host-agent] sandbox.delete %s: remove jaildir failed: %v", p.SandboxID, err)
-			}
-			if err := os.RemoveAll(filepath.Join(dataRoot, "snapshots", p.SandboxID)); err != nil {
-				log.Printf("[host-agent] sandbox.delete %s: remove snapshots dir failed: %v", p.SandboxID, err)
-			}
+			removeSandboxLocalArtifacts(p.SandboxID)
 		}
 		stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "deleted"}
 
@@ -3607,6 +3602,39 @@ func teardownVM(sandboxID string, keepDisk bool) {
 
 func stopVM(sandboxID string)         { teardownVM(sandboxID, false) }
 func stopVMKeepDisk(sandboxID string) { teardownVM(sandboxID, true) }
+
+// removeSandboxLocalArtifacts force-removes EVERY on-disk home of a sandbox on
+// this host: the jaildir (rootfs.ext4 + stop-snap memory dump), its explicit
+// snapshots, and its local archive/backup tarballs. Called from sandbox.delete
+// after the (best-effort) VM teardown — the CP only enqueues delete for a row it
+// has already stamped deleted_at, so nothing live is ever touched.
+//
+// The archive tarball is the load-bearing addition: archive/<id>.tar.zst is the
+// tier-3 offload copy kept as a local hot cache after an S3 upload. A stopped or
+// archived box that then gets deleted USED to leave this multi-GB tar orphaned
+// forever — the CP's soft-delete reaper only reaps the S3 object, never the local
+// file. Root cause of the ~394 GB archive/ pileup on prod host .119 (115 orphan
+// tarballs, 89 of them for boxes the DB already considered deleted). backups/<id>
+// gets the same cleanup for symmetry (usually S3-only, so a no-op).
+//
+// Idempotent: RemoveAll / Remove on a missing path is a no-op, so at-least-once
+// redelivery of sandbox.delete is safe. Every path is strictly id-scoped.
+func removeSandboxLocalArtifacts(sandboxID string) {
+	if sandboxID == "" || strings.ContainsAny(sandboxID, "/\\") {
+		return
+	}
+	for _, dir := range []string{"vms", "snapshots"} {
+		if err := os.RemoveAll(filepath.Join(dataRoot, dir, sandboxID)); err != nil {
+			log.Printf("[host-agent] sandbox.delete %s: remove %s/ failed: %v", sandboxID, dir, err)
+		}
+	}
+	for _, tarDir := range []string{"archive", "backups"} {
+		p := filepath.Join(dataRoot, tarDir, sandboxID+".tar.zst")
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			log.Printf("[host-agent] sandbox.delete %s: remove %s/%s.tar.zst failed: %v", sandboxID, tarDir, sandboxID, err)
+		}
+	}
+}
 
 // ───────────────────────── Helpers ─────────────────────────
 
