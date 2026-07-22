@@ -357,6 +357,46 @@ PT_VSOCK_RPC_TLS_CERT=/etc/platinum/tls/host-vsock.crt
 PT_VSOCK_RPC_TLS_KEY=/etc/platinum/tls/host-vsock.key
 PT_VSOCK_RPC_TOKEN=${vsockToken}
 ` : '';
+  // Host↔host migration SSH key (base64 private key) — the whole-fleet rsync
+  // identity for cold-migration / drain. The one-command installer is a SEPARATE
+  // path from infra/scripts/host-install.sh (which already provisions this from
+  // PT_MIGRATE_SSH_KEY_B64), so wire the SAME key through the CP env into THIS
+  // heredoc too, else a `curl install.sh|bash` host installs fine but can never be
+  // drained — migration rsync dies `Permission denied (publickey)` and the host
+  // wedges in 'draining' (2026-07-22). No-op when unset (single-box fleets never
+  // migrate). The value is an operator secret; the CP reads it from its own env.
+  // TODO(operator): set PT_MIGRATE_SSH_KEY_B64 in /etc/platinum.env on the CP
+  // (base64 of the shared cluster migration private key) so one-command hosts get
+  // the migration identity. Leave unset to disable (single-host / no drain).
+  const migrateKeyB64 = process.env.PT_MIGRATE_SSH_KEY_B64 ?? '';
+  const migrateStage = migrateKeyB64 ? `# ── Host↔host migration SSH key (cold-migration / drain over rsync) ───────────
+# ONE shared cluster keypair is the whole-fleet migration identity. The private
+# half (below, base64) is root's OUTBOUND rsync id; its public half goes in root
+# authorized_keys behind a forced command that permits ONLY \`rsync --server\`
+# (restrict blocks pty/forwarding) so a leaked key can rsync sandbox bytes but
+# never get a shell. Mirrors infra/scripts/host-install.sh's block.
+stage "6b/10 host↔host migration SSH key (root rsync identity + rsync-only authorized_keys)"
+install -d -m 0700 -o root -g root /root/.ssh
+MIG_KEY=\$(printf %s '${migrateKeyB64}' | base64 -d 2>/dev/null || true)
+if [ -n "\$MIG_KEY" ]; then
+  umask 077
+  printf '%s\\n' "\$MIG_KEY" > /root/.ssh/id_ed25519
+  chmod 0600 /root/.ssh/id_ed25519; chown root:root /root/.ssh/id_ed25519
+  MIG_PUB=\$(ssh-keygen -y -f /root/.ssh/id_ed25519 2>/dev/null | awk '{print \$1" "\$2}')
+  if [ -n "\$MIG_PUB" ]; then
+    touch /root/.ssh/authorized_keys
+    grep -vF 'pt-host-migrate' /root/.ssh/authorized_keys > /root/.ssh/ak.tmp || true
+    printf 'command="if [ \\\\"\${SSH_ORIGINAL_COMMAND%%%% *}\\\\" = rsync ]; then exec \$SSH_ORIGINAL_COMMAND; else echo pt-host-migrate: rsync only; exit 1; fi",restrict %s pt-host-migrate\\n' "\$MIG_PUB" >> /root/.ssh/ak.tmp
+    mv /root/.ssh/ak.tmp /root/.ssh/authorized_keys
+    chmod 0600 /root/.ssh/authorized_keys; chown root:root /root/.ssh/authorized_keys
+    echo "[install] migration key installed (id_ed25519 + rsync-only authorized_keys entry)"
+  else
+    echo "[install] WARN could not derive public key from migration key — inbound migration rsync will fail"
+  fi
+  umask 022
+fi
+
+` : '';
   const body = `#!/usr/bin/env bash
 # Platinum host installer. Idempotent. Tested on Ubuntu 24.04 + 26.04 bare metal.
 # Usage:  curl -fsSL ${apiUrl}/install.sh | sudo bash -s -- <BOOTSTRAP_TOKEN> [API_URL] [REGION] [ZONE]
@@ -587,7 +627,7 @@ ${vsockEnv}EOF
 chmod 0600 /etc/platinum/host.env
 umask 022
 
-# Authorize the control-plane deploy key (PUBLIC; the private half is the
+${migrateStage}# Authorize the control-plane deploy key (PUBLIC; the private half is the
 # CP_DEPLOY_SSH_KEY GitHub Actions secret) so this host is rollable via the
 # admin "roll host" button / deploy-hosts.yml the MOMENT it registers. Without
 # this a one-command host installs fine but can never be rolled ("Permission

@@ -108,9 +108,21 @@ _kfs_mounted=""
 mount_chroot_kfs() {
   local rfs="$1"
   mkdir -p "$rfs/proc" "$rfs/sys" "$rfs/dev"
-  mount -t proc  proc  "$rfs/proc" 2>/dev/null && _kfs_mounted="$rfs/proc $_kfs_mounted"
-  mount -t sysfs sysfs "$rfs/sys"  2>/dev/null && _kfs_mounted="$rfs/sys $_kfs_mounted"
-  mount --bind   /dev  "$rfs/dev"  2>/dev/null && _kfs_mounted="$rfs/dev $_kfs_mounted"
+  # CRITICAL — sever mount propagation to the host BEFORE anything can leak back.
+  # This script runs in the host's ROOT mount namespace (buildio.go launches the
+  # build with only Setpgid, no CLONE_NEWNS). The host's /dev is `shared`
+  # propagation, so a plain `mount --bind /dev` joins that shared peer group and a
+  # later bind/unmount/delete inside the chroot propagates BACK to the real host
+  # /dev. A SIGKILLed build (unhandleable → EXIT trap skipped, mounts leak) then
+  # leaves a live host-/dev bind, and any recursive delete that walks into it
+  # corrupts the host's device nodes (the /dev-corruption incident). `mount
+  # --make-rslave` right after each bind detaches it from the shared peer group so
+  # events flow host→chroot but NEVER chroot→host: an unmount or delete inside the
+  # chroot can no longer reach the host /dev. Best-effort like the mounts
+  # themselves — if make-rslave fails the build still runs (|| true).
+  mount -t proc  proc  "$rfs/proc" 2>/dev/null && { mount --make-rslave "$rfs/proc" 2>/dev/null || true; _kfs_mounted="$rfs/proc $_kfs_mounted"; }
+  mount -t sysfs sysfs "$rfs/sys"  2>/dev/null && { mount --make-rslave "$rfs/sys"  2>/dev/null || true; _kfs_mounted="$rfs/sys $_kfs_mounted"; }
+  mount --bind   /dev  "$rfs/dev"  2>/dev/null && { mount --make-rslave "$rfs/dev"  2>/dev/null || true; _kfs_mounted="$rfs/dev $_kfs_mounted"; }
 }
 umount_chroot_kfs() {
   # set -e–proof: this also runs inside the EXIT trap, where a single failing

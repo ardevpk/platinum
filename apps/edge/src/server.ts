@@ -9,8 +9,11 @@ import postgres from 'postgres';
 import { extractPreviewToken } from './previewToken';
 import { initObservability, captureException, flushSentry } from './observability';
 
-// Error tracking. No-op until PT_SENTRY_DSN is set.
-initObservability();
+// Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
+// dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
+// awaited by — the edge starting to serve. A failure inside can never abort boot
+// (init swallows its own errors), and the .catch is a belt-and-braces backstop.
+initObservability().catch((e) => console.error('[observability] init failed (non-fatal):', e));
 
 const PORT = parseInt(process.env.EDGE_PORT ?? '8080');
 // Bounded pool + pooler-safe config. prepare:false is REQUIRED behind a
