@@ -30,6 +30,16 @@ export default function Layout({ children }: { children: ReactNode }) {
             title: (
               <PtLogo suffix="DOCS" />
             ),
+            // Mobile subnav slot. The fixed top-right switch (.pt-theme-corner)
+            // lands on top of the subnav's search + menu buttons on phones, so
+            // below md the switch renders here instead — inline, in flow. The
+            // same node also reaches the sidebar header row; docs.css hides it
+            // there (desktop already has the corner switch).
+            children: (
+              <div className="pt-nav-theme">
+                <ThemeSwitch mode="light-dark" />
+              </div>
+            ),
           }}
           sidebar={{
             tabs: [
