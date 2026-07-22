@@ -84,6 +84,14 @@ import (
 var (
 	buildPGMu sync.Mutex
 	buildPGs  = map[int]*buildPause{}
+	// templateId → the set of build process-group ids currently running for it.
+	// A single build shells out MULTIPLE subprocesses in sequence (podman build,
+	// then template-from-docker.sh), each its own pgroup, so a template maps to a
+	// SET. This is the load-bearing mapping for build CANCEL (template.build_cancel):
+	// the CP knows only the templateId, so the host must resolve it to the live
+	// pgroup(s) to SIGKILL. Populated/cleared alongside buildPGs in runLowPrioBuild
+	// under the same mutex, so a cancel racing a subprocess handoff sees a coherent set.
+	buildTplPGs = map[string]map[int]struct{}{}
 )
 
 type buildPause struct {
@@ -93,19 +101,29 @@ type buildPause struct {
 }
 
 // registerBuildPG records a build's process-group id so the pause watcher can
-// freeze/thaw it. Called right after the build subprocess starts.
-func registerBuildPG(pgid int) {
+// freeze/thaw it, AND (when templateID is non-empty) indexes it under the
+// template so template.build_cancel can find + SIGKILL it. Called right after
+// the build subprocess starts. templateID may be "" for template-less builds
+// (none today, but keeps the primitive general).
+func registerBuildPG(pgid int, templateID string) {
 	if pgid <= 1 {
 		return
 	}
 	buildPGMu.Lock()
 	buildPGs[pgid] = &buildPause{}
+	if templateID != "" {
+		if buildTplPGs[templateID] == nil {
+			buildTplPGs[templateID] = map[int]struct{}{}
+		}
+		buildTplPGs[templateID][pgid] = struct{}{}
+	}
 	buildPGMu.Unlock()
 }
 
 // unregisterBuildPG drops a finished build's pgid (and thaws it first so a
-// half-frozen tree never lingers if it exits mid-freeze).
-func unregisterBuildPG(pgid int) {
+// half-frozen tree never lingers if it exits mid-freeze). Also removes it from
+// the per-template index; an empty template entry is deleted so the map can't grow.
+func unregisterBuildPG(pgid int, templateID string) {
 	if pgid <= 1 {
 		return
 	}
@@ -114,7 +132,41 @@ func unregisterBuildPG(pgid int) {
 		_ = syscall.Kill(-pgid, syscall.SIGCONT)
 	}
 	delete(buildPGs, pgid)
+	if templateID != "" {
+		if set := buildTplPGs[templateID]; set != nil {
+			delete(set, pgid)
+			if len(set) == 0 {
+				delete(buildTplPGs, templateID)
+			}
+		}
+	}
 	buildPGMu.Unlock()
+}
+
+// cancelTemplateBuild SIGKILLs every live build process group for a templateId,
+// killing the whole tree (podman → buildah → tar/mkfs, incl. scopes that escaped
+// into system.slice — signals follow process ancestry). Returns how many pgroups
+// it signalled; 0 means no build is currently running for that template (already
+// finished, never started here, or a stale/duplicate cancel) — which is a SUCCESS
+// for an idempotent cancel, not an error. SIGCONT first so a boot-frozen tree can
+// actually die. The killed runLowPrioBuild returns an error → the build command
+// completes 'failed', but the CP has already terminalized the template, so the
+// completion is a no-op ratify against a non-'building' row.
+func cancelTemplateBuild(templateID string) int {
+	if templateID == "" {
+		return 0
+	}
+	buildPGMu.Lock()
+	pgids := make([]int, 0, len(buildTplPGs[templateID]))
+	for pgid := range buildTplPGs[templateID] {
+		pgids = append(pgids, pgid)
+	}
+	buildPGMu.Unlock()
+	for _, pgid := range pgids {
+		_ = syscall.Kill(-pgid, syscall.SIGCONT)
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	}
+	return len(pgids)
 }
 
 // pausedSoFar returns a build pgroup's cumulative paused duration, INCLUDING the
@@ -365,6 +417,20 @@ func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 // the command completes 'failed' → /commands/complete marks the template failed
 // (the CP wedge-reaper is a backstop, not the primary path).
 func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
+	return runLowPrioBuildTemplate("", nil, cmd)
+}
+
+// runLowPrioBuildTemplate is runLowPrioBuild with the templateId threaded through
+// so the process group is indexed for template.build_cancel AND (when sink != nil)
+// its output is STREAMED incrementally to the CP as it's produced — instead of only
+// being returned at completion. Streaming is what turns the admin build panel from
+// "Build queued — waiting for the first output…" (for the whole 30-46 min of a heavy
+// kortix build) into a live apt/pip feed within seconds. Best-effort: a failed
+// stream POST never affects the build; the final buildLogs in /commands/complete is
+// still authoritative. sink is called from a single goroutine with each newly-flushed
+// tail of combined stdout+stderr, cut on LINE boundaries (except the final flush) so
+// per-chunk redaction + phase-detection never split a secret or a marker mid-token.
+func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd) ([]byte, error) {
 	var buf syncBuffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -373,11 +439,66 @@ func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
 	}
 	// The child leads its own process group (Setpgid), so pgid == child pid.
 	pgid := cmd.Process.Pid
-	registerBuildPG(pgid)
-	defer unregisterBuildPG(pgid)
+	registerBuildPG(pgid, templateID)
+	defer unregisterBuildPG(pgid, templateID)
 
 	start := time.Now()
 	done := make(chan struct{})
+	// Log streamer: poll the shared buffer and hand newly-produced output to the
+	// sink. Runs only when a sink is wired (build fns that carry a templateId). A
+	// short 1.5s cadence keeps the panel feeling live without hammering the CP.
+	//
+	// FLUSHES ON LINE BOUNDARIES (load-bearing, NOT cosmetic). The sink redacts
+	// secrets + derives the build phase per chunk, and both operate line-by-line: a
+	// secret (`Authorization: Bearer <tok>`) or a phase marker (`mkfs.ext4`) split
+	// across two chunks would match NEITHER half — a redaction MISS leaks the raw
+	// token into the streamed build_logs, and a phase marker miss stalls the phase
+	// readout. So on each tick we only ship up to the LAST newline and keep the
+	// partial trailing line buffered (advance the cursor only past the newline). The
+	// FINAL flush (after the process exits — no more writes possible) ships whatever
+	// remains, newline-terminated or not, so a build whose last line lacks a newline
+	// still streams its tail. snapshotFrom copies under the lock → race-free vs the
+	// exec writer goroutine.
+	// streamDone is closed by the streamer AFTER its terminal flush, so the caller
+	// waits for the last output to be shipped before returning (else a fast build
+	// returns before the final flush runs and its tail is lost). nil when no sink.
+	var streamDone chan struct{}
+	if sink != nil {
+		streamDone = make(chan struct{})
+		go func() {
+			defer close(streamDone)
+			t := time.NewTicker(1500 * time.Millisecond)
+			defer t.Stop()
+			sent := 0
+			// flush ships buffered output past `sent`. wholeLines=true trims to the
+			// last newline (keeps a partial trailing line for next time); false ships
+			// everything (the terminal flush, when no more writes can arrive).
+			flush := func(wholeLines bool) {
+				chunk, _ := buf.snapshotFrom(sent)
+				if len(chunk) == 0 {
+					return
+				}
+				if wholeLines {
+					if nl := lastNewline(chunk); nl >= 0 {
+						chunk = chunk[:nl+1]
+					} else {
+						return // no complete line yet — wait for more
+					}
+				}
+				sent += len(chunk)
+				sink(chunk)
+			}
+			for {
+				select {
+				case <-done:
+					flush(false) // terminal: ship the remainder, partial line included
+					return
+				case <-t.C:
+					flush(true) // mid-build: whole lines only
+				}
+			}
+		}()
+	}
 	var killed atomicBool
 	// Deadline monitor: poll active runtime = wall − pausedSoFar and kill the
 	// whole process group if it blows the active ceiling (or the absolute wall
@@ -407,12 +528,28 @@ func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
 	}()
 	err := cmd.Wait()
 	close(done)
+	// Wait for the streamer's terminal flush so the last output is shipped before we
+	// return (and the goroutine can't outlive the call). No-op when there's no sink.
+	if streamDone != nil {
+		<-streamDone
+	}
 	if killed.get() {
 		active := time.Since(start) - pausedSoFar(pgid)
 		return buf.Bytes(), fmt.Errorf("build killed: exceeded active-time ceiling %s (active≈%s, wall=%s, paused excluded) — treated as hung; %w",
 			buildActiveCeiling.Round(time.Minute), active.Round(time.Second), time.Since(start).Round(time.Second), err)
 	}
 	return buf.Bytes(), err
+}
+
+// lastNewline returns the index of the last '\n' in b, or -1 if there is none.
+// Used by the log streamer to flush only complete lines (see runLowPrioBuildTemplate).
+func lastNewline(b []byte) int {
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] == '\n' {
+			return i
+		}
+	}
+	return -1
 }
 
 // atomicBool is a tiny lock-free flag for the deadline monitor ↔ waiter handoff.
@@ -438,6 +575,25 @@ func (b *syncBuffer) Bytes() []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf
+}
+
+// snapshotFrom returns a COPY of the buffered bytes from `off` onward, taken under
+// the lock, so the log streamer can read the growing buffer concurrently with the
+// exec copy goroutine's Write (which appends and may realloc the backing array).
+// Returning a copy — not a subslice of b.buf — is what makes the concurrent read
+// race-free (Bytes() shares the backing array and is only safe to call after Wait,
+// when no writer is left). Also returns the current length so the caller can
+// advance its cursor. off past the end → empty copy, unchanged length.
+func (b *syncBuffer) snapshotFrom(off int) ([]byte, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(b.buf)
+	if off >= n {
+		return nil, n
+	}
+	out := make([]byte, n-off)
+	copy(out, b.buf[off:])
+	return out, n
 }
 
 // maybeSudo prepends sudo to argv when the host-agent isn't already root. Build

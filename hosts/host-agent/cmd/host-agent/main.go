@@ -2586,6 +2586,22 @@ func handle(ctx context.Context, c hostCommand) {
 			}
 		}
 
+	case "template.build_cancel":
+		// User cancelled an in-flight build (POST /v1/templates/:id/cancel). SIGKILL
+		// the tracked build process group(s) for this templateId — the whole tree
+		// (podman → buildah → tar/mkfs, incl. scopes escaped to system.slice, since
+		// signals follow ancestry). Idempotent: no live pgroup → 0 killed → still
+		// 'done' (the build already finished / never ran here / a duplicate cancel).
+		// The CP has already flipped the template to 'failed', so the killed build's
+		// own completion lands as a no-op ratify against a non-'building' row.
+		var p struct {
+			TemplateID string `json:"templateId"`
+		}
+		_ = json.Unmarshal(c.Payload, &p)
+		killed := cancelTemplateBuild(p.TemplateID)
+		log.Printf("[host-agent] template.build_cancel template=%s killed=%d pgroup(s)", p.TemplateID, killed)
+		result = map[string]any{"templateId": p.TemplateID, "killed": killed}
+
 	case "template.drop_snapshot":
 		// A stateful template was rebuilt — its warm snapshot here reflinks the
 		// OLD rootfs and would keep serving stale code to every fork. Remove it;
