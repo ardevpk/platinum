@@ -113,7 +113,14 @@
 }
 
 /* ── /docs landing ── */
+/* These two pages (index-page, api-index) are designed pages, not DocsPage, so
+   they must claim the layout's main cell themselves — fumadocs' own container
+   carries [grid-area:main]. Without it the <main> auto-places into the first
+   free cell (the sidebar area) and the header gets pushed off-screen on
+   phones, where the sidebar column collapses. */
 .pt-index {
+  grid-area: main;
+  width: 100%;
   max-width: 64rem;
   margin: 0 auto;
   padding: 3.5rem 1.5rem 6rem;
@@ -556,6 +563,24 @@
 }
 .pt-theme-corner > * {
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
+}
+/* Phones: the mobile subnav puts search + sidebar-menu at the right edge, and
+   a fixed corner switch covers both (the menu becomes untappable). Below md
+   the switch lives inline in the subnav instead — nav.children in layout.tsx. */
+@media (max-width: 767px) {
+  .pt-theme-corner { display: none; }
+}
+.pt-nav-theme {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-inline-end: 0.25rem;
+}
+/* nav.children also renders in the sidebar header row (desktop + the mobile
+   drawer). Desktop keeps the corner switch, so only the subnav copy shows. */
+.pt-docs-root #nd-sidebar .pt-nav-theme,
+.pt-docs-root #nd-sidebar-mobile .pt-nav-theme {
+  display: none;
 }
 
 /* Mermaid diagrams (components/mermaid.tsx) — keep them inside the column. */
