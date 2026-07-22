@@ -59,6 +59,11 @@ mock.module('../scheduler', () => ({ ...actualSched, reserveCapacity: async () =
 
 const { sandboxesRoute } = await import('./sandboxes');
 
+// Heads-up for future edits: clone is now admitted through the same per-ORG
+// spawn bucket as create (limits.spawn_org_*, default burst 100). A test that
+// loops many clones against this single stubbed org will start getting 429s
+// once it passes that burst.
+
 const ORG = 'org_clone';
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, apiKeyId: 'key_x', userId: 'usr_x' }); await next(); });

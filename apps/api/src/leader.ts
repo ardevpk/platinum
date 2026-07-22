@@ -41,7 +41,11 @@
 
 import { randomBytes } from 'node:crypto';
 import { hostname } from 'node:os';
-import { sql } from './db/client';
+// The lease claim/renew runs on the reserved control pool: if a request flood
+// could delay it past the TTL this process would exit and hand every singleton
+// loop to a standby (or to nobody). `sql` is still imported for the shutdown
+// drain of the REQUEST pool, which is a different concern.
+import { sql, sqlControl } from './db/client';
 import { PT_REGION } from './cpRegion';
 
 export { PT_REGION };
@@ -87,7 +91,7 @@ export function createLeader(scope: string): Leader {
   /** One atomic claim/renew. Returns true iff we now hold a fresh lease. */
   const claim = async (): Promise<boolean> => {
     const ttl = `${Math.round(TTL_MS / 1000)} seconds`;
-    const rows = await sql<{ holder: string }[]>`
+    const rows = await sqlControl<{ holder: string }[]>`
       INSERT INTO leader_lease (scope, holder, acquired_at, renewed_at, expires_at)
       VALUES (${SCOPE}, ${SELF}, now(), now(), now() + ${ttl}::interval)
       ON CONFLICT (scope) DO UPDATE
@@ -143,7 +147,7 @@ export function createLeader(scope: string): Leader {
     if (!_isLeader) return;
     _isLeader = false;
     try {
-      await sql`DELETE FROM leader_lease WHERE scope = ${SCOPE} AND holder = ${SELF}`;
+      await sqlControl`DELETE FROM leader_lease WHERE scope = ${SCOPE} AND holder = ${SELF}`;
       console.log(`[leader] released lease (scope=${SCOPE}) on shutdown`);
     } catch (e: any) {
       console.warn(`[leader] release failed (scope=${SCOPE}): ${e?.message ?? e}`);

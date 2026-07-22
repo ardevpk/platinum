@@ -122,9 +122,10 @@ grep -q '^PT_DB_POOL_MAX=' /etc/platinum.env || echo 'PT_DB_POOL_MAX=40' >> /etc
 # this the alert-cron ships inert. Seed /etc/platinum/alert.env (dry-run until an
 # operator sets PT_ALERT_WEBHOOK_URL). Idempotent; runs alert-cron.ts every 2 min.
 install -m 0644 /opt/platinum/infra/systemd/platinum-alert-cron.service \
-  /opt/platinum/infra/systemd/platinum-alert-cron.timer /etc/systemd/system/
+  /opt/platinum/infra/systemd/platinum-alert-cron.timer \
+  /opt/platinum/infra/systemd/platinum-alert-cron-alert.service /etc/systemd/system/
 install -d -m 0755 /etc/platinum
-[ -f /etc/platinum/alert.env ] || { printf 'PT_ALERT_WEBHOOK_URL=\n' > /etc/platinum/alert.env; chmod 0600 /etc/platinum/alert.env; }
+[ -f /etc/platinum/alert.env ] || { printf 'PT_ALERT_WEBHOOK_URL=\nPT_ONFAILURE_URL=\n' > /etc/platinum/alert.env; chmod 0600 /etc/platinum/alert.env; }
 systemctl daemon-reload
 systemctl enable --now platinum-alert-cron.timer
 
@@ -151,7 +152,11 @@ if [ -z "\$PT_DBURL" ]; then
   PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
 fi
 if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrate" >&2; exit 1; fi
-( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" /root/.bun/bin/bun src/db/migrate.ts )
+# PT_MIGRATE_LOCK_TIMEOUT bounds how long a migration WAITS for a lock before
+# aborting the deploy (before the swap, with the batch rolled back). Raise it for
+# a known-heavy migration without editing this script:
+#   PT_MIGRATE_LOCK_TIMEOUT=60s bash infra/deploy-bundle.sh …
+( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" /root/.bun/bin/bun src/db/migrate.ts )
 
 bash /opt/platinum/infra/cp-swap.sh
 EOF

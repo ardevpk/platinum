@@ -211,6 +211,23 @@ function walk(node: unknown): void {
   for (const child of (node as Parent).children) walk(child)
 }
 
+// Normalize EVERY code node, grouped or not. `curl` is a docs convention, not a
+// Shiki grammar, so any fence that reaches the highlighter still carrying it
+// throws "Language `curl` not found" and fails the whole build.
+//
+// This used to run only inside buildGroup's loop, which bails when a run has
+// fewer than two fences, so a STANDALONE ```curl was never rewritten. Every
+// existing curl fence happened to sit next to a ts/python sibling, so the gap
+// stayed invisible until the first lone one was written.
+function normalizeAllLangs(node: unknown): void {
+  if (!node || typeof node !== 'object') return
+  const anyNode = node as { type?: string; children?: unknown }
+  if (anyNode.type === 'code') normalizeLang(node as Code)
+  if (Array.isArray(anyNode.children)) {
+    for (const child of anyNode.children as unknown[]) normalizeAllLangs(child)
+  }
+}
+
 export default function remarkCodeTabs() {
   return (tree: Root): void => {
     try {
@@ -218,5 +235,9 @@ export default function remarkCodeTabs() {
     } catch {
       // Never break the build on an unexpected tree shape.
     }
+    // Deliberately outside the try: a fence left as `curl` is a hard build
+    // failure downstream in Shiki, so swallowing an error here would only move
+    // the crash somewhere less legible.
+    normalizeAllLangs(tree)
   }
 }
