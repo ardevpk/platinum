@@ -109,6 +109,7 @@ Known gaps to prod-ready (none blocking trial):
 |---|---|---|
 | `DATABASE_URL` | refuses with dev placeholder if `PT_PRODUCTION=1` | Postgres |
 | `ADMIN_TOKEN` | required in prod | bypasses org auth |
+| `PT_ADMIN_ORG_ID` | unset | pins the platform admin org (owner of `host:*` keys, ADMIN_TOKEN-created resources and the admin-token audit trail) to one `bauth_organization` id. Unset, the CP resolves it by the `metadata.system='admin'` tag, then by the oldest org named `admin`. Set it after applying `apps/api/migrations/2026-07-23-admin-org-system-tag.sql` and you are done guessing. **An id matching no row throws at the first admin/host-bootstrap request** — deliberately loud. Do NOT export it in a shell running `bun test`: it changes resolver precedence in every per-file run. Cached per process, so changing it needs a CP restart. |
 | `PT_DB_POOL_MAX` | 64 | postgres-js pool max conns |
 | `PT_DB_POOL_MONITOR` | 1 | enables saturation alarm logs |
 | `PT_DRAIN_TIMEOUT_MS` | 30000 | SIGTERM-drain ceiling |

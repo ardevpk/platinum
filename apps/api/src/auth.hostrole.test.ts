@@ -27,13 +27,18 @@ mock.module('./db/client', () => {
   const chain: any = {
     from() { return this; },
     where() { return this; },
+    // getAdminOrgId's selects are ordered; without this the ADMIN_TOKEN / htok
+    // paths die on `.orderBy is not a function`.
+    orderBy() { return this; },
     limit() { return Promise.resolve(keyRow ? [keyRow] : []); },
   };
-  const db = {
+  const db: any = {
     select: () => chain,
     update: () => ({ set: () => ({ where: () => ({ execute: async () => undefined, catch: () => undefined }) }) }),
     insert: () => ({ values: async () => undefined }),
     execute: async () => [],
+    // getAdminOrgId's create-on-demand path runs inside a transaction.
+    transaction: async (fn: any) => fn(db),
   };
   return { db, sql: {}, url: '' };
 });

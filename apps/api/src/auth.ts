@@ -18,7 +18,7 @@
 import { db } from './db/client';
 import { apiKeys, hostBootstrapTokens, auditEvents } from './db/schema';
 import { bauthMember, bauthSession } from './auth/schema';
-import { eq, and, isNull } from 'drizzle-orm';
+import { eq, and, isNull, asc, sql } from 'drizzle-orm';
 import { sha256Hex } from './crypto';
 import { ulid } from 'ulid';
 import { timingSafeEqual } from 'node:crypto';
@@ -38,28 +38,105 @@ if (process.env.PT_PRODUCTION === '1' && ADMIN_TOKEN === DEFAULT_ADMIN_TOKEN) {
   throw new Error('refusing to start: ADMIN_TOKEN is the dev default but PT_PRODUCTION=1 — generate a real token (openssl rand -hex 32) and set it in the systemd unit');
 }
 
-// admin org id is resolved from bauth_organization. We pick the row tagged
-// metadata.system='admin' if present, else first by created_at (legacy admin
-// org migrated from the old `orgs` table keeps its name='admin'). One cached
-// lookup per process boot.
+// The admin org owns the host-agent's api key (hosts.ts mints it there),
+// every ADMIN_TOKEN-created resource, and the admin-token audit trail — so
+// which bauth_organization row wins is a security decision, not a detail.
+//
+// Resolution order, highest priority first:
+//   1. PT_ADMIN_ORG_ID — explicit operator pin. A value naming no row throws
+//      loudly rather than silently falling through to a heuristic.
+//   2. metadata->>'system' = 'admin' — the authoritative tag, applied by
+//      apps/api/migrations/2026-07-23-admin-org-system-tag.sql (which also adds
+//      a partial unique index so a second tagged row cannot exist).
+//   3. name = 'admin', oldest row first — legacy fallback, READ ONLY. `name`
+//      is user-writable and has no unique constraint, so it is never trusted
+//      beyond a deterministic ordering, and this path never writes the tag.
+//   4. Nothing matched at all: create one, tagged at birth, serialized behind
+//      a transaction-scoped advisory lock.
+//
+// The answer is cached for the life of the process (and never cached on error),
+// so a change to the tag needs a CP restart to take effect.
 let cachedAdminOrgId: string | null = null;
+let warnedLegacyAdminOrg = false;
+
+type BauthOrgTable = (typeof import('./auth/schema'))['bauthOrganization'];
+// `runner` is either `db` or a transaction handle — both expose .select().
+type Runner = Pick<typeof db, 'select'>;
+
+async function selectTaggedAdminOrg(runner: Runner, t: BauthOrgTable): Promise<string | null> {
+  const [row] = await runner.select({ id: t.id }).from(t)
+    .where(sql`${t.metadata}->>'system' = 'admin'`)
+    // id ASC is load-bearing: created_at defaults to now() and can collide.
+    .orderBy(asc(t.createdAt), asc(t.id)).limit(1);
+  return row?.id ?? null;
+}
+
+async function selectLegacyAdminOrg(runner: Runner, t: BauthOrgTable): Promise<string | null> {
+  const [row] = await runner.select({ id: t.id }).from(t)
+    .where(eq(t.name, 'admin'))
+    .orderBy(asc(t.createdAt), asc(t.id)).limit(1);
+  return row?.id ?? null;
+}
+
 export async function getAdminOrgId(): Promise<string> {
   if (cachedAdminOrgId) return cachedAdminOrgId;
   const { bauthOrganization } = await import('./auth/schema');
-  const [org] = await db.select({ id: bauthOrganization.id }).from(bauthOrganization)
-    .where(eq(bauthOrganization.name, 'admin')).limit(1);
-  if (!org) {
-    // No admin org yet — every fresh deployment needs one. The host-agent
-    // registers using a bootstrap token but its actions go into the admin
-    // org's audit_events / billing_events rows. Create on demand.
-    const { ulid } = await import('ulid');
-    const id = `org_${ulid()}`;
-    await db.insert(bauthOrganization).values({ id, name: 'admin', slug: `admin-${ulid().slice(-6).toLowerCase()}` });
-    cachedAdminOrgId = id;
-    return id;
+
+  const pinned = process.env.PT_ADMIN_ORG_ID?.trim();
+  if (pinned) {
+    const [row] = await db.select({ id: bauthOrganization.id }).from(bauthOrganization)
+      .where(eq(bauthOrganization.id, pinned)).limit(1);
+    if (!row) {
+      throw new Error(`PT_ADMIN_ORG_ID=${pinned} is set but no bauth_organization row has that id — fix the env var in the CP unit or unset it`);
+    }
+    cachedAdminOrgId = row.id;
+    return row.id;
   }
-  cachedAdminOrgId = org.id;
-  return org.id;
+
+  const tagged = await selectTaggedAdminOrg(db, bauthOrganization);
+  if (tagged) { cachedAdminOrgId = tagged; return tagged; }
+
+  const legacy = await selectLegacyAdminOrg(db, bauthOrganization);
+  if (legacy) {
+    if (!warnedLegacyAdminOrg) {
+      warnedLegacyAdminOrg = true;
+      console.warn('[auth] admin org resolved by legacy name lookup — apply apps/api/migrations/2026-07-23-admin-org-system-tag.sql to make this deterministic');
+    }
+    cachedAdminOrgId = legacy;
+    return legacy;
+  }
+
+  // No candidate at all — every fresh deployment needs one. The host-agent
+  // registers with a bootstrap token but its actions land in the admin org's
+  // audit_events / billing_events rows. Create on demand, serialized so two
+  // CP processes racing the first host registration cannot both insert. The
+  // lock must be xact-scoped: a session lock leaks behind the transaction
+  // pooler, and a bare execute outside a transaction self-releases at once.
+  const created = await db.transaction(async (tx) => {
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('pt:admin_org'))`);
+    const t = await selectTaggedAdminOrg(tx as unknown as Runner, bauthOrganization);
+    if (t) return t;
+    const l = await selectLegacyAdminOrg(tx as unknown as Runner, bauthOrganization);
+    if (l) return l;
+    const id = `org_${ulid()}`;
+    await tx.insert(bauthOrganization).values({
+      id,
+      name: 'admin',
+      slug: `admin-${ulid().slice(-6).toLowerCase()}`,
+      // drizzle's jsonb column stringifies once, so this persists as a real
+      // jsonb object that metadata->>'system' can read.
+      metadata: { system: 'admin' },
+    });
+    return id;
+  });
+  cachedAdminOrgId = created;
+  return created;
+}
+
+/** Test-only: drop the per-process memo so a suite can exercise the resolver more than once. */
+export function __resetAdminOrgCacheForTests(): void {
+  cachedAdminOrgId = null;
+  warnedLegacyAdminOrg = false;
 }
 
 // Throttle for the "touch a timestamp" UPDATEs that fire on every authed
