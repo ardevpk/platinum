@@ -177,6 +177,17 @@ export const templates = pgTable('templates', {
   // + readyCmd parity).
   readyCmd: text('ready_cmd'),
   buildLogs: text('build_logs'),
+  // Build-progress heartbeat (2026-07-22). A heavy kortix image builds for
+  // 30-46 min and, until logs streamed, the panel showed "waiting for the first
+  // output" the whole time — a slow-but-healthy build was indistinguishable from
+  // a wedged one. The host now POSTs build output incrementally; each chunk stamps
+  // buildLastOutputAt (so the UI can show "last output 3s ago" = alive vs "no
+  // output for 4m" = investigate) and derives a coarse buildPhase from the log
+  // keywords (pulling / apt / pip / npm / baking rootfs / boot-testing). Both are
+  // NULL until the first chunk arrives and are cleared implicitly once the build
+  // leaves 'building' (the UI only reads them while building).
+  buildLastOutputAt: timestamp('build_last_output_at', { withTimezone: true }),
+  buildPhase:        text('build_phase'),
   // Declarative build spec (steps[]) if this template was produced via /from-spec.
   // Stored so we can rebuild deterministically + show the recipe in the panel.
   buildSpec: jsonb('build_spec').$type<unknown>(),
