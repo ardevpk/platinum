@@ -225,6 +225,7 @@
   overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
+  touch-action: pan-x;
 }
 .landing-root .pt-code::-webkit-scrollbar { height: 0; }
 .landing-root .pt-code .pt-kw { color: var(--pt-100); font-weight: 500; }

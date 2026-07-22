@@ -56,7 +56,7 @@ export default function InstallCode({ html }: { html: Record<Tab, string> }) {
 
   return (
     <div>
-      <div className="flex" style={{ borderBottom: '1px solid var(--pt-800)', overflowX: 'auto', scrollbarWidth: 'none' }}>
+      <div className="flex" style={{ borderBottom: '1px solid var(--pt-800)', overflowX: 'auto', overflowY: 'hidden', scrollbarWidth: 'none', touchAction: 'pan-x', overscrollBehaviorX: 'contain' }}>
         {tabs.map(t => (
           <button
             key={t.id}
