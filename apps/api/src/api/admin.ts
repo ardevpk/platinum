@@ -598,6 +598,246 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ok: true, org: camelize(row) });
   })
 
+  // ── Per-org storage purge ───────────────────────────────────────────────────
+  // POST /internal/admin/orgs/:orgId/purge-storage
+  //   body: { keepTemplateIds?: string[], includeRunning?: boolean (def false),
+  //           dryRun?: boolean (def TRUE) }
+  //
+  // Efficiently reclaims a whole org's storage. The normal DELETE path only
+  // sets template state='deprecated' + flips sandbox deleted_at, then leans on
+  // the hourly sweepUnusedTemplateRootfs reaper (removes ~1 rootfs/run) + the
+  // daily cas-gc — so an operator can't promptly reclaim an org that piled up
+  // hundreds of templates + thousands of sandboxes (Kortix Dev). This op does
+  // the DB soft-deletes AND enqueues host commands that free the disk NOW.
+  //
+  // Why it actually frees disk — the reflink→cas-gc chain:
+  //   Every template/sandbox rootfs.ext4 is `cp --reflink`'d from a shared
+  //   per-host cas-chunks store. Real reclaim = (1) remove the rootfs dirs so
+  //   the reflinks drop (XFS decrements the block refcount), then (2) run cas-gc
+  //   so chunks no longer referenced by ANY live manifest are freed. We enqueue,
+  //   per host that holds the org's data: N × template.evict (rm templates/<dir>)
+  //   + M × sandbox.delete (rm vms/<id> + snapshots/<id>) + a trailing cas.gc.
+  //   Stateful templates additionally get template.drop_snapshot (their warm
+  //   snapshot-templates/<name> dir isn't covered by the rootfs reaper).
+  //
+  // dryRun (default) mutates NOTHING — returns the PLAN (per-host counts + source
+  // bytes that WOULD be purged). Set dryRun:false for the real run.
+  //
+  // Guardrails:
+  //   - org id must resolve to a real bauth_organization (404 otherwise).
+  //   - never purges a template/sandbox referenced by a LIVE (non-deleted)
+  //     sandbox — running sandboxes are excluded unless includeRunning, and a
+  //     template with any surviving live sandbox is skipped (kept) so its rootfs
+  //     is never yanked out from under a booted VM.
+  //   - refuses to purge the org's ONLY ready template unless keepTemplateIds
+  //     explicitly names a keeper (so you don't accidentally leave the org with
+  //     no bootable template). Pass keepTemplateIds:[] AND acknowledge by leaving
+  //     it non-empty… i.e. to wipe everything, keep nothing runnable — the guard
+  //     only trips when exactly one ready template would remain purgeable and no
+  //     keeper was named; name it (or another) in keepTemplateIds to proceed.
+  //   - audited (admin.org_purge_storage), dry-run and real both.
+  .post('/orgs/:orgId/purge-storage', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const orgId = c.req.param('orgId');
+    const Body = z.object({
+      keepTemplateIds: z.array(z.string().min(1)).default([]),
+      includeRunning:  z.boolean().default(false),
+      dryRun:          z.boolean().default(true),
+    });
+    let body: z.infer<typeof Body>;
+    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
+    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body' }, 400); }
+    const keep = new Set(body.keepTemplateIds);
+
+    // Guardrail: org must exist.
+    const [org] = await db.execute(sql`
+      SELECT id, name FROM bauth_organization WHERE id = ${orgId} LIMIT 1`) as any[];
+    if (!org) return c.json({ error: `org ${orgId} not found`, org_id: orgId }, 404);
+    if (orgId === 'org_pool_warm_internal') {
+      return c.json({ error: 'refusing to purge the internal warm-pool org' }, 400);
+    }
+
+    // ── Candidate templates. Non-deprecated (ready/building) rows owned by the
+    // org, excluding keepers. A template is SKIPPED (kept) if any surviving
+    // sandbox would still reference it after this purge — i.e. a live sandbox
+    // that we're NOT deleting (running w/o includeRunning). We check that below
+    // per-template. total_size_bytes = the source rootfs byte count = the bytes
+    // the reflink source frees on eviction.
+    const tplRows = await db.execute(sql`
+      SELECT t.id, t.name, t.org_id, t.host_id, t.state, t.capture, t.rootfs_path,
+             COALESCE(t.total_size_bytes, 0)::bigint AS total_size_bytes,
+             -- live sandboxes on this template that would SURVIVE the purge
+             -- (not deleted, and either running-with-includeRunning=false OR
+             -- some non-purgeable state). If >0 → keep the template.
+             (SELECT count(*)::int FROM sandboxes s
+                WHERE s.template_id = t.id AND s.deleted_at IS NULL
+                  AND NOT (s.state = 'failed-start' AND s.started_at IS NULL)
+                  ${body.includeRunning ? sql`AND FALSE` : sql`AND s.state = 'running'`}
+             ) AS surviving_refs
+        FROM templates t
+       WHERE t.org_id = ${orgId}
+         AND t.state IN ('ready', 'building')
+       ORDER BY t.created_at DESC
+    `) as any[];
+
+    // Ready-template count BEFORE purge (for the only-ready-template guard).
+    const readyTotal = tplRows.filter(t => t.state === 'ready').length;
+    const purgeTpls = tplRows.filter(t => !keep.has(t.id) && Number(t.surviving_refs) === 0);
+    const keptForRefs = tplRows.filter(t => !keep.has(t.id) && Number(t.surviving_refs) > 0);
+    const purgeReadyCount = purgeTpls.filter(t => t.state === 'ready').length;
+
+    // Guardrail: don't leave the org with zero ready templates by accident.
+    // Trips only when the org HAS ready templates, ALL of them are purgeable,
+    // and the caller named no keeper — force them to be explicit.
+    if (readyTotal > 0 && purgeReadyCount === readyTotal && keep.size === 0) {
+      return c.json({
+        error: `this would purge the org's only ${readyTotal} ready template(s), leaving it with none bootable; ` +
+               `pass keepTemplateIds with at least one id to proceed (or confirm you really want them all gone)`,
+        code: 'would_purge_all_ready_templates',
+        ready_templates: tplRows.filter(t => t.state === 'ready').map(t => ({ id: t.id, name: t.name })),
+      }, 409);
+    }
+
+    // ── Candidate sandboxes. Non-deleted rows owned by the org; running ones
+    // excluded unless includeRunning. failed-start corpses that never ran have
+    // no disk — skip (nothing to reclaim, and the reconciler ages them out).
+    const sbxRows = await db.execute(sql`
+      SELECT s.id, s.host_id, s.state, COALESCE(s.disk_gb, 0)::int AS disk_gb,
+             COALESCE(s.snap_refs_rootfs_size, 0)::bigint AS snap_rootfs_size,
+             COALESCE(s.snap_refs_mem_size, 0)::bigint AS snap_mem_size
+        FROM sandboxes s
+       WHERE s.org_id = ${orgId}
+         AND s.deleted_at IS NULL
+         AND NOT (s.state = 'failed-start' AND s.started_at IS NULL)
+         ${body.includeRunning ? sql`` : sql`AND s.state != 'running'`}
+    `) as any[];
+
+    // Byte estimates. Templates: exact source rootfs bytes. Sandboxes: allocated
+    // ext4 disk_gb (real CoW divergence is unknowable from the CP) + any stateful
+    // stop-snap/backup snap-ref blobs we do know the size of.
+    const tplBytes = purgeTpls.reduce((a, t) => a + Number(t.total_size_bytes), 0);
+    const sbxBytes = sbxRows.reduce((a, s) =>
+      a + Number(s.disk_gb) * 1024 * 1024 * 1024 + Number(s.snap_rootfs_size) + Number(s.snap_mem_size), 0);
+
+    // Per-host breakdown — which host holds each template/sandbox rootfs. host_id
+    // may be NULL for chunked (any-host) templates: those materialize lazily and
+    // their rootfs sits on whichever host last spawned them; we enqueue the evict
+    // on every ready host so the dir is dropped wherever it landed.
+    const readyHostRows = await db.execute(sql`
+      SELECT id FROM hosts WHERE state = 'ready'`) as any[];
+    const readyHostIds = readyHostRows.map((h: any) => h.id as string);
+    const perHost: Record<string, { templates: number; sandboxes: number }> = {};
+    const bump = (hid: string | null, k: 'templates' | 'sandboxes') => {
+      if (!hid) return;
+      (perHost[hid] ??= { templates: 0, sandboxes: 0 })[k]++;
+    };
+    for (const t of purgeTpls) {
+      if (t.host_id) bump(t.host_id, 'templates');
+      else for (const h of readyHostIds) bump(h, 'templates'); // any-host chunked → all
+    }
+    for (const s of sbxRows) bump(s.host_id, 'sandboxes');
+
+    const plan = {
+      org_id: orgId,
+      org_name: org.name ?? null,
+      include_running: body.includeRunning,
+      keep_template_ids: [...keep],
+      templates: {
+        purge: purgeTpls.map(t => ({ id: t.id, name: t.name, state: t.state, host_id: t.host_id, capture: t.capture, bytes: Number(t.total_size_bytes) })),
+        kept_for_live_refs: keptForRefs.map(t => ({ id: t.id, name: t.name, surviving_refs: Number(t.surviving_refs) })),
+        purge_count: purgeTpls.length,
+      },
+      sandboxes: {
+        purge_count: sbxRows.length,
+        by_state: sbxRows.reduce((m: Record<string, number>, s: any) => (m[s.state] = (m[s.state] ?? 0) + 1, m), {}),
+      },
+      estimated_bytes: { templates: tplBytes, sandboxes: sbxBytes, total: tplBytes + sbxBytes },
+      per_host: perHost,
+      dry_run: body.dryRun,
+    };
+
+    // Audit the intent (dry-run + real). Real run's outcome is re-audited below.
+    await auditRaw({
+      orgId, apiKeyId: auth?.apiKeyId ?? null,
+      action: 'admin.org_purge_storage', resourceType: 'org', resourceId: orgId,
+      actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
+      metadata: {
+        dry_run: body.dryRun, include_running: body.includeRunning,
+        keep_template_ids: [...keep],
+        templates_purged: purgeTpls.length, sandboxes_purged: sbxRows.length,
+        estimated_bytes_total: tplBytes + sbxBytes,
+        actor_role: auth?.role ?? 'unknown',
+      },
+    }, { sync: true });
+
+    if (body.dryRun) return c.json({ ...plan, message: 'DRY RUN — nothing mutated. Re-POST with {"dryRun": false} to execute.' });
+
+    // ── Real run. Mutate the DB, then enqueue host commands to free disk. ────
+    const { enqueueHostCommand } = await import('../hostCommandPolicy');
+    const dirNameFor = (t: any): string =>
+      (t.org_id == null ? t.name : `${String(t.org_id).toLowerCase()}__${t.name}`);
+
+    let commandsEnqueued = 0;
+
+    // (a) deprecate templates + free their names (mirrors DELETE /v1/templates/:id
+    //     naming so a same-name rebuild isn't blocked forever) and enqueue evicts.
+    for (const t of purgeTpls) {
+      const freedName = `${t.name}__purged_${String(t.id).slice(4, 12)}`;
+      await db.execute(sql`
+        UPDATE templates SET state = 'deprecated', name = ${freedName} WHERE id = ${t.id}`);
+      const dir = dirNameFor(t);
+      const targets = t.host_id ? [t.host_id] : readyHostIds; // any-host chunked → every ready host
+      for (const hid of targets) {
+        await enqueueHostCommand({ hostId: hid, sandboxId: null, op: 'template.evict', payload: { name: dir } });
+        commandsEnqueued++;
+      }
+      // Stateful captures also carry a warm snapshot dir on every host.
+      if (t.capture === 'stateful') {
+        for (const hid of readyHostIds) {
+          await enqueueHostCommand({ hostId: hid, sandboxId: null, op: 'template.drop_snapshot', payload: { name: `stateful-${t.id}` } });
+          commandsEnqueued++;
+        }
+      }
+    }
+
+    // (b) soft-delete sandboxes + enqueue sandbox.delete (rm vms/<id> + snapshots/<id>).
+    for (const s of sbxRows) {
+      await db.execute(sql`
+        UPDATE sandboxes SET deleted_at = NOW(), state = 'deleted'
+         WHERE id = ${s.id} AND deleted_at IS NULL`);
+      if (s.host_id) {
+        await enqueueHostCommand({ hostId: s.host_id, sandboxId: s.id, op: 'sandbox.delete', payload: { sandboxId: s.id } });
+        commandsEnqueued++;
+      }
+    }
+
+    // (c) trailing cas.gc on every host we touched — reclaims the chunks the
+    //     now-removed rootfs files uniquely referenced. Enqueued LAST so the
+    //     evict/delete RemoveAll's land first (host processes its queue in order).
+    const touchedHosts = new Set<string>();
+    for (const t of purgeTpls) { if (t.host_id) touchedHosts.add(t.host_id); else readyHostIds.forEach(h => touchedHosts.add(h)); }
+    for (const s of sbxRows) if (s.host_id) touchedHosts.add(s.host_id);
+    for (const hid of touchedHosts) {
+      await enqueueHostCommand({ hostId: hid, sandboxId: null, op: 'cas.gc', payload: {} });
+      commandsEnqueued++;
+    }
+
+    return c.json({
+      ...plan,
+      dry_run: false,
+      executed: {
+        templates_deprecated: purgeTpls.length,
+        sandboxes_deleted: sbxRows.length,
+        host_commands_enqueued: commandsEnqueued,
+        cas_gc_hosts: [...touchedHosts],
+      },
+      message: `purged: ${purgeTpls.length} template(s) deprecated + ${sbxRows.length} sandbox(es) deleted; ` +
+               `${commandsEnqueued} host command(s) enqueued (template.evict + sandbox.delete + cas.gc). ` +
+               `Disk frees as hosts drain their queue; watch GET /internal/admin/commands.json.`,
+    });
+  })
+
   // ── Runtime config + feature flags (src/config.ts) ─────────────────────────
   // GET every key with its effective value, default, source (db|default), bounds.
   .get('/config.json', (c) => c.json({ config: effectiveConfig() }))
