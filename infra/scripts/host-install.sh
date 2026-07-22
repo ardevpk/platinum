@@ -101,6 +101,25 @@ if ! ip link show "$BRIDGE" >/dev/null 2>&1; then
 fi
 nft list table inet platinum_filter >/dev/null 2>&1 || nft add table inet platinum_filter
 nft list chain inet platinum_filter forward >/dev/null 2>&1 || nft add chain inet platinum_filter forward '{ type filter hook forward priority 0; policy accept; }'
+
+# Always-on metadata/link-local guard chain. The host-agent is AUTHORITATIVE for
+# this chain at runtime (it re-applies it every 60s); this only covers the
+# window before the agent runs. Own base chain at priority -10 so it is
+# evaluated before the priority-0 forward chain, destination-only so a guest
+# cannot spoof past it. Counter-only unless PT_EGRESS_GUARD_MODE=drop.
+GUARD_MODE="${PT_EGRESS_GUARD_MODE:-counter}"
+if [ "$GUARD_MODE" = "drop" ]; then GUARD_VERDICT=drop; else GUARD_VERDICT=; fi
+nft list chain inet platinum_filter guard >/dev/null 2>&1 || \
+  nft add chain inet platinum_filter guard '{ type filter hook forward priority -10 ; policy accept ; }'
+nft flush chain inet platinum_filter guard
+printf '%s\n' \
+  "ip 169.254.0.0/16" "ip6 fe80::/10" "ip6 64:ff9b::/96" "ip6 2002:a9fe::/32" \
+  "ip6 fd00:ec2::/64" "ip 192.0.0.192/32" "ip 127.0.0.0/8" |
+while read -r fam cidr; do
+  # shellcheck disable=SC2086  # GUARD_VERDICT is empty in counter mode, on purpose
+  nft add rule inet platinum_filter guard "$fam" daddr "$cidr" counter $GUARD_VERDICT
+done
+nft add rule inet platinum_filter guard ct state established,related accept
 nft list table inet platinum_nat >/dev/null 2>&1 && nft delete table inet platinum_nat
 nft add table inet platinum_nat
 nft add chain inet platinum_nat postrouting '{ type nat hook postrouting priority 100 ; }'

@@ -491,7 +491,7 @@ func heavyOp(f func() error) error {
 // A single fixed leaf is safe for concurrent builds: crun writes build procs directly
 // into the leaf (no per-build sub-cgroup), so the leaf never becomes non-leaf itself.
 func podmanCgroupParentArgs() []string {
-	if !useBuildSlice {
+	if !useBuildSlice() {
 		return nil
 	}
 	return []string{"--cgroup-manager=cgroupfs", "--cgroup-parent=pt-builds.slice/build"}
@@ -536,7 +536,7 @@ func podmanCgroupParentArgs() []string {
 func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 	nicedArgv := append([]string{"nice", "-n", "10", "ionice", "-c", "3"}, argv...)
 	var cmd *exec.Cmd
-	if !useBuildSlice {
+	if !useBuildSlice() {
 		cmd = exec.Command(nicedArgv[0], nicedArgv[1:]...)
 	} else {
 		unitName := fmt.Sprintf("pt-build-%d", time.Now().UnixNano())

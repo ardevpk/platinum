@@ -19,6 +19,8 @@ import (
 	"fmt"
 	"os/exec"
 	"sync"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 const (
@@ -79,14 +81,25 @@ func releaseIP(o int) {
 	ipMu.Unlock()
 }
 
-func setupTAP(tapName, mac string) error {
+// setupTAP creates a TAP, binds it to its allocated IP/MAC in the anti-spoof
+// sets, and joins it to the bridge. The binding happens BETWEEN the create and
+// the bridge join so the TAP is never on the segment without one: an unbound
+// TAP would have every frame dropped once anti-spoof is armed.
+//
+// The master-then-up order is UNCHANGED on purpose. This is the hottest path in
+// the agent and it carries an EBUSY-under-burst history (see the file header);
+// reordering it buys nothing here.
+func setupTAP(tapName, mac, ip string) error {
 	// Idempotent: if a TAP with this name exists (orphan from a previous failed
 	// create whose cleanup didn't run), delete it first. Avoids EBUSY collisions
 	// under burst load. Anything actively using a TAP with this exact name was
 	// already broken — its CH process needs cleanup anyway.
 	exec.Command("ip", "link", "del", "dev", tapName).Run()
+	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
+		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
+	}
+	addTapBindings(tapName, l2iso.Binding{IP: ip, MAC: mac})
 	cmds := [][]string{
-		{"ip", "tuntap", "add", "dev", tapName, "mode", "tap"},
 		{"ip", "link", "set", "dev", tapName, "master", bridgeName},
 		{"ip", "link", "set", "dev", tapName, "up"},
 	}
@@ -124,7 +137,16 @@ func setupTAPDetached(tapName, mac string) error {
 // attachTAPBridge joins a (previously setupTAPDetached) TAP to the bridge. Call
 // AFTER reconfigure_net has moved the guest off the baked IP onto its unique IP,
 // so the guest joins the L2 network already at a non-colliding address.
-func attachTAPBridge(tapName string) error {
+//
+// Every binding is registered before the join. The clone path passes TWO: the
+// new address AND the snapshot's baked address. reconfigure_net replies before
+// the guest has actually flushed and re-added its address, so at attach time the
+// guest is very likely still sourcing from the baked IP, and the hard
+// verifyGuestOnIP gate runs immediately after. Binding only the new address
+// would drop the guest's ARP and fail the clone. The baked entry is dropped by
+// the next reconcile pass, which is authoritative per TAP.
+func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
+	addTapBindings(tapName, binds...)
 	if out, err := exec.Command("ip", "link", "set", "dev", tapName, "master", bridgeName).CombinedOutput(); err != nil {
 		return fmt.Errorf("attach %s to %s: %w: %s", tapName, bridgeName, err, out)
 	}
@@ -133,6 +155,9 @@ func attachTAPBridge(tapName string) error {
 
 func teardownTAP(tapName string) {
 	exec.Command("ip", "link", "del", "dev", tapName).Run()
+	// Drop the anti-spoof bindings with the interface. Best effort; the 60s
+	// reconcile is the real reaper.
+	delTapElems(tapName)
 	// Clean any per-TAP egress chain on the way out. Remove the forward jump(s)
 	// pointing at the chain FIRST — nft won't delete a referenced chain (it
 	// fails silently), which would leak both the jump and the chain and let a

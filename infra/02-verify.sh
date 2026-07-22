@@ -100,5 +100,43 @@ fi
 # 11. nftables
 nft list table inet platinum_filter >/dev/null 2>&1 && ok "nftables platinum_filter loaded" || warn "nftables filter missing"
 
+# 11b. Always-on metadata/link-local guard chain (see egress.go). Grep the whole
+# rule, not just the CIDR, so this cannot pass on a rule in some other chain.
+# WARN and not err on purpose: err sets FAIL=1 and exits non-zero, which would
+# block deploys on every host that has not yet taken the new host-agent, while
+# the agent-side failure mode is deliberately fail-open. Promote to err once the
+# fleet is confirmed green.
+if [ "$ROLE" != "cp" ]; then
+  if nft list chain inet platinum_filter guard 2>/dev/null | grep -qE 'daddr 169\.254\.0\.0/16 .*counter'; then
+    ok "link-local metadata guard present"
+  else
+    warn "link-local metadata guard MISSING (upgrade host-agent or re-run 03-network.sh)"
+  fi
+fi
+
+# 12. Per-VM cgroup isolation. Without systemd-run + pt-vms.slice the host-agent
+# falls back to a bare exec: every Cloud Hypervisor process runs with no
+# MemoryMax/CPUQuota/TasksMax and lands in the agent's OWN cgroup
+# (system.slice/platinum-host-agent.service), so a guest OOM can kill the agent,
+# and per-VM cpu/mem telemetry (which globs pt-vms.slice/pt-vm-*.scope) vanishes.
+# Skipped for role=cp: a control-plane-only box has no slices and must not fail.
+# NOTE: the generated installer runs this LENIENT and at a stage BEFORE
+# host-install.sh installs the slice units, so it warns there by design.
+# platinum-host-agent.service has no ExecStartPre calling this script, so a
+# failing verify can never block the agent.
+if [ "$ROLE" != "cp" ]; then
+  command -v systemd-run >/dev/null 2>&1 \
+    && ok "systemd-run present" \
+    || err "systemd-run missing: host-agent runs VMs with NO cgroup caps"
+  systemctl show pt-vms.slice --property=LoadState 2>/dev/null | grep -q 'LoadState=loaded' \
+    && ok "pt-vms.slice loaded" \
+    || err "pt-vms.slice NOT loaded: VMs run uncapped (install infra/systemd/pt-vms.slice + systemctl daemon-reload)"
+  systemctl show pt-builds.slice --property=LoadState 2>/dev/null | grep -q 'LoadState=loaded' \
+    && ok "pt-builds.slice loaded" \
+    || warn "pt-builds.slice not loaded: builds keep nice/ionice only"
+else
+  ok "cgroup slice checks skipped (PT_VERIFY_ROLE=cp)"
+fi
+
 echo ""
 [ "$FAIL" -eq 0 ] && echo "✅ all critical checks passed" || { echo "❌ FAIL — fix above before continuing"; exit 1; }

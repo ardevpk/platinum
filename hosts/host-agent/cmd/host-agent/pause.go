@@ -37,6 +37,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/recovery"
 )
 
 // errAlreadyStopped: pauseAndSave sentinel for "this sandbox isn't running on
@@ -266,6 +268,19 @@ func pauseAndSave(sandboxID string) error {
 		// VM was fine 8 min later — Running, ch-remote working). A one-shot probe is
 		// too brittle to base an unstoppable-box decision on. Retry a few times with
 		// short backoff first — this alone fixes the transient-under-load case.
+		// A VM the recovery path is deliberately HOLDING (live CH found, probe not
+		// yet answering) must not be judged by this short 3-attempt loop. The
+		// pending registry exists precisely because a transient probe failure is
+		// not proof of death, and the background loop re-probes it with a longer
+		// timeout for ~10 minutes. Force-killing here on ~2s of failures would
+		// undo that, and the loss is worse than memory state: with no stop-meta
+		// written, the next sandbox.start hard-fails on "read stop-meta".
+		if isPendingRecovery(sandboxID) {
+			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it; "+
+				"refusing the wedged verdict and letting adoption finish", sandboxID)
+			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
+		}
+
 		var recovered *vmEntry
 		var err error
 		for attempt := 1; attempt <= 3; attempt++ {
@@ -519,18 +534,7 @@ func forceKillWedgedCHFromDisk(sandboxID string) {
 	var tap, ip string
 	if pid := findCHPidForSock(apiSock); pid > 0 {
 		if b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); err == nil {
-			for _, tok := range strings.Split(string(b), "\x00") {
-				if strings.HasPrefix(tok, "tap=") {
-					// tap=pt-tap-123,mac=… → take up to the first comma
-					tap = strings.SplitN(strings.TrimPrefix(tok, "tap="), ",", 2)[0]
-				}
-				// pt_ip lives inside the space-joined --cmdline token
-				for _, field := range strings.Fields(tok) {
-					if strings.HasPrefix(field, "pt_ip=") {
-						ip = strings.TrimPrefix(field, "pt_ip=")
-					}
-				}
-			}
+			tap, ip = recovery.ParseCHArgvTapIP(string(b))
 		}
 	}
 
@@ -656,7 +660,7 @@ func loadAndResume(sandboxID string) (string, error) {
 	}
 	// Recreate TAP with the same name+MAC so the snapshot's net config matches.
 	teardownTAP(meta.Tap) // best-effort cleanup of any zombie
-	if err := setupTAP(meta.Tap, meta.Mac); err != nil {
+	if err := setupTAP(meta.Tap, meta.Mac, meta.IP); err != nil {
 		if ipIdx >= 0 {
 			releaseIP(ipIdx)
 		}

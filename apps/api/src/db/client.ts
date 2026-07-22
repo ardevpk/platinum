@@ -23,8 +23,7 @@ if (process.env.PT_PRODUCTION === '1' && url === DEFAULT_URL) {
 //                        pooler rejects it (see connection{} note below).
 //   application_name   — shows in pg_stat_activity per CP process.
 const poolMax = parseInt(process.env.PT_DB_POOL_MAX ?? '64');
-export const sql = postgres(url, {
-  max: poolMax,
+const baseOpts = {
   idle_timeout: 30,
   max_lifetime: 60 * 30,
   connect_timeout: 5,
@@ -32,20 +31,50 @@ export const sql = postgres(url, {
   // statements across pooled connections — disable them. Harmless on a direct
   // connection (small per-query parse cost). Matches comp's pooler-safe client.
   prepare: false,
-  // STARTUP PARAMETERS — only PgBouncer-tracked ones belong here. The prod DB is
-  // behind a PgBouncer *transaction* pooler that REJECTS any other GUC in the
-  // startup packet ("unsupported startup parameter: X"), which fails EVERY pooled
-  // connection and silently degrades the CP to a DB-less follower — the 2026-06-18
-  // bring-up incident, where statement_timeout lived here. Per-query caps must be
-  // set server-side (`ALTER ROLE … SET statement_timeout`). This is enforced two
-  // ways so it can never silently recur: db-client-guards.test.ts (CI) rejects any
-  // non-tracked key here, and preflightDB() (below) crashes the CP loud at boot if
-  // a connection can't be made.
+};
+
+// STARTUP PARAMETERS — only PgBouncer-tracked ones belong in the connection{}
+// blocks below. The prod DB is behind a PgBouncer *transaction* pooler that
+// REJECTS any other GUC in the startup packet ("unsupported startup parameter:
+// X"), which fails EVERY pooled connection and silently degrades the CP to a
+// DB-less follower: the 2026-06-18 bring-up incident, where statement_timeout
+// lived here. Per-query caps must be set server-side (`ALTER ROLE … SET
+// statement_timeout`). This is enforced two ways so it can never silently
+// recur: db-client-guards.test.ts (CI) rejects any non-tracked key in EVERY
+// connection{} block, and preflightDB() (below) crashes the CP loud at boot if
+// a connection can't be made.
+export const sql = postgres(url, {
+  ...baseOpts,
+  max: poolMax,
   connection: {
     application_name: `platinum-cp-${process.pid}`,
   } as any,
 });
 export const db = drizzle(sql, { schema });
+
+// Dedicated pool for the timer-driven control loops (reconciler, leader lease,
+// host reachability probe). Request handlers must NEVER use it.
+//
+// Why a second pool at all: with a single pool, an unauthenticated request
+// flood saturates all 64 connections and the reconciler then QUEUES behind that
+// traffic in postgres-js. Heartbeats stop being processed on time, hosts get
+// marked lost and the scheduler has nowhere to place work: an availability
+// failure driven purely by request volume. A small reserved pool makes that
+// starvation structurally impossible, independent of any rate limit.
+//
+// Small on purpose: these loops are low-QPS and mostly sequential, and the
+// reservation only helps if the reserved connections stay unloaded. Same option
+// set as the request pool (shared baseOpts so the two cannot drift) with a
+// distinct application_name so pg_stat_activity shows the split.
+const controlMax = parseInt(process.env.PT_DB_POOL_CONTROL_MAX ?? '8');
+export const sqlControl = postgres(url, {
+  ...baseOpts,
+  max: controlMax,
+  connection: {
+    application_name: `platinum-cp-ctl-${process.pid}`,
+  } as any,
+});
+export const dbControl = drizzle(sqlControl, { schema });
 
 // FAA boot gate. A CP that cannot reach Postgres must fail LOUD — crash-loop under
 // systemd Restart=always so it's visible in `systemctl status` / external /health —
@@ -92,13 +121,19 @@ export async function preflightDB(): Promise<void> {
 // `sql.parameters` is active connections; `sql.queue` is the in-process wait
 // queue (postgres-js queues requests when max is reached).
 if (process.env.PT_DB_POOL_MONITOR !== '0') {
-  setInterval(() => {
-    const active = (sql as any).parameters?.length ?? 0;
-    const queued = (sql as any).queue?.length ?? 0;
+  const report = (label: string, client: any, max: number) => {
+    const active = client.parameters?.length ?? 0;
+    const queued = client.queue?.length ?? 0;
     if (queued > 5) {
-      console.warn(`[pool] WARN queued=${queued} active=${active}/${poolMax} — pool saturated`);
-    } else if (active >= poolMax * 0.9) {
-      console.warn(`[pool] high-water active=${active}/${poolMax} queued=${queued}`);
+      console.warn(`[pool:${label}] WARN queued=${queued} active=${active}/${max} — pool saturated`);
+    } else if (active >= max * 0.9) {
+      console.warn(`[pool:${label}] high-water active=${active}/${max} queued=${queued}`);
     }
+  };
+  setInterval(() => {
+    report('req', sql, poolMax);
+    // The control pool queueing is the alarm that matters most: it means the
+    // reserved lane itself is the bottleneck, so heartbeat processing is late.
+    report('ctl', sqlControl, controlMax);
   }, 60_000).unref();
 }

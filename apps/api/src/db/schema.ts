@@ -435,6 +435,41 @@ export const sandboxes = pgTable('sandboxes', {
   orgNameUniq: uniqueIndex('sandboxes_org_name_uniq').on(t.orgId, t.name).where(sql`${t.deletedAt} is null and ${t.name} is not null`),
 }));
 
+// Opt-in idempotency records for POST /v1/sandboxes. One row per
+// (org, actor, Idempotency-Key). Written INSIDE the same transaction as the
+// sandbox row (success arm only), so a key can never exist without its VM and
+// a VM created under a key always has its key: the unique index is the
+// correctness mechanism, every lookup around it is an optimisation.
+//
+// actor_key is apiKeyId ?? userId ?? 'org', never the bare org: created_by is
+// per-user and the per-user spend limits gate on (org, user), so an org-wide
+// key namespace would let one member's trivial key ('1') hand them another
+// member's sandbox.
+//
+// No FK to sandboxes: sandbox rows soft-delete and are hard-purged at 30 d,
+// while these rows are 24 h ephemeral (swept by the reconciler). A key whose
+// sandbox is gone, deleted or failed-start is treated as a corpse and dropped
+// rather than replayed.
+//
+// The unique index name must contain neither 'org_name' nor 'vsock': the
+// create handler's 23505 catch substring-matches both.
+export const sandboxIdempotencyKeys = pgTable('sandbox_idempotency_keys', {
+  orgId:       text('org_id').notNull(),
+  actorKey:    text('actor_key').notNull(),
+  key:         text('key').notNull(),
+  sandboxId:   text('sandbox_id').notNull(),
+  requestHash: text('request_hash').notNull(),
+  // Best-effort copy of the original 201 body, minus the `exposed` array
+  // (preview tokens are deliberately not persisted a second time). NULL when
+  // the CP died between COMMIT and the post-response update; the replay then
+  // reconstructs a minimal body from the sandbox row.
+  response:    jsonb('response').$type<Record<string, unknown>>(),
+  createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgActorKeyUniq: uniqueIndex('sbx_idem_org_actor_key_uniq').on(t.orgId, t.actorKey, t.key),
+  createdAtIdx:    index('sbx_idem_created_at_idx').on(t.createdAt),
+}));
+
 // Per-sandbox warm-cache replicas. After a sandbox's stop-snap finishes
 // uploading to S3, the CP enqueues `sandbox.warm_chunks` to each family
 // peer of the source host. The peer downloads the snap's chunks into its

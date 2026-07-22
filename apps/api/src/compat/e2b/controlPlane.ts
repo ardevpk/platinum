@@ -7,6 +7,7 @@
 
 import { Hono } from 'hono';
 import { authenticateCompat } from '../core/auth';
+import { AuthOverloadedError } from '../../authSemaphore';
 import { CompatError } from '../core/sandboxService';
 import * as svc from '../core/sandboxService';
 import { e2bDomainConfigured } from './host';
@@ -26,6 +27,18 @@ function fail(c: any, e: unknown) {
 }
 
 export const e2bControlPlane = new Hono<{ Variables: Vars }>();
+
+// This app is ALSO fetched directly from the Bun.serve handler (the e2b API
+// host short-circuits before the main Hono app), so the main app.onError never
+// sees its errors. Map an auth-concurrency shed to a retryable 503 here; an
+// overloaded CP is not an invalid API key.
+e2bControlPlane.onError((err: any, c: any) => {
+  if (err instanceof AuthOverloadedError || err?.name === 'AuthOverloadedError') {
+    c.header('Retry-After', '1');
+    return c.json(e2bError(503, 'overloaded, retry'), 503);
+  }
+  return fail(c, err);
+});
 
 e2bControlPlane.use('*', async (c, next) => {
   const auth = await authenticateCompat(c.req.raw, 'e2b');
