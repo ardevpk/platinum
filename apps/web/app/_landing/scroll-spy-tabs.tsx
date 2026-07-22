@@ -21,6 +21,7 @@ import { getLenis } from './journey-store';
 export interface Tab {
   id: string;
   label: string;
+  short?: string;      // compact label shown on phones, where the full nav overflows
   href?: string;       // external — opens in same tab as a hard nav
 }
 
@@ -126,7 +127,12 @@ export default function ScrollSpyTabs({ tabs, cta, scrollRoot }: Props) {
           className="pt-tab pt-frame-r"
           style={{ borderRightColor: 'var(--pt-800)', flex: '0 0 auto', padding: '0 28px' }}
         >
-          {t.label}
+          {t.short ? (
+            <>
+              <span className="sm:hidden">{t.short}</span>
+              <span className="hidden sm:inline">{t.label}</span>
+            </>
+          ) : t.label}
         </button>
       ))}
       {/* spacer pushes the primary CTA to the right edge of the bar (desktop);
