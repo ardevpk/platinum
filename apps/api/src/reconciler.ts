@@ -27,7 +27,9 @@
 //
 // Each pass is idempotent and logs what it changed.
 
-import { db } from './db/client';
+// Reserved control-loop pool: the reconciler is the loop whose delay turns a
+// request flood into 'hosts lost'. It must never queue behind request traffic.
+import { dbControl as db } from './db/client';
 import { sandboxes, hostCommands, volumes, hosts, auditEvents } from './db/schema';
 import { sql, eq, and } from 'drizzle-orm';
 import { regionScope } from './regionSql';
@@ -71,6 +73,8 @@ let phantomTickCounter = 0;
 const hostAllDeadStreak = new Map<string, number>();
 
 let started = false;
+// Last run of the 24h idempotency-key sweep (see the TTL block in cycle()).
+let lastIdemPurgeAt = 0;
 
 // Fire-and-forget S3 object delete via Bun's built-in S3 client. Called from
 // the 30 d soft-deleted-sandbox purge step to reap orphan archive/backup
@@ -904,6 +908,32 @@ async function cycle(): Promise<void> {
       console.log(`[reconciler] purged ${(reapedFailedStart as any[]).length} failed-start rows (>${failedStartTTL}h)`);
     }
 
+    // sandbox_idempotency_keys: 24 h TTL. Gated to at most hourly on top of the
+    // 5-min gate above — the table is tiny and opt-in, and an unbounded DELETE
+    // on a 10 s cycle is exactly the pattern the TTL gate exists to avoid.
+    // Batched via ctid so a backlog drains over subsequent hours instead of
+    // risking the statement timeout. No leader election is needed: multiple CP
+    // instances racing this is idempotent by construction.
+    if (Date.now() - lastIdemPurgeAt > 3_600_000) {
+      lastIdemPurgeAt = Date.now();
+      try {
+        const reapedKeys = await db.execute(sql`
+          DELETE FROM sandbox_idempotency_keys
+           WHERE ctid IN (
+             SELECT ctid FROM sandbox_idempotency_keys
+              WHERE created_at < NOW() - INTERVAL '24 hours'
+              LIMIT 5000
+           )
+           RETURNING key
+        `);
+        if ((reapedKeys as any[]).length > 0) {
+          console.log(`[reconciler] purged ${(reapedKeys as any[]).length} idempotency keys (>24h)`);
+        }
+      } catch (e: any) {
+        console.warn(`[reconciler] idempotency-key purge err: ${e?.message ?? e}`);
+      }
+    }
+
     // templates: hard-delete rows in state='deprecated' once zero sandboxes
     // (live OR soft-deleted) reference them. By the time the sandbox purge
     // above has drained, mock/inline/old-version templates have no FK refs
@@ -1326,6 +1356,11 @@ async function cycle(): Promise<void> {
           FROM hosts h
          WHERE h.state = 'ready'
            AND (h.metadata->>'cordoned') = 'true'
+           -- A cgroup-isolation cordon is NOT ours to clear: disk and boot
+           -- health say nothing about whether pt-vms.slice is loaded. It is
+           -- lifted only by the host reporting vmSlice=true on a heartbeat
+           -- (see cgroupIsolationCordon in api/hosts.ts).
+           AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
            AND ${regionScope(sql`h.region`)}
       )
       UPDATE hosts h

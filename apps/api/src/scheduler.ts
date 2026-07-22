@@ -152,6 +152,22 @@ export const diskOverProvisionGate = () => sql`
 // CPU allocation overcommit ratio — a host's allocatable vCPUs = cpu_total × this.
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
 
+// RAM RESERVE ratio: a host's allocatable RAM for NEW placement is
+// ram_total_mb × this. Hosts advertise raw /proc/meminfo MemTotal
+// (hosts/host-agent/cmd/host-agent/main.go hostCapacity), which discounts
+// nothing, so without this the scheduler could commit 100% of physical RAM.
+// NEW placement only, see the RAM predicate in tryAllocateOnAnyHost.
+// The default 0.8 is sized to pt-vms.slice's own MemoryHigh=80%; it is a
+// defensible round number, NOT an arithmetic identity. The slice also carries
+// CH RSS (~30-50 MiB/VM), guest page tables, virtiofsd and its virtio-fs page
+// cache (launchVirtiofsd puts virtiofsd in the same slice), none of which
+// ram_allocated_mb counts, so real slice usage at full accounted packing sits
+// above 80%. It is strictly better than 1.0; tighten it from measurement, not
+// from arithmetic. Note initLaunchMode() (cgroup.go) disables per-VM cgroup
+// isolation entirely when systemd-run is missing or pt-vms.slice is not loaded,
+// so on such hosts this reserve is the only memory defence and stands alone.
+export const ramAllocRatio = (): number => cfgNumber(K.RAM_ALLOC_RATIO);
+
 // One atomic "find a host with room, allocate on it" attempt. Picks via a
 // weighted-random lottery on absolute free RAM — a 100 GB-free host is ~10×
 // more likely to win than a 10 GB-free host, but both get traffic. A pure
@@ -175,7 +191,14 @@ async function tryAllocateOnAnyHost(
       SELECT id FROM ${hosts}
       WHERE state = 'ready'
         AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
-        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
+        -- RAM reserve (NEW placement only. scheduleOnHost / reserveCapacity are
+        -- pinned to an existing host and MUST NOT be blocked here, or /start and
+        -- /resume of an already-stopped box would fail on a host packed above the
+        -- reserve line). ram_allocated_mb counts DECLARED guest RAM only; the slice
+        -- also carries CH RSS (~30-50 MiB/VM), page tables (~0.2%), virtiofsd and
+        -- its virtio-fs page cache, so the real slice footprint runs above the
+        -- accounted number. This keeps a margin under pt-vms.slice's MemoryHigh/Max.
+        AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
         AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
         AND (gpu_total - gpu_allocated) >= ${gpus}
         AND ${datacenters ? sql`region = ANY(ARRAY[${sql.join(datacenters.map((d) => sql`${d}`), sql`, `)}]::text[])` : sql`true`}
@@ -267,7 +290,9 @@ async function tryAllocateOnAnyHost(
            gpu_allocated     = gpu_allocated     + ${gpus}
      WHERE id IN (SELECT id FROM cand)
        AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated)         >= ${req.cpu}
-       AND (ram_total_mb - ram_allocated_mb)   >= ${req.ramMb}
+       -- Atomic re-check; must mirror the cand WHERE reserve exactly, otherwise
+       -- two concurrent allocations could both slip past the ratio ceiling.
+       AND (ram_total_mb * ${ramAllocRatio()}::float8 - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated)         >= ${gpus}
      RETURNING id
@@ -346,6 +371,10 @@ export async function scheduleOnHost(hostId: string, req: { cpu: number; ramMb: 
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
        AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
+       -- Raw ceiling on purpose: NO ram_alloc_ratio reserve here. This places
+       -- onto a NAMED host the caller already chose (warm pool, migrate target),
+       -- not a free choice among hosts, so the new-placement reserve must not
+       -- block it. The reserve bounds where NEW work is offered, not this path.
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}
@@ -379,6 +408,12 @@ export async function reserveCapacity(hostId: string, req: { cpu: number; ramMb:
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
        AND (cpu_total * ${cpuAllocRatio()} - cpu_allocated) >= ${req.cpu}
+       -- Raw ceiling on purpose: NO ram_alloc_ratio reserve here. reserveCapacity
+       -- backs /start, /resize, /clone and /fork of a sandbox already pinned to
+       -- this host; applying the reserve would 503 "host saturated" on existing
+       -- customer boxes the moment a host crossed the reserve line, and /start
+       -- has no migrate fallback. The reserve bounds GROWTH (new placement), not
+       -- peak; pt-vms.slice MemoryMax stays the backstop for this path.
        AND (ram_total_mb - ram_allocated_mb) >= ${req.ramMb}
        AND (disk_total_gb - disk_allocated_gb) >= ${req.diskGb}
        AND (gpu_total - gpu_allocated) >= ${gpus}

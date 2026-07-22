@@ -69,6 +69,14 @@ func sweepOrphanCH() {
 		if tracked {
 			continue
 		}
+		// Held for re-adoption: recovery proved this hypervisor is alive, its
+		// probe just failed. Killing it here is exactly the bug this check
+		// exists to stop. Adoption and escalation both live in the retry loop
+		// (recovery_pending.go), never here.
+		if isPendingRecovery(sandboxID) {
+			log.Printf("[host-agent] sweepOrphanCH: sparing pid=%s sbx=%s (recovery pending)", pid, sandboxID)
+			continue
+		}
 		// Not in DB / not recovered — reap it.
 		log.Printf("[host-agent] sweepOrphanCH: killing pid=%s sbx=%s (not tracked)", pid, sandboxID)
 		if p, err := strconv.Atoi(pid); err == nil {

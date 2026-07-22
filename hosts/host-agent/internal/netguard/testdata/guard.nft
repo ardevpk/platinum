@@ -1,0 +1,14 @@
+table inet platinum_filter {
+	chain guard {
+		type filter hook forward priority -10; policy accept;
+		ip daddr 169.254.0.0/16 counter drop
+		ip6 daddr fe80::/10 counter drop
+		ip6 daddr 64:ff9b::/96 counter drop
+		ip6 daddr 2002:a9fe::/32 counter drop
+		ip6 daddr fd00:ec2::/64 counter drop
+		ip daddr 192.0.0.192/32 counter drop
+		ip daddr 127.0.0.0/8 counter drop
+		ct state established,related accept
+		ip saddr 10.42.0.0/16 ip daddr 203.0.113.0/24 counter drop
+	}
+}

@@ -12,6 +12,7 @@ import { enqueueHostCommand } from '../hostCommandPolicy';
 import { desiredSnapshotNames } from '../seedBaker';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
+import { cgroupIsolationCordon } from './cgroupIsolation';
 import { getAdminOrgId } from '../auth';
 
 const RegisterBody = z.object({
@@ -193,6 +194,22 @@ const HeartbeatBody = z.object({
   // (S3 CAS pull on target) vs. fall back to sandbox.transfer (rsync from
   // source). False = legacy host or S3 unconfigured → rsync only.
   s3Configured: z.boolean().optional(),
+  // Per-VM cgroup isolation state, reported by the host-agent on the 30s
+  // branch of its heartbeat. TRI-STATE, same discipline as runtimeReady
+  // above: ABSENT = UNKNOWN (an older agent that predates this field), NOT
+  // degraded. Anything that renders falsy-as-degraded would light the whole
+  // fleet red during a roll.
+  //   vmSlice=false  → CH runs with no MemoryMax/CPUQuota and inherits
+  //                    system.slice/platinum-host-agent.service.
+  //   everDegraded / uncappedVMs are sticky: scopes are assigned at spawn and
+  //   never re-parented, so VMs launched in a degraded window stay uncapped.
+  cgroupIsolation: z.object({
+    vmSlice:      z.boolean(),
+    buildSlice:   z.boolean(),
+    reason:       z.string().max(200),
+    everDegraded: z.boolean().optional(),
+    uncappedVMs:  z.number().int().nonnegative().optional(),
+  }).optional(),
   // In-place upgrade path for `family` — host-agent stamps every
   // heartbeat so a host that registered before the column existed
   // populates hosts.family on its next tick without operator action.
@@ -547,11 +564,44 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined) {
+    if (body.cpuUsedPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.cpuModel !== undefined || body.cgroupIsolation !== undefined) {
       const [cur] = await db.select({ md: hosts.metadata }).from(hosts).where(eq(hosts.id, id)).limit(1);
       const md: any = { ...(cur?.md ?? {}) };
       if (body.s3Configured !== undefined) md.s3Configured = body.s3Configured;
       if (body.cpuModel     !== undefined) md.cpuModel     = body.cpuModel;
+      // Per-VM cgroup isolation. Recorded always; enforced only when
+      // PT_REQUIRE_CGROUP_ISOLATION=1 (default off: report first, flip the CP
+      // env var after a day of fleet data — flipping back needs no host touch).
+      if (body.cgroupIsolation !== undefined) {
+        md.cgroupIsolation   = body.cgroupIsolation;
+        md.cgroupIsolationAt = new Date().toISOString();
+      }
+      const cgDecision = cgroupIsolationCordon(
+        md, body.cgroupIsolation, process.env.PT_REQUIRE_CGROUP_ISOLATION === '1',
+      );
+      for (const [k, v] of Object.entries(cgDecision.patch)) md[k] = v;
+      for (const k of cgDecision.strip) delete md[k];
+      if (cgDecision.event) {
+        const iso = body.cgroupIsolation!;
+        const { recordHostEvent } = await import('../hostEvents');
+        recordHostEvent(cgDecision.event === 'cordon'
+          ? {
+              hostId: id,
+              kind: 'cgroup_isolation_degraded',
+              severity: 'error',
+              message: `per-VM cgroup isolation unavailable (${iso.reason}): cordoned, no new placement`,
+              context: { reason: iso.reason, uncappedVMs: iso.uncappedVMs ?? null },
+              dedupeWithinMinutes: 60,
+            }
+          : {
+              hostId: id,
+              kind: 'host_uncordoned',
+              severity: 'info',
+              message: 'per-VM cgroup isolation restored: cordon cleared',
+              context: { reason: 'cgroup_isolation' },
+              dedupeWithinMinutes: 60,
+            });
+      }
       if (body.cpuUsedPct  !== undefined) md.cpu_used_pct  = Math.round(body.cpuUsedPct  * 10) / 10;
       if (body.cpuStealPct !== undefined) md.cpu_steal_pct = Math.round(body.cpuStealPct * 10) / 10;
       if (body.loadAvg1    !== undefined) md.load1         = Math.round(body.loadAvg1    * 100) / 100;
