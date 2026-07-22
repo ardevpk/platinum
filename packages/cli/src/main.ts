@@ -25,6 +25,8 @@ import { regionsCommand } from './commands/regions';
 import { appCommand } from './commands/app';
 import { keyCommand } from './commands/key';
 import { webhookCommand } from './commands/webhook';
+import { billingCommand } from './commands/billing';
+import { auditCommand } from './commands/audit';
 import { apiCommand } from './commands/api';
 import { mcpCommand } from './commands/mcp';
 import { openCommand } from './commands/open';
@@ -47,6 +49,8 @@ const main = defineCommand({
     app: appCommand,
     key: keyCommand,
     webhook: webhookCommand,
+    billing: billingCommand,
+    audit: auditCommand,
     api: apiCommand,
     mcp: mcpCommand,
     open: openCommand,

@@ -93,7 +93,7 @@ sbx.revoke_expose_token(token, reason="leaked in a screenshot")
 ```
 
 ```bash
-# no CLI command — use: pt api POST /v1/sandboxes/<id>/expose/revoke -d '{"token":"…"}'
+pt sandbox revoke $ID "<the t= value>" --reason "leaked in a screenshot"
 ```
 
 ```curl
@@ -115,7 +115,7 @@ sbx.unexpose(8000)
 ```
 
 ```bash
-# no CLI command — use: pt api DELETE /v1/sandboxes/<id>/expose/8000
+pt sandbox unexpose $ID 8000
 ```
 
 ```curl
@@ -138,7 +138,9 @@ sbx.set_egress_policy("allow", ["10.0.0.0/8", "169.254.169.254/32"])
 ```
 
 ```bash
-# no CLI command — use: pt api POST /v1/sandboxes/<id>/egress-policy
+pt sandbox egress $ID --mode allow --cidrs 10.0.0.0/8,169.254.169.254/32
+# clear it (allow all outbound again):
+pt sandbox egress-clear $ID
 ```
 
 ```curl

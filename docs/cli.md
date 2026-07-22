@@ -83,10 +83,12 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 | `pt sandbox create [-t tpl] [--name n] [--cpu N] [--ram MB] [--disk GB] [--region r] [--env K=V,K2=V2] [--no-wait] [--timeout s]` | Create and wait until `running` (default timeout 120 s). No `-t` → auto-picks a ready template in your org (prefers `pt-base`). |
 | `pt sandbox list [--state s] [--limit n]` | List sandboxes (default 50). `ls` works too. |
 | `pt sandbox get <id>` | Show one sandbox. |
+| `pt sandbox rename <id> <name>` | Rename a sandbox. `--clear` removes the name. |
 | `pt sandbox wait <id> [--state s] [--timeout sec]` | Block until a state (default `running`, 120 s). Stops early on failure states. |
 | `pt sandbox metrics <id>` | Live CPU / memory / disk. |
 | `pt sandbox resize <id> [--cpu N] [--ram MB] [--disk GB]` | Resize a stopped sandbox. |
 | `pt sandbox stop\|start\|pause\|resume <id>` | Lifecycle transitions. |
+| `pt sandbox archive <id>` | Archive a stopped sandbox to cold storage. `start` restores it. |
 | `pt sandbox rm <id>` | Delete (`delete` works too). |
 
 ### Run commands and move files
@@ -94,10 +96,19 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 | Command | What it does |
 |---|---|
 | `pt sandbox exec <id> '<cmd>'` | Run a command and wait (default timeout 30 s). Prints output and exits with the command's exit code. To keep a process alive after `exec` returns, start it with `setsid`. |
+| `pt sandbox run-code <id> '<code>' [--lang python] [--file f]` | Run a code snippet in one call. `lang` is `python` (default), `node`, `bash`, or `sh`. Reads `--file` or stdin when no code arg. Exits with the code's exit code. |
 | `pt sandbox ssh <id>` | Open an interactive shell in the sandbox (`shell` works too). A PTY over the API's auth channel — no port 22, no SSH keys, no network exposure. Ctrl-D or `exit` to leave. Pipe stdin to script it: `echo 'ls -la' \| pt sandbox ssh <id>`. |
 | `pt sandbox cp ./local <id>:/path` | Copy a file in. Copy out with `pt sandbox cp <id>:/path ./local`. |
 | `pt sandbox fs ls\|read\|write\|rm\|mkdir\|stat <id> <path>` | Filesystem operations. `write` reads stdin (or `--from <file>`). `rm -r` recurses. |
+| `pt sandbox fs find <id> <glob> [--path p] [--max n]` | Find files by name glob. |
+| `pt sandbox fs grep <id> <pattern> [--path p] [--max n]` | Search file contents (`file:line:content` per match). |
+| `pt sandbox fs replace <id> <find> <replace> [--path p] [--glob g]` | Regex find/replace across files. |
+| `pt sandbox fs watch <id> [path] [--interval ms] [--max-seconds s]` | Stream file-change events (SSE). Ends after `--max-seconds` (default 300). |
 | `pt sandbox expose <id> <port>` | Expose a port and print its preview URL (signed unless exposed publicly). |
+| `pt sandbox unexpose <id> <port>` | Remove a port exposure. Kills every token minted for it. |
+| `pt sandbox revoke <id> <token> [--reason r]` | Revoke one preview token. The exposure stays up. |
+| `pt sandbox egress <id> --mode allow\|deny [--cidrs c1,c2]` | Set the outbound network policy. `allow` = allowlist, `deny` = denylist. |
+| `pt sandbox egress-clear <id>` | Clear the egress policy — allow all outbound. |
 | `pt sandbox open <id> [port]` | Open a port URL in the browser (exposes it first when a port is given). |
 
 ### Snapshot and clone
@@ -106,8 +117,12 @@ See [Sandboxes](sandboxes.md), [Exec](exec.md), [Filesystem](filesystem.md), [Sn
 |---|---|
 | `pt sandbox snapshot <id>` | Point-in-time disk snapshot of a running sandbox. |
 | `pt sandbox snapshots <id>` | List its snapshots. |
+| `pt sandbox snapshot-rm <id> <snap>` | Delete one snapshot. |
+| `pt sandbox restore <id> [--snapshot id] [--no-wait] [--timeout s]` | Roll a sandbox back to a snapshot (latest by default). Waits for `running`. |
 | `pt sandbox fork <id>` | Fork a running sandbox into a new one. |
 | `pt sandbox clone <id> [--snapshot id]` | New sandbox from the latest (or a given) snapshot. |
+| `pt sandbox backup <id>` | Back up a running sandbox's filesystem off-host. |
+| `pt sandbox restore-from-backup <id>` | Cold-boot the sandbox from its latest backup. |
 
 ## Build templates
 
@@ -118,6 +133,7 @@ See [Templates](templates.md).
 | `pt template build <name> --image <ref> [--entrypoint cmd]` | Build from an image. |
 | `pt template build <name> --repo <url> [--ref r] [--subdir d] [--dockerfile f] [--token t]` | Build from a git repo's Dockerfile. Requires the **apps** feature for your org. |
 | `pt template list` / `get <id>` | List / show templates. |
+| `pt template update <id> [--version v] [--cpu N] [--ram MB] [--disk GB] [--entrypoint cmd]` | Update version or sandbox defaults. Rebuild to change the image. |
 | `pt template rm <id>` | Delete. |
 
 Build flags: `--cpu`, `--ram`, and `--disk` set the template's sandbox defaults. `--size-mb` caps the rootfs. `--region` pins the build. `--wait` blocks until ready (`--timeout`, default 1800 s).
@@ -128,7 +144,9 @@ Build flags: `--cpu`, `--ram`, and `--disk` set the template's sandbox defaults.
 
 | Command | What it does |
 |---|---|
-| `pt volume create --size <GB>` | Create a volume. |
+| `pt volume create --size <GB> [--mount-path p] [--sandbox id] [--host id]` | Create a volume. Pin to a sandbox (hot-attaches if running) or a host. |
+| `pt volume attach <id> --sandbox <id> [--mount-path p]` | Attach a volume to a running sandbox on the same host. |
+| `pt volume detach <id>` | Detach a volume from its sandbox. |
 | `pt volume list` / `get <id>` / `rm <id>` | List / show / delete. |
 
 ## Deploy apps
@@ -156,8 +174,24 @@ See [API keys](api-keys.md) and [Webhooks](webhooks.md).
 | `pt key scopes` | Available scopes + presets. |
 | `pt key list` / `rm <id>` | List / revoke. |
 | `pt webhook create --url https://… [--events a,b]` | Add an endpoint — the signing secret prints **once**. Default events `*`. |
+| `pt webhook update <id> [--enable\|--disable] [--url u] [--events a,b]` | Pause/resume, or change the url or events. |
 | `pt webhook test <id>` | Send a test event. |
+| `pt webhook deliveries <id> [--status s]` | List delivery attempts. Filter by status (`failed`, `dead_letter`, …). |
+| `pt webhook retry <id> <deliveryId>` | Retry one failed or dead-letter delivery. |
 | `pt webhook list` / `rm <id>` | List / delete. |
+
+## View billing and audit
+
+See [Billing](billing.md) and [Audit log](audit.md). Both read org-scoped data. Limits and the audit log are owner/admin only.
+
+| Command | What it does |
+|---|---|
+| `pt billing account` | Show the org account — plan, credits, status. |
+| `pt billing usage` | Current billing-period usage. |
+| `pt billing ledger [--limit n]` | Credit ledger entries — top-ups and charges. |
+| `pt billing limits` | Show usage limits. |
+| `pt billing limits [--limit USD] [--alert USD]` | Set the monthly limit or alert threshold. Empty string clears one. |
+| `pt audit list [--action prefix] [--actor id] [--status s] [--limit n]` | List audit-log events (owner/admin only). Filter by action prefix, actor, or status. |
 
 ## Wire up an AI agent
 

@@ -148,6 +148,45 @@ const exec = defineCommand({
   }),
 });
 
+// One-call interpreter. Code comes from a positional arg, --file, or stdin.
+// Response is flat: { stdout, stderr, exit_code, duration_ms, lang }.
+const runCode = defineCommand({
+  meta: { name: 'run-code', description: 'Run a code snippet in one call (python/node/bash/sh).' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Sandbox id' },
+    code: { type: 'positional', required: false, description: 'Code to run (or use --file / stdin)' },
+    lang: { type: 'string', description: 'python (default), node, bash, or sh' },
+    file: { type: 'string', description: 'Read code from a local file' },
+  },
+  run: handler(async (ctx, args) => {
+    let code = args.code as string | undefined;
+    if (args.file) code = readFileSync(String(args.file), 'utf8');
+    else if (code === undefined || code === '-') code = readFileSync(0, 'utf8');   // fd 0 = stdin
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/run-code`, { code, lang: (args.lang as string) || 'python' });
+    if (ctx.output !== 'table') return render(r, ctx.output);
+    if (r.stdout) process.stdout.write(r.stdout);
+    if (r.stderr) process.stderr.write(r.stderr);
+    process.exit(typeof r.exit_code === 'number' ? r.exit_code : 0);
+  }),
+});
+
+const rename = defineCommand({
+  meta: { name: 'rename', description: 'Rename a sandbox (--clear removes the name).' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true, description: 'Sandbox id' },
+    name: { type: 'positional', required: false, description: 'New name' },
+    clear: { type: 'boolean', description: 'Clear the name instead of setting it' },
+  },
+  run: handler(async (ctx, args) => {
+    if (!args.clear && !args.name) throw new CliError('nothing to rename to', 'pass a name, or --clear to remove it');
+    const r = await ctx.client.patch(`/v1/sandboxes/${args.id}`, { name: args.clear ? null : String(args.name) });
+    note(ctx, paint.green('✓') + ` renamed ${args.id}${args.clear ? ' (cleared)' : ` → ${args.name}`}`);
+    render(r, ctx.output);
+  }),
+});
+
 const waitCmd = defineCommand({
   meta: { name: 'wait', description: 'Block until a sandbox reaches a state.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, state: { type: 'string', description: 'Target state (default running)' }, timeout: { type: 'string', description: 'Seconds (default 120)' } },
@@ -189,6 +228,32 @@ const open = defineCommand({
     if (!url) throw new CliError('no exposed URL on this sandbox', 'pass a port: `pt sandbox open <id> <port>`');
     note(ctx, paint.dim('opening ') + url);
     openUrl(url);
+  }),
+});
+
+const unexpose = defineCommand({
+  meta: { name: 'unexpose', description: 'Remove a port exposure (kills every token minted for it).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, port: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    await ctx.client.del(`/v1/sandboxes/${args.id}/expose/${args.port}`);
+    note(ctx, paint.green('✓') + ` unexposed port ${args.port} on ${args.id}`);
+  }),
+});
+
+// Revoke one leaked preview token without tearing down the exposure.
+const revoke = defineCommand({
+  meta: { name: 'revoke', description: 'Revoke one preview token (the exposure stays up).' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    token: { type: 'positional', required: true, description: 'The t= value to revoke' },
+    reason: { type: 'string', description: 'Audit reason' },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = { token: String(args.token) };
+    if (args.reason) body.reason = args.reason;
+    await ctx.client.post(`/v1/sandboxes/${args.id}/expose/revoke`, body);
+    note(ctx, paint.green('✓') + ' token revoked');
   }),
 });
 
@@ -271,9 +336,99 @@ const fsStat = defineCommand({
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, path: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/files/stat`, { path: args.path }), ctx.output)),
 });
+const fsFind = defineCommand({
+  meta: { name: 'find', description: 'Find files by name glob in a sandbox.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    pattern: { type: 'positional', required: true, description: "Filename glob, e.g. '*.py'" },
+    path: { type: 'string', description: 'Root path (default /workspace)' },
+    max: { type: 'string', description: 'Result cap (default 500, max 5000)' },
+  },
+  run: handler(async (ctx, args) => {
+    const q: Record<string, unknown> = { path: args.path || '/workspace', pattern: args.pattern };
+    if (args.max) q.max = args.max;
+    render(await ctx.client.get(`/v1/sandboxes/${args.id}/files/find`, q), ctx.output);
+  }),
+});
+const fsGrep = defineCommand({
+  meta: { name: 'grep', description: 'Search file contents in a sandbox (one file:line:content per match).' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    pattern: { type: 'positional', required: true, description: 'Text/regex to search for' },
+    path: { type: 'string', description: 'Root path (default /workspace)' },
+    max: { type: 'string', description: 'Result cap (default 500, max 5000)' },
+  },
+  run: handler(async (ctx, args) => {
+    const q: Record<string, unknown> = { path: args.path || '/workspace', pattern: args.pattern };
+    if (args.max) q.max = args.max;
+    render(await ctx.client.get(`/v1/sandboxes/${args.id}/files/grep`, q), ctx.output);
+  }),
+});
+const fsReplace = defineCommand({
+  meta: { name: 'replace', description: 'Regex find/replace across files in a sandbox.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    find: { type: 'positional', required: true, description: 'Regex to match (escape metachars)' },
+    replace: { type: 'positional', required: true, description: 'Replacement text' },
+    path: { type: 'string', description: 'Root path (default /workspace)' },
+    glob: { type: 'string', description: "Limit to files matching a glob, e.g. '*.py'" },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = { path: args.path || '/workspace', find: String(args.find), replace: String(args.replace) };
+    if (args.glob) body.glob = args.glob;
+    render(await ctx.client.post(`/v1/sandboxes/${args.id}/files/replace`, body), ctx.output);
+  }),
+});
+
+// Stream file-change events over Server-Sent Events. Consumes the raw fetch
+// body (the client streams), parsing `event:`/`data:` frames. `ready` fires
+// once at the baseline; `change` frames carry { ts, type, path }.
+const fsWatch = defineCommand({
+  meta: { name: 'watch', description: 'Stream file-change events under a path (SSE, ends after --max-seconds).' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    path: { type: 'positional', required: false, description: 'Path to watch (default /workspace)' },
+    interval: { type: 'string', description: 'Poll interval ms 500–10000 (default 1000)' },
+    'max-seconds': { type: 'string', description: 'Stream lifetime 5–3600 (default 300)' },
+  },
+  run: handler(async (ctx, args) => {
+    const q = new URLSearchParams({ path: String(args.path || '/workspace'), max_seconds: String(args['max-seconds'] || 300) });
+    if (args.interval) q.set('interval_ms', String(args.interval));
+    const res = await fetch(`${ctx.apiUrl}/v1/sandboxes/${args.id}/files/watch?${q}`, {
+      headers: { authorization: `Bearer ${ctx.token}`, accept: 'text/event-stream' },
+    });
+    if (!res.ok || !res.body) throw new CliError(`watch failed: HTTP ${res.status} ${res.statusText}`, 'the sandbox must be running');
+    const safeParse = (s: string): any => { try { return JSON.parse(s); } catch { return s; } };
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i: number;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const block = buf.slice(0, i); buf = buf.slice(i + 2);
+        let event = 'message', data = '';
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim();
+          else if (line.startsWith('data:')) data += line.slice(5).trim();
+        }
+        if (ctx.output !== 'table') { process.stdout.write(JSON.stringify({ event, data: safeParse(data) }) + '\n'); continue; }
+        if (event === 'ready') { note(ctx, paint.dim(`watching ${args.path || '/workspace'} …`)); continue; }
+        if (event === 'change') { const d = safeParse(data); process.stdout.write(`${d?.type || 'change'}\t${d?.path || ''}\n`); }
+      }
+    }
+  }),
+});
+
 const fsCmd = defineCommand({
-  meta: { name: 'fs', description: 'Browse + edit a sandbox filesystem (ls/read/write/rm/mkdir/stat).' },
-  subCommands: { ls: fsLs, read: fsRead, write: fsWrite, rm: fsRm, mkdir: fsMkdir, stat: fsStat },
+  meta: { name: 'fs', description: 'Browse + edit a sandbox filesystem (ls/read/write/rm/mkdir/stat/find/grep/replace/watch).' },
+  subCommands: { ls: fsLs, read: fsRead, write: fsWrite, rm: fsRm, mkdir: fsMkdir, stat: fsStat, find: fsFind, grep: fsGrep, replace: fsReplace, watch: fsWatch },
 });
 
 // ── snapshot / fork / clone ────────────────────────────────────────────────
@@ -291,6 +446,49 @@ const snapshots = defineCommand({
   meta: { name: 'snapshots', description: 'List a sandbox\'s snapshots.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
   run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/sandboxes/${args.id}/snapshots`), ctx.output)),
+});
+const snapshotRm = defineCommand({
+  meta: { name: 'snapshot-rm', description: 'Delete one snapshot of a sandbox.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, snapshot: { type: 'positional', required: true, description: 'Snapshot id' } },
+  run: handler(async (ctx, args) => {
+    await ctx.client.del(`/v1/sandboxes/${args.id}/snapshots/${args.snapshot}`);
+    note(ctx, paint.green('✓') + ` deleted snapshot ${args.snapshot}`);
+  }),
+});
+const restore = defineCommand({
+  meta: { name: 'restore', description: 'Roll a sandbox back to a snapshot (latest unless --snapshot); waits for running.' },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    snapshot: { type: 'string', description: 'Snapshot id (default: latest)' },
+    'no-wait': { type: 'boolean', description: 'Return immediately, do not wait for running' },
+    timeout: { type: 'string', description: 'Wait timeout seconds (default 120)' },
+  },
+  run: handler(async (ctx, args) => {
+    const sp = spinner('restoring');
+    let r = await ctx.client.post(`/v1/sandboxes/${args.id}/restore`, args.snapshot ? { snapshot_id: args.snapshot } : {}).finally(() => sp.stop());
+    note(ctx, paint.green('✓') + ` restore started for ${args.id}`);
+    if (!args['no-wait']) r = await waitFor(ctx, String(args.id), 'running', Number(args.timeout || 120) * 1000);
+    render(r, ctx.output);
+  }),
+});
+const backup = defineCommand({
+  meta: { name: 'backup', description: "Back up a running sandbox's filesystem off-host (runs in the background)." },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/backup`, {});
+    note(ctx, paint.green('✓') + ` backup started for ${args.id}`);
+    render(r, ctx.output);
+  }),
+});
+const restoreFromBackup = defineCommand({
+  meta: { name: 'restore-from-backup', description: 'Cold-boot a sandbox from its latest off-host backup.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    const r = await ctx.client.post(`/v1/sandboxes/${args.id}/restore-from-backup`, {});
+    note(ctx, paint.green('✓') + ` restore-from-backup started for ${args.id}`);
+    render(r, ctx.output);
+  }),
 });
 const fork = defineCommand({
   meta: { name: 'fork', description: 'Fork a running sandbox into a new one (snapshot + restore).' },
@@ -370,6 +568,15 @@ const egress = defineCommand({
     if (mode !== 'allow' && mode !== 'deny') throw new CliError(`invalid mode '${mode}'`, 'use --mode allow or --mode deny');
     const cidrs = args.cidrs ? String(args.cidrs).split(',').map((s) => s.trim()).filter(Boolean) : [];
     render(await ctx.client.post(`/v1/sandboxes/${args.id}/egress-policy`, { mode, cidrs }), ctx.output);
+  }),
+});
+
+// Clear the policy — allow all outbound again (mode=allow, empty allowlist).
+const egressClear = defineCommand({
+  meta: { name: 'egress-clear', description: "Clear a sandbox's egress policy (allow all outbound)." },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
+  run: handler(async (ctx, args) => {
+    render(await ctx.client.post(`/v1/sandboxes/${args.id}/egress-policy`, { mode: 'allow', cidrs: [] }), ctx.output);
   }),
 });
 
@@ -459,11 +666,14 @@ const ssh = defineCommand({
 export const sandboxCommand = defineCommand({
   meta: { name: 'sandbox', description: 'Create and manage sandboxes.' },
   subCommands: {
-    list, ls: list, get, create, exec, ssh, shell: ssh, wait: waitCmd, expose, open,
+    list, ls: list, get, create, rename, exec, 'run-code': runCode, ssh, shell: ssh, wait: waitCmd,
+    expose, unexpose, revoke, open,
     cp, fs: fsCmd,
-    snapshot, snapshots, fork, clone, resize, metrics, egress,
+    snapshot, snapshots, 'snapshot-rm': snapshotRm, restore, backup, 'restore-from-backup': restoreFromBackup,
+    fork, clone, resize, metrics, egress, 'egress-clear': egressClear,
     stop: lifecycle('stop', 'stop', 'stopped'), start: lifecycle('start', 'start', 'started'),
     pause: lifecycle('pause', 'pause', 'paused'), resume: lifecycle('resume', 'resume', 'resumed'),
+    archive: lifecycle('archive', 'archive', 'archived'),
     rm, delete: rm,
   },
 });

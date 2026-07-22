@@ -107,7 +107,9 @@ sbx.files.replace("/workspace", "TODO", "DONE", glob="*.py")
 ```
 
 ```bash
-# no CLI command — use `pt api` with the REST paths below
+pt sandbox fs find $ID '*.py' --path /workspace
+pt sandbox fs grep $ID TODO --path /workspace
+pt sandbox fs replace $ID TODO DONE --path /workspace --glob '*.py'
 ```
 
 ```curl
@@ -138,7 +140,7 @@ for ev in sbx.files.watch("/workspace", max_seconds=300):
 ```
 
 ```bash
-# no CLI command — use `pt api` or the raw SSE call below
+pt sandbox fs watch $ID /workspace --max-seconds 300
 ```
 
 ```curl

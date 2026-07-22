@@ -94,6 +94,30 @@ const build = defineCommand({
   }),
 });
 
+// PATCH metadata only — the image + rootfs are baked in (rebuild to change them).
+const update = defineCommand({
+  meta: { name: 'update', description: "Update a template's version or sandbox defaults (rebuild to change the image)." },
+  args: {
+    ...GLOBAL_ARGS,
+    id: { type: 'positional', required: true },
+    version: { type: 'string', description: 'New version string' },
+    cpu: { type: 'string', description: 'Default vCPUs' },
+    ram: { type: 'string', description: 'Default RAM in MB' },
+    disk: { type: 'string', description: 'Default disk in GB' },
+    entrypoint: { type: 'string', description: 'Override entrypoint' },
+  },
+  run: handler(async (ctx, args) => {
+    const body: Record<string, unknown> = {};
+    if (args.version) body.version = args.version;
+    if (args.cpu) body.default_cpu = Number(args.cpu);
+    if (args.ram) body.default_ram_mb = Number(args.ram);
+    if (args.disk) body.default_disk_gb = Number(args.disk);
+    if (args.entrypoint) body.entrypoint = args.entrypoint;
+    if (!Object.keys(body).length) throw new CliError('nothing to update', 'pass --version, --cpu, --ram, --disk, or --entrypoint');
+    render(await ctx.client.patch(`/v1/templates/${args.id}`, body), ctx.output);
+  }),
+});
+
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a template.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
@@ -102,5 +126,5 @@ const rm = defineCommand({
 
 export const templateCommand = defineCommand({
   meta: { name: 'template', description: 'Build and manage VM templates.' },
-  subCommands: { list, ls: list, get, build, rm, delete: rm },
+  subCommands: { list, ls: list, get, build, update, rm, delete: rm },
 });

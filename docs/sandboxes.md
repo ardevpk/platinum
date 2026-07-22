@@ -146,7 +146,9 @@ sbx.rename("ci-runner-2")
 ```
 
 ```bash
-# no CLI command — use: pt api PATCH /v1/sandboxes/<id> -d '{"name":"ci-runner-2"}'
+pt sandbox rename $SBX ci-runner-2
+# clear the name:
+pt sandbox rename $SBX --clear
 ```
 
 ```curl
@@ -212,7 +214,7 @@ sbx.archive()
 ```
 
 ```bash
-# no CLI command — use: pt api POST /v1/sandboxes/<id>/archive
+pt sandbox archive $SBX
 ```
 
 ```curl

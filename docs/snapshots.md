@@ -35,8 +35,8 @@ sbx.delete_snapshot(snap["id"])
 ```bash
 pt sandbox snapshot $SBX
 pt sandbox snapshots $SBX
-# no CLI command for restore — use: pt api POST /v1/sandboxes/$SBX/restore -d '{"snapshot_id":"snap_…"}'
-# no CLI command for snapshot delete — use: pt api DELETE /v1/sandboxes/$SBX/snapshots/snap_…
+pt sandbox restore $SBX --snapshot snap_…
+pt sandbox snapshot-rm $SBX snap_…
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/snapshot" -H "Authorization: Bearer $PT_TOKEN"
@@ -95,8 +95,8 @@ b = sbx.backup()
 r = sbx.restore_from_backup()
 ```
 ```bash
-# no CLI command for backup — use: pt api POST /v1/sandboxes/$SBX/backup
-# no CLI command for restore-from-backup — use: pt api POST /v1/sandboxes/$SBX/restore-from-backup
+pt sandbox backup $SBX
+pt sandbox restore-from-backup $SBX
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/backup" -H "Authorization: Bearer $PT_TOKEN"

@@ -90,7 +90,7 @@ The image and rootfs are baked in. To change them, rebuild. `PATCH` updates the 
 ```
 
 ```bash
-# no CLI command — use pt api PATCH /v1/templates/tpl_01K… -d '{"version":"1.1.0"}'
+pt template update tpl_01K… --version 1.1.0 --ram 2048
 ```
 
 ```curl
