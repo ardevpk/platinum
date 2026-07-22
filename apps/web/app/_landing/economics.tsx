@@ -183,13 +183,10 @@ export default function Economics() {
           <div className="pt-3 text-[11.5px]" style={{ color: 'var(--pt-400)' }}>
             Platinum rates: <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0168</span> vCPU·hr
             · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.0054</span> GB RAM·hr
-            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.026</span> GB disk·mo
-            — billed by the second, prepaid credits.
+            · <span className="tabular-nums" style={{ color: 'var(--pt-200)' }}>$0.026</span> GB disk·mo, billed by the second.
           </div>
           <div className="pt-2 text-[10.5px]" style={{ color: 'var(--pt-500)' }}>
-            Published per-unit list rates · on-demand · Jul 2026 · disk persists the full month, included where a vendor doesn't meter it ·
-            AWS = Lambda MicroVMs (us-east-1, ARM; snapshot fees excluded) · Vercel Sandbox = active-CPU billing shown at full utilization ·
-            Fly = Sprites
+            Published list rates · on-demand · Jul 2026. AWS = Lambda microVMs, Vercel = Sandbox, Fly = Sprites.
           </div>
         </div>
       </div>
