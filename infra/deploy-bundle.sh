@@ -151,7 +151,11 @@ if [ -z "\$PT_DBURL" ]; then
   PT_DBURL=\$(grep -m1 '^DATABASE_URL=' /etc/platinum.env | cut -d= -f2- | tr -d '"')
 fi
 if [ -z "\$PT_DBURL" ]; then echo "FATAL: cannot resolve DATABASE_URL for migrate" >&2; exit 1; fi
-( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" /root/.bun/bin/bun src/db/migrate.ts )
+# PT_MIGRATE_LOCK_TIMEOUT bounds how long a migration WAITS for a lock before
+# aborting the deploy (before the swap, with the batch rolled back). Raise it for
+# a known-heavy migration without editing this script:
+#   PT_MIGRATE_LOCK_TIMEOUT=60s bash infra/deploy-bundle.sh …
+( cd /opt/platinum/apps/api && DATABASE_URL="\$PT_DBURL" PT_MIGRATE_LOCK_TIMEOUT="${PT_MIGRATE_LOCK_TIMEOUT:-10s}" /root/.bun/bin/bun src/db/migrate.ts )
 
 bash /opt/platinum/infra/cp-swap.sh
 EOF

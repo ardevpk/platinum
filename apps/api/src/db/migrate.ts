@@ -29,6 +29,21 @@ if (!url) {
   process.exit(2);
 }
 
+// lock_timeout bounds how long a statement WAITS for its lock, never how long
+// it HOLDS one. It stops the migrator from parking a lock waiter behind a
+// long-running or idle-in-transaction session, because every conflicting query
+// on that table then queues behind US, mid-deploy. Deliberately NOT
+// statement_timeout: those two knobs face opposite ways, and a legitimate
+// 40-minute index build must not be killed mid-flight. Applied as a SET LOCAL
+// inside the migration transaction, see main() below.
+// Empty string counts as unset: the deploy passes the variable through
+// unconditionally.
+const LOCK_TIMEOUT = process.env.PT_MIGRATE_LOCK_TIMEOUT || '10s';
+if (!/^[0-9]+(ms|s)$/.test(LOCK_TIMEOUT)) {
+  console.error(`[migrate] PT_MIGRATE_LOCK_TIMEOUT must match /^[0-9]+(ms|s)$/, got: ${LOCK_TIMEOUT}`);
+  process.exit(2);
+}
+
 // Dedicated short-lived connection — not the app pool. max:1 so the ordered
 // migrate runs on one session; no statement_timeout so a large CREATE INDEX
 // on a populated table isn't killed mid-flight.
@@ -70,7 +85,27 @@ async function main() {
     }
   }
 
-  const db = drizzle(sql);
+  // drizzle calls client.begin() for the single transaction that wraps every
+  // pending migration (drizzle-orm/pg-core/dialect.cjs:62). Intercept it so the
+  // GUC is the first statement inside that transaction. `SET LOCAL` inside an
+  // explicit transaction is the only form a transaction pooler tolerates: a
+  // startup parameter is rejected outright (the 2026-06-18 incident, see
+  // db/client.ts) and a plain session-level SET can land on a different backend
+  // than the transaction that needs it. Do NOT hand drizzle a transaction-scoped
+  // postgres-js handle instead: scoped handles have no .begin and drizzle throws.
+  const lockBoundClient = new Proxy(sql, {
+    get(target, prop, recv) {
+      if (prop === 'begin') {
+        return (fn: any) =>
+          (target as any).begin(async (tx: any) => {
+            await tx.unsafe(`set local lock_timeout = '${LOCK_TIMEOUT}'`);
+            return fn(tx);
+          });
+      }
+      return Reflect.get(target, prop, recv);
+    },
+  });
+  const db = drizzle(lockBoundClient as any);
   await migrate(db, { migrationsFolder });
   console.log('[migrate] up to date');
 }
@@ -79,6 +114,17 @@ main()
   .then(() => sql.end({ timeout: 5 }))
   .then(() => process.exit(0))
   .catch(async (err) => {
+    if (err?.code === '55P03') {
+      console.error(
+        `[migrate] ABORTED: could not acquire a lock within ${LOCK_TIMEOUT} (55P03 lock_not_available).\n` +
+          `  Nothing was applied: the whole batch rolled back and the ledger is unchanged, so a re-run is a clean retry.\n` +
+          `  Find the blocker:\n` +
+          `    select pid, state, wait_event_type, now()-xact_start as xact_age, left(query,120)\n` +
+          `      from pg_stat_activity where state <> 'idle' or xact_start is not null order by xact_start;\n` +
+          `  Usual suspects: a psql session left idle in transaction, or autovacuum-to-prevent-wraparound.\n` +
+          `  To retry with a larger budget: PT_MIGRATE_LOCK_TIMEOUT=60s bun src/db/migrate.ts`,
+      );
+    }
     console.error('[migrate] FAILED:', err?.message ?? err);
     await sql.end({ timeout: 5 }).catch(() => {});
     process.exit(1);
