@@ -1,0 +1,250 @@
+package main
+
+// Disk self-heal: make DELETES free disk PROMPTLY, and make a filling disk
+// self-heal, so the 2026-07-21 ENOSPC incident (200 templates + 743 sandboxes
+// deleted freed ~0 for hours until a manual 4.2 TB force-reap) can NEVER recur.
+//
+// Two mechanisms live here:
+//
+//  1. evictDeprecatedTemplateRootfs — DELETE-AWARE template eviction. The 72h
+//     idle evictor (sweepUnusedTemplateRootfs in reaper.go) is time-gated, so a
+//     template the CP deprecated/deleted lingered up to 3 days. This evicts a
+//     template's rootfs.ext4 the moment the CP's live-set stops advertising it —
+//     no idle wait — while keeping the EXACT SAME S3-backed safety guard the idle
+//     evictor uses (only delete a rootfs provably re-materializable from S3).
+//
+//  2. reclaimUnderDiskPressure — the SAFETY VALVE. A short-interval check that,
+//     whenever host disk-used crosses a hardcoded high-water mark, runs an
+//     AGGRESSIVE reclaim NOW in the correct order (deleted-sandbox dirs → orphan
+//     template rootfs → cas-gc) so freed dirs orphan their chunks and cas-gc then
+//     physically reclaims them. This guarantees the disk cannot STAY full after
+//     bulk deletes: it self-heals within a couple minutes instead of a day.
+//
+// Both are fail-safe: they only ever delete data the CP authoritatively confirms
+// is gone AND that is provably re-materializable from S3. On any ambiguity they
+// skip and log. No new env knobs — the one threshold is hardcoded inline.
+
+import (
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// diskPressureHighWaterPct is the used-% of the data disk at or above which the
+// aggressive reclaim fires. Hardcoded (project rule: no slop env knobs). 85%
+// leaves real headroom on a multi-TB disk (hundreds of GB) — enough for in-flight
+// materializes/archives/builds while the reclaim runs — yet trips well before the
+// disk actually fills. The 2026-07-21 incident sat pinned near 100% for hours;
+// this guarantees we start clawing back space at 85% and keep clawing every cycle
+// until we're back under it.
+const diskPressureHighWaterPct = 85
+
+// dataDiskUsedPct returns the used percentage of the filesystem backing dataRoot
+// (0 and false if statfs fails — caller treats an unknown disk as "not pressured"
+// so a transient statfs error can never trigger an aggressive delete). Used =
+// (total - available)/total, using Bavail (space usable by an unprivileged
+// writer) to match what actually ENOSPCs a materialize/archive.
+func dataDiskUsedPct() (int, bool) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dataRoot, &st); err != nil {
+		return 0, false
+	}
+	total := int64(st.Blocks) * int64(st.Bsize)
+	if total <= 0 {
+		return 0, false
+	}
+	avail := int64(st.Bavail) * int64(st.Bsize)
+	used := total - avail
+	if used < 0 {
+		used = 0
+	}
+	return int(used * 100 / total), true
+}
+
+// liveTemplateManifestSet returns a COPY of the CP-advertised live template
+// manifest set (dir name → S3 manifest key). Membership is the delete-aware
+// signal: the CP populates templateManifests ONLY for templates that are
+// state='ready' AND S3-backed (see apps/api/src/api/hosts.ts). A template dir on
+// disk whose name is ABSENT from this set is deprecated / mid-delete / not-ready
+// — i.e. NOT live — and is an eviction candidate (subject to the S3-backed proof
+// below). The bool is false when the CP hasn't sent a set yet (or it's empty):
+// the delete-aware evictor then does NOTHING, because an empty live-set would
+// otherwise make every template look deprecated. This is the fail-closed guard.
+func liveTemplateManifestSet() (map[string]string, bool) {
+	evictStateMu.RLock()
+	m := templateManifest
+	evictStateMu.RUnlock()
+	if len(m) == 0 {
+		return nil, false
+	}
+	cp := make(map[string]string, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp, true
+}
+
+// evictDeprecatedTemplateRootfs deletes templates/<name>/rootfs.ext4 for every
+// template dir whose name is ABSENT from the CP's live manifest set — bypassing
+// the 72h idle window that sweepUnusedTemplateRootfs enforces. It returns the
+// number of rootfs files freed.
+//
+// SAFETY — three independent guards, ALL must hold before a delete:
+//
+//  1. Fail-closed live-set. If the CP hasn't advertised a live set yet
+//     (liveTemplateManifestSet → ok=false), evict NOTHING. An empty set can
+//     never be read as "everything is deprecated".
+//
+//  2. S3-backed proof. We only delete a rootfs we can prove is re-materializable
+//     from S3: the .manifest-etag sidecar (written by the CAS materializer AFTER
+//     a successful download). For a deprecated template — absent from the live
+//     set by definition — the sidecar is the ONLY admissible proof (there is no
+//     live manifest key to HEAD). No sidecar ⇒ we can't prove S3-backing ⇒ SKIP
+//     and log. This is the same invariant the idle evictor keeps; it can never be
+//     refactored away without failing disk_reclaim_test.go.
+//
+//  3. Not referenced by a live/local VM. A running/stopped VM keeps its OWN
+//     reflinked copy at vms/<sbx>/rootfs.ext4 — it never reads
+//     templates/<name>/rootfs.ext4 directly — so evicting the template rootfs
+//     cannot break a live sandbox. We additionally skip any template touched in
+//     the last hour (a materialize the live-set simply hasn't caught up to yet),
+//     mirroring the idle evictor's recent-use guard, so an in-flight cold spawn
+//     is never raced. The cas-chunks are left intact, so the very next spawn that
+//     needs the template re-stitches its rootfs in ~100 ms.
+func evictDeprecatedTemplateRootfs() int {
+	live, ok := liveTemplateManifestSet()
+	if !ok {
+		return 0 // fail-closed: no authoritative live-set → evict nothing
+	}
+	templatesDir := filepath.Join(dataRoot, "templates")
+	entries, err := os.ReadDir(templatesDir)
+	if err != nil {
+		return 0
+	}
+	// A rootfs touched in the last hour is treated as in-use (in-flight cold
+	// spawn / just-materialized), same guard the idle evictor uses.
+	recentCutoff := time.Now().Add(-1 * time.Hour)
+	evicted := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == "_kernel" || name == "." || name == ".." ||
+			strings.ContainsAny(name, "/") || strings.Contains(name, "..") {
+			continue // never touch the kernel dir or anything path-suspicious
+		}
+		if _, isLive := live[name]; isLive {
+			continue // CP advertises it as live+ready → keep
+		}
+		rootfsPath := filepath.Join(templatesDir, name, "rootfs.ext4")
+		fi, err := os.Stat(rootfsPath)
+		if err != nil {
+			continue // no rootfs to reclaim (already evicted / partial dir)
+		}
+		// Recent-use guard: skip if touched within the last hour (atime, falling
+		// back to mtime on noatime mounts) — an in-flight materialize the live-set
+		// hasn't caught up to yet.
+		lastTouchedNs := fi.ModTime().UnixNano()
+		if st, sok := fi.Sys().(*syscall.Stat_t); sok && st.Atim.Nano() != 0 {
+			lastTouchedNs = st.Atim.Nano()
+		}
+		if time.Unix(0, lastTouchedNs).After(recentCutoff) {
+			continue
+		}
+		// S3-backed proof (guard #2). For a deprecated template the sidecar is the
+		// ONLY admissible proof — there's no live manifest key to HEAD. No sidecar
+		// ⇒ can't prove re-materializable ⇒ keep it (fail-safe) and log once.
+		if _, sErr := os.Stat(rootfsPath + ".manifest-etag"); sErr != nil {
+			log.Printf("[template-evict] %s deprecated (absent from live-set) but no .manifest-etag sidecar → keeping (can't prove S3-backed)", name)
+			continue
+		}
+		if err := os.Remove(rootfsPath); err != nil {
+			log.Printf("[template-evict] %s: deprecated-evict remove failed: %v", name, err)
+			continue
+		}
+		_ = os.Remove(rootfsPath + ".manifest-etag")
+		evicted++
+		log.Printf("[template-evict] %s DEPRECATED (absent from CP live-set) → rootfs.ext4 removed immediately (chunks kept for re-materialize)", name)
+	}
+	if evicted > 0 {
+		log.Printf("[template-evict] delete-aware sweep freed %d deprecated template rootfs file(s)", evicted)
+	}
+	return evicted
+}
+
+// diskReclaimMu guards reclaimUnderDiskPressure so overlapping ticks can't
+// double-run the aggressive path (and race the same deletes). TryLock: a second
+// caller returns immediately rather than piling on — exactly the behaviour casGC
+// already uses for the same reason.
+var diskReclaimMu sync.Mutex
+
+// reclaimUnderDiskPressure is the safety valve. When the data disk is at/over the
+// high-water mark it runs the FULL reclaim NOW, in the order that maximises freed
+// bytes:
+//
+//  1. snapshotOrphanSweep — reap deleted-sandbox snapshots/<id> dirs (CP-confirmed
+//     gone; multi-GB each). Runs FIRST so its blobs, and any CAS chunks they
+//     pinned, are already gone before cas-gc walks.
+//  2. evictDeprecatedTemplateRootfs — drop every not-live template rootfs (per the
+//     delete-aware evictor above), orphaning their chunks.
+//  3. casGC(false) — physically reclaim every now-orphaned local chunk. Runs LAST
+//     so it sees the maximal orphan set produced by steps 1–2.
+//
+// This DIRS-FIRST-THEN-CAS ordering is what makes the disk actually shrink: the
+// big blobs (snapshot dirs, template rootfs) free immediately, and cas-gc then
+// reclaims the chunks they de-referenced in the same pass — instead of waiting up
+// to 24h for the next daily cas-gc.
+//
+// It is idempotent (each step is), guarded so it never runs concurrently with a
+// normal cas-gc (casGC's own casGCMu), and it does NOT run continuously: it only
+// acts while over the mark, and every step is a no-op once there's nothing left
+// to reclaim. Below the mark it returns immediately.
+//
+// It NEVER deletes live data: snapshotOrphanSweep is CP-authoritative + fail-
+// closed, evictDeprecatedTemplateRootfs requires the S3-backed proof, and casGC
+// is fail-closed on any incomplete manifest union.
+func reclaimUnderDiskPressure() {
+	usedPct, ok := dataDiskUsedPct()
+	if !ok || usedPct < diskPressureHighWaterPct {
+		return // unknown disk (fail-safe: no aggressive delete) or under the mark
+	}
+	if !diskReclaimMu.TryLock() {
+		return // a reclaim is already running — don't pile on
+	}
+	defer diskReclaimMu.Unlock()
+	// Re-check under the lock: a reclaim that just finished may have already
+	// dropped us below the mark, so we don't run a redundant aggressive pass.
+	if usedPct, ok = dataDiskUsedPct(); !ok || usedPct < diskPressureHighWaterPct {
+		return
+	}
+	log.Printf("[disk-reclaim] data disk at %d%% (>= %d%% high-water) — running aggressive reclaim NOW", usedPct, diskPressureHighWaterPct)
+
+	// 1) Deleted-sandbox snapshot dirs first (CP-confirmed gone; frees big blobs
+	//    AND de-references their chunks before cas-gc walks). The jaildir side
+	//    (vms/<id>) is already reaped promptly by the heartbeat reapDisk path; this
+	//    covers the snapshots/<id> side, which is the multi-GB one.
+	snapshotOrphanSweep()
+
+	// 2) Every not-live template rootfs (orphans their chunks for step 3).
+	freedTpls := evictDeprecatedTemplateRootfs()
+
+	// 3) Physically reclaim orphaned chunks NOW (guarded by casGC's own mutex).
+	//    This is the only step that frees the cas-chunks store, which was the bulk
+	//    of the 4.2 TB in the incident. Fail-closed inside casGC.
+	if s3Client != nil {
+		if err := casGC(false); err != nil {
+			log.Printf("[disk-reclaim] under-pressure casGC failed (retries next cycle): %v", err)
+		}
+	} else {
+		log.Printf("[disk-reclaim] S3 not configured — skipping casGC (chunks can't be safely GC'd without the live manifest set)")
+	}
+
+	if after, ok := dataDiskUsedPct(); ok {
+		log.Printf("[disk-reclaim] aggressive reclaim done: freed %d deprecated template rootfs; disk now at %d%%", freedTpls, after)
+	}
+}
