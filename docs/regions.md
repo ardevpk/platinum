@@ -1,14 +1,14 @@
 ---
 icon: Map
 title: Regions
-description: Where your sandbox runs — list available regions and pick one at create.
+description: List available regions and select one when you create a sandbox.
 ---
 
-A region decides where your sandbox runs. Each region pools one or more datacenters.
+A region is the location where a sandbox runs. Each region pools one or more datacenters. Select a region to place a sandbox near your users or your data.
 
 ## List regions
 
-`GET /v1/regions` returns the regions that can place a sandbox right now.
+The response includes only regions with free capacity for a new sandbox.
 
 ```ts
 const regions = await client.regions.list();
@@ -19,11 +19,14 @@ regions = client.regions.list()
 ```
 
 ```bash
-curl -s https://api.platinum.dev/v1/regions \
-  -H "Authorization: Bearer $PT_TOKEN"
+# no dedicated CLI command — use pt api
+pt api /v1/regions
 ```
 
-The list only includes regions with free capacity for a new sandbox.
+```curl
+curl -s "$PT_API_URL/v1/regions" \
+  -H "Authorization: Bearer $PT_TOKEN"
+```
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -31,7 +34,13 @@ The list only includes regions with free capacity for a new sandbox.
 | `label` | string | Display name |
 | `gpuAvailable` | boolean | Region has GPU capacity |
 
-## Pick a region at create
+## Select a region at create
+
+The region is fixed at create. You cannot move a sandbox to another region.
+
+If the region has no capacity for the requested shape, create fails. Retry with another region or a smaller shape.
+
+A [volume](volumes.md) pins placement. An attached volume ties the sandbox to the host that holds the volume. This overrides the `region` you pass.
 
 Pass `region` on [sandbox create](sandboxes.md).
 
@@ -47,17 +56,18 @@ sbx = client.sandboxes.create(template="pt-base", region="eu-west")
 pt sandbox create -t pt-base --region eu-west
 ```
 
+```curl
+curl -s -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"template":"pt-base","region":"eu-west"}'
+```
+
 | You pass | Placement |
 |---|---|
 | A known region | Any datacenter in that region with capacity |
-| Nothing | The template's region if it has one, else any region |
+| Nothing | The template's region if set, else any region |
 
-If the region has no capacity for the requested shape, create fails; try another region or a smaller shape.
-
-**Volumes pin placement.** Attaching a [volume](volumes.md) ties the sandbox to the host holding it, overriding any `region` you pass. Volumes on different hosts can't be combined.
-
-## Check where it landed
-
-A region is fixed at create: the sandbox stays there for its whole life. The sandbox object carries the assigned `region`.
+The sandbox object carries the assigned `region`. Read it with [sandbox get](sandboxes.md).
 
 Full endpoint schemas: [API reference](/docs/api).

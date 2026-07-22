@@ -1225,6 +1225,9 @@ const hiddenApiPrefixes = (): string[] => [
   // from-git is gated on the same apps flag (see the /v1/templates/from-git use()
   // above) — hide the single op from the spec + generated SDKs when apps is off.
   ...(cfgBool(K.APPS_ENABLED) ? [] : ['/v1/apps', '/v1/templates/from-git']),
+  // marketing contact-form intake — a website implementation detail, not a
+  // platform API; keep it out of the spec + generated SDKs permanently.
+  '/v1/contact',
 ];
 app.get('/openapi.json', async (c) => {
   const f = Bun.file(OPENAPI_PATH);

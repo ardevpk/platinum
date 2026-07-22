@@ -1,14 +1,18 @@
 ---
 icon: Hammer
 title: Declarative builder
-description: Define template images as a chain of steps in code — Dockerfile-as-code, cached by content.
+description: Define a template image as a chain of steps in code. Platinum caches builds by content.
 ---
 
-`Template` defines an image as a chain of steps in code. Build it as a named template, or pass it inline when you create a sandbox. Inline specs are hashed by content, so an identical spec is a cache hit, not a rebuild.
+`Template` defines an image as a chain of steps in code. Build the chain as a named template, or pass it inline when you create a sandbox. Platinum content-hashes each spec, so a repeat spec is a cache hit, not a rebuild.
 
 ## Build a template
 
-Chain steps from a base image, then `build()`.
+The step chain is SDK-only. The CLI and REST accept the compiled spec, not the chain.
+
+A failed build does not throw. It returns `state: "failed"` with the tail of `build_logs`. Always check `state`.
+
+Chain steps from a base image, then call `build()`.
 
 ```ts
 import { Platinum, Template } from "@platinum-dev/sdk";
@@ -48,6 +52,11 @@ if tpl["state"] == "failed":
 ```
 
 ```bash
+# No dedicated CLI command for from-spec builds. Use the API passthrough.
+pt api POST /v1/templates/from-spec -d @spec.json
+```
+
+```curl
 curl -X POST $PT_API_URL/v1/templates/from-spec \
   -H "Authorization: Bearer $PT_TOKEN" \
   -d '{
@@ -64,9 +73,11 @@ curl -X POST $PT_API_URL/v1/templates/from-spec \
   }'
 ```
 
-A failed build does not throw. It returns `state: "failed"` with the tail of `build_logs` — always check `state`. Once the template is `ready`, create sandboxes with `template: "my-agent"` — see [Sandboxes](sandboxes.md).
+When the template is `ready`, create sandboxes with `template: "my-agent"`. See [Sandboxes](sandboxes.md).
 
 ## Choose a base image
+
+The build rejects floating tags: `latest`, `lts`, `stable`, `main`, `master`, `edge`, `rolling`. Pin a version (`python:3.13-slim`) or a `@sha256:` digest.
 
 | Factory (TS / Python) | Base image |
 |---|---|
@@ -77,8 +88,6 @@ A failed build does not throw. It returns `state: "failed"` with the tail of `bu
 | `fromUbuntuImage(v)` / `from_ubuntu_image` | `ubuntu:<v>` |
 | `fromDebianImage(v)` / `from_debian_image` | `debian:<v>` |
 | `fromAlpineImage(v)` / `from_alpine_image` | `alpine:<v>` |
-
-Floating tags — `latest`, `lts`, `stable`, `main`, `master`, `edge`, `rolling` — are rejected. Pin a version (`python:3.13-slim`) or a `@sha256:` digest.
 
 ## Add steps
 
@@ -97,9 +106,9 @@ Every step returns the builder, so calls chain. TS is camelCase, Python is snake
 | `.entrypoint(cmd)` | template entrypoint, launched at boot | `.entrypoint("node server.js")` |
 | `.readyCmd(cmd)` / `.ready_cmd` | readiness check — see note | `.readyCmd("curl -fsS localhost:8000/health")` |
 
-`copy` inlines a local file into the spec, up to 256 KiB. For anything larger, write files after create via the [filesystem API](filesystem.md), or use a build context (see [Templates](templates.md)).
+`copy` inlines a local file into the spec, up to 256 KiB. For larger files, write them after create with the [filesystem API](filesystem.md), or use a build context (see [Templates](templates.md)).
 
-`readyCmd` does not gate boot. A sandbox turns `running` as soon as it boots, not when your app is ready. To wait for your app to serve, poll its health endpoint via [exec](exec.md).
+`readyCmd` does not gate boot. A sandbox turns `running` when it boots, not when your app is ready. To wait for your app, poll its health endpoint via [exec](exec.md).
 
 ## Configure `build()`
 
@@ -107,19 +116,21 @@ TS takes an options object: `build(client, { name, ... })`. Python takes `name`/
 
 | Option | Default | Notes |
 |---|---|---|
-| `name` | required | `^[a-z0-9][a-z0-9._-]*$`, max 64 chars; unique per org. Rebuilding an existing name reuses its row instead of starting a second build. |
+| `name` | required | `^[a-z0-9][a-z0-9._-]*$`, max 64 chars; unique per org. A rebuild of an existing name reuses its row. |
 | `version` | `"1.0.0"` | floating values rejected |
-| `default_cpu` | `1` | 1–16 — sandbox default when create doesn't override |
+| `default_cpu` | `1` | 1–16 — sandbox default when create does not override |
 | `default_ram_mb` | `512` | 128–32768 |
 | `default_disk_gb` | `2` | 1–100 |
 | `size_mb` | `1024` | initial rootfs size in MB; per-org cap 20,480 |
-| `wait_ms` | `300000` | how long to poll for `ready`/`failed`. `0` returns immediately as `building`. A non-zero wait that expires throws `PlatinumTimeoutError` — the build keeps running, so poll `templates.get(id)` to pick it up. |
+| `wait_ms` | `300000` | how long to poll for `ready`/`failed`. `0` returns at once as `building`. A non-zero wait that expires throws `PlatinumTimeoutError`. The build keeps running — poll `templates.get(id)` to pick it up. |
 
 The SDK polls every 3 s until the template leaves `building`.
 
 ## Build inline at sandbox create
 
-Skip the named template — pass the builder as `image`, and Platinum builds and boots in one call.
+Inline builds must finish within 300 s. A slower build fails the create. For large images, `build()` a named template first, then create from it by name.
+
+Pass the builder as `image`. Platinum builds and boots in one call.
 
 ```ts
 const image = Template.fromImage("alpine:3.20").runCmd("apk add --no-cache curl jq");
@@ -136,6 +147,11 @@ sbx = client.sandboxes.create(image=image, env={"GREETING": "hi"},
 ```
 
 ```bash
+# No CLI flag for an inline image spec. Use the API passthrough.
+pt api POST /v1/sandboxes --query "wait_for_state=running" -d @body.json
+```
+
+```curl
 curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60000" \
   -H "Authorization: Bearer $PT_TOKEN" \
   -d '{
@@ -151,14 +167,12 @@ curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60
 |---|---|
 | `image` + `template` | Mutually exclusive — sending both is a `400`. Omit both to use the default `pt-base` template. |
 | Caching | An identical spec reuses the cached build; a new spec builds; a previously failed one rebuilds. |
-| Hash coverage | Only `base_image`, `steps`, `entrypoint`, and `ready_cmd` count. Changing `size_mb` or a `default_*` still hits the old cached build. |
+| Hash coverage | Only `base_image`, `steps`, `entrypoint`, and `ready_cmd` count. A change to `size_mb` or a `default_*` still hits the old cached build. |
 | Cache scope | Per-org — two orgs with identical specs each pay their own first build. |
 | `size_mb` | Caps at 20,480. |
 
-Inline builds must finish within 300 s. A slower build fails the create. For big images, `build()` a named template first, then create from it by name.
-
 ## See also
 
-- **[Templates](templates.md)** — other build routes (`from-image`, `from-build`, `from-git`), listing, patching, deletion, quotas
+- **[Templates](templates.md)** — other build routes, listing, updates, deletion, quotas
 - **[Sandboxes](sandboxes.md)** — create options, wait semantics, lifecycle
 - **[API reference](/docs/api)** — exact `/v1/templates/from-spec` request/response schemas

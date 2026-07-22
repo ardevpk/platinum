@@ -1,12 +1,12 @@
 ---
 icon: Box
 title: Sandboxes
-description: "Create, list, rename, stop/start, resize, archive, and delete sandboxes."
+description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes."
 ---
 
-A sandbox is one isolated microVM, created from a [template](templates.md). Manage sandboxes in the [dashboard](https://platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
+A sandbox is one isolated microVM, created from a [template](templates.md). Use sandboxes to run untrusted code, agents, or full dev workloads. Manage them in the [dashboard](https://platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
 
-Sandboxes are persistent by default: stopping one keeps its disk and spec, and `start` brings it back. A sandbox is removed only when you delete it, or automatically for `ephemeral` ones. See [Lifecycle](#lifecycle).
+Sandboxes are persistent by default. `stop` keeps the disk and the spec, and `start` brings the sandbox back. A sandbox is removed only when you delete it, or automatically for `ephemeral` sandboxes. See [Lifecycle](#lifecycle).
 
 ## Create
 
@@ -15,7 +15,7 @@ import { Platinum } from "@platinum-dev/sdk";
 
 const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 const sbx = await client.sandboxes.create(
-  { template: "pt-base", cpu: 2, ram_mb: 1024, type: "ephemeral" },
+  { template: "pt-base", cpu: 2, ram_mb: 1024 },
   { waitForRunning: true },
 );
 ```
@@ -26,61 +26,67 @@ from platinum import Platinum
 
 client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
 sbx = client.sandboxes.create(template="pt-base", cpu=2, ram_mb=1024,
-                          type="ephemeral", wait_for_running=True)
+                              wait_for_running=True)
 ```
 
 ```bash
+pt sandbox create -t pt-base --cpu 2 --ram 1024
+```
+
+```curl
 curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"template":"pt-base","cpu":2,"ram_mb":1024,"type":"ephemeral"}'
+  -d '{"template":"pt-base","cpu":2,"ram_mb":1024}'
 ```
 
 Common create fields:
 
 | Field | Default | What it does |
 |---|---|---|
-| `template` | `pt-base` | Template to boot from — or `image` for an inline [build](declarative-builder.md); the two are mutually exclusive |
-| `type` | `persistent` | `persistent` never auto-stops; `ephemeral` applies the auto-lifecycle defaults (see [Lifecycle](#lifecycle)) |
-| `cpu` · `ram_mb` · `disk_gb` | template's defaults | Resource shape; template minimums are enforced |
-| `env` | `{}` | Environment variables set in the sandbox at boot |
-| `expose` | — | Ports to publish in the same round-trip as create — [networking](networking.md) |
-| `region` | template's, else any | Where to place the sandbox — [regions](regions.md) |
-| `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB) echoed back on reads |
+| `template` | `pt-base` | Template to boot from. Or pass `image` for an inline [build](declarative-builder.md). Set one, not both. |
+| `type` | `persistent` | `persistent` never auto-stops. `ephemeral` applies the auto-lifecycle defaults. See [Retention](#retention). |
+| `cpu` · `ram_mb` · `disk_gb` | template defaults | Resource shape. Template minimums are enforced. |
+| `env` | `{}` | Environment variables set in the sandbox at boot. |
+| `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
+| `region` | template's, else any | Placement. See [Regions](regions.md). |
+| `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
 
-Full options, with types and validation rules, are in the reference for whichever you use:
+The create body also accepts `ssh_keys` ([Terminal](terminal.md)), `volume_ids` ([Volumes](volumes.md)), and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
 
-- TypeScript: [`sandboxes.create` options](sdk/typescript.md#sandboxescreate)
-- Python: [`sandboxes.create` kwargs](sdk/python.md#sandboxescreate)
+- TypeScript: [`sandboxes.create` options](sdk/typescript.md#create-options)
+- Python: [`sandboxes.create` kwargs](sdk/python.md#sandboxes)
 - Raw HTTP: [`POST /v1/sandboxes`](/docs/api)
 
 ## Lifecycle
 
 | State | What it means |
 |---|---|
-| `pending` | The create request has been accepted and the sandbox is queued; its first boot has not started. This is the earliest lifecycle state, before `provisioning`. |
-| `provisioning` | The sandbox is booting for the first time and is not reachable yet. It becomes `running` on success, or `failed-start` if it cannot come up. |
-| `starting` | A stopped sandbox is coming back up. It becomes `running` once it is reachable. |
-| `resuming` | The sandbox is coming up from a point-in-time snapshot, as part of a `restore`, `clone`, or `fork`. Snapshots capture disk only, so this is a cold boot and running processes do not carry over. |
-| `unarchiving` | An archived sandbox is being pulled back from cold storage before it starts. |
-| `restoring` | The sandbox is being restored from a filesystem backup, cold-booting the backed-up disk. This also runs automatically to recover a sandbox after its host is lost. |
-| `running` | The sandbox is live and accepting commands, code execution, and file operations. Snapshots are taken from this state. |
-| `stopping` | The sandbox is shutting down and writing its state to disk. It becomes `stopped`. |
-| `stopped` | The sandbox is frozen to disk. Its filesystem is preserved, and `start` brings it back. |
-| `archiving` | A stopped sandbox's disk is being moved to cold storage. It becomes `archived`. |
-| `archived` | The sandbox's disk is held in cold storage and its local disk is freed. `start` restores it. |
-| `failed-start` | The sandbox did not come up. If it had run before, `start` retries it. |
-| `deleted` | The sandbox and its disk have been torn down. This is a final state; the record is retained only for [audit](audit.md). |
+| `pending` | The create request is accepted and the sandbox is queued. The first boot has not started. |
+| `provisioning` | The sandbox boots for the first time. It becomes `running` on success, or `failed-start` on failure. |
+| `starting` | A stopped sandbox comes back up. It becomes `running` when it is reachable. |
+| `resuming` | The sandbox boots from a snapshot after `restore`, `clone`, or `fork`. Snapshots hold disk only, so processes do not carry over. |
+| `unarchiving` | An archived sandbox returns from cold storage before it starts. |
+| `restoring` | The sandbox cold-boots from a filesystem backup. This also runs automatically after a host is lost. |
+| `running` | The sandbox is live. It accepts commands, code execution, and file operations. Snapshots start from this state. |
+| `stopping` | The sandbox shuts down and writes its state to disk. It becomes `stopped`. |
+| `stopped` | The sandbox is frozen to disk. The filesystem is preserved, and `start` brings it back. |
+| `archiving` | The stopped sandbox's disk moves to cold storage. It becomes `archived`. |
+| `archived` | The disk is in cold storage and the local disk is freed. `start` restores the sandbox. |
+| `failed-start` | The sandbox did not come up. If it ran before, `start` retries it. |
+| `deleted` | The sandbox and its disk are torn down. This state is final; the record remains for the [audit log](audit.md). |
 
-Only `running` bills compute. `stopped` bills local storage; `archived` bills nothing. See [billing](billing.md).
+Only `running` bills compute. `stopped` bills local storage. `archived` bills nothing. See [Billing](billing.md).
 
 ### Retention
 
-`type` sets when a sandbox auto-stops, auto-archives, and auto-deletes. These are only the defaults: pass `auto_stop_minutes`, `auto_archive_days`, or `auto_delete_days` at create to override any of them (`0` disables one). The `ephemeral` row below is just a preset of those fields.
+`type` sets when a sandbox auto-stops, auto-archives, and auto-deletes:
 
 | `type` | idle → stop | stopped → archive | stopped → delete |
 |---|---|---|---|
 | `persistent` | never | 7 days | never |
 | `ephemeral` | 15 min | 7 days | 30 days |
+
+These are defaults. Pass `auto_stop_minutes`, `auto_archive_days`, or `auto_delete_days` at create to override one. `0` disables that timer.
 
 ## List
 
@@ -96,6 +102,10 @@ for s in client.sandboxes.iter(state="running"):
 ```
 
 ```bash
+pt sandbox list --state running --limit 100
+```
+
+```curl
 curl "$PT_API_URL/v1/sandboxes?state=running&limit=100" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
@@ -114,12 +124,18 @@ sbx = client.sandboxes.connect("sbx_01K…")
 ```
 
 ```bash
+pt sandbox get sbx_01K…
+```
+
+```curl
 curl "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Live metrics and usage are separate endpoints: `GET /:id/metrics` and `GET /:id/usage`.
+`get` returns the record; `connect` returns a handle for further calls. Live metrics and billed usage are separate endpoints: `GET /v1/sandboxes/:id/metrics` and `GET /v1/sandboxes/:id/usage`.
 
 ## Rename
+
+Pass `null` (Python: `None`) to clear the name.
 
 ```ts
 await sbx.rename("ci-runner-2");
@@ -130,11 +146,17 @@ sbx.rename("ci-runner-2")
 ```
 
 ```bash
+# no CLI command — use: pt api PATCH /v1/sandboxes/<id> -d '{"name":"ci-runner-2"}'
+```
+
+```curl
 curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"name":"ci-runner-2"}'
 ```
 
 ## Stop and start
+
+`stop` saves memory where it can, so `start` resumes with processes intact. `start` also unarchives an `archived` sandbox first.
 
 ```ts
 await sbx.stop({ waitForStopped: true });
@@ -147,13 +169,18 @@ sbx.start(wait_for_running=True)
 ```
 
 ```bash
+pt sandbox stop sbx_01K…
+pt sandbox start sbx_01K…
+```
+
+```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Authorization: Bearer $PT_TOKEN"
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`stop` saves memory where it can, so `start` resumes with processes intact. `start` also unarchives an `archived` sandbox first.
-
 ## Resize
+
+Resize a `stopped` sandbox only. `disk_gb` can only grow. The resize cold-boots the sandbox: the disk survives, in-memory state does not.
 
 ```ts
 await sbx.resize({ cpu: 4, ram_mb: 8192, disk_gb: 8 });
@@ -164,13 +191,37 @@ sbx.resize(cpu=4, ram_mb=8192, disk_gb=8)
 ```
 
 ```bash
+pt sandbox resize sbx_01K… --cpu 4 --ram 8192 --disk 8
+```
+
+```curl
 curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"cpu":4,"ram_mb":8192,"disk_gb":8}'
 ```
 
-Resize a `stopped` sandbox. `disk_gb` can only grow, and the resize cold-boots at the new size: the disk survives, in-memory state does not.
+## Archive
+
+Archive a `stopped` sandbox only. Archiving moves the disk to cold storage and frees the local disk. An `archived` sandbox bills nothing. `start` restores it; there is no separate unarchive endpoint.
+
+```ts
+await sbx.archive();
+```
+
+```python
+sbx.archive()
+```
+
+```bash
+# no CLI command — use: pt api POST /v1/sandboxes/<id>/archive
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bearer $PT_TOKEN"
+```
 
 ## Delete
+
+Delete removes the sandbox and its disk. The call returns immediately and tears down in the background.
 
 ```ts
 await sbx.delete();
@@ -181,32 +232,13 @@ sbx.delete()
 ```
 
 ```bash
+pt sandbox rm sbx_01K…
+```
+
+```curl
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Delete is asynchronous: it returns right away and tears down the sandbox and its disk in the background.
-
-## Archive
-
-Move a `stopped` sandbox to cold storage:
-
-```ts
-await sbx.archive();
-await sbx.start({ waitForRunning: true });
-```
-
-```python
-sbx.archive()
-sbx.start(wait_for_running=True)
-```
-
-```bash
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bearer $PT_TOKEN"
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
-```
-
-Archiving frees the local disk, and an `archived` sandbox bills nothing. `start` restores it; there's no separate unarchive endpoint.
-
 ## Snapshot and fork
 
-Beyond stop/start, a running sandbox can be snapshotted (disk + memory, point-in-time), restored, cloned into a new sandbox, or forked live. Running sandboxes also take continuous filesystem backups you can restore later. See [snapshots](snapshots.md).
+A running sandbox also supports snapshot, restore, clone, fork, and off-host backup. See [Snapshots](snapshots.md).

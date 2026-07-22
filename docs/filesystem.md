@@ -1,12 +1,16 @@
 ---
 icon: FolderTree
 title: Filesystem
-description: Read, write, search, and watch files inside a sandbox.
+description: Read, write, search, and watch files inside a sandbox over HTTP.
 ---
 
-Read, write, search, and watch files inside a sandbox — no SSH, no network setup. All paths are absolute, inside the sandbox.
+The filesystem API reads, writes, searches, and watches files inside a sandbox. It works over HTTP — no SSH, no network setup. Use it to move code and data in and out of a running sandbox.
 
-## Upload and download
+All paths are absolute paths inside the sandbox.
+
+## Read and write
+
+The API caps writes at 16 MiB and reads at 256 MiB. See [Limits](#limits) for larger files.
 
 ```ts
 await sbx.files.write("/workspace/app.py", "print('hello')");
@@ -21,13 +25,16 @@ data = sbx.files.read("/workspace/app.py")
 ```bash
 pt sandbox cp ./app.py $ID:/workspace/app.py
 pt sandbox cp $ID:/workspace/app.py ./app.py
+```
+
+```curl
 curl -X PUT "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py&mode=0755" \
   -H "Authorization: Bearer $PT_TOKEN" --data-binary @app.py
 curl "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py" \
   -H "Authorization: Bearer $PT_TOKEN" -o app.py
 ```
 
-Parent directories are created automatically. There's no batch upload — send one file per call, looping if you have many.
+Writes create parent directories automatically. There is no batch upload — send one file per call.
 
 ## List, stat, mkdir
 
@@ -51,7 +58,17 @@ pt sandbox fs stat $ID /workspace/app.py
 pt sandbox fs mkdir $ID /workspace/data
 ```
 
+```curl
+curl "$PT_API_URL/v1/sandboxes/$ID/files/list?path=/workspace" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/sandboxes/$ID/files/stat?path=/workspace/app.py" -H "Authorization: Bearer $PT_TOKEN"
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/files/mkdir?path=/workspace/data" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+`exists` returns a boolean and does not throw. Over REST, use `stat` — a `404` means the path does not exist.
+
 ## Delete
+
+Non-empty directories need `recurse`. The API refuses to delete `/`.
 
 ```ts
 await sbx.files.delete("/tmp/junk");
@@ -64,12 +81,18 @@ sbx.files.delete("/tmp/junkdir", recurse=True)
 ```
 
 ```bash
+pt sandbox fs rm $ID /tmp/junk
 pt sandbox fs rm $ID /tmp/junkdir -r
 ```
 
-Non-empty directories need `recurse`. Deleting `/` is refused.
+```curl
+curl -X DELETE "$PT_API_URL/v1/sandboxes/$ID/files?path=/tmp/junkdir&recurse=true" \
+  -H "Authorization: Bearer $PT_TOKEN"
+```
 
 ## Search and replace
+
+In `replace`, `find` is a regular expression. Escape metacharacters to match them literally.
 
 ```ts
 const files = await sbx.files.find("/workspace", "*.py");
@@ -84,17 +107,23 @@ sbx.files.replace("/workspace", "TODO", "DONE", glob="*.py")
 ```
 
 ```bash
+# no CLI command — use `pt api` with the REST paths below
+```
+
+```curl
 curl "$PT_API_URL/v1/sandboxes/$ID/files/find?path=/workspace&pattern=*.py&max=500" -H "Authorization: Bearer $PT_TOKEN"
 curl "$PT_API_URL/v1/sandboxes/$ID/files/grep?path=/workspace&pattern=TODO&max=500" -H "Authorization: Bearer $PT_TOKEN"
 curl -X POST "$PT_API_URL/v1/sandboxes/$ID/files/replace" -H "Authorization: Bearer $PT_TOKEN" \
   -H "Content-Type: application/json" -d '{"path": "/workspace", "find": "TODO", "replace": "DONE", "glob": "*.py"}'
 ```
 
-`find` matches filename globs — anything `find -name` accepts. `grep` returns one `file:line:content` line per match. In `replace`, `find` is a regular expression — escape metacharacters to match them literally. For large trees, run ripgrep via [exec](exec.md) if your template ships it.
+`find` matches filename globs — anything `find -name` accepts. `grep` returns one `file:line:content` line per match. For large trees, run ripgrep via [exec](exec.md) if your template ships it.
 
 ## Watch for changes
 
-Stream file-change events under a path as Server-Sent Events.
+`watch` streams file-change events under a path as Server-Sent Events.
+
+The stream is best-effort. It does not report deletions. A change in the same second as a poll can slip by. Consume it server-side — a browser `EventSource` cannot send the auth header.
 
 ```ts
 for await (const ev of sbx.files.watch("/workspace", { maxSeconds: 300 })) {
@@ -109,43 +138,31 @@ for ev in sbx.files.watch("/workspace", max_seconds=300):
 ```
 
 ```bash
+# no CLI command — use `pt api` or the raw SSE call below
+```
+
+```curl
 curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=1000&max_seconds=300" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`ready` fires once, when the baseline is armed; only changes after that are reported. The stream ends after `max_seconds`, so reconnect to keep watching.
-
-It's best-effort: deletions aren't reported, and a change in the same second as a poll can slip by. Consume it server-side, since a browser `EventSource` can't send the auth header.
+`ready` fires once, after the watcher arms the baseline. The stream reports only changes after that point. The stream ends after `max_seconds` — reconnect to keep watching.
 
 ## Limits
 
 | Limit | Value |
 |---|---|
-| Upload (`PUT /files`) | 16 MiB practical per request |
+| Upload (`PUT /files`) | 16 MiB per request |
 | Download (`GET /files`) | 256 MiB per request |
 | RPC replies (stat, list, find, grep) | 16 MiB per call |
 
-Every write replaces the whole file, with no append, so a single path can't be uploaded in chunks. For files past the upload limit, fetch them from inside the sandbox with `wget`/`curl` via [exec](exec.md), or stage them on a [volume](volumes.md).
+Every write replaces the whole file. There is no append, so one path cannot be uploaded in chunks. For files past the upload limit, fetch them from inside the sandbox with `wget`/`curl` via [exec](exec.md). Or stage them on a [volume](volumes.md).
 
-File calls reset the auto-stop idle timer, so steady traffic keeps an ephemeral sandbox alive.
+File calls reset the auto-stop idle timer. Steady traffic keeps an ephemeral sandbox alive.
 
-## Reference
+## Behavior details
 
-The async Python client (`AsyncPlatinum`) mirrors `sbx.files`. The CLI covers the basics: `pt sandbox cp` and `pt sandbox fs ls|read|write|rm|mkdir|stat`.
-
-| Operation | REST | TS SDK | Python SDK |
-|---|---|---|---|
-| Download / read | `GET /v1/sandboxes/:id/files?path=` | `sbx.files.read(path)` | `sbx.files.read(path)` |
-| Upload / write | `PUT /v1/sandboxes/:id/files?path=` | `sbx.files.write(path, body)` | `sbx.files.write(path, body)` |
-| List directory | `GET …/files/list?path=` | `sbx.files.list(path)` | `sbx.files.list(path)` |
-| Stat | `GET …/files/stat?path=` | `sbx.files.stat(path)` | `sbx.files.stat(path)` |
-| Exists | stat, `404` → false | `sbx.files.exists(path)` | `sbx.files.exists(path)` |
-| Create directory | `POST …/files/mkdir?path=` | `sbx.files.mkdir(path)` | `sbx.files.mkdir(path)` |
-| Delete | `DELETE …/files?path=&recurse=` | `sbx.files.delete(path, { recurse })` | `sbx.files.delete(path, recurse=)` |
-| Find by name | `GET …/files/find?path=&pattern=` | `sbx.files.find(path, pattern)` | `sbx.files.find(path, pattern)` |
-| Grep contents | `GET …/files/grep?path=&pattern=` | `sbx.files.grep(path, pattern)` | `sbx.files.grep(path, pattern)` |
-| Find & replace | `POST …/files/replace` | `sbx.files.replace(path, find, replace)` | `sbx.files.replace(path, find, replace)` |
-| Watch changes (SSE) | `GET …/files/watch?path=` | `sbx.files.watch(path)` | `sbx.files.watch(path)` |
+The async Python client (`AsyncPlatinum`) mirrors `sbx.files` with awaited calls.
 
 | Detail | Behavior |
 |---|---|
@@ -161,6 +178,8 @@ The async Python client (`AsyncPlatinum`) mirrors `sbx.files`. The CLI covers th
 | `replace` response | `{ ok, stdout, stderr }`, no per-file change count |
 | `watch` tunables | `path` default `/workspace`; `interval_ms` 500–10000 (default 1000); `max_seconds` 5–3600 (default 300) |
 | `change` payload | `{ ts, type, path }` — `ts` unix seconds; `type`: `file`, `dir`, `link`, `other` |
+
+Exact request and response schemas are in the [API reference](/docs/api).
 
 ## Browse from the dashboard
 

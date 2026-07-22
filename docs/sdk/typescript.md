@@ -1,10 +1,10 @@
 ---
 icon: Braces
 title: TypeScript SDK
-description: TypeScript client for Platinum. Create sandboxes, run commands, manage files, and build templates.
+description: TypeScript client for the Platinum API. Create sandboxes, run commands, manage files, and build templates.
 ---
 
-`@platinum-dev/sdk` is the TypeScript client for the Platinum API. New here? Start with the [quickstart](../quickstart.md). This page is the full client reference.
+`@platinum-dev/sdk` is the TypeScript client for the Platinum API. This page is the full client reference. For a first walkthrough, read the [quickstart](../quickstart.md).
 
 ## Install
 
@@ -12,7 +12,7 @@ description: TypeScript client for Platinum. Create sandboxes, run commands, man
 npm install @platinum-dev/sdk
 ```
 
-Node 18+ or Bun. Use it server-side.
+Requires Node 18 or later, or Bun. Use it server-side.
 
 ## Create a client
 
@@ -25,11 +25,11 @@ const client = new Platinum({
 });
 ```
 
-`timeoutMs` bounds each request, 60 seconds by default.
+`timeoutMs` sets the per-request deadline. The default is 60 seconds.
 
 ## Create a sandbox and run a command
 
-`waitForRunning: true` holds the create call server-side until the sandbox is `running`, so there is no client polling:
+`waitForRunning: true` holds the create call server-side until the sandbox is `running`. The client does not poll.
 
 ```ts
 const sbx = await client.sandboxes.create(
@@ -47,6 +47,8 @@ await sbx.delete();
 
 ### Create options
 
+Pass `template` or `image` ([declarative builder](../declarative-builder.md)), never both. A first inline build can outlast the default 60 second wait. Raise `waitTimeoutMs` for it.
+
 ```ts
 const sbx = await client.sandboxes.create(
   {
@@ -63,7 +65,7 @@ const sbx = await client.sandboxes.create(
 );
 ```
 
-Pass `template` or `image` ([declarative builder](../declarative-builder.md)), never both. Lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `metadata` are accepted too. A first inline build can outlast the default 60 second wait, so raise `waitTimeoutMs` for it. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
+The spec also accepts lifecycle timers, `ssh_keys`, `volume_ids`, `gpus`, and `metadata`. See [regions](../regions.md), [volumes](../volumes.md), and [networking](../networking.md).
 
 | `client.sandboxes` | |
 |---|---|
@@ -86,11 +88,11 @@ await sbx.sh("echo hi && ls /");
 await sbx.runCode("print(2+2)", { lang: "python" });   // python | bash | node | sh
 ```
 
-`exec` and `runCode` default to a 30 second timeout, raised with `{ timeoutMs }`. When `lang` is omitted, `runCode` uses the sandbox's create-time `language`. Output is buffered. See [exec](../exec.md).
+`exec` and `runCode` default to a 30 second timeout. Raise it with `{ timeoutMs }`. When `lang` is omitted, `runCode` uses the sandbox's create-time `language`. Output is buffered. See [exec](../exec.md).
 
 ## Work with files
 
-Read and write anywhere in the sandbox, and watch for changes:
+Keep `write` bodies under 16 MiB. For bulk data, attach a [volume](../volumes.md) or fetch it inside the guest with `exec`.
 
 ```ts
 await sbx.files.write("/app/config.json", JSON.stringify({ debug: true }));
@@ -113,11 +115,11 @@ for await (const ev of sbx.files.watch("/app", { maxSeconds: 60 })) {
 | `replace(path, find, replace, { glob? })` | In-place regex find and replace |
 | `watch(path, { intervalMs?, maxSeconds? })` | Async iterator of `ready` / `change` / `heartbeat` events (ends after `maxSeconds`, default 300) |
 
-Keep `write` bodies under 16 MiB. For bulk data, attach a [volume](../volumes.md) or fetch it inside the guest with `exec`. See [filesystem](../filesystem.md).
+See [filesystem](../filesystem.md).
 
 ## Expose a port
 
-Inline at create (URL in the same round-trip) or later:
+Expose inline at create (URL in the same round-trip) or later:
 
 ```ts
 const { url, token } = await sbx.expose(3000, { ttlSeconds: 3600 });  // private preview URL
@@ -190,7 +192,7 @@ const sbx = await client.sandboxes.create(
 );
 ```
 
-Start from `fromImage()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, and Alpine. From there, chain steps to set environment variables, the working directory, and the user, install packages with pip, npm, or apt, copy in local files, and set the entrypoint. Finish with `build()`. Full guide: [declarative builder](../declarative-builder.md).
+Start from `fromImage()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, and Alpine. Chain steps to set env vars, the workdir, the user, and the entrypoint. Other steps install packages with pip, npm, or apt, and copy in local files. Finish with `build()`. Full guide: [declarative builder](../declarative-builder.md).
 
 ## Other client methods
 
@@ -201,11 +203,11 @@ Start from `fromImage()`, or a shortcut for Python, Node, Bun, Ubuntu, Debian, a
 | `client.regions.list()` | Regions that can place a sandbox now |
 | `client.me()` | Identity and role of the current bearer |
 | `client.health.check()` | `{ status, ts }` |
-| `client.request(method, path, body?, opts?)` | Low-level escape hatch for any endpoint, with typed errors and timeouts |
+| `client.request(method, path, body?, opts?)` | Escape hatch for any endpoint, with typed errors and timeouts |
 
 ## Handle errors
 
-Everything the SDK throws extends `PlatinumError`, which carries `.status`, `.code` (the API's machine-readable code), and `.body`. Branch on the subclass:
+Everything the SDK throws extends `PlatinumError`. It carries `.status`, `.code` (the API's machine-readable code), and `.body`. The SDK does not retry, so handle `RateLimitError` yourself. Branch on the subclass:
 
 ```ts
 import { NotFoundError, ConflictError, RateLimitError } from "@platinum-dev/sdk";
@@ -231,11 +233,9 @@ try {
 | `PlatinumTimeoutError` | A client deadline or a wait helper expired |
 | `PlatinumConnectionError` | The connection failed, with the original error on `.cause` |
 
-The SDK does not retry, so handle `RateLimitError` yourself.
-
 ## Use the generated types
 
-Exact request and response shapes, generated from the OpenAPI spec, useful with `client.request()`:
+The SDK exports exact request and response shapes from the OpenAPI spec. Use them with `client.request()`:
 
 ```ts
 import type { Schemas, ApiPaths, ApiOperations } from "@platinum-dev/sdk";
@@ -243,4 +243,4 @@ import type { Schemas, ApiPaths, ApiOperations } from "@platinum-dev/sdk";
 type State = Schemas["schemas"]["SandboxState"];
 ```
 
-For endpoints without a typed method (the interactive [terminal](../terminal.md) WebSocket, [API-key management](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md)), use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).
+Some endpoints have no typed method: the interactive [terminal](../terminal.md) WebSocket, [API keys](../api-keys.md), [audit log](../audit.md), and [billing](../billing.md). For those, use `client.request()` or the [API reference](/docs/api). Every method has a Python equivalent: [Python SDK](python.md).

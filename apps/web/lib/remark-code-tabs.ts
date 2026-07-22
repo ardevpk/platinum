@@ -24,11 +24,14 @@ import type { MdxJsxFlowElement, MdxJsxAttribute } from 'mdast-util-mdx-jsx'
  */
 
 const LABELS: Record<string, string> = {
-  bash: 'Shell',
-  sh: 'Shell',
-  shell: 'Shell',
-  zsh: 'Shell',
-  console: 'Shell',
+  // Four-surface docs convention: bash tabs are the pt CLI, curl tabs are the
+  // raw REST API. (Labels only apply inside tab groups; standalone shell
+  // blocks never render a label, so generic scripts are unaffected.)
+  bash: 'CLI',
+  sh: 'CLI',
+  shell: 'CLI',
+  zsh: 'CLI',
+  console: 'CLI',
   ts: 'TypeScript',
   typescript: 'TypeScript',
   tsx: 'TypeScript',
@@ -109,6 +112,13 @@ function arrayAttr(name: string, values: string[]): MdxJsxAttribute {
   }
 }
 
+// ```curl is our docs convention for the REST-API surface, not a real Shiki
+// grammar — after the label is derived from the original lang, hand Shiki
+// bash so highlighting works. Applied to grouped AND ungrouped code nodes.
+function normalizeLang(code: Code): void {
+  if ((code.lang || '').toLowerCase().trim() === 'curl') code.lang = 'bash'
+}
+
 function tabNode(value: string, code: Code): MdxJsxFlowElement {
   return {
     type: 'mdxJsxFlowElement',
@@ -141,6 +151,7 @@ function groupRun(run: Code[]): MdxJsxFlowElement | null {
     const n = (seen[base] = (seen[base] || 0) + 1)
     const label = n === 1 ? base : `${base} ${n}`
     items.push(label)
+    normalizeLang(code)
     tabs.push(tabNode(label, code))
   }
 

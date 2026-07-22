@@ -4,46 +4,58 @@ title: Processes & code execution
 description: Run one-shot commands and code snippets inside a sandbox.
 ---
 
-Run one-shot commands and code snippets inside a sandbox: `exec` for commands, `run-code` for snippets.
+Run one-shot commands and code snippets inside a sandbox. Use `exec` for commands and `run-code` for snippets. For an interactive shell that stays alive, use the [terminal](terminal.md).
 
 ## Run a command
 
-`POST /v1/sandboxes/:id/exec` runs one process and returns when it exits or `timeout_ms` fires (default 30s, max 300s).
+`POST /v1/sandboxes/:id/exec` runs one process. The call returns when the process exits or `timeout_ms` fires. The default timeout is 30 s. The maximum is 300 s.
+
+An argv array runs with `execve`. A string runs with `sh -c`. `sh()` is shorthand for the string form. `check()` throws on a non-zero exit code.
 
 ```ts
-const { stdout, exit_code } = await sbx.exec(["python3", "-c", "print(2+2)"]);
-const r = await sbx.sh("ls -la /tmp && date");
+const r = await sbx.exec(["python3", "-c", "print(2+2)"], { timeoutMs: 30_000 });
+r.check();
+const out = await sbx.sh("ls -la /tmp && date");
 ```
 
 ```python
-r = sbx.exec(["python3", "-c", "print(2+2)"])
-r = sbx.sh("ls -la /tmp && date")
+r = sbx.exec(["python3", "-c", "print(2+2)"], timeout_ms=30_000)
 r.check()
+out = sbx.sh("ls -la /tmp && date")
 ```
 
 ```bash
-curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"cmd": ["python3", "-c", "print(2+2)"], "timeout_ms": 30000}'
 pt sandbox exec $ID 'python3 -c "print(2+2)"'
 ```
 
-```jsonc
-{ "result": { "ok": true, "stdout": "4\n", "exit_code": 0 } }
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/exec" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"cmd": ["python3", "-c", "print(2+2)"], "timeout_ms": 30000}'
 ```
 
-Env vars set at sandbox create ([`envVars`](sandboxes.md)) apply to every call. There is no per-call `cwd` or `env`, and no state carries between calls — for a working directory, use a shell string: `"cd /workspace && make"`.
+The REST response wraps the result: `{ "result": { "ok": true, "stdout": "4\n", "exit_code": 0 } }`.
 
-A process you send to the background with `&` is killed when the call returns. To leave a server running past it, detach the process with `setsid`:
+### No state between calls
+
+Each call starts a new process. No state carries between calls. There is no per-call `cwd` or `env`. `env` values set at sandbox create ([Sandboxes](sandboxes.md)) apply to every call.
+
+For a working directory, use a shell string: `"cd /workspace && make"`.
+
+### Background processes
+
+The sandbox kills a process backgrounded with `&` when the call returns. To keep a server running past the call, detach it with `setsid`:
 
 ```bash
 setsid myserver >/tmp/server.log 2>&1 </dev/null &
 ```
 
-For an interactive session that stays alive, use the [terminal](terminal.md) instead.
-
 ## Run code
 
-`POST /v1/sandboxes/:id/run-code` runs a code snippet in one call.
+`POST /v1/sandboxes/:id/run-code` runs a code snippet in one call. `lang` is `python` (default), `node`, `bash`, or `sh`.
+
+The matching interpreter must be installed in the sandbox. A missing interpreter exits `127` with empty output and no error, so check `exit_code`. Combined `stdout` + `stderr` over 16 MiB fails the call. Redirect large output to a file and [download it](filesystem.md).
 
 ```ts
 const r = await sbx.runCode("print(2+2)", { lang: "python" });
@@ -54,17 +66,19 @@ r = sbx.run_code("print(2+2)", lang="python")
 ```
 
 ```bash
-curl -X POST "$PT_API_URL/v1/sandboxes/$ID/run-code" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"code": "print(2+2)", "lang": "python"}'
+# no CLI command — use: pt api POST /v1/sandboxes/$ID/run-code -d '{"code":"print(2+2)","lang":"python"}'
+```
+
+```curl
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/run-code" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"code": "print(2+2)", "lang": "python"}'
 ```
 
 The response is flat: `{ stdout, stderr, exit_code, duration_ms, lang }`.
 
-`lang` is `python` (default), `node`, `bash`, or `sh`; each runs with the matching interpreter, which must be installed in the sandbox.
-
-Output is text only (`stdout`/`stderr`). For plots, images, or other files, write them to disk and fetch them with the [filesystem API](filesystem.md). A missing interpreter exits `127` with empty output rather than erroring, so check `exit_code`.
-
-Combined `stdout` + `stderr` over 16 MiB fails the call: redirect large output to a file and [download it](filesystem.md).
+Output is text only (`stdout`/`stderr`). For plots, images, or other files, write them to disk. Then fetch them with the [filesystem API](filesystem.md).
 
 ## See also
 
@@ -72,5 +86,3 @@ Combined `stdout` + `stderr` over 16 MiB fails the call: redirect large output t
 - **[Terminal](terminal.md)** — interactive PTY over WebSocket
 - **[Python SDK](sdk/python.md)** — async client `AsyncPlatinum` mirrors these methods 1:1
 - **[API reference](/docs/api)** — full request/response schemas
-</content>
-</invoke>

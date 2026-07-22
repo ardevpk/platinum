@@ -1,51 +1,71 @@
 ---
 icon: ScrollText
 title: Audit log
-description: Who did what in your organization, and when.
+description: The record of actions in your org — who did what, and when.
 ---
 
-The audit log records what happens in your organization — who did it, what it touched, and when. Read it in the dashboard's [Audit tab](https://platinum.dev/dashboard#audit) or with `GET /v1/audit`.
-
-Only org owners and admins can read the log; everyone else gets `403`.
+The audit log records account and sandbox management actions in your org. Each event stores the actor, the action, the target, and the time. Read it in the dashboard [Audit tab](https://platinum.dev/dashboard#audit) or over REST.
 
 ## Query the log
 
+Only org owners and admins can read the log. Other members get `403`.
+
+The SDKs have no typed wrapper for audit. Use the generic request method.
+
+```ts
+const events = await client.request(
+  "GET",
+  "/v1/audit?action=sandbox.&status=denied&limit=100",
+);
+```
+
+```python
+events = client.request(
+    "GET",
+    "/v1/audit?action=sandbox.&status=denied&limit=100",
+)
+```
+
 ```bash
+pt api /v1/audit --query "action=sandbox." --query "status=denied" --query "limit=100"
+```
+
+```curl
 curl -s "$PT_API_URL/v1/audit?action=sandbox.&status=denied&limit=100" \
   -H "Authorization: Bearer $PT_TOKEN"
 ```
-
-### Event fields
-
-| Field | Meaning |
-|---|---|
-| `action` | Dot-namespaced event name (prefix-filterable) |
-| `resourceType` / `resourceId` | What was acted on (`sandbox`, `org`, `apikey`, …) |
-| `actorUserId` / `actorEmail` / `actorName` | Who did it (`null` for non-user actors) |
-| `actorType` | `user` \| `api_key` \| `admin_token` \| `system` |
-| `status` | `ok` \| `denied` \| `error` |
-| `source` | `web` \| `sdk` \| `cli` (`null` when unknown) |
-| `apiKeyId` | The key used, when a key authenticated the request |
-| `ip` | Client IP |
-| `metadata` | Action-specific detail (JSON) |
-| `createdAt` | Event time |
-
-Some system rows have `null` `actorType` / `status` / `source`; the `status=ok` filter still matches them.
 
 ### Filters
 
 | Param | Meaning |
 |---|---|
-| `q` | Substring match on action / resource id |
+| `q` | Substring match on action or resource id |
 | `action` | Action **prefix** match (`sandbox.`, `org.member`) |
 | `actor` | Exact `actorUserId` |
 | `status` | `ok` \| `denied` \| `error` |
 | `since` / `until` | Timestamp bounds (ISO-8601) |
 | `limit` / `offset` | Pagination — `limit` 1–200, default 50 |
 
-## What's recorded
+### Event fields
 
-The log covers account and sandbox management. Running code is logged as an event, but file operations and traffic inside a sandbox are not.
+| Field | Meaning |
+|---|---|
+| `action` | Dot-namespaced event name (prefix-filterable) |
+| `resourceType` / `resourceId` | The target (`sandbox`, `org`, `apikey`, …) |
+| `actorUserId` / `actorEmail` / `actorName` | The actor (`null` for non-user actors) |
+| `actorType` | `user` \| `api_key` \| `admin_token` \| `system` |
+| `status` | `ok` \| `denied` \| `error` |
+| `source` | `web` \| `sdk` \| `cli` (`null` when unknown) |
+| `apiKeyId` | The API key that authenticated the request, if any |
+| `ip` | Client IP |
+| `metadata` | Action-specific detail (JSON) |
+| `createdAt` | Event time |
+
+Some system rows have `null` `actorType` / `status` / `source`. The `status=ok` filter still matches them.
+
+## Recorded events
+
+The log covers account and sandbox management. It records code execution as an event. It does not record file operations or network traffic inside a sandbox.
 
 | Prefix | Events |
 |---|---|
@@ -58,12 +78,14 @@ The log covers account and sandbox management. Running code is logged as an even
 | `app.*` | `create`, `update`, `delete`, `deploy`, `rollback`, `stop`, `start`, `restart` |
 | `git_connection.*` | `create`, `delete` |
 | `user.*` | `account_deleted` |
-| `billing.*` | `credits_exhausted_stop` — a sandbox was auto-stopped on exhausted credits |
-| `admin.*` | Platform-staff actions on your org. Actions taken while an admin impersonates a member land here too, tagged `metadata.impersonated_by`. |
-| `unaudited_mutation` | Any other mutating call (e.g. template or webhook changes), with its method, path, and status |
+| `billing.*` | `credits_exhausted_stop` — the platform stopped a sandbox on exhausted credits |
+| `admin.*` | Platform-staff actions on your org. Actions by an admin who impersonates a member land here, tagged `metadata.impersonated_by`. |
+| `unaudited_mutation` | Any other mutating call (for example, template or webhook changes), with its method, path, and status |
 
 ## Retention
 
-Each org keeps its most recent **10,000** rows for up to **90 days**. Older or excess rows are removed automatically.
+Each org keeps its most recent **10,000** rows for up to **90 days**. The platform removes older or excess rows automatically.
 
-Looking for logs from inside a sandbox? There is no log stream. Capture process output with [exec](exec.md) (`stdout` / `stderr` on completion), watch file changes with [filesystem watch](filesystem.md), receive lifecycle events via [webhooks](webhooks.md), or attach an interactive [terminal](terminal.md).
+## Logs inside a sandbox
+
+The audit log does not stream process output. Capture `stdout` / `stderr` with [exec](exec.md). Watch file changes with the [filesystem](filesystem.md) watch API. Receive lifecycle events with [webhooks](webhooks.md). Or attach an interactive [terminal](terminal.md).
