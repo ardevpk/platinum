@@ -18,6 +18,7 @@
 //   - failed_commands    : finished_at bounds a recent failure burst.
 //   - host_disk          : allocation vs capacity, a capacity early-warning.
 
+import os from 'node:os';
 import postgres from 'postgres';
 
 export type Severity = 'critical' | 'warning';
@@ -71,7 +72,47 @@ export interface Metrics {
   cordonedOrDiskCrit: number; // hosts auto-cordoned or actually >92% disk-used
 }
 
-export async function gather(sql: postgres.Sql, cfg: Config): Promise<Metrics> {
+// A DB-liveness probe that is deliberately NOT one of the 7 checks: it is the
+// only thing that can tell "Postgres is unreachable" apart from "Postgres is
+// fine and genuinely nothing is wrong", which today look identical because both
+// produce all-zero metrics and zero alerts.
+export async function probeDb(sql: postgres.Sql): Promise<boolean> {
+  try { await sql`select 1`; return true; } catch { return false; }
+}
+
+// Bounded in-run retry. Stateless on purpose: any cross-run dedup would have to
+// survive the DB outage it exists to describe. 3 attempts x 2s keeps a routine
+// postgres restart / failover from paging CRITICAL, and the worst case (~4s of
+// sleep plus 3x connect_timeout 5s) stays well inside the unit's TimeoutStartSec
+// and the 2-minute timer, so runs can never overlap.
+export async function probeDbWithRetry(
+  sql: postgres.Sql,
+  attempts = 3,
+  delayMs = 2000,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise(r => setTimeout(r, ms)),
+): Promise<boolean> {
+  for (let i = 0; i < attempts; i++) {
+    if (await probeDb(sql)) return true;
+    if (i < attempts - 1) await sleep(delayMs);
+  }
+  return false;
+}
+
+export function dbUnreachableAlert(detail: string): Alert {
+  return {
+    key: 'db_unreachable', severity: 'critical', count: 1,
+    message: `alert-cron cannot reach Postgres (${detail}): every domain check is blind; ` +
+             `this run's all-zero metrics mean NOTHING was measured, not that nothing is wrong`,
+  };
+}
+
+export interface GatherResult {
+  metrics: Metrics;
+  failed: (keyof Metrics)[];
+  total: number;
+}
+
+export async function gather(sql: postgres.Sql, cfg: Config): Promise<GatherResult> {
   // Each check runs independently (allSettled): a single failing query degrades
   // just THAT metric to 0 (logged) instead of silencing every alert for the run
   // — a broken query must never hide an unrelated host_silent critical.
@@ -108,13 +149,23 @@ export async function gather(sql: postgres.Sql, cfg: Config): Promise<Metrics> {
                               / NULLIF((metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) > 92)`],
   ];
   const m: Metrics = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0 };
+  const failed: (keyof Metrics)[] = [];
   const settled = await Promise.allSettled(checks.map(([, q]) => q));
   settled.forEach((r, i) => {
     const key = checks[i][0];
-    if (r.status === 'fulfilled') m[key] = r.value[0].n;
-    else console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
+    if (r.status === 'fulfilled') {
+      // A fulfilled-but-empty rowset used to throw a TypeError right here, which
+      // rejected gather(), rejected main(), exited 1 and fired NO alert at all.
+      // Count it as a failed check instead of killing the run.
+      const n = (r.value as any)?.[0]?.n;
+      if (typeof n === 'number') m[key] = n;
+      else { failed.push(key); console.error(`[alert-cron] check ${key} returned a malformed row`); }
+    } else {
+      failed.push(key);
+      console.error(`[alert-cron] check ${key} failed:`, (r.reason as any)?.message ?? r.reason);
+    }
   });
-  return m;
+  return { metrics: m, failed, total: checks.length };
 }
 
 // Pure: metrics + config → the alerts that should fire.
@@ -168,29 +219,94 @@ async function postAlerts(url: string, payload: unknown): Promise<void> {
   if (!res.ok) throw new Error(`webhook POST ${res.status}`);
 }
 
+export interface RunDeps {
+  post: (url: string, payload: unknown) => Promise<void>;
+  now?: () => Date;
+  host?: () => string;
+  // Injected only so the tests do not have to wait out the real retry backoff.
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promise<Alert[]> {
+  let alerts: Alert[];
+  const probe = () => (deps.sleep ? probeDbWithRetry(sql, 3, 2000, deps.sleep) : probeDbWithRetry(sql));
+  // Probe FIRST, strictly BEFORE the checks array is built. The ordering is
+  // load-bearing: checks[] holds 7 live `sql` tagged templates, and they are
+  // constructed and handed to Promise.allSettled in the SAME tick. If an await
+  // (the probe or a retry sleep) were ever inserted between construction and
+  // allSettled, those rejections would be unhandled for a tick, Bun would treat
+  // that as fatal, and the run would die with exit 1 and zero alerts: strictly
+  // worse than the bug being fixed. Never reorder these.
+  if (!(await probe())) {
+    alerts = [dbUnreachableAlert('select 1 failed on 3 attempts over ~4s')];
+  } else {
+    const { metrics, failed, total } = await gather(sql, cfg);
+    console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} failed=${failed.length}/${total}`);
+    if (failed.length > 0 && !(await probe())) {
+      // The DB died / failed over MID-RUN: max:1 serializes the 7 checks on one
+      // connection, so the first N fulfil and the rest reject. A count-based
+      // "all 7 failed" test would misclassify this as a partial degrade.
+      alerts = [dbUnreachableAlert(`${failed.length}/${total} checks rejected and the DB is no longer answering`)];
+    } else {
+      alerts = evaluate(metrics, cfg);
+    }
+  }
+  if (alerts.length === 0) return alerts;
+  const payload = formatPayload(
+    alerts,
+    (deps.host ?? (() => os.hostname()))(),
+    (deps.now ?? (() => new Date()))().toISOString(),
+  );
+  if (!cfg.webhookUrl) {
+    console.log('[alert-cron] PT_ALERT_WEBHOOK_URL unset — findings (dry-run):');
+    console.log(JSON.stringify(payload, null, 2));
+    return alerts;
+  }
+  await deps.post(cfg.webhookUrl, payload);
+  console.log(`[alert-cron] posted ${alerts.length} alert(s) (${payload.severity})`);
+  return alerts;
+}
+
+// The alerting cannot see the DB for a config reason. Same failure class as the
+// DB being down, so it gets the same alert, and it must never be masked by a
+// webhook error.
+async function emitConfigFailure(cfg: Config, detail: string): Promise<void> {
+  const payload = formatPayload([dbUnreachableAlert(detail)], os.hostname(), new Date().toISOString());
+  if (!cfg.webhookUrl) {
+    console.error('[alert-cron] PT_ALERT_WEBHOOK_URL unset — findings (dry-run):');
+    console.error(JSON.stringify(payload, null, 2));
+    return;
+  }
+  try { await postAlerts(cfg.webhookUrl, payload); }
+  catch (e: any) { console.error('[alert-cron] failed to post config failure:', e?.message ?? e); }
+}
+
 async function main() {
   const cfg = readConfig();
   const dbUrl = process.env.DATABASE_URL;
-  if (!dbUrl) { console.error('[alert-cron] DATABASE_URL not set'); process.exit(2); }
-
-  const sql = postgres(dbUrl, { max: 1, prepare: false, connect_timeout: 5, idle_timeout: 5 });
-  try {
-    const metrics = await gather(sql, cfg);
-    const alerts = evaluate(metrics, cfg);
-    console.log(`[alert-cron] metrics=${JSON.stringify(metrics)} alerts=${alerts.length}`);
-    if (alerts.length === 0) return;
-
-    const payload = formatPayload(alerts, process.env.HOSTNAME || 'cp', new Date().toISOString());
-    if (!cfg.webhookUrl) {
-      console.log('[alert-cron] PT_ALERT_WEBHOOK_URL unset — findings (dry-run):');
-      console.log(JSON.stringify(payload, null, 2));
-      return;
-    }
-    await postAlerts(cfg.webhookUrl, payload);
-    console.log(`[alert-cron] posted ${alerts.length} alert(s) (${payload.severity})`);
-  } finally {
-    await sql.end({ timeout: 5 });
+  if (!dbUrl) {
+    // platinum-alert-cron.service loads DATABASE_URL with EnvironmentFile=-, so
+    // a renamed/lost /etc/platinum.env made alerting exit 2 forever, silently.
+    // The webhook URL comes from the OTHER env file, so it is still usable here.
+    await emitConfigFailure(cfg, 'DATABASE_URL is not set');
+    process.exit(2);
   }
+  let sql: postgres.Sql;
+  try {
+    // statement_timeout makes a pathologically slow (but reachable) DB degrade
+    // deterministically into the failed[] path instead of hanging past the next
+    // timer tick.
+    sql = postgres(dbUrl, { max: 1, prepare: false, connect_timeout: 5, idle_timeout: 5,
+                            connection: { statement_timeout: 10_000 } });
+  } catch (e: any) {
+    // postgres() was OUTSIDE the try before: a malformed DATABASE_URL threw
+    // straight past every alerting path to the fatal handler below.
+    await emitConfigFailure(cfg, `DATABASE_URL is malformed: ${e?.message ?? e}`);
+    process.exit(2);
+  }
+  try { await run(sql, cfg, { post: postAlerts }); }
+  // A throw from sql.end() must not discard a successful run's result.
+  finally { try { await sql.end({ timeout: 5 }); } catch {} }
 }
 
 // Only run when executed directly (not when imported by the test).
