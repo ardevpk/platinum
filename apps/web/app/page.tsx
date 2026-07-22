@@ -173,7 +173,14 @@ export default async function Home() {
               We ran <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>3+ million sandboxes</strong> on
               incumbent providers while building{' '}
               <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--pt-100)', textDecoration: 'underline', textUnderlineOffset: 4 }}>Kortix</a>.
-              We hit the cost ceiling. So we rebuilt the infrastructure we needed.
+              We hit the cost ceiling. So we rebuilt the infrastructure we needed — and it{' '}
+              <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>runs Kortix in production today</strong>.
+            </p>
+            <p className="text-[15px] leading-relaxed mt-4" style={{ color: 'var(--pt-300)', maxWidth: 560 }}>
+              It&apos;s also how the price works: Platinum is{' '}
+              <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>Kortix Web Services</strong> — we run this
+              infrastructure for ourselves anyway, and productizing it is what lets us charge a third of what the
+              others do.
             </p>
             <div className="mt-7 flex flex-wrap gap-2">
               <a href="https://kortix.com" target="_blank" rel="noopener noreferrer" className="px-3.5 py-2 text-[12px] inline-flex items-center gap-2" style={{ border: '1px solid var(--pt-800)', color: 'var(--pt-200)' }}>
