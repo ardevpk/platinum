@@ -1178,6 +1178,20 @@ func heartbeatLoop(ctx context.Context) {
 				// `templatePresence` to keep the top-level heartbeat shape
 				// untouched for older CPs.
 				body["templatePresence"] = scanPresence()
+				// Per-VM cgroup isolation state. Near-immutable, so it rides the
+				// 30s branch. everDegraded/uncappedVMs are sticky: scopes are
+				// assigned at spawn and never re-parented, so a VM launched while
+				// the slice was missing stays uncapped for its whole life.
+				// A CP that never sees this key must treat it as UNKNOWN, never
+				// as degraded (older agents send nothing).
+				lm, everDegraded, uncapped := currentLaunchMode()
+				body["cgroupIsolation"] = map[string]any{
+					"vmSlice":      lm.VMSlice,
+					"buildSlice":   lm.BuildSlice,
+					"reason":       lm.Reason,
+					"everDegraded": everDegraded,
+					"uncappedVMs":  uncapped,
+				}
 				// Snapshot-template inventory for the warm-pool provisioner.
 				// Without this, the CP can't tell whether a host has built
 				// e.g. warm-base-256 yet — it would enqueue restore_clone on

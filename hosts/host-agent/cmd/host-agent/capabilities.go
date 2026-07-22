@@ -493,6 +493,11 @@ func capabilityWatcher(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+		// Cheap re-probe of the cgroup launch mode on the SAME ticker: a deploy that
+		// installs pt-vms.slice takes effect within 30s without restarting an agent
+		// that is carrying live VMs. Deliberately does not self-quarantine on loss
+		// (see refreshLaunchMode) — the control plane owns that policy.
+		refreshLaunchMode()
 		if err := verifyRuntimeCapabilities(); err != nil {
 			log.Printf("[host-agent] cap-watch: host capability LOST at runtime and self-heal failed: %v — self-quarantining", err)
 			captureErr(err, "cap-watch", map[string]string{"host": hostID})

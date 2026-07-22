@@ -20,10 +20,10 @@ import (
 // pt-builds.slice's CPU/IO cap (verified live: build proc host cgroup =
 // 0::/pt-builds.slice/build).
 func TestBuildCgroupParentIsLeafChild(t *testing.T) {
-	orig := useBuildSlice
-	defer func() { useBuildSlice = orig }()
+	orig := useBuildSliceV.Load()
+	defer func() { useBuildSliceV.Store(orig) }()
 
-	useBuildSlice = true
+	useBuildSliceV.Store(true)
 	parent := ""
 	for _, a := range podmanCgroupParentArgs() {
 		if strings.HasPrefix(a, "--cgroup-parent=") {
@@ -45,7 +45,7 @@ func TestBuildCgroupParentIsLeafChild(t *testing.T) {
 	}
 
 	// dev fallback: slice not loaded => no cgroup args at all (unchanged behaviour).
-	useBuildSlice = false
+	useBuildSliceV.Store(false)
 	if got := podmanCgroupParentArgs(); got != nil {
 		t.Fatalf("with useBuildSlice=false expected nil cgroup args, got %v", got)
 	}
