@@ -23,19 +23,22 @@
 // best-effort enqueues template.build_cancel to the host, same as the user
 // -facing /:id/cancel route.
 //
-// THE FALSE-POSITIVE SAFEGUARD this whole fix exists for: a build that's
-// legitimately SIGSTOP-paused for a co-resident guest boot keeps heartbeating
-// build_last_output_at throughout the freeze (host-agent fix, buildio.go) — so
-// from THIS reconciler's point of view a paused build is indistinguishable
-// from any other actively-progressing build (fresh build_last_output_at). The
-// "fresh timestamp survives" test below is the reconciler-side half of that
-// proof; hosts/host-agent's buildio_heartbeat_test.go proves the host actually
-// keeps the timestamp fresh during a real SIGSTOP freeze.
-import { expect, beforeAll, afterAll } from 'bun:test';
+// REDESIGN (provider-migration hardening, Phase 5): the detector no longer keys
+// off a single conflated timestamp. It distinguishes PROGRESS (build_last_output
+// _at — advanced only on defensible work: real output, measured cpu/io movement,
+// or a legitimate paused-for-boot freeze) from LIVENESS (build_last_heartbeat_at
+// — advanced on every heartbeat, incl. a bare "still alive" one). It fires only
+// when PROGRESS is stale while LIVENESS is fresh: a wedged child on a live host.
+// A bare log-goroutine heartbeat now feeds LIVENESS only, so it can no longer
+// mask a wedged build (the old model's false-NEGATIVE). build_last_heartbeat_at
+// IS NOT NULL is also the agent-CAPABILITY gate for enforcement, and
+// PT_BUILD_STALL_ENFORCE=0 is the fleet OBSERVE-ONLY kill-switch. See the
+// per-test cases below and hosts/host-agent's buildio tests for the host half.
+import { expect, test, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeTemplate, makeHost, makeHostCommand } from './test/factories';
-import { reconcileStalledTemplateBuilds, PT_BUILD_STALL_TIMEOUT_MS } from './reconciler';
+import { reconcileStalledTemplateBuilds, PT_BUILD_STALL_TIMEOUT_MS, stallEnforcementEnabled } from './reconciler';
 
 const agoDate = (ms: number) => new Date(Date.now() - ms);
 // Comfortable margin either side of the exact threshold so CI clock jitter
@@ -89,11 +92,16 @@ dbTest('(a) a LIVE host with a FRESH build_last_output_at is never touched — t
   expect(cmdRow.status).toBe('pending');
 });
 
-dbTest('(b) a LIVE host whose build_last_output_at is stale past the threshold is failed (stalled/wedged build)', async () => {
+dbTest('(b) a wedged child (PROGRESS stale, supervisor heartbeat FRESH) on a LIVE host is failed', async () => {
+  // New progress-vs-liveness model: build_last_output_at (PROGRESS) is stale past
+  // the threshold, but build_last_heartbeat_at (LIVENESS) is fresh — the outer
+  // supervisor is alive and heartbeating, the CHILD wedged. This is the exact
+  // shape a chatty log goroutine used to mask; it must now be caught.
   const h = await host({ state: 'ready', lastHeartbeat: new Date() });
   const t = await tpl({
     state: 'building', hostId: h,
     buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS),
+    buildLastHeartbeatAt: new Date(),
   });
   const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_spec' });
 
@@ -129,12 +137,14 @@ dbTest('(c) boundary: just UNDER the threshold survives, just OVER it fails', as
   const tUnder = await tpl({
     state: 'building', hostId: h,
     buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS - BOUNDARY_MARGIN_MS),
+    buildLastHeartbeatAt: new Date(),
   });
   const cmdUnder = await makeHostCommand(pg!, { hostId: h, templateId: tUnder }, { op: 'template.build_from_image' });
 
   const tOver = await tpl({
     state: 'building', hostId: h,
     buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS),
+    buildLastHeartbeatAt: new Date(),
   });
   const cmdOver = await makeHostCommand(pg!, { hostId: h, templateId: tOver }, { op: 'template.build_from_image' });
 
@@ -162,6 +172,7 @@ dbTest('(d1) a host that is state=\'lost\' is NEVER touched by this pass — tha
   const t = await tpl({
     state: 'building', hostId: h,
     buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS),
+    buildLastHeartbeatAt: new Date(),
   });
   const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_image' });
 
@@ -178,6 +189,7 @@ dbTest('(d2) a template with NO live build command is never touched — that is 
   const t = await tpl({
     state: 'building', hostId: h,
     buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS),
+    buildLastHeartbeatAt: new Date(),
   });
   // Only a TERMINAL command exists for this template — §3.15 (created_at-based,
   // no live command) is the reaper responsible for this shape, not this pass.
@@ -212,6 +224,7 @@ dbTest('is idempotent — a second consecutive run is a no-op on an already-hand
   const t = await tpl({
     state: 'building', hostId: h,
     buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS),
+    buildLastHeartbeatAt: new Date(),
   });
   const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_git' });
 
@@ -239,6 +252,7 @@ dbTest('a template that already left \'building\' concurrently is never re-termi
   const t = await tpl({
     state: 'ready', hostId: h, // already resolved by the time this pass runs
     buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS),
+    buildLastHeartbeatAt: new Date(),
   });
   const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_image' });
 
@@ -250,4 +264,134 @@ dbTest('a template that already left \'building\' concurrently is never re-termi
   expect(tplRow.state).toBe('ready');
   const [cmdRow] = await pg!`SELECT status FROM host_commands WHERE id = ${cmd}`;
   expect(cmdRow.status, 'a command against a non-building template is out of scope entirely').toBe('pending');
+});
+
+// ── New progress-vs-liveness redesign fences (Phase 5) ──────────────────────
+
+dbTest('CAPABILITY GATE: an OLD agent (build_last_heartbeat_at NULL) is NEVER enforced, even with stale progress', async () => {
+  // The redesign gates enforcement on the agent emitting the new lifecycle
+  // heartbeat (build_last_heartbeat_at IS NOT NULL). An agent that predates it
+  // never populates that column, so its builds are structurally exempt — no
+  // false-kills during a fleet rollout. It DOES still populate build_last_output
+  // _at (old agents produce real logs), which is why that column is useless as a
+  // capability signal and must NOT be what gates enforcement.
+  const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+  const t = await tpl({
+    state: 'building', hostId: h,
+    buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS), // stale progress
+    buildLastHeartbeatAt: null,                                                 // old agent: no lifecycle heartbeat
+  });
+  const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_image' });
+
+  await reconcileStalledTemplateBuilds();
+
+  const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
+  expect(tplRow.state, 'an old (non-capable) agent must never be stall-enforced').toBe('building');
+  const [cmdRow] = await pg!`SELECT status FROM host_commands WHERE id = ${cmd}`;
+  expect(cmdRow.status).toBe('pending');
+});
+
+dbTest('BOTH timestamps stale (whole agent went quiet) is NOT stall-killed — left to host-loss', async () => {
+  // If build_last_heartbeat_at (LIVENESS) is ALSO stale, the whole agent went
+  // silent — that is a host-loss/crash shape, handled by §1.55 (host lost) or the
+  // §3.1 visibility timeout, NOT this reaper. Firing here would race those and
+  // could act on a host that is actually about to be marked 'lost'.
+  const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+  const t = await tpl({
+    state: 'building', hostId: h,
+    buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS),
+    buildLastHeartbeatAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS), // supervisor also silent
+  });
+  const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_image' });
+
+  await reconcileStalledTemplateBuilds();
+
+  const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
+  expect(tplRow.state, 'a fully-silent agent is out of scope for the wedged-child reaper').toBe('building');
+  const [cmdRow] = await pg!`SELECT status FROM host_commands WHERE id = ${cmd}`;
+  expect(cmdRow.status).toBe('pending');
+});
+
+dbTest('template.build_cancel is NEVER treated as a stalled producing build', async () => {
+  // A build_cancel command matched the old `LIKE template.build_%` and could be
+  // treated as the stalled build itself. With the exact producing-op allow-list
+  // it can't: a template whose ONLY live command is a cancel is out of scope.
+  const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+  const t = await tpl({
+    state: 'building', hostId: h,
+    buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS),
+    buildLastHeartbeatAt: new Date(),
+  });
+  const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_cancel' });
+
+  await reconcileStalledTemplateBuilds();
+
+  const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
+  expect(tplRow.state, 'a lone build_cancel is not a producing build to stall-kill').toBe('building');
+  const [cmdRow] = await pg!`SELECT status FROM host_commands WHERE id = ${cmd}`;
+  expect(cmdRow.status).toBe('pending');
+});
+
+// Pure kill-switch parse (no DB) — the fail-safe direction of the enforcement
+// gate. A non-numeric DISABLE spelling (`off`/`false`/`no`) used to parse to NaN
+// → fall back to the enforce default → keep KILLING builds, the dangerous way.
+test('KILL-SWITCH: explicit-disable spellings turn enforcement OFF, enable spellings ON, typos fail OFF', () => {
+  const prev = process.env.PT_BUILD_STALL_ENFORCE;
+  const set = (v: string | undefined) => {
+    if (v === undefined) delete process.env.PT_BUILD_STALL_ENFORCE;
+    else process.env.PT_BUILD_STALL_ENFORCE = v;
+  };
+  try {
+    for (const v of ['off', 'false', 'no', '0', 'disabled', 'OFF', 'False']) {
+      set(v);
+      expect(stallEnforcementEnabled(), `"${v}" must NOT enforce`).toBe(false);
+    }
+    for (const v of ['1', 'on', 'true', 'yes', 'ON', 'Yes']) {
+      set(v);
+      expect(stallEnforcementEnabled(), `"${v}" must enforce`).toBe(true);
+    }
+    // Unset preserves the historical default (enforce); the rollout sets =0.
+    set(undefined);
+    expect(stallEnforcementEnabled(), 'unset defaults to enforce').toBe(true);
+    // A typo must fail toward observe-only, never silently keep enforcing.
+    set('offf');
+    expect(stallEnforcementEnabled(), 'a misspelled disable must NOT enforce').toBe(false);
+  } finally {
+    set(prev);
+  }
+});
+
+dbTest('OBSERVE-ONLY (PT_BUILD_STALL_ENFORCE=0): a wedged build is DETECTED but NOT terminalized', async () => {
+  // The rollout kill-switch. With enforcement off, a genuinely wedged build
+  // (progress stale, supervisor alive, capable agent) still matches the detector
+  // and emits a template_build_stall_detected event so ops can validate the
+  // false-positive rate — but the template + command are left untouched.
+  const prev = process.env.PT_BUILD_STALL_ENFORCE;
+  process.env.PT_BUILD_STALL_ENFORCE = '0';
+  try {
+    expect(stallEnforcementEnabled()).toBe(false);
+    const h = await host({ state: 'ready', lastHeartbeat: new Date() });
+    const t = await tpl({
+      state: 'building', hostId: h,
+      buildLastOutputAt: agoDate(PT_BUILD_STALL_TIMEOUT_MS + BOUNDARY_MARGIN_MS),
+      buildLastHeartbeatAt: new Date(),
+    });
+    const cmd = await makeHostCommand(pg!, { hostId: h, templateId: t }, { op: 'template.build_from_image' });
+
+    await reconcileStalledTemplateBuilds();
+
+    const [tplRow] = await pg!`SELECT state FROM templates WHERE id = ${t}`;
+    expect(tplRow.state, 'observe-only must never terminalize').toBe('building');
+    const [cmdRow] = await pg!`SELECT status FROM host_commands WHERE id = ${cmd}`;
+    expect(cmdRow.status, 'observe-only must never claim the command').toBe('pending');
+
+    await new Promise((r) => setTimeout(r, 250));
+    const detected = await pg!`SELECT kind FROM host_events WHERE host_id = ${h} AND kind = 'template_build_stall_detected'`;
+    expect(detected.length, 'observe-only must still emit a detection event').toBeGreaterThanOrEqual(1);
+    const enforced = await pg!`SELECT kind FROM host_events WHERE host_id = ${h} AND kind = 'template_build_stalled'`;
+    expect(enforced.length, 'observe-only must NOT emit the terminalized event').toBe(0);
+  } finally {
+    if (prev === undefined) delete process.env.PT_BUILD_STALL_ENFORCE;
+    else process.env.PT_BUILD_STALL_ENFORCE = prev;
+  }
 });

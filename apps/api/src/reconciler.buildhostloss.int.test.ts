@@ -121,12 +121,40 @@ dbTest('a host lost WITHIN the grace period is left alone (false-kill safety)', 
   expect(tplRow.host_id).toBe(deadHost);
 });
 
-dbTest('no healthy build host available → template terminalizes to failed', async () => {
-  const deadHost = await host({ state: 'lost', lastHeartbeat: agoDate(20 * MIN_MS) });
-  // Pin the template to a region string that resolves to NO datacenters at all
-  // (resolveRegionToDatacenters returns null for an unrecognized region) — this
-  // makes "no healthy host" deterministic regardless of whatever other 'ready'
-  // hosts happen to exist in the shared test DB.
+dbTest('no healthy build host, WITHIN capacity-wait deadline → WAITS (not failed, retry not consumed)', async () => {
+  // Phase-4 recovery state machine: a build host is lost + retry budget remains,
+  // but NO healthy replacement is free this cycle. The reaper must NOT fail the
+  // template on the spot and must NOT consume a retry — it leaves the command
+  // 'pending' so a later cycle retries the instant a host frees up, and emits a
+  // waiting_for_replacement event. Host lost only ~12 min: past the 10-min grace
+  // but well inside the 10+20 = 30-min capacity-wait deadline.
+  const deadHost = await host({ state: 'lost', lastHeartbeat: agoDate(12 * MIN_MS) });
+  // Region string that resolves to NO datacenters (resolveRegionToDatacenters
+  // returns null for an unrecognized region) → deterministically "no healthy host"
+  // regardless of other 'ready' hosts in the shared test DB.
+  const t = await tpl({ state: 'building', hostId: deadHost, region: 'zz-nonexistent-test-region' });
+  const cmd = await makeHostCommand(pg!, { hostId: deadHost, templateId: t }, { op: 'template.build_from_context' });
+
+  await reconcileWedgedTemplateBuilds();
+
+  const [row] = await pg!`SELECT status FROM host_commands WHERE id = ${cmd}`;
+  expect(row.status, 'no-capacity within deadline must LEAVE the command pending, not terminalize it').toBe('pending');
+  const [tplRow] = await pg!`SELECT state, host_id FROM templates WHERE id = ${t}`;
+  expect(tplRow.state, 'template must keep polling building while waiting for capacity').toBe('building');
+  expect(tplRow.host_id, 'host pin unchanged while waiting').toBe(deadHost);
+
+  await new Promise((r) => setTimeout(r, 250));
+  const waiting = await pg!`SELECT kind FROM host_events WHERE host_id = ${deadHost} AND kind = 'template_build_waiting_for_replacement'`;
+  expect(waiting.length, 'must emit a waiting_for_replacement event').toBeGreaterThanOrEqual(1);
+  const failedEv = await pg!`SELECT kind FROM host_events WHERE host_id = ${deadHost} AND kind = 'template_build_host_lost'`;
+  expect(failedEv.length, 'must NOT emit a terminal host_lost event while still waiting').toBe(0);
+});
+
+dbTest('no healthy build host, capacity-wait deadline ELAPSED → template terminalizes to failed', async () => {
+  // Same "no healthy host" shape, but the host has now been unreachable far past
+  // the 10-min grace + 20-min capacity-wait deadline (35 min) — a permanently
+  // capacity-starved region must eventually surface the failure, not poll forever.
+  const deadHost = await host({ state: 'lost', lastHeartbeat: agoDate(35 * MIN_MS) });
   const t = await tpl({ state: 'building', hostId: deadHost, region: 'zz-nonexistent-test-region' });
   const cmd = await makeHostCommand(pg!, { hostId: deadHost, templateId: t }, { op: 'template.build_from_context' });
 
@@ -136,10 +164,8 @@ dbTest('no healthy build host available → template terminalizes to failed', as
   expect(row.status).toBe('failed');
   const [tplRow] = await pg!`SELECT state, build_logs FROM templates WHERE id = ${t}`;
   expect(tplRow.state).toBe('failed');
-  expect(tplRow.build_logs ?? '').toContain('no other healthy build host available');
+  expect(tplRow.build_logs ?? '').toContain('capacity-wait deadline');
 
-  // recordHostEvent is fire-and-forget — give the async insert a beat (see the
-  // comment on the same wait in the re-enqueue test above).
   await new Promise((r) => setTimeout(r, 250));
   const evs = await pg!`SELECT kind FROM host_events WHERE host_id = ${deadHost} AND kind = 'template_build_host_lost'`;
   expect(evs.length).toBeGreaterThanOrEqual(1);
