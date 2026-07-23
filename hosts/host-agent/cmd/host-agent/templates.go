@@ -124,9 +124,20 @@ func buildLogSink(templateID string) func([]byte) {
 		if len(chunk) > 0 {
 			red = redactSecrets(string(chunk))
 		}
-		body := map[string]any{"templateId": templateID, "chunk": red}
+		// PROGRESS vs LIVENESS classification (Phase-5 redesign, 2026-07-23).
+		// A real output chunk is always DEFENSIBLE PROGRESS. A bare heartbeat
+		// (empty chunk) is progress ONLY if the build is legitimately paused for
+		// a co-resident boot (frozen by design, not wedged) OR its process tree
+		// actually consumed CPU/IO since the last sample (buildMadeProgress) —
+		// work a wedged child cannot fake. Otherwise it is LIVENESS-only: the
+		// supervisor is alive but the child made no progress, and a sustained run
+		// of these is what the CP stall-detector needs to see to fire. We NEVER
+		// let a chatty log goroutine alone count as progress.
+		paused := buildPaused(templateID)
+		progress := len(chunk) > 0 || paused || buildMadeProgress(templateID)
+		body := map[string]any{"templateId": templateID, "chunk": red, "progress": progress}
 		switch {
-		case buildPaused(templateID):
+		case paused:
 			// Tag explicitly so the phase readout doesn't keep showing e.g.
 			// "Installing pip packages" while the build is actually frozen —
 			// checked first so a heartbeat that lands mid-freeze is never
@@ -141,6 +152,46 @@ func buildLogSink(templateID string) func([]byte) {
 		// are non-fatal (final logs come via /commands/complete).
 		_ = postJSONTimeout(fmt.Sprintf("/internal/hosts/%s/build-logs", hostID), body, nil, 5*time.Second)
 	}
+}
+
+// startPhaseHeartbeat is the OUTER-supervisor half of the lifecycle heartbeat.
+// The log-streamer goroutine (runLowPrioBuildTemplate) only covers the build
+// SUBPROCESS and ends the instant it exits — so a long POST-subprocess phase
+// (CAS chunk upload, manifest publication) would go totally silent to the CP,
+// leaving build_last_output_at / build_last_heartbeat_at stale exactly like a
+// wedged build (the "goroutine ends before a legit long upload → false stall"
+// the redesign closes). This keeps the phase alive: it POSTs /build-logs at
+// buildHeartbeatInterval with the given phase until the returned stop() is
+// called. progress=true because these phases are DEFENSIBLE active work bounded
+// by their OWN timeout (the CAS upload's 30-min uctx) — a wedged upload is caught
+// by that timeout, never mistaken for build progress. Returns a stop func that
+// blocks until the goroutine has exited (no leak past the phase). No-op when the
+// template id or CP URL is unset (dev / tests without a CP).
+func startPhaseHeartbeat(templateID, phase string) func() {
+	if templateID == "" || cpURL == "" {
+		return func() {}
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		post := func() {
+			_ = postJSONTimeout(fmt.Sprintf("/internal/hosts/%s/build-logs", hostID),
+				map[string]any{"templateId": templateID, "chunk": "", "progress": true, "phase": phase}, nil, 5*time.Second)
+		}
+		post() // stamp the phase immediately so the panel flips without waiting a full interval
+		t := time.NewTicker(buildHeartbeatInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				post()
+			}
+		}
+	}()
+	return func() { close(stop); <-done }
 }
 
 // maybeChunkUpload pushes the freshly-built rootfs into chunked content-
@@ -171,12 +222,17 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	defer cancel()
 
 	tStart := time.Now()
+	// Keep the CP's stall-detector fed across the whole (potentially multi-minute
+	// on a 20 GB rootfs / slow link) upload — the build subprocess is done, so its
+	// log streamer is gone and nothing else would heartbeat this phase.
+	stopHB := startPhaseHeartbeat(templateID, "Uploading image")
 	// Idle-class the chunk read (whole 6-20 GB rootfs) + local-cache writes so a
 	// build's CAS upload can't starve a co-resident guest boot's disk I/O — the
 	// in-process counterpart to the build subprocess ionice (see buildio.go).
 	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{
 		LowerIOPriority: ioprioSetIdleSelf,
 	})
+	stopHB()
 	if err != nil {
 		log.Printf("[host-agent] chunk-upload failed for template=%s (%v) — template stays host-pinned", templateID, err)
 		return nil
