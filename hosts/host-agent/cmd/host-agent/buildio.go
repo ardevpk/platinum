@@ -257,6 +257,30 @@ func readPPID(pid int) int {
 	return ppid
 }
 
+// buildPaused reports whether ANY currently-registered process group for
+// templateID is SIGSTOPped right now (frozen for a co-resident guest boot —
+// see buildPause/runBuildPauseWatcher above). Purely cosmetic/observability:
+// it tags heartbeat + log POSTs with an accurate "paused-for-boot" phase
+// (buildLogSink, templates.go) instead of leaving the admin panel showing a
+// stale "Installing pip packages" while the build is actually frozen solid.
+// It NEVER gates the heartbeat itself (see buildHeartbeatInterval below) —
+// that fires unconditionally on silence, paused or not, which is exactly
+// what keeps a legitimately-paused build from ever looking stale to the CP.
+// Unknown/finished template → false.
+func buildPaused(templateID string) bool {
+	if templateID == "" {
+		return false
+	}
+	buildPGMu.Lock()
+	defer buildPGMu.Unlock()
+	for pgid := range buildTplPGs[templateID] {
+		if bp := buildPGs[pgid]; bp != nil && bp.stopped {
+			return true
+		}
+	}
+	return false
+}
+
 // pausedSoFar returns a build pgroup's cumulative paused duration, INCLUDING the
 // currently-open freeze if it's paused right now. The deadline monitor extends the
 // build's active-time budget by exactly this, so freezing for boots never counts
@@ -322,6 +346,35 @@ const (
 	buildActiveCeiling = 45 * time.Minute
 	buildWallCeiling   = 90 * time.Minute
 )
+
+// buildLogPollInterval is how often the log streamer (runLowPrioBuildTemplate)
+// checks the build's output buffer for newly-flushable lines. 1.5s keeps the
+// admin panel feeling live without hammering the CP. A `var`, not a `const`,
+// purely so tests can shrink it and run in milliseconds instead of real
+// seconds (see buildio_heartbeat_test.go) — never overridden outside tests.
+var buildLogPollInterval = 1500 * time.Millisecond
+
+// buildHeartbeatInterval bounds how long the log streamer can go without
+// POSTing to /build-logs even when the build produces NO new output — INCLUDING
+// the entire duration of a SIGSTOP pause for a co-resident guest boot (buildPause /
+// runBuildPauseWatcher above), which can legitimately run minutes with zero
+// progress by design.
+//
+// WHY THIS EXISTS (2026-07-23): build_last_output_at (schema.ts) is written on
+// every /build-logs POST, but before this change the streamer only POSTed when
+// it had a new whole line to ship — total silence (a long quiet apt/pip step,
+// or a boot-pause) meant NO post at all, so build_last_output_at went just as
+// stale for a legitimately-alive-but-quiet build as for a truly wedged one. The
+// CP reconciler's stall-detector (reconciler.ts reconcileStalledTemplateBuilds,
+// PT_BUILD_STALL_TIMEOUT_MS, default 10 min) reads that timestamp to fail a
+// template stuck 'building' whose host is otherwise live — without a
+// heartbeat during quiet/paused stretches, it would false-kill a build that is
+// doing nothing wrong. 30s here is a >>20x safety margin under that 10-min
+// default: even several missed/slow POSTs (best-effort, 5s timeout, errors
+// swallowed — see buildLogSink) can't make a healthy build look stale.
+//
+// A `var` for the same test-speed reason as buildLogPollInterval.
+var buildHeartbeatInterval = 30 * time.Second
 
 // buildGate bounds how many template builds run concurrently on this host. Builds
 // are the disk-I/O-heaviest thing the host does (mkfs.ext4 -d writes the entire
@@ -570,34 +623,61 @@ func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd
 		streamDone = make(chan struct{})
 		go func() {
 			defer close(streamDone)
-			t := time.NewTicker(1500 * time.Millisecond)
+			t := time.NewTicker(buildLogPollInterval)
 			defer t.Stop()
 			sent := 0
 			// flush ships buffered output past `sent`. wholeLines=true trims to the
 			// last newline (keeps a partial trailing line for next time); false ships
-			// everything (the terminal flush, when no more writes can arrive).
-			flush := func(wholeLines bool) {
+			// everything (the terminal flush, when no more writes can arrive). Returns
+			// whether it actually shipped anything, so the caller can drive the
+			// heartbeat clock below off of real activity.
+			flush := func(wholeLines bool) bool {
 				chunk, _ := buf.snapshotFrom(sent)
 				if len(chunk) == 0 {
-					return
+					return false
 				}
 				if wholeLines {
 					if nl := lastNewline(chunk); nl >= 0 {
 						chunk = chunk[:nl+1]
 					} else {
-						return // no complete line yet — wait for more
+						return false // no complete line yet — wait for more
 					}
 				}
 				sent += len(chunk)
 				sink(chunk)
+				return true
 			}
+			// HEARTBEAT (2026-07-23, closes the I2 stall-detection gap). A build can
+			// legitimately go quiet for a long stretch — a slow apt/pip step, or
+			// SIGSTOP-paused entirely for a co-resident guest boot (buildPause /
+			// runBuildPauseWatcher above) — during which flush() above never ships
+			// anything. Without a heartbeat, build_last_output_at (schema.ts) goes
+			// stale exactly the same way it would for a truly wedged build, and the
+			// CP reconciler's stall-detector (reconcileStalledTemplateBuilds,
+			// reconciler.ts) can't tell the two apart. So: if buildHeartbeatInterval
+			// elapses with nothing shipped, POST anyway with a nil/empty chunk —
+			// sink (buildLogSink) must NOT treat that as a no-op the way a skipped
+			// tick would. This fires REGARDLESS of pause state: the goroutine here
+			// lives in the host-agent's OWN process, never the build's process
+			// group, so SIGSTOP(-pgid) (which only ever targets that group) can
+			// never freeze it — a paused build keeps heartbeating throughout its
+			// freeze, which is exactly what keeps the CP's stall-detector from
+			// ever false-killing it.
+			lastBeat := time.Now()
 			for {
 				select {
 				case <-done:
 					flush(false) // terminal: ship the remainder, partial line included
 					return
 				case <-t.C:
-					flush(true) // mid-build: whole lines only
+					if flush(true) {
+						lastBeat = time.Now()
+						continue
+					}
+					if time.Since(lastBeat) >= buildHeartbeatInterval {
+						sink(nil)
+						lastBeat = time.Now()
+					}
 				}
 			}
 		}()

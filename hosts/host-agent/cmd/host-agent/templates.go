@@ -101,22 +101,41 @@ func derivePhase(chunk string) string {
 // buildLogSink returns a func that streams redacted build output to the CP's
 // incremental /build-logs endpoint as it's produced, tagging each chunk with the
 // derived phase. Rate/coalesce is handled upstream (runLowPrioBuildTemplate's
-// 1.5s ticker); this just redacts, derives phase, and POSTs. Best-effort — any
+// poll ticker); this just redacts, derives phase, and POSTs. Best-effort — any
 // error is swallowed so a flaky CP link can NEVER affect the build itself; the
 // authoritative buildLogs still lands at /commands/complete. Returns nil (no
 // streaming) when templateID is empty.
+//
+// A nil/empty chunk is a HEARTBEAT (buildHeartbeatInterval, buildio.go): the
+// build is alive but produced no new output for a while — either genuinely
+// quiet (a long apt/pip step) or SIGSTOP-paused for a co-resident guest boot.
+// This function deliberately does NOT early-return on an empty chunk the way
+// a real no-op skip would — it POSTs anyway, so build_last_output_at
+// (schema.ts) keeps advancing. That timestamp is what the CP reconciler's
+// stall-detector (reconcileStalledTemplateBuilds, reconciler.ts,
+// PT_BUILD_STALL_TIMEOUT_MS) reads to tell "legitimately quiet" from
+// "wedged" — see the writeup there and buildHeartbeatInterval above.
 func buildLogSink(templateID string) func([]byte) {
 	if templateID == "" {
 		return nil
 	}
 	return func(chunk []byte) {
-		if len(chunk) == 0 {
-			return
+		red := ""
+		if len(chunk) > 0 {
+			red = redactSecrets(string(chunk))
 		}
-		red := redactSecrets(string(chunk))
 		body := map[string]any{"templateId": templateID, "chunk": red}
-		if ph := derivePhase(red); ph != "" {
-			body["phase"] = ph
+		switch {
+		case buildPaused(templateID):
+			// Tag explicitly so the phase readout doesn't keep showing e.g.
+			// "Installing pip packages" while the build is actually frozen —
+			// checked first so a heartbeat that lands mid-freeze is never
+			// misreported as active progress.
+			body["phase"] = "paused-for-boot"
+		case len(chunk) > 0:
+			if ph := derivePhase(red); ph != "" {
+				body["phase"] = ph
+			}
 		}
 		// Short timeout: a stuck POST must not pile up behind the ticker. Errors
 		// are non-fatal (final logs come via /commands/complete).
