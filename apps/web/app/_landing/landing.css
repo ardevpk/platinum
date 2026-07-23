@@ -519,7 +519,10 @@
   --vox-l-p: #2c2c33; --vox-r-p: #3a3a43; --vox-t-p: #4e4e58;
   --vox-shadow: rgba(0, 0, 0, 0.55);
 }
-.landing-root .pt-fcard:hover .pt-fcard-art {
+/* the 404 hero rides the BRIGHT (hover-tier) tones as its resting state — it
+ * is a standalone piece with nothing to hover, not one cell in a grid */
+.landing-root .pt-fcard:hover .pt-fcard-art,
+.landing-root .pt-nf-art {
   --vox-edge: #8a8a95;
   --vox-l: #232329; --vox-r: #303038; --vox-t: #45454e;
   --vox-edge-p: #a8a8b4;
@@ -850,7 +853,8 @@
   --vox-shadow: rgba(0, 0, 0, 0.12);
 }
 [data-pt-theme='light'] .landing-root .pt-fcard:hover .pt-fcard-art,
-[data-pt-theme='light'] .landing-root .pt-ucard:hover .pt-fcard-art {
+[data-pt-theme='light'] .landing-root .pt-ucard:hover .pt-fcard-art,
+[data-pt-theme='light'] .landing-root .pt-nf-art {
   --vox-edge: #7c7c85;
   --vox-l: #dedee3; --vox-r: #d2d2d8; --vox-t: #ececf0;
   --vox-edge-p: #52525b;
@@ -980,3 +984,10 @@
   color: var(--pt-300);
   max-width: 640px;
 }
+
+/* ── 404 (app/not-found.tsx) ─────────────────────────────────────────────
+ * The voxel tones come from the hover-tier rules above; only the ground
+ * shadow and the layout are local. */
+.landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.55); }
+[data-pt-theme='light'] .landing-root .pt-nf-art { --vox-shadow: rgba(0, 0, 0, 0.12); }
+.landing-root .pt-nf-art svg { display: block; width: 100%; height: auto; }
