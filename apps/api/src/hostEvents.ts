@@ -48,6 +48,7 @@ export type HostEventKind =
   | 'template_build_wedged'   // reconciler terminalized a template stuck in state='building' whose build cmd is no longer live → state='failed'
   | 'template_build_host_lost_retry' // reconciler: build's target host went 'lost' before claiming the command → re-enqueued on a fresh host
   | 'template_build_host_lost'       // reconciler: build's target host went 'lost' and no retry was possible/left → template terminalized to failed
+  | 'template_build_stalled'  // reconciler terminalized a template stuck in state='building' on a LIVE host whose build_last_output_at went stale past PT_BUILD_STALL_TIMEOUT_MS → state='failed'
   | 'cgroup_isolation_degraded' // host reports per-VM cgroup isolation unavailable (pt-vms.slice/systemd-run missing) → cordoned by /heartbeat. Deliberately NOT self_test_fail: that kind is in the reconciler's auto-DRAIN allow-list and draining cold-migrates live VMs.
   | 'idle_hard_cap_stop';     // reconciler force-stopped a running box idle past the hard cap (7d) REGARDLESS of auto_stop_minutes — the never-pile-up backstop for auto_stop=0/NULL boxes
 
@@ -79,10 +80,22 @@ async function insertEvent(e: HostEventInput): Promise<string | undefined> {
       // suppresses the duplicate; the row is committed atomically with the
       // existence check so two concurrent callers can't both win.
       const mins = Math.floor(e.dedupeWithinMinutes);
+      // BUG FIX (found while hard-testing the I2 stall-detector, 2026-07-23):
+      // drizzle's raw `sql` template has no column-type awareness, so binding a
+      // plain JS object straight to a `::jsonb` cast throws inside the pg driver
+      // ('The "string" argument must be of type string ... Received an instance
+      // of Object') — silently swallowed by this function's catch-all, so EVERY
+      // dedupe'd host_event with a context object (template_build_wedged and
+      // every other dedupeWithinMinutes call site in reconciler.ts) was silently
+      // failing to insert. The non-dedupe branch below is unaffected — it goes
+      // through drizzle's schema-aware `.insert().values()`, which knows the
+      // column is jsonb and encodes the object correctly. Pre-stringifying here
+      // makes the raw-SQL path do the same thing explicitly.
+      const contextJson = e.context ? JSON.stringify(e.context) : null;
       await db.execute(sql`
         INSERT INTO host_events (id, host_id, sandbox_id, kind, severity, message, context, ts)
         SELECT ${id}, ${e.hostId}, ${e.sandboxId ?? null}, ${e.kind}, ${e.severity},
-               ${e.message.slice(0, 1024)}, ${e.context ?? null}::jsonb, NOW()
+               ${e.message.slice(0, 1024)}, ${contextJson}::jsonb, NOW()
          WHERE NOT EXISTS (
            SELECT 1 FROM host_events
             WHERE host_id = ${e.hostId} AND kind = ${e.kind}

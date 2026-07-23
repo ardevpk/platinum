@@ -696,6 +696,17 @@ async function cycle(): Promise<void> {
     }
   }
 
+  // 3.16) STALL-DETECTION reaper — the LIVE-host counterpart to the §3.15
+  // wedge-guard above. §3.15 only fires once the underlying host_command has
+  // ALREADY gone terminal (NOT EXISTS a live command); this covers the case
+  // where the command is STILL live (host hasn't crashed, isn't 'lost') but
+  // the build itself has gone silent past a threshold. Deliberately kept
+  // disjoint from a host-loss reaper (any future one gated on h.state='lost',
+  // e.g. the templates.build_* host-loss fix under review as PR #190) by
+  // gating on h.state <> 'lost' here — the two can never claim the same row.
+  // See reconcileStalledTemplateBuilds() (bottom of file) for the full writeup.
+  await reconcileStalledTemplateBuilds();
+
   // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
   // data path). The DB integrity migration scrubbed existing ones; this
   // catches future drift so the count stays at 0 instead of growing.
@@ -2604,5 +2615,155 @@ async function reconcileSnapshotBuilderRows(): Promise<void> {
   }
   if ((flipped as any[]).length) {
     console.log(`[reconciler] reaped ${(flipped as any[]).length} orphan snapshot-builder row(s)`);
+  }
+}
+
+// STALL-DETECTION reaper (§3.16 in cycle()) — the "I2" fix (2026-07-23).
+//
+// THE GAP: build_last_output_at (schema.ts) is stamped on every POST to
+// /internal/hosts/:id/build-logs (hosts.ts), which the host-agent's log
+// streamer fires roughly every 1.5s WHILE it has new output to ship. Nothing
+// in this file previously READ that column: a template stuck state='building'
+// on a host that is itself perfectly alive (heartbeating fine) — but whose
+// BUILD has gone silent (a host-agent goroutine wedged, or a child stuck in
+// an uninterruptible syscall that not even the host's own 45-min active-
+// ceiling SIGKILL can reap) — had no backstop short of:
+//   - the §3.15 wedge-guard above, which only fires once the host_command has
+//     ALREADY gone terminal — a command stuck 'in_progress' never does; or
+//   - the build op's own 6000s (100 min) visibility_timeout (§3.1,
+//     hostCommandPolicy.ts), deliberately set far above the host's own 90-min
+//     wall ceiling so it never races a legitimately slow/paused build.
+// Net effect: templates sat 'building' 10-40+ min with a fully-alive host and
+// no operator signal short of that 100-min floor.
+//
+// THE FIX: read build_last_output_at. A live (pending/in_progress) build
+// command, on a host that is NOT 'lost' (h.state <> 'lost' — the exact
+// complement of a host-loss reaper gated on h.state='lost', e.g. the
+// templates.build_* host-loss fix under review as PR #190; the two therefore
+// partition on host state and can never both claim the same row), whose
+// build_last_output_at has gone stale past PT_BUILD_STALL_TIMEOUT_MS (default
+// 10 min) is failed — mirroring the real ratification shape (state='failed' +
+// build_logs note, see hosts.ts /commands/complete and the /:id/cancel route)
+// and, like /:id/cancel, best-effort-enqueuing template.build_cancel to the
+// (still reachable) host so it actually SIGKILLs whatever's left of the
+// wedged build instead of leaking a buildGate concurrency slot forever.
+//
+// FALSE-POSITIVE SAFETY (the entire point of this reaper existing — see
+// buildHeartbeatInterval in hosts/host-agent/cmd/host-agent/buildio.go): a
+// build that's legitimately SIGSTOP-paused for a co-resident guest boot
+// (runBuildPauseWatcher) can sit with zero real output for minutes BY DESIGN.
+// The host-agent's log streamer now heartbeats /build-logs (empty chunk) at
+// least every ~30s REGARDLESS of pause state — that goroutine lives in the
+// host-agent's OWN process, never the frozen build's process group, so it can
+// never itself be SIGSTOPped. 30s heartbeats against a 10-min default
+// threshold is a >>20x margin, so this reaper only ever fires on a build that
+// has ACTUALLY stopped heartbeating; a paused-for-boot build is never
+// touched. This is why the host-side heartbeat MUST ship together with (or
+// before) this reaper — without it, every paused-for-boot build would
+// eventually look stale here too and get killed mid-freeze.
+//
+// build_last_output_at IS NULL is deliberately EXCLUDED, never treated as
+// stale: a template built by a host-agent binary that predates the heartbeat
+// fix never gets the column populated at all (its build only ever POSTs when
+// it has real output). Treating "no data yet" as "stalled" would false-kill
+// every in-flight build on a not-yet-upgraded host during a rollout — this
+// reaper is simply inert for those until the host-agent fleet catches up
+// (the other backstops — §3.15, §3.1's 100-min visibility_timeout — still
+// apply unchanged).
+//
+// Exported for the integration test harness (reconciler.buildstall.int.test.ts),
+// same rationale as reconcileStuckTransitions above.
+export const PT_BUILD_STALL_TIMEOUT_MS = Math.max(60_000, parseInt(process.env.PT_BUILD_STALL_TIMEOUT_MS ?? '600000'));
+
+export async function reconcileStalledTemplateBuilds(): Promise<void> {
+  // Candidates: template still 'building', a live build host_command whose
+  // host is provably alive (not 'lost'), build_last_output_at stale past the
+  // threshold. hc.host_id (not t.host_id, which is NULL for build_from_image
+  // until ratification) is the authoritative "who's running this build" —
+  // host_commands.host_id is NOT NULL by schema.
+  const rows = await db.execute(sql`
+    SELECT t.id AS template_id, t.org_id, t.name AS template_name,
+           hc.id AS cmd_id, hc.host_id AS host_id
+      FROM templates t
+      JOIN ${hostCommands} hc
+        ON hc.payload->>'templateId' = t.id
+       AND hc.op LIKE 'template.build_%'
+       AND hc.status IN ('pending', 'in_progress')
+      JOIN ${hosts} h ON h.id = hc.host_id
+     WHERE t.state = 'building'
+       AND h.state <> 'lost'
+       AND t.build_last_output_at IS NOT NULL
+       AND t.build_last_output_at < NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+       AND ${regionScope(sql`h.region`)}
+     LIMIT 50
+  `);
+  if (!(rows as any[]).length) return;
+
+  const { recordHostEvent } = await import('./hostEvents');
+  const graceMin = Math.round(PT_BUILD_STALL_TIMEOUT_MS / 60_000);
+
+  for (const row of (rows as any[])) {
+    // Atomically CLAIM the stuck command — same idiom as every other reaper
+    // in this file (§3, §3.1, §3.15): a concurrent reconciler tick, or a
+    // genuine last-second completion racing in from the host, only one of us
+    // can win this UPDATE. A lost race just `continue`s (idempotent).
+    const claimed = await db.execute(sql`
+      UPDATE ${hostCommands}
+         SET status = 'failed', finished_at = NOW(),
+             error_message = COALESCE(error_message || ' ', '') || '[reconcile: build produced no output for > ' || ${graceMin} || ' min on a live host — stalled/wedged build]'
+       WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
+       RETURNING id
+    `);
+    if (!(claimed as any[]).length) continue;
+
+    // Terminalize the template — mirrors the real /commands/complete
+    // ratification (state='failed' + build_logs) and the /:id/cancel route's
+    // own flip, so a caller polling GET /v1/templates sees the exact same
+    // shape of failure it would from a host-reported build error. Guard on
+    // state='building' so a template that raced to ready/failed/deprecated
+    // via some other path in the meantime is never clobbered.
+    const failedTpl = await db.execute(sql`
+      UPDATE templates
+         SET state = 'failed',
+             build_logs = COALESCE(NULLIF(build_logs, ''), '')
+               || E'\n[reconcile] build produced no output for > ' || ${graceMin} || E' min while the host stayed live — terminalized as a stalled/wedged build (see host_commands for the underlying command).'
+       WHERE id = ${row.template_id} AND state = 'building'
+      RETURNING id
+    `);
+    // Already left 'building' concurrently (e.g. a genuine late completion won
+    // the claim race a beat before us — impossible per the guard above — or a
+    // mid-build delete/cancel) — the command is still correctly terminalized
+    // either way; nothing further to do for this row.
+    if (!(failedTpl as any[]).length) continue;
+
+    // Best-effort: tell the (still-alive, still-reachable) host to SIGKILL
+    // whatever's left of the wedged build process group — same as a
+    // user-initiated /:id/cancel — so the host's buildGate concurrency slot
+    // isn't leaked forever. A dead-letter cancel (the build actually finished,
+    // or the host went away in the meantime) is a harmless no-op host-side.
+    try {
+      await enqueueHostCommand({
+        hostId: row.host_id, sandboxId: null,
+        op: 'template.build_cancel',
+        payload: { templateId: row.template_id },
+      });
+    } catch (e: any) {
+      console.warn(`[reconciler] template ${row.template_id} stall-cancel enqueue failed: ${e?.message ?? e}`);
+    }
+    recordHostEvent({
+      hostId: row.host_id,
+      kind: 'template_build_stalled',
+      severity: 'error',
+      message: `template ${row.template_name} build produced no output for > ${graceMin} min on a live host — terminalized to failed`,
+      context: { templateId: row.template_id, orgId: row.org_id, name: row.template_name },
+      dedupeWithinMinutes: 60,
+    });
+    console.warn(`[reconciler] template ${row.template_id} (${row.template_name}) build stalled (no output > ${graceMin} min, host ${row.host_id} live) → failed`);
+    try {
+      const { fireWebhook } = await import('./webhookEmitter');
+      if (row.org_id) fireWebhook(row.org_id, 'template.state_updated', {
+        template_id: row.template_id, state: 'failed', reason: 'build_stalled',
+      });
+    } catch {}
   }
 }
