@@ -9,6 +9,7 @@ import type { AuthCtx } from '../auth';
 import { err } from '../apiError';
 import { orgLimits } from '../config';
 import { enqueueHostCommand } from '../hostCommandPolicy';
+import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
 import { isCrossOrgActor } from './_helpers';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
@@ -1113,7 +1114,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the template to failed so it's deletable (parity with DELETE's escape hatch).
     const live = await db.execute(sqlExpr`
       SELECT id, host_id FROM host_commands
-       WHERE op LIKE 'template.build_%'
+       WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
          AND payload->>'templateId' = ${id}
          AND status IN ('pending', 'in_progress')
        ORDER BY created_at DESC
@@ -1180,7 +1181,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (tpl.state === 'building') {
       const act = await db.execute(sqlExpr`
         SELECT 1 FROM host_commands
-         WHERE op LIKE 'template.build_%'
+         WHERE op IN ${BUILD_PRODUCING_OPS_SQL}
            AND payload->>'templateId' = ${id}
            AND status IN ('pending', 'in_progress')
          LIMIT 1`) as any[];

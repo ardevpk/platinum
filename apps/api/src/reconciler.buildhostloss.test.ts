@@ -31,13 +31,23 @@ test('the reaper runs every reconcile cycle', () => {
     'reconcileWedgedTemplateBuilds must be called from the reconcile cycle').toBe(true);
 });
 
-test('candidates are build commands with NULL sandbox_id targeting a still-building template', () => {
+test('candidates use the EXACT producing-op allow-list, not the broad LIKE, and are STRICTLY pending', () => {
+  // The old `op LIKE 'template.build_%'` was wrong three ways (buildOps.ts): it
+  // treated `_` as a wildcard, swept in template.build_cancel, and missed
+  // template.patch. The reaper must now use the centralized exact IN-list.
   expect(REAPER.includes("op LIKE 'template.build_%'"),
-    'must match every template.build_* op via LIKE').toBe(true);
+    'must NOT use the broad, wildcard-y, cancel-including LIKE pattern').toBe(false);
+  expect(REAPER.includes('BUILD_PRODUCING_OPS_SQL'),
+    'must match producing ops via the centralized exact allow-list (excludes build_cancel, includes patch)').toBe(true);
   expect(REAPER.includes('hc.sandbox_id IS NULL'),
     'a build command never has a sandbox_id — states why §3/§3.2 can never reap it').toBe(true);
+  // STRICTLY PENDING recovery (build-attempt fencing): an in_progress build might
+  // still be running on a merely-partitioned host; replaying it risks a second
+  // builder clobbering the winner's artifact. Only strictly-pending is recovered.
+  expect(/hc\.status\s*=\s*'pending'/.test(REAPER),
+    'candidate commands must be STRICTLY pending — never replay in_progress work').toBe(true);
   expect(/status IN \('pending',\s*'in_progress'\)/.test(REAPER),
-    'must consider only live (pending/in_progress) commands').toBe(true);
+    'the CANDIDATE query must NOT consider in_progress commands').toBe(false);
   expect(/t\.state\s*=\s*'building'/.test(REAPER),
     "must only act on templates still in state='building' (excludes a template already flipped e.g. by /cancel)").toBe(true);
 });
@@ -63,13 +73,46 @@ test('region-scoped so a foreign-region CP never reaps another region\'s build h
     "must region-scope the lost host so a foreign-region CP can't act on it").toBe(true);
 });
 
-test('claims the stuck command via a conditional atomic UPDATE (idempotent under concurrent reconcilers)', () => {
-  expect(/UPDATE \$\{hostCommands\}[\s\S]*?SET status = 'failed'/.test(REAPER),
+test('claims the stuck command via a conditional atomic UPDATE, strictly-pending + host-still-lost re-check', () => {
+  expect(/UPDATE \$\{hostCommands\} hc[\s\S]*?SET status = 'failed'/.test(REAPER),
     'must terminalize the stuck command to failed as the claim step').toBe(true);
-  expect(/WHERE id = \$\{row\.cmd_id\} AND status IN \('pending', 'in_progress'\)/.test(REAPER),
-    'the claim UPDATE must re-check status in its WHERE — a concurrent claim affects 0 rows and is skipped').toBe(true);
-  expect(/if \(!\(claimed as any\[\]\)\.length\) continue/.test(REAPER),
+  // Strictly-pending claim: if the "lost" host actually came back and POLLED the
+  // command (pending → in_progress) since the SELECT, the claim affects 0 rows.
+  expect(/WHERE hc\.id = \$\{row\.cmd_id\} AND hc\.status = 'pending'/.test(REAPER),
+    'the claim UPDATE must re-check STRICTLY pending — a recovered/claimed command is left alone').toBe(true);
+  // TOCTOU close: the claim also re-checks the host is STILL lost right now, so a
+  // host that re-heartbeated between the SELECT and the claim is never false-killed.
+  expect(/EXISTS \(SELECT 1 FROM \$\{hosts\} h WHERE h\.id = hc\.host_id AND h\.state = 'lost'\)/.test(REAPER),
+    'the claim must re-check the host is still lost (between-select-and-claim recovery guard)').toBe(true);
+  expect(/if \(!\(claimed as any\[\]\)\.length\) return/.test(REAPER),
     'a lost claim race must be skipped, never double-processed').toBe(true);
+});
+
+test('a private-repo credential is never replayed to a replacement + is scrubbed from terminal history', () => {
+  // The claim scrubs secret payload fields (jsonb `- key`), and a credentialed
+  // build is barred from re-enqueue (carriedSecret) — it fails closed instead.
+  expect(REAPER.includes('BUILD_SECRET_PAYLOAD_FIELDS'),
+    'must reference the centralized secret-field list for scrub + replay-bar').toBe(true);
+  expect(REAPER.includes('carriedSecret'),
+    'a build carrying a raw credential must not be auto-replayed to a fresh host').toBe(true);
+  expect(/payload = payload\$\{sql\.join\(secretScrubSql/.test(REAPER),
+    'the terminalized command must have its secret fields stripped from payload (no durable secret)').toBe(true);
+});
+
+test('no-capacity WAITS (does not consume a retry) until the separate capacity-wait deadline', () => {
+  expect(REAPER.includes("kind: 'template_build_waiting_for_replacement'"),
+    'a no-capacity cycle within the deadline must emit a waiting event, not fail').toBe(true);
+  expect(SRC.includes('BUILD_CAPACITY_WAIT_MS'),
+    'the capacity-wait deadline must be its own bounded, separate constant').toBe(true);
+  expect(REAPER.includes('capacityWaitOver'),
+    'a permanently capacity-starved region must still eventually fail past the deadline').toBe(true);
+});
+
+test('the replacement pick is region-scoped — never an arbitrary global host for a null-region row', () => {
+  expect(REAPER.includes('replacementRegion'),
+    'the replacement host pick must be pinned to a region, not global').toBe(true);
+  expect(/row\.template_region \?\? row\.dead_host_region/.test(REAPER),
+    'a null-region legacy template must fall back to the LOST HOST region, never undefined/global').toBe(true);
 });
 
 test('prefers RE-ENQUEUE over failing outright, via the shared pickHealthyBuildHost selector', () => {

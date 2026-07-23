@@ -43,14 +43,16 @@ export async function makeTemplate(
     hostId?: string | null;
     region?: string | null;
     buildLastOutputAt?: Date | null;
+    buildLastHeartbeatAt?: Date | null;
   } = {},
 ): Promise<string> {
   const id = opts.id ?? uniq('tpl_test');
   await pg`INSERT INTO templates
            (id, name, version, kernel_path, rootfs_path, default_cpu, default_ram_mb, default_disk_gb, state,
-            host_id, region, build_last_output_at, created_at)
+            host_id, region, build_last_output_at, build_last_heartbeat_at, created_at)
            VALUES (${id}, ${id}, 'v1', '/x/vmlinux', '/x/rootfs.ext4', 1, 512, 2, ${opts.state ?? 'ready'},
-                   ${opts.hostId ?? null}, ${opts.region ?? null}, ${opts.buildLastOutputAt ?? null}, now())`;
+                   ${opts.hostId ?? null}, ${opts.region ?? null}, ${opts.buildLastOutputAt ?? null},
+                   ${opts.buildLastHeartbeatAt ?? null}, now())`;
   return id;
 }
 
