@@ -20,7 +20,7 @@ import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
 import { schedule, scheduleOnHost, reserveCapacity, releaseCapacity, writeWithVsockCid, isVsockCidCollision, hostCpuRefusePct } from '../scheduler';
-import { cfgBool, cfgNumber, orgLimits, K } from '../config';
+import { cfgBool, cfgNumber, orgLimits, orgSpecLimits, orgPoolLimits, sandboxSpecMin, K } from '../config';
 import { RUNTIMES, DEFAULT_RUNTIME, knownRuntime, runtimeAvailable } from '../runtimes';
 import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion, publicRegionForDatacenter } from '../regions';
 
@@ -264,6 +264,69 @@ const ExecBody = z.object({
 // Shell-escape a string into single-quoted bash form. Used by /files/find,
 // /files/grep, /files/replace to safely interpolate user-supplied paths/patterns.
 function shellq(s: string): string { return "'" + s.replace(/'/g, "'\\''") + "'"; }
+
+// Per-sandbox SPEC ceiling for an org (orgSpecLimits: override > tier > default).
+// Returns the FIRST field that exceeds the org's cap, else null. Checked against the
+// FINAL resolved cpu/ram/disk on create AND resize — so it also closes the "omit the
+// spec and inherit a big template default" path, not just explicit over-requests. With
+// no tier/override configured the caps equal the create-schema max, so this is a no-op.
+function overSpecCap(orgId: string, cpu: number, ramMb: number, diskGb: number):
+  { field: 'cpu' | 'ram_mb' | 'disk_gb'; value: number; cap: number } | null {
+  const lim = orgSpecLimits(orgId);
+  if (cpu   > lim.maxCpu)    return { field: 'cpu',     value: cpu,   cap: lim.maxCpu };
+  if (ramMb > lim.maxRamMb)  return { field: 'ram_mb',  value: ramMb, cap: lim.maxRamMb };
+  if (diskGb > lim.maxDiskGb) return { field: 'disk_gb', value: diskGb, cap: lim.maxDiskGb };
+  return null;
+}
+
+// GLOBAL per-sandbox FLOOR (sandboxSpecMin): reject a spec below the boot-safety minimum
+// (too little RAM → the in-VM agent can't boot → spurious failed-start). Returns the
+// first field under the floor, else null. Applies to EVERYONE (a broken box is broken for
+// admins too) — unlike overSpecCap this is a safety floor, not a per-tier policy.
+function belowSpecMin(cpu: number, ramMb: number, diskGb: number):
+  { field: 'cpu' | 'ram_mb' | 'disk_gb'; value: number; min: number } | null {
+  const m = sandboxSpecMin();
+  if (cpu   < m.cpu)    return { field: 'cpu',     value: cpu,   min: m.cpu };
+  if (ramMb < m.ramMb)  return { field: 'ram_mb',  value: ramMb, min: m.ramMb };
+  if (diskGb < m.diskGb) return { field: 'disk_gb', value: diskGb, min: m.diskGb };
+  return null;
+}
+
+// Per-ORG AGGREGATE resource pool check (Daytona model, orgPoolLimits: override > tier
+// > default; 0 = UNLIMITED). Would adding `addCpu`/`addRamMb` push the org's total
+// RUNNING vCPU/RAM past its pool? Returns the first violated resource, else null.
+// `exec` is a tx OR db (the caller decides atomicity; create runs it inside the per-org
+// spawn advisory lock). `excludeSbxId` drops one box from the sum — used by /resize so a
+// grow is checked as (others' total + the NEW size), not double-counting the old size.
+// The live predicate MIRRORS the per-host cpu_allocated recompute (scheduler/reconciler):
+// stopped/archived free the pool; provisioning..stopping hold it. Never throws material:
+// on unlimited it does zero DB work.
+async function poolViolation(
+  exec: { execute: (q: any) => Promise<any> },
+  orgId: string, addCpu: number, addRamMb: number, addDiskGb: number, excludeSbxId?: string,
+): Promise<{ resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number } | null> {
+  const cap = orgPoolLimits(orgId);
+  if (cap.maxTotalCpu <= 0 && cap.maxTotalRamMb <= 0 && cap.maxTotalDiskGb <= 0) return null; // unlimited → no query
+  const rows = await exec.execute(sqlExpr`
+    SELECT COALESCE(SUM(cpu), 0)::int AS cpu, COALESCE(SUM(ram_mb), 0)::int AS ram_mb, COALESCE(SUM(disk_gb), 0)::int AS disk_gb
+      FROM sandboxes
+     WHERE org_id = ${orgId}
+       AND deleted_at IS NULL
+       AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+       AND id <> COALESCE(${excludeSbxId ?? null}, '__none__')
+  `) as any;
+  const used = (rows as any[])[0] ?? { cpu: 0, ram_mb: 0, disk_gb: 0 };
+  if (cap.maxTotalCpu > 0 && used.cpu + addCpu > cap.maxTotalCpu) {
+    return { resource: 'cpu', used: used.cpu, adding: addCpu, cap: cap.maxTotalCpu };
+  }
+  if (cap.maxTotalRamMb > 0 && used.ram_mb + addRamMb > cap.maxTotalRamMb) {
+    return { resource: 'ram_mb', used: used.ram_mb, adding: addRamMb, cap: cap.maxTotalRamMb };
+  }
+  if (cap.maxTotalDiskGb > 0 && used.disk_gb + addDiskGb > cap.maxTotalDiskGb) {
+    return { resource: 'disk_gb', used: used.disk_gb, adding: addDiskGb, cap: cap.maxTotalDiskGb };
+  }
+  return null;
+}
 
 // Reject path inputs that escape the intended subtree. The actual filesystem
 // is jailed to the VM, so an attacker can't read host files via these — but
@@ -878,6 +941,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const orgRetentionMax = orgLimits(auth.orgId).maxRetentionDays;
       if (body.auto_archive_days > orgRetentionMax) body.auto_archive_days = orgRetentionMax;
     }
+    // GLOBAL per-sandbox floor (boot-safety) — reject a too-tiny box for everyone before
+    // the template-specific minimum below. Same reasoning: a box under the floor fails to
+    // boot and looks like a platform bug.
+    const under = belowSpecMin(body.cpu, body.ram_mb, body.disk_gb);
+    if (under) return c.json({
+      error: `${under.field}=${under.value} is below the minimum (${under.min}) a sandbox may be`,
+      code: 'spec_below_minimum', field: under.field, requested: under.value, minimum: under.min,
+    }, 400);
     // Refuse if the requested specs are below the template's minimums — we'd
     // rather 400 with a clear message than start something that immediately
     // OOMs / fills disk and looks like a platform bug.
@@ -897,6 +968,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({
         error: `disk_gb=${body.disk_gb} is below the template minimum (${tpl.defaultDiskGb})`,
         template: tpl.name, requested: body.disk_gb, minimum: tpl.defaultDiskGb,
+      }, 400);
+    }
+    // Per-sandbox SIZE ceiling for the org's tier (max cpu/ram/disk of ONE sandbox).
+    // Admins bypass (platform operator can provision anything). Enforced on the FINAL
+    // resolved spec so inheriting a big template default can't bypass it either.
+    if (auth.role !== 'admin') {
+      const over = overSpecCap(auth.orgId, body.cpu, body.ram_mb, body.disk_gb);
+      if (over) return c.json({
+        error: `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap}) — request a smaller sandbox or ask the operator to raise your tier`,
+        code: 'spec_over_tier_cap', field: over.field, requested: over.value, cap: over.cap,
       }, 400);
     }
 
@@ -953,6 +1034,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     type SpawnOutcome =
       | { kind: 'cap_exceeded';      count: number; cap: number }
       | { kind: 'inflight_exceeded'; inflight: number; cap: number }
+      | { kind: 'pool_exceeded';     resource: 'cpu' | 'ram_mb' | 'disk_gb'; used: number; adding: number; cap: number }
       | { kind: 'insufficient_credits' }
       | { kind: 'volume_bad';        volId: string; state: string }
       | { kind: 'volume_multihost' }
@@ -1032,6 +1114,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              AND state IN ('provisioning', 'starting')
         `) as any;
         if (inflight >= inflightCap) { outcome = { kind: 'inflight_exceeded', inflight, cap: inflightCap }; return; }
+
+        // Per-org AGGREGATE resource pool (Daytona model): the TOTAL vCPU / RAM this org
+        // may hold RUNNING at once. 0 = unlimited (enterprise/default → skipped, so Kortix
+        // is never gated). Race-safe: inside the same per-org advisory lock as the count /
+        // inflight gates, so SUM+INSERT is atomic.
+        const pv = await poolViolation(tx, auth.orgId, body.cpu, body.ram_mb, body.disk_gb);
+        if (pv) { outcome = { kind: 'pool_exceeded', ...pv }; return; }
         // (Prepaid-credit gate runs PRE-tx above — an in-tx copy here poisoned
         // the transaction on transient query errors; see the gate's comment.)
       }
@@ -1336,6 +1425,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (outcome.kind === 'inflight_exceeded') {
       return c.json({ error: `too many starts in flight (${outcome.inflight}/${outcome.cap}) — wait a few seconds, or ask the operator to raise PT_ORG_MAX_INFLIGHT`, inflight: outcome.inflight, cap: outcome.cap }, 429);
+    }
+    if (outcome.kind === 'pool_exceeded') {
+      const unit = outcome.resource === 'cpu' ? 'vCPU' : outcome.resource === 'disk_gb' ? 'GB disk' : 'MB RAM';
+      return c.json({
+        error: `org resource pool exhausted — ${outcome.used}/${outcome.cap} ${unit} in use, this sandbox needs ${outcome.adding} more. Stop some sandboxes or ask the operator to raise your tier.`,
+        code: 'pool_exceeded', resource: outcome.resource, used: outcome.used, adding: outcome.adding, cap: outcome.cap,
+      }, 429);
     }
     if (outcome.kind === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
@@ -2282,6 +2378,17 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Re-load to pick up any host_id rebind from the unarchive branch above.
     const [fresh] = await db.select().from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+    // Resuming re-enters the org resource pool (a stopped box had freed it). Check
+    // before re-reserving host capacity. This box is already claimed 'starting' here, so
+    // it IS in the running-sum — exclude it and add its size (others' total + this box).
+    // On reject, roll the claim back to 'stopped' (mirrors the capacity-503 path below).
+    if (auth.role !== 'admin') {
+      const pv = await poolViolation(db, auth.orgId, fresh!.cpu, fresh!.ramMb, fresh!.diskGb, id);
+      if (pv) {
+        await db.update(sandboxes).set({ state: 'stopped' }).where(eq(sandboxes.id, id));
+        return c.json({ error: `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, starting this needs ${pv.adding} more. Stop some sandboxes or ask the operator to raise your tier.`, code: 'pool_exceeded', resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap }, 429);
+      }
+    }
     // Re-reserve the capacity that /stop released — fail-closed if the host is
     // now full (else the VM resumes and overcommits → host OOM). Skip when an
     // archived sandbox was rescheduled cross-host above: schedule() already
@@ -2369,6 +2476,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (newDisk < sbx.diskGb) {
       return err(c, 400, 'disk_shrink_unsupported', `disk_gb can only grow (current ${sbx.diskGb})`, { current_disk_gb: sbx.diskGb });
     }
+    // Global per-sandbox floor (same as create) — a resize can't shrink below it.
+    const under = belowSpecMin(newCpu, newRam, newDisk);
+    if (under) return err(c, 400, 'spec_below_minimum', `${under.field}=${under.value} is below the minimum (${under.min}) a sandbox may be`, { field: under.field, requested: under.value, minimum: under.min });
     // Floor at the template minimums (same as create — a template can declare a
     // minimum cpu/ram it needs to boot).
     const [tpl] = await db.select().from(templates).where(eq(templates.id, sbx.templateId!)).limit(1);
@@ -2378,6 +2488,16 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     if (tpl.defaultRamMb && newRam < tpl.defaultRamMb) {
       return err(c, 400, 'below_template_minimum', `ram_mb ${newRam} is below the template minimum (${tpl.defaultRamMb})`, { minimum: tpl.defaultRamMb });
+    }
+    // Per-sandbox SIZE ceiling for the org's tier — same cap as create, so a resize
+    // can't grow a box past the tier limit (admins bypass).
+    if (auth.role !== 'admin') {
+      const over = overSpecCap(auth.orgId, newCpu, newRam, newDisk);
+      if (over) return err(c, 400, 'spec_over_tier_cap', `${over.field}=${over.value} exceeds your plan's per-sandbox limit (${over.cap})`, { field: over.field, requested: over.value, cap: over.cap });
+      // Growing + booting this box re-enters the org pool at its NEW size (it's stopped
+      // now, so not yet counted — exclude it defensively and add the new size).
+      const pv = await poolViolation(db, auth.orgId, newCpu, newRam, newDisk, id);
+      if (pv) return err(c, 429, 'pool_exceeded', `org resource pool exhausted — ${pv.used}/${pv.cap} ${pv.resource === 'cpu' ? 'vCPU' : pv.resource === 'disk_gb' ? 'GB disk' : 'MB RAM'} in use, this resize needs ${pv.adding} more`, { resource: pv.resource, used: pv.used, adding: pv.adding, cap: pv.cap });
     }
     // Atomically claim stopped|failed-start → starting so a concurrent /start or
     // /resize can't both reserve capacity + boot (same race the /start claim guards).
