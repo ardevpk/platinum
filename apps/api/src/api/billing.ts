@@ -5,7 +5,7 @@
 //   GET  /v1/billing/credit-packs   purchasable packs (from admin config)
 //   POST /v1/billing/checkout       { pack_id } → Stripe hosted Checkout URL
 //   GET  /v1/billing/ledger         recent credit ledger rows
-//   POST /v1/billing/auto-topup     { enabled, threshold_usd, amount_usd }
+//   POST /v1/billing/auto-topup     { enabled, threshold_usd, target_usd }
 //   GET  /v1/billing/usage          metered-usage roll-up (moved from server.ts)
 //
 // The Stripe webhook that GRANTS credits on a completed checkout is a SEPARATE,
@@ -202,6 +202,11 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       auto_topup: {
         enabled: acct.autoTopupEnabled,
         threshold_usd: acct.autoTopupThresholdMicros == null ? null : acct.autoTopupThresholdMicros / 1_000_000,
+        // The absolute balance the customer asked us to restore. That is what the
+        // panel takes as input; amount_usd is the derived delta we actually charge.
+        target_usd: (acct.autoTopupThresholdMicros == null || acct.autoTopupAmountMicros == null)
+          ? null
+          : (acct.autoTopupThresholdMicros + acct.autoTopupAmountMicros) / 1_000_000,
         amount_usd: acct.autoTopupAmountMicros == null ? null : acct.autoTopupAmountMicros / 1_000_000,
         payment_method: atCard
           ? { brand: atCard.brand, last4: atCard.last4, exp_month: atCard.expMonth, exp_year: atCard.expYear }
@@ -209,6 +214,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         suspended_reason: acct.autoTopupSuspendedReason ?? null,
         min_usd: bounds.min_usd,
         max_usd: bounds.max_usd,
+        min_gap_usd: bounds.min_gap_usd,
       },
       has_customer: !!cust,
       has_saved_card: cards.length > 0,
@@ -594,6 +600,11 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       enabled: z.boolean(),
       threshold_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
+      // The customer thinks in absolute balances: "when I drop below X, bring me
+      // back up to Y". target_usd IS Y. amount_usd is the legacy delta and stays
+      // accepted so older clients keep working; storage is unchanged either way,
+      // because the engine already computes target = threshold + amount.
+      target_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
       amount_usd: z.number().positive().max(MAX_LIMIT_USD).nullable().optional(),
     }).parse(await c.req.json());
 
@@ -607,15 +618,60 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const thresholdMicros = body.threshold_usd === undefined
       ? (acct.autoTopupThresholdMicros ?? null)
       : (body.threshold_usd === null ? null : toMicros(body.threshold_usd));
-    const amountMicros = body.amount_usd === undefined
-      ? (acct.autoTopupAmountMicros ?? null)
-      : (body.amount_usd === null ? null : toMicros(body.amount_usd));
+    // Both fields at zero is the customer switching the feature off, whatever the
+    // enabled flag says. Treat it as an explicit disable + clear rather than
+    // failing validation on a perfectly reasonable gesture.
+    const zeroedOff = body.threshold_usd === 0
+      && (body.target_usd === 0 || (body.target_usd === undefined && body.amount_usd === 0));
+    if (zeroedOff) {
+      await setAutoTopup(auth.orgId, false, null, null);
+      const off = await getAccount(auth.orgId);
+      return c.json({
+        ok: true,
+        auto_topup: {
+          enabled: off.autoTopupEnabled, threshold_usd: null, target_usd: null, amount_usd: null,
+          payment_method: null, suspended_reason: off.autoTopupSuspendedReason ?? null,
+          ...topupBoundsUsd(),
+        },
+      });
+    }
 
     const bounds = topupBoundsUsd();
+    // amount is what we STORE; target is what the customer typed. Prefer the
+    // target when given, otherwise fall back to the legacy delta, otherwise keep
+    // what is already stored.
+    let amountMicros: number | null;
+    if (body.target_usd !== undefined) {
+      if (body.target_usd === null) amountMicros = null;
+      else {
+        if (thresholdMicros == null) {
+          return err(c, 400, 'bad_request', 'threshold_usd is required when target_usd is given');
+        }
+        amountMicros = toMicros(body.target_usd) - thresholdMicros;
+      }
+    } else if (body.amount_usd !== undefined) {
+      amountMicros = body.amount_usd === null ? null : toMicros(body.amount_usd);
+    } else {
+      amountMicros = acct.autoTopupAmountMicros ?? null;
+    }
+
     if (body.enabled) {
       if (thresholdMicros == null || amountMicros == null) {
         return err(c, 400, 'bad_request',
-          'both threshold_usd and amount_usd are required to enable auto top-up');
+          'both threshold_usd and target_usd are required to enable auto top-up');
+      }
+      // The target has to clear the threshold by a real margin. Too small a gap and
+      // the balance re-crosses almost immediately, churning attempts and tripping
+      // card-issuer velocity limits for pennies.
+      // Defensive: a non-finite gap must not make this comparison NaN and skip
+      // the check silently. Fall back to the same default the config declares.
+      const minGapUsd = Number.isFinite(bounds.min_gap_usd) && bounds.min_gap_usd > 0
+        ? bounds.min_gap_usd : 10;
+      if (amountMicros < toMicros(minGapUsd)) {
+        const t = thresholdMicros / 1_000_000;
+        return err(c, 400, 'bad_request',
+          `the target balance must be at least $${minGapUsd} above the threshold ` +
+          `— with a $${t} threshold, target at least $${t + minGapUsd}`);
       }
       // A 0 threshold means "top up when the balance drops below zero", i.e. only
       // AFTER the spend gate has already started refusing work. Reject it rather
@@ -623,9 +679,10 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (thresholdMicros <= 0) {
         return err(c, 400, 'bad_request', 'threshold_usd must be greater than 0');
       }
+      const topUpUsd = amountMicros / 1_000_000;
       if (amountMicros < toMicros(bounds.min_usd) || amountMicros > toMicros(bounds.max_usd)) {
         return err(c, 400, 'bad_request',
-          `amount_usd must be between $${bounds.min_usd} and $${bounds.max_usd}`);
+          `each top-up would charge $${topUpUsd}, outside the allowed $${bounds.min_usd}–$${bounds.max_usd} range`);
       }
       // A saved card is a hard prerequisite: without an attached PaymentMethod the
       // off-session charge cannot exist, and storing enabled=true would leave the
@@ -661,6 +718,12 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       auto_topup: {
         enabled: after.autoTopupEnabled,
         threshold_usd: after.autoTopupThresholdMicros == null ? null : after.autoTopupThresholdMicros / 1_000_000,
+        // target = threshold + amount. The customer set the target; amount is the
+        // derived delta the engine charges. Both are returned so a client can use
+        // whichever it thinks in.
+        target_usd: (after.autoTopupThresholdMicros == null || after.autoTopupAmountMicros == null)
+          ? null
+          : (after.autoTopupThresholdMicros + after.autoTopupAmountMicros) / 1_000_000,
         amount_usd: after.autoTopupAmountMicros == null ? null : after.autoTopupAmountMicros / 1_000_000,
         payment_method: card && !card.detachedAt
           ? { brand: card.brand, last4: card.last4, exp_month: card.expMonth, exp_year: card.expYear }
@@ -668,6 +731,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         suspended_reason: after.autoTopupSuspendedReason ?? null,
         min_usd: bounds.min_usd,
         max_usd: bounds.max_usd,
+        min_gap_usd: bounds.min_gap_usd,
       },
     });
   })

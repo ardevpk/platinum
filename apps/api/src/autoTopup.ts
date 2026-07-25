@@ -131,9 +131,17 @@ function readConfig(): TopupConfig {
 }
 
 /** Exported for the API boundary so /auto-topup validates against the same numbers. */
-export function topupBoundsUsd(): { min_usd: number; max_usd: number } {
+export function topupBoundsUsd(): { min_usd: number; max_usd: number; min_gap_usd: number } {
   const c = readConfig();
-  return { min_usd: c.minMicros / 1_000_000, max_usd: c.maxMicros / 1_000_000 };
+  const gap = cfgNumber(K.TOPUP_MIN_GAP_USD);
+  return {
+    min_usd: c.minMicros / 1_000_000,
+    max_usd: c.maxMicros / 1_000_000,
+    // How far above the threshold the target must sit. The engine still works in
+    // "amount to add" internally (target = threshold + amount), so this is the
+    // floor on that derived amount.
+    min_gap_usd: Number.isFinite(gap) && gap > 0 ? gap : 10,
+  };
 }
 
 interface Candidate {

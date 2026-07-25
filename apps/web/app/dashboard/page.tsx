@@ -4102,12 +4102,13 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
   const [customUsd, setCustomUsd] = useState('');
   const [busy, setBusy] = useState(false);
   // Auto top-up: charge the saved card off-session when the balance falls below
-  // a threshold. Mirrors POST /v1/billing/auto-topup {enabled, threshold, amount}.
-  // `seed` is the server's copy of the same three fields — the diff against it is
-  // what makes the panel dirty (the toggle used to claim "on" while the server
-  // still had enabled:false).
-  const [at, setAt] = useState({ enabled: false, threshold: '', amount: '' });
-  const [seed, setSeed] = useState({ enabled: false, threshold: '', amount: '' });
+  // a threshold, restoring it to an absolute target the customer sets directly
+  // (not an amount-to-add). Mirrors POST /v1/billing/auto-topup {enabled,
+  // threshold_usd, target_usd}. `seed` is the server's copy of the same three
+  // fields — the diff against it is what makes the panel dirty (the toggle used
+  // to claim "on" while the server still had enabled:false).
+  const [at, setAt] = useState({ enabled: false, threshold: '', target: '' });
+  const [seed, setSeed] = useState({ enabled: false, threshold: '', target: '' });
   const [atBusy, setAtBusy] = useState(false);
   const [cardBusy, setCardBusy] = useState('');   // payment-method id being removed
   const addRef = useRef(null);
@@ -4135,7 +4136,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
     const s = {
       enabled: !!a.enabled,
       threshold: a.threshold_usd == null ? '' : String(a.threshold_usd),
-      amount: a.amount_usd == null ? '' : String(a.amount_usd),
+      // target_usd is the absolute balance to restore — the direct input now,
+      // not a derived threshold+amount sum.
+      target: a.target_usd == null ? '' : String(a.target_usd),
     };
     setAt(s);
     setSeed(s);
@@ -4145,60 +4148,72 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
   // Explicit null-check: Number(null) is 0, which would advertise a "$0.00" floor.
   const minUsd = atCfg?.min_usd != null && Number.isFinite(Number(atCfg.min_usd)) ? Number(atCfg.min_usd) : null;
   const maxUsd = atCfg?.max_usd != null && Number.isFinite(Number(atCfg.max_usd)) ? Number(atCfg.max_usd) : null;
+  // How far the target must sit above the threshold. Falls back to the server's
+  // own default (10) when an older deployment omits the field, rather than
+  // hardcoding it into the copy below.
+  const minGapUsd = atCfg?.min_gap_usd != null && Number.isFinite(Number(atCfg.min_gap_usd)) ? Number(atCfg.min_gap_usd) : 10;
   const hasCard = !!account?.has_saved_card;
   // Only "positively known to have no card". An older server omits the field, and
   // an absent field must not permanently disable the Save button.
   const noCardKnown = account != null && account.has_saved_card === false;
   const suspended = atCfg?.suspended_reason ? String(atCfg.suspended_reason) : '';
-  const atDirty = at.enabled !== seed.enabled || at.threshold !== seed.threshold || at.amount !== seed.amount;
+  const atDirty = at.enabled !== seed.enabled || at.threshold !== seed.threshold || at.target !== seed.target;
   const thrNum = usdOrNull(at.threshold);
-  const amtNum = usdOrNull(at.amount);
-  // The target the charge lifts the balance to — the number the customer never
-  // saw while the copy claimed we "add" the amount.
-  const target = (thrNum != null && !Number.isNaN(thrNum) && thrNum > 0 && amtNum != null && !Number.isNaN(amtNum) && amtNum > 0)
-    ? thrNum + amtNum : null;
+  const tgtNum = usdOrNull(at.target);
+  // Both fields at zero is a valid submit — it disables auto top-up outright, so
+  // it must never trip the gap/bounds rules below.
+  const bothZero = thrNum === 0 && tgtNum === 0;
   // Client-side mirror of the server's own rules, so a save never round-trips
   // a 400 the user has to decode.
   const atErr = (() => {
-    if (!at.enabled) return '';
+    if (!at.enabled || bothZero) return '';
     // The server REFUSES to enable without a saved card (409), so say it here.
     if (noCardKnown) return 'Add credits once to save a card. Auto top-up cannot be turned on without one.';
     if (thrNum == null) return 'Set the balance threshold to top up below.';
     if (Number.isNaN(thrNum)) return 'Threshold must be a dollar amount.';
     if (!(thrNum > 0)) return 'Threshold must be above $0.';
-    if (amtNum == null) return 'Set the amount to add.';
-    if (Number.isNaN(amtNum)) return 'Amount must be a dollar amount.';
-    if (minUsd != null && amtNum < minUsd) return `Amount must be at least $${fmtUsd(minUsd)}.`;
-    if (maxUsd != null && amtNum > maxUsd) return `Amount must be at most $${fmtUsd(maxUsd)}.`;
-    if (!(amtNum > 0)) return 'Amount must be above $0.';
+    if (tgtNum == null) return 'Set the balance to bring it up to.';
+    if (Number.isNaN(tgtNum)) return 'Target must be a dollar amount.';
+    const gap = tgtNum - thrNum;
+    if (gap < minGapUsd) return `Target must be at least $${fmtUsd(minGapUsd)} above the threshold — try $${fmtUsd(thrNum + minGapUsd)} or higher.`;
+    if (minUsd != null && gap < minUsd) return `The gap between threshold and target must be at least $${fmtUsd(minUsd)}.`;
+    if (maxUsd != null && gap > maxUsd) return `The gap between threshold and target must be at most $${fmtUsd(maxUsd)}.`;
     return '';
   })();
 
   // Persist auto top-up. `nextEnabled` lets the master toggle flip-and-save in
   // one click. Enabling validates against the SAME rules the server enforces
-  // (threshold > 0, amount within bounds, a card on file). DISABLING never
-  // forwards the raw inputs — an unparsable box used to arrive as null and wipe
-  // the stored config — it resends what the server already has, so "off" only
-  // changes the flag.
+  // (threshold > 0, target at least min_gap_usd above it, the resulting charge
+  // within [min_usd, max_usd], a card on file) — UNLESS both fields are zero,
+  // which is the customer disabling outright and must always go through.
+  // Unchecking the box (nextEnabled === false) never forwards the raw inputs —
+  // an unparsable box used to arrive as null and wipe the stored config — it
+  // resends what the server already has, so "off" only changes the flag.
   const saveAutoTopup = async (nextEnabled) => {
     const enabled = nextEnabled == null ? at.enabled : nextEnabled;
-    let threshold = null, amount = null;
-    if (enabled) {
-      if (noCardKnown) { toast.error('Add credits once to save a card. Auto top-up cannot be turned on without one.'); return; }
-      threshold = usdOrNull(at.threshold);
-      amount = usdOrNull(at.amount);
-      const bad = threshold == null || Number.isNaN(threshold) || !(threshold > 0)
-        || amount == null || Number.isNaN(amount) || !(amount > 0)
-        || (minUsd != null && amount < minUsd) || (maxUsd != null && amount > maxUsd);
-      if (bad) { toast.error(atErr || 'Set a threshold above $0 and an amount within the allowed range.'); return; }
-    } else {
+    let threshold = null, target = null;
+    if (nextEnabled === false) {
       threshold = atCfg?.threshold_usd ?? null;
-      amount = atCfg?.amount_usd ?? null;
+      target = atCfg?.target_usd ?? null;
+    } else {
+      threshold = thrNum;
+      target = tgtNum;
+      if (!(threshold === 0 && target === 0)) {
+        if (noCardKnown) { toast.error('Add credits once to save a card. Auto top-up cannot be turned on without one.'); return; }
+        const gap = (threshold != null && target != null) ? target - threshold : NaN;
+        const bad = threshold == null || Number.isNaN(threshold) || !(threshold > 0)
+          || target == null || Number.isNaN(target) || Number.isNaN(gap)
+          || gap < minGapUsd || (minUsd != null && gap < minUsd) || (maxUsd != null && gap > maxUsd);
+        if (bad) { toast.error(atErr || 'Set a threshold and a target within the allowed range.'); return; }
+      }
     }
     setAtBusy(true);
     try {
-      await api.post('/v1/billing/auto-topup', { enabled, threshold_usd: threshold, amount_usd: amount });
-      toast.success(enabled ? 'Auto top-up on.' : 'Auto top-up off.');
+      const res = await api.post('/v1/billing/auto-topup', { enabled, threshold_usd: threshold, target_usd: target });
+      // Trust the server's echoed state for the toast, not the flag we sent —
+      // {threshold:0, target:0} disables regardless of what `enabled` said.
+      const isOn = !!res?.auto_topup?.enabled;
+      toast.success(isOn ? 'Auto top-up on.' : 'Auto top-up off.');
       refresh();   // re-seeds inputs + clears the dirty marker from server truth
     } catch {
       // useApi toasted the reason. Re-read the account so an optimistic checkbox
@@ -4335,6 +4350,16 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
     'frame px-3 py-3.5 text-left transition-colors ' +
     (selected ? 'border-zinc-100 bg-zinc-100/[0.04]' : 'frame-hover');
 
+  // What auto top-up will actually charge: target minus the CURRENT balance,
+  // which moves every time usage drains it — never a fixed number, unlike the
+  // amount-to-add field this replaced.
+  const atTargetValid = tgtNum != null && !Number.isNaN(tgtNum) && tgtNum > 0;
+  const atChargeLine = !atTargetValid || balanceUsd == null
+    ? 'The charge is whatever it takes to reach that target, not a fixed amount.'
+    : (tgtNum - balanceUsd) > 0
+      ? `At your current balance, the next top-up would charge $${fmtUsd(tgtNum - balanceUsd)}. That changes as your balance does.`
+      : 'Your balance is already at or above this target, so nothing would charge yet.';
+
   return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     // ── balance ──
     h('div', { className: 'flex items-end justify-between gap-4 mb-5' },
@@ -4416,14 +4441,15 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
       'Secure checkout by Stripe. Credits are drawn down as your sandboxes run. Your card is saved so auto top-up can use it.'),
       ),
 
-    // ── auto top-up ── top-up-to-target against the saved card.
+    // ── auto top-up ── restores the balance to an absolute target the
+    // customer sets directly, charged against the saved card.
     h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('label', { className: 'flex items-center gap-2.5 cursor-pointer select-none' },
         h(Checkbox, {
           checked: at.enabled, label: 'auto top-up',
           // Enabling only STAGES the change: nothing is stored until Save, and
           // the "not saved yet" marker beside the label says so. Disabling
-          // persists immediately (and keeps the stored threshold/amount).
+          // persists immediately (and keeps the stored threshold/target).
           onChange: () => { at.enabled ? saveAutoTopup(false) : setAt(s => ({ ...s, enabled: true })); },
         }),
         h('span', { className: 'text-[13px] text-zinc-200' }, 'Auto top-up'),
@@ -4433,11 +4459,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
           suspended ? 'paused' : hasCard ? 'active' : 'needs a card'),
       ),
       h('div', { className: 'text-[12px] text-zinc-500 mt-1.5 ml-[26px]' },
-        target != null
-          ? `When your balance drops below $${fmtUsd(thrNum)}, we top it up to $${fmtUsd(target)}.`
-          : 'When your balance drops below the threshold, we top it up to threshold + amount.'),
-      h('div', { className: 'text-[12px] text-zinc-600 mt-0.5 ml-[26px]' },
-        'The charge is whatever it takes to reach that target, not a fixed amount.'),
+        `The target must be at least $${fmtUsd(minGapUsd)} above the threshold` +
+        (minUsd != null && maxUsd != null ? `, and each top-up charges $${fmtUsd(minUsd)}–$${fmtUsd(maxUsd)}.` : '.')),
+      h('div', { className: 'text-[12px] text-zinc-600 mt-0.5 ml-[26px]' }, atChargeLine),
 
       // Suspension is a stop, not a warning — show it before anything else and
       // name the one recovery step that applies.
@@ -4488,27 +4512,26 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
       at.enabled && h(React.Fragment, null,
         h('div', { className: 'mt-3 ml-[26px] flex flex-wrap items-end gap-3' },
           h('label', { className: 'block' },
-            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'when balance below'),
+            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'when balance is below'),
             h('div', { className: 'relative w-[130px]' },
               h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-              h('input', { type: 'number', min: '0.01', step: '1', value: at.threshold,
+              h('input', { type: 'number', min: '0', step: '1', value: at.threshold,
                 onChange: e => setAt(s => ({ ...s, threshold: e.target.value })),
                 placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
           h('label', { className: 'block' },
-            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'add',
-              minUsd != null && maxUsd != null
-                ? h('span', { className: 'text-zinc-600' }, ` · $${fmtUsd(minUsd)}–$${fmtUsd(maxUsd)}`)
-                : null),
+            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'bring balance to'),
             h('div', { className: 'relative w-[130px]' },
               h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-              h('input', { type: 'number', min: minUsd == null ? '1' : String(minUsd), max: maxUsd == null ? undefined : String(maxUsd), step: '1', value: at.amount,
-                onChange: e => setAt(s => ({ ...s, amount: e.target.value })),
-                placeholder: '25', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+              h('input', { type: 'number', min: '0', step: '1', value: at.target,
+                onChange: e => setAt(s => ({ ...s, target: e.target.value })),
+                placeholder: '35', className: 'input', style: { paddingLeft: '1.5rem' } }))),
           h('button', { type: 'button', onClick: () => saveAutoTopup(), disabled: atBusy || !!atErr || !atDirty, className: 'btn-primary' },
             atBusy ? 'saving…' : 'Save'),
         ),
-        atErr && h('div', { className: 'text-[12px] text-amber-400 mt-1.5 ml-[26px]' }, atErr),
-        !atErr && atDirty && h('div', { className: 'text-[12px] text-zinc-600 mt-1.5 ml-[26px]' },
+        h('div', { className: 'text-[12px] text-zinc-600 mt-1.5 ml-[26px]' },
+          'Setting both values to $0 disables auto top-up.'),
+        atErr && h('div', { className: 'text-[12px] text-amber-400 mt-1 ml-[26px]' }, atErr),
+        !atErr && atDirty && h('div', { className: 'text-[12px] text-zinc-600 mt-1 ml-[26px]' },
           'Not stored yet. Save to apply.'),
       ),
     ),
