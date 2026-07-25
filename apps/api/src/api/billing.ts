@@ -17,7 +17,7 @@ import { z } from 'zod';
 import { db } from '../db/client';
 import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
-import { cfgJson, cfgNumber } from '../config';
+import { cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
 import { billingConfigured, getStripe } from '../stripe';
@@ -31,6 +31,7 @@ import {
 } from '../paymentMethods';
 import { recoverAutoTopup, topupBoundsUsd } from '../autoTopup';
 import { err } from '../apiError';
+import { auditRaw } from '../audit';
 import { rateAllow } from '../rateLimit';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
@@ -881,6 +882,52 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       limit_usd: ul.usageLimitMicros == null ? null : ul.usageLimitMicros / 1_000_000,
       period_spend_usd: ul.periodSpendMicros / 1_000_000,
     });
+  })
+
+  // ── Promotions ──────────────────────────────────────────────────────────
+  // Redeem a promo code for FIXED wallet credit, once per org. Owner/admin only
+  // (this mutates org billing). Gated on flags.promotions. Every failure that
+  // concerns the CODE returns one uniform error so a probe cannot enumerate live
+  // codes; only a system-side problem (billing not ready) differs.
+  .post('/promotions/redeem', async (c) => {
+    const auth = c.get('auth');
+    if (!cfgBool(K.PROMOTIONS)) return err(c, 404, 'not_found', 'not found');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only — members cannot redeem promo codes');
+    // Anti-enumeration throttle: per-org AND per-IP, ~5/min each. A genuine user
+    // redeems once; a scanner trips this fast. (In-memory per process; that is
+    // fine for a throttle, it is not a hard security boundary.)
+    const ip = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || 'noip';
+    if (!rateAllow(`promo:org:${auth.orgId}`, 5 / 60, 5) || !rateAllow(`promo:ip:${ip}`, 5 / 60, 5)) {
+      return err(c, 429, 'rate_limited', 'too many attempts — try again shortly');
+    }
+    const body = z.object({ code: z.string().trim().min(1).max(64) }).safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return err(c, 400, 'bad_request', 'a code is required');
+
+    const { redeemPromotion, PromotionUnavailableError, BillingNotReadyError } = await import('../promotions');
+    try {
+      const res = await redeemPromotion({ code: body.data.code, orgId: auth.orgId, actorUserId: auth.userId ?? null });
+      void auditRaw({
+        orgId: auth.orgId, action: 'promotion.redeemed', resourceType: 'promotion',
+        resourceId: res.promotionCode, actorType: 'user', actorUserId: auth.userId ?? null, status: 'ok',
+        metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000 },
+      });
+      return c.json({
+        ok: true,
+        credit_usd: res.creditMicros / 1_000_000,
+        balance_usd: res.balanceMicros / 1_000_000,
+        campaign_name: res.campaignName,
+      });
+    } catch (e: any) {
+      if (e instanceof BillingNotReadyError) return err(c, 503, 'billing_not_ready', e.message);
+      if (e instanceof PromotionUnavailableError) return err(c, 400, 'promotion_unavailable', e.message);
+      throw e;
+    }
+  })
+
+  .get('/promotions/redemptions', async (c) => {
+    const auth = c.get('auth');
+    const { listOrgRedemptions } = await import('../promotions');
+    return c.json({ redemptions: await listOrgRedemptions(auth.orgId) });
   })
 
   // Metered-usage roll-up (moved from server.ts to consolidate /v1/billing).
