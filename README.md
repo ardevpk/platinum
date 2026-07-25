@@ -135,10 +135,12 @@ await sbx.delete();
 
 Control-plane config is committed to the repo, encrypted with
 [dotenvx](https://dotenvx.com) — one profile per environment, each with its own
-Platinum keypair. You need the private keys (from another engineer) in
-`apps/api/.env.keys`, then:
+Platinum keypair, shared through the team key vault
+([Dotenv Armor](https://dotenvx.com/armor)) — no key file on your disk:
 
 ```bash
+curl -sfS https://dotenvx.sh/armor | sh   # once per machine
+dotenvx-armor login                       # grants this machine decryption
 cd apps/api && bun install
 bun run env:check        # every profile decrypts, keypairs distinct, no plaintext
 bun run env:pull dev     # .env.local ← the dev profile

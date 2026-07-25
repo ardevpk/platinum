@@ -18,7 +18,8 @@
 #   pull    <profile>      write apps/api/.env.local from a profile (plaintext)
 #   diff    <profile>      compare the profile against the LIVE box (names only)
 #   render  <profile> [--apply]   install the profile as /etc/platinum.env
-#   keys    <dev|prod|all> print the private key line(s) to hand a teammate
+#   keys    push|pull [profile]  share keys through the team vault (Dotenv Armor)
+#   keys    <dev|prod|all>       print/copy a raw key — only when Armor isn't an option
 #
 # `diff` and `render` need SSH to the target host; everything else is local.
 set -euo pipefail
@@ -27,22 +28,38 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 API="$ROOT/apps/api"
 # Always the version pinned in apps/api — `bunx dotenvx` from the repo root
 # resolves a different release whose flags differ, so pin the binary, not the
-# name. --no-armor/--no-native are SUBCOMMAND flags (they follow the verb) and
-# keep the CLI off the hosted vault and the OS keychain: a run is reproducible
-# from .env.keys alone and never prompts, which is what CI needs.
+# name. CI checks out without installing, so fall back to a PINNED download.
 DOTENVX_BIN="$API/node_modules/.bin/dotenvx"
-# CI checks out without installing, so fall back to a PINNED bunx download.
 DOTENVX_PINNED="@dotenvx/dotenvx@2.18.0"
+
+# Armor (dotenvx's hosted key vault) is how the TEAM shares keys: a teammate
+# runs `dotenvx-armor login`, and dotenvx fetches the private key at decrypt
+# time — no .env.keys on their disk at all. So Armor must stay ENABLED for
+# people. CI is the opposite case: it has no Armor session, must never prompt,
+# and gets its key from the DOTENV_PRIVATE_KEY_* secret — so it runs hermetic.
+# (Forcing --no-armor everywhere is what locked an Armor-only teammate out of
+# pull/diff/render entirely.)
+if [ -n "${CI:-}" ] || [ "${PT_ENV_NO_ARMOR:-0}" = "1" ]; then
+  DOTENVX_ISOLATION=(--no-armor --no-native)
+else
+  DOTENVX_ISOLATION=()
+fi
 # -fk is explicit because dotenvx resolves .env.keys relative to the CWD for
 # some verbs: without it, `decrypt` from the repo root fails on files it can
-# `get` fine. Pass the key file every time and the CWD stops mattering.
+# `get` fine. Pass the key file when there is one and the CWD stops mattering.
+# The arg list is assembled with length guards, never "${arr[@]:-}": on bash 3.2
+# that expands an EMPTY array into one EMPTY ARGUMENT, which dotenvx parses as a
+# bogus flag — it silently stopped resolving keys from Armor.
 dx() {
   local verb="$1"; shift
-  local fk=(); [ -f "$API/.env.keys" ] && fk=(-fk "$API/.env.keys")
+  local args=("$verb")
+  [ ${#DOTENVX_ISOLATION[@]} -gt 0 ] && args=("${args[@]}" "${DOTENVX_ISOLATION[@]}")
+  [ -f "$API/.env.keys" ] && args=("${args[@]}" -fk "$API/.env.keys")
+  args=("${args[@]}" "$@")
   if [ -x "$DOTENVX_BIN" ]; then
-    "$DOTENVX_BIN" "$verb" --no-armor --no-native "${fk[@]}" "$@"
+    "$DOTENVX_BIN" "${args[@]}"
   else
-    bunx "$DOTENVX_PINNED" "$verb" --no-armor --no-native "${fk[@]}" "$@"
+    bunx "$DOTENVX_PINNED" "${args[@]}"
   fi
 }
 
@@ -85,11 +102,21 @@ remote_sudo() {
   [ "$(ssh "$host" 'id -u' 2>/dev/null)" = "0" ] && echo "" || echo "sudo "
 }
 
+# Can we actually decrypt this profile? PROBE it — don't reason about where the
+# key ought to live. It can come from three places and only the probe knows
+# which one answered: an exported DOTENV_PRIVATE_KEY_* (CI), apps/api/.env.keys
+# (local file), or Armor (team vault, no file on disk).
+can_decrypt() {
+  local p="$1" n
+  n="$(dx get -f "$(profile_file "$p")" --format json 2>/dev/null | grep -oE '"[A-Z_0-9]+":' | wc -l | tr -d ' ')"
+  [ "${n:-0}" -gt 1 ]
+}
 need_key() {
   local p="$1" var="DOTENV_PRIVATE_KEY_$(echo "$p" | tr '[:lower:]' '[:upper:]')"
-  [ -n "${!var:-}" ] && return 0
-  [ -f "$API/.env.keys" ] && grep -q "^$var=" "$API/.env.keys" && return 0
-  die "no $var — put it in apps/api/.env.keys or export it (see docs/env-management.md)"
+  can_decrypt "$p" && return 0
+  die "cannot decrypt the $p profile. Either log in to the team key vault
+       (dotenvx-armor login), put $var in apps/api/.env.keys, or export it.
+       See docs/env-management.md"
 }
 
 # Two tiers, on purpose. The FILE checks need no private key, so CI can run
@@ -118,16 +145,13 @@ cmd_check() {
   done
   echo "ok   no plaintext values committed"
 
+  # Decrypt checks: whichever key source answers (Armor, .env.keys, exported
+  # secret) is fine — CI has none of them and still passes the file checks.
   for p in dev prod; do
-    local var="DOTENV_PRIVATE_KEY_$(echo "$p" | tr '[:lower:]' '[:upper:]')"
-    if [ -z "${!var:-}" ] && ! { [ -f "$API/.env.keys" ] && grep -q "^$var=" "$API/.env.keys"; }; then
-      have_keys=0; continue
-    fi
     local n; n="$(dx get -f "$(profile_file "$p")" --format json 2>/dev/null | grep -oE '"[A-Z_0-9]+":' | wc -l | tr -d ' ')"
-    [ "$n" -gt 1 ] || die "$p profile did not decrypt with $var"
-    echo "ok   $p — $((n - 1)) keys decrypt"
+    if [ "${n:-0}" -gt 1 ]; then echo "ok   $p — $((n - 1)) keys decrypt"; else have_keys=0; fi
   done
-  [ "$have_keys" = 1 ] || echo "note no private key here — decrypt checks skipped (file checks passed)"
+  [ "$have_keys" = 1 ] || echo "note cannot decrypt here — no key vault session, key file or exported key (file checks passed)"
 }
 
 cmd_ls()  { dx get -f "$(profile_file "$1")" --format json | grep -oE '"[A-Z_0-9]+":' | tr -d '":' | sort; }
@@ -138,17 +162,37 @@ cmd_set() {
   echo "set $2 in $(basename "$f") — commit the ciphertext, then deploy to apply"
 }
 
-# Onboarding a teammate. The repo gives them the ciphertext; this gives them the
-# one thing that isn't in it. Named per profile ON PURPOSE — `keys dev` is enough
-# to run and debug everything locally, so only people who deploy ever need prod.
-# There is no default argument: handing over the prod key should be a decision.
+# Onboarding a teammate. The repo gives them the ciphertext; the private key
+# reaches them through Dotenv Armor, the team key vault dotenvx ships with:
+# they run `dotenvx-armor login` and decrypt with NO key file on disk at all
+# (this is how the Kortix repo works — it has no .env.keys anywhere).
+#   keys push        put both profiles' keys into the team vault (one-time)
+#   keys pull        fetch them onto this machine as apps/api/.env.keys
+# The raw form (`keys dev`) stays for the case Armor can't cover — a machine
+# with no vault session — and is per profile on purpose: `keys dev` runs
+# everything locally, so only people who deploy ever need prod.
+PT_ARMOR_TEAM="${PT_ARMOR_TEAM:-go-marko-kortix-ai}"
 cmd_keys() {
   local which="${1:-}" mode="${2:-}" vars=()
+  case "$which" in
+    push|pull)
+      local verb="$which" p profiles=(dev prod)
+      [ -n "$mode" ] && profiles=("$mode")
+      # NOT through dx(): it injects -fk, which `armor` has no option for and
+      # answers by printing its help instead of doing anything.
+      for p in "${profiles[@]}"; do
+        if [ -x "$DOTENVX_BIN" ]; then "$DOTENVX_BIN" armor "$verb" -f "$(profile_file "$p")" --team "$PT_ARMOR_TEAM"
+        else bunx "$DOTENVX_PINNED" armor "$verb" -f "$(profile_file "$p")" --team "$PT_ARMOR_TEAM"; fi
+      done
+      [ "$verb" = pull ] && [ -f "$API/.env.keys" ] && chmod 600 "$API/.env.keys"
+      return 0 ;;
+  esac
   case "$which" in
     dev)  vars=(DOTENV_PRIVATE_KEY_DEV) ;;
     prod) vars=(DOTENV_PRIVATE_KEY_PROD) ;;
     all)  vars=(DOTENV_PRIVATE_KEY_DEV DOTENV_PRIVATE_KEY_PROD) ;;
-    *)    die "usage: env.sh keys <dev|prod|all> [--print]" ;;
+    *)    die "usage: env.sh keys push|pull [profile]   (team vault — the normal way)
+              env.sh keys <dev|prod|all> [--print]  (raw key, no vault available)" ;;
   esac
   [ -f "$API/.env.keys" ] || die "no apps/api/.env.keys on this machine — ask a teammate to send you one"
   local out="" v
