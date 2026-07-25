@@ -90,6 +90,44 @@ function assertNoSystemTag(md: unknown): void {
   }
 }
 
+// Orgs are never hard-deleted. Every financial table (billing_customers,
+// credit_accounts, credit_ledger, billing_orders, topup_attempts,
+// billing_notifications) declares org_id ON DELETE NO ACTION — the accounting
+// record must outlive an org, on purpose (db/schema.ts, ~line 674) — and
+// org_tombstones ITSELF has org_id REFERENCES bauth_organization.id, so the org
+// row has to keep existing forever just to be a valid FK target for its own
+// tombstone. A hard DELETE of bauth_organization would therefore throw a raw
+// 23503 for basically every real org (the signup trial grant alone gives it a
+// credit_ledger row) — this writes the soft-delete record instead, matching the
+// exemption predicate billingNotify.ts / autoTopup.ts / api/admin.ts already
+// gate new work on: `NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE
+// t.org_id = o.id)`. Upsert, not insert-only: calling this twice for the same
+// org (a retried /organization/delete) must stay a no-op, not a duplicate-key
+// error — refreshes deleted_at/deleted_by/reason to the latest call, keeps
+// whichever email was captured first.
+async function softDeleteOrganization(
+  organization: { id: string; name?: string | null },
+  actor: { id: string; email?: string | null },
+): Promise<void> {
+  await db.execute(sql`
+    INSERT INTO org_tombstones (org_id, name, email, deleted_at, deleted_by, reason)
+    VALUES (
+      ${organization.id},
+      ${organization.name ?? null},
+      COALESCE((SELECT email FROM billing_customers WHERE org_id = ${organization.id}), ${actor.email ?? null}),
+      now(),
+      ${actor.id},
+      'organization.delete'
+    )
+    ON CONFLICT (org_id) DO UPDATE SET
+      name       = EXCLUDED.name,
+      email      = COALESCE(org_tombstones.email, EXCLUDED.email),
+      deleted_at = now(),
+      deleted_by = EXCLUDED.deleted_by,
+      reason     = EXCLUDED.reason
+  `);
+}
+
 async function oauthOrganizationForSession(
   userId: string | undefined,
   session: Record<string, unknown> | undefined,
@@ -498,10 +536,22 @@ export const auth = betterAuth({
           case '/organization/delete': {
             // Most destructive org action — audit it against the org being
             // deleted so its trail records its own end.
+            //
+            // beforeDeleteOrganization (organizationHooks above) ALWAYS throws:
+            // it never lets the underlying row delete run, so a genuinely
+            // successful call surfaces as APIError('OK', { archived: true })
+            // rather than the route's normal 200. `failed` alone (true for ANY
+            // thrown APIError) would therefore misfile every soft-delete as
+            // 'denied' — tell the two apart by the thrown status/body instead,
+            // the same way the /callback/:id case above ignores `failed` and
+            // decides success from newSession.
             const orgId = (ctx.body as any)?.organizationId ?? null;
-            await emit('org.delete', {
+            const returned = ctx.context.returned as any;
+            const archived = failed && returned?.statusCode === 200 && returned?.body?.archived === true;
+            await emit(archived ? 'org.soft_delete' : 'org.delete', {
               orgId, resourceType: 'org', resourceId: orgId,
-              status: failed ? 'denied' : 'ok',
+              status: archived ? 'ok' : (failed ? 'denied' : 'ok'),
+              metadata: archived ? { message: returned?.body?.message ?? null } : undefined,
             });
             break;
           }
@@ -663,6 +713,33 @@ export const auth = betterAuth({
         // deliberately stripped. Throw.
         beforeCreateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
         beforeUpdateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
+        // crud-org.mjs (node_modules/better-auth/dist/plugins/organization/routes/
+        // crud-org.mjs, `const deleteOrganization = …`) runs this BEFORE calling
+        // adapter.deleteOrganization(organizationId), passed { organization, user }
+        // (no `member`, unlike beforeUpdateOrganization) plus a GenericEndpointContext.
+        // Unlike beforeCreate/beforeUpdate, there is no `{ data }` return contract
+        // to alter or cancel the operation — the ONLY way to stop the row delete is
+        // to throw before returning, which is what this does, always: soft-delete
+        // and never let the hard DELETE run (see softDeleteOrganization above for
+        // why "always" rather than "only when the org has billing rows" — the org
+        // row must survive forever regardless, or org_tombstones' own FK to it
+        // breaks the day this org DOES accrue a financial row).
+        //
+        // Throwing APIError('OK', …) ends the request with 200 + this exact JSON
+        // body instead of the normal `ctx.json(org)` — the same "APIError as a
+        // successful terminal response" idiom the /callback/:id case in the audit
+        // tap below already relies on for OAuth redirects. This is a deliberate,
+        // documented result, not a caller error, so it must not read as one; the
+        // `/organization/delete` audit case below tells the two apart by status.
+        beforeDeleteOrganization: async ({ organization, user }) => {
+          await softDeleteOrganization(organization, user);
+          throw new APIError('OK', {
+            message: 'Organization archived: deactivated, excluded from billing, and no longer usable. Its financial and audit records are retained, so the underlying record is not erased.',
+            organizationId: organization.id,
+            archived: true,
+            deleted: false,
+          });
+        },
       },
     }),
 
