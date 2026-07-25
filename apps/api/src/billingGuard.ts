@@ -42,3 +42,42 @@ export function guardBillingEnforcement(
     );
   }
 }
+
+/**
+ * Boot check for the ledger's dedup index.
+ *
+ * credit_ledger_idempotency_key_key is built CONCURRENTLY from the hand-written
+ * migrations dir (apps/api/migrations/2026-07-25-credit-ledger-indexes.sql),
+ * because a plain CREATE INDEX on that hot table blocks writers for the whole
+ * build. The cost of splitting it out is that a deploy which skips step 2 gets
+ * code whose idempotency silently does not work: applyCreditAdjustment claims its
+ * ledger row with a targetless ON CONFLICT DO NOTHING, and with no unique index
+ * there is nothing to conflict with, so a redelivered Stripe event or a retried
+ * admin grant applies TWICE.
+ *
+ * Logged loudly rather than thrown: refusing to boot would turn a missed ops step
+ * into an outage, and this same file used to hard-refuse on a billing flag for
+ * exactly that reason. Never throws.
+ */
+export async function assertLedgerDedupIndex(): Promise<void> {
+  try {
+    const { db } = await import('./db/client');
+    const { sql } = await import('drizzle-orm');
+    const rows = await db.execute(sql`
+      SELECT 1 FROM pg_indexes
+       WHERE tablename = 'credit_ledger'
+         AND indexname = 'credit_ledger_idempotency_key_key'
+       LIMIT 1
+    `) as any[];
+    if (rows.length === 0) {
+      console.error(
+        '[billing] CRITICAL: credit_ledger_idempotency_key_key is MISSING. Credit ' +
+        'grants and debits are NOT idempotent right now — a redelivered Stripe event ' +
+        'or a retried grant will apply twice. Apply ' +
+        'apps/api/migrations/2026-07-25-credit-ledger-indexes.sql with psql immediately.',
+      );
+    }
+  } catch (e: any) {
+    console.warn(`[billing] dedup-index check skipped: ${e?.message ?? e}`);
+  }
+}

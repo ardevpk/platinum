@@ -36,7 +36,37 @@ const LIMIT_THRESHOLDS: { pct: number; bit: number }[] = [
 // Gate cache: orgId → over-limit flag. Only orgs WITH a hard limit set ever land
 // here (evaluateSpendLimits skips the rest), so a missing key == "no limit, never
 // block". Populated/refreshed every sampler cycle and on each setUsageLimits.
+//
+// EVICTION MATTERS: a `true` here 402s every mutating request for that org. If
+// the org's credit_accounts row is deleted (org offboarded, ops cleanup, a
+// tenant delete that removed the account) the sweep simply stops seeing the org,
+// and before the eviction below the stale `true` sat in this map for the life of
+// the process — permanently 402-ing an org that no longer has a limit at all.
 const overLimitCache = new Map<string, boolean>();
+
+/**
+ * Interpret a stored `usage_limit_micros` as an effective HARD limit.
+ *
+ * null / 0 / negative / non-finite all mean "no limit". The 0 case is the
+ * important one: `spend >= 0` is true from the very first request, so a 0 hard
+ * limit blocks every spend-increasing call for that org FOREVER — and the
+ * threshold-email loop is guarded on `limit > 0`, so the org is never even told
+ * why. setUsageLimits now refuses to write 0 (null is how you clear a limit),
+ * and this function makes rows written before that guard harmless.
+ */
+export function effectiveHardLimit(raw: unknown): number | null {
+  if (raw == null) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n;
+}
+
+// Org-id array literal for a scoped `= ANY(...)`. Ids are filtered to
+// /^[A-Za-z0-9_-]+$/ so a comma/brace/quote can never break out of the literal.
+function idArrayLiteral(ids: string[]): string | null {
+  const clean = ids.filter((s) => typeof s === 'string' && /^[A-Za-z0-9_-]+$/.test(s));
+  return clean.length ? '{' + clean.join(',') + '}' : null;
+}
 
 export interface UsageLimits {
   usageLimitMicros: number | null;
@@ -67,7 +97,10 @@ export async function getUsageLimits(orgId: string): Promise<UsageLimits> {
   const startMs = monthStartMs();
   const usage = await getOrgUsage(orgId, startMs);
   return {
-    usageLimitMicros: row?.limit == null ? null : Number(row.limit),
+    // A stored 0 reads back as null (see effectiveHardLimit): reporting it as a
+    // real $0 cap would show a bricked org a "$0.00 limit" in the UI, and would
+    // make the Σ(member caps) ≤ org cap check refuse every per-member cap.
+    usageLimitMicros: effectiveHardLimit(row?.limit),
     usageAlertMicros: row?.alert == null ? null : Number(row.alert),
     periodSpendMicros: Math.round(Number(usage.total_micros ?? 0)),
     periodStart: new Date(startMs).toISOString(),
@@ -82,6 +115,21 @@ export async function setUsageLimits(
   usageLimitMicros: number | null,
   usageAlertMicros: number | null,
 ): Promise<void> {
+  // A 0 hard limit is never what anyone means. It reads as "spend nothing", which
+  // the gate implements as `spend >= 0` → true on the very first request, so every
+  // mutating call 402s for the rest of time; and because the threshold-email loop
+  // is guarded on `limit > 0`, the org gets no email telling it what happened.
+  // null is how a limit is cleared. (The per-USER endpoint already rejects 0 for
+  // exactly this reason — this is the org-level counterpart.)
+  if (usageLimitMicros != null && !(Number.isFinite(usageLimitMicros) && usageLimitMicros > 0)) {
+    throw new Error(
+      `setUsageLimits: a hard usage limit must be a positive number of µ$ (got ${usageLimitMicros}) — ` +
+      'pass null to clear it; 0 would block every spend-increasing request for this org with no notification',
+    );
+  }
+  if (usageAlertMicros != null && !(Number.isFinite(usageAlertMicros) && usageAlertMicros >= 0)) {
+    throw new Error(`setUsageLimits: usage alert must be a non-negative number of µ$ or null (got ${usageAlertMicros})`);
+  }
   await db.execute(sql`
     INSERT INTO credit_accounts (org_id, balance_micros, usage_limit_micros, usage_alert_micros, period_start, updated_at)
     VALUES (${orgId}, 0, ${usageLimitMicros}, ${usageAlertMicros}, ${new Date(monthStartMs()).toISOString()}::timestamptz, now())
@@ -91,23 +139,31 @@ export async function setUsageLimits(
       updated_at = now()
   `);
   // Recompute this org's gate state now (don't wait for the sampler).
-  if (usageLimitMicros == null) {
+  const effective = effectiveHardLimit(usageLimitMicros);
+  if (effective == null) {
     overLimitCache.delete(orgId);
   } else {
     const usage = await getOrgUsage(orgId, monthStartMs()).catch(() => null);
     const spend = Math.round(Number(usage?.total_micros ?? 0));
-    overLimitCache.set(orgId, spend >= usageLimitMicros);
+    overLimitCache.set(orgId, spend >= effective);
   }
 }
 
 // Per-cycle sweep over every org that has a limit OR alert set. Cheap when few
 // orgs opt in (the WHERE filters to them); each does one getOrgUsage aggregate.
 // Never throws — the caller is the billing sampler loop, which must not die.
-export async function evaluateSpendLimits(): Promise<void> {
+export async function evaluateSpendLimits(only?: string[]): Promise<void> {
+  // `only` scopes the sweep to specific orgs. The sampler calls this with no
+  // argument (full sweep); the parameter exists so a test — or a targeted ops
+  // re-run — can evaluate one org without touching every other tenant's
+  // period_start/alert state.
+  const scopeLit = only ? idArrayLiteral(only) : null;
+  if (only && !scopeLit) return;   // explicit-but-unusable scope matches nothing
   const rows = (await db.execute(sql`
     SELECT org_id, usage_limit_micros, usage_alert_micros, period_start, alerted_mask, alert_notified
       FROM credit_accounts
-     WHERE usage_limit_micros IS NOT NULL OR usage_alert_micros IS NOT NULL
+     WHERE (usage_limit_micros IS NOT NULL OR usage_alert_micros IS NOT NULL)
+       ${scopeLit ? sql`AND org_id = ANY(${scopeLit}::text[])` : sql``}
   `)) as any[];
 
   const periodStartMs = monthStartMs();
@@ -118,11 +174,30 @@ export async function evaluateSpendLimits(): Promise<void> {
       console.warn(`[spend-limits] eval ${row.org_id}: ${e?.message ?? e}`);
     }
   }
+
+  // Evict stale entries. On a FULL sweep the query above is the complete set of
+  // orgs that have any limit at all, so anything still in the cache no longer has
+  // a credit_accounts row (or lost its limits by a route we didn't observe) and
+  // must stop being blocked. Without this an org whose account row was deleted
+  // stayed 402'd until the process restarted. Fail-open is the documented
+  // contract for this cache, so evicting is always the safe direction. Skipped on
+  // a scoped run, where `rows` is not the full population.
+  if (!only) {
+    const live = new Set<string>(rows.map((r) => r.org_id));
+    for (const orgId of [...overLimitCache.keys()]) {
+      if (!live.has(orgId)) {
+        overLimitCache.delete(orgId);
+        console.log(`[spend-limits] evicted stale gate entry for ${orgId} (no credit_accounts limit row)`);
+      }
+    }
+  }
 }
 
 async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
   const orgId: string = row.org_id;
-  const limit = row.usage_limit_micros == null ? null : Number(row.usage_limit_micros);
+  // effectiveHardLimit, not a bare Number(): a stored 0 must read as "no limit"
+  // rather than as a cap that is breached before the org spends anything.
+  const limit = effectiveHardLimit(row.usage_limit_micros);
   const alert = row.usage_alert_micros == null ? null : Number(row.usage_alert_micros);
 
   // Month rollover: a stored period_start before this month's start means we've
@@ -151,12 +226,19 @@ async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
   let newMask = mask;
 
   // Hard-limit threshold emails: 50/80/90/100%, each once per period.
-  if (limit != null && limit > 0) {
+  //
+  // Notifications are DISPATCHED, not awaited. They fan out one provider call per
+  // org member; awaiting them here put an unbounded, network-bound wait inside the
+  // 60s billing sampler's serial per-org loop, so one slow mail provider stalled
+  // the entire fleet's billing cycle (and with it credit debits and the reaper's
+  // input). The dedup state below is persisted immediately either way — these
+  // emails have always been best-effort (`.catch(() => {})`).
+  if (limit != null) {
     for (const t of LIMIT_THRESHOLDS) {
       const at = Math.floor((limit * t.pct) / 100);
       if (spend >= at && !(mask & t.bit)) {
         newMask |= t.bit;
-        await notifyLimit(orgId, t.pct, spend, limit).catch(() => {});
+        void notifyLimit(orgId, t.pct, spend, limit).catch(() => {});
       }
     }
   }
@@ -165,7 +247,7 @@ async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
   let newNotified = notified;
   if (alert != null && alert > 0 && spend >= alert && !notified) {
     newNotified = true;
-    await notifyAlert(orgId, spend, alert).catch(() => {});
+    void notifyAlert(orgId, spend, alert).catch(() => {});
   }
 
   if (newMask !== mask || newNotified !== notified) {
@@ -213,15 +295,24 @@ async function notifyAlert(orgId: string, spend: number, alert: number): Promise
     renderUsageEmail({ kind: 'alert', spendUsd: spend / 1_000_000, alertUsd: alert / 1_000_000, manageUrl: manageUrl(), recipientEmail: to }));
 }
 
+// Concurrent provider calls per org. A 200-member org must not open 200 sockets
+// at once (nor hand the provider a 200-message burst from one tenant).
+const SEND_CONCURRENCY = 5;
+
 // Render per-recipient (the footer names the recipient) and send. Best-effort:
-// a send failure for one member never throws into the sampler.
+// a send failure for one member never throws into the sampler. Callers dispatch
+// this without awaiting (see evaluateOne) so mail latency stays off the billing
+// loop; the concurrency bound here keeps the fan-out itself sane.
 async function emailOrg(orgId: string, build: (to: string) => { subject: string; html: string; text: string }): Promise<void> {
   const emails = await orgMemberEmails(orgId);
   if (!emails.length) return;
-  await Promise.all(
-    emails.map((to) => {
-      const m = build(to);
-      return sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'usage-limits' }).catch(() => ({ sent: false }));
-    }),
-  );
+  for (let i = 0; i < emails.length; i += SEND_CONCURRENCY) {
+    const slice = emails.slice(i, i + SEND_CONCURRENCY);
+    await Promise.all(
+      slice.map((to) => {
+        const m = build(to);
+        return sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'usage-limits' }).catch(() => ({ sent: false }));
+      }),
+    );
+  }
 }

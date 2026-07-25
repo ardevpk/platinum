@@ -4027,61 +4027,264 @@ function UsageHistoryChart({ api, authedAt }) {
 }
 
 // ── prepaid credits panel ──────────────────────────────────────────
-// Balance + credit-pack purchase (Stripe hosted Checkout) + ledger. Shown at
-// the top of the Billing tab. Buying a pack POSTs /v1/billing/checkout and
-// redirects the browser to Stripe; on return the dashboard lands on
-// /dashboard?billing=success|cancel which we detect here to toast + refetch.
-function CreditsPanel({ api, authedAt, canManage }) {
+// Balance + credit-pack purchase (Stripe hosted Checkout) + auto top-up + ledger.
+// Shown at the top of the Billing tab. Buying a pack POSTs /v1/billing/checkout,
+// RECORDS the pending session locally, then redirects to Stripe; on return the
+// dashboard lands on /dashboard?billing=pending|cancel and PendingPurchaseWatcher
+// reconciles it against the server.
+//
+// Honesty rules, each one paid for by a real lie this panel used to tell:
+//   - `has_saved_card` gates every auto-top-up claim. `has_customer` flips true
+//     after an ABANDONED checkout, so it never meant "a card is on file" — the
+//     "add credits once so your card is saved" warning vanished for people who
+//     had no card at all.
+//   - auto top-up is TOP-UP-TO-TARGET: the charge brings the balance UP TO
+//     (threshold + amount). It is not "add $N".
+//   - the balance only goes red when `enforced` says a low balance has
+//     consequences for THIS org. Most orgs sit at $0 with nothing enforced.
+//   - the purchase UI only renders when `billing_configured`, otherwise the
+//     click toasts the server's raw ".env" setup error at a customer.
+
+// Tolerant reads of the newer billing shapes — an older control plane omits
+// them entirely, and a missing field must degrade to "unknown", never to NaN.
+const pmList = (r) => {
+  const arr = Array.isArray(r) ? r : (r?.payment_methods || r?.methods || r?.cards || r?.data);
+  return Array.isArray(arr) ? arr.filter((x) => x && (x.id || x.last4)) : [];
+};
+// '' → null (unset), 'abc' → NaN so a caller can reject it. Number('') is 0 and
+// Number('abc') is NaN, and BOTH used to reach the server: NaN serialised to
+// null and silently wiped the stored threshold, 0 read as "top up below $0".
+const usdOrNull = (v) => {
+  const t = String(v ?? '').trim();
+  if (t === '') return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : NaN;
+};
+const fmtUsd = (n) => Number(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// Postgres timestamps can arrive as '2026-07-25 10:00:00+00' when a row passes
+// straight through — not ISO enough for every browser's Date parser.
+const parseTsMs = (v) => {
+  if (!v) return NaN;
+  return Date.parse(String(v).replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00'));
+};
+const fmtMinutes = (m) => {
+  const n = Math.max(0, Math.round(Number(m) || 0));
+  if (n < 60) return n + (n === 1 ? ' minute' : ' minutes');
+  const hrs = Math.round(n / 60);
+  if (hrs < 48) return hrs + (hrs === 1 ? ' hour' : ' hours');
+  const days = Math.round(hrs / 24);
+  return days + (days === 1 ? ' day' : ' days');
+};
+const cardLabel = (pm) => {
+  const brand = String(pm?.brand || 'card');
+  return brand.charAt(0).toUpperCase() + brand.slice(1) + ' •••• ' + String(pm?.last4 || '••••');
+};
+const cardExp = (pm) => {
+  const m = Number(pm?.exp_month), y = Number(pm?.exp_year);
+  if (!Number.isFinite(m) || !Number.isFinite(y) || m < 1 || m > 12) return null;
+  return { m, y, label: 'exp ' + String(m).padStart(2, '0') + '/' + String(y).slice(-2) };
+};
+const cardExpired = (pm) => {
+  const e = cardExp(pm);
+  if (!e) return false;
+  const now = new Date();
+  return e.y < now.getUTCFullYear() || (e.y === now.getUTCFullYear() && e.m < now.getUTCMonth() + 1);
+};
+
+function CreditsPanel({ api, authedAt, canManage, orgId }) {
   const [account, setAccount] = useState(null);
+  const [acctErr, setAcctErr] = useState('');   // /account failed — say so, don't render blanks
   const [packs, setPacks] = useState(null);
   const [custom, setCustom] = useState(null);   // { enabled, min_usd, max_usd }
   const [ledger, setLedger] = useState(null);
+  const [cards, setCards] = useState(null);     // GET /v1/billing/payment-methods, [] when unavailable
   const [sel, setSel] = useState(null);         // selected pack id, or 'custom'
   const [customUsd, setCustomUsd] = useState('');
   const [busy, setBusy] = useState(false);
-  // Auto top-up: charge the saved card automatically when the balance falls
-  // below a threshold. Mirrors POST /v1/billing/auto-topup {enabled, threshold, amount}.
-  const [at, setAt] = useState({ enabled: false, threshold: '', amount: '' });
+  // Auto top-up: charge the saved card off-session when the balance falls below
+  // a threshold, restoring it to an absolute target the customer sets directly
+  // (not an amount-to-add). Mirrors POST /v1/billing/auto-topup {enabled,
+  // threshold_usd, target_usd}. `seed` is the server's copy of the same three
+  // fields — the diff against it is what makes the panel dirty (the toggle used
+  // to claim "on" while the server still had enabled:false).
+  const [at, setAt] = useState({ enabled: false, threshold: '', target: '' });
+  const [seed, setSeed] = useState({ enabled: false, threshold: '', target: '' });
   const [atBusy, setAtBusy] = useState(false);
+  const [cardBusy, setCardBusy] = useState('');   // payment-method id being removed
+  const addRef = useRef(null);
 
+  const loadAccount = () => api.get('/v1/billing/account', { quiet: true })
+    .then((a) => { setAccount(a); setAcctErr(''); })
+    .catch((e) => { setAcctErr(String(e?.message || e) || 'unavailable'); });
   const refresh = () => {
-    api.get('/v1/billing/account').then(setAccount).catch(() => {});
-    api.get('/v1/billing/credit-packs').then(r => { setPacks(r.packs || []); setCustom(r.custom || null); }).catch(() => {});
+    loadAccount();
+    api.get('/v1/billing/credit-packs').then(r => { setPacks(r.packs || []); setCustom(r.custom || null); }).catch(() => setPacks([]));
     api.get('/v1/billing/ledger?limit=8').then(r => setLedger(r.ledger || [])).catch(() => {});
+    // Cards are owner/admin only, and the endpoint is absent on older servers —
+    // a 403/404 here is an answer ("no list available"), not an error to toast.
+    if (canManage) api.get('/v1/billing/payment-methods', { quiet: true })
+      .then((r) => setCards(pmList(r))).catch(() => setCards([]));
   };
-  useEffect(refresh, [api, authedAt]);
+  useEffect(refresh, [api, authedAt, canManage]);
 
-  // Seed the auto-topup inputs from the account whenever it (re)loads.
+  // Seed BOTH the inputs and the dirty baseline from the account whenever it
+  // (re)loads — including after a failed save, which is how the checkbox gets
+  // pulled back to server truth instead of lying about being on.
   useEffect(() => {
     if (!account) return;
     const a = account.auto_topup || {};
-    setAt({
+    const s = {
       enabled: !!a.enabled,
       threshold: a.threshold_usd == null ? '' : String(a.threshold_usd),
-      amount: a.amount_usd == null ? '' : String(a.amount_usd),
-    });
+      // target_usd is the absolute balance to restore — the direct input now,
+      // not a derived threshold+amount sum.
+      target: a.target_usd == null ? '' : String(a.target_usd),
+    };
+    setAt(s);
+    setSeed(s);
   }, [account]);
 
-  // Persist auto-topup. `nextEnabled` lets the master toggle flip-and-save in one
-  // click; when enabling, both thresholds are required (the server would reject
-  // an enabled config with null amounts).
+  const atCfg = account?.auto_topup || null;
+  // Explicit null-check: Number(null) is 0, which would advertise a "$0.00" floor.
+  const minUsd = atCfg?.min_usd != null && Number.isFinite(Number(atCfg.min_usd)) ? Number(atCfg.min_usd) : null;
+  const maxUsd = atCfg?.max_usd != null && Number.isFinite(Number(atCfg.max_usd)) ? Number(atCfg.max_usd) : null;
+  // How far the target must sit above the threshold. Falls back to the server's
+  // own default (10) when an older deployment omits the field, rather than
+  // hardcoding it into the copy below.
+  const minGapUsd = atCfg?.min_gap_usd != null && Number.isFinite(Number(atCfg.min_gap_usd)) ? Number(atCfg.min_gap_usd) : 10;
+  const hasCard = !!account?.has_saved_card;
+  // Only "positively known to have no card". An older server omits the field, and
+  // an absent field must not permanently disable the Save button.
+  const noCardKnown = account != null && account.has_saved_card === false;
+  const suspended = atCfg?.suspended_reason ? String(atCfg.suspended_reason) : '';
+  const atDirty = at.enabled !== seed.enabled || at.threshold !== seed.threshold || at.target !== seed.target;
+  const thrNum = usdOrNull(at.threshold);
+  const tgtNum = usdOrNull(at.target);
+  // Both fields at zero is a valid submit — it disables auto top-up outright, so
+  // it must never trip the gap/bounds rules below.
+  const bothZero = thrNum === 0 && tgtNum === 0;
+  // Client-side mirror of the server's own rules, so a save never round-trips
+  // a 400 the user has to decode.
+  const atErr = (() => {
+    if (!at.enabled || bothZero) return '';
+    // The server REFUSES to enable without a saved card (409), so say it here.
+    if (noCardKnown) return 'Add credits once to save a card. Auto top-up cannot be turned on without one.';
+    if (thrNum == null) return 'Set the balance threshold to top up below.';
+    if (Number.isNaN(thrNum)) return 'Threshold must be a dollar amount.';
+    if (!(thrNum > 0)) return 'Threshold must be above $0.';
+    if (tgtNum == null) return 'Set the balance to bring it up to.';
+    if (Number.isNaN(tgtNum)) return 'Target must be a dollar amount.';
+    const gap = tgtNum - thrNum;
+    if (gap < minGapUsd) return `Target must be at least $${fmtUsd(minGapUsd)} above the threshold. Try $${fmtUsd(thrNum + minGapUsd)} or higher.`;
+    if (minUsd != null && gap < minUsd) return `The gap between threshold and target must be at least $${fmtUsd(minUsd)}.`;
+    if (maxUsd != null && gap > maxUsd) return `The gap between threshold and target must be at most $${fmtUsd(maxUsd)}.`;
+    return '';
+  })();
+
+  // Persist auto top-up. `nextEnabled` lets the master toggle flip-and-save in
+  // one click. Enabling validates against the SAME rules the server enforces
+  // (threshold > 0, target at least min_gap_usd above it, the resulting charge
+  // within [min_usd, max_usd], a card on file) — UNLESS both fields are zero,
+  // which is the customer disabling outright and must always go through.
+  // Unchecking the box (nextEnabled === false) never forwards the raw inputs —
+  // an unparsable box used to arrive as null and wipe the stored config — it
+  // resends what the server already has, so "off" only changes the flag.
   const saveAutoTopup = async (nextEnabled) => {
     const enabled = nextEnabled == null ? at.enabled : nextEnabled;
-    const threshold = String(at.threshold).trim() === '' ? null : Number(at.threshold);
-    const amount = String(at.amount).trim() === '' ? null : Number(at.amount);
-    if (enabled) {
-      if (!(threshold >= 0)) { toast.error('Set the balance threshold to top up below'); return; }
-      if (!(amount > 0)) { toast.error('Set an amount to add'); return; }
+    let threshold = null, target = null;
+    if (nextEnabled === false) {
+      threshold = atCfg?.threshold_usd ?? null;
+      target = atCfg?.target_usd ?? null;
+    } else {
+      threshold = thrNum;
+      target = tgtNum;
+      if (!(threshold === 0 && target === 0)) {
+        if (noCardKnown) { toast.error('Add credits once to save a card. Auto top-up cannot be turned on without one.'); return; }
+        const gap = (threshold != null && target != null) ? target - threshold : NaN;
+        const bad = threshold == null || Number.isNaN(threshold) || !(threshold > 0)
+          || target == null || Number.isNaN(target) || Number.isNaN(gap)
+          || gap < minGapUsd || (minUsd != null && gap < minUsd) || (maxUsd != null && gap > maxUsd);
+        if (bad) { toast.error(atErr || 'Set a threshold and a target within the allowed range.'); return; }
+      }
     }
     setAtBusy(true);
     try {
-      await api.post('/v1/billing/auto-topup', { enabled, threshold_usd: threshold, amount_usd: amount });
-      setAt(s => ({ ...s, enabled }));
-      toast.success(enabled ? 'Auto top-up on' : 'Auto top-up off');
-      refresh();
-    } catch { /* useApi toasted */ }
+      const res = await api.post('/v1/billing/auto-topup', { enabled, threshold_usd: threshold, target_usd: target });
+      // Trust the server's echoed state for the toast, not the flag we sent —
+      // {threshold:0, target:0} disables regardless of what `enabled` said.
+      const isOn = !!res?.auto_topup?.enabled;
+      toast.success(isOn ? 'Auto top-up on.' : 'Auto top-up off.');
+      refresh();   // re-seeds inputs + clears the dirty marker from server truth
+    } catch {
+      // useApi toasted the reason. Re-read the account so an optimistic checkbox
+      // can't outlive a rejected save.
+      loadAccount();
+    }
     finally { setAtBusy(false); }
   };
+
+  // Cards on file. `payment_method` on the account is the one auto top-up will
+  // charge; the list endpoint supplies the id needed to remove it.
+  const atPm = atCfg?.payment_method || null;
+  const cardRows = (cards && cards.length) ? cards : (atPm ? [atPm] : []);
+  const isAtCard = (pm) => {
+    if (pm?.is_auto_topup === true) return true;   // the list says so outright
+    if (!atPm) return false;
+    if (pm?.id && atPm.id) return pm.id === atPm.id;
+    return !!(pm?.last4 && atPm.last4 && String(pm.last4) === String(atPm.last4));
+  };
+
+  // Removing the card auto top-up points at turns auto top-up OFF server-side.
+  // Say that BEFORE the confirm, then report what the server actually did.
+  const removeCard = async (pm) => {
+    const id = pm?.id;
+    if (!id) return;
+    const ok = await confirm({
+      title: 'Remove this card?',
+      body: cardLabel(pm) + ' is removed from this organization.'
+        + (isAtCard(pm) || cardRows.length === 1
+          ? '\n\nAuto top-up charges this card, so removing it switches auto top-up OFF. To turn it back on you have to add credits once with another card so that card gets saved.'
+          : ''),
+      confirmWord: 'remove', confirmLabel: 'Remove card', danger: true,
+    });
+    if (!ok) return;
+    setCardBusy(id);
+    try {
+      const res = await api.del('/v1/billing/payment-methods/' + encodeURIComponent(id));
+      // The server says what it did to auto top-up (and why). Prefer ITS wording
+      // over guessing; only fall back to our own when it says nothing.
+      const off = res?.auto_topup_disabled === true;
+      const reason = String(res?.reason || res?.auto_topup_suspended_reason || '');
+      toast.success(reason
+        ? 'Card removed. ' + reason.charAt(0).toUpperCase() + reason.slice(1)
+        : (off ? 'Card removed. Auto top-up is off.' : 'Card removed.'));
+      refresh();
+    } catch { /* useApi toasted */ }
+    finally { setCardBusy(''); }
+  };
+
+  // The one action that saves a card is a normal purchase — send them there
+  // rather than describing it.
+  const focusAddCredits = () => {
+    if (!sel) setSel(packList[0]?.id || (customOk ? 'custom' : null));
+    try { addRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
+  };
+
+  // suspended_reason is free-form server text ('authentication required',
+  // 'card declined (…)', 'daily cap exceeded', 'saved card removed', …). Match
+  // loosely and group by RECOVERY, since that is the only thing the copy has to
+  // get right. Authentication is the odd one out: it needs the customer back
+  // on-session, which a background sweep can never be.
+  const needsAuth  = /authenticat|requires?_action|3ds|sca/i.test(suspended);
+  const cardIssue  = /declin|card_error|insufficient|expired|incorrect|card (missing|removed|unavailable|gone)|not be set up|no saved card/i.test(suspended);
+  const cappedOut  = /cap|attempt|cooldown/i.test(suspended);
+  const suspendedFix = needsAuth
+    ? 'Your bank wants the card authenticated, which a background charge can never do. Add credits manually once to re-authenticate the card, then turn auto top-up back on.'
+    : cardIssue
+      ? 'The card could not be charged, so we stopped retrying it. Add credits once with a working card to save it, then turn auto top-up back on.'
+      : cappedOut
+        ? 'Auto top-up hit its safety cap and stopped. Review the threshold and amount, then turn it back on.'
+        : 'Auto top-up stopped after a failed charge. Check the card, then turn it back on.';
 
   // Stripe-return handling moved to PendingPurchaseWatcher (App root): the old
   // one-shot here toasted "credits added" straight off the untrusted ?billing=
@@ -4090,15 +4293,28 @@ function CreditsPanel({ api, authedAt, canManage }) {
   // server-observed ledger row; this panel just refetches when App bumps
   // authedAt on grant.
 
+  // A pack with no usable `usd` used to render "Add $undefined" and "NaN" — drop
+  // malformed entries instead of pricing them at NaN.
+  const packList = (packs || []).filter(p => p && p.id != null && Number.isFinite(Number(p.usd)) && Number(p.usd) > 0);
+  const customOk = !!(custom && custom.enabled
+    && Number.isFinite(Number(custom.min_usd)) && Number.isFinite(Number(custom.max_usd))
+    && Number(custom.max_usd) >= Number(custom.min_usd));
+  // Nothing configured to sell: an empty grid over a permanently disabled button
+  // told the user nothing.
+  const noOptions = packs !== null && packList.length === 0 && !customOk;
+  // Stripe isn't wired up on this deployment. Hide the whole purchase path — the
+  // packs come from config, not Stripe, so they render fine and then 500.
+  const payUnavailable = account != null && account.billing_configured === false;
+
   // Resolve the currently selected purchase → { usd, body } or null if invalid.
   const resolve = () => {
     if (sel === 'custom') {
       const amt = parseFloat(customUsd);
-      if (!custom || !isFinite(amt) || amt < custom.min_usd || amt > custom.max_usd) return null;
+      if (!customOk || !isFinite(amt) || amt < Number(custom.min_usd) || amt > Number(custom.max_usd)) return null;
       return { usd: amt, body: { amount_usd: Math.round(amt * 100) / 100 } };
     }
-    const p = (packs || []).find(x => x.id === sel);
-    return p ? { usd: p.usd, body: { pack_id: p.id } } : null;
+    const p = packList.find(x => x.id === sel);
+    return p ? { usd: Number(p.usd), body: { pack_id: p.id } } : null;
   };
   const picked = resolve();
 
@@ -4107,26 +4323,60 @@ function CreditsPanel({ api, authedAt, canManage }) {
     setBusy(true);
     try {
       const { url } = await api.post('/v1/billing/checkout', picked.body);
-      if (url) window.location.assign(url);
+      if (!url) return;
+      // Record the pending session BEFORE leaving the page. Everything that
+      // reconciles a return keys off this record: without it the ?billing=cancel
+      // toast was dead code (it only fires for a session this browser started,
+      // and nothing ever wrote one) and a completed purchase was only noticed
+      // via the ?billing=pending round-trip.
+      const m = String(url).match(/cs_[A-Za-z0-9_]{8,250}/);
+      if (m && orgId) {
+        const stored = lsRead();
+        if (!stored[m[0]]) { stored[m[0]] = { orgId, startedAt: Date.now() }; lsWrite(stored); }
+      }
+      window.location.assign(url);
     } catch (e) { /* useApi already toasts */ }
     finally { setBusy(false); }
   };
 
   const balanceUsd = account ? Number(account.balance_usd || 0) : null;
-  const low = balanceUsd != null && balanceUsd <= 0;
+  const enforced = !!account?.enforced;
+  const out = balanceUsd != null && balanceUsd <= 0;
+  // Red + "out of credits" ONLY when the balance actually has consequences for
+  // this org. Most orgs sit at $0 with enforcement off; painting them red was a
+  // false alarm on every Billing open.
+  const alarm = enforced && out;
   const tile = (selected) =>
     'frame px-3 py-3.5 text-left transition-colors ' +
     (selected ? 'border-zinc-100 bg-zinc-100/[0.04]' : 'frame-hover');
+
+  // What auto top-up will actually charge: target minus the CURRENT balance,
+  // which moves every time usage drains it — never a fixed number, unlike the
+  // amount-to-add field this replaced.
+  const atTargetValid = tgtNum != null && !Number.isNaN(tgtNum) && tgtNum > 0;
+  const atChargeLine = !atTargetValid || balanceUsd == null
+    ? 'The charge is whatever it takes to reach that target, not a fixed amount.'
+    : (tgtNum - balanceUsd) > 0
+      ? `At your current balance, the next top-up would charge $${fmtUsd(tgtNum - balanceUsd)}. That changes as your balance does.`
+      : 'Your balance is already at or above this target, so nothing would charge yet.';
 
   return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     // ── balance ──
     h('div', { className: 'flex items-end justify-between gap-4 mb-5' },
       h('div', null,
         h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'credit balance'),
-        h('div', { className: 'text-4xl tabular-nums leading-none ' + (low ? 'text-red-400' : 'text-brand-500') },
-          balanceUsd == null ? '—' : '$' + balanceUsd.toFixed(2)),
+        h('div', { className: 'text-4xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-brand-500') },
+          balanceUsd == null ? '—'
+            : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
+        acctErr
+          ? h('div', { className: 'text-[12px] text-amber-400/90 mt-2' },
+              'Balance unavailable right now. ',
+              h('button', { type: 'button', onClick: loadAccount, className: 'underline text-amber-300' }, 'retry'))
+          : (out && !enforced && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+              'A $0 balance is not enforced for this organization, so sandboxes keep running.')),
       ),
-      low && h('div', { className: 'badge b-err text-[11px]' }, 'out of credits'),
+      alarm && h('div', { className: 'badge b-err text-[11px]' },
+        balanceUsd < 0 ? 'balance overdrawn' : 'out of credits'),
     ),
 
     // ── add credits (owner/admin only — members can view the balance but not
@@ -4134,8 +4384,22 @@ function CreditsPanel({ api, authedAt, canManage }) {
     !canManage && h('div', { className: 'text-[12px] text-zinc-500' },
       'Only owners and admins can add credits.'),
 
-    canManage && h(React.Fragment, null,
-    h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'add credits'),
+    // Stripe not configured: the packs are config-driven and render happily, so
+    // without this gate the buyer gets the server's setup error as a toast.
+    canManage && payUnavailable && h('div', { className: 'frame px-3 py-2.5' },
+      h('div', { className: 'text-[12px] text-zinc-300' }, 'Card payments are not set up on this deployment.'),
+      h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
+        'Credits cannot be bought here and auto top-up cannot run until an operator configures the payment provider.'),
+    ),
+
+    canManage && !payUnavailable && h(React.Fragment, null,
+    h('div', { ref: addRef, className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'add credits'),
+    noOptions
+      ? h('div', { className: 'frame px-3 py-2.5' },
+          h('div', { className: 'text-[12px] text-zinc-300' }, 'No credit packs are available.'),
+          h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
+            'An operator configures the packs (or enables custom amounts) before credits can be bought.'))
+      : h(React.Fragment, null,
     h('div', { className: 'grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3' },
       // Loading: 4 skeleton tiles at the exact pack-tile height (frame px-3 py-3.5
       // + text-lg leading-none value + text-[10px] mt-1.5 sub) so the grid — and
@@ -4144,23 +4408,23 @@ function CreditsPanel({ api, authedAt, canManage }) {
         ? [0, 1, 2, 3].map(i => h('div', { key: 'skpack' + i, className: 'frame px-3 py-3.5' },
             h('span', { className: 'skeleton', style: { display: 'block', width: '52px', height: '1.125rem' } }),
             h('span', { className: 'skeleton', style: { display: 'block', width: '38px', height: '0.625rem', marginTop: '0.375rem' } })))
-        : (packs || []).map(p =>
+        : packList.map(p =>
             h('button', { key: p.id, type: 'button', onClick: () => setSel(p.id), className: tile(sel === p.id) },
-              h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + p.usd),
+              h('div', { className: 'text-lg tabular-nums text-zinc-100 leading-none' }, '$' + Number(p.usd)),
               // Surface the bonus: a pack with bonus_pct grants MORE credit than
               // its price, so show the credited total (else the user never sees it).
-              p.bonus_pct > 0
-                ? h('div', { className: 'text-[10px] mt-1.5 text-brand-400 tabular-nums' }, '+' + p.bonus_pct + '% · $' + Number(p.credit_usd ?? p.usd).toFixed(0) + ' credit')
+              Number(p.bonus_pct) > 0 && Number.isFinite(Number(p.credit_usd ?? p.usd))
+                ? h('div', { className: 'text-[10px] mt-1.5 text-brand-400 tabular-nums' }, '+' + Number(p.bonus_pct) + '% · $' + Number(p.credit_usd ?? p.usd).toFixed(0) + ' credit')
                 : h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, 'credits'),
             )),
-      packs !== null && custom && custom.enabled && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
+      packs !== null && customOk && h('button', { key: '__custom', type: 'button', onClick: () => setSel('custom'), className: tile(sel === 'custom') },
         h('div', { className: 'text-lg text-zinc-100 leading-none' }, 'Custom'),
         h('div', { className: 'text-[10px] mt-1.5 text-zinc-600' }, `$${custom.min_usd}–$${custom.max_usd}`),
       ),
     ),
 
     // custom amount input (only when the Custom tile is active)
-    sel === 'custom' && custom && h('div', { className: 'flex items-center gap-2 mb-3 max-w-[260px]' },
+    sel === 'custom' && customOk && h('div', { className: 'flex items-center gap-2 mb-3 max-w-[260px]' },
       h('div', { className: 'relative flex-1' },
         h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
         h('input', {
@@ -4172,43 +4436,103 @@ function CreditsPanel({ api, authedAt, canManage }) {
     ),
 
     h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-primary w-full' },
-      busy ? 'redirecting…' : (picked ? `Add $${picked.usd}` : 'Select an amount')),
+      busy ? 'redirecting…' : (picked ? `Add $${fmtUsd(picked.usd)}` : 'Select an amount')),
     h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
-      'Secure checkout by Stripe. Credits are drawn down as your sandboxes run.'),
+      'Secure checkout by Stripe. Credits are drawn down as your sandboxes run. Your card is saved so auto top-up can use it.'),
+      ),
 
-    // ── auto top-up ── charge the saved card when the balance runs low.
+    // ── auto top-up ── restores the balance to an absolute target the
+    // customer sets directly, charged against the saved card.
     h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
       h('label', { className: 'flex items-center gap-2.5 cursor-pointer select-none' },
         h(Checkbox, {
           checked: at.enabled, label: 'auto top-up',
+          // Enabling only STAGES the change: nothing is stored until Save, and
+          // the "not saved yet" marker beside the label says so. Disabling
+          // persists immediately (and keeps the stored threshold/target).
           onChange: () => { at.enabled ? saveAutoTopup(false) : setAt(s => ({ ...s, enabled: true })); },
         }),
         h('span', { className: 'text-[13px] text-zinc-200' }, 'Auto top-up'),
         atBusy && h('span', { className: 'text-[11px] text-zinc-500' }, 'saving…'),
+        !atBusy && atDirty && h('span', { className: 'text-[11px] text-amber-400' }, 'not saved yet'),
+        !atBusy && !atDirty && seed.enabled && h('span', { className: 'badge b-mut text-[10px]' },
+          suspended ? 'paused' : hasCard ? 'active' : 'needs a card'),
       ),
       h('div', { className: 'text-[12px] text-zinc-500 mt-1.5 ml-[26px]' },
-        'Automatically add credits when your balance falls below a threshold.'),
+        `The target must be at least $${fmtUsd(minGapUsd)} above the threshold` +
+        (minUsd != null && maxUsd != null ? `, and each top-up charges $${fmtUsd(minUsd)}–$${fmtUsd(maxUsd)}.` : '.')),
+      h('div', { className: 'text-[12px] text-zinc-600 mt-0.5 ml-[26px]' }, atChargeLine),
+
+      // Suspension is a stop, not a warning — show it before anything else and
+      // name the one recovery step that applies.
+      suspended && h('div', { className: 'mt-3 ml-[26px] frame border-red-900/60 bg-red-950/15 px-3 py-2.5 max-w-[520px]' },
+        h('div', { className: 'text-[12px] text-red-300' }, 'Auto top-up is paused until this is resolved.'),
+        h('div', { className: 'text-[12px] text-red-400/90 mt-1' }, suspendedFix),
+        h('div', { className: 'text-[11px] text-zinc-500 mt-1.5' },
+          'Reported reason: ', h('code', { className: 'text-zinc-400' }, suspended)),
+        needsAuth || cardIssue
+          ? h('button', { type: 'button', onClick: focusAddCredits, className: 'btn-primary mt-2.5' }, 'Add credits once')
+          : h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-primary mt-2.5' },
+              atBusy ? 'saving…' : 'Turn auto top-up back on'),
+      ),
+
+      // Saved cards. `has_saved_card` is the only honest signal here — an
+      // abandoned checkout creates a customer with no card at all.
+      h('div', { className: 'mt-3 ml-[26px] max-w-[520px]' },
+        cardRows.length
+          ? h('div', { className: 'frame divide-y divide-zinc-900' },
+              cardRows.map((pm, i) => h('div', { key: pm.id || pm.last4 || i, className: 'flex items-center gap-3 px-3 py-2' },
+                h('div', { className: 'min-w-0' },
+                  h('div', { className: 'text-[13px] text-zinc-200' }, cardLabel(pm)),
+                  h('div', { className: 'text-[11px] text-zinc-500' },
+                    [cardExp(pm)?.label, isAtCard(pm) ? 'charged by auto top-up' : null].filter(Boolean).join(' · ') || 'on file'),
+                ),
+                cardExpired(pm) && h('span', { className: 'badge b-err text-[10px]' }, 'expired'),
+                pm.id
+                  ? h('button', {
+                      type: 'button', onClick: () => removeCard(pm), disabled: cardBusy === pm.id,
+                      className: 'btn-ghost text-[12px] ml-auto text-red-300 hover:text-red-200',
+                    }, cardBusy === pm.id ? 'removing…' : 'Remove')
+                  : null,
+              )))
+          // Claim "no card" only when we positively know it. If /account and the
+          // list endpoint are both unavailable we say nothing rather than tell a
+          // customer with a card on file that they have none.
+          : hasCard
+            ? h('div', { className: 'text-[12px] text-zinc-500' }, 'A card is saved for this organization.')
+            : (noCardKnown || (cards && cards.length === 0))
+              ? h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5' },
+                  h('div', { className: 'text-[12px] text-amber-300' }, 'No card is saved, so auto top-up cannot run yet.'),
+                  h('div', { className: 'text-[12px] text-amber-400/80 mt-1' },
+                    'Add credits once above. That checkout saves the card auto top-up will charge.'),
+                  h('button', { type: 'button', onClick: focusAddCredits, className: 'btn-primary mt-2.5' }, 'Add credits once'))
+              : null,
+      ),
+
       at.enabled && h(React.Fragment, null,
         h('div', { className: 'mt-3 ml-[26px] flex flex-wrap items-end gap-3' },
           h('label', { className: 'block' },
-            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'when balance below'),
+            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'when balance is below'),
             h('div', { className: 'relative w-[130px]' },
               h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
               h('input', { type: 'number', min: '0', step: '1', value: at.threshold,
                 onChange: e => setAt(s => ({ ...s, threshold: e.target.value })),
                 placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
           h('label', { className: 'block' },
-            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'add'),
+            h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'bring balance to'),
             h('div', { className: 'relative w-[130px]' },
               h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
-              h('input', { type: 'number', min: '1', step: '1', value: at.amount,
-                onChange: e => setAt(s => ({ ...s, amount: e.target.value })),
-                placeholder: '25', className: 'input', style: { paddingLeft: '1.5rem' } }))),
-          h('button', { type: 'button', onClick: () => saveAutoTopup(), disabled: atBusy, className: 'btn-primary' },
+              h('input', { type: 'number', min: '0', step: '1', value: at.target,
+                onChange: e => setAt(s => ({ ...s, target: e.target.value })),
+                placeholder: '35', className: 'input', style: { paddingLeft: '1.5rem' } }))),
+          h('button', { type: 'button', onClick: () => saveAutoTopup(), disabled: atBusy || !!atErr || !atDirty, className: 'btn-primary' },
             atBusy ? 'saving…' : 'Save'),
         ),
-        !account?.has_customer && h('div', { className: 'text-[12px] text-amber-400/80 mt-2 ml-[26px]' },
-          'Add credits once so your card is saved — auto top-up charges that card.'),
+        h('div', { className: 'text-[12px] text-zinc-600 mt-1.5 ml-[26px]' },
+          'Setting both values to $0 disables auto top-up.'),
+        atErr && h('div', { className: 'text-[12px] text-amber-400 mt-1 ml-[26px]' }, atErr),
+        !atErr && atDirty && h('div', { className: 'text-[12px] text-zinc-600 mt-1 ml-[26px]' },
+          'Not stored yet. Save to apply.'),
       ),
     ),
     ),
@@ -4261,12 +4585,24 @@ function LimitsPanel({ api, authedAt, canManage }) {
   useEffect(() => { setData(null); refresh(); }, [api, authedAt]);
 
   // Empty string → null (clear the threshold). Only the touched field is sent;
-  // the server leaves the other unchanged.
+  // the server leaves the other unchanged. A limit of 0 is REJECTED server-side
+  // (it would block every request while reading as "no limit"), so say that here
+  // instead of round-tripping a 400.
   const save = async (which) => {
     const raw = which === 'limit' ? limitInput : alertInput;
     const trimmed = String(raw).trim();
-    if (trimmed !== '' && !(Number(trimmed) >= 0)) { toast.error('enter a non-negative dollar amount'); return; }
-    const value = trimmed === '' ? null : Number(trimmed);
+    const n = trimmed === '' ? null : Number(trimmed);
+    if (n != null && !Number.isFinite(n)) { toast.error('Enter a dollar amount, or clear the field.'); return; }
+    if (n != null && !(n > 0)) {
+      toast.error(which === 'limit'
+        // A 0 hard limit blocks every request while reading as "no limit", so the
+        // server refuses to store it.
+        ? 'A limit of $0 is not accepted. Enter an amount above $0, or clear the field to remove the limit.'
+        // A 0 alert is accepted but never fires, so it is not worth storing.
+        : 'An alert at $0 never fires. Enter an amount above $0, or clear the field to remove the alert.');
+      return;
+    }
+    const value = n;
     const key = which === 'limit' ? 'usage_limit_usd' : 'usage_alert_usd';
     setBusy(which);
     try {
@@ -4282,6 +4618,10 @@ function LimitsPanel({ api, authedAt, canManage }) {
   const spend = data ? Number(data.period_spend_usd || 0) : 0;
   const limit = data && data.usage_limit_usd != null ? Number(data.usage_limit_usd) : null;
   const pct = limit && limit > 0 ? Math.min(100, Math.round((spend / limit) * 100)) : null;
+  // 100% used to render in the same dim grey as 3%. Escalate the tone, and say
+  // what is actually happening to requests at each step.
+  const pctTone = pct == null ? '' : pct >= 100 ? 'text-red-400' : pct >= 90 ? 'text-amber-400' : 'text-zinc-500';
+  const barTone = pct == null ? '' : pct >= 100 ? 'bg-red-500' : pct >= 90 ? 'bg-amber-500' : 'bg-brand-500';
 
   // Members can VIEW the limits but not change them (server PUT is owner/admin
   // only). For them the inputs are read-only and the Set button is hidden.
@@ -4302,11 +4642,29 @@ function LimitsPanel({ api, authedAt, canManage }) {
     );
 
   return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-    h('div', { className: 'flex items-baseline justify-between mb-1' },
+    h('div', { className: 'flex items-baseline justify-between gap-3 mb-1' },
       h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'spend limits'),
       data && h('div', { className: 'text-[11px] text-zinc-600 tabular-nums' },
-        '$', spend.toFixed(2), ' spent this period',
-        pct != null && h('span', { className: 'text-zinc-500' }, ` · ${pct}% of limit`)),
+        '$', spend.toFixed(2), ' spent this month',
+        pct != null && h('span', { className: pctTone }, ` · ${pct}% of limit`)),
+    ),
+    // The two spend figures on this tab measure DIFFERENT windows. On the 2nd of
+    // the month they differ by ~30x, so label both rather than let people
+    // reconcile them.
+    data && h('div', { className: 'text-[11px] text-zinc-600' },
+      'Calendar month, UTC', data.period_start ? ' · since ' + String(data.period_start).slice(0, 10) : '',
+      '. The Overview estimate covers a rolling 30 days, so the two differ.'),
+    // Gauge — tone escalates at 90% / 100%.
+    pct != null && h('div', { className: 'mt-2.5 max-w-[420px]' },
+      h('div', { className: 'h-1.5 bg-zinc-900 overflow-hidden' },
+        h('div', { className: 'h-full ' + barTone, style: { width: Math.max(1, pct) + '%' } })),
+      pct >= 100
+        ? h('div', { className: 'text-[12px] text-red-400 mt-1.5' },
+            'Limit reached. Spend-increasing requests are blocked until the limit is raised or the month rolls over.')
+        : pct >= 90
+          ? h('div', { className: 'text-[12px] text-amber-400 mt-1.5' },
+              'Close to the limit. Spend-increasing requests are blocked at 100%.')
+          : null,
     ),
     !canManage && h('div', { className: 'text-[12px] text-zinc-500 mt-1' },
       'Only owners and admins can change spend limits.'),
@@ -4388,6 +4746,10 @@ function MemberCapsPanel({ api, authedAt }) {
   const orgLimit = data && data.org_limit_usd != null ? Number(data.org_limit_usd) : null;
   const allocated = data ? Number(data.total_allocated_usd || 0) : 0;
   const remaining = orgLimit != null ? Math.max(0, orgLimit - allocated) : null;
+  // Every member used to render, each with a number input — a 500-person org
+  // meant 500 controlled inputs on one screen. Page it like the other lists.
+  const members = (data && data.members) || [];
+  const pg = usePaged(members, 25);
 
   return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
     h('div', { className: 'flex items-baseline justify-between gap-3 mb-1' },
@@ -4404,10 +4766,11 @@ function MemberCapsPanel({ api, authedAt }) {
           [0, 1, 2].map(i => h('div', { key: 'skcap' + i, className: 'flex items-center justify-between px-3 py-2.5' },
             SkelLine(140, { height: '0.85rem' }),
             h('div', { className: 'skeleton', style: { width: '110px', height: 'var(--ctl-h)' } }))))
-      : (data.members || []).length === 0
+      : members.length === 0
         ? h('div', { className: 'text-[12px] text-zinc-500' }, 'No members yet.')
-        : h('div', { className: 'frame divide-y divide-zinc-900' },
-            data.members.map(m => {
+        : h(React.Fragment, null,
+          h('div', { className: 'frame divide-y divide-zinc-900' },
+            pg.slice.map(m => {
               const isOwner = m.role === 'owner';
               return h('div', { key: m.user_id, className: 'flex items-center gap-3 px-3 py-2.5' },
                 h('div', { className: 'min-w-0 flex-1' },
@@ -4433,10 +4796,12 @@ function MemberCapsPanel({ api, authedAt }) {
                     ),
               );
             })),
+          h(TablePager, { ...pg, noun: 'member', nounPlural: 'members' }),
+        ),
   );
 }
 
-function Billing({ api, authedAt, canManage, initialSub }) {
+function Billing({ api, authedAt, canManage, initialSub, orgId }) {
   const [sub, setSub] = useState(initialSub || 'overview');
   const [usage, setUsage] = useState(null);
   const [bySandbox, setBySandbox] = useState(null);
@@ -4479,14 +4844,19 @@ function Billing({ api, authedAt, canManage, initialSub }) {
     const oSince = usage?.since ? new Date(usage.since) : null;
     return h(React.Fragment, null,
       tabBar,
-      h(CreditsPanel, { api, authedAt, canManage }),
+      h(CreditsPanel, { api, authedAt, canManage, orgId }),
       h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
         h('div', null,
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost'),
+          // This figure is a ROLLING 30 days; the Limits panel counts the
+          // calendar month in UTC. Unlabelled, the two read as a contradiction
+          // (on the 2nd of the month they differ by ~30x).
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost · last 30 days'),
           oTotal == null
             ? (err ? h('div', { className: 'text-zinc-600 text-[15px] py-1' }, '—')
                    : h('div', { className: 'text-4xl' }, h('span', { className: 'skeleton', style: { display: 'inline-block', width: '150px', height: '1em', verticalAlign: 'middle' } })))
             : h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(oTotal).toFixed(4)),
+          h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
+            'Rolling window. The Limits tab counts the calendar month (UTC).'),
         ),
         oSince && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
           'since ', oSince.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
@@ -4620,6 +4990,14 @@ function BillingByEventTable({ byEvent }) {
   );
   const { sorted, sort, onSort } = useSorted(rows, 'micros', 'desc');
   const pg = usePaged(sorted, 10, `${sort.key}:${sort.dir}`);
+  // An empty roll-up used to render a header row over an empty body, which reads
+  // as a broken table rather than "nothing metered yet".
+  if (!rows.length) return h('div', { className: 'frame py-8 mb-2' },
+    h(EmptyState, {
+      art: EaArt.card(), delay: -1,
+      title: 'Nothing metered yet.',
+      hint: 'per-event costs appear here once sandboxes run',
+    }));
   return h(React.Fragment, null,
     h('div', { className: 'frame overflow-x-auto' },
       h('table', { className: 'w-full data-table' },
@@ -6214,6 +6592,9 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
         // on every tick/reload, so the green strip never expired (live bug:
         // "$5 added keeps staying in the header").
         if (r.clearAt) continue;
+        // `expired` is terminal too — Stripe will never revive that session, so
+        // stop polling but keep the record so the strip can explain it.
+        if (r.state === 'expired') continue;
         const age = Date.now() - (r.startedAt || 0);
         if (age > 78 * 3600_000) {   // 72h Stripe retry ladder + margin
           r.state = 'lost'; r.dismissed = false; changed = true;
@@ -6222,6 +6603,7 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
         try {
           const j = await api.get('/v1/billing/checkout-session/' + encodeURIComponent(cs), { quiet: true });
           r.failedPolls = 0;
+          r.rateLimited = false;
           if (j.state && j.state !== 'unknown') { r.state = j.state; r.resumeUrl = j.resume_url || null; changed = true; }
           if (j.state === 'granted') {
             r.amountUsd = j.amount_usd; changed = true;
@@ -6234,9 +6616,15 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
             }
             r.clearAt = Date.now() + 4000;   // green strip lives ~4s (6s read as lingering)
           }
-          if (j.state === 'expired') { delete stored[cs]; changed = true; }
+          // Expired sessions used to be deleted silently, so the strip just
+          // vanished and the buyer never learned why. Keep the record in a
+          // terminal state and TELL them (it's dismissible).
+          if (j.state === 'expired') { r.state = 'expired'; changed = true; }
         } catch (e) {
           r.failedPolls = (r.failedPolls || 0) + 1; changed = true;
+          // A 429 is the server asking us to slow down, NOT "can't reach the
+          // server" — its own state, and the reschedule below backs off.
+          r.rateLimited = e?.status === 429;
           if (e?.status === 404) { delete stored[cs]; }   // foreign/garbage cs — quiet drop
         }
       }
@@ -6256,8 +6644,16 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
       const live = remaining.filter((r) => !r.clearAt);
       let delay;
       if (live.length) {
-        const oldest = Math.min(...live.map((r) => Date.now() - (r.startedAt || 0)));
-        delay = oldest < 30_000 ? 2000 : oldest < 300_000 ? 10_000 : 60_000;
+        // Failures back off exponentially (4s, 8s … capped at 2min). The cadence
+        // used to be age-based only, so a rate-limited or down endpoint got
+        // hammered at 2s for the first 30 seconds and then every 10s.
+        const failed = Math.max(0, ...live.map((r) => r.failedPolls || 0));
+        if (failed > 0) {
+          delay = Math.min(120_000, 2000 * Math.pow(2, Math.min(failed, 6)));
+        } else {
+          const oldest = Math.min(...live.map((r) => Date.now() - (r.startedAt || 0)));
+          delay = oldest < 30_000 ? 2000 : oldest < 300_000 ? 10_000 : 60_000;
+        }
       } else {
         delay = Math.max(300, Math.min(...remaining.map((r) => r.clearAt)) - Date.now() + 100);
       }
@@ -6274,7 +6670,7 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
   if (!visible || !mine.length) return null;   // strip renders on Billing only; hooks above always run
 
   const dismiss = (cs) => { const s = lsRead(); delete s[cs]; lsWrite(s); setRecs({ ...s }); };
-  const strip = (cls, body) => h('div', { className: 'frame px-3 py-2 mb-5 flex items-center justify-between gap-3 ' + cls }, body);
+  const strip = (cls, body, key) => h('div', { key, className: 'frame px-3 py-2 mb-5 flex items-center justify-between gap-3 ' + cls }, body);
 
   return h(React.Fragment, null, mine.map(([cs, r]) => {
     const age = Date.now() - (r.startedAt || 0);
@@ -6294,21 +6690,31 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
       h('span', { className: 'flex gap-2' },
         canManage && r.resumeUrl && h('a', { href: r.resumeUrl, className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-200 whitespace-nowrap' }, 'Resume payment'),
         h('button', { onClick: () => dismiss(cs), className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-400 whitespace-nowrap' }, 'Dismiss')));
+    // expired — Stripe closed the session before it was paid. Terminal, and it
+    // used to be deleted silently (the strip just disappeared mid-purchase).
+    if (r.state === 'expired') return h('div', { key: cs, className: 'frame border-zinc-800 bg-zinc-950/40 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
+      h('span', { className: 'text-[12px] text-zinc-400' },
+        'That checkout expired before payment. No charge was made, so start a new one to add credits.'),
+      h('button', { onClick: () => dismiss(cs), className: 'text-[12px] px-2.5 py-1 frame frame-hover text-zinc-400 whitespace-nowrap' }, 'Dismiss'));
     // pending_async — slow rail
     if (r.state === 'pending_async') return strip('border-sky-900/60 bg-sky-950/15', h('span', { className: 'text-[12px] text-sky-300' },
-      'Payment initiated — your payment method takes longer to settle. Credits will be added automatically once it clears.'));
+      'Payment initiated — your payment method takes longer to settle. Credits will be added automatically once it clears.'), cs);
+    // rate-limited — the status endpoint told us to slow down. Not the same thing
+    // as "can't reach the server", and nothing about the payment is at risk.
+    if (r.rateLimited) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
+      'Too many status checks, so we are slowing down. Your payment is unaffected and credits are added automatically.'), cs);
     // network trouble — zero successful polls in a row
     if ((r.failedPolls || 0) >= 3) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
-      "Can't reach the server to confirm your payment — retrying…"));
+      "Can't reach the server to confirm your payment — retrying…"), cs);
     // delayed — >5min without a grant (webhook slow / CP was down)
     if (age > 300_000) return strip('border-amber-900/60 bg-amber-950/15', h('span', { className: 'text-[12px] text-amber-300' },
       r.state === 'processing'
         ? 'Payment approved — confirmation from Stripe is delayed. Credits will be added automatically (retries continue for up to 72 hours). Safe to close this page.'
-        : "We haven't seen confirmation for this checkout yet. If you completed payment, credits will be added automatically — safe to close this page."));
+        : "We haven't seen confirmation for this checkout yet. If you completed payment, credits will be added automatically — safe to close this page."), cs);
     // fresh — confirming. Copy stays conditional until the server has spoken.
     return strip('border-zinc-800 bg-zinc-950/40', h('span', { className: 'text-[12px] text-zinc-300 flex items-center gap-2' },
       h('span', { className: 'inline-block w-3 h-3 border-2 border-zinc-600 border-t-zinc-200 rounded-full animate-spin' }),
-      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment with Stripe…'));
+      r.state === 'processing' ? 'Payment approved — adding your credits…' : 'Confirming your payment with Stripe…'), cs);
   }));
 }
 
@@ -6321,6 +6727,11 @@ function PendingPurchaseWatcher({ api, me, canManage, onGranted, visible }) {
 // (flag + allowlist + internal bypass), so the banner never threatens
 // consequences that don't apply. Quiet fetch — a billing hiccup must not
 // toast on every tab.
+//
+// `negative_since` + `grace_minutes` turn "stopped soon" into a real deadline,
+// and once that deadline has passed this is the ONLY place in the product that
+// explains why running sandboxes were stopped. The 60s refetch also ticks the
+// countdown down.
 function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   const [acct, setAcct] = useState(null);
   useEffect(() => {
@@ -6337,19 +6748,39 @@ function LowCreditBanner({ api, authedAt, onGoBilling, canManage }) {
   const bal = Number(acct.balance_usd ?? 0);
   const warn = Number(acct.low_balance_warn_usd ?? 0);
   const out = bal <= 0;
+  const negative = bal < 0;
   if (!out && !(warn > 0 && bal < warn)) return null;
+
+  // Real deadline instead of "soon": the reaper stops running sandboxes once the
+  // balance has been negative for longer than the grace window. grace_minutes 0
+  // means the next reconciler pass, so never render "in 0 minutes".
+  const graceMin = Number(acct.grace_minutes);
+  const negMs = parseTsMs(acct.negative_since);
+  const haveGrace = Number.isFinite(graceMin) && graceMin >= 0;
+  const clock = negative && Number.isFinite(negMs) && haveGrace;
+  const leftMin = clock ? Math.ceil((negMs + graceMin * 60_000 - Date.now()) / 60_000) : null;
+  // Grace elapsed ⇒ the stop has already run. Nothing in the product used to say
+  // this, so a stopped sandbox looked like a platform failure.
+  const fired = clock && leftMin <= 0;
+
+  const headline = fired ? 'Sandboxes stopped: out of credits.'
+    : negative ? `Out of credits: $${fmtUsd(Math.abs(bal))} overdrawn.`
+    : out ? 'Out of credits.'
+    : `Low credits: $${fmtUsd(bal)} left.`;
+  const detail = fired
+    ? 'Running sandboxes were stopped after the grace period. Nothing was deleted: add credits, then start them again.'
+    : clock && leftMin > 0
+      ? `New sandboxes are blocked. Running ones stop in about ${fmtMinutes(leftMin)}.`
+      : out
+        ? (haveGrace && graceMin > 0
+            ? `New sandboxes are blocked. Running ones keep going for about ${fmtMinutes(graceMin)} once the balance goes negative, then stop.`
+            : 'New sandboxes are blocked. Running ones stop once the balance goes negative.')
+        : 'Your sandboxes stop once the balance runs out. Top up to avoid interruption.';
 
   return h('div', { className: 'frame border-red-900/60 bg-red-950/15 px-3 py-2 mb-5 flex items-center justify-between gap-3' },
     h('span', { className: 'text-[12px] text-red-300' },
-      out
-        ? h(React.Fragment, null,
-            h('strong', { className: 'font-medium' }, 'Out of credits.'),
-            h('span', { className: 'text-red-400 ml-2' },
-              'New sandboxes are blocked and running ones will be stopped soon. Add credits to keep things running.'))
-        : h(React.Fragment, null,
-            h('strong', { className: 'font-medium' }, `Low credits — $${bal.toFixed(2)} left.`),
-            h('span', { className: 'text-red-400 ml-2' },
-              'Your sandboxes stop once the balance runs out. Top up to avoid interruption.')),
+      h('strong', { className: 'font-medium' }, headline),
+      h('span', { className: 'text-red-400 ml-2' }, detail),
     ),
     // Members can't buy (server 403s POST /checkout; CreditsPanel shows the
     // same wall) — don't dead-end them on a CTA they can't complete.
@@ -6561,8 +6992,10 @@ function App() {
     if (typeof window !== 'undefined') window.location.hash = 'sandboxes';
     body = h('div', { className: 'text-zinc-500 text-[13px]' }, 'Cluster management moved to ', h('a', { href: '/_admin/', className: 'underline' }, '/_admin/'), '.');
   }
-  else if (tab === 'billing')   body = h(Billing,   { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
-  else if (tab === 'limits')    body = h(Billing,   { api, authedAt, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin', initialSub: 'limits' });   // Limits folded into Billing's sub-tabs; deep-link lands on it
+  // orgId is threaded down to CreditsPanel so a checkout can record its pending
+  // session (keyed by org) BEFORE redirecting to Stripe.
+  else if (tab === 'billing')   body = h(Billing,   { api, authedAt, orgId: me?.orgId, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin' });
+  else if (tab === 'limits')    body = h(Billing,   { api, authedAt, orgId: me?.orgId, canManage: me?.role === 'admin' || me?.orgRole === 'owner' || me?.orgRole === 'admin', initialSub: 'limits' });   // Limits folded into Billing's sub-tabs; deep-link lands on it
   else if (tab === 'apikeys')   body = h(ApiKeys,  { api, me, authedAt });
   else if (tab === 'webhooks')  body = h(Webhooks,  { api, authedAt });
   else if (tab === 'audit')     body = h(AuditLog,  { api, me, authedAt });

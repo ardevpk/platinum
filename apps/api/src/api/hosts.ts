@@ -1279,8 +1279,57 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.
         if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
-          upd.stoppedAt = new Date();
+          const stoppedAt = new Date();
+          upd.stoppedAt = stoppedAt;
           const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+          // RESIDUAL FLUSH. This is the single place every stop funnels through
+          // (user /stop, /pause, auto-stop, the negative-balance reaper, drain), so
+          // the interval is closed out here rather than at six separate claim sites.
+          //
+          // Without it, everything since the last 60s sample was simply lost: the
+          // compute base is floored at started_at, which is re-stamped on the next
+          // transition to running, so the pre-stop remainder could never be billed.
+          // That also made a stop/start loop timed just under the tick approach a
+          // $0 compute bill, and the tick phase is discoverable through
+          // GET /v1/sandboxes/:id/usage.
+          //
+          // Compute only for a real running -> stopped transition. 'deleted' was
+          // already closed out by the delete handler (the watermark's finalized_at
+          // makes this a no-op), and a 'failed-start' box is not terminal — it can
+          // still be resized or restarted.
+          if (u.state === 'stopped' && sbx) {
+            const { finalizeInterval, isComputeState } = await import('../billingFinalize');
+            // AWAITED, and settled inside THIS transaction. Fire-and-forget was a
+            // straight revenue hole: the residual was metered by a promise nobody
+            // waited on, whose result nobody read, and which charged nothing at
+            // all. The debit now commits with the state transition, under a
+            // SAVEPOINT so a billing failure rolls back only the billing — a stop
+            // that cannot be charged must still complete, or the box wedges in
+            // 'stopping' and accrues compute forever.
+            try {
+              const flush = await finalizeInterval({
+                spec: { sandboxId: sbx.id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                        cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+                endAt: stoppedAt,
+                // Pre-transition state, read BEFORE the UPDATE. A failed
+                // sandbox.resize_boot is rewritten from 'failed-start' to 'stopped'
+                // upstream, and /resize only accepts an already-stopped box, so an
+                // unconditional true billed phantom cpu+ram for a box never running.
+                computeUntil: isComputeState(sbx.state),
+                terminal: false,
+                tx,
+              });
+              if (flush.billed) {
+                console.log(`[billing] stop flush ${sbx.id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                            `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+              }
+            } catch (e: any) {
+              // Visible and actionable: the interval was NOT claimed (the
+              // savepoint rolled the watermark back with it), so this is money
+              // owed that no later cycle will pick up on its own.
+              console.error(`[billing] stop flush FAILED for ${sbx.id} — residual unbilled: ${e?.message ?? e}`);
+            }
+          }
           if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
           // On delete OR failed-start: detach any attached volumes.
           if (u.state === 'deleted' || u.state === 'failed-start') {
