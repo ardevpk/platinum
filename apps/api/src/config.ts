@@ -229,6 +229,30 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Empty [] = enforcement applies to all orgs. Lets real-money enforcement
   // roll out org-by-org instead of a cluster-wide flip.
   'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Org ids to scope billing enforcement to: ["org_..."]. Empty = all orgs. Ignored while flags.billing_enforced is off.' },
+  // ── auto top-up (autoTopup.ts) ───────────────────────────────────────────
+  // Master kill switch for the off-session recharge sweep. DEFAULT OFF, and that
+  // is deliberate: credit_accounts.auto_topup_enabled rows already exist in
+  // production from the period when the setting was stored but inert, so flipping
+  // this on immediately starts charging cards that those orgs opted into under a
+  // UI that never charged them. Announce, then enable.
+  'flags.auto_topup': { type: 'boolean', default: false, category: 'flags', description: 'Off-session auto top-up sweep. ON = orgs with auto_topup_enabled, a saved card and a balance below their threshold are charged automatically (top-up-to-target). OFF = settings are stored but never acted on. WARNING: orgs opted in while the feature was inert — announce before enabling.' },
+  'billing.auto_topup_min_amount_usd': { type: 'number', default: 5, min: 1, max: 100000, category: 'billing', description: 'Smallest auto top-up amount a customer may configure (USD).' },
+  'billing.auto_topup_max_amount_usd': { type: 'number', default: 2000, min: 1, max: 100000, category: 'billing', description: 'Largest auto top-up amount a customer may configure (USD).' },
+  // Runaway guards. Even with top-up-to-target semantics and the one-in-flight DB
+  // index, a pathological usage spike could legitimately re-trigger repeatedly;
+  // these bound the blast radius in money and in attempts per day.
+  'billing.auto_topup_daily_cap_usd': { type: 'number', default: 500, min: 0, max: 1000000, category: 'billing', description: 'Maximum total auto top-up charged to one org in a rolling 24h. 0 = no cap. Exceeding it suspends auto top-up for that org until an owner re-enables it.' },
+  'billing.auto_topup_max_attempts_per_day': { type: 'number', default: 6, min: 1, max: 100, category: 'billing', description: 'Maximum auto top-up ATTEMPTS (successful or not) per org in a rolling 24h.' },
+  'billing.auto_topup_cooldown_minutes': { type: 'number', default: 15, min: 1, max: 1440, category: 'billing', description: 'Minimum minutes between auto top-up attempts for one org, measured from the last attempt regardless of outcome.' },
+  // How long an unpaid Checkout quote (billing_orders row) stays claimable before
+  // it is marked expired. Stripe sessions themselves expire at 24h; the extra
+  // margin covers the async-settlement rails.
+  'billing.order_ttl_hours': { type: 'number', default: 72, min: 1, max: 720, category: 'billing', description: 'Hours an unpaid purchase quote stays valid before being marked expired.' },
+  // Per-statement cap for the REPORTING pool only (usage aggregates, ledger
+  // reads, admin roll-ups). Deliberately NOT a role-level statement_timeout:
+  // that would also apply to the migrator, whose legitimate index builds can run
+  // ~40 minutes (see db/migrate.ts), and to the control loops.
+  'billing.reporting_statement_timeout_ms': { type: 'number', default: 15000, min: 1000, max: 120000, category: 'billing', description: 'statement_timeout (ms) applied per reporting transaction (usage aggregates, ledger, admin roll-ups). Does NOT affect the migrator or control loops.' },
   // ── placement / regions ──────────────────────────────────────────────────
   // The public↔datacenter map used both for scheduling and for the region a user
   // picks. Users only ever see/select the PUBLIC region; a host self-reports a raw
@@ -292,6 +316,14 @@ export const K = {
   LOW_BALANCE_WARN_USD: 'billing.low_balance_warn_usd',
   NEGATIVE_GRACE_MINUTES: 'billing.negative_grace_minutes',
   ENFORCE_ORG_ALLOWLIST: 'billing.enforce_org_allowlist',
+  AUTO_TOPUP:            'flags.auto_topup',
+  TOPUP_MIN_USD:         'billing.auto_topup_min_amount_usd',
+  TOPUP_MAX_USD:         'billing.auto_topup_max_amount_usd',
+  TOPUP_DAILY_CAP_USD:   'billing.auto_topup_daily_cap_usd',
+  TOPUP_MAX_ATTEMPTS:    'billing.auto_topup_max_attempts_per_day',
+  TOPUP_COOLDOWN_MIN:    'billing.auto_topup_cooldown_minutes',
+  ORDER_TTL_HOURS:       'billing.order_ttl_hours',
+  REPORTING_TIMEOUT_MS:  'billing.reporting_statement_timeout_ms',
   REGIONS:          'placement.regions',
 } as const;
 
