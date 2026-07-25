@@ -26,12 +26,27 @@
 //   A dispute does NOT stop the org's sandboxes. That is a product decision, not
 //   an accounting one. We claw back exactly once, write an audit row, and let the
 //   existing negative-balance policy (grace window → reconciler stop) decide.
+//
+//   ONE PAYMENT HAS TWO NAMES. A purchase is a Checkout Session (`cs_…`) wrapped
+//   around a PaymentIntent (`pi_…`); a top-up is a bare PaymentIntent. A refund
+//   only ever names the PI. The grant used to be filed under the SESSION id while
+//   the clawback looked it up by the PI id, so `granted` came back 0, the clamp
+//   read that as "nothing to claw back", and a refunded customer kept every
+//   purchased credit. The webhook now files purchases under the PI, and every
+//   lookup here resolves through BOTH ids plus the order, so rows written by the
+//   older deploy still reconcile.
+//
+//   A CLAWBACK IS DENOMINATED IN CREDIT, NOT IN CASH. A $500 pack with a 20%
+//   bonus grants $600. Reversing "the cash" takes $500 and leaves $100 of free
+//   credit behind. The frozen quote (quoted_charge_cents ↔ quoted_credit_micros)
+//   is the exchange rate, so a full refund revokes the whole grant and a partial
+//   one revokes its proportional share.
 
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getStripe } from './stripe';
 import { applyCreditAdjustment } from './credits';
-import { billingAudit, getOrderBySession, markOrderState } from './billingOrders';
+import { billingAudit, getOrderBySession, markOrderState, type BillingOrder } from './billingOrders';
 
 /**
  * Thrown when a refund/dispute cannot be attributed to an org. The webhook lets
@@ -51,13 +66,24 @@ export class UnresolvedChargeError extends Error {
 export interface Resolution {
   orgId: string;
   orderId: string | null;
+  /** The frozen quote, when one was found. Carries the charge↔credit exchange rate. */
+  order: BillingOrder | null;
   paymentIntentId: string | null;
+  /**
+   * Checkout Session id, when discoverable. A purchase granted by an older deploy
+   * carries THIS as its ledger external_ref, so it is a first-class part of the
+   * payment's identity, not a nicety.
+   */
+  sessionId: string | null;
+  /** Cash this charge actually captured, in USD cents. Null when not knowable. */
+  chargeAmountCents: number | null;
   /** Which lookup won — logged so an operator can see how attribution happened. */
   via: string;
 }
 
 const isPi = (v: unknown): v is string => typeof v === 'string' && v.startsWith('pi_');
 const idOf = (v: any): string | null => (typeof v === 'string' ? v : (v?.id ?? null));
+const num = (v: unknown): number => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 
 /**
  * charge → PaymentIntent → org. Cheapest lookups first; every Stripe call is
@@ -70,24 +96,36 @@ const idOf = (v: any): string | null => (typeof v === 'string' ? v : (v?.id ?? n
  *   3. Retrieve the PaymentIntent → metadata.org_id (checkout sets this via
  *      payment_intent_data, and the sweep sets it on its own PIs).
  *   4. billing_customers by Stripe customer id (1:1 with orgs).
- *   5. checkout.sessions.list({payment_intent}) → billing_orders by session id.
- *      Also the only way to find the ORDER row for a purchase refund.
- *   6. metadata.org_id on the refund/dispute object itself — LAST, deliberately.
- *      It is free to read but it is also the only field a human can set by hand
- *      when issuing a refund in the Stripe dashboard, and a typo there would debit
- *      an unrelated tenant. The charge→PI chain costs nothing extra (we retrieve
- *      the charge anyway to find the PI), so the authoritative answer always wins.
+ *   5. checkout.sessions.list({payment_intent}) → billing_orders by session id,
+ *      else credit_ledger.external_ref == the SESSION id (how the older deploy
+ *      filed a purchase grant). Also the only way to find the ORDER row.
+ *   6. metadata.org_id on the refund/dispute object itself — LAST, deliberately,
+ *      and NOT AT ALL when the caller is about to remove money. It is free to read
+ *      but it is also the only field a human can set by hand when issuing a refund
+ *      in the Stripe dashboard, and a typo there would debit an unrelated tenant.
+ *      `allowMetadataFallback: false` turns that typo into a retry + an operator
+ *      alert instead of a wrong debit.
  */
 export async function resolveOrgForCharge(args: {
   chargeId: string | null;
   paymentIntentId: string | null;
   metadata?: Record<string, unknown> | null;
   what: string;
+  /**
+   * Whether a hand-typed org_id may attribute this event. Defaults to true for
+   * record-only events. Pass FALSE for anything that debits an org: a mistyped
+   * dashboard refund must never take credit from an innocent tenant, and a 5xx
+   * (Stripe retries) plus a `billing.unresolved_clawback` audit row is strictly
+   * better than a confident wrong answer.
+   */
+  allowMetadataFallback?: boolean;
 }): Promise<Resolution> {
+  const allowMetadata = args.allowMetadataFallback !== false;
   let { chargeId, paymentIntentId } = args;
   let customerId: string | null = null;
   let orgId: string | null = null;
   let metaOrgId: string | null = null;   // hand-typed, last resort only
+  let chargeAmountCents: number | null = null;
   let via = '';
 
   // 1) The charge carries the PI + customer, and is the only handle a
@@ -99,10 +137,21 @@ export async function resolveOrgForCharge(args: {
       customerId = customerId ?? idOf(ch?.customer);
       // NOTE: charge.metadata.org_id is deliberately NOT consulted here. It is
       // hand-typed by whoever issues a dashboard refund, so a typo would debit an
-      // innocent tenant. It is the LAST resort, applied far below, only after the
-      // authoritative billing_orders / credit_ledger chain has failed.
+      // innocent tenant. It is read only to be RECORDED, and applied far below
+      // only for a record-only event that nothing authoritative could attribute.
       if (typeof ch?.metadata?.org_id === 'string' && ch.metadata.org_id) {
         metaOrgId = ch.metadata.org_id;
+      }
+      // The cash this payment actually captured. It is the denominator that turns
+      // a partial refund into a proportional share of the GRANT when no frozen
+      // quote exists. amount_captured over amount: a partial capture collected less
+      // than it authorised, and the ratio has to be against money that really moved.
+      // USD-only, because a presentment-currency charge would make the ratio wrong
+      // by the FX rate, and a wrong ratio is a wrong clawback.
+      const captured = Number.isSafeInteger(ch?.amount_captured) ? ch.amount_captured : ch?.amount;
+      if (Number.isSafeInteger(captured) && captured > 0
+          && String(ch?.currency ?? 'usd').toLowerCase() === 'usd') {
+        chargeAmountCents = captured as number;
       }
     } catch (e: any) {
       console.warn(`[refunds] charge retrieve ${chargeId} failed: ${e?.message ?? e}`);
@@ -138,15 +187,19 @@ export async function resolveOrgForCharge(args: {
     if (rows.length) { orgId = rows[0].org_id; via = 'billing_customers.stripe_customer_id'; }
   }
 
-  // 5) Session → order. Needed for the order state transition even when the org
-  // is already known, so this runs regardless.
+  // 5) Session → order → ledger. Needed for the order state transition and for the
+  // charge↔credit ratio even when the org is already known, so this runs regardless.
+  // The session id is ALSO half of the payment's identity: a purchase granted by an
+  // earlier deploy is filed in credit_ledger under `cs_…`, not `pi_…`.
   let orderId: string | null = null;
+  let order: BillingOrder | null = null;
+  let sessionId: string | null = null;
   if (paymentIntentId) {
     try {
       const list: any = await getStripe().checkout.sessions.list({ payment_intent: paymentIntentId, limit: 1 });
-      const sessionId = list?.data?.[0]?.id;
+      sessionId = list?.data?.[0]?.id ?? null;
       if (sessionId) {
-        const order = await getOrderBySession(sessionId);
+        order = await getOrderBySession(sessionId);
         if (order) {
           orderId = order.id;
           if (!orgId) { orgId = order.orgId; via = 'billing_orders.stripe_session_id'; }
@@ -162,18 +215,16 @@ export async function resolveOrgForCharge(args: {
     }
   }
 
-  // 6) LAST resort: the refund/dispute object's own metadata. Only reached when
-  // every authoritative path came up empty, so a hand-typed value can never
-  // override the real charge chain.
-  if (!orgId) {
+  // 6) LAST resort: the refund/dispute object's own metadata, then the charge's.
+  // Both are hand-typed by whoever issued the refund in the Stripe dashboard, so
+  // both are skipped entirely when this event is about to REMOVE money — see
+  // allowMetadataFallback. For a record-only event a best-effort attribution beats
+  // no attribution, so they still apply there.
+  if (!orgId && allowMetadata) {
     const direct = args.metadata?.org_id;
     if (typeof direct === 'string' && direct) { orgId = direct; via = 'metadata.org_id (fallback)'; }
   }
-  // 6b) Absolute last resort: org_id typed onto the CHARGE. Ranked below every
-  // authoritative path on purpose — this is the field a human fills in when
-  // refunding from the Stripe dashboard, so a typo here would debit an innocent
-  // tenant. Audited whenever it is what we had to fall back on.
-  if (!orgId && metaOrgId) {
+  if (!orgId && allowMetadata && metaOrgId) {
     orgId = metaOrgId; via = 'charge.metadata.org_id (last resort)';
     await billingAudit({
       orgId, action: 'billing.attribution_by_charge_metadata', resourceType: 'charge',
@@ -184,17 +235,31 @@ export async function resolveOrgForCharge(args: {
   }
 
   if (!orgId) {
+    // The rejected hand-typed values are recorded — not acted on. An operator
+    // triaging this row needs to see what the dashboard refund CLAIMED so they can
+    // confirm or correct it by hand.
+    const rejectedMeta = typeof args.metadata?.org_id === 'string' ? args.metadata.org_id : null;
     await billingAudit({
       orgId: null,
       action: 'billing.unresolved_clawback',
       resourceType: 'charge',
       resourceId: chargeId ?? paymentIntentId,
-      metadata: { what: args.what, charge: chargeId, payment_intent: paymentIntentId, customer: customerId },
+      metadata: {
+        what: args.what, charge: chargeId, payment_intent: paymentIntentId,
+        session: sessionId, customer: customerId,
+        metadata_fallback_allowed: allowMetadata,
+        rejected_metadata_org_id: allowMetadata ? null : rejectedMeta,
+        rejected_charge_metadata_org_id: allowMetadata ? null : metaOrgId,
+      },
       status: 'error',
     });
     throw new UnresolvedChargeError(args.what, chargeId, paymentIntentId);
   }
-  return { orgId, orderId, paymentIntentId: paymentIntentId ?? null, via };
+  return {
+    orgId, orderId, order, sessionId,
+    paymentIntentId: paymentIntentId ?? null,
+    chargeAmountCents, via,
+  };
 }
 
 /** cents → µ$, with the safety checks that keep a bad amount out of the ledger. */
@@ -250,30 +315,61 @@ export async function handleRefund(event: any): Promise<void> {
     paymentIntentId: isPi(refund.payment_intent) ? refund.payment_intent : idOf(refund.payment_intent),
     metadata: refund.metadata ?? null,
     what: `refund ${refundId}`,
+    // A refund DEBITS. A hand-typed org_id may not decide whose credit disappears.
+    allowMetadataFallback: false,
   });
 
-  // CLAMP to what this payment actually granted. Two proven ways an unclamped
-  // clawback corrupts the ledger:
-  //   - a BONUS pack grants charge x 1.2 but the refund returns only the cash, so
-  //     a full refund left the customer holding the bonus as free credit;
+  // What this payment granted, and what remains after clawbacks already applied.
+  const { net: granted, gross } = await grantedMicrosFor(res);
+
+  // The refund returns CASH; the ledger holds CREDIT, and a bonus pack means the
+  // two are not the same quantity. Convert at the payment's own exchange rate so a
+  // full refund revokes the whole grant (bonus included) and a partial refund
+  // revokes exactly its share.
+  const basis = clawbackBasisMicros({
+    refundCents: refund.amount as number,
+    refundMicros: amountMicros,
+    order: res.order,
+    grossGranted: gross,
+    chargeAmountCents: res.chargeAmountCents,
+  });
+
+  // CLAMP to what is left of the grant. Two proven ways an unclamped clawback
+  // corrupts the ledger:
+  //   - a second refund of an already-fully-reversed payment would debit twice;
   //   - a charge that granted NOTHING (the old int4 ceiling, or unusable metadata)
   //     could still be refunded, driving the balance negative and getting the org's
   //     sandboxes stopped by the reaper for money they never received.
-  // Refunding more than was granted is always a bug, never a legitimate operation.
-  const granted = await grantedMicrosFor(res.paymentIntentId, res.orgId);
-  const clawback = Math.min(amountMicros, Math.max(0, granted));
+  // Clawing back more than was granted is always a bug, never a legitimate operation.
+  const clawback = Math.min(basis.micros, Math.max(0, granted));
   if (clawback <= 0) {
-    console.warn(`[refunds] ${refundId}: nothing to claw back (granted=${granted}µ$ for pi=${res.paymentIntentId}) — auditing only`);
+    // A redelivery AFTER the clawback landed lands here too (the grant is already
+    // net zero), and that is not an anomaly — do not cry wolf in the audit log.
+    if (await alreadyApplied(`refund:${refundId}`)) {
+      console.log(`[refunds] ${refundId}: clawback already applied — redelivery, nothing to do`);
+      return;
+    }
+    console.warn(
+      `[refunds] ${refundId}: nothing to claw back (net granted=${granted}µ$ for ` +
+      `pi=${res.paymentIntentId} session=${res.sessionId} order=${res.orderId}) — auditing only`,
+    );
     await billingAudit({
       orgId: res.orgId, action: 'billing.refund_nothing_granted', resourceType: 'refund',
       resourceId: refundId,
-      metadata: { refundMicros: amountMicros, grantedMicros: granted, paymentIntent: res.paymentIntentId, event: event.id },
+      metadata: {
+        refundMicros: amountMicros, grantedMicros: granted, grossGrantedMicros: gross,
+        paymentIntent: res.paymentIntentId, session: res.sessionId, orderId: res.orderId,
+        event: event.id,
+      },
       status: 'error',
     });
     return;
   }
-  if (clawback < amountMicros) {
-    console.warn(`[refunds] ${refundId}: clamped clawback ${amountMicros} -> ${clawback}µ$ (granted=${granted}µ$)`);
+  if (clawback !== amountMicros) {
+    console.warn(
+      `[refunds] ${refundId}: cash ${amountMicros}µ$ → clawback ${clawback}µ$ ` +
+      `(basis=${basis.micros}µ$ via ${basis.via}, net granted=${granted}µ$)`,
+    );
   }
 
   const adj = await applyCreditAdjustment({
@@ -290,9 +386,15 @@ export async function handleRefund(event: any): Promise<void> {
     metadata: {
       refund: refundId,
       charge: idOf(refund.charge),
+      // Both halves of the payment's identity. grantedMicrosFor() reads these back
+      // so a LATER refund of the same payment can see this clawback and stop
+      // itself from reversing the same credit twice.
       payment_intent: res.paymentIntentId,
+      checkout_session: res.sessionId,
       order_id: res.orderId,
       amount_cents: refund.amount,
+      clawback_micros: clawback,
+      clawback_basis: basis.via,
       source_event: event.type,
       event_id: event.id,
       resolved_via: res.via,
@@ -307,15 +409,63 @@ export async function handleRefund(event: any): Promise<void> {
     resourceType: 'refund',
     resourceId: refundId,
     metadata: {
-      amount_cents: refund.amount, applied: adj.applied, balance_micros: adj.balanceMicros,
+      amount_cents: refund.amount, clawback_micros: clawback, clawback_basis: basis.via,
+      granted_micros: granted, applied: adj.applied, balance_micros: adj.balanceMicros,
       order_id: res.orderId, resolved_via: res.via, event_id: event.id,
     },
     status: adj.applied ? 'ok' : 'denied',
   });
   console.log(
-    `[refunds] ${event.type} ${refundId} org=${res.orgId} −${amountMicros}µ$ ` +
-    `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}`,
+    `[refunds] ${event.type} ${refundId} org=${res.orgId} −${clawback}µ$ (cash ${refund.amount}¢) ` +
+    `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
+}
+
+/**
+ * How much CREDIT a cash refund reverses.
+ *
+ * A refund is denominated in the currency the customer was charged; the ledger is
+ * denominated in granted credit, and a bonus pack breaks the 1:1 between them.
+ * Reversing the cash amount is only correct when charge == credit, which is
+ * exactly the case bonus packs are not — a full $500 refund of a $500/$600 pack
+ * used to leave $100 of free credit behind.
+ *
+ * Three sources for the exchange rate, best first:
+ *   1. the FROZEN QUOTE. billing_orders holds both sides of the deal as they were
+ *      at purchase time, immune to a later config edit. A refund of the whole
+ *      quoted charge revokes exactly the whole quoted credit — computed as an
+ *      equality, not a ratio, so rounding cannot leave a microdollar behind.
+ *   2. the CHARGE TOTAL against what this payment actually granted. Covers the
+ *      legacy no-order path: gross ÷ charge is the same rate the quote encodes.
+ *   3. the CASH itself. Only when neither denominator is knowable; correct for the
+ *      1:1 top-up path, and conservative (never over-claws) everywhere else since
+ *      the caller still clamps to what remains granted.
+ */
+function clawbackBasisMicros(args: {
+  refundCents: number;
+  refundMicros: number;
+  order: BillingOrder | null;
+  grossGranted: number;
+  chargeAmountCents: number | null;
+}): { micros: number; via: string } {
+  const o = args.order;
+  const chargeCents = o ? Number(o.quotedChargeCents) : NaN;
+  const creditMicros = o ? Number(o.quotedCreditMicros) : NaN;
+  if (Number.isSafeInteger(chargeCents) && chargeCents > 0
+      && Number.isSafeInteger(creditMicros) && creditMicros > 0) {
+    return args.refundCents >= chargeCents
+      ? { micros: creditMicros, via: 'order.quote(full)' }
+      : { micros: Math.round((args.refundCents * creditMicros) / chargeCents), via: 'order.quote(partial)' };
+  }
+
+  const charged = args.chargeAmountCents;
+  if (charged && charged > 0 && args.grossGranted > 0) {
+    return args.refundCents >= charged
+      ? { micros: args.grossGranted, via: 'charge.amount(full)' }
+      : { micros: Math.round((args.refundCents * args.grossGranted) / charged), via: 'charge.amount(partial)' };
+  }
+
+  return { micros: args.refundMicros, via: 'cash' };
 }
 
 // ── disputes ──────────────────────────────────────────────────────────────
@@ -366,12 +516,17 @@ async function applyDisputeAdjustment(event: any, kind: 'withdrawn' | 'reinstate
   // an unmatched one (redelivery of an old event, a hand-fired test, a dispute
   // whose withdrawal we failed to record) would otherwise mint credit from nothing.
   // Checked against the ledger, which is the same place the withdrawal is recorded.
+  let reinstateOrgId: string | null = null;
   if (kind === 'reinstated') {
     const d0 = event?.data?.object ?? {};
     if (d0.id) {
       const prior = await db.execute(sql`
-        SELECT 1 FROM credit_ledger WHERE idempotency_key = ${'dispute:' + d0.id + ':withdrawn'} LIMIT 1
+        SELECT org_id FROM credit_ledger WHERE idempotency_key = ${'dispute:' + d0.id + ':withdrawn'} LIMIT 1
       `) as any[];
+      // The withdrawal row names the org the money actually came OUT of. Crediting
+      // anywhere else would leave the pair failing to net to zero — one tenant
+      // permanently short, another holding credit it never paid for.
+      reinstateOrgId = (prior[0]?.org_id as string | undefined) ?? null;
       if (prior.length === 0) {
         console.warn(`[refunds] dispute ${d0.id} reinstated with no recorded withdrawal — refusing to credit`);
         await billingAudit({
@@ -406,11 +561,18 @@ async function applyDisputeAdjustment(event: any, kind: 'withdrawn' | 'reinstate
     paymentIntentId: isPi(d.payment_intent) ? d.payment_intent : idOf(d.payment_intent),
     metadata: d.metadata ?? null,
     what: `dispute ${disputeId} ${kind}`,
+    // A withdrawal DEBITS: a hand-typed org_id may not pick the victim. A
+    // reinstatement credits, and is additionally pinned to the withdrawal's own org
+    // below, so the weaker chain is acceptable there.
+    allowMetadataFallback: kind !== 'withdrawn',
   });
+
+  // The reinstatement follows the money it reverses, never a fresh resolution.
+  const orgId = kind === 'reinstated' ? (reinstateOrgId ?? res.orgId) : res.orgId;
 
   const signed = kind === 'withdrawn' ? -amountMicros : amountMicros;
   const adj = await applyCreditAdjustment({
-    orgId: res.orgId,
+    orgId,
     amountMicros: signed,
     type: 'dispute',
     // DISTINCT per half. Same key for both would make the reinstatement a silent
@@ -422,8 +584,9 @@ async function applyDisputeAdjustment(event: any, kind: 'withdrawn' | 'reinstate
     reason: typeof d.reason === 'string' ? d.reason : undefined,
     metadata: {
       dispute: disputeId, kind, charge: idOf(d.charge), payment_intent: res.paymentIntentId,
+      checkout_session: res.sessionId,
       order_id: res.orderId, amount_cents: d.amount, source_event: event.type, event_id: event.id,
-      resolved_via: res.via,
+      resolved_via: kind === 'reinstated' && reinstateOrgId ? 'dispute.withdrawal_row' : res.via,
     },
   });
 
@@ -434,7 +597,7 @@ async function applyDisputeAdjustment(event: any, kind: 'withdrawn' | 'reinstate
   }
 
   await billingAudit({
-    orgId: res.orgId,
+    orgId,
     action: kind === 'withdrawn' ? 'billing.dispute_funds_withdrawn' : 'billing.dispute_funds_reinstated',
     resourceType: 'dispute',
     resourceId: disputeId,
@@ -445,7 +608,7 @@ async function applyDisputeAdjustment(event: any, kind: 'withdrawn' | 'reinstate
     status: 'error',
   });
   console.warn(
-    `[refunds] dispute ${kind} ${disputeId} org=${res.orgId} ${signed > 0 ? '+' : ''}${signed}µ$ ` +
+    `[refunds] dispute ${kind} ${disputeId} org=${orgId} ${signed > 0 ? '+' : ''}${signed}µ$ ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$`,
   );
 }
@@ -480,18 +643,66 @@ export async function handleDisputeClosed(event: any): Promise<void> {
 
 
 /**
- * Total µ$ this payment actually granted the org, net of clawbacks already applied.
- * Reads credit_ledger rather than the order, so it stays correct for the legacy
- * no-order path and for a payment that was partially refunded already.
+ * What this payment granted the org — `gross` as originally granted, `net` after
+ * the clawbacks already applied against it.
+ *
+ * THE BUG THIS EXISTS TO CLOSE: it used to match `external_ref = <pi_…>` only. A
+ * purchase was filed under the CHECKOUT SESSION id, so `cs_…` never equalled
+ * `pi_…`, the sum came back 0, the caller read that as "this payment granted
+ * nothing", and a refunded customer kept every credit they had bought. Only the
+ * top-up path (which does file under `pi_…`) ever worked, which is exactly why a
+ * live top-up refund test passed and the purchase leak shipped.
+ *
+ * So a payment is identified by EVERY name it goes by, and a row is attributable
+ * when any of them matches:
+ *   external_ref            — pi_… (top-ups, and purchases from this deploy on)
+ *                             or cs_… (purchases granted by the earlier deploy)
+ *   metadata.payment_intent — set on top-up grants and on every clawback here
+ *   metadata.checkout_session — set on every purchase grant
+ *   metadata.order_id       — session → billing_orders → the order's purchase row,
+ *                             the last link that still answers when a legacy row
+ *                             carries neither id in external_ref
+ *
+ * Clawbacks count because they carry the payment in their METADATA (their own
+ * external_ref is the refund/dispute id). Without that, two partial refunds would
+ * each clamp against the full original grant and could reverse it twice.
  */
-async function grantedMicrosFor(paymentIntentId: string | null, orgId: string): Promise<number> {
-  if (!paymentIntentId) return 0;
+export async function grantedMicrosFor(res: {
+  orgId: string;
+  paymentIntentId: string | null;
+  sessionId?: string | null;
+  orderId?: string | null;
+}): Promise<{ net: number; gross: number }> {
+  const refs = [res.paymentIntentId, res.sessionId ?? null].filter((v): v is string => !!v);
+  const conds: any[] = [];
+  if (refs.length) {
+    const list = sql.join(refs.map((r) => sql`${r}`), sql`, `);
+    conds.push(sql`external_ref IN (${list})`);
+    conds.push(sql`metadata->>'payment_intent' IN (${list})`);
+    conds.push(sql`metadata->>'checkout_session' IN (${list})`);
+  }
+  if (res.orderId) conds.push(sql`metadata->>'order_id' = ${res.orderId}`);
+  if (!conds.length) return { net: 0, gross: 0 };
+
   const rows = await db.execute(sql`
-    SELECT COALESCE(SUM(amount_micros), 0) AS net
+    SELECT COALESCE(SUM(amount_micros), 0) AS net,
+           COALESCE(SUM(amount_micros) FILTER (WHERE type IN ('purchase', 'topup')), 0) AS gross
       FROM credit_ledger
-     WHERE org_id = ${orgId}
-       AND external_ref = ${paymentIntentId}
+     WHERE org_id = ${res.orgId}
        AND type IN ('purchase', 'topup', 'refund', 'dispute')
+       AND (${sql.join(conds, sql` OR `)})
   `) as any[];
-  return Math.max(0, Number(rows[0]?.net ?? 0));
+  return {
+    net: Math.max(0, num(rows[0]?.net)),
+    gross: Math.max(0, num(rows[0]?.gross)),
+  };
+}
+
+/** Has this exact business key already moved money? Distinguishes a redelivery
+ *  from a genuine "there was nothing here to reverse". */
+async function alreadyApplied(idempotencyKey: string): Promise<boolean> {
+  const rows = await db.execute(sql`
+    SELECT org_id FROM credit_ledger WHERE idempotency_key = ${idempotencyKey} LIMIT 1
+  `) as any[];
+  return rows.length > 0;
 }

@@ -223,8 +223,25 @@ test('grants EXACTLY order.quotedCreditMicros (a bonus pack: $50 charged, $60 cr
   expect(a.type).toBe('purchase');
   expect(a.idempotencyKey).toBe('evt:evt_1');
   expect(a.stripeEventId).toBe('evt_1');             // legacy dedup domain too
-  expect(a.externalRef).toBe('cs_1');
+  // The PAYMENT INTENT, not the session. A refund names the PI and nothing else,
+  // so a grant filed under cs_… is invisible to the clawback path — which is
+  // exactly how a refunded customer used to keep every purchased credit.
+  expect(a.externalRef).toBe('pi_1');
+  expect(a.metadata.checkout_session).toBe('cs_1');  // still recorded, just not the key
+  expect(a.metadata.payment_intent).toBe('pi_1');
   expect(a.metadata.order_id).toBe('bo_1');
+});
+
+test('a session with no resolvable PaymentIntent still grants, filed under the session id', async () => {
+  // Fallback only. The refund path resolves session-shaped refs too, so a grant
+  // still reconciles; refusing to grant here would mean a collected payment with
+  // an empty wallet.
+  state.event = sessionEvent({ payment_intent: null }, 'evt_nopi');
+  state.order = ORDER;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].externalRef).toBe('cs_1');
+  expect(state.adjustCalls[0].amountMicros).toBe(60_000_000);
 });
 
 test('session metadata is IGNORED when an order exists — tampered credit_micros cannot inflate the grant', async () => {

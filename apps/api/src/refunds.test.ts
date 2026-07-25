@@ -40,8 +40,20 @@ const state: any = {
   // false => this dispute has NO recorded withdrawal, so a reinstate must refuse.
   withdrawalRecorded: true as boolean,
   // Per-test override for grantedMicrosFor's SUM query. null = DEFAULT_GRANTED_MICROS.
+  // `granted` is the NET (after prior clawbacks); `gross` is what was originally
+  // granted and defaults to it. They differ only for a payment already refunded.
   granted: null as null | number,
+  gross: null as null | number,
+  // true => a ledger row already carries `refund:<id>`, i.e. this delivery is a
+  // redelivery of a clawback that has already moved money.
+  refundAlreadyApplied: false as boolean,
 };
+
+// Rendered SQL binds every value as a parameter, so the two `idempotency_key`
+// probes (dispute-withdrawal vs refund-already-applied) are indistinguishable by
+// SQL text alone — they are told apart by the KEY they bind.
+const boundKey = (r: { params: any[] }, prefix: string) =>
+  r.params.some((p) => typeof p === 'string' && p.startsWith(prefix));
 
 mock.module('./db/client', () => ({
   db: {
@@ -60,10 +72,15 @@ mock.module('./db/client', () => ({
       // unmatched case. Matched on the COLUMN, not the key text: the key is bound
       // as a parameter, so ':withdrawn' never appears in the rendered SQL.
       if (sql.includes('credit_ledger') && sql.includes('idempotency_key')) {
-        return state.withdrawalRecorded === false ? [] : [{ '?column?': 1 }];
+        // The refund path probes this ONLY to tell a redelivery apart from a
+        // genuine "nothing was ever granted here", so it must not answer for the
+        // dispute-withdrawal probe (and vice versa).
+        if (boundKey(r, 'refund:')) return state.refundAlreadyApplied ? [{ org_id: 'org_a' }] : [];
+        return state.withdrawalRecorded === false ? [] : [{ org_id: 'org_a' }];
       }
       if (sql.includes('credit_ledger') && sql.includes('external_ref') && sql.includes('sum(amount_micros')) {
-        return [{ net: state.granted ?? DEFAULT_GRANTED_MICROS }];
+        const net = state.granted ?? DEFAULT_GRANTED_MICROS;
+        return [{ net, gross: state.gross ?? net }];
       }
       for (const h of state.handlers) if (r.sql.includes(h.match)) return h.rows;
       return [];
@@ -108,6 +125,8 @@ beforeEach(() => {
   state.piRetrieve = null;
   state.sessionList = null;
   state.granted = null;
+  state.gross = null;
+  state.refundAlreadyApplied = false;
   state.withdrawalRecorded = true;
 });
 
@@ -208,6 +227,19 @@ test('a nonsense refund amount is REFUSED, not clawed back', async () => {
   }
 });
 
+test('the clawback row records BOTH names of the payment, so a LATER refund can see it', async () => {
+  // grantedMicrosFor() finds prior clawbacks through metadata, never through
+  // external_ref (which is the refund id). Drop either and two partial refunds
+  // each clamp against the full original grant and can reverse it twice.
+  state.handlers = [{ match: 'FROM credit_ledger WHERE external_ref', rows: [{ org_id: 'org_a' }] }];
+  state.chargeRetrieve = async (id: string) => ({ id, payment_intent: 'pi_1', customer: 'cus_1', metadata: {} });
+  state.sessionList = async () => ({ data: [{ id: 'cs_1' }] });
+  await handleRefund(refundEvent());
+  const m = state.adjustCalls[0].metadata;
+  expect(m.payment_intent).toBe('pi_1');
+  expect(m.checkout_session).toBe('cs_1');
+});
+
 test('a resolved refund marks the order refunded', async () => {
   state.handlers = [{ match: 'FROM credit_ledger WHERE external_ref', rows: [{ org_id: 'org_a' }] }];
   state.chargeRetrieve = async (id: string) => ({ id, payment_intent: 'pi_1', customer: 'cus_1', metadata: {} });
@@ -218,16 +250,77 @@ test('a resolved refund marks the order refunded', async () => {
   expect(state.adjustCalls[0].metadata.order_id).toBe('bo_1');
 });
 
-// ── the clamp: never claw back more than the payment actually granted ─────
+// ── the basis: a clawback is denominated in CREDIT, not in cash ───────────
 
-test('a BONUS pack: a full cash refund claws back exactly the cash, not the bonus on top', async () => {
-  resolvableViaLedger();
-  // $500 charge + a 20% bonus grant = $600 net in credit_ledger for this PI.
+/** Resolve org_a AND the frozen quote, the way a real purchase refund does. */
+function resolvableWithOrder(order: any) {
+  state.handlers = [{ match: 'FROM credit_ledger WHERE external_ref', rows: [{ org_id: 'org_a' }] }];
+  state.chargeRetrieve = async (id: string) => ({ id, payment_intent: 'pi_1', customer: 'cus_1', metadata: {}, amount: order.quotedChargeCents, currency: 'usd' });
+  state.sessionList = async () => ({ data: [{ id: 'cs_1' }] });
+  state.order = order;
+}
+
+// $500 charged, $600 granted — the pack that leaked $100 of free credit on every
+// full refund while the clawback was denominated in cash.
+const BONUS_ORDER = {
+  id: 'bo_bonus', orgId: 'org_a', stripeSessionId: 'cs_1',
+  quotedChargeCents: 50_000, quotedCreditMicros: 600_000_000, currency: 'usd',
+};
+
+test('a BONUS pack: a FULL cash refund revokes the FULL grant, bonus included', async () => {
+  resolvableWithOrder(BONUS_ORDER);
   state.granted = 600_000_000;
-  await handleRefund(refundEvent({ amount: 50_000 }));      // $500 cash refund
+  await handleRefund(refundEvent({ amount: 50_000 }));      // $500 cash back
   expect(state.adjustCalls).toHaveLength(1);
-  expect(state.adjustCalls[0].amountMicros).toBe(-500_000_000);
+  expect(state.adjustCalls[0].amountMicros).toBe(-600_000_000);   // not -500_000_000
+  expect(state.adjustCalls[0].metadata.clawback_basis).toBe('order.quote(full)');
 });
+
+test('a BONUS pack: a HALF cash refund revokes half the GRANT, not half the cash', async () => {
+  resolvableWithOrder(BONUS_ORDER);
+  state.granted = 600_000_000;
+  await handleRefund(refundEvent({ amount: 25_000 }));      // $250 cash back
+  expect(state.adjustCalls[0].amountMicros).toBe(-300_000_000);   // not -250_000_000
+});
+
+test('two half refunds of a bonus pack revoke the whole grant and no more', async () => {
+  resolvableWithOrder(BONUS_ORDER);
+  state.granted = 600_000_000;
+  await handleRefund(refundEvent({ id: 're_h1', amount: 25_000 }));
+  // The first clawback is now on the ledger, so the net remaining grant is halved.
+  state.granted = 300_000_000;
+  await handleRefund(refundEvent({ id: 're_h2', amount: 25_000 }, 'refund.created', 'evt_r2'));
+  const total = state.adjustCalls.reduce((s: number, a: any) => s + a.amountMicros, 0);
+  expect(total).toBe(-600_000_000);
+});
+
+test('a 1:1 pack (no bonus) still claws back exactly the cash', async () => {
+  resolvableWithOrder({ ...BONUS_ORDER, quotedChargeCents: 5_000, quotedCreditMicros: 50_000_000 });
+  state.granted = 50_000_000;
+  await handleRefund(refundEvent({ amount: 5_000 }));
+  expect(state.adjustCalls[0].amountMicros).toBe(-50_000_000);
+});
+
+test('with NO frozen quote, the charge total is the exchange rate (legacy grants keep no bonus)', async () => {
+  // No billing_orders row, but the charge says $500 was collected and the ledger
+  // says $600 was granted — enough to reverse the whole grant on a full refund.
+  state.handlers = [{ match: 'FROM credit_ledger WHERE external_ref', rows: [{ org_id: 'org_a' }] }];
+  state.chargeRetrieve = async (id: string) => ({ id, payment_intent: 'pi_1', customer: 'cus_1', metadata: {}, amount: 50_000, currency: 'usd' });
+  state.granted = 600_000_000;
+  await handleRefund(refundEvent({ amount: 50_000 }));
+  expect(state.adjustCalls[0].amountMicros).toBe(-600_000_000);
+  expect(state.adjustCalls[0].metadata.clawback_basis).toBe('charge.amount(full)');
+});
+
+test('with neither a quote nor a charge total, the cash amount is the basis', async () => {
+  resolvableViaLedger();                                   // charge carries no `amount`
+  state.granted = 600_000_000;
+  await handleRefund(refundEvent({ amount: 50_000 }));
+  expect(state.adjustCalls[0].amountMicros).toBe(-500_000_000);
+  expect(state.adjustCalls[0].metadata.clawback_basis).toBe('cash');
+});
+
+// ── the clamp: never claw back more than the payment actually granted ─────
 
 test('a charge that granted NOTHING is not clawed back at all, and is audited', async () => {
   resolvableViaLedger();
@@ -235,6 +328,15 @@ test('a charge that granted NOTHING is not clawed back at all, and is audited', 
   await handleRefund(refundEvent());
   expect(state.adjustCalls).toHaveLength(0);
   expect(state.audits.map((a: any) => a.action)).toContain('billing.refund_nothing_granted');
+});
+
+test('a REDELIVERY of an already-applied clawback is silent, not a "nothing granted" alarm', async () => {
+  resolvableViaLedger();
+  state.granted = 0;                       // fully reversed by the first delivery
+  state.refundAlreadyApplied = true;
+  await handleRefund(refundEvent({}, 'refund.updated', 'evt_redeliver'));
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.audits.map((a: any) => a.action)).not.toContain('billing.refund_nothing_granted');
 });
 
 test('a refund LARGER than what was granted is clamped to the granted amount', async () => {
@@ -298,6 +400,42 @@ test('a refund whose metadata names another org still claws back from the REAL p
   resolvableViaLedger();
   await handleRefund(refundEvent({ metadata: { org_id: 'org_victim' } }));
   expect(state.adjustCalls[0].orgId).toBe('org_a');
+});
+
+// ── money-REMOVING events never trust a hand-typed org_id ─────────────────
+// metadata.org_id is the one field a human fills in when issuing a refund from
+// the Stripe dashboard. As a LAST-resort attribution for a record-only event it
+// beats nothing; as the deciding vote on WHOSE credit disappears, one typo debits
+// an innocent tenant with no way to notice. So for a debit it is not consulted at
+// all: throw, let Stripe retry, and leave an audit row for an operator.
+
+test('an unresolvable REFUND refuses to debit the org named in metadata — it throws instead', async () => {
+  state.chargeRetrieve = async (id: string) => ({ id, payment_intent: 'pi_orphan', customer: null, metadata: { org_id: 'org_typo' } });
+  state.piRetrieve = async (id: string) => ({ id, customer: null, metadata: {} });
+  await expect(handleRefund(refundEvent({ charge: 'ch_orphan', metadata: { org_id: 'org_typo' } })))
+    .rejects.toThrow(UnresolvedChargeError);
+  expect(state.adjustCalls).toHaveLength(0);
+  const unresolved = state.audits.find((a: any) => a.action === 'billing.unresolved_clawback');
+  expect(unresolved).toBeTruthy();
+  // The rejected claim is RECORDED so an operator can confirm or correct it.
+  expect(unresolved.metadata.rejected_metadata_org_id).toBe('org_typo');
+  expect(unresolved.metadata.rejected_charge_metadata_org_id).toBe('org_typo');
+});
+
+test('an unresolvable dispute WITHDRAWAL likewise refuses the metadata org', async () => {
+  state.chargeRetrieve = async (id: string) => ({ id, payment_intent: null, customer: null, metadata: { org_id: 'org_typo' } });
+  await expect(handleDisputeFundsWithdrawn(
+    disputeEvent('charge.dispute.funds_withdrawn', { charge: 'ch_orphan', payment_intent: null, metadata: { org_id: 'org_typo' } }),
+  )).rejects.toThrow(UnresolvedChargeError);
+  expect(state.adjustCalls).toHaveLength(0);
+});
+
+test('a RECORD-ONLY dispute.created still accepts the metadata fallback (no money at stake)', async () => {
+  state.chargeRetrieve = async (id: string) => ({ id, payment_intent: null, customer: null, metadata: {} });
+  await handleDisputeCreated(disputeEvent('charge.dispute.created', { charge: 'ch_orphan', payment_intent: null, metadata: { org_id: 'org_meta' } }));
+  expect(state.adjustCalls).toHaveLength(0);
+  const created = state.audits.find((a: any) => a.action === 'billing.dispute_created');
+  expect(created.orgId).toBe('org_meta');
 });
 
 test('resolver: charge → PaymentIntent → ledger.external_ref', async () => {
@@ -384,6 +522,17 @@ test('withdrawn + reinstated NET TO ZERO under two distinct keys', async () => {
   const keys = state.adjustCalls.map((a: any) => a.idempotencyKey);
   expect(new Set(keys).size).toBe(2);                    // NOT collapsed by a shared key
   expect(state.adjustCalls.reduce((s: number, a: any) => s + a.amountMicros, 0)).toBe(0);
+});
+
+test('a reinstatement credits the org the WITHDRAWAL debited, not a fresh resolution', async () => {
+  // The pair only nets to zero if both halves land on the same org. Re-resolving
+  // from scratch could pick a different answer months later (metadata edited, a
+  // customer remapped) and leave one tenant permanently short.
+  state.chargeRetrieve = async (id: string) => ({ id, payment_intent: 'pi_1', customer: 'cus_other', metadata: {} });
+  state.piRetrieve = async (id: string) => ({ id, customer: 'cus_other', metadata: { org_id: 'org_somewhere_else' } });
+  await handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'));
+  expect(state.adjustCalls[0].orgId).toBe('org_a');       // the withdrawal row's org
+  expect(state.adjustCalls[0].amountMicros).toBe(+50_000_000);
 });
 
 test('a redelivered funds_withdrawn reuses ONE key, so it cannot claw back twice', async () => {
