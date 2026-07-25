@@ -42,6 +42,56 @@ bun run env:check
 `env:check` also runs in CI **without** the keys, where it proves a weaker but
 important thing: every value in the committed profiles is ciphertext.
 
+## Add a teammate
+
+The repo gives them the ciphertext. You give them the one thing that isn't in
+it — the private key.
+
+**You:**
+
+```bash
+gh api -X PUT /orgs/kortix-ai/…            # 1. repo access, as usual
+bash infra/env.sh keys dev                 # 2. copies the DEV key to your clipboard
+```
+
+Paste it into a **1Password item shared with them** — never Slack, never email,
+never a PR comment. `keys` writes to the clipboard rather than the terminal on
+purpose: a key echoed to a TTY lives on in scrollback, screen shares and shell
+history. `--print` overrides that on a machine with no clipboard.
+
+**Them:**
+
+```bash
+git clone git@github.com:kortix-ai/platinum.git && cd platinum/apps/api
+$EDITOR .env.keys        # paste the line(s) they were sent
+bun install
+bun run env:check        # ok  dev — 37 keys decrypt
+bun run env:pull dev && bun run dev
+```
+
+That's it — no other credential, no `.env` to fill in by hand.
+
+**Give out the smallest key that works.** `dev` alone runs and debugs everything
+locally. `prod` decrypts production secrets and belongs only to people who
+deploy — hand it over as a separate decision (`bash infra/env.sh keys prod`).
+
+**When someone leaves**, re-encrypt under a fresh keypair:
+
+```bash
+cd apps/api
+bun run env:pull prod                       # plaintext → .env.local
+grep -v '^DOTENV_PRIVATE_KEY_PROD=' .env.keys > /tmp/k && mv /tmp/k .env.keys
+# rebuild .env.prod from .env.local (drop the DOTENV_PUBLIC_KEY line), then:
+bunx dotenvx encrypt --no-armor --no-native -f .env.prod
+rm .env.local
+```
+
+Then update the `DOTENV_PRIVATE_KEY_PROD` GitHub secret and re-share the new key.
+Note what this does and does not buy you: a new keypair stops them decrypting
+**future** commits, but they may already have seen the values. If the departure
+is unfriendly, rotate the *values* — DB password, `ADMIN_TOKEN`, `PT_BAUTH_SECRET`,
+S3 and Stripe keys — not just the keypair.
+
 ## Run the API locally
 
 ```bash
@@ -112,17 +162,28 @@ drift report that leaks the secret it reports on is worse than no report.
 Run it after any manual intervention on a CP. `in sync` means the box runs
 exactly what the repo says.
 
-## Rotate a key
+## Rotate a keypair
+
+There is no `dotenvx rotate` in the pinned version — rotation is decrypt,
+drop the old key, re-encrypt. Using `prod` as the example:
 
 ```bash
 cd apps/api
-bunx dotenvx rotate -f .env.prod        # new keypair, re-encrypts every value
+bun run env:pull prod                                          # plaintext → .env.local
+grep -v '^DOTENV_PRIVATE_KEY_PROD=' .env.keys > /tmp/k && mv /tmp/k .env.keys
+# rewrite .env.prod from .env.local, WITHOUT the DOTENV_PUBLIC_KEY_PROD line —
+# dotenvx mints a fresh keypair for any file that has no public key
+bunx dotenvx encrypt --no-armor --no-native -f .env.prod       # new pair → .env.keys
+rm .env.local
+cd ../.. && bash infra/env.sh check && bash infra/env.sh diff prod   # must be: in sync
 ```
 
-Then update `DOTENV_PRIVATE_KEY_PROD` in the GitHub secrets and in every
-engineer's `.env.keys`, and commit the re-encrypted profile. Rotating the
-*keypair* does not change any secret value — rotate the values themselves if a
-key was actually exposed.
+Then update the `DOTENV_PRIVATE_KEY_PROD` GitHub secret, re-share the key, and
+commit the re-encrypted profile.
+
+A new keypair only stops *future* decryption. The old ciphertext is still in git
+history and anyone who had the old key can still read it there. If a key was
+genuinely exposed, rotate the **values** too.
 
 ## Not covered here
 
