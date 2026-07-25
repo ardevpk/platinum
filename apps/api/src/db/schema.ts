@@ -6,7 +6,7 @@
 // `orgs`, `org_members`, `org_invites`, `user_sessions`, `password_resets`
 // was migrated to bauth_* in migrations/bauth_cutover.sql.
 
-import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, uniqueIndex, boolean } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, bigint, jsonb, timestamp, primaryKey, index, uniqueIndex, unique, boolean } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization, bauthUser } from '../auth/schema';
 
@@ -779,13 +779,21 @@ export const creditLedger = pgTable('credit_ledger', {
   orgId:              text('org_id').notNull().references(() => bauthOrganization.id),
   amountMicros:       bigint('amount_micros', { mode: 'number' }).notNull(),
   balanceAfterMicros: bigint('balance_after_micros', { mode: 'number' }).notNull(),
-  // 'purchase' | 'usage' | 'grant' | 'refund' | 'dispute' | 'topup' | 'admin_adjustment'
+  // 'purchase'|'usage'|'grant'|'refund'|'dispute'|'topup'|'admin_adjustment'|'promotion'
   // Explicit and REQUIRED: a refund clawback or an admin correction must never
   // masquerade as sandbox consumption (the old useCredits() hard-coded 'usage').
   type:               text('type').notNull(),
   description:        text('description'),
   stripeEventId:      text('stripe_event_id').unique('credit_ledger_stripe_event_id_key'),
   idempotencyKey:     text('idempotency_key').unique('credit_ledger_idempotency_key_key'),
+  // Actual CASH that moved through Stripe for this row, in CENTS (Stripe's unit),
+  // signed the same direction as amount_micros. This is deliberately NOT the
+  // credit granted: a $50 pack that grants $60 of wallet credit is +5000 cash,
+  // not +6000, so tier qualification counts real money paid, not bonus credit.
+  // NULL for rows that moved no cash (trial, promotion, admin_adjustment, usage)
+  // and for historical rows a backfill could not reconstruct; readers treat NULL
+  // as 0, which under-counts (safe: an org qualifies later, never wrongly early).
+  cashDeltaCents:     integer('cash_delta_cents'),
   // WHO and WHY. Required for admin_adjustment (enforced in applyCreditAdjustment,
   // not by the column, so historical rows stay valid).
   actorId:            text('actor_id'),
@@ -976,6 +984,59 @@ export const orgTombstones = pgTable('org_tombstones', {
   deletedBy:  text('deleted_by'),
   reason:     text('reason'),
 });
+
+// ── Promotions / coupons ──────────────────────────────────────────────────
+// A promo code grants a FIXED amount of prepaid wallet credit, redeemed through
+// the same applyCreditAdjustment primitive every other grant uses (atomic,
+// idempotent). It is NOT a Stripe Checkout discount: the credit lands in the
+// wallet and, once redeemed, never expires. The campaign's start/end window
+// controls only WHEN a code may be redeemed.
+//
+// FINANCIAL-RETENTION RULE (same as the other billing tables): org_id/promotion_id
+// are NO ACTION, never CASCADE, and a campaign is archived (disabled_at), never
+// hard-deleted. redemptions are the money trail.
+export const billingPromotions = pgTable('billing_promotions', {
+  id:              text('id').primaryKey(),
+  name:            text('name').notNull(),           // internal campaign name
+  // Canonical form: uppercased, [A-Z0-9_-]. UNIQUE across generated AND custom
+  // codes, so the two share one namespace and can never collide.
+  codeNormalized:  text('code_normalized').notNull().unique('billing_promotions_code_key'),
+  // FIXED credit granted per redemption. Required and finite so the campaign's
+  // maximum exposure (credit x cap) is always calculable.
+  creditMicros:    bigint('credit_micros', { mode: 'number' }).notNull(),
+  startsAt:        timestamp('starts_at', { withTimezone: true }).notNull(),
+  endsAt:          timestamp('ends_at', { withTimezone: true }).notNull(),
+  // REQUIRED cap. Every promotion has a bounded financial exposure; there is no
+  // unlimited campaign in v1.
+  maxRedemptions:  integer('max_redemptions').notNull(),
+  redemptionCount: integer('redemption_count').notNull().default(0),
+  enabled:         boolean('enabled').notNull().default(true),
+  notes:           text('notes'),
+  createdBy:       text('created_by'),
+  createdAt:       timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt:       timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  disabledAt:      timestamp('disabled_at', { withTimezone: true }),   // archive marker, never DELETE
+}, (t) => ({
+  // Admin list orders by recency; the window/status is computed, not indexed.
+  createdIdx: index('billing_promotions_created_idx').on(t.createdAt.desc().nullsFirst()),
+}));
+
+// One row per (promotion, org). The UNIQUE is the one-redemption-per-org gate;
+// the promotion row's FOR UPDATE lock is the cap gate. Between them, two orgs
+// racing for the last slot resolve to exactly one winner.
+export const billingPromotionRedemptions = pgTable('billing_promotion_redemptions', {
+  id:           text('id').primaryKey(),
+  promotionId:  text('promotion_id').notNull().references(() => billingPromotions.id),
+  orgId:        text('org_id').notNull().references(() => bauthOrganization.id),
+  actorUserId:  text('actor_user_id'),
+  amountMicros: bigint('amount_micros', { mode: 'number' }).notNull(),
+  // The credit_ledger row this redemption created, for reconciliation.
+  ledgerId:     text('ledger_id'),
+  redeemedAt:   timestamp('redeemed_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  oncePerOrg: unique('billing_promo_redemption_once').on(t.promotionId, t.orgId),
+  orgIdx:     index('billing_promo_redemption_org_idx').on(t.orgId),
+}));
 
 // Public status-page samples: one row per component per 60s (status.ts). The
 // (component, ts) PK doubles as the read index for the per-component uptime
