@@ -1072,6 +1072,35 @@ async function cycle(): Promise<void> {
     `);
   } catch (e: any) { console.warn(`[reconciler] watermark close err: ${e.message}`); }
 
+  // 3.54) REPAIR: adopt any live sandbox that has no watermark row.
+  //
+  // The sampler INNER JOINs the watermark, so an orphan is billed $0 FOREVER and
+  // every health counter stays green (`lost=0`, and the candidates===0 warning
+  // needs the WHOLE fleet to bill nothing, so one healthy box masks any number of
+  // orphans). Orphans are created by the deploy itself: the migrator runs before
+  // the swap, so the old color serves POST /v1/sandboxes with no ensureWatermark
+  // for the length of the rollout. ensureWatermark is also fire-and-forget, so a
+  // DB blip after the create transaction commits leaves one behind.
+  //
+  // Adopting at now() deliberately forfeits the un-anchored past rather than
+  // guessing created_at, which would retro-bill up to MAX_SAMPLE_SECS per box on a
+  // fleet that has just finished deploying. Under-bill once, then meter correctly.
+  try {
+    const adopted = await db.execute(sql`
+      INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
+      SELECT s.id, now(), now(), now()
+        FROM ${sandboxes} s
+        LEFT JOIN sandbox_billing_watermark w ON w.sandbox_id = s.id
+       WHERE w.sandbox_id IS NULL
+         AND s.deleted_at IS NULL
+      ON CONFLICT (sandbox_id) DO NOTHING
+      RETURNING sandbox_id
+    `) as any[];
+    if (adopted.length) {
+      console.warn(`[reconciler] adopted ${adopted.length} sandbox(es) with no billing watermark — they were billing $0`);
+    }
+  } catch (e: any) { console.warn(`[reconciler] watermark repair err: ${e.message}`); }
+
   // 3.55) In-VM disk pressure. host-agent polls each running sandbox's
   // statfs("/") every ~30 s and ships it in heartbeat as sandboxDiskStats[].
   // We persist that onto sandboxes.metadata.vmDisk (see hosts.ts heartbeat

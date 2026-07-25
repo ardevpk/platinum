@@ -22,6 +22,11 @@ const rendered = (q: any) => {
   try { return dialect.sqlToQuery(q); } catch { return { sql: String(q), params: [] as any[] }; }
 };
 
+// Comfortably larger than any refund amount exercised below ($50 max pre-clamp),
+// so tests that never touch `state.granted` keep exercising the unclamped path
+// they were written against.
+const DEFAULT_GRANTED_MICROS = 10_000_000_000;
+
 const state: any = {
   queries: [] as { sql: string; params: any[] }[],
   handlers: [] as { match: string; rows: any[] }[],
@@ -32,6 +37,10 @@ const state: any = {
   chargeRetrieve: null as null | ((id: string) => Promise<any>),
   piRetrieve: null as null | ((id: string) => Promise<any>),
   sessionList: null as null | ((args: any) => Promise<any>),
+  // false => this dispute has NO recorded withdrawal, so a reinstate must refuse.
+  withdrawalRecorded: true as boolean,
+  // Per-test override for grantedMicrosFor's SUM query. null = DEFAULT_GRANTED_MICROS.
+  granted: null as null | number,
 };
 
 mock.module('./db/client', () => ({
@@ -39,6 +48,23 @@ mock.module('./db/client', () => ({
     execute: async (q: any) => {
       const r = rendered(q);
       state.queries.push(r);
+      // grantedMicrosFor's aggregate — matched independently of `state.handlers`
+      // (whitespace in the template makes a single-line `.includes` match brittle,
+      // and this query must answer for every refund test, not just the ones that
+      // opt into a handler for it).
+      const sql = r.sql.toLowerCase();
+      // A reinstatement may only credit when this dispute actually withdrew funds
+      // first, otherwise a lone/redelivered funds_reinstated mints credit from
+      // nothing. Default to "withdrawal on record" so the normal dispute tests
+      // exercise the money path; set state.withdrawalRecorded = false to drive the
+      // unmatched case. Matched on the COLUMN, not the key text: the key is bound
+      // as a parameter, so ':withdrawn' never appears in the rendered SQL.
+      if (sql.includes('credit_ledger') && sql.includes('idempotency_key')) {
+        return state.withdrawalRecorded === false ? [] : [{ '?column?': 1 }];
+      }
+      if (sql.includes('credit_ledger') && sql.includes('external_ref') && sql.includes('sum(amount_micros')) {
+        return [{ net: state.granted ?? DEFAULT_GRANTED_MICROS }];
+      }
       for (const h of state.handlers) if (r.sql.includes(h.match)) return h.rows;
       return [];
     },
@@ -81,6 +107,8 @@ beforeEach(() => {
   state.chargeRetrieve = null;
   state.piRetrieve = null;
   state.sessionList = null;
+  state.granted = null;
+  state.withdrawalRecorded = true;
 });
 
 /** Resolve org_a the cheapest way: a ledger row already references the PI. */
@@ -188,6 +216,41 @@ test('a resolved refund marks the order refunded', async () => {
   await handleRefund(refundEvent());
   expect(state.markCalls).toEqual([['bo_1', 'refunded']]);
   expect(state.adjustCalls[0].metadata.order_id).toBe('bo_1');
+});
+
+// ── the clamp: never claw back more than the payment actually granted ─────
+
+test('a BONUS pack: a full cash refund claws back exactly the cash, not the bonus on top', async () => {
+  resolvableViaLedger();
+  // $500 charge + a 20% bonus grant = $600 net in credit_ledger for this PI.
+  state.granted = 600_000_000;
+  await handleRefund(refundEvent({ amount: 50_000 }));      // $500 cash refund
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].amountMicros).toBe(-500_000_000);
+});
+
+test('a charge that granted NOTHING is not clawed back at all, and is audited', async () => {
+  resolvableViaLedger();
+  state.granted = 0;
+  await handleRefund(refundEvent());
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.audits.map((a: any) => a.action)).toContain('billing.refund_nothing_granted');
+});
+
+test('a refund LARGER than what was granted is clamped to the granted amount', async () => {
+  resolvableViaLedger();
+  state.granted = 100_000_000;
+  await handleRefund(refundEvent({ amount: 50_000 }));      // $500 refund request
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].amountMicros).toBe(-100_000_000);
+});
+
+test('a partial refund SMALLER than granted passes through unclamped at its own amount', async () => {
+  resolvableViaLedger();
+  state.granted = 200_000_000;
+  await handleRefund(refundEvent({ amount: 1234 }));
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].amountMicros).toBe(-12_340_000);
 });
 
 // ── ordering: refund before grant ─────────────────────────────────────────

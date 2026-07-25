@@ -1,3 +1,6 @@
+-- NOTE: the three DROP CONSTRAINT statements below use IF EXISTS. Prod was built
+-- with drizzle push plus hand-written SQL, so a constraint may carry a different
+-- name than the generated one; without IF EXISTS the whole deploy aborts.
 CREATE TABLE IF NOT EXISTS "billing_notifications" (
 	"org_id" text NOT NULL,
 	"kind" text NOT NULL,
@@ -78,11 +81,11 @@ CREATE TABLE IF NOT EXISTS "topup_attempts" (
 	CONSTRAINT "topup_attempts_idem_key" UNIQUE("stripe_idempotency_key")
 );
 --> statement-breakpoint
-ALTER TABLE "billing_customers" DROP CONSTRAINT "billing_customers_org_id_bauth_organization_id_fk";
+ALTER TABLE "billing_customers" DROP CONSTRAINT IF EXISTS "billing_customers_org_id_bauth_organization_id_fk";
 --> statement-breakpoint
-ALTER TABLE "credit_accounts" DROP CONSTRAINT "credit_accounts_org_id_bauth_organization_id_fk";
+ALTER TABLE "credit_accounts" DROP CONSTRAINT IF EXISTS "credit_accounts_org_id_bauth_organization_id_fk";
 --> statement-breakpoint
-ALTER TABLE "credit_ledger" DROP CONSTRAINT "credit_ledger_org_id_bauth_organization_id_fk";
+ALTER TABLE "credit_ledger" DROP CONSTRAINT IF EXISTS "credit_ledger_org_id_bauth_organization_id_fk";
 --> statement-breakpoint
 ALTER TABLE "credit_accounts" ADD COLUMN "auto_topup_payment_method_id" text;--> statement-breakpoint
 ALTER TABLE "credit_accounts" ADD COLUMN "auto_topup_suspended_at" timestamp with time zone;--> statement-breakpoint
@@ -150,7 +153,8 @@ ALTER TABLE "credit_ledger" ADD CONSTRAINT "credit_ledger_idempotency_key_key" U
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Hand-added below. drizzle-kit cannot express partial indexes or data moves.
--- Every statement is idempotent and safe to re-run.
+-- Every statement BELOW THIS LINE is idempotent and safe to re-run (the
+-- drizzle-generated DDL above is not).
 -- ─────────────────────────────────────────────────────────────────────────────
 
 -- AT MOST ONE in-flight auto top-up per org, enforced by the DATABASE.
@@ -163,9 +167,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS "topup_attempts_one_inflight_idx"
 
 -- Seed the metering watermark from the anchor the sampler uses TODAY
 -- (MAX(billing_events.ts) over this sandbox's own uptime/create rows).
--- MANDATORY, not an optimisation: with no row here the first post-deploy cycle
--- would fall back to created_at and retro-bill every live sandbox up to
--- MAX_SAMPLE_SECS (900s). Seeding makes the first cycle bill one normal interval.
+-- MANDATORY, not an optimisation: the sampler INNER JOINs this table, so any live
+-- sandbox missing a row is invisible to billing and accrues $0 forever. Seeding
+-- from the existing anchor also makes the first post-deploy cycle bill one normal
+-- interval instead of a retro-bill. The reconciler adopts stragglers created during
+-- the deploy window.
 INSERT INTO "sandbox_billing_watermark" ("sandbox_id", "billed_through", "storage_billed_through", "updated_at")
 SELECT s.id,
        COALESCE(a.ts, s.created_at),

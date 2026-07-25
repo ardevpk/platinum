@@ -1455,9 +1455,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await audit(auth, 'sandbox.create', sbxId, c);
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
-    // Seed the metering watermark at creation. Without a row here the first
-    // interval falls back to created_at, so a box that sat provisioning for a
-    // while would retro-bill up to MAX_SAMPLE_SECS on its first sampled cycle.
+    // Seed the metering watermark at creation. The sampler INNER JOINs this table,
+    // so a sandbox WITHOUT a row is invisible to billing and accrues $0 forever —
+    // it does not fall back to created_at. This call is fire-and-forget, so the
+    // reconciler runs a repair sweep that adopts any orphan (see cycle step 3.54);
+    // that sweep is the safety net for the deploy window, where the old color
+    // serves creates before this code exists.
     fireForget('ensureWatermark', ensureWatermark(sbxId));
     fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {

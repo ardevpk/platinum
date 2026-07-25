@@ -388,11 +388,17 @@ export async function clearAutoTopupSuspension(orgId: string): Promise<void> {
 async function bumpBalance(tx: any, orgId: string, deltaMicros: number): Promise<number> {
   const rows = await tx.execute(sql`
     INSERT INTO credit_accounts (org_id, balance_micros, negative_since, updated_at)
-    VALUES (${orgId}, ${deltaMicros}, CASE WHEN ${deltaMicros} < 0 THEN now() END, now())
+    -- ::bigint on EVERY use. Without it Postgres infers int4 from the VALUES list
+    -- and the arithmetic, capping any single adjustment at 2147483647 µ$ =
+    -- $2147.483647 with a 22003 out-of-range error. balance_micros is int8, so the
+    -- column was never the limit; the untyped bind was. A $3000 purchase would be
+    -- charged, throw here, and (22003 being classed permanent) be acked 200 to
+    -- Stripe: money taken, nothing granted, no retry.
+    VALUES (${orgId}, ${deltaMicros}::bigint, CASE WHEN ${deltaMicros}::bigint < 0 THEN now() END, now())
     ON CONFLICT (org_id) DO UPDATE SET
-      balance_micros = credit_accounts.balance_micros + ${deltaMicros},
+      balance_micros = credit_accounts.balance_micros + ${deltaMicros}::bigint,
       negative_since = CASE
-        WHEN credit_accounts.balance_micros + ${deltaMicros} >= 0 THEN NULL
+        WHEN credit_accounts.balance_micros + ${deltaMicros}::bigint >= 0 THEN NULL
         ELSE COALESCE(credit_accounts.negative_since, now())
       END,
       updated_at = now()
