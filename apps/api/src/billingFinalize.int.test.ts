@@ -20,7 +20,7 @@ import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { finalizeInterval, finalizeSandboxById, ensureWatermark } from './billingFinalize';
+import { finalizeInterval, ensureWatermark } from './billingFinalize';
 import { sampleUptime } from './billing';
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -85,7 +85,10 @@ afterAll(async () => {
 dbTest('a box stopped 30 days ago and then deleted bills NOTHING for the idle gap', async () => {
   // Watermark 30 days back (nothing billed since), stopped 30 days back too.
   const id = await seed({ state: 'stopped', watermarkSecsAgo: 30 * 86400, stoppedSecsAgo: 30 * 86400 });
-  const res = await finalizeSandboxById(id, { terminal: true });
+  // Exactly how the DELETE handler calls it: the pre-transition facts are passed
+  // in, never re-read. A stopped box ends its interval at stopped_at.
+  const stoppedAt = new Date(Date.now() - 30 * 86400 * 1000);
+  const res = await finalizeInterval({ spec: spec(id), endAt: stoppedAt, computeUntil: false, terminal: true });
   // The interval ends at stopped_at, which equals the watermark, so zero seconds.
   // The old code billed 2_592_000 cpu-seconds here.
   expect(res.computeSecs).toBe(0);
@@ -107,7 +110,9 @@ dbTest('a non-running box with NO stopped_at bills nothing rather than inventing
   // old flush fell back to Date.now() and charged the whole idle gap.
   const id = await seed({ state: 'stopped', watermarkSecsAgo: 7 * 86400 });
   await pg!`UPDATE sandboxes SET stopped_at = NULL WHERE id = ${id}`;
-  const res = await finalizeSandboxById(id, { terminal: true });
+  // No honest interval end exists, so the handler passes the epoch rather than
+  // inventing now(). That is the whole point: bill nothing instead of the gap.
+  const res = await finalizeInterval({ spec: spec(id), endAt: new Date(0), computeUntil: false, terminal: true });
   expect(res.billed).toBe(false);
   expect(await cpuSecs(id)).toBe(0);
 });

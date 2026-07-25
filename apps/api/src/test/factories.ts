@@ -129,6 +129,10 @@ export async function makeSandbox(
  * a cascade either. Safe to call for an org that has no billing rows.
  */
 export async function cleanupOrg(pg: PG, orgId: string): Promise<void> {
+  // audit_events references the org NO ACTION too, so it must go first or the
+  // org DELETE raises 23503 and the fixture leaks into the dev DB, where the
+  // next suite's auto-topup sweep happily treats it as a live candidate.
+  await pg`DELETE FROM audit_events             WHERE org_id = ${orgId}`;
   await pg`DELETE FROM credit_ledger            WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_events           WHERE org_id = ${orgId}`;
   await pg`DELETE FROM billing_notifications    WHERE org_id = ${orgId}`;
