@@ -158,19 +158,30 @@ async function grantFromCheckoutSession(event: any): Promise<void> {
   if (s.mode !== 'payment') return;
 
   const order = await findOrder(s);
-  const sessionCurrency = String(s.currency ?? 'usd').toLowerCase();
+
+  // ADAPTIVE PRICING. Stripe can present the buyer a local currency (this account
+  // offers INR alongside USD, and defaults to INR for an India session). When the
+  // buyer actually pays in the presented currency, Stripe sets session.currency /
+  // amount_total to the PRESENTMENT values and reports the settlement values under
+  // currency_conversion. Comparing presentment values against a USD quote would
+  // then refuse a perfectly good payment: the customer is charged and receives no
+  // credit. Always validate against the settlement values when a conversion applies.
+  const conv = (s as any).currency_conversion ?? null;
+  const settledCurrency = String(conv?.source_currency ?? s.currency ?? 'usd').toLowerCase();
+  const settledAmount = Number(conv?.amount_total ?? s.amount_total);
+  const sessionCurrency = settledCurrency;
 
   if (order) {
     // ── the two assertions that make the quote meaningful ──
     // A mismatch means the money collected is not the money quoted, so the credit
     // quoted is not the credit owed. Refuse and escalate rather than guess.
-    const amountOk = Number(s.amount_total) === order.quotedChargeCents;
+    const amountOk = settledAmount === order.quotedChargeCents;
     const currencyOk = sessionCurrency === order.currency.toLowerCase();
     const orgOk = !s.metadata?.org_id || s.metadata.org_id === order.orgId;
     if (!amountOk || !currencyOk || !orgOk) {
       console.error(
         `[stripe] ORDER MISMATCH ${event.type} session=${s.id} order=${order.id}: ` +
-        `amount ${s.amount_total} vs quoted ${order.quotedChargeCents}, ` +
+        `amount ${settledAmount} (presented ${s.amount_total} ${String(s.currency)}) vs quoted ${order.quotedChargeCents}, ` +
         `currency ${sessionCurrency} vs ${order.currency}, ` +
         `session org ${s.metadata?.org_id ?? '-'} vs order org ${order.orgId} — NOT granting`,
       );
