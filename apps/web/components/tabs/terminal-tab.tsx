@@ -13,8 +13,8 @@
 // host-agent / invm-agent change needed — the app sees the true window size + SIGWINCH.
 
 import React, { useEffect, useRef, useState } from 'react';
-import { wsBase, loadXterm, uploadPaste, exec, IMG_EXT, registerTerm, unregisterTerm } from './lib';
-import { getPrefs, usePrefs, XTERM_SCHEMES } from './prefs';
+import { wsBase, loadXterm, uploadPaste, exec, ensureEnhancedShell, IMG_EXT, registerTerm, unregisterTerm } from './lib';
+import { getPrefs, usePrefs, xtermTheme } from './prefs';
 
 // Each terminal tab owns a stable tmux session name (pt-<key>). On connect we
 // attach-or-create it, so the shell (and anything running in it, e.g. Claude Code)
@@ -31,8 +31,18 @@ const ALT_BYTES = [0x1b, 0x5b, 0x3f, 0x31, 0x30, 0x34, 0x39, 0x68];
 // Claude Code's server crashes without resetting it), the shell fills with "35;27;1M…"
 // — those are mouse-move reports echoed as text. We reset xterm's modes on focus.
 const MOUSE_RESET = '\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l';
-// A chunk from xterm's input that is a mouse report (SGR "ESC[<…" or legacy "ESC[M…").
-const isMouseReport = (d: string) => d.charCodeAt(0) === 0x1b && d[1] === '[' && (d[2] === '<' || d[2] === 'M');
+// Keep WHEEL reports (SGR buttons 64/65) so the wheel really SCROLLS via tmux (with
+// `alternate-scroll off` tmux scrolls its pane history instead of faking arrow keys).
+// Drop motion/click reports — a leaked mouse mode would otherwise spew "35;x;yM…" into
+// the shell, and we don't want click-select.
+const dropMouseReport = (d: string): boolean => {
+  if (d.charCodeAt(0) !== 0x1b || d[1] !== '[') return false;
+  if (d[2] === '<') { const b = parseInt(d.slice(3), 10); return b !== 64 && b !== 65; }
+  return d[2] === 'M';
+};
+// SGR wheel sequences — used to synthesize scroll from a mobile swipe (xterm doesn't turn
+// touch into wheel events). Desktop wheel is handled natively by xterm → tmux.
+const WHEEL_UP = '\x1b[<64;1;1M', WHEEL_DOWN = '\x1b[<65;1;1M';
 function indexOfBytes(hay: Uint8Array, needle: number[]): number {
   outer: for (let i = 0; i + needle.length <= hay.length; i++) {
     for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
@@ -51,7 +61,9 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   const [note, setNote] = useState<string | null>(null);
   const reconnectRef = useRef<{ tries: number; timer: any }>({ tries: 0, timer: null });
   const disposedRef = useRef(false);
+  const fileRef = useRef<HTMLInputElement | null>(null);  // hidden picker for the attach-image button
   const sessRef = useRef<string>('');           // sanitized tmux session name
+  const enhancedRef = useRef<string>('');       // absolute ble.sh rcfile path when ready
   const sizeRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const resizeTimer = useRef<any>(null);
   // Keep the pane covered by a clean loader until tmux takes the terminal into its
@@ -75,8 +87,11 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   // into a sliver. Only ever size when we can measure real pixels.
   const visible = () => { const h = hostRef.current; return !!h && h.offsetWidth >= 24 && h.offsetHeight >= 24; };
 
-  // Fit xterm to the pane, then push that grid to the tmux window via a separate exec
-  // (reaches the same tmux server over its socket). Never runs while hidden.
+  // Fit xterm, and on a real size change push the new grid to tmux via `resize-window`
+  // over the side-channel exec — SMOOTH (no WS bounce → no loader flash on every mobile
+  // keyboard show/hide). The old double-prompt this caused is gone now that ble.sh is
+  // default (it redraws the prompt cleanly on resize; Claude Code reflows natively).
+  // Never runs while hidden (a 0×0 tab would resize the window to a sliver).
   const applySize = () => {
     const term = termRef.current, s = sessRef.current;
     if (!term || !visible()) return;
@@ -118,23 +133,28 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       sizeRef.current = { cols, rows };
       const s = session.replace(/[^A-Za-z0-9_-]/g, '');
       sessRef.current = s;
-      // stty sizes the login shell's PTY; then attach-or-create the persistent tmux
-      // session with the status bar off and the window pinned to our grid. `-A` =
-      // attach if it exists (reconnect / cross-device) else create. If tmux is
-      // missing the `if` falls through and we stay in the correctly-sized login shell.
+      // stty sizes the login-shell PTY to our grid BEFORE tmux starts, so tmux (default
+      // window-size = latest client) sizes the window to exactly this — no `window-size
+      // manual` + `resize-window` (that froze the window narrow + redrew bash's prompt →
+      // double prompt). `-A` = attach-or-create; NO `-D` (that detached the OTHER client,
+      // so two live views — mobile PWA + desktop — endlessly ping-ponged detach↔reattach).
+      // `mouse on` + `alternate-scroll off` = the wheel REALLY scrolls tmux history instead
+      // of faking arrow keys. Enhanced shell launches bash with the ble.sh rcfile as the
+      // session program (new sessions only; a reattach keeps its existing shell).
+      const shell = enhancedRef.current ? ` bash --rcfile ${enhancedRef.current}` : '';
       ws.send(
         // TERM=xterm-256color: matches xterm.js (correct 256-colour + capabilities for
         // Claude Code) AND makes tmux emit its alt-screen enter (our reveal signal).
+        // window-size manual + resize-window pin the window to OUR grid so live
+        // resize-window (below) sticks; mouse on + alternate-scroll off = real wheel scroll.
         `export TERM=xterm-256color; stty cols ${cols} rows ${rows} 2>/dev/null; ` +
         `if command -v tmux >/dev/null 2>&1; then ` +
-        `exec tmux new-session -A -s ${s} \\; set -g status off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
+        `exec tmux new-session -A -s ${s}${shell} \\; set -g status off \\; set -g mouse on \\; set -g alternate-scroll off \\; set -g window-size manual \\; resize-window -x ${cols} -y ${rows}; ` +
         `fi\n`
       );
-      // Belt-and-suspenders: once tmux is up, FORCE the window to our grid via the
-      // side-channel exec. Proven on-box that the in-chain resize doesn't always stick
-      // (tmux 3.3a detached), but a standalone resize-window always does — and with
-      // `window-size manual` the window size is decoupled from the client, so this is
-      // authoritative even if stty didn't take. Runs once; live resizes take over after.
+      // Force the window to our grid once tmux is up (the in-chain resize doesn't always
+      // stick on tmux 3.3a; a standalone resize-window does, and window-size manual makes
+      // it authoritative). Guarded to visible so a background tab can't shrink it.
       setTimeout(() => {
         const t = termRef.current, sn = sessRef.current;
         if (disposedRef.current || !t || !sn || !visible()) return;
@@ -169,21 +189,39 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
     disposedRef.current = false;
     let ro: ResizeObserver | null = null;
     let pasteEl: HTMLElement | null = null;
-    // Intercept paste at the DOM level in the CAPTURE phase — xterm's hidden textarea
-    // otherwise consumes the event before React's onPaste ever fires (that's why image
-    // paste silently did nothing). Image → upload + bracketed-paste the in-VM path so
-    // Claude Code attaches it. Text falls through to xterm's own (bracketed) paste.
+    // Robust image capture: Cmd/Ctrl+V paste AND drag-and-drop, both in the CAPTURE phase
+    // (xterm's hidden textarea eats the paste otherwise — that's why it silently did
+    // nothing). Checks BOTH DataTransfer.items and .files (browsers differ). Upload →
+    // type the in-VM path so Claude Code attaches it. Text falls through to xterm's paste.
+    const firstImage = (items?: DataTransferItemList | null, files?: FileList | null): File | null => {
+      if (items) for (const it of Array.from(items)) if (it.kind === 'file' && it.type.startsWith('image/')) { const f = it.getAsFile(); if (f) return f; }
+      if (files) for (const f of Array.from(files)) if (f.type.startsWith('image/')) return f;
+      return null;
+    };
     const onPasteNative = (e: ClipboardEvent) => {
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      for (const it of Array.from(items)) {
-        if (it.kind === 'file' && it.type.startsWith('image/')) {
-          e.preventDefault(); e.stopPropagation();
-          const blob = it.getAsFile();
-          if (blob) pasteImage(blob);
-          return;
-        }
-      }
+      const img = firstImage(e.clipboardData?.items, e.clipboardData?.files);
+      if (img) { e.preventDefault(); e.stopPropagation(); pasteImage(img); }
+    };
+    const onDropNative = (e: DragEvent) => {
+      const img = firstImage(e.dataTransfer?.items, e.dataTransfer?.files);
+      if (img) { e.preventDefault(); e.stopPropagation(); pasteImage(img); }
+    };
+    const onDragOver = (e: DragEvent) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); };
+    // Desktop wheel scrolls natively: with tmux `mouse on` xterm is in mouse mode and
+    // sends wheel reports → tmux scrolls its pane (real scroll, no key faking). We don't
+    // touch the wheel here. Mobile: xterm doesn't turn a swipe into wheel events, so we
+    // synthesize wheel reports from a vertical swipe (and own the gesture so the page can't
+    // scroll / pull-to-refresh).
+    let touchY = 0;
+    const onTouchStart = (e: TouchEvent) => { if (e.touches.length === 1) touchY = e.touches[0].clientY; };
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      e.preventDefault();
+      const y = e.touches[0].clientY, dy = y - touchY, STEP = 26;
+      if (Math.abs(dy) < STEP) return;
+      touchY = y;
+      const seq = dy > 0 ? WHEEL_UP : WHEEL_DOWN; // swipe down = scroll to older
+      for (let i = 0; i < Math.min(4, Math.floor(Math.abs(dy) / STEP)); i++) send(seq);
     };
     const onFocusReset = () => { try { termRef.current?.write(MOUSE_RESET); } catch {} };
     loadXterm().then(() => {
@@ -195,7 +233,7 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
         // 1.0 = glyph cells tile with no vertical gap, so Claude Code's block-art logo
         // and box-drawing borders join cleanly (1.1 left seams between rows).
         lineHeight: 1.0,
-        theme: XTERM_SCHEMES[pr.termScheme], cursorBlink: true, scrollback: 10000, allowProposedApi: true,
+        theme: xtermTheme(pr.termScheme, pr.theme), cursorBlink: true, scrollback: 10000, allowProposedApi: true,
       });
       const fit = new W.FitAddon.FitAddon();
       term.loadAddon(fit);
@@ -211,21 +249,43 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       try { fit.fit(); } catch {}
       termRef.current = term; fitRef.current = fit;
 
-      // stdin → WS. Drop mouse reports so a leaked mouse mode can't spew "35;x;yM…"
-      // into the shell (the wheel scrolls xterm's own scrollback instead).
-      term.onData((d: string) => { if (!isMouseReport(d)) send(d); });
+      // stdin → WS. Drop mouse reports (leaked mouse mode would spew "35;x;yM…"). And
+      // intercept Ctrl+V (0x16): Claude Code tells you to "use ctrl+v", but in a web
+      // terminal that's just a control byte — so instead we read the image straight from
+      // the clipboard (async Clipboard API) and drop its uploaded path in. THIS is what
+      // makes "ctrl+v" actually paste an image here.
+      term.onData((d: string) => {
+        if (dropMouseReport(d)) return;
+        if (d === '\x16') { pasteFromClipboard(); return; }
+        send(d);
+      });
 
       ro = new ResizeObserver(() => scheduleResize());
       ro.observe(hostRef.current);
 
-      // capture-phase so we beat xterm's textarea to image pastes
+      // capture-phase so we beat xterm's textarea to image pastes + drops
       pasteEl = hostRef.current;
       pasteEl.addEventListener('paste', onPasteNative, true);
-      // Returning to the tab clears any leaked mouse/focus tracking so the screen
-      // isn't spewing reports — also restores native wheel scroll.
+      pasteEl.addEventListener('drop', onDropNative, true);
+      pasteEl.addEventListener('dragover', onDragOver, true);
+      pasteEl.addEventListener('touchstart', onTouchStart, { passive: true });
+      pasteEl.addEventListener('touchmove', onTouchMove, { passive: false });
+      // Returning to the tab clears any leaked mouse/focus tracking so the screen isn't
+      // spewing reports.
       window.addEventListener('focus', onFocusReset);
 
-      connect();
+      // enhanced shell: provision ble.sh (idempotent) BEFORE connecting so the launch
+      // can use it. Best-effort — falls back to plain bash if not ready / unsupported.
+      const boot = async () => {
+        if (getPrefs().enhancedShell) {
+          // silent when ble.sh is already there (cached/fast); only surface a note if we
+          // fall back to plain bash while it installs in the background.
+          try { enhancedRef.current = await ensureEnhancedShell(sandboxId); } catch { enhancedRef.current = ''; }
+          if (!enhancedRef.current && !disposedRef.current) { setNote('setting up shell…'); setTimeout(() => setNote(null), 2500); }
+        }
+        if (!disposedRef.current) connect();
+      };
+      boot();
     });
     return () => {
       disposedRef.current = true;
@@ -234,6 +294,10 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
       if (readyTimer.current) { clearTimeout(readyTimer.current); readyTimer.current = null; }
       try { ro?.disconnect(); } catch {}
       try { pasteEl?.removeEventListener('paste', onPasteNative, true); } catch {}
+      try { pasteEl?.removeEventListener('drop', onDropNative, true); } catch {}
+      try { pasteEl?.removeEventListener('dragover', onDragOver, true); } catch {}
+      try { pasteEl?.removeEventListener('touchstart', onTouchStart); } catch {}
+      try { pasteEl?.removeEventListener('touchmove', onTouchMove); } catch {}
       try { window.removeEventListener('focus', onFocusReset); } catch {}
       try { wsRef.current?.close(); } catch {}
       try { termRef.current?.dispose(); } catch {}
@@ -253,25 +317,41 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   useEffect(() => {
     const t = termRef.current; if (!t) return;
     t.options.fontSize = prefs.fontSize;
-    t.options.theme = XTERM_SCHEMES[prefs.termScheme];
+    t.options.theme = xtermTheme(prefs.termScheme, prefs.theme);
     setTimeout(() => applySize(), 20);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [prefs]);
 
-  // ── image paste ──────────────────────────────────────────────────────────────
-  // Browser can't hand the guest the clipboard image, so we upload it into the sandbox
-  // and TYPE its path (not a bracketed paste — that makes Claude Code go read the
-  // clipboard, which is empty → "No image found in clipboard"). Typed like a dragged
-  // file, Claude Code detects the image path and attaches it as [Image].
+  // ── image attach (paste / drop / button) ─────────────────────────────────────
+  // A headless sandbox has NO clipboard tool, and Claude Code can't show the native
+  // [Image] block over a terminal (OSC-52 image paste is "not planned"). So we upload the
+  // image into the box and drop its PATH into the prompt as plain text — Claude Code opens
+  // it with its Read tool. Type your ask around the path, or just Enter to have it look.
+  // Ctrl+V path: pull an image out of the clipboard via the async API (needs the user
+  // gesture we're inside of). Falls back to a hint if the clipboard has no image or the
+  // browser blocks the read (then the ▧ button / drag-drop still work).
+  const pasteFromClipboard = async () => {
+    try {
+      const items = await (navigator as any).clipboard?.read?.();
+      for (const it of items || []) {
+        const type = (it.types as string[]).find((t) => t.startsWith('image/'));
+        if (type) { const blob = await it.getType(type); await pasteImage(blob); return; }
+      }
+      setNote('no image in clipboard — copy one, or use ▧'); setTimeout(() => setNote(null), 2600);
+    } catch {
+      setNote('clipboard blocked — use ▧ or drag an image in'); setTimeout(() => setNote(null), 2600);
+    }
+  };
+
   const pasteImage = async (blob: Blob) => {
     const ext = IMG_EXT[blob.type] || 'png';
     setNote('uploading image…');
     try {
       const path = await uploadPaste(sandboxId, blob, ext);
       send(path + ' ');
-      setNote('image ready — press Enter');
+      setNote('image added — Enter, or ask about it');
       termRef.current?.focus();
-      setTimeout(() => setNote(null), 2500);
+      setTimeout(() => setNote(null), 3000);
     } catch (err: any) {
       setNote(err?.status === 409 ? 'sandbox not running' : 'image upload failed');
       setTimeout(() => setNote(null), 2500);
@@ -287,15 +367,15 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
   }, [session]);
 
   return (
-    <div className="relative h-full w-full" style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].background }}>
-      <div ref={hostRef} className="h-full w-full px-2 pt-2" />
+    <div className="relative h-full w-full" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
+      <div ref={hostRef} className="h-full w-full px-2 pt-2" style={{ touchAction: 'none' }} />
       {/* clean loader over the connect/setup noise until the screen is ready */}
       {!ready && (
-        <div className="absolute inset-0 z-10 flex items-center justify-center" style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].background }}>
+        <div className="absolute inset-0 z-10 flex items-center justify-center" style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).background }}>
           <div className="flex gap-1.5">
             {[0, 1, 2].map((i) => (
               <span key={i} className="h-1.5 w-1.5 animate-pulse rounded-full"
-                style={{ backgroundColor: XTERM_SCHEMES[prefs.termScheme].foreground, opacity: 0.55, animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
+                style={{ backgroundColor: xtermTheme(prefs.termScheme, prefs.theme).foreground, opacity: 0.55, animationDelay: `${i * 160}ms`, animationDuration: '1s' }} />
             ))}
           </div>
         </div>
@@ -306,6 +386,16 @@ export function TerminalTab({ sandboxId, session, active }: Props) {
           {note || (status === 'connecting' ? 'connecting…' : 'disconnected')}
         </div>
       )}
+      {/* reliable image attach — no dependency on the browser paste event firing. Also
+          works via Cmd/Ctrl+V paste and drag-drop onto the terminal. */}
+      {ready && (
+        <button onClick={() => fileRef.current?.click()} title="Attach image — also ⌘V paste or drag one in"
+          className="absolute bottom-2 right-2 z-10 border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2 py-1 text-[10px] uppercase tracking-wider text-[var(--tb-mut,#6b6b72)] opacity-40 transition-opacity hover:opacity-100 hover:text-[var(--tb-fg,#e4e4e7)]">
+          ▧ image
+        </button>
+      )}
+      <input ref={fileRef} type="file" accept="image/*" className="hidden"
+        onChange={(e) => { const f = e.target.files?.[0]; e.currentTarget.value = ''; if (f) pasteImage(f); }} />
     </div>
   );
 }

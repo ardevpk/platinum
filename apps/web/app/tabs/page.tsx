@@ -9,7 +9,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useIsMobile } from '@/lib/use-is-mobile';
 import {
-  api, listTmux, loadLayout, saveLayout, killTmux,
+  api, exec, listTmux, loadLayout, saveLayout, killTmux,
   type Sandbox, type Tab, type TabDesc,
 } from '@/components/tabs/lib';
 import { TerminalTab } from '@/components/tabs/terminal-tab';
@@ -21,6 +21,18 @@ import { PrefsMenu } from '@/components/tabs/prefs-menu';
 import { usePrefs, THEME_VARS } from '@/components/tabs/prefs';
 
 const uid = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
+// A terminal tab labels itself by what's running in it (like iTerm/Warp): the foreground
+// process, or — at a shell — the cwd basename. Derived from tmux's pane info.
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'fish', 'dash', 'ash']);
+function deriveTitle(cmd?: string, path?: string): string {
+  const c = (cmd || '').replace(/^-/, '').trim();
+  if (!c) return 'terminal';
+  if (SHELLS.has(c)) {
+    const base = (path || '').replace(/\/+$/, '').split('/').pop() || '/';
+    return base === 'root' || base === '' ? '~' : base;
+  }
+  return c; // claude, vim, node, python, …
+}
 type Auth = 'probing' | 'ok' | 'unauth' | 'denied' | 'notfound' | 'error';
 const stateDot = (s?: string) => 'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
   (s === 'running' ? 'bg-emerald-400' : s === 'stopped' ? 'bg-zinc-500' : ['starting', 'stopping', 'resuming', 'restoring'].includes(s || '') ? 'bg-amber-400' : s === 'archived' ? 'bg-zinc-600' : 'bg-red-500');
@@ -36,10 +48,41 @@ export default function TabsPage() {
   const [detached, setDetached] = useState<string[]>([]);
   const [switcher, setSwitcher] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
+  const [vvh, setVvh] = useState<number | null>(null);
+  const [liveTitles, setLiveTitles] = useState<Record<string, string>>({}); // session → live label
   const bootedRef = useRef(false);
+
+  // Mobile: when the soft keyboard opens, the visual viewport shrinks but 100dvh does
+  // not — the terminal + key-bar would slide under the keyboard. Pin the workspace to
+  // visualViewport.height so everything stays above the keyboard and the terminal refits.
+  useEffect(() => {
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (!vv) return;
+    const onResize = () => { setVvh(vv.height); if (vv.offsetTop) window.scrollTo(0, 0); };
+    vv.addEventListener('resize', onResize);
+    vv.addEventListener('scroll', onResize);
+    onResize();
+    return () => { vv.removeEventListener('resize', onResize); vv.removeEventListener('scroll', onResize); };
+  }, []);
+
+  // /tabs is a fixed full-screen app — kill page overscroll / pull-to-refresh (mobile
+  // pulled-to-refresh when you tried to scroll the terminal) and any body scroll. Scoped
+  // to this route: restored on unmount so the rest of the site scrolls normally.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const h = document.documentElement, b = document.body;
+    const prev = { ho: h.style.overscrollBehavior, bo: b.style.overscrollBehavior, bof: b.style.overflow, bh: b.style.height };
+    h.style.overscrollBehavior = 'none';
+    b.style.overscrollBehavior = 'none';
+    b.style.overflow = 'hidden';
+    b.style.height = '100%';
+    return () => { h.style.overscrollBehavior = prev.ho; b.style.overscrollBehavior = prev.bo; b.style.overflow = prev.bof; b.style.height = prev.bh; };
+  }, []);
 
   const running = sbx?.state === 'running';
   const active = tabs.find((t) => t.key === activeKey) || null;
+  const displayTitle = (t: Tab) => (t.kind === 'terminal' ? liveTitles[t.session] || t.title : t.title);
+  const tabIcon = (k: Tab['kind']) => (k === 'browser' ? '◰' : k === 'new' ? '＋' : '▸_');
 
   // read ?id
   useEffect(() => {
@@ -100,6 +143,26 @@ export default function TabsPage() {
     return () => clearInterval(t);
   }, [auth, id]);
 
+  // poll each terminal tab's live label (foreground process / cwd) in ONE exec
+  useEffect(() => {
+    if (auth !== 'ok' || !id || !running) return;
+    let stop = false;
+    const tick = async () => {
+      try {
+        const { stdout } = await exec(id, "tmux list-panes -a -F '#{session_name}|#{pane_current_command}|#{pane_current_path}' 2>/dev/null || true");
+        const m: Record<string, string> = {};
+        for (const line of stdout.split('\n')) {
+          const [sess, cmd, path] = line.split('|');
+          if (sess?.startsWith('pt-')) m[sess] = deriveTitle(cmd, path);
+        }
+        if (!stop) setLiveTitles(m);
+      } catch {}
+    };
+    tick();
+    const iv = setInterval(tick, 5000);
+    return () => { stop = true; clearInterval(iv); };
+  }, [auth, id, running]);
+
   // ── tab ops ──────────────────────────────────────────────────────────────────
   const convert = (key: string, next: Tab) => setTabs((ts) => ts.map((t) => (t.key === key ? next : t)));
   const addTab = () => { const t: Tab = { key: uid(), kind: 'new', title: 'new' }; setTabs((ts) => [...ts, t]); setActiveKey(t.key); setSwitcher(false); };
@@ -113,9 +176,16 @@ export default function TabsPage() {
   const closeTab = (key: string) => {
     const i = tabs.findIndex((t) => t.key === key);
     const gone = tabs[i];
-    const next = tabs.filter((t) => t.key !== key);
+    let next = tabs.filter((t) => t.key !== key);
+    // closing the LAST tab lands on the new-tab chooser, never a blank workspace.
+    if (next.length === 0) {
+      const nt: Tab = { key: uid(), kind: 'new', title: 'new' };
+      next = [nt];
+      setActiveKey(nt.key);
+    } else if (activeKey === key) {
+      setActiveKey(next[Math.max(0, i - 1)]?.key ?? next[0]?.key ?? null);
+    }
     setTabs(next);
-    if (activeKey === key) setActiveKey(next[Math.max(0, i - 1)]?.key ?? next[0]?.key ?? null);
     if (gone?.kind === 'terminal' && id) { const s = gone.session; setTimeout(() => { killTmux(id, s); }, 300); }
   };
   const killSession = async (s: string) => { if (id) await killTmux(id, s); setDetached((d) => d.filter((x) => x !== s)); };
@@ -166,7 +236,10 @@ export default function TabsPage() {
   );
 
   return (
-    <div className="flex h-[100dvh] w-full flex-col overflow-hidden" style={{ ...(THEME_VARS[prefs.theme] as React.CSSProperties), background: 'var(--tb-bg)', color: 'var(--tb-fg)' }}>
+    <div className="flex h-[100dvh] w-full flex-col overflow-hidden" style={{ ...(THEME_VARS[prefs.theme] as React.CSSProperties), background: 'var(--tb-bg)', color: 'var(--tb-fg)', height: vvh ? `${vvh}px` : undefined }}>
+      {/* top safe area (iOS status bar under the black-translucent PWA) — fill with the
+          header colour so the status-bar icons sit on the header, not over the tabs. */}
+      <div className="shrink-0 bg-[var(--tb-panel)]" style={{ height: 'env(safe-area-inset-top)' }} />
       {/* ── single header bar (context + desktop tab strip) ── */}
       <header className="flex h-9 shrink-0 items-stretch border-b border-[var(--tb-border)] bg-[var(--tb-panel)]">
         {context}
@@ -178,8 +251,8 @@ export default function TabsPage() {
                   className={'group flex items-center gap-1.5 border-r border-[var(--tb-border,#212126)] pl-3 pr-1.5 text-[11px] ' + (t.key === activeKey ? 'bg-[var(--tb-hover,#ffffff14)] text-[var(--tb-fg,#e4e4e7)]' : 'text-[var(--tb-mut,#6b6b72)] hover:text-[var(--tb-fg,#e4e4e7)]')}
                   style={t.key === activeKey ? { boxShadow: 'inset 0 -1px 0 currentColor' } : undefined}>
                   <button className="flex items-center gap-1.5 py-1" onClick={() => setActiveKey(t.key)}>
-                    <span className="text-[var(--tb-mut,#6b6b72)]">{t.kind === 'browser' ? '◻' : t.kind === 'new' ? '＋' : '▸_'}</span>
-                    <span className="max-w-[9rem] truncate">{t.title}</span>
+                    <span className="text-[var(--tb-mut,#6b6b72)]">{tabIcon(t.kind)}</span>
+                    <span className="max-w-[9rem] truncate">{displayTitle(t)}</span>
                   </button>
                   <button className="icon-btn opacity-0 group-hover:opacity-100" title="close" onClick={() => closeTab(t.key)}>✕</button>
                 </div>
@@ -213,14 +286,14 @@ export default function TabsPage() {
             <button onClick={() => setSwitcher(true)} className="flex h-8 items-center gap-1 border border-[var(--tb-border,#212126)] px-2.5 text-[12px] text-[var(--tb-fg,#e4e4e7)]">
               ⧉ <span className="tabular-nums">{tabs.length}</span>
             </button>
-            <div className="flex-1 truncate text-center text-[12px] text-[var(--tb-dim,#a1a1aa)]">{active?.title ?? ''}</div>
+            <div className="flex-1 truncate text-center text-[12px] text-[var(--tb-dim,#a1a1aa)]">{active ? displayTitle(active) : ''}</div>
             <button onClick={addTab} className="flex h-8 items-center border border-[var(--tb-border,#212126)] px-3 text-[15px] leading-none text-[var(--tb-fg,#e4e4e7)]" title="new tab">＋</button>
           </div>
         </>
       )}
 
       {isMobile && switcher && (
-        <TabSwitcher tabs={tabs} activeKey={activeKey}
+        <TabSwitcher tabs={tabs} activeKey={activeKey} titles={liveTitles}
           onSelect={(k) => { setActiveKey(k); setSwitcher(false); }} onClose={closeTab} onAdd={addTab} onDismiss={() => setSwitcher(false)} />
       )}
     </div>
