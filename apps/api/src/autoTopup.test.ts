@@ -60,19 +60,53 @@ mock.module('./config', () => ({
   cfgNumber: (k: string) => (k in state.cfgNum ? state.cfgNum[k] : cfg.cfgNumber(k)),
 }));
 
-mock.module('./db/client', () => ({
-  db: {
-    execute: async (q: any) => {
-      const r = rendered(q);
-      state.queries.push(r);
-      if (/INSERT INTO topup_attempts/.test(r.sql) && state.insertThrows) throw state.insertThrows;
-      for (const h of state.handlers) {
-        if (r.sql.includes(h.match)) return typeof h.rows === 'function' ? h.rows(r) : h.rows;
-      }
-      return [];
+/** The claim's locked re-read, shaped like the SELECT ... FOR UPDATE. Defaults to
+ *  whatever state.account says, so a fixture that changes the account under the
+ *  sweep is honoured under the lock too without every test restating it. */
+const lockedAccountRows = () => {
+  const a = state.account;
+  if (!a) return [];
+  return [{
+    balance_micros: a.balanceMicros,
+    auto_topup_enabled: a.autoTopupEnabled,
+    threshold: a.autoTopupThresholdMicros,
+    amount: a.autoTopupAmountMicros,
+    pm_id: a.autoTopupPaymentMethodId,
+    suspended_at: a.autoTopupSuspendedAt,
+  }];
+};
+
+mock.module('./db/client', () => {
+  const execute = async (q: any) => {
+    const r = rendered(q);
+    state.queries.push(r);
+    if (/INSERT INTO topup_attempts/.test(r.sql) && state.insertThrows) throw state.insertThrows;
+    for (const h of state.handlers) {
+      if (r.sql.includes(h.match)) return typeof h.rows === 'function' ? h.rows(r) : h.rows;
+    }
+    if (r.sql.includes('FOR UPDATE') && r.sql.includes('credit_accounts')) return lockedAccountRows();
+    return [];
+  };
+  return {
+    db: {
+      execute,
+      // BEGIN/COMMIT are recorded as pseudo-queries so a test can assert that the
+      // lock + re-read + claim are one transaction and that it COMMITTED before
+      // the Stripe call.
+      transaction: async (fn: any) => {
+        state.queries.push({ sql: '-- BEGIN', params: [] });
+        try {
+          const out = await fn({ execute });
+          state.queries.push({ sql: '-- COMMIT', params: [] });
+          return out;
+        } catch (e) {
+          state.queries.push({ sql: '-- ROLLBACK', params: [] });
+          throw e;
+        }
+      },
     },
-  },
-}));
+  };
+});
 
 mock.module('./credits', () => ({
   applyCreditAdjustment: async (a: any) => {
@@ -322,12 +356,94 @@ test('a NON-unique DB error on the claim does not silently swallow (no charge, l
   expect(state.piCreate).toHaveLength(0);
 });
 
-test('NO leader lock / advisory lock is taken — the DB index is the guarantee', async () => {
+// The claim used to be: read eligibility, then INSERT. The partial index only
+// forbids two SIMULTANEOUS in-flight attempts, so a worker that read a
+// below-threshold balance, waited while another worker charged, granted and
+// SETTLED (vacating the index slot), then inserted its own claim charged the
+// customer a second time for the same shortfall — and, with an equally stale
+// charged-in-24h, spent the daily cap twice. Deciding and claiming now happen in
+// one transaction under the account row lock. autoTopup.race.int.test.ts drives
+// that interleaving against a real Postgres.
+
+test('the claim is ONE transaction: lock the account row, re-read, THEN insert', async () => {
+  setupHappyPath();
+  await sweepAutoTopups();
+  const sqls = state.queries.map((q: any) => q.sql);
+  const at = (pred: (s: string) => boolean) => sqls.findIndex(pred);
+
+  const begin = at((s) => s === '-- BEGIN');
+  const lock = at((s) => /FOR UPDATE/.test(s) && /credit_accounts/.test(s));
+  const guards = sqls.findIndex((s: string, i: number) => i > lock && s.includes('charged_cents_24h'));
+  const claim = at((s) => s.includes('INSERT INTO topup_attempts'));
+  const commit = at((s) => s === '-- COMMIT');
+
+  expect(begin).toBeGreaterThanOrEqual(0);
+  expect(lock).toBeGreaterThan(begin);        // the lock is the first thing in the tx
+  expect(guards).toBeGreaterThan(lock);       // cooldown + 24h counters re-read UNDER it
+  expect(claim).toBeGreaterThan(guards);      // and only then is the slot claimed
+  expect(commit).toBeGreaterThan(claim);
+});
+
+test('the account row lock is NOT held across the Stripe call', async () => {
+  setupHappyPath();
+  let sqlsAtCharge: string[] = [];
+  state.piCreateImpl = async () => {
+    sqlsAtCharge = state.queries.map((q: any) => q.sql);
+    return { id: 'pi_new', status: 'succeeded' };
+  };
+  await sweepAutoTopups();
+  // A Stripe timeout must never stall every other billing write for the org.
+  const markers = sqlsAtCharge.filter((s) => s === '-- BEGIN' || s === '-- COMMIT' || s === '-- ROLLBACK');
+  expect(markers.at(-1)).toBe('-- COMMIT');
+});
+
+test('NO leader lock / advisory lock is taken — a split-brained leader is the bug, not the fix', async () => {
   setupHappyPath();
   await sweepAutoTopups();
   const all = state.queries.map((q: any) => q.sql.toLowerCase()).join('\n');
   expect(all).not.toContain('pg_advisory');
-  expect(all).not.toContain('for update');
+});
+
+test('the plan is computed from the LOCKED read, not the pre-check read', async () => {
+  setupHappyPath();
+  // The pre-check sees $1 (chargeable). The locked read sees a balance that
+  // recovered in between — which is what a stale worker's claim must observe.
+  state.handlers.unshift({
+    match: 'FOR UPDATE',
+    rows: () => [{
+      balance_micros: 500 * M, auto_topup_enabled: true, threshold: 10 * M,
+      amount: 50 * M, pm_id: 'pm_row1', suspended_at: null,
+    }],
+  });
+  await sweepAutoTopups();
+  expect(state.piCreate).toHaveLength(0);
+  expect(state.queries.some((q: any) => q.sql.includes('INSERT INTO topup_attempts'))).toBe(false);
+});
+
+test('a suspension applied under the CLAIM LOCK stops the charge', async () => {
+  setupHappyPath();
+  state.handlers.unshift({
+    match: 'FOR UPDATE',
+    rows: () => [{
+      balance_micros: 1 * M, auto_topup_enabled: true, threshold: 10 * M,
+      amount: 50 * M, pm_id: 'pm_row1', suspended_at: new Date(),
+    }],
+  });
+  await sweepAutoTopups();
+  expect(state.piCreate).toHaveLength(0);
+});
+
+test('the daily cap is recomputed under the lock: a charge that landed meanwhile is counted', async () => {
+  setupHappyPath();
+  // Pre-check: nothing charged today. Under the lock: $490 of the $500 cap is gone.
+  let seen = 0;
+  state.handlers.unshift({
+    match: 'charged_cents_24h',
+    rows: () => [{ last_min_ago: null, attempts_24h: 0, charged_cents_24h: seen++ === 0 ? 0 : 49_000 }],
+  });
+  await sweepAutoTopups();
+  expect(state.piCreate).toHaveLength(1);
+  expect(state.piCreate[0].args.amount).toBe(1_000);      // clamped to the REAL headroom
 });
 
 // ── guards ────────────────────────────────────────────────────────────────
@@ -747,4 +863,150 @@ test('if Stripe cannot be reached, a stale no-PI attempt KEEPS its slot (never f
   const all = state.queries.map((q: any) => q.sql).join('\n');
   expect(all).not.toContain("state = 'failed'");
   expect(state.adjustCalls).toHaveLength(0);
+});
+
+// ── unknown outcome: REPLAY the original request, don't go looking for it ──
+//
+// An attempt with no PaymentIntent id is the CP dying between the claim and the
+// answer. Listing the customer's recent PaymentIntents and matching metadata
+// cannot settle it: on a busy customer the real intent is off the page, the reaper
+// reads that as "no charge was ever made", frees the in-flight slot, and the next
+// sweep charges the same shortfall a second time. The attempt still carries the
+// idempotency key its creation was sent with, and Stripe replays the stored
+// response for a key it has seen — the original PaymentIntent, or the original
+// error. That is an answer, not a guess.
+
+/** A stale attempt that never recorded a PaymentIntent id. */
+const STALE_NO_PI = (over: any = {}) => ({
+  id: 'tua_unk', org_id: 'org_a', state: 'processing', charge_cents: 5900,
+  credit_micros: 59_000_000, stripe_payment_intent_id: null, payment_method_id: 'pm_row1',
+  stripe_idempotency_key: 'topup_tua_unk', age_min: 45, ...over,
+});
+const reaperOnly = (row: any) => [
+  { match: 'FROM topup_attempts\n     WHERE state IN', rows: [row] },
+  { match: 'FROM credit_accounts ca', rows: [] },      // no candidates: reaper only
+];
+/** 100 unrelated PaymentIntents — i.e. the attempt's own intent is NOT on page one. */
+const busyPage = (n = 100) =>
+  Array.from({ length: n }, (_, i) => ({ id: `pi_other_${i}`, status: 'succeeded', metadata: {} }));
+
+test('an unknown outcome is settled by REPLAYING the stored idempotency key, not by listing', async () => {
+  state.handlers = reaperOnly(STALE_NO_PI());
+  state.card = CARD;
+  let listed = 0;
+  state.piList = async () => { listed++; return { data: busyPage(), has_more: true }; };
+  // Stripe returns the ORIGINAL PaymentIntent for a key it has already seen.
+  state.piCreateImpl = async (_args: any, opts: any) => (
+    opts?.idempotencyKey === 'topup_tua_unk'
+      ? { id: 'pi_original', status: 'succeeded' }
+      : { id: 'pi_SECOND_CHARGE', status: 'succeeded' }
+  );
+
+  await sweepAutoTopups();
+  expect(state.piCreate).toHaveLength(1);                        // ONE call, and it is the replay
+  expect(state.piCreate[0].opts.idempotencyKey).toBe('topup_tua_unk');
+  expect(listed).toBe(0);                                        // the page-one guess is not consulted
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].idempotencyKey).toBe('topup:tua_unk');
+  expect(state.adjustCalls[0].externalRef).toBe('pi_original');   // the FIRST charge, not a second
+  const all = state.queries.map((q: any) => q.sql).join('\n');
+  expect(all).not.toContain("failure_code = 'abandoned'");
+  expect(all).toContain('SET stripe_payment_intent_id =');        // recorded, so a re-reap retrieves
+});
+
+test('the replay body is IDENTICAL to the original create (Stripe refuses a differing replay)', async () => {
+  setupHappyPath();
+  await sweepAutoTopups();
+  const original = state.piCreate[0];
+  const attemptId = original.args.metadata.topup_attempt_id;
+
+  // The same attempt, now reaped as an unknown outcome.
+  state.piCreate = [];
+  state.handlers = reaperOnly(STALE_NO_PI({
+    id: attemptId, stripe_idempotency_key: `topup_${attemptId}`,
+    charge_cents: original.args.amount, credit_micros: original.args.amount * 10_000,
+  }));
+  await sweepAutoTopups();
+  expect(state.piCreate).toHaveLength(1);
+  expect(state.piCreate[0].args).toEqual(original.args);          // amount, customer, metadata, all of it
+  expect(state.piCreate[0].opts.idempotencyKey).toBe(original.opts.idempotencyKey);
+});
+
+test('an INCONCLUSIVE replay never frees the slot and never falls back to a guess', async () => {
+  for (const err of [
+    { type: 'StripeIdempotencyError', code: 'idempotency_error' },
+    { type: 'StripeConnectionError', code: '' },
+    { type: 'StripeAPIError', code: '' },
+  ]) {
+    state.queries = [];
+    state.piCreate = [];
+    state.adjustCalls = [];
+    state.handlers = reaperOnly(STALE_NO_PI());
+    state.card = CARD;
+    let listed = 0;
+    state.piList = async () => { listed++; return { data: [], has_more: false }; };
+    state.piCreateImpl = async () => { const e: any = new Error('nope'); Object.assign(e, err); throw e; };
+
+    await sweepAutoTopups();
+    const all = state.queries.map((q: any) => q.sql).join('\n');
+    expect(all).not.toContain("failure_code = 'abandoned'");
+    expect(all).not.toContain("state = 'failed'");
+    expect(listed).toBe(0);                                       // an empty list must not settle it
+    expect(state.adjustCalls).toHaveLength(0);
+  }
+});
+
+test('a replay that returns the ORIGINAL decline settles definitively (no money moved)', async () => {
+  state.handlers = reaperOnly(STALE_NO_PI());
+  state.card = CARD;
+  state.piCreateImpl = async () => {
+    const e: any = new Error('Your card was declined.');
+    e.type = 'StripeCardError'; e.code = 'card_declined'; e.decline_code = 'expired_card';
+    throw e;
+  };
+  await sweepAutoTopups();
+  const all = state.queries.map((q: any) => q.sql).join('\n');
+  expect(all).toContain("state = 'failed'");                      // the slot is freed, correctly
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.suspendCalls[0][1]).toContain('card declined');
+});
+
+test('an attempt older than Stripe keeps idempotency keys is NEVER replayed', async () => {
+  // A 30h-old key is pruned: "replaying" it would be a brand-new charge that
+  // nothing can collapse. Scan instead.
+  state.handlers = reaperOnly(STALE_NO_PI({ age_min: 30 * 60 }));
+  state.card = CARD;
+  state.piList = async () => ({ data: [], has_more: false });
+  await sweepAutoTopups();
+  expect(state.piCreate).toHaveLength(0);                         // the decisive assertion
+  const all = state.queries.map((q: any) => q.sql).join('\n');
+  expect(all).toContain("failure_code = 'abandoned'");            // an exhausted history IS an answer
+});
+
+test('the fallback scan PAGINATES: an intent past page one is found, not written off', async () => {
+  state.handlers = reaperOnly(STALE_NO_PI({ stripe_idempotency_key: null }));   // no key to replay
+  state.card = CARD;
+  const calls: any[] = [];
+  state.piList = async (args: any) => {
+    calls.push(args);
+    if (calls.length < 3) return { data: busyPage(), has_more: true };
+    return { data: [{ id: 'pi_page3', status: 'succeeded', metadata: { topup_attempt_id: 'tua_unk' } }], has_more: false };
+  };
+  await sweepAutoTopups();
+  expect(calls).toHaveLength(3);
+  expect(calls[1].starting_after).toBe('pi_other_99');            // real pagination, not the same page
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].externalRef).toBe('pi_page3');
+});
+
+test('a scan that runs out of pages KEEPS the slot — "not found" is not "not there"', async () => {
+  state.handlers = reaperOnly(STALE_NO_PI({ stripe_idempotency_key: null }));
+  state.card = CARD;
+  let n = 0;
+  state.piList = async () => { n++; return { data: busyPage(), has_more: true }; };
+  await sweepAutoTopups();
+  expect(n).toBeGreaterThan(1);                                   // it did page
+  const all = state.queries.map((q: any) => q.sql).join('\n');
+  expect(all).not.toContain("failure_code = 'abandoned'");
+  expect(all).not.toContain("state = 'failed'");
 });

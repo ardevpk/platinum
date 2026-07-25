@@ -10,13 +10,33 @@
 //   and re-fires every cooldown window forever. Requiring amount > threshold does
 //   NOT fix that, which is why the naive design is absent here entirely.
 //
-//   AT MOST ONE in-flight attempt per org, enforced by the DATABASE
+//   ONE CLAIM AT A TIME PER ORG, serialized on the credit_accounts row. Deciding
+//   to charge and claiming the right to charge happen in ONE transaction that
+//   opens with SELECT ... FROM credit_accounts WHERE org_id = $1 FOR UPDATE and
+//   then RE-READS everything the decision rests on (balance, settings, cooldown,
+//   the rolling 24h attempt count and charged total) inside that lock. Settlement
+//   updates the same credit_accounts row, so a worker that decided on a stale
+//   balance parks on the lock and observes the charge that invalidated it before
+//   it can claim.
+//
+//   Reading eligibility outside the claim was a genuine double-charge: two workers
+//   read the same below-threshold balance, the first charged and settled — freeing
+//   the partial index slot — and the second then claimed on its stale decision and
+//   charged again. The same staleness let two workers each see the full remaining
+//   daily-cap headroom and jointly spend twice it. Reachable on leader failover, a
+//   stalled leader resuming, blue-green overlap, or any two concurrent sweeps.
+//
+//   AT MOST ONE in-flight attempt per org is still enforced by the DATABASE
 //   (topup_attempts_one_inflight_idx, a partial UNIQUE on org_id WHERE state IN
-//   ('pending','processing')). The sweep INSERTs its claim and treats a 23505 as
-//   "someone else is mid-charge, skip". A leader lock would not be sufficient: a
-//   split-brained leader is exactly the scenario that double-charges, and the
-//   window is wide open because the first PaymentIntent's webhook typically lands
-//   several seconds after the charge.
+//   ('pending','processing')) as the second line of defence, and a 23505 on the
+//   claim is still "someone else is mid-charge, skip". It is not sufficient ALONE,
+//   because a settled attempt vacates the slot while a stale decision is still in
+//   flight. A leader lock would not be sufficient either: a split-brained leader is
+//   exactly the scenario that double-charges.
+//
+//   THE ROW LOCK IS NEVER HELD ACROSS A NETWORK CALL. The transaction commits, and
+//   only then is Stripe called. Holding it would stall every other billing write
+//   for that org behind a Stripe timeout.
 //
 //   ONE STRIPE IDEMPOTENCY KEY PER ATTEMPT, derived from the attempt id. A static
 //   or per-org key is wrong twice over: Stripe prunes keys after ~24h (so it
@@ -57,6 +77,16 @@ const MAX_ORGS_PER_CYCLE = 100;
 const STALE_NO_PI_MIN = 30;
 /** An attempt WITH a PaymentIntent id this old is reconciled straight off Stripe. */
 const STALE_WITH_PI_MIN = 60;
+/**
+ * How old an attempt may be and still be resolved by REPLAYING its original
+ * PaymentIntent creation under its stored idempotency key. Stripe prunes keys
+ * after ~24h; past that a "replay" is just a brand-new charge nothing can
+ * collapse, so we stop well short and fall back to scanning instead.
+ */
+const IDEMPOTENT_REPLAY_MAX_AGE_MIN = 20 * 60;
+/** Fallback PaymentIntent scan: pages, and rows per page. */
+const PI_SCAN_PAGES = 4;
+const PI_SCAN_PAGE_SIZE = 100;
 
 // Decline codes that will keep failing on the same card. Suspend so the sweep
 // stops re-presenting it: 6 failed authorisations a day is how a card gets
@@ -220,17 +250,52 @@ async function findCandidates(): Promise<Candidate[]> {
 
 type Outcome = 'charged' | 'skipped' | 'failed';
 
+/** Anything our SQL can run on: the pool, or an open transaction handle. */
+type Executor = { execute: (q: any) => Promise<any> };
+
+type SavedCard = { id: string; stripeCustomerId: string; stripePaymentMethodId: string };
+
+/**
+ * The EXACT PaymentIntent body for an attempt. One builder, used by the sweep and
+ * by the reaper's idempotent replay — Stripe rejects a replay whose parameters
+ * differ from the original (idempotency_error), so these two callers drifting
+ * would silently disable the reaper's only definitive answer.
+ */
+function paymentIntentParams(orgId: string, attemptId: string, card: SavedCard, chargeCents: number) {
+  return {
+    amount: chargeCents,
+    currency: 'usd',
+    customer: card.stripeCustomerId,
+    payment_method: card.stripePaymentMethodId,
+    off_session: true,
+    confirm: true,
+    description: 'Platinum auto top-up',
+    metadata: { org_id: orgId, topup_attempt_id: attemptId },
+  };
+}
+
+/** What the locked claim decided. Side effects are deliberately NOT done inside
+ *  the transaction — suspendAutoTopup() writes the very row we hold locked, from a
+ *  different pooled connection, which would deadlock against ourselves. */
+type ClaimDecision =
+  | { kind: 'claimed'; chargeCents: number; creditMicros: number }
+  | { kind: 'skipped' }
+  | { kind: 'cap_exhausted'; chargedCents24h: number; wouldChargeCents: number; remainingCents: number };
+
 async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
   const { orgId } = cand;
 
-  // ── guards, each with its own log line so an operator can tell WHICH one bit ──
-  const g = await readGuards(orgId, cfg.cooldownMin);
-  if (g.inCooldown) {
-    console.log(`[topup] org=${orgId} skip: cooldown (last attempt ${g.lastAttemptMinAgo}m ago < ${cfg.cooldownMin}m)`);
+  // ── CHEAP PRE-CHECKS, unlocked. These may only SKIP: every value read here is
+  // read AGAIN under the row lock before a cent is committed to. Their job is to
+  // avoid opening a transaction (and taking a lock) for an org that obviously
+  // isn't going to be charged this cycle. ──
+  const pre = await readGuards(db, orgId, cfg.cooldownMin);
+  if (pre.inCooldown) {
+    console.log(`[topup] org=${orgId} skip: cooldown (last attempt ${pre.lastAttemptMinAgo}m ago < ${cfg.cooldownMin}m)`);
     return 'skipped';
   }
-  if (g.attempts24h >= cfg.maxAttempts) {
-    console.warn(`[topup] org=${orgId} skip: attempt cap (${g.attempts24h}/${cfg.maxAttempts} in 24h)`);
+  if (pre.attempts24h >= cfg.maxAttempts) {
+    console.warn(`[topup] org=${orgId} skip: attempt cap (${pre.attempts24h}/${cfg.maxAttempts} in 24h)`);
     return 'skipped';
   }
 
@@ -249,106 +314,68 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
     return 'skipped';
   }
 
-  // ── re-read the account: the balance may have recovered since the candidate
-  // query (a purchase landed, a refund reversed). Charging on a stale read is a
-  // charge the customer did not need. ──
+  // The balance may have recovered since the candidate query (a purchase landed, a
+  // refund reversed). Cheap exit; the authoritative read is under the lock.
   const acct = await getAccount(orgId);
   if (!acct.autoTopupEnabled || acct.autoTopupSuspendedAt || acct.autoTopupPaymentMethodId !== card.id) {
     console.log(`[topup] org=${orgId} skip: settings changed under the sweep`);
     return 'skipped';
   }
-  const plan = planTopup({
+  if (!planTopup({
     balanceMicros: acct.balanceMicros,
     thresholdMicros: acct.autoTopupThresholdMicros ?? cand.thresholdMicros,
     amountMicros: acct.autoTopupAmountMicros ?? cand.amountMicros,
-  }, cfg);
-  if (!plan) {
+  }, cfg)) {
     console.log(`[topup] org=${orgId} skip: balance ${acct.balanceMicros}µ$ no longer below threshold`);
     return 'skipped';
   }
-  if (plan.chargeCents < STRIPE_MIN_CENTS) {
-    console.warn(`[topup] org=${orgId} skip: computed charge ${plan.chargeCents}¢ below Stripe's ${STRIPE_MIN_CENTS}¢ minimum`);
-    return 'skipped';
-  }
 
-  // ── money cap over a rolling 24h of SUCCEEDED attempts ──
-  // The cap is an ABSOLUTE bound on money: we never charge past it. But refusing
-  // outright whenever one top-up would exceed it is wrong, because the shipped
-  // defaults make that self-contradictory — max amount $2000 against a $500 daily
-  // cap means an org configuring amount=$600 could never top up at all, it would
-  // just suspend on its first sweep. So: charge the remaining headroom, and
-  // suspend only once the headroom can no longer fund a minimum top-up.
-  let chargeCents = plan.chargeCents;
-  let creditMicros = plan.creditMicros;
-  let capClamped = false;
-  if (cfg.dailyCapCents > 0) {
-    const remaining = cfg.dailyCapCents - g.chargedCents24h;
-    const floorCents = Math.max(STRIPE_MIN_CENTS, Math.ceil(cfg.minMicros / 10_000));
-    if (remaining < floorCents) {
-      console.warn(
-        `[topup] org=${orgId} suspend: daily cap exhausted (charged ${g.chargedCents24h}¢ of ${cfg.dailyCapCents}¢, ` +
-        `${remaining}¢ left < ${floorCents}¢ minimum)`,
-      );
-      await suspendAutoTopup(orgId, 'daily cap exceeded');
-      await notifySuspended(orgId, 'daily cap exceeded');
-      await billingAudit({
-        orgId,
-        action: 'billing.topup_daily_cap',
-        resourceType: 'credit_account',
-        resourceId: orgId,
-        metadata: {
-          charged_cents_24h: g.chargedCents24h, would_charge_cents: plan.chargeCents,
-          cap_cents: cfg.dailyCapCents, remaining_cents: remaining,
-        },
-        status: 'error',
-      });
-      return 'skipped';
-    }
-    if (chargeCents > remaining) {
-      chargeCents = remaining;
-      creditMicros = chargeCents * 10_000;      // charge and credit stay identical
-      capClamped = true;
-      console.warn(
-        `[topup] org=${orgId} clamped to the remaining daily cap: charging ${chargeCents}¢ ` +
-        `instead of ${plan.chargeCents}¢ (${g.chargedCents24h}¢ of ${cfg.dailyCapCents}¢ already used)`,
-      );
-    }
-  }
-  const stillBelow = acct.balanceMicros + creditMicros < (acct.autoTopupThresholdMicros ?? cand.thresholdMicros);
-  if (plan.clampedBelowThreshold || (capClamped && stillBelow)) {
-    console.warn(
-      `[topup] org=${orgId} charging $${(creditMicros / 1_000_000).toFixed(2)} — still below threshold ` +
-      `afterwards; the next cooldown window continues (NOT looping now)`,
-    );
-  }
-
-  // ── CLAIM. The partial unique index is the concurrency guarantee. ──
+  // ── CLAIM, serialized per org. Decide and claim inside ONE transaction that
+  // holds the credit_accounts row lock, so no two workers can both decide on the
+  // same balance / the same remaining daily-cap headroom. ──
   const attemptId = 'tua_' + ulid();
   const idempotencyKey = `topup_${attemptId}`;
+  let decision: ClaimDecision;
   try {
-    await db.execute(sql`
-      INSERT INTO topup_attempts (
-        id, org_id, state, trigger_balance_micros, threshold_micros, target_micros,
-        charge_cents, credit_micros, stripe_idempotency_key, payment_method_id, created_at, updated_at
-      ) VALUES (
-        ${attemptId}, ${orgId}, 'pending', ${acct.balanceMicros},
-        ${acct.autoTopupThresholdMicros ?? cand.thresholdMicros}, ${plan.targetMicros},
-        ${chargeCents}, ${creditMicros}, ${idempotencyKey}, ${card.id}, now(), now()
-      )
-    `);
+    decision = await db.transaction(async (tx: any) =>
+      claimUnderLock(tx as Executor, cand, card, cfg, attemptId, idempotencyKey));
   } catch (e: any) {
     const code = e?.code ?? e?.cause?.code;
     if (code === '23505') {
-      // An attempt is already pending/processing for this org — almost always the
-      // previous cycle's charge whose webhook has not landed yet. THIS is what
-      // makes a 60s sweep safe.
+      // Second line of defence: an attempt is already pending/processing for this
+      // org — almost always the previous cycle's charge whose webhook has not
+      // landed yet. Reachable even with the lock, because recoverAutoTopup() and
+      // the reaper move attempts between states outside it.
       console.log(`[topup] org=${orgId} skip: an attempt is already in flight`);
       return 'skipped';
     }
     throw e;
   }
 
-  // ── charge ──
+  if (decision.kind === 'cap_exhausted') {
+    console.warn(
+      `[topup] org=${orgId} suspend: daily cap exhausted (charged ${decision.chargedCents24h}¢ of ` +
+      `${cfg.dailyCapCents}¢, ${decision.remainingCents}¢ left)`,
+    );
+    await suspendAutoTopup(orgId, 'daily cap exceeded');
+    await notifySuspended(orgId, 'daily cap exceeded');
+    await billingAudit({
+      orgId,
+      action: 'billing.topup_daily_cap',
+      resourceType: 'credit_account',
+      resourceId: orgId,
+      metadata: {
+        charged_cents_24h: decision.chargedCents24h, would_charge_cents: decision.wouldChargeCents,
+        cap_cents: cfg.dailyCapCents, remaining_cents: decision.remainingCents,
+      },
+      status: 'error',
+    });
+    return 'skipped';
+  }
+  if (decision.kind !== 'claimed') return 'skipped';
+  const { chargeCents, creditMicros } = decision;
+
+  // ── charge, with the lock RELEASED (the transaction above has committed) ──
   // 'processing' BEFORE the network call: if the CP dies mid-flight the row still
   // holds the in-flight slot (no second charge), and reapStaleAttempts() resolves
   // it against Stripe later.
@@ -358,16 +385,9 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
 
   let pi: any;
   try {
-    pi = await getStripe().paymentIntents.create({
-      amount: chargeCents,
-      currency: 'usd',
-      customer: card.stripeCustomerId,
-      payment_method: card.stripePaymentMethodId,
-      off_session: true,
-      confirm: true,
-      description: 'Platinum auto top-up',
-      metadata: { org_id: orgId, topup_attempt_id: attemptId },
-    }, { idempotencyKey });
+    pi = await getStripe().paymentIntents.create(
+      paymentIntentParams(orgId, attemptId, card, chargeCents), { idempotencyKey },
+    );
   } catch (e: any) {
     await handleChargeError(orgId, attemptId, card.id, e);
     return 'failed';
@@ -393,6 +413,128 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
   return 'skipped';
 }
 
+/**
+ * DECIDE AND CLAIM, atomically, for one org. Runs inside a transaction.
+ *
+ * The lock is taken on credit_accounts and NOT on topup_attempts, because
+ * credit_accounts is the row every settlement writes (applyCreditAdjustment →
+ * bumpBalance). That is what makes a stale worker safe: it blocks here until the
+ * charge it did not know about has committed, and its re-reads below then see it.
+ *
+ * Everything the plan rests on is re-read INSIDE the lock. Reading any of it
+ * outside is the double-charge: the partial unique index cannot help once the
+ * first attempt has settled and vacated the slot.
+ *
+ * Returns a decision; the caller performs the side effects AFTER the commit. Do
+ * not call suspendAutoTopup()/notifySuspended()/billingAudit() from in here —
+ * they write through the pool on a different connection and would block forever
+ * on the very row lock this transaction holds.
+ */
+async function claimUnderLock(
+  tx: Executor, cand: Candidate, card: { id: string }, cfg: TopupConfig,
+  attemptId: string, idempotencyKey: string,
+): Promise<ClaimDecision> {
+  const { orgId } = cand;
+
+  const acctRows = await tx.execute(sql`
+    SELECT balance_micros, auto_topup_enabled,
+           auto_topup_threshold_micros AS threshold,
+           auto_topup_amount_micros AS amount,
+           auto_topup_payment_method_id AS pm_id,
+           auto_topup_suspended_at AS suspended_at
+      FROM credit_accounts
+     WHERE org_id = ${orgId}
+     FOR UPDATE
+  `) as any[];
+  const a = acctRows[0];
+  if (!a) {
+    console.log(`[topup] org=${orgId} skip: no credit_accounts row under the lock`);
+    return { kind: 'skipped' };
+  }
+  if (!a.auto_topup_enabled || a.suspended_at || a.pm_id !== card.id) {
+    console.log(`[topup] org=${orgId} skip: settings changed under the claim lock`);
+    return { kind: 'skipped' };
+  }
+
+  // Cooldown and the rolling 24h counters, re-read under the lock. A worker that
+  // read these before another worker's charge settled would otherwise re-charge
+  // inside the cooldown window AND spend the same cap headroom twice.
+  const g = await readGuards(tx, orgId, cfg.cooldownMin);
+  if (g.inCooldown) {
+    console.log(`[topup] org=${orgId} skip: cooldown under the claim lock (last attempt ${g.lastAttemptMinAgo}m ago)`);
+    return { kind: 'skipped' };
+  }
+  if (g.attempts24h >= cfg.maxAttempts) {
+    console.warn(`[topup] org=${orgId} skip: attempt cap under the claim lock (${g.attempts24h}/${cfg.maxAttempts} in 24h)`);
+    return { kind: 'skipped' };
+  }
+
+  const balanceMicros = Number(a.balance_micros);
+  const thresholdMicros = a.threshold == null ? cand.thresholdMicros : Number(a.threshold);
+  const amountMicros = a.amount == null ? cand.amountMicros : Number(a.amount);
+  const plan = planTopup({ balanceMicros, thresholdMicros, amountMicros }, cfg);
+  if (!plan) {
+    console.log(`[topup] org=${orgId} skip: balance ${balanceMicros}µ$ no longer below threshold (under the lock)`);
+    return { kind: 'skipped' };
+  }
+  if (plan.chargeCents < STRIPE_MIN_CENTS) {
+    console.warn(`[topup] org=${orgId} skip: computed charge ${plan.chargeCents}¢ below Stripe's ${STRIPE_MIN_CENTS}¢ minimum`);
+    return { kind: 'skipped' };
+  }
+
+  // ── money cap over a rolling 24h of SUCCEEDED attempts ──
+  // The cap is an ABSOLUTE bound on money: we never charge past it. But refusing
+  // outright whenever one top-up would exceed it is wrong, because the shipped
+  // defaults make that self-contradictory — max amount $2000 against a $500 daily
+  // cap means an org configuring amount=$600 could never top up at all, it would
+  // just suspend on its first sweep. So: charge the remaining headroom, and
+  // suspend only once the headroom can no longer fund a minimum top-up.
+  let chargeCents = plan.chargeCents;
+  let creditMicros = plan.creditMicros;
+  let capClamped = false;
+  if (cfg.dailyCapCents > 0) {
+    const remaining = cfg.dailyCapCents - g.chargedCents24h;
+    const floorCents = Math.max(STRIPE_MIN_CENTS, Math.ceil(cfg.minMicros / 10_000));
+    if (remaining < floorCents) {
+      return {
+        kind: 'cap_exhausted',
+        chargedCents24h: g.chargedCents24h,
+        wouldChargeCents: plan.chargeCents,
+        remainingCents: remaining,
+      };
+    }
+    if (chargeCents > remaining) {
+      chargeCents = remaining;
+      creditMicros = chargeCents * 10_000;      // charge and credit stay identical
+      capClamped = true;
+      console.warn(
+        `[topup] org=${orgId} clamped to the remaining daily cap: charging ${chargeCents}¢ ` +
+        `instead of ${plan.chargeCents}¢ (${g.chargedCents24h}¢ of ${cfg.dailyCapCents}¢ already used)`,
+      );
+    }
+  }
+  if (plan.clampedBelowThreshold || (capClamped && balanceMicros + creditMicros < thresholdMicros)) {
+    console.warn(
+      `[topup] org=${orgId} charging $${(creditMicros / 1_000_000).toFixed(2)} — still below threshold ` +
+      `afterwards; the next cooldown window continues (NOT looping now)`,
+    );
+  }
+
+  // The claim itself. A 23505 here aborts the transaction and propagates to the
+  // caller, which treats it as "someone else is mid-charge".
+  await tx.execute(sql`
+    INSERT INTO topup_attempts (
+      id, org_id, state, trigger_balance_micros, threshold_micros, target_micros,
+      charge_cents, credit_micros, stripe_idempotency_key, payment_method_id, created_at, updated_at
+    ) VALUES (
+      ${attemptId}, ${orgId}, 'pending', ${balanceMicros},
+      ${thresholdMicros}, ${plan.targetMicros},
+      ${chargeCents}, ${creditMicros}, ${idempotencyKey}, ${card.id}, now(), now()
+    )
+  `);
+  return { kind: 'claimed', chargeCents, creditMicros };
+}
+
 interface Guards {
   inCooldown: boolean;
   lastAttemptMinAgo: number | null;
@@ -400,10 +542,10 @@ interface Guards {
   chargedCents24h: number;
 }
 
-async function readGuards(orgId: string, cooldownMin: number): Promise<Guards> {
+async function readGuards(x: Executor, orgId: string, cooldownMin: number): Promise<Guards> {
   // 48h window covers the maximum cooldown (1440 min) and the 24h counters while
   // still riding topup_attempts_org_time_idx.
-  const rows = await db.execute(sql`
+  const rows = await x.execute(sql`
     SELECT
       EXTRACT(EPOCH FROM (now() - MAX(created_at))) / 60 AS last_min_ago,
       COUNT(*) FILTER (WHERE created_at > now() - interval '24 hours') AS attempts_24h,
@@ -675,14 +817,18 @@ export async function recoverAutoTopup(orgId: string): Promise<{ cleared: boolea
  * Two cases, deliberately handled differently:
  *   • A PaymentIntent id IS recorded → ask Stripe what happened and settle. The
  *     money question has a definite answer; take it.
- *   • No PaymentIntent id → the charge may or may not have been created. We LIST
- *     the customer's recent PaymentIntents and match on metadata.topup_attempt_id
- *     before freeing the slot, because blindly failing the row would let the next
- *     cycle open a second charge for a shortfall that was already funded.
+ *   • No PaymentIntent id → we never learned whether a charge exists. REPLAY the
+ *     original creation under the attempt's stored idempotency key: Stripe returns
+ *     the original PaymentIntent (or replays the original error) instead of making
+ *     a second one, which is the only definitive answer available. Listing the
+ *     customer's recent PaymentIntents is the fallback, never the primary: a busy
+ *     customer pushes the real intent off the page, the reaper concludes "no
+ *     charge", frees the slot, and the next sweep charges the customer twice.
  */
 async function reapStaleAttempts(): Promise<void> {
   const rows = await db.execute(sql`
-    SELECT id, org_id, state, charge_cents, credit_micros, stripe_payment_intent_id, payment_method_id
+    SELECT id, org_id, state, charge_cents, credit_micros, stripe_payment_intent_id, payment_method_id,
+           stripe_idempotency_key, EXTRACT(EPOCH FROM (now() - created_at)) / 60 AS age_min
       FROM topup_attempts
      WHERE state IN ('pending', 'processing')
        AND updated_at < now() - make_interval(mins => ${STALE_NO_PI_MIN}::int)
@@ -697,6 +843,8 @@ async function reapStaleAttempts(): Promise<void> {
       creditMicros: Number(r.credit_micros),
       piId: (r.stripe_payment_intent_id ?? null) as string | null,
       cardId: (r.payment_method_id ?? null) as string | null,
+      idemKey: (r.stripe_idempotency_key ?? null) as string | null,
+      ageMin: r.age_min == null ? Infinity : Number(r.age_min),
     };
     try {
       if (attempt.piId) {
@@ -709,7 +857,11 @@ async function reapStaleAttempts(): Promise<void> {
         await settleFromRetrievedPI(attempt, pi);
         continue;
       }
-      // No PI id. Look for a charge Stripe may have created for this attempt.
+      // No PI id. Ask Stripe what OUR original request did, under its own key.
+      const replay = await replayUnderIdempotencyKey(attempt);
+      if (replay === 'resolved') continue;
+      if (replay === 'inconclusive') continue;              // slot stays claimed
+      // Only a replay that was not POSSIBLE falls through to the scan.
       const found = await findPaymentIntentForAttempt(attempt.orgId, attempt.cardId, attempt.id);
       if (found) {
         await db.execute(sql`
@@ -757,7 +909,92 @@ async function settleFromRetrievedPI(
   console.warn(`[topup] reaper failed attempt=${attempt.id} (pi status ${pi?.status})`);
 }
 
-/** Scan the customer's recent PaymentIntents for one tagged with this attempt. */
+/**
+ * Re-issue the attempt's ORIGINAL PaymentIntent creation, byte-identical, under
+ * the idempotency key it was first sent with.
+ *
+ * This is the reaper's only definitive answer to "did my charge happen?". Stripe
+ * replays the stored response for a key it has seen — the same PaymentIntent, or
+ * the same error — so a charge that exists is FOUND rather than guessed at, no
+ * matter how many other PaymentIntents the customer has made since.
+ *
+ * The one thing it cannot distinguish is a request that never reached Stripe at
+ * all: that key is unused, so the replay CREATES the charge. That is the accepted
+ * trade. This attempt was claimed for a top-up we decided to make, the ledger key
+ * `topup:<attemptId>` grants it exactly once, and the alternative — freeing the
+ * slot on an unverified guess — is a second charge for a shortfall already funded.
+ * The replay is refused past IDEMPOTENT_REPLAY_MAX_AGE_MIN precisely so it can
+ * never happen through an EXPIRED key, which would be a fresh charge Stripe has no
+ * way to collapse.
+ *
+ * Returns:
+ *   'resolved'     — Stripe answered; the attempt has been settled accordingly.
+ *   'inconclusive' — no answer. The slot stays claimed; a later cycle retries.
+ *   'unavailable'  — a replay was not possible; the caller may fall back to a scan.
+ */
+async function replayUnderIdempotencyKey(attempt: {
+  id: string; orgId: string; chargeCents: number; creditMicros: number;
+  cardId: string | null; idemKey: string | null; ageMin: number;
+}): Promise<'resolved' | 'inconclusive' | 'unavailable'> {
+  if (!attempt.idemKey) return 'unavailable';
+  if (!(attempt.ageMin < IDEMPOTENT_REPLAY_MAX_AGE_MIN)) {
+    console.warn(
+      `[topup] attempt=${attempt.id} is ${Math.round(attempt.ageMin)}m old — past Stripe's idempotency-key ` +
+      `retention, a replay could create a NEW charge; falling back to a PaymentIntent scan`,
+    );
+    return 'unavailable';
+  }
+  const card = attempt.cardId ? await getPaymentMethodById(attempt.cardId) : null;
+  if (!card || card.orgId !== attempt.orgId || !card.stripeCustomerId || !card.stripePaymentMethodId) {
+    return 'unavailable';
+  }
+
+  let pi: any;
+  try {
+    pi = await getStripe().paymentIntents.create(
+      paymentIntentParams(attempt.orgId, attempt.id, card, attempt.chargeCents),
+      { idempotencyKey: attempt.idemKey },
+    );
+  } catch (e: any) {
+    const type: string = e?.type ?? e?.raw?.type ?? '';
+    const code: string = e?.code ?? e?.raw?.code ?? '';
+    if (type === 'StripeIdempotencyError' || code === 'idempotency_error' || code === 'idempotency_key_in_use') {
+      // The key IS in use — so a request DID reach Stripe — but this call cannot
+      // read its outcome. Emphatically not "no charge": keep the slot.
+      console.warn(`[topup] attempt=${attempt.id} idempotency replay inconclusive (${code || type}) — slot held`);
+      return 'inconclusive';
+    }
+    if (type === 'StripeConnectionError' || type === 'StripeAPIError') {
+      console.warn(`[topup] attempt=${attempt.id} idempotency replay unreachable (${type}) — slot held`);
+      return 'inconclusive';
+    }
+    // Anything else is Stripe REPLAYING the original request's error (a decline, an
+    // invalid request). Definitive: no money moved. Settle and free the slot.
+    console.warn(`[topup] attempt=${attempt.id} idempotency replay returned the original error (${code || type})`);
+    await handleChargeError(attempt.orgId, attempt.id, card.id, e);
+    return 'resolved';
+  }
+
+  if (!pi?.id) {
+    console.warn(`[topup] attempt=${attempt.id} idempotency replay returned no PaymentIntent — slot held`);
+    return 'inconclusive';
+  }
+  await db.execute(sql`
+    UPDATE topup_attempts SET stripe_payment_intent_id = ${pi.id}, updated_at = now()
+     WHERE id = ${attempt.id} AND stripe_payment_intent_id IS NULL
+  `);
+  console.log(`[topup] attempt=${attempt.id} idempotency replay resolved to pi=${pi.id} status=${pi.status}`);
+  await settleFromRetrievedPI({ ...attempt, piId: pi.id }, pi);
+  return 'resolved';
+}
+
+/**
+ * FALLBACK scan of the customer's recent PaymentIntents for one tagged with this
+ * attempt. Paginated: a single page of 25 was the bug — the real intent sitting
+ * one page back read as "no charge exists", the slot was freed, and the next sweep
+ * charged again. Running out of pages THROWS rather than returning null, because
+ * "I did not find it" is not "it is not there".
+ */
 async function findPaymentIntentForAttempt(
   orgId: string, cardId: string | null, attemptId: string,
 ): Promise<any | null> {
@@ -768,11 +1005,22 @@ async function findPaymentIntentForAttempt(
     // the in-flight slot on an unverified guess; throwing leaves the row alone
     // (recoverAutoTopup() releases it when the customer fixes their card).
     if (!customer) throw new Error(`cannot resolve a Stripe customer for attempt ${attemptId}`);
-    const list: any = await getStripe().paymentIntents.list({ customer, limit: 25 });
-    for (const pi of list?.data ?? []) {
-      if (pi?.metadata?.topup_attempt_id === attemptId) return pi;
+    let startingAfter: string | undefined;
+    for (let page = 0; page < PI_SCAN_PAGES; page++) {
+      const args: any = { customer, limit: PI_SCAN_PAGE_SIZE };
+      if (startingAfter) args.starting_after = startingAfter;
+      const list: any = await getStripe().paymentIntents.list(args);
+      const data: any[] = list?.data ?? [];
+      for (const pi of data) {
+        if (pi?.metadata?.topup_attempt_id === attemptId) return pi;
+      }
+      if (!list?.has_more || !data.length) return null;      // the history is exhausted
+      startingAfter = data[data.length - 1]?.id;
+      if (!startingAfter) return null;
     }
-    return null;
+    throw new Error(
+      `scanned ${PI_SCAN_PAGES} pages of PaymentIntents for attempt ${attemptId} without reaching the end`,
+    );
   } catch (e: any) {
     console.warn(`[topup] org=${orgId} PI lookup for attempt=${attemptId} failed: ${e?.message ?? e}`);
     // Unknown is NOT "no charge": returning null would free the slot. Signal
