@@ -13,7 +13,7 @@ Kortix's keys: different repo, different blast radius, no shared key material.
 | `apps/api/.env.dev` | dev control plane (`dnah-cp`) | yes — ciphertext |
 | `apps/api/.env.prod` | prod control plane (`pt-cp`) | yes — ciphertext |
 | `apps/api/.env.local` | your machine's plaintext env | **no** |
-| `apps/api/.env.keys` | the private decryption keys | **never** |
+| `apps/api/.env.keys` | private keys — optional, the vault can serve them instead | **never** |
 | `apps/api/.env.example` | every key, documented, no values | yes |
 
 There is deliberately no committed `.env`: Bun auto-loads `.env` and `.env.local`
@@ -23,16 +23,16 @@ values on the box. `.env.dev` and `.env.prod` are never auto-loaded.
 
 ## Get set up
 
-You need the private keys. They are not in the repo — get them from an existing
-engineer (1Password, or `dotenvx-armor` if we adopt it) and drop them into
-`apps/api/.env.keys`:
+You need to be able to decrypt. The normal way is the team key vault — no key
+file on your disk:
 
 ```bash
-DOTENV_PRIVATE_KEY_DEV="…"
-DOTENV_PRIVATE_KEY_PROD="…"
+curl -sfS https://dotenvx.sh/armor | sh   # once per machine
+dotenvx-armor login                       # must be in the go-marko-kortix-ai team
 ```
 
-Then confirm everything decrypts:
+If you'd rather hold the keys locally, `bash infra/env.sh keys pull` writes
+them to `apps/api/.env.keys` (0600, gitignored). Then confirm:
 
 ```bash
 cd apps/api && bun install     # installs the pinned dotenvx
@@ -44,53 +44,42 @@ important thing: every value in the committed profiles is ciphertext.
 
 ## Add a teammate
 
-The repo gives them the ciphertext. You give them the one thing that isn't in
-it — the private key.
+Keys are shared through **[Dotenv Armor](https://dotenvx.com/armor)** — the key
+vault dotenvx ships with, the same one the Kortix repo uses. Both Platinum keys
+are pushed to the `go-marko-kortix-ai` team. Nobody emails a key around, and no
+password manager is involved.
 
-**You:**
-
-```bash
-gh api -X PUT /orgs/kortix-ai/…            # 1. repo access, as usual
-bash infra/env.sh keys dev                 # 2. copies the DEV key to your clipboard
-```
-
-Paste it into a **1Password item shared with them** — never Slack, never email,
-never a PR comment. `keys` writes to the clipboard rather than the terminal on
-purpose: a key echoed to a TTY lives on in scrollback, screen shares and shell
-history. `--print` overrides that on a machine with no clipboard.
-
-**Them:**
+Both keys are already in the vault (`bash infra/env.sh keys push` re-pushes
+after a rotation). So onboarding is:
 
 ```bash
+curl -sfS https://dotenvx.sh/armor | sh    # once per machine
+dotenvx-armor login                        # their account, in the team
 git clone git@github.com:kortix-ai/platinum.git && cd platinum/apps/api
-$EDITOR .env.keys        # paste the line(s) they were sent
 bun install
-bun run env:check        # ok  dev — 37 keys decrypt
+bun run env:check                          # ok  dev — 37 keys decrypt
 bun run env:pull dev && bun run dev
 ```
 
-That's it — no other credential, no `.env` to fill in by hand.
+That is the whole handover. Their machine holds **no key file at all** —
+dotenvx fetches the private key from the vault at decrypt time. If they prefer a
+local copy: `bash infra/env.sh keys pull` writes `apps/api/.env.keys` (0600).
 
-**Give out the smallest key that works.** `dev` alone runs and debugs everything
-locally. `prod` decrypts production secrets and belongs only to people who
-deploy — hand it over as a separate decision (`bash infra/env.sh keys prod`).
+Membership of the Armor team is therefore the access control. Someone who
+shouldn't decrypt prod shouldn't be in the team that holds the prod key —
+`dotenvx armor move` relocates a key to a different team.
 
-**When someone leaves**, re-encrypt under a fresh keypair:
+**No vault session (a CI box, an air-gapped machine)?** Then a raw key:
+`bash infra/env.sh keys dev` copies it to the clipboard — deliberately not to
+the terminal, where a key survives in scrollback, screen shares and shell
+history. `--print` overrides that. `keys dev` is enough to run everything
+locally; hand over `prod` only to people who deploy.
 
-```bash
-cd apps/api
-bun run env:pull prod                       # plaintext → .env.local
-grep -v '^DOTENV_PRIVATE_KEY_PROD=' .env.keys > /tmp/k && mv /tmp/k .env.keys
-# rebuild .env.prod from .env.local (drop the DOTENV_PUBLIC_KEY line), then:
-bunx dotenvx encrypt --no-armor --no-native -f .env.prod
-rm .env.local
-```
-
-Then update the `DOTENV_PRIVATE_KEY_PROD` GitHub secret and re-share the new key.
-Note what this does and does not buy you: a new keypair stops them decrypting
-**future** commits, but they may already have seen the values. If the departure
-is unfriendly, rotate the *values* — DB password, `ADMIN_TOKEN`, `PT_BAUTH_SECRET`,
-S3 and Stripe keys — not just the keypair.
+**When someone leaves**, rotate the keypair (see below), `bash infra/env.sh keys
+push` the new one, and remove them from the Armor team. A new keypair stops
+**future** decryption, but they may already have seen the values — if the
+departure is unfriendly, rotate the values themselves (DB password,
+`ADMIN_TOKEN`, `PT_BAUTH_SECRET`, S3 and Stripe keys), not just the keypair.
 
 ## Run the API locally
 
@@ -176,10 +165,12 @@ grep -v '^DOTENV_PRIVATE_KEY_PROD=' .env.keys > /tmp/k && mv /tmp/k .env.keys
 bunx dotenvx encrypt --no-armor --no-native -f .env.prod       # new pair → .env.keys
 rm .env.local
 cd ../.. && bash infra/env.sh check && bash infra/env.sh diff prod   # must be: in sync
+bash infra/env.sh keys push prod                                    # new key → team vault
 ```
 
-Then update the `DOTENV_PRIVATE_KEY_PROD` GitHub secret, re-share the key, and
-commit the re-encrypted profile.
+Then update the `DOTENV_PRIVATE_KEY_PROD` GitHub secret and commit the
+re-encrypted profile. Teammates pick the new key up from the vault
+automatically; anyone holding a local `.env.keys` runs `env.sh keys pull`.
 
 A new keypair only stops *future* decryption. The old ciphertext is still in git
 history and anyone who had the old key can still read it there. If a key was
