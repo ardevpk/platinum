@@ -1357,7 +1357,14 @@ app.get('/metrics', async (c) => {
       (SELECT count(*)::int FROM ${hcT} WHERE status = 'failed') AS commands_failed,
       (SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(created_at)))::int, 0)
          FROM ${hcT} WHERE status = 'in_progress') AS commands_oldest_in_progress_age_s,
-      (SELECT COALESCE(SUM(quantity * unit_price_micros), 0)::bigint FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour
+      -- Storage rows hold GiB-SECONDS against a per-GiB-HOUR price, so their µ$ is
+      -- quantity*price/3600. Omitting the divisor (as this did) overstates storage
+      -- revenue by 3600x the moment flags.bill_storage is on, and this gauge is what
+      -- an operator watches to decide whether metering looks sane. Same CASE every
+      -- reader in billing.ts applies.
+      (SELECT COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
+                                ELSE quantity * unit_price_micros END), 0)::bigint
+         FROM ${billingEvents} WHERE ts > NOW() - INTERVAL '1 hour') AS billing_micros_last_hour
   `);
   const m = (hRows as any[])[0] ?? {};
   // Per-host live CPU% + load1 + capacity ratios. One line per host gives the
