@@ -22,6 +22,18 @@ mock.module('../credits', () => ({
   getAccount: async () => ({ balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null }),
   getLedger: async () => [],
   setAutoTopup: async () => {},
+  // api/billing.ts now reaches ../autoTopup and ../paymentMethods, which pull more
+  // of ../credits. A module mock must cover EVERY export the import GRAPH touches
+  // or the whole file fails to load with "Export named ... not found" — so mirror
+  // the credits surface here rather than only what this router calls directly.
+  setAutoTopupPaymentMethod: async () => {},
+  suspendAutoTopup: async () => {},
+  clearAutoTopupSuspension: async () => {},
+  applyCreditAdjustment: async () => ({ applied: true, balanceMicros: 0, ledgerId: 'cl_test' }),
+  addCredits: async () => ({ applied: true, balanceMicros: 0 }),
+  useCredits: async () => 0,
+  grantTrialCredits: async () => {},
+  grantLegacyTrialCredits: async () => ({ applied: true, balanceMicros: 0 }),
 }));
 
 mock.module('../billing', () => ({
@@ -49,6 +61,18 @@ mock.module('../userSpendLimits', () => ({
   setUserLimit: async (o: string, u: string, micros: number | null) => { setUserLimitCalls.push({ o, u, micros }); },
   sumOtherUserLimitMicros: async () => otherCapsMicros,
   sumUserLimitMicros: async () => allCapsMicros,
+  // GET /user-limits reads every member's cap + spend in TWO grouped queries now,
+  // instead of an unbounded Promise.all of two queries per member. Mirror the real
+  // shape: a Map keyed by user id, absent entry == no cap.
+  // Same per-user values getUserLimit above returns, so the bulk path and the
+  // single-read path agree. Keyed on whatever member ids the db mock yields.
+  getUserLimitsBulk: async () => ({
+    byUser: new Map(dbRows.map((r: any) => [r.user_id, {
+      usageLimitMicros: r.user_id === 'u_capped' ? 50_000_000 : null,
+      periodSpendMicros: 12_340_000,
+      periodStart: '2026-06-01',
+    }])),
+  }),
 }));
 
 const { billingRoute } = await import('./billing');

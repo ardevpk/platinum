@@ -46,6 +46,8 @@ import {
 } from './buildOps';
 import { cfgBool, cfgNumber, cfgJson, orgLimits, K } from './config';
 import { auditRaw } from './audit';
+import { finalizeInterval, isComputeState } from './billingFinalize';
+import type { GateFlags } from './billingGate';
 
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
@@ -1055,6 +1057,50 @@ async function cycle(): Promise<void> {
   try { await reapNegativeBalances(); }
   catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e.message}`); }
 
+  // 3.53) FINALIZE the metering watermark for soft-deleted sandboxes. This is the
+  // net under every terminal path the reconciler owns (host-loss failover,
+  // restore/boot budget exhaustion, phantom reap, auto-delete, /sweep-failed) plus
+  // any delete whose own flush failed or never ran.
+  //
+  // It used to be one set-based UPDATE that stamped finalized_at and nothing else.
+  // Blind-stamping is a silent revenue drop AND a race: whenever this cycle beat
+  // the delete handler's flush, it closed the watermark first and the residual
+  // interval — everything since the last 60s sample — was thrown away with no
+  // error anywhere. Now each open row is FINALIZED for real (billed, charged, then
+  // stamped, all in one transaction), and the flush's compare-and-swap makes the
+  // two paths mutually exclusive: whoever gets there second sees finalized_at set
+  // and writes nothing.
+  await closeDeletedWatermarks();
+
+  // 3.54) REPAIR: adopt any live sandbox that has no watermark row.
+  //
+  // The sampler INNER JOINs the watermark, so an orphan is billed $0 FOREVER and
+  // every health counter stays green (`lost=0`, and the candidates===0 warning
+  // needs the WHOLE fleet to bill nothing, so one healthy box masks any number of
+  // orphans). Orphans are created by the deploy itself: the migrator runs before
+  // the swap, so the old color serves POST /v1/sandboxes with no ensureWatermark
+  // for the length of the rollout. ensureWatermark is also fire-and-forget, so a
+  // DB blip after the create transaction commits leaves one behind.
+  //
+  // Adopting at now() deliberately forfeits the un-anchored past rather than
+  // guessing created_at, which would retro-bill up to MAX_SAMPLE_SECS per box on a
+  // fleet that has just finished deploying. Under-bill once, then meter correctly.
+  try {
+    const adopted = await db.execute(sql`
+      INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
+      SELECT s.id, now(), now(), now()
+        FROM ${sandboxes} s
+        LEFT JOIN sandbox_billing_watermark w ON w.sandbox_id = s.id
+       WHERE w.sandbox_id IS NULL
+         AND s.deleted_at IS NULL
+      ON CONFLICT (sandbox_id) DO NOTHING
+      RETURNING sandbox_id
+    `) as any[];
+    if (adopted.length) {
+      console.warn(`[reconciler] adopted ${adopted.length} sandbox(es) with no billing watermark — they were billing $0`);
+    }
+  } catch (e: any) { console.warn(`[reconciler] watermark repair err: ${e.message}`); }
+
   // 3.55) In-VM disk pressure. host-agent polls each running sandbox's
   // statfs("/") every ~30 s and ships it in heartbeat as sandboxDiskStats[].
   // We persist that onto sandboxes.metadata.vmDisk (see hosts.ts heartbeat
@@ -1503,6 +1549,102 @@ async function cycle(): Promise<void> {
 // limited so a drain doesn't stampede one target with concurrent cold migrations
 // (each is an S3 CAS transfer). The host empties over a few cycles.
 const DRAIN_MIGRATIONS_PER_CYCLE = 3;
+
+// ── Terminal metering close-out (cycle step 3.53) ─────────────────────────
+
+// Per-cycle bound. Each row is its own transaction (claim + rows + debit), so an
+// unbounded pass would be an unbounded charging run — exactly the kind of thing
+// that must not be able to run away on a backlog or a bad deploy. The set drains
+// over a few cycles; nothing is lost, because the watermark stays open until it
+// is finalized.
+const RESIDUAL_CLOSE_PER_CYCLE = 100;
+
+// Residuals are billed only for sandboxes deleted inside this window. Anything
+// older is stamped closed WITHOUT billing: a watermark still open days after the
+// delete means its flush never ran at all, and quietly charging a customer today
+// for an interval that ended last month — dated last month, against a balance
+// they have since topped up — is worse than forfeiting it. Bounds the blast
+// radius of this step to one day of deletes.
+export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
+
+/**
+ * Finalize the metering watermark of every soft-deleted sandbox: bill the
+ * residual interval, charge it, then stamp finalized_at — one transaction each.
+ *
+ * Cannot double-bill against the delete handler's own flush: both go through
+ * finalizeInterval's compare-and-swap under a row lock, so the second one to
+ * arrive sees finalized_at already set and writes nothing.
+ *
+ * `flags` is the same DI seam as reapNegativeBalances: tests drive enforcement
+ * against real rows without touching the process-global config cache.
+ */
+export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
+  try {
+    const open = await db.execute(sql`
+      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
+             s.stopped_at, s.deleted_at
+        FROM sandbox_billing_watermark w
+        JOIN ${sandboxes} s ON s.id = w.sandbox_id
+       WHERE s.deleted_at IS NOT NULL
+         AND s.deleted_at > now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
+         AND w.finalized_at IS NULL
+         -- Pool VMs are platform inventory, not customer compute. The sampler
+         -- excludes them by exactly this predicate; a close-out that billed them
+         -- would charge the pool's org for a whole lifetime of un-sampled
+         -- seconds. They are stamped closed below instead.
+         AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+       ORDER BY s.deleted_at DESC
+       LIMIT ${RESIDUAL_CLOSE_PER_CYCLE}
+    `) as any[];
+    for (const r of open) {
+      const deletedAt = new Date(r.deleted_at);
+      const compute = isComputeState(r.state);
+      // The interval ends when the sandbox died, NEVER at now(): the DELETE
+      // handler leaves the row in 'stopping' (a compute state) with deleted_at
+      // stamped, so billing to now() here would charge running rates for every
+      // cycle the row sat around — the exact over-bill the fenced primitive was
+      // written to kill. A box that was already stopped ends at its stopped_at.
+      const endAt = compute ? deletedAt : (r.stopped_at ? new Date(r.stopped_at) : deletedAt);
+      try {
+        const res = await finalizeInterval({
+          spec: {
+            sandboxId: r.id, orgId: r.org_id, userId: r.created_by ?? null,
+            cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb,
+          },
+          endAt,
+          computeUntil: compute,
+          terminal: true,
+          flags,
+        });
+        if (res.billed) {
+          console.log(`[reconciler] close-out ${r.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
+                      `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
+        }
+      } catch (e: any) {
+        // Left OPEN deliberately: an un-finalized watermark is retried next
+        // cycle, a wrongly-stamped one is money gone for good.
+        console.warn(`[reconciler] close-out failed for ${r.id}: ${e?.message ?? e}`);
+      }
+    }
+  } catch (e: any) { console.warn(`[reconciler] watermark close err: ${e.message}`); }
+
+  // Everything the billing pass does not own — deleted longer ago than the
+  // window, and pool VMs — is stamped closed so no later cycle can resurrect an
+  // interval for a sandbox that is gone. Set-based and cheap: the WHERE only
+  // matches rows that are deleted AND still open.
+  try {
+    await db.execute(sql`
+      UPDATE sandbox_billing_watermark w
+         SET finalized_at = now(), updated_at = now()
+        FROM ${sandboxes} s
+       WHERE s.id = w.sandbox_id
+         AND s.deleted_at IS NOT NULL
+         AND w.finalized_at IS NULL
+         AND (s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
+              OR (s.metadata->>'pool')::text IS NOT DISTINCT FROM 'true')
+    `);
+  } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
+}
 
 // Negative-balance reaper — see the call site in cycle() step 3.52. Split out
 // so a throw here can't skip the rest of the cycle (callers still get the
@@ -1954,7 +2096,13 @@ export async function reconcileStuckTransitions(): Promise<void> {
       }
     } else { // starting | resuming
       if (ping === 'alive') {
-        await db.execute(sql`UPDATE ${sandboxes} SET state='running' WHERE id=${id} AND state IN ('starting','resuming')`);
+        // started_at MUST be stamped here. This is the lost-stateUpdate recovery
+        // path, and the compute clamp floors the billable base at started_at: a
+        // box that was stopped for hours and is adopted back to 'running' without
+        // it bills the whole stopped gap (bounded by MAX_SAMPLE_SECS, so ~15min
+        // per occurrence), and a clone/fork whose stateUpdate was lost keeps a
+        // NULL started_at and repeats that over-bill on every later cycle.
+        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
         console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
       } else if (row.cmd_op === 'sandbox.restore') {
         // A stuck in-place restore whose guest never came up reverts to 'stopped'

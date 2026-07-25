@@ -5,7 +5,7 @@
 //   GET  /v1/billing/credit-packs   purchasable packs (from admin config)
 //   POST /v1/billing/checkout       { pack_id } → Stripe hosted Checkout URL
 //   GET  /v1/billing/ledger         recent credit ledger rows
-//   POST /v1/billing/auto-topup     { enabled, threshold_usd, amount_usd }
+//   POST /v1/billing/auto-topup     { enabled, threshold_usd, target_usd }
 //   GET  /v1/billing/usage          metered-usage roll-up (moved from server.ts)
 //
 // The Stripe webhook that GRANTS credits on a completed checkout is a SEPARATE,
@@ -20,11 +20,16 @@ import { sql } from 'drizzle-orm';
 import { cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
-import { getStripe } from '../stripe';
-import { getAccount, getLedger, setAutoTopup } from '../credits';
+import { billingConfigured, getStripe } from '../stripe';
+import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
 import { getUsageLimits, setUsageLimits } from '../spendLimits';
-import { getUserLimit, setUserLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
+import { getUserLimit, getUserLimitsBulk, setUserLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
+import { attachSession, createOrder, getOrderBySession, listOrders, validateQuote } from '../billingOrders';
+import {
+  cardPublic, detachPaymentMethod, getPaymentMethod, getPaymentMethodById, listPaymentMethods,
+} from '../paymentMethods';
+import { recoverAutoTopup, topupBoundsUsd } from '../autoTopup';
 import { err } from '../apiError';
 import { rateAllow } from '../rateLimit';
 import { ulid } from 'ulid';
@@ -52,8 +57,53 @@ function customCfg(): CustomAmountCfg {
 }
 
 // Credit a buyer receives for a pack, in µ$: usd × (1 + bonus%) × 1e6.
+// CAN return NaN — bonus_pct comes from live admin-editable JSON config, so a
+// typo like `bonus_pct: "oops"` propagates arithmetic garbage. Callers MUST run
+// the result through validateQuote() before it can reach Stripe; that is the gate
+// that stops "charged $10, granted nothing".
 function packCreditMicros(p: CreditPack): number {
   return Math.round(p.usd * (1 + (p.bonus_pct ?? 0) / 100) * 1_000_000);
+}
+
+/**
+ * The one query-integer parser for this router.
+ *
+ * Two live 500s came from hand-rolled parseInt: `?limit=abc` reached Postgres as
+ * `LIMIT NaN` (22P02), and `?since_ms=9999999999999999` reached
+ * `new Date(...).toISOString()` and threw RangeError. Both are unauthenticated-ish
+ * user input on a member-readable endpoint, so both are trivially reproducible.
+ *
+ * Garbage falls back; out-of-range CLAMPS (a caller asking for more than we allow
+ * wants as much as we allow, not an error).
+ */
+export function finiteInt(
+  raw: string | undefined | null,
+  o: { min: number; max: number; fallback?: number },
+): number | undefined {
+  if (raw == null || raw === '') return o.fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return o.fallback;
+  const i = Math.trunc(n);
+  if (i < o.min) return o.min;
+  if (i > o.max) return o.max;
+  return i;
+}
+
+const LEDGER_LIMIT = { min: 1, max: 500 } as const;
+// A `since_ms` past now() would only ever select an empty window; clamping there
+// keeps every downstream `new Date(ms)` inside the valid Date range.
+const sinceBounds = () => ({ min: 0, max: Date.now() });
+
+// Correlation id for an upstream failure: the operator greps the log, the customer
+// quotes the id. The upstream text itself is NEVER returned — with no key
+// configured, Stripe's message is "STRIPE_SECRET_KEY is not set … Set it in
+// apps/api/.env", which is internal deployment detail shown to a paying customer.
+function upstreamFail(c: any, where: string, e: any) {
+  const ref = 'ref_' + ulid().slice(-10).toLowerCase();
+  console.error(`[billing] ${where} failed (${ref}): ${e?.message ?? e}`);
+  return err(c, 502, 'upstream_error',
+    `the payment provider could not be reached — please try again (reference ${ref})`,
+    { reference: ref });
 }
 
 // Find-or-create the org's Stripe customer, persisting the mapping.
@@ -90,7 +140,33 @@ function canManageBilling(auth: AuthCtx): boolean {
 // 5s per-session cache for the Stripe retrieve: N tabs / members polling one
 // session collapse to ≤1 upstream call per TTL (poll cadence never needs
 // fresher). Values are role-agnostic; resume_url is redacted per caller below.
-const ckCache = new Map<string, { body: any; exp: number }>();
+//
+// KEYED ON `${orgId}:${sessionId}`, and that is a security property, not tidiness.
+// Keyed on the session id alone, the handler returned the cache hit BEFORE the
+// `metadata.org_id` equality check ran — so within the TTL an owner/admin of ANY
+// other org could read a foreign session's state and its `resume_url`, which is a
+// live Stripe Checkout bearer link. The org-scoped key makes the cross-org read
+// structurally impossible instead of ordering-dependent.
+const ckCache = new Map<string, { body: any; exp: number; missing?: boolean }>();
+const CK_TTL_MS = 5_000;
+// Bogus `cs_…` ids are also cached (as 404s). Without this, a loop of random ids
+// is an uncached Stripe retrieve each — one caller can burn the ACCOUNT-WIDE
+// Stripe read budget and 429 the webhook and every other org's checkout.
+const CK_MISS_TTL_MS = 30_000;
+
+// TTL sweep, not `size > N → clear()`. A full flush at the cap dumps every warm
+// entry at once and every poller immediately re-fetches: a self-inflicted
+// thundering herd against Stripe, precisely when the map is hot.
+function ckSweep(): void {
+  const now = Date.now();
+  for (const [k, v] of ckCache) if (v.exp <= now) ckCache.delete(k);
+  if (ckCache.size > 20_000) {
+    // Still oversized after evicting the expired: shed the oldest insertions
+    // (Map iterates in insertion order) instead of everything.
+    let toDrop = ckCache.size - 20_000;
+    for (const k of ckCache.keys()) { ckCache.delete(k); if (--toDrop <= 0) break; }
+  }
+}
 
 // resume_url is a live Stripe Checkout capability (bearer link) — members can
 // see honest status but only owners/admins get the resume handle.
@@ -112,17 +188,101 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // enforced is PER-ORG truth (flag + allowlist scope + internal bypass) so
     // the banner never threatens consequences that don't apply to this org.
     const enforced = await billingEnforcedFor(auth.orgId);
+    const cards = await listPaymentMethods(auth.orgId);
+    const bounds = topupBoundsUsd();
+    // The card auto top-up is actually pointed at, and only while it is still
+    // chargeable: a detached row would render as a working funding source in the
+    // UI when the next sweep is going to suspend on it.
+    const atCard = acct.autoTopupPaymentMethodId
+      ? cards.find((k) => k.id === acct.autoTopupPaymentMethodId) ?? null
+      : null;
     return c.json({
       balance_micros: acct.balanceMicros,
       balance_usd: acct.balanceMicros / 1_000_000,
       auto_topup: {
         enabled: acct.autoTopupEnabled,
         threshold_usd: acct.autoTopupThresholdMicros == null ? null : acct.autoTopupThresholdMicros / 1_000_000,
+        // The absolute balance the customer asked us to restore. That is what the
+        // panel takes as input; amount_usd is the derived delta we actually charge.
+        target_usd: (acct.autoTopupThresholdMicros == null || acct.autoTopupAmountMicros == null)
+          ? null
+          : (acct.autoTopupThresholdMicros + acct.autoTopupAmountMicros) / 1_000_000,
         amount_usd: acct.autoTopupAmountMicros == null ? null : acct.autoTopupAmountMicros / 1_000_000,
+        payment_method: atCard
+          ? { brand: atCard.brand, last4: atCard.last4, exp_month: atCard.expMonth, exp_year: atCard.expYear }
+          : null,
+        suspended_reason: acct.autoTopupSuspendedReason ?? null,
+        min_usd: bounds.min_usd,
+        max_usd: bounds.max_usd,
+        min_gap_usd: bounds.min_gap_usd,
       },
       has_customer: !!cust,
+      has_saved_card: cards.length > 0,
+      // billingConfigured() had ZERO callers: the dashboard could offer a Buy
+      // Credits button on a CP with no Stripe key, whose only feedback was a 502.
+      billing_configured: billingConfigured(),
+      negative_since: acct.negativeSince ? new Date(acct.negativeSince).toISOString() : null,
+      grace_minutes: cfgNumber(K.NEGATIVE_GRACE_MINUTES),
       enforced,
       low_balance_warn_usd: cfgNumber(K.LOW_BALANCE_WARN_USD),
+    });
+  })
+
+  // ── saved cards ────────────────────────────────────────────────────────
+  // Member-readable (same rule as /account and /ledger): seeing that a card is on
+  // file is not a capability. Removing one is a money/policy action, so the DELETE
+  // below is owner/admin only.
+  .get('/payment-methods', async (c) => {
+    const auth = c.get('auth');
+    const acct = await getAccount(auth.orgId);
+    const cards = await listPaymentMethods(auth.orgId);
+    return c.json({
+      payment_methods: cards.map((k) => ({
+        ...cardPublic(k)!,
+        is_auto_topup: acct.autoTopupPaymentMethodId === k.id,
+      })),
+    });
+  })
+
+  .delete('/payment-methods/:id', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only — members cannot remove a card');
+    const id = c.req.param('id');
+    const card = await getPaymentMethod(auth.orgId, id);
+    if (!card || card.detachedAt) return err(c, 404, 'not_found', 'unknown payment method');
+    let res;
+    try {
+      res = await detachPaymentMethod(auth.orgId, card);
+    } catch (e: any) {
+      return upstreamFail(c, `payment method detach ${id}`, e);
+    }
+    return c.json({
+      deleted: true,
+      id: card.id,
+      // The UI needs to EXPLAIN this, not discover it on the next /account poll:
+      // removing the funding card silently switching auto top-up off is exactly
+      // how a customer's balance hits zero without warning.
+      auto_topup_disabled: res.autoTopupDisabled,
+      reason: res.reason,
+    });
+  })
+
+  // Purchase history — the orders the webhook granted (or refused) against.
+  .get('/orders', async (c) => {
+    const auth = c.get('auth');
+    const limit = finiteInt(c.req.query('limit'), { min: 1, max: 200, fallback: 25 })!;
+    const orders = await listOrders(auth.orgId, limit);
+    return c.json({
+      orders: orders.map((o) => ({
+        id: o.id,
+        pack_id: o.packId,
+        charge_cents: o.quotedChargeCents,
+        charge_usd: o.quotedChargeCents / 100,
+        credit_usd: o.quotedCreditMicros / 1_000_000,
+        currency: o.currency,
+        state: o.state,
+        created_at: o.createdAt,
+      })),
     });
   })
 
@@ -160,6 +320,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Resolve what to charge + how much credit to grant.
     let label: string, usd: number, creditMicros: number, metaPackId: string;
+    let snapshot: Record<string, unknown>;
     if (body.pack_id) {
       const pack = packs().find((p) => p.id === body.pack_id);
       if (!pack) return err(c, 400, 'bad_request', `unknown credit pack '${body.pack_id}'`);
@@ -167,6 +328,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       usd = pack.usd;
       creditMicros = packCreditMicros(pack);
       metaPackId = pack.id;
+      snapshot = { ...pack };
     } else {
       const cfg = customCfg();
       const amt = body.amount_usd!;
@@ -179,11 +341,47 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       label = `Platinum credits — custom ($${usd})`;
       creditMicros = Math.round(usd * 1_000_000);
       metaPackId = 'custom';
+      snapshot = { id: 'custom', usd, source: 'custom_amount' };
+    }
+
+    // ── HARD VALIDATION BEFORE ANY STRIPE CALL ──
+    // The packs come from live admin-editable JSON, so every number above can be
+    // garbage. A pack authored as `{usd:10, bonus_pct:"oops"}` produced
+    // credit_micros = NaN, `String(NaN)` went into session metadata, Stripe
+    // charged $10, and the webhook logged a warn and returned 200: the customer
+    // was charged, got zero credit, and no retry ever happened because a 200 is
+    // final. Refusing here is the only place that failure mode can be stopped —
+    // once the charge exists, the money is real.
+    const chargeCents = Math.round(usd * 100);
+    const invalid = validateQuote({ usd, chargeCents, creditMicros });
+    if (invalid) {
+      console.error(
+        `[billing] refusing checkout for org=${auth.orgId} pack=${metaPackId}: ${invalid} ` +
+        `(usd=${String(usd)} chargeCents=${String(chargeCents)} creditMicros=${String(creditMicros)})`,
+      );
+      return err(c, 400, 'bad_request',
+        `${invalid} — contact support; no charge was made`, { pack_id: metaPackId });
     }
 
     let url: string | null;
+    let orderId: string;
     try {
       const customerId = await getOrCreateStripeCustomer(auth.orgId);
+      // FREEZE THE QUOTE FIRST. The webhook grants `quoted_credit_micros` from
+      // this row, never a number re-derived from config at delivery time: an admin
+      // editing bonus_pct between the redirect and the webhook would otherwise
+      // grant the NEW amount for the OLD charge.
+      const order = await createOrder({
+        orgId: auth.orgId,
+        packId: metaPackId,
+        quotedChargeCents: chargeCents,
+        quotedCreditMicros: creditMicros,
+        currency: 'usd',
+        packSnapshot: snapshot,
+        createdBy: auth.userId ?? null,
+        stripeCustomerId: customerId,
+      });
+      orderId = order.id;
       const origin = appOrigin(c);
       const session = await getStripe().checkout.sessions.create({
         mode: 'payment',
@@ -194,22 +392,36 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // keeps the surface small — enable async methods only when we're ready
         // to hold provisional state for the settlement window.
         payment_method_types: ['card'],
-        // Inline price_data — no pre-created Stripe Price object needed. usd is
-        // charged; credit_micros in metadata is what the webhook grants on completion.
+        // Inline price_data — no pre-created Stripe Price object needed. The
+        // webhook asserts this exact unit_amount against the frozen quote before
+        // granting, which is what makes a bonus pack (credit > charge) safe to
+        // support at all.
         line_items: [{
           quantity: 1,
           price_data: {
             currency: 'usd',
-            unit_amount: Math.round(usd * 100), // cents
+            unit_amount: chargeCents,
             product_data: { name: label },
           },
         }],
-        metadata: { org_id: auth.orgId, pack_id: metaPackId, credit_micros: String(creditMicros) },
+        // order_id is the handle the webhook grants against. credit_micros is kept
+        // ONLY so sessions created by the previous deploy still pay out through the
+        // webhook's legacy branch — the webhook does NOT trust it when an order
+        // row exists.
+        metadata: {
+          org_id: auth.orgId, pack_id: metaPackId,
+          order_id: order.id, credit_micros: String(creditMicros),
+        },
         // Propagate org_id to the PaymentIntent too — Stripe does NOT auto-copy
         // Session metadata onto the underlying PI, so the payment_intent.payment_failed
         // audit row would land with org_id=NULL and be unattributable.
         payment_intent_data: {
-          metadata: { org_id: auth.orgId, pack_id: metaPackId },
+          metadata: { org_id: auth.orgId, pack_id: metaPackId, order_id: order.id },
+          // SAVE THE CARD. Stripe only attaches a reusable PaymentMethod to the
+          // Customer when this is set, and without an attached PaymentMethod an
+          // off-session PaymentIntent is impossible — which is the entire reason
+          // auto top-up has never been able to charge anyone.
+          setup_future_usage: 'off_session',
         },
         // Land the user back on the Billing tab specifically — the dashboard
         // reads location.hash to select the tab, so #billing pre-selects it.
@@ -225,16 +437,25 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cancel_url: `${origin}/dashboard?billing=cancel&cs={CHECKOUT_SESSION_ID}#billing`,
       });
       url = session.url;
+      // Bind session → order. Best-effort: if this loses (process death), the
+      // webhook still resolves the order from session.metadata.order_id.
+      await attachSession(order.id, session.id);
     } catch (e: any) {
-      return err(c, 502, 'upstream_error', `Stripe checkout failed: ${e?.message ?? e}`);
+      // Never interpolate the upstream text. With no key configured, Stripe's
+      // message is "STRIPE_SECRET_KEY is not set … Set it in apps/api/.env" — the
+      // CP's own deployment detail, rendered to a paying customer.
+      return upstreamFail(c, `checkout for org=${auth.orgId}`, e);
     }
-    if (!url) return err(c, 502, 'upstream_error', 'Stripe did not return a checkout URL');
-    return c.json({ url });
+    if (!url) return upstreamFail(c, `checkout for org=${auth.orgId}`, new Error('Stripe returned no checkout URL'));
+    return c.json({ url, order_id: orderId });
   })
 
   .get('/ledger', async (c) => {
     const auth = c.get('auth');
-    const limit = c.req.query('limit') ? parseInt(c.req.query('limit')!) : undefined;
+    // finiteInt, not parseInt: `?limit=abc` used to reach getLedger's
+    // Math.min(Math.max(1, NaN), 500) === NaN and then Postgres as `LIMIT NaN`,
+    // which is a 22P02 → 500 on a member-readable endpoint.
+    const limit = finiteInt(c.req.query('limit'), { ...LEDGER_LIMIT, fallback: undefined });
     return c.json({ ledger: await getLedger(auth.orgId, limit) });
   })
 
@@ -294,21 +515,50 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       });
     }
 
-    // 2) Stripe truth, cached. Short timeout + no SDK retries: during a Stripe
-    // brownout (exactly when webhooks are also late) polls must fail FAST to
-    // 'unknown', not pile up 80s-deep on the CP.
-    const cached = ckCache.get(id);
-    if (cached && cached.exp > Date.now()) return c.json(redactForRole(cached.body, auth));
+    // 2) Stripe truth, cached PER ORG. Short timeout + no SDK retries: during a
+    // Stripe brownout (exactly when webhooks are also late) polls must fail FAST
+    // to 'unknown', not pile up 80s-deep on the CP.
+    const ckKey = `${auth.orgId}:${id}`;
+    const cached = ckCache.get(ckKey);
+    if (cached && cached.exp > Date.now()) {
+      // A cached miss is still a miss — otherwise the negative cache below would
+      // return a 200 body of `undefined` for a bogus id.
+      if (cached.missing) return err(c, 404, 'not_found', 'unknown checkout session');
+      return c.json(redactForRole(cached.body, auth));
+    }
     let s: any;
     try {
       s = await getStripe().checkout.sessions.retrieve(id, {}, { timeout: 5000, maxNetworkRetries: 0 });
     } catch (e: any) {
-      if (e?.code === 'resource_missing') return err(c, 404, 'not_found', 'unknown checkout session');
+      if (e?.code === 'resource_missing') {
+        // Negative-cache it. Every bogus `cs_…` used to be an uncached upstream
+        // retrieve, so a loop of random ids burned the ACCOUNT-WIDE Stripe read
+        // budget and 429'd the webhook along with every other org's checkout.
+        ckCache.set(ckKey, { body: null, missing: true, exp: Date.now() + CK_MISS_TTL_MS });
+        ckSweep();
+        return err(c, 404, 'not_found', 'unknown checkout session');
+      }
       console.warn(`[billing] checkout-session retrieve failed for ${id}: ${e?.message ?? e}`);
       return c.json({ state: 'unknown' });   // client keeps polling, asserts nothing
     }
-    // Cross-org probe guard: sessions carry org_id in server-authored metadata.
-    if (s?.metadata?.org_id && s.metadata.org_id !== auth.orgId) {
+    // Cross-org probe guard, FAIL-CLOSED. Sessions we create carry org_id in
+    // server-authored metadata; the old check only rejected a MISMATCH, so a
+    // session with no org_id at all (one created by hand in the Stripe dashboard,
+    // or by an older/other integration on the same account) was readable by every
+    // org. Now the session must prove it belongs to this org: matching metadata,
+    // or a billing_orders row owned by the caller.
+    const metaOrg = s?.metadata?.org_id;
+    let owned = typeof metaOrg === 'string' && metaOrg.length > 0 && metaOrg === auth.orgId;
+    if (!owned && !metaOrg) {
+      const order = await getOrderBySession(id).catch(() => null);
+      owned = !!order && order.orgId === auth.orgId;
+    }
+    if (!owned) {
+      // Cached as a miss under THIS org's key so a repeated probe doesn't re-hit
+      // Stripe — and, because the key is org-scoped, the real owner's cache entry
+      // is untouched.
+      ckCache.set(ckKey, { body: null, missing: true, exp: Date.now() + CK_MISS_TTL_MS });
+      ckSweep();
       return err(c, 404, 'not_found', 'unknown checkout session');
     }
     let body: any;
@@ -337,22 +587,153 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     } else {
       body = { state: 'expired' };
     }
-    ckCache.set(id, { body, exp: Date.now() + 5_000 });
-    if (ckCache.size > 5_000) ckCache.clear();   // crude bound; refill is one retrieve each
+    ckCache.set(ckKey, { body, exp: Date.now() + CK_TTL_MS });
+    ckSweep();
     return c.json(redactForRole(body, auth));
   })
 
+  // Configure auto top-up. Everything here is a real charge authorisation, so the
+  // validation is deliberately strict and the failure modes are explicit.
   .post('/auto-topup', async (c) => {
     const auth = c.get('auth');
     if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only — members cannot change auto-topup');
     const body = z.object({
       enabled: z.boolean(),
-      threshold_usd: z.number().nonnegative().nullable().optional(),
-      amount_usd: z.number().positive().nullable().optional(),
+      threshold_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
+      // The customer thinks in absolute balances: "when I drop below X, bring me
+      // back up to Y". target_usd IS Y. amount_usd is the legacy delta and stays
+      // accepted so older clients keep working; storage is unchanged either way,
+      // because the engine already computes target = threshold + amount.
+      target_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
+      amount_usd: z.number().positive().max(MAX_LIMIT_USD).nullable().optional(),
     }).parse(await c.req.json());
-    const toMicros = (v: number | null | undefined) => (v == null ? null : Math.round(v * 1_000_000));
-    await setAutoTopup(auth.orgId, body.enabled, toMicros(body.threshold_usd), toMicros(body.amount_usd));
-    return c.json({ ok: true });
+
+    const toMicros = (v: number) => Math.round(v * 1_000_000);
+    const acct = await getAccount(auth.orgId);
+    // `undefined` means "leave unchanged", `null` means "clear" — the same
+    // convention PUT /limits already uses. Previously ANY body wrote both columns
+    // verbatim, so a bare `{enabled:false}` (exactly what a UI toggle sends)
+    // silently wiped the stored threshold and amount, and re-enabling came back
+    // configured-but-inert.
+    const thresholdMicros = body.threshold_usd === undefined
+      ? (acct.autoTopupThresholdMicros ?? null)
+      : (body.threshold_usd === null ? null : toMicros(body.threshold_usd));
+    // Both fields at zero is the customer switching the feature off, whatever the
+    // enabled flag says. Treat it as an explicit disable + clear rather than
+    // failing validation on a perfectly reasonable gesture.
+    const zeroedOff = body.threshold_usd === 0
+      && (body.target_usd === 0 || (body.target_usd === undefined && body.amount_usd === 0));
+    if (zeroedOff) {
+      await setAutoTopup(auth.orgId, false, null, null);
+      const off = await getAccount(auth.orgId);
+      return c.json({
+        ok: true,
+        auto_topup: {
+          enabled: off.autoTopupEnabled, threshold_usd: null, target_usd: null, amount_usd: null,
+          payment_method: null, suspended_reason: off.autoTopupSuspendedReason ?? null,
+          ...topupBoundsUsd(),
+        },
+      });
+    }
+
+    const bounds = topupBoundsUsd();
+    // amount is what we STORE; target is what the customer typed. Prefer the
+    // target when given, otherwise fall back to the legacy delta, otherwise keep
+    // what is already stored.
+    let amountMicros: number | null;
+    if (body.target_usd !== undefined) {
+      if (body.target_usd === null) amountMicros = null;
+      else {
+        if (thresholdMicros == null) {
+          return err(c, 400, 'bad_request', 'threshold_usd is required when target_usd is given');
+        }
+        amountMicros = toMicros(body.target_usd) - thresholdMicros;
+      }
+    } else if (body.amount_usd !== undefined) {
+      amountMicros = body.amount_usd === null ? null : toMicros(body.amount_usd);
+    } else {
+      amountMicros = acct.autoTopupAmountMicros ?? null;
+    }
+
+    if (body.enabled) {
+      if (thresholdMicros == null || amountMicros == null) {
+        return err(c, 400, 'bad_request',
+          'both threshold_usd and target_usd are required to enable auto top-up');
+      }
+      // The target has to clear the threshold by a real margin. Too small a gap and
+      // the balance re-crosses almost immediately, churning attempts and tripping
+      // card-issuer velocity limits for pennies.
+      // Defensive: a non-finite gap must not make this comparison NaN and skip
+      // the check silently. Fall back to the same default the config declares.
+      const minGapUsd = Number.isFinite(bounds.min_gap_usd) && bounds.min_gap_usd > 0
+        ? bounds.min_gap_usd : 10;
+      if (amountMicros < toMicros(minGapUsd)) {
+        const t = thresholdMicros / 1_000_000;
+        return err(c, 400, 'bad_request',
+          `the target balance must be at least $${minGapUsd} above the threshold ` +
+          `(with a $${t} threshold, that means $${t + minGapUsd} or higher)`);
+      }
+      // A 0 threshold means "top up when the balance drops below zero", i.e. only
+      // AFTER the spend gate has already started refusing work. Reject it rather
+      // than store a setting that cannot do its job.
+      if (thresholdMicros <= 0) {
+        return err(c, 400, 'bad_request', 'threshold_usd must be greater than 0');
+      }
+      const topUpUsd = amountMicros / 1_000_000;
+      if (amountMicros < toMicros(bounds.min_usd) || amountMicros > toMicros(bounds.max_usd)) {
+        return err(c, 400, 'bad_request',
+          `each top-up would charge $${topUpUsd}, outside the allowed $${bounds.min_usd}–$${bounds.max_usd} range`);
+      }
+      // A saved card is a hard prerequisite: without an attached PaymentMethod the
+      // off-session charge cannot exist, and storing enabled=true would leave the
+      // org in exactly the configured-but-inert state this whole change removes.
+      const cards = await listPaymentMethods(auth.orgId);
+      if (cards.length === 0) {
+        return err(c, 409, 'conflict',
+          'add a payment card before enabling auto top-up: buy credits once and the card is saved for future top-ups');
+      }
+      // Point at the org's default card when nothing is selected yet, or when the
+      // stored selection no longer resolves to a live card.
+      const selected = acct.autoTopupPaymentMethodId
+        ? cards.find((k) => k.id === acct.autoTopupPaymentMethodId)
+        : null;
+      if (!selected) {
+        const pick = cards.find((k) => k.isDefault) ?? cards[0];
+        await setAutoTopupPaymentMethod(auth.orgId, pick.id);
+      }
+    }
+
+    await setAutoTopup(auth.orgId, body.enabled, thresholdMicros, amountMicros);
+    // An explicit enable is the customer saying "I fixed it" — clear the circuit
+    // breaker and release any attempt stuck in requires_action, which would
+    // otherwise hold the org's one in-flight slot forever.
+    if (body.enabled && acct.autoTopupSuspendedAt) await recoverAutoTopup(auth.orgId);
+
+    const after = await getAccount(auth.orgId);
+    const card = after.autoTopupPaymentMethodId
+      ? await getPaymentMethodById(after.autoTopupPaymentMethodId)
+      : null;
+    return c.json({
+      ok: true,
+      auto_topup: {
+        enabled: after.autoTopupEnabled,
+        threshold_usd: after.autoTopupThresholdMicros == null ? null : after.autoTopupThresholdMicros / 1_000_000,
+        // target = threshold + amount. The customer set the target; amount is the
+        // derived delta the engine charges. Both are returned so a client can use
+        // whichever it thinks in.
+        target_usd: (after.autoTopupThresholdMicros == null || after.autoTopupAmountMicros == null)
+          ? null
+          : (after.autoTopupThresholdMicros + after.autoTopupAmountMicros) / 1_000_000,
+        amount_usd: after.autoTopupAmountMicros == null ? null : after.autoTopupAmountMicros / 1_000_000,
+        payment_method: card && !card.detachedAt
+          ? { brand: card.brand, last4: card.last4, exp_month: card.expMonth, exp_year: card.expYear }
+          : null,
+        suspended_reason: after.autoTopupSuspendedReason ?? null,
+        min_usd: bounds.min_usd,
+        max_usd: bounds.max_usd,
+        min_gap_usd: bounds.min_gap_usd,
+      },
+    });
   })
 
   // Spend limits. GET is read-only for any org member; PUT is
@@ -380,7 +761,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
     const body = z.object({
-      usage_limit_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
+      // 0 is REFUSED, not merely discouraged: a 0 hard limit made every mutating
+      // request 402 forever while the threshold emails were skipped (that loop is
+      // gated on limit > 0), so the org was bricked with no explanation anywhere.
+      // null clears the limit. Mirrors /user-limits/:userId, which already did this.
+      // Enforced here so the caller gets a 400; setUsageLimits also throws, which
+      // onError would otherwise render as a 500 for a caller error.
+      usage_limit_usd: z.number().positive().max(MAX_LIMIT_USD).nullable().optional(),
       usage_alert_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
     }).parse(await c.req.json());
     // `undefined` means "leave unchanged"; `null` means "clear". Read current
@@ -428,17 +815,22 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        WHERE m.organization_id = ${auth.orgId}
        ORDER BY u.email
     `)) as any[];
-    const rows = await Promise.all(members.map(async (m: any) => {
-      const ul = await getUserLimit(auth.orgId, m.user_id);
+    // ONE grouped cap read + ONE grouped spend aggregate. This was an unbounded
+    // Promise.all doing two queries per member, so a 200-member org fired 401
+    // queries and 200 concurrent month-to-date aggregates over billing_events on
+    // every panel open and after every single cap save.
+    const { byUser } = await getUserLimitsBulk(auth.orgId);
+    const rows = members.map((m: any) => {
+      const ul = byUser.get(m.user_id);
       return {
         user_id: m.user_id,
         name: m.name ?? null,
         email: m.email ?? null,
         role: m.role,
-        limit_usd: ul.usageLimitMicros == null ? null : ul.usageLimitMicros / 1_000_000,
-        period_spend_usd: ul.periodSpendMicros / 1_000_000,
+        limit_usd: ul?.usageLimitMicros == null ? null : ul.usageLimitMicros / 1_000_000,
+        period_spend_usd: (ul?.periodSpendMicros ?? 0) / 1_000_000,
       };
-    }));
+    });
     const allocatedMicros = rows.reduce((s, r) => s + (r.limit_usd == null ? 0 : Math.round(r.limit_usd * 1_000_000)), 0);
     return c.json({
       org_limit_usd: org.usageLimitMicros == null ? null : org.usageLimitMicros / 1_000_000,
@@ -495,14 +887,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Admin returns all-org with ?org_id=...; otherwise scoped to caller's org.
   .get('/usage', async (c) => {
     const auth = c.get('auth');
-    const since = c.req.query('since_ms') ? parseInt(c.req.query('since_ms')!) : undefined;
+    // `?since_ms=9999999999999999` used to reach `new Date(ms).toISOString()` and
+    // throw `RangeError: Invalid time value` → 500. Clamped to [0, now].
+    const since = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
     const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
     const series = c.req.query('series');
     if (series === 'hour' || series === 'day') {
       return c.json(await getOrgUsageSeries(orgId, since, series));
     }
     if (c.req.query('group') === 'sandbox') {
-      const limit = c.req.query('limit') ? parseInt(c.req.query('limit')!) : undefined;
+      const limit = finiteInt(c.req.query('limit'), { min: 1, max: 1000, fallback: undefined });
       return c.json(await getOrgUsageBySandbox(orgId, since, limit));
     }
     return c.json(await getOrgUsage(orgId, since));

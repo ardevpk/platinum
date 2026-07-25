@@ -15,7 +15,8 @@ import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange
 import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
-import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
+import { emitCreate, getSandboxUsage } from '../billing';
+import { finalizeInterval, isComputeState, ensureWatermark } from '../billingFinalize';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
@@ -32,7 +33,7 @@ import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion,
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { creditGateBlocked } from '../billingGate';
+import { creditGateBlockReason } from '../billingGate';
 import { err } from '../apiError';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
@@ -1026,8 +1027,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // 40001/40P01) surfaced a 500. Outside the tx the fail-open is genuinely
     // open, and the gate needs no lock — the reaper's grace window covers the
     // gate-then-debit race. Strict at <= 0 for NEW spend; admin exempt;
-    // internal orgs + allowlist scoping live inside creditGateBlocked.
-    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+    // internal orgs + allowlist scoping live inside creditGateBlockReason,
+// which also refuses a soft-deleted org outright.
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
 
@@ -1216,6 +1224,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // Stash ssh_keys in metadata so the post-running poller (outside tx) can inject them.
         metadata: body.ssh_keys.length ? { ...body.metadata, ssh_keys: body.ssh_keys } : body.metadata,
       });
+
+      // The billing anchor, in the SAME transaction as the sandbox row. The
+      // sampler INNER JOINs this table, so a sandbox without a watermark is
+      // invisible to billing and accrues $0 forever — it does NOT fall back to
+      // created_at. This used to run fire-and-forget after the commit, so any
+      // blip in that window minted a permanently free sandbox that the
+      // reconciler could only adopt later at now(), forfeiting everything it had
+      // already run. A sandbox row and its meter are now one write.
+      await ensureWatermark(sbxId, new Date(), tx);
 
       // Idempotency record, in the SAME transaction as the sandbox row and in
       // the success arm ONLY. Every soft-failure outcome above returns before
@@ -1454,6 +1471,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await audit(auth, 'sandbox.create', sbxId, c);
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
+    // The metering watermark is seeded INSIDE the create transaction above, not
+    // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
+    // net for the deploy window, where the old color still serves creates.
     fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
@@ -2157,7 +2177,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to restore sandboxes', code: 'insufficient_credits' }, 402);
     }
     const bkKey = (sbx as any).backupS3Key as string | null;
@@ -2283,8 +2309,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // SANDBOX's org (the payer), with NO caller-role exemption: the edge proxy
     // auto-resumes via ADMIN_TOKEN, so an admin bypass here would let any HTTP
     // hit on an exposed port undo the negative-balance reaper's stop. Internal
-    // orgs / allowlist scoping still exempt inside creditGateBlocked.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // orgs / allowlist scoping still exempt inside creditGateBlockReason.
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to start sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Serialize concurrent starts: atomically claim the transition so only one
@@ -2447,6 +2479,21 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // from the intact overlay recovers the workspace instead of stranding it.
     if (sbx.state !== 'stopped' && sbx.state !== 'failed-start') {
       return err(c, 409, 'sandbox_not_resizable', `resize requires a stopped or failed-start sandbox (state=${sbx.state})`, { state: sbx.state });
+    }
+    // Credit gate. /resize is a full COLD BOOT (it claims stopped -> starting,
+    // reserves capacity and enqueues sandbox.resize_boot), so leaving it ungated
+    // made it a general-purpose "start my stopped box at $0" primitive: a customer
+    // the negative-balance reaper had just stopped could bring every box back by
+    // "resizing" it. Same posture as /start — no admin skip, because the edge
+    // proxy's auto-resume holds ADMIN_TOKEN and must not be able to undo a stop.
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
+      return err(c, 402, 'insufficient_credits', 'insufficient credits — add credits to resize sandboxes');
     }
     const newCpu  = body.cpu     ?? sbx.cpu;
     const newRam  = body.ram_mb  ?? sbx.ramMb;
@@ -2658,7 +2705,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // stopped (seventh spawn path; audit found it ungated — a broke org could
     // restart what the reaper stopped). Same shape as /start/resume: gate on
     // the SANDBOX's org, no caller-role exemption.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to restore sandboxes', code: 'insufficient_credits' }, 402);
     }
 
@@ -2742,7 +2795,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — a clone is a brand-new billed VM.
-    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to clone sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Same spawn budget as POST / — a clone mints a new billed VM.
@@ -2791,6 +2850,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  kernelPath: tpl2?.kernelPath, rootfsPath: tpl2?.rootfsPath },
     });
     await audit(auth, 'sandbox.clone', newId, c);
+    // Clone and fork used to write NO billing anchor: no sandbox.create row and
+    // no watermark, so the sampler fell back to created_at for them and the
+    // "emitCreate always writes a row" comment in billing.ts was false for two
+    // production paths.
+    fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+    // Awaited, so the anchor exists before the caller can act on the clone. The
+    // insert is not transactional here (writeWithVsockCid retries it), so a
+    // failure is logged rather than fatal — the reconciler adopts the orphan.
+    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] clone watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming' }, 201);
   })
 
@@ -2805,7 +2873,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
-    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Same spawn budget as POST /, and checked BEFORE the snapshot enqueue:
@@ -2874,6 +2948,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  kernelPath: tpl3?.kernelPath, rootfsPath: tpl3?.rootfsPath },
     });
     await audit(auth, 'sandbox.fork', newId, c);
+    fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] fork watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
                     snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0 }, 201);
   })
@@ -2984,7 +3060,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // let any inbound preview-URL request restart what the negative-balance
     // reaper stopped (verified: apps/edge/src/server.ts wakeIfNeeded → this
     // route). The 402 leaves the box stopped; the edge logs and gives up.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to resume sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
@@ -3290,9 +3372,63 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // as a startable, billable row. deleted_at IS NULL guards every reconciler
     // query, so this makes the delete final; capacity still releases via the
     // completion or the 10s deleted_at-aware capacity recompute.
-    await db.update(sandboxes).set({ state: 'stopping', deletedAt: new Date() }).where(eq(sandboxes.id, id));
+    // Capture the PRE-transition facts in the SAME statement that moves the row.
+    // This ordering is load-bearing: the flush used to run AFTER this UPDATE and
+    // re-read state itself, so it always saw 'stopping' (a compute state) and
+    // billed to now() — charging a box that had been stopped for weeks at full
+    // running rates. The CTE snapshots state/stopped_at as they were, and the
+    // flush is told those facts rather than re-deriving them.
+    const [prev] = await db.execute(sqlExpr`
+      WITH prev AS (
+        SELECT state, stopped_at FROM ${sandboxes} WHERE id = ${id}
+      )
+      UPDATE ${sandboxes}
+         SET state = 'stopping', deleted_at = now()
+       WHERE id = ${id}
+      RETURNING (SELECT state      FROM prev) AS prev_state,
+                (SELECT stopped_at FROM prev) AS prev_stopped_at
+    `) as any[];
     await audit(auth, 'sandbox.delete', id, c);
-    fireForget('emitDelete', emitDelete(sbx.orgId, id, sbx.cpu, sbx.ramMb));
+    // Terminal flush: bills the outstanding interval and stamps the watermark
+    // finalized, so no later sampler cycle can bill this sandbox again. A box that
+    // was already stopped bills up to its stopped_at, never to now().
+    const wasCompute = isComputeState(prev?.prev_state ?? sbx.state);
+    const endAt = wasCompute
+      ? new Date()
+      : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
+    // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
+    // which is how a metered-but-never-charged interval went unnoticed: the
+    // debit now commits inside the same transaction as the claim, so "billed"
+    // and "charged" cannot diverge. A failure leaves the watermark OPEN (the
+    // transaction rolls back whole) and the reconciler's close-out sweep bills
+    // the residual on a later cycle — so it is logged, not swallowed, and the
+    // delete itself still succeeds.
+    try {
+      // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
+      // org. The sampler and the reconciler's close-out both skip them, so the
+      // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
+      // against our own internal org. Nobody real is billed either way; this just
+      // keeps the internal ledger free of noise. The watermark is still CLOSED, so
+      // no later cycle can pick the sandbox up.
+      const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
+        || sbx.orgId === BUILDER_ORG_ID;
+      const flush = await finalizeInterval({
+        spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+        // A non-running box with no stopped_at has no honest interval end; bill
+        // nothing rather than inventing now() (that was the original over-bill).
+        // A pool VM gets the same treatment: close the meter, bill nothing.
+        endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
+        computeUntil: isPoolVm ? false : wasCompute,
+        terminal: true,
+      });
+      if (flush.billed) {
+        console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      }
+    } catch (e: any) {
+      console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
+    }
     import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
       sandbox_id: id, host_id: sbx.hostId,
     })).catch(() => {});
