@@ -86,7 +86,18 @@ mock.module('../credits', () => ({
     autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: null,
   },
   getLedger: async (orgId: string, limit?: number) => { state.ledgerCalls.push(limit); return []; },
-  setAutoTopup: async (...a: any[]) => { state.setAutoTopupCalls.push(a); },
+  setAutoTopup: async (...a: any[]) => {
+    state.setAutoTopupCalls.push(a);
+    // Reflect the write back into the account the handler re-reads, so the echoed
+    // response is the stored state rather than a stale fixture.
+    const [, enabled, thresholdMicros, amountMicros] = a;
+    state.account = {
+      ...state.account,
+      autoTopupEnabled: enabled,
+      autoTopupThresholdMicros: thresholdMicros,
+      autoTopupAmountMicros: amountMicros,
+    };
+  },
   setAutoTopupPaymentMethod: async (...a: any[]) => { state.setPmCalls.push(a); },
 }));
 
@@ -130,7 +141,7 @@ mock.module('../paymentMethods', () => ({
 }));
 
 mock.module('../autoTopup', () => ({
-  topupBoundsUsd: () => ({ min_usd: 5, max_usd: 2000 }),
+  topupBoundsUsd: () => ({ min_usd: 5, max_usd: 2000, min_gap_usd: 10 }),
   recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return { cleared: true, canceled: 0 }; },
 }));
 
@@ -433,11 +444,14 @@ test('GET /account returns the full contract the dashboard codes against', async
     auto_topup: {
       enabled: true,
       threshold_usd: 10,
+      // target = threshold + amount. The panel takes the target as input.
+      target_usd: 60,
       amount_usd: 50,
       payment_method: { brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2030 },
       suspended_reason: 'card declined (expired_card)',
       min_usd: 5,
       max_usd: 2000,
+      min_gap_usd: 10,
     },
     has_customer: true,
     has_saved_card: true,
@@ -549,6 +563,72 @@ test('enabling without BOTH threshold and amount → 400', async () => {
   expect(state.setAutoTopupCalls).toHaveLength(0);
 });
 
+// ── target-based auto top-up ───────────────────────────────────────────────
+// The customer states an absolute balance to restore ("bring me back to $Y"),
+// not an amount to add. Storage is unchanged: amount = target - threshold, so the
+// engine's top-up-to-target arithmetic is untouched.
+
+test('target_usd stores the DERIVED amount, so the engine restores exactly that balance', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 10, target_usd: 60 });
+  expect(r.status).toBe(200);
+  // amount = 60 - 10 = 50
+  expect(state.setAutoTopupCalls[0]).toEqual(['org_a', true, 10_000_000, 50_000_000]);
+  const b: any = await r.json();
+  expect(b.auto_topup.target_usd).toBe(60);
+});
+
+test('the response echoes the absolute target the customer typed', async () => {
+  state.cards = [CARD];
+  const b: any = await (await post('/auto-topup', { enabled: true, threshold_usd: 25, target_usd: 100 })).json();
+  expect(b.auto_topup.threshold_usd).toBe(25);
+  expect(b.auto_topup.target_usd).toBe(100);
+  expect(b.auto_topup.amount_usd).toBe(75);       // the derived delta we charge
+  expect(b.auto_topup.min_gap_usd).toBe(10);
+});
+
+test('a target that does not clear the threshold by min_gap is REJECTED', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 10, target_usd: 15 });
+  expect(r.status).toBe(400);
+  expect(((await r.json()) as any).error).toContain('at least $10 above the threshold');
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('a target BELOW the threshold is REJECTED rather than stored as a negative amount', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 50, target_usd: 20 });
+  expect(r.status).toBe(400);
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('threshold 0 AND target 0 DISABLES and clears, whatever enabled says', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 0, target_usd: 0 });
+  expect(r.status).toBe(200);
+  // disabled, both values cleared — not a validation failure
+  expect(state.setAutoTopupCalls[0]).toEqual(['org_a', false, null, null]);
+  const b: any = await r.json();
+  expect(b.auto_topup.enabled).toBe(false);
+  expect(b.auto_topup.threshold_usd).toBeNull();
+  expect(b.auto_topup.target_usd).toBeNull();
+});
+
+test('target_usd without a threshold is REJECTED (nothing to measure the gap against)', async () => {
+  state.cards = [CARD];
+  state.account = { ...state.account, autoTopupThresholdMicros: null };
+  const r = await post('/auto-topup', { enabled: true, target_usd: 60 });
+  expect(r.status).toBe(400);
+  expect(state.setAutoTopupCalls).toHaveLength(0);
+});
+
+test('the legacy amount_usd delta still works, so older clients keep functioning', async () => {
+  state.cards = [CARD];
+  const r = await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 50 });
+  expect(r.status).toBe(200);
+  expect(state.setAutoTopupCalls[0]).toEqual(['org_a', true, 10_000_000, 50_000_000]);
+});
+
 test('threshold_usd of 0 is REJECTED (it would only fire after the gate already blocked work)', async () => {
   state.cards = [CARD];
   const r = await post('/auto-topup', { enabled: true, threshold_usd: 0, amount_usd: 50 });
@@ -556,12 +636,17 @@ test('threshold_usd of 0 is REJECTED (it would only fire after the gate already 
   expect(((await r.json()) as any).error).toContain('greater than 0');
 });
 
-test('amount_usd outside the configured [min,max] is REJECTED', async () => {
+test('a top-up outside the configured [min,max] is REJECTED', async () => {
   state.cards = [CARD];
+  // A $1 top-up now trips the GAP rule first: the target must clear the threshold
+  // by min_gap_usd (10), which sits above the range floor (5), so no amount can
+  // fail the range low end without failing the gap first.
   const low = await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 1 });
   expect(low.status).toBe(400);
-  expect(((await low.json()) as any).error).toContain('between $5 and $2000');
-  expect((await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 5000 })).status).toBe(400);
+  expect(((await low.json()) as any).error).toContain('at least $10 above the threshold');
+  const high = await post('/auto-topup', { enabled: true, threshold_usd: 10, amount_usd: 5000 });
+  expect(high.status).toBe(400);
+  expect(((await high.json()) as any).error).toContain('outside the allowed');
   expect(state.setAutoTopupCalls).toHaveLength(0);
 });
 

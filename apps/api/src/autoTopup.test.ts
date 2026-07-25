@@ -262,7 +262,10 @@ test('a shortfall past the configured maximum is clamped DOWN and flagged, not l
 });
 
 test('topupBoundsUsd surfaces the config the API validates against', () => {
-  expect(topupBoundsUsd()).toEqual({ min_usd: 5, max_usd: 2000 });
+  // min_gap_usd is how far the TARGET must sit above the threshold: the customer
+  // sets an absolute "bring my balance to $Y", and the stored amount is the
+  // derived delta. Falls back to 10 when the key is unset, as here.
+  expect(topupBoundsUsd()).toEqual({ min_usd: 5, max_usd: 2000, min_gap_usd: 10 });
   state.cfgNum['billing.auto_topup_max_amount_usd'] = 1;   // max below min
   expect(topupBoundsUsd().max_usd).toBe(5);               // coerced to >= min, never inverted
 });
