@@ -51,6 +51,17 @@ PRESERVE=(PT_SOURCE_VERSION PUBLIC_HOST_IP)
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# Temp files are tracked globally and cleaned once, on EXIT. A `trap … RETURN`
+# inside a function looked tidier but under bash 5 it survives past that
+# function: the trap fired again on the CALLER's return, where its `local`
+# temp vars no longer exist, and `set -u` turned that into a fatal
+# "tmp_live: unbound variable" — which aborted a CI deploy before the swap.
+# macOS bash 3.2 does not reproduce it, so this only shows up on the runner.
+TMPS=()
+cleanup_tmps() { [ ${#TMPS[@]} -eq 0 ] || rm -f "${TMPS[@]}"; }
+trap cleanup_tmps EXIT
+mktmp() { local f; f="$(mktemp)"; TMPS+=("$f"); printf '%s' "$f"; }
+
 # profile name → env file + ssh target of the control plane it configures
 profile_file() {
   case "$1" in
@@ -149,11 +160,12 @@ cmd_diff() {
   local p="$1" host sudo_ tmp_live tmp_new
   host="$(profile_host "$p")"; sudo_="$(remote_sudo "$p")"
   need_key "$p"
-  tmp_live="$(mktemp)"; tmp_new="$(mktemp)"; trap 'rm -f "$tmp_live" "$tmp_new"' RETURN
+  tmp_live="$(mktmp)"; tmp_new="$(mktmp)"
   ssh "$host" "${sudo_}cat /etc/platinum.env" > "$tmp_live"
   render_body "$p" > "$tmp_new"
   # Names + a changed/added/removed verdict. Values NEVER printed: a drift
   # report that leaks the secret it is reporting on is worse than no report.
+  TMPS+=("$tmp_live.json" "$tmp_new.json")
   dx get -f "$tmp_live" --format json > "$tmp_live.json"
   dx get -f "$tmp_new"  --format json > "$tmp_new.json"
   PRESERVE="${PRESERVE[*]}" node -e '
@@ -171,14 +183,13 @@ cmd_diff() {
     console.log(drift ? `\n${drift} key(s) drift between the profile and the box` : "in sync — the box runs exactly what the profile says");
     process.exit(0);
   ' "$tmp_live.json" "$tmp_new.json"
-  rm -f "$tmp_live.json" "$tmp_new.json"
 }
 
 cmd_render() {
   local p="$1" apply="${2:-}" host sudo_ tmp
   host="$(profile_host "$p")"; sudo_="$(remote_sudo "$p")"
   need_key "$p"
-  tmp="$(mktemp)"; trap 'rm -f "$tmp"' RETURN
+  tmp="$(mktmp)"
   render_body "$p" > "$tmp"
   echo "── $p → $host:/etc/platinum.env"
   cmd_diff "$p"
