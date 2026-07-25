@@ -1918,15 +1918,18 @@ const OrgsView = ({ token }) => {
       setBusyOrgId(null);
     }
   };
-  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'revenue', 'storage']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
+  if (loading && !data) return html`<${SkelTable} heads=${['org', 'name', 'kind', 'active', 'gpus in use', 'gpu access', 'billable', 'purge']} cols=${[{ w: 120, cls: 'font-mono' }, { w: 150 }, { w: 80 }, { w: 50, num: true }, { w: 60, num: true }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }, { type: 'badge', w: 50 }]} n=${8} />`;
   if (err) return html`<div class="p-6 text-red-400 text-xs">${err}</div>`;
   if (!data?.length) return html`<div class="p-6 text-center text-xs text-zinc-500">no orgs</div>`;
   return html`
     <div class="overflow-x-auto">
     <table class="w-full text-xs data-table">
+      <!-- the last two columns are the internal/billable toggle and a purge
+           button; they were labelled "revenue" and "storage", which described
+           neither what they show nor what clicking them does. -->
       <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
         <th>org</th><th>name</th><th>kind</th>
-        <th>active</th><th>gpus in use</th><th>gpu access</th><th>revenue</th><th>storage</th>
+        <th>active</th><th>gpus in use</th><th>gpu access</th><th>billable</th><th>purge</th>
       </tr></thead>
       <tbody class="divide-y divide-zinc-900">${data.map(o => html`
         <tr key=${o.id}>
@@ -2448,12 +2451,71 @@ const TopologyView = ({ token, onCreate, navigate }) => {
     </div>`;
 };
 
+// ── BILLING BLAST RADIUS (shared by the config gate + the credits view) ──
+// GET /internal/admin/billing/blast-radius answers "who does enforcement hit
+// right now". Field names are the backend's to choose, so read tolerantly and
+// render '—' rather than NaN when a key is missing. A 403 (non-admin) or an
+// older control plane must never block the dialog — it degrades to "unavailable".
+const KEY_BILLING_ENFORCED = 'flags.billing_enforced';
+const KEY_AUTO_TOPUP = 'flags.auto_topup';
+const fetchBlastRadius = async (token) => {
+  try { return await apiJSON('/internal/admin/billing/blast-radius', token); }
+  catch (e) { return { _err: String(e?.message || e) || 'unavailable' }; }
+};
+// Only accept real numbers / numeric strings — an array under the same key would
+// coerce to 0 and quietly under-report the blast radius.
+const brNum = (o, keys) => {
+  for (const k of keys) {
+    const raw = o?.[k];
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw))) return Number(raw);
+  }
+  return null;
+};
+// counts are over the FULL population; would_block / already_negative are lists
+// capped at ?limit (…_truncated says so).
+const brPick = (b, keys) => brNum(b?.counts, keys) ?? brNum(b, keys) ?? brNum(b?.totals, keys);
+const brOrgsBlocked = (b) => brPick(b, ['would_block', 'orgs_blocked', 'blocked_orgs']);
+const brRunningSbx  = (b) => brPick(b, ['running_sandboxes', 'sandboxes_running']);
+const brNegOrgs     = (b) => brPick(b, ['already_negative', 'orgs_negative']);
+const brNoAccount   = (b) => brPick(b, ['no_credit_account']);
+const brGraceMin    = (b) => brNum(b?.enforcement, ['grace_minutes']) ?? brNum(b, ['grace_minutes']);
+const brRows = (b) => {
+  const arr = Array.isArray(b?.would_block) ? b.would_block : (Array.isArray(b) ? b : (b?.orgs || b?.rows));
+  return Array.isArray(arr) ? arr : [];
+};
+const brNegRows = (b) => (Array.isArray(b?.already_negative) ? b.already_negative : []);
+const brOrgId   = (o) => o?.org_id || o?.orgId || o?.id || '';
+const brBalUsd  = (o) => {
+  const v = brNum(o, ['balance_usd', 'balanceUsd']);
+  if (v != null) return v;
+  const m = brNum(o, ['balance_micros', 'balanceMicros']);
+  return m == null ? null : m / 1_000_000;
+};
+const brRunning = (o) => brNum(o, ['running_sandboxes', 'runningSandboxes', 'running', 'active_sandboxes', 'activeSandboxes']);
+const usdStr = (n, d = 2) => (n == null ? '—' : (n < 0 ? '−$' : '$') + Math.abs(Number(n)).toFixed(d));
+const numStr = (n) => (n == null ? '—' : Number(n).toLocaleString());
+// Confirm dialogs quote the value being written. A json key (limits.tiers,
+// billing.credit_packs) serialises to hundreds of characters on one line, which
+// would blow out the dialog — quote it, but bounded.
+const shortJson = (v) => {
+  const s = JSON.stringify(v);
+  if (s == null) return String(v);
+  return s.length > 400 ? s.slice(0, 400) + '… (truncated)' : s;
+};
+
 // ── RUNTIME CONFIG ───────────────────────────────────────────────────────
 // Live tweak of pricing / overcommit threshold / feature flags. Backed by
 // GET/PUT/DELETE /internal/admin/config[.json|/:key] (app_config table). Every
 // write is server-validated (type + bounds) and audited; the UI mirrors the
 // bounds and confirms pricing changes (financially sensitive). source=db means
 // overridden; reset (DELETE) reverts to the code default.
+//
+// Editors: boolean → toggle, json → validated textarea, string → text input,
+// everything else → number. Before the json/string editors existed, every
+// json/string key was UNEDITABLE from here — including
+// billing.enforce_org_allowlist, the one mechanism for a staged enforcement
+// rollout, which made a pilot a psql-only operation.
 const ConfigView = ({ token }) => {
   // 15s refresh (NOT 0 — useInterval does setInterval(fn, ms), and 0 floods the
   // API). Edits-in-progress are kept in `edits`, so a refresh never clobbers a
@@ -2467,8 +2529,68 @@ const ConfigView = ({ token }) => {
   // Mutations go through apiFetch (relative path + cookie auth) — the web-next
   // helper. There is no base-URL const in this panel, so a raw fetch that
   // prefixes one would throw at click time. Enforced by admin-ui-guards.test.ts.
+  const cfgVal = (k) => cfg.find((c) => c.key === k)?.value;
+
   const put = async (item, value) => {
-    if (item.category === 'pricing' && !(await uiConfirm({ title: 'Change pricing config?', subtitle: item.key, body: `Set ${item.key} = ${JSON.stringify(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`, confirmLabel: 'Apply', tone: 'warn' }))) return;
+    // Anything that moves real money gets a confirm; the two enforcement master
+    // switches also get type-to-confirm. The old gate fired ONLY for
+    // category === 'pricing', so flags.billing_enforced (category 'flags') was
+    // one unconfirmed click away from enforcing real money fleet-wide.
+    const key = item.key;
+    const hardGate = key === KEY_BILLING_ENFORCED || key === KEY_AUTO_TOPUP;
+    const moneyish = item.category === 'pricing' || item.category === 'billing'
+      || /^flags\.(bill|auto_topup)/.test(key) || hardGate;
+    if (moneyish) {
+      const on = value === true;
+      let title = 'Change billing config?';
+      let body = `Set ${key} = ${shortJson(value)}`;
+      let tone = 'warn';
+      if (item.category === 'pricing') {
+        title = 'Change pricing config?';
+        body = `Set ${key} = ${shortJson(value)}\n\nApplies to FUTURE usage only (already-billed rows keep their price).`;
+      } else if (key === KEY_BILLING_ENFORCED) {
+        title = on ? 'Enforce billing fleet-wide?' : 'Stop enforcing billing?';
+        tone = on ? 'danger' : 'warn';
+        const cfgGrace = Number(cfgVal('billing.negative_grace_minutes'));
+        const allow = cfgVal('billing.enforce_org_allowlist');
+        if (on) {
+          const br = await fetchBlastRadius(token);
+          const graceMin = brGraceMin(br) ?? (Number.isFinite(cfgGrace) ? cfgGrace : null);
+          const scoped = br?.enforcement?.allowlist_scoped ?? (Array.isArray(allow) && allow.length > 0);
+          const scopeSize = brNum(br?.enforcement, ['allowlist_size']) ?? (Array.isArray(allow) ? allow.length : null);
+          const pastGrace = brNegRows(br).filter((o) => o?.past_grace === true).length;
+          const radius = br?._err
+            ? `Blast radius unavailable (${br._err}). Proceed only if you already know the impact.`
+            : 'Blast radius right now:\n'
+              + `  · ${numStr(brOrgsBlocked(br))} org(s) blocked immediately (balance at or below $0)\n`
+              + `  · ${numStr(brRunningSbx(br))} running sandbox(es) inside those orgs\n`
+              + `  · ${numStr(brNegOrgs(br))} org(s) already negative${pastGrace ? `, ${pastGrace} of them past the grace window` : ''}\n`
+              + `  · ${numStr(brNoAccount(br))} of the blocked orgs have no credit account at all`;
+          body = 'Balances start being debited and spend-increasing requests start being refused for every org in scope.\n\n'
+            + radius
+            + `\n\nRunning sandboxes are STOPPED after the grace window (${graceMin == null ? 'billing.negative_grace_minutes' : graceMin + ' minutes'}), never deleted.\n`
+            + (scoped
+              ? `Scoped by billing.enforce_org_allowlist to ${numStr(scopeSize)} org(s).`
+              : 'billing.enforce_org_allowlist is empty, so this applies to ALL orgs. Admins and internal orgs stay exempt.');
+        } else {
+          body = 'Balances stop being debited and no request is refused for a low balance. Metering keeps running.\n\n'
+            + 'Already-stopped sandboxes are not restarted.';
+        }
+      } else if (key === KEY_AUTO_TOPUP) {
+        title = on ? 'Enable off-session auto top-up?' : 'Disable auto top-up?';
+        tone = on ? 'danger' : 'warn';
+        body = on
+          ? 'Every org with auto top-up configured, a saved card and a balance under its threshold starts being CHARGED automatically.\n\n'
+            + 'Orgs opted in while the feature was inert, so announce this before enabling.'
+          : 'No card is charged automatically any more. Stored auto top-up settings are kept but never acted on.';
+      }
+      const ok = await uiConfirm({
+        title, subtitle: key, body, tone,
+        confirmLabel: hardGate ? (on ? 'Enable' : 'Disable') : 'Apply',
+        requireType: hardGate ? (on ? 'enable' : 'disable') : undefined,
+      });
+      if (!ok) return;
+    }
     setBusy(item.key); setMsg(null);
     try {
       const r = await apiFetch('/internal/admin/config/' + encodeURIComponent(item.key), token, {
@@ -2515,6 +2637,17 @@ const ConfigView = ({ token }) => {
               const draft = edits[item.key];
               const changed = draft !== undefined;
               const cur = changed ? draft : item.value;
+              // json edits live in `edits` as TEXT so a half-typed object survives
+              // the 15s refresh (same rule as every other field here); the save
+              // button stays disabled until it parses.
+              const jsonText = item.type === 'json'
+                ? (changed ? draft : JSON.stringify(item.value ?? null, null, 2))
+                : '';
+              let jsonErr = null;
+              if (item.type === 'json' && changed) {
+                try { JSON.parse(draft); } catch (e) { jsonErr = String(e?.message || e); }
+              }
+              const jsonRows = Math.min(14, Math.max(3, String(jsonText).split('\n').length));
               return html`
                 <tr key=${item.key} class="border-b border-zinc-900 align-top">
                   <td class="py-2 px-3 w-2/5">
@@ -2530,6 +2663,30 @@ const ConfigView = ({ token }) => {
                           onClick=${() => put(item, !item.value)}>
                           ${cur ? 'enabled' : 'disabled'}
                         </button>`
+                      : item.type === 'json'
+                      ? html`<div class="flex flex-col gap-1" style=${{ minWidth: '20rem' }}>
+                          <textarea rows=${jsonRows} spellcheck=${false} value=${jsonText}
+                            class="input font-mono"
+                            style=${{ width: '100%', height: 'auto', lineHeight: 1.45, padding: '.35rem .5rem', whiteSpace: 'pre' }}
+                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))}></textarea>
+                          ${jsonErr && html`<div class="text-[10px] text-red-400">not valid JSON · ${jsonErr}</div>`}
+                          <div class="flex items-center gap-2">
+                            <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                              disabled=${!changed || !!jsonErr || busy === item.key}
+                              onClick=${() => put(item, JSON.parse(draft))}>save</button>
+                            ${changed && html`<button class="text-[11px] text-zinc-500 hover:text-zinc-300"
+                              onClick=${() => setEdits(s => { const n = { ...s }; delete n[item.key]; return n; })}>discard edit</button>`}
+                          </div>
+                        </div>`
+                      : item.type === 'string'
+                      ? html`<div class="flex items-center gap-2">
+                          <input type="text" spellcheck=${false} value=${cur ?? ''}
+                            class="input font-mono" style=${{ width: '16rem' }}
+                            onInput=${e => setEdits(s => ({ ...s, [item.key]: e.target.value }))} />
+                          <button class="btn-secondary" style=${{ height: '28px', padding: '0 .6rem', fontSize: '11px' }}
+                            disabled=${!changed || busy === item.key}
+                            onClick=${() => put(item, String(draft))}>save</button>
+                        </div>`
                       : html`<div class="flex items-center gap-2">
                           <input type="number" value=${cur} min=${item.min} max=${item.max} step="any"
                             class="input tabular-nums" style=${{ width: '7rem' }}
@@ -2539,7 +2696,8 @@ const ConfigView = ({ token }) => {
                             onClick=${() => put(item, Number(draft))}>save</button>
                         </div>`}
                   </td>
-                  <td class="px-3 py-2 text-zinc-500 whitespace-nowrap">
+                  <td class=${'px-3 py-2 text-zinc-500 ' + (item.type === 'json' ? 'max-w-[14rem] truncate' : 'whitespace-nowrap')}
+                      title=${JSON.stringify(item.default)}>
                     default ${JSON.stringify(item.default)}${item.min !== undefined ? ' · ' + item.min + '–' + item.max : ''}
                   </td>
                   <td class="px-3 py-2">
@@ -2553,6 +2711,213 @@ const ConfigView = ({ token }) => {
           </tbody></table>
         </div>`)}
       <div class="text-[10px] text-zinc-600 px-1">changes apply fleet-wide within ~20s · every write is server-validated + audited · pricing is not retroactive</div>
+    </div>`;
+};
+
+// ── BILLING · enforcement blast radius + per-org credit adjustments ────────
+// Read:  GET /internal/admin/billing/blast-radius   (who enforcement hits now)
+//        GET /internal/admin/orgs/:id/credits       (balance + recent ledger)
+// Write: POST /internal/admin/orgs/:id/credits {amount_usd, reason}
+// The reason is REQUIRED here because the write lands in an audited ledger and
+// changes a real balance; a negative amount deducts and asks for type-to-confirm.
+const BillingCreditsView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/billing/blast-radius', token, 0);
+  const [orgId, setOrgId] = useState('');
+  const [amount, setAmount] = useState('');
+  const [reason, setReason] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [acct, setAcct] = useState(null);
+  const [acctErr, setAcctErr] = useState('');
+  const rows = brRows(data);
+  // Idempotency key per FORM CONTENT: a double-click, or a retry after a lost
+  // response, collapses into one adjustment instead of paying twice. Editing any
+  // field mints a new key (a deliberate second adjustment). Charset matches the
+  // server's ^[A-Za-z0-9:_.-]+$.
+  const keyRef = useRef({ sig: '', key: '' });
+  const idemKey = (sig) => {
+    if (keyRef.current.sig !== sig) {
+      keyRef.current = { sig, key: 'admin-ui-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) };
+    }
+    return keyRef.current.key;
+  };
+
+  const loadOrg = async (id) => {
+    setAcct(null); setAcctErr('');
+    if (!id) return;
+    try { setAcct(await apiJSON('/internal/admin/orgs/' + encodeURIComponent(id) + '/credits', token)); }
+    catch (e) { setAcctErr(String(e?.message || e)); }
+  };
+  const select = (id) => { setOrgId(id); loadOrg(id); };
+
+  const submit = async () => {
+    const id = String(orgId).trim();
+    const amt = Number(String(amount).trim());
+    if (!id) { await uiAlert({ title: 'No org selected', body: 'Enter or pick an org id first.', tone: 'warn' }); return; }
+    if (!Number.isFinite(amt) || amt === 0) {
+      await uiAlert({ title: 'Enter an amount', body: 'A non-zero dollar amount is required. A negative amount deducts.', tone: 'warn' });
+      return;
+    }
+    if (String(reason).trim().length < 3) {
+      await uiAlert({ title: 'Reason required', body: 'This adjustment is audited. Say why it is being made.', tone: 'warn' });
+      return;
+    }
+    const grant = amt > 0;
+    const ok = await uiConfirm({
+      title: grant ? 'Grant credits?' : 'Deduct credits?',
+      subtitle: id,
+      body: `${grant ? 'Grant' : 'Deduct'} $${Math.abs(amt).toFixed(2)} ${grant ? 'to' : 'from'} ${id}.\n\n`
+        + `Reason: ${String(reason).trim()}\n\nThis changes a real balance and writes an audited ledger row.`,
+      tone: grant ? 'success' : 'danger',
+      confirmLabel: grant ? 'Grant' : 'Deduct',
+      requireType: grant ? undefined : 'deduct',
+    });
+    if (!ok) return;
+    setSaving(true);
+    try {
+      const res = await apiJSON('/internal/admin/orgs/' + encodeURIComponent(id) + '/credits', token, {
+        method: 'POST',
+        body: JSON.stringify({
+          amount_usd: amt,
+          reason: String(reason).trim(),
+          idempotency_key: idemKey(`${id}|${amt}|${String(reason).trim()}`),
+        }),
+      });
+      // applied:false means this exact key already landed — the balance did NOT
+      // move again. Say so rather than let it read as a second adjustment.
+      await uiAlert({
+        title: res?.applied === false ? 'Already applied' : (grant ? 'Credits granted' : 'Credits deducted'),
+        subtitle: id,
+        body: res?.applied === false
+          ? 'This adjustment was already applied, so the balance is unchanged.\n\n'
+            + `Balance: ${usdStr(brNum(res, ['balance_usd']))}`
+          : `${usdStr(brNum(res, ['amount_usd']))} applied.\n\nBalance: ${usdStr(brNum(res, ['balance_usd']))}`,
+        tone: res?.applied === false ? 'warn' : 'success',
+      });
+      setAmount(''); setReason('');
+      await loadOrg(id);
+      reload?.();
+    } catch (e) {
+      await uiAlert({ title: 'Adjustment failed', subtitle: id, body: String(e?.message || e), tone: 'danger' });
+    } finally { setSaving(false); }
+  };
+
+  const balUsd = acct == null ? null
+    : (brNum(acct, ['balance_usd', 'balanceUsd']) ?? (brNum(acct, ['balance_micros', 'balanceMicros']) == null ? null : brNum(acct, ['balance_micros', 'balanceMicros']) / 1_000_000));
+  const ledger = Array.isArray(acct?.ledger) ? acct.ledger : [];
+
+  return html`
+    <div class="space-y-4">
+      <!-- blast radius -->
+      <div>
+        <div class="flex items-baseline gap-3 px-1 mb-1">
+          <div class="text-[11px] uppercase tracking-wider text-zinc-500">enforcement blast radius</div>
+          <div class="text-[10px] text-zinc-600">
+            ${numStr(brOrgsBlocked(data))} org(s) blocked · ${numStr(brRunningSbx(data))} running sandbox(es) · ${numStr(brNegOrgs(data))} already negative
+            ${data?.enforcement ? html`<span class="ml-2">· flag ${data.enforcement.flag_on ? 'ON' : 'off'}${data.enforcement.allowlist_scoped ? ` · scoped to ${numStr(brNum(data.enforcement, ['allowlist_size']))}` : ''} · grace ${numStr(brGraceMin(data))}m</span>` : null}
+          </div>
+          <button class="ml-auto text-[10px] text-zinc-500 hover:text-zinc-200" onClick=${() => reload?.()}>refresh</button>
+        </div>
+        ${loading && !data
+          ? html`<${SkelTable} heads=${['org', 'name', 'balance', 'running', 'negative for', '']} cols=${[{ w: 140, cls: 'font-mono' }, { w: 140 }, { w: 70, num: true }, { w: 50, num: true }, { w: 110 }, { type: 'btns', n: 1, cls: 'text-right' }]} n=${6} />`
+          : err
+            ? html`<div class="p-4 text-red-400 text-xs">${err} · blast radius unavailable (platform admin only).</div>`
+            : rows.length === 0
+              ? html`<div class="p-6 text-center text-xs text-zinc-500">
+                  no orgs would be blocked right now${brOrgsBlocked(data) == null ? ' (or this control plane does not report the list yet)' : ''}.
+                </div>`
+              : html`<div class="overflow-x-auto"><table class="w-full text-xs data-table">
+                  <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+                    <th>org</th><th>name</th><th>balance</th><th>running</th><th>negative for</th><th></th>
+                  </tr></thead>
+                  <tbody class="divide-y divide-zinc-900">${rows.map((o, i) => html`
+                    <tr key=${brOrgId(o) || i}>
+                      <td class="font-mono text-zinc-300">${brOrgId(o) || '—'}</td>
+                      <td class="text-zinc-200">
+                        ${o.name || '—'}
+                        ${o.no_credit_account === true ? html`<span class="badge b-mut ml-1.5" title="no credit_accounts row, reads as $0">no account</span>` : null}
+                        ${o.auto_topup_enabled === true ? html`<span class="badge b-run ml-1.5" title="auto top-up is on for this org">auto</span>` : null}
+                      </td>
+                      <td class=${'tabular-nums ' + ((brBalUsd(o) ?? 0) < 0 ? 'text-red-400' : 'text-zinc-300')}>${usdStr(brBalUsd(o))}</td>
+                      <td class="tabular-nums text-zinc-400">${numStr(brRunning(o))}</td>
+                      <td class="text-zinc-500">
+                        ${o.negative_since ? ageStr(o.negative_since) : '—'}
+                        ${o.past_grace === true ? html`<span class="badge b-err ml-1.5" title="running sandboxes get STOPPED (never deleted) on the next reconciler pass">past grace</span>` : null}
+                      </td>
+                      <td class="text-right">
+                        <button class="text-[11px] text-zinc-400 hover:text-zinc-100 border border-zinc-800 px-2 py-0.5"
+                          onClick=${() => select(brOrgId(o))}>credits</button>
+                      </td>
+                    </tr>`)}
+                  </tbody></table>
+                  ${data?.would_block_truncated === true ? html`<div class="px-3 py-2 text-[10px] text-zinc-600 border-t border-zinc-900">
+                    list capped at ${numStr(brNum(data, ['limit']))} rows · the counts above cover every org
+                  </div>` : null}
+                </div>`}
+      </div>
+
+      <!-- per-org credit adjustment -->
+      <div class="frame p-3">
+        <div class="text-[11px] uppercase tracking-wider text-zinc-500 mb-2">adjust credits</div>
+        <div class="flex flex-wrap items-end gap-2">
+          <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">org id</div>
+            <input value=${orgId} placeholder="org_…" spellcheck=${false}
+              class="input font-mono" style=${{ width: '16rem' }}
+              onInput=${e => setOrgId(e.target.value)}
+              onBlur=${() => loadOrg(String(orgId).trim())} />
+          </div>
+          <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">amount usd</div>
+            <input type="number" step="any" value=${amount} placeholder="25"
+              class="input tabular-nums" style=${{ width: '8rem' }}
+              onInput=${e => setAmount(e.target.value)} />
+          </div>
+          <div class="flex-1" style=${{ minWidth: '14rem' }}>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 mb-1">reason (required)</div>
+            <input value=${reason} placeholder="goodwill credit · incident 2026-07-25"
+              class="input" style=${{ width: '100%' }}
+              onInput=${e => setReason(e.target.value)} />
+          </div>
+          <button class="btn-secondary" disabled=${saving} onClick=${submit}>
+            ${saving ? 'applying…' : 'apply'}
+          </button>
+        </div>
+        <div class="text-[10px] text-zinc-600 mt-2">positive grants, negative deducts · audited · the balance changes immediately</div>
+
+        ${acctErr && html`<div class="mt-3 text-xs text-red-400">${acctErr}</div>`}
+        ${acct && html`
+          <div class="mt-3 border-t border-zinc-900 pt-3">
+            <div class="flex flex-wrap items-baseline gap-3">
+              <div class="text-[10px] uppercase tracking-wider text-zinc-500">balance</div>
+              <div class=${'text-lg tabular-nums ' + ((balUsd ?? 0) < 0 ? 'text-red-400' : 'text-zinc-100')}>${usdStr(balUsd)}</div>
+              ${acct.org?.name ? html`<div class="text-[11px] text-zinc-400">${acct.org.name}</div>` : null}
+              ${acct.org?.internal === true ? html`<span class="badge b-mut" title="internal orgs are exempt from enforcement">internal</span>` : null}
+              ${acct.negative_since && html`<div class="text-[10px] text-red-400">
+                negative for ${ageStr(acct.negative_since)}${acct.grace_deadline ? ` · stops at ${timeStr(acct.grace_deadline)} UTC` : ''}
+              </div>`}
+              ${acct.enforcement && html`<div class="text-[10px] text-zinc-500">
+                enforcement ${acct.enforcement.live_for_org ? 'LIVE for this org' : (acct.enforcement.flag_on ? 'flag on, not in scope for this org' : 'off fleet-wide')}
+              </div>`}
+              ${acct.auto_topup?.enabled === true ? html`<span class="badge b-run" title=${'threshold $' + (acct.auto_topup.threshold_usd ?? '?') + ' · amount $' + (acct.auto_topup.amount_usd ?? '?')}>auto top-up on</span>` : null}
+              ${acct.auto_topup?.suspended_reason ? html`<span class="badge b-err" title=${String(acct.auto_topup.suspended_reason)}>top-up paused</span>` : null}
+            </div>
+            ${ledger.length === 0
+              ? html`<div class="text-xs text-zinc-500 mt-2">no ledger rows for this org yet.</div>`
+              : html`<table class="w-full text-xs data-table mt-2">
+                  <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+                    <th>when</th><th>type</th><th>amount</th><th>reason</th>
+                  </tr></thead>
+                  <tbody class="divide-y divide-zinc-900">${ledger.slice(0, 15).map((r, i) => {
+                    const amt = brNum(r, ['amount_usd', 'amountUsd']) ?? (brNum(r, ['amount_micros', 'amountMicros']) == null ? null : brNum(r, ['amount_micros', 'amountMicros']) / 1_000_000);
+                    return html`<tr key=${r.id || i}>
+                      <td class="text-zinc-500 whitespace-nowrap">${r.created_at || r.createdAt ? ageStr(r.created_at || r.createdAt) + ' ago' : '—'}</td>
+                      <td class="text-zinc-400">${r.type || r.kind || '—'}</td>
+                      <td class=${'tabular-nums ' + ((amt ?? 0) < 0 ? 'text-zinc-300' : 'text-emerald-300')}>${usdStr(amt, 4)}</td>
+                      <td class="text-zinc-500">${r.reason || r.description || '—'}</td>
+                    </tr>`;
+                  })}</tbody></table>`}
+          </div>`}
+      </div>
     </div>`;
 };
 
@@ -3059,6 +3424,7 @@ const NAV = [
     { id: 'tiers',     label: 'tiers · limits' },
     { id: 'flags',     label: 'flags' },
     { id: 'billing',   label: 'billing' },
+    { id: 'credits',   label: 'credits · enforcement' },
   ] },
   { id: 'observability', label: 'observability', icon: ClipboardList, subs: [
     { id: 'commands',  label: 'commands' },
@@ -3118,6 +3484,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'tiers')   return html`<${Card} title="orgs · tiers + per-org limits"><${OrgTiersView} token=${token} /><//>`;
         if (activeSub === 'flags')   return html`<${Card} title="orgs · billing + feature flags"><${OrgsView} token=${token} /><//>`;
         if (activeSub === 'billing') return html`<${Card} title="billing · per-org usage, last 24h"><${BillingView} token=${token} /><//>`;
+        if (activeSub === 'credits') return html`<${Card} title="credits · enforcement blast radius + per-org adjustments"><${BillingCreditsView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'observability':
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
