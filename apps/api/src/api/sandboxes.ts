@@ -3404,13 +3404,22 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the residual on a later cycle — so it is logged, not swallowed, and the
     // delete itself still succeeds.
     try {
+      // Pool VMs are the platform's own pre-warmed sandboxes, owned by the builder
+      // org. The sampler and the reconciler's close-out both skip them, so the
+      // delete flush has to as well or deleting one books up to MAX_SAMPLE_SECS
+      // against our own internal org. Nobody real is billed either way; this just
+      // keeps the internal ledger free of noise. The watermark is still CLOSED, so
+      // no later cycle can pick the sandbox up.
+      const isPoolVm = String((sbx.metadata as any)?.pool ?? '') === 'true'
+        || sbx.orgId === BUILDER_ORG_ID;
       const flush = await finalizeInterval({
         spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
                 cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
         // A non-running box with no stopped_at has no honest interval end; bill
         // nothing rather than inventing now() (that was the original over-bill).
-        endAt: endAt ?? new Date(0),
-        computeUntil: wasCompute,
+        // A pool VM gets the same treatment: close the meter, bill nothing.
+        endAt: isPoolVm ? new Date(0) : (endAt ?? new Date(0)),
+        computeUntil: isPoolVm ? false : wasCompute,
         terminal: true,
       });
       if (flush.billed) {
