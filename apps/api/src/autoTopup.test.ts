@@ -532,9 +532,15 @@ test('a TRANSIENT network error → failed WITHOUT suspending, so the next windo
     throw e;
   };
   await sweepAutoTopups();
-  expect(state.suspendCalls).toHaveLength(0);             // the whole point
+  expect(state.suspendCalls).toHaveLength(0);             // still must not suspend
   const all = state.queries.map((q: any) => q.sql).join('\n');
-  expect(all).toContain("SET state = 'failed'");
+  // NOT 'failed'. A connection error means we never learned whether the
+  // PaymentIntent succeeded. Marking it failed released the one-in-flight slot AND
+  // hid the row from reapStaleAttempts (which scans pending/processing only), so
+  // the next sweep charged the same shortfall again under a fresh Stripe
+  // idempotency key that Stripe cannot collapse. The slot stays claimed instead.
+  expect(all).toContain("SET state = 'processing'");
+  expect(all).not.toContain("SET state = 'failed'");
 });
 
 test('a transient DECLINE (processing_error) does NOT suspend either', async () => {

@@ -263,7 +263,16 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // text with no FK, and "which token did this" is the auditable fact).
     const actorId = (auth.userId as string | undefined) ?? `admin_token:${auth.apiKeyId ?? 'env'}`;
     const generatedKey = !body.idempotency_key;
-    const idempotencyKey = body.idempotency_key ?? `admin:${ulid()}`;
+    // ALWAYS namespace a caller-supplied key. credit_ledger.idempotency_key is
+    // UNIQUE globally, not per org, so an unprefixed admin key could collide with
+    // (and pre-burn) a key this system reserves for itself: typing `evt:<id>` or
+    // `refund:<id>` would silently swallow the matching Stripe grant or clawback
+    // when it later arrives. Prefixing confines admin keys to their own org's
+    // namespace and makes the ledger row self-describing.
+    // Strip a caller-supplied `admin:` prefix first, so a key that already looks
+    // namespaced does not become admin:<org>:admin:<key>.
+    const rawKey = body.idempotency_key?.replace(/^admin:/, '');
+    const idempotencyKey = `admin:${orgId}:${rawKey || ulid()}`;
 
     let res: Awaited<ReturnType<typeof applyCreditAdjustment>>;
     try {

@@ -123,10 +123,13 @@ dbTest('a credit applies once and lands in the ledger typed, reasoned and attrib
   expect(status).toBe(200);
   expect(body.applied).toBe(true);
   expect(body.balance_usd).toBe(5);
-  expect(body.idempotency_key).toBe('admin:test-credit-1');
+  // The stored key is namespaced per org: credit_ledger.idempotency_key is UNIQUE
+  // globally, so an unprefixed admin key could pre-burn one this system reserves
+  // (e.g. evt:<id>) and silently swallow the matching Stripe grant.
+  expect(body.idempotency_key).toBe(`admin:${ORG}:test-credit-1`);
   expect(await balanceOf(ORG)).toBe(5_000_000);
 
-  const [row] = await pg!`SELECT * FROM credit_ledger WHERE idempotency_key = 'admin:test-credit-1'`;
+  const [row] = await pg!`SELECT * FROM credit_ledger WHERE idempotency_key = ${'admin:' + ORG + ':test-credit-1'}`;
   expect(row.type).toBe('admin_adjustment');       // NEVER 'usage' — this is not consumption
   expect(Number(row.amount_micros)).toBe(5_000_000);
   expect(Number(row.balance_after_micros)).toBe(5_000_000);
@@ -146,7 +149,7 @@ dbTest('REPLAYING the same idempotency key does not move the balance again', asy
     expect(body.balance_usd).toBe(5);
   }
   expect(await balanceOf(ORG)).toBe(before);
-  const rows = await pg!`SELECT count(*)::int AS n FROM credit_ledger WHERE idempotency_key = 'admin:test-credit-1'`;
+  const rows = await pg!`SELECT count(*)::int AS n FROM credit_ledger WHERE idempotency_key = ${'admin:' + ORG + ':test-credit-1'}`;
   expect(rows[0].n).toBe(1);                       // one ledger row, not four
 });
 

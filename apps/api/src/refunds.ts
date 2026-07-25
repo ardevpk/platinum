@@ -87,6 +87,7 @@ export async function resolveOrgForCharge(args: {
   let { chargeId, paymentIntentId } = args;
   let customerId: string | null = null;
   let orgId: string | null = null;
+  let metaOrgId: string | null = null;   // hand-typed, last resort only
   let via = '';
 
   // 1) The charge carries the PI + customer, and is the only handle a
@@ -96,8 +97,12 @@ export async function resolveOrgForCharge(args: {
       const ch: any = await getStripe().charges.retrieve(chargeId);
       paymentIntentId = paymentIntentId ?? (isPi(ch?.payment_intent) ? ch.payment_intent : idOf(ch?.payment_intent));
       customerId = customerId ?? idOf(ch?.customer);
-      if (!orgId && typeof ch?.metadata?.org_id === 'string' && ch.metadata.org_id) {
-        orgId = ch.metadata.org_id; via = 'charge.metadata.org_id';
+      // NOTE: charge.metadata.org_id is deliberately NOT consulted here. It is
+      // hand-typed by whoever issues a dashboard refund, so a typo would debit an
+      // innocent tenant. It is the LAST resort, applied far below, only after the
+      // authoritative billing_orders / credit_ledger chain has failed.
+      if (typeof ch?.metadata?.org_id === 'string' && ch.metadata.org_id) {
+        metaOrgId = ch.metadata.org_id;
       }
     } catch (e: any) {
       console.warn(`[refunds] charge retrieve ${chargeId} failed: ${e?.message ?? e}`);
@@ -163,6 +168,19 @@ export async function resolveOrgForCharge(args: {
   if (!orgId) {
     const direct = args.metadata?.org_id;
     if (typeof direct === 'string' && direct) { orgId = direct; via = 'metadata.org_id (fallback)'; }
+  }
+  // 6b) Absolute last resort: org_id typed onto the CHARGE. Ranked below every
+  // authoritative path on purpose — this is the field a human fills in when
+  // refunding from the Stripe dashboard, so a typo here would debit an innocent
+  // tenant. Audited whenever it is what we had to fall back on.
+  if (!orgId && metaOrgId) {
+    orgId = metaOrgId; via = 'charge.metadata.org_id (last resort)';
+    await billingAudit({
+      orgId, action: 'billing.attribution_by_charge_metadata', resourceType: 'charge',
+      resourceId: chargeId ?? paymentIntentId,
+      metadata: { what: args.what, charge: chargeId, payment_intent: paymentIntentId },
+      status: 'error',
+    });
   }
 
   if (!orgId) {
@@ -234,9 +252,33 @@ export async function handleRefund(event: any): Promise<void> {
     what: `refund ${refundId}`,
   });
 
+  // CLAMP to what this payment actually granted. Two proven ways an unclamped
+  // clawback corrupts the ledger:
+  //   - a BONUS pack grants charge x 1.2 but the refund returns only the cash, so
+  //     a full refund left the customer holding the bonus as free credit;
+  //   - a charge that granted NOTHING (the old int4 ceiling, or unusable metadata)
+  //     could still be refunded, driving the balance negative and getting the org's
+  //     sandboxes stopped by the reaper for money they never received.
+  // Refunding more than was granted is always a bug, never a legitimate operation.
+  const granted = await grantedMicrosFor(res.paymentIntentId, res.orgId);
+  const clawback = Math.min(amountMicros, Math.max(0, granted));
+  if (clawback <= 0) {
+    console.warn(`[refunds] ${refundId}: nothing to claw back (granted=${granted}µ$ for pi=${res.paymentIntentId}) — auditing only`);
+    await billingAudit({
+      orgId: res.orgId, action: 'billing.refund_nothing_granted', resourceType: 'refund',
+      resourceId: refundId,
+      metadata: { refundMicros: amountMicros, grantedMicros: granted, paymentIntent: res.paymentIntentId, event: event.id },
+      status: 'error',
+    });
+    return;
+  }
+  if (clawback < amountMicros) {
+    console.warn(`[refunds] ${refundId}: clamped clawback ${amountMicros} -> ${clawback}µ$ (granted=${granted}µ$)`);
+  }
+
   const adj = await applyCreditAdjustment({
     orgId: res.orgId,
-    amountMicros: -amountMicros,                             // NEGATIVE — a clawback
+    amountMicros: -clawback,                                 // NEGATIVE — a clawback
     type: 'refund',
     // The REFUND id, not the event id: refund.created and refund.updated are two
     // events for one refund and must not claw back twice.
@@ -319,6 +361,28 @@ export async function handleDisputeFundsReinstated(event: any): Promise<void> {
 }
 
 async function applyDisputeAdjustment(event: any, kind: 'withdrawn' | 'reinstated'): Promise<void> {
+  // A reinstatement REVERSES a withdrawal, so it may only credit when this dispute
+  // actually withdrew funds first. Stripe should never send a lone reinstate, but
+  // an unmatched one (redelivery of an old event, a hand-fired test, a dispute
+  // whose withdrawal we failed to record) would otherwise mint credit from nothing.
+  // Checked against the ledger, which is the same place the withdrawal is recorded.
+  if (kind === 'reinstated') {
+    const d0 = event?.data?.object ?? {};
+    if (d0.id) {
+      const prior = await db.execute(sql`
+        SELECT 1 FROM credit_ledger WHERE idempotency_key = ${'dispute:' + d0.id + ':withdrawn'} LIMIT 1
+      `) as any[];
+      if (prior.length === 0) {
+        console.warn(`[refunds] dispute ${d0.id} reinstated with no recorded withdrawal — refusing to credit`);
+        await billingAudit({
+          orgId: null, action: 'billing.dispute_reinstate_unmatched', resourceType: 'dispute',
+          resourceId: d0.id, metadata: { event: event.id }, status: 'error',
+        });
+        return;
+      }
+    }
+  }
+
   const d = event?.data?.object ?? {};
   const disputeId: string | undefined = d.id;
   if (!disputeId) return;
@@ -412,4 +476,22 @@ export async function handleDisputeClosed(event: any): Promise<void> {
     status: d.status === 'won' ? 'ok' : 'error',
   });
   console.warn(`[refunds] dispute CLOSED ${d.id} status=${d.status} org=${orgId ?? 'unresolved'}`);
+}
+
+
+/**
+ * Total µ$ this payment actually granted the org, net of clawbacks already applied.
+ * Reads credit_ledger rather than the order, so it stays correct for the legacy
+ * no-order path and for a payment that was partially refunded already.
+ */
+async function grantedMicrosFor(paymentIntentId: string | null, orgId: string): Promise<number> {
+  if (!paymentIntentId) return 0;
+  const rows = await db.execute(sql`
+    SELECT COALESCE(SUM(amount_micros), 0) AS net
+      FROM credit_ledger
+     WHERE org_id = ${orgId}
+       AND external_ref = ${paymentIntentId}
+       AND type IN ('purchase', 'topup', 'refund', 'dispute')
+  `) as any[];
+  return Math.max(0, Number(rows[0]?.net ?? 0));
 }

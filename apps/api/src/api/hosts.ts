@@ -1298,12 +1298,16 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // makes this a no-op), and a 'failed-start' box is not terminal — it can
           // still be resized or restarted.
           if (u.state === 'stopped' && sbx) {
-            const { finalizeInterval } = await import('../billingFinalize');
+            const { finalizeInterval, isComputeState } = await import('../billingFinalize');
             finalizeInterval({
               spec: { sandboxId: sbx.id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
                       cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
               endAt: stoppedAt,
-              computeUntil: true,
+              // Pre-transition state, read BEFORE the UPDATE. A failed
+              // sandbox.resize_boot is rewritten from 'failed-start' to 'stopped'
+              // upstream, and /resize only accepts an already-stopped box, so an
+              // unconditional true billed phantom cpu+ram for a box never running.
+              computeUntil: isComputeState(sbx.state),
               terminal: false,
             }).catch((e: any) => console.warn(`[billing] stop flush failed for ${sbx.id}: ${e?.message ?? e}`));
           }

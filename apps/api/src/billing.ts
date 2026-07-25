@@ -27,6 +27,7 @@ import { evaluateUserSpendLimits } from './userSpendLimits';
 import { sweepAutoTopups } from './autoTopup';
 import { sweepBalanceNotifications } from './billingNotify';
 import { expireStaleOrders } from './billingOrders';
+import { isComputeState } from './billingFinalize';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
@@ -201,8 +202,10 @@ export type SampleCandidate = {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
-  /** MAX(ts) of this sandbox's own billing rows, or null when it has none. */
+  /** billed_through: everything before this is billed for COMPUTE. */
   anchorMs: number | null;
+  /** storage_billed_through: tracked separately, since a stopped rootfs accrues. */
+  storageAnchorMs?: number | null;
   createdAtMs: number;
   startedAtMs: number | null;
 };
@@ -269,7 +272,11 @@ export function buildSampleRows(
   let capped = false;
   const common = { orgId: c.orgId, sandboxId: c.id, userId: c.userId ?? null };
 
-  if (c.state === 'running') {
+  // 'stopping' bills compute too: the guest is alive until the host confirms, and
+  // prod has had rows wedged there for ~11h. This MUST agree with
+  // billingFinalize's COMPUTE_STATES, or the sampler and the flushes disagree
+  // about who owns those seconds.
+  if (isComputeState(c.state)) {
     const secs = computeSampleSecs({
       sampledAtMs, anchorMs: c.anchorMs, createdAtMs: c.createdAtMs,
       startedAtMs: c.startedAtMs, kind: 'compute',
@@ -290,8 +297,12 @@ export function buildSampleRows(
   }
 
   if (billStorage && num(c.diskGb) > 0) {
+    // Storage has its OWN watermark. Feeding it the COMPUTE anchor re-billed the
+    // whole span since the last compute sample every cycle for a stopped box,
+    // because no compute row is built then, so the compute watermark never moves.
+    // Steady state was a 15x over-bill on stopped storage.
     const secs = computeSampleSecs({
-      sampledAtMs, anchorMs: c.anchorMs, createdAtMs: c.createdAtMs,
+      sampledAtMs, anchorMs: c.storageAnchorMs ?? c.anchorMs, createdAtMs: c.createdAtMs,
       startedAtMs: c.startedAtMs, kind: 'storage',
     });
     if (secs >= MAX_SAMPLE_SECS) capped = true;
@@ -361,7 +372,7 @@ export async function sampleUptime(): Promise<void> {
         FROM ${sandboxes} s
         JOIN sandbox_billing_watermark w
           ON w.sandbox_id = s.id AND w.finalized_at IS NULL
-       WHERE s.state ${billStorage ? sql`IN ('running', 'stopped')` : sql`= 'running'`}
+       WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped')` : sql`IN ('running', 'stopping')`}
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
          AND s.id > ${cursor}
@@ -387,6 +398,7 @@ export async function sampleUptime(): Promise<void> {
         state: r.state,
         cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb,
         anchorMs: r.anchor_ts ? new Date(r.anchor_ts).getTime() : null,
+        storageAnchorMs: r.storage_anchor_ts ? new Date(r.storage_anchor_ts).getTime() : null,
         createdAtMs: new Date(r.created_at).getTime(),
         startedAtMs: r.started_at ? new Date(r.started_at).getTime() : null,
       }, { sampledAtMs: new Date(r.sampled_at).getTime(), prices, billStorage });
@@ -420,9 +432,24 @@ export async function sampleUptime(): Promise<void> {
         // delete flush that ran in between) loses and its interval is simply not
         // written twice. Rows are inserted for the winners ONLY.
         await db.transaction(async (tx) => {
-          const values = claims
-            .map((c) => `(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz)`)
-            .join(',');
+          // Build per sandbox so ONE unexpected literal defers ONE sandbox instead of
+          // aborting the whole batch. lit() throws by design (it refuses to escape
+          // rather than risk an injection), and timestamptz text rendering depends
+          // on the session DateStyle, so a single odd row must not stop the fleet
+          // from being billed this cycle and every cycle after.
+          const usable: typeof claims = [];
+          const parts: string[] = [];
+          for (const c of claims) {
+            try {
+              parts.push(`(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz)`);
+              usable.push(c);
+            } catch (e: any) {
+              console.warn(`[billing] skipping ${c.id} this cycle: ${e.message}`);
+            }
+          }
+          if (parts.length === 0) return;
+          claims.length = 0; claims.push(...usable);
+          const values = parts.join(',');
           const won = await tx.execute(sql`
             UPDATE sandbox_billing_watermark w
                SET billed_through = GREATEST(w.billed_through, v.next),

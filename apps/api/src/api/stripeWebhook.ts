@@ -48,7 +48,11 @@ export const MAX_WEBHOOK_BYTES = 1_048_576;
 // same event will never succeed. Return 200 so Stripe stops hammering; log +
 // audit so an operator sees it. Everything else (connection, deadlock, timeout,
 // unknown) rethrows → Hono onError → 500 → Stripe retries.
-const PERMANENT_PG_CODES = new Set(['23503', '22003', '22P02', '22001']);
+// 22003 (numeric out of range) is deliberately NOT here. It signals an
+// arithmetic/typing BUG on our side, not an unprocessable payload, and acking it
+// 200 meant a real payment was swallowed with no retry and no credit. Let Stripe
+// redeliver so a fix within the 72h ladder still lands the grant.
+const PERMANENT_PG_CODES = new Set(['23503', '22P02', '22001']);
 function isPermanent(err: any): boolean {
   // An unattributable clawback is explicitly NOT permanent — the whole point is
   // that Stripe retries until the purchase grant it reverses has landed.
@@ -232,8 +236,13 @@ async function grantFromCheckoutSession(event: any): Promise<void> {
   const sane = Number.isSafeInteger(creditMicros) && creditMicros > 0;
   // Loose ceiling relative to what Stripe actually collected. No real pack bonus
   // comes close to 10×; a value that does is corruption, not generosity.
-  const withinCeiling = !Number.isFinite(amountTotal) || amountTotal <= 0
-    || creditMicros <= amountTotal * 10_000 * 10;
+  // FAIL CLOSED. The old form short-circuited to "within ceiling" whenever
+  // amount_total was absent, zero or non-finite, so a $0 session could grant an
+  // arbitrary credit_micros straight out of attacker-adjacent metadata. On this
+  // legacy branch there is no order to validate against, so an unknown amount is
+  // exactly when we must refuse, not when we should wave it through.
+  const withinCeiling = Number.isFinite(amountTotal) && amountTotal > 0
+    && creditMicros <= amountTotal * 10_000 * 10;
   if (!orgId || !sane || !withinCeiling) {
     console.error(
       `[stripe] ${event.type} session=${s.id} has NO order row and unusable metadata ` +

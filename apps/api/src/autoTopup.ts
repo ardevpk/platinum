@@ -499,6 +499,28 @@ async function handleChargeError(orgId: string, attemptId: string, cardId: strin
     return;
   }
 
+  // UNKNOWN OUTCOME. A connection error or timeout means we never learned whether
+  // the PaymentIntent succeeded, and it very well may have. Recording it as
+  // 'failed' released the one-in-flight slot AND put the row outside
+  // reapStaleAttempts' scan (which only sees pending/processing), so nothing could
+  // ever reconcile it. The next sweep then charged the same shortfall again under a
+  // FRESH Stripe idempotency key, which Stripe cannot collapse: the customer paid
+  // twice for one top-up. Keep the slot claimed and let the reaper settle it
+  // against Stripe. Holding a slot is recoverable; double-charging is not.
+  if (type === 'StripeConnectionError' || type === 'StripeAPIError' || code === 'lock_timeout') {
+    await db.execute(sql`
+      UPDATE topup_attempts
+         SET state = 'processing',
+             stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${piId}),
+             failure_code = ${(code || type || 'unknown_outcome').slice(0, 64)},
+             failure_message = ${message},
+             updated_at = now()
+       WHERE id = ${attemptId}
+    `);
+    console.warn(`[topup] org=${orgId} attempt=${attemptId} UNKNOWN OUTCOME (${type || code}) — slot held for reconciliation`);
+    return;
+  }
+
   const transient = TRANSIENT_DECLINES.has(code) || TRANSIENT_DECLINES.has(declineCode);
   const hard = !transient && (HARD_DECLINES.has(code) || HARD_DECLINES.has(declineCode) || type === 'StripeCardError');
   const missing = code === 'resource_missing' || declineCode === 'resource_missing';
