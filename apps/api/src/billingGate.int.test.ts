@@ -7,7 +7,7 @@
 import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
-import { makeOrg, makeCreditAccount } from './test/factories';
+import { makeOrg, makeCreditAccount, cleanupOrg } from './test/factories';
 import { billingEnforcedFor, creditGateBlocked, type GateFlags } from './billingGate';
 
 const ON: GateFlags = { enforced: true, allowlist: null };
@@ -34,7 +34,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
-  for (const id of ALL) await pg`DELETE FROM bauth_organization WHERE id = ${id}`; // cascades accounts/ledger
+  for (const id of ALL) await cleanupOrg(pg, id);
   await pg.end();
 });
 

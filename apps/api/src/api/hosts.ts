@@ -1279,8 +1279,34 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // root cause of the 503 "no capacity" errors under burst load — failed creates
         // kept their cpu/ram allocation forever.
         if (u.state === 'stopped' || u.state === 'deleted' || u.state === 'failed-start') {
-          upd.stoppedAt = new Date();
+          const stoppedAt = new Date();
+          upd.stoppedAt = stoppedAt;
           const [sbx] = await tx.select().from(sandboxes).where(eq(sandboxes.id, u.sandboxId)).limit(1);
+          // RESIDUAL FLUSH. This is the single place every stop funnels through
+          // (user /stop, /pause, auto-stop, the negative-balance reaper, drain), so
+          // the interval is closed out here rather than at six separate claim sites.
+          //
+          // Without it, everything since the last 60s sample was simply lost: the
+          // compute base is floored at started_at, which is re-stamped on the next
+          // transition to running, so the pre-stop remainder could never be billed.
+          // That also made a stop/start loop timed just under the tick approach a
+          // $0 compute bill, and the tick phase is discoverable through
+          // GET /v1/sandboxes/:id/usage.
+          //
+          // Compute only for a real running -> stopped transition. 'deleted' was
+          // already closed out by the delete handler (the watermark's finalized_at
+          // makes this a no-op), and a 'failed-start' box is not terminal — it can
+          // still be resized or restarted.
+          if (u.state === 'stopped' && sbx) {
+            const { finalizeInterval } = await import('../billingFinalize');
+            finalizeInterval({
+              spec: { sandboxId: sbx.id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                      cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+              endAt: stoppedAt,
+              computeUntil: true,
+              terminal: false,
+            }).catch((e: any) => console.warn(`[billing] stop flush failed for ${sbx.id}: ${e?.message ?? e}`));
+          }
           if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
           // On delete OR failed-start: detach any attached volumes.
           if (u.state === 'deleted' || u.state === 'failed-start') {
