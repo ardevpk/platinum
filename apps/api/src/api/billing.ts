@@ -671,7 +671,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         const t = thresholdMicros / 1_000_000;
         return err(c, 400, 'bad_request',
           `the target balance must be at least $${minGapUsd} above the threshold ` +
-          `— with a $${t} threshold, target at least $${t + minGapUsd}`);
+          `(with a $${t} threshold, that means $${t + minGapUsd} or higher)`);
       }
       // A 0 threshold means "top up when the balance drops below zero", i.e. only
       // AFTER the spend gate has already started refusing work. Reject it rather
@@ -690,7 +690,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const cards = await listPaymentMethods(auth.orgId);
       if (cards.length === 0) {
         return err(c, 409, 'conflict',
-          'add a payment card before enabling auto top-up — buy credits once and the card is saved for future top-ups');
+          'add a payment card before enabling auto top-up: buy credits once and the card is saved for future top-ups');
       }
       // Point at the org's default card when nothing is selected yet, or when the
       // stored selection no longer resolves to a live card.
