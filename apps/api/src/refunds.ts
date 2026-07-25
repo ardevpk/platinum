@@ -16,6 +16,12 @@
 //   adjustments with DISTINCT idempotency keys. Both can fire for one dispute (a
 //   dispute we win reinstates the funds), so the pair must net to zero — and the
 //   distinct keys are also what stop a redelivered withdrawal from clawing twice.
+//   The withdrawal is credit-denominated and CLAMPED (see below), so the pair can
+//   only still net to zero if the reinstatement REPLAYS the recorded withdrawal
+//   instead of recomputing anything: it reads its own `dispute:<id>:withdrawn`
+//   ledger row and credits exactly that magnitude, to exactly that org. Recompute
+//   it and any input that moved in between (a later refund, an edited pack, a
+//   re-resolved org) makes a won dispute over- or under-credit the customer.
 //
 //   WEBHOOK ORDER IS NOT GUARANTEED. A refund can arrive before the purchase it
 //   reverses. Acking an unresolvable refund would silently drop the clawback
@@ -40,7 +46,10 @@
 //   bonus grants $600. Reversing "the cash" takes $500 and leaves $100 of free
 //   credit behind. The frozen quote (quoted_charge_cents ↔ quoted_credit_micros)
 //   is the exchange rate, so a full refund revokes the whole grant and a partial
-//   one revokes its proportional share.
+//   one revokes its proportional share. A CHARGEBACK IS A CLAWBACK: it runs the
+//   same basis and the same clamp as a refund, because a disputed bonus pack left
+//   the same $100 behind, and because a dispute landing after a partial refund
+//   must not remove credit the refund already removed.
 
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
@@ -511,104 +520,258 @@ export async function handleDisputeFundsReinstated(event: any): Promise<void> {
 }
 
 async function applyDisputeAdjustment(event: any, kind: 'withdrawn' | 'reinstated'): Promise<void> {
-  // A reinstatement REVERSES a withdrawal, so it may only credit when this dispute
-  // actually withdrew funds first. Stripe should never send a lone reinstate, but
-  // an unmatched one (redelivery of an old event, a hand-fired test, a dispute
-  // whose withdrawal we failed to record) would otherwise mint credit from nothing.
-  // Checked against the ledger, which is the same place the withdrawal is recorded.
-  let reinstateOrgId: string | null = null;
-  if (kind === 'reinstated') {
-    const d0 = event?.data?.object ?? {};
-    if (d0.id) {
-      const prior = await db.execute(sql`
-        SELECT org_id FROM credit_ledger WHERE idempotency_key = ${'dispute:' + d0.id + ':withdrawn'} LIMIT 1
-      `) as any[];
-      // The withdrawal row names the org the money actually came OUT of. Crediting
-      // anywhere else would leave the pair failing to net to zero — one tenant
-      // permanently short, another holding credit it never paid for.
-      reinstateOrgId = (prior[0]?.org_id as string | undefined) ?? null;
-      if (prior.length === 0) {
-        console.warn(`[refunds] dispute ${d0.id} reinstated with no recorded withdrawal — refusing to credit`);
-        await billingAudit({
-          orgId: null, action: 'billing.dispute_reinstate_unmatched', resourceType: 'dispute',
-          resourceId: d0.id, metadata: { event: event.id }, status: 'error',
-        });
-        return;
-      }
-    }
-  }
-
   const d = event?.data?.object ?? {};
   const disputeId: string | undefined = d.id;
   if (!disputeId) return;
+  // The two halves are NOT symmetric and must not share a code path. A withdrawal
+  // computes how much CREDIT the disputed cash bought and clamps it; a
+  // reinstatement replays that recorded number back. Deriving both from `d.amount`
+  // is exactly how the pair stops netting to zero.
+  return kind === 'withdrawn'
+    ? withdrawDisputedFunds(event, d, disputeId)
+    : reinstateDisputedFunds(event, d, disputeId);
+}
 
+/**
+ * `charge.dispute.funds_withdrawn` — the money is gone, so the credit it bought
+ * must go too. This is a refund in everything but name, so it runs the SAME
+ * arithmetic: the frozen quote's exchange rate for the basis, and a clamp to what
+ * this payment still has granted.
+ *
+ * The bug this closes: it used to debit `d.amount × 10 000` flat. A $500
+ * chargeback on a pack that granted $600 took $500 and left $100 of free credit —
+ * the identical leak the refund path was fixed for. Unclamped, it also stacked on
+ * top of an earlier partial refund and removed the same credit twice.
+ */
+async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Promise<void> {
   const amountMicros = centsToMicros(d.amount, d.currency, 'dispute');
   if (typeof amountMicros !== 'number') {
-    console.error(`[refunds] REFUSING dispute ${disputeId} (${kind}): ${amountMicros.refuse}`);
+    console.error(`[refunds] REFUSING dispute ${disputeId} (withdrawn): ${amountMicros.refuse}`);
     await billingAudit({
       orgId: null,
       action: 'billing.dispute_refused',
       resourceType: 'dispute',
       resourceId: disputeId,
-      metadata: { kind, reason: amountMicros.refuse, amount: d.amount, currency: d.currency, event: event.id },
+      metadata: { kind: 'withdrawn', reason: amountMicros.refuse, amount: d.amount, currency: d.currency, event: event.id },
       status: 'error',
     });
-    return;
+    return;                                                  // permanent — do not retry
   }
 
   const res = await resolveOrgForCharge({
     chargeId: idOf(d.charge),
     paymentIntentId: isPi(d.payment_intent) ? d.payment_intent : idOf(d.payment_intent),
     metadata: d.metadata ?? null,
-    what: `dispute ${disputeId} ${kind}`,
-    // A withdrawal DEBITS: a hand-typed org_id may not pick the victim. A
-    // reinstatement credits, and is additionally pinned to the withdrawal's own org
-    // below, so the weaker chain is acceptable there.
-    allowMetadataFallback: kind !== 'withdrawn',
+    what: `dispute ${disputeId} withdrawn`,
+    // A withdrawal DEBITS: a hand-typed org_id may not pick the victim.
+    allowMetadataFallback: false,
   });
 
-  // The reinstatement follows the money it reverses, never a fresh resolution.
-  const orgId = kind === 'reinstated' ? (reinstateOrgId ?? res.orgId) : res.orgId;
+  // What this payment granted, and what survives the clawbacks already applied to
+  // it — a partial refund yesterday is already gone and cannot be taken again.
+  const { net: granted, gross } = await grantedMicrosFor(res);
+  const basis = clawbackBasisMicros({
+    refundCents: d.amount as number,
+    refundMicros: amountMicros,
+    order: res.order,
+    grossGranted: gross,
+    chargeAmountCents: res.chargeAmountCents,
+  });
+  const clawback = Math.min(basis.micros, Math.max(0, granted));
 
-  const signed = kind === 'withdrawn' ? -amountMicros : amountMicros;
+  if (clawback <= 0) {
+    // A redelivery AFTER the withdrawal landed reaches here too (the payment is
+    // already net zero) and is not an anomaly — don't cry wolf in the audit log.
+    if (await alreadyApplied(`dispute:${disputeId}:withdrawn`)) {
+      console.log(`[refunds] dispute ${disputeId}: withdrawal already applied — redelivery, nothing to do`);
+      return;
+    }
+    console.warn(
+      `[refunds] dispute ${disputeId}: nothing to claw back (net granted=${granted}µ$ for ` +
+      `pi=${res.paymentIntentId} session=${res.sessionId} order=${res.orderId}) — auditing only`,
+    );
+    if (res.orderId) await markOrderState(res.orderId, 'disputed');
+    await billingAudit({
+      orgId: res.orgId, action: 'billing.dispute_nothing_granted', resourceType: 'dispute',
+      resourceId: disputeId,
+      metadata: {
+        disputeMicros: amountMicros, grantedMicros: granted, grossGrantedMicros: gross,
+        paymentIntent: res.paymentIntentId, session: res.sessionId, orderId: res.orderId,
+        event: event.id,
+      },
+      status: 'error',
+    });
+    return;
+  }
+  if (clawback !== amountMicros) {
+    console.warn(
+      `[refunds] dispute ${disputeId}: cash ${amountMicros}µ$ → clawback ${clawback}µ$ ` +
+      `(basis=${basis.micros}µ$ via ${basis.via}, net granted=${granted}µ$)`,
+    );
+  }
+
   const adj = await applyCreditAdjustment({
-    orgId,
-    amountMicros: signed,
+    orgId: res.orgId,
+    amountMicros: -clawback,                                 // NEGATIVE — a clawback
     type: 'dispute',
     // DISTINCT per half. Same key for both would make the reinstatement a silent
-    // no-op and leave the customer permanently short.
-    idempotencyKey: `dispute:${disputeId}:${kind}`,
+    // no-op and leave the customer permanently short. It is also what makes a
+    // redelivered withdrawal a no-op instead of a second debit.
+    idempotencyKey: `dispute:${disputeId}:withdrawn`,
     externalRef: disputeId,
-    description: kind === 'withdrawn' ? 'Chargeback' : 'Chargeback reversed',
+    description: 'Chargeback',
     actorType: 'stripe',
     reason: typeof d.reason === 'string' ? d.reason : undefined,
     metadata: {
-      dispute: disputeId, kind, charge: idOf(d.charge), payment_intent: res.paymentIntentId,
+      dispute: disputeId, kind: 'withdrawn', charge: idOf(d.charge),
+      // Both halves of the payment's identity. grantedMicrosFor() reads these back,
+      // so a later refund of the same payment sees this chargeback and cannot
+      // reverse the same credit a second time — and so the reinstatement below can
+      // carry the identity forward without re-deriving it from Stripe.
+      payment_intent: res.paymentIntentId,
       checkout_session: res.sessionId,
-      order_id: res.orderId, amount_cents: d.amount, source_event: event.type, event_id: event.id,
-      resolved_via: kind === 'reinstated' && reinstateOrgId ? 'dispute.withdrawal_row' : res.via,
+      order_id: res.orderId,
+      amount_cents: d.amount,
+      clawback_micros: clawback,
+      clawback_basis: basis.via,
+      source_event: event.type, event_id: event.id,
+      resolved_via: res.via,
     },
   });
 
-  if (res.orderId) {
-    // A reinstatement leaves the order 'disputed' rather than pretending it was
-    // never disputed — the ledger already nets to zero and the history stays true.
-    await markOrderState(res.orderId, 'disputed');
-  }
+  if (res.orderId) await markOrderState(res.orderId, 'disputed');
 
   await billingAudit({
-    orgId,
-    action: kind === 'withdrawn' ? 'billing.dispute_funds_withdrawn' : 'billing.dispute_funds_reinstated',
+    orgId: res.orgId,
+    action: 'billing.dispute_funds_withdrawn',
     resourceType: 'dispute',
     resourceId: disputeId,
     metadata: {
-      amount_cents: d.amount, applied: adj.applied, balance_micros: adj.balanceMicros,
+      amount_cents: d.amount, clawback_micros: clawback, clawback_basis: basis.via,
+      granted_micros: granted, applied: adj.applied, balance_micros: adj.balanceMicros,
       order_id: res.orderId, resolved_via: res.via, event_id: event.id,
     },
     status: 'error',
   });
   console.warn(
-    `[refunds] dispute ${kind} ${disputeId} org=${orgId} ${signed > 0 ? '+' : ''}${signed}µ$ ` +
+    `[refunds] dispute withdrawn ${disputeId} org=${res.orgId} −${clawback}µ$ (cash ${d.amount}¢) ` +
+    `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
+  );
+}
+
+/**
+ * `charge.dispute.funds_reinstated` — we won; the money came back, so the
+ * customer's credit must too. Without this a won dispute permanently robs them.
+ *
+ * IT REPLAYS, IT DOES NOT RECOMPUTE. The credited amount is read straight off the
+ * `dispute:<id>:withdrawn` ledger row — the one number we know actually left the
+ * account — and never re-derived from `d.amount`, the quote, or the current grant.
+ * That is the only way the pair still nets to EXACTLY zero now that the withdrawal
+ * is credit-denominated and clamped: recomputing would sail past a $500/$600 pack
+ * (crediting the cash), past a clamp that took less than the full basis, and past
+ * any refund that landed in between.
+ *
+ * The same row also names the org the money came OUT of, and carries the payment's
+ * identity forward, so a Stripe lookup that fails months later cannot block the
+ * customer's money from coming back.
+ */
+async function reinstateDisputedFunds(event: any, d: any, disputeId: string): Promise<void> {
+  // A reinstatement REVERSES a withdrawal, so it may only credit when this dispute
+  // actually withdrew funds first. Stripe should never send a lone reinstate, but
+  // an unmatched one (redelivery of an old event, a hand-fired test, a dispute
+  // whose withdrawal was clamped to nothing) would otherwise mint credit from air.
+  const prior = await db.execute(sql`
+    SELECT org_id, amount_micros, metadata
+      FROM credit_ledger WHERE idempotency_key = ${`dispute:${disputeId}:withdrawn`} LIMIT 1
+  `) as any[];
+  const row = prior[0];
+  // The withdrawal is stored NEGATIVE; give back its magnitude, to the microdollar.
+  const reinstateMicros = row ? Math.abs(num(row.amount_micros)) : 0;
+  if (!row || reinstateMicros <= 0) {
+    console.warn(`[refunds] dispute ${disputeId} reinstated with no recorded withdrawal — refusing to credit`);
+    await billingAudit({
+      orgId: (row?.org_id as string | undefined) ?? null,
+      action: 'billing.dispute_reinstate_unmatched', resourceType: 'dispute',
+      resourceId: disputeId, metadata: { event: event.id }, status: 'error',
+    });
+    return;
+  }
+
+  const orgId = row.org_id as string;
+  const priorMeta: Record<string, any> = (row.metadata ?? {}) as Record<string, any>;
+  const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+
+  // Best effort ONLY: the order id for the state transition, and a `via` for the
+  // log. Attribution is allowed to fail here — the withdrawal row already answers
+  // every question that decides money — so a Stripe outage or a deleted session
+  // must not turn "give the customer their credit back" into a permanent retry.
+  let res: Resolution | null = null;
+  try {
+    res = await resolveOrgForCharge({
+      chargeId: idOf(d.charge),
+      paymentIntentId: isPi(d.payment_intent) ? d.payment_intent : idOf(d.payment_intent),
+      metadata: d.metadata ?? null,
+      what: `dispute ${disputeId} reinstated`,
+      // Harmless: the org is pinned to the withdrawal row regardless of what this
+      // returns. Nothing here can redirect the credit.
+      allowMetadataFallback: true,
+    });
+  } catch (e: any) {
+    console.warn(`[refunds] dispute ${disputeId} reinstate: attribution failed (${e?.message ?? e}) — replaying the withdrawal row anyway`);
+  }
+
+  // The payment's identity comes from the withdrawal row first, so the reinstating
+  // row files under the SAME payment. grantedMicrosFor() sums both halves, which is
+  // what makes a won dispute restore the payment's net grant — without it a later
+  // legitimate refund of that payment would find nothing left to claw back.
+  const paymentIntent = str(priorMeta.payment_intent) ?? res?.paymentIntentId ?? null;
+  const checkoutSession = str(priorMeta.checkout_session) ?? res?.sessionId ?? null;
+  const orderId = str(priorMeta.order_id) ?? res?.orderId ?? null;
+
+  const adj = await applyCreditAdjustment({
+    orgId,
+    amountMicros: reinstateMicros,                           // POSITIVE — exactly what left
+    type: 'dispute',
+    idempotencyKey: `dispute:${disputeId}:reinstated`,
+    externalRef: disputeId,
+    description: 'Chargeback reversed',
+    actorType: 'stripe',
+    reason: typeof d.reason === 'string' ? d.reason : undefined,
+    metadata: {
+      dispute: disputeId, kind: 'reinstated', charge: idOf(d.charge),
+      payment_intent: paymentIntent,
+      checkout_session: checkoutSession,
+      order_id: orderId,
+      amount_cents: d.amount,
+      reinstated_micros: reinstateMicros,
+      // The row this replays, so the netting is auditable without arithmetic.
+      withdrawn_micros: num(row.amount_micros),
+      reinstate_basis: 'dispute.withdrawal_row',
+      source_event: event.type, event_id: event.id,
+      resolved_via: 'dispute.withdrawal_row',
+    },
+  });
+
+  // A reinstatement leaves the order 'disputed' rather than pretending it was never
+  // disputed — the ledger already nets to zero and the history stays true.
+  if (orderId) await markOrderState(orderId, 'disputed');
+
+  await billingAudit({
+    orgId,
+    action: 'billing.dispute_funds_reinstated',
+    resourceType: 'dispute',
+    resourceId: disputeId,
+    metadata: {
+      amount_cents: d.amount, reinstated_micros: reinstateMicros,
+      withdrawn_micros: num(row.amount_micros),
+      applied: adj.applied, balance_micros: adj.balanceMicros,
+      order_id: orderId, resolved_via: 'dispute.withdrawal_row', event_id: event.id,
+    },
+    status: 'error',
+  });
+  console.warn(
+    `[refunds] dispute reinstated ${disputeId} org=${orgId} +${reinstateMicros}µ$ ` +
+    `(replaying the ${num(row.amount_micros)}µ$ withdrawal; event claimed ${d.amount}¢) ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$`,
   );
 }
