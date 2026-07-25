@@ -26,6 +26,9 @@ let ORG_NOACCT = '';    // no credit_accounts row → reads as $0
 let ORG_INTERNAL = '';  // metadata.internal='true' → exempt from enforcement
 let ORG_TOMB = '';      // soft-deleted tenant
 let ORG_FUNDED = '';    // positive balance → never in the blast radius
+let ORG_HDR = '';       // isolated target for the Idempotency-Key HEADER tests
+let ORG_XKEY_A = '';    // cross-org key-collision pair
+let ORG_XKEY_B = '';
 
 // Mount the router behind an injectable auth context, mirroring server.ts (which
 // authenticates, then requires role admin|host on /internal/*, then applies
@@ -42,6 +45,10 @@ const admin = appAs(ADMIN);
 
 const post = (app: Hono, path: string, body: unknown) =>
   app.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+// Same as `post`, plus caller-supplied headers — for exercising the
+// Idempotency-Key header path (the body-only `post` above can't reach it).
+const postH = (app: Hono, path: string, body: unknown, headers: Record<string, string>) =>
+  app.request(path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
 const jsonOf = async (r: Response) => ({ status: r.status, body: await r.json() as any });
 
 const balanceOf = async (orgId: string): Promise<number | null> => {
@@ -57,6 +64,9 @@ beforeAll(async () => {
   ORG_INTERNAL = await makeOrg(pg, { internal: true });
   ORG_TOMB = await makeOrg(pg);
   ORG_FUNDED = await makeOrg(pg);
+  ORG_HDR = await makeOrg(pg);
+  ORG_XKEY_A = await makeOrg(pg);
+  ORG_XKEY_B = await makeOrg(pg);
   await pg`INSERT INTO credit_accounts (org_id, balance_micros, updated_at) VALUES (${ORG_FUNDED}, 50000000, now())`;
   await pg`INSERT INTO credit_accounts (org_id, balance_micros, updated_at) VALUES (${ORG_INTERNAL}, 0, now())`;
   await pg`INSERT INTO org_tombstones (org_id, name, deleted_at) VALUES (${ORG_TOMB}, 'gone', now())`;
@@ -64,7 +74,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
-  for (const org of [ORG, ORG_NOACCT, ORG_INTERNAL, ORG_TOMB, ORG_FUNDED]) {
+  for (const org of [ORG, ORG_NOACCT, ORG_INTERNAL, ORG_TOMB, ORG_FUNDED, ORG_HDR, ORG_XKEY_A, ORG_XKEY_B]) {
     // audit_events is NO ACTION on org_id and cleanupOrg doesn't cover it.
     await pg`DELETE FROM audit_events WHERE org_id = ${org}`;
     await cleanupOrg(pg, org);
@@ -177,15 +187,73 @@ dbTest('a clawback may take the balance NEGATIVE — refusing would drop money o
   expect(row.negative_since).not.toBeNull();       // the reaper's grace clock starts
 });
 
-dbTest('an omitted idempotency_key mints admin:<ulid> — deliberately NOT retry-safe', async () => {
-  const body1 = { amount_usd: 1, reason: 'first deliberate grant' };
-  const a = (await jsonOf(await post(admin, `/internal/admin/orgs/${ORG}/credits`, body1))).body;
-  const b = (await jsonOf(await post(admin, `/internal/admin/orgs/${ORG}/credits`, body1))).body;
-  expect(a.applied).toBe(true);
-  expect(b.applied).toBe(true);                    // two distinct adjustments, by design
-  expect(a.idempotency_key).not.toBe(b.idempotency_key);
-  expect(a.idempotency_key.startsWith('admin:')).toBe(true);
-  expect(b.balance_usd).toBe(-5);                  // -7 + 1 + 1
+dbTest('an admin adjustment with NO idempotency_key at all (no header, no body field) is refused — 400, no ledger row', async () => {
+  const before = await balanceOf(ORG);
+  const { status, body } = await jsonOf(await post(admin, `/internal/admin/orgs/${ORG}/credits`,
+    { amount_usd: 1, reason: 'must never land without a key' }));
+  expect(status).toBe(400);
+  expect(String(body.error).toLowerCase()).toContain('idempotency_key');
+  expect(await balanceOf(ORG)).toBe(before);        // balance untouched
+  const rows = await pg!`SELECT count(*)::int AS n FROM credit_ledger
+                          WHERE org_id = ${ORG} AND reason = 'must never land without a key'`;
+  expect(rows[0].n).toBe(0);                        // no ledger row for the rejected call
+});
+
+dbTest('an Idempotency-Key HEADER works exactly like the body field, and is retry-safe', async () => {
+  const key = 'header-credit-1';
+  const first = await jsonOf(await postH(admin, `/internal/admin/orgs/${ORG_HDR}/credits`,
+    { amount_usd: 4, reason: 'granted via header' }, { 'Idempotency-Key': key }));
+  expect(first.status).toBe(200);
+  expect(first.body.applied).toBe(true);
+  expect(first.body.idempotency_key).toBe(`admin:${ORG_HDR}:${key}`);
+  expect(await balanceOf(ORG_HDR)).toBe(4_000_000);
+
+  // Same header, replayed 3×: one write, balance moved once.
+  for (let i = 0; i < 3; i++) {
+    const again = await jsonOf(await postH(admin, `/internal/admin/orgs/${ORG_HDR}/credits`,
+      { amount_usd: 4, reason: 'granted via header' }, { 'Idempotency-Key': key }));
+    expect(again.status).toBe(200);
+    expect(again.body.applied).toBe(false);
+    expect(again.body.message).toContain('already applied');
+  }
+  expect(await balanceOf(ORG_HDR)).toBe(4_000_000);
+  const rows = await pg!`SELECT count(*)::int AS n FROM credit_ledger WHERE idempotency_key = ${`admin:${ORG_HDR}:${key}`}`;
+  expect(rows[0].n).toBe(1);
+});
+
+dbTest('the header wins when a body idempotency_key is ALSO supplied', async () => {
+  const { body } = await jsonOf(await postH(admin, `/internal/admin/orgs/${ORG_HDR}/credits`,
+    { amount_usd: 1, reason: 'header precedence probe', idempotency_key: 'body-supplied-key' },
+    { 'Idempotency-Key': 'header-supplied-key' }));
+  expect(body.idempotency_key).toBe(`admin:${ORG_HDR}:header-supplied-key`);
+});
+
+dbTest('a hostile Idempotency-Key header is refused just like the body field', async () => {
+  const before = await balanceOf(ORG_HDR);
+  const { status } = await jsonOf(await postH(admin, `/internal/admin/orgs/${ORG_HDR}/credits`,
+    { amount_usd: 1, reason: 'probe' }, { 'Idempotency-Key': "a'; drop table--" }));
+  expect(status).toBe(400);
+  expect(await balanceOf(ORG_HDR)).toBe(before);
+});
+
+dbTest('the same raw idempotency_key in two different orgs does not collide', async () => {
+  const key = 'shared-raw-key';
+  const a = await jsonOf(await post(admin, `/internal/admin/orgs/${ORG_XKEY_A}/credits`,
+    { amount_usd: 2, reason: 'org A grant', idempotency_key: key }));
+  const b = await jsonOf(await post(admin, `/internal/admin/orgs/${ORG_XKEY_B}/credits`,
+    { amount_usd: 2, reason: 'org B grant', idempotency_key: key }));
+  expect(a.body.applied).toBe(true);
+  expect(b.body.applied).toBe(true);                // NOT swallowed by the other org's use of the same raw key
+  expect(a.body.idempotency_key).toBe(`admin:${ORG_XKEY_A}:${key}`);
+  expect(b.body.idempotency_key).toBe(`admin:${ORG_XKEY_B}:${key}`);
+  expect(a.body.idempotency_key).not.toBe(b.body.idempotency_key);
+  expect(await balanceOf(ORG_XKEY_A)).toBe(2_000_000);
+  expect(await balanceOf(ORG_XKEY_B)).toBe(2_000_000);
+
+  const rows = await pg!`SELECT org_id FROM credit_ledger
+                          WHERE idempotency_key IN (${a.body.idempotency_key}, ${b.body.idempotency_key})
+                          ORDER BY org_id`;
+  expect(rows.length).toBe(2);                      // two independent ledger rows, not one
 });
 
 dbTest('the adjustment is audited (who, why, how much, and whether it applied)', async () => {
@@ -235,7 +303,7 @@ dbTest('bad amounts are refused: zero, non-numeric, absurd, and sub-µ$', async 
   ];
   for (const [amount_usd, re] of cases) {
     const { status, body } = await jsonOf(await post(admin, `/internal/admin/orgs/${ORG}/credits`,
-      { amount_usd, reason: 'probe' }));
+      { amount_usd, reason: 'probe', idempotency_key: 'bad-amount-probe' }));
     expect(status, `amount_usd=${String(amount_usd)}`).toBe(400);
     expect(String(body.error)).toMatch(re);
   }
@@ -252,7 +320,7 @@ dbTest('an idempotency key with hostile characters is refused', async () => {
 
 dbTest('an unknown org is 404, and no ledger row is created for it', async () => {
   const { status } = await jsonOf(await post(admin, '/internal/admin/orgs/org_nope/credits',
-    { amount_usd: 5, reason: 'probe' }));
+    { amount_usd: 5, reason: 'probe', idempotency_key: 'unknown-org-probe' }));
   expect(status).toBe(404);
   const rows = await pg!`SELECT count(*)::int AS n FROM credit_ledger WHERE org_id = 'org_nope'`;
   expect(rows[0].n).toBe(0);

@@ -43,6 +43,12 @@ function zodMessage(e: any): string {
   return field ? `${field}: ${first.message}` : String(first.message);
 }
 
+// Business-key charset for admin credit adjustments (POST /orgs/:id/credits) —
+// restricted so it stays greppable in the ledger. Shared between the body
+// field (validated by zod at the route) and the `Idempotency-Key` header
+// (which zod never sees, since headers aren't part of the parsed body).
+const IDEMPOTENCY_KEY_RE = /^[A-Za-z0-9:_.\-]{1,200}$/;
+
 export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
@@ -222,14 +228,18 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   // POST /internal/admin/orgs/:id/credits
-  //   body { amount_usd: signed non-zero, reason: required, idempotency_key?, description? }
+  //   header  Idempotency-Key?           (either this or the body field is REQUIRED)
+  //   body    { amount_usd: signed non-zero, reason: required, idempotency_key?, description? }
   //
   // Routes through applyCreditAdjustment so the ledger row and the balance move
   // in ONE transaction and a retry (double-click, ops re-run, a proxy replaying
-  // the POST) collapses instead of paying twice. A caller-supplied key is the
-  // safe way to retry a request whose response was lost; without one we mint
-  // `admin:<ulid>`, which is unique per request and therefore NOT retry-safe by
-  // design — a fresh key means a fresh, deliberate adjustment.
+  // the POST) collapses instead of paying twice — but ONLY if the retry replays
+  // the same key. This endpoint moves money by hand, so the key cannot be
+  // optional: a key used to be minted as `admin:<ulid>` when the caller left it
+  // out, which is unique per REQUEST rather than per intended adjustment — a
+  // retry after a lost response (500, dropped connection, timeout) would then
+  // mint a fresh key and move the balance a second time. Every caller now
+  // supplies a key, via whichever of the two is more convenient for it.
   .post('/orgs/:id/credits', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
@@ -241,14 +251,29 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       amount_usd: z.number().finite().refine((v) => v !== 0, 'amount_usd must be non-zero')
         .refine((v) => Math.abs(v) <= 1_000_000, 'amount_usd must be within ±1,000,000'),
       reason: z.string().trim().min(1, 'reason is required').max(500),
-      // Business key. Restricted charset so it stays greppable in the ledger.
-      idempotency_key: z.string().trim().min(1).max(200)
-        .regex(/^[A-Za-z0-9:_.\-]+$/, 'idempotency_key may only contain A-Z a-z 0-9 : _ . -').optional(),
+      idempotency_key: z.string().trim().regex(IDEMPOTENCY_KEY_RE,
+        'idempotency_key may only contain A-Z a-z 0-9 : _ . - (max 200 chars)').optional(),
       description: z.string().trim().min(1).max(500).optional(),
     });
     let body: z.infer<typeof Body>;
     try { body = Body.parse(await c.req.json()); }
     catch (e: any) { return c.json({ error: zodMessage(e), code: 'bad_request' }, 400); }
+
+    // Header takes precedence when both are given — `Idempotency-Key` is the
+    // conventional home for this (Stripe et al.); the body field exists for
+    // callers where setting a custom header is awkward. Whichever source, it
+    // must pass the same charset/length check: the header bypasses zod above.
+    const headerKey = c.req.header('Idempotency-Key')?.trim();
+    const suppliedKey = headerKey || body.idempotency_key;
+    if (!suppliedKey) {
+      return c.json({
+        error: 'idempotency_key is required: pass an Idempotency-Key header or an idempotency_key body field',
+        code: 'bad_request',
+      }, 400);
+    }
+    if (headerKey && !IDEMPOTENCY_KEY_RE.test(headerKey)) {
+      return c.json({ error: 'Idempotency-Key may only contain A-Z a-z 0-9 : _ . - (max 200 chars)', code: 'bad_request' }, 400);
+    }
 
     const [org] = (await db.execute(sql`SELECT id FROM bauth_organization WHERE id = ${orgId} LIMIT 1`)) as any[];
     if (!org) return c.json({ error: 'org not found', org_id: orgId }, 404);
@@ -262,17 +287,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // credential instead of inventing a user (credit_ledger.actor_id is free
     // text with no FK, and "which token did this" is the auditable fact).
     const actorId = (auth.userId as string | undefined) ?? `admin_token:${auth.apiKeyId ?? 'env'}`;
-    const generatedKey = !body.idempotency_key;
-    // ALWAYS namespace a caller-supplied key. credit_ledger.idempotency_key is
-    // UNIQUE globally, not per org, so an unprefixed admin key could collide with
-    // (and pre-burn) a key this system reserves for itself: typing `evt:<id>` or
-    // `refund:<id>` would silently swallow the matching Stripe grant or clawback
-    // when it later arrives. Prefixing confines admin keys to their own org's
-    // namespace and makes the ledger row self-describing.
-    // Strip a caller-supplied `admin:` prefix first, so a key that already looks
-    // namespaced does not become admin:<org>:admin:<key>.
-    const rawKey = body.idempotency_key?.replace(/^admin:/, '');
-    const idempotencyKey = `admin:${orgId}:${rawKey || ulid()}`;
+    // ALWAYS namespace the supplied key, per-org. credit_ledger.idempotency_key
+    // is UNIQUE globally, not per org, so an unprefixed admin key could collide
+    // with (and pre-burn) a key this system reserves for itself: typing
+    // `evt:<id>` or `refund:<id>` would silently swallow the matching Stripe
+    // grant or clawback when it later arrives — namespacing by org ALSO means
+    // the same raw key in two different orgs is two different ledger keys, not
+    // a collision. Strip a caller-supplied `admin:` prefix first, so a key that
+    // already looks namespaced does not become admin:<org>:admin:<key>.
+    const rawKey = suppliedKey.replace(/^admin:/, '');
+    if (!rawKey) {
+      return c.json({ error: 'idempotency_key must contain characters other than the admin: prefix', code: 'bad_request' }, 400);
+    }
+    const idempotencyKey = `admin:${orgId}:${rawKey}`;
 
     let res: Awaited<ReturnType<typeof applyCreditAdjustment>>;
     try {
@@ -289,7 +316,6 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           admin: true,
           actor_role: auth.role ?? null,
           api_key_id: auth.apiKeyId ?? null,
-          generated_key: generatedKey,
         },
       });
     } catch (e: any) {
@@ -309,7 +335,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       resourceType: 'credit_account', resourceId: orgId, status: 'ok',
       metadata: {
         amount_usd: body.amount_usd, amount_micros: micros, reason: body.reason,
-        idempotency_key: idempotencyKey, generated_key: generatedKey,
+        idempotency_key: idempotencyKey,
         applied: res.applied, ledger_id: res.ledgerId,
         balance_after_usd: res.balanceMicros / 1_000_000,
         actor_id: actorId, actor_role: auth.role ?? null,
