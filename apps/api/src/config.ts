@@ -350,7 +350,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   // Runaway guards. Even with top-up-to-target semantics and the one-in-flight DB
   // index, a pathological usage spike could legitimately re-trigger repeatedly;
   // these bound the blast radius in money and in attempts per day.
-  'billing.auto_topup_daily_cap_usd': { type: 'number', default: 500, min: 0, max: 1000000, category: 'billing', description: 'Maximum total auto top-up charged to one org in a rolling 24h. 0 = no cap. Exceeding it suspends auto top-up for that org until an owner re-enables it.' },
+  'billing.auto_topup_daily_cap_usd': { type: 'number', default: 2000, min: 0, max: 1000000, category: 'billing', description: 'Maximum total auto top-up charged to one org in a rolling 24h. 0 = no cap. Charges are CLAMPED to the remaining headroom; auto top-up is suspended only once the headroom cannot fund a minimum top-up. Keep this >= billing.auto_topup_max_amount_usd, or an org configuring the max amount can never top up at all.' },
   'billing.auto_topup_max_attempts_per_day': { type: 'number', default: 6, min: 1, max: 100, category: 'billing', description: 'Maximum auto top-up ATTEMPTS (successful or not) per org in a rolling 24h.' },
   'billing.auto_topup_cooldown_minutes': { type: 'number', default: 15, min: 1, max: 1440, category: 'billing', description: 'Minimum minutes between auto top-up attempts for one org, measured from the last attempt regardless of outcome.' },
   // How long an unpaid Checkout quote (billing_orders row) stays claimable before

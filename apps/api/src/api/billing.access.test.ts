@@ -27,6 +27,18 @@ mock.module('../credits', () => ({
   getAccount: async () => ({ balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null }),
   getLedger: async () => [],
   setAutoTopup: async () => { setAutoTopupCalls++; },
+  // api/billing.ts now reaches ../autoTopup and ../paymentMethods, which pull more
+  // of ../credits. A module mock must cover EVERY export the import GRAPH touches
+  // or the whole file fails to load with "Export named ... not found" — so mirror
+  // the credits surface here rather than only what this router calls directly.
+  setAutoTopupPaymentMethod: async () => {},
+  suspendAutoTopup: async () => {},
+  clearAutoTopupSuspension: async () => {},
+  applyCreditAdjustment: async () => ({ applied: true, balanceMicros: 0, ledgerId: 'cl_test' }),
+  addCredits: async () => ({ applied: true, balanceMicros: 0 }),
+  useCredits: async () => 0,
+  grantTrialCredits: async () => {},
+  grantLegacyTrialCredits: async () => ({ applied: true, balanceMicros: 0 }),
 }));
 
 mock.module('../billing', () => ({
