@@ -23,6 +23,13 @@
 //   used to commit in its own tx BEFORE the grant, so a transient DB blip plus a
 //   swallow-and-200 poisoned every retry.
 //
+//   THE GRANT IS FILED UNDER THE PAYMENT INTENT. Checkout events know a Session
+//   (`cs_…`); every LATER event about that money — refund, dispute, balance
+//   transaction — knows only the PaymentIntent (`pi_…`). Filing the ledger row
+//   under the session id made the grant invisible to the clawback path, which
+//   clamps by PI: a refunded customer kept every purchased credit while their
+//   money went back. external_ref is the PI; the session id stays in metadata.
+//
 //   TRANSIENT ERRORS RETURN 5xx. Stripe's ~72h ladder is the recovery mechanism.
 //   An unresolvable refund THROWS rather than acking, because acking a clawback
 //   that arrived before its grant drops it forever.
@@ -132,6 +139,35 @@ export async function readBoundedBody(c: Context): Promise<BodyRead> {
 
 // ── purchase grants ───────────────────────────────────────────────────────
 
+/**
+ * The PaymentIntent behind a Checkout Session — the id every LATER Stripe event
+ * about this money will use.
+ *
+ * A refund, a dispute and a balance transaction all name the PaymentIntent; only
+ * the checkout events know the Session. Filing the purchase grant under `cs_…`
+ * therefore made it invisible to the clawback path, which looks up by `pi_…`: a
+ * refunded customer kept every purchased credit. So the grant is filed under the
+ * PI and the session id is kept in metadata.
+ *
+ * `payment_intent` is present on `checkout.session.completed` for mode=payment;
+ * the retrieve is the belt-and-braces path for a payload that somehow lacks it.
+ * Best-effort throughout — falling back to the session id still grants (and the
+ * refund path resolves that shape too), whereas throwing here would turn a
+ * collected payment into a retry.
+ */
+async function sessionPaymentIntentId(s: any): Promise<string | null> {
+  const direct = typeof s?.payment_intent === 'string' ? s.payment_intent : (s?.payment_intent?.id ?? null);
+  if (direct) return direct;
+  if (!s?.id) return null;
+  try {
+    const full: any = await getStripe().checkout.sessions.retrieve(s.id);
+    return typeof full?.payment_intent === 'string' ? full.payment_intent : (full?.payment_intent?.id ?? null);
+  } catch (e: any) {
+    console.warn(`[stripe] could not resolve payment_intent for session ${s.id}: ${e?.message ?? e}`);
+    return null;
+  }
+}
+
 /** Find the frozen quote: by session id (UNIQUE), else by the id we stamped into
  *  the session metadata (covers the window where attachSession lost a race). */
 async function findOrder(session: any): Promise<BillingOrder | null> {
@@ -153,11 +189,14 @@ async function findOrder(session: any): Promise<BillingOrder | null> {
  * these are mutually exclusive per session; the ledger's idempotency key defends
  * against a redelivery of either.
  */
-async function grantFromCheckoutSession(event: any): Promise<void> {
+export async function grantFromCheckoutSession(event: any): Promise<void> {
   const s = event.data.object as any;
   if (s.mode !== 'payment') return;
 
   const order = await findOrder(s);
+  // Resolved BEFORE the grant so the ledger row carries it: this is the id the
+  // refund/dispute path will search by months from now.
+  const piId = await sessionPaymentIntentId(s);
 
   // ADAPTIVE PRICING. Stripe can present the buyer a local currency (this account
   // offers INR alongside USD, and defaults to INR for an India session). When the
@@ -215,11 +254,15 @@ async function grantFromCheckoutSession(event: any): Promise<void> {
       // Legacy dedup mirror: a redelivery of an event the OLD addCredits already
       // granted still collides on credit_ledger.stripe_event_id.
       stripeEventId: event.id,
-      externalRef: s.id,
+      // The PAYMENT INTENT, not the session. It is the id a refund names, and the
+      // one the clawback path clamps against. Session id falls back only when the
+      // PI could not be resolved at all, and stays in metadata either way.
+      externalRef: piId ?? s.id,
       description: 'Credit purchase',
       actorType: 'stripe',
       metadata: {
         checkout_session: s.id,
+        payment_intent: piId,
         order_id: order.id,
         pack_id: order.packId,
         charge_cents: order.quotedChargeCents,
@@ -279,11 +322,11 @@ async function grantFromCheckoutSession(event: any): Promise<void> {
     type: 'purchase',
     idempotencyKey: `evt:${event.id}`,
     stripeEventId: event.id,
-    externalRef: s.id,
+    externalRef: piId ?? s.id,
     description: 'Credit purchase',
     actorType: 'stripe',
     metadata: {
-      checkout_session: s.id, pack_id: s.metadata?.pack_id ?? null,
+      checkout_session: s.id, payment_intent: piId, pack_id: s.metadata?.pack_id ?? null,
       source_event: event.type, legacy_metadata_grant: true,
     },
   });
