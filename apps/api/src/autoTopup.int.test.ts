@@ -17,6 +17,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg } from './test/factories';
 
 const M = 1_000_000;
+const RUN = `${process.pid}_${Date.now().toString(36)}`;
 
 const stripeState: any = {
   piCreate: [] as any[],
@@ -29,7 +30,10 @@ mock.module('./stripe', () => ({
     paymentIntents: {
       create: async (args: any, opts: any) => {
         stripeState.piCreate.push({ args, opts });
-        return { id: `pi_int_${stripeState.piCreate.length}`, status: stripeState.piStatus };
+        // Unique per RUN: stripe_payment_intent_id is globally UNIQUE, and a run
+        // that aborts before afterAll leaves rows behind — a fixed pi_int_1 would
+        // then fail every later run on 23505 instead of on its own assertions.
+        return { id: `pi_int_${RUN}_${stripeState.piCreate.length}`, status: stripeState.piStatus };
       },
       retrieve: async (id: string) => ({ id, status: stripeState.piStatus }),
       list: async () => ({ data: [] }),
