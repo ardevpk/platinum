@@ -33,7 +33,7 @@ import { regionKeys, isPublicRegion, isKnownDatacenter, normalizeToPublicRegion,
 import { BUILDER_ORG_ID } from '../seedBaker';
 import { withRetry } from '../db/retry';
 import { enqueueHostCommand } from '../hostCommandPolicy';
-import { creditGateBlocked } from '../billingGate';
+import { creditGateBlockReason } from '../billingGate';
 import { err } from '../apiError';
 import { eq, and, sql as sqlExpr } from 'drizzle-orm';
 import { orgScope, isCrossOrgActor, waitForCommand } from './_helpers';
@@ -1027,8 +1027,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // 40001/40P01) surfaced a 500. Outside the tx the fail-open is genuinely
     // open, and the gate needs no lock — the reaper's grace window covers the
     // gate-then-debit race. Strict at <= 0 for NEW spend; admin exempt;
-    // internal orgs + allowlist scoping live inside creditGateBlocked.
-    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+    // internal orgs + allowlist scoping live inside creditGateBlockReason,
+// which also refuses a soft-deleted org outright.
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to create sandboxes', code: 'insufficient_credits' }, 402);
     }
 
@@ -2170,7 +2177,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Prepaid-credit gate — restoring from backup boots new billable compute
     // (sixth spawn path; audit found it ungated). Same shape as /start/resume:
     // gate on the SANDBOX's org, no caller-role exemption.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to restore sandboxes', code: 'insufficient_credits' }, 402);
     }
     const bkKey = (sbx as any).backupS3Key as string | null;
@@ -2296,8 +2309,14 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // SANDBOX's org (the payer), with NO caller-role exemption: the edge proxy
     // auto-resumes via ADMIN_TOKEN, so an admin bypass here would let any HTTP
     // hit on an exposed port undo the negative-balance reaper's stop. Internal
-    // orgs / allowlist scoping still exempt inside creditGateBlocked.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // orgs / allowlist scoping still exempt inside creditGateBlockReason.
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to start sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Serialize concurrent starts: atomically claim the transition so only one
@@ -2467,7 +2486,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // the negative-balance reaper had just stopped could bring every box back by
     // "resizing" it. Same posture as /start — no admin skip, because the edge
     // proxy's auto-resume holds ADMIN_TOKEN and must not be able to undo a stop.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return err(c, 402, 'insufficient_credits', 'insufficient credits — add credits to resize sandboxes');
     }
     const newCpu  = body.cpu     ?? sbx.cpu;
@@ -2680,7 +2705,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // stopped (seventh spawn path; audit found it ungated — a broke org could
     // restart what the reaper stopped). Same shape as /start/resume: gate on
     // the SANDBOX's org, no caller-role exemption.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to restore sandboxes', code: 'insufficient_credits' }, 402);
     }
 
@@ -2764,7 +2795,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { sbx } = await loadSbx(c);
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     // Prepaid-credit gate — a clone is a brand-new billed VM.
-    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to clone sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Same spawn budget as POST / — a clone mints a new billed VM.
@@ -2836,7 +2873,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
     if (sbx.state !== 'running') return c.json({ error: 'sandbox not running', code: 'sandbox_not_running', state: sbx.state }, 409);
     // Prepaid-credit gate — a fork spawns a second billed VM from the snapshot.
-    if (auth.role !== 'admin' && await creditGateBlocked(auth.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = auth.role !== 'admin' && await creditGateBlockReason(auth.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to fork sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Same spawn budget as POST /, and checked BEFORE the snapshot enqueue:
@@ -3017,7 +3060,13 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // let any inbound preview-URL request restart what the negative-balance
     // reaper stopped (verified: apps/edge/src/server.ts wakeIfNeeded → this
     // route). The 402 leaves the box stopped; the edge logs and gives up.
-    if (await creditGateBlocked(sbx.orgId)) {
+    // A deleted organization must not be told it is short of credits: that
+    // implies paying would fix it. One query, two distinct answers.
+    const gateReason = await creditGateBlockReason(sbx.orgId);
+    if (gateReason === 'org_deleted') {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+    if (gateReason === 'insufficient_credits') {
       return c.json({ error: 'insufficient credits — add credits to resume sandboxes', code: 'insufficient_credits' }, 402);
     }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
