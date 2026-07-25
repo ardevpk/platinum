@@ -5,14 +5,20 @@
 import { test, expect, mock } from 'bun:test';
 
 // livePrices() reads runtime config, so stub the config module before import.
+// cfgJson/ENFORCE_ORG_ALLOWLIST are here for billingGate, which billingFinalize
+// now imports for the debit-scope check — the stub covers the whole module or
+// the import fails with "Export named 'cfgJson' not found".
 let CPU_PRICE = 10, RAM_PRICE = 4, STORAGE_PRICE = 90, BILL_STORAGE = false;
 mock.module('./config', () => ({
-  K: { CPU_PRICE: 'cpu', RAM_PRICE: 'ram', STORAGE_PRICE: 'storage', BILL_STORAGE: 'bill_storage' },
+  K: { CPU_PRICE: 'cpu', RAM_PRICE: 'ram', STORAGE_PRICE: 'storage', BILL_STORAGE: 'bill_storage',
+       BILLING_ENFORCED: 'billing_enforced', ENFORCE_ORG_ALLOWLIST: 'allowlist' },
   cfgNumber: (k: string) => (k === 'cpu' ? CPU_PRICE : k === 'ram' ? RAM_PRICE : STORAGE_PRICE),
   cfgBool: () => BILL_STORAGE,
+  cfgJson: () => null,
 }));
 
-const { boundedSecs, buildRows, isComputeState, livePrices, MAX_SAMPLE_SECS } = await import('./billingFinalize');
+const { boundedSecs, buildRows, isComputeState, livePrices, MAX_SAMPLE_SECS, usageIdempotencyKey } =
+  await import('./billingFinalize');
 
 const spec = { sandboxId: 'sbx_1', orgId: 'org_1', userId: null, cpu: 2, ramMb: 2048, diskGb: 10 };
 
@@ -101,4 +107,36 @@ test('a sub-second RAM remainder rounds to 0 and is simply not written', () => {
 test('a null/garbage spec cannot produce a NaN quantity row', () => {
   const bad = { ...spec, cpu: null, ramMb: undefined as any, diskGb: NaN };
   expect(buildRows(bad, { computeSecs: 60, storageSecs: 60, prices: livePrices() })).toEqual([]);
+});
+
+// ── the debit's business key ──────────────────────────────────────────────
+// The ledger dedups on this string, so what goes into it decides what counts as
+// "the same charge". It must name the INTERVAL — a timestamp of convenience
+// would make every replay a fresh charge, and too coarse a key would silently
+// swallow a legitimate second settlement.
+
+test('the key names the interval: the same watermark pair always yields the same key', () => {
+  const a = usageIdempotencyKey('sbx_1', '2026-07-25 10:00:00+00', '2026-07-25 10:00:00+00');
+  const b = usageIdempotencyKey('sbx_1', '2026-07-25 10:00:00+00', '2026-07-25 10:00:00+00');
+  expect(a).toBe(b);
+  expect(a.startsWith('flush:sbx_1:')).toBe(true);
+});
+
+test('a different sandbox, or either watermark moving, is a different charge', () => {
+  const base = usageIdempotencyKey('sbx_1', '2026-07-25 10:00:00+00', '2026-07-25 10:00:00+00');
+  // Another sandbox billing the identical instants is unrelated money.
+  expect(usageIdempotencyKey('sbx_2', '2026-07-25 10:00:00+00', '2026-07-25 10:00:00+00')).not.toBe(base);
+  // Compute advanced: a new interval.
+  expect(usageIdempotencyKey('sbx_1', '2026-07-25 10:05:00+00', '2026-07-25 10:00:00+00')).not.toBe(base);
+  // Storage advanced but compute did NOT — a storage-only settlement. Keying on
+  // the compute watermark alone would collapse two real charges into one.
+  expect(usageIdempotencyKey('sbx_1', '2026-07-25 10:00:00+00', '2026-07-25 10:05:00+00')).not.toBe(base);
+});
+
+test('microsecond precision survives into the key', () => {
+  // Postgres keeps microseconds; a JS Date truncates to ms. The key is built
+  // from the DB's own ::text rendering, so two settlements 1µs apart stay
+  // distinct rather than colliding into one silently-dropped debit.
+  expect(usageIdempotencyKey('sbx_1', '2026-07-25 10:00:00.000001+00', '2026-07-25 10:00:00+00'))
+    .not.toBe(usageIdempotencyKey('sbx_1', '2026-07-25 10:00:00.000002+00', '2026-07-25 10:00:00+00'));
 });
