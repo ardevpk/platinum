@@ -6,7 +6,10 @@
 //     reached the customer, so clawing it back would take money they still hold);
 //   • withdrawn + reinstated NET TO ZERO, via two DISTINCT idempotency keys — one
 //     shared key would make the reinstatement a silent no-op and leave a customer
-//     who WON their dispute permanently short;
+//     who WON their dispute permanently short. The withdrawal is credit-denominated
+//     and clamped exactly like a refund, so the pair only still nets to zero
+//     because the reinstatement REPLAYS the recorded withdrawal row rather than
+//     recomputing from the disputed cash;
 //   • a refund arriving BEFORE its purchase grant THROWS so Stripe retries. Acking
 //     it would drop the clawback forever, which is the default failure mode of
 //     every "log and return 200" webhook.
@@ -39,6 +42,13 @@ const state: any = {
   sessionList: null as null | ((args: any) => Promise<any>),
   // false => this dispute has NO recorded withdrawal, so a reinstate must refuse.
   withdrawalRecorded: true as boolean,
+  // The SIGNED µ$ on that recorded `dispute:<id>:withdrawn` row. A reinstatement
+  // credits its magnitude and nothing else — it never re-derives from d.amount —
+  // so this is the number the reinstate assertions are really about. Default
+  // −50 000 000 == the 5000¢ dispute event, the 1:1 case the pair started as.
+  withdrawnMicros: -50_000_000 as number,
+  // The identity metadata that withdrawal row carries forward.
+  withdrawalMeta: { payment_intent: 'pi_1', checkout_session: null, order_id: null } as any,
   // Per-test override for grantedMicrosFor's SUM query. null = DEFAULT_GRANTED_MICROS.
   // `granted` is the NET (after prior clawbacks); `gross` is what was originally
   // granted and defaults to it. They differ only for a payment already refunded.
@@ -76,7 +86,11 @@ mock.module('./db/client', () => ({
         // genuine "nothing was ever granted here", so it must not answer for the
         // dispute-withdrawal probe (and vice versa).
         if (boundKey(r, 'refund:')) return state.refundAlreadyApplied ? [{ org_id: 'org_a' }] : [];
-        return state.withdrawalRecorded === false ? [] : [{ org_id: 'org_a' }];
+        // The withdrawal row a reinstatement replays: org, SIGNED amount, and the
+        // payment identity. The amount is what the reinstatement credits back.
+        return state.withdrawalRecorded === false
+          ? []
+          : [{ org_id: 'org_a', amount_micros: state.withdrawnMicros, metadata: state.withdrawalMeta }];
       }
       if (sql.includes('credit_ledger') && sql.includes('external_ref') && sql.includes('sum(amount_micros')) {
         const net = state.granted ?? DEFAULT_GRANTED_MICROS;
@@ -128,6 +142,8 @@ beforeEach(() => {
   state.gross = null;
   state.refundAlreadyApplied = false;
   state.withdrawalRecorded = true;
+  state.withdrawnMicros = -50_000_000;
+  state.withdrawalMeta = { payment_intent: 'pi_1', checkout_session: null, order_id: null };
 });
 
 /** Resolve org_a the cheapest way: a ledger row already references the PI. */
@@ -509,6 +525,9 @@ test('funds_withdrawn debits with the :withdrawn key', async () => {
 
 test('funds_reinstated CREDITS with the :reinstated key — a won dispute restores the credit', async () => {
   resolvableViaLedger();
+  // +50 000 000 because the RECORDED WITHDRAWAL was −50 000 000 (state.withdrawnMicros),
+  // not because the dispute event says 5000¢. The two happen to agree here; the
+  // bonus-pack tests below drive them apart.
   await handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'));
   const a = state.adjustCalls[0];
   expect(a.amountMicros).toBe(+50_000_000);
@@ -568,6 +587,115 @@ test('dispute.closed audits only and tolerates an unresolvable charge (no money 
   await handleDisputeClosed(disputeEvent('charge.dispute.closed', { status: 'won' }));
   expect(state.adjustCalls).toHaveLength(0);
   expect(state.audits.map((a: any) => a.action)).toContain('billing.dispute_closed');
+});
+
+// ── a chargeback is a clawback: same basis, same clamp as a refund ────────
+
+test('a BONUS pack chargeback removes the FULL grant, not the disputed cash', async () => {
+  // $500 disputed on a pack that granted $600. Debiting the cash left $100 of free
+  // credit behind — the identical leak the refund path was fixed for.
+  resolvableWithOrder(BONUS_ORDER);
+  state.granted = 600_000_000;
+  await handleDisputeFundsWithdrawn(disputeEvent('charge.dispute.funds_withdrawn', { amount: 50_000 }));
+  expect(state.adjustCalls[0].amountMicros).toBe(-600_000_000);   // not -500_000_000
+  expect(state.adjustCalls[0].metadata.clawback_basis).toBe('order.quote(full)');
+});
+
+test('a PARTIAL chargeback of a bonus pack takes its proportional share of the GRANT', async () => {
+  resolvableWithOrder(BONUS_ORDER);
+  state.granted = 600_000_000;
+  await handleDisputeFundsWithdrawn(disputeEvent('charge.dispute.funds_withdrawn', { amount: 25_000 }));
+  expect(state.adjustCalls[0].amountMicros).toBe(-300_000_000);
+});
+
+test('a chargeback AFTER a partial refund is clamped to what the payment still has granted', async () => {
+  // The refund already took half; the dispute must not remove that half again.
+  resolvableWithOrder(BONUS_ORDER);
+  state.gross = 600_000_000;              // originally granted
+  state.granted = 300_000_000;            // net after the earlier refund's clawback
+  await handleDisputeFundsWithdrawn(disputeEvent('charge.dispute.funds_withdrawn', { amount: 50_000 }));
+  expect(state.adjustCalls[0].amountMicros).toBe(-300_000_000);   // not -600_000_000
+});
+
+test('a chargeback on a payment that granted NOTHING removes nothing, and audits', async () => {
+  resolvableViaLedger();
+  state.granted = 0;
+  state.withdrawalRecorded = false;       // first delivery: nothing withdrawn yet
+  await handleDisputeFundsWithdrawn(disputeEvent('charge.dispute.funds_withdrawn'));
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.audits.map((a: any) => a.action)).toContain('billing.dispute_nothing_granted');
+});
+
+test('a REDELIVERED withdrawal of an already-reversed payment is silent, not a "nothing granted" alarm', async () => {
+  resolvableViaLedger();
+  state.granted = 0;                      // fully reversed by the first delivery
+  state.withdrawalRecorded = true;        // the withdrawal row exists → redelivery
+  await handleDisputeFundsWithdrawn(disputeEvent('charge.dispute.funds_withdrawn', {}, 'evt_redeliver'));
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.audits.map((a: any) => a.action)).not.toContain('billing.dispute_nothing_granted');
+});
+
+test('the chargeback row records BOTH names of the payment, so a later refund can see it', async () => {
+  resolvableWithOrder(BONUS_ORDER);
+  state.granted = 600_000_000;
+  await handleDisputeFundsWithdrawn(disputeEvent('charge.dispute.funds_withdrawn'));
+  const m = state.adjustCalls[0].metadata;
+  expect(m.payment_intent).toBe('pi_1');
+  expect(m.checkout_session).toBe('cs_1');
+});
+
+// ── the reinstatement REPLAYS the withdrawal; it never recomputes ─────────
+
+test('a reinstatement credits the WITHDRAWAL row\'s magnitude, not the disputed cash', async () => {
+  // The whole reason this was hard: the withdrawal is credit-denominated now, so a
+  // reinstatement that re-derived from d.amount (5000¢ → 50 000 000µ$) would give
+  // back a sixth less than it took and the pair would never net to zero.
+  resolvableViaLedger();
+  state.withdrawnMicros = -600_000_000;
+  await handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated', { amount: 50_000 }));
+  expect(state.adjustCalls[0].amountMicros).toBe(+600_000_000);
+  expect(state.adjustCalls[0].metadata.reinstate_basis).toBe('dispute.withdrawal_row');
+});
+
+test('a reinstatement replays a CLAMPED withdrawal exactly, not the full basis', async () => {
+  // The withdrawal was clamped to what was left of the grant. Reinstating the
+  // unclamped basis would hand the customer credit that never left.
+  resolvableWithOrder(BONUS_ORDER);
+  state.withdrawnMicros = -300_000_000;
+  await handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated', { amount: 50_000 }));
+  expect(state.adjustCalls[0].amountMicros).toBe(+300_000_000);
+});
+
+test('withdrawn + reinstated NET TO ZERO for a BONUS pack too', async () => {
+  resolvableWithOrder(BONUS_ORDER);
+  state.granted = 600_000_000;
+  await handleDisputeFundsWithdrawn(disputeEvent('charge.dispute.funds_withdrawn', { amount: 50_000 }));
+  // What the withdrawal actually wrote is what the reinstatement will read back.
+  state.withdrawnMicros = state.adjustCalls[0].amountMicros;
+  await handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated', { amount: 50_000 }, 'evt_d2'));
+  expect(state.adjustCalls.reduce((s: number, a: any) => s + a.amountMicros, 0)).toBe(0);
+  expect(new Set(state.adjustCalls.map((a: any) => a.idempotencyKey)).size).toBe(2);
+});
+
+test('a reinstatement with NO recorded withdrawal refuses to mint credit, and audits', async () => {
+  resolvableViaLedger();
+  state.withdrawalRecorded = false;
+  await handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'));
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.audits.map((a: any) => a.action)).toContain('billing.dispute_reinstate_unmatched');
+});
+
+test('a reinstatement still credits when attribution fails — the withdrawal row is enough', async () => {
+  // Stripe unreachable months later must not block a won dispute's money.
+  state.chargeRetrieve = async () => { throw new Error('Stripe unreachable'); };
+  state.piRetrieve = async () => { throw new Error('Stripe unreachable'); };
+  state.withdrawnMicros = -600_000_000;
+  await handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'));
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].orgId).toBe('org_a');
+  expect(state.adjustCalls[0].amountMicros).toBe(+600_000_000);
+  // The identity is carried forward off the withdrawal row, not re-derived.
+  expect(state.adjustCalls[0].metadata.payment_intent).toBe('pi_1');
 });
 
 test('a resolved dispute marks the order disputed', async () => {
