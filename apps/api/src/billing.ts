@@ -95,96 +95,12 @@ export async function emitCreate(orgId: string, sandboxId: string, userId: strin
   });
 }
 
-// Called from POST /v1/sandboxes/:id (delete handler).
-// Writes a final uptime fragment for whatever running time has elapsed since
-// the last uptime sample. For an already-stopped sandbox, the end-time is
-// stoppedAt (not now) — the stopped→delete window is NOT consumption. Without
-// this bound, a box stopped for days then deleted was billed cpu+ram for every
-// idle second at running rates.
-export async function emitDelete(orgId: string, sandboxId: string, cpu: number, ramMb: number): Promise<void> {
-  const last = await db.execute(sql`
-    SELECT
-      COALESCE(
-        (SELECT MAX(ts) FROM ${billingEvents} WHERE sandbox_id = ${sandboxId} AND event_type IN ('sandbox.uptime', 'sandbox.create')),
-        (SELECT created_at FROM ${sandboxes} WHERE id = ${sandboxId})
-      ) AS last_ts,
-      (SELECT created_by FROM ${sandboxes} WHERE id = ${sandboxId}) AS created_by,
-      (SELECT state      FROM ${sandboxes} WHERE id = ${sandboxId}) AS state,
-      (SELECT stopped_at FROM ${sandboxes} WHERE id = ${sandboxId}) AS stopped_at
-  `);
-  const row = (last as any[])[0];
-  const lastTs = row?.last_ts;
-  const createdBy = row?.created_by ?? null;
-  const state = row?.state ?? null;
-  const stoppedAt = row?.stopped_at ?? null;
-  if (!lastTs) return;
-  // Non-running states are terminal for compute — bill up to stoppedAt only.
-  // Running deletes bill up to now (whatever time has elapsed since the last
-  // sample IS legitimate uptime that just wasn't sampled yet). failed-start
-  // rows never actually ran; treated as stopped for safety (stoppedAt may
-  // still be null there, in which case no fragment is billed).
-  const runningStates = new Set(['running', 'stopping', 'starting', 'provisioning', 'resuming']);
-  const endMs = runningStates.has(state)
-    ? Date.now()
-    : (stoppedAt ? new Date(stoppedAt).getTime() : Date.now());
-  const elapsedSec = Math.max(0, Math.floor((endMs - new Date(lastTs).getTime()) / 1000));
-  if (elapsedSec === 0) return;
-  await emitUptimeRow(orgId, sandboxId, createdBy, cpu, ramMb, elapsedSec);
-}
-
-async function emitUptimeRow(orgId: string, sandboxId: string, userId: string | null, cpu: number, ramMb: number, seconds: number): Promise<void> {
-  const cpuQty = seconds * cpu;
-  // quantity/unit_price_micros are bigint columns, so the price MUST be an
-  // integer. Round like ramPrice below, emitStorageRow, and the periodic sampler
-  // (buildSampleRows) all do. A fractional config price — e.g. a modeled target
-  // rate accidentally written to pricing.cpu_second_micros — would otherwise make
-  // Postgres reject the whole two-row batch ("invalid input syntax for type
-  // bigint"), silently dropping BOTH the cpu and ram delete-flush fragments.
-  const cpuPrice = Math.round(cfgNumber(K.CPU_PRICE));
-  const ramQty = Math.round(seconds * ramMb / 1024);
-  const ramPrice = Math.round(cfgNumber(K.RAM_PRICE));
-  try {
-    await db.insert(billingEvents).values([
-      {
-        id: `bill_${ulid()}`,
-        orgId, sandboxId, userId: userId ?? null, eventType: 'sandbox.uptime',
-        sizeClass: 'cpu',
-        storageTier: null,
-        quantity: cpuQty,
-        unitPriceMicros: cpuPrice,
-        ts: new Date(),
-      },
-      {
-        id: `bill_${ulid()}`,
-        orgId, sandboxId, userId: userId ?? null, eventType: 'sandbox.uptime',
-        sizeClass: 'ram_gib',
-        storageTier: null,
-        // RAM billed in GiB-SECONDS with an integer µ$/GiB-second price. The old
-        // 'ram_mb' rows used MB-seconds with a ×10 price scale whose integer
-        // unit_price floored to 0 below 0.1 µ$/MB-s (= $0.369/GiB-hr) — too
-        // expensive to undercut the market. GiB-seconds keeps full precision in
-        // quantity and lets the price be a clean small integer (cost = gib_s ×
-        // price µ$). Read-back handles both 'ram_mb' (×10) and 'ram_gib' (×1024).
-        quantity: ramQty,
-        unitPriceMicros: ramPrice,
-        ts: new Date(),
-      },
-    ]);
-  } catch (e: any) {
-    // Insert failed → no billing_events row was written. Return WITHOUT debiting:
-    // charging the balance for usage we could not record leaves the ledger drawn
-    // down with no backing event row (the same invariant the periodic sampler
-    // keeps — "never debit an org whose insert failed"). This is the delete-flush
-    // path, so there is no next cycle to retry on; the fragment is simply lost.
-    console.warn(`[billing] insert err: ${e.message}`);
-    return;
-  }
-  // Draw the same µ$ down from the org's prepaid credit balance. Gated by
-  // flags.billing_enforced so OFF == today's behavior exactly (events still
-  // written above, balance untouched). Never let an accounting failure break
-  // the sampler — catch + log like the inserts above.
-  await debitCredits(orgId, cpuQty * cpuPrice + ramQty * ramPrice, { sandboxId });
-}
+// The delete/stop flush used to live here (emitDelete -> emitUptimeRow, plus an
+// emitStorageRow that never had a caller). It is gone: interval metering is now a
+// single fenced primitive in billingFinalize.ts, shared by the sampler, the stop
+// flush and the terminal flush. Keeping a second flush path was how the two
+// diverged in the first place — that one re-read sandbox state AFTER the handler
+// had already overwritten it, so every delete billed to now().
 
 // Shared credit-debit for a computed µ$ amount. No-op unless billing is
 // enforced FOR THIS ORG — the same allowlist + internal-org scoping the spend
@@ -201,50 +117,25 @@ async function orgEnforced(orgId: string): Promise<boolean> {
   scopeCache.set(orgId, { v, exp: Date.now() + 60_000 });
   return v;
 }
-// `meta` lands verbatim in credit_ledger.metadata. Per-sandbox emitters pass
-// { sandboxId }; the grouped sampler debit passes { sampledSandboxes: n } since
-// one debit now covers many sandboxes. Per-sandbox cost attribution is NOT lost:
-// it lives in billing_events.sandbox_id / user_id, which is what the usage
-// readers and the spend limits read (getLedger doesn't even select metadata).
-async function debitCredits(orgId: string, micros: number, meta: Record<string, unknown>): Promise<void> {
+
+// `meta` lands verbatim in credit_ledger.metadata. `idempotencyKey` names the
+// interval being paid for, so a replayed cycle (or a human replaying an
+// un-applied debit out of the warn log below) collapses to one ledger row
+// instead of charging the customer twice. Per-sandbox cost attribution still
+// lives in billing_events.sandbox_id / user_id, which is what the usage readers
+// and the spend limits read.
+async function debitCredits(orgId: string, micros: number, meta: Record<string, unknown>, idempotencyKey: string): Promise<void> {
   if (!cfgBool(K.BILLING_ENFORCED)) return;   // fast path, no query
   if (!(micros > 0)) return;
   try {
     if (!(await orgEnforced(orgId))) return;
-    await useCredits({ orgId, amountMicros: Math.round(micros), description: 'sandbox usage', metadata: meta });
+    await useCredits({ orgId, amountMicros: Math.round(micros), idempotencyKey, description: 'sandbox usage', metadata: meta });
   } catch (e: any) {
     // Log the un-applied amount: the billing_events rows are already written, so
-    // a human can replay this debit from the org id + micros in this line.
-    console.warn(`[billing] credit debit err org=${orgId} micros=${Math.round(micros)}: ${e.message}`);
+    // a human can replay this debit from the org id + micros in this line. The
+    // idempotency key makes that replay safe.
+    console.warn(`[billing] credit debit err org=${orgId} micros=${Math.round(micros)} key=${idempotencyKey}: ${e.message}`);
   }
-}
-
-// Storage uptime fragment. quantity is GiB-SECONDS; unit_price_micros is the
-// per-GiB-HOUR price (STORAGE_PRICE). So quantity*unit_price = µ$ × 3600, and
-// readers divide the storage class by 3600 — the SAME per-size_class read-time
-// scaling the ram_mb (×10) / ram_gib (×1024) rows already use. Keeping the
-// per-HOUR price as the integer unit avoids the 0.025-µ$/GiB-second floor-to-
-// zero that bit the old ram_mb rows (storage at 90 µ$/GiB-h = 0.025 µ$/GiB-s).
-export async function emitStorageRow(orgId: string, sandboxId: string, userId: string | null, diskGb: number, seconds: number): Promise<void> {
-  if (diskGb <= 0 || seconds <= 0) return;
-  const qty = seconds * diskGb;          // GiB-seconds
-  const price = Math.round(cfgNumber(K.STORAGE_PRICE)); // µ$ per GiB-HOUR
-  try {
-    await db.insert(billingEvents).values({
-      id: `bill_${ulid()}`,
-      orgId, sandboxId, userId: userId ?? null,
-      eventType: 'sandbox.uptime',
-      sizeClass: 'storage',
-      storageTier: 'local-nvme',
-      quantity: qty,
-      unitPriceMicros: price,
-      ts: new Date(),
-    });
-  } catch (e: any) {
-    console.warn(`[billing] storage insert err: ${e.message}`);
-  }
-  // µ$ = GiB-seconds × per-GiB-HOUR price ÷ 3600 (same scaling the readers use).
-  await debitCredits(orgId, qty * price / 3600, { sandboxId });
 }
 
 // ── Uptime sampler ───────────────────────────────────────────────────────
@@ -264,6 +155,18 @@ export const MAX_SAMPLE_SECS = 900;
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
 // blow the server-side statement timeout nor spin forever.
+// SQL literal for the CAS VALUES list. drizzle cannot parameterise a VALUES join,
+// so these are inlined — which means they MUST be validated, not merely quoted.
+// Sandbox ids are `sbx_<ulid>` and the timestamps are ISO strings we generated a
+// few lines earlier, so anything outside that charset is a bug and is refused
+// rather than escaped.
+function lit(v: string): string {
+  // Sandbox ids (`sbx_<ulid>`) and timestamptz text (`2026-07-25 18:52:03.123456+00`)
+  // only. Anything else is a bug in the caller, so refuse rather than escape.
+  if (!/^[A-Za-z0-9_:.+ -]+$/.test(v)) throw new Error(`billing: refusing to inline unexpected literal ${JSON.stringify(v)}`);
+  return `'${v}'`;
+}
+
 const SAMPLE_BATCH = 1000;
 const SAMPLE_MAX_BATCHES = 200;
 
@@ -404,24 +307,39 @@ export async function sampleUptime(): Promise<void> {
   const t0 = Date.now();
   const owed = new Map<string, { micros: number; boxes: number }>();
   let cursor = '';
-  let candidates = 0, written = 0, capped = 0, zeroSecs = 0, batches = 0;
+  let candidates = 0, written = 0, capped = 0, zeroSecs = 0, batches = 0, lost = 0;
+  // Stamp used to key this cycle's debits so a replay collapses instead of
+  // charging twice.
+  let cycleStamp = new Date().toISOString();
 
   for (; batches < SAMPLE_MAX_BATCHES; batches++) {
     // The LATERAL is this sandbox's billing anchor. HARD CONSTRAINT for any
     // future billing_events retention purge (a rollup table, DATA-B2): it MUST
     // preserve the latest sandbox.uptime/sandbox.create row for every live
     // sandbox, or each one retro-bills up to MAX_SAMPLE_SECS on the next cycle.
+    // The anchor is sandbox_billing_watermark, NOT MAX(billing_events.ts). The old
+    // LATERAL was a read-then-write with no atomicity, so two concurrent samplers
+    // both read the same anchor and both billed the same seconds. The watermark is
+    // claimed by compare-and-swap below, in the same transaction as the insert, and
+    // it is the SAME anchor the stop and delete flushes advance — one source of
+    // truth, so a flush and a sample can never bill overlapping intervals.
+    // finalized_at excludes sandboxes that have been closed out for good.
     const found = await db.execute(sql`
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
              s.started_at, s.created_at,
-             anchor.ts AS anchor_ts,
-             now()     AS sampled_at
+             w.billed_through         AS anchor_ts,
+             w.storage_billed_through AS storage_anchor_ts,
+             -- Exact text renderings for the compare-and-swap. Postgres keeps
+             -- MICROSECOND precision while a JS Date truncates to milliseconds, so
+             -- fencing on a round-tripped Date silently never matches and every
+             -- interval is dropped as a lost race. Comparing the DB's own text back
+             -- to itself is exact by construction.
+             w.billed_through::text         AS anchor_txt,
+             w.storage_billed_through::text AS storage_anchor_txt,
+             now()                    AS sampled_at
         FROM ${sandboxes} s
-        LEFT JOIN LATERAL (
-          SELECT MAX(be.ts) AS ts FROM ${billingEvents} be
-           WHERE be.sandbox_id = s.id
-             AND be.event_type IN ('sandbox.uptime', 'sandbox.create')
-        ) anchor ON true
+        JOIN sandbox_billing_watermark w
+          ON w.sandbox_id = s.id AND w.finalized_at IS NULL
        WHERE s.state ${billStorage ? sql`IN ('running', 'stopped')` : sql`= 'running'`}
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
@@ -435,6 +353,11 @@ export async function sampleUptime(): Promise<void> {
 
     const pending: SampleRow[] = [];
     const batchOwed = new Map<string, { micros: number; boxes: number }>();
+    // Per-sandbox CAS tuples: (id, observed watermark, new watermark, new storage
+    // watermark). Only sandboxes whose observed value still matches at UPDATE time
+    // get their rows written.
+    const claims: Array<{ id: string; observed: string; next: string; nextStorage: string; orgId: string }> = [];
+    const rowsBySandbox = new Map<string, SampleRow[]>();
     for (const r of found) {
       const built = buildSampleRows({
         id: r.id,
@@ -448,39 +371,93 @@ export async function sampleUptime(): Promise<void> {
       }, { sampledAtMs: new Date(r.sampled_at).getTime(), prices, billStorage });
       if (built.capped) capped++;
       if (built.rows.length === 0) { zeroSecs++; continue; }
-      pending.push(...built.rows);
-      const agg = batchOwed.get(r.org_id) ?? { micros: 0, boxes: 0 };
-      agg.boxes++;
-      for (const row of built.rows) agg.micros += row.micros;
-      batchOwed.set(r.org_id, agg);
+      rowsBySandbox.set(r.id, built.rows);
+      const sampledIso = new Date(r.sampled_at).toISOString();
+      const observed = String(r.anchor_txt);
+      // Compute advances only when compute was billed; storage only when storage
+      // was billed. A running box bills both, a stopped box (bill_storage on)
+      // bills storage alone, so the two watermarks legitimately diverge.
+      const billedCompute = built.rows.some((x) => x.sizeClass === 'cpu' || x.sizeClass === 'ram_gib');
+      const billedStorage = built.rows.some((x) => x.sizeClass === 'storage');
+      claims.push({
+        id: r.id,
+        orgId: r.org_id,
+        observed,
+        next: billedCompute ? sampledIso : observed,
+        nextStorage: billedStorage
+          ? sampledIso
+          : (r.storage_anchor_txt ? String(r.storage_anchor_txt) : observed),
+      });
     }
 
-    if (pending.length > 0) {
+    if (claims.length > 0) {
+      const sampledAt = new Date(found[0].sampled_at);
+      let claimedIds: string[] = [];
       try {
-        const sampledAt = new Date(found[0].sampled_at);
-        await db.insert(billingEvents).values(pending.map((r) => ({
-          id: `bill_${ulid()}`,
-          orgId: r.orgId,
-          sandboxId: r.sandboxId,
-          userId: r.userId,
-          eventType: 'sandbox.uptime',
-          sizeClass: r.sizeClass,
-          storageTier: r.storageTier,
-          quantity: r.quantity,
-          unitPriceMicros: r.unitPriceMicros,
-          ts: sampledAt,
-        })));
+        // CLAIM-THEN-WRITE, one transaction. The UPDATE only matches rows whose
+        // watermark is still what we read, so a concurrent sampler (or a stop /
+        // delete flush that ran in between) loses and its interval is simply not
+        // written twice. Rows are inserted for the winners ONLY.
+        await db.transaction(async (tx) => {
+          const values = claims
+            .map((c) => `(${lit(c.id)},${lit(c.observed)}::timestamptz,${lit(c.next)}::timestamptz,${lit(c.nextStorage)}::timestamptz)`)
+            .join(',');
+          const won = await tx.execute(sql`
+            UPDATE sandbox_billing_watermark w
+               SET billed_through = GREATEST(w.billed_through, v.next),
+                   storage_billed_through = GREATEST(COALESCE(w.storage_billed_through, w.billed_through), v.next_storage),
+                   updated_at = now()
+              FROM (VALUES ${sql.raw(values)}) AS v(sandbox_id, observed, next, next_storage)
+             WHERE w.sandbox_id = v.sandbox_id
+               AND w.billed_through = v.observed
+               AND w.finalized_at IS NULL
+            RETURNING w.sandbox_id
+          `) as any[];
+          claimedIds = won.map((x: any) => x.sandbox_id as string);
+          if (claimedIds.length === 0) return;
+          const winners = new Set(claimedIds);
+          const toWrite: SampleRow[] = [];
+          for (const id of winners) toWrite.push(...(rowsBySandbox.get(id) ?? []));
+          if (toWrite.length === 0) return;
+          await tx.insert(billingEvents).values(toWrite.map((r) => ({
+            id: `bill_${ulid()}`,
+            orgId: r.orgId,
+            sandboxId: r.sandboxId,
+            userId: r.userId,
+            eventType: 'sandbox.uptime' as const,
+            sizeClass: r.sizeClass,
+            storageTier: r.storageTier,
+            quantity: r.quantity,
+            unitPriceMicros: r.unitPriceMicros,
+            ts: sampledAt,
+          })));
+          pending.push(...toWrite);
+        });
       } catch (e: any) {
-        // The anchor did not move, so these seconds are billed next cycle.
-        // Never debit an org whose insert failed.
-        console.warn(`[billing] sample insert err (batch of ${pending.length} rows dropped): ${e.message}`);
+        // Watermarks did not move, so these seconds are billed next cycle.
+        // Never debit an org whose write failed.
+        console.warn(`[billing] sample batch err (${claims.length} sandboxes deferred): ${e.message}`);
         continue;
+      }
+      if (claimedIds.length < claims.length) {
+        lost += claims.length - claimedIds.length;
+      }
+      // Debit only what was actually written, aggregated per org.
+      const wonSet = new Set(claimedIds);
+      for (const c of claims) {
+        if (!wonSet.has(c.id)) continue;
+        const rows = rowsBySandbox.get(c.id) ?? [];
+        const agg = batchOwed.get(c.orgId) ?? { micros: 0, boxes: 0 };
+        agg.boxes++;
+        for (const row of rows) agg.micros += row.micros;
+        batchOwed.set(c.orgId, agg);
       }
       written += pending.length;
       for (const [orgId, agg] of batchOwed) {
         const cur = owed.get(orgId) ?? { micros: 0, boxes: 0 };
         owed.set(orgId, { micros: cur.micros + agg.micros, boxes: cur.boxes + agg.boxes });
       }
+      cycleStamp = sampledAt.toISOString();
     }
 
     if (found.length < SAMPLE_BATCH) break;
@@ -496,14 +473,17 @@ export async function sampleUptime(): Promise<void> {
   let totalMicros = 0;
   for (const [, agg] of owed) totalMicros += agg.micros;
   for (const [orgId, agg] of [...owed.entries()].sort((a, b) => b[1].micros - a[1].micros)) {
-    await debitCredits(orgId, agg.micros, { sampledSandboxes: agg.boxes });
+    await debitCredits(orgId, agg.micros, { sampledSandboxes: agg.boxes }, `cycle:${orgId}:${cycleStamp}`);
   }
 
   // capped and zeroSecs are the silent-revenue-hole detectors: a climbing
   // zeroSecs means a fleet-wide started_at bump is eating whole intervals with
   // no error anywhere, and a climbing capped means samples are arriving late.
+  // `lost` counts intervals another biller claimed first (a stop/delete flush, or a
+  // second sampler during a failover window). Non-zero is normal and healthy; a
+  // CLIMBING value means two samplers are running concurrently.
   console.log(`[billing] sample cycle: candidates=${candidates} rows=${written} orgs=${owed.size} ` +
-              `micros=${Math.round(totalMicros)} capped=${capped} zeroSecs=${zeroSecs} ms=${Date.now() - t0}`);
+              `micros=${Math.round(totalMicros)} capped=${capped} zeroSecs=${zeroSecs} lost=${lost} ms=${Date.now() - t0}`);
   if (candidates === 0) {
     const live = await db.execute(sql`
       SELECT count(*)::int AS n FROM ${sandboxes} WHERE state = 'running' AND deleted_at IS NULL

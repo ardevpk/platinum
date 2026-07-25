@@ -1055,6 +1055,23 @@ async function cycle(): Promise<void> {
   try { await reapNegativeBalances(); }
   catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e.message}`); }
 
+  // 3.53) Close the metering watermark for soft-deleted sandboxes. One set-based
+  // statement instead of a flush at every delete site: the reconciler has several
+  // terminal paths (host-loss failover, restore/boot budget exhaustion, phantom
+  // reap, auto-delete) and any future one is covered automatically. Closing the
+  // watermark is what guarantees no later cycle can bill a sandbox that is gone.
+  // Cheap: the WHERE only matches rows that are deleted AND still open.
+  try {
+    await db.execute(sql`
+      UPDATE sandbox_billing_watermark w
+         SET finalized_at = now(), updated_at = now()
+        FROM ${sandboxes} s
+       WHERE s.id = w.sandbox_id
+         AND s.deleted_at IS NOT NULL
+         AND w.finalized_at IS NULL
+    `);
+  } catch (e: any) { console.warn(`[reconciler] watermark close err: ${e.message}`); }
+
   // 3.55) In-VM disk pressure. host-agent polls each running sandbox's
   // statfs("/") every ~30 s and ships it in heartbeat as sandboxDiskStats[].
   // We persist that onto sandboxes.metadata.vmDisk (see hosts.ts heartbeat
@@ -1954,7 +1971,13 @@ export async function reconcileStuckTransitions(): Promise<void> {
       }
     } else { // starting | resuming
       if (ping === 'alive') {
-        await db.execute(sql`UPDATE ${sandboxes} SET state='running' WHERE id=${id} AND state IN ('starting','resuming')`);
+        // started_at MUST be stamped here. This is the lost-stateUpdate recovery
+        // path, and the compute clamp floors the billable base at started_at: a
+        // box that was stopped for hours and is adopted back to 'running' without
+        // it bills the whole stopped gap (bounded by MAX_SAMPLE_SECS, so ~15min
+        // per occurrence), and a clone/fork whose stateUpdate was lost keeps a
+        // NULL started_at and repeats that over-bill on every later cycle.
+        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
         console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
       } else if (row.cmd_op === 'sandbox.restore') {
         // A stuck in-place restore whose guest never came up reverts to 'stopped'

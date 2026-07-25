@@ -15,7 +15,8 @@ import { execInvm, statFile, listDir, deletePath, mkdir, readFile, readFileRange
 import { snapshotConfigForTemplate, isDynamicPoolTemplate } from '../seedBaker';
 // Per-gen throttle for the cold-spawn divergence canary (once / 5 min / gen).
 const coldGenWarnAt = new Map<string, number>();
-import { emitCreate, emitDelete, getSandboxUsage } from '../billing';
+import { emitCreate, getSandboxUsage } from '../billing';
+import { finalizeInterval, isComputeState, ensureWatermark } from '../billingFinalize';
 import { migrateSandbox } from '../migration';
 import { rateAllow } from '../rateLimit';
 import { SHARE_MAX_PUT_BYTES, MAX_REQUEST_BODY_BYTES, MAX_RANGE_READ_BYTES } from '../limits';
@@ -1454,6 +1455,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await audit(auth, 'sandbox.create', sbxId, c);
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
+    // Seed the metering watermark at creation. Without a row here the first
+    // interval falls back to created_at, so a box that sat provisioning for a
+    // while would retro-bill up to MAX_SAMPLE_SECS on its first sampled cycle.
+    fireForget('ensureWatermark', ensureWatermark(sbxId));
     fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
@@ -2448,6 +2453,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (sbx.state !== 'stopped' && sbx.state !== 'failed-start') {
       return err(c, 409, 'sandbox_not_resizable', `resize requires a stopped or failed-start sandbox (state=${sbx.state})`, { state: sbx.state });
     }
+    // Credit gate. /resize is a full COLD BOOT (it claims stopped -> starting,
+    // reserves capacity and enqueues sandbox.resize_boot), so leaving it ungated
+    // made it a general-purpose "start my stopped box at $0" primitive: a customer
+    // the negative-balance reaper had just stopped could bring every box back by
+    // "resizing" it. Same posture as /start — no admin skip, because the edge
+    // proxy's auto-resume holds ADMIN_TOKEN and must not be able to undo a stop.
+    if (await creditGateBlocked(sbx.orgId)) {
+      return err(c, 402, 'insufficient_credits', 'insufficient credits — add credits to resize sandboxes');
+    }
     const newCpu  = body.cpu     ?? sbx.cpu;
     const newRam  = body.ram_mb  ?? sbx.ramMb;
     const newDisk = body.disk_gb ?? sbx.diskGb;
@@ -2791,6 +2805,12 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  kernelPath: tpl2?.kernelPath, rootfsPath: tpl2?.rootfsPath },
     });
     await audit(auth, 'sandbox.clone', newId, c);
+    // Clone and fork used to write NO billing anchor: no sandbox.create row and
+    // no watermark, so the sampler fell back to created_at for them and the
+    // "emitCreate always writes a row" comment in billing.ts was false for two
+    // production paths.
+    fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+    fireForget('ensureWatermark', ensureWatermark(newId));
     return c.json({ id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming' }, 201);
   })
 
@@ -2874,6 +2894,8 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  kernelPath: tpl3?.kernelPath, rootfsPath: tpl3?.rootfsPath },
     });
     await audit(auth, 'sandbox.fork', newId, c);
+    fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
+    fireForget('ensureWatermark', ensureWatermark(newId));
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
                     snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0 }, 201);
   })
@@ -3290,9 +3312,39 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // as a startable, billable row. deleted_at IS NULL guards every reconciler
     // query, so this makes the delete final; capacity still releases via the
     // completion or the 10s deleted_at-aware capacity recompute.
-    await db.update(sandboxes).set({ state: 'stopping', deletedAt: new Date() }).where(eq(sandboxes.id, id));
+    // Capture the PRE-transition facts in the SAME statement that moves the row.
+    // This ordering is load-bearing: the flush used to run AFTER this UPDATE and
+    // re-read state itself, so it always saw 'stopping' (a compute state) and
+    // billed to now() — charging a box that had been stopped for weeks at full
+    // running rates. The CTE snapshots state/stopped_at as they were, and the
+    // flush is told those facts rather than re-deriving them.
+    const [prev] = await db.execute(sqlExpr`
+      WITH prev AS (
+        SELECT state, stopped_at FROM ${sandboxes} WHERE id = ${id}
+      )
+      UPDATE ${sandboxes}
+         SET state = 'stopping', deleted_at = now()
+       WHERE id = ${id}
+      RETURNING (SELECT state      FROM prev) AS prev_state,
+                (SELECT stopped_at FROM prev) AS prev_stopped_at
+    `) as any[];
     await audit(auth, 'sandbox.delete', id, c);
-    fireForget('emitDelete', emitDelete(sbx.orgId, id, sbx.cpu, sbx.ramMb));
+    // Terminal flush: bills the outstanding interval and stamps the watermark
+    // finalized, so no later sampler cycle can bill this sandbox again. A box that
+    // was already stopped bills up to its stopped_at, never to now().
+    const wasCompute = isComputeState(prev?.prev_state ?? sbx.state);
+    const endAt = wasCompute
+      ? new Date()
+      : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
+    fireForget('finalizeBilling', finalizeInterval({
+      spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+      // A non-running box with no stopped_at has no honest interval end; bill
+      // nothing rather than inventing now() (that was the original over-bill).
+      endAt: endAt ?? new Date(0),
+      computeUntil: wasCompute,
+      terminal: true,
+    }).then(() => {}));
     import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
       sandbox_id: id, host_id: sbx.hostId,
     })).catch(() => {});
