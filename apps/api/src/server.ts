@@ -50,7 +50,7 @@ import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
 import { loadConfig, startConfigRefresh, cfgBool, K } from './config';
-import { guardBillingEnforcement } from './billingGuard';
+import { guardBillingEnforcement, assertLedgerDedupIndex } from './billingGuard';
 import { ensureErrorCode } from './apiError';
 import { startHostReachabilityProbe } from './hostHealth';
 import { listRuntimes } from './runtimes';
@@ -1606,7 +1606,7 @@ startConfigRefresh();
 // Refuse to boot with flags.billing_enforced=true while the gate + trial-credit
 // path aren't wired — flipping that flag today would silently allow unbounded
 // negative balances and 402 every new signup. See src/billingGuard.ts.
-if (import.meta.main) guardBillingEnforcement();
+if (import.meta.main) { guardBillingEnforcement(); void assertLedgerDedupIndex(); }
 // Singleton background workers — run on the elected leader only, so a second CP
 // (HA pair, or a deploy overlap) can't double-reap / double-bill / double-spawn.
 // Split across two lease scopes (see leader.ts):

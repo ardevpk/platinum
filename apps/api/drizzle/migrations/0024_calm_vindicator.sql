@@ -143,13 +143,17 @@ EXCEPTION
 END $$;
 --> statement-breakpoint
 DO $$ BEGIN
- ALTER TABLE "credit_ledger" ADD CONSTRAINT "credit_ledger_org_id_bauth_organization_id_fk" FOREIGN KEY ("org_id") REFERENCES "public"."bauth_organization"("id") ON DELETE no action ON UPDATE no action;
+ ALTER TABLE "credit_ledger" ADD CONSTRAINT "credit_ledger_org_id_bauth_organization_id_fk" FOREIGN KEY ("org_id") REFERENCES "public"."bauth_organization"("id") ON DELETE no action ON UPDATE no action NOT VALID;
 EXCEPTION
  WHEN duplicate_object THEN null;
 END $$;
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "credit_ledger_ext_ref_idx" ON "credit_ledger" USING btree ("external_ref");--> statement-breakpoint
-ALTER TABLE "credit_ledger" ADD CONSTRAINT "credit_ledger_idempotency_key_key" UNIQUE("idempotency_key");--> statement-breakpoint
+-- NOTE: credit_ledger is a HOT table (one row per balance change, written by the
+-- 60s sampler debit, every purchase, every top-up). Its two index builds and its
+-- FK validation are deliberately NOT here: a non-concurrent CREATE INDEX inside
+-- this transactional migrator holds a lock for the whole build and blocks writers.
+-- They live in apps/api/migrations/2026-07-25-credit-ledger-indexes.sql and are
+-- applied with psql AFTER db:migrate and BEFORE the deploy that needs them.
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- Hand-added below. drizzle-kit cannot express partial indexes or data moves.
