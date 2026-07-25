@@ -4175,7 +4175,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
     if (tgtNum == null) return 'Set the balance to bring it up to.';
     if (Number.isNaN(tgtNum)) return 'Target must be a dollar amount.';
     const gap = tgtNum - thrNum;
-    if (gap < minGapUsd) return `Target must be at least $${fmtUsd(minGapUsd)} above the threshold — try $${fmtUsd(thrNum + minGapUsd)} or higher.`;
+    if (gap < minGapUsd) return `Target must be at least $${fmtUsd(minGapUsd)} above the threshold. Try $${fmtUsd(thrNum + minGapUsd)} or higher.`;
     if (minUsd != null && gap < minUsd) return `The gap between threshold and target must be at least $${fmtUsd(minUsd)}.`;
     if (maxUsd != null && gap > maxUsd) return `The gap between threshold and target must be at most $${fmtUsd(maxUsd)}.`;
     return '';
