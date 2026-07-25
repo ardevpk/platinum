@@ -27,6 +27,109 @@ interface CfgDef {
   max?: number;
   category: string;
   description: string;
+  /**
+   * Per-key SHAPE check, run after the coarse type/bounds test passes. Return an
+   * operator-readable error message, or null when the value is acceptable.
+   *
+   * This exists because `type:'json'` only ever asserted "is a non-null object",
+   * which let structurally broken money config through: a credit pack with
+   * `bonus_pct:"oops"` charged the card and granted NaN → zero credit (the
+   * webhook still 200s, so Stripe never retries and the money is simply gone),
+   * and `bonus_pct:1e9` granted $100,000,010 for $10. Enforced on BOTH the write
+   * path (setConfig → 400) and the load path (a bad row is ignored + logged, and
+   * the code default is used — fail-safe, same as an out-of-bounds number).
+   */
+  validate?: (v: unknown) => string | null;
+}
+
+// ── shape validators ───────────────────────────────────────────────────────
+// Pure, exported for tests. Each returns null when the value is fine, else an
+// operator-readable reason. They must be TOTAL: any input, including strings,
+// null, nested junk and NaN, has to produce a message rather than throw.
+
+const isFinNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const j = (v: unknown) => { try { return JSON.stringify(v) ?? String(v); } catch { return String(v); } };
+
+/**
+ * billing.credit_packs — the array the dashboard renders and the Stripe checkout
+ * prices from. Every field is load-bearing on a money path, so all of them are
+ * checked: a non-string/empty `id` breaks pack lookup at claim time, a duplicate
+ * `id` makes which-pack-you-bought ambiguous, a non-positive/non-finite `usd`
+ * mints a bogus Checkout line, and a non-finite or out-of-range `bonus_pct`
+ * either grants NOTHING for a real charge (NaN) or grants an absurd fortune.
+ */
+export function validateCreditPacks(v: unknown): string | null {
+  if (!Array.isArray(v)) return `must be an ARRAY of packs [{"id":"starter","usd":10}], got ${j(v)}`;
+  const seen = new Set<string>();
+  for (let i = 0; i < v.length; i++) {
+    const p = v[i] as any;
+    const at = `credit_packs[${i}]`;
+    if (p === null || typeof p !== 'object' || Array.isArray(p)) return `${at} must be an object, got ${j(p)}`;
+    if (typeof p.id !== 'string' || p.id.trim() === '') return `${at}.id must be a non-empty string, got ${j(p.id)}`;
+    if (seen.has(p.id)) return `${at}.id ${j(p.id)} is a DUPLICATE — pack ids must be unique (a purchase is claimed by id)`;
+    seen.add(p.id);
+    if (!isFinNum(p.usd) || p.usd <= 0) return `${at} (${p.id}).usd must be a finite number > 0, got ${j(p.usd)}`;
+    if ('bonus_pct' in p && p.bonus_pct !== undefined) {
+      if (!isFinNum(p.bonus_pct)) {
+        return `${at} (${p.id}).bonus_pct must be a finite NUMBER in [0, 100] (or omit the field), got ${j(p.bonus_pct)}`
+          + ' — a non-numeric bonus makes the granted credit NaN, so the customer is charged in full and receives ZERO credit';
+      }
+      if (p.bonus_pct < 0 || p.bonus_pct > 100) {
+        return `${at} (${p.id}).bonus_pct must be within [0, 100], got ${p.bonus_pct}`
+          + ' — a negative bonus grants less than was paid, and an oversized one grants a fortune for pocket change';
+      }
+    }
+  }
+  return null;
+}
+
+/** billing.custom_amount — the "enter any amount" top-up bounds. */
+export function validateCustomAmount(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    return `must be an object {"enabled":bool,"min_usd":N,"max_usd":M}, got ${j(v)}`;
+  }
+  const o = v as any;
+  if (typeof o.enabled !== 'boolean') return `.enabled must be a boolean, got ${j(o.enabled)}`;
+  if (!isFinNum(o.min_usd) || o.min_usd <= 0) return `.min_usd must be a finite number > 0, got ${j(o.min_usd)}`;
+  if (!isFinNum(o.max_usd)) return `.max_usd must be a finite number, got ${j(o.max_usd)}`;
+  if (o.max_usd < o.min_usd) return `.max_usd (${o.max_usd}) must be >= .min_usd (${o.min_usd})`;
+  return null;
+}
+
+/** billing.enforce_org_allowlist — org ids only; anything else is a typo. */
+export function validateOrgIdList(v: unknown): string | null {
+  if (!Array.isArray(v)) return `must be an ARRAY of org ids ["org_..."], got ${j(v)}`;
+  for (let i = 0; i < v.length; i++) {
+    const s = v[i];
+    if (typeof s !== 'string' || !/^[A-Za-z0-9_-]+$/.test(s)) {
+      return `entry [${i}] must be an org id matching /^[A-Za-z0-9_-]+$/, got ${j(s)}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * pricing.*_micros — must be a WHOLE, non-negative µ$ amount.
+ *
+ * Every emit path reads these as `Math.round(cfgNumber(...))` (billing.ts
+ * emitUptimeRow / emitStorageRow / the estimator), so a fractional rate is
+ * silently truncated: 0.4 µ$ becomes 0 and that resource then bills FREE for the
+ * whole fleet, with nothing in the logs. 0 is deliberately still allowed — "this
+ * resource is free" is a legitimate policy — the bug being closed is the silent
+ * truncation of a value the operator believed was in effect.
+ */
+export function validateMicrosPrice(unit: string): (v: unknown) => string | null {
+  return (v: unknown): string | null => {
+    if (!isFinNum(v)) return `must be a finite number of µ$ ${unit}, got ${j(v)}`;
+    if (!Number.isInteger(v)) {
+      return `must be a WHOLE number of µ$ ${unit} — got ${v}, which every billing emit path rounds`
+        + ` (Math.round) to ${Math.round(v)}${Math.round(v) === 0 ? ', i.e. this resource would bill FREE fleet-wide' : ''}.`
+        + ' 1 µ$ = $0.000001; use 0 only if you intend the resource to be free.';
+    }
+    if (!Number.isSafeInteger(v)) return `must be a safe integer number of µ$ ${unit}, got ${j(v)}`;
+    if (v < 0) return `must be >= 0 µ$ ${unit}, got ${v}`;
+    return null;
+  };
 }
 
 // The ONLY settable keys. Defaults MUST equal the current hardcoded/env value.
@@ -38,9 +141,11 @@ export const REGISTRY: Record<string, CfgDef> = {
   //   cpu 10 µ$/vCPU-s   = $0.036/vCPU-hr  (~28% under)
   //   ram 4 µ$/GiB-s     = $0.0144/GiB-hr  (~11% under)
   //   storage 90 µ$/GiB-h= $0.065/GiB-month (~17% under)
-  'pricing.cpu_second_micros':       { type: 'number', default: 10, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second' },
-  'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second' },
-  'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour' },
+  // NOTE the integer validators: the emit paths round these, so a fractional
+  // rate silently bills FREE. min stays 0 (a free resource is a valid policy).
+  'pricing.cpu_second_micros':       { type: 'number', default: 10, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per vCPU-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per vCPU-second') },
+  'pricing.ram_gib_second_micros':   { type: 'number', default: 4,  min: 0, max: 1e6, category: 'pricing', description: 'µ$ per GiB-second (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-second') },
+  'pricing.storage_gb_hour_micros':  { type: 'number', default: 90, min: 0, max: 1e7, category: 'pricing', description: 'µ$ per GB-hour (whole µ$ — emit rounds, so a fraction bills free)', validate: validateMicrosPrice('per GiB-hour') },
   // ── competitor benchmark + profitability model (admin Finance panel). These do
   // NOT change live billing — they drive the read-only pricing/margin view.
   // Reference rates seeded from a representative market competitor (2026):
@@ -204,31 +309,35 @@ export const REGISTRY: Record<string, CfgDef> = {
     { id: 'starter', usd: 10 },
     { id: 'pro',     usd: 50 },
     { id: 'scale',   usd: 200 },
-  ], category: 'billing', description: 'Purchasable credit packs: [{"id":"...","usd":N}]. Credited 1:1. (Optional bonus_pct per pack is supported but off by default — set it only if you want a volume discount.)' },
+  ], category: 'billing', description: 'Purchasable credit packs: [{"id":"...","usd":N}]. Credited 1:1. (Optional bonus_pct per pack is supported but off by default — set it only if you want a volume discount.) Validated: unique non-empty id, finite usd > 0, bonus_pct finite in [0,100].', validate: validateCreditPacks },
   // Custom "enter any amount" top-up alongside the fixed packs. enabled=false
   // hides it; min/max bound what a buyer may enter (no bonus on custom amounts).
   'billing.custom_amount':  { type: 'json',   default: { enabled: true, min_usd: 5, max_usd: 1000 },
-    category: 'billing', description: 'Custom credit top-up: {"enabled":bool,"min_usd":N,"max_usd":M}. Lets buyers enter any amount in [min,max]; credited 1:1 (no bonus).' },
+    category: 'billing', description: 'Custom credit top-up: {"enabled":bool,"min_usd":N,"max_usd":M}. Lets buyers enter any amount in [min,max]; credited 1:1 (no bonus).', validate: validateCustomAmount },
   // One-time signup grant so a fresh org can evaluate before paying. Granted
   // ONLY by the signup personal-org hook (auth/index.ts user.create.after) —
   // deliberately NEVER on POST /v1/auth/orgs, which would let one account farm
   // the grant by looping org creation. Idempotent per org via the ledger's
   // UNIQUE idempotency key. 0 disables the grant.
-  'billing.trial_credit_usd': { type: 'number', default: 10, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
+  // BOUNDED (0..1000): unbounded, a fat-fingered 100000 here grants $100,000 of
+  // real credit to EVERY new signup, unreviewed, within one config-refresh (20s).
+  'billing.trial_credit_usd': { type: 'number', default: 10, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
   // Dashboard warning threshold. The banner is only shown when enforcement is
   // on — with it off a "low credits" warning would threaten consequences that
   // don't exist.
-  'billing.low_balance_warn_usd': { type: 'number', default: 5, category: 'billing', description: 'Dashboard shows the low-credit warning banner when an org balance falls below this (USD). Only shown while flags.billing_enforced is on. 0 = warn only once the balance is exhausted.' },
+  'billing.low_balance_warn_usd': { type: 'number', default: 5, min: 0, max: 10000, category: 'billing', description: 'Dashboard shows the low-credit warning banner when an org balance falls below this (USD). Only shown while flags.billing_enforced is on. 0 = warn only once the balance is exhausted.' },
   // How long a balance may sit below zero before the reconciler stops the
   // org's running sandboxes (stop, never delete — disk is kept and the boxes
   // restart after a top-up). The grace exists because debits land on a 60s
   // sampling cadence: a box legitimately runs a little past $0.
-  'billing.negative_grace_minutes': { type: 'number', default: 60, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
+  // BOUNDED (0..10080 = 7 days): the reaper's grace window. Unbounded, a typo
+  // could park it far enough out that no negative org is ever stopped.
+  'billing.negative_grace_minutes': { type: 'number', default: 60, min: 0, max: 10080, category: 'billing', description: 'Minutes an org balance may stay negative before running sandboxes are auto-STOPPED (never deleted) by the reconciler. Applies only while flags.billing_enforced is on.' },
   // Pilot-rollout scope for enforcement. Non-empty = ONLY these org ids are
   // enforced (gated + debited + reaped); everyone else stays metering-only.
   // Empty [] = enforcement applies to all orgs. Lets real-money enforcement
   // roll out org-by-org instead of a cluster-wide flip.
-  'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Org ids to scope billing enforcement to: ["org_..."]. Empty = all orgs. Ignored while flags.billing_enforced is off.' },
+  'billing.enforce_org_allowlist': { type: 'json', default: [], category: 'billing', description: 'Org ids to scope billing enforcement to: ["org_..."]. Empty = all orgs. Ignored while flags.billing_enforced is off.', validate: validateOrgIdList },
   // ── auto top-up (autoTopup.ts) ───────────────────────────────────────────
   // Master kill switch for the off-session recharge sweep. DEFAULT OFF, and that
   // is deliberate: credit_accounts.auto_topup_enabled rows already exist in
@@ -248,11 +357,6 @@ export const REGISTRY: Record<string, CfgDef> = {
   // it is marked expired. Stripe sessions themselves expire at 24h; the extra
   // margin covers the async-settlement rails.
   'billing.order_ttl_hours': { type: 'number', default: 72, min: 1, max: 720, category: 'billing', description: 'Hours an unpaid purchase quote stays valid before being marked expired.' },
-  // Per-statement cap for the REPORTING pool only (usage aggregates, ledger
-  // reads, admin roll-ups). Deliberately NOT a role-level statement_timeout:
-  // that would also apply to the migrator, whose legitimate index builds can run
-  // ~40 minutes (see db/migrate.ts), and to the control loops.
-  'billing.reporting_statement_timeout_ms': { type: 'number', default: 15000, min: 1000, max: 120000, category: 'billing', description: 'statement_timeout (ms) applied per reporting transaction (usage aggregates, ledger, admin roll-ups). Does NOT affect the migrator or control loops.' },
   // ── placement / regions ──────────────────────────────────────────────────
   // The public↔datacenter map used both for scheduling and for the region a user
   // picks. Users only ever see/select the PUBLIC region; a host self-reports a raw
@@ -323,7 +427,6 @@ export const K = {
   TOPUP_MAX_ATTEMPTS:    'billing.auto_topup_max_attempts_per_day',
   TOPUP_COOLDOWN_MIN:    'billing.auto_topup_cooldown_minutes',
   ORDER_TTL_HOURS:       'billing.order_ttl_hours',
-  REPORTING_TIMEOUT_MS:  'billing.reporting_statement_timeout_ms',
   REGIONS:          'placement.regions',
 } as const;
 
@@ -331,11 +434,35 @@ const REFRESH_MS = 20_000;
 const cache = new Map<string, number | boolean | string>();
 let everLoaded = false;
 
+/**
+ * The single validation choke point. Returns null when the value may be stored,
+ * else an operator-readable reason. Coarse type + bounds first, then the key's
+ * own shape validator — so a validator can assume it was handed the right
+ * primitive kind (an object/array for 'json', a finite number for 'number').
+ *
+ * A validator that itself throws is reported as invalid rather than propagating:
+ * this runs on the config LOAD path too, and loadConfig must never die.
+ */
+export function configValidationError(def: CfgDef, v: unknown): string | null {
+  if (def.type === 'number') {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return `expected a finite number, got ${j(v)}`;
+    if (def.min !== undefined && v < def.min) return `must be >= ${def.min}, got ${v}`;
+    if (def.max !== undefined && v > def.max) return `must be <= ${def.max}, got ${v}`;
+  } else if (def.type === 'boolean') {
+    if (typeof v !== 'boolean') return `expected a boolean, got ${j(v)}`;
+  } else if (def.type === 'json') {
+    // jsonb object (arrays/objects ok), never a scalar.
+    if (v === null || typeof v !== 'object') return `expected a JSON object or array, got ${j(v)}`;
+  } else {
+    if (typeof v !== 'string') return `expected a string, got ${j(v)}`;
+  }
+  if (!def.validate) return null;
+  try { return def.validate(v); }
+  catch (e: any) { return `validator threw: ${e?.message ?? e}`; }
+}
+
 function isValid(def: CfgDef, v: unknown): boolean {
-  if (def.type === 'number')  return typeof v === 'number'  && Number.isFinite(v) && (def.min === undefined || v >= def.min) && (def.max === undefined || v <= def.max);
-  if (def.type === 'boolean') return typeof v === 'boolean';
-  if (def.type === 'json')    return v !== null && typeof v === 'object'; // jsonb object (arrays/objects ok), never a scalar
-  return typeof v === 'string';
+  return configValidationError(def, v) === null;
 }
 
 // Load all overrides from the DB into the cache. Never throws — on DB error it
@@ -348,8 +475,9 @@ export async function loadConfig(): Promise<void> {
       const def = REGISTRY[r.key];
       if (!def) continue; // unknown/retired key — ignore
       const v = r.value as unknown;
-      if (isValid(def, v)) next.set(r.key, v as any);
-      else console.warn(`[config] ignoring out-of-bounds ${r.key}=${JSON.stringify(v)} — using default ${JSON.stringify(def.default)}`);
+      const why = configValidationError(def, v);
+      if (!why) next.set(r.key, v as any);
+      else console.warn(`[config] ignoring invalid ${r.key}=${j(v)} (${why}) — using default ${j(def.default)}`);
     }
     cache.clear();
     for (const [k, v] of next) cache.set(k, v);
@@ -565,10 +693,8 @@ export function effectiveConfig() {
 export async function setConfig(key: string, value: unknown, updatedBy: string): Promise<{ old: unknown; value: unknown }> {
   const def = REGISTRY[key];
   if (!def) throw new Error(`unknown config key: ${key}`);
-  if (!isValid(def, value)) {
-    const bounds = def.type === 'number' && def.min !== undefined ? ` in [${def.min}, ${def.max}]` : '';
-    throw new Error(`invalid value for ${key}: expected ${def.type}${bounds}, got ${JSON.stringify(value)}`);
-  }
+  const why = configValidationError(def, value);
+  if (why) throw new Error(`invalid value for ${key}: ${why}`);
   const old = cache.has(key) ? cache.get(key) : def.default;
   await db.insert(appConfig).values({ key, value: value as any, updatedBy, updatedAt: new Date() })
     .onConflictDoUpdate({ target: appConfig.key, set: { value: value as any, updatedBy, updatedAt: new Date() } });
