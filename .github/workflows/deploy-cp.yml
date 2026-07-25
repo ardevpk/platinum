@@ -47,6 +47,10 @@ on:
       - 'packages/**'
       - 'infra/deploy-bundle.sh'
       - 'infra/cp-swap.sh'
+      # env.sh renders /etc/platinum.env during the deploy, so a change to it
+      # is a change to the deploy. (It wasn't here at first, and the fix for a
+      # deploy-breaking bug in it shipped to main without redeploying.)
+      - 'infra/env.sh'
       - 'infra/systemd/platinum-control-plane@.service'
       - '.github/workflows/deploy-cp.yml'
   workflow_dispatch: {}
