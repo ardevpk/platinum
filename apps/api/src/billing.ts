@@ -24,6 +24,9 @@ import { useCredits } from './credits';
 import { billingEnforcedFor } from './billingGate';
 import { evaluateSpendLimits } from './spendLimits';
 import { evaluateUserSpendLimits } from './userSpendLimits';
+import { sweepAutoTopups } from './autoTopup';
+import { sweepBalanceNotifications } from './billingNotify';
+import { expireStaleOrders } from './billingOrders';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 10 µ$/cpu-s, ram 0.1 µ$/MB-s, storage 200
@@ -40,10 +43,28 @@ export function startBillingSampler(): void {
     while (true) {
       try { await sampleUptime(); } catch (e: any) { console.warn(`[billing] sample err: ${e.message}`); }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
+      // Auto top-up runs immediately after this cycle's debits and BEFORE the
+      // notification sweep. Ordering is load-bearing: a balance that just crossed
+      // its threshold should be recharged first, so the customer is not emailed
+      // "you are low on credits" one second before we top them up. Off-session
+      // charges are claimed through a partial unique index on topup_attempts, so a
+      // cycle that overruns and overlaps the next one cannot double-charge.
+      try { await sweepAutoTopups(); } catch (e: any) { console.warn(`[billing] auto-topup err: ${e.message}`); }
       // Spend-limit sweep runs AFTER uptime sampling so it sees this cycle's
       // fresh usage rows when deciding whether an org has crossed its limit.
       try { await evaluateSpendLimits(); } catch (e: any) { console.warn(`[billing] spend-limit err: ${e.message}`); }
       try { await evaluateUserSpendLimits(); } catch (e: any) { console.warn(`[billing] user-spend-limit err: ${e.message}`); }
+      // Balance notifications last: they read the balance AFTER debits and after
+      // any successful top-up, so the state they report is the state the customer
+      // would see in the dashboard. Edge-triggered and deduped in
+      // billing_notifications, so a persistently low balance mails once, not every
+      // 60 seconds.
+      try { await sweepBalanceNotifications(); } catch (e: any) { console.warn(`[billing] balance-notify err: ${e.message}`); }
+      // Housekeeping: mark unpaid purchase quotes past their TTL as expired. One
+      // indexed UPDATE, so it is cheap to run on the billing cadence even though
+      // the TTL is measured in days. Keeps /orders honest and stops an abandoned
+      // quote looking claimable forever.
+      try { await expireStaleOrders(); } catch (e: any) { console.warn(`[billing] order-expiry err: ${e.message}`); }
       await Bun.sleep(60_000);
     }
   })();
