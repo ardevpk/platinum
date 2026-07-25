@@ -1218,6 +1218,15 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         metadata: body.ssh_keys.length ? { ...body.metadata, ssh_keys: body.ssh_keys } : body.metadata,
       });
 
+      // The billing anchor, in the SAME transaction as the sandbox row. The
+      // sampler INNER JOINs this table, so a sandbox without a watermark is
+      // invisible to billing and accrues $0 forever — it does NOT fall back to
+      // created_at. This used to run fire-and-forget after the commit, so any
+      // blip in that window minted a permanently free sandbox that the
+      // reconciler could only adopt later at now(), forfeiting everything it had
+      // already run. A sandbox row and its meter are now one write.
+      await ensureWatermark(sbxId, new Date(), tx);
+
       // Idempotency record, in the SAME transaction as the sandbox row and in
       // the success arm ONLY. Every soft-failure outcome above returns before
       // this point, so a failed create never poisons the key and a retry
@@ -1455,13 +1464,9 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     await audit(auth, 'sandbox.create', sbxId, c);
     fireForget('emitCreate', emitCreate(auth.orgId, sbxId, auth.userId ?? null, body.cpu, body.ram_mb, body.disk_gb));
-    // Seed the metering watermark at creation. The sampler INNER JOINs this table,
-    // so a sandbox WITHOUT a row is invisible to billing and accrues $0 forever —
-    // it does not fall back to created_at. This call is fire-and-forget, so the
-    // reconciler runs a repair sweep that adopts any orphan (see cycle step 3.54);
-    // that sweep is the safety net for the deploy window, where the old color
-    // serves creates before this code exists.
-    fireForget('ensureWatermark', ensureWatermark(sbxId));
+    // The metering watermark is seeded INSIDE the create transaction above, not
+    // here. The reconciler's repair sweep (cycle step 3.54) remains the safety
+    // net for the deploy window, where the old color still serves creates.
     fireForget('webhook.sandbox.created.cold', import('../webhookEmitter').then(({ fireWebhook }) =>
       fireWebhook(auth.orgId, 'sandbox.created', {
         sandbox_id: sbxId, host_id: placement.hostId, template: tpl.name,
@@ -2813,7 +2818,10 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // "emitCreate always writes a row" comment in billing.ts was false for two
     // production paths.
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
-    fireForget('ensureWatermark', ensureWatermark(newId));
+    // Awaited, so the anchor exists before the caller can act on the clone. The
+    // insert is not transactional here (writeWithVsockCid retries it), so a
+    // failure is logged rather than fatal — the reconciler adopts the orphan.
+    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] clone watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, cloned_from: id, snapshot_id: snapId, state: 'resuming' }, 201);
   })
 
@@ -2898,7 +2906,7 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
     await audit(auth, 'sandbox.fork', newId, c);
     fireForget('emitCreate', emitCreate(sbx.orgId, newId, auth.userId ?? null, sbx.cpu, sbx.ramMb, sbx.diskGb));
-    fireForget('ensureWatermark', ensureWatermark(newId));
+    await ensureWatermark(newId).catch((e: any) => console.warn(`[billing] fork watermark ${newId}: ${e?.message ?? e}`));
     return c.json({ id: newId, forked_from: id, snapshot_id: snapId, state: 'resuming',
                     snapshot_size_bytes: snapResult.sizeBytes ?? 0, snapshot_took_ms: snapResult.tookMs ?? 0 }, 201);
   })
@@ -3339,15 +3347,30 @@ export const sandboxesRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const endAt = wasCompute
       ? new Date()
       : (prev?.prev_stopped_at ? new Date(prev.prev_stopped_at) : (sbx.stoppedAt ? new Date(sbx.stoppedAt) : null));
-    fireForget('finalizeBilling', finalizeInterval({
-      spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
-              cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
-      // A non-running box with no stopped_at has no honest interval end; bill
-      // nothing rather than inventing now() (that was the original over-bill).
-      endAt: endAt ?? new Date(0),
-      computeUntil: wasCompute,
-      terminal: true,
-    }).then(() => {}));
+    // AWAITED, and its outcome is read. Fire-and-forget threw the result away,
+    // which is how a metered-but-never-charged interval went unnoticed: the
+    // debit now commits inside the same transaction as the claim, so "billed"
+    // and "charged" cannot diverge. A failure leaves the watermark OPEN (the
+    // transaction rolls back whole) and the reconciler's close-out sweep bills
+    // the residual on a later cycle — so it is logged, not swallowed, and the
+    // delete itself still succeeds.
+    try {
+      const flush = await finalizeInterval({
+        spec: { sandboxId: id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+        // A non-running box with no stopped_at has no honest interval end; bill
+        // nothing rather than inventing now() (that was the original over-bill).
+        endAt: endAt ?? new Date(0),
+        computeUntil: wasCompute,
+        terminal: true,
+      });
+      if (flush.billed) {
+        console.log(`[billing] delete flush ${id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+      }
+    } catch (e: any) {
+      console.error(`[billing] delete flush FAILED for ${id} — residual left open for the reconciler: ${e?.message ?? e}`);
+    }
     import('../webhookEmitter').then(({ fireWebhook }) => fireWebhook(sbx.orgId, 'sandbox.deleted', {
       sandbox_id: id, host_id: sbx.hostId,
     })).catch(() => {});

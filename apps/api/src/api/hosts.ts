@@ -1299,17 +1299,36 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // still be resized or restarted.
           if (u.state === 'stopped' && sbx) {
             const { finalizeInterval, isComputeState } = await import('../billingFinalize');
-            finalizeInterval({
-              spec: { sandboxId: sbx.id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
-                      cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
-              endAt: stoppedAt,
-              // Pre-transition state, read BEFORE the UPDATE. A failed
-              // sandbox.resize_boot is rewritten from 'failed-start' to 'stopped'
-              // upstream, and /resize only accepts an already-stopped box, so an
-              // unconditional true billed phantom cpu+ram for a box never running.
-              computeUntil: isComputeState(sbx.state),
-              terminal: false,
-            }).catch((e: any) => console.warn(`[billing] stop flush failed for ${sbx.id}: ${e?.message ?? e}`));
+            // AWAITED, and settled inside THIS transaction. Fire-and-forget was a
+            // straight revenue hole: the residual was metered by a promise nobody
+            // waited on, whose result nobody read, and which charged nothing at
+            // all. The debit now commits with the state transition, under a
+            // SAVEPOINT so a billing failure rolls back only the billing — a stop
+            // that cannot be charged must still complete, or the box wedges in
+            // 'stopping' and accrues compute forever.
+            try {
+              const flush = await finalizeInterval({
+                spec: { sandboxId: sbx.id, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
+                        cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
+                endAt: stoppedAt,
+                // Pre-transition state, read BEFORE the UPDATE. A failed
+                // sandbox.resize_boot is rewritten from 'failed-start' to 'stopped'
+                // upstream, and /resize only accepts an already-stopped box, so an
+                // unconditional true billed phantom cpu+ram for a box never running.
+                computeUntil: isComputeState(sbx.state),
+                terminal: false,
+                tx,
+              });
+              if (flush.billed) {
+                console.log(`[billing] stop flush ${sbx.id} compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
+                            `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
+              }
+            } catch (e: any) {
+              // Visible and actionable: the interval was NOT claimed (the
+              // savepoint rolled the watermark back with it), so this is money
+              // owed that no later cycle will pick up on its own.
+              console.error(`[billing] stop flush FAILED for ${sbx.id} — residual unbilled: ${e?.message ?? e}`);
+            }
           }
           if (sbx?.hostId) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
           // On delete OR failed-start: detach any attached volumes.

@@ -16,6 +16,9 @@
 // Correctness invariants, all enforced here and nowhere else:
 //   - Every balance change is ONE transaction: claim a signed ledger row, move
 //     the balance, backfill the balance snapshot. Never one without the other.
+//     A caller that is ALREADY writing the thing being paid for (the metering
+//     rows a usage debit answers for) may hand its open transaction in via
+//     `tx`, so the usage row and the money it costs commit or vanish together.
 //   - Every change carries a BUSINESS idempotency key naming what it pays for
 //     (`evt:<id>`, `refund:<id>`, `dispute:<id>:withdrawn`, `topup:<attemptId>`,
 //     `cycle:<org>:<ts>`, `legacy-trial:<org>:v1`, `admin:<ulid>`). Replay-safe
@@ -40,6 +43,13 @@ export type LedgerType =
   | 'purchase' | 'usage' | 'grant' | 'refund' | 'dispute' | 'topup' | 'admin_adjustment';
 
 export type ActorType = 'system' | 'admin' | 'stripe' | 'user';
+
+/**
+ * An open drizzle transaction (or `db` itself). Structural — `execute` only —
+ * because PostgresJsDatabase and PgTransaction share no nominal base, the same
+ * shape billingGate.ts already uses for its Executor.
+ */
+export type CreditExecutor = { execute: (q: any) => Promise<any> };
 
 export interface CreditAccount {
   orgId: string;
@@ -109,6 +119,18 @@ export interface AdjustmentArgs {
    */
   stripeEventId?: string;
   metadata?: Record<string, unknown>;
+  /**
+   * OPEN transaction to apply this adjustment in. When set, the ledger row and
+   * the balance move join the caller's unit of work instead of opening their
+   * own — so a metered interval and the debit that pays for it commit together
+   * or not at all. Omit (the default) and this opens its own transaction, which
+   * is what every pre-existing caller does.
+   *
+   * The caller owns commit/rollback. Do NOT pass a transaction that may still
+   * fail for reasons unrelated to the money, unless losing the debit on that
+   * failure is the intent.
+   */
+  tx?: CreditExecutor;
 }
 
 export interface AdjustmentResult {
@@ -146,7 +168,7 @@ export async function applyCreditAdjustment(args: AdjustmentArgs): Promise<Adjus
   }
   const delta = Math.round(amountMicros);
 
-  return db.transaction(async (tx) => {
+  const apply = async (tx: CreditExecutor): Promise<AdjustmentResult> => {
     // Claim first. TARGETLESS ON CONFLICT so EITHER unique key (idempotency_key
     // or the legacy stripe_event_id) blocks the insert and yields 0 rows.
     // balance_after_micros is backfilled below once we hold the post-move balance;
@@ -177,7 +199,11 @@ export async function applyCreditAdjustment(args: AdjustmentArgs): Promise<Adjus
     const balance = await bumpBalance(tx, orgId, delta);
     await tx.execute(sql`UPDATE credit_ledger SET balance_after_micros = ${balance} WHERE id = ${ledgerId}`);
     return { applied: true, balanceMicros: balance, ledgerId };
-  });
+  };
+
+  // Borrow the caller's transaction when one was handed in; otherwise own one.
+  // Same statements either way — the ONLY difference is who decides to commit.
+  return args.tx ? apply(args.tx) : db.transaction(apply);
 }
 
 // ── typed wrappers ────────────────────────────────────────────────────────
@@ -216,6 +242,11 @@ export async function addCredits(args: AddCreditsArgs): Promise<{ applied: boole
  * Debit an org for metered usage. `idempotencyKey` is required so a replayed
  * cycle (or a human replaying an un-applied debit from the warn log) collapses
  * instead of charging twice. The balance is allowed to go negative.
+ *
+ * Pass `tx` to settle inside the transaction that writes the metering rows.
+ * That is what makes "metered" and "charged" the same event rather than two
+ * hopeful steps: there is no window in which usage is recorded, the watermark
+ * has advanced past it, and the money was never taken.
  */
 export async function useCredits(args: {
   orgId: string;
@@ -223,8 +254,14 @@ export async function useCredits(args: {
   idempotencyKey: string;
   description?: string;
   metadata?: Record<string, unknown>;
+  tx?: CreditExecutor;
 }): Promise<number> {
-  if (!(args.amountMicros > 0)) return (await getAccount(args.orgId)).balanceMicros;
+  // Sub-µ$ amounts round to a zero-value row, which applyCreditAdjustment
+  // refuses outright. Report the balance instead of throwing — and never open a
+  // second connection while the caller holds a transaction open.
+  if (!(Math.round(args.amountMicros) > 0)) {
+    return args.tx ? await getBalance(args.tx, args.orgId) : (await getAccount(args.orgId)).balanceMicros;
+  }
   const res = await applyCreditAdjustment({
     orgId: args.orgId,
     amountMicros: -Math.round(args.amountMicros),
@@ -233,6 +270,7 @@ export async function useCredits(args: {
     description: args.description ?? 'sandbox usage',
     actorType: 'system',
     metadata: args.metadata,
+    tx: args.tx,
   });
   return res.balanceMicros;
 }
@@ -405,6 +443,12 @@ async function bumpBalance(tx: any, orgId: string, deltaMicros: number): Promise
     RETURNING balance_micros
   `) as any[];
   return Number(rows[0].balance_micros);
+}
+
+// Unlocked read, for the no-op paths that only need a number to hand back.
+async function getBalance(tx: CreditExecutor, orgId: string): Promise<number> {
+  const rows = await tx.execute(sql`SELECT balance_micros FROM credit_accounts WHERE org_id = ${orgId}`) as any[];
+  return rows.length ? Number(rows[0].balance_micros) : 0;
 }
 
 async function getBalanceForUpdate(tx: any, orgId: string): Promise<number> {

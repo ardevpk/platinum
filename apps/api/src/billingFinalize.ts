@@ -25,12 +25,22 @@
 //
 // Storage tracks a SECOND watermark: a stopped rootfs still occupies NVMe, so
 // storage keeps accruing across a gap where compute must not be billed.
+//
+// SETTLEMENT IS PART OF THE CLAIM. The watermark move, the billing_events rows
+// and the credit debit are ONE transaction. They used to be two (or, on the
+// stop/delete flushes, one and none): the interval was metered, the watermark
+// advanced past it, and the money was taken by a later, separate, error-
+// swallowing step — or by nobody at all. Advancing the watermark is the act of
+// saying "these seconds are settled", so anything that cannot be rolled back
+// with it does not belong outside this transaction.
 
 import { db } from './db/client';
 import { billingEvents } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, K } from './config';
+import { useCredits } from './credits';
+import { billingEnforcedFor, type GateFlags } from './billingGate';
 
 // Bounds the retro-bill blast radius after a control-plane outage or a stale
 // anchor. Beyond 15 minutes we under-bill, which is customer-favourable and the
@@ -50,7 +60,60 @@ export function isComputeState(state: string | null | undefined): boolean {
   return !!state && COMPUTE_STATES.has(state);
 }
 
+/** `db` or an open transaction. Structural, like billingGate's Executor. */
+export type Executor = { execute: (q: any) => Promise<any> };
+/** An open transaction that can also open a SAVEPOINT under itself. */
+export type TxLike = Executor & { transaction: <T>(cb: (tx: any) => Promise<T>) => Promise<T> };
+
 export type SamplePrices = { cpu: number; ram: number; storage: number };
+
+// ── who actually gets charged ─────────────────────────────────────────────
+// Metering is universal; CHARGING is not. Debits apply only when the global
+// flag is on AND enforcement covers this org (allowlist scoping + the internal
+// -org bypass, i.e. exactly what the spend gate and the reaper honour). Without
+// the org-level half, a pilot rollout (allowlist=[org_x]) would drain the
+// purchased balance of every out-of-scope org while their dashboard says
+// enforced=false. Cached 60s so this is one query per org per minute, not one
+// per sandbox per flush.
+const scopeCache = new Map<string, { v: boolean; exp: number }>();
+
+/**
+ * Is a usage debit allowed for this org right now?
+ *
+ * `flags` is dependency-injected (same shape and reasoning as
+ * reapNegativeBalances' ReapFlags) so tests can drive both answers against real
+ * DB rows without mutating the process-global config cache. An explicit `flags`
+ * bypasses the cache; the live path uses it.
+ *
+ * MUST be resolved BEFORE the settlement transaction opens: billingEnforcedFor
+ * swallows its own lookup errors, and a statement that errored inside an open
+ * transaction poisons it (25P02), which would turn a fail-open scope lookup
+ * into a whole batch of lost metering.
+ */
+export async function debitEnabledFor(orgId: string, flags?: GateFlags): Promise<boolean> {
+  if (flags) return billingEnforcedFor(orgId, db, flags);
+  if (!cfgBool(K.BILLING_ENFORCED)) return false;   // fast path, no query
+  const hit = scopeCache.get(orgId);
+  if (hit && hit.exp > Date.now()) return hit.v;
+  const v = await billingEnforcedFor(orgId);
+  scopeCache.set(orgId, { v, exp: Date.now() + 60_000 });
+  return v;
+}
+
+/**
+ * The business key a flush's debit is claimed under.
+ *
+ * Interval-derived, never a timestamp of convenience: it names the exact
+ * watermark pair the interval was claimed against, so replaying the same
+ * real-world interval collapses to one ledger row while a genuinely NEW
+ * interval (either watermark moved) gets its own. A storage-only flush does not
+ * advance the compute watermark, which is why BOTH observed values are in the
+ * key — keying on the compute watermark alone would silently drop the second of
+ * two consecutive storage-only settlements.
+ */
+export function usageIdempotencyKey(sandboxId: string, computeTxt: string, storageTxt: string): string {
+  return `flush:${sandboxId}:${computeTxt}|${storageTxt}`;
+}
 
 /** Prices are integers in µ$; a fractional value would abort the bigint insert. */
 export function livePrices(): SamplePrices {
@@ -156,11 +219,17 @@ async function insertRows(tx: any, rows: BillRow[], ts: Date): Promise<void> {
 /**
  * Create the watermark for a brand-new sandbox. MUST be called by every path that
  * materializes a sandbox row (cold boot, clone, fork, restore), because a missing
- * watermark makes the first interval fall back to created_at.
+ * watermark makes the sandbox invisible to the sampler (it INNER JOINs this
+ * table) and it bills $0 forever.
  * Idempotent.
+ *
+ * Pass the creating transaction as `ex` so the sandbox row and its billing
+ * anchor are the same write. Fire-and-forget after the commit was a real orphan
+ * source — the reconciler's repair sweep (cycle step 3.54) adopts orphans at
+ * now(), which forfeits everything they ran before being adopted.
  */
-export async function ensureWatermark(sandboxId: string, at: Date = new Date()): Promise<void> {
-  await db.execute(sql`
+export async function ensureWatermark(sandboxId: string, at: Date = new Date(), ex: Executor = db): Promise<void> {
+  await ex.execute(sql`
     INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
     VALUES (${sandboxId}, ${at.toISOString()}::timestamptz, ${at.toISOString()}::timestamptz, now())
     ON CONFLICT (sandbox_id) DO NOTHING
@@ -173,9 +242,18 @@ export type FinalizeResult = {
   micros: number;
   computeSecs: number;
   storageSecs: number;
+  /** µ$ actually taken out of the org's balance, in the same transaction. */
+  debitedMicros: number;
+  /** false + micros>0 means enforcement does not cover this org (by design). */
+  debited: boolean;
+  /** The business key the debit was claimed under; null when nothing was owed. */
+  idempotencyKey: string | null;
 };
 
-const NONE: FinalizeResult = { billed: false, micros: 0, computeSecs: 0, storageSecs: 0 };
+const NONE: FinalizeResult = {
+  billed: false, micros: 0, computeSecs: 0, storageSecs: 0,
+  debitedMicros: 0, debited: false, idempotencyKey: null,
+};
 
 /**
  * Bill one sandbox's outstanding interval and optionally close it out forever.
@@ -189,12 +267,22 @@ const NONE: FinalizeResult = { billed: false, micros: 0, computeSecs: 0, storage
  * the sandbox's state. Re-reading them here is exactly the bug that billed a
  * long-stopped box at running rates.
  *
+ * The debit rides the SAME transaction. Metering an interval and charging for it
+ * are one event; splitting them is how every flush path ended up metered-but-free.
+ *
  * @param endAt        instant the interval ends. For a stop this is the captured
  *                     stopped_at; for a terminal flush of an already-stopped box it
  *                     is that box's stopped_at, NEVER now().
  * @param computeUntil whether the guest was up for this interval. false bills
  *                     storage only.
  * @param terminal     stamp finalized_at, so no later cycle can ever bill again.
+ * @param tx           an OPEN transaction to settle inside (the stop path hands in
+ *                     the completion transaction). Runs under a SAVEPOINT, so a
+ *                     billing failure rolls back the claim without poisoning the
+ *                     caller's unit of work — a wedged state machine is a worse
+ *                     outcome than an unbilled interval, and the interval stays
+ *                     claimable because the watermark rolls back with it.
+ * @param flags        DI'd enforcement snapshot for tests; live config by default.
  */
 export async function finalizeInterval(args: {
   spec: Spec;
@@ -202,6 +290,8 @@ export async function finalizeInterval(args: {
   computeUntil: boolean;
   terminal: boolean;
   prices?: SamplePrices;
+  tx?: TxLike;
+  flags?: GateFlags;
 }): Promise<FinalizeResult> {
   const { spec, endAt, computeUntil, terminal } = args;
   const prices = args.prices ?? livePrices();
@@ -209,7 +299,10 @@ export async function finalizeInterval(args: {
   const endMs = endAt.getTime();
   if (!Number.isFinite(endMs)) return NONE;
 
-  return db.transaction(async (tx) => {
+  // Resolved BEFORE the transaction opens — see debitEnabledFor.
+  const enforced = await debitEnabledFor(spec.orgId, args.flags);
+
+  const run = async (tx: any): Promise<FinalizeResult> => {
     // Read the watermark under a row lock. FOR UPDATE here is belt-and-braces on
     // top of the CAS below: it serializes two terminal flushes racing each other
     // (double DELETE, reaper vs user stop) so the loser sees the advanced value.
@@ -278,8 +371,33 @@ export async function finalizeInterval(args: {
     const rows = buildRows(spec, { computeSecs, storageSecs, prices });
     await insertRows(tx, rows, endAt);
     const micros = rows.reduce((s, r) => s + r.micros, 0);
-    return { billed: rows.length > 0, micros, computeSecs, storageSecs };
-  });
+
+    // Settle, in this transaction. The claim above is the promise that these
+    // seconds are paid for; if the debit cannot be written, the claim must not
+    // survive either, or the interval is lost forever (the next start re-stamps
+    // started_at, so no later sampler can pick it up).
+    const key = usageIdempotencyKey(spec.sandboxId, String(wm.billed_txt), String(wm.storage_txt ?? wm.billed_txt));
+    let debitedMicros = 0;
+    if (enforced && Math.round(micros) > 0) {
+      await useCredits({
+        orgId: spec.orgId,
+        amountMicros: micros,
+        idempotencyKey: key,
+        description: 'sandbox usage',
+        metadata: { sandboxId: spec.sandboxId, computeSecs, storageSecs, terminal, source: 'flush' },
+        tx,
+      });
+      debitedMicros = Math.round(micros);
+    }
+    return {
+      billed: rows.length > 0, micros, computeSecs, storageSecs,
+      debitedMicros, debited: debitedMicros > 0,
+      idempotencyKey: micros > 0 ? key : null,
+    };
+  };
+
+  // A caller-supplied transaction runs under a SAVEPOINT (see @param tx).
+  return args.tx ? args.tx.transaction(run) : db.transaction(run);
 }
 
 /**
@@ -292,7 +410,10 @@ export async function finalizeInterval(args: {
  * non-running box with a NULL stopped_at bills NOTHING: that is the honest answer,
  * and defaulting to now() is precisely how the old flush charged idle weeks.
  */
-export async function finalizeSandboxById(sandboxId: string, opts: { terminal?: boolean } = {}): Promise<FinalizeResult> {
+export async function finalizeSandboxById(
+  sandboxId: string,
+  opts: { terminal?: boolean; flags?: GateFlags } = {},
+): Promise<FinalizeResult> {
   const [row] = await db.execute(sql`
     SELECT id, org_id, created_by, cpu, ram_mb, disk_gb, state, stopped_at
       FROM sandboxes WHERE id = ${sandboxId}
@@ -323,5 +444,6 @@ export async function finalizeSandboxById(sandboxId: string, opts: { terminal?: 
     endAt,
     computeUntil: compute,
     terminal: opts.terminal ?? true,
+    flags: opts.flags,
   });
 }
