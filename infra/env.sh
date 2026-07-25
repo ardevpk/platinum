@@ -18,6 +18,7 @@
 #   pull    <profile>      write apps/api/.env.local from a profile (plaintext)
 #   diff    <profile>      compare the profile against the LIVE box (names only)
 #   render  <profile> [--apply]   install the profile as /etc/platinum.env
+#   keys    <dev|prod|all> print the private key line(s) to hand a teammate
 #
 # `diff` and `render` need SSH to the target host; everything else is local.
 set -euo pipefail
@@ -137,6 +138,47 @@ cmd_set() {
   echo "set $2 in $(basename "$f") — commit the ciphertext, then deploy to apply"
 }
 
+# Onboarding a teammate. The repo gives them the ciphertext; this gives them the
+# one thing that isn't in it. Named per profile ON PURPOSE — `keys dev` is enough
+# to run and debug everything locally, so only people who deploy ever need prod.
+# There is no default argument: handing over the prod key should be a decision.
+cmd_keys() {
+  local which="${1:-}" mode="${2:-}" vars=()
+  case "$which" in
+    dev)  vars=(DOTENV_PRIVATE_KEY_DEV) ;;
+    prod) vars=(DOTENV_PRIVATE_KEY_PROD) ;;
+    all)  vars=(DOTENV_PRIVATE_KEY_DEV DOTENV_PRIVATE_KEY_PROD) ;;
+    *)    die "usage: env.sh keys <dev|prod|all> [--print]" ;;
+  esac
+  [ -f "$API/.env.keys" ] || die "no apps/api/.env.keys on this machine — ask a teammate to send you one"
+  local out="" v
+  for v in "${vars[@]}"; do
+    local line; line="$(grep -m1 "^$v=" "$API/.env.keys" || true)"
+    [ -n "$line" ] || die "$v is not in .env.keys"
+    out="${out}${line}"$'\n'
+  done
+  # Clipboard by DEFAULT, never the terminal. A key echoed to a TTY ends up in
+  # scrollback, screen shares, tmux logs and agent transcripts — which is
+  # exactly how this command leaked a key the first time it ran. --print is the
+  # deliberate override for a machine with no clipboard.
+  local clip=""
+  command -v pbcopy   >/dev/null 2>&1 && clip="pbcopy"
+  [ -z "$clip" ] && command -v wl-copy >/dev/null 2>&1 && clip="wl-copy"
+  [ -z "$clip" ] && command -v xclip   >/dev/null 2>&1 && clip="xclip -selection clipboard"
+  if [ "$mode" != "--print" ] && [ -n "$clip" ]; then
+    printf '%s' "$out" | $clip
+    echo "copied $which key(s) to the clipboard — paste into their apps/api/.env.keys"
+  else
+    [ "$mode" = "--print" ] || echo "no clipboard tool found; printing (mind your scrollback)" >&2
+    printf '%s' "$out"
+  fi
+  {
+    echo "send it through a password manager (1Password), never chat or email"
+    echo "they then run: cd apps/api && bun install && bun run env:check"
+    [ "$which" = dev ] && echo "dev alone runs everything locally — hand over prod only to deployers"
+  } >&2
+}
+
 cmd_pull() {
   local p="$1" f; f="$(profile_file "$p")"
   need_key "$p"
@@ -229,6 +271,7 @@ case "${1:-}" in
   get)    cmd_get "${2:?profile}" "${3:?KEY}" ;;
   set)    cmd_set "${2:?profile}" "${3:?KEY}" "${4:?VALUE}" ;;
   pull)   cmd_pull "${2:?profile}" ;;
+  keys)   cmd_keys "${2:-}" ;;
   diff)   cmd_diff "${2:?profile}" ;;
   render) cmd_render "${2:?profile}" "${3:-}" ;;
   *)      sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
