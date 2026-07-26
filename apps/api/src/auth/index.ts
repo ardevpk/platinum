@@ -17,6 +17,7 @@ import { createAuthMiddleware, APIError } from 'better-auth/api';
 import { ulid } from 'ulid';
 import { eq, and, or, isNull, ne, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { clientIpFromHeaders } from '../rateLimit';
@@ -138,6 +139,9 @@ async function softDeleteOrganization(
       deleted_by = EXCLUDED.deleted_by,
       reason     = EXCLUDED.reason
   `);
+  // Drop the memo so the write-gate bites on the very next request rather than
+  // up to one TTL later. Other processes converge on their own expiry.
+  invalidateOrgTombstone(organization.id);
 }
 
 // Point the verification round trip back at the DASHBOARD, not at this API.
@@ -828,7 +832,19 @@ export const auth = betterAuth({
         // crud-org re-merges ctx.body over it, re-adding fields the route
         // deliberately stripped. Throw.
         beforeCreateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
-        beforeUpdateOrganization: async ({ organization }) => { assertNoSystemTag(organization?.metadata); },
+        beforeUpdateOrganization: async ({ organization, member }: any) => {
+          assertNoSystemTag(organization?.metadata);
+          // A soft-deleted org may not be renamed or re-tagged. /api/auth/* is
+          // mounted before the /v1 middleware that carries the write gate, so
+          // this surface is not covered by it — without this check the org
+          // rename endpoint stayed open on a tenant that answers 410 everywhere
+          // else. Resolve the id defensively: the update payload may not carry
+          // it, but the acting member's row always does.
+          const orgId = organization?.id ?? member?.organizationId;
+          if (orgId && await isOrgTombstoned(String(orgId))) {
+            throw new APIError('GONE', { message: 'this organization has been deleted' });
+          }
+        },
         // crud-org.mjs (node_modules/better-auth/dist/plugins/organization/routes/
         // crud-org.mjs, `const deleteOrganization = …`) runs this BEFORE calling
         // adapter.deleteOrganization(organizationId), passed { organization, user }
