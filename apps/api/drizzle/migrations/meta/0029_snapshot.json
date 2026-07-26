@@ -1,5 +1,5 @@
 {
-  "id": "0bef42d8-79b1-43dd-a02b-dca5c4b7aa1f",
+  "id": "9b0a8e40-e33f-4f83-b94a-97387a29603d",
   "prevId": "ef7004c0-8552-4d57-aa7d-f6737cb48b53",
   "version": "7",
   "dialect": "postgresql",
@@ -1180,12 +1180,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "fingerprint": {
-          "name": "fingerprint",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "is_default": {
           "name": "is_default",
           "type": "boolean",
@@ -1219,28 +1213,6 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "billing_pm_org_fingerprint_live_idx": {
-          "name": "billing_pm_org_fingerprint_live_idx",
-          "columns": [
-            {
-              "expression": "org_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "fingerprint",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "detached_at IS NULL",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -3107,6 +3079,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "parent_id": {
+          "name": "parent_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "template_id": {
           "name": "template_id",
           "type": "text",
@@ -3573,6 +3551,19 @@
             "id"
           ],
           "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "sandboxes_parent_id_sandboxes_id_fk": {
+          "name": "sandboxes_parent_id_sandboxes_id_fk",
+          "tableFrom": "sandboxes",
+          "tableTo": "sandboxes",
+          "columnsFrom": [
+            "parent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "sandboxes_template_id_templates_id_fk": {
