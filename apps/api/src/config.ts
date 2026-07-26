@@ -205,6 +205,10 @@ export const REGISTRY: Record<string, CfgDef> = {
   // namespace 404s and no apps code, service, or DB query runs (feature invisible).
   // Per-org dark-launch via limits.org_overrides[orgId].apps. See appsEnabled().
   'flags.apps_enabled': { type: 'boolean', default: false, category: 'flags', description: 'EXPERIMENTAL on-demand app deployments (/v1/apps). OFF = the namespace 404s and no apps code runs. Per-org dark-launch via limits.org_overrides[orgId].apps.' },
+  // Promotions / coupon redemption. OFF = the redeem endpoint 404s and no promo
+  // code can be entered; admins can still create campaigns so they are ready to
+  // launch. Flip on to open public redemption.
+  'flags.promotions': { type: 'boolean', default: false, category: 'flags', description: 'Promo-code redemption (/v1/billing/promotions/redeem). OFF = redemption is closed (404) though admins may still create campaigns. A promo grants FIXED prepaid wallet credit, once per org, within the campaign window.' },
   // Persistent volumes (/v1/volumes). OFF by default → the namespace 404s, is
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
@@ -395,6 +399,7 @@ export const K = {
   GITHUB_APP_CLIENT_SECRET: 'github.app_client_secret',
   GITHUB_WEBHOOK_SECRET:  'github.webhook_secret',
   APPS_ENABLED:     'flags.apps_enabled',
+  PROMOTIONS:       'flags.promotions',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',

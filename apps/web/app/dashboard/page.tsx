@@ -4339,6 +4339,12 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
   const [atBusy, setAtBusy] = useState(false);
   const [cardBusy, setCardBusy] = useState('');   // payment-method id being removed
   const addRef = useRef(null);
+  // Promo redemption. Uniform failure message: the server gives the same 400
+  // for "code doesn't exist" and "code exists but expired/exhausted/disabled"
+  // so this panel never leaks which case it is either.
+  const [promoCode, setPromoCode] = useState('');
+  const [promoBusy, setPromoBusy] = useState(false);
+  const [promoErr, setPromoErr] = useState('');
 
   const loadAccount = () => api.get('/v1/billing/account', { quiet: true })
     .then((a) => { setAccount(a); setAcctErr(''); })
@@ -4353,6 +4359,31 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
       .then((r) => setCards(pmList(r))).catch(() => setCards([]));
   };
   useEffect(refresh, [api, authedAt, canManage]);
+
+  // Redeem a promo code for one-time account credit. Uppercase + trim before
+  // sending (the server's codes are case-insensitive-by-convention but stored
+  // uppercase) — { quiet: true } suppresses useApi's generic toast so the
+  // specific copy below (verbatim 400, canned 429/503) is the only message shown.
+  const redeemPromo = async () => {
+    const code = promoCode.trim().toUpperCase();
+    if (!code || promoBusy) return;
+    setPromoBusy(true); setPromoErr('');
+    try {
+      const res = await api.post('/v1/billing/promotions/redeem', { code }, { quiet: true });
+      toast.success(`$${fmtUsd(res?.credit_usd)} in credits added.`);
+      setPromoCode('');
+      refresh();   // pulls the new balance + the ledger row into recent activity
+    } catch (e) {
+      const status = e?.status;
+      const serverMsg = e?.body?.error;
+      setPromoErr(
+        status === 429 ? 'Too many attempts, try again shortly.'
+        : status === 503 ? 'Billing is temporarily unavailable.'
+        : (status === 400 && serverMsg) ? serverMsg
+        : 'This promotion code is invalid or unavailable.'
+      );
+    } finally { setPromoBusy(false); }
+  };
 
   // Seed BOTH the inputs and the dirty baseline from the account whenever it
   // (re)loads — including after a failed save, which is how the checkbox gets
@@ -4604,6 +4635,25 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
       ),
       alarm && h('div', { className: 'badge b-err text-[11px]' },
         balanceUsd < 0 ? 'balance overdrawn' : 'out of credits'),
+    ),
+
+    // ── redeem promo code (owner/admin only, same gate as add-credits below —
+    // a member can view the balance but must not be able to move it) ──
+    canManage && h('div', { className: 'mb-5' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'redeem promo code'),
+      h('div', { className: 'flex items-center gap-2 max-w-[360px]' },
+        h('input', {
+          type: 'text', value: promoCode, disabled: promoBusy,
+          onChange: e => setPromoCode(e.target.value),
+          onKeyDown: e => { if (e.key === 'Enter') redeemPromo(); },
+          placeholder: 'Promo code', className: 'input flex-1',
+        }),
+        h('button', {
+          type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(),
+          className: 'btn-primary shrink-0',
+        }, promoBusy ? 'redeeming…' : 'Redeem'),
+      ),
+      promoErr && h('div', { className: 'text-[12px] text-amber-400 mt-1.5' }, promoErr),
     ),
 
     // ── add credits (owner/admin only — members can view the balance but not

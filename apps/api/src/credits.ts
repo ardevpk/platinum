@@ -40,7 +40,7 @@ import { cfgNumber, K } from './config';
 // type is what the customer's ledger and any accounting export will show, so it
 // must never be collapsed into 'usage'.
 export type LedgerType =
-  | 'purchase' | 'usage' | 'grant' | 'refund' | 'dispute' | 'topup' | 'admin_adjustment';
+  | 'purchase' | 'usage' | 'grant' | 'refund' | 'dispute' | 'topup' | 'admin_adjustment' | 'promotion';
 
 export type ActorType = 'system' | 'admin' | 'stripe' | 'user';
 
