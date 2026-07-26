@@ -249,6 +249,11 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     const res = await applyCreditAdjustment({
       orgId: order.orgId,
       amountMicros: order.quotedCreditMicros,                // EXACTLY the frozen quote
+      // REAL cash (USD cents). The mismatch guards above proved settledAmount ===
+      // quotedChargeCents AND the settled currency === the order currency, so this
+      // is the actual money collected in the order's (USD) currency — the figure
+      // tier qualification counts, distinct from quotedCreditMicros (may include bonus).
+      cashDeltaCents: order.quotedChargeCents,
       type: 'purchase',
       idempotencyKey: `evt:${event.id}`,
       // Legacy dedup mirror: a redelivery of an event the OLD addCredits already
@@ -319,6 +324,9 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
   const res = await applyCreditAdjustment({
     orgId,
     amountMicros: creditMicros,
+    // Legacy branch has no order to validate currency; amount_total is the cents
+    // Stripe collected. Best-effort real-cash figure for tier qualification.
+    cashDeltaCents: Number.isFinite(amountTotal) ? amountTotal : undefined,
     type: 'purchase',
     idempotencyKey: `evt:${event.id}`,
     stripeEventId: event.id,

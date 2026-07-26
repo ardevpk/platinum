@@ -42,6 +42,12 @@ import { cfgNumber, K } from './config';
 export type LedgerType =
   | 'purchase' | 'usage' | 'grant' | 'refund' | 'dispute' | 'topup' | 'admin_adjustment' | 'promotion';
 
+// The ONLY ledger types on which real Stripe cash moves. cash_delta_cents is
+// accepted solely for these; a stray value on a bonus/promo/trial/grant/admin row
+// is ignored, so bonus credit can never be counted as real money toward a
+// spend-based tier (the anti-gaming invariant the tier engine depends on).
+const CASH_LEDGER_TYPES = new Set<LedgerType>(['purchase', 'topup', 'refund', 'dispute']);
+
 export type ActorType = 'system' | 'admin' | 'stripe' | 'user';
 
 /**
@@ -113,6 +119,15 @@ export interface AdjustmentArgs {
   /** The Stripe object this row answers for (pi_…, re_…, dp_…, cs_…). */
   externalRef?: string;
   /**
+   * The REAL cash (in Stripe's unit, CENTS) that moved for this row, signed the
+   * same direction as amountMicros. Deliberately NOT the credit granted: a $50
+   * pack that grants $60 of wallet credit is +5000 cash, not +6000. Set ONLY on
+   * rows where actual money moved (purchase, topup, refund, dispute); left NULL
+   * (omitted) for bonus/trial/promotion/admin/usage rows, so tier qualification
+   * counts real money paid, not bonus credit. Readers treat NULL as 0.
+   */
+  cashDeltaCents?: number;
+  /**
    * Legacy dedup mirror. Set for Stripe-driven rows so a redelivery of an event
    * that the OLD code path already granted still dedups against
    * credit_ledger.stripe_event_id.
@@ -152,8 +167,17 @@ export interface AdjustmentResult {
 export async function applyCreditAdjustment(args: AdjustmentArgs): Promise<AdjustmentResult> {
   const {
     orgId, amountMicros, type, idempotencyKey, description, reason,
-    actorId, actorType, externalRef, stripeEventId, metadata,
+    actorId, actorType, externalRef, stripeEventId, metadata, cashDeltaCents,
   } = args;
+  // Real cash is int cents, and ONLY on rows where money actually moved. The
+  // type allowlist is defense-in-depth: even if a caller passes cashDeltaCents on
+  // a promotion/grant/admin row, we drop it so bonus credit can never masquerade
+  // as real cash toward a spend-based tier.
+  let cashCents: number | null = null;
+  if (cashDeltaCents != null && Number.isFinite(cashDeltaCents)) {
+    if (CASH_LEDGER_TYPES.has(type)) cashCents = Math.round(cashDeltaCents);
+    else console.warn(`[credits] ignoring cashDeltaCents on non-cash type='${type}' key=${idempotencyKey}`);
+  }
 
   if (!Number.isFinite(amountMicros) || Math.round(amountMicros) === 0) {
     throw new Error(`applyCreditAdjustment: amountMicros must be a non-zero finite number (got ${amountMicros})`);
@@ -177,13 +201,13 @@ export async function applyCreditAdjustment(args: AdjustmentArgs): Promise<Adjus
       INSERT INTO credit_ledger (
         id, org_id, amount_micros, balance_after_micros, type, description,
         stripe_event_id, idempotency_key, actor_id, actor_type, reason, external_ref,
-        metadata, created_at
+        cash_delta_cents, metadata, created_at
       )
       VALUES (
         ${'cl_' + ulid()}, ${orgId}, ${delta}, 0, ${type}, ${description ?? null},
         ${stripeEventId ?? null}, ${idempotencyKey}, ${actorId ?? null},
         ${actorType ?? 'system'}, ${reason ?? null}, ${externalRef ?? null},
-        ${JSON.stringify(metadata ?? {})}::jsonb, now()
+        ${cashCents}, ${JSON.stringify(metadata ?? {})}::jsonb, now()
       )
       ON CONFLICT DO NOTHING
       RETURNING id

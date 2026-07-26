@@ -583,6 +583,8 @@ async function settleSucceeded(
   const res = await applyCreditAdjustment({
     orgId,
     amountMicros: creditMicros,
+    // REAL cash charged off-session (USD cents) — counts toward tier qualification.
+    cashDeltaCents: chargeCents,
     type: 'topup',
     idempotencyKey: `topup:${attemptId}`,
     externalRef: piId ?? undefined,

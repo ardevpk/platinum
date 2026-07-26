@@ -1038,6 +1038,44 @@ export const billingPromotionRedemptions = pgTable('billing_promotion_redemption
   orgIdx:     index('billing_promo_redemption_org_idx').on(t.orgId),
 }));
 
+// ── Automatic tier grants (tierUpgrade.ts) ────────────────────────────────
+// Append-only audit of every automatic tier decision: what the engine moved an
+// org from/to (or, in observe mode, WOULD have moved), the rank of the new tier,
+// the mode, and a snapshot of the qualification signals at decision time. This is
+// the "why did this org's limits change" trail; NO ACTION on the FK, never
+// CASCADE-deleted. Milestone CREDIT grants are NOT logged here — they land in
+// credit_ledger like every other grant.
+export const billingTierGrants = pgTable('billing_tier_grants', {
+  id:         text('id').primaryKey(),
+  orgId:      text('org_id').notNull().references(() => bauthOrganization.id),
+  fromTier:   text('from_tier'),                 // null = org had no explicit tier
+  toTier:     text('to_tier').notNull(),
+  rank:       integer('rank').notNull(),         // rank of toTier in the ladder
+  mode:       text('mode').notNull(),            // 'enforce' | 'observe'
+  // Signals that justified the decision: emailVerified, hasCard, cashPaidCents
+  // (cumulative), rolling30dCents. For audit / dispute.
+  snapshot:   jsonb('snapshot').$type<Record<string, unknown>>().default({}),
+  actorType:  text('actor_type').notNull().default('system'),
+  createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  orgTimeIdx: index('billing_tier_grants_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
+}));
+
+// The current auto-assigned tier for an org (tierUpgrade.ts). ONE row per
+// auto-managed org — the engine's write target, deliberately SEPARATE from the
+// admin-editable limits.org_overrides blob so an admin config save can never
+// blind-overwrite an auto upgrade (and vice versa), and so a single upgrade is a
+// one-row write, not a rewrite of the whole fleet's JSON. The resolvers merge
+// this UNDER the manual override (manual always wins; config.ts resolveOrgEntry).
+// rank is the ladder rank of `tier`, stored so the engine reads the current rank
+// EXPLICITLY rather than re-deriving it — a mis-derivation is how you downgrade.
+export const orgAutoTier = pgTable('org_auto_tier', {
+  orgId:     text('org_id').primaryKey().references(() => bauthOrganization.id),
+  tier:      text('tier').notNull(),
+  rank:      integer('rank').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 // Public status-page samples: one row per component per 60s (status.ts). The
 // (component, ts) PK doubles as the read index for the per-component uptime
 // aggregate. Append-only, self-purged to 95 days.
