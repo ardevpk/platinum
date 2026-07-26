@@ -860,10 +860,10 @@ export const billingOrders = pgTable('billing_orders', {
 }));
 
 // ── Saved cards ───────────────────────────────────────────────────────────
-// Populated from checkout.session.completed once the session carried
-// setup_future_usage:'off_session' (Stripe then attaches the PaymentMethod to the
-// Customer). Without a row here auto top-up CANNOT charge, which is exactly the
-// state every existing org is in today.
+// Populated ONLY by the explicit "add card" flow (Checkout in mode:'setup', which
+// creates a SetupIntent and attaches a reusable PaymentMethod to the Customer).
+// A one-off credit purchase deliberately does NOT save the card — a customer who
+// never asked us to keep their card must not end up with one on file.
 // Card metadata only — no PAN, no CVC, nothing PCI-relevant ever lands here.
 export const billingPaymentMethods = pgTable('billing_payment_methods', {
   id:                    text('id').primaryKey(),
@@ -874,6 +874,11 @@ export const billingPaymentMethods = pgTable('billing_payment_methods', {
   last4:                 text('last4'),
   expMonth:              integer('exp_month'),
   expYear:               integer('exp_year'),
+  // Stripe's stable per-card hash (same PAN → same fingerprint within an account).
+  // The pm_ id is NOT a card identity: entering the same card in two checkouts
+  // mints two PaymentMethods, which is how one card became four rows in the UI.
+  // This is the identity the anti-duplicate index below is built on.
+  fingerprint:           text('fingerprint'),
   isDefault:             boolean('is_default').notNull().default(false),
   // Soft-detach: keep the row so a historical topup_attempt still resolves to
   // the card it used, even after the customer removes it.
@@ -881,6 +886,12 @@ export const billingPaymentMethods = pgTable('billing_payment_methods', {
   createdAt:             timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgIdx: index('billing_pm_org_idx').on(t.orgId),
+  // One ACTIVE row per (org, card). Partial so removed rows never block re-adding
+  // the same card, and NULL fingerprints (rows written before Stripe's hash was
+  // stored) never collide with each other — Postgres treats NULLs as distinct.
+  liveCardIdx: uniqueIndex('billing_pm_org_fingerprint_live_idx')
+    .on(t.orgId, t.fingerprint)
+    .where(sql`detached_at IS NULL`),
 }));
 
 // ── Auto top-up attempt state machine ─────────────────────────────────────

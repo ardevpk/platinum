@@ -36,6 +36,7 @@ const state: any = {
   order: null as any,
   markCalls: [] as any[],
   captureCalls: [] as any[],
+  setupCaptureCalls: [] as any[],
   topupSucceeded: [] as any[],
   topupFailed: [] as any[],
   refundCalls: [] as any[],
@@ -81,6 +82,7 @@ mock.module('../billingOrders', () => ({
 
 mock.module('../paymentMethods', () => ({
   captureCardFromCheckoutSession: async (s: any) => { state.captureCalls.push(s?.id); return null; },
+  captureCardFromSetupSession: async (s: any) => { state.setupCaptureCalls.push(s?.id); return null; },
 }));
 
 mock.module('../autoTopup', () => ({
@@ -125,6 +127,7 @@ beforeEach(() => {
   state.order = null;
   state.markCalls = [];
   state.captureCalls = [];
+  state.setupCaptureCalls = [];
   state.topupSucceeded = [];
   state.topupFailed = [];
   state.refundCalls = [];
@@ -151,6 +154,29 @@ const sessionEvent = (over: any = {}, evtId = 'evt_1') => ({
       ...over,
     },
   },
+});
+
+// ── add-card sessions (mode:'setup') ──────────────────────────────────────
+
+test('a mode:setup session records the card and grants NOTHING', async () => {
+  // No money moved, so a grant here would be credit out of thin air. The card
+  // capture is the entire job.
+  state.order = ORDER;
+  state.event = sessionEvent({ mode: 'setup', payment_status: 'unpaid', payment_intent: null, setup_intent: 'si_1' }, 'evt_setup');
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.setupCaptureCalls).toEqual(['cs_1']);
+  expect(state.captureCalls).toHaveLength(0);
+  expect(state.adjustCalls).toHaveLength(0);
+});
+
+test('an UNPAID payment session is still a no-op (only setup mode skips the paid check)', async () => {
+  state.order = ORDER;
+  state.event = sessionEvent({ payment_status: 'unpaid' }, 'evt_unpaid_setupguard');
+  expect((await post(makeApp(), '{}')).status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(state.setupCaptureCalls).toHaveLength(0);
+  expect(state.captureCalls).toHaveLength(0);
 });
 
 // ── signature gate ────────────────────────────────────────────────────────
@@ -459,6 +485,7 @@ test('a card-capture failure does NOT fail the webhook (the grant already landed
   state.order = ORDER;
   mock.module('../paymentMethods', () => ({
     captureCardFromCheckoutSession: async () => { throw new Error('Stripe timeout'); },
+    captureCardFromSetupSession: async () => { throw new Error('Stripe timeout'); },
   }));
   const { stripeWebhookHandler: h } = await import('./stripeWebhook');
   const app = new Hono();
@@ -470,6 +497,7 @@ test('a card-capture failure does NOT fail the webhook (the grant already landed
   // restore for the remaining tests in this file
   mock.module('../paymentMethods', () => ({
     captureCardFromCheckoutSession: async (s: any) => { state.captureCalls.push(s?.id); return null; },
+    captureCardFromSetupSession: async (s: any) => { state.setupCaptureCalls.push(s?.id); return null; },
   }));
 });
 

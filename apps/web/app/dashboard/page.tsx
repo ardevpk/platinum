@@ -4278,6 +4278,9 @@ const pmList = (r) => {
   const arr = Array.isArray(r) ? r : (r?.payment_methods || r?.methods || r?.cards || r?.data);
   return Array.isArray(arr) ? arr.filter((x) => x && (x.id || x.last4)) : [];
 };
+// Cards per page in the Payment methods block. Matches the server's default page
+// size, so the pager and the API agree without passing the number around.
+const CARD_PAGE_SIZE = 5;
 // '' → null (unset), 'abc' → NaN so a caller can reject it. Number('') is 0 and
 // Number('abc') is NaN, and BOTH used to reach the server: NaN serialised to
 // null and silently wiped the stored threshold, 0 read as "top up below $0".
@@ -4472,7 +4475,15 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
   const [seed, setSeed] = useState({ enabled: false, threshold: '', target: '' });
   const [atBusy, setAtBusy] = useState(false);
   const [cardBusy, setCardBusy] = useState('');   // payment-method id being removed
+  const [defaultBusy, setDefaultBusy] = useState('');   // id being promoted
+  const [addCardBusy, setAddCardBusy] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
+  // Cards are PAGED, not scrolled: the list endpoint returns one page plus the
+  // total, so an org with a dozen cards renders a fixed-height block.
+  const [cardPage, setCardPage] = useState(0);
+  const [cardTotal, setCardTotal] = useState(0);
   const addRef = useRef(null);
+  const cardsRef = useRef(null);
   // Promo redemption. Uniform failure message: the server gives the same 400
   // for "code doesn't exist" and "code exists but expired/exhausted/disabled"
   // so this panel never leaks which case it is either.
@@ -4483,16 +4494,65 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
   const loadAccount = () => api.get('/v1/billing/account', { quiet: true })
     .then((a) => { setAccount(a); setAcctErr(''); })
     .catch((e) => { setAcctErr(String(e?.message || e) || 'unavailable'); });
+  // One page of cards. `total` is what the pager counts against; an older server
+  // that returns a bare list still works (the length becomes the total).
+  const loadCards = (page = cardPage) => {
+    if (!canManage) return Promise.resolve();
+    const offset = page * CARD_PAGE_SIZE;
+    return api.get(`/v1/billing/payment-methods?limit=${CARD_PAGE_SIZE}&offset=${offset}`, { quiet: true })
+      .then((r) => {
+        const list = pmList(r);
+        setCards(list);
+        setCardTotal(Number.isFinite(Number(r?.total)) ? Number(r.total) : offset + list.length);
+      })
+      .catch(() => { setCards([]); setCardTotal(0); });
+  };
   const refresh = () => {
     loadAccount();
     api.get('/v1/billing/credit-packs').then(r => { setPacks(r.packs || []); setCustom(r.custom || null); }).catch(() => setPacks([]));
     api.get('/v1/billing/ledger?limit=8').then(r => setLedger(r.ledger || [])).catch(() => {});
     // Cards are owner/admin only, and the endpoint is absent on older servers —
     // a 403/404 here is an answer ("no list available"), not an error to toast.
-    if (canManage) api.get('/v1/billing/payment-methods', { quiet: true })
-      .then((r) => setCards(pmList(r))).catch(() => setCards([]));
+    loadCards();
   };
   useEffect(refresh, [api, authedAt, canManage]);
+  useEffect(() => { loadCards(cardPage); }, [cardPage]);
+
+  // Returning from the hosted add-card page. Stripe has already attached the
+  // card; the webhook records it, but a sync makes the new card visible NOW
+  // rather than at webhook speed — and the same call collapses any duplicate
+  // handles the org accumulated back when purchases saved cards.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !canManage) return;
+    const q = new URLSearchParams(location.search);
+    const outcome = q.get('card');
+    // `card`/`card_cs`, not `billing`/`cs`: the purchase watcher deletes those on
+    // mount, so a shared name meant whichever effect ran first ate the other's
+    // return and the customer got no feedback at all.
+    if (outcome !== 'saved' && outcome !== 'cancel') return;
+    const cs = q.get('card_cs');
+    const u = new URL(location.href);
+    u.searchParams.delete('card'); u.searchParams.delete('card_cs');
+    history.replaceState(null, '', u.toString());
+    if (outcome === 'cancel') { toast.info('No card was added.'); return; }
+    setAddCardBusy(true);
+    // With the session id we can claim THIS card and say whether it was new;
+    // without one (an older link) fall back to a full reconcile.
+    const done = cs
+      ? api.post('/v1/billing/payment-methods/claim', { session_id: cs }, { quiet: true })
+          .then((r) => {
+            if (r?.pending) toast.info('Card saved. It will appear here shortly.');
+            else if (r?.already_on_file) toast.info('This payment method was already added.');
+            else toast.success('Card added.');
+          })
+      : api.post('/v1/billing/payment-methods/sync', {}, { quiet: true })
+          .then(() => toast.success('Card added.'));
+    done
+      // The webhook records the card either way, so a failure here is a display
+      // delay, not a lost card. Say that instead of claiming failure.
+      .catch(() => toast.info('Card saved. It will appear here shortly.'))
+      .finally(() => { setAddCardBusy(false); setCardPage(0); loadAccount(); loadCards(0); });
+  }, [api, canManage]);
 
   // Redeem a promo code for one-time account credit. Uppercase + trim before
   // sending (the server's codes are case-insensitive-by-convention but stored
@@ -4548,6 +4608,11 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
   // Only "positively known to have no card". An older server omits the field, and
   // an absent field must not permanently disable the Save button.
   const noCardKnown = account != null && account.has_saved_card === false;
+  // What gates the auto top-up Save button and raises the "add a card first"
+  // notice. Both signals have to agree: /account says no card AND the list came
+  // back empty, so a transient failure of either one never blocks a customer who
+  // does have a card on file.
+  const noCards = noCardKnown && cards != null && cards.length === 0;
   const suspended = atCfg?.suspended_reason ? String(atCfg.suspended_reason) : '';
   const atDirty = at.enabled !== seed.enabled || at.threshold !== seed.threshold || at.target !== seed.target;
   const thrNum = usdOrNull(at.threshold);
@@ -4621,9 +4686,45 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
   const cardRows = (cards && cards.length) ? cards : (atPm ? [atPm] : []);
   const isAtCard = (pm) => {
     if (pm?.is_auto_topup === true) return true;   // the list says so outright
+    if (pm?.is_auto_topup === false) return false;
     if (!atPm) return false;
     if (pm?.id && atPm.id) return pm.id === atPm.id;
-    return !!(pm?.last4 && atPm.last4 && String(pm.last4) === String(atPm.last4));
+    // Last-4 matching is a fallback for the account-summary-only case. It CANNOT
+    // discriminate between two cards ending in the same digits, so it only
+    // applies when there is exactly one row to be wrong about.
+    return cardRows.length === 1 && !!(pm?.last4 && atPm.last4 && String(pm.last4) === String(atPm.last4));
+  };
+  // Two rows that agree on brand, last four and expiry are the same physical card
+  // under two Stripe handles — the residue of the old flow, where every purchase
+  // saved its own payment method. Offer to collapse them rather than making the
+  // customer guess which of four identical rows to remove.
+  const dupeCount = (() => {
+    const seen = new Map();
+    for (const pm of cardRows) {
+      const k = [pm?.brand, pm?.last4, pm?.exp_month, pm?.exp_year].join('|');
+      seen.set(k, (seen.get(k) || 0) + 1);
+    }
+    let extra = 0;
+    for (const n of seen.values()) extra += n - 1;
+    return extra;
+  })();
+
+  // Reconcile against Stripe: collapses the duplicate handles and drops rows for
+  // cards that no longer exist there.
+  const syncCards = async () => {
+    if (syncBusy) return;
+    setSyncBusy(true);
+    try {
+      const r = await api.post('/v1/billing/payment-methods/sync', {});
+      const removed = Number(r?.duplicates_removed) || 0;
+      toast.success(removed
+        ? `${removed} duplicate ${removed === 1 ? 'card' : 'cards'} removed.`
+        : 'Cards are up to date.');
+      setCardPage(0);
+      loadAccount();
+      loadCards(0);
+    } catch { /* useApi toasted */ }
+    finally { setSyncBusy(false); }
   };
 
   // Removing the card auto top-up points at turns auto top-up OFF server-side.
@@ -4635,7 +4736,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
       title: 'Remove this card?',
       body: cardLabel(pm) + ' is removed from this organization.'
         + (isAtCard(pm) || cardRows.length === 1
-          ? '\n\nAuto top-up charges this card, so removing it switches auto top-up OFF. To turn it back on you have to add credits once with another card so that card gets saved.'
+          ? '\n\nAuto top-up charges this card, so removing it switches auto top-up OFF. Add another card and turn it back on.'
           : ''),
       confirmWord: 'remove', confirmLabel: 'Remove card', danger: true,
     });
@@ -4650,16 +4751,45 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
       toast.success(reason
         ? 'Card removed. ' + reason.charAt(0).toUpperCase() + reason.slice(1)
         : (off ? 'Card removed. Auto top-up is off.' : 'Card removed.'));
+      // The page can empty out under a removal — step back rather than showing
+      // "no cards" on page 2 of a list that still has cards on page 1.
+      if (cards && cards.length === 1 && cardPage > 0) setCardPage(cardPage - 1);
       refresh();
     } catch { /* useApi toasted */ }
     finally { setCardBusy(''); }
   };
 
-  // The one action that saves a card is a normal purchase — send them there
-  // rather than describing it.
-  const focusAddCredits = () => {
-    if (!sel) setSel(packList[0]?.id || (customOk ? 'custom' : null));
-    try { addRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
+  // Add a card WITHOUT paying: Stripe's hosted page collects it against a
+  // SetupIntent and hands it back attached to this org's customer. Nothing is
+  // charged, and this is the only path that puts a card on file.
+  const addCard = async () => {
+    if (addCardBusy) return;
+    setAddCardBusy(true);
+    try {
+      const { url } = await api.post('/v1/billing/payment-methods/setup', {});
+      if (url) window.location.assign(url);
+      else setAddCardBusy(false);
+    } catch { setAddCardBusy(false); /* useApi toasted */ }
+  };
+
+  // One choice, not two: the default card is the card auto top-up charges, so
+  // the server moves both together.
+  const makeDefault = async (pm) => {
+    const id = pm?.id;
+    if (!id || defaultBusy) return;
+    setDefaultBusy(id);
+    try {
+      await api.post('/v1/billing/payment-methods/' + encodeURIComponent(id) + '/default', {});
+      toast.success(cardLabel(pm) + ' is now the default card.');
+      loadAccount();
+      loadCards();
+    } catch { /* useApi toasted */ }
+    finally { setDefaultBusy(''); }
+  };
+
+  // Where "you need a card first" sends people.
+  const focusCards = () => {
+    try { cardsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch {}
   };
 
   // suspended_reason is free-form server text ('authentication required',
@@ -4671,9 +4801,9 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
   const cardIssue  = /declin|card_error|insufficient|expired|incorrect|card (missing|removed|unavailable|gone)|not be set up|no saved card/i.test(suspended);
   const cappedOut  = /cap|attempt|cooldown/i.test(suspended);
   const suspendedFix = needsAuth
-    ? 'Your bank wants the card authenticated, which a background charge can never do. Add credits manually once to re-authenticate the card, then turn auto top-up back on.'
+    ? 'Your bank wants the card authenticated, which a background charge can never do. Add the card again under Payment methods (Stripe authenticates it as you add it), then turn auto top-up back on.'
     : cardIssue
-      ? 'The card could not be charged, so we stopped retrying it. Add credits once with a working card to save it, then turn auto top-up back on.'
+      ? 'The card could not be charged, so we stopped retrying it. Add a working card under Payment methods, make it the default, then turn auto top-up back on.'
       : cappedOut
         ? 'Auto top-up hit its safety cap and stopped. Review the threshold and amount, then turn it back on.'
         : 'Auto top-up stopped after a failed charge. Check the card, then turn it back on.';
@@ -4747,48 +4877,43 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
   // amount-to-add field this replaced.
   const atTargetValid = tgtNum != null && !Number.isNaN(tgtNum) && tgtNum > 0;
   const atChargeLine = !atTargetValid || balanceUsd == null
-    ? 'The charge is whatever it takes to reach that target, not a fixed amount.'
+    ? 'You pay the difference, so the amount varies.'
     : (tgtNum - balanceUsd) > 0
-      ? `At your current balance, the next top-up would charge $${fmtUsd(tgtNum - balanceUsd)}. That changes as your balance does.`
-      : 'Your balance is already at or above this target, so nothing would charge yet.';
+      ? `Right now that would be $${fmtUsd(tgtNum - balanceUsd)}.`
+      : 'Your balance is already at the target, so nothing would be charged.';
+  // The bounds only matter while someone is typing into the two fields, so they
+  // live down beside the inputs instead of padding the header.
+  const atRulesLine =
+    `Target must be at least $${fmtUsd(minGapUsd)} above the threshold` +
+    (minUsd != null && maxUsd != null ? `. Charges stay between $${fmtUsd(minUsd)} and $${fmtUsd(maxUsd)}.` : '.');
 
-  return h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+  // Three stacked blocks: the balance stands alone at the top, everything that
+  // MOVES the balance (buy credits → redeem a promo code → auto top-up) lives in
+  // one "top up" card divided by hairlines, and the ledger is its own block.
+  return h(React.Fragment, null,
     // ── balance ──
-    h('div', { className: 'flex items-end justify-between gap-4 mb-5' },
-      h('div', null,
-        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'credit balance'),
-        h('div', { className: 'text-4xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-brand-500') },
-          balanceUsd == null ? '—'
-            : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
-        acctErr
-          ? h('div', { className: 'text-[12px] text-amber-400/90 mt-2' },
-              'Balance unavailable right now. ',
-              h('button', { type: 'button', onClick: loadAccount, className: 'underline text-amber-300' }, 'retry'))
-          : (out && !enforced && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
-              'A $0 balance is not enforced for this organization, so sandboxes keep running.')),
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-3' },
+      h('div', { className: 'flex items-end justify-between gap-4' },
+        h('div', null,
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'credit balance'),
+          h('div', { className: 'text-4xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-brand-500') },
+            balanceUsd == null ? '—'
+              : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
+          acctErr
+            ? h('div', { className: 'text-[12px] text-amber-400/90 mt-2' },
+                'Balance unavailable right now. ',
+                h('button', { type: 'button', onClick: loadAccount, className: 'underline text-amber-300' }, 'retry'))
+            : (out && !enforced && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
+                'A $0 balance is not enforced for this organization, so sandboxes keep running.')),
+        ),
+        alarm && h('div', { className: 'badge b-err text-[11px]' },
+          balanceUsd < 0 ? 'balance overdrawn' : 'out of credits'),
       ),
-      alarm && h('div', { className: 'badge b-err text-[11px]' },
-        balanceUsd < 0 ? 'balance overdrawn' : 'out of credits'),
     ),
 
-    // ── redeem promo code (owner/admin only, same gate as add-credits below —
-    // a member can view the balance but must not be able to move it) ──
-    canManage && h('div', { className: 'mb-5' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'redeem promo code'),
-      h('div', { className: 'flex items-center gap-2 max-w-[360px]' },
-        h('input', {
-          type: 'text', value: promoCode, disabled: promoBusy,
-          onChange: e => setPromoCode(e.target.value),
-          onKeyDown: e => { if (e.key === 'Enter') redeemPromo(); },
-          placeholder: 'Promo code', className: 'input flex-1',
-        }),
-        h('button', {
-          type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(),
-          className: 'btn-primary shrink-0',
-        }, promoBusy ? 'redeeming…' : 'Redeem'),
-      ),
-      promoErr && h('div', { className: 'text-[12px] text-amber-400 mt-1.5' }, promoErr),
-    ),
+    // ── top up ──
+    h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+    h('div', { ref: addRef, className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2.5' }, 'top up'),
 
     // ── add credits (owner/admin only — members can view the balance but not
     // spend org money; the server also 403s POST /checkout for members) ──
@@ -4804,7 +4929,6 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
     ),
 
     canManage && !payUnavailable && h(React.Fragment, null,
-    h('div', { ref: addRef, className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'add credits'),
     noOptions
       ? h('div', { className: 'frame px-3 py-2.5' },
           h('div', { className: 'text-[12px] text-zinc-300' }, 'No credit packs are available.'),
@@ -4849,12 +4973,40 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
     h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-primary w-full' },
       busy ? 'redirecting…' : (picked ? `Add $${fmtUsd(picked.usd)}` : 'Select an amount')),
     h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
-      'Secure checkout by Stripe. Credits are drawn down as your sandboxes run. Your card is saved so auto top-up can use it.'),
+      'Secure checkout by Stripe. Credits are drawn down as your sandboxes run.'),
       ),
+    ),
+
+    // ── apply promotional code (owner/admin only, same gate as add-credits
+    // above — a member can view the balance but must not be able to move it).
+    // Sits directly under add-credits: it is the other way to put credit on the
+    // account, so it belongs in the same card, not in a section of its own.
+    canManage && h('div', { className: 'mt-5 pt-4 border-t border-zinc-900' },
+      h('div', { className: 'flex flex-wrap items-center justify-between gap-x-4 gap-y-3' },
+        h('div', { className: 'min-w-0' },
+          h('div', { className: 'text-[13px] text-zinc-200' }, 'Apply promotional code'),
+          h('div', { className: 'text-[12px] text-zinc-500 mt-0.5' },
+            'Redeem a code for credits.'),
+        ),
+        h('div', { className: 'flex items-center gap-2 shrink-0' },
+          h('input', {
+            type: 'text', value: promoCode, disabled: promoBusy,
+            onChange: e => setPromoCode(e.target.value),
+            onKeyDown: e => { if (e.key === 'Enter') redeemPromo(); },
+            placeholder: 'Promo code', className: 'input w-[200px]',
+          }),
+          h('button', {
+            type: 'button', onClick: redeemPromo, disabled: promoBusy || !promoCode.trim(),
+            className: 'btn-primary shrink-0',
+          }, promoBusy ? 'redeeming…' : 'Redeem'),
+        ),
+      ),
+      promoErr && h('div', { className: 'text-[12px] text-amber-400 mt-2' }, promoErr),
+    ),
 
     // ── auto top-up ── restores the balance to an absolute target the
     // customer sets directly, charged against the saved card.
-    h('div', { className: 'mt-6 pt-5 border-t border-zinc-900' },
+    canManage && !payUnavailable && h('div', { className: 'mt-5 pt-4 border-t border-zinc-900' },
       h('label', { className: 'flex items-center gap-2.5 cursor-pointer select-none' },
         h(Checkbox, {
           checked: at.enabled, label: 'auto top-up',
@@ -4870,8 +5022,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
           suspended ? 'paused' : hasCard ? 'active' : 'needs a card'),
       ),
       h('div', { className: 'text-[12px] text-zinc-500 mt-1.5 ml-[26px]' },
-        `The target must be at least $${fmtUsd(minGapUsd)} above the threshold` +
-        (minUsd != null && maxUsd != null ? `, and each top-up charges $${fmtUsd(minUsd)}–$${fmtUsd(maxUsd)}.` : '.')),
+        'When your balance drops below the threshold, we top it back up to your target.'),
       h('div', { className: 'text-[12px] text-zinc-600 mt-0.5 ml-[26px]' }, atChargeLine),
 
       // Suspension is a stop, not a warning — show it before anything else and
@@ -4882,43 +5033,16 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
         h('div', { className: 'text-[11px] text-zinc-500 mt-1.5' },
           'Reported reason: ', h('code', { className: 'text-zinc-400' }, suspended)),
         needsAuth || cardIssue
-          ? h('button', { type: 'button', onClick: focusAddCredits, className: 'btn-primary mt-2.5' }, 'Add credits once')
+          ? h('button', { type: 'button', onClick: focusCards, className: 'btn-primary mt-2.5' }, 'Go to payment methods')
           : h('button', { type: 'button', onClick: () => saveAutoTopup(true), disabled: atBusy, className: 'btn-primary mt-2.5' },
               atBusy ? 'saving…' : 'Turn auto top-up back on'),
       ),
 
-      // Saved cards. `has_saved_card` is the only honest signal here — an
-      // abandoned checkout creates a customer with no card at all.
-      h('div', { className: 'mt-3 ml-[26px] max-w-[520px]' },
-        cardRows.length
-          ? h('div', { className: 'frame divide-y divide-zinc-900' },
-              cardRows.map((pm, i) => h('div', { key: pm.id || pm.last4 || i, className: 'flex items-center gap-3 px-3 py-2' },
-                h('div', { className: 'min-w-0' },
-                  h('div', { className: 'text-[13px] text-zinc-200' }, cardLabel(pm)),
-                  h('div', { className: 'text-[11px] text-zinc-500' },
-                    [cardExp(pm)?.label, isAtCard(pm) ? 'charged by auto top-up' : null].filter(Boolean).join(' · ') || 'on file'),
-                ),
-                cardExpired(pm) && h('span', { className: 'badge b-err text-[10px]' }, 'expired'),
-                pm.id
-                  ? h('button', {
-                      type: 'button', onClick: () => removeCard(pm), disabled: cardBusy === pm.id,
-                      className: 'btn-ghost text-[12px] ml-auto text-red-300 hover:text-red-200',
-                    }, cardBusy === pm.id ? 'removing…' : 'Remove')
-                  : null,
-              )))
-          // Claim "no card" only when we positively know it. If /account and the
-          // list endpoint are both unavailable we say nothing rather than tell a
-          // customer with a card on file that they have none.
-          : hasCard
-            ? h('div', { className: 'text-[12px] text-zinc-500' }, 'A card is saved for this organization.')
-            : (noCardKnown || (cards && cards.length === 0))
-              ? h('div', { className: 'frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5' },
-                  h('div', { className: 'text-[12px] text-amber-300' }, 'No card is saved, so auto top-up cannot run yet.'),
-                  h('div', { className: 'text-[12px] text-amber-400/80 mt-1' },
-                    'Add credits once above. That checkout saves the card auto top-up will charge.'),
-                  h('button', { type: 'button', onClick: focusAddCredits, className: 'btn-primary mt-2.5' }, 'Add credits once'))
-              : null,
-      ),
+      // Which card this charges. One line, because the cards themselves now live
+      // in their own section below — auto top-up follows the default.
+      hasCard && atPm && h('div', { className: 'text-[12px] text-zinc-500 mt-2 ml-[26px]' },
+        'Charged to ', h('span', { className: 'text-zinc-300' }, cardLabel(atPm)),
+        cardExp(atPm)?.label ? ` (${cardExp(atPm).label})` : '', '.'),
 
       at.enabled && h(React.Fragment, null,
         h('div', { className: 'mt-3 ml-[26px] flex flex-wrap items-end gap-3' },
@@ -4936,22 +5060,100 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
               h('input', { type: 'number', min: '0', step: '1', value: at.target,
                 onChange: e => setAt(s => ({ ...s, target: e.target.value })),
                 placeholder: '35', className: 'input', style: { paddingLeft: '1.5rem' } }))),
-          h('button', { type: 'button', onClick: () => saveAutoTopup(), disabled: atBusy || !!atErr || !atDirty, className: 'btn-primary' },
+          h('button', { type: 'button', onClick: () => saveAutoTopup(), disabled: atBusy || !!atErr || !atDirty || noCards, className: 'btn-primary' },
             atBusy ? 'saving…' : 'Save'),
         ),
-        h('div', { className: 'text-[12px] text-zinc-600 mt-1.5 ml-[26px]' },
-          'Setting both values to $0 disables auto top-up.'),
+        h('div', { className: 'text-[12px] text-zinc-600 mt-1.5 ml-[26px]' }, atRulesLine),
         atErr && h('div', { className: 'text-[12px] text-amber-400 mt-1 ml-[26px]' }, atErr),
-        !atErr && atDirty && h('div', { className: 'text-[12px] text-zinc-600 mt-1 ml-[26px]' },
+        !atErr && atDirty && !noCards && h('div', { className: 'text-[12px] text-zinc-600 mt-1 ml-[26px]' },
           'Not stored yet. Save to apply.'),
+      ),
+
+      // No card on file: say so at the bottom of the inputs, where the customer
+      // is about to press Save, and hand them the one action that fixes it. The
+      // server 409s this anyway — better to ask before the round-trip.
+      noCards && h('div', { className: 'mt-3 ml-[26px] frame border-amber-900/60 bg-amber-950/15 px-3 py-2.5 max-w-[520px]' },
+        h('div', { className: 'text-[12px] text-amber-300' },
+          'Add a card first to enable top-ups.'),
+        h('button', {
+          type: 'button', onClick: addCard, disabled: addCardBusy,
+          className: 'btn-primary mt-2.5',
+        }, addCardBusy ? 'opening Stripe…' : 'Add card'),
       ),
     ),
     ),
 
-    // ── recent activity ──
-    ledger && ledger.length > 0 && h('div', { className: 'mt-6' },
-      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-2' }, 'recent activity'),
-      h('div', { className: 'frame divide-y divide-zinc-900' },
+    // ── payment methods ── cards live in their own block: adding one is a
+    // deliberate act now, not a side effect of buying credits.
+    canManage && !payUnavailable && h('div', { ref: cardsRef, className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'flex items-center justify-between gap-3 mb-2.5' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500' }, 'payment methods'),
+        h('span', { className: 'flex items-center gap-2' },
+          dupeCount > 0 && h('button', {
+            type: 'button', onClick: syncCards, disabled: syncBusy, className: 'btn-ghost text-[12px] text-zinc-300',
+          }, syncBusy ? 'cleaning up…' : `Remove ${dupeCount} duplicate${dupeCount === 1 ? '' : 's'}`),
+          h('button', {
+            type: 'button', onClick: addCard, disabled: addCardBusy, className: 'btn-primary',
+          }, addCardBusy ? 'opening Stripe…' : 'Add card'),
+        ),
+      ),
+
+      cards === null
+        ? h('div', { className: 'frame px-3 py-2.5' },
+            h('span', { className: 'skeleton', style: { display: 'block', width: '160px', height: '0.9rem' } }))
+        : cardRows.length
+          ? h(React.Fragment, null,
+              h('div', { className: 'frame divide-y divide-zinc-900' },
+                cardRows.map((pm, i) => h('div', { key: pm.id || pm.last4 || i, className: 'flex items-center gap-3 px-3 py-2.5' },
+                  h('div', { className: 'min-w-0' },
+                    h('div', { className: 'text-[13px] text-zinc-200 flex items-center gap-2' },
+                      cardLabel(pm),
+                      pm.is_default && h('span', { className: 'badge b-mut text-[10px]' }, 'default'),
+                      cardExpired(pm) && h('span', { className: 'badge b-err text-[10px]' }, 'expired'),
+                    ),
+                    h('div', { className: 'text-[11px] text-zinc-500' },
+                      [cardExp(pm)?.label, isAtCard(pm) ? 'charged by auto top-up' : null].filter(Boolean).join(' · ') || 'on file'),
+                  ),
+                  h('span', { className: 'ml-auto flex items-center gap-1' },
+                    pm.id && !pm.is_default && h('button', {
+                      type: 'button', onClick: () => makeDefault(pm), disabled: !!defaultBusy,
+                      className: 'btn-ghost text-[12px] text-zinc-300 hover:text-zinc-100',
+                    }, defaultBusy === pm.id ? 'setting…' : 'Make default'),
+                    pm.id && h('button', {
+                      type: 'button', onClick: () => removeCard(pm), disabled: cardBusy === pm.id,
+                      className: 'btn-ghost text-[12px] text-red-300 hover:text-red-200',
+                    }, cardBusy === pm.id ? 'removing…' : 'Remove'),
+                  ),
+                ))),
+              // Pager, never an endless scroll: fixed page size, and the range
+              // reads off the server's total rather than what happens to be loaded.
+              cardTotal > CARD_PAGE_SIZE && h('div', { className: 'flex items-center justify-between gap-3 mt-2' },
+                h('span', { className: 'text-[11px] text-zinc-500 tabular-nums' },
+                  `${cardPage * CARD_PAGE_SIZE + 1}–${Math.min(cardTotal, cardPage * CARD_PAGE_SIZE + cardRows.length)} of ${cardTotal}`),
+                h('span', { className: 'flex gap-1.5' },
+                  h('button', {
+                    type: 'button', disabled: cardPage === 0, onClick: () => setCardPage(p => Math.max(0, p - 1)),
+                    className: 'btn-ghost text-[12px]',
+                  }, 'Previous'),
+                  h('button', {
+                    type: 'button',
+                    disabled: (cardPage + 1) * CARD_PAGE_SIZE >= cardTotal,
+                    onClick: () => setCardPage(p => p + 1),
+                    className: 'btn-ghost text-[12px]',
+                  }, 'Next'),
+                ),
+              ),
+            )
+          : h('div', { className: 'frame px-3 py-3' },
+              h('div', { className: 'text-[13px] text-zinc-300' }, 'No card saved yet.'),
+            ),
+    ),
+
+    // ── recent activity ── its own block now that the panel is a stack of
+    // cards; the rows carry the card's padding, so no nested frame.
+    ledger && ledger.length > 0 && h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
+      h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'recent activity'),
+      h('div', { className: 'divide-y divide-zinc-900' },
         ledger.map(r => {
           const d = r.created_at ? new Date(String(r.created_at).replace(' ', 'T')) : null;
           const when = d && !isNaN(d.getTime())
@@ -4959,7 +5161,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId }) {
               d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
             : '';
           const label = r.type === 'usage' ? 'usage' : r.type === 'purchase' ? 'purchase' : r.type;
-          return h('div', { key: r.id, className: 'flex items-center justify-between px-3 py-2 text-[12px]' },
+          return h('div', { key: r.id, className: 'flex items-center justify-between py-2 text-[12px]' },
             h('span', { className: 'flex items-center gap-2 min-w-0' },
               h('span', { className: 'badge b-mut shrink-0' }, label),
               h('span', { className: 'text-zinc-500 truncate' }, when),
