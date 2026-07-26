@@ -7,6 +7,7 @@
 //   GET  /v1/billing/ledger         recent credit ledger rows
 //   POST /v1/billing/auto-topup     { enabled, threshold_usd, target_usd }
 //   GET  /v1/billing/usage          metered-usage roll-up (moved from server.ts)
+//   GET  /v1/billing/tier           automatic tier status (ladder, next rung, signals)
 //
 // The Stripe webhook that GRANTS credits on a completed checkout is a SEPARATE,
 // pre-auth route (see src/api/stripeWebhook.ts + its mount in server.ts) — it
@@ -30,6 +31,7 @@ import {
   cardPublic, detachPaymentMethod, getPaymentMethod, getPaymentMethodById, listPaymentMethods,
 } from '../paymentMethods';
 import { recoverAutoTopup, topupBoundsUsd } from '../autoTopup';
+import { getTierStatus } from '../tierUpgrade';
 import { err } from '../apiError';
 import { auditRaw } from '../audit';
 import { rateAllow } from '../rateLimit';
@@ -947,4 +949,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json(await getOrgUsageBySandbox(orgId, since, limit));
     }
     return c.json(await getOrgUsage(orgId, since));
+  })
+
+  // ── Automatic tier upgrades ─────────────────────────────────────────────
+  // Current tier, limits, and (when flags.tier_auto_upgrade is on and the org
+  // is auto-managed) the ladder + what's missing for the next rung. Owner/admin
+  // only — this surfaces the org's payment/verification signals, same posture
+  // as every other billing read here. getTierStatus is flag-safe on its own
+  // (enabled:false ⇒ currentTier + limits only); no separate gate needed.
+  .get('/tier', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    return c.json(await getTierStatus(auth.orgId));
   });

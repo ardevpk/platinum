@@ -26,6 +26,7 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
+import { tierAdminRoute } from './api/tierAdmin';
 import { makeAdminGate, adminAllowlistEnabled } from './adminGate';
 import { providersRoute } from './api/providers';
 import { volumesRoute } from './api/volumes';
@@ -1483,6 +1484,7 @@ app.route('/internal/hosts', hostsRoute);
 app.route('/internal/admin', adminRoute);
 app.route('/internal/admin', providersRoute);
 app.route('/internal/admin/promotions', promotionsAdminRoute);
+app.route('/internal/admin/tiers', tierAdminRoute);
 
 // The browser-facing UI (landing, /dashboard, /_admin, /docs, /llms.txt) lives
 // on platinum.dev — Vercel, served from apps/web (Next.js). The control plane

@@ -15,6 +15,7 @@ import { ulid } from 'ulid';
 import { getStripe } from './stripe';
 import { getAccount, setAutoTopup, setAutoTopupPaymentMethod } from './credits';
 import { billingAudit } from './billingOrders';
+import { maybeEvaluateOrg } from './tierUpgrade';
 
 export interface SavedCard {
   id: string;                       // OUR row id — what the DELETE endpoint takes
@@ -146,6 +147,7 @@ export async function recordPaymentMethod(args: {
     );
   }
   const card = toCard(rows[0]);
+  void maybeEvaluateOrg(card.orgId);
   if (card.isDefault) {
     await db.execute(sql`
       UPDATE billing_payment_methods SET is_default = false

@@ -3174,6 +3174,80 @@ const PromotionsView = ({ token }) => {
     </div>`;
 };
 
+// ── AUTOMATIC TIER GRANTS — org auto-tier ladder audit trail ───────────────
+// Read:  GET  /internal/admin/tiers?limit=50              (recent grants, all orgs, newest first)
+// Write: POST /internal/admin/tiers/orgs/:id/reevaluate     (re-run the evaluator for one org)
+// There is no "set tier" here — evaluateOrg() only reconciles an org to whatever
+// it currently qualifies for right now, so reevaluate can never grant a tier the
+// org's own signals don't support (same posture as tierAdmin.ts on the server).
+// mode='observe' rows are DRY-RUN decisions (billing.tier_upgrade_mode=observe)
+// logged for visibility only — nothing moved; mode='enforce' rows are real
+// transitions. Badge reuses the shared running/archived colours: enforce=green
+// (it happened), observe=blue (it was only logged).
+const fmtCents = (c) => '$' + (Number(c || 0) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+// snapshot is the signal state AT the moment of the grant (tierUpgrade.ts
+// applyTier) — not live data, so it can (correctly) disagree with an org's
+// CURRENT signals after e.g. a later chargeback.
+const tierSnapshotSummary = (s) => {
+  if (!s || typeof s !== 'object') return '—';
+  const bits = [];
+  if (typeof s.emailVerified === 'boolean') bits.push(s.emailVerified ? 'email ✓' : 'email ✗');
+  if (typeof s.hasCard === 'boolean') bits.push(s.hasCard ? 'card ✓' : 'card ✗');
+  if (s.cashCumCents != null) bits.push(fmtCents(s.cashCumCents) + ' paid');
+  return bits.length ? bits.join(' · ') : '—';
+};
+
+const TiersView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/tiers?limit=50', token, 15000);
+  const [busyId, setBusyId] = useState('');
+  const rows = Array.isArray(data?.grants) ? data.grants : [];
+
+  const reevaluate = async (orgId) => {
+    if (!orgId || busyId) return;
+    setBusyId(orgId);
+    try {
+      const r = await apiFetch(`/internal/admin/tiers/orgs/${encodeURIComponent(orgId)}/reevaluate`, token, { method: 'POST' });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { await uiAlert({ title: 'reevaluate failed', body: j?.error || `${r.status}`, tone: 'danger' }); return; }
+      await uiAlert({
+        title: j.changed ? 'tier updated' : 'no change',
+        body: `org is now on ${j.status?.currentTier ?? '—'}`,
+        tone: j.changed ? 'success' : 'neutral',
+      });
+    } finally { setBusyId(''); reload(); }
+  };
+
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
+        <div class="text-[11px] text-zinc-500">${rows.length ? `${rows.length} recent grant(s)` : ''}</div>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && rows.length === 0 ? html`<${SkelTable} heads=${['org', 'from → to', 'rank', 'mode', 'signals', 'when', 'actions']} cols=${[{ w: 140 }, { w: 110 }, { w: 40, num: true }, { type: 'badge' }, { w: 160 }, { w: 60 }, { type: 'btns', n: 1, cls: 'text-right' }]} n=${8} />` :
+        rows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no automatic tier grants yet.</div>` : html`
+        <div class="overflow-x-auto">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th>org</th><th>from → to</th><th class="text-right">rank</th><th>mode</th><th>signals</th><th>when</th><th class="text-right pr-3">actions</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">${rows.map((g) => html`
+            <tr key=${g.id ?? (g.org_id + String(g.created_at))}>
+              <td class="text-zinc-200 truncate" style=${{ maxWidth: '160px' }} title=${g.org_id}>${g.org_name || g.org_id || '—'}</td>
+              <td class="text-zinc-300 capitalize whitespace-nowrap">${g.from_tier || 'free'} → ${g.to_tier}</td>
+              <td class="tabular-nums text-zinc-400 text-right">${numStr(g.rank)}</td>
+              <td><${Badge} state=${g.mode === 'enforce' ? 'running' : 'archived'}>${g.mode || '—'}<//></td>
+              <td class="text-zinc-500 whitespace-nowrap">${tierSnapshotSummary(g.snapshot)}</td>
+              <td class="text-zinc-500 whitespace-nowrap">${ageStr(g.created_at)} ago</td>
+              <td class="text-right pr-2">
+                <${IconBtn} icon=${RefreshCw} label="reevaluate this org" onClick=${() => reevaluate(g.org_id)}
+                  disabled=${!g.org_id || (busyId && busyId !== g.org_id)} loading=${busyId === g.org_id} />
+              </td>
+            </tr>`)}
+          </tbody>
+        </table></div>`}
+    </div>`;
+};
+
 // ── SHELL with SIDEBAR ───────────────────────────────────────────────────
 // Tiny incident signal in the sidebar: count of host-commands stuck >2m. Renders
 // nothing when healthy, a red count when something's wedged (the old standalone
@@ -3679,6 +3753,10 @@ const NAV = [
     { id: 'billing',     label: 'billing' },
     { id: 'credits',     label: 'credits · enforcement' },
     { id: 'promotions',  label: 'promotions' },
+    // NOTE: id is 'tier-grants', not 'tiers' — 'tiers' is already taken by the
+    // manual per-org tier/limits editor above (OrgTiersView, label 'tiers ·
+    // limits'). This tab is the read-only AUTOMATIC tier-upgrade grant log.
+    { id: 'tier-grants', label: 'auto-tiers' },
   ] },
   { id: 'observability', label: 'observability', icon: ClipboardList, subs: [
     { id: 'commands',  label: 'commands' },
@@ -3740,6 +3818,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'billing') return html`<${Card} title="billing · per-org usage, last 24h"><${BillingView} token=${token} /><//>`;
         if (activeSub === 'credits') return html`<${Card} title="credits · enforcement blast radius + per-org adjustments"><${BillingCreditsView} token=${token} /><//>`;
         if (activeSub === 'promotions') return html`<${Card} title="promotions · campaign codes"><${PromotionsView} token=${token} /><//>`;
+        if (activeSub === 'tier-grants') return html`<${Card} title="orgs · automatic tier upgrade grants"><${TiersView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'observability':
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
