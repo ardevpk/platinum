@@ -47,7 +47,7 @@ import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
-import { startBillingSampler } from './billing';
+import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { isOverLimit } from './spendLimits';
 import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
@@ -1650,6 +1650,12 @@ regionLeader.runAsLeader(() => {
   startReconciler();
   startHostReachabilityProbe();
 });
+// NOT a leader singleton, deliberately. The spend-limit gate is read from an
+// in-process cache, so every process that serves requests has to maintain its
+// own copy or it fails open on limits the leader is enforcing. This pass writes
+// nothing and sends nothing — the emails and dedup state stay with the sampler
+// above. See startSpendLimitRefresher.
+startSpendLimitRefresher(() => globalLeader.isLeader());
 
 const server = Bun.serve({
   port,
