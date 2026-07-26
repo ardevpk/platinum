@@ -42,6 +42,7 @@ import {
 } from '../billingOrders';
 import { captureCardFromCheckoutSession } from '../paymentMethods';
 import { reconcileTopupFailed, reconcileTopupSucceeded } from '../autoTopup';
+import { maybeEvaluateOrg } from '../tierUpgrade';
 import {
   handleDisputeClosed, handleDisputeCreated, handleDisputeFundsReinstated,
   handleDisputeFundsWithdrawn, handleRefund,
@@ -249,6 +250,11 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     const res = await applyCreditAdjustment({
       orgId: order.orgId,
       amountMicros: order.quotedCreditMicros,                // EXACTLY the frozen quote
+      // REAL cash (USD cents). The mismatch guards above proved settledAmount ===
+      // quotedChargeCents AND the settled currency === the order currency, so this
+      // is the actual money collected in the order's (USD) currency — the figure
+      // tier qualification counts, distinct from quotedCreditMicros (may include bonus).
+      cashDeltaCents: order.quotedChargeCents,
       type: 'purchase',
       idempotencyKey: `evt:${event.id}`,
       // Legacy dedup mirror: a redelivery of an event the OLD addCredits already
@@ -270,6 +276,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       },
     });
     await markOrderState(order.id, 'granted');
+    void maybeEvaluateOrg(order.orgId);
     console.log(
       `[stripe] ${event.type} org=${order.orgId} order=${order.id} +${order.quotedCreditMicros}µ$ ` +
       `(charged ${order.quotedChargeCents}¢) applied=${res.applied} balance=${res.balanceMicros}µ$`,
@@ -319,6 +326,9 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
   const res = await applyCreditAdjustment({
     orgId,
     amountMicros: creditMicros,
+    // Legacy branch has no order to validate currency; amount_total is the cents
+    // Stripe collected. Best-effort real-cash figure for tier qualification.
+    cashDeltaCents: Number.isFinite(amountTotal) ? amountTotal : undefined,
     type: 'purchase',
     idempotencyKey: `evt:${event.id}`,
     stripeEventId: event.id,
@@ -330,6 +340,7 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
       source_event: event.type, legacy_metadata_grant: true,
     },
   });
+  void maybeEvaluateOrg(orgId);
   console.warn(
     `[stripe] LEGACY PATH ${event.type} org=${orgId} +${creditMicros}µ$ applied=${res.applied} ` +
     `balance=${res.balanceMicros}µ$ — no billing_orders row for session ${s.id}`,

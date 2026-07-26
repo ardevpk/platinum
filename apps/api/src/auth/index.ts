@@ -20,6 +20,7 @@ import { db } from '../db/client';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
 import { clientIpFromHeaders } from '../rateLimit';
+import { maybeEvaluateOrg, grantEmailMilestone } from '../tierUpgrade';
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
@@ -204,6 +205,29 @@ export const auth = betterAuth({
     },
   },
 
+  // Tier-upgrade event hook: email verification is one of the ladder's rungs
+  // (billing.tier_ladder requires.emailVerified). afterEmailVerification fires
+  // once better-auth flips emailVerified=true (send-verification-email flow,
+  // requireEmailVerification is false above so this is opt-in today). Nudge
+  // every org this user OWNS — maybeEvaluateOrg is itself flag-gated and never
+  // throws; the SELECT is wrapped so a query hiccup can't break verification.
+  emailVerification: {
+    afterEmailVerification: async (user) => {
+      try {
+        const rows = await db.execute(sql`
+          SELECT organization_id FROM bauth_member WHERE user_id = ${user.id} AND role = 'owner'
+        `) as any[];
+        for (const row of rows) {
+          const orgId = row.organization_id as string;
+          void grantEmailMilestone(orgId, user.id);   // one-time email-verified bonus (new event)
+          void maybeEvaluateOrg(orgId);                // email verification unlocks t1
+        }
+      } catch (e: any) {
+        console.warn('[bauth] tier eval on email verification failed:', e?.message);
+      }
+    },
+  },
+
   // OAuth providers. Only enabled when the corresponding _CLIENT_ID env is set,
   // so dev/CI without secrets configured doesn't choke on missing creds.
   socialProviders: {
@@ -302,6 +326,12 @@ export const auth = betterAuth({
             // One-time trial credit so the first spawn isn't 402'd when
             // billing enforcement is on. Idempotent per org; never throws.
             await grantTrialCredits(orgId);
+            // Enroll the brand-new org into the tier engine. Covers OAuth sign-ins
+            // that arrive already email-verified (no later verification event fires):
+            // grant the one-time email bonus if verified, and evaluate for t1. Both
+            // are flag-gated no-ops and never throw.
+            void grantEmailMilestone(orgId, user.id);
+            void maybeEvaluateOrg(orgId);
             // This databaseHook is the ONLY real signup path (email/password
             // AND OAuth first-sign-in both land here) — audit account + org
             // creation from it, not from route-path switching.

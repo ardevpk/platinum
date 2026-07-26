@@ -15,6 +15,7 @@ import { ulid } from 'ulid';
 import { getStripe } from './stripe';
 import { getAccount, setAutoTopup, setAutoTopupPaymentMethod } from './credits';
 import { billingAudit } from './billingOrders';
+import { maybeEvaluateOrg, grantCardMilestone } from './tierUpgrade';
 
 export interface SavedCard {
   id: string;                       // OUR row id — what the DELETE endpoint takes
@@ -146,6 +147,8 @@ export async function recordPaymentMethod(args: {
     );
   }
   const card = toCard(rows[0]);
+  void grantCardMilestone(card.orgId);   // one-time card-linked bonus (new event)
+  void maybeEvaluateOrg(card.orgId);      // a saved card may unlock the next tier
   if (card.isDefault) {
     await db.execute(sql`
       UPDATE billing_payment_methods SET is_default = false
@@ -306,6 +309,10 @@ export async function detachPaymentMethod(orgId: string, card: SavedCard): Promi
       already_gone_at_stripe: alreadyGone,
     },
   });
+
+  // Removing a card can revoke tier qualification (t2 needs a card on file), so
+  // reclaim promptly instead of waiting for the sweep.
+  void maybeEvaluateOrg(orgId);
 
   return {
     card: { ...card, detachedAt: new Date(), isDefault: false },
