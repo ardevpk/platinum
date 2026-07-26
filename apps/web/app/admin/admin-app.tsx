@@ -2921,6 +2921,259 @@ const BillingCreditsView = ({ token }) => {
     </div>`;
 };
 
+// ── PROMOTIONS — campaign codes that grant one-time account credit ────────
+// Read:  GET /internal/admin/promotions                    (list, every status)
+//        GET /internal/admin/promotions/:id/redemptions     (who redeemed it)
+// Write: POST  /internal/admin/promotions                   (create)
+//        POST  /internal/admin/promotions/:id/disable        (irreversible — confirm)
+// There is no delete: a promotion is retired via disable only, so the audit
+// trail (which org redeemed what, for how much) always resolves to a real row.
+const usdCommas = (n, d = 2) => {
+  const v = Number(n);
+  return Number.isFinite(v) ? (v < 0 ? '−$' : '$') + Math.abs(v).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }) : '—';
+};
+const fmtPromoDate = (v) => {
+  if (!v) return '—';
+  const d = new Date(String(v).replace(' ', 'T'));
+  return Number.isFinite(d.getTime()) ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '—';
+};
+// Promotion status isn't in stateColour's vocabulary (it knows sandbox/host
+// states) — alias onto ones that already carry the right colour, same trick
+// as INVITE_BADGE_ALIAS above: active=green, scheduled=blue, exhausted=amber,
+// expired/disabled=muted.
+const PROMO_BADGE_ALIAS = {
+  active:    'running',
+  scheduled: 'archived',
+  exhausted: 'pending',
+  expired:   'stopped',
+  disabled:  'stopped',
+};
+
+// Expandable per-row detail — fetched lazily, only while its row is open, so
+// loading the list never fans out into N detail queries.
+const PromoRedemptions = ({ token, promo }) => {
+  const { data, err, loading } = useFetch(`/internal/admin/promotions/${encodeURIComponent(promo.id)}/redemptions`, token, 0);
+  const rows = Array.isArray(data?.redemptions) ? data.redemptions : [];
+  if (loading && !data) return html`<div class="px-3 py-3"><${Spinner} /></div>`;
+  if (err) return html`<div class="px-3 py-3 text-red-400 text-[11px]">${err}</div>`;
+  if (rows.length === 0) return html`<div class="px-3 py-3 text-[11px] text-zinc-500">no redemptions yet.</div>`;
+  return html`
+    <div class="px-3 pb-3">
+      <table class="w-full text-[11px] data-table">
+        <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+          <th>org</th><th>amount</th><th>redeemed</th>
+        </tr></thead>
+        <tbody class="divide-y divide-zinc-900">${rows.map((r, i) => html`
+          <tr key=${r.id ?? i}>
+            <td class="text-zinc-300">${r.org_name || r.org_id || '—'}</td>
+            <td class="tabular-nums text-emerald-300">${usdCommas(r.amount_usd)}</td>
+            <td class="text-zinc-500 whitespace-nowrap">${r.redeemed_at ? ageStr(r.redeemed_at) + ' ago' : '—'}</td>
+          </tr>`)}
+        </tbody>
+      </table>
+    </div>`;
+};
+
+// New-campaign form. codeMode toggles auto-generated vs. a custom code (server
+// 409s a duplicate custom code — surfaced here, not guessed client-side).
+// "Maximum exposure" is a pure client preview (credit × cap); the server's
+// exposure_max_usd on the saved row is the source of truth once it comes back.
+const CreatePromotionModal = ({ token, onClose, onCreated }) => {
+  const [name, setName] = useState('');
+  const [creditUsd, setCreditUsd] = useState('');
+  const [codeMode, setCodeMode] = useState('auto');   // 'auto' | 'custom'
+  const [code, setCode] = useState('');
+  const [startsAt, setStartsAt] = useState('');
+  const [endsAt, setEndsAt] = useState('');
+  const [maxRedemptions, setMaxRedemptions] = useState('');
+  const [notes, setNotes] = useState('');
+  const [enabled, setEnabled] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const creditNum = Number(creditUsd);
+  const capNum = Number(maxRedemptions);
+  const exposureUsd = Number.isFinite(creditNum) && creditNum > 0 && Number.isFinite(capNum) && capNum > 0
+    ? creditNum * capNum : null;
+
+  const submit = async () => {
+    setErr('');
+    const nm = name.trim();
+    if (!nm) return setErr('name the campaign');
+    if (!Number.isFinite(creditNum) || creditNum <= 0) return setErr('credit amount must be a dollar amount above $0');
+    if (codeMode === 'custom' && !code.trim()) return setErr('enter a custom code, or switch to auto-generate');
+    if (!startsAt) return setErr('set a start date/time');
+    if (!endsAt) return setErr('set an expiry date/time');
+    const startIso = new Date(startsAt).toISOString();
+    const endIso = new Date(endsAt).toISOString();
+    if (!Number.isFinite(new Date(startIso).getTime()) || !Number.isFinite(new Date(endIso).getTime())) return setErr('start/expiry must be valid dates');
+    if (new Date(endIso).getTime() <= new Date(startIso).getTime()) return setErr('expiry must be after the start');
+    if (!Number.isFinite(capNum) || capNum < 1 || !Number.isInteger(capNum)) return setErr('max redemptions must be a whole number of at least 1');
+
+    const body = {
+      name: nm,
+      credit_usd: creditNum,
+      starts_at: startIso,
+      ends_at: endIso,
+      max_redemptions: capNum,
+      enabled,
+      ...(notes.trim() ? { notes: notes.trim() } : {}),
+      ...(codeMode === 'custom' ? { code: code.trim().toUpperCase() } : {}),
+    };
+    setBusy(true);
+    try {
+      const r = await apiFetch('/internal/admin/promotions', token, { method: 'POST', body: JSON.stringify(body) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setErr(j?.code === 'code_taken' ? 'That code is already taken.' : (j?.error || `${r.status}`));
+        return;
+      }
+      onCreated?.(j?.promotion);
+    } catch (e) {
+      setErr(String(e?.message || e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return html`
+    <${Modal} title="new promotion" onClose=${onClose}>
+      <div class="p-5 space-y-4 text-xs">
+        <${Field} label="internal campaign name">
+          <${Input} value=${name} onChange=${(e) => setName(e.target.value)} placeholder="Summer 2026 launch" autoFocus />
+        <//>
+        <${Field} label="credit amount (usd)">
+          <div class="relative" style=${{ width: '140px' }}>
+            <span class="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500">$</span>
+            <${Input} type="number" min="0" step="1" value=${creditUsd}
+              onChange=${(e) => setCreditUsd(e.target.value)} placeholder="25"
+              className="tabular-nums" style=${{ paddingLeft: '1.4rem', width: '100%' }} />
+          </div>
+        <//>
+        <${Field} label="code">
+          <div class="flex gap-1 text-[11px] mb-2">
+            <button onClick=${() => setCodeMode('auto')}
+              class=${`px-2 py-1 border ${codeMode === 'auto' ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'}`}>auto-generate</button>
+            <button onClick=${() => setCodeMode('custom')}
+              class=${`px-2 py-1 border ${codeMode === 'custom' ? 'border-brand-500 text-brand-400 bg-brand-500/10' : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'}`}>custom</button>
+          </div>
+          ${codeMode === 'custom'
+            ? html`<${Input} value=${code} onChange=${(e) => setCode(e.target.value.toUpperCase())} placeholder="SUMMER25" className="font-mono" />`
+            : html`<div class="text-[11px] text-zinc-500">a code is generated on save.</div>`}
+        <//>
+        <div class="grid grid-cols-2 gap-3">
+          <${Field} label="starts">
+            <${Input} type="datetime-local" value=${startsAt} onChange=${(e) => setStartsAt(e.target.value)} />
+          <//>
+          <${Field} label="expires">
+            <${Input} type="datetime-local" value=${endsAt} onChange=${(e) => setEndsAt(e.target.value)} />
+          <//>
+        </div>
+        <${Field} label="max total redemptions">
+          <${Input} type="number" min="1" step="1" value=${maxRedemptions}
+            onChange=${(e) => setMaxRedemptions(e.target.value)} placeholder="500"
+            className="tabular-nums" style=${{ width: '140px' }} />
+        <//>
+        <div class="frame px-3 py-2 flex items-baseline justify-between">
+          <span class="text-[11px] uppercase tracking-wider text-zinc-500">maximum exposure</span>
+          <span class="tabular-nums text-zinc-100">${exposureUsd == null ? '—' : usdCommas(exposureUsd)}</span>
+        </div>
+        <${Field} label="internal notes" hint="not shown to customers">
+          <textarea value=${notes} onChange=${(e) => setNotes(e.target.value)} rows="2"
+            class="input" style=${{ width: '100%', height: 'auto', padding: '.4rem .6rem' }}></textarea>
+        <//>
+        <label class="flex items-center gap-2.5 cursor-pointer select-none">
+          <button type="button" onClick=${() => setEnabled((v) => !v)}
+            class=${'badge ' + (enabled ? 'b-run' : 'b-mut')}>${enabled ? 'enabled' : 'disabled'}</button>
+          <span class="text-zinc-500">live for redemption immediately once saved (when enabled)</span>
+        </label>
+        ${err ? html`<div class="text-red-400 text-[11px]">${err}</div>` : null}
+        <div class="flex justify-end gap-2 pt-1">
+          <${Btn} variant="subtle" onClick=${onClose} disabled=${busy}>cancel<//>
+          <${Btn} variant="primary" onClick=${submit} disabled=${busy}>
+            ${busy ? html`<${Spinner} />` : 'create promotion'}
+          <//>
+        </div>
+      </div>
+    <//>`;
+};
+
+const PromotionsView = ({ token }) => {
+  const { data, err, loading, reload } = useFetch('/internal/admin/promotions', token, 15000);
+  const [creating, setCreating] = useState(false);
+  const [expandedId, setExpandedId] = useState(null);
+  const [busyId, setBusyId] = useState('');
+  const rows = Array.isArray(data?.promotions) ? data.promotions : [];
+
+  const copyCode = (p) => { if (p.code) navigator.clipboard?.writeText(p.code); };
+
+  const disable = async (p) => {
+    if (!(await uiConfirm({
+      title: 'Disable this promotion?', subtitle: p.name || p.code,
+      body: `${p.code || 'This code'} stops accepting redemptions immediately. There is no re-enable — this cannot be undone.`,
+      confirmLabel: 'Disable', tone: 'danger',
+    }))) return;
+    setBusyId(p.id);
+    try {
+      const r = await apiFetch(`/internal/admin/promotions/${encodeURIComponent(p.id)}/disable`, token, { method: 'POST' });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); await uiAlert({ title: 'disable failed', body: j?.error || `${r.status}`, tone: 'danger' }); }
+    } finally { setBusyId(''); reload(); }
+  };
+
+  return html`
+    <div>
+      <div class="p-3 border-b border-zinc-800 flex items-center gap-3">
+        <div class="text-[11px] text-zinc-500">${rows.length ? `${rows.length} promotion(s)` : ''}</div>
+        <div class="ml-auto">
+          <${Btn} variant="primary" onClick=${() => setCreating(true)}>
+            <${Plus} className="w-3 h-3 inline-block mr-1" strokeWidth=${1.5} /> new promotion
+          <//>
+        </div>
+      </div>
+      ${err ? html`<div class="p-4 text-red-400 text-xs">${err}</div>` :
+        loading && rows.length === 0 ? html`<${SkelTable} heads=${['', 'code', 'credit', 'window', 'redeemed', 'exposure', 'status', 'actions']} cols=${[{ w: 20 }, { w: 100, cls: 'font-mono' }, { w: 60, num: true }, { w: 140 }, { w: 70, num: true }, { w: 150, num: true }, { type: 'badge' }, { type: 'btns', n: 2, cls: 'text-right' }]} n=${6} />` :
+        rows.length === 0 ? html`<div class="p-6 text-center text-zinc-500 text-xs">no promotions yet. create one to get started.</div>` : html`
+        <div class="overflow-x-auto">
+        <table class="w-full text-xs data-table">
+          <thead class="bg-zinc-950 text-zinc-500"><tr class="text-left">
+            <th></th><th>code</th><th>credit</th><th>window</th><th>redeemed</th><th>exposure</th><th>status</th><th class="text-right pr-3">actions</th>
+          </tr></thead>
+          <tbody class="divide-y divide-zinc-900">${rows.map((p) => html`
+            <${React.Fragment} key=${p.id}>
+              <tr>
+                <td>
+                  <button class="text-zinc-500 hover:text-zinc-200" onClick=${() => setExpandedId(expandedId === p.id ? null : p.id)}>
+                    <${ChevronRight} className=${`w-3.5 h-3.5 transition-transform ${expandedId === p.id ? 'rotate-90' : ''}`} strokeWidth=${1.5}/>
+                  </button>
+                </td>
+                <td class="font-mono text-zinc-200">${p.code || '—'}</td>
+                <td class="tabular-nums text-zinc-300">${usdCommas(p.credit_usd)}</td>
+                <td class="text-zinc-400 whitespace-nowrap">${fmtPromoDate(p.starts_at)} to ${fmtPromoDate(p.ends_at)}</td>
+                <td class="tabular-nums text-zinc-400">${numStr(p.redemption_count)}/${numStr(p.max_redemptions)}</td>
+                <td class="tabular-nums text-zinc-400">${usdCommas(p.exposure_used_usd)} / ${usdCommas(p.exposure_max_usd)}</td>
+                <td><${Badge} state=${PROMO_BADGE_ALIAS[p.status] || 'stopped'}>${p.status || '—'}<//></td>
+                <td class="text-right pr-2 whitespace-nowrap">
+                  <${IconBtn} icon=${Copy} label="copy code" onClick=${() => copyCode(p)} disabled=${!p.code} />
+                  <${IconBtn} icon=${ShieldOff ?? Trash2} label="disable" tone="danger" onClick=${() => disable(p)}
+                    disabled=${busyId === p.id || p.status === 'disabled'} loading=${busyId === p.id} />
+                </td>
+              </tr>
+              ${expandedId === p.id ? html`
+                <tr class="bg-zinc-950/30">
+                  <td></td>
+                  <td colSpan="7" class="pb-1">
+                    ${p.notes ? html`<div class="px-3 pt-2 text-[11px] text-zinc-500">note: ${p.notes}</div>` : null}
+                    <${PromoRedemptions} token=${token} promo=${p} />
+                  </td>
+                </tr>` : null}
+            <//>`)}
+          </tbody>
+        </table></div>`}
+      ${creating ? html`<${CreatePromotionModal} token=${token} onClose=${() => setCreating(false)}
+        onCreated=${() => { setCreating(false); reload(); }} />` : null}
+    </div>`;
+};
+
 // ── SHELL with SIDEBAR ───────────────────────────────────────────────────
 // Tiny incident signal in the sidebar: count of host-commands stuck >2m. Renders
 // nothing when healthy, a red count when something's wedged (the old standalone
@@ -3419,12 +3672,13 @@ const NAV = [
   ] },
   { id: 'workloads',     label: 'compute units', icon: Box },
   { id: 'orgs',          label: 'orgs',          icon: Users, subs: [
-    { id: 'activity',  label: 'activity' },
-    { id: 'invites',   label: 'invites' },
-    { id: 'tiers',     label: 'tiers · limits' },
-    { id: 'flags',     label: 'flags' },
-    { id: 'billing',   label: 'billing' },
-    { id: 'credits',   label: 'credits · enforcement' },
+    { id: 'activity',    label: 'activity' },
+    { id: 'invites',     label: 'invites' },
+    { id: 'tiers',       label: 'tiers · limits' },
+    { id: 'flags',       label: 'flags' },
+    { id: 'billing',     label: 'billing' },
+    { id: 'credits',     label: 'credits · enforcement' },
+    { id: 'promotions',  label: 'promotions' },
   ] },
   { id: 'observability', label: 'observability', icon: ClipboardList, subs: [
     { id: 'commands',  label: 'commands' },
@@ -3485,6 +3739,7 @@ const Shell = ({ token, onLogout, theme, onSetTheme }) => {
         if (activeSub === 'flags')   return html`<${Card} title="orgs · billing + feature flags"><${OrgsView} token=${token} /><//>`;
         if (activeSub === 'billing') return html`<${Card} title="billing · per-org usage, last 24h"><${BillingView} token=${token} /><//>`;
         if (activeSub === 'credits') return html`<${Card} title="credits · enforcement blast radius + per-org adjustments"><${BillingCreditsView} token=${token} /><//>`;
+        if (activeSub === 'promotions') return html`<${Card} title="promotions · campaign codes"><${PromotionsView} token=${token} /><//>`;
         return html`<${Card} title="orgs · most-active first"><${TopOrgsView} token=${token} /><//>`;
       case 'observability':
         if (activeSub === 'events') return html`<${Card} title="host events · failures, recoveries, restores"><${EventsView} token=${token} /><//>`;
