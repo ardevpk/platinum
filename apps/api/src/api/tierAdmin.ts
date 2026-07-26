@@ -13,7 +13,7 @@ import { Hono } from 'hono';
 import { db } from '../db/client';
 import { sql } from 'drizzle-orm';
 import { auditRaw } from '../audit';
-import { getTierStatus, evaluateOrg } from '../tierUpgrade';
+import { getTierStatus, evaluateOrgDetailed } from '../tierUpgrade';
 import type { AuthCtx } from '../auth';
 
 function adminOnly(auth: AuthCtx): boolean { return auth?.role === 'admin'; }
@@ -86,12 +86,16 @@ export const tierAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     if (!adminOnly(auth)) return c.json({ error: 'admin only' }, 403);
     const id = c.req.param('id');
-    const changed = await evaluateOrg(id);
+    // Structured result: a failure is reported as a real error, not a silent no-op.
+    const result = await evaluateOrgDetailed(id);   // { status: changed|unchanged|skipped|failed, reason? }
     const status = await getTierStatus(id);
     await auditRaw({
       orgId: id, action: 'tier.reevaluated', resourceType: 'org', resourceId: id,
-      actorType: 'admin_token', actorUserId: auth.userId ?? null, status: 'ok',
-      metadata: { changed, current_tier: status.currentTier },
+      actorType: 'admin_token', actorUserId: auth.userId ?? null,
+      status: result.status === 'failed' ? 'error' : 'ok',
+      metadata: { result: result.status, reason: result.reason ?? null, current_tier: status.currentTier },
     }, { sync: true });
-    return c.json({ changed, status });
+    // Surface an engine failure as a 500 so the admin sees it (not a green no-op).
+    const code = result.status === 'failed' ? 500 : 200;
+    return c.json({ result: result.status, reason: result.reason ?? null, changed: result.status === 'changed', status }, code);
   });

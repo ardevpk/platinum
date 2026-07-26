@@ -1059,6 +1059,30 @@ export const billingTierGrants = pgTable('billing_tier_grants', {
   createdAt:  timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   orgTimeIdx: index('billing_tier_grants_org_time_idx').on(t.orgId, t.createdAt.desc().nullsFirst()),
+  // Observe-mode dedup: at most one "would move org → tier" row per (org, target).
+  // A partial UNIQUE (not a WHERE NOT EXISTS) so concurrent observers can't both
+  // insert. Enforce rows are real transitions (a reclaim cycle legitimately revisits
+  // a to_tier), so they are deliberately NOT covered by this predicate.
+  observeOnce: uniqueIndex('billing_tier_grants_observe_once').on(t.orgId, t.toTier).where(sql`mode = 'observe'`),
+}));
+
+// One row per milestone the engine has granted, the authoritative once-each guard.
+// TWO unique constraints, both load-bearing: (milestone, org_id) stops owner
+// rotation from re-claiming an org's bonus; (milestone, user_id) stops one user
+// farming the bonus across many orgs. Milestones are granted only on genuine
+// post-rollout events (email-verification callback, a newly saved card, a new
+// verified signup) — never by scanning legacy state — so an existing org's
+// long-ago-verified email or old card never retro-awards a bonus.
+export const billingMilestoneClaims = pgTable('billing_milestone_claims', {
+  id:          text('id').primaryKey(),
+  milestone:   text('milestone').notNull(),      // 'email_verified' | 'card_linked'
+  orgId:       text('org_id').notNull().references(() => bauthOrganization.id),
+  userId:      text('user_id').notNull(),
+  amountMicros: bigint('amount_micros', { mode: 'number' }).notNull(),
+  createdAt:   timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  oncePerOrg:  unique('billing_milestone_claim_org').on(t.milestone, t.orgId),
+  oncePerUser: unique('billing_milestone_claim_user').on(t.milestone, t.userId),
 }));
 
 // The current auto-assigned tier for an org (tierUpgrade.ts). ONE row per
