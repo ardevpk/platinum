@@ -79,6 +79,12 @@ mock.module('../stripe', () => ({
   }),
 }));
 
+// billing.ts imports getTierStatus from ../tierUpgrade; stub it so the real engine
+// (which imports addCredits from the mocked ../credits below) isn't loaded here.
+mock.module('../tierUpgrade', () => ({
+  getTierStatus: async () => ({ enabled: false, managed: false, currentTier: 'free', limits: {} }),
+}));
+
 mock.module('../credits', () => ({
   getAccount: async (orgId: string) => state.account ?? {
     orgId, balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null,
