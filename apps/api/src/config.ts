@@ -123,6 +123,109 @@ export function validateEligibilityStartedAt(v: unknown): string | null {
 }
 
 /** billing.tier_ladder — ordered rungs [{tier,rank,requires}]; fail closed on any malformation. */
+// Fields that MUST be a non-negative finite number when present. Deliberately
+// not an exhaustive schema: see the note on unknown fields below.
+const TIER_NUMERIC_FIELDS = new Set([
+  'inflight', 'templates', 'sandboxes', 'maxCpu', 'maxRamMb', 'maxDiskGb',
+  'maxTotalCpu', 'maxTotalRamMb', 'maxTotalDiskGb',
+  'maxRetentionDays', 'auditMaxRows', 'auditMaxAgeDays',
+]);
+
+// Per-org feature gates that live in the SAME map and are booleans, not caps:
+// appsEnabled() reads `apps !== false` and volumesEnabled() reads
+// `volumes !== false` (config.ts, and the flags.apps_enabled /
+// flags.volumes_enabled descriptions). A validator that only understood numbers
+// would reject the documented dark-launch value {"apps": false}.
+const TIER_BOOL_OR_NUMERIC_FIELDS = new Set(['apps', 'volumes']);
+
+/**
+ * Why unknown fields are ACCEPTED here.
+ *
+ * configValidationError is not only the write gate — loadConfig runs it on every
+ * refresh and, when it fails, drops THE WHOLE KEY and falls back to the code
+ * default. So an over-strict validator does not reject one bad entry, it
+ * silently reverts every org's overrides (or every tier) platform-wide, on a
+ * console.warn. That is a far worse outcome than the typo it would have caught,
+ * and this list falling behind the code is not hypothetical: `apps`, `volumes`
+ * and `sandboxes` are all live fields that an "exhaustive" list missed.
+ *
+ * So: validate the VALUE of fields we know, and the overall shape. Do not
+ * pretend to own the field set.
+ */
+function checkLimitField(at: string, field: string, raw: unknown): string | null {
+  if (TIER_BOOL_OR_NUMERIC_FIELDS.has(field)) {
+    if (typeof raw === 'boolean') return null;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return null;
+    return `${at}.${field} must be a boolean or a non-negative finite number, got ${j(raw)}`;
+  }
+  if (TIER_NUMERIC_FIELDS.has(field)) {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
+      return `${at}.${field} must be a non-negative finite number, got ${j(raw)}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * limits.tiers — { "<tierName>": { inflight, maxCpu, ... } }.
+ *
+ * Unvalidated until now, unlike billing.tier_ladder right below it. The
+ * resolvers are defensive (a garbage bundle falls through to the defaults), so
+ * a typo did not crash anything — it silently gave the org DIFFERENT quotas
+ * than the operator typed, with no feedback at write time. That is the worst
+ * kind of config bug: it looks applied.
+ */
+export function validateTiers(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    return `must be an OBJECT of {"<tier>":{...}}, got ${j(v)}`;
+  }
+  for (const [name, bundle] of Object.entries(v as Record<string, unknown>)) {
+    const at = `tiers[${JSON.stringify(name)}]`;
+    if (name.trim() === '') return `${at}: tier name must be a non-empty string`;
+    if (bundle === null || typeof bundle !== 'object' || Array.isArray(bundle)) {
+      return `${at} must be an object of numeric caps, got ${j(bundle)}`;
+    }
+    for (const [field, raw] of Object.entries(bundle as Record<string, unknown>)) {
+      const bad = checkLimitField(at, field, raw);
+      if (bad) return bad;
+    }
+  }
+  return null;
+}
+
+/**
+ * limits.org_overrides — { "<orgId>": { tier?: string, <numeric fields> } }.
+ *
+ * `tier` must be a STRING. It was previously copied straight into the
+ * /v1/auth/orgs/quota response, so writing {"tier":12345} served a raw number
+ * where the documented shape is string|null.
+ */
+export function validateOrgOverrides(v: unknown): string | null {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) {
+    return `must be an OBJECT keyed by org id, got ${j(v)}`;
+  }
+  for (const [orgId, entry] of Object.entries(v as Record<string, unknown>)) {
+    const at = `org_overrides[${JSON.stringify(orgId)}]`;
+    if (!/^[A-Za-z0-9_-]+$/.test(orgId)) return `${at}: org id must match [A-Za-z0-9_-]+`;
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      return `${at} must be an object, got ${j(entry)}`;
+    }
+    for (const [field, raw] of Object.entries(entry as Record<string, unknown>)) {
+      if (field === 'tier') {
+        // The one field that was actually leaking: a non-string tier was copied
+        // straight into GET /v1/auth/orgs/quota, whose shape is string|null.
+        if (typeof raw !== 'string' || raw.trim() === '') {
+          return `${at}.tier must be a non-empty string naming a tier, got ${j(raw)}`;
+        }
+        continue;
+      }
+      const bad = checkLimitField(at, field, raw);
+      if (bad) return bad;
+    }
+  }
+  return null;
+}
+
 export function validateTierLadder(v: unknown): string | null {
   if (!Array.isArray(v)) return `must be an ARRAY of rungs [{"tier":"t1","rank":1,"requires":{...}}], got ${j(v)}`;
   const tiers = new Set<string>();
@@ -344,8 +447,8 @@ export const REGISTRY: Record<string, CfgDef> = {
   // an upgrade never reduces an org (upgrades-only). `pro`/`enterprise` are kept
   // for existing manual assignments and are NOT part of the auto-ladder — the
   // engine never touches an org sitting on a non-ladder tier.
-  'limits.tiers':             { type: 'json',   default: { free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 }, t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480 }, t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 }, t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 }, pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } }, category: 'limits', description: 'Named limit tiers. inflight/templates cap counts; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb/maxTotalDiskGb are the AGGREGATE resource pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). free<t1<t2<t3<t4 are the auto-upgrade rungs (see billing.tier_ladder); pro/enterprise are manual-only. Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
-  'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
+  'limits.tiers':             { type: 'json',   default: { free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 }, t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480 }, t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 }, t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 }, pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } }, validate: validateTiers, category: 'limits', description: 'Named limit tiers. inflight/templates cap counts; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb/maxTotalDiskGb are the AGGREGATE resource pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). free<t1<t2<t3<t4 are the auto-upgrade rungs (see billing.tier_ladder); pro/enterprise are manual-only. Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
+  'limits.org_overrides':     { type: 'json',   default: {},  validate: validateOrgOverrides, category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
   // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
   // dir freed → state='archived'; a start re-fetches and resumes it — offload,
