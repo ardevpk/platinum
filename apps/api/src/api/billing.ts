@@ -21,6 +21,7 @@ import { sql } from 'drizzle-orm';
 import { cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
 import { billingEnforcedFor } from '../billingGate';
+import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
@@ -28,7 +29,8 @@ import { getUsageLimits, setUsageLimits } from '../spendLimits';
 import { getUserLimit, getUserLimitsBulk, setUserLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { attachSession, createOrder, getOrderBySession, listOrders, validateQuote } from '../billingOrders';
 import {
-  cardPublic, detachPaymentMethod, getPaymentMethod, getPaymentMethodById, listPaymentMethods,
+  cardPublic, claimCardFromSetupSession, detachPaymentMethod, getPaymentMethod, getPaymentMethodById,
+  listPaymentMethods, listPaymentMethodsPage, setDefaultPaymentMethod, syncPaymentMethodsFromStripe,
 } from '../paymentMethods';
 import { recoverAutoTopup, topupBoundsUsd } from '../autoTopup';
 import { getTierStatus } from '../tierUpgrade';
@@ -41,6 +43,10 @@ import type { AuthCtx } from '../auth';
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
 const MAX_LIMIT_USD = 1_000_000_000;
+
+// Saved cards are paginated, never returned as one unbounded list. Five is the
+// dashboard's page size; a client can ask for up to 100.
+const PM_PAGE_DEFAULT = 5;
 
 type CreditPack = { id: string; usd: number; bonus_pct?: number };
 type CustomAmountCfg = { enabled: boolean; min_usd: number; max_usd: number };
@@ -124,10 +130,27 @@ async function getOrCreateStripeCustomer(orgId: string, email?: string): Promise
   return again?.stripeCustomerId ?? customer.id;
 }
 
-// Where Stripe redirects back to after checkout. Honors PT_PUBLIC_APP_ORIGIN
-// (the dashboard origin) and falls back to the request's own origin.
+// Where Stripe redirects the BROWSER back to after checkout. This is a dashboard
+// URL, and the request's own origin is a bad guess for it: the dashboard proxies
+// /v1/* server-side, so `c.req.url` is the control plane (…:3011), and Stripe
+// then returned the customer to an API host that answers `no such route` in JSON.
+//
+// Order: explicit config, then the calling browser's own origin but ONLY when it
+// is on the dashboard allowlist, then the request origin as a last resort. The
+// allowlist gate matters — a redirect target taken from an unvetted Origin header
+// is an open redirect with a Stripe session id attached to it.
 function appOrigin(c: any): string {
-  return process.env.PT_PUBLIC_APP_ORIGIN || new URL(c.req.url).origin;
+  if (process.env.PT_PUBLIC_APP_ORIGIN) return process.env.PT_PUBLIC_APP_ORIGIN;
+  const hdr = c.req.header('origin') || '';
+  if (hdr && isDashboardOrigin(hdr)) return hdr;
+  const ref = c.req.header('referer') || '';
+  if (ref) {
+    try {
+      const o = new URL(ref).origin;
+      if (isDashboardOrigin(o)) return o;
+    } catch { /* unparseable Referer — fall through */ }
+  }
+  return new URL(c.req.url).origin;
 }
 
 // Money-moving / policy actions (buy credits, auto-topup, set spend limits) are
@@ -233,18 +256,168 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // ── saved cards ────────────────────────────────────────────────────────
   // Member-readable (same rule as /account and /ledger): seeing that a card is on
-  // file is not a capability. Removing one is a money/policy action, so the DELETE
-  // below is owner/admin only.
+  // file is not a capability. Adding, removing and re-defaulting are money/policy
+  // actions, so those are owner/admin only.
+  //
+  // Paginated: `?limit&offset`, with the total so a client can render page counts.
+  // Callers that omit both get the first page at the default size, never an
+  // unbounded list.
   .get('/payment-methods', async (c) => {
     const auth = c.get('auth');
+    const limit = finiteInt(c.req.query('limit'), { min: 1, max: 100, fallback: PM_PAGE_DEFAULT })!;
+    const offset = finiteInt(c.req.query('offset'), { min: 0, max: 100_000, fallback: 0 })!;
     const acct = await getAccount(auth.orgId);
-    const cards = await listPaymentMethods(auth.orgId);
+    const { cards, total } = await listPaymentMethodsPage(auth.orgId, { limit, offset });
     return c.json({
       payment_methods: cards.map((k) => ({
         ...cardPublic(k)!,
         is_auto_topup: acct.autoTopupPaymentMethodId === k.id,
       })),
+      total,
+      limit,
+      offset,
     });
+  })
+
+  // Start the "add a card" flow: a Checkout Session in mode:'setup'. No charge —
+  // Stripe collects and vaults the card, the SetupIntent attaches it to the org's
+  // Customer, and the webhook (or the sync below, if the webhook is slow) records
+  // it. This is the ONLY path that puts a card on file: buying credits no longer
+  // saves one.
+  .post('/payment-methods/setup', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only — members cannot add a card');
+    if (!billingConfigured()) {
+      return err(c, 503, 'unavailable', 'card payments are not configured on this deployment');
+    }
+    // Same budget as /checkout: session creation is Stripe API calls, and an
+    // unthrottled loop here burns the account-wide rate budget for every org.
+    if (!rateAllow(`pmsetup:${auth.orgId}`, 1 / 12, 5)) {
+      return err(c, 429, 'rate_limited', 'too many card attempts — try again shortly');
+    }
+    try {
+      const customerId = await getOrCreateStripeCustomer(auth.orgId);
+      const origin = appOrigin(c);
+      const session = await getStripe().checkout.sessions.create({
+        mode: 'setup',
+        customer: customerId,
+        payment_method_types: ['card'],
+        // off_session: the card must be chargeable later WITHOUT the customer
+        // present, which is exactly what the auto top-up sweep does.
+        setup_intent_data: { metadata: { org_id: auth.orgId, purpose: 'save_card' } },
+        metadata: { org_id: auth.orgId, purpose: 'save_card' },
+        // Deliberately NOT `billing=`/`cs=`: those belong to the purchase watcher,
+        // which strips them on mount — it would eat this return before the card
+        // handler ever saw it. `card_cs` carries the session id so the dashboard
+        // can claim THIS card immediately (and say whether it was already on
+        // file) instead of waiting on webhook latency.
+        success_url: `${origin}/dashboard?card=saved&card_cs={CHECKOUT_SESSION_ID}#billing`,
+        cancel_url: `${origin}/dashboard?card=cancel#billing`,
+      });
+      if (!session.url) throw new Error('Stripe returned no setup URL');
+      void auditRaw({
+        orgId: auth.orgId, action: 'billing.card_setup_started', resourceType: 'checkout_session',
+        resourceId: session.id, actorType: 'user', actorUserId: auth.userId ?? null, status: 'ok',
+        metadata: { mode: 'setup' },
+      });
+      return c.json({ url: session.url });
+    } catch (e: any) {
+      return upstreamFail(c, `card setup for org=${auth.orgId}`, e);
+    }
+  })
+
+  // Claim the card from a just-completed add-card session. The browser comes back
+  // with the session id, so the new card is visible immediately instead of at
+  // webhook speed — and this is the only place that can honestly answer "you
+  // already had this card", which a plain list refresh cannot tell you.
+  .post('/payment-methods/claim', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    if (!billingConfigured()) {
+      return err(c, 503, 'unavailable', 'card payments are not configured on this deployment');
+    }
+    if (!rateAllow(`pmclaim:${auth.orgId}`, 1 / 3, 8)) {
+      return err(c, 429, 'rate_limited', 'too many attempts — try again shortly');
+    }
+    const body = z.object({ session_id: z.string().min(8).max(255) }).parse(await c.req.json());
+    // Same shape guard the checkout-session status endpoint uses: refuse anything
+    // that isn't a plausible Stripe id before spending an upstream call on it.
+    if (!/^cs_[A-Za-z0-9_]{8,250}$/.test(body.session_id)) {
+      return err(c, 400, 'bad_request', 'not a checkout session id');
+    }
+    let session: any;
+    try {
+      session = await getStripe().checkout.sessions.retrieve(body.session_id);
+    } catch (e: any) {
+      return upstreamFail(c, `claim card session ${body.session_id}`, e);
+    }
+    // A session id from another org must not be claimable here: the capture would
+    // otherwise attach THEIR card to THIS org.
+    if (!session || session.metadata?.org_id !== auth.orgId) {
+      return err(c, 404, 'not_found', 'unknown checkout session');
+    }
+    if (session.mode !== 'setup') return err(c, 400, 'bad_request', 'that session did not add a card');
+    const res = await claimCardFromSetupSession(session);
+    if (!res.card) {
+      // The webhook still records it, so this is a display delay, not a lost card.
+      return c.json({ ok: false, pending: true, already_on_file: false, payment_method: null });
+    }
+    const acct = await getAccount(auth.orgId);
+    return c.json({
+      ok: true,
+      already_on_file: res.alreadyOnFile,
+      payment_method: { ...cardPublic(res.card)!, is_auto_topup: acct.autoTopupPaymentMethodId === res.card.id },
+    });
+  })
+
+  // Reconcile our card rows against Stripe and collapse duplicates of the same
+  // physical card. Called by the dashboard when the customer returns from the
+  // add-card flow without a session id, and available as a manual repair for orgs
+  // that accumulated duplicate rows back when every purchase saved its own
+  // PaymentMethod.
+  .post('/payment-methods/sync', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    if (!billingConfigured()) {
+      return err(c, 503, 'unavailable', 'card payments are not configured on this deployment');
+    }
+    if (!rateAllow(`pmsync:${auth.orgId}`, 1 / 3, 8)) {
+      return err(c, 429, 'rate_limited', 'too many sync attempts — try again shortly');
+    }
+    const [cust] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${auth.orgId}`).limit(1);
+    // No customer means no cards can exist yet — an honest empty answer, not a 502.
+    if (!cust) return c.json({ payment_methods: [], total: 0, duplicates_removed: 0 });
+    let res;
+    try {
+      res = await syncPaymentMethodsFromStripe(auth.orgId, cust.stripeCustomerId);
+    } catch (e: any) {
+      return upstreamFail(c, `payment method sync for org=${auth.orgId}`, e);
+    }
+    const acct = await getAccount(auth.orgId);
+    return c.json({
+      payment_methods: res.cards.slice(0, PM_PAGE_DEFAULT).map((k) => ({
+        ...cardPublic(k)!,
+        is_auto_topup: acct.autoTopupPaymentMethodId === k.id,
+      })),
+      total: res.cards.length,
+      duplicates_removed: res.duplicatesRemoved,
+    });
+  })
+
+  // Choose the card everything charges: auto top-up follows the default, so this
+  // is one decision for the customer, not two.
+  .post('/payment-methods/:id/default', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only — members cannot change the default card');
+    const id = c.req.param('id');
+    let card;
+    try {
+      card = await setDefaultPaymentMethod(auth.orgId, id);
+    } catch (e: any) {
+      return upstreamFail(c, `set default payment method ${id}`, e);
+    }
+    if (!card) return err(c, 404, 'not_found', 'unknown payment method');
+    return c.json({ ok: true, payment_method: cardPublic(card) });
   })
 
   .delete('/payment-methods/:id', async (c) => {
@@ -420,11 +593,10 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // audit row would land with org_id=NULL and be unattributable.
         payment_intent_data: {
           metadata: { org_id: auth.orgId, pack_id: metaPackId, order_id: order.id },
-          // SAVE THE CARD. Stripe only attaches a reusable PaymentMethod to the
-          // Customer when this is set, and without an attached PaymentMethod an
-          // off-session PaymentIntent is impossible — which is the entire reason
-          // auto top-up has never been able to charge anyone.
-          setup_future_usage: 'off_session',
+          // NO setup_future_usage. Buying credits once is not consent to keep the
+          // card on file: this session charges and forgets. A customer who wants a
+          // card stored adds it deliberately via POST /payment-methods/setup, and
+          // that is the only thing auto top-up can ever charge.
         },
         // Land the user back on the Billing tab specifically — the dashboard
         // reads location.hash to select the tab, so #billing pre-selects it.
@@ -693,7 +865,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const cards = await listPaymentMethods(auth.orgId);
       if (cards.length === 0) {
         return err(c, 409, 'conflict',
-          'add a payment card before enabling auto top-up: buy credits once and the card is saved for future top-ups');
+          'add a card under Payment methods before enabling auto top-up');
       }
       // Point at the org's default card when nothing is selected yet, or when the
       // stored selection no longer resolves to a live card.
