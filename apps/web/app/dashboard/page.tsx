@@ -4321,13 +4321,9 @@ const cardExpired = (pm) => {
   return e.y < now.getUTCFullYear() || (e.y === now.getUTCFullYear() && e.m < now.getUTCMonth() + 1);
 };
 
-// `spendUsd` / `spendSince` / `spendErr` are the Billing tab's usage roll-up,
-// passed down so the 30-day spend can sit beside the balance as a secondary
-// stat instead of in a card of its own. They arrive AFTER the balance (separate
-// fetch, deliberately — the balance must not wait behind the usage query).
 // `onCardsChanged` tells the tab that the set of saved cards may have moved, so
 // the "no payment method" banner above can re-check instead of going stale.
-function CreditsPanel({ api, authedAt, canManage, orgId, spendUsd, spendSince, spendErr, onCardsChanged }) {
+function CreditsPanel({ api, authedAt, canManage, orgId, onCardsChanged }) {
   const [account, setAccount] = useState(null);
   const [acctErr, setAcctErr] = useState('');   // /account failed — say so, don't render blanks
   const [packs, setPacks] = useState(null);
@@ -4752,20 +4748,29 @@ function CreditsPanel({ api, authedAt, canManage, orgId, spendUsd, spendSince, s
     'frame px-3 py-3.5 text-left transition-colors ' +
     (selected ? 'border-zinc-100 bg-zinc-100/[0.04]' : 'frame-hover');
 
-  // What auto top-up will actually charge: target minus the CURRENT balance,
-  // which moves every time usage drains it — never a fixed number, unlike the
-  // amount-to-add field this replaced.
-  const atTargetValid = tgtNum != null && !Number.isNaN(tgtNum) && tgtNum > 0;
-  const atChargeLine = !atTargetValid || balanceUsd == null
-    ? 'You pay the difference, so the amount varies.'
-    : (tgtNum - balanceUsd) > 0
-      ? `Right now that would be $${fmtUsd(tgtNum - balanceUsd)}.`
-      : 'Your balance is already at the target, so nothing would be charged.';
-  // The bounds only matter while someone is typing into the two fields, so they
-  // live down beside the inputs instead of padding the header.
-  const atRulesLine =
-    `Target must be at least $${fmtUsd(minGapUsd)} above the threshold` +
-    (minUsd != null && maxUsd != null ? `. Charges stay between $${fmtUsd(minUsd)} and $${fmtUsd(maxUsd)}.` : '.');
+  // The two fields keep themselves legal instead of explaining the rule in prose.
+  // Typing a threshold defaults the target to threshold + the minimum gap, and
+  // leaving the target below that floor snaps it back on blur. Both are only
+  // DEFAULTS: any target at or above the floor is left exactly as typed.
+  const floorFor = (thr) => {
+    const n = Number(thr);
+    return Number.isFinite(n) ? Math.max(0, n) + minGapUsd : null;
+  };
+  const onThresholdChange = (raw) => setAt((s) => {
+    const floor = floorFor(raw);
+    if (floor == null || String(raw).trim() === '') return { ...s, threshold: raw };
+    const cur = Number(s.target);
+    // Only fill or lift: a target the customer set ABOVE the floor is theirs.
+    const keep = String(s.target).trim() !== '' && Number.isFinite(cur) && cur >= floor;
+    return { ...s, threshold: raw, target: keep ? s.target : String(floor) };
+  });
+  const onTargetBlur = () => setAt((s) => {
+    const floor = floorFor(s.threshold);
+    if (floor == null || String(s.threshold).trim() === '') return s;
+    const cur = Number(s.target);
+    if (String(s.target).trim() !== '' && Number.isFinite(cur) && cur >= floor) return s;
+    return { ...s, target: String(floor) };
+  });
 
   // Five stacked cards, in the order the money moves: what you HAVE (balance +
   // the 30-day spend beside it + the promo box attached under it), what you can
@@ -4777,52 +4782,37 @@ function CreditsPanel({ api, authedAt, canManage, orgId, spendUsd, spendSince, s
     // divider, no gap): redeeming a code is the other way to move this number,
     // so it belongs to the balance rather than to a section of its own.
     h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4' },
-      h('div', { className: 'flex flex-wrap items-start justify-between gap-x-8 gap-y-4' },
-        h('div', { className: 'min-w-0' },
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'credit balance'),
-          h('div', { className: 'flex flex-wrap items-baseline gap-2.5' },
-            h('div', { className: 'text-4xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-brand-500') },
-              balanceUsd == null ? '—'
-                : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
-            alarm && h('div', { className: 'badge b-err text-[11px]' },
-              balanceUsd < 0 ? 'balance overdrawn' : 'out of credits'),
-          ),
-          acctErr
-            ? h('div', { className: 'text-[12px] text-amber-400/90 mt-2' },
-                'Balance unavailable right now. ',
-                h('button', { type: 'button', onClick: loadAccount, className: 'underline text-amber-300' }, 'retry'))
-            : (out && !enforced && h('div', { className: 'text-[12px] text-zinc-500 mt-2' },
-                'A $0 balance is not enforced for this organization, so sandboxes keep running.')),
-        ),
-        // Spend folded in as the SECONDARY stat: same card, smaller type, still
-        // fully labelled. This figure is a ROLLING 30 days while the Limits tab
-        // counts the calendar month in UTC — unlabelled, the two read as a
-        // contradiction (on the 2nd of the month they differ by ~30x). It also
-        // arrives on its own fetch, so it skeletons in without holding up the
-        // balance beside it.
-        h('div', { className: 'shrink-0 sm:text-right' },
-          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5' }, 'estimated cost · last 30 days'),
-          spendUsd == null
-            ? (spendErr
-                ? h('div', { className: 'text-2xl text-zinc-600 leading-none' }, '—')
-                : h('div', { className: 'text-2xl leading-none' },
-                    h('span', { className: 'skeleton', style: { display: 'inline-block', width: '120px', height: '1em', verticalAlign: 'middle' } })))
-            : h('div', { className: 'text-2xl text-brand-400 tabular-nums leading-none' }, '$' + Number(spendUsd).toFixed(4)),
-          h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
-            'Rolling window. The Limits tab counts the calendar month (UTC).'),
-          spendSince && h('div', { className: 'text-[11px] text-zinc-600 mt-0.5' },
-            'since ' + spendSince.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
-        ),
+      // Balance alone. The 30-day spend used to sit beside it as a secondary
+      // stat and it did not survive contact with a real account: on a $0
+      // balance the left column grows a second line, the right column drops
+      // into the gap beside it, and the two figures read as one broken block.
+      // Spend is a different question anyway ("what did I burn" vs "what do I
+      // have"), so it went back to its own card at the foot of the tab.
+      h('div', { className: 'flex flex-wrap items-baseline gap-2.5' },
+        h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1.5 w-full' }, 'credit balance'),
+        h('div', { className: 'text-4xl tabular-nums leading-none ' + (alarm ? 'text-red-400' : out ? 'text-zinc-300' : 'text-brand-500') },
+          balanceUsd == null ? '—'
+            : (balanceUsd < 0 ? '−$' + fmtUsd(Math.abs(balanceUsd)) : '$' + fmtUsd(balanceUsd))),
+        alarm && h('div', { className: 'badge b-err text-[11px]' },
+          balanceUsd < 0 ? 'balance overdrawn' : 'out of credits'),
       ),
+      // A failed read is worth saying, because the number above is then a lie.
+      // "A $0 balance is not enforced here" is NOT: it explains an internal
+      // policy to someone who never asked, on the most-visited billing state
+      // there is. Enforcement still speaks for itself when it bites, via the
+      // alarm badge and the low-credit banner.
+      acctErr && h('div', { className: 'text-[12px] text-amber-400/90 mt-2' },
+        'Balance unavailable right now. ',
+        h('button', { type: 'button', onClick: loadAccount, className: 'underline text-amber-300' }, 'retry')),
 
       // ── apply promotional code (owner/admin only, same gate as add-credits
       // below — a member can view the balance but must not be able to move it).
       canManage && h('div', { className: 'mt-4 pt-4 border-t border-zinc-900' },
         h('div', { className: 'flex flex-wrap items-center justify-between gap-x-4 gap-y-3' },
           h('div', { className: 'min-w-0' },
+            // No subtitle: the heading and the field's own placeholder already
+            // say what this is.
             h('div', { className: 'text-[13px] text-zinc-200' }, 'Apply promotional code'),
-            h('div', { className: 'text-[12px] text-zinc-500 mt-0.5' },
-              'Redeem a code for credits.'),
           ),
           h('div', { className: 'flex items-center gap-2 shrink-0' },
             h('input', {
@@ -4904,7 +4894,7 @@ function CreditsPanel({ api, authedAt, canManage, orgId, spendUsd, spendSince, s
     h('button', { type: 'button', disabled: !picked || busy, onClick: buy, className: 'btn-primary w-full' },
       busy ? 'redirecting…' : (picked ? `Add $${fmtUsd(picked.usd)}` : 'Select an amount')),
     h('div', { className: 'text-[11px] text-zinc-600 mt-3' },
-      'Secure checkout by Stripe. Credits are drawn down as your sandboxes run.'),
+      'Secure checkout by Stripe.'),
       ),
     ),
     ),
@@ -5001,11 +4991,11 @@ function CreditsPanel({ api, authedAt, canManage, orgId, spendUsd, spendSince, s
         !atBusy && !atDirty && h('span', { className: 'badge b-mut text-[10px]' },
           !seed.enabled ? 'off' : suspended ? 'paused' : hasCard ? 'active' : 'needs a card'),
       ),
+      // One line. The two labelled fields under it say the rest, and the fields
+      // keep themselves legal, so the old paragraph about thresholds, targets,
+      // what today's charge would be, and the allowed range is gone.
       h('div', { className: 'text-[12px] text-zinc-500' },
-        'When your balance drops below the threshold, we top it back up to your target.'),
-      // Suppressed with no card: there is no target to price a charge against,
-      // and the block below is asking for a card, not for numbers.
-      !noCards && h('div', { className: 'text-[12px] text-zinc-600 mt-0.5' }, atChargeLine),
+        'Charge the card back up to a target when the balance runs low.'),
 
       // Suspension is a stop, not a warning — show it before anything else and
       // name the one recovery step that applies.
@@ -5045,17 +5035,20 @@ function CreditsPanel({ api, authedAt, canManage, orgId, spendUsd, spendSince, s
             h('div', { className: 'mt-3 flex flex-wrap items-end gap-3' },
               h('label', { className: 'block' },
                 h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'when balance is below'),
-                h('div', { className: 'relative w-[130px]' },
+                h('div', { className: 'relative w-[172px]' },
                   h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
                   h('input', { type: 'number', min: '0', step: '1', value: at.threshold,
-                    onChange: e => setAt(s => ({ ...s, threshold: e.target.value })),
+                    onChange: e => onThresholdChange(e.target.value),
                     placeholder: '10', className: 'input', style: { paddingLeft: '1.5rem' } }))),
               h('label', { className: 'block' },
                 h('div', { className: 'text-[11px] text-zinc-500 mb-1' }, 'bring balance to'),
-                h('div', { className: 'relative w-[130px]' },
+                h('div', { className: 'relative w-[172px]' },
                   h('span', { className: 'absolute left-3 top-1/2 -translate-y-1/2 text-zinc-500 text-[13px]' }, '$'),
                   h('input', { type: 'number', min: '0', step: '1', value: at.target,
                     onChange: e => setAt(s => ({ ...s, target: e.target.value })),
+                    // Snap up on the way OUT, never mid-keystroke: correcting while
+                    // someone types "1" on the way to "100" would fight them.
+                    onBlur: onTargetBlur,
                     placeholder: '35', className: 'input', style: { paddingLeft: '1.5rem' } }))),
               // Three states, one row. OFF → the only action is to start it.
               // ON + edited → save the new pair, with stopping still one click
@@ -5078,10 +5071,12 @@ function CreditsPanel({ api, authedAt, canManage, orgId, spendUsd, spendSince, s
                     }, 'Deactivate top-ups'),
                   ),
             ),
-            h('div', { className: 'text-[12px] text-zinc-600 mt-1.5' }, atRulesLine),
-            atErrShown && h('div', { className: 'text-[12px] text-amber-400 mt-1' }, atErrShown),
-            !atErr && atDirty && h('div', { className: 'text-[12px] text-zinc-600 mt-1' },
-              seed.enabled ? 'Not stored yet. Save to apply.' : 'Not stored yet. Activate to apply.'),
+            // No standing rules line: the fields enforce the gap themselves, so
+            // it only ever restated what the inputs had already done. Errors are
+            // still shown, because those mean something went wrong.
+            // The "not saved yet" marker beside the heading already says this;
+            // a second sentence under the inputs said it twice.
+            atErrShown && h('div', { className: 'text-[12px] text-amber-400 mt-1.5' }, atErrShown),
           ),
     ),
 
@@ -5610,10 +5605,28 @@ function Billing({ api, me, authedAt, canManage, initialSub, orgId }) {
     return h(React.Fragment, null,
       banners,
       tabBar,
-      h(CreditsPanel, {
-        api, authedAt, canManage, orgId, onCardsChanged,
-        spendUsd: oTotal, spendSince: oSince, spendErr: !!err,
-      }),
+      h(CreditsPanel, { api, authedAt, canManage, orgId, onCardsChanged }),
+      // ── estimated cost ── its own card at the foot of the tab, which is where
+      // it was before it was briefly folded into the balance card. It answers a
+      // different question from the balance and it arrives on a separate fetch,
+      // so it skeletons in down here without holding anything above it up.
+      // The window caveat is load-bearing: this is a ROLLING 30 days while the
+      // Limits tab counts the calendar month in UTC, and on the 2nd of the month
+      // the two differ by ~30x.
+      h('div', { className: 'frame bg-zinc-950/40 p-4 mb-4 flex items-baseline gap-4' },
+        h('div', null,
+          h('div', { className: 'text-[11px] uppercase tracking-wider text-zinc-500 mb-1' }, 'estimated cost · last 30 days'),
+          oTotal == null
+            ? (err ? h('div', { className: 'text-zinc-600 text-[15px] py-1' }, '—')
+                   : h('div', { className: 'text-4xl' },
+                       h('span', { className: 'skeleton', style: { display: 'inline-block', width: '150px', height: '1em', verticalAlign: 'middle' } })))
+            : h('div', { className: 'text-4xl text-brand-400 tabular-nums' }, '$', Number(oTotal).toFixed(4)),
+          h('div', { className: 'text-[11px] text-zinc-600 mt-1.5' },
+            'Rolling window. The Limits tab counts the calendar month (UTC).'),
+        ),
+        oSince && h('div', { className: 'text-[11px] text-zinc-600 ml-auto' },
+          'since ', oSince.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })),
+      ),
     );
   }
   // Usage sub-tab needs the full usage roll-up.
