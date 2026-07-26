@@ -15,7 +15,7 @@
 // change propagates fleet-wide within REFRESH_MS.
 
 import { db } from './db/client';
-import { appConfig } from './db/schema';
+import { appConfig, orgAutoTier } from './db/schema';
 import { eq } from 'drizzle-orm';
 import { DEFAULT_REGIONS } from './regionsDefault';
 
@@ -213,6 +213,15 @@ export const REGISTRY: Record<string, CfgDef> = {
   // ABSENT from the OpenAPI spec + generated SDKs, and the dashboard tab hides.
   // Per-org override via limits.org_overrides[orgId].volumes. See volumesEnabled().
   'flags.volumes_enabled': { type: 'boolean', default: false, category: 'flags', description: 'Persistent volumes (/v1/volumes). OFF = the namespace 404s, is hidden from the OpenAPI spec/SDK, and the dashboard tab is hidden. Per-org override via limits.org_overrides[orgId].volumes.' },
+  // Automatic tier upgrades (tierUpgrade.ts). OFF = the evaluator never runs — no
+  // org is ever moved up a tier and no milestone credit is granted, and the
+  // dashboard shows the current plan without any "unlock next tier" progression.
+  // ON = orgs auto-advance free→t1→t2→t3→t4 as they verify email / add a card /
+  // pay real cash (see billing.tier_ladder), and email-verify / card-link
+  // milestone credits (billing.grant_*_usd) are granted once each. Upgrades-only:
+  // the engine never lowers a tier. Internal orgs and orgs on a manual/non-ladder
+  // tier (pro/enterprise/explicit numbers) are never touched.
+  'flags.tier_auto_upgrade': { type: 'boolean', default: false, category: 'flags', description: 'Automatic tier upgrades + milestone credit grants. OFF = evaluator never runs; no tier changes, no milestone grants, no upgrade CTAs in the dashboard. ON = orgs auto-advance free→t1→t2→t3→t4 on email-verify / card-on-file / real cash paid (billing.tier_ladder), and one-time email-verify/card-link credits (billing.grant_email_verified_usd, billing.grant_card_linked_usd) are granted. Upgrades-only (never lowers). Internal + manual-tier (pro/enterprise/explicit) orgs are exempt.' },
   // Vendor-compatibility endpoints — let an unmodified third-party sandbox SDK
   // talk to Platinum by pointing it at us. OFF by default → the compat routes
   // 404 and no compat code runs. Each vendor gates independently. See
@@ -283,7 +292,14 @@ export const REGISTRY: Record<string, CfgDef> = {
   // a tier via limits.org_overrides[orgId].tier; the tier supplies the base caps.
   // Tiers are pure UI/operator convenience — the resolver still reads numbers, so
   // an org can also carry explicit per-field numbers that override its tier.
-  'limits.tiers':             { type: 'json',   default: { free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 }, pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } }, category: 'limits', description: 'Named limit tiers. inflight/templates cap counts; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb/maxTotalDiskGb are the AGGREGATE resource pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). There is NO sandbox-count cap: the max number of sandboxes is derived from pool ÷ per-sandbox min (limits.min_*). Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
+  // The ladder tiers free < t1 < t2 < t3 < t4 are the rungs the automatic
+  // tier-upgrade engine (tierUpgrade.ts, gated by flags.tier_auto_upgrade) climbs
+  // on email-verify / card-on-file / real cash paid — see billing.tier_ladder for
+  // the qualification rules. Each rung is >= the free floor on every dimension, so
+  // an upgrade never reduces an org (upgrades-only). `pro`/`enterprise` are kept
+  // for existing manual assignments and are NOT part of the auto-ladder — the
+  // engine never touches an org sitting on a non-ladder tier.
+  'limits.tiers':             { type: 'json',   default: { free: { inflight: 10, templates: 10, maxCpu: 2, maxRamMb: 2048, maxDiskGb: 10, maxTotalCpu: 32, maxTotalRamMb: 65536, maxTotalDiskGb: 320 }, t1: { inflight: 15, templates: 20, maxCpu: 4, maxRamMb: 4096, maxDiskGb: 20, maxTotalCpu: 48, maxTotalRamMb: 98304, maxTotalDiskGb: 480 }, t2: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, t3: { inflight: 40, templates: 200, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 256, maxTotalRamMb: 524288, maxTotalDiskGb: 4000 }, t4: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 512, maxTotalRamMb: 1048576, maxTotalDiskGb: 8000 }, pro: { inflight: 25, templates: 50, maxCpu: 8, maxRamMb: 16384, maxDiskGb: 50, maxTotalCpu: 128, maxTotalRamMb: 262144, maxTotalDiskGb: 2000 }, enterprise: { inflight: 50, templates: 500, maxCpu: 16, maxRamMb: 32768, maxDiskGb: 100, maxTotalCpu: 0, maxTotalRamMb: 0, maxTotalDiskGb: 0 } }, category: 'limits', description: 'Named limit tiers. inflight/templates cap counts; maxCpu/maxRamMb/maxDiskGb cap the SIZE of one sandbox; maxTotalCpu/maxTotalRamMb/maxTotalDiskGb are the AGGREGATE resource pool across all running sandboxes (0 = unlimited — enterprise is unlimited so it never trips). free<t1<t2<t3<t4 are the auto-upgrade rungs (see billing.tier_ladder); pro/enterprise are manual-only. Assign an org via limits.org_overrides[orgId].tier; a blank/absent field falls back to the global default.' },
   'limits.org_overrides':     { type: 'json',   default: {},  category: 'limits', description: 'Per-org limit assignments: {"<orgId>":{"tier":"pro"}} to put an org on a named tier, or explicit {"sandboxes":N,"inflight":M,"templates":T} (explicit numbers override the tier). Absent orgs use the defaults above.' },
   // Retention: how many days a STOPPED sandbox may sit on local host disk
   // before the reconciler auto-archives it (stopped → tar+zstd to S3 → local
@@ -326,6 +342,37 @@ export const REGISTRY: Record<string, CfgDef> = {
   // BOUNDED (0..1000): unbounded, a fat-fingered 100000 here grants $100,000 of
   // real credit to EVERY new signup, unreviewed, within one config-refresh (20s).
   'billing.trial_credit_usd': { type: 'number', default: 10, min: 0, max: 1000, category: 'billing', description: 'One-time trial credit (USD) granted to the personal org created at SIGNUP (not to later POST /v1/auth/orgs orgs — that would allow farming trial credits by looping org creation). 0 = no trial. Affects future signups only; idempotent per org.' },
+  // ── milestone credit grants + tier-upgrade engine (tierUpgrade.ts) ─────────
+  // One-time bonus credit for reaching a milestone (the Daytona-style "free money
+  // on the way in"). Bonus → recorded with NULL cash, so it NEVER counts toward
+  // the cash-based tier rungs. Granted once per org (idempotency key
+  // milestone:<name>:<orgId>) and only while flags.tier_auto_upgrade is on.
+  // 0 = that milestone grants nothing. Signup's grant stays on trial_credit_usd.
+  'billing.grant_email_verified_usd': { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time bonus credit (USD) the first time an org owner verifies their email. Bonus (records no cash, so it cannot climb a paid tier). 0 = disabled. Only while flags.tier_auto_upgrade is on.' },
+  'billing.grant_card_linked_usd':    { type: 'number', default: 0, min: 0, max: 1000, category: 'billing', description: 'One-time bonus credit (USD) the first time an org saves a payment card. Bonus (records no cash). 0 = disabled. Only while flags.tier_auto_upgrade is on.' },
+  // enforce = the evaluator mutates limits.org_overrides. observe = it only logs
+  // the decision to billing_tier_grants (a dry-run). Anything != 'observe' is
+  // treated as enforce (default-safe).
+  'billing.tier_upgrade_mode': { type: 'string', default: 'enforce', category: 'billing', description: 'How auto tier-upgrades apply: "enforce" (default) changes the org\'s limits; "observe" only records the decision to billing_tier_grants without changing limits (dry-run). Ignored while flags.tier_auto_upgrade is off.' },
+  // Reconcile-to-qualification vs strict upgrades-only. true (default, SECURE) =
+  // an org is always set to the highest rung it CURRENTLY qualifies for, so a
+  // refund / chargeback / card-removal that revokes a condition re-qualifies its
+  // AUTO tier back down (never below the free floor, never a manual tier). false =
+  // literal upgrades-only: a tier, once earned, is never lowered even if the cash
+  // that bought it is clawed back — simpler, but a pay-then-refund keeps the tier
+  // for free, so only set false if you accept that.
+  'billing.tier_reclaim': { type: 'boolean', default: true, category: 'billing', description: 'true (default) = auto tiers reconcile to current qualification (a clawback / removed card can lower an AUTO tier, never below free, never a manual tier). false = upgrades-only (earned tiers never lowered — but pay-then-refund keeps the tier for free). Ignored while flags.tier_auto_upgrade is off.' },
+  // The upgrade ladder. rank orders the rungs (higher = better); tier names a key
+  // in limits.tiers. requires: emailVerified (owner), savedCard (card on file),
+  // cashPaidCents (net REAL cash in cents), window 'cumulative' (all-time) |
+  // 'rolling30d'. An org gets the highest rank whose requires are ALL met.
+  'billing.tier_ladder': { type: 'json', default: [
+    { tier: 'free', rank: 0, requires: {} },
+    { tier: 't1',   rank: 1, requires: { emailVerified: true } },
+    { tier: 't2',   rank: 2, requires: { emailVerified: true, savedCard: true, cashPaidCents: 2500,   window: 'cumulative' } },
+    { tier: 't3',   rank: 3, requires: { cashPaidCents: 50000,  window: 'cumulative' } },
+    { tier: 't4',   rank: 4, requires: { cashPaidCents: 200000, window: 'rolling30d' } },
+  ], category: 'billing', description: 'Automatic tier-upgrade ladder: [{tier,rank,requires:{emailVerified?,savedCard?,cashPaidCents?,window?}}]. tier must be a key in limits.tiers. An org receives the highest rank whose requires are all satisfied (net real cash only — promo/bonus never counts). window: cumulative | rolling30d. Upgrades-only; never lowers. Ignored while flags.tier_auto_upgrade is off.' },
   // Dashboard warning threshold. The banner is only shown when enforcement is
   // on — with it off a "low credits" warning would threaten consequences that
   // don't exist.
@@ -401,6 +448,7 @@ export const K = {
   APPS_ENABLED:     'flags.apps_enabled',
   PROMOTIONS:       'flags.promotions',
   VOLUMES_ENABLED:  'flags.volumes_enabled',
+  TIER_AUTO_UPGRADE: 'flags.tier_auto_upgrade',
   COMPAT_E2B_ENABLED:     'flags.compat_e2b_enabled',
   COMPAT_DAYTONA_ENABLED: 'flags.compat_daytona_enabled',
   BILL_STORAGE:     'flags.bill_storage',
@@ -428,6 +476,11 @@ export const K = {
   CUSTOM_AMOUNT:    'billing.custom_amount',
   TRIAL_CREDIT_USD: 'billing.trial_credit_usd',
   LOW_BALANCE_WARN_USD: 'billing.low_balance_warn_usd',
+  GRANT_EMAIL_VERIFIED_USD: 'billing.grant_email_verified_usd',
+  GRANT_CARD_LINKED_USD:    'billing.grant_card_linked_usd',
+  TIER_UPGRADE_MODE:        'billing.tier_upgrade_mode',
+  TIER_LADDER:              'billing.tier_ladder',
+  TIER_RECLAIM:             'billing.tier_reclaim',
   NEGATIVE_GRACE_MINUTES: 'billing.negative_grace_minutes',
   ENFORCE_ORG_ALLOWLIST: 'billing.enforce_org_allowlist',
   AUTO_TOPUP:            'flags.auto_topup',
@@ -444,6 +497,31 @@ export const K = {
 const REFRESH_MS = 20_000;
 const cache = new Map<string, number | boolean | string>();
 let everLoaded = false;
+
+// The auto-assigned tier per org (org_auto_tier table), mirrored into memory so
+// the hot-path resolvers stay synchronous & cache-only like the rest of config.
+// Kept SEPARATE from limits.org_overrides so the tier engine's one-row writes and
+// the admin's blob edits never collide. Refreshed on the same cadence as config
+// (loadConfig) and immediately after an upgrade (refreshAutoTierCache). Empty (and
+// resolvers fall back to the manual override / default) if the table is absent
+// mid-migration — never throws.
+let autoTierCache = new Map<string, { tier: string; rank: number }>();
+
+async function loadAutoTiers(): Promise<void> {
+  try {
+    const rows = await db.select().from(orgAutoTier);
+    const next = new Map<string, { tier: string; rank: number }>();
+    for (const r of rows) next.set(r.orgId, { tier: r.tier, rank: Number(r.rank) });
+    autoTierCache = next;
+  } catch (e: any) {
+    // Table missing (pre-migration) or DB blip — keep the last-known map.
+    console.warn(`[config] auto-tier load failed (${e?.message ?? e}); keeping last-known`);
+  }
+}
+
+// Force an immediate auto-tier cache refresh (called right after the engine
+// upserts org_auto_tier, so a just-upgraded org sees its new limits at once).
+export async function refreshAutoTierCache(): Promise<void> { await loadAutoTiers(); }
 
 /**
  * The single validation choke point. Returns null when the value may be stored,
@@ -496,6 +574,8 @@ export async function loadConfig(): Promise<void> {
   } catch (e: any) {
     console.warn(`[config] load failed (${e?.message ?? e}); using ${everLoaded ? 'last-known cache' : 'code defaults'}`);
   }
+  // Auto-tier assignments live in their own table; refresh them on the same beat.
+  await loadAutoTiers();
 }
 
 export function startConfigRefresh(): void {
@@ -525,6 +605,47 @@ export const cfgJson   = <T = any>(key: string): T => effective(key) as T;
 // before it's offloaded to S3. Hardcoded (not an env knob) on purpose.
 export const RETENTION_CEILING_DAYS = 30;
 
+// Explicit numeric limit fields a manual override may carry. Their presence (or a
+// `tier`) marks an org as ADMIN-managed, so the auto-tier engine leaves it alone
+// and the manual entry wins in the resolvers. Orthogonal booleans (apps/volumes
+// dark-launch) are deliberately NOT here — they don't express tier intent.
+const MANUAL_NUMERIC_KEYS = ['inflight','templates','maxCpu','maxRamMb','maxDiskGb','maxTotalCpu','maxTotalRamMb','maxTotalDiskGb','maxRetentionDays','auditMaxRows','auditMaxAgeDays'] as const;
+
+// Does a manual override entry express a TIER or an explicit LIMIT (vs only an
+// orthogonal dark-launch flag)? If so the org is admin-managed. Never throws.
+export function manualExpressesTier(entry: any): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  if (entry.tier != null && entry.tier !== '') return true;
+  for (const k of MANUAL_NUMERIC_KEYS) {
+    const v = entry[k];
+    if (v != null && v !== '' && Number.isFinite(Number(v))) return true;
+  }
+  // 'apps' as a NUMBER is a quota override (manual); as a boolean it's dark-launch.
+  if (typeof entry.apps === 'number' && Number.isFinite(entry.apps)) return true;
+  return false;
+}
+
+// The effective override entry for an org, MERGING the admin-owned manual override
+// (limits.org_overrides) with the engine-owned auto tier (org_auto_tier). Manual
+// ALWAYS wins: if it expresses a tier/limit it is returned as-is and the auto tier
+// is ignored. Otherwise the auto tier supplies `tier` while any orthogonal manual
+// flags are preserved. undefined when neither exists. Never throws.
+function resolveOrgEntry(orgId: string): any {
+  let manual: any;
+  try { manual = (cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {})?.[orgId]; } catch { manual = undefined; }
+  if (manualExpressesTier(manual)) return manual;              // admin-managed: manual wins outright
+  const auto = autoTierCache.get(orgId);
+  if (auto) return { ...(manual && typeof manual === 'object' ? manual : {}), tier: auto.tier };
+  return manual;                                               // orthogonal-only manual, or nothing
+}
+
+// Is an org auto-MANAGED by the tier engine? Yes unless a manual override
+// expresses a tier/limit. Fail-safe: any error → treat as manual (engine skips).
+export function orgIsAutoManaged(orgId: string): boolean {
+  try { return !manualExpressesTier((cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {})?.[orgId]); }
+  catch { return false; }
+}
+
 export function orgLimits(orgId: string): { inflight: number; templates: number; maxRetentionDays: number; auditMaxRows: number; auditMaxAgeDays: number } {
   const clampRet = (n: number) => Math.min(Math.max(1, n), RETENTION_CEILING_DAYS);
   const def = {
@@ -536,8 +657,7 @@ export function orgLimits(orgId: string): { inflight: number; templates: number;
   };
   try {
     type OvEntry = { tier?: string; inflight?: number; templates?: number; maxRetentionDays?: number; auditMaxRows?: number; auditMaxAgeDays?: number };
-    const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
-    const o = map?.[orgId];
+    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
     if (!o) return def;
     const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
@@ -590,8 +710,7 @@ export function orgSpecLimits(orgId: string): { maxCpu: number; maxRamMb: number
   };
   try {
     type OvEntry = { tier?: string; maxCpu?: number; maxRamMb?: number; maxDiskGb?: number };
-    const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
-    const o = map?.[orgId];
+    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
     if (!o) return def;
     const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
@@ -620,8 +739,7 @@ export function orgPoolLimits(orgId: string): { maxTotalCpu: number; maxTotalRam
   };
   try {
     type OvEntry = { tier?: string; maxTotalCpu?: number; maxTotalRamMb?: number; maxTotalDiskGb?: number };
-    const map = cfgJson<Record<string, OvEntry>>(K.ORG_OVERRIDES) || {};
-    const o = map?.[orgId];
+    const o = resolveOrgEntry(orgId) as OvEntry | undefined;
     if (!o) return def;
     const tiers = cfgJson<Record<string, OvEntry>>(K.TIERS) || {};
     const base = (o.tier && tiers[o.tier]) ? tiers[o.tier] : {};
@@ -673,8 +791,7 @@ export function volumesEnabled(orgId: string, isAdmin: boolean): boolean {
 export function orgMaxApps(orgId: string): number {
   const def = cfgNumber(K.ORG_MAX_APPS);
   try {
-    const map = cfgJson<Record<string, { tier?: string; apps?: number }>>(K.ORG_OVERRIDES) || {};
-    const o = map?.[orgId];
+    const o = resolveOrgEntry(orgId) as { tier?: string; apps?: number } | undefined;
     if (!o) return def;
     const explicit = Number(o.apps);
     if (Number.isFinite(explicit) && explicit >= 0) return explicit;
