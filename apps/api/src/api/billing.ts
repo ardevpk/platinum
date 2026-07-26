@@ -25,8 +25,8 @@ import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
 import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod } from '../credits';
 import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
-import { getUsageLimits, setUsageLimits } from '../spendLimits';
-import { getUserLimit, getUserLimitsBulk, setUserLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
+import { getUsageLimits, setUsageLimits, refreshOrgOverLimit } from '../spendLimits';
+import { getUserLimit, getUserLimitsBulk, setUserLimit, refreshUserOverLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { attachSession, createOrder, getOrderBySession, listOrders, validateQuote } from '../billingOrders';
 import {
   cardPublic, claimCardFromSetupSession, detachPaymentMethod, getPaymentMethod, getPaymentMethodById,
@@ -957,14 +957,22 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Per-member caps are allocated against this org cap. Don't let the org cap
     // drop below what's already handed out — that would silently violate the
     // Σ(member caps) ≤ org cap invariant the per-user endpoint enforces.
-    if (limitMicros != null) {
-      const allocated = await sumUserLimitMicros(auth.orgId);
-      if (allocated > limitMicros) {
-        return err(c, 400, 'bad_request',
-          `org limit below allocated per-member caps — $${(allocated / 1_000_000).toFixed(2)} is already allocated; raise members' caps down first`);
+    // Same advisory lock the per-member endpoint takes, so lowering the org cap
+    // and allocating against it are mutually exclusive rather than interleaved.
+    const conflict = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'spend-caps:' + auth.orgId}))`);
+      if (limitMicros != null) {
+        const allocated = await sumUserLimitMicros(auth.orgId, tx as any);
+        if (allocated > limitMicros) {
+          return `org limit below allocated per-member caps — $${(allocated / 1_000_000).toFixed(2)} is already allocated; raise members' caps down first`;
+        }
       }
-    }
-    await setUsageLimits(auth.orgId, limitMicros, alertMicros);
+      await setUsageLimits(auth.orgId, limitMicros, alertMicros, tx as any);
+      return null;
+    });
+    if (conflict) return err(c, 400, 'bad_request', conflict);
+    // Refresh the gate outside the transaction, for the same reason as above.
+    await refreshOrgOverLimit(auth.orgId);
     return c.json({
       usage_limit_usd: limitMicros == null ? null : limitMicros / 1_000_000,
       usage_alert_usd: alertMicros == null ? null : alertMicros / 1_000_000,
@@ -1037,19 +1045,44 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Validation: the sum of per-member caps must not exceed the org's hard cap.
     // Only meaningful when an org cap is set; an unlimited org allows any caps.
-    if (newMicros != null) {
-      const org = await getUsageLimits(auth.orgId);
-      if (org.usageLimitMicros != null) {
-        const others = await sumOtherUserLimitMicros(auth.orgId, targetUserId);
-        if (others + newMicros > org.usageLimitMicros) {
-          const remaining = Math.max(0, org.usageLimitMicros - others);
-          return err(c, 400, 'bad_request',
-            `exceeds org cap — $${(remaining / 1_000_000).toFixed(2)} of the org's $${(org.usageLimitMicros / 1_000_000).toFixed(2)} limit is left to allocate`);
+    //
+    // Check and write share ONE transaction under an advisory lock keyed on the
+    // org. Read-then-write on separate connections let two concurrent PUTs each
+    // observe the same pre-existing allocation, each conclude there was room,
+    // and both commit — landing a Σ above the org cap (measured: two $30 caps
+    // both accepted against a $50 org limit). The same lock key is taken by
+    // PUT /limits, so lowering the org cap cannot interleave with allocating
+    // against it either.
+    const conflict = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'spend-caps:' + auth.orgId}))`);
+      if (newMicros != null) {
+        // Read on the TRANSACTION, never the outer pool. A query issued on the
+        // outer handle from inside this transaction makes one request hold two
+        // pooled connections while its peers queue on the advisory lock still
+        // holding theirs — a burst of same-org writes can then exhaust the pool
+        // and stall every DB-backed request until statement timeouts fire.
+        // A stored 0 means "no limit" (see effectiveHardLimit); inlined rather
+        // than imported so this route does not gain a new module dependency.
+        const rows = (await tx.execute(sql`
+          SELECT usage_limit_micros FROM credit_accounts WHERE org_id = ${auth.orgId} LIMIT 1
+        `)) as any[];
+        const rawLimit = rows[0]?.usage_limit_micros == null ? null : Number(rows[0].usage_limit_micros);
+        const orgLimit = rawLimit != null && Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : null;
+        if (orgLimit != null) {
+          const others = await sumOtherUserLimitMicros(auth.orgId, targetUserId, tx as any);
+          if (others + newMicros > orgLimit) {
+            const remaining = Math.max(0, orgLimit - others);
+            return `exceeds org cap — $${(remaining / 1_000_000).toFixed(2)} of the org's $${(orgLimit / 1_000_000).toFixed(2)} limit is left to allocate`;
+          }
         }
       }
-    }
-
-    await setUserLimit(auth.orgId, targetUserId, newMicros);
+      await setUserLimit(auth.orgId, targetUserId, newMicros, tx as any);
+      return null;
+    });
+    if (conflict) return err(c, 400, 'bad_request', conflict);
+    // Cache refresh AFTER the transaction has committed and released both the
+    // connection and the advisory lock.
+    await refreshUserOverLimit(auth.orgId, targetUserId, newMicros);
     const ul = await getUserLimit(auth.orgId, targetUserId);
     return c.json({
       user_id: targetUserId,

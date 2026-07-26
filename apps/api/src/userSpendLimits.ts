@@ -18,6 +18,7 @@
 import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getUserSpendMicros } from './billing';
+import type { Executor } from './billingFinalize';
 import { monthStartMs } from './spendLimits';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
@@ -64,21 +65,62 @@ export async function getUserLimit(orgId: string, userId: string): Promise<UserL
 
 // Set/clear a user's cap (null clears → row deleted). Refreshes the gate cache
 // inline so a raised/cleared cap takes effect on the very next request.
-export async function setUserLimit(orgId: string, userId: string, usageLimitMicros: number | null): Promise<void> {
+export async function setUserLimit(
+  orgId: string,
+  userId: string,
+  usageLimitMicros: number | null,
+  // Optional executor so the caller can run this inside the same transaction as
+  // its Σ(caps) ≤ org cap check, under an advisory lock. Read-then-write across
+  // two connections let two concurrent PUTs both observe the old allocation and
+  // both pass, landing a total above the org cap.
+  ex: Executor = db,
+): Promise<void> {
   if (usageLimitMicros == null) {
-    await db.execute(sql`DELETE FROM user_spend_limits WHERE org_id = ${orgId} AND user_id = ${userId}`);
-    userOverLimitCache.delete(ck(orgId, userId));
+    await ex.execute(sql`DELETE FROM user_spend_limits WHERE org_id = ${orgId} AND user_id = ${userId}`);
+    // Only touch the cache when we own the write. Inside a caller's transaction
+    // the DELETE is not committed yet, so clearing here would unblock the member
+    // on the strength of a transaction that may still roll back. The caller
+    // refreshes after commit instead (refreshUserOverLimit).
+    if (ex === db) userOverLimitCache.delete(ck(orgId, userId));
     return;
   }
-  await db.execute(sql`
+  await ex.execute(sql`
     INSERT INTO user_spend_limits (org_id, user_id, usage_limit_micros, period_start, alerted_mask, updated_at)
     VALUES (${orgId}, ${userId}, ${usageLimitMicros}, ${new Date(monthStartMs()).toISOString()}::timestamptz, 0, now())
     ON CONFLICT (org_id, user_id) DO UPDATE SET
       usage_limit_micros = ${usageLimitMicros},
       updated_at = now()
   `);
+  // Cache refresh needs a month-to-date aggregate. When a transaction was
+  // passed, that read must NOT happen here: the caller is inside a transaction
+  // holding one pooled connection plus an advisory lock, and issuing a query on
+  // the outer pool from there means one request occupying two connections while
+  // its peers queue on the lock still holding theirs. Under a burst that can
+  // exhaust the pool and stall every DB-backed request. The caller refreshes
+  // after commit instead — see refreshUserOverLimit.
+  if (ex === db) await refreshUserOverLimit(orgId, userId, usageLimitMicros);
+}
+
+/**
+ * Recompute one user's gate entry. Safe to call after a transaction has
+ * committed; never call it while holding one.
+ */
+export async function refreshUserOverLimit(
+  orgId: string,
+  userId: string,
+  usageLimitMicros?: number | null,
+): Promise<void> {
+  let limit = usageLimitMicros;
+  if (limit === undefined) {
+    const rows = (await db.execute(sql`
+      SELECT usage_limit_micros FROM user_spend_limits
+       WHERE org_id = ${orgId} AND user_id = ${userId} LIMIT 1
+    `)) as any[];
+    limit = rows[0]?.usage_limit_micros == null ? null : Number(rows[0].usage_limit_micros);
+  }
+  if (limit == null) { userOverLimitCache.delete(ck(orgId, userId)); return; }
   const spend = await getUserSpendMicros(orgId, userId, monthStartMs()).catch(() => 0);
-  userOverLimitCache.set(ck(orgId, userId), spend >= usageLimitMicros);
+  userOverLimitCache.set(ck(orgId, userId), spend >= limit);
 }
 
 /**
@@ -158,8 +200,8 @@ export async function listUserLimits(orgId: string): Promise<{ userId: string; u
 
 // Sum of all member caps in an org EXCEPT one user (the one being set). Used to
 // validate that Σ(caps) stays within the org's usage_limit at set-time.
-export async function sumOtherUserLimitMicros(orgId: string, exceptUserId: string): Promise<number> {
-  const rows = (await db.execute(sql`
+export async function sumOtherUserLimitMicros(orgId: string, exceptUserId: string, ex: Executor = db): Promise<number> {
+  const rows = (await ex.execute(sql`
     SELECT COALESCE(SUM(usage_limit_micros), 0) AS total FROM user_spend_limits
      WHERE org_id = ${orgId} AND user_id <> ${exceptUserId} AND usage_limit_micros IS NOT NULL
   `)) as any[];
@@ -168,8 +210,8 @@ export async function sumOtherUserLimitMicros(orgId: string, exceptUserId: strin
 
 // Sum of ALL member caps in an org. Used when setting the ORG cap, to refuse
 // lowering it below what's already allocated across members.
-export async function sumUserLimitMicros(orgId: string): Promise<number> {
-  const rows = (await db.execute(sql`
+export async function sumUserLimitMicros(orgId: string, ex: Executor = db): Promise<number> {
+  const rows = (await ex.execute(sql`
     SELECT COALESCE(SUM(usage_limit_micros), 0) AS total FROM user_spend_limits
      WHERE org_id = ${orgId} AND usage_limit_micros IS NOT NULL
   `)) as any[];
