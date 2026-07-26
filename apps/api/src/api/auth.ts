@@ -11,7 +11,7 @@ import { db } from '../db/client';
 import { apiKeys } from '../db/schema';
 import { audit, auditRaw, ctxActor } from '../audit';
 import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSession, bauthUserAvatar } from '../auth/schema';
-import { eq, and, desc, sql } from 'drizzle-orm';
+import { eq, and, desc, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
 import type { AuthCtx } from '../auth';
@@ -393,12 +393,24 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         return c.json({ error: "can't remove the last owner — transfer ownership first" }, 409);
       }
     }
-    await db.delete(bauthMember).where(and(
-      eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
-    ));
+    // Revoke every active user-attributed key for this org in the same
+    // transaction that removes membership. authenticate() independently
+    // fail-closes on missing membership, covering legacy/orphaned rows and
+    // races, while this eagerly makes the revocation explicit and auditable.
+    const revokedKeyCount = await db.transaction(async (tx) => {
+      const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+        eq(apiKeys.orgId, auth.orgId),
+        eq(apiKeys.userId, target),
+        isNull(apiKeys.revokedAt),
+      )).returning({ id: apiKeys.id });
+      await tx.delete(bauthMember).where(and(
+        eq(bauthMember.organizationId, auth.orgId), eq(bauthMember.userId, target),
+      ));
+      return revoked.length;
+    });
     await audit(c, 'org.member_removed', {
       resourceType: 'user', resourceId: target, sync: true,
-      metadata: { removed_role: m.role },
+      metadata: { removed_role: m.role, revoked_api_keys: revokedKeyCount },
     });
     return c.json({ ok: true });
   })
