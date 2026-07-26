@@ -118,6 +118,13 @@ mock.module('./credits', () => ({
   clearAutoTopupSuspension: async (orgId: string) => { state.clearSuspendCalls.push(orgId); },
 }));
 
+// autoTopup now fires the tier evaluator after a successful settle; stub it so this
+// unit test of the charge logic doesn't load the real engine (which would import
+// addCredits from the mocked ./credits above and fail to resolve).
+mock.module('./tierUpgrade', () => ({
+  maybeEvaluateOrg: async () => {},
+}));
+
 mock.module('./paymentMethods', () => ({
   getPaymentMethodById: async (id: string) => (state.card?.id === id ? state.card : null),
   markPaymentMethodGone: async (id: string) => { state.markGoneCalls.push(id); },

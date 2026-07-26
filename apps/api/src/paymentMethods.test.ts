@@ -44,6 +44,12 @@ mock.module('./db/client', () => ({
   },
 }));
 
+// paymentMethods fires the tier evaluator after saving a card; stub it so the real
+// engine (which imports addCredits from the mocked ./credits below) isn't loaded.
+mock.module('./tierUpgrade', () => ({
+  maybeEvaluateOrg: async () => {},
+}));
+
 mock.module('./credits', () => ({
   getAccount: async (orgId: string) => state.account ?? {
     orgId, balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null,
