@@ -6,6 +6,7 @@
 // bauth_* tables; nothing here touches a legacy users/orgs/etc. table.
 
 import { Hono } from 'hono';
+import { isOrgTombstoned } from '../orgTombstone';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { apiKeys } from '../db/schema';
@@ -572,6 +573,14 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!inv) return c.json({ error: 'invite not found — check the link/code' }, 404);
     if (inv.status !== 'pending') return c.json({ error: `invite already ${inv.status}` }, 409);
     if (inv.expiresAt.getTime() < Date.now()) return c.json({ error: 'invite expired — ask for a new one' }, 410);
+    // The org this invite grants access to, not the one the accepter is
+    // currently in. The write gate keys on the caller's ACTIVE org, which for an
+    // outsider accepting an invite is some other tenant entirely — so a pending
+    // invite into a soft-deleted org was still acceptable, handing out fresh
+    // membership and read access to a tenant that refuses everything else.
+    if (await isOrgTombstoned(inv.organizationId)) {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
     // Invites are email-targeted: only the addressed user may accept, so a
     // leaked link can't walk an arbitrary account into the org. The client
     // uses the `invitedEmail` field to render a helpful "sign out and back in

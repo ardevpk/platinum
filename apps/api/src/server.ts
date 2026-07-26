@@ -1,7 +1,7 @@
 // Platinum control plane — Bun + Hono entry.
 
 import { Hono } from 'hono';
-import { db, sql, preflightDB } from './db/client';
+import { db, dbControl, sql, preflightDB } from './db/client';
 import { denyUnlessBootstrapped } from './hostBootstrapAuth';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx } from './auth';
@@ -35,6 +35,7 @@ import { volumesRoute } from './api/volumes';
 import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
 import { daytonaCompatRoute } from './compat/daytona/router';
 import { daytonaToolboxRoute } from './compat/daytona/toolbox';
+import { authenticateCompat } from './compat/core/auth';
 import { e2bControlPlane } from './compat/e2b/controlPlane';
 import { handleEnvdRequest } from './compat/e2b/envd';
 import { e2bDomainConfigured, matchE2bApiHost, matchE2bServiceHost, matchEnvdHost } from './compat/e2b/host';
@@ -47,8 +48,9 @@ import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { stripeWebhookHandler } from './api/stripeWebhook';
 import { startSeedBaker } from './seedBaker';
 import { startReconciler } from './reconciler';
-import { startBillingSampler } from './billing';
+import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { isOverLimit } from './spendLimits';
+import { isOrgTombstoned, invalidateOrgTombstone } from './orgTombstone';
 import { isUserOverLimit } from './userSpendLimits';
 import { MAX_REQUEST_BODY_BYTES } from './limits';
 import { getStatus, renderStatusHtml, startStatusSampler } from './status';
@@ -1006,6 +1008,46 @@ const authMiddleware = async (c: any, next: any) => {
 // goes through authenticateRequest, so it would otherwise be the one auth-class
 // endpoint with no concurrency backstop at all. Overload throws and app.onError
 // turns it into 503.
+// Soft-delete gate for the better-auth organization plugin. /api/auth/* is
+// mounted outside /v1, so the write gate there does not cover it, and the
+// plugin exposes real membership mutations: invite-member, remove-member and
+// update-member-role all worked on a tombstoned org (remove-member actually
+// removed a member). Gating the whole mutating surface centrally rather than
+// hook-by-hook, so a plugin upgrade that adds a verb is covered by default.
+//
+// Escape hatches mirror the /v1 allowlist: creating a replacement org, making
+// one active, and leaving the dead org.
+const BA_ORG_WRITE_ALLOW = new Set(['create', 'set-active', 'leave']);
+app.use('/api/auth/organization/*', async (c: any, next: any) => {
+  const m = c.req.method;
+  if (m === 'GET' || m === 'HEAD') return next();
+  const seg = new URL(c.req.url).pathname.split('/').filter(Boolean).pop() ?? '';
+  if (BA_ORG_WRITE_ALLOW.has(seg)) return next();
+  const candidates = new Set<string>();
+  // The body may name an org other than the caller's active one. Read it from a
+  // CLONE so the untouched original stream still reaches better-auth.
+  try {
+    const b: any = await c.req.raw.clone().json();
+    if (typeof b?.organizationId === 'string') candidates.add(b.organizationId);
+    // accept-invitation names an INVITATION, not an org, and the accepter's
+    // active org is a different tenant — so without this the target org is
+    // never considered and an invite into a deleted org stays acceptable.
+    if (typeof b?.invitationId === 'string') {
+      const rows = (await sql`SELECT organization_id FROM bauth_invitation WHERE id = ${b.invitationId} LIMIT 1`) as any[];
+      if (rows[0]?.organization_id) candidates.add(String(rows[0].organization_id));
+    }
+  } catch { /* no/!json body — fall back to the session's active org */ }
+  try {
+    const a = await authenticateRequest(c.req.header('authorization'), c.req.header('cookie'), c.req.raw);
+    if (a?.orgId) candidates.add(a.orgId);
+  } catch { /* unauthenticated — better-auth will answer for itself */ }
+  for (const id of candidates) {
+    if (await isOrgTombstoned(id)) {
+      return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+    }
+  }
+  return next();
+});
 app.all('/api/auth/*', async (c: any) => withAuthSlot('session', () => betterAuth.handler(c.req.raw)));
 
 // Remote MCP transport — authenticated with the same scoped bearer API keys as
@@ -1052,6 +1094,22 @@ app.use('/v1/*', auditSafetyNet);
 // isOverLimit() is fail-OPEN (unknown org → not blocked), so a cold cache or an
 // org with no limit set is never trapped.
 const SPEND_GATE_OPEN_PREFIXES = ['/v1/billing/', '/v1/auth/'];
+// The only writes a soft-deleted org may still make: create a replacement org,
+// and switch out of the dead one. Without these the member is stuck inside a
+// tenant that refuses everything, with no way to move on.
+//
+// The /v1/orgs aliases are listed too. They 308 to the canonical paths (see the
+// redirect registrations further down), but this middleware runs BEFORE any
+// route, so listing only the canonical spelling meant the documented alias —
+// the one an SDK or a script is most likely to reach for — 410'd and stranded
+// exactly the member this allowlist exists to rescue.
+const TOMBSTONE_WRITE_ALLOW = new Set([
+  '/v1/auth/orgs', '/v1/auth/orgs/switch',
+  '/v1/orgs', '/v1/orgs/switch',
+]);
+// Trailing slash is equivalent for routing, so normalise rather than enumerate.
+const tombstoneAllows = (pth: string): boolean =>
+  TOMBSTONE_WRITE_ALLOW.has(pth.length > 1 && pth.endsWith('/') ? pth.slice(0, -1) : pth);
 app.use('/v1/*', async (c: any, next: any) => {
   const method = c.req.method;
   const auth = c.get('auth') as AuthCtx | undefined;
@@ -1073,6 +1131,15 @@ app.use('/v1/*', async (c: any, next: any) => {
   if (method === 'GET' || method === 'HEAD' || method === 'DELETE') return next();
   if (!auth || auth.role === 'admin') return next();
   const path = new URL(c.req.url).pathname;
+  // Soft-deleted org: refuse writes. Checked BEFORE the spend gate's open
+  // prefixes, because /v1/auth/* is exactly where the interesting writes are —
+  // a tombstoned org could otherwise still mint API keys and invite members,
+  // which is to say deletion revoked nothing. Reads (GET/HEAD) and DELETE stay
+  // open above so the tenant can still export and shed resources, /v1/billing
+  // reads still settle, and the two escape hatches below let them move on.
+  if (!tombstoneAllows(path) && await isOrgTombstoned(auth.orgId)) {
+    return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  }
   if (SPEND_GATE_OPEN_PREFIXES.some((p) => path.startsWith(p))) return next();
   if (isOverLimit(auth.orgId)) {
     return c.json({
@@ -1205,17 +1272,39 @@ app.route('/v1/audit', auditRoute);     // org-facing audit log (owner/admin)
 // SDK compatibility endpoints carry their own header-aware authentication and
 // deliberately sit outside /v1/* middleware. Their internal dispatcher still
 // applies scopes, spend limits, and audit safeguards before native operations.
+//
+// Soft-delete gate for the whole compat surface. These planes route around the
+// /v1 middleware, and only the handful of native handlers with their own inline
+// creditGate check were refusing a deleted tenant — so auto-stop, exec, file
+// writes, expose and the rest stayed open on an org that answers 410 on every
+// equivalent native call. Placing it at the mounts (rather than in the internal
+// dispatcher) covers the routes that write directly instead of dispatching.
+// Resolution is the shared compat resolver, so behaviour matches each vendor's
+// header handling; an unauthenticated request falls through to the router's own
+// 401 rather than being told anything about the org.
+const compatTombstoneGate = (vendor: 'e2b' | 'daytona') => async (c: any, next: any) => {
+  const m = c.req.method;
+  if (m === 'GET' || m === 'HEAD' || m === 'DELETE') return next();
+  let auth: AuthCtx | null = null;
+  try { auth = await authenticateCompat(c.req.raw, vendor); } catch { return next(); }
+  if (auth && auth.role !== 'admin' && await isOrgTombstoned(auth.orgId)) {
+    return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+  }
+  return next();
+};
 app.use('/api/e2b',   (c: any, next: any) => cfgBool(K.COMPAT_E2B_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/e2b/*', (c: any, next: any) => cfgBool(K.COMPAT_E2B_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.all('/api/e2b/envd/:id/*', (c: any) => {
   const shortId = c.req.param('id');
   return handleEnvdRequest(c.req.raw, shortId, `/api/e2b/envd/${shortId}`);
 });
+app.use('/api/e2b/*', compatTombstoneGate('e2b'));
 app.route('/api/e2b', e2bControlPlane);
 
 app.use('/api/daytona/sandbox',   (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/daytona/sandbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/api/daytona/toolbox/*', (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/api/daytona/*', compatTombstoneGate('daytona'));
 app.route('/api/daytona/sandbox', daytonaCompatRoute);
 app.route('/api/daytona/toolbox', daytonaToolboxRoute);
 
@@ -1224,6 +1313,8 @@ app.route('/api/daytona/toolbox', daytonaToolboxRoute);
 app.use('/sandbox',    (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/sandbox/*',  (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/toolbox/*',  (c: any, next: any) => cfgBool(K.COMPAT_DAYTONA_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+app.use('/sandbox/*', compatTombstoneGate('daytona'));
+app.use('/toolbox/*', compatTombstoneGate('daytona'));
 app.route('/sandbox', daytonaCompatRoute);
 app.route('/toolbox', daytonaToolboxRoute);
 
@@ -1650,6 +1741,12 @@ regionLeader.runAsLeader(() => {
   startReconciler();
   startHostReachabilityProbe();
 });
+// NOT a leader singleton, deliberately. The spend-limit gate is read from an
+// in-process cache, so every process that serves requests has to maintain its
+// own copy or it fails open on limits the leader is enforcing. This pass writes
+// nothing and sends nothing — the emails and dedup state stay with the sampler
+// above. See startSpendLimitRefresher.
+startSpendLimitRefresher(() => globalLeader.isLeader(), dbControl);
 
 const server = Bun.serve({
   port,

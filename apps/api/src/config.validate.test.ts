@@ -261,6 +261,11 @@ describe('the validation hook itself', () => {
       'billing.tier_eligibility_started_at',
       'billing.tier_ladder',
       'billing.tier_upgrade_mode',
+      // The two limits blobs decide customer quotas and are admin-editable, so
+      // they get the same write-time shape check the money keys have. Without
+      // one, a typo fell through to the defaults and looked applied.
+      'limits.org_overrides',
+      'limits.tiers',
       'pricing.cpu_second_micros',
       'pricing.ram_gib_second_micros',
       'pricing.storage_gb_hour_micros',
