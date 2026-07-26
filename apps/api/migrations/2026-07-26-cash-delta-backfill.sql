@@ -58,6 +58,9 @@ UPDATE credit_ledger
 
 -- The tier evaluator sums cash per org (cumulative + rolling-30d). A partial index
 -- keeps both sums cheap and skips the (large) usage/grant rows entirely.
-CREATE INDEX IF NOT EXISTS credit_ledger_cash_org_idx
+-- CONCURRENTLY because credit_ledger is a hot table: a plain CREATE INDEX takes a
+-- write-blocking lock for the whole build. This file is applied by psql outside a
+-- transaction (autocommit), which is exactly what CONCURRENTLY requires.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS credit_ledger_cash_org_idx
     ON credit_ledger (org_id, created_at)
  WHERE cash_delta_cents IS NOT NULL;
