@@ -152,14 +152,23 @@ export async function setUsageLimits(
 // Per-cycle sweep over every org that has a limit OR alert set. Cheap when few
 // orgs opt in (the WHERE filters to them); each does one getOrgUsage aggregate.
 // Never throws — the caller is the billing sampler loop, which must not die.
-export async function evaluateSpendLimits(only?: string[]): Promise<void> {
+export async function evaluateSpendLimits(only?: string[], opts?: { notify?: boolean; ex?: Executor }): Promise<void> {
   // `only` scopes the sweep to specific orgs. The sampler calls this with no
   // argument (full sweep); the parameter exists so a test — or a targeted ops
   // re-run — can evaluate one org without touching every other tenant's
   // period_start/alert state.
+  //
+  // notify=false is the REFRESH-ONLY mode every non-leader process runs (see
+  // startSpendLimitRefresher). It recomputes the gate cache and nothing else: no
+  // threshold emails, no alerted_mask writes, no period_start rollover. Those
+  // are once-per-fleet side effects and stay on the leader, but the cache they
+  // used to be bundled with is what the request gate reads, and a process with
+  // an empty cache fails open on every limit it is asked to enforce.
+  const notify = opts?.notify !== false;
+  const ex: Executor = opts?.ex ?? db;
   const scopeLit = only ? idArrayLiteral(only) : null;
   if (only && !scopeLit) return;   // explicit-but-unusable scope matches nothing
-  const rows = (await db.execute(sql`
+  const rows = (await ex.execute(sql`
     SELECT org_id, usage_limit_micros, usage_alert_micros, period_start, alerted_mask, alert_notified
       FROM credit_accounts
      WHERE (usage_limit_micros IS NOT NULL OR usage_alert_micros IS NOT NULL)
@@ -169,7 +178,7 @@ export async function evaluateSpendLimits(only?: string[]): Promise<void> {
   const periodStartMs = monthStartMs();
   for (const row of rows) {
     try {
-      await evaluateOne(row, periodStartMs);
+      await evaluateOne(row, periodStartMs, notify, ex);
     } catch (e: any) {
       console.warn(`[spend-limits] eval ${row.org_id}: ${e?.message ?? e}`);
     }
@@ -193,7 +202,7 @@ export async function evaluateSpendLimits(only?: string[]): Promise<void> {
   }
 }
 
-async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
+async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: Executor = db): Promise<void> {
   const orgId: string = row.org_id;
   // effectiveHardLimit, not a bare Number(): a stored 0 must read as "no limit"
   // rather than as a cap that is breached before the org spends anything.
@@ -208,20 +217,30 @@ async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
   if (storedMs < periodStartMs) {
     mask = 0;
     notified = false;
-    await db.execute(sql`
-      UPDATE credit_accounts
-         SET period_start = ${new Date(periodStartMs).toISOString()}::timestamptz,
-             alerted_mask = 0, alert_notified = false
-       WHERE org_id = ${orgId}
-    `);
+    // Refresh-only passes must not write. The rollover is a fleet-wide
+    // once-per-month state change; if every process raced to perform it, a
+    // follower could clear alerted_mask a moment before the leader reads it and
+    // the whole 50/80/90/100% ladder would re-send.
+    if (notify) {
+      await db.execute(sql`
+        UPDATE credit_accounts
+           SET period_start = ${new Date(periodStartMs).toISOString()}::timestamptz,
+               alerted_mask = 0, alert_notified = false
+         WHERE org_id = ${orgId}
+      `);
+    }
   }
 
-  const usage = await getOrgUsage(orgId, periodStartMs);
+  const usage = await getOrgUsage(orgId, periodStartMs, ex);
   const spend = Math.round(Number(usage.total_micros ?? 0));
 
   // Refresh the gate cache (only meaningful when a hard limit exists).
   if (limit != null) overLimitCache.set(orgId, spend >= limit);
   else overLimitCache.delete(orgId);
+
+  // Everything past this point is a side effect that must happen exactly once
+  // per fleet per period. The gate cache above is the part every process needs.
+  if (!notify) return;
 
   let newMask = mask;
 

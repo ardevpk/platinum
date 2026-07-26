@@ -178,8 +178,13 @@ export async function sumUserLimitMicros(orgId: string): Promise<number> {
 
 // Per-cycle sweep over every capped user. Cheap when few opt in. Never throws —
 // the caller is the 60s billing sampler.
-export async function evaluateUserSpendLimits(): Promise<void> {
-  const rows = (await db.execute(sql`
+export async function evaluateUserSpendLimits(opts?: { notify?: boolean; ex?: Executor }): Promise<void> {
+  // notify=false is the refresh-only mode every non-leader process runs; see the
+  // matching note in spendLimits.evaluateSpendLimits.
+  const notify = opts?.notify !== false;
+  // Background scans run on the control pool so they cannot starve requests.
+  const ex: Executor = opts?.ex ?? db;
+  const rows = (await ex.execute(sql`
     SELECT org_id, user_id, usage_limit_micros, period_start, alerted_mask
       FROM user_spend_limits
      WHERE usage_limit_micros IS NOT NULL
@@ -187,14 +192,27 @@ export async function evaluateUserSpendLimits(): Promise<void> {
   const periodStartMs = monthStartMs();
   for (const row of rows) {
     try {
-      await evaluateOne(row, periodStartMs);
+      await evaluateOne(row, periodStartMs, notify, ex);
     } catch (e: any) {
       console.warn(`[user-spend-limits] eval ${row.org_id}/${row.user_id}: ${e?.message ?? e}`);
     }
   }
+
+  // Evict stale entries, mirroring the org-level sweep. The query above is the
+  // complete set of capped users, so anything still cached has had its cap
+  // cleared by a route this process did not serve. Without this, clearing a cap
+  // on one process left every OTHER process 402-ing that member for the life of
+  // the process — with no row in the database to explain why.
+  const live = new Set<string>(rows.map((r) => ck(r.org_id, r.user_id)));
+  for (const key of [...userOverLimitCache.keys()]) {
+    if (!live.has(key)) {
+      userOverLimitCache.delete(key);
+      console.log(`[user-spend-limits] evicted stale gate entry for ${key} (no cap row)`);
+    }
+  }
 }
 
-async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
+async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: Executor = db): Promise<void> {
   const orgId: string = row.org_id;
   const userId: string = row.user_id;
   const limit = row.usage_limit_micros == null ? null : Number(row.usage_limit_micros);
@@ -205,15 +223,22 @@ async function evaluateOne(row: any, periodStartMs: number): Promise<void> {
   let mask: number = row.alerted_mask ?? 0;
   if (storedMs < periodStartMs) {
     mask = 0;
-    await db.execute(sql`
-      UPDATE user_spend_limits
-         SET period_start = ${new Date(periodStartMs).toISOString()}::timestamptz, alerted_mask = 0
-       WHERE org_id = ${orgId} AND user_id = ${userId}
-    `);
+    // Refresh-only passes never write; the rollover belongs to the leader.
+    if (notify) {
+      await db.execute(sql`
+        UPDATE user_spend_limits
+           SET period_start = ${new Date(periodStartMs).toISOString()}::timestamptz, alerted_mask = 0
+         WHERE org_id = ${orgId} AND user_id = ${userId}
+      `);
+    }
   }
 
-  const spend = await getUserSpendMicros(orgId, userId, periodStartMs);
+  const spend = await getUserSpendMicros(orgId, userId, periodStartMs, ex);
   userOverLimitCache.set(ck(orgId, userId), spend >= limit);
+
+  // The gate cache above is what every process needs; the emails below are
+  // once-per-fleet side effects.
+  if (!notify) return;
 
   let newMask = mask;
   if (limit > 0) {
