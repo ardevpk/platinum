@@ -55,6 +55,7 @@ import { db } from './db/client';
 import { sql } from 'drizzle-orm';
 import { getStripe } from './stripe';
 import { applyCreditAdjustment } from './credits';
+import { maybeEvaluateOrg } from './tierUpgrade';
 import { billingAudit, getOrderBySession, markOrderState, type BillingOrder } from './billingOrders';
 
 /**
@@ -384,6 +385,10 @@ export async function handleRefund(event: any): Promise<void> {
   const adj = await applyCreditAdjustment({
     orgId: res.orgId,
     amountMicros: -clawback,                                 // NEGATIVE — a clawback
+    // REAL cash returned to the customer (USD cents), negative. This is the money
+    // Stripe actually moved, distinct from the clamped credit clawback above — so
+    // net cash for tier qualification drops by exactly what was refunded.
+    cashDeltaCents: Number.isFinite(Number(refund.amount)) ? -Number(refund.amount) : undefined,
     type: 'refund',
     // The REFUND id, not the event id: refund.created and refund.updated are two
     // events for one refund and must not claw back twice.
@@ -428,6 +433,7 @@ export async function handleRefund(event: any): Promise<void> {
     `[refunds] ${event.type} ${refundId} org=${res.orgId} −${clawback}µ$ (cash ${refund.amount}¢) ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
+  void maybeEvaluateOrg(res.orgId);   // net cash dropped — reclaim the tier if it no longer qualifies
 }
 
 /**
@@ -613,6 +619,9 @@ async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Pro
   const adj = await applyCreditAdjustment({
     orgId: res.orgId,
     amountMicros: -clawback,                                 // NEGATIVE — a clawback
+    // REAL cash Stripe pulled on the chargeback (USD cents), negative. The
+    // reinstatement below records +d.amount, so the pair nets to zero cash.
+    cashDeltaCents: Number.isFinite(Number(d.amount)) ? -Number(d.amount) : undefined,
     type: 'dispute',
     // DISTINCT per half. Same key for both would make the reinstatement a silent
     // no-op and leave the customer permanently short. It is also what makes a
@@ -657,6 +666,7 @@ async function withdrawDisputedFunds(event: any, d: any, disputeId: string): Pro
     `[refunds] dispute withdrawn ${disputeId} org=${res.orgId} −${clawback}µ$ (cash ${d.amount}¢) ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$ via=${res.via}/${basis.via}`,
   );
+  void maybeEvaluateOrg(res.orgId);   // chargeback pulled cash — reclaim the tier if warranted
 }
 
 /**
@@ -731,6 +741,9 @@ async function reinstateDisputedFunds(event: any, d: any, disputeId: string): Pr
   const adj = await applyCreditAdjustment({
     orgId,
     amountMicros: reinstateMicros,                           // POSITIVE — exactly what left
+    // REAL cash restored when the dispute is won (USD cents), positive — mirrors
+    // the withdrawal's -d.amount so the chargeback pair nets to zero cash.
+    cashDeltaCents: Number.isFinite(Number(d.amount)) ? Number(d.amount) : undefined,
     type: 'dispute',
     idempotencyKey: `dispute:${disputeId}:reinstated`,
     externalRef: disputeId,
@@ -774,6 +787,7 @@ async function reinstateDisputedFunds(event: any, d: any, disputeId: string): Pr
     `(replaying the ${num(row.amount_micros)}µ$ withdrawal; event claimed ${d.amount}¢) ` +
     `applied=${adj.applied} balance=${adj.balanceMicros}µ$`,
   );
+  void maybeEvaluateOrg(orgId);   // cash restored — re-qualify the tier if warranted
 }
 
 /** `charge.dispute.closed` — audit only. The money already moved via the

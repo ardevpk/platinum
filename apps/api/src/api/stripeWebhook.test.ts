@@ -62,6 +62,12 @@ mock.module('../db/client', () => ({
   },
 }));
 
+// stripeWebhook fires the tier evaluator after a grant; stub it so the real engine
+// (which imports addCredits from the mocked ../credits below) isn't loaded here.
+mock.module('../tierUpgrade', () => ({
+  maybeEvaluateOrg: async () => {},
+}));
+
 mock.module('../credits', () => ({
   applyCreditAdjustment: async (a: any) => { state.adjustCalls.push(a); return state.adjustImpl(a); },
 }));
