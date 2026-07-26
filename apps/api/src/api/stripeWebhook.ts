@@ -293,7 +293,12 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
   // Number(), NOT parseInt(): parseInt('1e19', 10) is 1, so a corrupted value
   // used to grant one microdollar and look successful.
   const creditMicros = Number(rawCredit);
-  const amountTotal = Number(s.amount_total);
+  // SETTLEMENT amount, not presentment. Under Adaptive Pricing an India session
+  // presents INR while settling USD, and Stripe reports the settlement values
+  // under currency_conversion — already resolved at the top of this function and
+  // used by the order branch. Reading s.amount_total directly here made both the
+  // ceiling below and the cash figure wrong by the exchange rate.
+  const amountTotal = Number.isFinite(settledAmount) ? settledAmount : Number(s.amount_total);
   const sane = Number.isSafeInteger(creditMicros) && creditMicros > 0;
   // Loose ceiling relative to what Stripe actually collected. No real pack bonus
   // comes close to 10×; a value that does is corruption, not generosity.
@@ -323,12 +328,29 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     });
     return;
   }
+  // cash_delta_cents must be USD cents. amount_total alone is minor units of
+  // whatever currency was PRESENTED, so recording it unconditionally over-counted
+  // real cash by the exchange rate: a live INR session for 88000 paise (about
+  // US$10) was written as $880. That column is what tierUpgrade sums, so the one
+  // payment carried the org from the free floor to t3, a rung that asks for $500.
+  //
+  // settledCurrency/settledAmount resolve Adaptive Pricing, so an INR-presented
+  // session that actually settles USD still records the correct figure — which
+  // is the common case on this account and the one worth getting right. Only a
+  // genuinely non-USD SETTLEMENT records nothing, because there is no honest
+  // conversion available here. The credit is unaffected either way: it comes
+  // from metadata.credit_micros and is bounded by the ceiling above.
+  const isUsd = settledCurrency === 'usd';
+  if (!isUsd) {
+    console.warn(
+      `[stripe] LEGACY PATH ${event.type} session=${s.id} settled in ${settledCurrency || 'unknown'} — ` +
+      'granting credit but recording NO real cash (no USD settlement figure available)',
+    );
+  }
   const res = await applyCreditAdjustment({
     orgId,
     amountMicros: creditMicros,
-    // Legacy branch has no order to validate currency; amount_total is the cents
-    // Stripe collected. Best-effort real-cash figure for tier qualification.
-    cashDeltaCents: Number.isFinite(amountTotal) ? amountTotal : undefined,
+    cashDeltaCents: isUsd && Number.isFinite(amountTotal) ? amountTotal : undefined,
     type: 'purchase',
     idempotencyKey: `evt:${event.id}`,
     stripeEventId: event.id,
@@ -350,7 +372,12 @@ export async function grantFromCheckoutSession(event: any): Promise<void> {
     action: 'billing.legacy_metadata_grant',
     resourceType: 'checkout_session',
     resourceId: s.id,
-    metadata: { credit_micros: creditMicros, amount_total: s.amount_total ?? null, applied: res.applied, event_id: event.id },
+    metadata: {
+      credit_micros: creditMicros, amount_total: s.amount_total ?? null, applied: res.applied, event_id: event.id,
+      // Recorded so "why is this org's cash total lower than its payments"
+      // is answerable without re-deriving it from Stripe.
+      currency: settledCurrency || null, cash_recorded: isUsd,
+    },
   });
 }
 

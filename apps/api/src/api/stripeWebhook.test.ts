@@ -376,6 +376,68 @@ test('no order row → falls back to metadata.credit_micros and says so', async 
   expect(auditActions()).toContain('billing.legacy_metadata_grant');
 });
 
+test('legacy path: a USD session records amount_total as real cash', async () => {
+  state.event = sessionEvent({
+    amount_total: 1000, currency: 'usd',
+    metadata: { org_id: 'org_a', credit_micros: '10000000' },
+  });
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].cashDeltaCents).toBe(1000);
+});
+
+test('legacy path: a NON-USD session grants credit but records NO real cash', async () => {
+  // amount_total is minor units of the PRESENTMENT currency. A live INR session
+  // for 88000 paise (about US$10) was being written as cash_delta_cents 88000,
+  // i.e. $880 — an 88x over-count of the column tierUpgrade sums, which carried
+  // the org from the free floor to t3 (a $500 rung) off a $10 payment.
+  state.event = sessionEvent({
+    amount_total: 88000, currency: 'inr',
+    metadata: { org_id: 'org_a', credit_micros: '10000000' },
+  });
+  state.order = null;
+  const r = await post(makeApp(), '{}');
+  expect(r.status).toBe(200);
+  expect(state.adjustCalls).toHaveLength(1);
+  // Credit is unaffected — it comes from metadata, not from amount_total.
+  expect(state.adjustCalls[0].amountMicros).toBe(10_000_000);
+  // But nothing is claimed about real cash, so no tier rung can be bought.
+  expect(state.adjustCalls[0].cashDeltaCents).toBeUndefined();
+  expect(auditActions()).toContain('billing.legacy_metadata_grant');
+});
+
+test('legacy path: adaptive pricing (INR presented, USD settled) records the USD figure', async () => {
+  // The common shape on this account: the buyer is shown INR, Stripe settles USD
+  // and reports it under currency_conversion. Reading the presentment values
+  // would either over-count the cash 88x or, if we simply refused anything
+  // non-USD, throw away a perfectly good figure sitting in the payload.
+  state.event = sessionEvent({
+    amount_total: 88000, currency: 'inr',
+    currency_conversion: { source_currency: 'usd', amount_total: 1000 },
+    metadata: { org_id: 'org_a', credit_micros: '10000000' },
+  } as any);
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(1);
+  expect(state.adjustCalls[0].cashDeltaCents).toBe(1000);   // $10, not $880
+});
+
+test('legacy path: credit ceiling uses the SETTLED amount, not the presentment', async () => {
+  // The 10x anti-corruption ceiling is computed from the amount charged. Against
+  // an 88000-paise presentment it would have allowed ~$8800 of credit for a $10
+  // payment — the same FX error, in the guard rather than the record.
+  state.event = sessionEvent({
+    amount_total: 88000, currency: 'inr',
+    currency_conversion: { source_currency: 'usd', amount_total: 1000 },
+    metadata: { org_id: 'org_a', credit_micros: '500000000' },  // $500 for a $10 charge
+  } as any);
+  state.order = null;
+  await post(makeApp(), '{}');
+  expect(state.adjustCalls).toHaveLength(0);
+  expect(auditActions()).toContain('billing.grant_unusable_metadata');
+});
+
 test('legacy path: credit_micros="NaN" grants NOTHING and is audited (the money-loss case)', async () => {
   state.event = sessionEvent({ metadata: { org_id: 'org_a', credit_micros: 'NaN' } });
   state.order = null;
